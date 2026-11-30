@@ -149,10 +149,13 @@ pub enum Kind {
     Repo,
     /// A roll apps service (`svc_…`; docs/apps/README.md).
     Service,
+    /// An upstream MCP server roll's MCP gateway fronts (`mcpu_…`; docs/mcp.md, "Gateway").
+    #[serde(rename = "mcp_upstream")]
+    McpUpstream,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 10] = [Kind::Postgres, Kind::Redis, Kind::Stream, Kind::Bucket, Kind::Nosql, Kind::Search, Kind::Queue, Kind::Tasks, Kind::Repo, Kind::Service];
+    pub const ALL: [Kind; 11] = [Kind::Postgres, Kind::Redis, Kind::Stream, Kind::Bucket, Kind::Nosql, Kind::Search, Kind::Queue, Kind::Tasks, Kind::Repo, Kind::Service, Kind::McpUpstream];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -166,6 +169,7 @@ impl Kind {
             Kind::Tasks => "tasks",
             Kind::Repo => "repo",
             Kind::Service => "service",
+            Kind::McpUpstream => "mcp_upstream",
         }
     }
 

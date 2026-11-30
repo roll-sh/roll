@@ -41,7 +41,7 @@ mod oauth;
 
 pub use health::Counts;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{Extensions, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -221,6 +221,11 @@ pub struct Offered {
     pub oauth: bool,
     /// The argument the operator marked as its resource: a rule may reach it for some values only.
     pub resource_arg: Option<String>,
+    /// The workspace project its upstream is at home in: a member's role there reaches it.
+    pub project: Option<String>,
+    /// Its upstream is the deployment's (no project): a person reaches only one that takes their
+    /// own sign-in.
+    pub deployment_wide: bool,
 }
 
 /// What an upstream lists now.
@@ -280,9 +285,23 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> roll_access::Result<T> 
 /// Who a registration or a review is by: the token, the person, or the operator.
 fn by(ext: &Extensions) -> String {
     match roll_auth::Grant::on(ext) {
+        Some(g) if g.kind == roll_auth::GrantKind::Session => g.user.as_deref().map_or_else(|| g.id.to_string(), str::to_string),
         Some(g) => g.id.to_string(),
         None => ext.get::<roll_auth::SignedIn>().map_or_else(|| "operator".to_string(), |u| u.user.clone()),
     }
+}
+
+/// An upstream as rules see it: its id, in the project it's at home in (the gate's resource).
+pub fn resource(upstream: &str, project: Option<&str>) -> roll_auth::scope::Resource {
+    roll_auth::scope::Resource { project: project.map(str::to_string), ..roll_auth::scope::Resource::new("mcp", upstream) }
+}
+
+/// Whether what the gate decided for this request allows `action` on `up` outright: its grant,
+/// and for a person's token their session too. A request the gate decided nothing for has neither.
+fn grant_allows(ext: &Extensions, up: &Upstream, action: Action) -> bool {
+    let r = resource(&up.id, up.project.as_deref());
+    let allows = |g: &roll_auth::Grant| g.allows(&r, action) == roll_auth::scope::Outcome::Allow;
+    roll_auth::Grant::on(ext).is_some_and(allows) && roll_auth::SessionGrant::on(ext).is_none_or(allows)
 }
 
 /// Whether a grant might call one pinned tool of an upstream: some rule of its reaches that tool
@@ -291,8 +310,8 @@ fn by(ext: &Extensions) -> String {
 /// lists and what the upstreams' list answers; the gate decides each call the same way. A tool
 /// with a resource argument (`valued`) is one the grant reaches for any value of it at all
 /// (`"index": "create_issue:acme/site"`): the gate decides each call by the value it names.
-pub fn reaches_tool(grant: &roll_auth::Grant, upstream: &str, tool: &str, action: Action, valued: bool) -> bool {
-    let tool = roll_auth::scope::Resource { index: Some(tool.to_string()), filters_index: valued, ..roll_auth::scope::Resource::new("mcp", upstream) };
+pub fn reaches_tool(grant: &roll_auth::Grant, upstream: &str, project: Option<&str>, tool: &str, action: Action, valued: bool) -> bool {
+    let tool = roll_auth::scope::Resource { index: Some(tool.to_string()), filters_index: valued, ..resource(upstream, project) };
     grant.ask_otherwise || grant.allows(&tool, action) != roll_auth::scope::Outcome::Deny
 }
 
@@ -304,7 +323,7 @@ pub fn reaches_tool(grant: &roll_auth::Grant, upstream: &str, tool: &str, action
 pub fn narrowed_note(grant: &roll_auth::Grant, o: &Offered) -> Option<String> {
     const SHOWN: usize = 8;
     let arg = o.resource_arg.as_deref().filter(|_| !grant.ask_otherwise)?;
-    let tool = roll_auth::scope::Resource { index: Some(o.tool.clone()), ..roll_auth::scope::Resource::new("mcp", &o.upstream) };
+    let tool = roll_auth::scope::Resource { index: Some(o.tool.clone()), ..resource(&o.upstream, o.project.as_deref()) };
     let values = grant.scope.values_reaching(&tool, o.action)?;
     let shown = values.iter().take(SHOWN).map(|v| format!("`{v}`")).collect::<Vec<_>>().join(", ");
     let more = if values.len() > SHOWN { format!(" and {} more", values.len() - SHOWN) } else { String::new() };
@@ -339,23 +358,32 @@ type G = State<Arc<Gateway>>;
 /// name under it (when the operator marked one); a tool the operator hid is in nobody's. A token is
 /// answered only the tools it reaches ([`reaches_tool`]): the gate keeps the upstreams its rules
 /// read, whole or in some tools.
-async fn list(State(g): G, ext: Extensions) -> Result<Json<Value>, Error> {
+async fn list(State(g): G, ext: Extensions, Query(q): Query<HashMap<String, String>>) -> Result<Json<Value>, Error> {
     let (a, operator) = (g.access.clone(), g.operator(&ext));
     let grant = roll_auth::Grant::on(&ext).cloned();
+    // A person's token lists only what their session reaches too (the gate holds lists to the
+    // token's rules alone).
+    let session = roll_auth::SessionGrant::on(&ext).cloned();
     let who = connect::person(&ext).map(|p| p.user.clone());
+    let project = q.get("project").cloned();
     let rows = blocking(move || {
         let mine = match &who {
             Some(user) => a.connections_of(user)?,
             None => Vec::new(),
         };
         let mut out = Vec::new();
-        for up in a.upstreams()?.into_iter().filter(|u| operator || u.auth == Auth::Oauth) {
+        // Anyone else than the operator: the deployment's upstreams that take their own sign-in,
+        // and those of projects (the gate keeps the ones their roles reach).
+        let shown = |u: &Upstream| operator || u.project.is_some() || (u.auth == Auth::Oauth && u.deployment_wide());
+        let in_session = |u: &Upstream| session.as_ref().is_none_or(|s| s.allows(&roll_auth::scope::Resource { filters_index: true, ..resource(&u.id, u.project.as_deref()) }, Action::Read) != roll_auth::scope::Outcome::Deny);
+        for up in a.upstreams()?.into_iter().filter(|u| shown(u) && in_session(u) && project.as_ref().is_none_or(|p| u.project.as_ref() == Some(p))) {
             let mut v = json!(up);
             if up.auth == Auth::Oauth && who.is_some() {
                 v["connection"] = mine.iter().find(|c| c.upstream == up.id).map_or(Value::Null, connect::own_view);
             }
             let pins = a.pinned(&up.id)?;
-            let reached = pins.iter().filter(|p| !p.curation.hidden && grant.as_ref().is_none_or(|g| reaches_tool(g, &up.id, &p.name, p.action(), p.curation.resource_arg.is_some())));
+            let reaches = |g: &roll_auth::Grant, p: &Pinned| reaches_tool(g, &up.id, up.project.as_deref(), &p.name, p.action(), p.curation.resource_arg.is_some());
+            let reached = pins.iter().filter(|p| !p.curation.hidden && grant.as_ref().is_none_or(|g| reaches(g, p)) && session.as_ref().is_none_or(|s| reaches(s, p)));
             v["tools"] = reached
                 .map(|p| {
                     let mut t = json!({ "name": p.name, "listed_as": listed_as(&up, p), "action": p.action() });
@@ -378,15 +406,25 @@ async fn list(State(g): G, ext: Extensions) -> Result<Json<Value>, Error> {
 /// takes each person's own sign-in, `{name, url, auth: "oauth", oauth?: {issuer?, client_id?,
 /// client_secret?, scopes?}}`. Either takes `limits?: {calls_per_minute?, per_caller_per_minute?}`.
 async fn create(State(g): G, ext: Extensions, body: axum::body::Bytes) -> Result<Response, Error> {
-    // The registry is the operator's (and a token's it gave `admin` on mcp): a person who isn't
-    // an admin reaches this route for the list alone.
-    if !g.operator(&ext) {
-        return Err(Error::Forbidden("registering an upstream is the operator's".into()));
-    }
     let body: Value = serde_json::from_slice(&body).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))?;
     let fields = body.as_object().ok_or_else(|| Error::BadRequest("the body is a JSON object".into()))?;
-    if let Some(k) = fields.keys().find(|k| !matches!(k.as_str(), "name" | "url" | "credential" | "auth" | "oauth" | "limits")) {
-        return Err(Error::BadRequest(format!("unknown field {k:?}: an upstream is name, url, auth, credential, oauth and limits")));
+    if let Some(k) = fields.keys().find(|k| !matches!(k.as_str(), "name" | "url" | "credential" | "auth" | "oauth" | "limits" | "project")) {
+        return Err(Error::BadRequest(format!("unknown field {k:?}: an upstream is name, url, auth, credential, oauth, limits and project")));
+    }
+    let project = match fields.get("project") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(p)) if !p.trim().is_empty() => Some(p.trim().to_string()),
+        Some(_) => return Err(Error::BadRequest("project is a workspace project's id (prj_…)".into())),
+    };
+    // The deployment's registry is the operator's (and a token's it gave `admin` on mcp). In a
+    // project it's that project's admins' too: the gate decided the request by the project
+    // (`admin` there), and says which.
+    let decided = ext.get::<roll_auth::InProject>().is_some_and(|p| Some(&p.0) == project.as_ref());
+    if !g.operator(&ext) && !decided {
+        return Err(Error::Forbidden(match project {
+            None => "registering an upstream for the whole deployment is the operator's: a project's admin registers one in the project (project)".into(),
+            Some(p) => format!("registering an upstream in project {p} takes being its admin"),
+        }));
     }
     let limits = upstreams::Limits::default().with(&limits_change(fields.get("limits").unwrap_or(&Value::Null))?);
     let name = body["name"].as_str().unwrap_or_default().to_string();
@@ -399,10 +437,10 @@ async fn create(State(g): G, ext: Extensions, body: axum::body::Bytes) -> Result
     let credential = match fields.get("credential") {
         None | Some(Value::Null) => None,
         Some(_) if auth == Auth::Oauth => return Err(Error::BadRequest("an oauth upstream takes each person's own authorization: it has no credential of the operator's".into())),
-        Some(c) => Some(g.new_credential(c, &ext)?),
+        Some(c) => Some(g.new_credential(c, &ext, project.is_some())?),
     };
     let oauth = match (auth, fields.get("oauth")) {
-        (Auth::Oauth, o) => Some(g.new_oauth(o.unwrap_or(&Value::Null), &ext)?),
+        (Auth::Oauth, o) => Some(g.new_oauth(o.unwrap_or(&Value::Null), &ext, project.is_some())?),
         (Auth::Shared, None | Some(Value::Null)) => None,
         (Auth::Shared, Some(_)) => return Err(Error::BadRequest("oauth goes with \"auth\": \"oauth\"".into())),
     };
@@ -416,10 +454,10 @@ async fn create(State(g): G, ext: Extensions, body: axum::body::Bytes) -> Result
         let sealing = credential.map(|(view, value)| (view, sealer(str::to_string, value.0)));
         let secret = oauth.as_ref().and_then(|o| o.secret.as_ref()).map(|s| sealer(connect::client_bound, s.0.clone()));
         let oauth = oauth.as_ref().map(|o| upstreams::NewOauth { issuer: o.issuer.clone(), client_id: o.client_id.clone(), secret: secret.as_ref().map(|f| f as upstreams::SealFn<'_>), scopes: o.scopes.clone() });
-        a.create_upstream(&name, &url, sealing.as_ref().map(|(v, f)| (v.clone(), f as upstreams::SealFn<'_>)), oauth, limits, &who)
+        a.create_upstream(&name, &url, sealing.as_ref().map(|(v, f)| (v.clone(), f as upstreams::SealFn<'_>)), oauth, limits, project.as_deref(), &who)
     })
     .await?;
-    tracing::info!(upstream = %up.id, name = %up.name, host = %host(&up.url), auth = ?up.auth, "an upstream MCP server was registered");
+    tracing::info!(upstream = %up.id, name = %up.name, host = %host(&up.url), auth = ?up.auth, project = up.project.as_deref().unwrap_or("-"), "an upstream MCP server was registered");
     Ok((StatusCode::CREATED, Json(json!(up))).into_response())
 }
 
@@ -450,6 +488,11 @@ fn host(url: &str) -> String {
 /// calls went on this node lately ([`health`]).
 async fn one(State(g): G, Path(id): Path<String>, ext: Extensions) -> Result<Json<Value>, Error> {
     let (up, pins) = g.read(&id).await?;
+    // The deployment's upstreams' pinned definitions are the operator's to read (a person calls
+    // an `oauth` one's tools, and reads the list); a project's are its members'.
+    if !g.operator(&ext) && up.project.is_none() {
+        return Err(Error::Forbidden("reading an upstream of the whole deployment is the operator's".into()));
+    }
     // An `oauth` upstream is read as whoever asks: it lists to each person what it lists to them.
     let listed = match g.lane(&up, &ext).await {
         Ok(lane) => g.list_live(&up, &lane).await,
@@ -458,8 +501,7 @@ async fn one(State(g): G, Path(id): Path<String>, ext: Extensions) -> Result<Jso
     let mut v = g.view(&up, &pins, listed);
     // A failure's reason can be about anyone's call: the operator's to read, and a token's only
     // with `admin` on this upstream (the rule that reviews it), never one that just reads it.
-    let upstream = roll_auth::scope::Resource::new("mcp", &up.id);
-    if g.operator(&ext) && roll_auth::Grant::on(&ext).is_none_or(|grant| grant.allows(&upstream, Action::Admin) == roll_auth::scope::Outcome::Allow) {
+    if g.manages(&ext, &up) {
         v["stats"] = g.health.stats(&up.id);
     }
     Ok(Json(v))
@@ -492,6 +534,7 @@ fn limits_change(limits: &Value) -> Result<upstreams::LimitsChange, Error> {
 /// (a grant, or the person on an `oauth` upstream). A limit left out stays as it is, `null`
 /// clears it, and `limits: null` clears both. Nothing is asked of the upstream.
 async fn limit(State(g): G, Path(id): Path<String>, ext: Extensions, body: axum::body::Bytes) -> Result<Json<Value>, Error> {
+    g.must_manage(&id, &ext).await?;
     // How much of an upstream every caller gets is the operator's to say.
     if !g.operator(&ext) {
         return Err(Error::Forbidden("an upstream's limits are the operator's".into()));
@@ -518,7 +561,7 @@ async fn limit(State(g): G, Path(id): Path<String>, ext: Extensions, body: axum:
 
 /// `DELETE /v1/mcp/upstreams/{id}`: the upstream, its pins and every person's connection to it.
 async fn remove(State(g): G, Path(id): Path<String>, ext: Extensions) -> Result<StatusCode, Error> {
-    let (up, _) = g.read(&id).await?;
+    let up = g.must_manage(&id, &ext).await?;
     let (a, uid, who) = (g.access.clone(), up.id.clone(), by(&ext));
     let dropped = blocking(move || {
         let dropped = a.delete_upstream(&uid)?;
@@ -539,7 +582,7 @@ async fn remove(State(g): G, Path(id): Path<String>, ext: Extensions) -> Result<
 /// `GET` showed): a tool that moved in between is a 409, and nothing is pinned.
 async fn review(State(g): G, Path(id): Path<String>, ext: Extensions, body: axum::body::Bytes) -> Result<Response, Error> {
     let wanted: Option<Value> = if body.iter().all(u8::is_ascii_whitespace) { None } else { Some(serde_json::from_slice(&body).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))?) };
-    let (up, _) = g.read(&id).await?;
+    let up = g.must_manage(&id, &ext).await?;
     // An `oauth` upstream is reviewed by a person, with their own connection: what it lists to
     // them is what's pinned for everyone.
     let lane = match g.lane(&up, &ext).await {
@@ -699,10 +742,9 @@ async fn call(State(g): G, Path((id, tool)): Path<(String, String)>, ext: Extens
 /// the upstream, and the pin (its definition, hash and the action its annotations gave it)
 /// doesn't move: `tool` is always the upstream's own name for it.
 async fn curate(State(g): G, Path((id, tool)): Path<(String, String)>, ext: Extensions, body: axum::body::Bytes) -> Result<Json<Value>, Error> {
-    // What every agent is offered, and in whose words, is the operator's to say.
-    if !g.operator(&ext) {
-        return Err(Error::Forbidden("curating an upstream's tools is the operator's".into()));
-    }
+    // What every agent is offered, and in whose words, is the operator's to say (a project's
+    // upstream's: its admins').
+    g.must_manage(&id, &ext).await?;
     let body: Value = serde_json::from_slice(&body).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))?;
     let fields = body.as_object().filter(|f| !f.is_empty()).ok_or_else(|| Error::BadRequest("the body is a JSON object with what to change: alias, description, hidden, action or resource_arg".into()))?;
     if let Some(k) = fields.keys().find(|k| !matches!(k.as_str(), "alias" | "description" | "hidden" | "action" | "resource_arg")) {
@@ -871,12 +913,48 @@ impl Gateway {
         roll_auth::Operator::on(ext) || !self.settings.locked
     }
 
+    /// Whether a request may manage `up` (limit, review, curate, remove, see its stats and who is
+    /// connected): the operator, a token of its with `admin` on it, or, for an upstream of a
+    /// project, a person whose role there is admin (the gate decided it; this asks again).
+    fn manages(&self, ext: &Extensions, up: &Upstream) -> bool {
+        match roll_auth::Grant::on(ext) {
+            None => self.operator(ext),
+            Some(_) => (self.operator(ext) || up.project.is_some()) && grant_allows(ext, up, Action::Admin),
+        }
+    }
+
+    /// The upstream `id`, if the request may manage it ([`Gateway::manages`]); 403 otherwise.
+    pub(crate) async fn must_manage(&self, id: &str, ext: &Extensions) -> Result<Upstream, Error> {
+        let (up, _) = self.read(id).await?;
+        if !self.manages(ext, &up) {
+            return Err(Error::Forbidden(match &up.project {
+                Some(p) => format!("managing {} takes being an admin of project {p}", up.name),
+                None => format!("managing {} is the operator's", up.name),
+            }));
+        }
+        Ok(up)
+    }
+
+    /// Who may set what an upstream sends as a secret (its credential, its client secret, or
+    /// take people's sign-ins at all): the operator, and in a project a person in their own
+    /// session (its admin, as the gate decided). Never a token: what roll then sends is a
+    /// person's call.
+    fn sets_secrets(&self, ext: &Extensions, in_project: bool) -> bool {
+        match roll_auth::Grant::on(ext) {
+            None => self.operator(ext),
+            Some(g) => in_project && g.kind == roll_auth::GrantKind::Session,
+        }
+    }
+
     /// Whose requests to `up` a request's are. A `shared` upstream's credential is the
     /// operator's, for the operator and its tokens. An `oauth` upstream is used only as the
     /// person the request acts for, once they've connected: nobody else's token is ever sent.
     async fn lane(&self, up: &Upstream, ext: &Extensions) -> Result<Lane, Failure> {
         match up.auth {
             Auth::Shared if self.operator(ext) => Ok(Lane::shared(up)),
+            // A project's upstream's credential is the project's: for whoever the gate let reach
+            // it there (a member, as their role allows).
+            Auth::Shared if up.project.is_some() && roll_auth::Grant::on(ext).is_some() => Ok(Lane::shared(up)),
             Auth::Shared => Err(Failure::Person { code: "no_person", message: format!("{} runs on one credential of the operator's: it's for the operator's own tokens", up.name) }),
             Auth::Oauth => {
                 let Some(who) = connect::person(ext) else {
@@ -916,9 +994,9 @@ impl Gateway {
     /// A new `oauth` upstream's settings: an issuer to hold it to, roll's client there when the
     /// operator registered one, and the scopes to ask for. All of it is the operator's to say: an
     /// upstream that takes people's sign-ins is offered to everyone who can sign in to roll.
-    fn new_oauth(&self, o: &Value, ext: &Extensions) -> Result<NewOauth, Error> {
-        if roll_auth::Grant::on(ext).is_some() {
-            return Err(Error::Forbidden("an upstream that takes people's own sign-in is the operator's to register: a token registers shared ones".into()));
+    fn new_oauth(&self, o: &Value, ext: &Extensions, in_project: bool) -> Result<NewOauth, Error> {
+        if !self.sets_secrets(ext, in_project) {
+            return Err(Error::Forbidden("an upstream that takes people's own sign-in is the operator's to register, or a project admin's in their session: a token registers shared ones".into()));
         }
         if self.settings.seal.is_none() {
             return Err(Error::BadRequest("oauth upstreams aren't on this server (people's tokens need ROLL_SECRET_KEY)".into()));
@@ -967,7 +1045,7 @@ impl Gateway {
 
     /// A new upstream's credential from its body: where it goes, and the value to seal. The
     /// operator's alone to set, and a `roll://` reference is never taken as a value.
-    fn new_credential(&self, c: &Value, ext: &Extensions) -> Result<(CredentialView, Secret), Error> {
+    fn new_credential(&self, c: &Value, ext: &Extensions, in_project: bool) -> Result<(CredentialView, Secret), Error> {
         let fields = c.as_object().ok_or_else(|| Error::BadRequest("credential is an object: {header?, scheme?, value}".into()))?;
         if let Some(k) = fields.keys().find(|k| !matches!(k.as_str(), "header" | "scheme" | "value" | "reference")) {
             return Err(Error::BadRequest(format!("unknown credential field {k:?}: header, scheme and value")));
@@ -986,9 +1064,10 @@ impl Gateway {
             Ok(Some(_)) => return Err(Error::BadRequest("a roll:// reference isn't a credential's value (it would be sent as it's written)".into())),
             Err(e) => return Err(Error::BadRequest(e.0)),
         }
-        // A token registers upstreams (with admin), but the secret roll then sends is the operator's.
-        if roll_auth::Grant::on(ext).is_some() || !(roll_auth::Operator::on(ext) || !self.settings.locked) {
-            return Err(Error::Forbidden("an upstream's credential is the operator's to set: a token registers upstreams without one".into()));
+        // A token registers upstreams (with admin), but the secret roll then sends is the
+        // operator's, or in a project its admin's, set in their own session.
+        if !self.sets_secrets(ext, in_project) {
+            return Err(Error::Forbidden("an upstream's credential is the operator's to set, or a project admin's in their session: a token registers upstreams without one".into()));
         }
         if self.settings.seal.is_none() {
             return Err(Error::BadRequest("upstream credentials aren't on this server (they need ROLL_SECRET_KEY)".into()));
@@ -1407,7 +1486,18 @@ impl Gateway {
             let Ok(now) = now else { continue };
             for p in pins.iter().filter(|p| !p.curation.hidden && now.get(&p.name) == Some(&p.hash)) {
                 let (definition, roll_approval) = definition(up, p);
-                out.push(Offered { name: listed_as(up, p), upstream: up.id.clone(), tool: p.name.clone(), action: p.action(), definition, roll_approval, oauth: up.auth == Auth::Oauth, resource_arg: p.curation.resource_arg.clone() });
+                out.push(Offered {
+                    name: listed_as(up, p),
+                    upstream: up.id.clone(),
+                    tool: p.name.clone(),
+                    action: p.action(),
+                    definition,
+                    roll_approval,
+                    oauth: up.auth == Auth::Oauth,
+                    resource_arg: p.curation.resource_arg.clone(),
+                    project: up.project.clone(),
+                    deployment_wide: up.deployment_wide(),
+                });
             }
         }
         out

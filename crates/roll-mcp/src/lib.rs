@@ -887,10 +887,14 @@ impl Ctx {
 
     /// Whether the caller might use this upstream tool at all, and asked for the gateway's toolset.
     fn reaches_upstream(&self, o: &gateway::Offered) -> bool {
-        // A person who isn't an admin has no use of the operator's shared credential.
-        self.on("mcp") && self.reaches("mcp") && (o.oauth || !self.as_user) && self.pick.keeps(&o.name) && match &self.principal {
+        // A person who isn't an admin has no use of the operator's shared credential: of the
+        // deployment's upstreams they reach those that take their own sign-in, and a project's
+        // as their role there allows (their session, which their token is held within).
+        let reach = |g: &roll_auth::Grant| gateway::reaches_tool(g, &o.upstream, o.project.as_deref(), &o.tool, o.action, o.resource_arg.is_some());
+        let person = !self.as_user || if o.deployment_wide { o.oauth } else { o.project.is_some() && self.session.as_ref().is_none_or(reach) };
+        self.on("mcp") && self.reaches("mcp") && person && self.pick.keeps(&o.name) && match &self.principal {
             Principal::Operator => true,
-            Principal::Grant(g) => gateway::reaches_tool(g, &o.upstream, &o.tool, o.action, o.resource_arg.is_some()),
+            Principal::Grant(g) => reach(g),
         }
     }
 

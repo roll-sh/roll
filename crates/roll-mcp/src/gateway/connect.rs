@@ -22,6 +22,7 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use roll_access::Error;
 use roll_access::upstreams::{self, Auth, Connect, Connection, OauthClient, Upstream};
+use roll_auth::scope::Action;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
@@ -105,6 +106,7 @@ async fn start(State(g): G, Path(id): Path<String>, ext: Extensions, body: axum:
         Some(_) => return Err(Error::BadRequest("return_to is a path on roll's dashboard (/dashboard/…)".into())),
     };
     let up = g.oauth_upstream(&id).await?;
+    g.must_reach(&up, &who.user).await?;
     let Some(seal) = g.settings.seal.clone() else { return Err(Error::BadRequest("people's connections aren't on this server (they need ROLL_SECRET_KEY)".into())) };
     let unreachable = |why: String| refuse(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{}'s sign-in couldn't be started: {why}", up.name));
     let protected = match g.protected_resource(&up).await {
@@ -255,15 +257,15 @@ async fn disconnect(State(g): G, Path(id): Path<String>, ext: Extensions) -> Res
 }
 
 /// `GET /v1/mcp/upstreams/{id}/connections`: who is connected (the operator's view; no token).
-async fn connected(State(g): G, Path(id): Path<String>) -> Result<Json<Value>, Error> {
-    let (up, _) = g.read(&id).await?;
+async fn connected(State(g): G, Path(id): Path<String>, ext: Extensions) -> Result<Json<Value>, Error> {
+    let up = g.must_manage(&id, &ext).await?;
     let a = g.access.clone();
     Ok(Json(json!(blocking(move || a.connections(&up.id)).await?)))
 }
 
 /// `DELETE /v1/mcp/upstreams/{id}/connections/{user}`: the operator drops one person's connection.
 async fn drop_one(State(g): G, Path((id, user)): Path<(String, String)>, ext: Extensions) -> Result<StatusCode, Error> {
-    let (up, _) = g.read(&id).await?;
+    let up = g.must_manage(&id, &ext).await?;
     g.end(&up, &user, "drop", &by(&ext)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -306,6 +308,19 @@ impl Gateway {
             }
         }
         Redirect::to(url.as_str()).into_response()
+    }
+
+    /// Whether person `user` may connect to `up`: anyone who signs in to roll, to one of the
+    /// deployment's; to a project's, someone whose role there reads it (asked of their grant as it
+    /// is now: these routes have no catalogue row, so the gate decided nothing). Anyone else is
+    /// told there's no such upstream.
+    async fn must_reach(&self, up: &Upstream, user: &str) -> Result<(), Error> {
+        if up.deployment_wide() {
+            return Ok(());
+        }
+        let (a, u, id) = (self.access.clone(), user.to_string(), up.id.clone());
+        let reaches = blocking(move || Ok(a.person_reaches(&u, "mcp", upstreams::KIND, &id, Action::Read))).await?;
+        if reaches { Ok(()) } else { Err(Error::NotFound(format!("no upstream {} that takes a sign-in", up.name))) }
     }
 
     /// An upstream that takes people's own sign-in, by id or name: any other is not there to

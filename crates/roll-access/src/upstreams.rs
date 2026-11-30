@@ -20,6 +20,12 @@
 //! `mcp_upstream_connections`, sealed by rolld's key to the person, the upstream and the
 //! authorization server that issued them; a sign-in under way is a row of `mcp_upstream_connects`,
 //! found by its `state`'s hash and taken exactly once.
+//!
+//! An upstream may belong to a workspace project (docs/mcp.md, "In a project"): its home there
+//! (`roll_workspace::Kind::McpUpstream`) is the project the gate puts it in, so the project's
+//! members reach it as their roles allow. One registered in a project is never deployment-wide,
+//! even while it has no home (its project deleted): `in_project` says so, and only the operator's
+//! rules reach it then.
 
 use crate::{Access, Error, Result, new_id};
 use code_sql::{OptionalExtension, params};
@@ -129,7 +135,9 @@ pub(crate) fn migrate(db: &code_sql::Db) -> code_sql::Result<()> {
     db.add_column("mcp_upstream_tools", "resource_arg", "TEXT")?;
     // The operator's limits on its calls ([`Limits`]): NULL is no limit.
     db.add_column("mcp_upstreams", "calls_per_minute", "INTEGER")?;
-    db.add_column("mcp_upstreams", "per_caller_per_minute", "INTEGER")
+    db.add_column("mcp_upstreams", "per_caller_per_minute", "INTEGER")?;
+    // Registered in a workspace project ([`Upstream::deployment_wide`]): set once, never cleared.
+    db.add_column("mcp_upstreams", "in_project", "INTEGER NOT NULL DEFAULT 0")
 }
 
 /// How an upstream takes its callers.
@@ -281,6 +289,22 @@ pub struct Upstream {
     pub created_by: String,
     /// How many calls of its tools the operator lets through a minute.
     pub limits: Limits,
+    /// The workspace project it's at home in (`prj_…`): its members reach it as their roles there
+    /// allow. `None`: deployment-wide, or registered in a project that's gone.
+    pub project: Option<String>,
+    /// It was registered in a project: never deployment-wide, whatever its home is now.
+    #[serde(skip)]
+    pub in_project: bool,
+}
+
+impl Upstream {
+    /// Whether it's the deployment's as before projects (registered with no project, and at home
+    /// in none): an `oauth` one is offered to every person who signs in to roll, and a `shared`
+    /// one's credential is the operator's alone. One registered in a project whose project went is
+    /// neither: only the operator's rules reach it.
+    pub fn deployment_wide(&self) -> bool {
+        !self.in_project && self.project.is_none()
+    }
 }
 
 /// The operator's limits on calls of an upstream's tools (docs/mcp.md, "Limits and health"), each
@@ -465,7 +489,7 @@ fn curation_at(r: &code_sql::Row<'_>, from: usize) -> code_sql::Result<Curation>
     })
 }
 
-const COLUMNS: &str = "id, name, url, cred_header, cred_scheme, protocol, reviewed_at, reviewed_by, created_at, created_by, auth, oauth_issuer, oauth_client_id, oauth_client_how, oauth_scopes, calls_per_minute, per_caller_per_minute";
+const COLUMNS: &str = "id, name, url, cred_header, cred_scheme, protocol, reviewed_at, reviewed_by, created_at, created_by, auth, oauth_issuer, oauth_client_id, oauth_client_how, oauth_scopes, calls_per_minute, per_caller_per_minute, in_project";
 
 fn upstream_row(r: &code_sql::Row<'_>) -> code_sql::Result<Upstream> {
     let header: Option<String> = r.get(3)?;
@@ -490,6 +514,9 @@ fn upstream_row(r: &code_sql::Row<'_>) -> code_sql::Result<Upstream> {
         created_at: r.get(8)?,
         created_by: r.get(9)?,
         limits: Limits { calls_per_minute: limit(r.get(15)?), per_caller_per_minute: limit(r.get(16)?) },
+        // Its home is the workspace's: [`Access::homed`] reads it.
+        project: None,
+        in_project: r.get::<_, i64>(17)? != 0,
     })
 }
 
@@ -596,13 +623,29 @@ fn canonical(v: &Value, out: &mut String) {
 }
 
 impl Access {
+    /// Every upstream, each with the project it's at home in.
     pub fn upstreams(&self) -> Result<Vec<Upstream>> {
-        Ok(self.store.db.read(|c| c.query(&format!("SELECT {COLUMNS} FROM mcp_upstreams ORDER BY name"), (), upstream_row))?)
+        let ups = self.store.db.read(|c| c.query(&format!("SELECT {COLUMNS} FROM mcp_upstreams ORDER BY name"), (), upstream_row))?;
+        let Some(ws) = self.workspace.get() else { return Ok(ups) };
+        let homes: std::collections::HashMap<String, String> = ws.homes(roll_workspace::Kind::McpUpstream).map_err(workspace_error)?.into_iter().map(|h| (h.r#ref, h.project)).collect();
+        Ok(ups.into_iter().map(|u| Upstream { project: homes.get(&u.id).cloned(), ..u }).collect())
     }
 
-    /// An upstream by its id or its name.
+    /// An upstream by its id or its name, with the project it's at home in.
     pub fn upstream(&self, id_or_name: &str) -> Result<Option<Upstream>> {
-        Ok(self.store.db.read(|c| c.query_row(&format!("SELECT {COLUMNS} FROM mcp_upstreams WHERE id = ? OR name = ?"), params![id_or_name, id_or_name], upstream_row).optional())?)
+        let up = self.store.db.read(|c| c.query_row(&format!("SELECT {COLUMNS} FROM mcp_upstreams WHERE id = ? OR name = ?"), params![id_or_name, id_or_name], upstream_row).optional())?;
+        up.map(|u| Ok(Upstream { project: self.upstream_home(&u.id)?, ..u })).transpose()
+    }
+
+    /// The workspace project upstream `id` is at home in (`Workspace::home_of`): where the gate
+    /// puts it, so a project's members reach it. A failed read is an error, never "none" (that
+    /// would be no project's, and its members' roles would stop counting while the operator's
+    /// rules still reach it; an error refuses instead).
+    pub fn upstream_home(&self, id: &str) -> Result<Option<String>> {
+        match self.workspace.get() {
+            Some(ws) => ws.home_of(roll_workspace::Kind::McpUpstream, id).map_err(workspace_error),
+            None => Ok(None),
+        }
     }
 
     /// The id rules name an upstream by, from its id or its name.
@@ -613,10 +656,22 @@ impl Access {
     /// A new upstream. `seal` seals its credential to the new id (rolld's key); what's stored is
     /// only what it answers. With `oauth` it takes each person's own authorization, and no
     /// credential of the operator's.
-    pub fn create_upstream(&self, name: &str, url: &str, credential: Option<(CredentialView, SealFn<'_>)>, oauth: Option<NewOauth<'_>>, limits: Limits, created_by: &str) -> Result<Upstream> {
+    ///
+    /// With `project` it's that workspace project's (docs/mcp.md, "In a project"): at home there
+    /// and on its canvas, and never deployment-wide. A project that isn't there is a 404, and one
+    /// that can't be made its home leaves nothing registered.
+    pub fn create_upstream(&self, name: &str, url: &str, credential: Option<(CredentialView, SealFn<'_>)>, oauth: Option<NewOauth<'_>>, limits: Limits, project: Option<&str>, created_by: &str) -> Result<Upstream> {
         if let Some(why) = name_problem(name).or_else(|| limits.problem()) {
             return Err(Error::BadRequest(why));
         }
+        let ws = match project {
+            Some(p) => {
+                let ws = self.workspace.get().ok_or_else(|| Error::BadRequest("workspace projects aren't on this server".into()))?;
+                ws.get(roll_workspace::Scope::All, p).map_err(workspace_error)?;
+                Some((ws, p))
+            }
+            None => None,
+        };
         if oauth.is_some() && credential.is_some() {
             return Err(Error::BadRequest("an oauth upstream takes each person's own authorization: it has no credential of the operator's".into()));
         }
@@ -633,7 +688,7 @@ impl Access {
             None => None,
         };
         let now = code_sql::now_ms();
-        self.store.db.write(|c| {
+        let up = self.store.db.write(|c| {
             if c.query_row("SELECT 1 FROM mcp_upstreams WHERE name = ?", [name], |_| Ok(())).optional()?.is_some() {
                 return Err(Error::Conflict(format!("an upstream is named {name} already")));
             }
@@ -642,16 +697,29 @@ impl Access {
                 return Err(Error::Conflict(format!("at most {UPSTREAMS_MAX} upstreams")));
             }
             c.execute(
-                "INSERT INTO mcp_upstreams (id, name, url, cred_header, cred_scheme, cred_sealed, protocol, reviewed_at, reviewed_by, created_at, created_by, auth, oauth_issuer, oauth_client_id, oauth_client_how, oauth_client_sealed, oauth_scopes, calls_per_minute, per_caller_per_minute) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                params![id, name, url, sealed.as_ref().map(|s| s.header.clone()), sealed.as_ref().and_then(|s| s.scheme.clone()), sealed.as_ref().map(|s| s.sealed.clone()), now, created_by, auth.as_str(), issuer, client_id, how, client_sealed, scopes, limits.calls_per_minute.map(i64::from), limits.per_caller_per_minute.map(i64::from)],
+                "INSERT INTO mcp_upstreams (id, name, url, cred_header, cred_scheme, cred_sealed, protocol, reviewed_at, reviewed_by, created_at, created_by, auth, oauth_issuer, oauth_client_id, oauth_client_how, oauth_client_sealed, oauth_scopes, calls_per_minute, per_caller_per_minute, in_project) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![id, name, url, sealed.as_ref().map(|s| s.header.clone()), sealed.as_ref().and_then(|s| s.scheme.clone()), sealed.as_ref().map(|s| s.sealed.clone()), now, created_by, auth.as_str(), issuer, client_id, how, client_sealed, scopes, limits.calls_per_minute.map(i64::from), limits.per_caller_per_minute.map(i64::from), i64::from(ws.is_some())],
             )?;
-            Ok(c.query_row(&format!("SELECT {COLUMNS} FROM mcp_upstreams WHERE id = ?"), [&id], upstream_row)?)
-        })
+            Ok::<_, Error>(c.query_row(&format!("SELECT {COLUMNS} FROM mcp_upstreams WHERE id = ?"), [&id], upstream_row)?)
+        })?;
+        let Some((ws, p)) = ws else { return Ok(up) };
+        // Its home, then its card: the gate reads the home. Made by whoever the gate let make it
+        // in the project (its admin), so the home is set as the operator's.
+        let homed = ws
+            .set_home(&roll_workspace::Actor::operator(), p, roll_workspace::Kind::McpUpstream, &id, true)
+            .and_then(|()| ws.place(roll_workspace::Scope::All, p, roll_workspace::Kind::McpUpstream, &id, 0.0, 0.0).map(|_| ()));
+        if let Err(e) = homed {
+            // Never left registered without its project: it would be no member's, and only the
+            // operator's to remove.
+            let _ = self.delete_upstream(&id);
+            return Err(workspace_error(e));
+        }
+        Ok(Upstream { project: Some(p.to_string()), ..up })
     }
 
     /// Change an upstream's limits, by id: the upstream with them made.
     pub fn limit_upstream(&self, id: &str, change: &LimitsChange) -> Result<Upstream> {
-        self.store.db.write(|c| {
+        let up: Upstream = self.store.db.write(|c| {
             let up = c.query_row(&format!("SELECT {COLUMNS} FROM mcp_upstreams WHERE id = ?"), [id], upstream_row).optional()?.ok_or_else(|| Error::NotFound(format!("no upstream {id}")))?;
             let limits = up.limits.with(change);
             if let Some(why) = limits.problem() {
@@ -659,7 +727,8 @@ impl Access {
             }
             c.execute("UPDATE mcp_upstreams SET calls_per_minute = ?, per_caller_per_minute = ? WHERE id = ?", params![limits.calls_per_minute.map(i64::from), limits.per_caller_per_minute.map(i64::from), id])?;
             Ok(Upstream { limits, ..up })
-        })
+        })?;
+        Ok(Upstream { project: self.upstream_home(id)?, ..up })
     }
 
     /// Remove an upstream, its pins and every person's connection to it, by id: the people whose
@@ -672,7 +741,17 @@ impl Access {
             c.execute("DELETE FROM mcp_upstream_tools WHERE upstream_id = ?", [id])?;
             Ok::<_, Error>((c.execute("DELETE FROM mcp_upstreams WHERE id = ?", [id])?, dropped))
         })?;
-        if n == 0 { Err(Error::NotFound(format!("no upstream {id}"))) } else { Ok(dropped) }
+        if n == 0 {
+            return Err(Error::NotFound(format!("no upstream {id}")));
+        }
+        // Its home and its cards go too, so nothing made later inherits them (ids aren't reused
+        // anyway). A failure here leaves a home for an id nothing has.
+        if let Some(ws) = self.workspace.get()
+            && let Err(e) = ws.forget_resource(roll_workspace::Kind::McpUpstream, id)
+        {
+            tracing::warn!(upstream = id, error = %e, "forgetting a removed upstream's home and cards");
+        }
+        Ok(dropped)
     }
 
     /// roll's client at an `oauth` upstream's authorization server, by id: `None` until the
@@ -1040,5 +1119,16 @@ mod tests {
         assert_eq!((held(Action::Write, Some(Action::Delete)), held(Action::Delete, Some(Action::Write)), held(Action::Read, None)), (Action::Delete, Action::Delete, Action::Read));
         assert!(name_problem("github").is_none() && name_problem("postgres").is_some() && name_problem("git_hub").is_some() && name_problem("Git").is_some());
         assert!(tool_name_ok("create_issue") && !tool_name_ok("a/b") && !tool_name_ok(""));
+    }
+}
+
+/// A workspace error as this store's, by what it means.
+fn workspace_error(e: roll_workspace::Error) -> Error {
+    match e {
+        roll_workspace::Error::BadRequest(m) => Error::BadRequest(m),
+        roll_workspace::Error::NotFound(m) => Error::NotFound(m),
+        roll_workspace::Error::Forbidden(m) => Error::Forbidden(m),
+        roll_workspace::Error::Conflict(m) => Error::Conflict(m),
+        other => Error::Internal(format!("workspace: {other}")),
     }
 }
