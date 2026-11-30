@@ -31,8 +31,9 @@ pub struct ProjectFile {
     pub databases: BTreeMap<String, DbEntry>,
 }
 
-/// The build settings a project file's app may set (`[apps.<name>.build]`).
-pub const BUILD_KEYS: [&str; 5] = ["dockerfile", "target", "install", "build", "start"];
+/// The build settings a project file's app may set (`[apps.<name>.build]`): `output` is a static
+/// build's directory (Vercel's output directory, Netlify's publish directory).
+pub const BUILD_KEYS: [&str; 6] = ["dockerfile", "target", "install", "build", "start", "output"];
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

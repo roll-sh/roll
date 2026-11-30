@@ -13,8 +13,10 @@ use toml::{Table, Value};
 
 mod railway_live;
 mod render_live;
+mod site_live;
 pub use railway_live::{RAILWAY_OWN, RailwayDatabase, RailwayImport, RailwayImported, RailwayLive, RailwayRef, RailwayService, RailwayVar, RailwayVolume, railway_database, railway_project_to_toml};
 pub use render_live::{RENDER_OWN, RenderDatabase, RenderImport, RenderImported, RenderLive, RenderPart, RenderService, RenderVar, render_services_to_toml};
+pub use site_live::{NETLIFY_OWN, NetlifyLive, SiteImport, SiteVar, VERCEL_OWN, VarState, VercelLive, netlify_site_to_toml, vercel_project_to_toml};
 
 fn err(m: impl Into<String>) -> ProjectError {
     ProjectError(m.into())
@@ -520,6 +522,27 @@ fn plain(s: &str) -> String {
 fn domain_arg(host: &str) -> Option<String> {
     let ok = !host.is_empty() && host.len() <= 253 && host.bytes().all(|b| b.is_ascii_alphanumeric() || b"-.*".contains(&b)) && !host.starts_with('-');
     ok.then(|| if host.contains('*') { format!("'{host}'") } else { host.to_string() })
+}
+
+/// A note per custom domain of `service`, each with the `roll domains add` that adds it. `hosts`
+/// are each name and the name it redirects to (`""`: none): a name and its www pair, one
+/// redirecting to the other, is one command with `--www`.
+fn domain_notes(service: &str, hosts: &[(&str, &str)]) -> Vec<String> {
+    let pair = |a: &str, b: &str| a.strip_prefix("www.") == Some(b) || b.strip_prefix("www.") == Some(a);
+    let mut notes = Vec::new();
+    for (host, redirects_to) in hosts {
+        // The redirecting half of a pair is added with its other half.
+        if !redirects_to.is_empty() && pair(host, redirects_to) && hosts.iter().any(|(h, to)| h == redirects_to && to.is_empty()) {
+            continue;
+        }
+        let Some(arg) = domain_arg(host) else {
+            notes.push(format!("{service}: a custom domain with a name roll can't read isn't carried over"));
+            continue;
+        };
+        let www = hosts.iter().any(|(h, to)| to == host && pair(h, host));
+        notes.push(format!("{host}: not carried over: `roll domains add {arg}{} -s {service}`, then change its DNS records to what that prints", if www { " --www" } else { "" }));
+    }
+    notes
 }
 
 /// A variable's name as a shell and a `.env` file take it.
