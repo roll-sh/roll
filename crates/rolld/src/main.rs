@@ -895,7 +895,11 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     router = router.merge(mcp);
     // The operator token in front of every product's routes (auth.rs); `/v1/info`, OAuth's public
     // endpoints and the 404s of products that are off answer before it. The gated router merges
-    // last so its fallback (401 without the token) stays the fallback.
+    // last so its fallback (401 without the token) stays the fallback. It's a fallback of its own,
+    // not axum's default: a later merge (apps' forwarded traffic, the edge) keeps a custom one but
+    // swaps a default one for the merged router's, which has no gate, CORS or access line, and a
+    // 404 without CORS reads in a browser as rolld being unreachable.
+    let router = router.fallback(|| async { axum::http::StatusCode::NOT_FOUND });
     let router = on
         .info_route(cluster.node_id().to_string())
         .merge(on.off_routes())

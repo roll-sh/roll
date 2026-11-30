@@ -29,7 +29,7 @@ export function DeployRepo({ repo, git, template: templateId, project: into }: {
   if (!repoOk && !gitOk && !tpl) return <Gallery />;
   const what = tpl ? tpl.name : repoOk ? repo! : git!.replace(/^https?:\/\//, "");
   return (
-    <div className="mx-auto max-w-2xl space-y-5 px-6 py-12">
+    <div className="mx-auto max-w-2xl space-y-5">
       <div>
         <h1 className="text-[22px] font-semibold tracking-[-0.04em]">
           Deploy <span className={tpl ? "" : "font-mono text-[19px]"}>{what}</span>
@@ -83,7 +83,7 @@ export function DeployRepo({ repo, git, template: templateId, project: into }: {
 /** The starter templates, and how a deploy link names a repo. */
 function Gallery() {
   return (
-    <div className="mx-auto max-w-2xl px-6 py-16">
+    <div className="mx-auto max-w-2xl">
       <h1 className="text-[22px] font-semibold tracking-[-0.04em]">Deploy to roll</h1>
       <p className="mt-2 text-[13px] text-muted">Start from a template, each a project with what it needs, made for you.</p>
       <TemplateList className="mt-5 grid grid-cols-1 gap-2 sm:grid-cols-2" />

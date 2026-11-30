@@ -1,5 +1,6 @@
 import { AtSign, BadgeCheck, Braces, Check, Clock, Copy, CornerDownRight, Eye, EyeOff, Import as ImportIcon, Link2, MessageSquare, Timer, User } from "lucide-react";
 import { useReducedMotion } from "@roll/brand";
+import { agoMs } from "@/lib/time";
 import { useWorkspace } from "@/lib/workspace-store";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { ROLL_API } from "@/lib/roll-api";
@@ -125,12 +126,7 @@ export function Teach({ title, children, cli, install = false, login = false }: 
 }
 
 export function ago(ms: number, now = Date.now()) {
-  const s = Math.max(0, Math.floor((now - ms) / 1000));
-  if (s < 45) return "just now";
-  if (s < 3600) return `${Math.max(1, Math.round(s / 60))}m ago`;
-  if (s < 86400) return `${Math.round(s / 3600)}h ago`;
-  const d = Math.round(s / 86400);
-  return d < 60 ? `${d}d ago` : new Date(ms).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
+  return agoMs(ms, now);
 }
 
 /** Until a time: "in 42m", "in 3d", or "expired". */
