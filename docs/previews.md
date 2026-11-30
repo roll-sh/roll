@@ -1314,8 +1314,9 @@ thirty-fourth review found them in the clear.
       from its parent's masked base, a branch of the parent masked once by the rules (the rewrite
       and `VACUUM (FULL)` above, once; with no role of its own, which would take the tables, so
       each branch's role gets them as from the parent), which each preview's branch then branches copy-on-write,
-      masked as it is. One masked copy per parent and rules, not one per preview and reset, and
-      the data step skips the rewrite. The base serves new branches for a day
+      masked as it is. One masked copy per parent, project and rules (two projects on one parent
+      mask with their own salts), not one per preview and reset, and the data step skips the
+      rewrite. The base serves new branches for a day
       (`ROLL_PREVIEWS_MASK_BASE_HOURS`, 24, a week at most; 0 masks each branch's own copy),
       then the next one is made from the parent as it is then, so a preview's data is at most
       that old. New rules make a new base. One is made by one converge at a time (a claim, its
@@ -1325,8 +1326,8 @@ thirty-fourth review found them in the clear.
       the same name. An old base (other rules, past its day, or one
       no project's rules want) is deleted once no branch comes from it (after a branch's
       deletion, and every 10 minutes on the leader); the base for the rules now stays a day for
-      the next preview. Within one base the same input masks to the same output across its
-      previews. Data as of a time (`data_at`) and structure-only branches don't use it. A
+      the next preview. The same input masks to the same output across a base's previews, and
+      across bases too: the salt is the project's. Data as of a time (`data_at`) and structure-only branches don't use it. A
       branch's schema changes are still read against the parent, past its base
       (live: the preview's activity says
       it branched from it, still masked, and no older base outlives its branches).
