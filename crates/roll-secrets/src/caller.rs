@@ -99,9 +99,11 @@ impl Secrets {
             // reads as one: never past a freeze, whatever its rules.
             return Ok(match self.login_of(&g.id)? {
                 Some(identity) => Caller::acting(format!("identity:{identity}"), grants),
-                // A connection its person signed in themselves (`rlo_…`) is them for personal
-                // values too; a token they made (`rlt_…`) is theirs, but never a person.
-                None => Caller::token(&g.id, grants).of_person(g.user.as_deref()).signed_in_by(g.user.as_deref().filter(|_| g.kind == roll_auth::GrantKind::Oauth)),
+                // A connection its person signed in themselves (the consent screen, a device
+                // code they approved) is them for personal values too. A token they made
+                // (`rlt_…`), a machine client's, or an app their company's identity provider
+                // signed in for them is theirs, but never a person: nobody consented to it.
+                None => Caller::token(&g.id, grants).of_person(g.user.as_deref()).signed_in_by(g.user.as_deref().filter(|_| g.consented)),
             });
         }
         // A signed-in person without a grant beside them (an in-process call on their behalf): their
@@ -150,7 +152,7 @@ impl Secrets {
 
     /// The session grant of someone who reaches nothing.
     fn no_session(&self, user: &str) -> crate::access::GrantGrants {
-        let g = roll_auth::Grant { id: format!("session:{user}").into(), name: "session".into(), kind: roll_auth::GrantKind::Session, scope: Arc::new(roll_auth::scope::Scope(vec![])), user: Some(user.into()), ask_otherwise: false };
+        let g = roll_auth::Grant { id: format!("session:{user}").into(), name: "session".into(), kind: roll_auth::GrantKind::Session, scope: Arc::new(roll_auth::scope::Scope(vec![])), user: Some(user.into()), ask_otherwise: false, consented: false };
         crate::access::GrantGrants(g, self.protected())
     }
 

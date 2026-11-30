@@ -1575,7 +1575,9 @@ filtered listing; and the auth matrix's probe of storage's nested route (also br
 
 Ranked; the top item is in progress. Updated as work lands (the watchdog reads this list).
 
-Working order (2026-11-30). Work in review or fixing first:
+Working order (2026-11-30, after the product review against Elastic Cloud, OpenSearch Service,
+Algolia, Typesense and Meilisearch: ~/.local/share/roll-review/search/product-review-2026-11-30.md
+on the watchdog's machine; its gaps are folded in below). Work in review or fixing first:
 - item 34's slice 1a (#1475, first round: a stop that applies every trusted operation before it
   flushes and covers what the follower served, the drain guarded by the look that found the
   leader gone, the mapping never older than the operations, `held_at` only on progress; by-query
@@ -1583,23 +1585,47 @@ Working order (2026-11-30). Work in review or fixing first:
   under the leader's lock, a follow checked as index creation is, and idle polling backed off and
   capped).
 
+In progress:
+- **who did what** (the review's gap 2): every state-changing control-plane action on a cluster
+  (delete, allowlist, credentials, keys, branch, reset) in that cluster's audit log with the
+  person, their address and the route; console requests through the control plane carry their
+  origin and obey the cluster's IP allowlist. roll-access's half (a session's writes as audit rows,
+  sinks for products' events) is the access thread's;
+- item 18's OTLP over gRPC (stock Collectors export over gRPC on 4317 by default; the same
+  decoders, keys and bounds as the HTTP intake).
+
 Then:
-- item 18's OTLP over gRPC (in progress: stock Collectors export over gRPC on 4317 by default;
-  the same decoders, keys and bounds as the HTTP intake);
+- **an undo in place and backups by default** (gap 3): restore a cluster to an earlier moment under
+  its own name (item 32's manifest swap, `reset` taking `at`), a history window per cluster
+  rather than one node flag, and a daily snapshot policy on `found-snapshots` for every new
+  cluster;
+- **cost that follows use** (gap 1): CPU time metered per request (as `embed.rs` measures jobs)
+  rather than a flat price per million, usage across a person's clusters, a hard spend cap, and
+  the comparison bars brought up to date (OpenSearch Serverless's NextGen collections scale to
+  zero; Elastic Serverless is missing). The price itself is the user's call;
+- **the tools teams already have** (gap 4, replacing item 18's "Visualizations"): Kibana 9.5.5,
+  OpenSearch Dashboards 3.9 and Grafana's Elasticsearch data source against roll, and Filebeat,
+  Fluent Bit, Vector and Logstash shipping to it, as a Docker matrix beside the client matrix, and
+  fixing what it finds;
 - item 34's slice 1b (resume, stats, metadata sync, and notification in place of slice 1a's
   polling);
+- **the size ceiling, measured** (gap 5's measuring half, above item 6): one cluster's largest
+  index, ingest rate and query load on one node, published in docs/benchmarks/search.md;
 - item 15: judgment-list routes classified by the list's index (`_from_clicks` then needs read on
   its body index);
-- item 16 (cold start at size): download scheduling alone doesn't keep the win (first write
-  505 → 797 ms at load 120); the lazy-sections build on `feature/search-cold-start-at-size` is
+- item 16 (cold start at size): the lazy-sections build on `feature/search-cold-start-at-size` is
   rerun under one load before deciding;
 - item 11: `roll search chat` on a TTY prints a visible break instead of the joiner, if a terminal
-  (iTerm2, by its source) deletes U+2060 (rag.md, "Left to the renderer", has the one-line check);
-- the review LOWs left open: OpenSearch Alerting's header values beside a kept secret and the
-  render charge held until the answer is written (#1299's L-3, L-8); a restriction that fails to
-  build for another reason answering 404 for a missing id but an error for an existing one
-  (#1354's H2); a pattern in `ignore_index_settings` dropping the shard count on a snapshot
-  Elasticsearch wrote (#1470's re-check).
+  (iTerm2, by its source) deletes U+2060;
+- the review's other gaps, in its order: single sign-on on the data plane (SAML, OIDC, JWT realms;
+  gap 6); email, Slack and PagerDuty actions for watches and alerts (7); app search without a
+  designed mapping (8); a live tail and export in Discover, and an app's logs one click from the
+  app (9); dashboard component tests and a search coverage map (10); a path from roll streams
+  into search (11); region, uptime and a status page (12); a version policy, with Elasticsearch
+  9.6 out (13); a cluster's metrics, slow logs and audit to the outside (14); the cluster page's
+  sixteen tabs (15);
+- the review LOWs left open: #1299's L-3 and L-8, #1354's H2, and a pattern in
+  `ignore_index_settings` dropping the shard count on a snapshot Elasticsearch wrote.
 
 Landed 2026-11-29 (night) and 30: read security on main closed (#1354: a role query on a field
 its own `field_security` hides, runtime-only fields and composite sub-fields fail closed;

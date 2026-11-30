@@ -24,7 +24,7 @@ import {
   type WatchRow,
   type WatchRun,
 } from "@/lib/search-watcher";
-import { btn, Confirm, Connecting, input, Panel, primary } from "../ui";
+import { btn, Confirm, Connecting, enterSubmits, input, Panel, primary } from "../ui";
 import { errText } from "./relevance-shared";
 
 const enc = encodeURIComponent;
@@ -305,7 +305,8 @@ function NewWatch({
           </button>
         ))}
       </div>
-      <div className="grid gap-3 sm:grid-cols-2">
+      {/* Enter in a field creates the watch, as the button does (the kind buttons above aren't in it). */}
+      <div className="grid gap-3 sm:grid-cols-2" onKeyDown={enterSubmits(!busy && problem === null, () => void create())}>
         <label className="space-y-1">
           <span className="text-[12px] text-subtle">Name</span>
           <input className={`${input} w-full font-mono text-[12px]`} value={id} onChange={(e) => setId(e.target.value.toLowerCase())} placeholder="checkout-errors" />

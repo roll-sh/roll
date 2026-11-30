@@ -97,7 +97,7 @@ impl Store {
         let client = Client { id: client_id.clone(), name: new.name.clone(), uri: None, redirect_uris: Vec::new(), created_at: 0, last_used_at: None };
         let now = code_sql::now_ms();
         self.db.write(|c| {
-            insert_oauth_grant(c, &grant_id, &client, new, by, now)?;
+            insert_oauth_grant(c, &grant_id, &client, new, by, SignedIn::Machine, now)?;
             c.execute("UPDATE oauth_clients SET confidential = 1, grant_id = ?, secret_hash = ?, jwk = ?, oidc = ? WHERE id = ?", params![grant_id, secret_hash, jwk, oidc, client_id])?;
             Ok::<_, Error>(())
         })?;
