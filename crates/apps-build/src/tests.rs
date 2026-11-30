@@ -700,7 +700,7 @@ fn the_datastores_an_app_uses_come_from_its_manifests() {
     assert_eq!(p.uses, vec![Postgres]);
     assert!(p.notes.iter().any(|n| n == "pg in package.json: it uses Postgres"), "{:?}", p.notes);
     // An example env file names the variables the app expects.
-    let t = tree(&[(".env.example", "# Stripe\nSTRIPE_KEY=sk_test_xxx\nexport DATABASE_URL=\n\nNEXT_PUBLIC_SITE=https://x\nnot a line\n1BAD=x\nSTRIPE_KEY=again\n")]);
+    let t = tree(&[(".env.example", "# Stripe\nSTRIPE_KEY=sk_test_xxx\nexport DATABASE_URL='two\nINNER=lines'\n\nNEXT_PUBLIC_SITE=https://x\nnot a line\n1BAD=x\nSTRIPE_KEY=again\n")]);
     assert_eq!(crate::expects::expected(&t), Some((".env.example", vec!["STRIPE_KEY".to_string(), "DATABASE_URL".into(), "NEXT_PUBLIC_SITE".into()])));
     assert_eq!(crate::expects::expected(&tree(&[("app.js", "")])), None);
 }
