@@ -2224,7 +2224,7 @@ async fn references_imports_and_personal_values_resolve_and_cycles_are_reported(
     assert_eq!((seen["keys"].clone(), seen["items"].as_array().unwrap().iter().map(|i| i["key"].as_str().unwrap()).collect::<Vec<_>>()), (json!(1), vec!["OTHER"]));
     assert_eq!((listed("eve", seq).await.unwrap()["keys"].clone(), change("root", seq).await.1["keys"].clone()), (json!(1), json!(2)));
     let heard = events(seq).await;
-    assert!(heard.len() == 1 && heard[0]["data"]["keys"] == json!(["OTHER"]) && !heard[0].to_string().contains("SHARED"), "{heard:?}");
+    assert!(heard.len() == 1 && heard[0]["key"] == "OTHER" && !heard[0].to_string().contains("SHARED"), "{heard:?}");
 
     // A revoked connection does nothing; what it set stays its person's.
     roll_secrets::Workloads::revoke(&*api.gate, &cli_id).unwrap();
