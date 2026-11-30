@@ -2545,6 +2545,18 @@ impl Node {
         audit::failed_login(&audit::AuditLog(self.audit.clone()), &snap, req, user.as_deref());
     }
 
+    /// Records one of roll's control-plane actions on cluster `name` in its audit log, kept
+    /// under `under` (the name, or the one a deleted cluster's storage has): with the loaded
+    /// cluster's ids, or a sleeping one's as it last had them here. Never wakes the cluster.
+    pub fn audit_control(&self, under: &str, name: &str, dialect: Dialect, catalog_id: Option<&str>, ev: &search_es::xpack::security::audit::ControlEvent) {
+        use search_es::xpack::security::audit;
+        let snap = match self.get_loaded(name) {
+            Some(l) => audit::snapshot(&l.cluster),
+            None => self.audit.remembered(name, catalog_id).unwrap_or_else(|| Arc::new(audit::Snapshot::defaults(dialect, name, &stable_node_id(name), &self.cfg.node_name))),
+        };
+        audit::control(&audit::AuditLog(self.audit.clone()), under, &snap.origin, ev);
+    }
+
     /// Counts a request in flight on `loaded`, unless it is being unloaded (the residency
     /// protocol in the module docs: count first, then check `closed`).
     fn pin(self: &Arc<Self>, loaded: Arc<Loaded>, dialect: Dialect) -> Result<Lease, ()> {

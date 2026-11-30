@@ -24,7 +24,7 @@
 use crate::control::{ClusterOptions, ConsoleAnswer, ConsoleRequest, Control, ControlError, Usage};
 use crate::store::{Caps, SearchCluster};
 use axum::body::Body;
-use axum::extract::{FromRequestParts, Path, Query, Request, State};
+use axum::extract::{FromRequestParts, MatchedPath, Path, Query, Request, State};
 use axum::http::{Extensions, HeaderMap, Method, StatusCode, request::Parts};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -267,23 +267,86 @@ async fn per_cluster(State(c): State<AppState>, req: Request, next: Next) -> Res
             Err(e) => return e.into_response(),
         };
         let sees = Caller::of(req.extensions()).sees(&d.cluster).await;
-        return if sees { next.run(req).await } else { no_deleted(&id).into_response() };
+        return if sees { audited(&c, &d.cluster, req, next).await } else { no_deleted(&id).into_response() };
     }
     let d = match Caller::of(req.extensions()).get(&c, &id).await {
         Ok(d) => d,
         // A key revoked while its cluster is deleted is kept for the restore
         // (`Control::delete_key`): it too runs where it lands, for whoever may see the cluster.
         Err(ControlError::NotFound(_)) if req.method() == Method::DELETE && rest.is_some_and(|(_, r)| r.starts_with("keys/") || r.starts_with("browser-keys/")) => {
-            let sees = match c.get_deleted(&id).await {
-                Ok(d) => Caller::of(req.extensions()).sees(&d.cluster).await,
-                Err(_) => false,
+            let deleted = match c.get_deleted(&id).await {
+                Ok(d) if Caller::of(req.extensions()).sees(&d.cluster).await => d,
+                _ => return no_such(&id).into_response(),
             };
-            return if sees { next.run(req).await } else { no_such(&id).into_response() };
+            return audited(&c, &deleted.cluster, req, next).await;
         }
         Err(e) => return e.into_response(),
     };
-    crate::cluster::on_owner(&c, &d.name, req, next).await
+    crate::cluster::on_owner(&c, &d.name, req, |req| audited(&c, &d, req, next)).await
 }
+
+/// Runs a call about cluster `d` (as the catalog had it before the call) where it lands, the
+/// cluster's owner: as its caller's request ([`crate::audit`]), refused first when it goes on to
+/// the cluster's own API and the cluster's IP allowlist doesn't admit the caller's address, and
+/// written to the cluster's audit log once it has answered when it changes something.
+async fn audited(c: &Control, d: &SearchCluster, req: Request, next: Next) -> Response {
+    use crate::audit::{Does, Finished, Kept, Via};
+    use search_es::xpack::security::audit::Outcome;
+    // No route matched: axum's 404, nothing done.
+    let Some(route) = req.extensions().get::<MatchedPath>().map(|m| m.as_str().to_string()) else { return next.run(req).await };
+    let (method, path) = (req.method().clone(), req.uri().path().to_string());
+    let action = match crate::audit::does(&method, &route) {
+        Some(Does::Action(a)) => Some(a),
+        Some(Does::Reads) | None => None,
+    };
+    let via = Arc::new(Via::of(req.extensions(), crate::audit::relayed(&route)));
+    let finished = |outcome, status| Finished { method: method.as_str(), route: &route, path: &path, action, outcome, status };
+    if !via.admitted(d) {
+        let from = via.address.map(|a| a.to_string()).unwrap_or_default();
+        let resp = ControlError::Forbidden(format!(
+            "Forbidden due to traffic filtering: {from} isn't in cluster {}'s IP allowlist, which decides requests to the cluster through roll as it decides those to its endpoint (its settings, the allowlist among them, stay reachable)",
+            d.name
+        ))
+        .into_response();
+        crate::audit::record(c, &via, Kept::Live(d), finished(Outcome::Refused, resp.status().as_u16())).await;
+        return resp;
+    }
+    let resp = crate::audit::scope(via.clone(), next.run(req)).await;
+    if action.is_none() {
+        return resp;
+    }
+    let status = resp.status().as_u16();
+    let outcome = if status < 400 { Outcome::Success } else { Outcome::Failure };
+    // Where its entries are kept now: a delete moved them with its storage, a restore back.
+    match c.get(&d.id).await {
+        Ok(live) => crate::audit::record(c, &via, Kept::Live(&live), finished(outcome, status)).await,
+        Err(_) => match c.get_deleted(&d.id).await {
+            Ok(gone) => crate::audit::record(c, &via, Kept::Deleted(&gone.cluster, &gone.stored_as), finished(outcome, status)).await,
+            Err(_) => crate::audit::record(c, &via, Kept::Gone(d), finished(outcome, status)).await,
+        },
+    }
+    resp
+}
+
+/// A new cluster's first entry in its own log, and for a branch one in its parent's: who made
+/// it, from where. `POST /v1/search/clusters` names no cluster in its path, so no
+/// [`audited`] call sees it.
+async fn made(c: &Control, ext: &Extensions, route: &'static str, d: &SearchCluster, parent: Option<&SearchCluster>) {
+    use crate::audit::{Finished, Kept, Via};
+    use search_es::xpack::security::audit::Outcome;
+    let finished = |action| Finished { method: "POST", route, path: route, action: Some(action), outcome: Outcome::Success, status: 200 };
+    let via = Via::of(ext, false);
+    via.note(crate::audit::CREATE, parent.map(|p| json!({ "parent": p.id })));
+    crate::audit::record(c, &via, Kept::Live(d), finished(crate::audit::CREATE)).await;
+    if let Some(p) = parent {
+        let via = Via::of(ext, false);
+        via.note(BRANCHED, Some(json!({ "branch": d.id, "branch_name": d.name })));
+        crate::audit::record(c, &via, Kept::Live(p), finished(BRANCHED)).await;
+    }
+}
+
+/// `POST …/branches`' action ([`crate::audit::ROUTES`]).
+const BRANCHED: &str = "cluster.branch.create";
 
 /// Forwards an API call to the owner of cluster `name` when that is another node of the fleet
 /// (`None`: run it here).
@@ -297,7 +360,12 @@ async fn forward(c: &Control, name: &str, method: Method, path: &str, headers: &
     for (k, v) in headers {
         r = r.header(k, v);
     }
-    let req = r.body(Body::from(body)).ok()?;
+    let mut req = r.body(Body::from(body)).ok()?;
+    // The owner decides and records it as this caller's, from the address they came from.
+    if let Some(ip) = crate::audit::address() {
+        req.extensions_mut().insert(roll_cluster::ClientAddr(ip.to_string()));
+    }
+    crate::audit::ran_elsewhere();
     Some(cluster.forward(&node, req, 0).await)
 }
 
@@ -505,10 +573,15 @@ async fn create(State(c): State<AppState>, caller: Caller, method: Method, heade
             if !caller.is_all() {
                 c.branched(&parent, &d).await?;
             }
+            made(&c, &ext, "/v1/search/clusters", &d, Some(&parent)).await;
             d
         }
         None if r.at.is_some() => return Err(ControlError::Invalid("at needs a parent".into())),
-        None => c.create(&r.name, r.opts, caller.user(), caller.caps(&c)).await?,
+        None => {
+            let d = c.create(&r.name, r.opts, caller.user(), caller.caps(&c)).await?;
+            made(&c, &ext, "/v1/search/clusters", &d, None).await;
+            d
+        }
     };
     Ok(Json(view(&c, &caller, d, true).await?).into_response())
 }
@@ -519,7 +592,30 @@ async fn show(State(c): State<AppState>, caller: Caller, Path(id): Path<String>)
 }
 
 async fn update(State(c): State<AppState>, caller: Caller, Path(id): Path<String>, Json(o): Json<ClusterOptions>) -> ApiResult<ClusterView> {
+    // What it sets, by name, for the audit log: the allowlist is an entry of its own, with the
+    // list as it is kept (networks aren't secrets, and "to what?" is the next question).
+    let set: Vec<&str> = [
+        ("flavor", o.flavor.is_some()),
+        ("idle_timeout_s", o.idle_timeout_s.is_some()),
+        ("max_in_flight", o.max_in_flight.is_some()),
+        ("max_body_mb", o.max_body_mb.is_some()),
+        ("destructive_requires_name", o.destructive_requires_name.is_some()),
+        ("cors", o.cors.is_some()),
+        ("browser_per_minute", o.browser_per_minute.is_some()),
+        ("reindex_whitelist", o.reindex_whitelist.is_some()),
+        ("protected", o.protected.is_some()),
+    ]
+    .into_iter()
+    .filter_map(|(name, given)| given.then_some(name))
+    .collect();
+    let allowlist = o.ip_allowlist.is_some();
     let d = c.update(&id, o, caller.caps(&c)).await?;
+    if allowlist {
+        crate::audit::note(crate::audit::ALLOWLIST_SET, Some(json!({ "ip_allowlist": d.ip_allowlist.iter().map(|r| r.cidr.as_str()).collect::<Vec<_>>() })));
+    }
+    if !set.is_empty() || !allowlist {
+        crate::audit::note("cluster.settings.set", Some(json!({ "settings": set })));
+    }
     Ok(Json(view(&c, &caller, d, false).await?))
 }
 
@@ -538,7 +634,7 @@ struct BranchReq {
     opts: ClusterOptions,
 }
 
-async fn branch(State(c): State<AppState>, caller: Caller, Path(id): Path<String>, method: Method, headers: HeaderMap, body: bytes::Bytes) -> Result<Response, ControlError> {
+async fn branch(State(c): State<AppState>, caller: Caller, Path(id): Path<String>, method: Method, headers: HeaderMap, ext: Extensions, body: bytes::Bytes) -> Result<Response, ControlError> {
     let r: BranchReq = serde_json::from_slice(&body).map_err(|e| ControlError::Invalid(format!("invalid request: {e}")))?;
     let parent = c.get(&id).await?;
     if let Some(resp) = forward(&c, &parent.name, method, &format!("/v1/search/clusters/{id}/branches"), &headers, body.clone()).await {
@@ -548,6 +644,9 @@ async fn branch(State(c): State<AppState>, caller: Caller, Path(id): Path<String
     if !caller.is_all() {
         c.branched(&parent, &d).await?;
     }
+    // The parent's entry is the route's (`audited`); the branch's own log starts with who made it.
+    crate::audit::note(BRANCHED, Some(json!({ "branch": d.id, "branch_name": d.name })));
+    made(&c, &ext, "/v1/search/clusters/{id}/branches", &d, None).await;
     Ok(Json(view(&c, &caller, d, true).await?).into_response())
 }
 
@@ -657,8 +756,15 @@ async fn request(State(c): State<AppState>, Path(id): Path<String>, method: Meth
     drop(bytes);
     // The node charges what it runs from here.
     drop(held);
+    // What the request was, for the audit log: its method and path, as the cluster's own
+    // entries name a request (never its query string or body), then how the cluster answered.
+    let named: String = p.trim().split('?').next().unwrap_or_default().chars().take(512).collect();
+    crate::audit::note(CONSOLE, Some(json!({ "method": m.trim().to_ascii_uppercase(), "path": named })));
     match c.request(&cluster.id, &m, &p, h, send).await? {
-        ConsoleAnswer::Whole(out) => Ok(Json(out).into_response()),
+        ConsoleAnswer::Whole(out) => {
+            crate::audit::note(CONSOLE, Some(json!({ "answered": out.status })));
+            Ok(Json(out).into_response())
+        }
         // A streamed answer (server-sent events) goes on as the cluster sends it, with its status
         // and content type: the console's envelope would have to wait for its end.
         ConsoleAnswer::Stream { status, headers, body } => {
@@ -674,6 +780,9 @@ async fn request(State(c): State<AppState>, Path(id): Path<String>, method: Meth
         }
     }
 }
+
+/// `POST …/request`'s action ([`crate::audit::ROUTES`]).
+const CONSOLE: &str = "cluster.console.request";
 
 /// The most a chat question's body may hold (the cluster bounds the question and its history).
 const CHAT_MAX_BODY: usize = 1 << 20;
@@ -1617,13 +1726,15 @@ struct AuditParams {
     to: Option<i64>,
     /// Event names or categories, comma-separated.
     event: Option<String>,
+    /// Who did it through roll, comma-separated: roll's ids (`usr_…`, `tok_…`), `operator`, `roll`.
+    actor: Option<String>,
     size: Option<usize>,
 }
 
 /// The cluster's security audit log, newest first (the caller's own cluster: `per_cluster`).
 async fn audit(State(c): State<AppState>, Path(id): Path<String>, Query(q): Query<AuditParams>) -> ApiResult<Value> {
-    let events = q.event.as_deref().unwrap_or_default().split(',').map(str::trim).filter(|e| !e.is_empty()).map(str::to_string).collect();
-    let query = search_server::audit::AuditQuery { from_ms: q.from, to_ms: q.to, events, size: q.size.unwrap_or(100) };
+    let list = |v: &Option<String>| v.as_deref().unwrap_or_default().split(',').map(str::trim).filter(|e| !e.is_empty()).map(str::to_string).collect();
+    let query = search_server::audit::AuditQuery { from_ms: q.from, to_ms: q.to, events: list(&q.event), actors: list(&q.actor), size: q.size.unwrap_or(100) };
     Ok(Json(c.audit(&id, &query).await?))
 }
 
