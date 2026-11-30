@@ -4775,13 +4775,21 @@ fn l1_in<'a>(l1: &'a [Arc<SstReader>], start: &[u8], end: &[u8]) -> &'a [Arc<Sst
     &rest[..n]
 }
 
+/// Whether a file above the last level may hold a key of [start, end): by its first and last
+/// key, then by its relations' (`SstReader::rels`). (Out of line: `sources` and `same_sources`
+/// run for every range, most often with nothing above the last level.)
+#[inline(never)]
+fn upper_holds_range(s: &SstReader, start: &[u8], end: &[u8]) -> bool {
+    s.overlaps(start, end) && s.rels().may_hold_range(start, end)
+}
+
 /// A cursor per source of `view` over [start, end), newest source first.
 fn sources(view: &View, start: &[u8], end: &[u8]) -> Vec<Cursor> {
     // (Files holding no key of the range aren't sources: each source is looked at whenever
     // the merge changes sources.)
     // (By user keys: a file's first key with its version appended can sort past an `end`
     // that its user key is a prefix of.)
-    let overlaps = |s: &&Arc<SstReader>| s.overlaps(start, end);
+    let overlaps = |s: &&Arc<SstReader>| upper_holds_range(s, start, end);
     let mut sources = Vec::with_capacity(2 + view.imm.len() + view.l0.len());
     sources.push(Cursor::mem(view.mem.clone(), start, end));
     for f in &view.imm {
@@ -4804,7 +4812,7 @@ fn sources(view: &View, start: &[u8], end: &[u8]) -> Vec<Cursor> {
 /// Whether `cursors` are the sources `sources(view, start, end)` would make, in its order:
 /// the same memtables and files (a reseek then moves them in place, nothing made).
 fn same_sources(view: &View, cursors: &[Cursor], start: &[u8], end: &[u8]) -> bool {
-    let overlaps = |s: &Arc<SstReader>| s.overlaps(start, end);
+    let overlaps = |s: &Arc<SstReader>| upper_holds_range(s, start, end);
     let mut c = cursors.iter();
     let mem = |c: Option<&Cursor>, m: &Arc<Memtable>| matches!(c, Some(Cursor::Mem { mem, .. }) if Arc::ptr_eq(mem, m));
     let file = |c: Option<&Cursor>, s: &Arc<SstReader>| c.and_then(Cursor::files).is_some_and(|f| f.len() == 1 && Arc::ptr_eq(&f[0], s));
@@ -6524,7 +6532,7 @@ mod tests {
     /// a range's first row and sorted multi-gets of keys of a relation an upper file has no key
     /// of, of keys just outside and at the bounds of its keys of one, deleted there or by a range
     /// deletion, at a snapshot before its writes and after, read as a scan reads them; again
-    /// while another thread flushes and compacts.
+    /// while another thread flushes and compacts. Each range's scan and walk too.
     #[test]
     fn upper_files_passed_by_their_relations() {
         let dir = tempfile::tempdir().unwrap();
@@ -6557,10 +6565,18 @@ mod tests {
         assert!(r.may_hold_range(&key(7, 1010), &key(7, 1011)) && !r.may_hold_range(&key(7, 1011), &key(7, 2000)));
         assert!(r.may_hold_range(&key(7, 990), &key(7, 1001)) && !r.may_hold_range(&key(7, 990), &key(7, 1000)));
         assert!(r.may_hold_span(&key(7, 0), &key(7, 1000)) && !r.may_hold_span(&key(7, 0), &key(7, 999)));
+        // (Where its next key is at the earliest: a walk's gap.)
+        assert_eq!(r.clear_from(&key(7, 999)), Some(Some(key(7, 1000))));
+        assert_eq!(r.clear_from(&key(7, 1000)), Some(Some(key(7, 1000))));
+        assert_eq!(r.clear_from(&key(7, 1005)), None);
+        assert_eq!(r.clear_from(&key(7, 1010)), None);
+        assert_eq!(r.clear_from(&key(7, 1011)), Some(Some(vec![0, 0, 0, 7, 0, 0, 0, 2])));
+        assert_eq!(r.clear_from(&key(9, 5)), Some(Some(vec![0, 0, 0, 9, 0, 0, 0, 2])));
         drop(v);
         let check = |s: &Arc<Store>, ts: u64, what: &str| {
             let all: BTreeMap<Vec<u8>, Bytes> = s.scan(b"", b"", ts).map(|r| r.unwrap()).collect();
             let mut r = s.point_reader(ts, true);
+            let mut walk = s.entry_walk(ts);
             for rel in [7, 9] {
                 for i in 0..=2000u32 {
                     let k = key(rel, i);
@@ -6571,6 +6587,18 @@ mod tests {
                         point::First::Row(fk, fv) => assert_eq!(Some((fk, fv)), first.clone(), "{what}: first from {rel}/{i}"),
                         point::First::None => assert_eq!(first, None, "{what}: first from {rel}/{i}"),
                         point::First::Unknown => {}
+                    }
+                    // (A range's scan, whose sources leave out files without a key of it, and a
+                    // walk of it, which passes them.)
+                    let want: Vec<(Vec<u8>, Bytes)> = all.range(k.clone()..end.clone()).map(|(k, v)| (k.clone(), v.clone())).collect();
+                    let got: Vec<(Vec<u8>, Bytes)> = s.scan(&k, &end, ts).map(|r| r.unwrap()).collect();
+                    assert_eq!(got, want, "{what}: scan from {rel}/{i}");
+                    let mut walked = Vec::new();
+                    if walk.range(&k, &end, &mut |v| {
+                        walked.push(Bytes::copy_from_slice(v));
+                        true
+                    }).unwrap() {
+                        assert_eq!(walked, want.iter().map(|w| w.1.clone()).collect::<Vec<_>>(), "{what}: walk from {rel}/{i}");
                     }
                     let mut lent = None;
                     match s.first_to(&mut r, &k, &end, &mut |v| lent = Some(Bytes::copy_from_slice(v))).unwrap() {

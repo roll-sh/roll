@@ -98,6 +98,26 @@ impl Rels {
         self.bits[w] & b != 0 && self.span(p).map_or_else(|unknown| unknown, |s| *s.last >= *lo && *s.first <= *hi)
     }
 
+    /// Where the file's next key at or after `start` (a user key with a relation's prefix) can be
+    /// at the earliest: Some(Some(k)): it holds no key in [start, k); Some(None): none at or after
+    /// `start`; None: not told here (it may hold one there, or `Rels` is not known). A walk keeps
+    /// the answer as a seek's (`walk::EntryWalk::above_clear`).
+    pub(super) fn clear_from(&self, start: &[u8]) -> Option<Option<Vec<u8>>> {
+        let p = start.first_chunk::<PREFIX>()?;
+        let past = || Some(prefix_after(p));
+        let (w, b) = bit(p);
+        if self.bits[w] & b == 0 {
+            return past();
+        }
+        match self.span(p) {
+            Err(true) => None,
+            Err(false) => past(),
+            Ok(s) if *start > *s.last => past(),
+            Ok(s) if *start <= *s.first => Some(Some(s.first.to_vec())),
+            Ok(_) => None,
+        }
+    }
+
     /// The relations of `f`'s keys (see the module's comment).
     pub(super) fn of(f: &SstReader) -> Rels {
         let mut b = Builder { spans: Vec::new(), last: Vec::new() };
@@ -157,6 +177,12 @@ struct Builder {
     spans: Vec<Span>,
     /// The last key of the newest span (put into it when the next begins).
     last: Vec<u8>,
+}
+
+/// The first 8 bytes past every key with prefix `p` (None: `p` is the last prefix).
+fn prefix_after(p: &Prefix) -> Option<Vec<u8>> {
+    let n = u64::from_be_bytes(*p).checked_add(1)?;
+    Some(n.to_be_bytes().to_vec())
 }
 
 impl Builder {
