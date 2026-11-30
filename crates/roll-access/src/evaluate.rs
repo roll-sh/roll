@@ -44,6 +44,9 @@ pub struct McpCall {
     pub elicits: bool,
     /// The MCP client's name and version, as it said in `initialize`.
     pub client: Option<Arc<str>>,
+    /// The MCP connection the call was made on (`conn_…`, docs/mcp.md "Sessions"): every audit row
+    /// the call writes carries it. None for what no connection made (an MCP Events delivery).
+    pub connection: Option<Arc<str>>,
     /// Made by roll on its own, never by the agent (the credential guard's scan, an argument's
     /// completions, `roll_find`'s lookups): what would ask a person is refused at once instead, so
     /// typing or a lookup never opens an approval.
@@ -393,6 +396,7 @@ impl Ctx {
             client: self.client.clone(),
             // A person's own token: theirs, for `?user=`.
             user: self.grant.user.clone(),
+            connection: self.mcp.as_ref().and_then(|m| m.connection.as_deref()).map(str::to_string),
         };
         if let Some(e) = self.access.store.queue_audit(e) {
             let access = self.access.clone();

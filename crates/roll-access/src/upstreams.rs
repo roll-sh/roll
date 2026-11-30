@@ -868,6 +868,7 @@ impl Access {
             duration_ms: 0,
             client: None,
             user: Some(by.to_string()).filter(|b| b.starts_with("usr_")),
+            connection: None,
         });
     }
 

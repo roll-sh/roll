@@ -878,6 +878,7 @@ impl Access {
                     duration_ms: 0,
                     client: None,
                     user: None,
+                    connection: None,
                 });
                 out.push(g);
             }
@@ -934,6 +935,7 @@ impl Access {
             duration_ms: 0,
             client: None,
             user: None,
+            connection: None,
         });
         Ok(made)
     }
@@ -965,6 +967,7 @@ impl Access {
                 duration_ms: 0,
                 client: None,
                 user: None,
+                connection: None,
             });
         }
         Ok(revoked)
@@ -1010,6 +1013,7 @@ impl Access {
                         duration_ms: 0,
                         client: None,
                         user: None,
+                        connection: None,
                     });
                 }
                 continue;
@@ -1038,6 +1042,7 @@ impl Access {
                     duration_ms: 0,
                     client: None,
                     user: None,
+                    connection: None,
                 });
                 continue;
             }
@@ -1076,6 +1081,7 @@ impl Access {
                     duration_ms: 0,
                     client: None,
                     user: None,
+                    connection: None,
                 });
                 out.push(g);
             }
@@ -1255,6 +1261,7 @@ impl Access {
                 duration_ms: 0,
                 client: None,
                 user: None,
+                connection: None,
             });
         }
         Ok(revoked)
@@ -1308,6 +1315,7 @@ impl Access {
                 duration_ms: 0,
                 client: None,
                 user: None,
+                connection: None,
             });
             Ok::<_, Error>(made)
         })
@@ -1382,6 +1390,7 @@ impl Access {
             duration_ms: 0,
             client: client.clone(),
             user: None,
+            connection: None,
         });
         let name = mail_name(&g.name);
         let from = ip.as_deref().map(|i| format!(" from {i}")).unwrap_or_default();

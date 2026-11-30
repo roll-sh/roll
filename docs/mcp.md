@@ -1491,9 +1491,16 @@ project, is theirs to make).
       node stopped touching for a minute reads as `failed`. Results are cut past 4 MiB.
 - **Stateless:** every node of a cluster answers every request, and nothing is lost on a restart.
   `initialize` answers an `Mcp-Session-Id` that holds no state: its prefix says whether the client
-  declared URL elicitation (`roll-url-1.` or `roll-1.`, then a random part, so ids are unique), so
-  later calls know how to ask for approvals.
+  declared URL elicitation (`roll-url-1.` or `roll-1.`), so later calls know how to ask for
+  approvals, then what the client declared (`~ui.`, its name), then the connection's id
+  (`conn_…`), so ids are unique.
   A request without one works as before. `GET` and `DELETE` answer 405.
+- **Sessions in the audit log:** the connection's id is on every audit row the session's calls
+  write (`connection`; docs/permissions.md "Audit"), so `?connection=conn_…` reads one agent
+  session end to end. It's random, not a secret, and nothing is kept for it: any node reads it
+  from the id. A session id that doesn't end in one (`conn_` or an older `s_`, then 16
+  base-32 characters) counts as no session, and a request on no session (every 2026-07-28
+  request) gets an id of its own.
 - Responses are JSON, or server-sent events when `Accept` has `text/event-stream` without
   `application/json`. Keep-alive comments come every 15 seconds while a call waits, for example on
   an approval.
@@ -1684,7 +1691,7 @@ previews are listed once those products are on.
 | `access_check` | Whether this connection may make a request (allow, ask or deny), and as which action on what, without making it. | `POST /v1/access/check` |
 | `access_request_access` | Ask a person for one more rule for a while (15m, 1h, 8h or 1d), saying why; wait with `access_wait_approval`. Once it's approved, that call's answer says the tools changed: `notifications/tools/list_changed` first on its stream (for a client that accepts one; `tools.listChanged` is declared) and in its text. | `POST /v1/access/requests` |
 | `access_list_approvals` | Approvals, newest first: pending ones wait for the operator. | `GET /v1/access/approvals` |
-| `access_audit_log` | Every request made with a token and every MCP tool call, newest first. | `GET /v1/access/audit` |
+| `access_audit_log` | Every request made with a token, every MCP tool call and every change a person made signed in, newest first; `connection` reads one agent session's calls, `user` one person's, `source` one kind. | `GET /v1/access/audit` |
 | `access_activity` | How agents used roll's MCP server lately: per tool (calls, refused, failed, average, median, p95 and longest duration, last call), per connection and per day. A person's are their own connections'. | `GET /v1/access/activity` |
 | `access_send_feedback` | Tell roll's operator what got in the way (what it was doing, what happened, what it expected): kept on the alert feed as `agent_feedback`, withheld in lockdown, 20 an hour per token. Changes nothing. | `POST /v1/access/feedback` |
 | `access_checkup` | The live tokens that need attention (everything, never expires, unused, narrower, roams), most serious first, each with its fix. A person's are their own. | `GET /v1/access/checkup` |
