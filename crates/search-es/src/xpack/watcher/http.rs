@@ -103,6 +103,10 @@ pub fn normalize(v: &Value, previous: Option<&Value>) -> EsResult<Map> {
     if let Some(bad) = headers.as_object().and_then(|h| h.keys().find(|k| reqwest::header::HeaderName::from_bytes(k.as_bytes()).is_err())) {
         return Err(parse_err(format!("could not parse http request template. [{bad}] isn't a valid HTTP header name")));
     }
+    // A literal value with a line break can never be sent (a template renders at send time).
+    if let Some((name, _)) = headers.as_object().and_then(|h| h.iter().find(|(_, v)| v.as_str().is_some_and(|t| t.contains(['\r', '\n', '\0'])))) {
+        return Err(parse_err(format!("could not parse http request template. the value of header [{name}] isn't a valid HTTP header value")));
+    }
     out.insert("headers".into(), headers);
     if let Some(a) = r.get("auth") {
         let user = a.pointer(&["basic", "username"]).map(Value::to_es_string);

@@ -58,6 +58,12 @@ struct Rendered {
     held: crate::breaker::Reservation,
 }
 
+/// The most of an action's error its result keeps.
+const MAX_ERROR: usize = 512;
+
+/// What a capped document-level run's error says (a put after one starts the position over).
+pub(crate) const CAPPED: &str = "unacknowledged alerts already";
+
 /// Documents a document-level monitor reads per shard per run.
 const DOC_WINDOW: i64 = 1_000;
 
@@ -220,12 +226,16 @@ impl Run<'_> {
         let name = action.get("name").cloned().unwrap_or(Value::Null);
         let mut output = Map::new();
         let mut error = Value::Null;
-        let rendered = match (render("subject_template"), render("message_template")) {
+        // The result's name counts too; once the budget is spent nothing more is rendered.
+        let rendered = match self.charge(name.to_es_string().len() as u64) {
+            Err(why) => Err(why),
+            Ok(()) => match (render("subject_template"), render("message_template")) {
             (Ok(subject), Ok(message)) => {
                 let bytes = (subject.as_ref().map_or(0, String::len) + message.as_ref().map_or(0, String::len)) as u64;
                 self.charge(bytes).map(|()| (subject, message))
             }
             (Err(e), _) | (_, Err(e)) => Err(str_of(&e)),
+            },
         };
         match rendered {
             Ok((subject, message)) => {
@@ -247,6 +257,17 @@ impl Run<'_> {
             }
             Err(why) => error = Value::from(why),
         }
+        // An error may quote a whole template: a result keeps its first bytes only.
+        if let Value::Str(e) = &mut error
+            && e.len() > MAX_ERROR
+        {
+            let mut end = MAX_ERROR;
+            while !e.is_char_boundary(end) {
+                end -= 1;
+            }
+            e.truncate(end);
+            e.push('…');
+        }
         obj! { "id" => id, "name" => name, "output" => Value::Obj(output), "throttled" => false, "executionTime" => self.now, "error" => error }
     }
 
@@ -254,6 +275,8 @@ impl Run<'_> {
     fn charge(&self, bytes: u64) -> Result<(), String> {
         let mut r = self.rendered.lock();
         if r.used.saturating_add(bytes) > RENDER_BUDGET {
+            // Spent: nothing more of this run is rendered.
+            r.used = RENDER_BUDGET;
             return Err(format!("this run rendered its budget of {RENDER_BUDGET} bytes of subjects and messages: the action isn't sent"));
         }
         r.held.add(bytes, "<alerting_actions>").map_err(|e| str_of(&e))?;
@@ -686,7 +709,7 @@ impl Run<'_> {
             picked.push((t, triggered, terror));
         }
         let new: usize = picked.iter().map(|(_, d, _)| d.len()).sum();
-        let cap = (active + new > MAX_ACTIVE).then(|| format!("the monitor keeps {MAX_ACTIVE} unacknowledged alerts already: no new ones until some are acknowledged or the monitor is put again"));
+        let cap = (active + new > MAX_ACTIVE).then(|| format!("the monitor keeps {MAX_ACTIVE} {CAPPED}: no new ones until some are acknowledged or the monitor is put again (which skips this window)"));
         let mut out = Map::new();
         for (t, triggered, mut terror) in picked {
             let tid = t.get("id").map(Value::to_es_string).unwrap_or_default();
@@ -769,12 +792,17 @@ async fn windows(cluster: &Cluster, monitor: &Map, prev: Option<&Value>, read: b
         let created = idx.settings.get("index.creation_date").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
         for s in 0..idx.number_of_shards() {
             let sh = engine.shard(s);
-            let instance = format!("{:016x}", sh.instance);
+            let mut instance = format!("{:016x}", sh.instance);
             let at = kept.and_then(|k| k.get("shards")).and_then(Value::as_array).and_then(|a| a.get(s as usize));
             let (from, reread) = match at {
                 Some(p) => {
                     let seq = p.get("seq").and_then(Value::as_i64).unwrap_or(-1);
-                    if p.get("instance").and_then(Value::as_str) == Some(instance.as_str()) {
+                    let stored = p.get("instance").and_then(Value::as_str);
+                    if stored == Some(instance.as_str()) {
+                        (seq, None)
+                    } else if !read {
+                        // Kept as it was (a put): the next run settles another instance's position.
+                        instance = stored.unwrap_or_default().to_string();
                         (seq, None)
                     } else {
                         // Positions past what this instance opened with may name operations that
@@ -829,11 +857,11 @@ fn context_of(windows: &[Window], now: i64) -> Value {
     obj! { "at" => now, "indices" => Value::Obj(indices) }
 }
 
-/// A document-level monitor's position when it's stored: what's searchable now on every index it
-/// names. Putting a monitor again starts it over from there (a window it was stuck on, past the
-/// cap, is skipped).
-pub(crate) async fn initial_context(cluster: &Cluster, monitor: &Map, now: i64) -> Value {
-    match windows(cluster, monitor, None, false).await {
+/// A document-level monitor's position when it's stored: `prev` kept on the indices it read (a
+/// put), and what's searchable now on any other it names (all of them for a new monitor, or one
+/// put again after a capped run).
+pub(crate) async fn initial_context(cluster: &Cluster, monitor: &Map, prev: Option<&Value>, now: i64) -> Value {
+    match windows(cluster, monitor, prev, false).await {
         Ok(w) => context_of(&w, now),
         Err(_) => obj! { "at" => now, "indices" => obj! {} },
     }

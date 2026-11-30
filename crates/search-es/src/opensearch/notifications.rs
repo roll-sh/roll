@@ -135,6 +135,9 @@ fn validate(config: &Map) -> EsResult<Map> {
             if let Some(bad) = headers.keys().find(|k| reqwest::header::HeaderName::from_bytes(k.as_bytes()).is_err()) {
                 return Err(EsError::illegal_argument(format!("[{bad}] isn't a valid HTTP header name")));
             }
+            if let Some((name, _)) = headers.iter().find(|(_, v)| reqwest::header::HeaderValue::from_str(&v.to_es_string()).is_err()) {
+                return Err(EsError::illegal_argument(format!("the value of header [{name}] isn't a valid HTTP header value")));
+            }
             d.insert("header_params".into(), Value::Obj(headers));
             let method = data.get("method").map(Value::to_es_string).unwrap_or_else(|| "POST".into()).to_ascii_uppercase();
             if !matches!(method.as_str(), "POST" | "PUT" | "PATCH") {

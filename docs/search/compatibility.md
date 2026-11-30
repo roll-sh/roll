@@ -185,8 +185,10 @@ Reproduce the YAML numbers with `scripts/search-yaml-suites.sh roll` (set `ROLL_
   read, and an inline `_execute` is held to 10 too, where 3.9.0 runs more); a trigger takes at most
   10 actions (roll's bound: 3.9.0 takes any number), and one run renders at most 8 MiB of
   subjects and messages, charged to the request breaker (past it, an action answers an error and
-  doesn't send). Putting a document-level monitor again starts its position over at what's
-  searchable then. Interval schedules take any `ChronoUnit` as the
+  doesn't send; nothing more is rendered). Putting a document-level monitor again keeps its
+  position, as 3.9.0 does; only after a capped run does a put start it over at what's searchable
+  then (the skipped window is recorded on the monitor). An acknowledged document-level alert moves
+  to the history at once, as in 3.9.0. Interval schedules take any `ChronoUnit` as the
   plugin does, but roll runs a monitor at most once a minute (a 30-second interval runs every
   minute). Monitors run on the cluster's job scheduler (owner only,
   off its loop, surviving unloads; a run that fails backs off), as the user who stored them at
@@ -207,7 +209,8 @@ Reproduce the YAML numbers with `scripts/search-yaml-suites.sh roll` (set `ROLL_
   `::es_redacted::` (the plugin prints them), and an update that sends them back keeps the
   stored URL for the same scheme, host and port, and a stored header only when the URL, the
   method and the header names are all unchanged. A redacted URL is kept only with the same method and header names too. A channel can't set
-  `Host` (OpenSearch takes one) or a header name that isn't an HTTP token; neither can a watch's
+  `Host` (OpenSearch takes one), a header name that isn't an HTTP token or a value with a line
+  break; neither can a watch's
   `headers`. Pinned by `os_alerting.json` (63 steps
   from a fresh OpenSearch 3.9.0; the configs' `url` and `header_params` masked where roll
   redacts them). Not yet: workflows, cluster-metrics and PPL monitors, findings and comments,

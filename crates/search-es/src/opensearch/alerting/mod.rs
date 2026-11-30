@@ -606,8 +606,16 @@ async fn put(ctx: &Ctx<'_>, update: Option<String>) -> EsResult<Reply> {
     let seq_no = r.get("_seq_no").and_then(Value::as_i64).unwrap_or(-1);
     let term = r.get("_primary_term").and_then(Value::as_i64).unwrap_or(0);
     let doc_level = monitor.get("monitor_type").and_then(Value::as_str) == Some("doc_level_monitor");
-    // A document-level monitor reads the documents written after it was stored (or put again).
-    let context = if doc_level { Some(run::initial_context(ctx.cluster, &monitor, now).await) } else { None };
+    // A document-level monitor reads the documents written after it was stored. Put again, it
+    // keeps its position (as 3.9.0 does), unless its last run was capped: then it starts over at
+    // what's searchable now, and the skipped window is recorded.
+    let (prev, skipped) = match ctx.state().metadata.xpack.get(JOBS, &id) {
+        Some(j) if j.get("last_error").and_then(Value::as_str).is_some_and(|e| e.contains(run::CAPPED)) => (None, true),
+        Some(j) => (j.get("run_context").cloned(), false),
+        None => (None, false),
+    };
+    let context = if doc_level { Some(run::initial_context(ctx.cluster, &monitor, prev.as_ref(), now).await) } else { None };
+    let skipped = skipped && doc_level;
     let job_id = id.clone();
     let schedule = monitor.get("schedule").cloned().unwrap_or(Value::Null);
     let enabled_time = monitor.get("enabled_time").and_then(Value::as_i64);
@@ -637,6 +645,9 @@ async fn put(ctx: &Ctx<'_>, update: Option<String>) -> EsResult<Reply> {
             }
             if let Some(n) = job_next(&rec, now) {
                 rec.insert("next_run".into(), n.into());
+            }
+            if skipped {
+                rec.insert("last_error".into(), "put again after a capped run: the documents of the window it was stuck on weren't alerted on".into());
             }
             if let Some(c) = context {
                 rec.insert("run_context".into(), c);

@@ -325,7 +325,13 @@ pub async fn acknowledge(ctx: &Ctx<'_>) -> EsResult<Reply> {
                 let mut alert = a.alert.clone();
                 alert.insert("state".into(), "ACKNOWLEDGED".into());
                 alert.insert("acknowledged_time".into(), ctx.now_ms.into());
-                save_many(ctx.cluster, vec![(id.clone(), alert)]).await?;
+                // A document-level alert never completes: acknowledged, it moves to the history at
+                // once, as 3.9.0 moves it (still listed, as `ACKNOWLEDGED`).
+                if alert.get("related_doc_ids").and_then(Value::as_array).is_some_and(|d| !d.is_empty()) {
+                    to_history_many(ctx.cluster, vec![(id.clone(), alert)], ctx.now_ms).await?;
+                } else {
+                    save_many(ctx.cluster, vec![(id.clone(), alert)]).await?;
+                }
                 success.push(Value::from(id.clone()));
                 None
             }

@@ -167,6 +167,13 @@ async fn doc_level_monitor_alerts_on_new_documents_only() {
     assert_eq!(run_at(&c, next_run_of(&c, &id)).await, 1);
     let docs: Vec<String> = alerts_of(&c, &id).await.iter().map(|a| a.get("related_doc_ids").map(Value::to_json).unwrap_or_default()).collect();
     assert_eq!(docs, [r#"["new|logs"]"#, r#"["late|logs"]"#]);
+    // Put again (an edit), a monitor keeps its position: a document written before the put and
+    // not read yet is still alerted on, as 3.9.0 does.
+    ok(&c, "PUT", "/logs/_doc/before-edit?refresh=true", r#"{"level":"error"}"#).await;
+    ok(&c, "PUT", &format!("/_plugins/_alerting/monitors/{id}"), &monitor.replace(r#""name":"d""#, r#""name":"d2""#)).await;
+    assert_eq!(run_at(&c, next_run_of(&c, &id)).await, 1);
+    let docs: Vec<String> = alerts_of(&c, &id).await.iter().map(|a| a.get("related_doc_ids").map(Value::to_json).unwrap_or_default()).collect();
+    assert_eq!(docs.last().map(String::as_str), Some(r#"["before-edit|logs"]"#), "{docs:?}");
 }
 
 /// A monitor runs as the user who stored it: their document level security applies to its
@@ -302,7 +309,13 @@ async fn doc_level_alerts_are_capped_and_retired_in_pages() {
     assert_eq!(run_at(&c, next_run_of(&c, &id)).await, 1);
     assert_eq!(alerts_of(&c, &id).await.len(), run::MAX_ACTIVE + 1);
     ok(&c, "DELETE", &format!("/_plugins/_alerting/monitors/{id}"), "").await;
-    assert_eq!(states(&alerts_of(&c, &id).await), vec!["DELETED"; run::MAX_ACTIVE + 1]);
+    // Acknowledged, a document-level alert went to the history at once (as 3.9.0 moves it); the
+    // one still active when the monitor went is `DELETED`.
+    let mut st = states(&alerts_of(&c, &id).await);
+    st.sort();
+    let mut want = vec!["ACKNOWLEDGED"; run::MAX_ACTIVE];
+    want.push("DELETED");
+    assert_eq!(st, want);
     // With two triggers the cap is the run's: one trigger over it means neither alerts, run
     // after run (no repeated alerts or sends from the one that fit).
     ok(&c, "PUT", "/two", "").await;
@@ -319,7 +332,8 @@ async fn doc_level_alerts_are_capped_and_retired_in_pages() {
         assert_eq!(run_at(&c, next_run_of(&c, &id2)).await, 1);
         assert_eq!(alerts_of(&c, &id2).await.len(), 0);
     }
-    // A window that alone passes the cap: putting the monitor again starts it over past it.
+    // A window that alone passes the cap: putting the monitor again after a capped run starts it
+    // over past it (and says so until the next run).
     ok(&c, "PUT", &format!("/_plugins/_alerting/monitors/{id2}"), two).await;
     ok(&c, "PUT", "/two/_doc/w2?refresh=true", r#"{"level":"warn"}"#).await;
     assert_eq!(run_at(&c, next_run_of(&c, &id2)).await, 1);
@@ -380,7 +394,7 @@ async fn monitor_inputs_and_triggers_are_capped() {
     assert!(v.to_json().contains("The current cluster settings only allow up to 10 triggers per monitor."), "{}", v.to_json());
     assert_eq!(call(&c, "POST", "/_plugins/_alerting/monitors", &monitor(1, MAX_TRIGGERS)).await.0, 201);
     // Actions per trigger are bounded, and so is what one run renders: past its budget an
-    // action answers an error and renders nothing more.
+    // action answers an error, and nothing more is rendered.
     let action = r#"{"name":"a","destination_id":"none","message_template":{"source":"MSG"}}"#.replace("MSG", &"x".repeat(3_000));
     let with_actions = |n: usize| {
         let a = vec![action.as_str(); n].join(",");
