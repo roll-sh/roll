@@ -27,8 +27,9 @@ pub enum Act {
     GitPush,
     /// The action pinned for the tool this path parameter names, on the upstream the row's target
     /// names (the MCP gateway, docs/mcp.md "Gateway"): `read`, `write` or `delete`, from the tool's
-    /// annotations as the operator last reviewed them (`Access::pinned_action`; the evaluator
-    /// reads it). A tool that isn't pinned has no action, and the call is refused.
+    /// annotations as the operator last reviewed them, or the stricter one the operator holds it
+    /// at (`upstreams::Pinned::action`; the evaluator reads it). A tool that isn't pinned has no
+    /// action, and the call is refused.
     Pinned(&'static str),
 }
 
@@ -1292,8 +1293,8 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/mcp/upstreams/{id}/connections", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
     row("DELETE", "/v1/mcp/upstreams/{id}/connections/{user}", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
     row("POST", "/v1/mcp/upstreams/{id}/tools/{tool}/call", "mcp", Act::Pinned("tool"), one(&["id"], crate::upstreams::KIND)).index("tool"),
-    // Curating a pinned tool (its listed name, its description, hidden) is a review decision:
-    // `admin` on the whole upstream, never a rule for one tool of it.
+    // Curating a pinned tool (its listed name, its description, hidden, a stricter action) is a
+    // review decision: `admin` on the whole upstream, never a rule for one tool of it.
     row("PUT", "/v1/mcp/upstreams/{id}/tools/{tool}/curation", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
     // rolld's own.
     row("GET", "/v1/info", "access", R, Tgt::AnyGrant),

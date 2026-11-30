@@ -1266,6 +1266,11 @@ thirty-fourth review found them in the clear.
         output can't be turned back: `hash` and the word-list picks are keyed hashes, the
         shape-keeping rules a keyed permutation. With no `ROLL_SECRET_KEY` (local development)
         the store's key is the process's own, so a restart changes the outputs.
+        Decided (2026-11-30): the salt stays derived, not a sealed row of each project's own.
+        Nothing more is stored and every node agrees on it; the cost is that replacing the
+        store's key changes every project's masked outputs (each branch masked again reads new
+        names). A row of its own per project can come later without changing any rule: it would
+        be read where the salt is derived now.
       - **Unique columns.** Where a unique index or an exclusion constraint covers the column
         (read on the branch as the rewrite runs: its key, its expressions or its predicate, on
         the table or a partition), a word-list rule would give two rows one pick, so there it
@@ -2768,7 +2773,7 @@ previews in it), the operator and admins see every project.
 | `POST /v1/previews/{id}/approve` | `{head}` (the head looked at) | `Preview`: that head of a fork's pull request on a Git URL service runs (`pull.approved_head`); the next push waits again. 409 when the preview moved on to another head or isn't a fork's pull request. Admin in the permissions catalogue, and no MCP tool: letting outside code run with the project's data is a person's call |
 | `POST /v1/previews/{id}/visit` | `{to}` (a URL at one of the preview's service hosts, under roll's preview domain or its project's own) | `{url}`: a one-use way into a team-access preview (`access: "team"`) at `to`'s host, good for a minute, for a person signed in to roll (a session; a token is a 403). 400 when the project's previews aren't `team` or `to` isn't the preview's; 403 for a person who may not open the project. Operator-only in the permissions catalogue: no grant ever gives one |
 | `POST /v1/previews/{id}/keep` | `{hours}` (0–720; 0 releases) | `Preview`: kept past its TTL until then (`kept_until`); a landed or closed change still ends it |
-| `GET /v1/previews/{id}/notes` | | `{notes: [{id, path, selector, note, by, at, replies: [{id, note, by, at}], crop, crop_as?, crop_own?, work?: {number, url}, requests?: [{at, service, method, path, status, ms, trace?, outside?}], recording?}]}`: the notes left on its pages that nobody has resolved, every page's (the latest 500); `at`: when it was left, in milliseconds (a reply's too); `crop`: a picture of it is kept, `crop_own` when its reviewer took it of their own tab; `requests`: its reviewer's own requests through roll in the 2 minutes before its form opened (at most 50, newest first, paths masked; `trace` only one the preview still keeps; `outside` on a guest's note's and on a fork's preview's); `recording`: it keeps a session replay |
+| `GET /v1/previews/{id}/notes` | | `{notes: [{id, path, selector, note, by, at, replies: [{id, note, by, at}], crop, crop_as?, crop_own?, work?: {number, url}, requests?: [{at, service, method, path, status, ms, trace?, outside?}], recording?}]}`: the notes left on its pages that nobody has resolved, every page's (the latest 500); `at`: when it was left, in milliseconds (a reply's too; decided 2026-11-30, #1450: it was seconds before, roll code's review time passed through, and the page's own button already read milliseconds, as every other `at` here is); `crop`: a picture of it is kept, `crop_own` when its reviewer took it of their own tab; `requests`: its reviewer's own requests through roll in the 2 minutes before its form opened (at most 50, newest first, paths masked; `trace` only one the preview still keeps; `outside` on a guest's note's and on a fork's preview's); `recording`: it keeps a session replay |
 | `GET /v1/previews/{id}/notes/{note}/crop` | | `image/png`: the note's element as a screenshot run cropped it from its page (`X-Roll-Crop-As`: how, when as its reviewer saw it), or the picture its reviewer took of their own tab (`X-Roll-Crop-Own: true`; `image/png`, `image/jpeg` or `image/webp`; a guest's marked outside); 404 until there's one |
 | `POST /v1/previews/{id}/notes/{note}/screen` | `{screen}` (the `rsc_…` token `POST /__roll/screen` answered the page) | `{note, crop_own: true}`: the picture the note's reviewer took of their own tab kept as its picture. 403 for anyone but the note's author (the operator excepted), and for a fork's preview (it takes no picture of a reviewer's own screen); 404 for a note that isn't the change's or a token that's used, gone (half an hour) or a guest's. No MCP tool: a person's own step from roll's window |
 | `POST /v1/previews/{id}/notes/{note}/requests` | `{through}` (the `rrq_…` token `POST /__roll/requests` answered the page) | `{note, requests}` (how many lines): the note's reviewer's own requests through roll kept as the note's. 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the change's, one that has its requests already, or a token that's used, gone (half an hour) or a guest's. No MCP tool: a person's own step from roll's window |
@@ -4028,38 +4033,52 @@ found no authorization hole; its one credential finding is first.
 
 Landed from it: a typed value in `github.login`'s steps sealed and answered `***`, the bypass
 secret and deploy hooks following their maker, and one replay per preview whatever its head
-(#1447); the pull request comment leading with what needs a person (#1446); and session replay on
-a note (#1438).
+(#1447); the pull request comment leading with what needs a person (#1446); session replay on
+a note (#1438); a private preview's services reaching each other, with its security review's
+fixes (#1451); masks that read like real data, `jsonb` paths too (#1477); open notes across a
+project's previews (#1450); a note kept on the preview's host until roll has it (#1474); a roll
+code event waking only its repo's previews (#1472); the store's SQL running on Postgres, as a
+fleet's store does, where 14 of its tests had failed (#1487); and code-preview's previews and
+checks given their branch's own role, never the project's superuser (#1488, found by roll MCP).
 
-1. **A private preview's services reaching each other**: `ROLL_PREVIEW_URL_<SERVICE>` is the
-   gated URL, so under the default `access: link` a front end's call to its API fails its CORS
-   preflight and a server-side call gets roll's 401 page. A per-preview credential for its own
-   services and preflights answered for the preview's own origins (Vercel's OPTIONS allowlist,
-   Railway's private networking); roll apps' gate needs the same.
-2. **Realistic masks**: Postgres masks are `null`, `redact`, `hash`, `email` and `fixed:`; a
-   masked list reads `***` and md5 hex, and nothing reaches inside `jsonb`. A few deterministic,
-   salted transformers (names, phones, addresses, format-preserving) and a `jsonb` path rule
-   (Tonic, Neosync).
-3. **Open notes across previews**: a count on each preview in the list, a "has notes" filter, then
-   a project's notes in one view (Vercel's comments inbox).
-4. **A long note kept until roll has it**: the toolbar hands the note to roll in a URL's query and
-   clears the form at once, so a long non-English note passes Node's 16 KB header limit and is
-   lost (and sits in browser history). Kept on the preview's host under a token, as screens and
-   requests are.
-5. **The reconciler's pass only for what an event touches**: any roll code event of any repo runs
-   a full pass over every project and preview, reading the whole `previews` table, on the
-   fleet's shared database. Nudges for the event's repo's projects, and due rows by an indexed
-   `next_at`.
+Ranked again on 2026-11-30, afternoon, from a seventeenth review done in this thread (three
+delegated reviews stopped on the API's rate limit), against Vercel's toolbar and comments,
+Netlify's previews, Railway and Render, and the gaps the landings above left written down.
+
+1. **A preview's words never reach a terminal as escapes** (security): `roll preview notes` prints
+   a note's text, its replies, `by` and path as they are (a fork's page's draft keeps the page's
+   words, and one click posts it), and `roll preview logs` passes every escape sequence, the
+   terminal's title, clipboard (OSC 52) and links included. Notes printable only; logs keep their
+   colours (SGR) and lose the rest, as `roll preview mail` already does.
+2. **Another preview's page reading this one's answers as a script** (security): a `GET` without
+   `Origin` (`<script src>`) from another preview on the same preview domain still carries the
+   visitor's cookie ("Not covered", in the gate). Turned away when its `Referer` names a host
+   outside the preview, and for good once the preview domain is a public suffix, as
+   `vercel.app` and `netlify.app` are (a request to the Public Suffix List is the operator's).
+3. **A preview's end on time, not on the next sweep**: since #1472 a TTL running out, a repo taken
+   off a canvas or no longer trusted, and a mirrored branch that moved wait for the 60 s sweep. The
+   TTL as the preview's due time, and the workspace's changes as nudges.
+4. **The idle timer pass reading only what's due**: each node still reads every preview every
+   15 s for drains and refused egress; which previews a node holds kept where a pass reads it.
+5. **A unique index over a `jsonb` path's expression**: masking rewrites a plain unique column in
+   two passes, an expression index over a path in one, so a dense one can refuse the rewrite.
+
 
 Blocked on other threads or unowned:
 
-6. **The event feed waiting for your own events in roll MCP's follower too**: its feeds follow
+1. **The masks' salt kept out of a server that logs every statement** (pg-control): with
+   `log_statement = all` the masking statement is logged with its salt; pg-control's internal
+   session for it would turn that logging off.
+2. **A private preview's services reaching each other on roll apps** (roll apps' gate,
+   `apps-control/src/public.rs`): the service key, own-origin preflights and the hand-off
+   between `pv-` hosts that #1451 gave roll's runtime (its pull request says what it needs).
+3. **The event feed waiting for your own events in roll MCP's follower too**: its feeds follow
    `GET /v1/previews/events`.
-7. **Restore points for buckets**: buckets need a put-back on roll storage's side (roll storage
+4. **Restore points for buckets**: buckets need a put-back on roll storage's side (roll storage
    refuses to delete a bucket that has branches). Search's landed, on roll search's reset from a
    copy (#1149).
-8. **Writes replayed on roll apps services** (their proxy keeps no bodies yet).
-9. **Previews for the members thread's next products**: search is a member product (#808).
+5. **Writes replayed on roll apps services** (their proxy keeps no bodies yet).
+6. **Previews for the members thread's next products**: search is a member product (#808).
     Checked on 2026-11-27: a member's previews of a project with a cluster keep their role (the
     data sheet is `reveal`, and a search branch answers 409 there; mask suggestions read only
     clusters the project trusts, which every member role reads; the columns are read as the
@@ -4077,7 +4096,7 @@ Blocked on other threads or unowned:
     That isn't worth it while previews' own routes cover what members need.
 
     roll apps follows once its routes become member routes.
-10. **Watches on pg-control**: the data step's Postgres compute start; cheap branches on ext4
+7. **Watches on pg-control**: the data step's Postgres compute start; cheap branches on ext4
     through overlay volumes; recovery to a time seconds old (unowned).
 
 Not to build: more lab checks on the first page (each adds noise to every pull request), or a

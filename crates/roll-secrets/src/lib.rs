@@ -550,6 +550,8 @@ impl Secrets {
         db.add_column("audit", "event_data", "TEXT")?;
         // Who took a backup or ran a verify, where the actor doesn't say (audit.rs, `New`).
         db.add_column("audit", "taken_by", "TEXT")?;
+        // Whose personal value a write's row is about (audit.rs, `Row::personal_of`).
+        db.add_column("audit", "personal_of", "TEXT")?;
         db.ensure_schema(events::SCHEMA)?;
         db.ensure_schema(notifications::SCHEMA)?;
         // When a subscription was last taken (or retries): a pass takes the oldest first.
