@@ -2189,6 +2189,47 @@ async fn references_imports_and_personal_values_resolve_and_cycles_are_reported(
     assert_eq!(unowned().await, 1);
     api.ok(Method::DELETE, "/environments/staging/secrets/SHARED?type=personal", None).await;
     assert_eq!((unowned().await, shared_for("root").await), (0, json!("mine")), "root's own stays");
+
+    // A client its person signed in as themselves (`rlo_…`: the CLI after `roll login`) is them: it
+    // reads their overrides and sets them. A token they made (`rlt_…`: CI's, a service's) never is.
+    let everything = || roll_secrets::access::rule(&api.project, None, None, &[roll_secrets::Action::Read, roll_secrets::Action::Reveal, roll_secrets::Action::Write]);
+    let made = api.gate.issue("ci", everything(), Some("usr_root"));
+    let (cli, cli_id) = api.gate.grant("cli", everything(), Some("usr_root"));
+    api.gate.tokens.lock().unwrap().get_mut(&cli).expect("just made").kind = roll_auth::GrantKind::Oauth;
+    let shared_as = async |t: &str| api.req(Method::GET, "/environments/staging/values", None, Some(t)).await.1["values"]["SHARED"].clone();
+    assert_eq!((shared_as(&cli).await, shared_as(&made).await), (json!("mine"), json!("from-staging")));
+    let personal = async |t: Option<&str>| api.req(Method::GET, "/v1/secrets/whoami", None, t).await.1["personal"].clone();
+    assert_eq!((personal(Some(&cli)).await, personal(Some(&made)).await, personal(None).await), (json!(true), json!(false), json!(false)), "what the dashboard offers its toggle by");
+    let from_cli = Some(json!({ "value": "from-the-cli", "type": "personal" }));
+    let (s, e) = api.req(Method::PUT, "/environments/staging/secrets/SHARED", from_cli.clone(), Some(&made)).await;
+    assert!(s == StatusCode::BAD_REQUEST && e.to_string().contains("roll login"), "the refusal says what to do: {s} {e}");
+    let (s, set) = api.req(Method::PUT, "/environments/staging/secrets/SHARED", from_cli, Some(&cli)).await;
+    assert_eq!((s, shared_for("root").await, shared_for("eve").await), (StatusCode::OK, json!("from-the-cli"), json!("from-staging")), "their session reads what their CLI set: {set}");
+
+    // Its change is theirs alone: nobody else's change view, list or events feed has it.
+    let seq = set["change"]["seq"].as_i64().unwrap();
+    let change = async |who: &str, seq: i64| admin(who, Method::GET, &format!("/environments/staging/changes/{seq}"), None).await;
+    let listed = async |who: &str, seq: i64| admin(who, Method::GET, "/environments/staging/changes", None).await.1.as_array().unwrap().iter().find(|c| c["seq"] == seq).cloned();
+    let events = async |seq: i64| admin("eve", Method::GET, "/events?environment=staging", None).await.1["events"].as_array().unwrap().iter().filter(|e| e["data"]["change"] == seq).cloned().collect::<Vec<_>>();
+    let (s, own) = change("root", seq).await;
+    assert_eq!((s, &own["items"][0]["key"], &own["items"][0]["type"]), (StatusCode::OK, &json!("SHARED"), &json!("personal")));
+    assert!(listed("root", seq).await.is_some());
+    assert_eq!((change("eve", seq).await.0, listed("eve", seq).await, events(seq).await.len()), (StatusCode::NOT_FOUND, None, 0), "another person");
+    assert_eq!(api.call(Method::GET, &format!("/environments/staging/changes/{seq}"), None).await.0, StatusCode::NOT_FOUND, "nor the operator's token");
+    // A change that also wrote a shared key shows that key alone.
+    let both = json!({ "ops": [{ "op": "set", "key": "OTHER", "value": "o" }, { "op": "set", "key": "SHARED", "value": "again", "type": "personal" }] });
+    let (s, mixed) = api.req(Method::POST, "/environments/staging/changes", Some(both), Some(&cli)).await;
+    let seq = mixed["change"]["seq"].as_i64().unwrap_or_else(|| panic!("{s} {mixed}"));
+    let (_, seen) = change("eve", seq).await;
+    assert_eq!((seen["keys"].clone(), seen["items"].as_array().unwrap().iter().map(|i| i["key"].as_str().unwrap()).collect::<Vec<_>>()), (json!(1), vec!["OTHER"]));
+    assert_eq!((listed("eve", seq).await.unwrap()["keys"].clone(), change("root", seq).await.1["keys"].clone()), (json!(1), json!(2)));
+    let heard = events(seq).await;
+    assert!(heard.len() == 1 && heard[0]["data"]["keys"] == json!(["OTHER"]) && !heard[0].to_string().contains("SHARED"), "{heard:?}");
+
+    // A revoked connection does nothing; what it set stays its person's.
+    roll_secrets::Workloads::revoke(&*api.gate, &cli_id).unwrap();
+    assert_eq!(api.req(Method::GET, "/environments/staging/values", None, Some(&cli)).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(shared_for("root").await, "again");
 }
 
 #[tokio::test]

@@ -2,7 +2,7 @@ import { HorizonMark } from "@roll/brand";
 import { MessageSquare } from "lucide-react";
 import { useEffect, useState } from "react";
 import { codeApi } from "@/lib/code-api";
-import { previewsApi, type Preview } from "@/lib/previews-api";
+import { noteDraft, previewsApi, type NoteDraft, type Preview } from "@/lib/previews-api";
 import { errorText } from "./previews-common";
 
 /** A note from the preview page's feedback button (docs/previews.md): what it pins and where. */
@@ -30,13 +30,19 @@ export interface PreviewFeedback {
   /** Their session replay before the note, waiting on the preview for it (its token, `rrc_…`):
    * the recording itself stays on roll. */
   recording?: string;
+  /** The draft it was read from, waiting on the preview (its token, `rdr_…`): posted, the note
+   * claims it, and the page that kept the reviewer's text lets go of it. */
+  draft?: string;
 }
 
 /** The page's own words, kept to one inert line each. */
+function lines(v: unknown, most = 5): string[] {
+  return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string").slice(-most).map((x) => x.replace(/[`\r\n]/g, "").slice(0, 200)).filter(Boolean) : [];
+}
+
 function contextList(raw: string | null, most = 5): string[] {
   try {
-    const v: unknown = JSON.parse(raw ?? "[]");
-    return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string").slice(-most).map((x) => x.replace(/[`\r\n]/g, "").slice(0, 200)).filter(Boolean) : [];
+    return lines(JSON.parse(raw ?? "[]"), most);
   } catch {
     return [];
   }
@@ -72,8 +78,15 @@ export function contextSummary(f: PreviewFeedback): string {
     .join(", ");
 }
 
-/** The feedback from `?fb_path=…&fb_selector=…&fb_note=…` (the button opens roll with it), or
- * none. Read from the raw query: the router's own parsing would turn a note of `42` into a number. */
+/** What waits on the preview for the note, by the tokens its link carries. */
+function kept(params: URLSearchParams): Pick<PreviewFeedback, "screen" | "through" | "recording"> {
+  const token = (k: string, prefix: string) => (new RegExp(`^${prefix}_[a-z2-7]{24}$`).test(params.get(k) ?? "") ? (params.get(k) ?? undefined) : undefined);
+  return { screen: token("fb_screen", "rsc"), through: token("fb_through", "rrq"), recording: token("fb_recording", "rrc") };
+}
+
+/** The feedback from `?fb_path=…&fb_selector=…&fb_note=…`, or none: how the button hands a note
+ * over where the preview keeps no drafts (it opens roll with `fb_draft` otherwise, `draftFrom`).
+ * Read from the raw query: the router's own parsing would turn a note of `42` into a number. */
 export function feedbackFrom(query: string): PreviewFeedback | undefined {
   const params = new URLSearchParams(query);
   const s = (k: string) => params.get(k) ?? "";
@@ -88,10 +101,57 @@ export function feedbackFrom(query: string): PreviewFeedback | undefined {
     steps: contextList(params.get("fb_steps"), 20),
     requests: contextList(params.get("fb_requests")),
     browser: browserOf(s("fb_ua").slice(0, 300)),
-    screen: /^rsc_[a-z2-7]{24}$/.test(s("fb_screen")) ? s("fb_screen") : undefined,
-    through: /^rrq_[a-z2-7]{24}$/.test(s("fb_through")) ? s("fb_through") : undefined,
-    recording: /^rrc_[a-z2-7]{24}$/.test(s("fb_recording")) ? s("fb_recording") : undefined,
+    ...kept(params),
   };
+}
+
+/** The draft a preview page's button kept on roll for this window (`?fb_draft=rdr_…`), or none:
+ * the link carries only its token, never the note. */
+export function draftFrom(query: string): string | undefined {
+  const draft = new URLSearchParams(query).get("fb_draft") ?? "";
+  return /^rdr_[a-z2-7]{24}$/.test(draft) ? draft : undefined;
+}
+
+/** A draft read from roll as the note it carries. Its words are the page's, as the address's
+ * were (a fork's preview's code can send any): strings shown and cut, each list kept inert. */
+export function feedbackOf(d: NoteDraft, query: string): PreviewFeedback {
+  return {
+    path: d.path,
+    selector: d.selector,
+    box: d.box || undefined,
+    viewport: d.viewport || undefined,
+    note: d.note,
+    errors: lines(d.errors),
+    steps: lines(d.steps, 20),
+    requests: lines(d.requests),
+    browser: browserOf(d.ua.slice(0, 300)),
+    ...kept(new URLSearchParams(query)),
+    draft: d.draft,
+  };
+}
+
+/** The note a preview page's button handed roll for `preview`: read from roll by its draft's
+ * token, or from the address where the preview keeps no drafts. `gone`: the link names a draft
+ * that no longer waits (its note was posted, or its half hour ended). */
+export function useFeedback(preview: string | undefined, query: string): { feedback?: PreviewFeedback; loading: boolean; gone: boolean; error?: string } {
+  const draft = draftFrom(query);
+  // `null`: asked, and none waits.
+  const [read, setRead] = useState<{ draft: string; got: NoteDraft | null } | { draft: string; error: string } | undefined>();
+  useEffect(() => {
+    if (!preview || !draft) return;
+    let live = true;
+    noteDraft(preview, draft)
+      .then((got) => live && setRead({ draft, got }))
+      .catch((e: unknown) => live && setRead({ draft, error: errorText(e) }));
+    return () => {
+      live = false;
+    };
+  }, [preview, draft]);
+  if (!draft || !preview) return { feedback: feedbackFrom(query), loading: false, gone: false };
+  const mine = read?.draft === draft ? read : undefined;
+  if (!mine) return { loading: true, gone: false };
+  if ("error" in mine) return { loading: false, gone: false, error: mine.error };
+  return mine.got ? { feedback: feedbackOf(mine.got, query), loading: false, gone: false } : { loading: false, gone: true };
 }
 
 /** The page a preview page's Review opened roll for (`?fb_page=<page key>`, `""` the first page),
@@ -182,6 +242,9 @@ export function FeedbackForm({ preview: p, feedback: f, onPosted }: { preview: P
         setBusy(true);
         try {
           const review = await codeApi.submitReview(p.change, { verdict: "comment", body: feedbackBody(p, f, note, withContext) });
+          // roll has the note: its draft is claimed first, so the page lets go of the text (one
+          // that doesn't claim leaves the page keeping it, and the note stands all the same).
+          if (f.draft) await previewsApi.claimDraft(p.id, review.id, f.draft).catch(() => {});
           let lost: string | null = null;
           if (f.screen && withScreen) await previewsApi.attachScreen(p.id, review.id, f.screen).catch((err: unknown) => (lost = errorText(err)));
           // Their requests through roll: the note stands without them (gone past their half hour).
@@ -256,9 +319,10 @@ export function FeedbackForm({ preview: p, feedback: f, onPosted }: { preview: P
 /** A note from the preview page's button in a small window of its own (Vercel's comments post in
  * place): the preview read, the note's form alone, and the window closed once it's posted. */
 export function NotePopup({ preview, query, close = () => window.close() }: { preview?: string; query: string; close?: () => void }) {
-  const f = feedbackFrom(query);
+  const { feedback: f, loading, gone, error: draftError } = useFeedback(preview, query);
   const [p, setP] = useState<Preview | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [previewError, setError] = useState<string | null>(null);
+  const error = previewError ?? draftError ?? null;
   useEffect(() => {
     if (!preview) return;
     let live = true;
@@ -276,11 +340,13 @@ export function NotePopup({ preview, query, close = () => window.close() }: { pr
         <HorizonMark size={16} interactive={false} />
         <span className="truncate">{p ? `Note on ${p.title || p.slug}` : "Note"}</span>
       </div>
-      {!preview || !f ? (
-        <p className="text-[12.5px] text-muted">This link doesn't carry a note.</p>
+      {gone ? (
+        <p className="text-[12.5px] text-muted">This note isn't waiting any more: it was posted already, or its half hour ended. The page still has what you wrote, so send it again from there.</p>
       ) : error ? (
         <p className="text-[12.5px] text-danger">{error}</p>
-      ) : !p ? (
+      ) : !preview || (!f && !loading) ? (
+        <p className="text-[12.5px] text-muted">This link doesn't carry a note.</p>
+      ) : !p || !f ? (
         <p className="shimmer text-[12.5px] text-muted">Opening the preview…</p>
       ) : (
         <FeedbackForm preview={p} feedback={f} onPosted={() => setTimeout(close, 900)} />

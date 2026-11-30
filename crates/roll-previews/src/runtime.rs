@@ -958,6 +958,38 @@ impl Runtime {
         }
     }
 
+    /// A team reviewer's note on its way to roll's window (`DRAFT_PATH`). `POST`: from this page
+    /// (its own origin), JSON, read only as far as [`crate::notes::DRAFT_MAX`], bounded and kept
+    /// sealed ([`crate::Engine::keep_draft`]); the token it answers, or `{}` where nothing is
+    /// kept. `GET ?draft=`: `{posted}` while the draft is known, 404 after. Never its words.
+    async fn note_draft(&self, preview: &str, req: Request) -> Response {
+        let headers = [(header::CACHE_CONTROL, "no-store")];
+        let Ok(engine) = self.engine() else { return StatusCode::SERVICE_UNAVAILABLE.into_response() };
+        if req.method() == axum::http::Method::GET {
+            let token = req.uri().query().unwrap_or("").split('&').filter_map(|kv| kv.split_once('=')).find(|(k, _)| *k == "draft").map(|(_, v)| v.to_string()).unwrap_or_default();
+            return match engine.store.draft_posted(preview, &token) {
+                Ok(Some(posted)) => (headers, axum::Json(serde_json::json!({ "posted": posted }))).into_response(),
+                Ok(None) => (StatusCode::NOT_FOUND, headers, "no such draft waiting").into_response(),
+                Err(e) => e.into_response(),
+            };
+        }
+        if req.method() != axum::http::Method::POST {
+            return (StatusCode::METHOD_NOT_ALLOWED, "POST a note's draft").into_response();
+        }
+        let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("").to_string();
+        let origin = req.headers().get(header::ORIGIN).and_then(|h| h.to_str().ok()).unwrap_or("");
+        let json = req.headers().get(header::CONTENT_TYPE).and_then(|h| h.to_str().ok()).is_some_and(|t| t.starts_with("application/json"));
+        if !json || origin.split_once("://").map(|(_, h)| h) != Some(host.as_str()) {
+            return (StatusCode::FORBIDDEN, "drafts come from the preview's own pages").into_response();
+        }
+        let Ok(bytes) = axum::body::to_bytes(req.into_body(), crate::notes::DRAFT_MAX).await else { return (StatusCode::PAYLOAD_TOO_LARGE, "a note's draft is 64 KiB at most").into_response() };
+        match engine.keep_draft(preview, &bytes) {
+            Ok(Some(token)) => (StatusCode::CREATED, headers, axum::Json(serde_json::json!({ "draft": token }))).into_response(),
+            Ok(None) => (headers, axum::Json(serde_json::json!({}))).into_response(),
+            Err(e) => e.into_response(),
+        }
+    }
+
     /// A reviewer's session replay (`POST /__roll/recording`), sent with their note: from this
     /// page (its own origin), read only as far as [`crate::recording::MAX`], cleaned and kept
     /// sealed for their note ([`crate::Engine::keep_recording`]). The token it answers, or `{}`
@@ -1876,6 +1908,10 @@ pub const SCREEN_PATH: &str = "/__roll/screen";
 /// JSON): kept for the note, its token answered. Nothing is ever read back from here: a page's
 /// code would be the one reading it.
 pub const RECORDING_PATH: &str = "/__roll/recording";
+/// Where the button sends a team reviewer's note before roll's window opens (`POST`, the draft's
+/// JSON): kept sealed for that window, its token answered. `GET ?draft=` says only whether its
+/// note was posted (`{posted}`), so the page knows when to let go of the text. Never the draft.
+pub const DRAFT_PATH: &str = "/__roll/draft";
 /// The toolbar's Main: the page on main's preview (`?path=`), as `{url}` (a team visitor's only).
 pub const MAIN_PAGE_PATH: &str = "/__roll/main";
 /// The toolbar's Review: the page's own review against main's (`?path=`), as JSON, and each
@@ -1966,7 +2002,7 @@ const FLAGS_COOKIE: &str = "roll_flags";
 /// The header the services get them in (`name=value,…`).
 const FLAGS_HEADER: HeaderName = HeaderName::from_static("x-roll-flags");
 
-fn feedback_script(target: &str, guest: bool, own_screen: bool, record: bool, flags: &[crate::settings::FlagRule]) -> Response {
+fn feedback_script(target: &str, guest: bool, own_screen: bool, record: bool, draft: bool, flags: &[crate::settings::FlagRule]) -> Response {
     // The recorder (a function, `recorder.js`) only where a recording can be kept sealed.
     let recorder = if record { format!("({}\n)", include_str!("recorder.js")) } else { "null".to_string() };
     let js = include_str!("feedback.js")
@@ -1975,6 +2011,8 @@ fn feedback_script(target: &str, guest: bool, own_screen: bool, record: bool, fl
         .replace("__ROLL_GUEST__", if guest { "true" } else { "false" })
         .replace("__ROLL_SCREEN__", if own_screen { "true" } else { "false" })
         .replace("__ROLL_OWN__", "true")
+        // A note waits on this host for roll's window, only where it can be kept sealed.
+        .replace("__ROLL_DRAFT__", if draft && !guest { "true" } else { "false" })
         .replace("__ROLL_MAIN__", if guest { "false" } else { "true" })
         .replace("__ROLL_FLAGS__", &serde_json::to_string(flags).unwrap_or_else(|_| "[]".into()));
     ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8"), (header::CACHE_CONTROL, "private, max-age=300")], js).into_response()
@@ -3623,11 +3661,19 @@ async fn serve(rt: Arc<Runtime>, preview: String, service: String, mut req: Requ
         // "Attach my screen" on a trusted preview's pages only: the capture runs in the page, so
         // a fork's code would be the one taking it (the upload refuses it too).
         let own_screen = rt.store.row(&preview).is_ok_and(|r| r.trusted);
-        let record = rt.store.keeps_recordings();
+        let (record, draft) = (rt.store.keeps_recordings(), rt.store.keeps_drafts());
         return match t {
-            Feedback::Team(url) => feedback_script(url, false, own_screen, record, &rt.flags_of(&preview)),
-            Feedback::Guest(_) => feedback_script("", true, own_screen, record, &rt.flags_of(&preview)),
+            Feedback::Team(url) => feedback_script(url, false, own_screen, record, draft, &rt.flags_of(&preview)),
+            Feedback::Guest(_) => feedback_script("", true, own_screen, record, draft, &rt.flags_of(&preview)),
         };
+    }
+    // A team reviewer's note waits here for roll's window, and only whether it was posted goes
+    // back out. A guest posts from the page (`GUEST_NOTE_PATH`); never the service's to answer.
+    if req.uri().path() == DRAFT_PATH {
+        if !matches!(&target, Some(Feedback::Team(_))) {
+            return (StatusCode::NOT_FOUND, "a note's draft is its team's, read in roll").into_response();
+        }
+        return rt.note_draft(&preview, req).await;
     }
     // A note's session replay comes in here with the note, and nothing of one goes out: it's
     // read in roll, by whoever reads the note. Never the service's to answer either.

@@ -970,7 +970,8 @@ export function MetricsTab({
             <thead className="sticky top-0 bg-panel text-left text-subtle">
               <tr>
                 {["minute", "req", "5xx", "p50", "p95", "p99", "cpu", "memory", "egress", "inst", "cold", "cold ms", "deploy"].map((h) => (
-                  <th key={h} className="border-b border-line px-3 py-2 font-normal">
+                  // Figures right-aligned, so they line up by place; the minute and the deploy read left.
+                  <th key={h} className={`border-b border-line px-3 py-2 font-normal ${h === "minute" || h === "deploy" ? "" : "text-right"}`}>
                     {h}
                   </th>
                 ))}
@@ -980,17 +981,17 @@ export function MetricsTab({
               {m.minutes.map((t, i) => (
                 <tr key={t} className="border-b border-line last:border-0">
                   <td className="px-3 py-1 text-muted">{clock(t * 60_000, range.minutes > 60 * 24)}</td>
-                  <td className="px-3 py-1">{m.requests[i]}</td>
-                  <td className="px-3 py-1">{m.errors[i]}</td>
-                  <td className="px-3 py-1">{formatMs(m.p50_ms[i])}</td>
-                  <td className="px-3 py-1">{formatMs(m.p95_ms[i])}</td>
-                  <td className="px-3 py-1">{formatMs(m.p99_ms[i])}</td>
-                  <td className="px-3 py-1">{cores(m.cpu[i] ?? 0)}</td>
-                  <td className="px-3 py-1">{formatBytes(m.memory_bytes[i])}</td>
-                  <td className="px-3 py-1">{formatBytes(m.egress_bytes?.[i] ?? 0)}</td>
-                  <td className="px-3 py-1">{m.instances[i]}</td>
-                  <td className="px-3 py-1">{m.cold_starts[i]}</td>
-                  <td className="px-3 py-1">{m.cold_starts[i] ? formatMs(m.cold_start_ms[i]) : "—"}</td>
+                  <td className="px-3 py-1 text-right">{m.requests[i]}</td>
+                  <td className="px-3 py-1 text-right">{m.errors[i]}</td>
+                  <td className="px-3 py-1 text-right">{formatMs(m.p50_ms[i])}</td>
+                  <td className="px-3 py-1 text-right">{formatMs(m.p95_ms[i])}</td>
+                  <td className="px-3 py-1 text-right">{formatMs(m.p99_ms[i])}</td>
+                  <td className="px-3 py-1 text-right">{cores(m.cpu[i] ?? 0)}</td>
+                  <td className="px-3 py-1 text-right">{formatBytes(m.memory_bytes[i])}</td>
+                  <td className="px-3 py-1 text-right">{formatBytes(m.egress_bytes?.[i] ?? 0)}</td>
+                  <td className="px-3 py-1 text-right">{m.instances[i]}</td>
+                  <td className="px-3 py-1 text-right">{m.cold_starts[i]}</td>
+                  <td className="px-3 py-1 text-right">{m.cold_starts[i] ? formatMs(m.cold_start_ms[i]) : "—"}</td>
                   <td className="px-3 py-1 text-muted">{marks.filter((k) => k.i === i).map((k) => k.short).join(", ")}</td>
                 </tr>
               ))}

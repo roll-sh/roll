@@ -627,6 +627,9 @@ pub struct Caller {
     /// A signed-in person's session or the operator ([`Caller::sees_decoys`]). Private, so only
     /// their constructors set it.
     session: bool,
+    /// The person who signed this client in as themselves ([`Caller::signed_in_by`]): it reads and
+    /// writes their personal values ([`Caller::owner`]). Private, so only that sets it.
+    client_of: Option<String>,
 }
 
 /// An approval from roll-access's gate, as the audit log records it (roll-secrets-chain, so an
@@ -643,7 +646,7 @@ pub const PREVIEWS: &str = "roll:previews";
 
 impl Caller {
     pub fn operator() -> Caller {
-        Caller { principal: "operator".into(), grants: std::sync::Arc::new(Everything), ip: None, runtime: false, approval: None, frozen: true, maker: None, session: true }
+        Caller { principal: "operator".into(), grants: std::sync::Arc::new(Everything), ip: None, runtime: false, approval: None, frozen: true, maker: None, session: true, client_of: None }
     }
 
     /// An admin's session: the operator, with the person (`usr_…`) as the maker of what it makes.
@@ -655,23 +658,23 @@ impl Caller {
     /// handing out the call may do, named for the audit log. Never past a freeze: the services,
     /// checks and previews reading a leaked folder are what a freeze stops.
     pub fn consumer(name: &str) -> Caller {
-        Caller { principal: name.into(), grants: std::sync::Arc::new(Everything), ip: None, runtime: true, approval: None, frozen: false, maker: None, session: false }
+        Caller { principal: name.into(), grants: std::sync::Arc::new(Everything), ip: None, runtime: true, approval: None, frozen: false, maker: None, session: false, client_of: None }
     }
 
     /// A signed-in person (`usr_…`), with what they may do.
     pub(crate) fn person(user: &str, grants: std::sync::Arc<dyn Grants>) -> Caller {
-        Caller { principal: user.into(), grants, ip: None, runtime: false, approval: None, frozen: true, maker: None, session: true }
+        Caller { principal: user.into(), grants, ip: None, runtime: false, approval: None, frozen: true, maker: None, session: true, client_of: None }
     }
 
     /// A roll-access token (`token:<id>`), with what its rules allow here.
     pub(crate) fn token(id: &str, grants: std::sync::Arc<dyn Grants>) -> Caller {
-        Caller { principal: format!("token:{id}"), grants, ip: None, runtime: false, approval: None, frozen: true, maker: None, session: false }
+        Caller { principal: format!("token:{id}"), grants, ip: None, runtime: false, approval: None, frozen: true, maker: None, session: false, client_of: None }
     }
 
     /// Something roll runs on someone's behalf that isn't a person or their token (a sync, a
     /// workload identity's login, a share link): not a runtime, never past a freeze.
     pub(crate) fn acting(principal: String, grants: std::sync::Arc<dyn Grants>) -> Caller {
-        Caller { principal, grants, ip: None, runtime: false, approval: None, frozen: false, maker: None, session: false }
+        Caller { principal, grants, ip: None, runtime: false, approval: None, frozen: false, maker: None, session: false, client_of: None }
     }
 
     /// This caller's access, acting as `principal` ([`Caller::acting`]): a sync runs as its maker.
@@ -682,8 +685,17 @@ impl Caller {
         self
     }
 
+    /// This caller as the client `user` signed in themselves (an `rlo_…` connection: `roll login`,
+    /// an MCP client they connected): their personal values are its own, as in their session.
+    /// Never a token someone made (`rlt_…`), whoever made it: those go to CI and services, and a
+    /// deploy would read its maker's overrides.
+    pub(crate) fn signed_in_by(mut self, user: Option<&str>) -> Caller {
+        self.client_of = user.filter(|u| is_person(u)).map(str::to_string);
+        self
+    }
+
     pub(crate) fn acting_as(self, principal: String) -> Caller {
-        Caller { principal, frozen: false, session: false, ..self }
+        Caller { principal, frozen: false, session: false, client_of: None, ..self }
     }
 
     /// Whether it may be told which keys are decoys (docs/secrets.md, "Decoys"), where it's an admin
@@ -725,7 +737,7 @@ impl Caller {
     /// otherwise do: an untrusted one ([`Secrets::untrusted`](crate::Secrets::untrusted)), which
     /// never reads past a freeze.
     pub fn without(&self, except: Vec<String>) -> Caller {
-        Caller { principal: self.principal.clone(), grants: std::sync::Arc::new(Narrowed(self.grants.clone(), Except(except))), ip: self.ip.clone(), runtime: self.runtime, approval: self.approval.clone(), frozen: false, maker: self.maker.clone(), session: false }
+        Caller { principal: self.principal.clone(), grants: std::sync::Arc::new(Narrowed(self.grants.clone(), Except(except))), ip: self.ip.clone(), runtime: self.runtime, approval: self.approval.clone(), frozen: false, maker: self.maker.clone(), session: false, client_of: self.client_of.clone() }
     }
 
     pub fn allows(&self, action: Action, at: &Scope<'_>) -> bool {
@@ -778,13 +790,24 @@ impl Caller {
     }
 
     /// The person whose personal overrides this caller reads and writes (`usr_…`): a signed-in
-    /// person, an admin's session as its person. Never the principal: every admin's session and
+    /// person, an admin's session as its person, and a client one of them signed in as themselves
+    /// ([`Caller::signed_in_by`]). Never the principal: every admin's session and
     /// the deployment's own token are `operator`, so what one of them stored the others would
-    /// read. `None` for anything without a person of its own (the operator's token, a token, a
-    /// workload identity's login, a service, something roll runs for someone): it owns no personal
-    /// value and reads only shared ones.
+    /// read. `None` for anything without a person of its own (the operator's token, a token made
+    /// for CI or a service, a workload identity's login, a service, something roll runs for
+    /// someone): it owns no personal value and reads only shared ones.
     pub fn owner(&self) -> Option<&str> {
-        Some(self.did()).filter(|who| is_person(who))
+        self.client_of.as_deref().or_else(|| Some(self.did()).filter(|who| is_person(who)))
+    }
+
+    /// [`Caller::owner`], or the 400 that says who owns personal values and how to be one.
+    pub(crate) fn need_owner(&self) -> crate::Result<&str> {
+        self.owner().ok_or_else(|| {
+            crate::Error::BadRequest(format!(
+                "{} can't own personal values: a personal value belongs to a signed-in person. Sign in as yourself to set or read one (`roll login`, or the dashboard): a token made for CI or a service (`rlt_…`), a workload identity's login and the operator's token never do",
+                self.did()
+            ))
+        })
     }
 }
 

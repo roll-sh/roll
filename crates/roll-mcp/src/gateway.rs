@@ -21,17 +21,24 @@
 //!   answered, logged or shown. An `oauth` upstream has none: each signed-in person authorizes
 //!   roll there themselves ([`connect`], [`oauth`]), and a call goes out with the token of the
 //!   person it acts for, in a session with the upstream that is theirs alone ([`Lane`]).
+//! - **Limits and health.** The operator may cap an upstream's calls a minute, across callers and
+//!   for each one; an upstream's own 429 is honoured, and calls, failures and latency are counted,
+//!   all in memory on this node ([`health`]).
 //! - **Untrusted answers.** What an upstream answers is text from outside roll: it comes back in
 //!   an envelope marked `outside`, so lockdown withholds it ([`result`]), and never as roll's own
 //!   answer (an upstream can't pose as an approval or a refusal of roll's).
 
 mod connect;
+mod health;
 mod oauth;
+
+pub use health::Counts;
 
 use axum::extract::{Path, State};
 use axum::http::{Extensions, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
+use health::Outcome;
 use axum::{Json, Router};
 use roll_access::upstreams::{self, Auth, CredentialView, Pinned, Upstream};
 use roll_access::{Access, Error};
@@ -114,6 +121,8 @@ pub struct Gateway {
     servers: Mutex<HashMap<String, (Instant, Arc<oauth::Server>)>>,
     /// One refresh of a person's tokens at a time on this node, by lane.
     refreshing: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Each upstream's limits, holds and counts on this node.
+    health: health::Health,
     ids: std::sync::atomic::AtomicU64,
 }
 
@@ -161,6 +170,8 @@ enum Failure {
     /// The caller has no authorization of their own to use there (an `oauth` upstream): roll's
     /// words, and the `code` the refusal carries.
     Person { code: &'static str, message: String },
+    /// It answered 429, or roll is leaving it alone since it did: for how long, when that's known.
+    Busy(Option<Duration>),
 }
 
 impl Failure {
@@ -170,6 +181,8 @@ impl Failure {
             Failure::Rpc { code, message } => format!("the upstream answered JSON-RPC error {code}: {message}"),
             Failure::Refused => "it refused roll's credential (HTTP 401)".to_string(),
             Failure::Person { message, .. } => message.clone(),
+            Failure::Busy(Some(wait)) => format!("it asked roll to wait (HTTP 429): nothing more is sent to it for {} s", seconds(*wait)),
+            Failure::Busy(None) => "it asked roll to wait (HTTP 429), without saying how long".to_string(),
         }
     }
 
@@ -211,7 +224,35 @@ struct Listed {
 struct Posted {
     status: u16,
     session: Option<String>,
+    /// Its `Retry-After`, in seconds.
+    retry_after: Option<Duration>,
     answer: Option<Value>,
+}
+
+/// A wait as an answer says it: whole seconds, at least one.
+fn seconds(wait: Duration) -> u64 {
+    (wait.as_secs_f64().ceil() as u64).max(1)
+}
+
+/// A call roll didn't send: 429, with when to come back (`Retry-After`) and, when a limit of the
+/// operator's refused it, that limit (`RateLimit-*`, as a grant's own limit answers).
+fn too_many(code: &str, message: String, wait: Option<Duration>, limit: Option<(u32, &str)>) -> Response {
+    let mut body = json!({ "error": message, "code": code, "retry_after": wait.map(seconds) });
+    if let Some((rate, per)) = limit {
+        body["limit"] = json!(rate);
+        body["per"] = json!(per);
+    }
+    let mut r = (StatusCode::TOO_MANY_REQUESTS, Json(body)).into_response();
+    let h = r.headers_mut();
+    if let Some(wait) = wait {
+        h.insert(axum::http::header::RETRY_AFTER, seconds(wait).into());
+    }
+    if let Some((rate, _)) = limit {
+        h.insert("ratelimit-limit", rate.into());
+        h.insert("ratelimit-remaining", 0u32.into());
+        h.insert("ratelimit-reset", wait.map_or(1, seconds).into());
+    }
+    r
 }
 
 /// One line of an upstream's own text, cut: for an operator to read, never to act on.
@@ -253,7 +294,7 @@ fn listed_as(up: &Upstream, p: &Pinned) -> String {
 pub fn routes(gateway: Arc<Gateway>) -> Router {
     Router::new()
         .route("/v1/mcp/upstreams", get(list).post(create))
-        .route("/v1/mcp/upstreams/{id}", get(one).delete(remove))
+        .route("/v1/mcp/upstreams/{id}", get(one).patch(limit).delete(remove))
         .route("/v1/mcp/upstreams/{id}/review", post(review))
         .route("/v1/mcp/upstreams/{id}/tools/{tool}/call", post(call))
         .route("/v1/mcp/upstreams/{id}/tools/{tool}/curation", put(curate))
@@ -299,7 +340,7 @@ async fn list(State(g): G, ext: Extensions) -> Result<Json<Value>, Error> {
 
 /// `POST /v1/mcp/upstreams {name, url, credential?: {header?, scheme?, value}}`, or, for one that
 /// takes each person's own sign-in, `{name, url, auth: "oauth", oauth?: {issuer?, client_id?,
-/// client_secret?, scopes?}}`.
+/// client_secret?, scopes?}}`. Either takes `limits?: {calls_per_minute?, per_caller_per_minute?}`.
 async fn create(State(g): G, ext: Extensions, body: axum::body::Bytes) -> Result<Response, Error> {
     // The registry is the operator's (and a token's it gave `admin` on mcp): a person who isn't
     // an admin reaches this route for the list alone.
@@ -308,9 +349,10 @@ async fn create(State(g): G, ext: Extensions, body: axum::body::Bytes) -> Result
     }
     let body: Value = serde_json::from_slice(&body).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))?;
     let fields = body.as_object().ok_or_else(|| Error::BadRequest("the body is a JSON object".into()))?;
-    if let Some(k) = fields.keys().find(|k| !matches!(k.as_str(), "name" | "url" | "credential" | "auth" | "oauth")) {
-        return Err(Error::BadRequest(format!("unknown field {k:?}: an upstream is name, url, auth, credential and oauth")));
+    if let Some(k) = fields.keys().find(|k| !matches!(k.as_str(), "name" | "url" | "credential" | "auth" | "oauth" | "limits")) {
+        return Err(Error::BadRequest(format!("unknown field {k:?}: an upstream is name, url, auth, credential, oauth and limits")));
     }
+    let limits = upstreams::Limits::default().with(&limits_change(fields.get("limits").unwrap_or(&Value::Null))?);
     let name = body["name"].as_str().unwrap_or_default().to_string();
     let url = body["url"].as_str().unwrap_or_default().trim().to_string();
     g.check_url(&url).map_err(Error::BadRequest)?;
@@ -338,7 +380,7 @@ async fn create(State(g): G, ext: Extensions, body: axum::body::Bytes) -> Result
         let sealing = credential.map(|(view, value)| (view, sealer(str::to_string, value.0)));
         let secret = oauth.as_ref().and_then(|o| o.secret.as_ref()).map(|s| sealer(connect::client_bound, s.0.clone()));
         let oauth = oauth.as_ref().map(|o| upstreams::NewOauth { issuer: o.issuer.clone(), client_id: o.client_id.clone(), secret: secret.as_ref().map(|f| f as upstreams::SealFn<'_>), scopes: o.scopes.clone() });
-        a.create_upstream(&name, &url, sealing.as_ref().map(|(v, f)| (v.clone(), f as upstreams::SealFn<'_>)), oauth, &who)
+        a.create_upstream(&name, &url, sealing.as_ref().map(|(v, f)| (v.clone(), f as upstreams::SealFn<'_>)), oauth, limits, &who)
     })
     .await?;
     tracing::info!(upstream = %up.id, name = %up.name, host = %host(&up.url), auth = ?up.auth, "an upstream MCP server was registered");
@@ -368,7 +410,8 @@ fn host(url: &str) -> String {
 }
 
 /// `GET /v1/mcp/upstreams/{id}`: the upstream, its pinned tools, and which are held: what it
-/// lists now, read again, against what was reviewed.
+/// lists now, read again, against what was reviewed. For whoever manages it, `stats`: how its
+/// calls went on this node lately ([`health`]).
 async fn one(State(g): G, Path(id): Path<String>, ext: Extensions) -> Result<Json<Value>, Error> {
     let (up, pins) = g.read(&id).await?;
     // An `oauth` upstream is read as whoever asks: it lists to each person what it lists to them.
@@ -376,7 +419,65 @@ async fn one(State(g): G, Path(id): Path<String>, ext: Extensions) -> Result<Jso
         Ok(lane) => g.list_live(&up, &lane).await,
         Err(f) => Err(f),
     };
-    Ok(Json(g.view(&up, &pins, listed)))
+    let mut v = g.view(&up, &pins, listed);
+    // A failure's reason can be about anyone's call: the operator's to read, and a token's only
+    // with `admin` on this upstream (the rule that reviews it), never one that just reads it.
+    let upstream = roll_auth::scope::Resource::new("mcp", &up.id);
+    if g.operator(&ext) && roll_auth::Grant::on(&ext).is_none_or(|grant| grant.allows(&upstream, Action::Admin) == roll_auth::scope::Outcome::Allow) {
+        v["stats"] = g.health.stats(&up.id);
+    }
+    Ok(Json(v))
+}
+
+/// An upstream's limits from a body's `limits`: a field left out stays as it is and `null` clears
+/// it; `limits: null` is no change at registration and clears both in a `PATCH`.
+fn limits_change(limits: &Value) -> Result<upstreams::LimitsChange, Error> {
+    let fields = match limits {
+        Value::Null => return Ok(upstreams::LimitsChange::default()),
+        Value::Object(f) => f,
+        _ => return Err(Error::BadRequest("limits is an object: {calls_per_minute?, per_caller_per_minute?}".into())),
+    };
+    if let Some(k) = fields.keys().find(|k| !matches!(k.as_str(), "calls_per_minute" | "per_caller_per_minute")) {
+        return Err(Error::BadRequest(format!("unknown limit {k:?}: calls_per_minute and per_caller_per_minute")));
+    }
+    let limit = |name: &str| match fields.get(name) {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(n) => match n.as_u64().and_then(|n| u32::try_from(n).ok()) {
+            Some(n) => Ok(Some(Some(n))),
+            None => Err(Error::BadRequest(format!("{name} is a whole number of calls a minute, or null for none"))),
+        },
+    };
+    Ok(upstreams::LimitsChange { calls_per_minute: limit("calls_per_minute")?, per_caller_per_minute: limit("per_caller_per_minute")? })
+}
+
+/// `PATCH /v1/mcp/upstreams/{id} {limits: {calls_per_minute?, per_caller_per_minute?} | null}`:
+/// how many calls of its tools roll lets through a minute, across every caller and for each one
+/// (a grant, or the person on an `oauth` upstream). A limit left out stays as it is, `null`
+/// clears it, and `limits: null` clears both. Nothing is asked of the upstream.
+async fn limit(State(g): G, Path(id): Path<String>, ext: Extensions, body: axum::body::Bytes) -> Result<Json<Value>, Error> {
+    // How much of an upstream every caller gets is the operator's to say.
+    if !g.operator(&ext) {
+        return Err(Error::Forbidden("an upstream's limits are the operator's".into()));
+    }
+    let body: Value = serde_json::from_slice(&body).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))?;
+    let fields = body.as_object().ok_or_else(|| Error::BadRequest("the body is a JSON object: {limits}".into()))?;
+    if let Some(k) = fields.keys().find(|k| k.as_str() != "limits") {
+        return Err(Error::BadRequest(format!("unknown field {k:?}: an upstream's limits are what changes after it's registered")));
+    }
+    let change = match fields.get("limits") {
+        None => return Err(Error::BadRequest("the body is {limits: {calls_per_minute?, per_caller_per_minute?}}, or {limits: null} for none".into())),
+        Some(Value::Null) => upstreams::LimitsChange { calls_per_minute: Some(None), per_caller_per_minute: Some(None) },
+        Some(l) => limits_change(l)?,
+    };
+    let a = g.access.clone();
+    let up = blocking(move || {
+        let up = a.upstream(&id)?.ok_or_else(|| Error::NotFound(format!("no upstream {id}")))?;
+        a.limit_upstream(&up.id, &change)
+    })
+    .await?;
+    tracing::info!(upstream = %up.id, name = %up.name, calls_per_minute = ?up.limits.calls_per_minute, per_caller_per_minute = ?up.limits.per_caller_per_minute, by = %by(&ext), "an upstream MCP server's limits were set");
+    Ok(Json(json!(up)))
 }
 
 /// `DELETE /v1/mcp/upstreams/{id}`: the upstream, its pins and every person's connection to it.
@@ -392,6 +493,7 @@ async fn remove(State(g): G, Path(id): Path<String>, ext: Extensions) -> Result<
     })
     .await?;
     g.forget(&up.id);
+    g.health.forget(&up.id);
     tracing::info!(upstream = %up.id, name = %up.name, connections = dropped.len(), "an upstream MCP server was removed");
     Ok(StatusCode::NO_CONTENT)
 }
@@ -473,12 +575,22 @@ async fn call(State(g): G, Path((id, tool)): Path<(String, String)>, ext: Extens
         Ok(l) => l,
         Err(f) => return Ok(f.person_refusal().unwrap_or_else(|| refuse(StatusCode::BAD_GATEWAY, "upstream_unreachable", f.words()))),
     };
+    // From here the call counts ([`health`]). Before anything goes out: an upstream that asked
+    // roll to wait is left alone, and the operator's limits hold.
+    if let Some(r) = g.too_many(&up, &lane, &ext) {
+        return Ok(r);
+    }
     match g.hashes(&up, &lane).await {
         Err(why) => {
             // A connection that stopped working while it was read says so, as itself.
             if let Some(r) = g.lane(&up, &ext).await.err().and_then(|f| f.person_refusal()) {
                 return Ok(r);
             }
+            // It answered 429 to being read: that's the hold this call now waits out.
+            if let Some(r) = g.busy(&up, &lane) {
+                return Ok(r);
+            }
+            g.health.record(&up.id, Outcome::Unreachable(&why));
             return Ok(refuse(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{} can't be checked against its review: {why}", up.name)));
         }
         Ok(now) => match now.get(&pin.name) {
@@ -489,6 +601,7 @@ async fn call(State(g): G, Path((id, tool)): Path<(String, String)>, ext: Extens
     }
     let params = json!({ "name": pin.name, "arguments": arguments });
     let extra = param_headers(&pin.definition, &arguments);
+    let sent = Instant::now();
     let (is_error, blocks, structured) = match g.request(&up, &lane, "tools/call", params, extra, CALL).await {
         Ok(r) => {
             let blocks: Vec<Value> = r["content"].as_array().into_iter().flatten().take(BLOCKS_MAX).map(block).collect();
@@ -496,15 +609,33 @@ async fn call(State(g): G, Path((id, tool)): Path<(String, String)>, ext: Extens
         }
         // Its own error is its answer (its words, marked as any of its text is).
         Err(f @ Failure::Rpc { .. }) => (true, vec![json!({ "type": "text", "upstream_text": f.words(), "outside": true })], Value::Null),
+        // Its 429 is roll's to pass on as one: the caller waits as roll now does.
+        Err(Failure::Busy(wait)) => {
+            let when = match wait {
+                Some(w) => format!("nothing more is sent to it for now: try again in {} s", seconds(w)),
+                None => "it didn't say for how long: try again later".to_string(),
+            };
+            let why = format!("{} asked roll to wait (it answered HTTP 429), {when}", up.name);
+            g.health.record(&up.id, Outcome::Limited(&why));
+            return Ok(too_many("upstream_busy", why, wait, None));
+        }
         Err(f) => {
             if let Some(r) = f.person_refusal() {
                 return Ok(r);
             }
             let why = f.words();
             tracing::warn!(upstream = %up.id, host = %host(&up.url), "an upstream MCP call failed: {why}");
+            g.health.record(&up.id, Outcome::Unreachable(&why));
             return Ok(refuse(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{} didn't answer the call: {why}", up.name)));
         }
     };
+    let took = sent.elapsed();
+    if is_error {
+        let said = blocks.iter().find_map(|b| b["upstream_text"].as_str()).unwrap_or("the tool answered an error with no text");
+        g.health.record(&up.id, Outcome::ToolError(took, said));
+    } else {
+        g.health.record(&up.id, Outcome::Answered(took));
+    }
     Ok(Json(json!({ "upstream": up.id, "tool": pin.name, "outside": true, "is_error": is_error, "blocks": blocks, "upstream_structured": structured })).into_response())
 }
 
@@ -625,7 +756,50 @@ impl Gateway {
             b = b.dns_resolver(roll_net::PublicOnly);
         }
         let client = b.build().map_err(|e| e.to_string())?;
-        Ok(Arc::new(Gateway { access, client, settings, live: Default::default(), sessions: Default::default(), servers: Default::default(), refreshing: Default::default(), ids: Default::default() }))
+        Ok(Arc::new(Gateway { access, client, settings, live: Default::default(), sessions: Default::default(), servers: Default::default(), refreshing: Default::default(), health: Default::default(), ids: Default::default() }))
+    }
+
+    /// Every upstream's calls on this node since it started, by upstream id: what rolld's metrics
+    /// publish the change of.
+    pub fn counts(&self) -> Vec<(String, Counts)> {
+        self.health.totals()
+    }
+
+    /// The 429 a call gets while its lane's upstream asked roll to wait, if it did.
+    fn busy(&self, up: &Upstream, lane: &Lane) -> Option<Response> {
+        let left = self.health.held(&lane.key)?;
+        let why = format!("{} asked roll to wait (it answered HTTP 429), so nothing is sent to it for now: try again in {} s", up.name, seconds(left));
+        self.health.record(&up.id, Outcome::Limited(&why));
+        Some(too_many("upstream_busy", why, Some(left), None))
+    }
+
+    /// The 429 a call gets instead of going out: its upstream asked roll to wait, or it's over a
+    /// limit of the operator's. A caller's own limit is taken first, so one caller over theirs
+    /// spends none of everyone's. Each node allows its share of a limit, as it does of a grant's
+    /// rate (`Access::rate_share`).
+    fn too_many(&self, up: &Upstream, lane: &Lane, ext: &Extensions) -> Option<Response> {
+        if let Some(r) = self.busy(up, lane) {
+            return Some(r);
+        }
+        // Who a caller is: the person on an `oauth` upstream (whichever token of theirs), else
+        // the grant, else the operator's own token.
+        let caller = match (&lane.person, roll_auth::Grant::on(ext)) {
+            (Some(user), _) => format!("person:{user}"),
+            (None, Some(grant)) => grant.id.to_string(),
+            (None, None) => "operator".to_string(),
+        };
+        let limits = [(up.limits.per_caller_per_minute, format!("{}\n{caller}", up.id), "caller"), (up.limits.calls_per_minute, up.id.clone(), "upstream")];
+        for (rate, key, per) in limits {
+            let Some(rate) = rate else { continue };
+            // What this node enforces, and so what its answer says (as a grant's `RateLimit-*` do).
+            let share = self.access.rate_share(rate);
+            let Err(wait) = self.health.take(&key, share) else { continue };
+            let whose = if per == "caller" { "from each caller" } else { "in all" };
+            let why = format!("{} takes {rate} calls a minute {whose} (its operator's limit): try again in {} s", up.name, seconds(wait));
+            self.health.record(&up.id, Outcome::Limited(&why));
+            return Some(too_many("upstream_rate_limited", why, Some(wait), Some((share, per))));
+        }
+        None
     }
 
     /// Whether a request is the operator's: its token, an admin's session, or a token the
@@ -893,9 +1067,10 @@ impl Gateway {
         let mut resp = req.send().await.map_err(|e| category(&e))?;
         let status = resp.status().as_u16();
         let session = resp.headers().get("mcp-session-id").and_then(|v| v.to_str().ok()).filter(|s| !s.is_empty() && s.len() <= 512).map(str::to_string);
+        let retry_after = health::retry_after(resp.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()));
         let sse = resp.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|v| v.trim_start().to_ascii_lowercase().starts_with("text/event-stream"));
         // A notification has no answer to read.
-        let Some(id) = msg.get("id") else { return Ok(Posted { status, session, answer: None }) };
+        let Some(id) = msg.get("id") else { return Ok(Posted { status, session, retry_after, answer: None }) };
         let mut buf: Vec<u8> = Vec::new();
         let mut from = 0;
         loop {
@@ -906,7 +1081,7 @@ impl Gateway {
                     }
                     buf.extend_from_slice(&c);
                     if sse && let Some(answer) = sse_answer(&buf, &mut from, id, false) {
-                        return Ok(Posted { status, session, answer: Some(answer) });
+                        return Ok(Posted { status, session, retry_after, answer: Some(answer) });
                     }
                 }
                 Ok(None) => break,
@@ -914,7 +1089,7 @@ impl Gateway {
             }
         }
         let answer = if sse { sse_answer(&buf, &mut from, id, true) } else { serde_json::from_slice::<Value>(&buf).ok().filter(Value::is_object) };
-        Ok(Posted { status, session, answer })
+        Ok(Posted { status, session, retry_after, answer })
     }
 
     fn next_id(&self) -> u64 {
@@ -928,6 +1103,9 @@ impl Gateway {
         if up.protocol.as_deref() != Some(MODERN) {
             let init = json!({ "jsonrpc": "2.0", "id": self.next_id(), "method": "initialize", "params": { "protocolVersion": LEGACY[0], "capabilities": {}, "clientInfo": client } });
             let p = self.post(&up.url, credential, Vec::new(), &init, HANDSHAKE_MAX, HANDSHAKE_TIMEOUT).await?;
+            if p.status == 429 {
+                return Err(Failure::Busy(p.retry_after));
+            }
             if p.status == 401 {
                 return Err(Failure::Refused);
             }
@@ -949,6 +1127,9 @@ impl Gateway {
         let s = Session { protocol: MODERN.to_string(), id: None };
         let discover = s.message(self.next_id(), "server/discover", json!({}));
         let p = self.post(&up.url, credential, s.headers("server/discover", &Value::Null), &discover, HANDSHAKE_MAX, HANDSHAKE_TIMEOUT).await?;
+        if p.status == 429 {
+            return Err(Failure::Busy(p.retry_after));
+        }
         if p.status == 401 {
             return Err(Failure::Refused);
         }
@@ -968,11 +1149,22 @@ impl Gateway {
     /// One request to the upstream in a lane: the result. A person's token the upstream refuses
     /// is renewed once and the request sent again; refused again, their connection waits for
     /// them to connect again.
+    ///
+    /// An upstream that answers 429 with `Retry-After` is left alone in this lane for that long
+    /// (at most [`health::HOLD_MAX`]): nothing is sent meanwhile, whatever asks.
     async fn request(&self, up: &Upstream, lane: &Lane, method: &str, params: Value, extra: Vec<(String, String)>, bounds: Bounds) -> Result<Value, Failure> {
+        if let Some(left) = self.health.held(&lane.key) {
+            return Err(Failure::Busy(Some(left)));
+        }
         let mut renew = false;
         loop {
             let credential = self.credential(up, lane, renew).await?;
             match (self.exchange(up, lane, &credential, (method, &params, extra.as_slice()), bounds).await, &lane.person) {
+                (Err(Failure::Busy(asked)), _) => {
+                    let held = asked.map(|a| self.health.hold(&lane.key, a)).filter(|h| !h.is_zero());
+                    tracing::info!(upstream = %up.id, host = %host(&up.url), held_s = held.map(|h| h.as_secs()), "an upstream MCP server answered 429");
+                    return Err(Failure::Busy(held));
+                }
                 (Err(Failure::Refused), Some(_)) if !renew => renew = true,
                 (Err(Failure::Refused), Some(user)) => {
                     let why = "the upstream refused the token its authorization server issued";
@@ -1013,6 +1205,8 @@ impl Gateway {
                 continue;
             }
             return match p.answer.as_mut() {
+                // Its 429 is about roll's requests, whatever body came with it.
+                _ if p.status == 429 => Err(Failure::Busy(p.retry_after)),
                 Some(a) if (200..300).contains(&p.status) && a["result"].is_object() => Ok(a["result"].take()),
                 Some(a) if a["error"].is_object() => Err(Failure::Rpc { code: a["error"]["code"].as_i64().unwrap_or(0), message: clip(a["error"]["message"].as_str().unwrap_or(""), 2000) }),
                 _ if p.status == 401 => Err(Failure::Refused),
@@ -1080,6 +1274,15 @@ impl Gateway {
         if let Some(l) = self.live.lock().unwrap_or_else(|e| e.into_inner()).get(&lane.key)
             && l.stamp == stamp
             && l.at.elapsed() < if l.hashes.is_ok() { self.settings.live_for } else { DOWN_FOR.min(self.settings.live_for) }
+        {
+            return l.hashes.clone();
+        }
+        // While it asked roll to wait, it isn't asked: what it last listed stands (a call isn't
+        // sent meanwhile either, so nothing runs on a listing that wasn't checked).
+        if self.health.held(&lane.key).is_some()
+            && let Some(l) = self.live.lock().unwrap_or_else(|e| e.into_inner()).get(&lane.key)
+            && l.stamp == stamp
+            && l.hashes.is_ok()
         {
             return l.hashes.clone();
         }

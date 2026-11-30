@@ -17,6 +17,7 @@ import { findJumps, jumpTargets } from "@/lib/jump";
 import { useUnreachableSince } from "@/lib/reach";
 import { useWorkspace } from "@/lib/workspace-store";
 import { ROLL_API } from "@/lib/roll-api";
+import { ConfirmHost } from "./confirm-dialog";
 import { NewProjectDialog } from "./workspace/new-project";
 import { Sidebar } from "./workspace/sidebar";
 
@@ -103,6 +104,7 @@ export function AppShell({ crumb, actions, bleed = false, children }: { crumb: R
         )}
 
         <NewProjectDialog />
+        <ConfirmHost />
         <ReauthDialog />
         <GoKeys />
 

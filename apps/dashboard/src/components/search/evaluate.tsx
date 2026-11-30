@@ -27,6 +27,7 @@ import {
 } from "@/lib/search-evaluate";
 import { btn, CopyButton, input, Panel, primary, useCopy } from "../ui";
 import { errText } from "./relevance-shared";
+import { confirmAction } from "@/components/confirm-dialog";
 
 const METRICS = [
   { label: "nDCG@10", value: "ndcg", metric: { dcg: { k: 10, normalize: true } } },
@@ -109,12 +110,12 @@ export function EvaluatePanel({ cluster }: { cluster: SearchCluster }) {
   };
 
   // Saving under a list's name replaces it: say so first.
-  const replaces = (name: string) => !lists.some((l) => l.name === name) || window.confirm(`Replace the judgment list ${name}? Its ratings are replaced by these.`);
+  const replaces = async (name: string) => !lists.some((l) => l.name === name) || (await confirmAction(`Replace the judgment list ${name}? Its ratings are replaced by these.`));
 
   const save = async () => {
     setError(null);
     setSaved(null);
-    if (!replaces(saveAs)) return;
+    if (!(await replaces(saveAs))) return;
     try {
       const kept = await searchApi.putJudgmentList(cluster.id, saveAs, pasted());
       setLists((await searchApi.judgmentLists(cluster.id)).lists);
@@ -127,7 +128,7 @@ export function EvaluatePanel({ cluster }: { cluster: SearchCluster }) {
   const fromClicks = async () => {
     setError(null);
     setSaved(null);
-    if (!replaces(saveAs)) return;
+    if (!(await replaces(saveAs))) return;
     setBuilding(true);
     try {
       const kept = await searchApi.judgmentsFromClicks(cluster.id, saveAs, { index, min_searches: minSearches });

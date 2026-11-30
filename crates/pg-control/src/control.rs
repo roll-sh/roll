@@ -167,22 +167,24 @@ impl Control {
     }
 
     /// Give a branch a role of its own (idempotent: the same password once it has one), made on
-    /// the branch's compute; again after anything that replaces its data (a reset).
+    /// the branch's compute; again after anything that replaces its data (a reset, a restore), and
+    /// whenever it should take what was made since as the superuser. The root branch's is what
+    /// roll apps' link hands out. The password is kept only once the role has it, so a branch
+    /// with one has had its role made; two calls at once make it one after the other.
     pub async fn ensure_app_role(self: &Arc<Self>, project_id: &str, branch_id: &str) -> Result<Branch> {
-        let branch = self.branch_in(project_id, branch_id)?;
-        if branch.parent_id.is_none() {
-            return Err(ControlError::Invalid("the root branch keeps the project's role; give a branch one".into()));
-        }
-        let password = match &branch.app_password {
-            Some(p) => p.clone(),
-            None => {
-                let p = crate::ids::new_password();
-                self.store.set_app_password(&branch.id, &p)?;
-                p
-            }
-        };
+        let id = self.branch_in(project_id, branch_id)?.id;
+        let lock = self.lock(&format!("app-role:{id}"));
+        let _held = lock.lock().await;
+        let branch = self.branch_in(project_id, &id)?;
+        let password = branch.app_password.clone().unwrap_or_else(crate::ids::new_password);
         let ep = self.store.endpoint_for_branch(&branch.id)?.ok_or_else(|| ControlError::NotFound("primary endpoint".into()))?;
-        self.query(&ep.id, &crate::roles::role_sql(&branch.id, &password), SqlAs::Owner).await?;
+        // An ancestor's role came with the branch's copy and owns the tables there: this one takes
+        // them. Only a branch's role that is in this data is found; none is a superuser.
+        let others: Vec<String> = self.store.branches(&branch.project_id)?.into_iter().filter(|b| b.id != branch.id && b.app_password.is_some()).map(|b| b.id).collect();
+        self.query(&ep.id, &crate::roles::role_sql(&branch.id, &password, &others), SqlAs::Internal).await?;
+        if branch.app_password.is_none() {
+            self.store.set_app_password(&branch.id, &password)?;
+        }
         self.branch_in(project_id, &branch.id)
     }
 
@@ -697,12 +699,12 @@ impl Control {
             return Err(ControlError::Invalid("roll can't answer a decoy role's logins as this database's Postgres image does, so one here could be told from a missing role".into()));
         }
         // First in Postgres: this fails for a role that exists, which must never become a decoy.
-        self.query(&ep.id, &format!("CREATE ROLE {role} NOLOGIN"), SqlAs::Owner).await?;
+        self.query(&ep.id, &format!("CREATE ROLE {role} NOLOGIN"), SqlAs::Internal).await?;
         let mut salt = [0u8; 16];
         getrandom::fill(&mut salt).map_err(|e| anyhow::anyhow!("os randomness: {e}"))?;
         use base64::Engine as _;
         if let Err(e) = self.store.insert_decoy_role(project_id, role, &base64::engine::general_purpose::STANDARD.encode(salt)) {
-            let _ = self.query(&ep.id, &format!("DROP ROLE IF EXISTS {role}"), SqlAs::Owner).await;
+            let _ = self.query(&ep.id, &format!("DROP ROLE IF EXISTS {role}"), SqlAs::Internal).await;
             return Err(e.into());
         }
         Ok(DecoyRole { role: role.to_string(), endpoint_id: ep.id })
@@ -718,7 +720,7 @@ impl Control {
         // Only names `create_decoy_role` took are in the table.
         let ep = self.root_endpoint(project_id)?;
         let sql = format!("DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') THEN EXECUTE 'DROP OWNED BY {role}'; EXECUTE 'DROP ROLE {role}'; END IF; END $$;");
-        self.query(&ep.id, &sql, SqlAs::Owner).await?;
+        self.query(&ep.id, &sql, SqlAs::Internal).await?;
         self.store.delete_decoy_role(project_id, role)?;
         Ok(())
     }
@@ -916,21 +918,29 @@ pub enum SqlAs {
     /// `may_drop` it's a member of `roll_no_drop` too, and Postgres refuses its drops of tables,
     /// columns, schemas and the like (deleting rows is a write).
     Writer { may_drop: bool },
-    /// The project's superuser: the operator's, a grant that may `admin` the endpoint, and roll's
-    /// own work (app roles, decoys).
+    /// The project's superuser, for the operator's SQL and a grant's that may `admin` the
+    /// endpoint. It's their SQL, so it runs under the database's own `search_path`, which the
+    /// database's owner (a branch's app role, a writer) can set: an unqualified name may then
+    /// resolve to that role's function and run as the superuser (docs/permissions.md).
     Owner,
+    /// The project's superuser for roll's own work (app roles, decoys): only the catalog's names
+    /// resolve ([`crate::roles::CATALOG_ONLY`]), whatever the database's owner set.
+    Internal,
 }
 
 async fn run_sql(addr: SocketAddr, password: &str, sql: &str, as_: SqlAs, app: &str) -> Result<Vec<tokio_postgres::SimpleQueryMessage>> {
     let conn = |user: &str, password: &str| {
         format!("host={} port={} user={user} password={password} dbname=main connect_timeout=10 application_name='{app}'", addr.ip(), addr.port())
     };
+    // Everything roll itself runs as the superuser resolves only the catalog's names. The
+    // operator's SQL is theirs: it keeps the database's path, as their own connection would.
+    let pinned = if as_ == SqlAs::Owner { String::new() } else { format!(" options='{}'", crate::roles::CATALOG_ONLY) };
     let connect = |info: String| async move {
         let (client, connection) = tokio_postgres::connect(&info, tokio_postgres::NoTls).await.map_err(|e| ControlError::Internal(e.into()))?;
         Ok::<_, ControlError>((client, tokio::spawn(connection)))
     };
-    let (admin, admin_conn) = connect(conn("roll", password)).await?;
-    if as_ == SqlAs::Owner {
+    let (admin, admin_conn) = connect(conn("roll", password) + &pinned).await?;
+    if matches!(as_, SqlAs::Owner | SqlAs::Internal) {
         let messages = admin.simple_query(sql).await;
         drop(admin);
         let _ = admin_conn.await;

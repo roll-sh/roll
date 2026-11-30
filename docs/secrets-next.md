@@ -4,6 +4,36 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-11-30 06:00.** The fifty-first review is done. Its first two attempts died on API errors; the second left notes and a third finished it. It found three live bugs, all fixed, and roll apps found a fourth. Landed since 20:30, each with main's CI green and after a check of the merged tree:
+- #1461 (0dee0317f): item 1, live. Personal overrides were keyed by the principal, so every admin's session and the deployment's token shared one owner, `operator`: one admin's override replaced the shared value in the others' reads and the token's. A personal value is now its person's (`Caller::owner`).
+  - A caller with no person reads shared values only.
+  - Old `operator` rows are read by nobody and listed in Health.
+  - With it: a secret request is closed only when its asker is really gone, not on a lookup that failed (roll-access's `try_grant`/`try_session`). A workload identity can't ask for values (403).
+- #1460 (9e0f57113): item 2, live. The CSI provider wrote the old dotenv quoting, so a pod sourcing its `.env` ran a backtick in a value. It now ports `dotenv_value` and is checked against `dotenv-cases.json`. Names-only readers (`template_keys`, apps-build's `.env.example`) read through `dotenv_names`.
+- #1478 (1d0d0a901): live, found by roll apps. Revoking a Postgres role reassigned what it made to the superuser, so a `SECURITY DEFINER` function it left ran as the superuser for any login. It now reassigns to `roll_owner`, with `search_path` pinned.
+- #1480 (ae239d680): items 4, 6 and 8.
+  - An admin's backups name the person (`audit.taken_by`, outside the chain's canonical form), so offboarding, Health and reach see them.
+  - The maker guard's shown columns take `did()`, which leaves one reviewed exception.
+  - A narrow token subscribes only to what it reads.
+  - Long polls are counted per person.
+- #1482 (86a9098d2): #1461's follow-ups.
+  - A person's own sign-in (`rlo_…`: `roll login`, an MCP client they connected) owns their overrides; a token someone made (`rlt_…`) never does.
+  - `whoami.personal` gates the dashboard's toggle.
+  - Another person's personal change is left out of the change view, the list and the events.
+- From the review, in the other threads:
+  - roll MCP is fixing pg-control's superuser SQL: the drop guard refusing the superuser, and unpinned `search_path`.
+  - roll search was told its alert webhook takes a `roll://` secret literally (item 7).
+
+Left:
+- item 5, the audit log naming every admin `operator`: it needs a design, since the actor is in the chain's canonical form;
+- objects earlier revokes gave the superuser can't be told from the superuser's own;
+- the audit log and change requests still name a personal write's key to the folder's readers;
+- the change view gives fingerprints to callers who may only `read`;
+- items 7 and 8 of the 11:30 ranking (the user's call).
+
+In flight:
+- the fifty-second review.
+
 **State, 2026-11-29 20:30.** The fiftieth review is done. Its three items are fixed. Landed since 15:50, each with main's CI green and after a check of the merged tree:
 - #1439 (6609957b3): item 2. One `.env` reader (`roll_secrets_ref::parse_dotenv`, and `lib/dotenv.ts` on the web side). `roll run --env-file`, rolld's importer, roll apps' readers, the dashboard's paste preview and the VS Code extension now read what `dotenv_value` writes, multi-line values included.
 - #1443 (0d31d67a1): items 1 and 3.

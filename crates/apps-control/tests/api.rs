@@ -236,6 +236,12 @@ impl apps_control::integrations::Resources for FakeResources {
         (url.host_str() == Some("db.roll.test")).then(|| url.path().trim_start_matches('/').to_string())
     }
 
+    /// `orders` can't be made ready (its compute is down, say): a line in the deploy's log.
+    async fn before_deploy(&self, kind: apps_control::model::LinkKind, r#ref: &str) -> anyhow::Result<()> {
+        anyhow::ensure!((kind.as_str(), r#ref) != ("postgres", "orders"), "its owner role couldn't take what was made as the superuser");
+        Ok(())
+    }
+
     async fn link(&self, kind: apps_control::model::LinkKind, r#ref: &str, service: &str, options: &apps_control::integrations::LinkOptions) -> anyhow::Result<Option<apps_control::integrations::Minted>> {
         LINK_OPTIONS.lock().push(serde_json::Value::Object(options.clone()));
         if (kind.as_str(), r#ref) != ("search", "logs") {
@@ -2186,6 +2192,10 @@ async fn a_link_puts_its_variables_in_the_instances() {
     let (st, body) = visit_deployment(&w, &host(&svc["environments"][0]["url"]), r["id"].as_str().unwrap()).await;
     assert_eq!(st, StatusCode::OK, "{body}");
     assert_eq!(body["vars"], json!({"DATABASE_URL": "postgres://app:pw@db.roll.test:5432/main", "ORDERS_DATABASE_URL": "postgres://app:pw@db.roll.test:5432/orders", "ORDERS_PGHOST": "db.roll.test", "ORDERS_PGPASSWORD": "pw", "ORDERS_PGDATABASE": "orders", "LOGS_ELASTICSEARCH_API_KEY": "key0-secret"}));
+    // Each deploy has its linked resources made ready first (a database's owner role takes what
+    // was made as the superuser); one that couldn't be is said in the deploy's log, and it deploys.
+    let (_, dlog) = call(&w.api, "GET", &format!("{base}/deploys/{}/logs", r["id"].as_str().unwrap()), None).await;
+    assert!(dlog.to_string().contains("postgres orders: its owner role couldn't take what was made as the superuser") && !dlog.to_string().contains("postgres main:"), "{dlog}");
     // The service's own URL in place of the link's: the link's parts go with it (they'd name
     // another database); the other link's stay.
     call(&w.api, "PATCH", &format!("{base}/variables"), Some(json!({"set": {"DATABASE_URL": "postgres://u:p@elsewhere:5432/x"}}))).await;

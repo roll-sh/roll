@@ -6,6 +6,7 @@ import { formatBytes, formatNum, formatRate, qapi, type VHost, type VHostCredent
 import { useAction, usePoll } from "./hooks";
 import { QueuesShell } from "./shell";
 import { Busy, CopyButton, CopyField, dangerIconBtn, Empty, ErrorNote, Field, ICON, iconBtn, input, Panel, Pending, primary, btn } from "./ui";
+import { confirmAction } from "@/components/confirm-dialog";
 
 export function Vhosts() {
   const poll = usePoll("vhosts", qapi.vhosts);
@@ -14,8 +15,8 @@ export function Vhosts() {
   const [issued, setIssued] = useState<{ vhost: string; credentials: VHostCredentials } | null>(null);
   const vhosts = poll.data;
 
-  const rotate = (v: VHost) => {
-    if (!confirm(`Issue new credentials for ${v.name}? Apps using its current password will need the new URL.`)) return;
+  const rotate = async (v: VHost) => {
+    if (!(await confirmAction(`Issue new credentials for ${v.name}? Apps using its current password will need the new URL.`))) return;
     run(`creds-${v.name}`, async () => {
       setIssued({ vhost: v.name, credentials: await qapi.vhostCredentials(v.name) });
     });
@@ -38,8 +39,8 @@ export function Vhosts() {
     );
   };
 
-  const remove = (v: VHost) => {
-    if (!confirm(`Delete vhost ${v.name}? Its queues, exchanges and messages are deleted too.`)) return;
+  const remove = async (v: VHost) => {
+    if (!(await confirmAction(`Delete vhost ${v.name}? Its queues, exchanges and messages are deleted too.`))) return;
     const snapshot = vhosts;
     poll.mutate((vs) => vs.filter((x) => x.name !== v.name));
     run(`delete-${v.name}`, async () => {

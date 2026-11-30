@@ -347,7 +347,7 @@ impl Control {
 
     /// After a restore finishes recovery, drop the restore-only settings.
     pub(crate) async fn finish_recovery(&self, port: u16, password: &str) -> Result<()> {
-        let conn_str = format!("host=127.0.0.1 port={port} user=roll password={password} dbname=main connect_timeout=10");
+        let conn_str = format!("host=127.0.0.1 port={port} user=roll password={password} dbname=main connect_timeout=10 options='{}'", crate::roles::CATALOG_ONLY);
         let (client, connection) =
             tokio_postgres::connect(&conn_str, tokio_postgres::NoTls).await.map_err(|e| ControlError::Internal(e.into()))?;
         let handle = tokio::spawn(connection);
@@ -484,6 +484,11 @@ impl Control {
         drop(held);
         // Finish recovery now rather than on the first connection.
         self.ensure_running(&ep.id).await?;
+        // A point before its role was made has no such role: made again, same password, so its
+        // `app_connection_uri` (an app's `DATABASE_URL`) keeps working.
+        if branch.app_password.is_some() {
+            self.ensure_app_role(project_id, &branch.id).await?;
+        }
         Ok(backup)
     }
 

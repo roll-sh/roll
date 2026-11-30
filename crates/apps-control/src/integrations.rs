@@ -676,6 +676,13 @@ pub trait Resources: Send + Sync {
     async fn link_vars_as(&self, kind: LinkKind, r#ref: &str, _minted: &[(String, String)]) -> anyhow::Result<Vec<(String, String)>> {
         self.link_vars(kind, r#ref).await
     }
+    /// Before a deploy reads a link's variables (never when they're only listed): what the
+    /// resource does so the credentials it hands out are enough for the deploy (a database's
+    /// owner role takes the objects made since as its superuser). A failure is a line in the
+    /// deploy's log, not the deploy's. By default nothing.
+    async fn before_deploy(&self, _kind: LinkKind, _ref: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
     /// A new link's own credentials, made once when the link is made and kept sealed with it
     /// (a search cluster's API key for this service): `None` for a kind whose variables are
     /// read fresh with [`Resources::link_vars`] (a database's own URL).

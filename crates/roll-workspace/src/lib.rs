@@ -74,6 +74,8 @@ CREATE TABLE IF NOT EXISTS deleted_resources (
     PRIMARY KEY (project_id, kind, ref)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS resources_project ON resources (project_id);
+-- `Workspace::projects_of`: the projects a resource is in, whoever's canvas it's on.
+CREATE INDEX IF NOT EXISTS resources_ref ON resources (kind, ref);
 ";
 
 /// Which projects a caller sees.
