@@ -2124,7 +2124,8 @@ mod tests {
             ("public.people.note", "format"),
             ("public.calls.phone", "phone"),
         ];
-        let people = "SELECT name, first, last, phone, address, street, city, zip, code, note FROM people ORDER BY id";
+        // By their schema: masking leaves its session with only the catalog in reach.
+        let people = "SELECT name, first, last, phone, address, street, city, zip, code, note FROM public.people ORDER BY id";
         let parent = rows(&server.connect("parent").await, people).await;
         let one = server.branch("one", &rules, "salt-a").await;
         let (masked, again, other) = (rows(&one, people).await, rows(&server.branch("again", &rules, "salt-a").await, people).await, rows(&server.branch("other", &rules, "salt-b").await, people).await);
@@ -2135,7 +2136,7 @@ mod tests {
             assert!(same(&masked, &other, column) < 20, "column {column}: another salt, another output: {masked:?}\n{other:?}");
             assert!(same(&masked, &parent, column) < 20, "column {column} is masked: {masked:?}");
         }
-        assert_eq!(rows(&one, "SELECT count(*) FROM people p JOIN calls c USING (id) WHERE p.phone = c.phone").await[0][0], "100", "a join on a masked value still matches");
+        assert_eq!(rows(&one, "SELECT count(*) FROM public.people p JOIN public.calls c USING (id) WHERE p.phone = c.phone").await[0][0], "100", "a join on a masked value still matches");
 
         let capitalized = |word: &str| word.starts_with(|c: char| c.is_ascii_uppercase()) && word.chars().skip(1).all(|c| c.is_ascii_lowercase());
         for (was, row) in parent.iter().zip(&masked) {
@@ -2172,7 +2173,7 @@ mod tests {
             ("public.users.profile.address.city", "city"),
             ("public.users.legacy.name", "name"),
         ];
-        let read = "SELECT profile, legacy FROM users ORDER BY id";
+        let read = "SELECT profile, legacy FROM public.users ORDER BY id";
         let branch = rows(&server.branch("branch", &rules, "salt-a").await, read).await;
         let parent = rows(&server.connect("parent").await, read).await;
         let json = |text: &str| serde_json::from_str::<Value>(text).unwrap();
