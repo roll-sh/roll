@@ -8,7 +8,7 @@ import type { PlacedResource } from "@/lib/workspace-api";
 import { KIND_LABEL, resourceKey } from "@/lib/workspace-resources";
 import { Dialog } from "../agents/ui/dialog";
 import { errorText } from "./previews-common";
-import { Connecting } from "../ui";
+import { Connecting, enterSubmits } from "../ui";
 
 const field = "rounded-lg border border-line-2 bg-canvas px-2.5 outline-none transition-colors focus:border-accent/60";
 const GIB = 1024 ** 3;
@@ -902,7 +902,7 @@ function Hooks({ projectId }: { projectId: string }) {
         </span>
       )}
       {made && <span className="mb-2 block text-[11px] text-subtle">Shown only now: POST to it from the CMS's publish webhook. Anyone with it can rebuild these previews.</span>}
-      <span className="flex items-center gap-2">
+      <span className="flex items-center gap-2" onKeyDown={enterSubmits(!busy && hooks !== null && !!name.trim() && words(globs).length > 0, () => void create())}>
         <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Name (Contentful)" aria-label="Deploy hook name" className={`${field} h-8 min-w-0 flex-1 text-[12px]`} />
         <input value={globs} onChange={(e) => setGlobs(e.target.value)} aria-label="Deploy hook branches" className={`${field} h-8 w-40 font-mono text-[12px]`} spellCheck={false} />
         <button type="button" disabled={busy || hooks === null || !name.trim() || !words(globs).length} className={btn} onClick={create}>

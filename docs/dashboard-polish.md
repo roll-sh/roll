@@ -303,9 +303,12 @@ New service, the secrets link dialog, search's query rules (new ruleset, a rule,
 migrate's source step, and a grant's name on MCP and access (not its rules builder).
 On MCP and access's policy, Enter in a number that saves when it's left (a token's longest
 lifetime, its idle days, the wait for a person) leaves it, so it saves; in the agent asks and
-approval rules' add rows it adds. `apps/dashboard/scripts/enter-does-nothing.mjs` lists inputs with
-no form in their own file (handlers on a container, as above, still count); search's watcher (6),
-access's machine clients (5), a project's preview settings (5) and access enterprise (4) are next.
+approval rules' add rows it adds. Enter also creates a search watch, a machine client, an
+enterprise provider and an AI client (from its name; never from a rules builder's fields), and adds
+a preview deploy hook. `apps/dashboard/scripts/enter-does-nothing.mjs` lists inputs with no form or
+key-handling container around them in their own file: 84 in 47 files, from 146; search's
+pipelines (4), access audit and consent, the apps shell and secrets' audit and environments (3
+each) are next.
 
 ## The project page
 

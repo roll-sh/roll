@@ -136,7 +136,7 @@ func (r *appServiceResource) Schema(_ context.Context, _ resource.SchemaRequest,
 			"run": schema.StringAttribute{Optional: true, PlanModifiers: []planmodifier.String{sameJSONText{}}, Description: "Any other run setting, as JSON (`jsonencode({...})`; docs/apps/http-api.md's `Run`): `cpu`, `health_path`, `pre_deploy`, `volume`, `schedules`, `rollout`… " +
 				"Compared by meaning, so key order and spacing make no change. Only the keys it names are read back: one changed elsewhere shows as a change, and roll's defaults for the rest never do. " +
 				"A key taken out, or set to null, goes back to its default. Not `type`, `port`, `start`, `min_instances`, `max_instances` or `memory_mb`: those are attributes."},
-			"build": schema.StringAttribute{Optional: true, PlanModifiers: []planmodifier.String{sameJSONText{}}, Description: "Its build settings, as JSON (`jsonencode({...})`; docs/apps/http-api.md's `Build`): `builder`, `dockerfile`, `install`, `build`, `watch`, `packages`, `timeout_s`, `size`… " +
+			"build": schema.StringAttribute{Optional: true, PlanModifiers: []planmodifier.String{sameJSONText{}}, Description: "Its build settings, as JSON (`jsonencode({...})`; docs/apps/http-api.md's `Build`): `builder` (`auto`, `dockerfile`, `functions`, `buildpacks` with `builder_image` and `run_image`), `dockerfile`, `install`, `build`, `watch`, `packages`, `timeout_s`, `size`… " +
 				"Compared, read back and reset as `run` is."},
 			"url":          schema.StringAttribute{Computed: true, PlanModifiers: keep, Description: "Production's URL."},
 			"git_username": schema.StringAttribute{Optional: true, Description: "With git_url: a private repository's login (a deploy token's user, say)."},

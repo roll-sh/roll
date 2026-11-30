@@ -111,6 +111,13 @@ pub fn names_column(rules: &BTreeMap<String, String>, column: &str) -> bool {
 /// → rule), or why a rule can't be one. `salt` (the project's) keys every rule that hashes, so a
 /// value can't be found again by hashing guesses, and the same input gives the same output in
 /// every branch of the project, so joins on it match.
+/// From PostgreSQL 17, no event trigger fires in this transaction (see [`postgres`]).
+const NO_EVENT_TRIGGERS_LOCAL: &str = "DO $roll$ BEGIN IF pg_catalog.current_setting('server_version_num')::int >= 170000 THEN PERFORM pg_catalog.set_config('event_triggers', 'off', true); END IF; END $roll$;\n";
+/// Around the plan's DDL: no event trigger that isn't `ENABLE ALWAYS` fires, on every major.
+const DDL_BEGINS: &str = "SET LOCAL session_replication_role = replica;\n";
+/// Before the rows are rewritten: foreign keys hold again.
+const DDL_ENDS: &str = "SET LOCAL session_replication_role = origin;\n";
+
 pub fn postgres(columns: &BTreeMap<String, String>, salt: &Salt) -> Result<Plan, String> {
     let mut tables: BTreeMap<(String, String), BTreeMap<String, Rewrite>> = BTreeMap::new();
     for (path, rule) in columns {
@@ -188,6 +195,14 @@ pub fn postgres(columns: &BTreeMap<String, String>, salt: &Salt) -> Result<Plan,
     // triggers are switched off and then put back exactly as they were (`ALWAYS`, `REPLICA` and
     // disabled ones too; `session_replication_role` would let those fire).
     //
+    // No event trigger fires for the plan's DDL either (the temporary functions and table, the
+    // triggers' switching, a view's refresh): each is a superuser's, but its function may be the
+    // branch's role's to rewrite (one an older pg-control handed it), and it would run as the
+    // superuser this runs as. From PostgreSQL 17 `event_triggers` is off for the whole plan; before
+    // it, `session_replication_role = replica` (which stops event triggers not `ENABLE ALWAYS`)
+    // holds around the DDL only, and is `origin` again while the rows are rewritten, so a foreign
+    // key still holds against them (the rewrite is no DDL: no event trigger fires for it).
+    //
     // The statement holds the salt, so the server logs none of it: not if it fails (in the
     // transaction), and not for how long it ran (which is written once the transaction is over,
     // so for the session, which ends with the statement). Nothing here can stop a server set to
@@ -196,6 +211,8 @@ pub fn postgres(columns: &BTreeMap<String, String>, salt: &Salt) -> Result<Plan,
         "BEGIN;\nSET LOCAL search_path = pg_catalog, pg_temp;\nSET LOCAL standard_conforming_strings = on;\n\
          SET LOCAL log_min_error_statement = 'panic';\nSET log_min_duration_statement = -1;\n",
     );
+    update.push_str(NO_EVENT_TRIGGERS_LOCAL);
+    update.push_str(DDL_BEGINS);
     // The functions first, always: the salt then comes well past the start of a running
     // statement that Postgres shows the roles that may read other sessions' (`pg_stat_activity`:
     // `track_activity_query_size`, 1024 bytes unless the server was given more).
@@ -206,6 +223,7 @@ pub fn postgres(columns: &BTreeMap<String, String>, salt: &Salt) -> Result<Plan,
         rels.join(", ")
     ));
     update.push_str("DO $roll$ DECLARE r record; BEGIN FOR r IN SELECT DISTINCT rel FROM roll_triggers LOOP EXECUTE pg_catalog.format('ALTER TABLE %s DISABLE TRIGGER USER', r.rel); END LOOP; END $roll$;\n");
+    update.push_str(DDL_ENDS);
     // For this transaction only, and answered as a boolean (a statement's rows go back to the caller).
     update.push_str(&format!("SELECT set_config('roll.mask_salt', {}, true) IS NULL;\n", literal(salt.expose())));
     let mut after = Vec::new();
@@ -233,6 +251,7 @@ pub fn postgres(columns: &BTreeMap<String, String>, salt: &Salt) -> Result<Plan,
         // Maintenance runs as the table's owner, with a safe search_path (PostgreSQL 17+).
         after.push(format!("VACUUM (FULL, ANALYZE) {t}"));
     }
+    update.push_str(DDL_BEGINS);
     update.push_str(
         "DO $roll$ DECLARE r record; BEGIN FOR r IN SELECT * FROM roll_triggers LOOP EXECUTE pg_catalog.format('ALTER TABLE %s %s TRIGGER %I', r.rel, \
          CASE r.tgenabled WHEN 'A' THEN 'ENABLE ALWAYS' WHEN 'R' THEN 'ENABLE REPLICA' WHEN 'D' THEN 'DISABLE' ELSE 'ENABLE' END, r.tgname); END LOOP; END $roll$;\n",
@@ -240,7 +259,9 @@ pub fn postgres(columns: &BTreeMap<String, String>, salt: &Salt) -> Result<Plan,
     update.push_str("COMMIT;");
     // A materialized view refreshes as its owner (the branch's role), never as the superuser.
     after.push(
-        "SET search_path = pg_catalog, pg_temp; DO $roll$ DECLARE v record; BEGIN FOR v IN SELECT schemaname, matviewname FROM pg_catalog.pg_matviews WHERE ispopulated LOOP \
+        "SET search_path = pg_catalog, pg_temp; SET session_replication_role = replica; \
+         DO $roll$ BEGIN IF pg_catalog.current_setting('server_version_num')::int >= 170000 THEN PERFORM pg_catalog.set_config('event_triggers', 'off', false); END IF; END $roll$; \
+         DO $roll$ DECLARE v record; BEGIN FOR v IN SELECT schemaname, matviewname FROM pg_catalog.pg_matviews WHERE ispopulated LOOP \
          EXECUTE pg_catalog.format('REFRESH MATERIALIZED VIEW %I.%I', v.schemaname, v.matviewname); END LOOP; END $roll$"
             .into(),
     );
@@ -837,6 +858,7 @@ pub fn search_columns(mapping: &serde_json::Value, max: usize) -> Vec<Column> {
 #[cfg(test)]
 mod tests {
 
+    use super::{DDL_BEGINS, DDL_ENDS};
     use std::collections::BTreeMap;
 
     /// Rules become one transaction per branch, names and values quoted whatever they hold.
@@ -855,7 +877,14 @@ mod tests {
         assert!(p.update.starts_with("BEGIN;\n") && p.update.ends_with("COMMIT;"), "{}", p.update);
         assert!(p.update.contains("SET LOCAL search_path = pg_catalog, pg_temp"), "only the catalog's names: {}", p.update);
         assert!(p.update.contains("DISABLE TRIGGER USER") && p.update.contains("ENABLE ALWAYS"), "triggers off, then back as they were: {}", p.update);
-        assert!(!p.update.contains("session_replication_role"), "REPLICA triggers would fire: {}", p.update);
+        // No event trigger fires for the DDL (from 17 none at all), and the rows are rewritten in
+        // `origin` mode: REPLICA triggers stay off (they're disabled), foreign keys hold.
+        assert!(p.update.contains("set_config('event_triggers', 'off', true)"), "{}", p.update);
+        let ddl = |part: &str| p.update.find(part).unwrap_or_else(|| panic!("{part}: {}", p.update));
+        let (replica, origin, rewrite) = (ddl(DDL_BEGINS), ddl(DDL_ENDS), ddl("UPDATE "));
+        assert!(replica < ddl("CREATE TEMP TABLE roll_triggers") && origin > ddl("DISABLE TRIGGER USER") && origin < rewrite, "{}", p.update);
+        assert!(p.update.rfind(DDL_BEGINS).unwrap() > p.update.rfind("UPDATE ").unwrap() && p.update.rfind(DDL_BEGINS).unwrap() < ddl("ENABLE ALWAYS"), "{}", p.update);
+        assert!(p.after.iter().any(|a| a.contains("REFRESH MATERIALIZED VIEW") && a.contains("session_replication_role = replica") && a.contains("'event_triggers', 'off'")), "{:?}", p.after);
         assert!(p.update.contains("md5((SELECT current_setting('roll.mask_salt')) || \"email\"::text)"), "salted: {}", p.update);
         assert!(p.update.matches("s4lt").count() == 1 && p.update.find("s4lt") > Some(1024), "the salt once, past what pg_stat_activity shows of a running statement: {}", p.update);
         assert!(p.update.contains(r#"UPDATE "public"."users" SET "email" = CASE WHEN "email" IS NULL"#), "{}", p.update);
