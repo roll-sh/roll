@@ -178,8 +178,11 @@ Reproduce the YAML numbers with `scripts/search-yaml-suites.sh roll` (set `ROLL_
   message, send through a notification channel, and are throttled per alert
   (`action_execution_results`, saved with the alert before anything sends); at most 50 alerts
   per trigger and run get actions (`plugins.alerting.max_actionable_alert_count`'s default), a
-  monitor keeps at most 10,000 active alerts, and a document-level run reads at most 1,000
-  documents per shard (the rest next run). Interval schedules take any `ChronoUnit` as the
+  monitor keeps at most 10,000 unacknowledged alerts (a document-level run that would pass it, over
+  all its triggers, makes none, keeps its position and records why on the monitor), and a
+  document-level run reads at most 1,000 documents per shard (the rest next run). A monitor takes
+  one input, as the plugin's `Monitor` does, and (unlike OpenSearch 3.9, which takes any number)
+  at most 10 triggers. Interval schedules take any `ChronoUnit` as the
   plugin does, but roll runs a monitor at most once a minute (a 30-second interval runs every
   minute). Monitors run on the cluster's job scheduler (owner only,
   off its loop, surviving unloads; a run that fails backs off), as the user who stored them at
@@ -198,7 +201,9 @@ Reproduce the YAML numbers with `scripts/search-yaml-suites.sh roll` (set `ROLL_
   **Difference:** a channel's URL and headers are sealed at rest and never answered in the clear:
   `GET` prints the URL as `<scheme>://<host>[:<port>]/::es_redacted::` and header values as
   `::es_redacted::` (the plugin prints them), and an update that sends them back keeps the
-  stored ones for the same scheme, host and port. Pinned by `os_alerting.json` (63 steps
+  stored URL for the same scheme, host and port, and a stored header only when the URL, the
+  method and the header names are all unchanged. A channel can't set `Host` (OpenSearch takes
+  one); neither can a watch's `headers`. Pinned by `os_alerting.json` (63 steps
   from a fresh OpenSearch 3.9.0; the configs' `url` and `header_params` masked where roll
   redacts them). Not yet: workflows, cluster-metrics and PPL monitors, findings and comments,
   email/SNS/SES channels, the legacy destinations API, bucket-level `action_execution_policy`

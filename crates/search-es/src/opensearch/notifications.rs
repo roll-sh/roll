@@ -126,6 +126,11 @@ fn validate(config: &Map) -> EsResult<Map> {
         "webhook" => {
             d.insert("url".into(), valid_url(data.get("url"))?.into());
             let headers: Map = data.get("header_params").and_then(Value::as_object).into_iter().flatten().map(|(k, v)| (k.clone(), Value::from(v.to_es_string()))).collect();
+            // The URL names where a message goes: a `Host` header would send it (with the
+            // channel's credentials) to another site on the same address.
+            if headers.keys().any(|k| k.trim().eq_ignore_ascii_case("host")) {
+                return Err(EsError::illegal_argument("a channel can't set the [Host] header: the URL names the host"));
+            }
             d.insert("header_params".into(), Value::Obj(headers));
             let method = data.get("method").map(Value::to_es_string).unwrap_or_else(|| "POST".into()).to_ascii_uppercase();
             if !matches!(method.as_str(), "POST" | "PUT" | "PATCH") {
@@ -247,7 +252,8 @@ fn shown(cluster: &Cluster, rec: &Value) -> Value {
 
 /// An update's redacted values ([`shown`]) given back: the stored ones. A redacted URL keeps the
 /// stored one while it names the same scheme, host and port; a redacted header only while the
-/// request goes exactly where it went (the URL kept, redacted or unchanged, and the same method).
+/// request goes exactly where it went (the URL kept, redacted or unchanged, the same method, and
+/// exactly the stored header names).
 /// Elsewhere a redacted value is refused: it would send the stored secret to another place.
 fn keep_redacted(cluster: &Cluster, given: &mut Map, stored: &Map) -> EsResult<()> {
     let ty = given.get("config_type").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -262,7 +268,11 @@ fn keep_redacted(cluster: &Cluster, given: &mut Map, stored: &Map) -> EsResult<(
     let given_url = d.get("url").and_then(Value::as_str).unwrap_or_default().to_string();
     let same_place = old_url.as_deref().is_some_and(|o| shown_url(o) == shown_url(&given_url));
     let method = |m: Option<&Value>| m.map(Value::to_es_string).unwrap_or_else(|| "POST".into()).to_ascii_uppercase();
-    let same_request = method(d.get("method")) == method(old.get("method")) && (given_url.contains(REDACTED) || old_url.as_deref() == Some(given_url.as_str()));
+    // Exactly the stored headers given back (each shown redacted): an added one could steer the
+    // request the kept credential rides with (`X-HTTP-Method-Override`, `X-Original-URL`).
+    let names = |h: Option<&Value>| h.and_then(Value::as_object).map(|m| m.keys().cloned().collect::<std::collections::BTreeSet<_>>()).unwrap_or_default();
+    let same_headers = names(d.get("header_params")) == names(old.get("header_params"));
+    let same_request = same_headers && method(d.get("method")) == method(old.get("method")) && (given_url.contains(REDACTED) || old_url.as_deref() == Some(given_url.as_str()));
     if given_url.contains(REDACTED) {
         match (&old_url, same_place) {
             (Some(o), true) => {

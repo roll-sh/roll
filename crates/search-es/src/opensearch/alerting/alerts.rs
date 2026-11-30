@@ -132,12 +132,16 @@ pub(crate) async fn active(cluster: &Cluster, monitor_id: &str) -> EsResult<Vec<
     }
 }
 
-/// How many alerts a monitor has in the active index.
+/// How many unacknowledged alerts a monitor has in the active index (what its cap counts: an
+/// acknowledged alert makes room).
 pub(crate) async fn count(cluster: &Cluster, monitor_id: &str) -> EsResult<usize> {
     if !cluster.state().metadata.indices.contains_key(ALERTS_INDEX) {
         return Ok(0);
     }
-    let body = obj! { "query" => obj! { "term" => obj! { "monitor_id" => monitor_id } } };
+    let body = obj! { "query" => obj! { "bool" => obj! {
+        "filter" => crate::arr![obj! { "term" => obj! { "monitor_id" => monitor_id } }],
+        "must_not" => crate::arr![obj! { "term" => obj! { "state" => "ACKNOWLEDGED" } }],
+    } } };
     let r = internal::call_system(cluster, "POST", &format!("/{ALERTS_INDEX}/_count?routing={}", enc(monitor_id)), Some(&body)).await?;
     Ok(r.get("count").and_then(Value::as_i64).unwrap_or(0).max(0) as usize)
 }

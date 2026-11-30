@@ -244,13 +244,13 @@ async fn a_creator_gone_mid_run_never_widens_it() {
     ok(&c, "PUT", "/_plugins/_security/api/roles/rk", r#"{"index_permissions":[{"index_patterns":["mine"],"allowed_actions":["read"]}]}"#).await;
     ok(&c, "PUT", "/_plugins/_security/api/rolesmapping/rk", r#"{"users":["k"]}"#).await;
     let owner = crate::xpack::internal::stored_user(&crate::xpack::security::opensearch::lookup_user(&c, "k").unwrap());
-    let body = crate::json::parse(br#"{"name":"m","schedule":{"period":{"interval":1,"unit":"MINUTES"}},"inputs":[{"search":{"indices":["mine"],"query":{"size":0}}},{"search":{"indices":["secret"],"query":{"query":{"match_all":{}}}}}],"triggers":[]}"#).unwrap().unwrap();
+    let body = crate::json::parse(br#"{"name":"m","schedule":{"period":{"interval":1,"unit":"MINUTES"}},"inputs":[{"search":{"indices":["secret"],"query":{"query":{"match_all":{}}}}}],"triggers":[]}"#).unwrap().unwrap();
     let monitor = parse_monitor(body.as_object().unwrap(), None, 0).unwrap();
     let run = run::new_run(&c, None, 1, monitor, owner.as_ref(), None, false, crate::time::now_millis());
     // The creator goes after the run started.
     ok(&c, "DELETE", "/_plugins/_security/api/internalusers/k", "").await;
     let (results, error) = run.searches().await;
-    assert_eq!(results.len(), 1, "only `mine` was readable");
+    assert!(results.is_empty(), "`secret` was never the creator's to read");
     assert!(error.as_deref().is_some_and(|e| e.contains("no permissions")), "{error:?}");
     assert!(!format!("{results:?}").contains("123-45-6789"));
 }
@@ -294,9 +294,31 @@ async fn doc_level_alerts_are_capped_and_retired_in_pages() {
     ok(&c, "PUT", "/logs/_doc/over?refresh=true", r#"{"level":"error"}"#).await;
     assert_eq!(run_at(&c, next_run_of(&c, &id)).await, 1);
     assert_eq!(alerts_of(&c, &id).await.len(), run::MAX_ACTIVE, "capped");
-    assert!(c.state().metadata.xpack.get(JOBS, &id).and_then(|j| j.get("last_error")).is_none());
+    let last_error = c.state().metadata.xpack.get(JOBS, &id).and_then(|j| j.get("last_error")).map(Value::to_es_string).unwrap_or_default();
+    assert!(last_error.contains("unacknowledged alerts"), "the monitor says it's capped: {last_error:?}");
+    // Acknowledged alerts make room: the document the capped run kept is alerted on next.
+    let ids: Vec<Value> = alerts_of(&c, &id).await.iter().filter_map(|a| a.get("id").cloned()).collect();
+    ok(&c, "POST", &format!("/_plugins/_alerting/monitors/{id}/_acknowledge/alerts"), &obj! { "alerts" => Value::Arr(ids) }.to_json()).await;
+    assert_eq!(run_at(&c, next_run_of(&c, &id)).await, 1);
+    assert_eq!(alerts_of(&c, &id).await.len(), run::MAX_ACTIVE + 1);
     ok(&c, "DELETE", &format!("/_plugins/_alerting/monitors/{id}"), "").await;
-    assert_eq!(states(&alerts_of(&c, &id).await), vec!["DELETED"; run::MAX_ACTIVE]);
+    assert_eq!(states(&alerts_of(&c, &id).await), vec!["DELETED"; run::MAX_ACTIVE + 1]);
+    // With two triggers the cap is the run's: one trigger over it means neither alerts, run
+    // after run (no repeated alerts or sends from the one that fit).
+    ok(&c, "PUT", "/two", "").await;
+    let two = r#"{"name":"d2","monitor_type":"doc_level_monitor","enabled":true,"schedule":{"period":{"interval":1,"unit":"MINUTES"}},
+        "inputs":[{"doc_level_input":{"indices":["two"],"queries":[{"id":"qa","name":"a","query":"level:warn","tags":[]},{"id":"qb","name":"b","query":"level:error","tags":[]}]}}],
+        "triggers":[{"document_level_trigger":{"id":"ta","name":"ta","severity":"1","condition":{"script":{"source":"query[id=qa]"}},"actions":[]}},
+                    {"document_level_trigger":{"id":"tb","name":"tb","severity":"1","condition":{"script":{"source":"query[id=qb]"}},"actions":[]}}]}"#;
+    let id2 = ok(&c, "POST", "/_plugins/_alerting/monitors", two).await.get("_id").map(Value::to_es_string).unwrap();
+    ok(&c, "PUT", "/two/_doc/w?refresh=true", r#"{"level":"warn"}"#).await;
+    for i in 0..run::MAX_ACTIVE {
+        ok(&c, "PUT", &format!("/two/_doc/e{i}?refresh=true"), r#"{"level":"error"}"#).await;
+    }
+    for _ in 0..2 {
+        assert_eq!(run_at(&c, next_run_of(&c, &id2)).await, 1);
+        assert_eq!(alerts_of(&c, &id2).await.len(), 0);
+    }
 }
 
 /// A redacted channel header is kept only while the request goes exactly where it went.
@@ -311,7 +333,31 @@ async fn a_redacted_header_stays_with_its_request() {
         let (s, v) = call(&c, "PUT", "/_plugins/_notifications/configs/c", &hook(to, method, redacted)).await;
         assert_eq!(s, 400, "{to} {method}: {}", v.to_json());
     }
+    // A header added beside the kept one could steer the request: refused, and `Host` never.
+    let added = hook(&url, "POST", redacted).replace(r#""Authorization""#, r#""X-HTTP-Method-Override":"DELETE","Authorization""#);
+    assert_eq!(call(&c, "PUT", "/_plugins/_notifications/configs/c", &added).await.0, 400);
+    let host = hook("https://hooks.example.com/victim", "POST", "x").replace(r#""Authorization""#, r#""Host""#);
+    assert_eq!(call(&c, "POST", "/_plugins/_notifications/configs", &host).await.0, 400);
     assert_eq!(call(&c, "PUT", "/_plugins/_notifications/configs/c", &hook(&url, "POST", redacted)).await.0, 200, "kept where it went");
+}
+
+/// A monitor takes one input (the plugin's rule) and at most `MAX_TRIGGERS` triggers, so a run's
+/// work and what it holds are bounded by the monitor, not by a count the creator sent.
+#[tokio::test]
+async fn monitor_inputs_and_triggers_are_capped() {
+    let c = cluster(false).await;
+    let input = r#"{"search":{"indices":["logs"],"query":{"size":0}}}"#;
+    let trigger = r#"{"query_level_trigger":{"name":"t","severity":"1","condition":{"script":{"source":"true"}},"actions":[]}}"#;
+    let monitor = |inputs: usize, triggers: usize| {
+        let i = vec![input; inputs].join(",");
+        let t = vec![trigger; triggers].join(",");
+        format!(r#"{{"name":"m","enabled":false,"schedule":{{"period":{{"interval":1,"unit":"MINUTES"}}}},"inputs":[{i}],"triggers":[{t}]}}"#)
+    };
+    let (s, v) = call(&c, "POST", "/_plugins/_alerting/monitors", &monitor(2, 1)).await;
+    assert_eq!(s, 400);
+    assert!(v.to_json().contains("Monitors can only have 1 search input."), "{}", v.to_json());
+    assert_eq!(call(&c, "POST", "/_plugins/_alerting/monitors", &monitor(1, MAX_TRIGGERS + 1)).await.0, 400);
+    assert_eq!(call(&c, "POST", "/_plugins/_alerting/monitors", &monitor(1, MAX_TRIGGERS)).await.0, 201);
 }
 
 /// A period past what a time can hold never comes (it never wraps into the past), and an

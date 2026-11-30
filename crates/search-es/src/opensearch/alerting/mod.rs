@@ -358,6 +358,9 @@ fn trigger(t: &Value) -> EsResult<Value> {
     Ok(obj! { kind.clone() => Value::Obj(m) })
 }
 
+/// The most triggers a monitor takes (roll's bound; OpenSearch 3.9 takes any number).
+pub(crate) const MAX_TRIGGERS: usize = 10;
+
 /// The keys `SearchSourceBuilder.toXContent` prints, in its order.
 const SOURCE_ORDER: [&str; 22] = [
     "from", "size", "timeout", "terminate_after", "query", "post_filter", "min_score", "version", "seq_no_primary_term", "explain", "_source", "stored_fields",
@@ -504,6 +507,14 @@ pub(crate) fn parse_monitor(body: &Map, previous: Option<&Map>, now: i64) -> EsR
         (true, Some(t)) if previous.and_then(|p| p.get("enabled")).and_then(Value::as_bool) == Some(true) => Value::from(t),
         (true, _) => Value::from(now),
     };
+    // `Monitor`'s own rule: one input. Triggers have no limit in the plugin; roll takes
+    // [`MAX_TRIGGERS`], so a run's work is bounded by its monitor's size.
+    if body.get("inputs").and_then(Value::as_array).is_some_and(|a| a.len() > 1) {
+        return Err(iae("Monitors can only have 1 search input."));
+    }
+    if body.get("triggers").and_then(Value::as_array).is_some_and(|a| a.len() > MAX_TRIGGERS) {
+        return Err(iae(format!("Monitors can only support up to {MAX_TRIGGERS} triggers.")));
+    }
     let inputs = body.get("inputs").and_then(Value::as_array).map(|a| a.iter().map(input).collect::<EsResult<Vec<_>>>()).transpose()?.unwrap_or_default();
     let triggers = body.get("triggers").and_then(Value::as_array).map(|a| a.iter().map(trigger).collect::<EsResult<Vec<_>>>()).transpose()?.unwrap_or_default();
     let mut m = Map::new();

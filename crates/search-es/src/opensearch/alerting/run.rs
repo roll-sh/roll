@@ -105,14 +105,18 @@ enum Planned {
     Send(Map),
 }
 
-/// One alert's planned actions (by action id), with the key its results go under and the
-/// model they render with.
-type Delivery = (String, Vec<(String, Planned)>, Value);
+/// One alert's planned actions (by action id), with the key its results go under and what its
+/// model adds to the trigger's (its alert): each send's model is built only while it sends, so a
+/// run holds the trigger's model once, not once per alert.
+type Delivery = (String, Vec<(String, Planned)>, Map);
 
 /// What a run gives back: the `_execute` answer, and a document-level monitor's new position.
 struct Outcome {
     answer: Value,
     context: Option<Value>,
+    /// A run that ran but couldn't do its work (a capped document-level run), recorded on the
+    /// monitor's job record as a scheduled run's failure.
+    problem: Option<String>,
 }
 
 impl Run<'_> {
@@ -265,16 +269,26 @@ impl Run<'_> {
     }
 
     /// Sends planned actions, [`SEND_AT_ONCE`] at a time: every alert's results in order, by key.
-    async fn deliver(&self, plans: Vec<Delivery>) -> Vec<(String, Map)> {
+    async fn deliver(&self, base: &Value, plans: Vec<Delivery>) -> Vec<(String, Map)> {
         let mut jobs = Vec::new();
-        for (key, plan, model) in &plans {
+        for (key, plan, extra) in &plans {
             for (aid, p) in plan {
                 if let Planned::Send(a) = p {
-                    jobs.push((key.clone(), aid.clone(), a.clone(), model.clone()));
+                    jobs.push((key.clone(), aid.clone(), a, extra));
                 }
             }
         }
-        let sent: Vec<((String, String), Value)> = futures::stream::iter(jobs).map(|(key, aid, a, model)| async move { ((key, aid), self.send(&a, &model).await) }).buffered(SEND_AT_ONCE).collect().await;
+        let sent: Vec<((String, String), Value)> = futures::stream::iter(jobs)
+            .map(|(key, aid, a, extra)| async move {
+                let mut model = base.clone();
+                if let Value::Obj(m) = &mut model {
+                    m.extend(extra.iter().map(|(k, v)| (k.clone(), v.clone())));
+                }
+                ((key, aid), self.send(a, &model).await)
+            })
+            .buffered(SEND_AT_ONCE)
+            .collect()
+            .await;
         let mut sent: std::collections::HashMap<(String, String), Value> = sent.into_iter().collect();
         plans
             .into_iter()
@@ -411,7 +425,7 @@ impl Run<'_> {
                     };
                     let plan = if triggered { self.plan(&t, &mut alert) } else { Vec::new() };
                     self.save(vec![(id.clone(), alert)]).await?;
-                    if let Some((_, r)) = self.deliver(vec![(id, plan, model)]).await.into_iter().next() {
+                    if let Some((_, r)) = self.deliver(&model, vec![(id, plan, Map::new())]).await.into_iter().next() {
                         action_results = r;
                     }
                 }
@@ -423,7 +437,7 @@ impl Run<'_> {
                 obj! { "name" => t.get("name").cloned().unwrap_or(Value::Null), "triggered" => triggered, "action_results" => Value::Obj(action_results), "ppl_query_results" => Value::Arr(vec![]), "error" => error.map(Value::from).unwrap_or(Value::Null) },
             );
         }
-        Ok(Outcome { answer: self.answer(input_results(results, input_error), out), context: None })
+        Ok(Outcome { answer: self.answer(input_results(results, input_error), out), context: None, problem: None })
     }
 
     fn answer(&self, inputs: Value, triggers: Map) -> Value {
@@ -516,18 +530,16 @@ impl Run<'_> {
                     continue;
                 }
                 let one = alerts::Stored { id: saves[idx].0.clone(), version: 1, alert: saves[idx].1.clone() };
-                let mut model = base.clone();
-                if let Value::Obj(m) = &mut model {
-                    m.insert("newAlerts".into(), Value::Arr(if new { vec![bucket_template(&one)] } else { vec![] }));
-                    m.insert("dedupedAlerts".into(), Value::Arr(if new { vec![] } else { vec![bucket_template(&one)] }));
-                    m.insert("completedAlerts".into(), Value::Arr(vec![]));
-                }
-                plans.push((hash, plan, model));
+                let mut extra = Map::new();
+                extra.insert("newAlerts".into(), Value::Arr(if new { vec![bucket_template(&one)] } else { vec![] }));
+                extra.insert("dedupedAlerts".into(), Value::Arr(if new { vec![] } else { vec![bucket_template(&one)] }));
+                extra.insert("completedAlerts".into(), Value::Arr(vec![]));
+                plans.push((hash, plan, extra));
             }
             self.save(saves).await?;
             self.complete(gone).await?;
             let mut action_results = Map::new();
-            for (hash, r) in self.deliver(plans).await {
+            for (hash, r) in self.deliver(&base, plans).await {
                 action_results.insert(hash, Value::Obj(r));
             }
             out.insert(tid, obj! { "name" => t.get("name").cloned().unwrap_or(Value::Null), "agg_result_buckets" => Value::Obj(agg_buckets), "action_results" => Value::Obj(action_results), "error" => error.map(Value::from).unwrap_or(Value::Null) });
@@ -543,7 +555,7 @@ impl Run<'_> {
                 *aggs = h;
             }
         }
-        Ok(Outcome { answer: self.answer(input_results(results, input_error), out), context: None })
+        Ok(Outcome { answer: self.answer(input_results(results, input_error), out), context: None, problem: None })
     }
 
     // --- document level ---------------------------------------------------------------------
@@ -614,14 +626,14 @@ impl Run<'_> {
         let results = vec![Value::Obj(by_query.into_iter().map(|(k, v)| (k, Value::Arr(v.into_iter().map(Value::from).collect()))).collect())];
         // Document-level alerts never complete: past the cap, a run makes none and keeps its
         // position, so nothing it read is skipped once there's room again.
-        let mut active = match &self.id {
+        let active = match &self.id {
             Some(id) if self.live && error.is_none() => alerts::count(self.cluster, id).await?,
             _ => 0,
         };
-        let mut capped = false;
-        let mut out = Map::new();
+        // Every trigger's documents first: the cap is decided once for the whole run, before any
+        // trigger saves or sends (one trigger over it means none alerts, and the position stays).
+        let mut picked: Vec<(Map, Vec<String>, Option<String>)> = Vec::new();
         for (_, t) in self.triggers() {
-            let tid = t.get("id").map(Value::to_es_string).unwrap_or_default();
             let source = t.get("condition").and_then(|c| c.get("script")).and_then(|s| s.get("source")).map(Value::to_es_string).unwrap_or_default();
             let mut terror = error.clone();
             let mut triggered = Vec::new();
@@ -638,17 +650,23 @@ impl Run<'_> {
                     Err(e) => terror = Some(e),
                 }
             }
+            picked.push((t, triggered, terror));
+        }
+        let new: usize = picked.iter().map(|(_, d, _)| d.len()).sum();
+        let cap = (active + new > MAX_ACTIVE).then(|| format!("the monitor keeps {MAX_ACTIVE} unacknowledged alerts already: no new ones until some are acknowledged or the monitor is put again"));
+        let mut out = Map::new();
+        for (t, triggered, mut terror) in picked {
+            let tid = t.get("id").map(Value::to_es_string).unwrap_or_default();
             let mut saves: Vec<(String, Map)> = Vec::new();
-            if active + triggered.len() > MAX_ACTIVE {
-                capped = true;
-                terror = Some(format!("the monitor keeps {MAX_ACTIVE} alerts already: no new ones until some are removed"));
-            } else {
-                active += triggered.len();
-                for doc in &triggered {
-                    let mut n = self.new_alert(&t, "ACTIVE", None);
-                    n.finding_ids = vec![Value::from(random_uuid())];
-                    n.related_doc_ids = vec![Value::from(doc.clone())];
-                    saves.push((random_uuid(), alerts::new_alert(n)));
+            match &cap {
+                Some(c) => terror = terror.or_else(|| Some(c.clone())),
+                None => {
+                    for doc in &triggered {
+                        let mut n = self.new_alert(&t, "ACTIVE", None);
+                        n.finding_ids = vec![Value::from(random_uuid())];
+                        n.related_doc_ids = vec![Value::from(doc.clone())];
+                        saves.push((random_uuid(), alerts::new_alert(n)));
+                    }
                 }
             }
             let base = self.ctx(&t, &results, None, Map::new());
@@ -659,15 +677,13 @@ impl Run<'_> {
                     continue;
                 }
                 let one = alerts::Stored { id: alert_id.clone(), version: 1, alert: alert.clone() };
-                let mut model = base.clone();
-                if let Value::Obj(m) = &mut model {
-                    m.insert("alerts".into(), crate::arr![one.template()]);
-                }
-                plans.push((alert_id.clone(), plan, model));
+                let mut extra = Map::new();
+                extra.insert("alerts".into(), crate::arr![one.template()]);
+                plans.push((alert_id.clone(), plan, extra));
             }
             self.save(saves).await?;
             let mut action_results = Map::new();
-            for (alert_id, r) in self.deliver(plans).await {
+            for (alert_id, r) in self.deliver(&base, plans).await {
                 action_results.insert(alert_id, Value::Obj(r));
             }
             out.insert(
@@ -675,9 +691,10 @@ impl Run<'_> {
                 obj! { "name" => t.get("name").cloned().unwrap_or(Value::Null), "triggeredDocs" => Value::Arr(triggered.into_iter().map(Value::from).collect()), "action_results" => Value::Obj(action_results), "error" => terror.map(Value::from).unwrap_or(Value::Null) },
             );
         }
+        let capped = cap.is_some();
         // The position moves only after every alert of the window is saved.
         let context = (error.is_none() && !capped && self.live && self.id.is_some()).then(|| context_of(&windows, self.now));
-        Ok(Outcome { answer: self.answer(input_results(results, error), out), context })
+        Ok(Outcome { answer: self.answer(input_results(results, error), out), context, problem: cap })
     }
 }
 
@@ -1065,7 +1082,7 @@ pub(crate) async fn scheduled(cluster: &Cluster, id: &str, now: i64) {
     let (owner, denied) = owner_of(cluster, &stored);
     let refused = denied.clone();
     match run_monitor(cluster, Some(id.to_string()), stored.version, stored.monitor, owner, denied, true, now).await {
-        Ok(out) => super::finished(cluster, id, refused, out.context, now).await,
+        Ok(out) => super::finished(cluster, id, refused.or(out.problem), out.context, now).await,
         Err(e) => super::finished(cluster, id, Some(str_of(&e)), None, now).await,
     }
 }

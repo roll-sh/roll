@@ -94,7 +94,13 @@ pub fn normalize(v: &Value, previous: Option<&Value>) -> EsResult<Map> {
         }
     }
     out.insert("params".into(), Value::Obj(params));
-    out.insert("headers".into(), r.get("headers").cloned().unwrap_or_else(Value::object));
+    let headers = r.get("headers").cloned().unwrap_or_else(Value::object);
+    // The host is the template's: a `Host` header would name another site on the same address,
+    // where the template's secrets would go.
+    if headers.as_object().is_some_and(|h| h.keys().any(|k| k.trim().eq_ignore_ascii_case("host"))) {
+        return Err(parse_err("could not parse http request template. the [Host] header can't be set: [host] names the host"));
+    }
+    out.insert("headers".into(), headers);
     if let Some(a) = r.get("auth") {
         let user = a.pointer(&["basic", "username"]).map(Value::to_es_string);
         let pass = a.pointer(&["basic", "password"]).map(Value::to_es_string);
@@ -142,8 +148,8 @@ pub fn normalize(v: &Value, previous: Option<&Value>) -> EsResult<Map> {
 
 /// Whether stored template `p` goes where `out` does: the same scheme, port and host (the host
 /// compared as a URL would have it: lower case, punycode, no trailing dot, so the same place
-/// spelled another way, `url` or `host`, is the same), the same method, and the same path and
-/// params (each given back redacted or unchanged). A kept secret never follows the request to
+/// spelled another way, `url` or `host`, is the same), the same method, the same path and params
+/// (each given back redacted or unchanged), and exactly the stored header names. A kept secret never follows the request to
 /// another endpoint of the same host.
 fn same_place(p: &Value, out: &Map) -> bool {
     let host = |h: Option<&Value>| h.map(|h| canonical_host(&h.to_es_string()));
@@ -151,12 +157,15 @@ fn same_place(p: &Value, out: &Map) -> bool {
     let params = |v: Option<&Value>| v.and_then(Value::as_object).cloned().unwrap_or_default();
     let (given_params, stored_params) = (params(out.get("params")), params(p.get("params")));
     let params_kept = given_params.len() == stored_params.len() && given_params.iter().all(|(k, v)| stored_params.contains_key(k) && kept(Some(v), stored_params.get(k)));
+    let names = |v: Option<&Value>| v.and_then(Value::as_object).map(|m| m.keys().cloned().collect::<std::collections::BTreeSet<_>>()).unwrap_or_default();
+    let headers_kept = names(out.get("headers")) == names(p.get("headers"));
     p.get("scheme") == out.get("scheme")
         && p.get("port") == out.get("port")
         && host(p.get("host")) == host(out.get("host"))
         && p.get("method") == out.get("method")
         && kept(out.get("path"), p.get("path"))
         && params_kept
+        && headers_kept
 }
 
 /// A host as a URL has it: lower case, international names in punycode, no trailing dot.
@@ -644,6 +653,13 @@ mod tests {
         assert_eq!(kept.get("auth").and_then(|a| a.pointer(&["basic", "password"])), Some(&Value::from("s")));
         // A redacted password doesn't follow the request to another host, port or scheme, nor
         // to another path, params or method on the same host.
+        // Nor with a header added beside it, and a template never sets `Host`.
+        let mut added = again("http://h.example/p?a=b");
+        if let Value::Obj(m) = &mut added {
+            m.insert("headers".into(), obj! { "X-HTTP-Method-Override" => "DELETE" });
+        }
+        assert_eq!(normalize(&added, Some(&Value::Obj(t.clone()))).unwrap_err().reason(), "found redacted password in field [password]");
+        assert!(normalize(&obj! { "url" => "http://h.example/p", "headers" => obj! { "host" => "attacker.example" } }, None).unwrap_err().reason().contains("[Host]"));
         for moved in ["http://attacker.example/p?a=b", "http://h.example:8080/p?a=b", "https://h.example/p?a=b", "http://h.example/q", "http://h.example/p?a=c"] {
             assert_eq!(normalize(&again(moved), Some(&Value::Obj(t.clone()))).unwrap_err().reason(), "found redacted password in field [password]", "{moved}");
         }
