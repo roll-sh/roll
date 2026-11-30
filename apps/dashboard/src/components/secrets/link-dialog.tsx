@@ -7,6 +7,7 @@ import { Dialog } from "../agents/ui/dialog";
 import { Segmented } from "../agents/ui/toggle-group";
 import { KIND_ICON } from "../workspace/kind";
 import { useSecrets } from "./secrets-page";
+import { enterSubmits } from "@/components/ui";
 import { ErrorNote, field, sized, ghost, primary, useLoad } from "./ui";
 import { Connecting } from "@/components/ui";
 
@@ -233,8 +234,10 @@ function Form({ env, path, taken, onWrite, onClose }: { env: Environment; path: 
   // Fields of one credential sit together; the rest one by one.
   const groups = target ? groupFields(target.fields) : [];
 
+  const canLink = !(!chosen.length || !!badKey || !!dupKey || !ttlOk || !namesOk || !rotateOk || !principalsOk || !clusterOk || !githubOk || !accountOk || !k8sTtlOk || busy);
   return (
-    <div className="grid gap-3 sm:grid-cols-[200px_minmax(0,1fr)]">
+    // Enter in a field links, as the button does once it's enabled.
+    <div className="grid gap-3 sm:grid-cols-[200px_minmax(0,1fr)]" onKeyDown={enterSubmits(canLink, () => void submit())}>
       <div className="flex flex-col gap-0.5 sm:max-h-[420px] sm:overflow-y-auto">
         {targets.data.map((t) => {
           const id = `${t.kind}:${t.ref}`;
@@ -383,7 +386,7 @@ function Form({ env, path, taken, onWrite, onClose }: { env: Environment; path: 
         <button className={ghost} onClick={onClose}>
           Cancel
         </button>
-        <button className={primary} disabled={!chosen.length || !!badKey || !!dupKey || !ttlOk || !namesOk || !rotateOk || !principalsOk || !clusterOk || !githubOk || !accountOk || !k8sTtlOk || busy} onClick={submit}>
+        <button className={primary} disabled={!canLink} onClick={submit}>
           {busy ? "Linking…" : `Link ${chosen.length || ""}`.trim()}
         </button>
       </div>
