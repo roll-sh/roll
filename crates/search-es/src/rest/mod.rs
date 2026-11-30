@@ -926,7 +926,8 @@ pub async fn handle_shared_admitted(cluster: &std::sync::Arc<Cluster>, req: EsRe
 
 /// APIs whose handlers read a body even though the spec doesn't declare one.
 fn body_ignorable(api: Api) -> bool {
-    matches!(api, Api::IndicesGet | Api::Info | Api::Ping)
+    // `_cat/count` takes a query in its body (`RestCountAction`).
+    matches!(api, Api::IndicesGet | Api::Info | Api::Ping | Api::CatCount)
 }
 
 fn warning_headers(warnings: &[String], dialect: Dialect) -> Vec<(String, String)> {

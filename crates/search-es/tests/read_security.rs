@@ -346,9 +346,28 @@ async fn request_runtime_fields_never_widen_read_security() {
         ("the role", call(&c, "GET", "/_cat/count/pub-a?format=json", "", Some("pub")).await, "1"),
         ("the per-index route", call_scoped(&c, "GET", "/_cat/count/pub-a?format=json", "", "pub-a").await, "1"),
         ("a role query", call(&c, "GET", "/_cat/count/shared?format=json", "", Some("dls")).await, "1"),
+        // A query's count, by `q` or in a body, stays inside what the caller reads: b's
+        // document counts for a reader by name, never through the alias or under the role query.
+        ("a reader by name, q", call(&c, "GET", "/_cat/count/shared?format=json&q=note:b-only", "", None).await, "1"),
+        ("a reader by name, a body", call(&c, "GET", "/_cat/count/shared?format=json", r#"{"query":{"term":{"note":"b-only"}}}"#, None).await, "1"),
+        ("the role, q for b", call(&c, "GET", "/_cat/count/pub-a?format=json&q=note:b-only", "", Some("pub")).await, "0"),
+        ("the role, q for a", call(&c, "GET", "/_cat/count/pub-a?format=json&q=note:a-only", "", Some("pub")).await, "1"),
+        ("the per-index route, a body for b", call_scoped(&c, "GET", "/_cat/count/pub-a?format=json", r#"{"query":{"term":{"note":"b-only"}}}"#, "pub-a").await, "0"),
+        ("a role query, q for b", call(&c, "GET", "/_cat/count/shared?format=json&q=note:b-only", "", Some("dls")).await, "0"),
     ];
     for (who, (s, v), count) in counts {
         assert!(s == 200 && v.as_array().and_then(|rows| rows.first()).and_then(|row| row.get("count")).map(Value::to_es_string).as_deref() == Some(count), "{who}: {s} {}", v.to_json());
+    }
+    // And it takes what Elasticsearch's takes: `q` isn't read beside a body, a body holds a
+    // query and nothing else, and `df` needs `q`.
+    let refused = [
+        ("/_cat/count/shared?q=note:b-only", r#"{"query":{"match_all":{}}}"#, "unrecognized parameter: [q]"),
+        ("/_cat/count/shared", r#"{"nope":1}"#, "request does not support [nope]"),
+        ("/_cat/count/shared?df=note", "", "contains parameters [df] but missing query string parameter 'q'."),
+    ];
+    for (uri, body, reason) in refused {
+        let (s, v) = call(&c, "GET", uri, body, None).await;
+        assert!(s == 400 && v.to_json().contains(reason), "GET {uri} {body}: {s} {}", v.to_json());
     }
     // Field level security hides fields from the reader, never from its own restriction: a
     // restriction that reads a field the reader may not see holds in searches as in gets (a
