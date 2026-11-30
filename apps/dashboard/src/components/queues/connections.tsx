@@ -4,6 +4,7 @@ import { type Connection, formatBytes, formatDuration, qapi } from "@/lib/queues
 import { useAction, usePoll } from "./hooks";
 import { QueuesShell } from "./shell";
 import { Badge, Busy, dangerIconBtn, Empty, EmptyLoading, ErrorNote, ICON, input, num, Panel, td, th } from "./ui";
+import { pressable } from "@/components/ui";
 
 export function Connections() {
   const conns = usePoll("connections", qapi.connections);
@@ -71,7 +72,7 @@ export function Connections() {
                 {rows.map((c) => (
                   <tr
                     key={c.id}
-                    onClick={() => setFocus((f) => (f === c.id ? null : c.id))}
+                    {...pressable(() => setFocus((f) => (f === c.id ? null : c.id)))}
                     className={`cursor-pointer transition ${focus === c.id ? "bg-panel-2" : "hover:bg-panel-2/60"}`}
                   >
                     <td className={`${td} max-w-0 w-full`}>

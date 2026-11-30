@@ -2,7 +2,7 @@ import { HorizonMark } from "@roll/brand";
 import { Check, CircleHelp, ExternalLink, Pin, PinOff, Rocket, RotateCcw, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { appsApi, FUNCTION_ROUTES, runFunctions, deploymentUrl, followChanges, followLog, formatMs, isPending, readProvenance, shortSha, stepDurations, TRIGGER_LABEL, type BuildStep, type Deployment, type DeployStatus, type DeployCommits, type Environment, type Explanation, type LogLine, type Provenance as BuildProvenance, type ProvenanceEnvelope, type ScanSummary, type Vulnerability } from "@/lib/apps-api";
-import { btn, Connecting, CopyButton, panel, useCopy } from "../ui";
+import { btn, Connecting, CopyButton, panel, pressable, useCopy } from "../ui";
 import { PlanDetails } from "./new-service";
 import { usePageVisible } from "./live";
 import { clock, DeployBadge, LogView, since, SureButton, type Runner } from "./shared";
@@ -173,7 +173,7 @@ export function Deployments({
               <li key={d.id}>
                 {/* The whole row opens it for a pointer; its message is the button keyboards and screen
                     readers use (a row holding buttons can't itself be one). */}
-                <div onClick={() => setOpen(d.id)} className={`group flex cursor-pointer items-start gap-3 px-4 py-3 transition-colors focus-within:bg-fg/[0.04] ${selected ? "bg-fg/[0.05]" : "hover:bg-fg/[0.03]"}`}>
+                <div {...pressable(() => setOpen(d.id))} className={`group flex cursor-pointer items-start gap-3 px-4 py-3 transition-colors focus-within:bg-fg/[0.04] ${selected ? "bg-fg/[0.05]" : "hover:bg-fg/[0.03]"}`}>
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                       <DeployBadge status={d.status} />

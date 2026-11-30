@@ -363,7 +363,7 @@ impl Secrets {
             }
             c.execute(
                 "INSERT INTO transit_keys (id, project_id, name, versions, min_decrypt_version, created_at, created_by) VALUES (?, ?, ?, ?, 1, ?, ?)",
-                params![id, project, name, serde_json::to_string(&[&first]).expect("JSON"), now, caller.principal],
+                params![id, project, name, serde_json::to_string(&[&first]).expect("JSON"), now, caller.did()],
             )?;
             let what = if first.imported { "brought" } else { "made" };
             audit::record(c, self.keys()?, project, caller, "transit.add", None, None, &[], &format!("{what} encryption key {name}{}", vault_note(first.vault)), now)
@@ -613,7 +613,7 @@ impl Secrets {
                 }
                 c.execute(
                     "INSERT INTO transit_keys (id, project_id, name, versions, min_decrypt_version, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    params![id, project, k.name, serde_json::to_string(&stored).expect("JSON"), k.min_decrypt_version, now, caller.principal],
+                    params![id, project, k.name, serde_json::to_string(&stored).expect("JSON"), k.min_decrypt_version, now, caller.did()],
                 )?;
                 Ok(true)
             })?;

@@ -3405,6 +3405,9 @@ async fn a_password_lets_visitors_in() {
     }
     assert_eq!(send("POST", "/__roll/password", None, Some("password=correct+horse".into()), "198.51.100.7").await.0, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(send("POST", "/__roll/password", None, Some("password=correct+horse".into()), "203.0.113.5").await.0, StatusCode::SEE_OTHER, "another client isn't held");
+    // The same password put again (Terraform and the dashboard send `access` whole): the session stays.
+    assert_eq!(call(&w.api, "PUT", &base, Some(json!({"access": {"password": "correct horse"}}))).await.0, StatusCode::OK);
+    assert_eq!(send("GET", "/docs", Some(session.clone()), None, "203.0.113.5").await.0, StatusCode::OK, "the same password ends no session");
     // A new password: the old session ends.
     call(&w.api, "PUT", &base, Some(json!({"access": {"password": "battery staple"}}))).await;
     assert_eq!(send("GET", "/docs", Some(session), None, "203.0.113.5").await.0, StatusCode::UNAUTHORIZED);

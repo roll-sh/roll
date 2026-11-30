@@ -1930,7 +1930,7 @@ export const appsApi = {
 
   /** Every service (a project's, or all of them), read a page at a time: no one answer holds
    *  them all. The next page starts where roll says (`X-Roll-Next-After`), never where this
-   *  one's rows end: a member sees only their projects' services, dropped after the page is cut. */
+   *  one's rows end (a scoped token's pages hold only the services it reads). */
   services: async (project?: string) => {
     const all: Service[] = [];
     for (let after: string | undefined; ; ) {

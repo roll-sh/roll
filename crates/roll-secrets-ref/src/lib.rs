@@ -5,8 +5,8 @@
 //! secrets. The name rules it holds references to (`is_slug`, `is_key`, `is_segment`) are roll
 //! secrets' own (`roll_secrets::names` uses them).
 //!
-//! [`dotenv_value`] and [`parse_dotenv`] are here for the same reason: roll-cli writes and reads
-//! `.env` files exactly as rolld does.
+//! [`dotenv_value`], [`parse_dotenv`] and [`dotenv_names`] are here for the same reason: roll-cli
+//! writes and reads `.env` files exactly as rolld does.
 
 /// An environment slug's longest.
 pub const SLUG_MAX: usize = 32;
@@ -188,7 +188,7 @@ pub fn parse_dotenv(text: &str) -> Vec<Result<DotenvEntry, DotenvError>> {
     while i < lines.len() {
         let line = i + 1;
         // Only the start: a quoted value may end its first line with spaces.
-        let t = lines[i].trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+        let t = indented(lines[i]);
         i += 1;
         if t.trim_end().is_empty() {
             comment.clear();
@@ -198,7 +198,7 @@ pub fn parse_dotenv(text: &str) -> Vec<Result<DotenvEntry, DotenvError>> {
             comment = c.trim().to_string();
             continue;
         }
-        let t = t.strip_prefix("export ").map(str::trim_start).unwrap_or(t);
+        let t = unexported(t);
         let read = match t.split_once('=') {
             None => Err("expected KEY=value"),
             Some((key, _)) if !is_key(key.trim()) => Err("a key is a letter or _ then letters, digits and _, at most 256 characters"),
@@ -218,6 +218,40 @@ pub fn parse_dotenv(text: &str) -> Vec<Result<DotenvEntry, DotenvError>> {
         out.push(read.map_err(|why| DotenvError { line, why }));
     }
     out
+}
+
+/// The keys a `.env` file names, in its order, for a reader that wants no value (a template's
+/// keys, an example file's): [`parse_dotenv`]'s lines, so a quoted value's inner lines are never
+/// keys. A line [`parse_dotenv`] refuses for its value still names its key, and with `bare` so
+/// does a line that is only `KEY` (`export KEY`, `KEY # why`), as templates write one. A key named
+/// twice is there twice.
+pub fn dotenv_names(text: &str, bare: bool) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    parse_dotenv(text)
+        .into_iter()
+        .filter_map(|read| match read {
+            Ok(entry) => Some(entry.key),
+            Err(e) => {
+                let t = unexported(indented(lines[e.line - 1]));
+                let key = match t.split_once('=') {
+                    Some((key, _)) => key,
+                    None if bare => t.split(" #").next().unwrap_or_default(),
+                    None => return None,
+                };
+                is_key(key.trim()).then(|| key.trim().to_string())
+            }
+        })
+        .collect()
+}
+
+/// A line from its first character: not its indent, nor a byte-order mark.
+fn indented(line: &str) -> &str {
+    line.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}')
+}
+
+/// A line without the `export ` it may start with.
+fn unexported(t: &str) -> &str {
+    t.strip_prefix("export ").map(str::trim_start).unwrap_or(t)
 }
 
 /// A quoted value, from just after its opening quote `q` to its closing one, going on over as many
@@ -290,6 +324,11 @@ mod tests {
                 bad(6, "the single quote isn't closed")
             ]
         );
+        // Names only: a value's inner lines aren't keys, a refused value's key still is, and a bare
+        // `KEY` when asked.
+        let names = "\u{feff}# A=1\nPEM='one\nINNER=2\n'\nexport B=\"x\" y\n  BARE # why\nexport ALSO\ntwo words\n1BAD=x\nPEM=\n";
+        assert_eq!(dotenv_names(names, true), ["PEM", "B", "BARE", "ALSO", "PEM"]);
+        assert_eq!(dotenv_names(names, false), ["PEM", "B", "PEM"]);
     }
 
     #[test]

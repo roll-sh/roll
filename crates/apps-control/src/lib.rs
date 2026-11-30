@@ -112,6 +112,8 @@ use std::time::{Duration, Instant};
 
 /// A page of `GET /v1/apps/services` holds at most this many.
 pub const MAX_SERVICES_PAGE: usize = 500;
+/// How many rows a grant's page reads at a time while it looks for the ones the grant may read.
+const SERVICES_SCAN: usize = 500;
 /// How long a deleted service is kept, stopped, for a restore (Railway's 48 hours).
 pub const DELETED_KEPT_MS: i64 = 48 * 3600 * 1000;
 use store::{EnvRow, ServiceRow, Store};
@@ -1264,12 +1266,47 @@ impl Apps {
 
     /// `GET /v1/apps/services?limit=&after=`: a page of [`Apps::services`] in the same order,
     /// at most `limit` (1–500) after the service `after`, and the `after` of the page that
-    /// follows (none: this is the last). The gate may drop rows from a page afterwards (a token
-    /// that reaches only some services), so a client pages by that id, never by counting rows.
-    pub async fn services_page(self: &Arc<Self>, project: Option<String>, after: Option<String>, limit: usize) -> Result<(Vec<Service>, Option<String>)> {
+    /// follows (none: this is the last).
+    ///
+    /// A `grant` (a scoped token's request) pages over the services it may read and nothing else:
+    /// each row is asked of it as rolld's gate asks a list's items (read on the service, in its
+    /// project), before the page is cut. So the cursor is always a service the grant reads, a
+    /// page says nothing of the rows between, and views are built only for what's answered. The
+    /// gate still filters the answer after.
+    pub async fn services_page(self: &Arc<Self>, project: Option<String>, after: Option<String>, limit: usize, grant: Option<&roll_auth::Grant>) -> Result<(Vec<Service>, Option<String>)> {
         let limit = limit.clamp(1, MAX_SERVICES_PAGE);
         // One more than asked: whether anything follows, without a count.
-        let mut rows = self.db(move |s| s.services_page(project.as_deref(), after.as_deref(), limit + 1)).await?;
+        let mut rows = match grant.cloned() {
+            None => self.db(move |s| s.services_page(project.as_deref(), after.as_deref(), limit + 1)).await?,
+            Some(g) => {
+                self.db(move |s| {
+                    let reads = |r: &ServiceRow| {
+                        let on = roll_auth::scope::Resource { product: "apps".into(), id: Some(r.id.clone()), project: Some(r.project.clone()), ..Default::default() };
+                        g.allows(&on, roll_auth::scope::Action::Read) == roll_auth::scope::Outcome::Allow
+                    };
+                    // A cursor it can't read is one it was never given: as a service that isn't
+                    // there, so `after` doesn't tell which ids exist.
+                    if let Some(a) = after.as_deref()
+                        && !s.service_any(a).is_ok_and(|(r, _)| reads(&r))
+                    {
+                        return Err(Error::BadRequest(format!("after names no service ({a}): start from the first page")));
+                    }
+                    let (mut kept, mut after) = (Vec::new(), after);
+                    loop {
+                        let batch = s.services_page(project.as_deref(), after.as_deref(), SERVICES_SCAN)?;
+                        let end = batch.len() < SERVICES_SCAN;
+                        if let Some(last) = batch.last() {
+                            after = Some(last.id.clone());
+                        }
+                        kept.extend(batch.into_iter().filter(|r| reads(r)));
+                        if end || kept.len() > limit {
+                            return Ok(kept);
+                        }
+                    }
+                })
+                .await?
+            }
+        };
         let more = rows.len() > limit;
         rows.truncate(limit);
         let next = more.then(|| rows.last().map(|r| r.id.clone())).flatten();
@@ -2723,7 +2760,7 @@ impl Apps {
                 // A password visitors type (Vercel's password protection): its argon2id hash only.
                 let password = match a.get("password") {
                     None | Some(Value::Null) => None,
-                    Some(Value::String(p)) if (8..=200).contains(&p.chars().count()) => Some(crate::password::hash(p).await.map_err(Error::Internal)?),
+                    Some(Value::String(p)) if (8..=200).contains(&p.chars().count()) => Some(p.as_str()),
                     Some(_) => return Err(Error::BadRequest("access.password is 8–200 characters".into())),
                 };
                 // People a provider vouches for, roll's or not.
@@ -2772,10 +2809,19 @@ impl Apps {
                 if !webhooks.is_empty() && !env.starts_with("pv-") {
                     return Err(Error::BadRequest("access.webhooks is a preview's (a pv- environment roll previews makes)".into()));
                 }
-                // A new way in keeps the paths whose preflights pass (`preflight`, set on its own).
                 let (sid, e) = (service.to_string(), env.to_string());
-                let preflight = self.db(move |s| s.access(&sid, &e)).await.ok().flatten().map(|a| a.preflight).unwrap_or_default();
-                Some(Some(Access { token_hash: token.map(crate::public::token_hash), bypass_hash: bypass, signed_in, password_hash: password, sso, preflight, callers, webhooks }))
+                let stored = self.db(move |s| s.access(&sid, &e)).await.ok().flatten();
+                // The password it has already, sent again (a client that sends its whole `access`
+                // with every PUT: Terraform, the dashboard's form), keeps its hash: visitors'
+                // sessions are signed over it, and only a new password ends them.
+                let password_hash = match (password, stored.as_ref().and_then(|a| a.password_hash.as_deref())) {
+                    (None, _) => None,
+                    (Some(p), Some(h)) if crate::password::verify(p, h).await => Some(h.to_string()),
+                    (Some(p), _) => Some(crate::password::hash(p).await.map_err(Error::Internal)?),
+                };
+                // A new way in keeps the paths whose preflights pass (`preflight`, set on its own).
+                let preflight = stored.map(|a| a.preflight).unwrap_or_default();
+                Some(Some(Access { token_hash: token.map(crate::public::token_hash), bypass_hash: bypass, signed_in, password_hash, sso, preflight, callers, webhooks }))
             }
             Some(_) => return Err(Error::BadRequest("access is {token?, signed_in?, password?, sso?, callers?, bypass_sha256?} or null".into())),
         };

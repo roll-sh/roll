@@ -313,7 +313,7 @@ async fn links_resolve_to_working_credentials_and_follow_rotations_in_every_prod
         return;
     }
     // Postgres (the branch's live URL, a managed role of its own): both connect; a rotated-out
-    // role can't once it's revoked.
+    // role can't once it's revoked, and what it made stays without becoming the superuser's.
     let pg = r.post("/v1/projects", json!({ "name": "shopdb" })).await;
     let pid = pg["id"].as_str().unwrap();
     p.link("postgres", pid, &[("DATABASE_URL", "url", "live"), ("APP_DATABASE_URL", "role_url", "managed")]).await;
@@ -324,11 +324,31 @@ async fn links_resolve_to_working_credentials_and_follow_rotations_in_every_prod
     assert!(pg_connects(&url, Duration::from_secs(90)).await, "the branch's URL connects");
     let old = p.value("APP_DATABASE_URL").await;
     assert!(pg_connects(&old, Duration::from_secs(30)).await, "the role's URL connects");
+    pg_rows(&old, "CREATE TABLE made (id int); CREATE FUNCTION run(q text) RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN EXECUTE q; END $$").await.unwrap();
     p.rotate("APP_DATABASE_URL").await;
     let new = p.value("APP_DATABASE_URL").await;
     assert_ne!(new, old);
     p.revoke_retired().await;
     assert!(pg_connects(&new, Duration::from_secs(30)).await && !pg_connects(&old, Duration::ZERO).await, "the new role connects and the dropped one doesn't");
+    // The dropped role's table and `SECURITY DEFINER` function are the database's owner role's,
+    // so the function (anyone may call it) runs as no superuser.
+    let owners = "SELECT r.rolname, r.rolsuper FROM pg_roles r WHERE r.oid IN ((SELECT relowner FROM pg_class WHERE relname = 'made'), (SELECT proowner FROM pg_proc WHERE proname = 'run'))";
+    assert_eq!(pg_rows(&url, owners).await.unwrap(), [["roll_owner", "f"]]);
+    assert!(pg_rows(&new, "SELECT run('COPY (SELECT 1) TO PROGRAM ''true''')").await.is_err(), "a program ran through the dropped role's function");
+}
+
+/// The rows `sql` returns over `url`, as text.
+async fn pg_rows(url: &str, sql: &str) -> Result<Vec<Vec<String>>, tokio_postgres::Error> {
+    let (client, conn) = tokio_postgres::connect(url, tokio_postgres::NoTls).await?;
+    tokio::spawn(conn);
+    let rows = client.simple_query(sql).await?;
+    Ok(rows
+        .iter()
+        .filter_map(|m| match m {
+            tokio_postgres::SimpleQueryMessage::Row(r) => Some((0..r.len()).map(|i| r.get(i).unwrap_or_default().to_string()).collect()),
+            _ => None,
+        })
+        .collect())
 }
 
 /// A data copy's own role, on real computes (roll apps' `data copy`, end to end: the tools in a
