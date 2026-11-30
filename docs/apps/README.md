@@ -4940,11 +4940,23 @@ dropped (it scales on its requests); the reaper starts instances at once and
 stops one (the newest, given the drain to finish its work) only after fewer were wanted for
 `scale_down_after`. rolld reads the lag from its own API (`GET /v1/streams/{s}/groups/{g}`, the
 operator's token), which on a fleet forwards to the stream's owner, the only node whose numbers
-are right (checked against a live rolld: 30 records, a group committed at 5, lag 25). Queues
-follow once a queue is a workspace resource (its project is what keeps it a tenant's). Settings
+are right (checked against a live rolld: 30 records, a group committed at 5, lag 25). Settings
 picks the stream from the project's own, with the group and messages per instance (`roll apps
 set --scale <stream>:<group>[:<per instance>]`), and the environment shows the backlog last read
 and the instances it wants (`Environment.scaling`).
+**A queue's depth** (KEDA's RabbitMQ scaler, inside the platform): `run.scale: { vhost, queue,
+per_instance }` runs one instance per `per_instance` messages the queue holds, ready and
+unacknowledged (a message a worker is still on counts: it isn't done), with everything above
+the same: read every ten seconds on the service's owner, scale to zero and back, a deploy that
+starts at what it wants, `scale.out`/`scale.in` "its backlog", one at a time in. The vhost is a
+`queue` resource on the service's own project, and the project must stand for it
+(`Workspace::trusts`: the operator's project, or one whose owner roll can tell it's theirs, as
+roll secrets' queue links ask): another tenant's queue is never read, and roll-access wants read
+on the vhost to set it. rolld reads `GET /v1/queues/vhosts/{v}/queues/{q}`'s `messages` from its
+own API; on a fleet a queue another node runs is counted from its owner's stats. Settings'
+"Or follow a queue" picks the vhost from the project's own, with the queue's name (`roll apps
+set --scale-queue <vhost>:<queue>[:<per instance>]`). `api.rs::a_worker_follows_its_queues_depth`,
+rolld's `a_queues_depth_is_read_from_roll_queues`.
 
 
 A deployment that crash-loops soon after it went live can undo itself (`run.rollback_on_crash`,

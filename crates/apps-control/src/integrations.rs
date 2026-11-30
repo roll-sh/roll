@@ -740,6 +740,11 @@ pub trait Resources: Send + Sync {
     async fn backlog(&self, _stream: &str, _group: &str) -> anyhow::Result<u64> {
         anyhow::bail!("roll streams isn't on this node")
     }
+    /// How many messages `queue` in `vhost` holds (ready and unacknowledged, as KEDA's RabbitMQ
+    /// scaler counts a queue's length): what a worker with `run.scale`'s queue follows.
+    async fn depth(&self, _vhost: &str, _queue: &str) -> anyhow::Result<u64> {
+        anyhow::bail!("roll queues isn't on this node")
+    }
     /// The next records of `topic` for `group`'s `consumer` (a server-managed group, offsets
     /// committed by [`Resources::commit`] only), waiting up to `wait_ms` for one: what
     /// `run.push` delivers. Each partition's records in order.

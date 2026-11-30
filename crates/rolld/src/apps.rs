@@ -588,6 +588,22 @@ impl Resources for RollResources {
         Ok(v["lag"].as_i64().unwrap_or(0).max(0) as u64)
     }
 
+    /// A queue's messages, ready and unacknowledged, as roll queues' `GET
+    /// /v1/queues/vhosts/{v}/queues/{q}` counts them, asked of rolld's own API (a queue another
+    /// node runs is counted from its owner's stats).
+    async fn depth(&self, vhost: &str, queue: &str) -> anyhow::Result<u64> {
+        let (base, token, http) = &self.api;
+        let enc = |s: &str| urlencoding::encode(s).into_owned();
+        let mut req = http.get(format!("{base}/v1/queues/vhosts/{}/queues/{}", enc(vhost), enc(queue)));
+        if let Some(t) = token {
+            req = req.bearer_auth(t);
+        }
+        let resp = req.send().await?;
+        anyhow::ensure!(resp.status().is_success(), "the queue answered {}", resp.status());
+        let v: serde_json::Value = resp.json().await?;
+        v["messages"].as_u64().ok_or_else(|| anyhow::anyhow!("the queue answered no message count"))
+    }
+
     /// A server-managed group's next records (`GET …/topics/{t}/records?group=`, committed only
     /// by `commit`), keys, values and headers as base64 so bytes come back as they were.
     async fn read_group(&self, stream: &str, topic: &str, group: &str, consumer: &str, wait_ms: u64, limit: usize) -> anyhow::Result<Vec<apps_control::integrations::StreamRecord>> {
@@ -1408,6 +1424,29 @@ mod tests {
         assert!(url.starts_with("amqp://roll-") && url.ends_with("@127.0.0.1:5672/orders") && !url.contains("admin"), "{url}");
         r.unlink(LinkKind::Queue, "orders", &m.kept).await.unwrap();
         assert_eq!(*seen.lock().unwrap(), ["user true", r#"permissions orders ".*""#, "deleted true"]);
+    }
+
+    /// A worker following a queue reads its depth from roll queues' own route: the messages it
+    /// holds; a queue that isn't there is an error, never a depth of 0.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_queues_depth_is_read_from_roll_queues() {
+        use apps_control::integrations::Resources;
+        let broker = mq_core::Broker::start(mq_core::BrokerConfig::default(), mq_core::meta::MemMeta::new(), mq_core::log::MemStore::new()).await.unwrap();
+        let control = mq_control::QueuesControl::with_config(broker, Default::default(), mq_control::ControlConfig::default()).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, mq_control::api::router(control)).await.unwrap() });
+        let http = reqwest::Client::new();
+        let post = |path: &str, body: serde_json::Value| http.post(format!("{base}{path}")).json(&body).send();
+        assert!(post("/v1/queues/vhosts", serde_json::json!({ "name": "orders" })).await.unwrap().status().is_success());
+        assert!(post("/v1/queues/vhosts/orders/queues", serde_json::json!({ "name": "jobs" })).await.unwrap().status().is_success());
+        for i in 0..3 {
+            let st = post("/v1/queues/vhosts/orders/publish", serde_json::json!({ "routing_key": "jobs", "body": format!("job {i}") })).await.unwrap().status();
+            assert!(st.is_success(), "{st}");
+        }
+        let r = RollResources { postgres: None, redis: None, api: (base.clone(), None, http.clone()), products: crate::secrets::Api::default(), branches: None, search_guard: None };
+        assert_eq!(r.depth("orders", "jobs").await.unwrap(), 3);
+        assert!(r.depth("orders", "nope").await.is_err(), "no such queue");
     }
 
     /// A roll tasks tenant's link gets an API key of its own (never the tenant's first), its URL

@@ -122,6 +122,8 @@ interface Form {
   blockOn: "" | "critical" | "high" | "medium" | "low";
   scaleStream: string;
   scaleGroup: string;
+  scaleVhost: string;
+  scaleQueue: string;
   scaleMetric: string;
   scalePer: string;
   /** The first of `run.push` (the rest are kept as they are). */
@@ -244,6 +246,8 @@ export function formOf(s: Service): Form {
     blockOn: s.run.block_on ?? "",
     scaleStream: s.run.scale?.stream ?? "",
     scaleGroup: s.run.scale?.group ?? "",
+    scaleVhost: s.run.scale?.vhost ?? "",
+    scaleQueue: s.run.scale?.queue ?? "",
     scaleMetric: s.run.scale?.metric ?? "",
     scalePer: str(s.run.scale?.per_instance),
     pushStream: s.run.push?.[0]?.stream ?? "",
@@ -384,9 +388,15 @@ export function patchOf(s: Service, f: Form): ServicePatch {
     run.restart = f.restart === "always" ? null : f.restart;
     run.restart_tries = f.restart === "on_failure" ? num(f.restartTries) : null;
   }
-  if (f.scaleStream !== before.scaleStream || f.scaleGroup !== before.scaleGroup || f.scalePer !== before.scalePer || f.scaleMetric !== before.scaleMetric) {
+  if (f.scaleStream !== before.scaleStream || f.scaleGroup !== before.scaleGroup || f.scaleVhost !== before.scaleVhost || f.scaleQueue !== before.scaleQueue || f.scalePer !== before.scalePer || f.scaleMetric !== before.scaleMetric) {
     const per = f.scalePer.trim() ? { per_instance: Number(f.scalePer) } : {};
-    run.scale = f.scaleMetric.trim() ? { metric: f.scaleMetric.trim(), ...per } : f.scaleStream && f.scaleGroup.trim() ? { stream: f.scaleStream, group: f.scaleGroup.trim(), ...per } : null;
+    run.scale = f.scaleStream && f.scaleGroup.trim()
+      ? { stream: f.scaleStream, group: f.scaleGroup.trim(), ...per }
+      : f.scaleVhost && f.scaleQueue.trim()
+        ? { vhost: f.scaleVhost, queue: f.scaleQueue.trim(), ...per }
+        : f.scaleMetric.trim()
+          ? { metric: f.scaleMetric.trim(), ...per }
+          : null;
   }
   if (f.pushStream !== before.pushStream || f.pushTopic !== before.pushTopic || f.pushGroup !== before.pushGroup || f.pushPath !== before.pushPath || f.pushDead !== before.pushDead || f.pushAuth !== before.pushAuth) {
     const [first, ...rest] = s.run.push ?? [];
@@ -552,9 +562,12 @@ export function SettingsTab({
   const web = form.type === "web";
   // A worker can follow a stream of its own project.
   const ws = useWorkspace();
-  const streams = (ws.projects.find((p) => p.id === service.project)?.resources ?? [])
-    .filter((r) => r.kind === "stream")
-    .map((r) => ({ ref: r.ref, name: ws.inventory.get(resourceKey(r))?.name ?? r.ref }));
+  const ofKind = (kind: string) =>
+    (ws.projects.find((p) => p.id === service.project)?.resources ?? [])
+      .filter((r) => r.kind === kind)
+      .map((r) => ({ ref: r.ref, name: ws.inventory.get(resourceKey(r))?.name ?? r.ref }));
+  const streams = ofKind("stream");
+  const queues = ofKind("queue");
 
   const sections: [string, string][] = [
     ["service", "Service"],
@@ -905,16 +918,32 @@ export function SettingsTab({
                       ))}
                     </select>
                   </Field>
-                  {!form.scaleStream && (
+                  {!form.scaleStream && (queues.length > 0 || form.scaleVhost) && (
+                    <Field label="Or follow a queue" hint="instances follow the messages it holds">
+                      <select value={form.scaleVhost} onChange={(e) => set("scaleVhost", e.target.value)} className={`${input} w-full`}>
+                        <option value="">No</option>
+                        {queues.map((q) => (
+                          <option key={q.ref} value={q.ref}>
+                            {q.name}
+                          </option>
+                        ))}
+                      </select>
+                    </Field>
+                  )}
+                  {!form.scaleStream && !form.scaleVhost && (
                     <Field label="Or follow its own gauge" hint="a metric it reports (Prometheus or OpenTelemetry): a queue's depth, jobs in flight">
                       {t("scaleMetric", "queue_depth")}
                     </Field>
                   )}
-                  {(form.scaleStream || form.scaleMetric.trim()) && (
+                  {(form.scaleStream || form.scaleVhost || form.scaleMetric.trim()) && (
                     <>
                       {form.scaleStream && <Field label="Consumer group">{t("scaleGroup", "billing")}</Field>}
-                      <Field label={form.scaleStream ? "Messages per instance" : "Per instance"} hint={form.scaleStream ? "behind, before another starts" : "of the gauge, before another starts"}>
-                        {t("scalePer", form.scaleStream ? "1000" : "10")}
+                      {!form.scaleStream && form.scaleVhost && <Field label="Queue">{t("scaleQueue", "jobs")}</Field>}
+                      <Field
+                        label={form.scaleStream || form.scaleVhost ? "Messages per instance" : "Per instance"}
+                        hint={form.scaleStream ? "behind, before another starts" : form.scaleVhost ? "queued, before another starts" : "of the gauge, before another starts"}
+                      >
+                        {t("scalePer", form.scaleStream || form.scaleVhost ? "1000" : "10")}
                       </Field>
                     </>
                   )}
