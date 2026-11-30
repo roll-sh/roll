@@ -1,0 +1,385 @@
+/**
+ * A note's session replay, played back (docs/previews.md, "Feedback on the preview page"): what
+ * `roll-previews/src/recorder.js` kept of its reviewer's page, rebuilt node by node in a document
+ * where nothing runs.
+ *
+ * The recording is a page's own words (a fork's preview's too), whatever the recorder and roll's
+ * server left out of it: this trusts neither. Nodes are made one by one through the DOM (never
+ * parsed from markup), everything active is left out again here, and a URL stays only when it is
+ * the preview's own origin's, so nothing is asked of any other host. The document they go in is
+ * the player's (`shell`): a sandboxed frame without scripts, under a policy that allows none.
+ */
+
+export interface RecordedNode {
+  i: number;
+  /** Its parent's id (0: the document). */
+  p: number;
+  /** The sibling it goes before (none: last). */
+  b?: number;
+  /** An element's tag, */
+  n?: string;
+  a?: Record<string, string>;
+  /** or a text node's text. */
+  x?: string;
+  /** An SVG element. */
+  s?: number;
+}
+
+export type RecordedEvent =
+  | { k: "snap"; t: number; w: number; h: number; x: number; y: number; nodes: RecordedNode[] }
+  | { k: "mut"; t: number; rm?: number[]; add?: RecordedNode[]; attr?: [number, string, string | null][]; text?: [number, string][] }
+  | { k: "scroll"; t: number; id: number; x: number; y: number }
+  | { k: "move" | "click"; t: number; x: number; y: number }
+  | { k: "size"; t: number; w: number; h: number };
+
+export interface Recording {
+  v: 1;
+  /** The page's path when the note was left. */
+  path: string;
+  /** The note's moment, on the events' clock (ms). */
+  at: number;
+  events: RecordedEvent[];
+}
+
+/** `GET …/notes/{note}/recording`. */
+export interface NoteRecording {
+  note: string;
+  /** Where the page was served from (roll's word, never the recording's): the one origin the
+   * player loads anything from. */
+  origin: string;
+  /** A fork's preview's, or a guest's: words from outside the team. */
+  outside?: boolean;
+  recording: Recording;
+}
+
+/** How far back a replay goes from its note (ms): the recorder keeps about this much. */
+export const PAST_MS = 60_000;
+
+const SVG = "http://www.w3.org/2000/svg";
+
+/** Never made: what runs, what redirects or re-bases the document, what animates an attribute. */
+const DROPPED = new Set(["script", "noscript", "base", "meta", "applet", "frame", "frameset", "portal", "fencedframe", "param", "animate", "set", "animatemotion", "animatetransform", "discard"]);
+/** Made as an empty box of their size: what would load a document or play something. */
+const REPLACED = new Set(["iframe", "object", "embed", "video", "audio", "canvas"]);
+/** Never set (with every `on…`): what runs, submits, navigates, or changes how something loads. */
+const BLOCKED = new Set(["srcdoc", "formaction", "action", "ping", "background", "manifest", "http-equiv", "autofocus", "autoplay", "nonce", "integrity", "target", "download", "sandbox", "allow", "is", "contenteditable", "accesskey", "crossorigin", "loading", "referrerpolicy"]);
+/** Attributes whose value is a URL. */
+const URLS = new Set(["href", "src", "poster", "data", "xlink:href", "cite", "codebase", "longdesc", "usemap"]);
+
+/** A plain origin (`https://host[:port]`): it goes in the frame's policy as it is. */
+export function originOk(origin: string): boolean {
+  return /^https?:\/\/[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:\d{1,5})?$/i.test(origin);
+}
+
+/** The frame's policy: no script, nothing loaded but images, styles and fonts from the
+ * preview's own origin (so the viewer's address reaches no other host), no form sent. */
+export function policy(origin: string): string {
+  const own = originOk(origin) ? origin : "";
+  const list = (...more: string[]) => [own, ...more].filter(Boolean).join(" ") || "'none'";
+  return `default-src 'none'; script-src 'none'; img-src ${list("data:")}; style-src ${list("'unsafe-inline'")}; font-src ${list("data:")}; base-uri ${list()}; form-action 'none'`;
+}
+
+/** The player's empty document (the frame's `srcdoc`): its policy first, then nothing. */
+export function shell(origin: string): string {
+  return `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="${policy(origin)}"><meta name="referrer" content="no-referrer"></head><body></body></html>`;
+}
+
+/** Whether `doc` is the player's own document (its policy in place): nothing is built in any other. */
+export function isShell(doc: Document, origin: string): boolean {
+  return doc.head?.querySelector('meta[http-equiv="Content-Security-Policy"]')?.getAttribute("content") === policy(origin);
+}
+
+/** `value` is a URL that runs something, however it's spaced or cased. */
+function runs(value: string): boolean {
+  // eslint-disable-next-line no-control-regex
+  return /^(javascript:|vbscript:|data:text\/html)/i.test(value.replace(/[\u0000- ]/g, ""));
+}
+
+/**
+ * The recorded page at one moment: built from the recording's snapshot into `doc`, then moved
+ * through its events by `seek`.
+ */
+export class Stage {
+  /** The viewport, the pointer and the last click as they are at the moment shown. */
+  width = 0;
+  height = 0;
+  pointer: { x: number; y: number } | null = null;
+  click: { x: number; y: number; t: number } | null = null;
+  /** The first moment shown and the note's, on the recording's clock. */
+  readonly start: number;
+  readonly end: number;
+
+  private readonly events: RecordedEvent[];
+  private readonly origin: string;
+  private readonly base: string | null;
+  private readonly nodes = new Map<number, Node>();
+  private readonly ids = new WeakMap<Node, number>();
+  /** The tag each element was recorded as (a replaced one is a box). */
+  private readonly tags = new WeakMap<Element, string>();
+  private readonly boxes = new WeakMap<Element, [number, number]>();
+  private scrolls: [Element, number, number][] = [];
+  /** The recorded `<html>`'s id, once the frame's own element stands for it. */
+  private root = 0;
+  /** The player's own `<base>`: made once and kept through every rebuild (taking one out counts
+   * as setting the base again, which the frame's policy reports). */
+  private baseEl: Element | null = null;
+  /** How many events are applied, and the moment they bring the stage to. */
+  private applied = 0;
+  private now = -1;
+
+  constructor(
+    private readonly doc: Document,
+    recording: Recording,
+    origin: string,
+  ) {
+    this.origin = originOk(origin) ? origin : "";
+    const path = "/" + String(recording.path ?? "").split(/[?#]/)[0].replace(/^\/+/, "");
+    this.base = this.origin ? this.origin + path : null;
+    const events = Array.isArray(recording.events) ? recording.events.filter((e) => e && typeof e === "object" && Number.isFinite(e.t)) : [];
+    const first = events.findIndex((e) => e.k === "snap");
+    this.events = first < 0 ? [] : events.slice(first);
+    const from = this.events[0]?.t ?? 0;
+    this.end = Math.max(from, Number.isFinite(recording.at) ? recording.at : (this.events.at(-1)?.t ?? 0));
+    this.start = Math.max(from, this.end - PAST_MS);
+  }
+
+  /** Nothing to show: the recording holds no snapshot. */
+  get empty(): boolean {
+    return this.events.length === 0;
+  }
+
+  /** Show the page as it was at `t` (the recording's clock): on from where it is, or from the
+   * snapshot again when `t` is earlier. */
+  seek(t: number): void {
+    const to = Math.min(Math.max(t, this.start), this.end);
+    if (to < this.now) this.applied = 0;
+    while (this.applied < this.events.length && this.events[this.applied].t <= to) this.apply(this.events[this.applied++]);
+    this.now = to;
+    // A click shows only for a moment after it.
+    if (this.click && (this.click.t > to || to - this.click.t > 600)) this.click = null;
+  }
+
+  private apply(e: RecordedEvent): void {
+    switch (e.k) {
+      case "snap":
+        this.build(e);
+        break;
+      case "mut":
+        for (const id of e.rm ?? []) this.drop(this.nodes.get(id));
+        for (const n of e.add ?? []) this.add(n);
+        for (const [id, name, value] of e.attr ?? []) {
+          const el = this.nodes.get(id);
+          if (el instanceof this.view.Element && typeof name === "string") this.attr(el, this.tags.get(el) ?? "", name, typeof value === "string" ? value : null);
+        }
+        for (const [id, value] of e.text ?? []) {
+          const node = this.nodes.get(id);
+          if (node?.nodeType === 3 && typeof value === "string") (node as Text).data = value;
+        }
+        this.settle();
+        break;
+      case "scroll": {
+        const el = e.id === 0 ? (this.doc.scrollingElement ?? this.doc.documentElement) : this.nodes.get(e.id);
+        if (el instanceof this.view.Element) this.scrollTo(el, e.x, e.y);
+        break;
+      }
+      case "size":
+        this.width = clamp(e.w, 200, 4000);
+        this.height = clamp(e.h, 200, 4000);
+        break;
+      case "click":
+        this.click = { x: e.x, y: e.y, t: e.t };
+        this.pointer = { x: e.x, y: e.y };
+        break;
+      case "move":
+        this.pointer = { x: e.x, y: e.y };
+        break;
+    }
+  }
+
+  /** The frame's own globals: its nodes aren't the dashboard's `Element`s. */
+  private get view(): typeof globalThis {
+    return (this.doc.defaultView ?? window) as unknown as typeof globalThis;
+  }
+
+  private build(snap: Extract<RecordedEvent, { k: "snap" }>): void {
+    const root = this.doc.documentElement;
+    for (const c of [...root.childNodes]) if (c !== this.baseEl) root.removeChild(c);
+    for (const a of [...root.attributes]) root.removeAttribute(a.name);
+    this.nodes.clear();
+    this.root = 0;
+    this.scrolls = [];
+    this.pointer = this.click = null;
+    this.width = clamp(snap.w, 200, 4000);
+    this.height = clamp(snap.h, 200, 4000);
+    for (const n of Array.isArray(snap.nodes) ? snap.nodes : []) this.add(n);
+    // The player's own: where the page's relative URLs point (its own origin, which the policy
+    // allows; the document's first `<base>`, wherever it sits), and how a box that holds nothing
+    // looks.
+    if (this.base && !this.baseEl) {
+      this.baseEl = this.doc.createElement("base");
+      this.baseEl.setAttribute("href", this.base);
+      root.insertBefore(this.baseEl, root.firstChild);
+    }
+    const head = this.doc.head ?? root.appendChild(this.doc.createElement("head"));
+    const style = this.doc.createElement("style");
+    style.textContent = "[data-roll-gone]{background:rgba(127,127,127,.16);outline:1px solid rgba(127,127,127,.3);outline-offset:-1px}[data-roll-gone]:not(img){display:inline-block}";
+    head.insertBefore(style, head.firstChild);
+    this.settle();
+    this.scrollTo(this.doc.scrollingElement ?? root, snap.x, snap.y);
+  }
+
+  private add(n: RecordedNode): void {
+    if (!n || typeof n !== "object" || !Number.isInteger(n.i) || n.i <= 0) return;
+    this.drop(this.nodes.get(n.i));
+    if (n.p === 0) {
+      // The document's own element: the recorded one's attributes on the frame's.
+      if (typeof n.n !== "string" || n.n.toLowerCase() !== "html" || this.root) return;
+      const root = this.doc.documentElement;
+      for (const [k, v] of Object.entries(n.a ?? {})) if (typeof v === "string") this.attr(root, "html", k, v);
+      this.root = n.i;
+      this.nodes.set(n.i, root);
+      this.ids.set(root, n.i);
+      this.tags.set(root, "html");
+      return;
+    }
+    const parent = this.nodes.get(n.p);
+    if (!(parent instanceof this.view.Element)) return;
+    const made = typeof n.n === "string" ? this.element(n, n.n) : typeof n.x === "string" ? this.doc.createTextNode(n.x) : null;
+    if (!made) return;
+    const before = n.b ? this.nodes.get(n.b) : undefined;
+    parent.insertBefore(made, before && before.parentNode === parent ? before : null);
+    this.nodes.set(n.i, made);
+    this.ids.set(made, n.i);
+  }
+
+  /** The element a node is played as, or none for what's never made. */
+  private element(n: RecordedNode, name: string): Element | null {
+    const tag = name.toLowerCase();
+    // An SVG element's name keeps its case (`linearGradient`); what it's checked by doesn't.
+    if (!/^[a-z][a-z0-9-]{0,63}$/.test(tag) || DROPPED.has(tag)) return null;
+    const attrs = Object.entries(n.a ?? {}).filter((kv): kv is [string, string] => typeof kv[1] === "string");
+    if (tag === "link") {
+      // A stylesheet from the preview's own origin, and no other link (preloads, icons, manifests).
+      const rel = attrs.find(([k]) => k.toLowerCase() === "rel")?.[1] ?? "";
+      const href = attrs.find(([k]) => k.toLowerCase() === "href")?.[1] ?? "";
+      if (!/(^|\s)stylesheet(\s|$)/i.test(rel) || this.url(href, tag) === null) return null;
+    }
+    const gone = REPLACED.has(tag);
+    const el = gone ? this.doc.createElement("div") : n.s === 1 ? this.doc.createElementNS(SVG, name) : this.doc.createElement(tag);
+    this.tags.set(el, tag);
+    if (gone) el.setAttribute("data-roll-gone", tag);
+    for (const [k, v] of attrs) this.attr(el, tag, k, v);
+    if (tag === "img") el.addEventListener("error", () => this.hold(el), { once: true });
+    if (el.hasAttribute("data-roll-gone")) this.hold(el);
+    return el;
+  }
+
+  /** Set (or with `null` remove) one attribute, if it's one a replay may carry. */
+  private attr(el: Element, tag: string, name: string, value: string | null): void {
+    const k = name.toLowerCase();
+    if (!/^[a-z_:][a-z0-9_.:-]{0,63}$/i.test(name) || k.startsWith("on") || BLOCKED.has(k)) return;
+    if (tag === "textarea" && k === "value") {
+      el.textContent = value ?? "";
+      return;
+    }
+    if (value === null) {
+      el.removeAttribute(name);
+      return;
+    }
+    let v = value;
+    if (URLS.has(k) || runs(value)) {
+      const url = runs(value) ? null : this.url(value, tag);
+      if (url === null) {
+        el.removeAttribute(name);
+        // A link stays a link to look at; a picture that can't be asked for keeps its box.
+        if ((tag === "a" || tag === "area") && k === "href") el.setAttribute("href", "#");
+        if (tag === "img" && k === "src") this.hold(el);
+        return;
+      }
+      v = url;
+    } else if (k === "srcset" || k === "imagesrcset") {
+      v = value
+        .split(",")
+        .map((c) => c.trim().split(/\s+/))
+        .map(([u, ...size]) => [u ? this.url(u, "img") : null, ...size])
+        .filter((c): c is string[] => c[0] !== null)
+        .map((c) => c.join(" "))
+        .join(", ");
+      if (!v) {
+        el.removeAttribute(name);
+        return;
+      }
+    } else if (k === "data-roll-box") {
+      const [w, h] = value.split("x").map(Number);
+      if (w > 0 && h > 0 && w <= 10_000 && h <= 10_000) this.boxes.set(el, [w, h]);
+      return;
+    } else if (k === "data-roll-scroll") {
+      const [x, y] = value.split(",").map(Number);
+      if (Number.isFinite(x) && Number.isFinite(y)) this.scrolls.push([el, x, y]);
+      return;
+    } else if (k === "data-roll-gone") return;
+    try {
+      el.setAttribute(name, v);
+    } catch {
+      // A name the DOM refuses.
+    }
+  }
+
+  /** `value` as a URL the frame may ask for: one on the preview's own origin, a small picture
+   * carried in the page itself, or a place in the document. Anything else is none. */
+  private url(value: string, tag: string): string | null {
+    const v = value.trim();
+    if (v.startsWith("#")) return v;
+    if (!this.base) return null;
+    let u: URL;
+    try {
+      u = new URL(v, this.base);
+    } catch {
+      return null;
+    }
+    if ((u.protocol === "http:" || u.protocol === "https:") && u.origin === this.origin) return u.href;
+    if (u.protocol === "data:" && (tag === "img" || tag === "image" || tag === "source") && /^data:image\/(png|jpeg|gif|webp|avif|svg\+xml)[;,]/i.test(v)) return v;
+    return null;
+  }
+
+  /** A box for what the frame can't show (a picture it may not ask for, a frame, a canvas): the
+   * size it had on the page. */
+  private hold(el: Element): void {
+    el.setAttribute("data-roll-gone", this.tags.get(el) ?? "");
+    const box = this.boxes.get(el);
+    const style = (el as HTMLElement).style;
+    if (box && style) {
+      style.setProperty("width", `${box[0]}px`);
+      style.setProperty("height", `${box[1]}px`);
+    }
+  }
+
+  /** After nodes went in: boxes sized, and what was scrolled put where it was. */
+  private settle(): void {
+    for (const el of this.doc.querySelectorAll("[data-roll-gone]")) this.hold(el);
+    for (const [el, x, y] of this.scrolls) this.scrollTo(el, x, y);
+    this.scrolls = [];
+  }
+
+  private scrollTo(el: Element, x: number, y: number): void {
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    el.scrollLeft = x;
+    el.scrollTop = y;
+  }
+
+  /** Take a node out, and forget it and everything under it. */
+  private drop(node: Node | undefined): void {
+    if (!node || node === this.doc.documentElement) return;
+    const forget = (n: Node) => {
+      const id = this.ids.get(n);
+      if (id !== undefined && this.nodes.get(id) === n) this.nodes.delete(id);
+      for (let c = n.firstChild; c; c = c.nextSibling) forget(c);
+    };
+    forget(node);
+    node.parentNode?.removeChild(node);
+  }
+}
+
+function clamp(n: number, low: number, high: number): number {
+  return Number.isFinite(n) ? Math.min(Math.max(Math.round(n), low), high) : low;
+}

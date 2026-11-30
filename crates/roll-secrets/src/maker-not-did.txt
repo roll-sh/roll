@@ -1,8 +1,10 @@
 # Maker columns written from a caller's `principal` (access.rs,
 # `no_maker_column_is_written_from_a_callers_principal`), reviewed: each is shown or audited,
 # never checked again, so an admin's session recorded as `operator` gives nothing later.
-# `file.rs: table.column: why`.
+# `file.rs: table.column: why`. `secrets.owner` is a line that reads a principal where it says
+# `personal` or `owner`: a personal value's owner is `Caller::owner` (a person), never a principal.
 folder_policy.rs: folder_policies.created_by: shown on the policy, never checked
 transit.rs: transit_keys.created_by: shown on the key, never checked
 public_certs.rs: public_cert_revocations.asked_by: shown on the revocation, never checked
 cutoff.rs: freezes.created_by: named in the unfreeze audit row, never checked
+deleted.rs: secrets.owner: the workspace project's owner (a personal namespace's person), not a value's

@@ -498,6 +498,11 @@ impl Control {
                     if !(16..=200).contains(&secret.len()) {
                         return Err(invalid("a webhook's [secret] is 16 to 200 characters (your receiver checks signatures with it)"));
                     }
+                    // Only roll secrets' parser decides what a reference is. A reference isn't read
+                    // here: deliveries would be signed with the guessable text `roll://…`.
+                    if !matches!(roll_secrets::Reference::parse(&secret), Ok(None)) {
+                        return Err(invalid("a webhook's [secret] is the secret itself: a roll:// reference isn't read here"));
+                    }
                     targets.push(Target::Webhook { url, secret: self.store.seal_secret(&sealed_kind(&rule_id, i), &secret) });
                 }
                 "slack" | "discord" => {

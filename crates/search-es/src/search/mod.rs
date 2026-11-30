@@ -544,26 +544,36 @@ pub fn alias_reach(
     (filters, routing)
 }
 
+/// How a refusal names an alias bound ([`crate::xpack::security::dls`]'s alias rule).
+pub(crate) const THROUGH_ALIAS: &str = "through a filtered alias unless the caller may read its index by name";
+
 /// The documents of `index` `req`'s reader may read ([`SearchRequest::security`], the caller's
 /// current rights): document level security filters what the principal reads, as an alias
-/// filter does, but kept apart, since the request's runtime fields don't apply to it.
+/// filter does, but kept apart, since the request's runtime fields don't apply to it. The
+/// filters of the aliases a reader reaches the index only through are part of it
+/// ([`crate::xpack::security::dls`]'s alias rule): the request's runtime fields can't shadow
+/// what they read either.
 pub(crate) fn reader_documents(cluster: &Cluster, req: &SearchRequest, index: &str) -> EsResult<Option<crate::query::Query>> {
+    use crate::xpack::security::dls::READ;
     let security = match &req.security {
-        Some(sec) => sec.documents(cluster, crate::xpack::security::dls::READ, index)?,
+        Some(sec) => sec.documents(cluster, READ, index)?,
         None => None,
     };
-    // `DlsFlsRequestValidator`: suggesters read the terms of every document, and a profile
-    // shows the restriction's query, so neither runs where documents are restricted.
-    if security.is_some() {
-        let mut errors = Vec::new();
+    // Suggesters read the terms of every document, and a profile shows the restriction's query
+    // and the terms a multi-term query (a `prefix`, a `fuzzy`) rewrote into, whoever's
+    // documents hold them: neither runs where documents are hidden from the reader. Under a
+    // role query as Elasticsearch 9.5.5 refuses them (a 400 `security_exception`, the suggest
+    // first); under an alias bound the same way.
+    if let (Some(_), Some(sec)) = (&security, &req.security) {
+        let why = match sec.role_queries(READ, index) {
+            true => "if document level security is enabled",
+            false => THROUGH_ALIAS,
+        };
         if req.source.suggest.is_some() {
-            errors.push("Suggest isn't supported if document level security is enabled".to_string());
+            return Err(EsError::security(400, format!("Suggest isn't supported {why}")));
         }
         if req.source.profile {
-            errors.push("A search request cannot be profiled if document level security is enabled".to_string());
-        }
-        if !errors.is_empty() {
-            return Err(EsError::action_request_validation(&errors));
+            return Err(EsError::security(400, format!("A search request cannot be profiled {why}")));
         }
     }
     Ok(security)
@@ -1981,7 +1991,8 @@ fn cacheable(req: &SearchRequest, t: &Target) -> bool {
     // writes the cache: its answers depend on what it may read, here and in every index its
     // queries look documents up in, which the key can't hold (Elasticsearch disables the cache
     // in similar cases, e.g. templated role queries).
-    if t.security.as_ref().is_some_and(|s| s.restricts_anything()) {
+    // Nor one a filtered alias bounds here: the bound is the reader's, not the key's.
+    if t.security.as_ref().is_some_and(|s| s.restricts_anything()) || t.filter.security.is_some() {
         return false;
     }
     let text = format!("{src:?}");
@@ -4772,14 +4783,16 @@ pub fn explain(ctx: &Ctx) -> EsResult<Reply> {
     shard.before_search(IndexEngine::refresh_interval(&idx))?;
     let searcher = shard.searcher();
     let security = crate::xpack::security::dls::ReadSecurity::of(ctx);
+    // The restrictions of the explain it was authorized as ([`crate::xpack::security::dls`]).
+    let restricted_as = crate::xpack::security::read_restricted_as(ctx);
     let filter = query::DocFilter {
         alias: None,
         security: match &security {
-            Some(s) => s.documents(ctx.cluster, crate::xpack::security::dls::READ, &idx.name)?,
+            Some(s) => s.documents(ctx.cluster, restricted_as, &idx.name)?,
             None => None,
         },
     };
-    let fls = security.as_ref().and_then(|s| s.fields(crate::xpack::security::dls::READ, &idx.name));
+    let fls = security.as_ref().and_then(|s| s.fields(restricted_as, &idx.name));
     let t = Target::local(idx.clone(), engine.clone(), shard.clone(), filter, 1.0, Some(searcher.clone()), security);
     // The reader's fields only: those its field level security hides are unmapped.
     let table = t.table();
@@ -4961,10 +4974,23 @@ pub(crate) fn lookup_source(ctx: &QueryCtx, action: &str, requested: Option<&str
 /// applies), on that searcher: the copy a request checks is the copy it reads. No request's
 /// runtime fields apply (one may be running on this thread: a `percolate` lookup's). A role
 /// query reads no other document ([`query::Reader::Unset`]), as Elasticsearch's can't.
+/// A reader's document filter `q`, built for a read by id (`None`: it names a runtime-only
+/// field, [`QueryCtx::for_security`]). The reader reads nothing of the index then, so the
+/// document is not found whether or not it exists: an error only for the ids that do exist
+/// would tell which those are. Any other failure to build stays an error.
+fn id_filter(qctx: &QueryCtx, q: &crate::query::Query) -> EsResult<Option<QueryRef>> {
+    let own = qctx.for_security()?;
+    match own.to_filter(q) {
+        Ok(f) => Ok(Some(f)),
+        Err(_) if own.runtime_only.borrow().is_some() => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 fn doc_allowed(cluster: &Cluster, st: &ClusterState, idx: &Arc<IndexMeta>, table: &Arc<crate::engine::fields::FieldTable>, searcher: &Searcher, doc: u32, filter: Option<&crate::query::Query>) -> EsResult<bool> {
     let Some(q) = filter else { return Ok(true) };
     let qctx = QueryCtx::new(cluster, st, idx, table, searcher, crate::time::now_millis(), query::Reader::Unset);
-    let query = qctx.for_security()?.to_filter(q)?;
+    let Some(query) = id_filter(&qctx, q)? else { return Ok(false) };
     Ok(searcher.explain(&query, doc).map_err(crate::engine::convert::index_error)?.is_match())
 }
 
@@ -4981,7 +5007,7 @@ pub fn matches_doc(cluster: &Cluster, st: &ClusterState, idx: &Arc<IndexMeta>, e
     let table = engine.table();
     // A role query reads no other document ([`query::Reader::Unset`]).
     let qctx = QueryCtx::new(cluster, st, idx, &table, &searcher, crate::time::now_millis(), crate::search::query::Reader::Unset);
-    let query = qctx.for_security()?.to_filter(q)?;
+    let Some(query) = id_filter(&qctx, q)? else { return Ok(false) };
     Ok(searcher.explain(&query, doc).map_err(crate::engine::convert::index_error)?.is_match())
 }
 

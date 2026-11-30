@@ -379,9 +379,9 @@ async fn roll_run_injects_an_environments_secrets_and_refuses_unresolved_referen
 
     // A template's keys checked against the environment, by name only.
     let tpl = dir.path().join(".env.example");
-    std::fs::write(&tpl, "# what the app reads\nHOST=\nexport PORT=5432\nNEW_FLAG\n").unwrap();
+    std::fs::write(&tpl, "# what the app reads\nHOST='an example\nINNER=of two lines'\nexport PORT=5432\nNEW_FLAG\n").unwrap();
     let checked = roll(&api, &[], &[&at[..], &["check", tpl.to_str().unwrap()]].concat(), None).await;
-    assert!(checked.code != Some(0) && checked.stdout.contains("missing  NEW_FLAG") && !checked.stdout.contains("missing  HOST"), "{}{}", checked.stdout, checked.stderr);
+    assert!(checked.code != Some(0) && checked.stdout.contains("missing  NEW_FLAG") && !checked.stdout.contains("missing  HOST") && !checked.stdout.contains("INNER"), "{}{}", checked.stdout, checked.stderr);
 
     // A pre-commit scan finds a stored value in a file, and says where (never the value).
     let repo = tempfile::tempdir().unwrap();

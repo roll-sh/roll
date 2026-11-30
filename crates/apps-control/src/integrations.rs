@@ -691,6 +691,13 @@ pub trait Resources: Send + Sync {
     async fn log_stream(&self, _cluster: &str, _stream: &str, _retention_days: u32) -> anyhow::Result<()> {
         anyhow::bail!("roll search isn't on this node")
     }
+    /// A search drain's metrics data stream made or kept as asked: roll apps' index template for
+    /// `metrics-roll.apps.otel-*` (OpenTelemetry's metrics mappings as a time series stream, no
+    /// ILM policy), the stream, and its retention. What the cluster's OTLP intake writes the
+    /// drain's points into. Run as the operator; the drain's own key only appends.
+    async fn metric_stream(&self, _cluster: &str, _stream: &str, _retention_days: u32) -> anyhow::Result<()> {
+        anyhow::bail!("roll search isn't on this node")
+    }
     /// Revoke what [`Resources::link`] made (`kept`: what it said to keep, a key's id) when
     /// the link goes.
     async fn unlink(&self, _kind: LinkKind, _ref: &str, _kept: &str) -> anyhow::Result<()> {

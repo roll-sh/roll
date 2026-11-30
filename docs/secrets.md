@@ -428,6 +428,10 @@ Three ways, as the best products offer (the steps for each, and a sidecar agent:
   the driver's provider directory. It needs no Kubernetes permissions. A pod's token goes only to
   an `https://` API (`-allow-http` for a cluster-local rolld), and `-api` (the chart's `apis`) pins
   which APIs SecretProviderClasses may name; a mount, login and read together, takes 30 s at most.
+  `format: dotenv` quotes each value as every `.env` roll writes is ("Quoting" under `roll run`:
+  the provider's Go port of `dotenv_value`, checked against the same table of cases), so a pod
+  that sources the mounted file gets each value back, a certificate's line breaks included, and
+  runs nothing in it.
 - **Pull (`sdk/kubernetes-operator`)**: a `RollSecret` names an environment and a folder (and a
   project or an identity, when not the operator's own), and the operator keeps a Secret beside it
   in step. It logs in with its own service account token through a workload identity, so roll
@@ -1031,8 +1035,18 @@ Deleting a folder deletes what is under it, as one change.
 - **Comment**: at most 1,000 characters. **Tags**: at most 16, each 1–32 characters of
   `[a-z0-9-]`.
 - **Type**: `shared` (everyone with access reads it) or `personal`. A personal value is an override
-  that belongs to one principal: when that principal reads the environment, its personal value
-  replaces the shared one. No other caller ever sees a personal value, and tokens can't own one.
+  that belongs to one person (their `usr_…`): when they read the environment from their session,
+  their personal value replaces the shared one. No other caller ever sees a personal value: not
+  another admin's session (every admin's session acts as the operator account, but each one's
+  personal values are that person's own), not the deployment's operator token, a token, a workload
+  identity's login, a sync, a deploy or anything roll resolves. Only a signed-in person owns one:
+  a set with `type: "personal"` from anything else is a 400, and so is reading a personal
+  history. Personal values written before this as the operator account (`owner` `operator`: every
+  admin's session and the operator's token shared them) can't be told apart by person, so nobody
+  reads them any more and no rollback or old change request writes one again; health lists each
+  (`operator_made`), whoever it was sets it again from their own session, and the operator's
+  token deletes the old row (`DELETE …/secrets/{key}?type=personal`, the one thing it may still
+  do to one).
 - **Link** (optional): the value comes from a roll resource. See Links.
 
 ### Changes and versions
@@ -1344,7 +1358,8 @@ within two weeks: links' certificates are replaced by roll, a CSR's only by whoe
 its names, `path` its CA), `operator_made` (a sync, a workload identity, a folder shared with
 another project (`key` the project), an open secret request or share link, a gateway, a live ACME
 binding, or a live placeholder, made as the operator account: "made by the
-operator account: re-save to bind it to a person". Before makers
+operator account: re-save to bind it to a person"; or a personal value the operator account was
+given, which nobody reads any more ("Secrets", `key` its key). Before makers
 were people, an admin's session made them as `operator`, which would act forever after the admin
 was demoted or disabled; nothing is migrated, since nothing tells those from what the deployment's
 own token made. Making the sync again, or the identity (or setting its pinned keys again), sharing
@@ -3781,7 +3796,8 @@ roll completions bash|zsh|fish|powershell
   `format=shell` and `format=dotenv` still answer every value (a caller other than `roll` picks
   what to set).
 - Quoting. Every `.env` roll writes (`format=dotenv`, the dashboard's `.env` download, `export`,
-  `edit` and `mount`) quotes a value with one function, `roll_secrets_ref::dotenv_value`, so a
+  `edit` and `mount`) quotes a value with one function, `roll_secrets_ref::dotenv_value` (the CSI
+  provider's `format: dotenv` with its Go port, `dotenvValue` in `sdk/csi-provider`), so a
   shell sourcing the file (`set -a; . ./.env`) gets the value back and runs nothing in it:
   - a plain value (letters, digits and `-_./:@+,=%`) as it is;
   - otherwise in single quotes, line breaks included, unless it holds a `'`, a carriage return or
@@ -3798,14 +3814,15 @@ roll completions bash|zsh|fish|powershell
   refuses a value ending with `\`. `docker` (`--env-file`) has no quoting at all: lines are taken
   as written, and a value with a line break is refused. roll reads `.env` files with one function,
   `roll_secrets_ref::parse_dotenv` (`roll secrets import` and the paste on the server,
-  `roll run --env-file`, `roll apps vars --from-file`), and its rules again in
+  `roll run --env-file`, `roll apps vars --from-file`; `roll secrets check`'s template and roll
+  apps' example file through its names-only `dotenv_names`), and its rules again in
   `apps/dashboard/src/lib/dotenv.ts` (the paste's preview, roll apps' paste and raw editor, and the
   VS Code extension). Both quotes go on over several lines; inside double quotes `\\`, `\"`, `\$`
   and `` \` `` are the character, `\r` a carriage return, `\n` and `\t` (which files written before
   this quoting have) a line break and a tab, and a backslash before anything else stays. Only a
   comment may follow a closing quote, and any other value is trimmed and ends at ` #`. The cases
-  are `crates/roll-secrets/src/dotenv-cases.json`, read by `roll-secrets-ref`'s and the
-  dashboard's and the extension's tests.
+  are `crates/roll-secrets/src/dotenv-cases.json`, read by `roll-secrets-ref`'s, the CSI
+  provider's, the dashboard's and the extension's tests.
 - `roll run --watch [--interval 5]` keeps the command as a child and restarts it (SIGTERM, then
   SIGKILL after 10 s) when the environment changes. It polls `…/digest`, a hash of the folder's
   effective keys, versions, fingerprints and links, and of what their references reach (in this
@@ -5283,7 +5300,7 @@ restore the database copy on a spare node, and `backup verify` the newest projec
 ### Checking against a template
 
 `roll secrets check .env.example` compares the keys a `.env`-style template names (`KEY=…`,
-`export KEY=…`, a bare `KEY`; not comments) with the keys the environment has, its imports and base
+`export KEY=…`, a bare `KEY`; not comments, nor the inner lines of a quoted value) with the keys the environment has, its imports and base
 included, by name only: it reads no value, so `read` is enough. It lists each `missing` key and each
 `extra` one, and fails when one is missing (with `--strict`, also when there's an extra), so a CI
 step catches a variable the code started reading before an environment has it.
@@ -5314,8 +5331,9 @@ would go, so it carries the shape of the configuration and no value.
   does one to a key that isn't set or doesn't resolve. Nothing new runs on the server.
 - `roll run --watch` and `roll secrets render --watch` follow every environment a file references
   too (their digests), and renew each dynamic credential's lease at its own project.
-- A dotenv file is one `KEY=value` per line (quoted values on one line; a quote that runs past its
-  line is refused), and its errors name the line, never its text.
+- A dotenv file is read as every `.env` is ("Quoting" under `roll run`): one `KEY=value` per
+  line, a quoted value going on over as many lines as it takes; a quote nothing closes is refused,
+  and its errors name the line, never its text.
 
 ### Other roll products
 
@@ -5538,7 +5556,10 @@ request` alone lists them, `roll secrets request --cancel ID` cancels one.
   answer is written as whoever asked, as they can write when it arrives (a person who can't sign
   in any more, or a revoked token, and the link is a 410: its page says so when it loads, before
   anything is sealed, naming no one, and the request closes, audited as a `value_request.cancel` by
-  `roll:requests`). An admin account's session is recorded
+  `roll:requests`). Only an asker who's really gone or can't write closes it: when roll-access
+  can't be asked for a moment (its database didn't answer), the page and the answer are a 500
+  that a retry gets past, and the request stays open. A workload identity's login can't ask (403):
+  it ends with its token, so nothing could answer as it. An admin account's session is recorded
   as the person (`created_by` their `usr_…`, not `operator`), so a demoted admin's link writes
   only where their roles now let them, and a disabled one's is a 410. Requests an admin's
   session made before this are recorded as `operator` and answer with the operator's rights until
@@ -6272,7 +6293,8 @@ admin's session is the operator): rolld's gate decides their request from their 
 secrets' second checks ask the same grant (`GrantGrants`). A project they aren't in answers 404 as
 the workspace does (sharing a folder with a project they can't see is refused the same way as with
 one that doesn't exist). Search, findings and `health --all` keep only what they may read. The
-audit log names the person by user id (`usr_…`), and their personal overrides are theirs. The
+audit log names the person by user id (`usr_…`), and their personal overrides are theirs (an
+admin's too: by their `usr_…`, never the operator account's). The
 deployment key's state (`GET /v1/secrets/health`) is the operator's.
 
 | | viewer | developer | admin and owner |
@@ -7789,7 +7811,8 @@ intercept_cas(id PK, consumer, serial, hosts, projects, issued_at, expires_at, r
       revoked_why)  -- interception CAs (never their keys); gone a day after they expire
 ```
 
-`owner` is `''` for a shared secret and the principal for a personal one. A deleted secret keeps its
+`owner` is `''` for a shared secret and the person (`usr_…`) for a personal one (`operator` on
+a row from before personal values were people's: nobody's, "Secrets"). A deleted secret keeps its
 row with `op = 'delete'` in `versions` and is removed from `secrets`, so `(env, path, key, owner)` is
 free again and its history stays readable by key.
 

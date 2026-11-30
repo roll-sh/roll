@@ -33,8 +33,9 @@ impl Resolver for DefaultBranch {
 
 /// Signed-in people: a cookie `rls_<user>` is that user's session; a user taken out is disabled.
 /// The people accounts knows, what they've been mailed (`user: subject`), and its SSO connections.
+/// The last: accounts' own lookups fail (its database didn't answer).
 #[derive(Default)]
-struct People(std::sync::Mutex<std::collections::HashMap<String, roll_auth::SignedIn>>, std::sync::Mutex<Vec<String>>, std::sync::Mutex<std::collections::HashMap<String, roll_auth::SsoTrust>>, std::sync::Mutex<std::collections::HashSet<String>>);
+struct People(std::sync::Mutex<std::collections::HashMap<String, roll_auth::SignedIn>>, std::sync::Mutex<Vec<String>>, std::sync::Mutex<std::collections::HashMap<String, roll_auth::SsoTrust>>, std::sync::Mutex<std::collections::HashSet<String>>, std::sync::atomic::AtomicBool);
 
 impl People {
     fn add(&self, user: &str, handle: &str) {
@@ -72,6 +73,9 @@ impl roll_auth::Sessions for People {
         Box::pin(async move { Ok(p) })
     }
     fn person_now(&self, user: &str) -> Result<Option<roll_auth::SignedIn>, String> {
+        if self.4.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("accounts database: it didn't answer".into());
+        }
         Ok(self.0.lock().unwrap().get(user).cloned())
     }
     /// Everyone's address is `<handle>@acme.test`.
@@ -1992,9 +1996,16 @@ async fn a_persons_token_acts_as_them() {
         // background work (a sync it made looks its grant up), at once too.
         use roll_auth::Grants as _;
         assert!(d.access.grant(&id).is_some());
+        // Accounts not answering for a moment isn't her gone: the lookup failed, and says so, so a
+        // product ends nothing for good on it.
+        d.people.4.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(d.access.try_grant(&id).is_err() && d.access.try_session("usr_alice").is_err());
+        d.people.4.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(d.access.try_grant(&id), Ok(Some(_))) && matches!(d.access.try_session("usr_alice"), Ok(Some(_))));
         d.people.remove("usr_alice");
         assert_eq!(d.call(&token, Method::GET, "/v1/workspace/projects", None).await.0, StatusCode::UNAUTHORIZED);
         assert!(d.access.grant(&id).is_none());
+        assert!(matches!(d.access.try_grant(&id), Ok(None)) && matches!(d.access.try_session("usr_alice"), Ok(None)), "gone, not an error");
 
         // An admin's token is theirs too: the operator's reach while they're an admin, their own once
         // they aren't, nothing once they're gone.
