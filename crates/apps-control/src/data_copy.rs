@@ -229,23 +229,20 @@ impl Apps {
         // The source's URL, read where it's kept; from here on it's only ever a `Conn`.
         let url = self.copy_source(&svc, &row, &from, who).await?;
         let mut source = Conn::parse(&url, "the source")?;
-        match self.deps.resources.roll_database(&url).await {
-            // One of roll's own: the caller may read it, and it's reached as a link reaches it.
-            Some(db) => {
-                if db == target_ref {
-                    return Err(Error::BadRequest("the source is the database it would copy into".into()));
-                }
-                self.may_read_database(&svc.project, &db, who)?;
-                let reached = url::Url::parse(&self.deps.runtime.reach(url.as_str())).map_err(|_| Error::Internal("the source's address couldn't be rewritten for the container".into()))?;
-                source = Conn::parse(&reached, "the source")?;
+        let roll_db = self.deps.resources.roll_database(&url).await;
+        if let Some(db) = &roll_db {
+            if *db == target_ref {
+                return Err(Error::BadRequest("the source is the database it would copy into".into()));
             }
-            // The operator allows private addresses (local development): a database on this
-            // host's loopback is reached as a link's is.
-            None if self.cfg.allow_private => {
-                let reached = url::Url::parse(&self.deps.runtime.reach(url.as_str())).map_err(|_| Error::Internal("the source's address couldn't be rewritten for the container".into()))?;
-                source = Conn::parse(&reached, "the source")?;
-            }
-            None => source.hostaddr = public_address(&url).await?,
+            self.may_read_database(&svc.project, db, who)?;
+        }
+        if roll_db.is_some() || self.cfg.allow_private {
+            // One of roll's own, or the operator allows private addresses (local development):
+            // a database on this host's loopback is reached as a link's is.
+            let reached = url::Url::parse(&self.deps.runtime.reach(url.as_str())).map_err(|_| Error::Internal("the source's address couldn't be rewritten for the container".into()))?;
+            source = Conn::parse(&reached, "the source")?;
+        } else {
+            source.hostaddr = public_address(&url).await?;
         }
 
         // The target's login: a role of the copy's own, or the branch's.

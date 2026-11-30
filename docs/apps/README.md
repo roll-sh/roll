@@ -2957,7 +2957,8 @@ copies a Postgres database somewhere else into the database the service is linke
 - **The source's URL** is never an argument. `--from-var NAME` names a variable of the
   environment that holds it (one `roll apps vars --from-file` set, sealed by its name),
   `--from-secret roll://production/OLD_DATABASE_URL` a key in roll secrets,
-  read once as whoever asks (roll secrets' `use_once`, the use `apps.datacopy`), and `--from-url`
+  read once as whoever asks (roll secrets' `use_once`, the use `apps.datacopy`; never a
+  sensitive key, which no person's request reads), and `--from-url`
   reads it from stdin and keeps it as a sealed variable first (`--from-var`'s name, or
   `OLD_DATABASE_URL`). It reaches the container as variables only, and the tools read it from
   their environment (`PGHOST`, `PGPASSWORD`…): it is in no command line, in no record of the job
