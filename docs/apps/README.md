@@ -919,6 +919,52 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   isn't capped locally: a writable-layer quota (`--storage-opt size=`) and `volume.size_gb`
   need overlay2 on XFS with project quotas, which a plain ext4 host doesn't have; on the fleet
   Fargate's ephemeral storage bounds it.
+- **A sandboxed runtime on a Docker node** (Cloud Run's gVisor, Fly's Firecracker VMs):
+  `ROLL_APPS_DOCKER_RUNTIME=runsc` (any OCI runtime in the Docker daemon's `runtimes`; unset, the
+  daemon's default) is the Engine API's `HostConfig.Runtime` (`--runtime` over the CLI) of every
+  container that runs a customer's code or reads its bytes: instances and their sidecars, cron
+  runs, jobs, pre-deploy and teardown commands, sandboxes, and the containers that read an
+  image's files or a volume. `roll apps shell` and a sandbox's commands are `docker exec`s into
+  those containers, so they run under it too. roll's own helpers (network sandboxes, wakers, link
+  and egress relays, the scanner) run no customer code and keep the default. At start rolld asks
+  the daemon (`GET /info`'s `Runtimes`) and refuses to start when it has no runtime of that name,
+  naming the variable and the runtimes it has. `GET /v1/apps` shows it (`node.oci_runtime`).
+  - Builds: BuildKit runs a Dockerfile's `RUN` steps itself, with its own runc (in the daemon, or
+    in a closed project's `docker-container` builder), and Docker can't give them another runtime;
+    roll starts no container of its own for a build step. Sandboxing builds is the host's choice: a
+    BuildKit worker that itself runs under runsc (`docker buildx create` with such a worker). On
+    the fleet, builds are CodeBuild's.
+  - What changes under gVisor: runsc moves a container's addresses into its own network stack, so
+    a second container joined to its network namespace finds no network there. Under any runtime
+    but runc, crun and youki, network sandboxes are off, as with `ROLL_APPS_NETNS=0` (unless that
+    is set; don't set it to 1 under runsc). So a wake starts the app with a network of its own
+    (the slower cold start in "Measured"), and a sleeping instance wakes only through rolld (no
+    waker for private callers). Closed networks keep the host's gateway, as they do with sandboxes
+    off. Sidecars are refused, because they share the instance's localhost. A tunnel to another
+    port of the app reaches it at its address on its network, so a port bound only on its
+    loopback isn't reached. roll previews' screenshots of an instance are skipped, as on the
+    fleet. roll sets no host networking and no sysctl on a customer's container, so nothing there
+    changes. CPU and memory are still read from the container's cgroup, which under runsc also
+    holds gVisor's own processes (some tens of MB).
+- **The metadata endpoint, checked at start.** A container on an open environment's network
+  reaches what the host reaches, and on a cloud VM that includes the metadata endpoint
+  (169.254.169.254), which hands out the VM's credentials. At start rolld probes it from a
+  container like an instance's: busybox under the instances' runtime, on a network made as an
+  open environment's is, both named `roll-apps-probe-<random>` and labelled
+  `sh.roll.apps=probe`, and removed whatever happens. The probe sends a GET with GCP's and Azure's
+  headers to the paths AWS, GCP, Azure, Hetzner, DigitalOcean and OpenStack serve, and AWS's
+  IMDSv2 token `PUT`, each with a 2 s limit. When one of them returns data, rolld logs an error
+  and `GET /v1/apps` shows `node.metadata_endpoint: "reachable"`. The other values are `blocked`
+  (nothing returned data), `checking` (the probe is running) and `unchecked` (skipped with
+  `ROLL_APPS_METADATA_CHECK=0`, or the probe couldn't run). Closed environments never reach it
+  (their networks have no route out). To close it for open ones:
+  - AWS: require IMDSv2 with a hop limit of 1 (`aws ec2 modify-instance-metadata-options
+    --instance-id <id> --http-tokens required --http-put-response-hop-limit 1`, or
+    `MetadataOptions` in the launch template). The token's answer can't cross Docker's bridge,
+    so a container gets only 401s, and the probe says `blocked`.
+  - GCP and Azure have no hop limit, and the header they ask for is one any container can send:
+    block 169.254.169.254 from Docker's networks on the host (`iptables -I DOCKER-USER -d
+    169.254.169.254 -j REJECT`).
 - Variables reach a container as values of the Engine API's create call: never argv, never a
   file, and multi-line values (PEM keys) work. Only over the CLI (a daemon that isn't a local
   socket) do they go through a 0600 env file, removed right after the create; that path refuses
@@ -5812,7 +5858,7 @@ one, the most costly first, and this month's total projected to its end at the p
   change; the rest of the difference is the hop to the instance (a fresh connection each time,
   since busybox httpd closes it; an app that keeps it alive gets the pooled one).
 - A web instance's network lives in a sandbox made with it (`Docker` with `netns`, the default;
-  `ROLL_APPS_NETNS=0` turns it off): busybox asleep, holding the network namespace, its aliases
+  `ROLL_APPS_NETNS=0` turns it off, and so does a sandboxed runtime, "Isolation"): busybox asleep, holding the network namespace, its aliases
   on the project network and its published port, with no capabilities, 16 MiB, half a vCPU, 8
   pids and a read-only root (at a twentieth of a vCPU, its own start was throttled to 800 ms
   instead of 170, on the path of every new instance). The app joins that namespace (`NetworkMode: container:<sandbox>`), so

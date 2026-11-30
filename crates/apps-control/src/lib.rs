@@ -5643,7 +5643,7 @@ impl Apps {
     }
 
     pub fn overview(&self) -> Value {
-        json!({ "runtime": self.deps.runtime.name(), "domain": self.cfg.domain, "prices": self.cfg.prices, "secrets": self.deps.secrets.name() })
+        json!({ "runtime": self.deps.runtime.name(), "node": self.deps.runtime.node(), "domain": self.cfg.domain, "prices": self.cfg.prices, "secrets": self.deps.secrets.name() })
     }
 
     pub fn shutdown_token(&self) -> CancellationToken {
