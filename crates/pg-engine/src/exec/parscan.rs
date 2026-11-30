@@ -596,9 +596,6 @@ pub struct KeySet {
     prefix: u64,
     len: usize,
     words: Vec<u128>,
-    /// How far a scan's seeks to these keys went (`WantKeys::learn`; 0: none made yet): the
-    /// chunks of a parallel scan each start from what the ones before found.
-    reach: std::sync::atomic::AtomicU32,
 }
 
 impl KeySet {
@@ -627,7 +624,7 @@ impl KeySet {
 
     /// An empty set for keys of `first`'s form (None: a key too long for a word).
     pub fn new(first: &[u8]) -> Option<KeySet> {
-        (first.len() > 8 && first.len() <= 24).then(|| KeySet { prefix: u64::from_ne_bytes(first[..8].try_into().unwrap()), len: first.len(), words: Vec::new(), reach: std::sync::atomic::AtomicU32::new(0) })
+        (first.len() > 8 && first.len() <= 24).then(|| KeySet { prefix: u64::from_ne_bytes(first[..8].try_into().unwrap()), len: first.len(), words: Vec::new() })
     }
 
     /// `key` added (false: not of the set's form, or past `MAX`: the set can't be used).
@@ -784,15 +781,30 @@ impl crate::storage::batch::WantKeys for Want<'_> {
         Some(true)
     }
 
-    fn reach(&self) -> Option<u32> {
-        match self.set.reach.load(std::sync::atomic::Ordering::Relaxed) {
-            0 => None,
-            r => Some(r),
+    fn after(&mut self, key: &[u8], out: &mut Vec<u8>) -> Option<bool> {
+        let s = self.set;
+        let w = KeySet::word(s.prefix, s.len, key)?;
+        let ws = &s.words[..];
+        let mut a = self.a.min(ws.len());
+        if a > 0 && ws[a - 1] > w {
+            a = ws.partition_point(|x| *x <= w);
+        } else {
+            let mut steps = 0;
+            while a < ws.len() && ws[a] <= w {
+                a += 1;
+                steps += 1;
+                if steps == 8 {
+                    a += ws[a..].partition_point(|x| *x <= w);
+                    break;
+                }
+            }
         }
-    }
-
-    fn learn(&mut self, reach16: u32) {
-        self.set.reach.store(reach16.max(1), std::sync::atomic::Ordering::Relaxed);
+        self.a = a;
+        let Some(&x) = ws.get(a) else { return Some(false) };
+        out.clear();
+        out.extend_from_slice(&s.prefix.to_ne_bytes());
+        out.extend_from_slice(&x.to_be_bytes()[..s.len - 8]);
+        Some(true)
     }
 }
 
