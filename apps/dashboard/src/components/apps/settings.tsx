@@ -31,6 +31,9 @@ interface Form {
   image: string;
   builder: Build["builder"];
   dockerfile: string;
+  /** A buildpacks build's builder image and the image the app runs on. */
+  builderImage: string;
+  runImage: string;
   /** The Dockerfile's stage to build. */
   target: string;
   install: string;
@@ -162,6 +165,8 @@ export function formOf(s: Service): Form {
     image: s.source.kind === "image" ? s.source.image : "",
     builder: s.build.builder,
     dockerfile: str(s.build.dockerfile),
+    builderImage: str(s.build.builder_image),
+    runImage: str(s.build.run_image),
     target: str(s.build.target),
     install: str(s.build.install),
     build: str(s.build.build),
@@ -276,6 +281,8 @@ export function patchOf(s: Service, f: Form): ServicePatch {
   const build: Reset<Build> = {};
   if (f.builder !== before.builder) build.builder = f.builder;
   if (f.dockerfile !== before.dockerfile) build.dockerfile = text(f.dockerfile);
+  if (f.builderImage !== before.builderImage) build.builder_image = text(f.builderImage);
+  if (f.runImage !== before.runImage) build.run_image = text(f.runImage);
   if (f.target !== before.target) build.target = text(f.target);
   if (f.install !== before.install) build.install = text(f.install);
   if (f.build !== before.build) build.build = text(f.build);
@@ -618,16 +625,27 @@ export function SettingsTab({
         {form.sourceKind !== "image" && (
           <Section id="build" title="Build">
             <Grid>
-              <Field label="Builder" hint={form.builder === "auto" ? "detect; a Dockerfile wins" : "use the Dockerfile below"}>
+              <Field label="Builder" hint={form.builder === "dockerfile" ? "use the Dockerfile below" : form.builder === "buildpacks" ? "Cloud Native Buildpacks: the builder's buildpacks detect and build it" : "detect; a Dockerfile wins"}>
                 <Segmented
                   value={form.builder}
                   options={[
                     { label: "auto", value: "auto" },
                     { label: "dockerfile", value: "dockerfile" },
+                    { label: "buildpacks", value: "buildpacks" },
                   ]}
                   onChange={(v) => set("builder", v)}
                 />
               </Field>
+              {form.builder === "buildpacks" && (
+                <Field label="Builder image" hint="empty: Heroku's heroku/builder:24, pinned">
+                  {t("builderImage", "heroku/builder:24")}
+                </Field>
+              )}
+              {form.builder === "buildpacks" && (
+                <Field label="Run image" hint="what the app runs on; empty: the builder's run image (another builder's own image)">
+                  {t("runImage", "heroku/heroku:24")}
+                </Field>
+              )}
               {form.builder === "dockerfile" && <Field label="Dockerfile">{t("dockerfile", "Dockerfile")}</Field>}
               {form.builder === "dockerfile" && (
                 <Field label="Stage" hint="a multi-stage Dockerfile's stage to build (--target); empty: its last">

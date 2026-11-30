@@ -1299,7 +1299,13 @@ thirty-fourth review found them in the clear.
         one, no project's says anything of another's, and nothing more is stored. It's in no
         answer, log line, error or `Debug`: it goes to the branch once, inside the masking
         statement, as a setting of that transaction (`roll.mask_salt`), and the statement turns
-        off the server's logging of itself on failure and of its duration. Without the salt an
+        off the server's logging of itself on failure and of its duration. The masking runs as the
+        superuser and fires no event trigger: each is a superuser's, but its function may be the
+        branch's role's to rewrite (one an older pg-control handed it), and it would run as the
+        superuser. From PostgreSQL 17 `event_triggers` is off for it; before, `session_replication_role
+        = replica` holds around its DDL only, and `origin` while the rows are rewritten, so a foreign
+        key still holds (`data.rs::masks_on_real_postgres_reach_a_path_inside_jsonb_on_the_branch_only`:
+        such a trigger leaves the role no superuser). Without the salt an
         output can't be turned back: `hash` and the word-list picks are keyed hashes, the
         shape-keeping rules a keyed permutation. With no `ROLL_SECRET_KEY` (local development)
         the store's key is the process's own, so a restart changes the outputs.
