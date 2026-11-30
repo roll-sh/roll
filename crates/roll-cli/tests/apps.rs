@@ -700,13 +700,16 @@ async fn a_running_railway_project_is_imported_through_its_api() {
             // Unrendered: a reference is answered as it's written.
             assert!(query.contains("unrendered: true"), "{query}");
             json!({ "variables": match vars["service"].as_str() {
-                None => json!({ "SENTRY_DSN": "sentry-dsn-456" }),
+                // Two that repeat references 2,000 times each: filled in, a value would be 4 million
+                // times CELL.
+                None => json!({ "SENTRY_DSN": "sentry-dsn-456", "FILL": "${{shared.ROW}}".repeat(2000), "ROW": "${{shared.CELL}}".repeat(2000), "CELL": "y" }),
                 Some(API) => json!({
                     "DATABASE_URL": "${{Postgres.DATABASE_URL}}",
                     "PRISMA_URL": "${{ Postgres.DATABASE_URL }}?connection_limit=5",
                     "PUBLIC_DB": "${{Postgres.DATABASE_PUBLIC_URL}}",
                     "APP_URL": "https://${{RAILWAY_PUBLIC_DOMAIN}}",
                     "SENTRY_DSN": "${{shared.SENTRY_DSN}}",
+                    "BOMB": "${{shared.FILL}}",
                     "SECRET_KEY_BASE": "skb-789",
                     "PORT": "8080",
                 }),
@@ -763,6 +766,7 @@ async fn a_running_railway_project_is_imported_through_its_api() {
     assert!(note(&["api: it has a volume", "always on", "run.min_instances = 1"]), "{err}");
     assert!(note(&["api: its volume (5 GB at /data)", "don't move"]) && note(&["roll domains add api.shop.example -s api"]) && note(&["api-production-1a2b.up.railway.app", "Railway's own name", "roll domains add <hostname> -s api"]), "{err}");
     assert!(note(&["api: its build command (npm ci && npm run build)"]) && note(&["SENTRY_DSN: a shared variable", "api references"]) && note(&["Railway's region (europe-west4)"]), "{err}");
+    assert!(note(&["API: BOMB: with its shared variables filled in it's over 64 KiB", "isn't in the variables"]), "{err}");
     assert!(note(&["nightly: API_ADDRESS is kept", "API.RAILWAY_PRIVATE_DOMAIN is api.ROLL_PRIVATE_HOST"]) && note(&["nightly: LEGACY_DB left out of the variables", "the link to postgres sets DATABASE_URL"]), "{err}");
     // The variables: a file per service that only this user can read. A reference to the
     // database is roll's reference to its link's variable, a shared variable's value is the

@@ -795,6 +795,23 @@ async fn the_root_branchs_owner_role_migrates_and_is_no_superuser() {
     a.batch_execute("ALTER TABLE by_token ADD COLUMN x int").await.unwrap();
     assert!(a.query_one("SELECT pg_has_role(current_user, 'roll_owner', 'MEMBER')", &[]).await.unwrap().get::<_, bool>(0));
 
+    // Rotated (its URL leaked; roll secrets' and roll apps' rotations): the old password logs in
+    // no more, the new one does, and the sessions from before the change end when asked, never a
+    // newer one. Put back only in place of the one it has.
+    let (st, r) = h.post(&format!("/v1/projects/{}/branches/{}/app-role", db.project.id, db.branch.id), json!({ "rotate": true })).await;
+    assert_eq!(st, 200, "{r}");
+    let before = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+    let uri = r["app_connection_uri"].as_str().unwrap();
+    let rotated = h.control.branch_in(&db.project.id, &db.branch.id).unwrap().app_password.unwrap();
+    assert!(uri.contains(&format!(":{rotated}@")) && rotated != password, "{uri}");
+    assert!(h.control.swap_app_password(&db.project.id, &db.branch.id, &password, "other").await.unwrap().is_none(), "only in place of the one it has");
+    assert!(h.connect_as(&main.id, &password, &db.ep.id).await.is_err(), "the old password logs in no more");
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let fresh = h.connect_as(&main.id, &rotated, &db.ep.id).await.unwrap();
+    assert_eq!(h.control.end_app_sessions(&db.project.id, &db.branch.id, None, before).await.unwrap(), 1);
+    assert!(a.batch_execute("SELECT 1").await.is_err(), "the old session ended");
+    fresh.batch_execute("SELECT 1").await.unwrap();
+
     // A branch made now carries the root's role, owning the tables: the branch's own role takes
     // them, and migrates.
     let dev = h.control.create_branch(&db.project.id, "dev", None, None).await.unwrap();
