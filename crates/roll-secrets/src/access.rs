@@ -727,6 +727,21 @@ impl Caller {
         (self.runtime || !crate::names::sensitive(tags)) && self.allows(Action::Reveal, &Scope::at(project, env, path))
     }
 
+    /// [`Caller::sees`] of one key, wherever a fingerprint shows outside the folder's list (a
+    /// change's item, a version, a request's item, a write's answer): asked key by key, so a rule
+    /// limited to some keys shows only theirs. `sensitive`: the key is now, or was when this was
+    /// written.
+    pub fn sees_key(&self, project: &str, env: &str, path: &str, key: &str, sensitive: bool) -> bool {
+        (self.runtime || !sensitive) && self.allows(Action::Reveal, &Scope::at(project, env, path).key(key))
+    }
+
+    /// The deployment's own token: the operator account with no person behind it. The one caller
+    /// the audit log answers every row to (audit.rs, `personal_of`): its export is the copy the
+    /// chain verifies from end to end.
+    pub fn bare_operator(&self) -> bool {
+        self.principal == "operator" && self.owner().is_none()
+    }
+
     /// The same caller, not a runtime: sensitive values are left out (checks, sandboxes).
     pub fn not_runtime(mut self) -> Caller {
         self.runtime = false;
