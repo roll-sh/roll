@@ -1858,17 +1858,6 @@ pub async fn clone(ctx: &Ctx<'_>) -> EsResult<Reply> {
     Reply::acknowledged()
 }
 
-tokio::task_local! {
-    /// Set around a searchable snapshot mount's own restore ([`as_mount`]).
-    static MOUNTING: ();
-}
-
-/// Runs `f` as a mount's own restore: there, and only there, a restore takes Elasticsearch's
-/// private settings (the mount's `index.store.snapshot.*`). Nothing a client sends sets it.
-pub async fn as_mount<F: Future>(f: F) -> F::Output {
-    MOUNTING.scope((), f).await
-}
-
 /// `POST _snapshot/{repository}/{snapshot}/_restore`.
 pub async fn restore(ctx: &Ctx<'_>) -> EsResult<Reply> {
     ctx.validate_timeouts()?;
@@ -1882,7 +1871,7 @@ pub async fn restore(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let include_aliases = body.get("include_aliases").map(|v| crate::units::parse_bool(&v.to_es_string())).transpose()?.unwrap_or(true);
     let rename_pattern = body.get("rename_pattern").map(Value::to_es_string);
     let rename_replacement = body.get("rename_replacement").map(Value::to_es_string);
-    let index_settings = match body.get("index_settings") {
+    let mut index_settings = match body.get("index_settings") {
         Some(v @ Value::Obj(_)) => {
             let mut s = Settings::from_json(v)?;
             s.normalize_prefix("index.");
@@ -1890,6 +1879,12 @@ pub async fn restore(ctx: &Ctx<'_>) -> EsResult<Reply> {
         }
         _ => Settings::default(),
     };
+    // A null pattern removes nothing on restore, as in Elasticsearch (it keeps the key as an
+    // archived setting): never the unmodifiable settings below, nor any other.
+    let null_globs: Vec<String> = index_settings.keys().filter(|k| k.contains('*') && index_settings.get_value(k).is_some_and(|v| *v == crate::meta::settings::SettingValue::Null)).cloned().collect();
+    for k in &null_globs {
+        index_settings.remove(k);
+    }
     let ignore_settings: Vec<String> = body
         .get("ignore_index_settings")
         .map(str_list)
@@ -1897,16 +1892,18 @@ pub async fn restore(ctx: &Ctx<'_>) -> EsResult<Reply> {
         .into_iter()
         .map(|k| if k.starts_with("index.") { k } else { format!("index.{k}") })
         .collect();
-    for k in index_settings.keys().chain(ignore_settings.iter()) {
-        if matches!(k.as_str(), "index.number_of_shards" | "index.uuid" | "index.creation_date" | "index.version.created") {
-            return Err(EsError::new(500, "snapshot_restore_exception", format!("[{repo}:{snap}] cannot modify setting [{k}] on restore")));
-        }
+    // `RestoreService`'s unmodifiable settings, and its unremovable ones (those and the replicas).
+    const UNMODIFIABLE: [&str; 5] = ["index.number_of_shards", "index.version.created", "index.uuid", "index.creation_date", "index.history.uuid"];
+    if let Some(k) = index_settings.keys().find(|k| UNMODIFIABLE.contains(&k.as_str())) {
+        return Err(EsError::new(500, "snapshot_restore_exception", format!("[{repo}:{snap}] cannot modify setting [{k}] on restore")));
     }
-    // As at creation: no client sets a private setting, or takes one away. A mount's own restore
-    // sets Elasticsearch's (`index.store.snapshot.*`), never roll's.
-    let mounting = MOUNTING.try_with(|_| ()).is_ok();
+    if let Some(k) = ignore_settings.iter().find(|k| UNMODIFIABLE.contains(&k.as_str()) || *k == "index.number_of_replicas") {
+        return Err(EsError::new(500, "snapshot_restore_exception", format!("[{repo}:{snap}] cannot remove setting [{k}] on restore")));
+    }
+    // Elasticsearch takes its own private settings here (only creation refuses them); roll's own
+    // (`index.roll.*`) no request sets or takes away.
     let mut named = Settings::default();
-    for k in index_settings.keys().chain(ignore_settings.iter()).filter(|k| !mounting || k.starts_with("index.roll.")) {
+    for k in index_settings.keys().chain(ignore_settings.iter()).filter(|k| k.starts_with("index.roll.")) {
         named.set(k.clone(), "");
     }
     crate::meta::index_settings::reject_private(ctx.state().metadata.dialect, &named)?;

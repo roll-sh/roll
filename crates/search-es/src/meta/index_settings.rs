@@ -114,7 +114,7 @@ pub const INDEX_MODES: &[&str] = &["standard", "time_series", "logsdb", "lookup"
 
 /// Sorted by key.
 pub static INDEX_SETTINGS: &[IndexSetting] = &[
-    s!("index.allocation.existing_shards_allocator", D("gateway_allocator"), Str, Static),
+    s!("index.allocation.existing_shards_allocator", D("gateway_allocator"), Str, Private),
     s!("index.allocation.max_retries", D("5"), Int(0, i32::MAX as i64), Dynamic),
     s!("index.analyze.max_char_count", D("1000000"), Int(1, i32::MAX as i64), Dynamic),
     s!("index.analyze.max_token_count", D("10000"), Int(1, MAX_ANALYZE_TOKENS), Dynamic),

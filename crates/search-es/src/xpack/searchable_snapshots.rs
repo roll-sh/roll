@@ -74,17 +74,12 @@ pub async fn mount(ctx: &Ctx<'_>) -> EsResult<Reply> {
         (data.uuid.clone(), s.uuid.clone(), uuid)
     };
 
-    let mut settings = match body.get("index_settings") {
-        Some(Value::Obj(m)) => m.clone(),
-        _ => Map::new(),
-    };
-    // The client's own settings are a client's: no private one (the mount sets its own below).
-    let mut named = crate::meta::settings::Settings::default();
-    let ignored = body.get("ignore_index_settings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
-    for k in settings.keys().map(String::as_str).chain(ignored) {
-        named.set(if k.starts_with("index.") { k.to_string() } else { format!("index.{k}") }, "");
+    // The client's settings, flattened and prefixed as restore reads them, so the mount's own
+    // below win over any spelling of them (as Elasticsearch's mount does).
+    let mut settings = Map::new();
+    if let Some(v @ Value::Obj(_)) = body.get("index_settings") {
+        flatten("", v, &mut settings);
     }
-    crate::meta::index_settings::reject_private(ctx.state().metadata.dialect, &named)?;
     let mut set = |k: &str, v: &str| {
         settings.insert(k.to_string(), Value::from(v));
     };
@@ -124,8 +119,22 @@ pub async fn mount(ctx: &Ctx<'_>) -> EsResult<Reply> {
         m.insert("ignore_index_settings".into(), ignore.clone());
     }
     let uri = format!("/_snapshot/{}/{}/_restore?wait_for_completion={wait}", enc(&repo), enc(&snap));
-    let r = crate::api::snapshots::as_mount(internal::call(ctx.cluster, "POST", &uri, Some(&restore))).await?;
+    let r = internal::call(ctx.cluster, "POST", &uri, Some(&restore)).await?;
     Reply::ok(r)
+}
+
+/// `v`'s leaves under `prefix` as dotted `index.`-prefixed keys.
+fn flatten(prefix: &str, v: &Value, out: &mut Map) {
+    match v {
+        Value::Obj(m) => {
+            for (k, x) in m {
+                flatten(&if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") }, x, out);
+            }
+        }
+        leaf => {
+            out.insert(if prefix.starts_with("index.") { prefix.to_string() } else { format!("index.{prefix}") }, leaf.clone());
+        }
+    }
 }
 
 /// The mounted indices among `expressions` (all of them when empty), with their shard counts.
