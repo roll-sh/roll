@@ -841,7 +841,7 @@ pub fn postgres_copy_extensions(api: &Api, handle: &Json, extensions: &[(String,
         let sql = match schema.as_str() {
             "pg_catalog" => format!("CREATE EXTENSION IF NOT EXISTS \"{name}\" CASCADE"),
             "public" => format!("CREATE EXTENSION IF NOT EXISTS \"{name}\" WITH SCHEMA public CASCADE"),
-            s => format!("DO $roll$ BEGIN {COPY_OWNER_ROLE} END $roll$; CREATE SCHEMA IF NOT EXISTS \"{s}\" AUTHORIZATION roll_owner; CREATE EXTENSION IF NOT EXISTS \"{name}\" WITH SCHEMA \"{s}\" CASCADE"),
+            s => format!("DO $roll$ BEGIN {OWNER_ROLE} END $roll$; CREATE SCHEMA IF NOT EXISTS \"{s}\" AUTHORIZATION roll_owner; CREATE EXTENSION IF NOT EXISTS \"{name}\" WITH SCHEMA \"{s}\" CASCADE"),
         };
         if let Err(e) = query(format!("SET search_path = pg_catalog, pg_temp; {sql}")) {
             unmade.push((name.clone(), e.to_string()));
@@ -857,7 +857,7 @@ pub fn postgres_copy_extensions(api: &Api, handle: &Json, extensions: &[(String,
 /// Never to the project's superuser this runs as: a dump holds whatever its source's server
 /// said, and a `SECURITY DEFINER` function owned by a superuser is the superuser's rights for
 /// whoever may call it. `roll_owner` is no superuser and has no login; SQL that may write runs
-/// as a member of it. Only the role is made here ([`COPY_OWNER_ROLE`]), never all of
+/// as a member of it. Only the role is made here ([`OWNER_ROLE`], as a lease's `revoke` makes it), never all of
 /// `pg_control::roles::OWNER_SQL`: that takes the database and the superuser's own objects and
 /// sets the drop guard, which is a writer's query's to ask for, not a copy's. Only the
 /// catalog's names resolve (the database's owner may set its `search_path`, and this session is
@@ -871,7 +871,7 @@ pub fn postgres_end_copy_role(api: &Api, handle: &Json) -> roll_secrets::Result<
     let sql = format!(
         "SET search_path = pg_catalog, pg_temp; \
          DO $roll$ DECLARE r record; BEGIN \
-           {COPY_OWNER_ROLE} \
+           {OWNER_ROLE} \
            IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') THEN \
              PERFORM pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE usename = '{role}'; \
              EXECUTE 'REASSIGN OWNED BY {role} TO roll_owner'; EXECUTE 'DROP OWNED BY {role}'; EXECUTE 'DROP ROLE {role}'; \
@@ -891,12 +891,6 @@ pub fn postgres_end_copy_role(api: &Api, handle: &Json) -> roll_secrets::Result<
         (s, v) => Err(Error::Link(format!("POST /v1/endpoints/…/query: {} {}", s.as_u16(), v.get("error").and_then(Json::as_str).unwrap_or(s.as_str())))),
     }
 }
-
-/// Makes the database's owner role where nothing has yet (inside a `DO` block): the role
-/// `pg_control::roles::OWNER_SQL` makes, with its attributes, and nothing else of it.
-const COPY_OWNER_ROLE: &str = "IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'roll_owner') THEN \
-     BEGIN CREATE ROLE roll_owner NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS; \
-     EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END; END IF;";
 
 impl LinkProvider for Postgres {
     fn kind(&self) -> &str {
