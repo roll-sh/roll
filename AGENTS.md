@@ -96,7 +96,7 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     and read the addresses from `--addr-file` (`tests/common`). Never pick a port for rolld and let
     it go first: another test binary can take it in between.
   - After touching anything Postgres-related, run `pnpm test:pg` (Docker e2e; it skips itself when nothing relevant changed). New Postgres features need an e2e test in `crates/pg-control/tests/e2e.rs`.
-  - A project's database is owned by a role handed to code (a branch's app role, `roll_owner`), which can set its `search_path`. roll's own SQL as the project's superuser resolves only the catalog's names: `SqlAs::Internal` (never `SqlAs::Owner`, which is the operator's SQL), or `roles::catalog_only` at connect (`options=`, `PGOPTIONS`). It fires no trigger of the owner's either (`empty_offline`), nor an event trigger (its function can be the owner's to rewrite): `event_triggers=off` at connect from 17, `roles::NO_TRIGGERS` at the start of its DDL (rolld's own `/query` SQL too). Routines a superuser's trigger or event trigger runs are never handed to an owner role (`move_owned!`).
+  - A project's database is owned by a role handed to code (a branch's app role, `roll_owner`), which can set its `search_path`. roll's own SQL as the project's superuser resolves only the catalog's names: `SqlAs::Internal` (never `SqlAs::Owner`, which is the operator's SQL), or `roles::catalog_only` at connect (`options=`, `PGOPTIONS`). It fires no trigger of the owner's either (`empty_offline`), nor an event trigger (its function can be the owner's to rewrite): `event_triggers=off` at connect from 17, `roles::NO_TRIGGERS` at the start of its DDL (rolld's own `/query` SQL too). Routines a superuser's trigger or event trigger runs are never handed to an owner role (`move_owned!`); an event trigger's function that isn't a superuser's is taken back and its trigger disabled (`roles::TAKE_BACK`), before the operator's SQL too.
 - **Streams (Kafka-compatible):**
   - `crates/stream-log` is the partition log. It holds Kafka record batches v2 in segment files, group-commit fsync (the high watermark is the durable end), idempotent producer state and transactions, plus hooks for tiering. It does no network or object-storage I/O.
   - `crates/stream-broker` is the broker:
@@ -571,6 +571,11 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     are fenced by the ownership markers in object storage (`Store::claim_next`), never by the
     lease's epoch, and acknowledged once their WAL batch is in object storage. A call about one
     cluster under `/v1/search/clusters/{id}/` runs on its owner; put new ones there.
+  - OTLP over gRPC (`search-server/src/grpc.rs`, HTTP/2 on the REST port; logs-end-to-end.md,
+    "gRPC") is a transport onto the OTLP/HTTP intake: a call becomes that intake's request and
+    goes down the listener's own path (the allowlist, auth, budgets, the bounded inflate, the
+    fleet's forward). Never authenticate, inflate or decode a message in it, and never size
+    anything from a message's length prefix. The REST API stays HTTP/1.1.
   - Elasticsearch's YAML suites and module sources are downloaded at test time into `target/`
     (they aren't Apache-licensed): never commit them. Only test ids go in
     `crates/search-yaml/baseline/`, and a pass count only goes up (`docs/search/compatibility.md`

@@ -43,6 +43,7 @@ pub mod scale;
 pub mod registry;
 pub mod config;
 pub mod cron;
+pub mod data_copy;
 pub mod ci_hosts;
 pub mod deploy;
 pub mod dns;
@@ -452,6 +453,11 @@ pub struct Apps {
     /// Jobs running on this node: id → its environment (`env_key`). Bounded per environment and
     /// per node, and canceled when the environment goes from this node.
     running_jobs: Mutex<HashMap<String, String>>,
+    /// Which of them are data copies (`data_copy`): one at a time in an environment.
+    copies: Mutex<std::collections::HashSet<String>>,
+    /// The copies' own logins this process still uses (what ends each, `copy_logins`' `kept`):
+    /// the minute's pass ends every other one of a service this node has.
+    copy_logins: Mutex<std::collections::HashSet<String>>,
     /// Cron runs this process runs now (a takeover's cleanup spares them).
     /// Cron runs going on this node: run id → (service, environment).
     pub(crate) running_runs: Mutex<HashMap<String, (String, String)>>,
@@ -509,10 +515,11 @@ pub struct Apps {
     pub(crate) preview_lines: tokio::sync::mpsc::Sender<drains::PreviewBatch>,
     pub(crate) preview_lines_rx: Mutex<Option<tokio::sync::mpsc::Receiver<drains::PreviewBatch>>>,
     /// Environments' finished minutes on their way to the drainer, for search drains that take
-    /// metrics ([`Apps::flush_meters`] hands them over only while `drain_minutes_wanted`).
+    /// metrics ([`Apps::flush_meters`] hands over only those of the services in `drain_minutes_for`:
+    /// the services of projects with such a drain).
     pub(crate) drain_minutes: tokio::sync::mpsc::Sender<drains::MinuteBatch>,
     pub(crate) drain_minutes_rx: Mutex<Option<tokio::sync::mpsc::Receiver<drains::MinuteBatch>>>,
-    pub(crate) drain_minutes_wanted: std::sync::atomic::AtomicBool,
+    pub(crate) drain_minutes_for: Mutex<std::collections::HashSet<String>>,
     /// Status pages' rows and incidents as last read ([`status_page::serve`]).
     pub(crate) status_cache: status_page::StatusCache,
     /// When this node last swept status pages' stale incidents (unix ms).
@@ -915,6 +922,8 @@ impl Apps {
             queues: Mutex::new(HashMap::new()),
             cancels: Mutex::new(HashMap::new()),
             running_jobs: Mutex::new(HashMap::new()),
+            copies: Mutex::default(),
+            copy_logins: Mutex::default(),
             running_runs: Mutex::default(),
             hosts: Mutex::default(),
             hosts_gen: Default::default(),
@@ -945,7 +954,7 @@ impl Apps {
             preview_lines_rx: Mutex::new(Some(preview_lines_rx)),
             drain_minutes,
             drain_minutes_rx: Mutex::new(Some(drain_minutes_rx)),
-            drain_minutes_wanted: Default::default(),
+            drain_minutes_for: Default::default(),
             status_cache: Default::default(),
             status_swept: std::sync::atomic::AtomicI64::new(0),
             logs_expired: std::sync::atomic::AtomicI64::new(0),
@@ -5612,8 +5621,8 @@ impl Apps {
             if minutes.is_empty() && routes.is_empty() {
                 continue;
             }
-            // The same minutes to search drains that take metrics, while one does.
-            if !minutes.is_empty() && self.drain_minutes_wanted.load(std::sync::atomic::Ordering::Relaxed) {
+            // The same minutes to search drains that take metrics, for a service of a project that has one.
+            if !minutes.is_empty() && self.drain_minutes_for.lock().contains(&l.service) {
                 let rows: Vec<store::MinuteRow> = minutes.iter().map(|m| m.row()).collect();
                 let instances = rows.iter().flat_map(|r| l.instance_minute(r.minute).into_iter().map(|(name, deployment, cores, memory)| drains::InstanceMinute { minute: r.minute, name, deployment, cores, memory })).collect();
                 self.drain_minutes(drains::MinuteBatch { service: l.service.clone(), environment: l.env.clone(), rows, instances });
@@ -5634,7 +5643,7 @@ impl Apps {
     }
 
     pub fn overview(&self) -> Value {
-        json!({ "runtime": self.deps.runtime.name(), "domain": self.cfg.domain, "prices": self.cfg.prices, "secrets": self.deps.secrets.name() })
+        json!({ "runtime": self.deps.runtime.name(), "node": self.deps.runtime.node(), "domain": self.cfg.domain, "prices": self.cfg.prices, "secrets": self.deps.secrets.name() })
     }
 
     pub fn shutdown_token(&self) -> CancellationToken {

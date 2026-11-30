@@ -12,6 +12,7 @@ import {
   productName,
   rulesOf,
   SUB_RESOURCES,
+  toolValueProblem,
   type Action,
   type Catalog,
   type Draft,
@@ -88,7 +89,7 @@ export function Builder({
               onClick={() => apply(p)}
               aria-pressed={preset === p.id}
               className={`rounded-lg border p-3 text-left transition-colors duration-150 ${
-                preset === p.id ? "border-fg bg-white/[0.03]" : "border-line hover:border-line-2"
+                preset === p.id ? "border-fg bg-fg/[0.03]" : "border-line hover:border-line-2"
               }`}
             >
               <span className="block text-[13px] font-medium">{p.name}</span>
@@ -203,7 +204,7 @@ function Matrix({
         <tbody>
           {products.map((p) => (
             <Fragment key={p}>
-            <tr className={`border-b border-line last:border-0 ${p === "*" ? "bg-white/[0.02]" : ""}`}>
+            <tr className={`border-b border-line last:border-0 ${p === "*" ? "bg-fg/[0.02]" : ""}`}>
               <td className="px-3 py-1.5 text-muted">{productName(p)}</td>
               <td className="px-2 py-1">
                 {p === "*" ? (
@@ -213,7 +214,7 @@ function Matrix({
                     type="button"
                     onClick={() => setOpen(open === p ? null : p)}
                     aria-expanded={open === p}
-                    className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-muted hover:bg-white/[0.04] hover:text-fg"
+                    className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-muted hover:bg-fg/[0.04] hover:text-fg"
                   >
                     <ChevronRight className={`size-3 transition-transform duration-150 ${open === p ? "rotate-90" : ""}`} />
                     {draft.ids[p]?.length ? `${draft.ids[p].length} chosen` : draft.project ? "the project" : "all"}
@@ -244,7 +245,7 @@ function Matrix({
               })}
             </tr>
             {open === p && (
-              <tr className="border-b border-line bg-white/[0.015]">
+              <tr className="border-b border-line bg-fg/[0.015]">
                 <td colSpan={ACTIONS.length + 2} className="px-3 py-2.5">
                   <Pick product={p} chosen={draft.ids[p] ?? []} known={inventory[p] ?? []} onChange={(ids) => setIds(p, ids)} />
                   {p === "secrets" && <Keys keys={draft.keys ?? []} onChange={(keys) => onChange({ ...draft, keys: keys.length ? keys : undefined })} />}
@@ -347,24 +348,30 @@ function Keys({ keys, onChange }: { keys: string[]; onChange: (keys: string[]) =
   );
 }
 
+/** One named part: its name, and for an MCP server's tool the argument whose values a rule may name under it. */
+interface Part {
+  name: string;
+  arg?: string;
+}
+
 /** Named parts of a resource a rule can narrow to (`SUB_RESOURCES`): what each is, and how to list them. */
-const PARTS: Record<string, { one: string; note: string; load: (id: string) => Promise<string[]> }> = {
+const PARTS: Record<string, { one: string; note: string; load: (id: string) => Promise<Part[]> }> = {
   // Listing a cluster's indices wakes it, so it waits until asked.
   search: {
     one: "index",
     note: "a token with only these reaches them through their index routes, never the cluster itself.",
-    load: (id) => accessApi.searchIndices(id).then((l) => l.map((i) => i.index).filter((n) => !n.startsWith("."))),
+    load: (id) => accessApi.searchIndices(id).then((l) => l.filter((i) => !i.index.startsWith(".")).map((i) => ({ name: i.index }))),
   },
   secrets: {
     one: "key",
     note: "a token with only these uses them (encrypt, decrypt, sign, verify), never the project's secrets or other keys.",
-    load: (id) => accessApi.encryptionKeys(id).then((l) => l.map((k) => k.name)),
+    load: (id) => accessApi.encryptionKeys(id).then((l) => l.map((k) => ({ name: k.name }))),
   },
   // What the operator pinned for the server, by the tool's own name there.
   mcp: {
     one: "tool",
     note: "a token with only these calls them, never the server's other tools or ones it's given later.",
-    load: (id) => gatewayApi.upstreams().then((l) => (l.find((u) => u.id === id)?.tools ?? []).map((t) => t.name)),
+    load: (id) => gatewayApi.upstreams().then((l) => (l.find((u) => u.id === id)?.tools ?? []).map((t) => ({ name: t.name, arg: t.resource_arg }))),
   },
 };
 
@@ -373,7 +380,7 @@ const PARTS: Record<string, { one: string; note: string; load: (id: string) => P
  * `mcpu_1/search`): loaded when opened. A pattern (`cl_1/logs-*`) is typed in "Add by id".
  */
 function Parts({ product, of, chosen, toggle }: { product: string; of: { id: string; name: string }; chosen: string[]; toggle: (id: string) => void }) {
-  const [names, setNames] = useState<string[] | null>(null);
+  const [names, setNames] = useState<Part[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const parts = PARTS[product];
   const kind = SUB_RESOURCES[product];
@@ -381,7 +388,7 @@ function Parts({ product, of, chosen, toggle }: { product: string; of: { id: str
     setError(null);
     parts
       .load(of.id)
-      .then((l) => setNames(l.sort()))
+      .then((l) => setNames(l.sort((a, b) => a.name.localeCompare(b.name))))
       .catch((e) => setError(e instanceof Error ? e.message : String(e)));
   };
   if (names === null) {
@@ -401,7 +408,7 @@ function Parts({ product, of, chosen, toggle }: { product: string; of: { id: str
       </p>
       <div className="flex flex-wrap gap-1.5">
         {names.length === 0 && <span className="text-[11px] text-subtle">None yet.</span>}
-        {names.map((n) => {
+        {names.map(({ name: n }) => {
           const id = `${of.id}/${n}`;
           return (
             <label key={id} className={`flex cursor-pointer items-center gap-1.5 rounded-md border px-2 py-1 font-mono text-[11px] ${chosen.includes(id) ? "border-fg/40 text-fg" : "border-line text-muted"}`}>
@@ -411,7 +418,43 @@ function Parts({ product, of, chosen, toggle }: { product: string; of: { id: str
           );
         })}
       </div>
+      {names.map((p) => p.arg && <Values key={p.name} of={of} tool={p.name} arg={p.arg} chosen={chosen} toggle={toggle} />)}
     </div>
+  );
+}
+
+/**
+ * The values of a tool's resource argument a rule names (`mcpu_1/create_issue:acme/site`): the
+ * operator marked the argument, and whoever makes the token types the values it may be called
+ * for, one at a time. Ticking the tool itself is every value.
+ */
+function Values({ of, tool, arg, chosen, toggle }: { of: { id: string; name: string }; tool: string; arg: string; chosen: string[]; toggle: (id: string) => void }) {
+  const [text, setText] = useState("");
+  const prefix = `${of.id}/${tool}:`;
+  const mine = chosen.filter((c) => c.startsWith(prefix));
+  const value = text.trim();
+  const problem = value ? toolValueProblem(value) : null;
+  return (
+    <form
+      className="flex flex-wrap items-center gap-1.5"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (!value || problem) return;
+        if (!chosen.includes(prefix + value)) toggle(prefix + value);
+        setText("");
+      }}
+    >
+      <span className="text-[11px] text-subtle">
+        <span className="font-mono">{tool}</span> {mine.length ? `only for ${arg}:` : `takes a ${arg}. Name values to allow only those:`}
+      </span>
+      {mine.map((c) => (
+        <button key={c} type="button" onClick={() => toggle(c)} className="rounded-md border border-fg/40 px-2 py-0.5 font-mono text-[11px] text-fg" title="Remove">
+          {c.slice(prefix.length)} ×
+        </button>
+      ))}
+      <input value={text} onChange={(e) => setText(e.target.value)} placeholder="acme/site or acme/*" className={`${input} h-7 w-44 font-mono text-[11px]`} aria-label={`${of.name} ${tool} ${arg} values`} aria-invalid={Boolean(problem)} spellCheck={false} autoComplete="off" />
+      {problem && <span className="text-[11px] text-danger">{problem}</span>}
+    </form>
   );
 }
 

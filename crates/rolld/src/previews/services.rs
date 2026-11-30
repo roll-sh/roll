@@ -512,6 +512,11 @@ impl roll_previews::ports::Apps for RollApps {
         None
     }
 
+    // roll apps runs its instances itself, and drains their output itself.
+    fn running(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+
     // roll apps' instances don't freeze.
     fn warm(&self, _preview: &str, _service: &str) -> bool {
         false
@@ -1240,6 +1245,10 @@ impl roll_previews::ports::Apps for Services {
 
     fn status(&self, preview: &str, service: &str) -> Option<roll_previews::ServiceState> {
         self.runtime.status(preview, service)
+    }
+
+    fn running(&self) -> Vec<(String, String)> {
+        self.runtime.running()
     }
 
     // Frozen is the runtime's: without it a frozen service's dynamic credentials were revoked

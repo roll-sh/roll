@@ -3,7 +3,7 @@
 //! leaves to the dashboard (the instance type, the disk, the custom domains). It's given the
 //! variables' names only, so no value can reach roll.toml or a note.
 
-use super::{Out, domain_arg, env_name, err, link, name_of, plain, run_of, vars_of};
+use super::{Out, domain_notes, env_name, err, link, name_of, plain, run_of, vars_of};
 use crate::project::ProjectError;
 use std::collections::{BTreeMap, BTreeSet};
 use toml::{Table, Value};
@@ -185,7 +185,7 @@ pub fn render_services_to_toml(r: &RenderLive<'_>) -> Result<RenderImport, Proje
     let mut dbs: BTreeMap<&str, (String, &str)> = BTreeMap::new();
     for d in r.databases {
         let (what, kind, sets, moves) = match d.kind {
-            "postgres" => ("Postgres", "postgres", "DATABASE_URL", "move its rows with pg_dump and pg_restore"),
+            "postgres" => ("Postgres", "postgres", "DATABASE_URL", "move its rows with roll apps data copy --from-url (the old database's external URL on stdin)"),
             _ => ("Key Value", "redis", "REDIS_URL", "its keys don't move"),
         };
         let shown = plain(d.name);
@@ -455,22 +455,10 @@ pub fn render_services_to_toml(r: &RenderLive<'_>) -> Result<RenderImport, Proje
             let files: Vec<String> = s.secret_files.iter().map(|f| plain(f)).collect();
             notes.push(format!("{name}: its secret files ({}) aren't carried over: keep each as a file with `roll apps vars --as-file NAME=/etc/secrets/<file> -s {name}`", files.join(", ")));
         }
-        // Each custom domain, with the command that adds it: a name and its www pair (Render adds
-        // both, one redirecting to the other) in one.
+        // Each custom domain, with the command that adds it (Render adds a name and its www pair,
+        // one redirecting to the other).
         let hosts: Vec<(&str, &str)> = s.domains.iter().filter_map(|d| Some((d["name"].as_str()?, d["redirectForName"].as_str().unwrap_or("")))).collect();
-        let pair = |a: &str, b: &str| a.strip_prefix("www.") == Some(b) || b.strip_prefix("www.") == Some(a);
-        for (host, redirects_to) in &hosts {
-            // The redirecting half of a pair is added with its other half.
-            if !redirects_to.is_empty() && pair(host, redirects_to) && hosts.iter().any(|(h, to)| h == redirects_to && to.is_empty()) {
-                continue;
-            }
-            let Some(arg) = domain_arg(host) else {
-                notes.push(format!("{name}: a custom domain with a name roll can't read isn't carried over"));
-                continue;
-            };
-            let www = hosts.iter().any(|(h, to)| to == host && pair(h, host));
-            notes.push(format!("{host}: not carried over: `roll domains add {arg}{} -s {name}`, then change its DNS records to what that prints", if www { " --www" } else { "" }));
-        }
+        notes.extend(domain_notes(name, &hosts));
         let paths = |k: &str| v["buildFilter"][k].as_array().is_some_and(|p| !p.is_empty());
         if paths("paths") || paths("ignoredPaths") {
             notes.push(format!("{name}: its build filter isn't carried over: `watch` in its root's roll.toml [app] names the paths a push must touch to deploy"));

@@ -2370,6 +2370,53 @@
         "x-roll-action": "read"
       }
     },
+    "/v1/apps/services/{id}/environments/{env}/data/copy": {
+      "post": {
+        "description": "Answers 202 `Job` (`command` says what is copied, never a URL): its log is `…/jobs/{job}/logs`, each table's rows then the totals; `…/jobs/{job}/cancel` cancels it.",
+        "operationId": "postServicesIdEnvironmentsEnvDataCopy",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "env",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "description": "`{ from_var | from_secret_ref, into_existing?, link? }` (a Postgres database copied into the one the service is linked to: `from_var` names a variable of the environment that holds the source's `postgres://` URL, `from_secret_ref` a `roll://` reference read once as the caller; never the URL itself. `link`: which linked Postgres database, with several. `pg_dump` piped into `psql` in a container of the official `postgres` image (pinned by digest) on the environment's network, in one transaction, signed in to the target as a role made for the copy; what it made ends up the database's owner role's (`roll_owner`), never a superuser's. The source's extensions are made first by the database's owner, not from the dump. A target with tables fails the job with exit code 64 unless `into_existing`, an extension the target can't have with 69. 400 for a source at a private address or a URL that isn't Postgres', a service with no Postgres link, a preview or a closed environment; 403 for a roll database of another project the caller may not read, or a reference they may not reveal; 409 `not_deployed`, `paused`, `spend_limit`, and `limit_reached` while another copy runs there)"
+        },
+        "responses": {
+          "202": {
+            "description": "202 `Job` (`command` says what is copied, never a URL): its log is `…/jobs/{job}/logs`, each table's rows then the totals; `…/jobs/{job}/cancel` cancels it"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Copy environment",
+        "tags": [
+          "services"
+        ],
+        "x-roll-action": "deploy*"
+      }
+    },
     "/v1/apps/services/{id}/environments/{env}/deploys": {
       "get": {
         "description": "Answers `Deployment[]`, newest first, 100 at most; `before` (unix ms, the last one's `created_at`): the next page; `status` (`queued`, `building`, `deploying`, `ready`, `active`, `inactive`, `failed`, `canceled`, `removed`), `actor` (exactly the deploy's) and `q` (in its message, or the start of its commit; 1–200) narrow it in the database, so a page is 100 matches.",
@@ -6640,7 +6687,7 @@
     },
     "/v1/apps/services/{id}/links/{kind}/{ref}/rotate": {
       "post": {
-        "description": "Answers `{ kind, ref, deployments: { environment, id, status }[], waiting: string[], live }`: a new credential made as linking makes one, stored in place of the old (sealed), the environments redeployed with it and followed until they're live. The old one is revoked once no deployment made before the rotation runs, is live or is still to go live in an environment that uses the link (its instances drained; `waiting`: the ones not redeployed, which keep it until their next deploy), and no template or instance there read the variables while it was current, by a pass every 10 s that survives a restart. A revocation that fails is tried again after a wait that doubles from 10 s to an hour, and never dropped until it works; the link's `revoking` counts those waiting, and one failing for an hour is `link.revoke_failed` (once) and a line in the log of each environment that uses the link. The rotation runs to its end even if the client goes away. 202 when a redeploy is still going or waits for an approval. 409 when a redeploy failed or couldn't start: the old credential is put back and still works, the new one is revoked once nothing runs with it; 409 when the link changed meanwhile. 400 for a link with no credential of its own (`postgres`, `redis`, `nosql`, `service`) or an environment that doesn't use it; 404 for no such link. Audited as `audit.link.rotated` as soon as the new one is stored (the environments, never a value), and again with `rolled_back` when a failed redeploy puts the old one back.",
+        "description": "Answers `{ kind, ref, deployments: { environment, id, status }[], waiting: string[], live }`: a new credential made as linking makes one, stored in place of the old (sealed), the environments redeployed with it and followed until they're live. The old one is revoked once no deployment made before the rotation runs, is live or is still to go live in an environment that uses the link (its instances drained; `waiting`: the ones not redeployed, which keep it until their next deploy), and no template or instance there read the variables while it was current, by a pass every 10 s that survives a restart. A revocation that fails is tried again after a wait that doubles from 10 s to an hour, and never dropped until it works; the link's `revoking` counts those waiting, and one failing for an hour is `link.revoke_failed` (once) and a line in the log of each environment that uses the link. The rotation runs to its end even if the client goes away. 202 when a redeploy is still going or waits for an approval. 409 when a redeploy failed or couldn't start: the old credential is put back and still works, the new one is revoked once nothing runs with it; 409 when the link changed meanwhile. A `postgres` link's credential is the database's own role: its password is replaced at the database, so the old one stops working for new logins at once, its sessions from before end once nothing that may hold it runs, and a failed redeploy puts it back only when no redeploy went live with the new one (otherwise the 409 says the new one stays); 400 when another service links the database too, or `environment` names one while others use the link. 400 for a link with no credential of its own (`redis`, `nosql`, `service`) or an environment that doesn't use it; 404 for no such link. Audited as `audit.link.rotated` as soon as the new one is stored (the environments, never a value), and again with `rolled_back` when a failed redeploy puts the old one back.",
         "operationId": "postServicesIdLinksKindRefRotate",
         "parameters": [
           {
@@ -6680,7 +6727,7 @@
         },
         "responses": {
           "200": {
-            "description": "`{ kind, ref, deployments: { environment, id, status }[], waiting: string[], live }`: a new credential made as linking makes one, stored in place of the old (sealed), the environments redeployed with it and followed until they're live. The old one is revoked once no deployment made before the rotation runs, is live or is still to go live in an environment that uses the link (its instances drained; `waiting`: the ones not redeployed, which keep it until their next deploy), and no template or instance there read the variables while it was current, by a pass every 10 s that survives a restart. A revocation that fails is tried again after a wait that doubles from 10 s to an hour, and never dropped until it works; the link's `revoking` counts those waiting, and one failing for an hour is `link.revoke_failed` (once) and a line in the log of each environment that uses the link. The rotation runs to its end even if the client goes away. 202 when a redeploy is still going or waits for an approval. 409 when a redeploy failed or couldn't start: the old credential is put back and still works, the new one is revoked once nothing runs with it; 409 when the link changed meanwhile. 400 for a link with no credential of its own (`postgres`, `redis`, `nosql`, `service`) or an environment that doesn't use it; 404 for no such link. Audited as `audit.link.rotated` as soon as the new one is stored (the environments, never a value), and again with `rolled_back` when a failed redeploy puts the old one back"
+            "description": "`{ kind, ref, deployments: { environment, id, status }[], waiting: string[], live }`: a new credential made as linking makes one, stored in place of the old (sealed), the environments redeployed with it and followed until they're live. The old one is revoked once no deployment made before the rotation runs, is live or is still to go live in an environment that uses the link (its instances drained; `waiting`: the ones not redeployed, which keep it until their next deploy), and no template or instance there read the variables while it was current, by a pass every 10 s that survives a restart. A revocation that fails is tried again after a wait that doubles from 10 s to an hour, and never dropped until it works; the link's `revoking` counts those waiting, and one failing for an hour is `link.revoke_failed` (once) and a line in the log of each environment that uses the link. The rotation runs to its end even if the client goes away. 202 when a redeploy is still going or waits for an approval. 409 when a redeploy failed or couldn't start: the old credential is put back and still works, the new one is revoked once nothing runs with it; 409 when the link changed meanwhile. A `postgres` link's credential is the database's own role: its password is replaced at the database, so the old one stops working for new logins at once, its sessions from before end once nothing that may hold it runs, and a failed redeploy puts it back only when no redeploy went live with the new one (otherwise the 409 says the new one stays); 400 when another service links the database too, or `environment` names one while others use the link. 400 for a link with no credential of its own (`redis`, `nosql`, `service`) or an environment that doesn't use it; 404 for no such link. Audited as `audit.link.rotated` as soon as the new one is stored (the environments, never a value), and again with `rolled_back` when a failed redeploy puts the old one back"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"

@@ -7,13 +7,18 @@ follows it and renews dynamic leases, one key's record and stored value, and one
 writes. Standard library only.
 
 ```go
-// ROLL_API_URL and ROLL_TOKEN (a roll token with a rule on the project), or ROLL_IDENTITY
+// ROLL_API_URL and ROLL_TOKEN (a roll token with a rule on the project; a person's own
+// sign-in, `roll login`'s, also reads their personal overrides), or ROLL_IDENTITY
 // for a workload identity's login with the workload's own OIDC token (GitHub Actions,
 // ROLL_OIDC_TOKEN or ROLL_OIDC_TOKEN_FILE) or, on AWS, its own IAM role (a signed
 // GetCallerIdentity; docs/secrets.md, "AWS IAM"): no long-lived token in CI.
 c, err := secrets.FromEnv(ctx)
 
 v, err := c.Values(ctx, "production", "")          // v.Values["DATABASE_URL"]
+// v.Plain: linked keys a log may show (a host, a port); v.Sensitive: never show them.
+
+// As text: dotenv, shell, json, yaml, docker or kubernetes; Unresolved leaves references as written.
+env, err := c.Export(ctx, "production", "", "dotenv", secrets.Unresolved())
 
 // What a running service gets, sealed to a key only this process holds.
 key, _ := secrets.GenerateKey()

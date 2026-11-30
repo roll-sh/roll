@@ -182,6 +182,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route(&format!("{env}/shell/sessions/{{sh}}/keys"), post(session_keys))
         .route(&format!("{env}/shell/sessions/{{sh}}/resize"), post(session_resize))
         .route(&format!("{env}/private-network"), get(private_network).put(set_private_network).delete(delete_private_network))
+        .route(&format!("{env}/data/copy"), post(data_copy))
         .route(&format!("{env}/sandboxes"), get(sandboxes).post(create_sandbox))
         .route(&format!("{env}/sandboxes/{{sbx}}"), get(get_sandbox).delete(delete_sandbox))
         .route(&format!("{env}/sandboxes/{{sbx}}/exec"), post(sandbox_exec))
@@ -2234,6 +2235,19 @@ async fn delete_private_network(State(apps): S, Path((id, env)): Path<(String, S
     apps.delete_private_network(&id, &env).await?;
     apps.audit("private_network.removed", &id, &env, actor(&ext), json!({})).await;
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// `POST …/data/copy`: a Postgres database copied into the linked one, as a job; see
+/// `crate::data_copy`.
+async fn data_copy(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, b: Bytes) -> R {
+    let body = body(&b)?;
+    // What it was asked for: names, never the URL they hold.
+    let asked = json!({ "from_var": body.get("from_var"), "from_secret_ref": body.get("from_secret_ref"), "into_existing": body.get("into_existing").and_then(Value::as_bool).unwrap_or(false), "link": body.get("link") });
+    let job = apps.start_data_copy(&id, &env, body, asker(&ext), [roll_auth::Grant::on(&ext), roll_auth::SessionGrant::on(&ext)]).await?;
+    let mut data = asked;
+    data["job"] = json!(job.id);
+    apps.audit("data.copy_started", &id, &env, actor(&ext), data).await;
+    Ok((StatusCode::ACCEPTED, Json(job)).into_response())
 }
 
 async fn sandboxes(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {

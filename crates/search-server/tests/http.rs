@@ -561,6 +561,9 @@ async fn graceful_shutdown_finishes_requests_in_flight() {
     // An idle keep-alive connection, and a request held behind the cluster's only permit.
     let mut idle = TcpStream::connect(addr).await.unwrap();
     assert_eq!(send_on(&mut idle, "GET", "/", &[("Authorization", &auth)], b"").await.status, 200);
+    // A connection that has sent nothing yet (a pool's pre-connect, a TCP health check) is
+    // closed at once too, not waited for.
+    let mut silent = TcpStream::connect(addr).await.unwrap();
     let mut r = search_es::EsRequest::new("GET", "/");
     r.headers.push(("authorization".into(), auth.clone()));
     let held = node.admit(&r, None).await.unwrap();
@@ -579,4 +582,29 @@ async fn graceful_shutdown_finishes_requests_in_flight() {
     let mut buf = [0u8; 1];
     use tokio::io::AsyncReadExt;
     assert_eq!(idle.read(&mut buf).await.unwrap_or(0), 0);
+    assert_eq!(silent.read(&mut buf).await.unwrap_or(0), 0);
+}
+
+/// Holding a connection costs a request the node sees: one that sends nothing, one whose first
+/// head never ends, and an HTTP/2 connection with no call open (its pings answered, as every
+/// HTTP/2 stack does) are each closed at the idle bound.
+#[tokio::test]
+async fn idle_connections_close_at_the_idle_bound() {
+    use tokio::io::AsyncReadExt;
+    let t = start(NodeConfig::default(), ListenOptions { idle_timeout: Some(Duration::from_millis(300)), ..ListenOptions::default() }).await;
+    let closed = |mut s: TcpStream| async move {
+        let mut buf = [0u8; 64];
+        tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf)).await.expect("closed within the bound").unwrap_or(0)
+    };
+    let silent = TcpStream::connect(t.addr).await.unwrap();
+    let mut trickle = TcpStream::connect(t.addr).await.unwrap();
+    trickle.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n").await.unwrap();
+    let io = TcpStream::connect(t.addr).await.unwrap();
+    let (mut h2, conn) = hyper::client::conn::http2::handshake(hyper_util::rt::TokioExecutor::new(), hyper_util::rt::TokioIo::new(io)).await.unwrap();
+    let conn = tokio::spawn(conn);
+    // Usable until then (HTTP/2 carries gRPC only: a REST request is gRPC's 415).
+    let r = h2.send_request(hyper::Request::get(format!("http://{}/", t.addr)).body(http_body_util::Empty::<bytes::Bytes>::new()).unwrap()).await.unwrap();
+    assert_eq!(r.status().as_u16(), 415);
+    assert_eq!((closed(silent).await, closed(trickle).await), (0, 0));
+    tokio::time::timeout(Duration::from_secs(5), conn).await.expect("the HTTP/2 connection closed within the bound").unwrap().unwrap();
 }

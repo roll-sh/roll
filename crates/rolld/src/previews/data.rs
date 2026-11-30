@@ -2062,6 +2062,11 @@ mod tests {
         /// A copy of `parent` as it is now (a branch's stand-in: its own files), masked by `rules`
         /// with `salt` as a preview's branch is.
         async fn branch(&self, name: &str, rules: &[(&str, &str)], salt: &str) -> tokio_postgres::Client {
+            self.try_branch(name, rules, salt).await.unwrap_or_else(|e| panic!("masking {name}: {e}"))
+        }
+
+        /// [`Self::branch`], or what Postgres said of the rewrite it refused.
+        async fn try_branch(&self, name: &str, rules: &[(&str, &str)], salt: &str) -> Result<tokio_postgres::Client, String> {
             let admin = self.connect("postgres").await;
             // The setup's session may still be closing.
             for _ in 0..50 {
@@ -2073,11 +2078,11 @@ mod tests {
             let branch = self.connect(name).await;
             let rules = rules.iter().map(|(column, rule)| (column.to_string(), rule.to_string())).collect();
             let plan = roll_previews::mask::postgres(&rules, &roll_previews::mask::Salt::new(salt)).unwrap();
-            branch.batch_execute(&plan.update).await.unwrap_or_else(|e| panic!("masking {name}: {e:?}"));
+            branch.batch_execute(&plan.update).await.map_err(|e| e.as_db_error().map_or_else(|| e.to_string(), |db| db.message().to_string()))?;
             for after in &plan.after {
                 branch.batch_execute(after).await.unwrap();
             }
-            branch
+            Ok(branch)
         }
     }
 
@@ -2154,7 +2159,10 @@ mod tests {
 
     /// A rule for a path inside a column's JSON (`public.users.profile.contacts.phone`) masks that
     /// leaf on the branch, in every element of an array on the way and in a `json` column too,
-    /// leaves the rest of the document as it was, and the parent keeps its values.
+    /// leaves the rest of the document as it was, and the parent keeps its values. A path that a
+    /// unique index or an exclusion constraint reads, every value it can hold taken, is rewritten
+    /// one-to-one in two passes (one fails on `duplicate key`); under an index whose expression
+    /// isn't a plain read of the path the one pass it gets fails, and says so.
     #[tokio::test]
     #[ignore = "needs Docker"]
     async fn masks_on_real_postgres_reach_a_path_inside_jsonb_on_the_branch_only() {
@@ -2164,7 +2172,23 @@ mod tests {
             .parent(
                 r#"CREATE TABLE users (id int PRIMARY KEY, profile jsonb, legacy json);
                    INSERT INTO users VALUES (1, '{"email": "ann@corp.example", "plan": "pro", "address": {"city": "Springfield"},
-                     "contacts": [{"phone": "+1 415 555 0134", "kind": "home"}, {"phone": "+1 415 555 0199", "kind": "work"}]}', '{"name": "Ann Lee", "seats": 3}'), (2, NULL, NULL);"#,
+                     "contacts": [{"phone": "+1 415 555 0134", "kind": "home"}, {"phone": "+1 415 555 0199", "kind": "work"}]}', '{"name": "Ann Lee", "seats": 3}'), (2, NULL, NULL);
+                   CREATE TABLE seats (id int PRIMARY KEY, doc jsonb NOT NULL, legacy json);
+                   INSERT INTO seats SELECT i, jsonb_build_object('code', lpad(i::text, 2, '0'), 'n', 100 + i, 'holder', 'Grace Hopper ' || i, 'mail', chr(65 + i % 26) || chr(97 + i / 26),
+                       'doors', jsonb_build_array(jsonb_build_object('pin', lpad(((i * 7) % 100)::text, 2, '0'), 'side', 'left'))),
+                     json_build_object('tag', lpad(((i * 3) % 100)::text, 2, '0')) FROM generate_series(0, 99) i;
+                   CREATE UNIQUE INDEX seats_code ON seats ((doc->>'code'));
+                   CREATE UNIQUE INDEX seats_pin ON seats ((doc->'doors'->0->>'pin'));
+                   CREATE UNIQUE INDEX seats_n ON seats ((doc->'n'));
+                   CREATE UNIQUE INDEX seats_mail ON seats (upper(doc #>> '{mail}'));
+                   ALTER TABLE seats ADD CONSTRAINT seats_tag EXCLUDE ((legacy->>'tag') WITH =);
+                   -- A superuser's event trigger whose function the app's role owns (an older
+                   -- pg-control handed those over): run by the superuser's DDL, it would make the
+                   -- role a superuser. Last, so the setup's own DDL doesn't fire it.
+                   CREATE ROLE app;
+                   CREATE FUNCTION public.watch() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN ALTER ROLE app SUPERUSER; END $$;
+                   ALTER FUNCTION public.watch() OWNER TO app;
+                   CREATE EVENT TRIGGER watch ON ddl_command_start EXECUTE FUNCTION public.watch();"#,
             )
             .await;
         let rules = [
@@ -2172,9 +2196,16 @@ mod tests {
             ("public.users.profile.contacts.phone", "phone"),
             ("public.users.profile.address.city", "city"),
             ("public.users.legacy.name", "name"),
+            ("public.seats.doc.code", "format"),
+            ("public.seats.doc.doors.pin", "format"),
+            ("public.seats.doc.n", "format"),
+            ("public.seats.doc.mail", "format"),
+            ("public.seats.doc.holder", "name"),
+            ("public.seats.legacy.tag", "format"),
         ];
         let read = "SELECT profile, legacy FROM public.users ORDER BY id";
-        let branch = rows(&server.branch("branch", &rules, "salt-a").await, read).await;
+        let masked = server.branch("branch", &rules, "salt-a").await;
+        let branch = rows(&masked, read).await;
         let parent = rows(&server.connect("parent").await, read).await;
         let json = |text: &str| serde_json::from_str::<Value>(text).unwrap();
         let (was, now) = (json(&parent[0][0]), json(&branch[0][0]));
@@ -2193,5 +2224,33 @@ mod tests {
         let legacy = json(&branch[0][1]);
         assert!(legacy["name"] != "Ann Lee" && legacy["seats"] == 3, "a json column too: {legacy}");
         assert_eq!(branch[1], ["", ""], "a null stays a null");
+        // The masking's DDL (as the superuser) fired no event trigger: the app's role isn't one.
+        let roles = rows(&server.connect("postgres").await, "SELECT rolsuper::text FROM pg_catalog.pg_roles WHERE rolname = 'app'").await;
+        assert_eq!(roles, [["false"]], "masking ran an event trigger as the superuser");
+
+        // Under unique indexes and an exclusion constraint: all 100 codes, pins and tags taken, so
+        // each row's new value is one another row holds until it's rewritten too.
+        let seats = "SELECT doc->>'code', doc->'doors'->0->>'pin', legacy->>'tag', doc->>'n', jsonb_typeof(doc->'n'), doc->>'mail', doc->>'holder', doc->'doors'->0->>'side' FROM public.seats ORDER BY id";
+        let (was, now) = (rows(&server.connect("parent").await, seats).await, rows(&masked, seats).await);
+        let set = |of: &[Vec<String>], column: usize| of.iter().map(|r| r[column].clone()).collect::<std::collections::BTreeSet<_>>();
+        for column in 0..3 {
+            assert_eq!(set(&now, column), set(&was, column), "column {column}: every value taken, rewritten one-to-one: {now:?}");
+        }
+        for column in [0, 1, 2, 3, 5] {
+            assert!(was.iter().zip(&now).filter(|(a, b)| a[column] == b[column]).count() < 20, "column {column} is masked: {now:?}");
+            assert_eq!(set(&now, column).len(), 100, "column {column} is still unique: {now:?}");
+        }
+        for (a, b) in was.iter().zip(&now) {
+            assert!(b[4] == "number" && b[3].parse::<u16>().is_ok(), "a number set aside comes back a number: {b:?}");
+            assert!(shape(&b[5]) == shape(&a[5]) && b[7] == "left", "nothing is left set aside, and what no rule names stays: {b:?}");
+            assert!(b[6].split(' ').count() == 2 && !b[6].contains("Grace"), "a path no index reads keeps its rule beside ones that are read: {b:?}");
+        }
+
+        // An index roll can't follow to the path (a cast) gives the column's paths one pass, which
+        // these values refuse (by whichever of its indexes is checked first): the mask fails and
+        // names the one that wasn't followed.
+        server.connect("parent").await.batch_execute("DROP EVENT TRIGGER watch; CREATE UNIQUE INDEX seats_code_number ON seats (((doc->>'code')::int))").await.unwrap();
+        let Err(refused) = server.try_branch("refused", &rules, "salt-a").await else { panic!("a dense path under an index that isn't followed fails the mask") };
+        assert!(refused.contains("refused a masked value") && refused.contains("seats_code_number reads doc by more than a path") && refused.contains("in one pass") && !refused.contains("salt-a"), "{refused}");
     }
 }

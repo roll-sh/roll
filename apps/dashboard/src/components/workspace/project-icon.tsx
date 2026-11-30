@@ -78,7 +78,8 @@ export function IconEditor({
             placeholder={monogram(project.name)}
             maxLength={3}
             value={value?.kind === "monogram" ? (value.text ?? "") : ""}
-            onChange={(e) => set({ kind: "monogram", text: e.target.value.trim() || undefined, color })}
+            // The box shows capitals, like the letters made from the name: save what it shows.
+            onChange={(e) => set({ kind: "monogram", text: e.target.value.trim().toUpperCase() || undefined, color })}
             className="h-8 w-20 rounded-lg border border-line-2 bg-canvas px-2.5 text-center font-mono text-[12.5px] uppercase outline-none focus:border-accent/60"
           />
         )}
@@ -89,7 +90,7 @@ export function IconEditor({
                 key={e}
                 type="button"
                 onClick={() => set({ kind: "emoji", emoji: e, color })}
-                className={`grid size-7 place-items-center rounded-md text-[15px] transition-colors hover:bg-white/[0.06] ${value?.kind === "emoji" && value.emoji === e ? "bg-white/[0.08] shadow-[0_0_0_1px_var(--line-3)]" : ""}`}
+                className={`grid size-7 place-items-center rounded-md text-[15px] transition-colors hover:bg-fg/[0.06] ${value?.kind === "emoji" && value.emoji === e ? "bg-fg/[0.08] shadow-[0_0_0_1px_var(--line-3)]" : ""}`}
               >
                 {e}
               </button>

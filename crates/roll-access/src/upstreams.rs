@@ -9,15 +9,23 @@
 //! until the operator reviews again. The credential is only ever kept sealed.
 //!
 //! The operator may curate a pinned tool ([`Curation`]): list it under another name, say what it
-//! does in their own words, hide it, or make its action stricter than its annotations said. That's
-//! kept beside the pin and never in the definition, so the hash stays the hash of what the upstream
-//! lists and the check above is the same.
+//! does in their own words, hide it, make its action stricter than its annotations said, or mark
+//! one of its arguments as its resource (a call is then about `<tool>:<that argument's value>`,
+//! which a rule can name: [`Pinned::resource_value`]). That's kept beside the pin and never in
+//! the definition, so the hash stays the hash of what the upstream lists and the check above is
+//! the same.
 //!
 //! An upstream's `auth` is `shared` (one credential of the operator's, for every caller) or `oauth`
 //! (each signed-in person's own authorization there). A person's tokens are a row of
 //! `mcp_upstream_connections`, sealed by rolld's key to the person, the upstream and the
 //! authorization server that issued them; a sign-in under way is a row of `mcp_upstream_connects`,
 //! found by its `state`'s hash and taken exactly once.
+//!
+//! An upstream may belong to a workspace project (docs/mcp.md, "In a project"): its home there
+//! (`roll_workspace::Kind::McpUpstream`) is the project the gate puts it in, so the project's
+//! members reach it as their roles allow. One registered in a project is never deployment-wide,
+//! even while it has no home (its project deleted): `in_project` says so, and only the operator's
+//! rules reach it then.
 
 use crate::{Access, Error, Result, new_id};
 use code_sql::{OptionalExtension, params};
@@ -99,6 +107,9 @@ pub const TOOLS_MAX: usize = 256;
 pub const DEFINITION_MAX: usize = 64 << 10;
 /// The operator's own description of a pinned tool, at most.
 pub const DESCRIPTION_MAX: usize = 2 << 10;
+/// The value of a tool's resource argument in a call, at most: it's named in rules, approvals
+/// and the audit log.
+pub const RESOURCE_VALUE_MAX: usize = 1024;
 const NAME_MAX: usize = 32;
 /// Sign-ins one person may have under way at once (the oldest goes), and how long one lasts.
 const CONNECTS_MAX: i64 = 8;
@@ -120,9 +131,13 @@ pub(crate) fn migrate(db: &code_sql::Db) -> code_sql::Result<()> {
     db.add_column("mcp_upstream_tools", "hidden", "INTEGER NOT NULL DEFAULT 0")?;
     // The action the operator holds it at, when that's stricter than its annotations'.
     db.add_column("mcp_upstream_tools", "curated_action", "TEXT")?;
+    // The argument whose value is the resource of a call of it ([`Curation::resource_arg`]).
+    db.add_column("mcp_upstream_tools", "resource_arg", "TEXT")?;
     // The operator's limits on its calls ([`Limits`]): NULL is no limit.
     db.add_column("mcp_upstreams", "calls_per_minute", "INTEGER")?;
-    db.add_column("mcp_upstreams", "per_caller_per_minute", "INTEGER")
+    db.add_column("mcp_upstreams", "per_caller_per_minute", "INTEGER")?;
+    // Registered in a workspace project ([`Upstream::deployment_wide`]): set once, never cleared.
+    db.add_column("mcp_upstreams", "in_project", "INTEGER NOT NULL DEFAULT 0")
 }
 
 /// How an upstream takes its callers.
@@ -182,6 +197,15 @@ pub struct NewOauth<'a> {
     pub client_id: Option<String>,
     pub secret: Option<SealFn<'a>>,
     pub scopes: Option<String>,
+}
+
+/// Who registers an upstream, and the workspace project it's registered in (none: the
+/// deployment's).
+#[derive(Clone, Copy)]
+pub struct Registration<'a> {
+    pub project: Option<&'a str>,
+    /// A grant's id, a person's (`usr_…`), or `operator`.
+    pub by: &'a str,
 }
 
 /// A sign-in under way ([`Access::begin_connect`]).
@@ -274,6 +298,22 @@ pub struct Upstream {
     pub created_by: String,
     /// How many calls of its tools the operator lets through a minute.
     pub limits: Limits,
+    /// The workspace project it's at home in (`prj_…`): its members reach it as their roles there
+    /// allow. `None`: deployment-wide, or registered in a project that's gone.
+    pub project: Option<String>,
+    /// It was registered in a project: never deployment-wide, whatever its home is now.
+    #[serde(skip)]
+    pub in_project: bool,
+}
+
+impl Upstream {
+    /// Whether it's the deployment's as before projects (registered with no project, and at home
+    /// in none): an `oauth` one is offered to every person who signs in to roll, and a `shared`
+    /// one's credential is the operator's alone. One registered in a project whose project went is
+    /// neither: only the operator's rules reach it.
+    pub fn deployment_wide(&self) -> bool {
+        !self.in_project && self.project.is_none()
+    }
 }
 
 /// The operator's limits on calls of an upstream's tools (docs/mcp.md, "Limits and health"), each
@@ -362,6 +402,32 @@ impl Pinned {
     pub fn listed(&self) -> &str {
         self.curation.alias.as_deref().unwrap_or(&self.name)
     }
+
+    /// The value of its resource argument in a call's `arguments`, everywhere one is read (the
+    /// gate's decision, and the handler on what it sends the upstream): `None` when the operator
+    /// marked none. With one, a call names exactly one value: an argument that's missing, isn't
+    /// a string, or isn't one bounded line is refused with these words, never read as "every
+    /// value". So is every call when the pin no longer has that argument (nothing a rule named
+    /// would be what the tool acts on).
+    pub fn resource_value(&self, arguments: &Value) -> std::result::Result<Option<String>, String> {
+        let Some(arg) = &self.curation.resource_arg else { return Ok(None) };
+        if !string_argument(&self.definition, arg) {
+            return Err(format!("{}'s resource argument, {arg}, is no longer a string argument of the tool as it's pinned: an operator marks another or clears it", self.name));
+        }
+        match arguments.get(arg) {
+            Some(Value::String(v)) if v.len() <= RESOURCE_VALUE_MAX && !v.chars().any(|c| c.is_control() || roll_auth::lockdown::invisible(c)) => Ok(Some(v.clone())),
+            Some(Value::String(_)) => Err(format!("{}'s {arg} is what a call of it is about: one line of at most {RESOURCE_VALUE_MAX} bytes, with no control or invisible characters", self.name)),
+            _ => Err(format!("{} is called for one {arg}: arguments.{arg} is a string (rules and approvals are about its value)", self.name)),
+        }
+    }
+}
+
+/// Whether `name` is an argument the operator may mark as a tool's resource: a top-level property
+/// of its pinned input schema whose type is string, named as an identifier is (it's shown to
+/// agents in roll's own words, so never free text of the upstream's).
+pub fn string_argument(definition: &Value, name: &str) -> bool {
+    let named = !name.is_empty() && name.len() <= 64 && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+    named && definition["inputSchema"]["properties"].get(name).is_some_and(|p| p["type"] == "string")
 }
 
 /// How the operator curated a pinned tool (docs/mcp.md, "Curating"). It's the operator's own, so
@@ -377,6 +443,10 @@ pub struct Curation {
     /// The action it's held at when its annotations say less. Never looser than they said when
     /// it was set, and one a later review overtakes does nothing ([`Pinned::action`]).
     pub action: Option<Action>,
+    /// The one argument whose value is the resource of a call ([`string_argument`]): a call of
+    /// `create_issue` with `repo` marked is about `create_issue:<repo>`, so a rule can name some
+    /// repositories ([`Pinned::resource_value`]). `None`: a call is about the tool alone.
+    pub resource_arg: Option<String>,
 }
 
 /// How strict a pinned tool's action is: read, then write, then delete. Nothing else is a tool's
@@ -387,6 +457,13 @@ fn strictness(a: Action) -> u8 {
         Action::Write => 1,
         _ => 2,
     }
+}
+
+/// The arguments of a tool the operator may mark as its resource ([`string_argument`]), in order.
+pub fn string_arguments(definition: &Value) -> Vec<String> {
+    let mut names: Vec<String> = definition["inputSchema"]["properties"].as_object().into_iter().flatten().map(|(name, _)| name.clone()).filter(|name| string_argument(definition, name)).collect();
+    names.sort();
+    names
 }
 
 /// An action the operator may hold a tool at, as a request or a row writes it: one a tool's call
@@ -402,12 +479,13 @@ pub struct Curate {
     pub description: Option<Option<String>>,
     pub hidden: Option<bool>,
     pub action: Option<Option<Action>>,
+    pub resource_arg: Option<Option<String>>,
 }
 
-const PIN: &str = "name, definition, hash, action, alias, description, hidden, curated_action";
+const PIN: &str = "name, definition, hash, action, alias, description, hidden, curated_action, resource_arg";
 
-/// A pin's curation from its four columns (alias, description, hidden, curated_action), the first
-/// at `from`.
+/// A pin's curation from its five columns (alias, description, hidden, curated_action,
+/// resource_arg), the first at `from`.
 fn curation_at(r: &code_sql::Row<'_>, from: usize) -> code_sql::Result<Curation> {
     let action: Option<String> = r.get(from + 3)?;
     Ok(Curation {
@@ -416,10 +494,11 @@ fn curation_at(r: &code_sql::Row<'_>, from: usize) -> code_sql::Result<Curation>
         hidden: r.get::<_, i64>(from + 2)? != 0,
         // One that doesn't read holds the tool at the strictest, never at nothing.
         action: action.map(|a| curated_action(&a).unwrap_or(Action::Delete)),
+        resource_arg: r.get(from + 4)?,
     })
 }
 
-const COLUMNS: &str = "id, name, url, cred_header, cred_scheme, protocol, reviewed_at, reviewed_by, created_at, created_by, auth, oauth_issuer, oauth_client_id, oauth_client_how, oauth_scopes, calls_per_minute, per_caller_per_minute";
+const COLUMNS: &str = "id, name, url, cred_header, cred_scheme, protocol, reviewed_at, reviewed_by, created_at, created_by, auth, oauth_issuer, oauth_client_id, oauth_client_how, oauth_scopes, calls_per_minute, per_caller_per_minute, in_project";
 
 fn upstream_row(r: &code_sql::Row<'_>) -> code_sql::Result<Upstream> {
     let header: Option<String> = r.get(3)?;
@@ -444,6 +523,9 @@ fn upstream_row(r: &code_sql::Row<'_>) -> code_sql::Result<Upstream> {
         created_at: r.get(8)?,
         created_by: r.get(9)?,
         limits: Limits { calls_per_minute: limit(r.get(15)?), per_caller_per_minute: limit(r.get(16)?) },
+        // Its home is the workspace's: [`Access::homed`] reads it.
+        project: None,
+        in_project: r.get::<_, i64>(17)? != 0,
     })
 }
 
@@ -550,13 +632,29 @@ fn canonical(v: &Value, out: &mut String) {
 }
 
 impl Access {
+    /// Every upstream, each with the project it's at home in.
     pub fn upstreams(&self) -> Result<Vec<Upstream>> {
-        Ok(self.store.db.read(|c| c.query(&format!("SELECT {COLUMNS} FROM mcp_upstreams ORDER BY name"), (), upstream_row))?)
+        let ups = self.store.db.read(|c| c.query(&format!("SELECT {COLUMNS} FROM mcp_upstreams ORDER BY name"), (), upstream_row))?;
+        let Some(ws) = self.workspace.get() else { return Ok(ups) };
+        let homes: std::collections::HashMap<String, String> = ws.homes(roll_workspace::Kind::McpUpstream).map_err(workspace_error)?.into_iter().map(|h| (h.r#ref, h.project)).collect();
+        Ok(ups.into_iter().map(|u| Upstream { project: homes.get(&u.id).cloned(), ..u }).collect())
     }
 
-    /// An upstream by its id or its name.
+    /// An upstream by its id or its name, with the project it's at home in.
     pub fn upstream(&self, id_or_name: &str) -> Result<Option<Upstream>> {
-        Ok(self.store.db.read(|c| c.query_row(&format!("SELECT {COLUMNS} FROM mcp_upstreams WHERE id = ? OR name = ?"), params![id_or_name, id_or_name], upstream_row).optional())?)
+        let up = self.store.db.read(|c| c.query_row(&format!("SELECT {COLUMNS} FROM mcp_upstreams WHERE id = ? OR name = ?"), params![id_or_name, id_or_name], upstream_row).optional())?;
+        up.map(|u| Ok(Upstream { project: self.upstream_home(&u.id)?, ..u })).transpose()
+    }
+
+    /// The workspace project upstream `id` is at home in (`Workspace::home_of`): where the gate
+    /// puts it, so a project's members reach it. A failed read is an error, never "none" (that
+    /// would be no project's, and its members' roles would stop counting while the operator's
+    /// rules still reach it; an error refuses instead).
+    pub fn upstream_home(&self, id: &str) -> Result<Option<String>> {
+        match self.workspace.get() {
+            Some(ws) => ws.home_of(roll_workspace::Kind::McpUpstream, id).map_err(workspace_error),
+            None => Ok(None),
+        }
     }
 
     /// The id rules name an upstream by, from its id or its name.
@@ -567,10 +665,23 @@ impl Access {
     /// A new upstream. `seal` seals its credential to the new id (rolld's key); what's stored is
     /// only what it answers. With `oauth` it takes each person's own authorization, and no
     /// credential of the operator's.
-    pub fn create_upstream(&self, name: &str, url: &str, credential: Option<(CredentialView, SealFn<'_>)>, oauth: Option<NewOauth<'_>>, limits: Limits, created_by: &str) -> Result<Upstream> {
+    ///
+    /// With `project` it's that workspace project's (docs/mcp.md, "In a project"): at home there
+    /// and on its canvas, and never deployment-wide. A project that isn't there is a 404, and one
+    /// that can't be made its home leaves nothing registered.
+    pub fn create_upstream(&self, name: &str, url: &str, credential: Option<(CredentialView, SealFn<'_>)>, oauth: Option<NewOauth<'_>>, limits: Limits, at: Registration<'_>) -> Result<Upstream> {
+        let Registration { project, by: created_by } = at;
         if let Some(why) = name_problem(name).or_else(|| limits.problem()) {
             return Err(Error::BadRequest(why));
         }
+        let ws = match project {
+            Some(p) => {
+                let ws = self.workspace.get().ok_or_else(|| Error::BadRequest("workspace projects aren't on this server".into()))?;
+                ws.get(roll_workspace::Scope::All, p).map_err(workspace_error)?;
+                Some((ws, p))
+            }
+            None => None,
+        };
         if oauth.is_some() && credential.is_some() {
             return Err(Error::BadRequest("an oauth upstream takes each person's own authorization: it has no credential of the operator's".into()));
         }
@@ -587,7 +698,7 @@ impl Access {
             None => None,
         };
         let now = code_sql::now_ms();
-        self.store.db.write(|c| {
+        let up = self.store.db.write(|c| {
             if c.query_row("SELECT 1 FROM mcp_upstreams WHERE name = ?", [name], |_| Ok(())).optional()?.is_some() {
                 return Err(Error::Conflict(format!("an upstream is named {name} already")));
             }
@@ -596,16 +707,29 @@ impl Access {
                 return Err(Error::Conflict(format!("at most {UPSTREAMS_MAX} upstreams")));
             }
             c.execute(
-                "INSERT INTO mcp_upstreams (id, name, url, cred_header, cred_scheme, cred_sealed, protocol, reviewed_at, reviewed_by, created_at, created_by, auth, oauth_issuer, oauth_client_id, oauth_client_how, oauth_client_sealed, oauth_scopes, calls_per_minute, per_caller_per_minute) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                params![id, name, url, sealed.as_ref().map(|s| s.header.clone()), sealed.as_ref().and_then(|s| s.scheme.clone()), sealed.as_ref().map(|s| s.sealed.clone()), now, created_by, auth.as_str(), issuer, client_id, how, client_sealed, scopes, limits.calls_per_minute.map(i64::from), limits.per_caller_per_minute.map(i64::from)],
+                "INSERT INTO mcp_upstreams (id, name, url, cred_header, cred_scheme, cred_sealed, protocol, reviewed_at, reviewed_by, created_at, created_by, auth, oauth_issuer, oauth_client_id, oauth_client_how, oauth_client_sealed, oauth_scopes, calls_per_minute, per_caller_per_minute, in_project) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![id, name, url, sealed.as_ref().map(|s| s.header.clone()), sealed.as_ref().and_then(|s| s.scheme.clone()), sealed.as_ref().map(|s| s.sealed.clone()), now, created_by, auth.as_str(), issuer, client_id, how, client_sealed, scopes, limits.calls_per_minute.map(i64::from), limits.per_caller_per_minute.map(i64::from), i64::from(ws.is_some())],
             )?;
-            Ok(c.query_row(&format!("SELECT {COLUMNS} FROM mcp_upstreams WHERE id = ?"), [&id], upstream_row)?)
-        })
+            Ok::<_, Error>(c.query_row(&format!("SELECT {COLUMNS} FROM mcp_upstreams WHERE id = ?"), [&id], upstream_row)?)
+        })?;
+        let Some((ws, p)) = ws else { return Ok(up) };
+        // Its home, then its card: the gate reads the home. Made by whoever the gate let make it
+        // in the project (its admin), so the home is set as the operator's.
+        let homed = ws
+            .set_home(&roll_workspace::Actor::operator(), p, roll_workspace::Kind::McpUpstream, &id, true)
+            .and_then(|()| ws.place(roll_workspace::Scope::All, p, roll_workspace::Kind::McpUpstream, &id, 0.0, 0.0).map(|_| ()));
+        if let Err(e) = homed {
+            // Never left registered without its project: it would be no member's, and only the
+            // operator's to remove.
+            let _ = self.delete_upstream(&id);
+            return Err(workspace_error(e));
+        }
+        Ok(Upstream { project: Some(p.to_string()), ..up })
     }
 
     /// Change an upstream's limits, by id: the upstream with them made.
     pub fn limit_upstream(&self, id: &str, change: &LimitsChange) -> Result<Upstream> {
-        self.store.db.write(|c| {
+        let up: Upstream = self.store.db.write(|c| {
             let up = c.query_row(&format!("SELECT {COLUMNS} FROM mcp_upstreams WHERE id = ?"), [id], upstream_row).optional()?.ok_or_else(|| Error::NotFound(format!("no upstream {id}")))?;
             let limits = up.limits.with(change);
             if let Some(why) = limits.problem() {
@@ -613,7 +737,8 @@ impl Access {
             }
             c.execute("UPDATE mcp_upstreams SET calls_per_minute = ?, per_caller_per_minute = ? WHERE id = ?", params![limits.calls_per_minute.map(i64::from), limits.per_caller_per_minute.map(i64::from), id])?;
             Ok(Upstream { limits, ..up })
-        })
+        })?;
+        Ok(Upstream { project: self.upstream_home(id)?, ..up })
     }
 
     /// Remove an upstream, its pins and every person's connection to it, by id: the people whose
@@ -626,7 +751,17 @@ impl Access {
             c.execute("DELETE FROM mcp_upstream_tools WHERE upstream_id = ?", [id])?;
             Ok::<_, Error>((c.execute("DELETE FROM mcp_upstreams WHERE id = ?", [id])?, dropped))
         })?;
-        if n == 0 { Err(Error::NotFound(format!("no upstream {id}"))) } else { Ok(dropped) }
+        if n == 0 {
+            return Err(Error::NotFound(format!("no upstream {id}")));
+        }
+        // Its home and its cards go too, so nothing made later inherits them (ids aren't reused
+        // anyway). A failure here leaves a home for an id nothing has.
+        if let Some(ws) = self.workspace.get()
+            && let Err(e) = ws.forget_resource(roll_workspace::Kind::McpUpstream, id)
+        {
+            tracing::warn!(upstream = id, error = %e, "forgetting a removed upstream's home and cards");
+        }
+        Ok(dropped)
     }
 
     /// roll's client at an `oauth` upstream's authorization server, by id: `None` until the
@@ -821,6 +956,7 @@ impl Access {
             ip: None,
             duration_ms: 0,
             client: None,
+            user: Some(by.to_string()).filter(|b| b.starts_with("usr_")),
         });
     }
 
@@ -849,7 +985,9 @@ impl Access {
     /// pinned before and now keeps its curation (the operator's, whatever the upstream changed;
     /// an action it's held at stays, and does nothing once the annotations say as much or more);
     /// one that stops being pinned loses it. An alias that is now another pinned tool's own name
-    /// refuses the review: two tools are never listed under one name.
+    /// refuses the review: two tools are never listed under one name. So does a resource
+    /// argument the tool no longer takes as a string: rules that name its values would decide
+    /// calls by an argument the tool doesn't act on.
     pub fn pin(&self, id: &str, protocol: &str, definitions: &[Value], reviewed_by: &str) -> Result<Vec<Pinned>> {
         if definitions.len() > TOOLS_MAX {
             return Err(Error::BadRequest(format!("an upstream pins at most {TOOLS_MAX} tools")));
@@ -869,7 +1007,7 @@ impl Access {
             if n == 0 {
                 return Err(Error::NotFound(format!("no upstream {id}")));
             }
-            let curated: Vec<(String, Curation)> = c.query("SELECT name, alias, description, hidden, curated_action FROM mcp_upstream_tools WHERE upstream_id = ?", [id], |r| Ok((r.get(0)?, curation_at(r, 1)?)))?;
+            let curated: Vec<(String, Curation)> = c.query("SELECT name, alias, description, hidden, curated_action, resource_arg FROM mcp_upstream_tools WHERE upstream_id = ?", [id], |r| Ok((r.get(0)?, curation_at(r, 1)?)))?;
             let mut out = Vec::with_capacity(pins.len());
             for (p, _) in &pins {
                 let curation = curated.iter().find(|(name, _)| *name == p.name).map(|(_, c)| c.clone()).unwrap_or_default();
@@ -878,13 +1016,21 @@ impl Access {
                 {
                     return Err(Error::Conflict(format!("{} is listed as {alias}, which is the name of a tool being pinned: clear its alias first, or leave one of the two unpinned", p.name)));
                 }
+                if let Some(arg) = &curation.resource_arg
+                    && !string_argument(&p.definition, arg)
+                {
+                    return Err(Error::Conflict(format!(
+                        "{}'s resource argument is {arg}, which the upstream no longer lists as a string argument of it: clear it first (rules that name its values then reach nothing), or leave the tool unpinned",
+                        p.name
+                    )));
+                }
                 out.push(Pinned { curation, ..p.clone() });
             }
             c.execute("DELETE FROM mcp_upstream_tools WHERE upstream_id = ?", [id])?;
             for (p, (_, text)) in out.iter().zip(&pins) {
                 c.execute(
-                    "INSERT INTO mcp_upstream_tools (upstream_id, name, definition, hash, action, alias, description, hidden, curated_action) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    params![id, p.name, text, p.hash, p.pinned_action.as_str(), p.curation.alias, p.curation.description, i64::from(p.curation.hidden), p.curation.action.map(Action::as_str)],
+                    "INSERT INTO mcp_upstream_tools (upstream_id, name, definition, hash, action, alias, description, hidden, curated_action, resource_arg) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    params![id, p.name, text, p.hash, p.pinned_action.as_str(), p.curation.alias, p.curation.description, i64::from(p.curation.hidden), p.curation.action.map(Action::as_str), p.curation.resource_arg],
                 )?;
             }
             Ok(out)
@@ -896,7 +1042,8 @@ impl Access {
     /// touched. An alias is a tool name like any other and names one tool: never another pin's
     /// own name or alias. An alias that is the tool's own name is no alias. An action holds the
     /// tool there, and one looser than the pin's own is refused: a curation makes a tool
-    /// stricter, never looser.
+    /// stricter, never looser. A resource argument is one the pinned tool takes as a string
+    /// ([`string_argument`]).
     pub fn curate(&self, id: &str, tool: &str, change: &Curate) -> Result<Pinned> {
         if let Some(Some(alias)) = &change.alias
             && !tool_name_ok(alias)
@@ -933,6 +1080,14 @@ impl Access {
                 }
                 pin.curation.action = action;
             }
+            if let Some(arg) = &change.resource_arg {
+                if let Some(arg) = arg
+                    && !string_argument(&pin.definition, arg)
+                {
+                    return Err(Error::BadRequest(format!("{tool} has no such argument to be its resource: one top-level property of its pinned input schema whose type is string (null clears it)")));
+                }
+                pin.curation.resource_arg = arg.clone();
+            }
             if let Some(alias) = &pin.curation.alias {
                 let taken = c.query_row("SELECT 1 FROM mcp_upstream_tools WHERE upstream_id = ? AND name != ? AND (name = ? OR alias = ?)", params![id, tool, alias, alias], |_| Ok(())).optional()?;
                 if taken.is_some() {
@@ -940,11 +1095,22 @@ impl Access {
                 }
             }
             c.execute(
-                "UPDATE mcp_upstream_tools SET alias = ?, description = ?, hidden = ?, curated_action = ? WHERE upstream_id = ? AND name = ?",
-                params![pin.curation.alias, pin.curation.description, i64::from(pin.curation.hidden), pin.curation.action.map(Action::as_str), id, tool],
+                "UPDATE mcp_upstream_tools SET alias = ?, description = ?, hidden = ?, curated_action = ?, resource_arg = ? WHERE upstream_id = ? AND name = ?",
+                params![pin.curation.alias, pin.curation.description, i64::from(pin.curation.hidden), pin.curation.action.map(Action::as_str), pin.curation.resource_arg, id, tool],
             )?;
             Ok(pin)
         })
+    }
+}
+
+/// A workspace error as this store's, by what it means.
+fn workspace_error(e: roll_workspace::Error) -> Error {
+    match e {
+        roll_workspace::Error::BadRequest(m) => Error::BadRequest(m),
+        roll_workspace::Error::NotFound(m) => Error::NotFound(m),
+        roll_workspace::Error::Forbidden(m) => Error::Forbidden(m),
+        roll_workspace::Error::Conflict(m) => Error::Conflict(m),
+        other => Error::Internal(format!("workspace: {other}")),
     }
 }
 
@@ -977,3 +1143,4 @@ mod tests {
         assert!(tool_name_ok("create_issue") && !tool_name_ok("a/b") && !tool_name_ok(""));
     }
 }
+

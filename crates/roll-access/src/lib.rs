@@ -11,6 +11,7 @@
 //! - [`oauth`]: the MCP authorization flow (discovery, registration, PKCE codes, tokens).
 
 pub mod api;
+pub mod audit;
 mod bootstrap;
 pub mod catalog;
 pub mod checkup;
@@ -738,10 +739,13 @@ impl Access {
             return Resource { product: product.into(), id: Some(format!("{what}:{id}")), ..Default::default() };
         }
         // An MCP upstream by its id or its name: the registry is this store's own (upstreams.rs),
-        // so no product resolves it. One that isn't there keeps the name the path gave it.
+        // so no product resolves it. One that isn't there keeps the name the path gave it. It's in
+        // the project it's at home in, and only that one: a canvas it was dropped on proves nothing
+        // (docs/members.md, "The canvas rule"), and a home that can't be read is no project's.
         if kind == upstreams::KIND {
             let id = self.upstream_id(id).ok().flatten().unwrap_or_else(|| id.to_string());
-            return Resource { product: product.into(), id: Some(id), ..Default::default() };
+            let project = self.upstream_home(&id).ok().flatten();
+            return Resource { product: product.into(), id: Some(id), project, ..Default::default() };
         }
         let resolved = self.resolvers.resolve(kind, id);
         let id = resolved.as_ref().map_or_else(|| id.to_string(), |r| r.id.clone());
@@ -826,6 +830,9 @@ impl Access {
     /// every action on each, by id. `None`: the product registers none, or they own nothing.
     pub fn own_rule(&self, product: &str, user: &str) -> Option<roll_auth::scope::Rule> {
         use roll_auth::scope::{Action, Effect, Resources, Rule, Selector};
+        if product == "mcp" {
+            return self.open_upstreams_rule();
+        }
         let ids = self.resolvers.owned.get(product).map(|f| f(user)).unwrap_or_default();
         if ids.is_empty() {
             return None;
@@ -836,6 +843,27 @@ impl Access {
 }
 
 impl Access {
+    /// Whether a person's grant has a rule of their own for `product` ([`Access::own_rule`]).
+    pub fn has_own(&self, product: &str) -> bool {
+        product == "mcp" || self.resolvers.owned.contains_key(product)
+    }
+
+    /// What every signed-in person reaches of the MCP gateway without a project: each
+    /// deployment-wide upstream that takes their own sign-in (docs/mcp.md, "A person's own
+    /// sign-in"), to read and to call its tools at whatever action they were pinned with. Never
+    /// `admin` (the registry is the operator's) and never a `shared` one (its credential is the
+    /// operator's). `None`: there's none, or the registry can't be read.
+    fn open_upstreams_rule(&self) -> Option<roll_auth::scope::Rule> {
+        use roll_auth::scope::{Action, Effect, Resources, Rule, Selector};
+        let ids: Vec<String> = self.upstreams().ok()?.into_iter().filter(|u| u.auth == upstreams::Auth::Oauth && u.deployment_wide()).map(|u| u.id).collect();
+        if ids.is_empty() {
+            return None;
+        }
+        let resources = Resources::Some(ids.into_iter().map(|id| Selector::Id { id, index: None }).collect());
+        let actions = [Action::Read, Action::Write, Action::Delete].into_iter().map(|a| (a, Effect::Allow)).collect();
+        Some(Rule { product: "mcp".into(), resources, environments: None, paths: None, unprotected: false, keys: None, actions })
+    }
+
     /// The live tokens and connections with a rule that names `product`'s resource `id` by its
     /// id (rules an approval allowed for a while too). A rule on an id matches the resource in
     /// whatever project it's in (`roll_auth::scope`), so such a grant follows it when it goes to
@@ -876,6 +904,7 @@ impl Access {
                     ip: None,
                     duration_ms: 0,
                     client: None,
+                    user: None,
                 });
                 out.push(g);
             }
@@ -931,6 +960,7 @@ impl Access {
             ip: None,
             duration_ms: 0,
             client: None,
+            user: None,
         });
         Ok(made)
     }
@@ -961,6 +991,7 @@ impl Access {
                 ip: None,
                 duration_ms: 0,
                 client: None,
+                user: None,
             });
         }
         Ok(revoked)
@@ -1005,6 +1036,7 @@ impl Access {
                         ip: None,
                         duration_ms: 0,
                         client: None,
+                        user: None,
                     });
                 }
                 continue;
@@ -1032,6 +1064,7 @@ impl Access {
                     ip: None,
                     duration_ms: 0,
                     client: None,
+                    user: None,
                 });
                 continue;
             }
@@ -1069,6 +1102,7 @@ impl Access {
                     ip: None,
                     duration_ms: 0,
                     client: None,
+                    user: None,
                 });
                 out.push(g);
             }
@@ -1247,6 +1281,7 @@ impl Access {
                 ip: None,
                 duration_ms: 0,
                 client: None,
+                user: None,
             });
         }
         Ok(revoked)
@@ -1299,6 +1334,7 @@ impl Access {
                 ip: None,
                 duration_ms: 0,
                 client: None,
+                user: None,
             });
             Ok::<_, Error>(made)
         })
@@ -1372,6 +1408,7 @@ impl Access {
             ip: ip.clone(),
             duration_ms: 0,
             client: client.clone(),
+            user: None,
         });
         let name = mail_name(&g.name);
         let from = ip.as_deref().map(|i| format!(" from {i}")).unwrap_or_default();

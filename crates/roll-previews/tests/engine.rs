@@ -111,6 +111,63 @@ async fn a_roll_code_event_wakes_only_its_repos_previews() {
     }
     timer.abort();
     assert_eq!(e.engine.store.row(&web.id).unwrap().head, "cs_1b");
+
+    // A repo taken off its project's canvas: the workspace says so, and the next pass discovers
+    // that project (no event of roll code's, no sweep). Its preview goes; the other's stays.
+    e.ws.remove(roll_workspace::Scope::All, &blog.id, roll_workspace::Kind::Repo, "acme/blog").unwrap();
+    e.engine.tick().await.unwrap();
+    assert!(e.engine.store.row_by_change("chg_blog").unwrap().is_none_or(|r| r.desired == Desired::Deleted), "a repo off the canvas takes its previews with it on the next pass");
+    assert_eq!(e.engine.store.row(&web.id).unwrap().desired, Desired::Active);
+}
+
+/// A preview goes when its TTL ends, on the pass at that time: its row keeps when its project is
+/// next due whatever is heard of it (its warning's start, then its end), and every pass reads the
+/// projects that are due by that. Nothing waits for the sweep.
+#[tokio::test]
+async fn a_preview_goes_when_its_ttl_ends_not_at_the_next_sweep() {
+    const HOUR: i64 = 3_600_000;
+    // The sweep is far off: only a project something named, or one that's due, is discovered.
+    let e = env_with_config(json!({ "enabled": true, "ttl_hours": 8 }), |c| c.discover_every = std::time::Duration::from_secs(3600));
+    e.code.open(change("chg_ttl", 1));
+    e.code.open(change("chg_warn", 2));
+    e.engine.pass().await.unwrap();
+    // What their converges left wanted is discovered here; nothing is wanted after.
+    e.engine.tick().await.unwrap();
+    let (ended, warned) = (e.engine.store.row_by_change("chg_ttl").unwrap().unwrap(), e.engine.store.row_by_change("chg_warn").unwrap().unwrap());
+    assert_eq!((ended.state, warned.state), (State::Ready, State::Ready));
+    // Each is due when its warning starts: a quarter of its 8 hours before it goes (from when it
+    // was made; a use since leaves it due that little earlier).
+    for p in [&ended, &warned] {
+        let due = p.discover_at.expect("a due time");
+        assert!((0..60_000).contains(&(p.last_active_at + 8 * HOUR - 2 * HOUR - due)), "due at its warning's start: {due} for {}", p.last_active_at);
+    }
+    // Time passing for one preview, as its row keeps it: when it was last used, and when it's due.
+    let later = |id: &str, by: i64| {
+        e.engine.store.update(id, |row| {
+            row.last_active_at -= by;
+            row.discover_at = row.discover_at.map(|at| at - by);
+        })
+        .unwrap()
+    };
+
+    // One past its end, with no event and nothing asked: it goes on that pass. The other stays.
+    later(&ended.id, 8 * HOUR + 1);
+    e.engine.tick().await.unwrap();
+    assert!(e.engine.store.row_by_change("chg_ttl").unwrap().is_none_or(|r| r.desired == Desired::Deleted), "a preview whose TTL ended goes on the pass at its due time, without the sweep");
+    assert_eq!(e.engine.store.row(&warned.id).unwrap().desired, Desired::Active);
+    // Its deletion's converge asks for the project once more; then nothing is wanted again.
+    e.engine.tick().await.unwrap();
+
+    // The other seven hours on: the pass at that time says when it goes, and it's due next at
+    // its end.
+    later(&warned.id, 7 * HOUR);
+    e.engine.tick().await.unwrap();
+    let said: Vec<String> = e.engine.store.activity(&warned.id).unwrap().into_iter().map(|a| a.message).collect();
+    assert!(said.iter().any(|m| m.starts_with("it goes in ")), "warned on the pass its warning started: {said:?}");
+    let now = e.engine.store.row(&warned.id).unwrap();
+    let due = now.discover_at.expect("a due time");
+    assert!(now.desired == Desired::Active && (0..60_000).contains(&(now.last_active_at + 8 * HOUR - due)), "due next when it goes: {due} for {}", now.last_active_at);
+    assert_eq!(e.engine.store.discover_due(i64::MAX).unwrap(), vec![e.project.clone()], "only what still stands is due");
 }
 
 /// A follower of the event feed (the dashboard, roll MCP's feeds) waiting for what comes next
@@ -1376,6 +1433,12 @@ async fn a_roll_only_preview_takes_placeholders_made_by_who_saved_its_rules() {
     assert_eq!(e.secrets.placeholders.lock().last().cloned(), Some((roll_previews::ports::intercept_consumer(&p.id), "usr_b".to_string())));
     let said: Vec<String> = e.engine.store.activity(&p.id).unwrap().into_iter().map(|a| a.message).collect();
     assert!(said.iter().any(|m| m.contains("its egress doesn't allow") && m.contains("STRIPE_KEY → api.other.example") && !m.contains("api.stripe.com")), "{said:?}");
+    // What its egress proxy refused is said in its activity by the pass's housekeeping: its
+    // project's rules list hosts, so its previews are the ones the proxies are asked about.
+    let said = || e.engine.store.activity(&p.id).unwrap().into_iter().map(|a| a.message).collect::<Vec<_>>();
+    e.apps.refused.lock().insert(p.id.clone(), vec!["elsewhere.example".into()]);
+    e.engine.pass().await.unwrap();
+    assert!(said().iter().any(|m| m.contains("tried to reach elsewhere.example (not in the project's egress_hosts): refused")), "{:?}", said());
     // On its record: the key and its hosts, and what its egress proxy did (never a value).
     e.engine.store.update_intercepted(&p.id, |x| x.swapped += 2).unwrap();
     let held = e.engine.store.preview(&p.id).unwrap().intercepted.expect("its keys");
@@ -1425,6 +1488,10 @@ async fn a_roll_only_preview_takes_placeholders_made_by_who_saved_its_rules() {
     e.engine.store.put_settings(&e.project, &st).unwrap();
     let _ = e.engine.env(&p.id, "web").await;
     assert_eq!(asked(), n);
+    // Nor is its proxy asked what it refused: no rule holds the project's previews to hosts.
+    e.apps.refused.lock().insert(p.id.clone(), vec!["later.example".into()]);
+    e.engine.pass().await.unwrap();
+    assert!(!said().iter().any(|m| m.contains("later.example")), "{:?}", said());
 }
 
 /// A signed-in person sees only their own projects' previews (as the workspace's projects); a

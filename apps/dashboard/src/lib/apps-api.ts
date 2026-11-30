@@ -68,9 +68,18 @@ export interface Quote {
 export interface Overview {
   services: Service[];
   runtime: "docker" | "fargate";
+  /** The node that answered, on Docker (null on Fargate). */
+  node: NodeStatus | null;
   /** Where generated URLs live: `up.roll.site`, `apps.localhost`. */
   domain: string;
   prices: Prices;
+}
+
+export interface NodeStatus {
+  /** `ROLL_APPS_DOCKER_RUNTIME` (`runsc`): customer containers' OCI runtime; null: the daemon's default. */
+  oci_runtime: string | null;
+  /** Whether a container on an instances' network gets data from 169.254.169.254, probed at start. */
+  metadata_endpoint: "checking" | "blocked" | "reachable" | "unchecked";
 }
 
 export type Source =
@@ -381,8 +390,8 @@ export interface ProjectImport {
       source: { kind: "repo"; repo: string; root: string | null } | { kind: "git"; url: string; root: string | null } | { kind: "image"; image: string } | { kind: "upload"; root: string };
       branch: string | null;
       run: Partial<Run>;
-      /** Its `[apps.<name>.build]`: builder (and a buildpacks one's images), dockerfile, target (a stage), install, build, start. */
-      build?: Partial<Pick<Build, "builder" | "builder_image" | "run_image" | "dockerfile" | "target" | "install" | "build" | "start">>;
+      /** Its `[apps.<name>.build]`: builder (and a buildpacks one's images), dockerfile, target (a stage), install, build, start, output. */
+      build?: Partial<Pick<Build, "builder" | "builder_image" | "run_image" | "dockerfile" | "target" | "install" | "build" | "start" | "output">>;
       /** A database's kind, or `service`: another app of the file, by its name. */
       links: { kind: "postgres" | "redis" | "bucket" | "stream" | "nosql" | "search" | "service"; name: string }[];
       /** What it's set to as it is. */
@@ -2192,6 +2201,8 @@ export const appsApi = {
   privateNetwork: (id: string, e: string) => call<PrivateNetwork>("GET", `${env(id, e)}/private-network`),
   setPrivateNetwork: (id: string, e: string, body: { secret: string; routes: { name: string; target: string }[]; kind?: "wireguard" | "tailscale"; login_server?: string }) => call<PrivateNetwork>("PUT", `${env(id, e)}/private-network`, body),
   deletePrivateNetwork: (id: string, e: string) => call<void>("DELETE", `${env(id, e)}/private-network`),
+  /** Copy a Postgres database into the linked one; the answer is the job it runs as (docs/apps/http-api.md, `…/data/copy`). */
+  dataCopy: (id: string, e: string, body: ({ from_var: string } | { from_secret_ref: string }) & { into_existing?: boolean; link?: string }) => call<Job>("POST", `${env(id, e)}/data/copy`, body),
   sandboxes: (id: string, e: string) => call<Sandbox[]>("GET", `${env(id, e)}/sandboxes`),
   createSandbox: (id: string, e: string, body: { image?: string; ttl_s?: number; cpu?: number; memory_mb?: number; variables?: boolean; network?: "none" | "environment" }) => call<Sandbox>("POST", `${env(id, e)}/sandboxes`, body),
   sandboxExec: (id: string, e: string, s: string, body: { command: string; timeout_s?: number }) => call<SandboxRun>("POST", `${env(id, e)}/sandboxes/${encodeURIComponent(s)}/exec`, body),

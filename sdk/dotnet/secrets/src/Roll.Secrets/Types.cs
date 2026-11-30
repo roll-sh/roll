@@ -51,6 +51,15 @@ public sealed record Lease(
     }
 }
 
+/// <summary>A linked key and what it links: the provider's resource kind and the resource. Names only.</summary>
+public sealed record LinkedKey(string Name, string Kind, string Ref);
+
+/// <summary>
+/// A key linked to a resource the ephemeral environment's preview branched, left out of the values:
+/// <see cref="Parent"/> is the resource it follows, <see cref="Field"/> the link's field.
+/// </summary>
+public sealed record FollowedKey(string Name, string Kind, string Parent, string Field);
+
 /// <summary>
 /// An environment's values. Dynamic keys hold a short-lived credential that ends with its lease
 /// (<see cref="Leases"/>; <see cref="RollSecretsClient.RenewAsync"/> keeps it); linked keys come
@@ -59,37 +68,60 @@ public sealed record Lease(
 /// </summary>
 public sealed class SecretValues
 {
-    internal SecretValues(IDictionary<string, string> values, IList<Problem> problems, IList<string> leases, IList<string> dynamic, IList<string> linked,
-        IList<string>? withheld = null, string? digest = null)
+    private SecretValues(IDictionary<string, string> values, SecretValues lists, string digest)
     {
         Values = new ReadOnlyDictionary<string, string>(new Dictionary<string, string>(values));
-        Problems = problems.ToArray();
-        Leases = leases.ToArray();
-        Dynamic = dynamic.ToArray();
-        Linked = linked.ToArray();
-        Withheld = withheld?.ToArray() ?? Array.Empty<string>();
-        Digest = digest ?? "";
+        Problems = lists.Problems;
+        Leases = lists.Leases;
+        Dynamic = lists.Dynamic;
+        Linked = lists.Linked;
+        Links = lists.Links;
+        Plain = lists.Plain;
+        Withheld = lists.Withheld;
+        Sensitive = lists.Sensitive;
+        Followed = lists.Followed;
+        Digest = digest;
     }
 
-    /// <summary>These values with <paramref name="values"/> in place of their own, read against <paramref name="digest"/>.</summary>
-    internal SecretValues With(IDictionary<string, string> values, string digest) =>
-        new(values, Problems.ToList(), Leases.ToList(), Dynamic.ToList(), Linked.ToList(), Withheld.ToList(), digest);
+    private SecretValues(JsonElement o, IDictionary<string, string> values)
+    {
+        Values = new ReadOnlyDictionary<string, string>(new Dictionary<string, string>(values));
+        var problems = new List<Problem>();
+        var links = new List<LinkedKey>();
+        var followed = new List<FollowedKey>();
+        foreach (var p in Json.Objects(o, "problems"))
+        {
+            problems.Add(new Problem(Json.Str(p, "key") ?? "", Json.Str(p, "problem") ?? ""));
+        }
+        foreach (var l in Json.Objects(o, "links"))
+        {
+            links.Add(new LinkedKey(Json.Str(l, "name") ?? "", Json.Str(l, "kind") ?? "", Json.Str(l, "ref") ?? ""));
+        }
+        foreach (var f in Json.Objects(o, "followed"))
+        {
+            followed.Add(new FollowedKey(Json.Str(f, "name") ?? "", Json.Str(f, "kind") ?? "", Json.Str(f, "parent") ?? "", Json.Str(f, "field") ?? ""));
+        }
+        Problems = problems.ToArray();
+        Leases = Json.Strings(o, "leases").ToArray();
+        Dynamic = Json.Strings(o, "dynamic").ToArray();
+        Linked = Json.Strings(o, "linked").ToArray();
+        Links = links.ToArray();
+        Plain = Json.Strings(o, "plain").ToArray();
+        Withheld = Json.Strings(o, "withheld").ToArray();
+        Sensitive = Json.Strings(o, "sensitive").ToArray();
+        Followed = followed.ToArray();
+        Digest = Json.Str(o, "digest") ?? "";
+    }
+
+    /// <summary>
+    /// These values with <paramref name="values"/> in place of their own, read against
+    /// <paramref name="digest"/>; every list stays this answer's (a delta's lists are the whole folder's).
+    /// </summary>
+    internal SecretValues With(IDictionary<string, string> values, string digest) => new(values, this, digest);
 
     /// <summary>An answer's values, or <paramref name="plain"/> in place of its <c>values</c> (a sealed resolve's, opened).</summary>
-    internal static SecretValues Parse(JsonElement o, IDictionary<string, string>? plain = null)
-    {
-        var values = plain ?? (o.TryGetProperty("values", out var v) ? Json.StringMap(v) : new Dictionary<string, string>());
-        var problems = new List<Problem>();
-        if (o.TryGetProperty("problems", out var ps) && ps.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var p in ps.EnumerateArray())
-            {
-                problems.Add(new Problem(Json.Str(p, "key") ?? "", Json.Str(p, "problem") ?? ""));
-            }
-        }
-        return new SecretValues(values, problems, Json.Strings(o, "leases"), Json.Strings(o, "dynamic"), Json.Strings(o, "linked"),
-            Json.Strings(o, "withheld"), Json.Str(o, "digest"));
-    }
+    internal static SecretValues Parse(JsonElement o, IDictionary<string, string>? plain = null) =>
+        new(o, plain ?? (o.ValueKind == JsonValueKind.Object && o.TryGetProperty("values", out var v) ? Json.StringMap(v) : new Dictionary<string, string>()));
 
     /// <summary>Every key's value.</summary>
     public IReadOnlyDictionary<string, string> Values { get; }
@@ -106,14 +138,36 @@ public sealed class SecretValues
     /// <summary>The leases of the dynamic credentials issued for this answer.</summary>
     public IReadOnlyList<string> Leases { get; }
 
-    /// <summary>Keys that hold a dynamic credential.</summary>
+    /// <summary>
+    /// Keys that hold a dynamic credential. A read with <see cref="ValuesOptions.Dynamic"/> false
+    /// leaves them out of <see cref="Values"/> and names them here, with no lease.
+    /// </summary>
     public IReadOnlyList<string> Dynamic { get; }
 
     /// <summary>Keys that come from a link to a resource.</summary>
     public IReadOnlyList<string> Linked { get; }
 
+    /// <summary>
+    /// Each of <see cref="Linked"/>'s keys with what it links: the provider's resource kind and the
+    /// resource (names only), so a consumer that brings some resources of its own can leave out only
+    /// the keys that reach those.
+    /// </summary>
+    public IReadOnlyList<LinkedKey> Links { get; }
+
+    /// <summary>
+    /// Of <see cref="Linked"/>, keys whose link field isn't a credential (a host, a port): logs may
+    /// show them. Every other value is a secret.
+    /// </summary>
+    public IReadOnlyList<string> Plain { get; }
+
     /// <summary>Sensitive keys left out: only roll's runtimes and syncs read them.</summary>
     public IReadOnlyList<string> Withheld { get; }
+
+    /// <summary>Sensitive keys included (a runtime's read): never to be shown.</summary>
+    public IReadOnlyList<string> Sensitive { get; }
+
+    /// <summary>Keys linked to what the ephemeral environment's preview branched, left out of <see cref="Values"/>.</summary>
+    public IReadOnlyList<FollowedKey> Followed { get; }
 
     /// <summary>
     /// The folder's digest the values were read against, when the read asked for it (a cached or
@@ -125,6 +179,88 @@ public sealed class SecretValues
     public override string ToString() =>
         $"SecretValues {{ Keys = [{string.Join(", ", Values.Keys)}], Problems = {Problems.Count}, Leases = [{string.Join(", ", Leases)}], Dynamic = [{string.Join(", ", Dynamic)}], Linked = [{string.Join(", ", Linked)}] }}";
 }
+
+/// <summary>
+/// Where a key is set, as a folder sees it: <c>own</c>, <c>base</c> (the environment's base,
+/// <see cref="Environment"/>) or <c>import</c> (an imported folder: <see cref="Environment"/> and
+/// <see cref="Path"/>, and <see cref="Project"/> when another project shares it).
+/// </summary>
+public sealed record SecretSource(string Kind, string? Environment, string? Path, string? Project)
+{
+    internal static SecretSource Parse(JsonElement o) =>
+        new(Json.Str(o, "kind") ?? "own", Json.Str(o, "environment"), Json.Str(o, "path"), Json.Str(o, "project"));
+}
+
+/// <summary>
+/// One key's record as a folder sees it, never its value (<see cref="RollSecretsClient.SecretAsync"/>).
+/// <see cref="LinkKind"/> is the kind of the link the value comes from (<c>postgres</c>,
+/// <c>github</c>…), null for a value stored in roll; <see cref="Source"/> says where it's set.
+/// </summary>
+public sealed record SecretInfo(
+    string Key,
+    string Path,
+    string Type,
+    long Version,
+    string Comment,
+    IReadOnlyList<string> Tags,
+    SecretSource Source,
+    DateTimeOffset UpdatedAt,
+    string UpdatedBy,
+    DateTimeOffset? ExpiresAt,
+    string? LinkKind)
+{
+    internal static SecretInfo Parse(JsonElement o)
+    {
+        string? link = o.TryGetProperty("link", out var l) ? Json.Str(l, "kind") : null;
+        var source = o.TryGetProperty("source", out var s) && s.ValueKind == JsonValueKind.Object ? SecretSource.Parse(s) : new SecretSource("own", null, null, null);
+        return new SecretInfo(Json.Str(o, "key") ?? "", Json.Str(o, "path") ?? "", Json.Str(o, "type") ?? "", Json.Num(o, "version"),
+            Json.Str(o, "comment") ?? "", Json.Strings(o, "tags").ToArray(), source, Json.Time(o, "updated_at"), Json.Str(o, "updated_by") ?? "",
+            Json.MaybeTime(o, "expires_at"), link);
+    }
+}
+
+/// <summary>A key's record after a write, never its value.</summary>
+public sealed record Secret(
+    string Id,
+    string Key,
+    string Path,
+    string Type,
+    long Version,
+    string Comment,
+    IReadOnlyList<string> Tags,
+    string Fp,
+    DateTimeOffset UpdatedAt,
+    string UpdatedBy,
+    DateTimeOffset? ExpiresAt)
+{
+    internal static Secret? Parse(JsonElement o) => o.ValueKind != JsonValueKind.Object ? null : new Secret(
+        Json.Str(o, "id") ?? "", Json.Str(o, "key") ?? "", Json.Str(o, "path") ?? "", Json.Str(o, "type") ?? "", Json.Num(o, "version"),
+        Json.Str(o, "comment") ?? "", Json.Strings(o, "tags").ToArray(), Json.Str(o, "fp") ?? "", Json.Time(o, "updated_at"),
+        Json.Str(o, "updated_by") ?? "", Json.MaybeTime(o, "expires_at"));
+}
+
+/// <summary>One change to an environment: its number in the project, who made it and when.</summary>
+public sealed record Change(long Seq, string Environment, string Path, string Message, string By, DateTimeOffset At, int Keys, string Kind)
+{
+    internal static Change? Parse(JsonElement o) => o.ValueKind != JsonValueKind.Object ? null : new Change(
+        Json.Num(o, "seq"), Json.Str(o, "environment") ?? "", Json.Str(o, "path") ?? "", Json.Str(o, "message") ?? "",
+        Json.Str(o, "by") ?? "", Json.Time(o, "at"), (int)Json.Num(o, "keys"), Json.Str(o, "kind") ?? "");
+}
+
+/// <summary>
+/// What <see cref="RollSecretsClient.SetAsync"/> answers: the change (null when nothing changed:
+/// the same value again) and the key's record now.
+/// </summary>
+public sealed record Written(Change? Change, Secret? Secret, IReadOnlyList<string> Warnings)
+{
+    internal static Written Parse(JsonElement o) => new(
+        o.TryGetProperty("change", out var c) ? Change.Parse(c) : null,
+        o.TryGetProperty("secret", out var s) ? Secret.Parse(s) : null,
+        Json.Strings(o, "warnings").ToArray());
+}
+
+/// <summary>What <see cref="RollSecretsClient.DeleteAsync"/> answers: <see cref="Deleted"/> is false when the key wasn't there.</summary>
+public sealed record DeleteResult(bool Deleted, Change? Change);
 
 /// <summary>The few JSON shapes the client reads and writes, without reflection.</summary>
 internal static class Json
@@ -147,6 +283,31 @@ internal static class Json
 
     public static long Num(JsonElement o, string name) =>
         o.ValueKind == JsonValueKind.Object && o.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var n) ? n : 0;
+
+    public static DateTimeOffset Time(JsonElement o, string name) => DateTimeOffset.FromUnixTimeMilliseconds(Num(o, name));
+
+    public static DateTimeOffset? MaybeTime(JsonElement o, string name) =>
+        o.ValueKind == JsonValueKind.Object && o.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var n)
+            ? DateTimeOffset.FromUnixTimeMilliseconds(n)
+            : null;
+
+    /// <summary>The objects of the array <paramref name="name"/>; anything else in it is skipped.</summary>
+    public static IEnumerable<JsonElement> Objects(JsonElement o, string name)
+    {
+        if (o.ValueKind == JsonValueKind.Object && o.TryGetProperty(name, out var a) && a.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var x in a.EnumerateArray())
+            {
+                if (x.ValueKind == JsonValueKind.Object)
+                {
+                    yield return x;
+                }
+            }
+        }
+    }
+
+    /// <summary>For <see cref="Write"/>: the field is written as JSON <c>null</c> (a C# null leaves it out).</summary>
+    public static readonly object Null = new();
 
     public static List<string> Strings(JsonElement o, string name)
     {
@@ -192,6 +353,9 @@ internal static class Json
                 switch (value)
                 {
                     case null:
+                        break;
+                    case var n when ReferenceEquals(n, Null):
+                        w.WriteNull(name);
                         break;
                     case string s:
                         w.WriteString(name, s);

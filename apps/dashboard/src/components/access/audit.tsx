@@ -8,8 +8,9 @@ import { Sinks } from "./sinks";
 const PAGE = 100;
 
 /**
- * `/dashboard/access/audit`: every request a token made and every MCP tool call, newest first,
- * with the decision, the resource, and the arguments as stored (secrets redacted).
+ * `/dashboard/access/audit`: every request a token made, every MCP tool call and every change a
+ * signed-in person made, newest first, with the decision, the resource, and the arguments as
+ * stored (secrets redacted).
  */
 export function Audit({ grant, product, resource }: { grant?: string; product?: string; resource?: string }) {
   const [filter, setFilter] = useState<AuditFilter>({ grant, product, resource });
@@ -56,6 +57,7 @@ export function Audit({ grant, product, resource }: { grant?: string; product?: 
         <Sinks />
         <div className="flex flex-wrap gap-2">
           <input value={filter.grant ?? ""} onChange={set("grant")} placeholder="Token (tok_…)" className={`${input} w-44 font-mono text-[12px]`} />
+          <input value={filter.user ?? ""} onChange={set("user")} placeholder="Person (usr_…)" className={`${input} w-44 font-mono text-[12px]`} />
           <input value={filter.product ?? ""} onChange={set("product")} placeholder="Product" className={`${input} w-32`} />
           <input value={filter.resource ?? ""} onChange={set("resource")} placeholder="Resource (who touched it)" className={`${input} w-52 font-mono text-[12px]`} />
           <select value={filter.action ?? ""} onChange={set("action")} className={input} aria-label="Action">
@@ -76,6 +78,8 @@ export function Audit({ grant, product, resource }: { grant?: string; product?: 
             <option value="">Everything</option>
             <option value="mcp">MCP tool calls</option>
             <option value="api">API requests</option>
+            <option value="session">People's changes</option>
+            <option value="product">Products' events</option>
             <option value="access">Changes to tokens and access</option>
             <option value="accounts">Sign-ins and accounts</option>
             <option value="gateway">Sign-ins to MCP servers</option>
@@ -93,7 +97,7 @@ export function Audit({ grant, product, resource }: { grant?: string; product?: 
         ) : events.length === 0 ? (
           <EmptyPanel>
             <h2 className="text-[15px] font-medium">Nothing yet</h2>
-            <p className="max-w-md text-[13px] text-muted">Requests made with tokens and every MCP tool call appear here, kept for 90 days.</p>
+            <p className="max-w-md text-[13px] text-muted">Requests made with tokens, every MCP tool call and what people change signed in appear here, kept for 90 days.</p>
           </EmptyPanel>
         ) : (
           <div className="overflow-hidden rounded-xl border border-line bg-panel">
@@ -123,7 +127,7 @@ function Row({ e, onResource }: { e: AuditEvent; onResource: (resource: string) 
   const what = auditWhat(e);
   return (
     <li>
-      <button onClick={() => setOpen((o) => !o)} aria-expanded={open} className="flex w-full items-center gap-3 px-4 py-2 text-left text-[12px] hover:bg-white/[0.02]">
+      <button onClick={() => setOpen((o) => !o)} aria-expanded={open} className="flex w-full items-center gap-3 px-4 py-2 text-left text-[12px] hover:bg-fg/[0.02]">
         <ChevronRight className={`size-3 shrink-0 text-subtle transition-transform duration-150 ${open ? "rotate-90" : ""}`} />
         <span className="w-16 shrink-0 text-subtle">{relative(e.at)}</span>
         <span className={`w-24 shrink-0 truncate ${DECISION[e.decision] ?? "text-subtle"}`} title={e.decision}>{e.decision}</span>
