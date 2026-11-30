@@ -2,6 +2,7 @@
 
 require "minitest/autorun"
 require "roll_secrets"
+require "tmpdir"
 require_relative "fake_server"
 
 # The secret key whose bytes are 1..32, the key of both vectors below.
@@ -49,15 +50,29 @@ module WithEnv
   end
 end
 
+# Waits for the next item a watch hands on.
+module Pop
+  def pop(queue)
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5
+    until Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+      return queue.pop(true) unless queue.empty?
+      sleep 0.005
+    end
+    flunk "timed out"
+  end
+end
+
 class AWorkloadTest < Minitest::Test
   include WithEnv
+  include Pop
 
   ENV_PATH = "/v1/secrets/projects/prj_a/environments/production"
 
   def test_logs_in_reads_sealed_values_and_watches_for_changes
     state = { digest: "d1", value: "one", token: "rlt_workload", logins: 0 }
     lock = Mutex.new
-    server = FakeServer.new do |method, path, headers, body|
+    server = FakeServer.new do |method, target, headers, body|
+      path, = FakeServer.split(target)
       lock.synchronize do
         if method == "POST" && path == "/v1/secrets/login"
           next FakeServer.json(401, { "error" => "no identity idn_ci takes this token", "code" => "unauthorized" }) unless [body["identity"], body["token"]] == ["idn_ci", "the-oidc-token"]
@@ -68,7 +83,8 @@ class AWorkloadTest < Minitest::Test
         case [method, path]
         when ["POST", "#{ENV_PATH}/resolve"]
           next FakeServer.json(400) unless [body["consumer"], body["seal_to"]] == ["app:web", RollSecrets.public_key(VECTOR_KEY)]
-          FakeServer.json(200, { "sealed" => BOX, "context" => CONTEXT, "problems" => [], "leases" => [], "dynamic" => [], "linked" => ["DB_URL"] })
+          FakeServer.json(200, { "sealed" => BOX, "context" => CONTEXT, "problems" => [], "leases" => [], "dynamic" => [], "linked" => ["DB_URL"],
+                                 "links" => [{ "name" => "DB_URL", "kind" => "postgres", "ref" => "pg_fake" }], "sensitive" => ["DB_URL"] })
         when ["GET", "#{ENV_PATH}/digest"]
           FakeServer.json(200, { "digest" => state[:digest] })
         when ["GET", "#{ENV_PATH}/values"]
@@ -90,7 +106,8 @@ class AWorkloadTest < Minitest::Test
       refute_includes c.inspect, "rlt_workload", "a client's inspect never shows its token"
 
       sealed = c.resolve_sealed("production", "app:web", VECTOR_KEY)
-      assert_equal [{ "DB_URL" => "postgres://db/shop" }, ["DB_URL"]], [sealed.values, sealed.linked]
+      assert_equal [{ "DB_URL" => "postgres://db/shop" }, ["DB_URL"], ["DB_URL"]], [sealed.values, sealed.linked, sealed.sensitive]
+      assert_equal [RollSecrets::Linked.new("DB_URL", "postgres", "pg_fake")], sealed.links, "a sealed answer's lists beside the box"
       refute_includes sealed.inspect, "postgres", "inspect names keys, never values"
 
       seen = Queue.new
@@ -115,68 +132,229 @@ class AWorkloadTest < Minitest::Test
     server&.close
   end
 
-  private
-
-  def pop(queue)
-    deadline = Time.now + 5
-    while Time.now < deadline
-      return queue.pop(true) unless queue.empty?
-      sleep 0.005
+  def test_finds_the_oidc_token_in_a_file_or_from_github_actions
+    server = FakeServer.new do |_method, target, headers, _body|
+      path, q = FakeServer.split(target)
+      next FakeServer.json(401) unless path == "/token" && headers["authorization"] == "Bearer fake-request-token" && q["x"] == "1"
+      FakeServer.json(200, { "value" => "fake-oidc-for:#{q["audience"]}" })
     end
-    flunk "timed out"
+    settings = ->(s) { ->(k) { s.fetch(k, "") } }
+    Dir.mktmpdir("roll-oidc-") do |dir|
+      File.write(File.join(dir, "token"), "fake-from-file\n")
+      assert_equal "fake-from-file", RollSecrets.oidc_token_from_env("https://roll.example", settings.call("ROLL_OIDC_TOKEN_FILE" => File.join(dir, "token")))
+    end
+    actions = settings.call("ACTIONS_ID_TOKEN_REQUEST_URL" => "#{server.url}/token?x=1", "ACTIONS_ID_TOKEN_REQUEST_TOKEN" => "fake-request-token")
+    assert_equal "fake-oidc-for:https://roll.example", RollSecrets.oidc_token_from_env("https://roll.example//", actions), "the API's own URL is the audience"
+    e = assert_raises(RollSecrets::SecretsError) { RollSecrets.oidc_token_from_env("https://roll.example", settings.call({})) }
+    assert_equal "config", e.code
+  ensure
+    server&.close
+  end
+end
+
+class AKeyTest < Minitest::Test
+  ENV_PATH = "/v1/secrets/projects/prj_a/environments/staging"
+  RECORDS = {
+    "A" => { "key" => "A", "path" => "/api", "type" => "shared", "version" => 3, "comment" => "made up", "tags" => [], "link" => nil,
+             "source" => { "kind" => "own" }, "updated_at" => 1, "updated_by" => "rlt_x", "expires_at" => nil },
+    "B" => { "key" => "B", "path" => "/api", "type" => "shared", "version" => 1, "comment" => "", "tags" => [],
+             "link" => { "kind" => "postgres", "ref" => "pg_1", "field" => "url", "mode" => "live" },
+             "source" => { "kind" => "base", "environment" => "development" }, "updated_at" => 2, "updated_by" => "rlt_x", "expires_at" => nil }
+  }.freeze
+
+  def test_a_keys_record_stored_value_and_code_after_a_login_from_a_token_source
+    state = { token: "rlt_reads", logins: 0, value_reads: 0 }
+    server = FakeServer.new do |_method, target, headers, body|
+      path, q = FakeServer.split(target)
+      if path == "/v1/secrets/login"
+        next FakeServer.json(401, { "error" => "no identity idn_ci takes this token" }) unless body == { "identity" => "idn_ci", "token" => "fake-oidc" }
+        state[:logins] += 1
+        next FakeServer.json(200, { "token" => state[:token], "project" => "prj_a", "expires_at" => ((Time.now.to_f + 3600) * 1000).to_i })
+      end
+      next FakeServer.json(401, { "error" => "who" }) unless headers["authorization"] == "Bearer #{state[:token]}"
+      case path
+      when "#{ENV_PATH}/resolve"
+        FakeServer.json(403, { "error" => "whoever chose the reference in FAKE_URL can no longer reveal there", "code" => "maker_unreachable" })
+      when "#{ENV_PATH}/values"
+        FakeServer.json(410, { "error" => "staging was deleted", "code" => "gone" })
+      when %r{\A#{ENV_PATH}/secrets/}
+        next FakeServer.json(400, { "error" => "no path" }) unless q["path"] == "/api"
+        case (key = path.delete_prefix("#{ENV_PATH}/secrets/"))
+        when "A/value"
+          state[:value_reads] += 1
+          FakeServer.json(200, { "value" => q["resolve"] == "false" ? "${development.FAKE_URL}" : "fake-resolved", "problems" => [] })
+        when "C/value" then FakeServer.json(200, { "problems" => [{ "key" => "C", "problem" => "sensitive: only roll's runtimes read it" }] })
+        when "OTP/totp" then FakeServer.json(200, { "code" => "000042", "expires_at" => 60_000, "period" => 30 })
+        else RECORDS.key?(key) ? FakeServer.json(200, RECORDS[key]) : FakeServer.json(404, { "error" => "no secret #{key} in staging:/api" })
+        end
+      else
+        FakeServer.json(404)
+      end
+    end
+
+    sourced = 0
+    c = RollSecrets.login_with_identity(server.url, "idn_ci", lambda {
+      sourced += 1
+      "fake-oidc"
+    }, cache_ttl: 3600)
+    assert_equal [1, 1, "prj_a"], [sourced, state[:logins], c.project_id], "the source gives the login its OIDC token"
+
+    a = c.secret("staging", "A", path: "/api")
+    assert_equal [3, "made up", nil, RollSecrets::Source.new("own")], [a.version, a.comment, a.link_kind, a.source]
+    b = c.secret("staging", "B", path: "/api")
+    assert_equal ["postgres", RollSecrets::Source.new("base", "development"), false], [b.link_kind, b.source, b.respond_to?(:link)], "a link shows its kind only"
+    assert_nil c.secret("staging", "NOPE", path: "/api"), "a missing key is nil"
+
+    assert_equal "${development.FAKE_URL}", c.stored_value("staging", "A", path: "/api"), "the reference as written"
+    c.stored_value("staging", "A", path: "/api")
+    assert_equal 2, state[:value_reads], "never kept, whatever cache_ttl says"
+    e = assert_raises(RollSecrets::SecretsError) { c.stored_value("staging", "C", path: "/api") }
+    assert_equal [409, "unresolved", "C doesn't read: sensitive: only roll's runtimes read it"], [e.status, e.code, e.message]
+    assert_equal 404, assert_raises(RollSecrets::SecretsError) { c.stored_value("staging", "NOPE", path: "/api") }.status
+
+    otp = c.totp("staging", "OTP", path: "/api")
+    assert_equal ["000042", 60_000, 30], [otp.code, otp.expires_at, otp.period]
+    refute_includes otp.inspect, "000042", "a code is a credential: inspect leaves it out"
+
+    # A maker who can no longer reveal, and a deleted environment: the body's code and message.
+    e = assert_raises(RollSecrets::SecretsError) { c.resolve("staging", "app:web") }
+    assert_equal [403, "maker_unreachable", "whoever chose the reference in FAKE_URL can no longer reveal there"], [e.status, e.code, e.message]
+    e = assert_raises(RollSecrets::SecretsError) { c.values("staging") }
+    assert_equal [410, "gone", "staging was deleted"], [e.status, e.code, e.message]
+
+    # The roll token stops working (revoked, ended): the client logs in again, asking the source anew.
+    state[:token] = "rlt_reads2"
+    assert_equal 3, c.secret("staging", "A", path: "/api").version
+    assert_equal [2, 2], [sourced, state[:logins]]
+  ensure
+    server&.close
+  end
+end
+
+class AWriteTest < Minitest::Test
+  def test_set_and_delete_write_one_key_and_drop_the_cache
+    stored = { "A" => "1" }
+    state = { generation: 0, reads: 0, protected: false, writes: [] }
+    server = FakeServer.new do |method, target, _headers, body|
+      path, q = FakeServer.split(target)
+      next FakeServer.json(404, { "error" => "no route" }) if path.end_with?("/values/delta")
+      if path.end_with?("/values")
+        state[:reads] += 1
+        # PW is a dynamic link's: dynamic=false leaves it out and names it.
+        no_dynamic = q["dynamic"] == "false"
+        next FakeServer.json(200, { "values" => no_dynamic ? stored.dup : stored.merge("PW" => "fake-issued"), "problems" => [],
+                                    "leases" => no_dynamic ? [] : ["lse_1"], "dynamic" => ["PW"], "linked" => [] }, "ETag" => "\"g#{state[:generation]}\"")
+      end
+      key = path.split("/").last
+      next FakeServer.json(400, { "error" => "no path" }) unless q["path"] == "/api"
+      next FakeServer.json(409, { "error" => "production is protected: open a change request", "code" => "approval_required" }) if state[:protected]
+      change = { "seq" => state[:generation] += 1, "environment" => "production", "path" => "/api", "message" => "", "by" => "rlt_test", "at" => 0, "keys" => 1, "kind" => "write" }
+      if method == "PUT"
+        state[:writes] << body
+        stored[key] = body["value"]
+        next FakeServer.json(200, { "change" => change, "secret" => { "key" => key, "version" => 2 }, "warnings" => [] })
+      end
+      next FakeServer.json(404, { "error" => "no secret #{key} in production:/api" }) unless stored.key?(key)
+      stored.delete(key)
+      FakeServer.json(200, { "change" => change, "secret" => nil, "warnings" => [] })
+    end
+    c = RollSecrets::Client.new(server.url, "rlt_test", project: "prj_1", cache_ttl: 3600)
+
+    before = c.values("production", dynamic: false)
+    assert_equal [{ "A" => "1" }, ["PW"], []], [before.values, before.dynamic, before.leases], "dynamic: false leaves the dynamic key out"
+    c.values("production", dynamic: false)
+    assert_equal 1, state[:reads], "and holds no credential, so it's kept"
+
+    w = c.set("production", "B", "fake-value-1", path: "/api", comment: "made up")
+    assert_equal [1, 2, []], [w.change.seq, w.secret["version"], w.warnings]
+    assert_equal [{ "value" => "fake-value-1", "link" => nil, "comment" => "made up" }], state[:writes]
+    assert_equal "fake-value-1", c.values("production", dynamic: false).values["B"], "a set drops the cache"
+
+    assert_equal [true, 2], c.delete("production", "B", path: "/api").then { |d| [d.deleted, d.change.seq] }
+    assert_nil c.values("production", dynamic: false).values["B"], "a delete drops the cache"
+    assert_equal RollSecrets::Deleted.new(false, nil), c.delete("production", "B", path: "/api"), "a missing key is no change"
+
+    state[:protected] = true
+    e = assert_raises(RollSecrets::SecretsError) { c.set("production", "C", "fake-value-2", path: "/api") }
+    assert_equal [409, "approval_required"], [e.status, e.code]
+    refute_includes "#{e.message}#{e.full_message}#{e.inspect}", "fake-value-2", "the value is in no error"
+  ensure
+    server&.close
   end
 end
 
 class ACacheTest < Minitest::Test
   def test_values_are_kept_revalidated_and_never_kept_with_dynamic_credentials
-    state = { digest: "d1", value: "1", dynamic: [] }
+    state = { digest: "d1", value: "1", dynamic: [], exports: 0 }
     asked = []
-    server = FakeServer.new do |_method, path, headers, _body|
-      next FakeServer.json(404, { "error" => "no route" }) if path.include?("/values/delta") # a rolld without delta reads
+    server = FakeServer.new do |_method, target, headers, _body|
+      path, q = FakeServer.split(target)
+      next FakeServer.json(404, { "error" => "no route" }) if path.end_with?("/values/delta") # a rolld without delta reads
+      if q["format"]
+        state[:exports] += 1
+        next [200, { "Content-Type" => "text/plain" }, "A=#{state[:value]}\n"]
+      end
       tag = headers["if-none-match"]
       asked << tag
-      next FakeServer.json(400) unless path.include?("digest=1")
+      next FakeServer.json(400) unless q["digest"] == "1"
       digest = state[:digest]
       next [304, { "ETag" => "\"#{digest}\"" }, ""] if tag == "\"#{digest}\""
-      FakeServer.json(200, { "values" => { "A" => state[:value] }, "problems" => [], "leases" => [], "dynamic" => state[:dynamic], "linked" => [] }, "ETag" => "\"#{digest}\"")
+      value = q["resolve"] == "false" ? "${shared.FAKE}" : state[:value]
+      FakeServer.json(200, { "values" => { "A" => value }, "problems" => [], "leases" => [], "dynamic" => state[:dynamic], "linked" => [] }, "ETag" => "\"#{digest}\"")
     end
     clock = 0.0
-    c = RollSecrets::Client.new(server.url, "rlt_test", project: "prj_1", cache_ttl: 20, clock: -> { clock })
+    c = RollSecrets::Client.new(server.url, "rlt_test", project: "prj_1", cache_ttl: 20, cache_size: 1, clock: -> { clock })
 
     assert_equal ["1", "1", 1], [c.values("production").values["A"], c.values("production").values["A"], asked.size]
     clock += 25
     assert_equal "1", c.values("production").values["A"]
     assert_equal ['"d1"'], asked[1..], "revalidated: a 304 keeps them"
+    assert_equal ["A=1\n", "A=1\n", 2], [c.export("production", "dotenv"), c.export("production", "dotenv"), state[:exports]], "an export is never kept"
+
+    assert_equal "${shared.FAKE}", c.values("production", resolve: false).values["A"], "references as written: a folder of its own"
+    c.values("production")
+    assert_equal [4, nil], [asked.size, asked.last], "past cache_size, the folder read longest ago went"
+
     clock += 25
     state.update(digest: "d2", value: "2", dynamic: ["PW"])
-    assert_equal ["2", "2", 4], [c.values("production").values["A"], c.values("production").values["A"], asked.size]
+    assert_equal ["2", "2", 6], [c.values("production").values["A"], c.values("production").values["A"], asked.size]
   ensure
     server&.close
   end
 end
 
 class AWatchDeltaTest < Minitest::Test
-  # After a one-key change a watch reads only what changed (+…/values/delta+: each key's stamp is
-  # its version, the basis fixed) and hands on the whole folder; an older rolld (a 404 on the route)
-  # is read in full.
-  def test_a_change_reads_through_the_delta_and_an_older_rolld_reads_in_full
+  include Pop
+
+  # The watch long-polls the digest (a change arrives though +every+ is long). After a one-key
+  # change it reads only what changed (+…/values/delta+: each key's stamp is its version, the basis
+  # fixed), hands on the whole folder with the newest answer's lists; an older rolld (a 404 on the
+  # route) is read in full.
+  def test_a_change_long_polls_reads_through_the_delta_and_an_older_rolld_reads_in_full
     lock = Mutex.new
-    state = { values: { "A" => "1", "B" => "2" }, versions: { "A" => 1, "B" => 1 }, route: true, deltas: [], full: 0 }
-    server = FakeServer.new do |method, path, _headers, body|
+    state = { values: { "A" => "1", "B" => "2" }, versions: { "A" => 1, "B" => 1 }, sensitive: [], route: true, deltas: [], full: 0, polls: [], closing: false }
+    digest = -> { "d" + state[:versions].sort.map(&:join).join }
+    lists = -> { { "problems" => [], "leases" => [], "dynamic" => [], "linked" => ["A"], "links" => [{ "name" => "A", "kind" => "postgres", "ref" => "pg_fake" }], "plain" => ["A"], "sensitive" => state[:sensitive] } }
+    server = FakeServer.new do |method, target, _headers, body|
+      path, q = FakeServer.split(target)
+      if path.end_with?("/digest")
+        lock.synchronize { state[:polls] << q.slice("since", "wait") }
+        # Held until the digest moves, the wait runs out or the test ends.
+        deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + q["wait"].to_i
+        sleep 0.01 while q["since"] && lock.synchronize { q["since"] == digest.call && !state[:closing] } && Process.clock_gettime(Process::CLOCK_MONOTONIC) < deadline
+        next FakeServer.json(200, { "digest" => lock.synchronize { digest.call } })
+      end
       lock.synchronize do
-        digest = "d" + state[:versions].sort.map(&:join).join
-        if path.include?("/digest")
-          FakeServer.json(200, { "digest" => digest })
-        elsif method == "GET" && path.end_with?("/values")
+        if method == "GET" && path.end_with?("/values")
           state[:full] += 1
-          FakeServer.json(200, { "values" => state[:values].dup, "problems" => [], "leases" => [], "dynamic" => [], "linked" => [] })
+          FakeServer.json(200, { "values" => state[:values].dup }.merge(lists.call))
         elsif path.end_with?("/values/delta") && state[:route]
           delta = body["basis"] == "b1"
           held = body["stamps"] || {}
           keys = state[:values].keys.sort.select { |k| !delta || held[k] != state[:versions][k].to_s }
           state[:deltas] << keys
-          FakeServer.json(200, { "delta" => delta, "digest" => digest, "basis" => "b1", "values" => state[:values].slice(*keys), "removed" => [],
-                                 "stamps" => keys.to_h { |k| [k, state[:versions][k].to_s] }, "problems" => [], "leases" => [], "dynamic" => [], "linked" => [] })
+          FakeServer.json(200, { "delta" => delta, "digest" => digest.call, "basis" => "b1", "values" => state[:values].slice(*keys), "removed" => [],
+                                 "stamps" => keys.to_h { |k| [k, state[:versions][k].to_s] } }.merge(lists.call))
         else
           FakeServer.json(404, { "error" => "not found" })
         end
@@ -185,32 +363,46 @@ class AWatchDeltaTest < Minitest::Test
     c = RollSecrets::Client.new(server.url, "rlt_test", project: "prj_1")
     seen = Queue.new
     stop = RollSecrets::Stop.new
-    watching = Thread.new { c.watch("production", every: 0.01, stop: stop) { |v| seen << v.values.dup } }
-    assert_equal({ "A" => "1", "B" => "2" }, pop(seen))
-    lock.synchronize { state[:values]["B"], state[:versions]["B"] = "3", 2 }
-    assert_equal({ "A" => "1", "B" => "3" }, pop(seen))
+    watching = Thread.new { c.watch("production", every: 30, stop: stop) { |v| seen << v } }
+    first = pop(seen)
+    assert_equal [{ "A" => "1", "B" => "2" }, ["A"], [RollSecrets::Linked.new("A", "postgres", "pg_fake")], []], [first.values, first.plain, first.links, first.sensitive]
+    lock.synchronize { state[:values]["B"], state[:versions]["B"], state[:sensitive] = "3", 2, ["B"] }
+    second = pop(seen)
+    assert_equal [{ "A" => "1", "B" => "3" }, ["B"]], [second.values, second.sensitive], "the delta's lists are the folder's"
     lock.synchronize do
       assert_equal [[%w[A B], ["B"]], 0], [state[:deltas], state[:full]], "only B came back, merged into what the watch held"
+      assert_equal [{}, { "since" => "dA1B1", "wait" => "25" }], state[:polls].first(2), "a plain read, then long polls"
       state[:route] = false
       state[:values]["A"], state[:versions]["A"] = "9", 2
     end
-    assert_equal({ "A" => "9", "B" => "3" }, pop(seen))
+    assert_equal({ "A" => "9", "B" => "3" }, pop(seen).values)
     assert_equal 1, state[:full], "a 404 reads in full"
   ensure
     stop&.set
+    lock&.synchronize { state[:closing] = true }
     watching&.join
     server&.close
   end
+end
 
-  private
+class TotpTest < Minitest::Test
+  B32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
 
-  def pop(queue)
-    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5
-    until Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
-      return queue.pop(true) unless queue.empty?
-      sleep 0.01
+  def test_codes_match_rfc_6238s_vectors
+    b32 = ->(s) { s.unpack1("B*").scan(/.{1,5}/).map { |c| B32[c.ljust(5, "0").to_i(2)] }.join }
+    # RFC 6238, Appendix B: each algorithm's own test seed, 8 digits, 30 s steps.
+    seeds = { "SHA1" => "12345678901234567890", "SHA256" => "12345678901234567890123456789012", "SHA512" => "1234567890" * 6 + "1234" }
+    vectors = [[59, %w[94287082 46119246 90693936]], [1_111_111_109, %w[07081804 68084774 25091201]],
+               [1_234_567_890, %w[89005924 91819424 93441116]], [20_000_000_000, %w[65353130 77737706 47863826]]]
+    seeds.each_with_index do |(alg, seed), i|
+      uri = "otpauth://totp/roll:test?secret=#{b32.call(seed)}&algorithm=#{alg}&digits=8"
+      vectors.each { |at, codes| assert_equal codes[i], RollSecrets.totp_at(uri, at).code, "#{alg} at #{at}" }
     end
-    flunk "timed out"
+    # Bare base32: SHA1, 6 digits, 30 s.
+    t = RollSecrets.totp_at("gezd gnbv gy3t qojq gezd gnbv gy3t qojq", 59.5)
+    assert_equal ["287082", 60_000, 30], [t.code, t.expires_at, t.period]
+    e = assert_raises(ArgumentError) { RollSecrets.totp_at("otpauth://totp/x?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=9") }
+    assert_equal "digits must be 6–8", e.message
   end
 end
 

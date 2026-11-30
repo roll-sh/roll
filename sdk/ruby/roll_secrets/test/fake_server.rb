@@ -2,12 +2,13 @@
 
 require "json"
 require "socket"
+require "uri"
 
 # A fake rolld on a free local port: one request per connection, answered by the block
 # (method, path, headers, body) -> [status, headers, body]. WEBrick isn't in the standard library
 # since Ruby 3.0, and HTTP/1.0-style answers are all the client needs.
 class FakeServer
-  REASONS = { 200 => "OK", 304 => "Not Modified", 400 => "Bad Request", 401 => "Unauthorized", 404 => "Not Found" }.freeze
+  REASONS = { 200 => "OK", 304 => "Not Modified", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 409 => "Conflict", 410 => "Gone" }.freeze
 
   attr_reader :url
 
@@ -25,6 +26,12 @@ class FakeServer
 
   def self.json(status, body = nil, headers = {})
     [status, { "Content-Type" => "application/json" }.merge(headers), body.nil? ? "" : JSON.generate(body)]
+  end
+
+  # A request target's path and its query's parameters.
+  def self.split(target)
+    path, q = target.split("?", 2)
+    [path, URI.decode_www_form(q.to_s).to_h]
   end
 
   private

@@ -187,6 +187,9 @@ static MINTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// The options each link was made with (a search key's indices and access).
 static LINK_OPTIONS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 static RACING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// `orders`' owner role's password (empty: `pw`), which a rotation changes in place.
+static ORDERS_PW: Mutex<String> = Mutex::new(String::new());
+static ROTATED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// A key whose revocation fails this many more times (its product down).
 static UNLINK_FAILS: Mutex<Option<(String, usize)>> = Mutex::new(None);
 static RACE: std::sync::LazyLock<tokio::sync::Barrier> = std::sync::LazyLock::new(|| tokio::sync::Barrier::new(2));
@@ -195,7 +198,8 @@ static RACE: std::sync::LazyLock<tokio::sync::Barrier> = std::sync::LazyLock::ne
 impl apps_control::integrations::Resources for FakeResources {
     async fn link_vars(&self, kind: apps_control::model::LinkKind, r#ref: &str) -> anyhow::Result<Vec<(String, String)>> {
         match (kind.as_str(), r#ref) {
-            ("postgres", "main" | "orders") => Ok(vec![("DATABASE_URL".into(), format!("postgres://app:pw@db.roll.test:5432/{ref}"))]),
+            ("postgres", "main") => Ok(vec![("DATABASE_URL".into(), "postgres://app:pw@db.roll.test:5432/main".into())]),
+            ("postgres", "orders") => Ok(vec![("DATABASE_URL".into(), format!("postgres://app:{}@db.roll.test:5432/orders", orders_pw()))]),
             _ => anyhow::bail!("no {} {ref}", kind.as_str()),
         }
     }
@@ -258,7 +262,32 @@ impl apps_control::integrations::Resources for FakeResources {
         Ok(Some(apps_control::integrations::Minted { vars, kept: format!("key:{key}") }))
     }
 
-    async fn unlink(&self, _kind: apps_control::model::LinkKind, _ref: &str, kept: &str) -> anyhow::Result<()> {
+    /// `orders`' role gets a new password at once (`main` is another's to rotate here).
+    async fn rotate(&self, kind: apps_control::model::LinkKind, r#ref: &str) -> anyhow::Result<Option<apps_control::integrations::Rotated>> {
+        if (kind.as_str(), r#ref) != ("postgres", "orders") {
+            return Ok(None);
+        }
+        let old = orders_pw();
+        let new = format!("pw{}", ROTATED.fetch_add(1, Ordering::SeqCst) + 1);
+        *ORDERS_PW.lock() = new.clone();
+        Ok(Some(apps_control::integrations::Rotated { kept: format!("sessions:{old}"), undo: format!("{old} {new}") }))
+    }
+
+    async fn unrotate(&self, _kind: apps_control::model::LinkKind, _ref: &str, undo: &str) -> anyhow::Result<Option<String>> {
+        let (old, new) = undo.split_once(' ').unwrap();
+        if orders_pw() != new {
+            return Ok(None);
+        }
+        *ORDERS_PW.lock() = old.to_string();
+        Ok(Some(format!("sessions:{new}")))
+    }
+
+    async fn unlink(&self, kind: apps_control::model::LinkKind, _ref: &str, kept: &str) -> anyhow::Result<()> {
+        // A rotated role's: its old password's sessions end.
+        if kind == apps_control::model::LinkKind::Postgres {
+            MINTED.lock().push(format!("end {kept}"));
+            return Ok(());
+        }
         let key = kept.trim_start_matches("key:");
         if let Some((k, n)) = UNLINK_FAILS.lock().as_mut()
             && k == key
@@ -289,6 +318,10 @@ impl apps_control::integrations::Resources for FakeResources {
         anyhow::ensure!(stream == "st_ag2345678abc", "no stream {stream}");
         Ok(BACKLOG.load(Ordering::SeqCst))
     }
+}
+
+fn orders_pw() -> String {
+    Some(ORDERS_PW.lock().clone()).filter(|p| !p.is_empty()).unwrap_or_else(|| "pw".into())
 }
 
 /// The fake stream's consumer group lag (a scaling worker's test sets it).
@@ -1471,6 +1504,25 @@ async fn a_repo_service_builds_its_plan_deploys_on_push_and_rolls_back_without_a
 /// Each environment keeps its newest built deployments to roll back to; older ones are pruned
 /// (history only, their images gone unless another deployment runs the same one), a rollback to
 /// one is refused with why, and the list pages back through all of them.
+/// `builder = "buildpacks"`: the builder is asked for the lifecycle's build (the pinned
+/// builder's phases as a step, the app on its run image) and the image deploys as any other; an
+/// image setting that isn't one `FROM` word is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_buildpacks_service_builds_with_the_lifecycle() {
+    let w = world().await;
+    let bad = json!({ "project": w.project, "name": "bp", "source": {"kind": "repo", "repo": "acme/site"}, "build": {"builder": "buildpacks", "builder_image": "x\nRUN id"} });
+    assert_eq!(call(&w.api, "POST", "/v1/apps/services", Some(bad)).await.0, StatusCode::BAD_REQUEST);
+    let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "bp", "source": {"kind": "repo", "repo": "acme/site"}, "build": {"builder": "buildpacks"} }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{svc}");
+    let id = svc["id"].as_str().unwrap().to_string();
+    let d = settled(&w, &id, "production", svc["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    assert_eq!((d["status"].as_str(), d["plan"]["provider"].as_str()), (Some("active"), Some("buildpacks")), "{d}");
+    let (_, df) = w.fake.built.lock().last().cloned().unwrap();
+    for line in [format!("FROM {} AS build", apps_build::buildpacks::BUILDER), "/cnb/lifecycle/builder -platform".into(), format!("FROM {}\n", apps_build::buildpacks::RUN_IMAGE), "ENTRYPOINT [\"/cnb/roll/start\"]".into()] {
+        assert!(df.contains(&line), "no {line:?} in {df}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn old_deployments_are_pruned_past_what_an_environment_keeps() {
     let w = world_with(|c| {
@@ -2328,10 +2380,50 @@ async fn a_link_puts_its_variables_in_the_instances() {
     assert!(!revoked(&new));
     let (_, act) = call(&w.api, "GET", &format!("/v1/apps/services/{rid}/activity"), None).await;
     assert!(act.to_string().contains("link.rotated") && !act.to_string().contains("-secret"), "audited, never a value: {act}");
-    // A link with no credential of its own has nothing to rotate.
+    // A Postgres link hands out the database's own role (a leaked DATABASE_URL): its password is
+    // replaced at the database, where the old one stops working at once, so every environment
+    // that uses it is redeployed with the new one, and the old one's sessions end once nothing
+    // runs with it. Not while another service links it too, nor for one environment of several.
     call(&w.api, "PUT", &format!("/v1/apps/services/{rid}/links/postgres/main"), Some(json!({}))).await;
-    assert_eq!(call(&w.api, "POST", &format!("/v1/apps/services/{rid}/links/postgres/main/rotate"), None).await.0, StatusCode::BAD_REQUEST);
+    // roll secrets asks which services hold it before rotating through one of them.
+    assert_eq!(w.apps.services_linking("postgres", "main").await.unwrap().len(), 2);
+    let (st, e) = call(&w.api, "POST", &format!("/v1/apps/services/{rid}/links/postgres/main/rotate"), None).await;
+    assert!(st == StatusCode::BAD_REQUEST && e.to_string().contains("also worker's"), "{e}");
     call(&w.api, "DELETE", &format!("/v1/apps/services/{rid}/links/postgres/main"), None).await;
+    let orders = format!("/v1/apps/services/{rid}/links/postgres/orders");
+    call(&w.api, "PUT", &orders, Some(json!({}))).await;
+    call(&w.api, "PATCH", &format!("{rbase}/production/variables"), Some(json!({"set": {"FAKE_ECHO": "DATABASE_URL", "FAKE_UNHEALTHY": "1"}}))).await;
+    let (st, e) = call(&w.api, "POST", &format!("{orders}/rotate"), Some(json!({"environment": "production"}))).await;
+    assert!(st == StatusCode::BAD_REQUEST && e.to_string().contains("staging also run"), "{e}");
+    let url = |pw: &str| format!("postgres://app:{pw}@db.roll.test:5432/orders");
+    // Both redeploys fail: nothing went live with the new one, so the old one goes back (one
+    // password: it would while nothing else runs with the new one).
+    call(&w.api, "PATCH", &format!("{rbase}/staging/variables"), Some(json!({"set": {"FAKE_UNHEALTHY": "1"}}))).await;
+    let (st, e) = call(&w.api, "POST", &format!("{orders}/rotate"), None).await;
+    assert!(st == StatusCode::CONFLICT && e.to_string().contains("works again"), "{e}");
+    assert_eq!(call(&w.api, "GET", &format!("{rbase}/production/variables/values"), None).await.1["DATABASE_URL"], url("pw"), "the old one is back");
+    for e in ["production", "staging"] {
+        call(&w.api, "PATCH", &format!("{rbase}/{e}/variables"), Some(json!({"unset": ["FAKE_UNHEALTHY"]}))).await;
+    }
+    let was = call(&w.api, "GET", &format!("{rbase}/production"), None).await.1["active"]["id"].as_str().unwrap().to_string();
+    let (st, r) = call(&w.api, "POST", &format!("{orders}/rotate"), None).await;
+    assert_eq!((st, &r["live"], r["deployments"].as_array().map(Vec::len)), (StatusCode::OK, &json!(true), Some(2)), "{r}");
+    let now = orders_pw();
+    let dep = r["deployments"].as_array().unwrap().iter().find(|d| d["environment"] == "production").unwrap()["id"].as_str().unwrap().to_string();
+    let (_, body) = visit_deployment(&w, &host(&racer["environments"][0]["url"]), &dep).await;
+    assert_eq!(body["vars"]["DATABASE_URL"], url(&now), "{body}");
+    // The failed try's password, and the old one, end their sessions once what ran with them is gone.
+    for _ in 0..400 {
+        if MINTED.lock().iter().filter(|l| l.starts_with("end ")).count() == 2 {
+            break;
+        }
+        w.apps.revoke_pass(code_sql::now_ms()).await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let ended: Vec<String> = MINTED.lock().iter().filter(|l| l.starts_with("end ")).cloned().collect();
+    assert!(ended.len() == 2 && ended.contains(&"end sessions:pw".to_string()) && !ended.contains(&format!("end sessions:{now}")), "{ended:?}");
+    assert!(!w.fake.instances(&rid).iter().any(|(_, d, _)| *d == was), "ended only after its old instances drained");
+    call(&w.api, "DELETE", &orders, None).await;
     // A service link gives another web service's URLs, named for it: private on the project
     // network, public when it's public. Only another web service of the project links, and its
     // links go with it.
@@ -4848,10 +4940,11 @@ async fn a_previews_runtime_lines_reach_only_drains_that_take_previews() {
 
 /// roll storage and roll search as a drain's link providers see them: one bucket or cluster at
 /// `endpoint`, a search cluster's data stream made as asked, a key minted per link (what was
-/// minted, asked and revoked, kept).
+/// minted, asked and revoked, kept; `revoke_fails` more revocations fail first).
 struct FakeStores {
     endpoint: String,
     seen: Mutex<Vec<String>>,
+    revoke_fails: Mutex<usize>,
 }
 
 #[async_trait]
@@ -4883,6 +4976,11 @@ impl apps_control::integrations::Resources for FakeStores {
         Ok(())
     }
     async fn unlink(&self, _kind: apps_control::model::LinkKind, _ref: &str, kept: &str) -> anyhow::Result<()> {
+        let mut fails = self.revoke_fails.lock();
+        if *fails > 0 {
+            *fails -= 1;
+            anyhow::bail!("roll search is down");
+        }
         self.seen.lock().push(format!("revoked {kept}"));
         Ok(())
     }
@@ -4912,7 +5010,7 @@ async fn a_drain_into_the_projects_bucket_has_a_key_of_its_own() {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let at = l.local_addr().unwrap();
     tokio::spawn(axum::serve(l, app).into_future());
-    let fake = Arc::new(FakeStores { endpoint: format!("http://{at}"), seen: Mutex::new(Vec::new()) });
+    let fake = Arc::new(FakeStores { endpoint: format!("http://{at}"), seen: Mutex::new(Vec::new()), revoke_fails: Mutex::new(0) });
     let f2 = fake.clone();
     let w = world_full(|_| {}, false, move |d| d.resources = f2).await;
     let base = format!("/v1/apps/projects/{}/drains", w.project);
@@ -5025,15 +5123,23 @@ async fn a_drain_into_the_projects_bucket_has_a_key_of_its_own() {
     assert_eq!((st, &d["metrics"], d.get("metrics_stream")), (StatusCode::CREATED, &json!(false), None), "{d}");
     let logs_only = format!("key drain:{} logs {}", w.project, json!({"names": ["logs-roll.apps-old"], "permission": "append"}));
     assert_eq!(std::mem::take(&mut *fake.seen.lock()), ["stream logs logs-roll.apps-old 30d".to_string(), logs_only]);
+    *fake.revoke_fails.lock() = 1;
+    let t = code_sql::now_ms();
     let (st, d) = call(&w.api, "PATCH", &format!("{base}/{}", d["id"].as_str().unwrap()), Some(json!({"metrics": true}))).await;
     assert_eq!((st, &d["metrics"], &d["metrics_stream"]), (StatusCode::OK, &json!(true), &json!("metrics-roll.apps.otel-old")), "{d}");
-    // Its old key goes a moment later: batches on their way, and other nodes, still hold it.
-    for _ in 0..200 {
+    // Its old key is retired in the same write and goes once its grace is over (batches on their
+    // way, and other nodes, still hold it): from the store, so one that fails (or a restart) is
+    // tried again later, until it's gone.
+    assert_eq!(w.apps.retired_drain_keys_pass(t).await, 0, "not before its grace");
+    let mut at = t + 60_000;
+    for _ in 0..10 {
         if fake.seen.lock().len() == 3 {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        w.apps.retired_drain_keys_pass(at).await;
+        at += 3_600_000;
     }
+    assert_eq!(*fake.revoke_fails.lock(), 0, "it failed once first");
     assert_eq!(std::mem::take(&mut *fake.seen.lock()), ["metrics logs metrics-roll.apps.otel-old 30d".to_string(), both("old"), "revoked key_1".to_string()]);
 }
 

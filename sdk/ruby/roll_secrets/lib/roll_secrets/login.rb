@@ -50,15 +50,27 @@ module RollSecrets
   # Exchanges a workload's own OIDC token for a short-lived roll token through workload identity
   # (docs/secrets.md, "Workload identities"): nothing long-lived in the workload's settings. The
   # client logs in again with the same OIDC token before its roll token ends (+from_env+ reads a
-  # fresh OIDC token each time).
+  # fresh OIDC token each time; +login_with_identity+ takes where to get one).
   def login(api, identity, oidc_token)
-    logged_in(api, identity, -> { oidc_token })
+    login_with_identity(api, identity, -> { oidc_token })
+  end
+
+  # A client logged in as the workload identity +identity+ (+idn_…+), as +from_env+ makes one:
+  # +token_source+ (anything that answers +call+) gives a fresh OIDC token at each login (this
+  # first one, then before the roll token ends and when the server refuses it), so a token file
+  # that's replaced on disk keeps working. +oidc_token_from_env+ is the source +from_env+ uses. The
+  # project is the identity's unless +project+ says otherwise. Raises SecretsError when the first
+  # login fails.
+  def login_with_identity(api, identity, token_source, project: nil, timeout: 30.0, cache_ttl: 0.0, cache_size: 0)
+    c = Client.new(api, "", project: project, timeout: timeout, cache_ttl: cache_ttl, cache_size: cache_size)
+    c.relogin = Relogin.new(identity, token_source)
+    c.relogin.token(c, stale: "")
+    c
   end
 
   # A client as +roll run+ makes one: ROLL_API_URL, then ROLL_TOKEN, or ROLL_IDENTITY with the
-  # workload's OIDC token from ROLL_OIDC_TOKEN, ROLL_OIDC_TOKEN_FILE (a Kubernetes projected token)
-  # or GitHub Actions (+permissions: id-token: write+; audience ROLL_OIDC_AUDIENCE, default the API's
-  # URL). ROLL_PROJECT names the project when the token doesn't.
+  # workload's OIDC token from +oidc_token_from_env+ (read again for each login). ROLL_PROJECT names
+  # the project when the token doesn't.
   def from_env
     env = ->(k) { ENV.fetch(k, "").strip }
     api = env.call("ROLL_API_URL")
@@ -67,7 +79,7 @@ module RollSecrets
       Client.new(api, env.call("ROLL_TOKEN"))
     elsif !env.call("ROLL_IDENTITY").empty?
       # The OIDC token is read again for each login (a projected token is replaced on disk).
-      logged_in(api, env.call("ROLL_IDENTITY"), -> { oidc_token(api, env) })
+      login_with_identity(api, env.call("ROLL_IDENTITY"), -> { oidc_token_from_env(api, env) })
     else
       raise SecretsError.new("set ROLL_TOKEN, or ROLL_IDENTITY for a workload identity", 400, "config")
     end
@@ -75,25 +87,23 @@ module RollSecrets
     c
   end
 
-  def logged_in(api, identity, source)
-    c = Client.new(api, "")
-    c.relogin = Relogin.new(identity, source)
-    c.relogin.token(c, stale: "")
-    c
-  end
-  private_class_method :logged_in
-
-  def oidc_token(api, env)
+  # The workload's OIDC token as +from_env+ finds it: ROLL_OIDC_TOKEN, the file ROLL_OIDC_TOKEN_FILE
+  # names (read now: a Kubernetes projected token is replaced on disk), or GitHub Actions' token
+  # (+permissions: id-token: write+) for the audience ROLL_OIDC_AUDIENCE, by default +api+ without
+  # its trailing slashes (a token minted for one roll server isn't good at another). +getenv+ reads
+  # a setting (the process's environment, stripped, by default). Raises SecretsError with the code
+  # +config+ when there's none.
+  def oidc_token_from_env(api, getenv = nil)
+    env = getenv || ->(k) { ENV.fetch(k, "").strip }
     return env.call("ROLL_OIDC_TOKEN") unless env.call("ROLL_OIDC_TOKEN").empty?
-    return File.read(env.call("ROLL_OIDC_TOKEN_FILE"), encoding: "UTF-8") unless env.call("ROLL_OIDC_TOKEN_FILE").empty?
+    return File.read(env.call("ROLL_OIDC_TOKEN_FILE"), encoding: "UTF-8").strip unless env.call("ROLL_OIDC_TOKEN_FILE").empty?
     url = env.call("ACTIONS_ID_TOKEN_REQUEST_URL")
     bearer = env.call("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
     if url.empty? || bearer.empty?
       raise SecretsError.new("ROLL_IDENTITY is set but there's no OIDC token: set ROLL_OIDC_TOKEN or ROLL_OIDC_TOKEN_FILE, or run in GitHub Actions with `permissions: id-token: write`", 400, "config")
     end
-    # The server's own URL by default: a token minted for one roll server isn't good at another.
     audience = env.call("ROLL_OIDC_AUDIENCE")
-    audience = api.sub(%r{/+\z}, "") if audience.empty?
+    audience = api.to_s.sub(%r{/+\z}, "") if audience.empty?
     value = begin
       uri = URI(url + (url.include?("?") ? "&" : "?") + "audience=" + URI.encode_www_form_component(audience))
       req = Net::HTTP::Get.new(uri.request_uri, "Authorization" => "Bearer #{bearer}")
@@ -116,5 +126,4 @@ module RollSecrets
     raise SecretsError.new("GitHub Actions didn't give its OIDC token (does the job have `permissions: id-token: write`?)", 502, "oidc") if value.to_s.empty?
     value
   end
-  private_class_method :oidc_token
 end

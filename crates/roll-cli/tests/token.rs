@@ -130,6 +130,39 @@ async fn a_token_from_the_cli_is_held_to_its_rules() {
     assert!(audit.as_array().unwrap().iter().any(|e| e["decision"] == "ask"), "{audit}");
 }
 
+/// `roll token test <file>` runs a file of assertions through the evaluator: a token by its id,
+/// the credential itself (`self`) and rules nobody made yet (`tokens:`) are each decided as the
+/// gate would, a file that holds passes, and one test that doesn't exits non-zero saying what
+/// roll decided instead.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_of_access_tests_passes_or_fails_the_run() {
+    let (api, dir) = serve().await;
+    let made = json_of(&roll(&api, "", &["--json", "token", "create", "agent", "--product", "postgres", "--allow", "read", "--ask", "delete", "--expires", "7d"]));
+    let (token, id) = (made["token"].as_str().unwrap().to_string(), made["grant"]["id"].as_str().unwrap().to_string());
+    let file = |name: &str, tests: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, format!("tokens:\n  reader:\n    rules:\n      - product: postgres\n        resources: \"*\"\n        actions: {{ read: allow }}\ntests:\n{tests}")).unwrap();
+        path.to_str().unwrap().to_string()
+    };
+    let holds = file(
+        "holds.yaml",
+        &format!("  - {{ name: the agent lists databases, token: {id}, method: GET, path: /v1/projects, expect: allow }}\n  - {{ token: {id}, method: DELETE, path: /v1/projects/prj_a, expect: ask }}\n  - {{ token: reader, method: DELETE, path: /v1/projects/prj_a, expect: deny }}\n"),
+    );
+    let out = roll(&api, "", &["token", "test", &holds]);
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success() && said.contains("3 passed, 0 failed") && said.contains("DELETE /v1/projects/{id}"), "{out:?}");
+
+    // As the token itself: its own decision holds, and rules within its own that don't allow a
+    // delete fail the test that expects one, with roll's decision and the route it matched.
+    let fails = file("fails.yaml", "  - { token: self, method: GET, path: /v1/projects, expect: allow }\n  - { token: reader, method: DELETE, path: /v1/projects/prj_a, expect: allow }\n");
+    let out = roll(&api, &token, &["--json", "token", "test", &fails]);
+    let got: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"));
+    assert!(!out.status.success(), "{out:?}");
+    assert_eq!((got["passed"].as_u64(), got["failed"].as_u64()), (Some(1), Some(1)), "{got}");
+    assert_eq!((got["tests"][0]["pass"].as_bool(), got["tests"][1]["pass"].as_bool()), (Some(true), Some(false)), "{got}");
+    assert_eq!((got["tests"][1]["decision"].as_str(), got["tests"][1]["route"].as_str()), (Some("deny"), Some("DELETE /v1/projects/{id}")), "{got}");
+}
+
 /// `roll token client` makes machine clients: one with a secret trades it at the token endpoint
 /// for a token held to its rules, one given an openssl PEM signs with its key, and revoking the
 /// first ends its token at once.

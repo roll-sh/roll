@@ -14,6 +14,11 @@
 //!   ([`curate`]). That's kept beside the pin, so the hash and the check above don't move; the
 //!   call still names the tool as the upstream does, and so do rules. The action read anywhere
 //!   here is [`Pinned::action`]: the stricter of the two.
+//! - **A tool's resource.** The operator may mark one string argument of a pinned tool as its
+//!   resource (`repo`). A call is then about that argument's value under the tool, so a rule can
+//!   name some values (`create_issue:acme/site`). The gate reads the value from the body it
+//!   parsed, and [`call`] sends the upstream those same parsed arguments, checked again
+//!   ([`Pinned::resource_value`]): never a second parse of the bytes.
 //! - **Outbound.** The URL is someone's choice, so every request goes through a client that
 //!   resolves public addresses only (`roll_net::PublicOnly`), follows no redirect, and has
 //!   timeouts; an address written out is checked too (`literal_private_host`). Answers are read up
@@ -214,6 +219,8 @@ pub struct Offered {
     pub roll_approval: bool,
     /// Its upstream takes each person's own sign-in: it's offered to the person it's listed for.
     pub oauth: bool,
+    /// The argument the operator marked as its resource: a rule may reach it for some values only.
+    pub resource_arg: Option<String>,
 }
 
 /// What an upstream lists now.
@@ -281,10 +288,27 @@ fn by(ext: &Extensions) -> String {
 /// Whether a grant might call one pinned tool of an upstream: some rule of its reaches that tool
 /// (the upstream as a whole, or its name: `{"id": "mcpu_…", "index": "search,get_*"}`) at the
 /// action a call of it is ([`Pinned::action`]), allowed or asked, or it asks for anything else. What `/v1/mcp`
-/// lists and what the upstreams' list answers; the gate decides each call the same way.
-pub fn reaches_tool(grant: &roll_auth::Grant, upstream: &str, tool: &str, action: Action) -> bool {
-    let tool = roll_auth::scope::Resource { index: Some(tool.to_string()), ..roll_auth::scope::Resource::new("mcp", upstream) };
+/// lists and what the upstreams' list answers; the gate decides each call the same way. A tool
+/// with a resource argument (`valued`) is one the grant reaches for any value of it at all
+/// (`"index": "create_issue:acme/site"`): the gate decides each call by the value it names.
+pub fn reaches_tool(grant: &roll_auth::Grant, upstream: &str, tool: &str, action: Action, valued: bool) -> bool {
+    let tool = roll_auth::scope::Resource { index: Some(tool.to_string()), filters_index: valued, ..roll_auth::scope::Resource::new("mcp", upstream) };
     grant.ask_otherwise || grant.allows(&tool, action) != roll_auth::scope::Outcome::Deny
+}
+
+/// What a grant is told of a tool it may call for some values only of its resource argument,
+/// after the tool's description: roll's own words, with the argument's name (an identifier the
+/// operator marked) and the values as the grant's rules name them (one line each, no backticks:
+/// `Scope::problems`). `None`: it isn't narrowed (no resource argument, a rule for the whole
+/// tool, or everything else asks a person).
+pub fn narrowed_note(grant: &roll_auth::Grant, o: &Offered) -> Option<String> {
+    const SHOWN: usize = 8;
+    let arg = o.resource_arg.as_deref().filter(|_| !grant.ask_otherwise)?;
+    let tool = roll_auth::scope::Resource { index: Some(o.tool.clone()), ..roll_auth::scope::Resource::new("mcp", &o.upstream) };
+    let values = grant.scope.values_reaching(&tool, o.action)?;
+    let shown = values.iter().take(SHOWN).map(|v| format!("`{v}`")).collect::<Vec<_>>().join(", ");
+    let more = if values.len() > SHOWN { format!(" and {} more", values.len() - SHOWN) } else { String::new() };
+    Some(lockdown::visible(&format!("roll: this connection may call it only with {arg} set to {shown}{more} (a trailing * is any ending); any other value is refused.")))
 }
 
 /// A pinned tool's name in what `/v1/mcp` lists: under its upstream's, by its alias or its own.
@@ -311,7 +335,8 @@ type G = State<Arc<Gateway>>;
 /// each of those carries `connection`: theirs, or `null`. Each carries `tools`: what was pinned
 /// for it, by name and action alone (a definition is text from outside roll, read by whoever
 /// reviews it: `GET /v1/mcp/upstreams/{id}`). `name` is the tool's own (what a rule names),
-/// `listed_as` what an agent lists it as; a tool the operator hid is in nobody's. A token is
+/// `listed_as` what an agent lists it as, `resource_arg` the argument whose values a rule may
+/// name under it (when the operator marked one); a tool the operator hid is in nobody's. A token is
 /// answered only the tools it reaches ([`reaches_tool`]): the gate keeps the upstreams its rules
 /// read, whole or in some tools.
 async fn list(State(g): G, ext: Extensions) -> Result<Json<Value>, Error> {
@@ -330,8 +355,17 @@ async fn list(State(g): G, ext: Extensions) -> Result<Json<Value>, Error> {
                 v["connection"] = mine.iter().find(|c| c.upstream == up.id).map_or(Value::Null, connect::own_view);
             }
             let pins = a.pinned(&up.id)?;
-            let reached = pins.iter().filter(|p| !p.curation.hidden && grant.as_ref().is_none_or(|g| reaches_tool(g, &up.id, &p.name, p.action())));
-            v["tools"] = reached.map(|p| json!({ "name": p.name, "listed_as": listed_as(&up, p), "action": p.action() })).collect();
+            let reached = pins.iter().filter(|p| !p.curation.hidden && grant.as_ref().is_none_or(|g| reaches_tool(g, &up.id, &p.name, p.action(), p.curation.resource_arg.is_some())));
+            v["tools"] = reached
+                .map(|p| {
+                    let mut t = json!({ "name": p.name, "listed_as": listed_as(&up, p), "action": p.action() });
+                    // Whoever writes a rule for it may name values of this argument.
+                    if let Some(arg) = &p.curation.resource_arg {
+                        t["resource_arg"] = json!(arg);
+                    }
+                    t
+                })
+                .collect();
             out.push(v);
         }
         Ok(out)
@@ -547,10 +581,18 @@ async fn review(State(g): G, Path(id): Path<String>, ext: Extensions, body: axum
 }
 
 /// `POST /v1/mcp/upstreams/{id}/tools/{tool}/call {arguments}`: one call of a pinned tool. The
-/// gate decided it as the pin's action; here the pin is read again and must be the one decided
-/// (its hash, and its action as curated now), and what the upstream lists now must still hash to it.
+/// gate decided it as the pin's action, about the value of the pin's resource argument when it
+/// has one; here the pin is read again and must be the one decided (its hash, its action and
+/// its resource argument as curated now), and what the upstream lists now must still hash to it.
 async fn call(State(g): G, Path((id, tool)): Path<(String, String)>, ext: Extensions, body: axum::body::Bytes) -> Result<Response, Error> {
-    let body: Value = if body.iter().all(u8::is_ascii_whitespace) { json!({}) } else { serde_json::from_slice(&body).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))? };
+    let decided = ext.get::<roll_access::evaluate::DecidedPin>();
+    // The gate parsed the body once to decide the call: what goes out is that same parse, never
+    // the bytes read again (a second reader could take another of two `repo` keys).
+    let body: Value = match decided.and_then(|d| d.body.as_deref()) {
+        Some(parsed) => parsed.clone(),
+        None if body.iter().all(u8::is_ascii_whitespace) => json!({}),
+        None => serde_json::from_slice(&body).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))?,
+    };
     let arguments = match body.get("arguments") {
         None | Some(Value::Null) => json!({}),
         Some(a) if a.is_object() => a.clone(),
@@ -565,13 +607,18 @@ async fn call(State(g): G, Path((id, tool)): Path<(String, String)>, ext: Extens
     if pin.curation.hidden {
         return Ok(refuse(StatusCode::NOT_FOUND, "hidden", format!("an operator hid {}'s {}: it's pinned, and neither listed nor callable until they show it again", up.name, pin.name)));
     }
-    // A review, or the operator holding it at another action, between the gate's decision and
-    // here: never run at an action nobody decided.
-    if let Some(d) = ext.get::<roll_access::evaluate::DecidedPin>()
-        && (d.action != pin.action() || d.hash != pin.hash)
+    // The value of its resource argument in the arguments that go out, read as the gate read it.
+    let value = pin.resource_value(&arguments);
+    // A review, or the operator holding it at another action or marking another resource
+    // argument, between the gate's decision and here: never run at an action nobody decided,
+    // nor for a value nobody decided.
+    if let Some(d) = decided
+        && (d.action != pin.action() || d.hash != pin.hash || d.resource.as_ref().map(|(arg, _)| arg) != pin.curation.resource_arg.as_ref() || d.resource.as_ref().map(|(_, v)| v) != value.as_ref().ok().and_then(Option::as_ref))
     {
         return Ok(refuse(StatusCode::CONFLICT, "reviewed", "this tool was reviewed or curated again while the call was being decided: call it again"));
     }
+    // A caller the gate decides nothing for (the operator) names one value too.
+    value.map_err(Error::BadRequest)?;
     // Whose call it is there: an `oauth` upstream is called as the person the request acts for,
     // with their own token, or not at all.
     let lane = match g.lane(&up, &ext).await {
@@ -642,11 +689,13 @@ async fn call(State(g): G, Path((id, tool)): Path<(String, String)>, ext: Extens
     Ok(Json(json!({ "upstream": up.id, "tool": pin.name, "outside": true, "is_error": is_error, "blocks": blocks, "upstream_structured": structured })).into_response())
 }
 
-/// `PUT /v1/mcp/upstreams/{id}/tools/{tool}/curation {alias?, description?, hidden?, action?}`:
-/// how one pinned tool is offered. `alias` lists it under another name, `description` replaces
-/// what a model is told it does, `hidden` keeps it pinned and neither listed nor callable, and
-/// `action` holds it at a stricter action than its annotations gave it (one looser than the pin's
-/// own is a 400). A field left out stays as it is, and `null` clears it. Nothing is asked of
+/// `PUT /v1/mcp/upstreams/{id}/tools/{tool}/curation {alias?, description?, hidden?, action?,
+/// resource_arg?}`: how one pinned tool is offered. `alias` lists it under another name,
+/// `description` replaces what a model is told it does, `hidden` keeps it pinned and neither
+/// listed nor callable, `action` holds it at a stricter action than its annotations gave it (one
+/// looser than the pin's own is a 400), and `resource_arg` marks one string argument of it as
+/// its resource: a call is then about that argument's value, which rules can name. A field left
+/// out stays as it is, and `null` clears it. Nothing is asked of
 /// the upstream, and the pin (its definition, hash and the action its annotations gave it)
 /// doesn't move: `tool` is always the upstream's own name for it.
 async fn curate(State(g): G, Path((id, tool)): Path<(String, String)>, ext: Extensions, body: axum::body::Bytes) -> Result<Json<Value>, Error> {
@@ -655,9 +704,9 @@ async fn curate(State(g): G, Path((id, tool)): Path<(String, String)>, ext: Exte
         return Err(Error::Forbidden("curating an upstream's tools is the operator's".into()));
     }
     let body: Value = serde_json::from_slice(&body).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))?;
-    let fields = body.as_object().filter(|f| !f.is_empty()).ok_or_else(|| Error::BadRequest("the body is a JSON object with what to change: alias, description, hidden or action".into()))?;
-    if let Some(k) = fields.keys().find(|k| !matches!(k.as_str(), "alias" | "description" | "hidden" | "action")) {
-        return Err(Error::BadRequest(format!("unknown field {k:?}: a curation is alias, description, hidden and action")));
+    let fields = body.as_object().filter(|f| !f.is_empty()).ok_or_else(|| Error::BadRequest("the body is a JSON object with what to change: alias, description, hidden, action or resource_arg".into()))?;
+    if let Some(k) = fields.keys().find(|k| !matches!(k.as_str(), "alias" | "description" | "hidden" | "action" | "resource_arg")) {
+        return Err(Error::BadRequest(format!("unknown field {k:?}: a curation is alias, description, hidden, action and resource_arg")));
     }
     let text = |name: &str| match fields.get(name) {
         None => Ok(None),
@@ -682,6 +731,7 @@ async fn curate(State(g): G, Path((id, tool)): Path<(String, String)>, ext: Exte
                 None => return Err(Error::BadRequest("action is \"read\", \"write\" or \"delete\" (never looser than the tool was pinned), or null for the pinned one".into())),
             },
         },
+        resource_arg: text("resource_arg")?,
     };
     let a = g.access.clone();
     let (up, pin) = blocking(move || {
@@ -691,7 +741,7 @@ async fn curate(State(g): G, Path((id, tool)): Path<(String, String)>, ext: Exte
     })
     .await?;
     // The description is the operator's own words: its length, never the words.
-    tracing::info!(upstream = %up.id, name = %up.name, tool = %pin.name, alias = ?pin.curation.alias, described = pin.curation.description.is_some(), hidden = pin.curation.hidden, pinned_action = %pin.pinned_action, action = %pin.action(), by = %by(&ext), "an upstream MCP server's pinned tool was curated");
+    tracing::info!(upstream = %up.id, name = %up.name, tool = %pin.name, alias = ?pin.curation.alias, described = pin.curation.description.is_some(), hidden = pin.curation.hidden, pinned_action = %pin.pinned_action, action = %pin.action(), resource_arg = ?pin.curation.resource_arg, by = %by(&ext), "an upstream MCP server's pinned tool was curated");
     Ok(Json(json!({ "name": pin.name, "listed_as": listed_as(&up, &pin), "action": pin.action(), "pinned_action": pin.pinned_action, "hash": pin.hash, "curation": pin.curation })))
 }
 
@@ -992,7 +1042,8 @@ impl Gateway {
                 // `state` is the pin against what the upstream lists now; `curation` is the
                 // operator's own (a hidden tool is offered to nobody, whatever its state).
                 // `action` is what a call is decided as, `pinned_action` what its annotations said.
-                let mut t = json!({ "name": p.name, "listed_as": listed_as(up, p), "action": p.action(), "pinned_action": p.pinned_action, "hash": p.hash, "state": if held.is_some() { "held" } else { "offered" }, "pinned": p.definition, "curation": p.curation });
+                // `resource_args` are the arguments the operator may mark as its resource.
+                let mut t = json!({ "name": p.name, "listed_as": listed_as(up, p), "action": p.action(), "pinned_action": p.pinned_action, "hash": p.hash, "state": if held.is_some() { "held" } else { "offered" }, "pinned": p.definition, "curation": p.curation, "resource_args": upstreams::string_arguments(&p.definition) });
                 if let Some(why) = held {
                     t["held"] = json!(why);
                 }
@@ -1356,7 +1407,7 @@ impl Gateway {
             let Ok(now) = now else { continue };
             for p in pins.iter().filter(|p| !p.curation.hidden && now.get(&p.name) == Some(&p.hash)) {
                 let (definition, roll_approval) = definition(up, p);
-                out.push(Offered { name: listed_as(up, p), upstream: up.id.clone(), tool: p.name.clone(), action: p.action(), definition, roll_approval, oauth: up.auth == Auth::Oauth });
+                out.push(Offered { name: listed_as(up, p), upstream: up.id.clone(), tool: p.name.clone(), action: p.action(), definition, roll_approval, oauth: up.auth == Auth::Oauth, resource_arg: p.curation.resource_arg.clone() });
             }
         }
         out

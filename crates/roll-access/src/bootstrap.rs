@@ -85,6 +85,7 @@ impl Access {
             ip: None,
             duration_ms: 0,
             client: None,
+            user: None,
         });
     }
 }

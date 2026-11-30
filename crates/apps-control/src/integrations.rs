@@ -706,9 +706,22 @@ pub trait Resources: Send + Sync {
         anyhow::bail!("roll search isn't on this node")
     }
     /// Revoke what [`Resources::link`] made (`kept`: what it said to keep, a key's id) when
-    /// the link goes.
+    /// the link goes; or end what logged in with a credential [`Resources::rotate`] replaced
+    /// (its [`Rotated::kept`]).
     async fn unlink(&self, _kind: LinkKind, _ref: &str, _kept: &str) -> anyhow::Result<()> {
         Ok(())
+    }
+    /// A new credential in place of the resource's own one that the link hands out (a Postgres
+    /// project's owner role's password, which [`Resources::link_vars`] reads at each deploy): the
+    /// old one stops working for new logins at once. `None`: this kind has none.
+    async fn rotate(&self, _kind: LinkKind, _ref: &str) -> anyhow::Result<Option<Rotated>> {
+        Ok(None)
+    }
+    /// The credential [`Resources::rotate`] replaced put back (`undo`: its [`Rotated::undo`]), if
+    /// the resource still has the one it made: what [`Resources::unlink`] then takes to end the
+    /// sessions of that one. `None`: it moved on (rotated again), and nothing changed.
+    async fn unrotate(&self, _kind: LinkKind, _ref: &str, _undo: &str) -> anyhow::Result<Option<String>> {
+        Ok(None)
     }
     /// A branch of the linked resource for one environment (`data: "branch"`; Railway's
     /// environments' own databases), named `name` (apps' own, unguessable): its own copy of the
@@ -822,6 +835,14 @@ impl std::fmt::Debug for CopyLogin {
 /// roll apps' use of a `roll://` reference as a data copy's source (`SecretSource::use_once`): read
 /// for that one copy as whoever asked, kept by nothing, and given only to the copy's container.
 pub const DATA_COPY_USE: &str = "apps.datacopy";
+
+/// What [`Resources::rotate`] did: `kept` is what [`Resources::unlink`] takes to end what logged
+/// in with the old credential, once nothing runs with it; `undo` puts the old one back (it holds
+/// it: kept in memory only, never stored or printed).
+pub struct Rotated {
+    pub kept: String,
+    pub undo: String,
+}
 
 /// No data products on this node: links can't be made.
 pub struct NoResources;
