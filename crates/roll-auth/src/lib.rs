@@ -170,6 +170,13 @@ pub struct Grant {
     pub user: Option<Arc<str>>,
     /// What `scope` doesn't allow asks a person instead of being refused.
     pub ask_otherwise: bool,
+    /// `user` signed this client in themselves: they allowed it on roll's consent screen (the
+    /// authorization-code flow) or approved its device code. False for everything else: tokens,
+    /// sessions, workloads, machine clients, and an app their company's identity provider signed
+    /// in for them (enterprise-managed, docs/permissions.md), which nobody was asked about. What
+    /// belongs to the person rather than to their rights (roll secrets' personal values) follows
+    /// this, never `kind`.
+    pub consented: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
