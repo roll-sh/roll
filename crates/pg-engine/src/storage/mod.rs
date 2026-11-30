@@ -350,8 +350,9 @@ impl Compacted<'_> {
 
 /// A compaction's L1 inputs whose clean blocks it may copy (`Compacted::copy_blocks`), by their
 /// place among the inputs: files of the format its outputs are written in (with a dictionary
-/// when they are compressed), not a linked run, that no range deletion or discarded range
-/// meets (whose entries it would drop).
+/// when they are compressed; in a store writing column blocks, storage format 5, files with
+/// them too: a copied column block stays one, and the output is a file of format 5), not a
+/// linked run, that no range deletion or discarded range meets (whose entries it would drop).
 struct Copies {
     files: Vec<Option<CopyFile>>,
     any: bool,
@@ -390,7 +391,7 @@ impl Copies {
                     && clean.len() == f.block_count()
                     && clean.count() > 0
                     && f.meta.commit_ts.is_none()
-                    && f.format() == format
+                    && (f.format() == format || (store.opts.colblocks && f.meta.cols && f.meta.dict == (format == sst::FORMAT_DICT)))
                     && !view.rdels.iter().any(|r| meets(&r.start, &r.end))
                     && !discarded.iter().any(|(s, e)| meets(s, e));
                 ok.then(|| CopyFile { file: f.clone(), clean, entries: None })
@@ -7683,14 +7684,26 @@ mod tests {
     #[test]
     fn copied_blocks_compact_as_a_full_rewrite() {
         // (One L1 file for the table, and files of 40 kB, a few for it: outputs that pass from
-        // one input file into the next.)
-        copied_blocks_compact_with(64 << 20);
-        copied_blocks_compact_with(40 << 10);
+        // one input file into the next. Then a table's rows in stores writing column blocks,
+        // storage format 5: those blocks copied as they are.)
+        copied_blocks_compact_with(64 << 20, false);
+        copied_blocks_compact_with(40 << 10, false);
+        copied_blocks_compact_with(64 << 20, true);
     }
 
-    fn copied_blocks_compact_with(target_file_bytes: u64) {
+    fn copied_blocks_compact_with(target_file_bytes: u64, colblocks: bool) {
         let open = |dir: &Path, copy_blocks: bool| {
-            Store::open(dir, StoreOptions { sync: false, background: false, copy_blocks, target_file_bytes, ..StoreOptions::default() }).unwrap()
+            Store::open(dir, StoreOptions { sync: false, background: false, copy_blocks, target_file_bytes, colblocks, ..StoreOptions::default() }).unwrap()
+        };
+        // (A value: a table's row where the stores write column blocks.)
+        let val = |s: String| -> Bytes {
+            if !colblocks {
+                return Bytes::from(s);
+            }
+            let mut b = vec![row::ROW_HEADER];
+            sst::put_varint(&mut b, 100);
+            b.extend(row::encode_row(&[crate::types::Value::Text(s.into()), crate::types::Value::Int4(7)]));
+            Bytes::from(b)
         };
         let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let stores = [open(d1.path(), true), open(d2.path(), false)];
@@ -7723,7 +7736,7 @@ mod tests {
         let blocks = |s: &Arc<Store>| s.view().l1.iter().map(|f| f.block_count()).sum::<usize>();
         for (n, s) in stores.iter().enumerate() {
             let m = (n == 0).then_some(&mut model);
-            write(s, (0..20_000).map(|i| (key(i), Some(Bytes::from(format!("v0-{i}-{}", "x".repeat(40)))))).collect(), m);
+            write(s, (0..20_000).map(|i| (key(i), Some(val(format!("v0-{i}-{}", "x".repeat(40)))))).collect(), m);
             s.rotate().unwrap();
             s.flush_all().unwrap();
             s.compact().unwrap();
@@ -7737,9 +7750,9 @@ mod tests {
                 }
                 let mut writes: Vec<(Vec<u8>, Option<Bytes>)> = (0..20_000u32)
                     .filter(|i| (i.wrapping_mul(2_654_435_761) >> 7) % 61 == round)
-                    .map(|i| (key(i), (i % 7 != 0).then(|| Bytes::from(format!("v{round}-{i}")))))
+                    .map(|i| (key(i), (i % 7 != 0).then(|| val(format!("v{round}-{i}")))))
                     .collect();
-                writes.extend((0..50).map(|j| (key(20_000 + round * 100 + j), Some(Bytes::from(format!("new{round}-{j}"))))));
+                writes.extend((0..50).map(|j| (key(20_000 + round * 100 + j), Some(val(format!("new{round}-{j}"))))));
                 writes.sort();
                 let m = (n == 0).then_some(&mut model);
                 write(s, writes, m);
@@ -7757,6 +7770,11 @@ mod tests {
         }
         let copied = stores[0].copied_blocks.load(Ordering::Relaxed);
         assert!(copied > 100, "{copied} blocks copied");
+        if colblocks {
+            // (The copied files' blocks are column blocks, and so is each output.)
+            let cols = |s: &Arc<Store>| s.view().l1.iter().all(|f| f.meta.cols && (0..f.block_count()).any(|b| f.block(b).unwrap().is_cols()));
+            assert!(cols(&stores[0]) && cols(&stores[1]), "column blocks in every file");
+        }
         assert_eq!(stores[1].copied_blocks.load(Ordering::Relaxed), 0);
         // (With small files the two split their outputs in other places: a writer that took a
         // file's dictionary knows its size, one holding blocks back for its own estimates it.

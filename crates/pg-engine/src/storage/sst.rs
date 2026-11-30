@@ -861,6 +861,9 @@ impl SstWriter {
         self.carried = f.bloom.clone();
         self.min_ts = self.min_ts.min(f.meta.min_ts);
         self.max_ts = self.max_ts.max(f.meta.max_ts);
+        // (A file with column blocks, storage format 5: its blocks copied keep theirs, so the
+        // output is one too.)
+        self.wrote_cols |= f.meta.cols;
         self.adopted = Some(f.clone());
         Ok(())
     }
