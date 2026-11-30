@@ -35,6 +35,11 @@
 //! cancelled ([`Node::cancel_tasks`]: a search without a timeout answers with its
 //! cancellation instead of holding the stop), and the stop goes ahead after as long again. The
 //! caller then shuts the node down ([`Node::shutdown`]), which flushes.
+//!
+//! A connection that opens with HTTP/2's preface (cleartext with prior knowledge, or TLS with
+//! the `h2` ALPN, which only a client that offers nothing else gets) carries OTLP over gRPC
+//! ([`crate::grpc`]) and nothing else: each call is turned into the OTLP/HTTP request it stands
+//! for and answered through the same path as that request. The REST API stays HTTP/1.1.
 
 use crate::allow::{ClientAddresses, Origin};
 use crate::net::read_proxy_header;
@@ -241,11 +246,133 @@ pub async fn spawn(addr: &str, node: Arc<Node>, opts: ListenOptions) -> anyhow::
     Ok((local, task))
 }
 
-async fn serve_connection<S>(io: S, node: Arc<Node>, sni: Option<String>, conn: Conn, mut stop: tokio::sync::watch::Receiver<bool>)
+/// HTTP/2's connection preface: what a client that speaks HTTP/2 from the first byte sends
+/// (gRPC over cleartext, or over TLS after the `h2` ALPN).
+const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+/// Reads a connection's first bytes as far as they could be HTTP/2's preface: what was read
+/// (to be put back, [`Rewound`]) and whether it was the whole preface. Nothing but a client
+/// that means HTTP/2 gets past its third byte.
+async fn sniff_h2<S: AsyncRead + Unpin>(io: &mut S) -> std::io::Result<(Vec<u8>, bool)> {
+    use tokio::io::AsyncReadExt;
+    let mut seen = [0u8; H2_PREFACE.len()];
+    let mut n = 0;
+    loop {
+        let got = io.read(&mut seen[n..]).await?;
+        n += got;
+        if got == 0 || seen[..n] != H2_PREFACE[..n] {
+            return Ok((seen[..n].to_vec(), false));
+        }
+        if n == seen.len() {
+            return Ok((seen.to_vec(), true));
+        }
+    }
+}
+
+/// A connection with the bytes [`sniff_h2`] read put back in front of it.
+struct Rewound<S> {
+    head: Vec<u8>,
+    at: usize,
+    io: S,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Rewound<S> {
+    fn poll_read(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if this.at < this.head.len() {
+            let n = (this.head.len() - this.at).min(buf.remaining());
+            buf.put_slice(&this.head[this.at..this.at + n]);
+            this.at += n;
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut this.io).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Rewound<S> {
+    fn poll_write(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.get_mut().io).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, bufs: &[std::io::IoSlice<'_>]) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.get_mut().io).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+
+    fn poll_flush(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().io).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().io).poll_shutdown(cx)
+    }
+}
+
+/// The most calls one HTTP/2 connection runs at once (a Collector sends a few batches at a time).
+const H2_MAX_STREAMS: u32 = 64;
+
+/// Serves an HTTP/2 connection: OTLP over gRPC ([`crate::grpc`]), each call through the same
+/// path as an HTTP/1.1 request, and nothing else.
+async fn serve_h2<S>(io: S, node: Arc<Node>, sni: Option<Arc<str>>, conn: Conn, mut stop: tokio::sync::watch::Receiver<bool>)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
+        let node = node.clone();
+        let sni = sni.clone();
+        let timeouts = conn.body_timeouts.unwrap_or((BODY_IDLE_TIMEOUT, BODY_TIMEOUT));
+        let origin = Origin::Client(conn.client.client(conn.peer, req.headers()));
+        async move {
+            if !crate::grpc::is_call(&req) {
+                return Ok::<_, DropConnection>(crate::grpc::not_a_call());
+            }
+            Ok(crate::grpc::call(req, timeouts.0, |req| async move { respond(node, req, sni.as_deref(), origin, timeouts).await.ok() }).await)
+        }
+    });
+    let mut builder = hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new());
+    builder
+        .timer(hyper_util::rt::TokioTimer::new())
+        .max_concurrent_streams(H2_MAX_STREAMS)
+        .max_header_list_size(MAX_HEADER_SIZE as u32)
+        .auto_date_header(false)
+        // A peer that went away without closing is found by a ping, not kept forever.
+        .keep_alive_interval(Duration::from_secs(30))
+        .keep_alive_timeout(Duration::from_secs(20));
+    let conn = builder.serve_connection(TokioIo::new(io), svc);
+    tokio::pin!(conn);
+    let stopped = *stop.borrow();
+    let r = if stopped {
+        conn.as_mut().graceful_shutdown();
+        conn.await
+    } else {
+        tokio::select! {
+            r = conn.as_mut() => r,
+            _ = stop.changed() => {
+                // The calls in flight finish, then the connection closes.
+                conn.as_mut().graceful_shutdown();
+                conn.await
+            }
+        }
+    };
+    if let Err(e) = r {
+        tracing::trace!(error = %e, "connection closed");
+    }
+}
+
+async fn serve_connection<S>(mut io: S, node: Arc<Node>, sni: Option<String>, conn: Conn, mut stop: tokio::sync::watch::Receiver<bool>)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let sni = sni.map(Arc::<str>::from);
+    // As long as a client gets for a request's headers.
+    let Ok(Ok((head, h2))) = tokio::time::timeout(Duration::from_secs(30), sniff_h2(&mut io)).await else { return };
+    let io = Rewound { head, at: 0, io };
+    if h2 {
+        return serve_h2(io, node, sni, conn, stop).await;
+    }
     let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
         let node = node.clone();
         let sni = sni.clone();
