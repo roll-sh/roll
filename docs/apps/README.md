@@ -1004,7 +1004,7 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   a Discord webhook, a Microsoft Teams workflow (`teams`: an Adaptive Card, no mentions) or a
   Google Chat space's webhook (`googlechat`: text with `<` and `>` taken out, so an event can't
   mention `<users/all>`), cards with buttons through one of roll code's chat installs (`chat`:
-  "Answering from Slack or Discord"), email to the project's owner, or an on-call service (Heroku's and Cloud
+  "Answering from Slack or Discord"), email to the project's people, or an on-call service (Heroku's and Cloud
   Monitoring's PagerDuty and Opsgenie): `pagerduty` with its integration's `routing_key` (Events
   API v2) or `opsgenie` with an API integration's `api_key`, each sealed as a target's secret and
   never returned, `region` `us` or `eu`, sent only to the service's own API (no URL of the
@@ -1015,13 +1015,28 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   hears `deploy.active` for it). An on-call target's deliveries go one at a time in the events'
   order, a retry included, so a close never overtakes its open; others go side by side.
   `roll apps notifications --add - --kind pagerduty` reads the key from stdin.
-  `on_call_targets_open_and_close_incidents`. Email is on by default (Render's,
-  Vercel's): a project's first service adds an `email` target with the default events, once
-  per project (`state` remembers it, so a removed one stays removed; `roll apps notifications
-  --email` adds it back). It goes only to the owner's own account address, looked up at each
-  send through roll-accounts' mailer (`integrations::Mailbox`, `Accounts::mail_user`), never to
-  an address a caller names, so no tenant can make roll mail a stranger; an operator's project
-  (no owner) and a deployment without mail have none. One node (the singleton `apps:notify`) follows the event log after a
+  `on_call_targets_open_and_close_incidents`. Email goes to the project's people, never to an
+  address: its `to` is `owner` (the default), `admins` (admins and owners), `members` (everyone
+  with a role, through a group too: Render's, Railway's and Heroku's mail to the team) or
+  `author` (who started the deploy: Vercel's and Netlify's mail to who pushed), resolved from
+  the project's memberships (docs/members.md, `Workspace::roles_in`) at each send, so a member
+  removed since gets nothing and one who can't sign in is skipped. `author` is the person who
+  asked through roll (their session or their own token: `deploy_people`), or the GitHub user
+  whose push roll's GitHub App delivered (its verified `sender.id`, kept in `deploy_pushers`)
+  when a roll account linked that GitHub user (by id, never a login, which a rename frees), and
+  only while they're a member; never a commit's author or a hook body's sender, which anyone
+  can write. With no one to mail, the delivery fails at once (not retried) and its log says
+  why. Each person is mailed once an event, at most 50 (the highest roles first), at their own
+  account's address through roll-accounts' mailer (`integrations::Mailbox`,
+  `Accounts::mail_user`), so no tenant can make roll mail a stranger; the target shows its rule
+  (`to`, `host`), and no address is in an event, a delivery's log (a mailer's error has them
+  taken out) or a log line. A delivery counts as sent once one person got it (a retry would
+  mail the rest again). The owners' email is on by default (Render's, Vercel's): a project's
+  first service adds an `email` target with the default events, once per project (`state`
+  remembers it, so a removed one stays removed; `roll apps notifications --email` adds it back,
+  `--to members` for the team's); an operator's project has no owner (`admins` or `members`
+  mail its members), and a deployment without mail has no email targets
+  (`api.rs::a_failed_deploy_emails_the_projects_people_as_they_are_now`). One node (the singleton `apps:notify`) follows the event log after a
   cursor in `state`; a page of events' deliveries and the cursor's move are one transaction, so
   an event is queued once and never skipped. A delivery is tried at once, then after 30 s, 2 min,
   10 min, 30 min and 1 h, then marked failed; each target keeps its delivery log, and Test sends

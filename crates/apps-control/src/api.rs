@@ -1628,8 +1628,8 @@ async fn run_hook(State(apps): S, Path((id, env, token)): Path<(String, String, 
         serde_json::from_slice::<Value>(&b).ok()
     };
     let payload = match (json.filter(Value::is_object), event) {
-        (Some(body), event) => Some(crate::hooks::Webhook { body, event }),
-        (None, Some(event)) => Some(crate::hooks::Webhook { body: json!({ "event": event }), event: Some(event) }),
+        (Some(body), event) => Some(crate::hooks::Webhook { body, event, sender: None }),
+        (None, Some(event)) => Some(crate::hooks::Webhook { body: json!({ "event": event }), event: Some(event), sender: None }),
         (None, None) => None,
     };
     let d = match apps.run_hook(&id, &env, &token, q.image, payload).await? {

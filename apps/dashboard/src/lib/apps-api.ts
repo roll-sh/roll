@@ -1593,11 +1593,14 @@ export interface Usage {
 export interface NotifyTarget {
   id: string;
   project: string;
-  /** `email`: the project's owner, at their account's address (never an address someone names).
-   *  `chat`: cards with buttons through one of roll code's chat installs (`bindChat` makes it). */
+  /** `email`: the project's people `to` names, each at their account's address (never an address
+   *  someone names). `chat`: cards with buttons through one of roll code's chat installs
+   *  (`bindChat` makes it). */
   kind: "webhook" | "slack" | "discord" | "teams" | "googlechat" | "email" | "pagerduty" | "opsgenie" | "chat";
   /** The URL's host (the URL itself isn't returned); an email target's says who it reaches. */
   host: string;
+  /** An email target's: who of the project it mails, looked up at each send. */
+  to?: NotifyEmailTo;
   events: NotifyEvent[];
   /** Only these environments' events; empty: every environment's. */
   environments: string[];
@@ -1611,6 +1614,10 @@ export interface NotifyTarget {
   /** Only in the answer to its creation, for a webhook: what its requests are signed with. */
   secret?: string;
 }
+
+/** Who an email target mails: the project's owners, its admins (and owners), everyone with a
+ *  role on it, or who started the deploy (when roll knows their account and they're a member). */
+export type NotifyEmailTo = "owner" | "admins" | "members" | "author";
 
 export interface NotifyEscalation {
   /** 5–1440 minutes. */
@@ -2014,9 +2021,9 @@ export const appsApi = {
    *  must administer the install; a token is refused). */
   bindChat: (project: string, body: { install: string; channel: string; events?: NotifyEvent[]; environments?: string[]; services?: string[]; previews?: boolean; escalate?: NotifyEscalation }) =>
     call<NotifyTarget>("POST", `/v1/apps/projects/${enc(project)}/chat`, body),
-  addNotifyTarget: (project: string, body: { kind: NotifyTarget["kind"]; url?: string; routing_key?: string; api_key?: string; region?: "us" | "eu"; events?: NotifyEvent[]; environments?: string[]; services?: string[]; previews?: boolean; escalate?: NotifyEscalation }) => call<NotifyTarget>("POST", `/v1/apps/projects/${enc(project)}/notifications`, body),
-  /** Its events and filters (given ones replace); its URL and secret stay. */
-  updateNotifyTarget: (project: string, id: string, body: { events?: NotifyEvent[]; environments?: string[]; services?: string[]; previews?: boolean; escalate?: NotifyEscalation | null }) =>
+  addNotifyTarget: (project: string, body: { kind: NotifyTarget["kind"]; url?: string; routing_key?: string; api_key?: string; region?: "us" | "eu"; to?: NotifyEmailTo; events?: NotifyEvent[]; environments?: string[]; services?: string[]; previews?: boolean; escalate?: NotifyEscalation }) => call<NotifyTarget>("POST", `/v1/apps/projects/${enc(project)}/notifications`, body),
+  /** Its events and filters, and an email target's `to` (given ones replace); its URL and secret stay. */
+  updateNotifyTarget: (project: string, id: string, body: { events?: NotifyEvent[]; environments?: string[]; services?: string[]; previews?: boolean; escalate?: NotifyEscalation | null; to?: NotifyEmailTo }) =>
     call<NotifyTarget>("PATCH", `/v1/apps/projects/${enc(project)}/notifications/${enc(id)}`, body),
   /** A project's alerts, newest first: the open ones, or with `state` its history, a page of at
    *  most `limit` (100) opened before the alert whose `seq` is `before`. */
