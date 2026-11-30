@@ -1311,6 +1311,7 @@ otherwise. The module docs give the client retry policy and exactly what is asse
 | Postgres branch roles (`app_role`): the branch's role migrates, is refused the WAL, is unknown on the parent, and survives an in-place reset | `pg-control/tests/e2e.rs::branches_are_isolated_copies` (`pnpm test:pg`) |
 | The main branch's owner role (roll apps' `DATABASE_URL`): no superuser, `COPY … PROGRAM` and the server's files refused, migrates what the superuser made before and since, a member of `roll_owner`, a branch's role takes its tables, and it survives a restore in place | `pg-control/tests/e2e.rs::the_root_branchs_owner_role_migrates_and_is_no_superuser`, `pg-control/tests/e2e.rs::restore_in_place_keeps_the_endpoint` (`pnpm test:pg`) |
 | roll previews end to end against every product (a real rolld and Docker), and what a preview costs | `scripts/preview-cost.sh` (manual) |
+| roll previews' and the workspace's stores on Postgres 18, as a cluster runs them: every test of both crates again with `ROLL_CODE_TEST_DATABASE` (`pnpm test:code --docker`; alone: `ROLL_CODE_TEST_DATABASE=postgres://… cargo test -p roll-previews -p roll-workspace`). The tests that look for a value at rest read SQLite's file and WAL, or on Postgres every row | `roll-previews/tests` (all), `roll-previews/src` unit tests, `roll-workspace/tests` (all) |
 
 ## control.db on SQLite and Postgres (`code-control/tests/concurrency.rs`, `code-sql/tests/backends.rs`)
 

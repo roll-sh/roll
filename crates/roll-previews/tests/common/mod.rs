@@ -899,6 +899,27 @@ pub struct Env {
     pub project: String,
 }
 
+impl Env {
+    /// What the previews database keeps, to look for a value at rest: SQLite's file and its WAL,
+    /// or on Postgres (`ROLL_CODE_TEST_DATABASE`) every row of every table.
+    pub fn at_rest(&self) -> String {
+        let file = self._dir.path().join("previews.db");
+        if !std::env::var(code_sql::TEST_DATABASE_ENV).is_ok_and(|u| !u.is_empty()) {
+            return ["previews.db", "previews.db-wal"].iter().map(|f| String::from_utf8_lossy(&std::fs::read(file.with_file_name(f)).unwrap_or_default()).into_owned()).collect();
+        }
+        // The schema the store made for this file.
+        let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(file), "previews").unwrap();
+        db.read(|c| {
+            let mut rows = Vec::new();
+            for table in c.query("SELECT tablename FROM pg_tables WHERE schemaname = current_schema()", (), |r| r.get::<_, String>(0))? {
+                rows.extend(c.query(&format!("SELECT CAST(t AS TEXT) FROM \"{table}\" t"), (), |r| r.get::<_, String>(0))?);
+            }
+            Ok::<_, code_sql::Error>(rows.join("\n"))
+        })
+        .unwrap()
+    }
+}
+
 pub fn change(id: &str, n: i64) -> ChangeInfo {
     ChangeInfo {
         id: id.into(),

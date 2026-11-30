@@ -2671,6 +2671,13 @@ land on the change.
 database's `previews` schema shared by every node. Every read-then-write is one `Db::write`
 closure.
 
+The SQL is written once, in SQLite's dialect, and `code_sql` translates only placeholders and
+`INSERT OR IGNORE` for Postgres, so a statement must be one both run: `IS [NOT] DISTINCT FROM ?`
+(never `IS ?`), no operator between two parameters (compute it first), a `CAST(? AS TEXT)` on a
+parameter that is only compared with `NULL`, and never a negative `LIMIT`. The crate's tests run
+on Postgres too with `ROLL_CODE_TEST_DATABASE` (`pnpm test:code --docker`): run it after
+touching the store's SQL.
+
 A converge holds its preview with a lease in `next_at` (5 minutes; a crash is retried when it
 ends). A request meanwhile (a variable removed, a push, a keep, a rules change) sets `next_at` to
 0, which bumps `generation`, and the converge settles only if `generation` didn't move, so the
