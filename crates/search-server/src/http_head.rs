@@ -39,11 +39,14 @@ enum State {
 pub struct FirstHead<S> {
     inner: S,
     state: State,
+    /// When the first head must be complete: hyper's own header timeout starts only when it
+    /// first reads, after the listener already waited for the connection's first bytes.
+    deadline: Pin<Box<tokio::time::Sleep>>,
 }
 
 impl<S> FirstHead<S> {
-    pub fn new(inner: S) -> FirstHead<S> {
-        FirstHead { inner, state: State::Reading(Vec::new()) }
+    pub fn new(inner: S, deadline: tokio::time::Instant) -> FirstHead<S> {
+        FirstHead { inner, state: State::Reading(Vec::new()), deadline: Box::pin(tokio::time::sleep_until(deadline)) }
     }
 }
 
@@ -206,6 +209,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for FirstHead<S> {
                     this.state = State::Closed;
                 }
                 State::Reading(held) => {
+                    if this.deadline.as_mut().poll(cx).is_ready() {
+                        // Too slow: closed without an answer, as hyper's header timeout does.
+                        this.state = State::Closed;
+                        continue;
+                    }
                     let mut chunk = [0u8; 4096];
                     let mut rb = ReadBuf::new(&mut chunk);
                     match Pin::new(&mut this.inner).poll_read(cx, &mut rb) {

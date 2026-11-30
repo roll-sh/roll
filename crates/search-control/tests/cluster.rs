@@ -11,6 +11,11 @@ use std::time::Duration;
 
 const SECRET: &str = "0123456789abcdef0123456789abcdef";
 
+#[path = "control/grpc.rs"]
+mod grpc;
+use base64::Engine as _;
+use grpc::grpc;
+
 struct Node {
     control: Arc<Control>,
     cluster: Arc<Cluster>,
@@ -108,6 +113,18 @@ async fn a_cluster_runs_on_its_owner_and_moves_on_a_drain() {
     // A wrong password is refused on the owner, wherever it came in.
     let (s, _) = call(&http, reqwest::Method::GET, format!("{}/items/_count", other.rest), Some(("shop", "nope")), None).await;
     assert_eq!(s, 401);
+    // OTLP over gRPC through the node that doesn't own the cluster: its front turns the call into
+    // the OTLP/HTTP request, the owner authenticates and writes it, and the owner's answer comes
+    // back as the call's (ExportLogsServiceRequest { resource_logs { scope_logs { log_records {
+    // body { string_value: "hi" } } } } }).
+    let (rest, basic) = (other.rest.trim_start_matches("http://"), |pw: &str| format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("shop:{pw}"))));
+    let export = || [&[0, 0, 0, 0, 12][..], &[0x0a, 10, 0x12, 8, 0x12, 6, 0x2a, 4, 0x0a, 2, b'h', b'i']].concat();
+    const LOGS: &str = "/opentelemetry.proto.collector.logs.v1.LogsService/Export";
+    assert_eq!(grpc(rest, LOGS, Some(&basic("nope")), None, export()).await.0, 16, "UNAUTHENTICATED, as the owner's 401");
+    assert_eq!(grpc(rest, LOGS, Some(&basic(&pw)), None, export()).await, (0, String::new(), vec![], false));
+    assert_eq!(call(&http, reqwest::Method::POST, format!("{}/logs-generic.otel-default/_refresh", owner.rest), auth, None).await.0, 200);
+    let (s, v) = call(&http, reqwest::Method::GET, format!("{}/logs-generic.otel-default/_count", owner.rest), auth, None).await;
+    assert_eq!((s, v["count"].as_i64()), (200, Some(1)), "{v}");
     // An app's link made through the other node (apps' glue runs wherever the service does): its
     // key is made on the owner, works, and stops working once revoked.
     let cred = other.control.mint_link("shop", "svc_1").await.unwrap();

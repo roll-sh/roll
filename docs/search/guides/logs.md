@@ -12,9 +12,9 @@ while it's written to and searched.
 
 So you know before you start:
 
-- **OTLP takes logs and traces.** OpenTelemetry logs and traces go straight in over OTLP/HTTP
-  (below); metrics, and OTLP over gRPC, don't yet. Other shippers use `_bulk`, or the
-  Elasticsearch API (Filebeat, Fluent Bit, Vector, Logstash).
+- **OTLP over gRPC isn't on roll cloud's hostnames.** OpenTelemetry logs, traces and metrics
+  go straight in over OTLP/HTTP everywhere, and over gRPC on a rolld you run (below). Other
+  shippers use `_bulk`, or the Elasticsearch API (Filebeat, Fluent Bit, Vector, Logstash).
 - **No alerting UI.** Watcher's API is served but has no screen, OpenSearch's Alerting plugin isn't
   served, and Discover-style browsing has no saved searches or visualizations.
 
@@ -192,6 +192,24 @@ service:
 An SDK's OTLP/HTTP log exporter works the same way, with `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` set
 to `$ELASTICSEARCH_URL/_otlp/v1/logs` and
 `OTEL_EXPORTER_OTLP_LOGS_HEADERS=Authorization=ApiKey%20<key>`.
+
+A rolld you run takes OTLP over gRPC too, on the same port as the REST API (`--search-http`),
+with the same key. The key names its cluster, so the address is the node's:
+
+```yaml
+exporters:
+  otlp/roll:
+    endpoint: search.internal:59200           # host:port of rolld's --search-http
+    tls:
+      insecure: true                          # leave out when rolld has --search-tls-cert
+    headers:
+      authorization: "ApiKey ${env:OTEL_KEY}"
+```
+
+Everything below holds for both: gRPC writes the same documents within the same limits, and
+answers them in gRPC's codes (a 403 is `PERMISSION_DENIED`, a 429 `RESOURCE_EXHAUSTED` with the
+retry delay Collectors back off on). roll cloud's `<cluster>.search.<domain>` hostnames take
+OTLP/HTTP only for now.
 
 Records land as OpenTelemetry-native documents (`body.text`, `severity_text`, `attributes.*`,
 `resource.attributes.*`, `trace_id`, …) in `logs-<dataset>.otel-<namespace>`. The dataset and
