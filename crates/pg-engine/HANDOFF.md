@@ -10635,6 +10635,45 @@ and confirm on PGO:
 Agent 218's short-transaction stack (ten steps, `wip/a218`) was gated this way and landed: BENCH
 "Profile-guided build", part 2.
 
+## Bulk writes, round 31, second part: the compaction marks the index files by the deletion runs as they lie (agent 351)
+
+`cand/a351-4`: one code commit on origin's `626b32688f` (`cand/a351-3` landed) and this section;
+measured on `cand/a351-3` before it landed. Round 31's Left item 3: after `cand/a351-3` the bulk DELETE's step still marks the two
+index files' dead entries in the compaction its deletions force (`mark_dead`: 500,000 entries for
+the 250,000 rows), through the general merge: a `Cursor` a deletion run, the merge's heap, each
+run's blocks read back with every entry's value made (an index entry's value is derived from its
+key), then each key found in the file.
+
+**Built** (`Store::mark_runs`): when every L0 file with keys in an L1 file's range holds deletions
+alone (at most `MARK_RUNS` = 8, none past the horizon, none with a dead-entry set of its own: a bulk
+DELETE's commit leaves one or two such runs a table or index), the runs' keys are read block by
+block as they lie (`RunKeys`: the smallest of a few heads, no cursor, no heap) and the file's
+entries are passed by their keys alone (`Block::step_key`: an index entry's derived value isn't
+made for each one passed; `Block::seek_on` within the block, as the merge does). Every other case
+goes the old way (`mark_merged`, the old body). The entries marked are the same: the test
+`storage::tests::mark_runs_marks_as_the_merge_does` compares both sets (a table's rows and an
+index's entries, keys with an older version a snapshot kept, two runs whose keys interleave, keys
+the file doesn't hold before, between and after its own).
+
+**Results** (plain dist, lane C, foreign load 6.7 cores; n19 = `cand/a351-3`'s code commit
+`931a181a2f`, n20 = this one; two pairs in both orders, the same to the instruction):
+- DELETE with its compaction **6.140 -> 6.065-6.066 G (-1.2%)**: the background thread 3.451 ->
+  3.376 G; the statement's thread level (2.679 / 2.680). Against the base `4764eb3cbf` (6.672):
+  -9.1% for both candidates together.
+- The count after 0.347 / 0.347; the rows, sums and sizes equal; the dead-entry sets equal (the
+  test above).
+- `tools/quick-check.sh` with `QC_CHECKED=1` and `QC_TESTS="big_tables crash_bulk
+  storage_linked_gc disk_full"`: clippy 16 warnings, none new in a changed file; 483 tests in 27 binaries; crash_random seeds 1-3
+  x 2 and both power-cut tests; regress 51,148 / 51,150, 0 newly differing; isolation 1,647 /
+  1,648; pg_dump_tap 14,609 passed: all ok (2,255 s, on `ff316f71a7`, on `cand/a351-3`); again after
+  the rebase onto `626b32688f` (441 tests in the 21 binaries the change picks, the same crash runs,
+  regress, isolation and pg_dump_tap): all ok (2,176 s). `tools/crash-binary.py` seeds 1-3 and `--power drop` seeds
+  1-3 against n20: ok.
+
+**Left**: what remains of the marking is the index files' blocks decompressed (an entry's place
+is found by reading its block) and the dead-entry sets' building; a run whose keys cover whole
+blocks of the file could mark them without reading them.
+
 ## Bulk writes, round 31: the bulk DELETE's scan keeps the rows for the table's file, written after the commit; what "one pass" is worth, and where the step goes now (agent 351)
 
 BENCH "Bulk writes, round 31" has the measurements (lane C, agent 344's harness copied to
