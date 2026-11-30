@@ -3,9 +3,8 @@
 `## Next` item 18 in [README.md](README.md). Status: the OTLP/HTTP logs intake and `otel` keys landed in #1178 and #1213, the shard limit
 in #1224, Watcher's Alerts tab in #1180, and OTLP traces in #1236 (`otlp/traces.rs`): spans
 become `traces-*.otel-*` documents, and their events log documents beside them, as Elastic's
-exporter writes them, on the same budget and limits as logs. OTLP metrics are in review
-(`feature/search-otlp-metrics`: `otlp/metrics.rs`, below). gRPC, health alerts (in progress) and
-the rest are design.
+exporter writes them, on the same budget and limits as logs. OTLP metrics landed in #1265
+(`otlp/metrics.rs`, below), and OTLP over gRPC is built ("gRPC", below). The rest is design.
 
 As built, where the design left a choice: protobuf is read by a decoder of its own
 (`otlp/wire.rs`, the wire format OTLP needs, every length checked against the bytes present)
@@ -80,6 +79,76 @@ rather than `prost`, one record at a time, off the reactor.
   - A `_doc_count` hint on a histogram with no count writes no `_doc_count`, which takes a
     positive count. 9.5.5's behaviour for that case wasn't captured. Nested key-value lists
     are compared without regard to key order when points are grouped.
+- **gRPC** (`search-server/src/grpc.rs`): OTLP's three unary methods,
+  `opentelemetry.proto.collector.{logs,trace,metrics}.v1.{Logs,Trace,Metrics}Service/Export`,
+  which Collectors and SDKs export over by default. It's roll's own surface: Elastic's managed
+  endpoint takes gRPC, Elasticsearch 9.5.5's `_otlp` doesn't.
+  - **A transport, not a second intake.** A call is turned into the request the HTTP intake
+    takes (`POST /_otlp/v1/{logs,traces,metrics}` in protobuf, the caller's headers kept, the
+    message's length as `Content-Length`, a gzip message as `Content-Encoding: gzip`) and goes
+    down the listener's own request path. So the IP allowlist, authentication, the rate and
+    byte budgets, the bounded inflate, the decoders, routing, metering and the audit log are
+    the HTTP intake's, in its order, and the two can't drift. The intake's 200 body is the
+    call's answer (`partial_success` and its rejected counts included).
+  - **Where it listens.** The cluster's REST port (rolld's `--search-http`), not a port of its
+    own: one address, one allowlist, one TLS setup. A connection that opens with HTTP/2's
+    preface is HTTP/2, in the clear with prior knowledge (a Collector's `tls.insecure: true`)
+    or over TLS with the `h2` ALPN. The listener offers `http/1.1` before `h2` and the server's
+    order decides, so a client that offers both (curl, a browser) keeps HTTP/1.1 and only one
+    that offers `h2` alone, as gRPC clients do, gets it. On a node alone HTTP/2 carries gRPC
+    and nothing else (another request gets gRPC's 415): the REST API stays HTTP/1.1, with its
+    Netty-exact edges. On a node alone, one connection runs at most 64 calls at once, takes
+    16 KiB of headers a call, is pinged every 30 s so a peer that vanished doesn't hold it, and
+    is closed (GOAWAY) once it has had no call open for 30 s, the bound an idle HTTP/1.1
+    connection has, since answering pings costs a client nothing. Every connection sends its
+    first request head within 30 s of being accepted, whichever protocol it speaks, and a
+    graceful stop closes one that hasn't yet. On a fleet the REST port is the front's axum
+    server, with hyper's defaults; giving it the node listener's limits is a follow-up.
+  - **Auth** is the HTTP intake's `Authorization` header (`ApiKey …`, `Bearer …`, Basic), which
+    gRPC sends as metadata, checked by the same `Node::enter` before any of the message is
+    read on a node alone. The key names its cluster (`<key id>@<cluster>`), so the call's
+    `:authority` needn't.
+  - **On a fleet** the front turns the call into the HTTP request before it routes it
+    (`search_control::cluster::rest`), so it's forwarded to the cluster's owner, signed, with
+    the client's address, exactly as OTLP/HTTP is, and the owner sees nothing of gRPC. The
+    front makes the gRPC answer from the owner's HTTP answer, because roll-cluster's forward
+    carries no trailers.
+  - **Framing.** Before the request is handed on, only the call's headers and the message's
+    five-byte prefix are read (within the body's idle timeout): the compressed flag and the
+    length, with whatever else of the message came in the same DATA frame (at most 16 KiB),
+    which isn't looked at. Nothing is allocated from the length. It becomes `Content-Length`, so a message
+    over the cluster's `max_body_mb` is refused before any of it is read, and the body is the
+    stream's own chunks, checked against it: the newest chunk is held back until the next
+    arrives or the client half-closes, so a stream that ends early or holds more than its one
+    message fails before the body is complete, and that request never runs. A compressed
+    message is gzip (`grpc-encoding: gzip`, what Collectors send by default), inflated by the
+    HTTP path's bounded, budget-charged inflate; answers aren't compressed. `grpc-timeout` is
+    ignored: a call takes as long as the HTTP request would.
+  - **Statuses**, from the intake's HTTP status:
+
+    | Intake | `grpc-status` |
+    | --- | --- |
+    | 200 | `OK`, the answer's message the intake's body |
+    | 400, 415, 422; a stream shorter or longer than its prefix | `INVALID_ARGUMENT` |
+    | 401 | `UNAUTHENTICATED` |
+    | 403 (a key that may not write there, the IP allowlist) | `PERMISSION_DENIED` |
+    | 404 | `NOT_FOUND` |
+    | 408 (the body's timeouts) | `DEADLINE_EXCEEDED` |
+    | 413 | `RESOURCE_EXHAUSTED`, without retry details: the same message never fits |
+    | 429 | `RESOURCE_EXHAUSTED` with `RetryInfo` (its `Retry-After`, else 1 s) |
+    | 502, 503, 504, 508 (a cluster changing owner) | `UNAVAILABLE`, with `RetryInfo` when the answer has `Retry-After` |
+    | another 5xx | `INTERNAL` |
+    | a method that isn't OTLP's, another `grpc-encoding`, `application/grpc+json` | `UNIMPLEMENTED` |
+    | a compressed flag without `grpc-encoding` | `INTERNAL` (gRPC's rule) |
+
+    `grpc-message` is Elasticsearch's error reason, cut at 1 KiB. `RetryInfo` goes in
+    `grpc-status-details-bin` (a `google.rpc.Status`), which is what makes OTLP clients retry a
+    `RESOURCE_EXHAUSTED`. Every answer is HTTP 200 with the status in trailers.
+  - **Left.** roll cloud's edge speaks HTTP/1.1 to clients and to Cloudflare, so
+    `<cluster>.search.<domain>` doesn't take gRPC yet: it needs `h2` at the edge's HTTPS
+    listener (and Cloudflare's gRPC to the origin). Until then gRPC reaches a cluster through
+    rolld's own search port. No server reflection, health service, `grpc-web` or streaming:
+    OTLP uses none of them.
 - **Left.**
   - A per-item 429 inside the `_bulk` is reported in `partial_success` rather than retried (roll's
     `_bulk` doesn't make per-item 429s today).
@@ -116,7 +185,7 @@ Missing:
   - OTLP/HTTP with protobuf (`application/x-protobuf`) or JSON, gzip allowed.
 
   A Collector's `otlphttp` exporter points at `https://<cluster>.search.<domain>/_otlp` with an
-  API key header. gRPC on its own port is phase 2.
+  API key header. gRPC came later, on the same port ("gRPC", above).
 - **Who may write.** A key with a new `otel` access level: `create_doc` and `auto_configure` on
   exactly `logs-*.otel-*`, `traces-*.otel-*` and `metrics-*.otel-*`, no cluster privileges.
   #677's `append` takes exact names only, so it can't cover OTel's dataset routing. Any other key

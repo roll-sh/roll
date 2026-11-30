@@ -149,6 +149,30 @@ pub trait Links: Send + Sync {
     /// credentials, the target gone or no longer `local`'s owner's); any answer the remote
     /// gives is `Ok`.
     async fn send(&self, local: &str, alias: &str, target: &str, req: EsRequest) -> Result<EsResponse, EsError>;
+    /// Whether `local` may read, now, the index `index_uuid` of the cluster with identity
+    /// `leader` that it follows through its remote `alias` (cross-cluster replication): the
+    /// link still holds and still points at that very cluster, and the leader's grant stands
+    /// and hasn't expired. The answer names the leader's current name: objects are keyed by
+    /// name, and a name can be freed and taken again. Without a control plane nothing is
+    /// granted.
+    async fn follow_check(&self, _local: &str, _alias: &str, _leader: &str, _index_uuid: &str) -> FollowCheck {
+        FollowCheck::Denied("this node keeps no cross-cluster replication grants".into())
+    }
+}
+
+/// What [`Links::follow_check`] found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FollowCheck {
+    /// Granted: the leader cluster's current name.
+    Granted { leader: String },
+    /// The leader cluster is gone (deleted).
+    Gone,
+    /// Not (or no longer) allowed, and why: the link is gone or points elsewhere, the grant
+    /// was revoked or expired.
+    Denied(String),
+    /// It couldn't be told (the catalog can't be reached): the follower reads nothing now and
+    /// asks again.
+    Unknown(String),
 }
 
 impl std::fmt::Debug for dyn Links {
@@ -343,6 +367,20 @@ fn encode_query(s: &str) -> String {
         }
     }
     out
+}
+
+/// A request roll itself sends remote `alias` (no client behind it: a follower index asking its
+/// leader's owner to say what it adopted). It carries every remote index privilege, so what it
+/// may do is exactly what the link's key may: the key is the ceiling, as for a superuser's
+/// request.
+pub fn system_request(cluster: &crate::cluster::Cluster, method: &str, uri: &str) -> EsRequest {
+    let mut req = EsRequest::new(method, uri);
+    let roles = obj! { "roll" => obj! { "cluster" => crate::arr!["monitor_enrich", "monitor_stats"], "indices" => Value::Arr(vec![
+        obj! { "names" => crate::arr!["*"], "privileges" => crate::arr!["all"], "allow_restricted_indices" => false },
+    ]) } };
+    let access = obj! { "cluster" => cluster.name.clone(), "who" => "roll (cross-cluster replication)", "owner" => Value::Null, "roles" => Value::Arr(vec![roles]) };
+    req.headers.push((REMOTE_ACCESS_HEADER.into(), access.to_json()));
+    req
 }
 
 /// The client's query string without `drop`'s parameters (`?…`, or empty).

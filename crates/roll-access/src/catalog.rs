@@ -480,6 +480,7 @@ pub fn workspace_kind(product: &str) -> Option<&'static str> {
         "tasks" => "tasks",
         "search" => "search",
         "apps" => "service",
+        "mcp" => "mcp_upstream",
         _ => return None,
     })
 }
@@ -619,6 +620,7 @@ pub fn placement(row: &Row, params: &[(String, String)]) -> Option<(&'static str
         "tasks" => "tasks",
         "search" => "search",
         "service" => "apps",
+        "mcp_upstream" => "mcp",
         // An unknown kind: the workspace refuses it anyway; check it as the workspace's own.
         _ => "workspace",
     };
@@ -1285,8 +1287,12 @@ static ROWS: &[Row] = &[
     // reaches every value. The list keeps an upstream such a rule reaches, and the
     // gateway answers only the tools the grant reaches in it; reading one (its pinned definitions,
     // for whoever reviews it) stays the whole upstream's.
-    row("GET", "/v1/mcp/upstreams", "mcp", R, list("id")).filters_index(),
-    row("POST", "/v1/mcp/upstreams", "mcp", ADMIN, Tgt::Product),
+    // An upstream homed in a workspace project is in it (docs/mcp.md, "In a project"): its items
+    // are resolved as upstreams, so a member's role there reaches them. A registration naming
+    // `project` in its body is decided by that project (`admin` there), and one naming none by a
+    // rule on every upstream, as before; the route homes and places it itself.
+    row("GET", "/v1/mcp/upstreams", "mcp", R, list_of(crate::upstreams::KIND, "id")).filters_index(),
+    row("POST", "/v1/mcp/upstreams", "mcp", ADMIN, Tgt::Create { project: None, place: None, id_field: "id" }).project_in_body("project"),
     row("GET", "/v1/mcp/upstreams/{id}", "mcp", R, one(&["id"], crate::upstreams::KIND)),
     // Its limits (how many calls a minute roll lets through to it): the operator's, like a review.
     row("PATCH", "/v1/mcp/upstreams/{id}", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
@@ -2172,6 +2178,9 @@ static ROWS: &[Row] = &[
     row("DELETE", "/v1/apps/services/{id}/environments/{env}/private-network", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")),
     // A sandbox runs any command, with the environment's variables when asked, and reads back
     // any file: admin, as a shell is (seeing which there are is read).
+    // A data copy writes the linked database from a source the caller only names (a variable,
+    // a reference read as them): deploy on production, write elsewhere, as a deploy there is.
+    row("POST", "/v1/apps/services/{id}/environments/{env}/data/copy", "apps", Act::ProductionIf("env"), one(PG, "service")).env(EnvFrom::Param("env")),
     row("GET", "/v1/apps/services/{id}/environments/{env}/sandboxes", "apps", R, one(PG, "service")).env(EnvFrom::Param("env")),
     row("POST", "/v1/apps/services/{id}/environments/{env}/sandboxes", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")),
     row("GET", "/v1/apps/services/{id}/environments/{env}/sandboxes/{sbx}", "apps", R, one(PG, "service")).env(EnvFrom::Param("env")),

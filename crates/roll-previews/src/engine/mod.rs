@@ -38,14 +38,28 @@ pub const IDLE_AFTER_MS: i64 = 3_600_000;
 /// How long before an unused preview goes it says so: a day, or a quarter of a shorter TTL.
 const WARN_BEFORE_MS: i64 = 86_400_000;
 
-/// When a preview goes, if that's within its warning: unused since `last_active_at` for
-/// `ttl_hours`, or at `expires_at`, whichever is first. `None` when it's kept or not close.
-pub fn goes_soon(last_active_at: i64, expires_at: Option<i64>, kept_until: Option<i64>, ttl_hours: u32, now: i64) -> Option<i64> {
+/// When a preview goes, and how long before that it says so: unused since `last_active_at` for
+/// `ttl_hours`, or at `expires_at`, whichever is first, and never before its keep.
+fn goes(last_active_at: i64, expires_at: Option<i64>, kept_until: Option<i64>, ttl_hours: u32) -> (i64, i64) {
     let ttl_ms = ttl_hours as i64 * 3_600_000;
     // It goes once it's past both its keep and its first deadline (the TTL, or a fixed expiry).
     let deadline = expires_at.map_or(last_active_at + ttl_ms, |e| e.min(last_active_at + ttl_ms));
-    let at = kept_until.map_or(deadline, |k| k.max(deadline));
-    (at - now <= WARN_BEFORE_MS.min(ttl_ms / 4)).then_some(at)
+    (kept_until.map_or(deadline, |k| k.max(deadline)), WARN_BEFORE_MS.min(ttl_ms / 4))
+}
+
+/// When a preview goes, if that's within its warning: unused since `last_active_at` for
+/// `ttl_hours`, or at `expires_at`, whichever is first. `None` when it's kept or not close.
+pub fn goes_soon(last_active_at: i64, expires_at: Option<i64>, kept_until: Option<i64>, ttl_hours: u32, now: i64) -> Option<i64> {
+    let (at, warning) = goes(last_active_at, expires_at, kept_until, ttl_hours);
+    (at - now <= warning).then_some(at)
+}
+
+/// When a preview that isn't going yet is next due for its project's discovery, whatever is heard
+/// of it meanwhile (its row's `discover_at`): when its warning starts, and once warned, when it
+/// goes. Used meanwhile, it's due early and told later then; never late.
+pub fn discover_at(last_active_at: i64, expires_at: Option<i64>, kept_until: Option<i64>, ttl_hours: u32, now: i64) -> i64 {
+    let (at, warning) = goes(last_active_at, expires_at, kept_until, ttl_hours);
+    if at - now <= warning { at } else { at - warning }
 }
 
 /// Whether using a preview would push back when it goes (`at`): not when that's its keep or a
@@ -72,8 +86,8 @@ const PARALLEL: usize = 4;
 enum Pass {
     /// Everything: every project discovered, and the housekeeping ([`Engine::pass`]).
     Whole,
-    /// The loop's own, each [`Config::interval`]: the projects something named, the sweep when
-    /// it's due, and the housekeeping.
+    /// The loop's own, each [`Config::interval`]: the projects something named or whose
+    /// previews' time has come, the sweep when it's due, and the housekeeping.
     Timer,
     /// One an event or a request woke: the projects something named, the sweep when it's due.
     Woken,
@@ -86,11 +100,13 @@ pub struct Config {
     pub scheme: String,
     pub port: Option<u16>,
     /// A pass at least this often: the previews that are due, the projects something asked
-    /// about, and this node's housekeeping (leases, drains, refused egress).
+    /// about or whose previews' time has come (a TTL's warning, its end), and this node's
+    /// housekeeping (leases, drains, refused egress), each read by what's due or runs here.
     pub interval: Duration,
     /// How often the discovering node looks at every project whatever was heard of it (the
-    /// sweep): what no event, request or converge says (a TTL running out, a repo put on or taken
-    /// off a canvas, a branch moved without a push) waits this long at most.
+    /// sweep): what no event, request, converge or due time says (a branch a mirror moved without
+    /// a change on it, a repo whose owner changed in roll code, the reset and usage schedules)
+    /// waits this long at most. The safety net under everything a pass is told.
     pub discover_every: Duration,
     /// How often branches' sizes and costs are read again.
     pub usage_every: Duration,
@@ -248,6 +264,9 @@ pub struct Engine {
     shells: Mutex<HashMap<String, Arc<shell::ShellSession>>>,
     /// Each running service's follower to the drains (`drains.rs`), by preview and service.
     draining: Mutex<HashMap<(String, String), Arc<drains::Draining>>>,
+    /// The project of each preview with a service running here, read once when it's first seen
+    /// running (`tend_drains`): a pass asks its drains without reading the preview again.
+    drain_projects: Mutex<HashMap<String, String>>,
     /// When this process started, as Docker's `--since` takes it: a follower's first start.
     started_stamp: String,
     usage_read: Mutex<HashMap<String, i64>>,
@@ -351,7 +370,7 @@ impl Engine {
         secrets: Arc<dyn Secrets>,
         leader: Box<dyn Fn() -> bool + Send + Sync>,
     ) -> Arc<Engine> {
-        Arc::new(Engine {
+        let engine = Arc::new(Engine {
             cfg,
             store,
             workspace,
@@ -401,6 +420,7 @@ impl Engine {
             issuer: std::sync::OnceLock::new(),
             oidc_issued: Mutex::new(HashMap::new()),
             draining: Mutex::new(HashMap::new()),
+            drain_projects: Mutex::new(HashMap::new()),
             shells: Mutex::new(HashMap::new()),
             traces: Mutex::new(HashMap::new()),
             routes_read: Mutex::new(None),
@@ -417,7 +437,38 @@ impl Engine {
             tries_going: Mutex::new(HashMap::new()),
             tries: Mutex::new(HashMap::new()),
             started_stamp: drains::now_stamp(),
-        })
+        });
+        engine.hear_workspace();
+        engine
+    }
+
+    /// What the workspace says changed is discovered on the next pass, not the sweep: a resource
+    /// put on a project's canvas, taken off it or moved to another (a repo's previews made, or
+    /// gone with its secrets and data), a project deleted, and what moves a project's trust in a
+    /// resource (its members and their roles, a resource given a home in it). Heard on whichever
+    /// node made the change, and handed to the discovering one as everything wanted is. What the
+    /// workspace doesn't say (a repo's owner changed in roll code, a home moved away) is the
+    /// sweep's.
+    fn hear_workspace(self: &Arc<Self>) {
+        let this = Arc::downgrade(self);
+        let wanted = move |project: &str| {
+            if let Some(e) = this.upgrade() {
+                e.kick_project(project);
+            }
+        };
+        let canvas = wanted.clone();
+        self.workspace.on_canvas(Box::new(move |project| canvas(project)));
+        let deleted = wanted.clone();
+        self.workspace.on_delete(Box::new(move |d| deleted(&d.project.id)));
+        let homed = wanted.clone();
+        self.workspace.on_homed(Box::new(move |_, _, project, _| homed(project)));
+        // A server-wide group's event names no project: the `group.lost` made from it does.
+        self.workspace.on_event(Box::new(move |e| {
+            if !e.project.is_empty() {
+                wanted(&e.project);
+            }
+            Ok(())
+        }));
     }
 
     /// Run passes until the engine is dropped: a timer pass every `interval`, and a pass as soon
@@ -508,6 +559,12 @@ impl Engine {
         let started = std::time::Instant::now();
         let enabled = self.store.enabled_projects()?;
         *self.swept.lock() = Some(started);
+        // The safety net under `egress_watch`: rules a node on a version before it stored.
+        match self.store.rederive_egress_watch() {
+            Ok(0) => {}
+            Ok(n) => info!(projects = n, "previews: which projects' egress is watched was derived again from their rules"),
+            Err(e) => warn!(error = %e, "previews: deriving which projects' egress is watched"),
+        }
         self.discover_wanted.lock().remove(crate::store::DISCOVER_ALL);
         for (project, settings) in &enabled {
             if let Err(e) = self.discover(project, settings).await {
@@ -591,10 +648,14 @@ impl Engine {
             self.hand_over();
             return Ok(Some(Vec::new()));
         }
+        // The projects with a preview whose time has come (its TTL's warning, or its end), by
+        // their due times' index: on time, whatever the sweep's is. One still due after its
+        // discovery failed is read again here on the next pass.
+        let due = self.store.discover_due(self.store.now_ms()?)?;
         // What other nodes asked for, taken before anything is read: asked again meanwhile, it's
         // discovered again.
         let asked = self.store.take_discovery_wanted()?;
-        let mut wanted: Vec<String> = std::mem::take(&mut *self.discover_wanted.lock()).into_iter().chain(asked).collect();
+        let mut wanted: Vec<String> = std::mem::take(&mut *self.discover_wanted.lock()).into_iter().chain(asked).chain(due).collect();
         // Everything, when asked, when an event may have gone unheard, and every `discover_every`.
         let everything = pass == Pass::Whole || wanted.iter().any(|p| p == crate::store::DISCOVER_ALL) || self.swept.lock().is_none_or(|t| t.elapsed() >= self.cfg.discover_every);
         if everything {
@@ -686,23 +747,21 @@ impl Engine {
         if !(self.leader)() {
             self.hand_over();
         }
-        // What only time makes due, and what reads every preview this node may hold: on the
-        // timer, however many passes events and requests wake in between.
+        // What only time makes due on this node: on the timer, however many passes events and
+        // requests wake in between. None of it reads every preview: the leases by their own
+        // rows, the drains by what the runtime runs here, refused egress by the previews of the
+        // projects whose rules list hosts.
         let timer = pass != Pass::Woken;
         if timer {
             self.tend_leases().await;
             self.tend_bypasses().await;
-        }
-        // Which previews a node holds isn't stored, so they're all read: once for both.
-        let held = if timer { self.store.rows(None).ok() } else { None };
-        if let Some(rows) = &held {
-            self.tend_drains(rows).await;
+            self.tend_drains().await;
         }
         self.tend_tells().await;
         self.tend_fixed_notes().await;
         self.tend_routes();
-        if let Some(rows) = held {
-            self.note_refused_egress(rows).await;
+        if timer {
+            self.note_refused_egress().await;
         }
         // Services those converges deployed at a new head, woken so their first visit is warm (a
         // few at a time, off the pass).
@@ -941,11 +1000,16 @@ impl Engine {
     }
 
     /// What the egress proxies of this node's previews refused since they were last asked: said
-    /// in each preview's activity, a host once.
-    async fn note_refused_egress(&self, rows: Vec<Row>) {
+    /// in each preview's activity, a host once. Only the previews of the projects whose rules
+    /// hold any to listed hosts are read ([`Store::egress_watched`]): with none, no preview is.
+    async fn note_refused_egress(&self) {
+        let rows = match self.store.egress_watched() {
+            Ok(rows) => rows,
+            Err(e) => return warn!(error = %e, "previews: reading the previews whose egress is watched"),
+        };
         // Each project's rules read once, however many previews it has.
         let mut rules: HashMap<String, Option<Settings>> = HashMap::new();
-        for r in rows.into_iter().filter(|r| r.desired == Desired::Active) {
+        for r in rows {
             let Some(s) = rules.entry(r.project_id.clone()).or_insert_with(|| self.store.settings(&r.project_id).ok()) else { continue };
             if s.egress_for(r.trusted) != crate::settings::EgressRule::Roll || s.egress_hosts.is_empty() {
                 continue;

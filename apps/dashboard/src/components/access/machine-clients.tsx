@@ -337,7 +337,7 @@ function Made({ made }: { made: MadeMachineClient }) {
           : "Sign a JWT with its private key (iss and sub the client id, aud the token endpoint, a new jti, at most 5 minutes to live), then trade it:"}
       </p>
       <div className="relative">
-        <pre className="overflow-x-auto rounded-lg border border-line bg-bg py-2 pl-3 pr-10 font-mono text-[12px]">{curl}</pre>
+        <pre className="whitespace-pre-wrap [overflow-wrap:anywhere] rounded-lg border border-line bg-bg py-2 pl-3 pr-10 font-mono text-[12px]">{curl}</pre>
         <span className="absolute right-2 top-2">
           <CopyButton id="trade" text={curl} copied={copied} onCopy={copy} />
         </span>

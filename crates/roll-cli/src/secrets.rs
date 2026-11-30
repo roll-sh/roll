@@ -4843,7 +4843,9 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 return print(&v);
             }
             for a in v.as_array().into_iter().flatten() {
-                println!("{:<8} {:<16} {:<20} {:<12} {}", ago(a["at"].as_i64().unwrap_or(0)), s(&a["actor"]), s(&a["action"]), a["environment"].as_str().unwrap_or("-"), s(&a["summary"]));
+                // An admin account's session: its person, with the operator's rights.
+                let actor = if a["as_operator"] == true { format!("{} (as operator)", s(&a["actor"])) } else { s(&a["actor"]) };
+                println!("{:<8} {:<16} {:<20} {:<12} {}", ago(a["at"].as_i64().unwrap_or(0)), actor, s(&a["action"]), a["environment"].as_str().unwrap_or("-"), s(&a["summary"]));
             }
         }
     }
@@ -4895,7 +4897,15 @@ fn parse_time(t: &str) -> anyhow::Result<i64> {
 fn verify_audit_file(project: &str, file: &std::path::Path, jwks: &[std::path::PathBuf], json_out: bool) -> anyhow::Result<()> {
     use roll_secrets_chain::{Keys, Signed, Walk};
     let text = std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
-    let mut rows = text.lines().filter(|l| !l.trim().is_empty()).map(serde_json::from_str::<roll_secrets_chain::AuditEntry>).collect::<Result<Vec<_>, _>>().context("that isn't a JSONL export of the audit log (audit --format jsonl)")?;
+    let mut rows = vec![];
+    for (n, line) in text.lines().enumerate().filter(|(_, l)| !l.trim().is_empty()) {
+        match roll_secrets_chain::AuditEntry::from_export(line) {
+            Ok(r) => rows.push(r),
+            // A newer roll's row: hashing it without the field it doesn't know would call it edited.
+            Err(e @ roll_secrets_chain::ExportError::Newer(_)) => bail!("line {} of {}: {e}", n + 1, file.display()),
+            Err(e) => return Err(anyhow::Error::new(e).context("that isn't a JSONL export of the audit log (audit --format jsonl)")),
+        }
+    }
     rows.sort_by_key(|r| r.seq);
     let docs = jwks
         .iter()

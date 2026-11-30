@@ -61,6 +61,48 @@ pub struct AuditEntry {
     pub digest: Option<String>,
 }
 
+/// Every field an [`AuditEntry`] has, and an [`Approval`]'s: [`AuditEntry::from_export`] refuses a
+/// row with any other.
+const FIELDS: &[&str] = &["id", "seq", "hash", "at", "actor", "as_operator", "action", "environment", "path", "keys", "summary", "ip", "approval", "digest"];
+const APPROVAL_FIELDS: &[&str] = &["id", "by", "until"];
+
+/// Why a line of an export isn't a row this version can check.
+#[derive(Debug)]
+pub enum ExportError {
+    /// Not an audit row's JSON.
+    NotARow(serde_json::Error),
+    /// A field this version doesn't know (`approval.` before an approval's).
+    Newer(String),
+}
+
+impl std::fmt::Display for ExportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ExportError::NotARow(e) => write!(f, "not an audit row: {e}"),
+            ExportError::Newer(field) => write!(f, "it has a field this roll doesn't know (`{field}`): the export is from a newer roll, so verify it with an up-to-date roll"),
+        }
+    }
+}
+
+impl std::error::Error for ExportError {}
+
+impl AuditEntry {
+    /// One line of an export (`audit --format jsonl`), for checking offline. A row with a field this
+    /// version doesn't know is refused, never read without it: a newer canonical form may hash that
+    /// field, and hashing the rest would call an honest row `edited`.
+    pub fn from_export(line: &str) -> Result<AuditEntry, ExportError> {
+        let v: serde_json::Value = serde_json::from_str(line).map_err(ExportError::NotARow)?;
+        let unknown = |o: &serde_json::Map<String, serde_json::Value>, known: &[&str], at: &str| o.keys().find(|k| !known.contains(&k.as_str())).map(|k| format!("{at}{k}"));
+        if let Some(o) = v.as_object() {
+            let approval = o.get("approval").and_then(|a| a.as_object());
+            if let Some(field) = unknown(o, FIELDS, "").or_else(|| approval.and_then(|a| unknown(a, APPROVAL_FIELDS, "approval."))) {
+                return Err(ExportError::Newer(field));
+            }
+        }
+        serde_json::from_value(v).map_err(ExportError::NotARow)
+    }
+}
+
 /// An approval from roll-access's gate (`roll_auth::Approved`), as the audit log records it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Approval {
@@ -633,5 +675,29 @@ mod tests {
         let back: AuditEntry = serde_json::from_value(json).unwrap();
         assert_eq!(link("", "prj_test", &back), link("", "prj_test", &admin));
         assert!(serde_json::to_value(row()).unwrap().get("as_operator").is_none(), "a v1 row's export is as it was");
+    }
+
+    /// An export read offline: every field this version writes is known, and a row with one it
+    /// doesn't know (a newer roll's) is refused, not hashed without it and called `edited`.
+    #[test]
+    fn an_export_row_with_a_field_this_version_doesnt_know_is_refused() {
+        let full = AuditEntry { hash: Some("00".into()), as_operator: true, digest: Some("x.y.z".into()), ..row() };
+        let json = serde_json::to_value(&full).unwrap();
+        let mut keys: Vec<&str> = json.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort();
+        let mut listed = FIELDS.to_vec();
+        listed.sort();
+        assert_eq!(keys, listed, "FIELDS names every field a row has");
+        let mut approval: Vec<&str> = json["approval"].as_object().unwrap().keys().map(String::as_str).collect();
+        approval.sort();
+        assert_eq!(approval, ["by", "id", "until"], "APPROVAL_FIELDS names every field an approval has");
+        let back = AuditEntry::from_export(&json.to_string()).unwrap();
+        assert_eq!(link("", "prj_test", &back), link("", "prj_test", &full));
+        let mut newer = json.clone();
+        newer["on_behalf_of"] = "usr_bob".into();
+        assert!(matches!(AuditEntry::from_export(&newer.to_string()), Err(ExportError::Newer(f)) if f == "on_behalf_of"));
+        let mut newer = json;
+        newer["approval"]["via"] = "slack".into();
+        assert!(matches!(AuditEntry::from_export(&newer.to_string()), Err(ExportError::Newer(f)) if f == "approval.via"));
     }
 }

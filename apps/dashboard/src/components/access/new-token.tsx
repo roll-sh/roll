@@ -73,7 +73,7 @@ export function NewToken() {
     <AccessShell tab="new">
       <div className="space-y-6">
         <div>
-          <h1 className="text-xl font-semibold tracking-[-0.04em]">New token</h1>
+          <h1 className="text-2xl font-semibold tracking-[-0.04em]">New token</h1>
           <p className="mt-1 max-w-2xl text-[13px] text-muted">
             A token can do exactly what you choose here, on the API, from the CLI and over MCP. Give it the least it needs: you can
             always make another.

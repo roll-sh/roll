@@ -115,6 +115,9 @@ pub struct ClusterConfig {
     /// Reaches the roll search clusters this one names as remotes ([`crate::remote::links`]);
     /// `None`: remotes reach only the node itself.
     pub links: Option<std::sync::Arc<dyn crate::remote::links::Links>>,
+    /// Where this cluster's cross-cluster replication grants are kept, as a leader
+    /// ([`crate::xpack::ccr::FollowGrants`]); `None`: it can't be followed.
+    pub follow_grants: Option<std::sync::Arc<dyn crate::xpack::ccr::FollowGrants>>,
     /// Charges browser keys' `_msearch` and `_mget` items to their rate limits
     /// ([`crate::xpack::security::browser::charge_items`]); `None`: not charged.
     pub item_charge: Option<std::sync::Arc<dyn crate::xpack::security::browser::ItemCharge>>,
@@ -193,6 +196,7 @@ impl ClusterConfig {
             sealer: None,
             default_repository: None,
             links: None,
+            follow_grants: None,
             item_charge: None,
             catalog_id: None,
             owner: None,
@@ -908,6 +912,13 @@ impl Cluster {
         self.started.elapsed().as_millis() as u64
     }
 
+    /// Holds every metadata change off until the guard is dropped ([`Cluster::update`] waits
+    /// for it): what is checked against [`Cluster::state`] under it and recorded elsewhere is
+    /// one step against any change. Never call [`Cluster::update`] while holding it.
+    pub async fn hold_changes(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.write.lock().await
+    }
+
     /// Applies a metadata change: on success the new state is persisted, then published.
     pub async fn update<R>(&self, f: impl FnOnce(&mut ClusterState) -> EsResult<R>) -> EsResult<R> {
         let _guard = self.write.lock().await;
@@ -929,6 +940,11 @@ impl Cluster {
             crate::xpack::ilm_run::reconcile(&self.state(), &mut next, crate::time::now_millis());
         }
         crate::api::snapshots::install_default_repository(&mut next.metadata, self.config.default_repository.as_deref());
+        // A deleted follower index takes its follow record with it.
+        crate::xpack::ccr::drop_orphans(&mut next);
+        // A change that ends a follower's grant on this cluster deletes the grant before it is
+        // saved (and so before anyone hears it happened).
+        crate::xpack::ccr::drop_dead_grants(self, &next).await?;
         next.version += 1;
         next.metadata.version += 1;
         next.state_uuid = random_uuid();

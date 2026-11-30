@@ -246,7 +246,7 @@ export function AcceptVisual({ previewId, review, onAccepted }: { previewId: str
             setBusy(false);
           }
         }}
-        className="h-6 rounded-md border border-line-2 px-2 text-[11.5px] text-fg hover:bg-white/[0.05] disabled:opacity-40"
+        className="h-6 rounded-md border border-line-2 px-2 text-[11.5px] text-fg hover:bg-fg/[0.05] disabled:opacity-40"
       >
         {busy ? "Accepting…" : "Accept"}
       </button>

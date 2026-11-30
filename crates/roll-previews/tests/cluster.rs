@@ -63,6 +63,21 @@ async fn a_preview_runs_on_its_leases_holder_and_moves_when_it_dies() {
     assert_eq!(on_a, na.owns(&key), "by the holder of the preview's lease");
     assert_eq!(a.pg.made.load(std::sync::atomic::Ordering::SeqCst), 1, "branched once");
 
+    // Its output goes to the project's log drains from its holder only: a service both nodes'
+    // runtimes say is running (one left behind where the lease was) is followed where the
+    // preview is held, and the other node's pass leaves it alone.
+    for (engine, apps) in [(&a.engine, &a.apps), (&b, &apps_b)] {
+        let drains = Arc::new(FakeDrains::default());
+        drains.wanted.store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = engine.drains.set(drains);
+        apps.running.lock().insert((p.id.clone(), "web".to_string()));
+        engine.pass().await.unwrap();
+    }
+    let (followed_a, followed_b) = (a.apps.drain_since.lock().len(), apps_b.drain_since.lock().len());
+    assert_eq!((followed_a, followed_b), (on_a as usize, on_b as usize), "followed by the holder of the preview's lease only");
+    a.apps.running.lock().clear();
+    apps_b.running.lock().clear();
+
     // A push roll code tells node b of (the repo's owner there), which doesn't discover: it asks
     // node a through the database, and a's next pass follows the push. What the passes above
     // left wanted is discovered first, so only the event is.

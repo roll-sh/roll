@@ -77,7 +77,7 @@ export function OverviewTab({
           },
         ]}
       />
-      <div className="grid gap-4 lg:grid-cols-5">
+      <div className="grid items-start gap-4 lg:grid-cols-5">
         <Endpoints db={db} info={info} />
         <Snippets db={db} />
       </div>

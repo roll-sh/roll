@@ -5028,6 +5028,9 @@ async fn stored_task(e: &Env, u: &str, p: &str, path: &str, body: Value) -> Stri
 
 #[path = "control/cloud_repositories.rs"]
 mod cloud_repositories;
+#[path = "control/grpc.rs"]
+mod grpc;
+use grpc::grpc;
 
 fn gzip(raw: &[u8]) -> Vec<u8> {
     use std::io::Write;
@@ -9033,6 +9036,93 @@ async fn otlp_logs_land_in_otel_data_streams_with_an_otel_key() {
     }
 }
 
+/// OTLP over gRPC on the REST port is the OTLP/HTTP intake by another transport: an `otel` key's
+/// logs (gzip'd, as a Collector sends them), traces and metrics land in OpenTelemetry's data
+/// streams, a point the intake rejects comes back counted in the answer's `partial_success`, and
+/// what the intake refuses is refused with gRPC's status for it, nothing written.
+#[tokio::test]
+async fn otlp_over_grpc_writes_what_otlp_http_writes() {
+    use reqwest::Method;
+    let e = env().await;
+    let c = e.post("/v1/search/clusters", json!({"name": "otelgrpc"})).await;
+    let (u, p) = creds(&c);
+    let id = c["id"].as_str().unwrap().to_string();
+    let mut keys = Vec::new();
+    for access in ["otel", "read"] {
+        let (s, v) = e.call(Method::POST, &format!("/v1/search/clusters/{id}/keys"), Some(json!({"name": access, "access": access}))).await;
+        assert_eq!(s, 200, "{v}");
+        keys.push(v["api_key"].as_str().unwrap().to_string());
+    }
+    let (key, reader) = (format!("ApiKey {}", keys[0]), format!("ApiKey {}", keys[1]));
+    let addr = e.es.trim_start_matches("http://").to_string();
+
+    // Protobuf by hand: a length-delimited field, a fixed 64-bit one, and a call's framing.
+    fn ld(n: u8, b: &[u8]) -> Vec<u8> {
+        assert!(b.len() < 128, "one length byte");
+        [&[n << 3 | 2, b.len() as u8][..], b].concat()
+    }
+    fn fixed(n: u8, v: u64) -> Vec<u8> {
+        [&[n << 3 | 1][..], &v.to_le_bytes()].concat()
+    }
+    fn frame(flag: u8, message: &[u8]) -> Vec<u8> {
+        [&[flag][..], &(message.len() as u32).to_be_bytes(), message].concat()
+    }
+    const LOGS: &str = "/opentelemetry.proto.collector.logs.v1.LogsService/Export";
+    const TRACES: &str = "/opentelemetry.proto.collector.trace.v1.TraceService/Export";
+    const METRICS: &str = "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export";
+
+    // ExportLogsServiceRequest { resource_logs { scope_logs { log_records { time_unix_nano, body { string_value } } } } }
+    let record = [fixed(1, 1_700_000_001_000_000_000), ld(5, &ld(1, b"GET /cart 200"))].concat();
+    let logs = ld(1, &ld(2, &ld(2, &record)));
+    let gz = {
+        use std::io::Write;
+        let mut w = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        w.write_all(&logs).unwrap();
+        w.finish().unwrap()
+    };
+    assert_eq!(grpc(&addr, LOGS, Some(&key), Some("gzip"), frame(1, &gz)).await, (0, String::new(), vec![], false), "an empty ExportLogsServiceResponse");
+
+    // ExportTraceServiceRequest { resource_spans { scope_spans { spans { trace_id, span_id, name, start, end } } } }
+    let span = [ld(1, &[0xab; 16]), ld(2, &[1; 8]), ld(5, b"GET /cart"), fixed(7, 1_700_000_002_000_000_000), fixed(8, 1_700_000_002_250_000_000)].concat();
+    assert_eq!(grpc(&addr, TRACES, Some(&key), None, frame(0, &ld(1, &ld(2, &ld(2, &span))))).await.0, 0);
+
+    // ExportMetricsServiceRequest { resource_metrics { scope_metrics { metrics { name, gauge { data_points {
+    // time_unix_nano, as_double }, data_points { as_double } } } } } }: the point without a time is
+    // rejected and counted, the other written.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64 - 60_000_000_000;
+    let points = [ld(1, &[fixed(3, now), fixed(4, 0.25f64.to_bits())].concat()), ld(1, &fixed(4, 0.5f64.to_bits()))].concat();
+    let metric = [ld(1, b"cpu.utilization"), ld(5, &points)].concat();
+    let (status, _, answer, _) = grpc(&addr, METRICS, Some(&key), None, frame(0, &ld(1, &ld(2, &ld(2, &metric))))).await;
+    // ExportMetricsServiceResponse { partial_success { rejected_data_points: 1, error_message } }
+    assert!(status == 0 && answer[0] == 0x0a && answer[2..5] == [0x08, 1, 0x12], "{status} {answer:?}");
+
+    // Read back as the cluster's own user: what OTLP/HTTP would have written.
+    assert_eq!(e.es(&u, &p, Method::POST, "/logs-*.otel-*,traces-*.otel-*,metrics-*.otel-*/_refresh", None).await.0, 200);
+    let (_, v) = e.es(&u, &p, Method::POST, "/logs-*.otel-*/_search", None).await;
+    assert_eq!((&v["hits"]["total"]["value"], &v["hits"]["hits"][0]["_source"]["body"]["text"]), (&json!(1), &json!("GET /cart 200")), "{v}");
+    assert!(v["hits"]["hits"][0]["_index"].as_str().unwrap().contains("logs-generic.otel-default"), "{v}");
+    let (_, v) = e.es(&u, &p, Method::POST, "/traces-*.otel-*/_search", None).await;
+    assert_eq!((&v["hits"]["hits"][0]["_source"]["name"], &v["hits"]["hits"][0]["_source"]["duration"]), (&json!("GET /cart"), &json!(250000000)), "{v}");
+    let (_, v) = e.es(&u, &p, Method::POST, "/metrics-generic.otel-default/_search", None).await;
+    assert_eq!((&v["hits"]["total"]["value"], &v["hits"]["hits"][0]["_source"]["metrics"]["cpu.utilization"]), (&json!(1), &json!(0.25)), "{v}");
+
+    // Refused as the HTTP intake refuses, in gRPC's codes: no key (UNAUTHENTICATED), a read key
+    // (PERMISSION_DENIED), a message whose prefix says 2 GiB (RESOURCE_EXHAUSTED before any of it
+    // is read or allocated, and without retry details: it would never fit), a prefix longer than
+    // the message (INVALID_ARGUMENT), a compressed flag without `grpc-encoding` (INTERNAL, gRPC's
+    // rule) and a method that isn't OTLP's (UNIMPLEMENTED).
+    let plain = frame(0, &logs);
+    let huge = [&[0, 0x7f, 0xff, 0xff, 0xff][..], &logs].concat();
+    let short = [&[0, 0, 0, 0, logs.len() as u8 + 1][..], &logs].concat();
+    for (method, auth, framed, want) in [(LOGS, None, plain.clone(), 16), (LOGS, Some(&reader), plain.clone(), 7), (LOGS, Some(&key), huge, 8), (LOGS, Some(&key), short, 3), (LOGS, Some(&key), frame(1, &gz), 13), ("/grpc.health.v1.Health/Check", Some(&key), plain, 12)] {
+        let (status, why, answer, details) = grpc(&addr, method, auth.map(String::as_str), None, framed).await;
+        assert!(status == want && !why.is_empty() && answer.is_empty() && !details, "{method}: {status} (want {want}) {why}");
+    }
+    assert_eq!(e.es(&u, &p, Method::POST, "/logs-*.otel-*/_refresh", None).await.0, 200);
+    let (_, v) = e.es(&u, &p, Method::POST, "/logs-*.otel-*/_count", None).await;
+    assert_eq!(v["count"], json!(1), "nothing a refused call carried was written: {v}");
+}
+
 /// Discover's saved searches are the cluster's, in roll's catalogue: kept under a unique name with
 /// who saved them (and who last changed them), listed by name, renamed or given a new view, and
 /// removed; a view that isn't the dashboard's (an unknown key, another flavor's language, a filter
@@ -9250,4 +9340,111 @@ async fn opensearch_flavor_clusters_link_with_the_remotes_own_mappings() {
     // Unlinked: the user is gone on the remote.
     assert_eq!(e.call(Method::DELETE, "/v1/search/clusters/os-near/remotes/r", None).await.0, 204);
     assert_eq!(es_as(&e, &far, Method::GET, &format!("{api}/internalusers/{user}"), None).await.0, 404);
+}
+
+/// Cross-cluster replication between a person's clusters (docs/search/cross-cluster-replication.md,
+/// sections 2 and 5): a follow is decided on the leader, in its own security state, and written
+/// down as a grant; the follower reads only while the grant stands and the link holds. A key
+/// that stops naming the index, a key invalidated, a link whose maker lost the leader and a
+/// link removed each end the follower's reads, and it keeps what it applied. No clock is waited
+/// on: the follow task's poll is an hour, and the test asks the follower to look at its leader.
+#[tokio::test]
+async fn following_is_decided_on_the_leader_and_ends_with_its_grant() {
+    use reqwest::Method;
+    use search_server::persist::FollowConfig;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let e = env_with(|c| {
+        c.follow = FollowConfig { poll: Duration::from_secs(3600), checkpoint: Duration::ZERO, check_ttl: Duration::ZERO, ..FollowConfig::default() };
+        // A follower reads what is in object storage: with acknowledgements that wait for it (a
+        // fleet's setting) the test needn't wait for the WAL's ship interval.
+        c.sync_objects = true;
+    })
+    .await;
+    let holds = Arc::new(AtomicBool::new(true));
+    let h = holds.clone();
+    e.control.set_link_makers(Arc::new(move |maker: &str, _target: &str| maker == "usr_ann" && h.load(Ordering::SeqCst)));
+    let mut made = Vec::new();
+    for name in ["ann-lead", "ann-copy"] {
+        let (s, c) = e.call_as("ann", Method::POST, "/v1/search/clusters", Some(json!({ "name": name }))).await;
+        assert_eq!(s, 200, "{c}");
+        made.push(creds(&c));
+    }
+    let ((lead, lead_pw), (copy, copy_pw)) = (made[0].clone(), made[1].clone());
+    for index in ["logs-a", "logs-b", "logs-c", "private"] {
+        let (s, v) = e.es(&lead, &lead_pw, Method::PUT, &format!("/{index}/_doc/1?refresh=true"), Some(json!({ "m": index }))).await;
+        assert_eq!(s, 201, "{v}");
+    }
+    // Linked with a key that replicates `logs-*` only.
+    let (s, link) = e.call_as("ann", Method::PUT, "/v1/search/clusters/ann-copy/remotes/leader", Some(json!({ "cluster": "ann-lead", "access": { "replication": [{ "names": ["logs-*"] }] } }))).await;
+    assert_eq!(s, 200, "{link}");
+    let key_id = link["key_id"].as_str().unwrap().to_string();
+    let follow = |index: &'static str, leader: &'static str, alias: &'static str| {
+        let (e, copy, copy_pw) = (&e, copy.clone(), copy_pw.clone());
+        async move { e.es(&copy, &copy_pw, Method::PUT, &format!("/{index}/_ccr/follow?wait_for_active_shards=1"), Some(json!({ "remote_cluster": alias, "leader_index": leader }))).await }
+    };
+    let status_of = |index: &'static str| {
+        let (e, copy, copy_pw) = (&e, copy.clone(), copy_pw.clone());
+        async move { e.es(&copy, &copy_pw, Method::GET, &format!("/{index}/_ccr/info"), None).await.1["follower_indices"][0]["status"].as_str().unwrap_or_default().to_string() }
+    };
+    let hits = |index: &'static str| {
+        let (e, copy, copy_pw) = (&e, copy.clone(), copy_pw.clone());
+        async move { e.es(&copy, &copy_pw, Method::GET, &format!("/{index}/_search"), None).await.1["hits"]["total"]["value"].as_i64() }
+    };
+    // The follower looks at its leaders now.
+    let settle = || async {
+        let l = e.control.node.get_loaded("ann-copy").expect("the follower is loaded");
+        let _ = l.data.as_ref().unwrap().follow_settle(&l.cluster, None).await;
+    };
+
+    // What the key doesn't replicate can't be followed: the leader says no.
+    let (s, v) = follow("copy-p", "private", "leader").await;
+    assert_eq!((s, v["error"]["type"].as_str()), (403, Some("security_exception")), "{v}");
+    for (f, l) in [("copy-a", "logs-a"), ("copy-b", "logs-b")] {
+        let (s, v) = follow(f, l, "leader").await;
+        assert_eq!((s, v["index_following_started"].as_bool()), (200, Some(true)), "{v}");
+    }
+    assert_eq!((hits("copy-a").await, hits("copy-b").await), (Some(1), Some(1)));
+    let grants = e.control.follow_grants("ann-lead").await.unwrap();
+    assert_eq!(grants.len(), 2, "{grants:?}");
+    assert!(grants.iter().all(|g| g.key_id == key_id), "the grant names the key that replicates the index: {grants:?}");
+
+    // The key's access changes on the leader and no longer names `logs-a`: that grant is gone
+    // when the change is acknowledged, and the follower stops reading it.
+    let (s, v) = e.es(&lead, &lead_pw, Method::PUT, &format!("/_security/cross_cluster/api_key/{key_id}"), Some(json!({ "access": { "replication": [{ "names": ["logs-b", "logs-c"] }] } }))).await;
+    assert_eq!(s, 200, "{v}");
+    let grants = e.control.follow_grants("ann-lead").await.unwrap();
+    assert_eq!(grants.len(), 1, "{grants:?}");
+    for index in ["logs-a", "logs-b"] {
+        assert_eq!(e.es(&lead, &lead_pw, Method::PUT, &format!("/{index}/_doc/2?refresh=true"), Some(json!({ "m": 2 }))).await.0, 201);
+    }
+    settle().await;
+    assert_eq!((status_of("copy-a").await.as_str(), hits("copy-a").await), ("paused", Some(1)), "cut off: it keeps what it had and reads nothing new");
+    assert_eq!((status_of("copy-b").await.as_str(), hits("copy-b").await), ("active", Some(2)));
+
+    // A link whose maker may no longer administer the leader doesn't hold: no new follow.
+    holds.store(false, Ordering::SeqCst);
+    let (s, v) = follow("copy-c", "logs-c", "leader").await;
+    assert!(s >= 400, "{v}");
+    assert_eq!(e.es(&copy, &copy_pw, Method::GET, "/copy-c", None).await.0, 404, "nothing was made");
+    holds.store(true, Ordering::SeqCst);
+
+    // The key is invalidated on the leader: every grant it carried goes with it.
+    let (s, v) = e.es(&lead, &lead_pw, Method::DELETE, "/_security/api_key", Some(json!({ "ids": [key_id] }))).await;
+    assert_eq!(s, 200, "{v}");
+    assert!(e.control.follow_grants("ann-lead").await.unwrap().is_empty());
+    assert_eq!(e.es(&lead, &lead_pw, Method::PUT, "/logs-b/_doc/3?refresh=true", Some(json!({ "m": 3 }))).await.0, 201);
+    settle().await;
+    assert_eq!((status_of("copy-b").await.as_str(), hits("copy-b").await), ("paused", Some(2)));
+
+    // A second link, then removed: whoever removes a link deletes its grants.
+    let (s, v) = e.call_as("ann", Method::PUT, "/v1/search/clusters/ann-copy/remotes/again", Some(json!({ "cluster": "ann-lead", "access": { "replication": [{ "names": ["logs-c"] }] } }))).await;
+    assert_eq!(s, 200, "{v}");
+    let (s, v) = follow("copy-c", "logs-c", "again").await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(e.control.follow_grants("ann-lead").await.unwrap().len(), 1);
+    assert_eq!(e.call_as("ann", Method::DELETE, "/v1/search/clusters/ann-copy/remotes/again", None).await.0, 204);
+    assert!(e.control.follow_grants("ann-lead").await.unwrap().is_empty());
+    settle().await;
+    assert_eq!((status_of("copy-c").await.as_str(), hits("copy-c").await), ("paused", Some(1)));
+    e.control.shutdown().await.unwrap();
 }
