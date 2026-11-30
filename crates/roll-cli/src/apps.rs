@@ -1350,13 +1350,17 @@ pub enum AppsCmd {
     /// NAME_OR_ID` reads a running Railway project's environment (`--environment`, production
     /// when none is named) through Railway's API, with `RAILWAY_API_TOKEN` (an account's or a
     /// workspace's token) or `RAILWAY_TOKEN` (a project token): its services, volumes,
-    /// databases, domains and the variables' references.
+    /// databases, domains and the variables' references. `--from vercel --project NAME_OR_ID`
+    /// reads a Vercel project with `VERCEL_TOKEN`, and `--from netlify --site NAME_OR_ID` a
+    /// Netlify site with `NETLIFY_AUTH_TOKEN`: the build settings, crons, domains and variables
+    /// from the platform, and vercel.json, netlify.toml, `_redirects` and the functions from the
+    /// checkout it runs in.
     #[command(alias = "import-compose")]
     Import {
         /// The file (default: the one of those here).
         file: Option<PathBuf>,
         /// What it is, when its name doesn't say.
-        #[arg(long, value_parser = ["compose", "render", "fly", "railway", "heroku", "procfile"])]
+        #[arg(long, value_parser = ["compose", "render", "fly", "railway", "heroku", "procfile", "vercel", "netlify"])]
         from: Option<String>,
         #[arg(long)]
         write: bool,
@@ -1368,16 +1372,28 @@ pub enum AppsCmd {
         #[arg(long, value_name = "NAME_OR_ID", conflicts_with_all = ["file", "app", "project"])]
         service: Option<String>,
         /// With `--from render` or `--from railway`: the project whose environment
-        /// (`--environment`) is read, every service of it, by its name or its id.
+        /// (`--environment`) is read, every service of it, by its name or its id. With `--from
+        /// vercel`: the Vercel project, by its name or its id (`prj_…`).
         #[arg(long, value_name = "NAME_OR_ID", conflicts_with_all = ["file", "app"])]
         project: Option<String>,
+        /// With `--from vercel`: the team that owns the project, by its id (`team_…`).
+        #[arg(long, value_name = "ID", requires = "project")]
+        team: Option<String>,
+        /// With `--from netlify`: the running Netlify site to read, by its name or its id.
+        #[arg(long, value_name = "NAME_OR_ID", conflicts_with_all = ["file", "app", "service", "project"])]
+        site: Option<String>,
+        /// With `--from vercel` or `--from netlify`: whose variables `--vars-out` writes
+        /// (`production` when none is named).
+        #[arg(long, value_parser = ["production", "preview", "development"])]
+        target: Option<String>,
         /// With `--project`: the environment to read (`production`). Render needs it said;
         /// Railway reads production without it, or a project token's own environment.
         #[arg(long, value_name = "NAME", requires = "project")]
         environment: Option<String>,
-        /// With `--app`, `--from render` or `--from railway`: write the variables (Heroku's
-        /// config vars; a Render service's own and its env groups'; a Railway service's own and
-        /// the shared ones it references) to this `.env` file, which only you can read (0600),
+        /// With `--app`, `--site`, `--from render`, `--from railway` or `--from vercel`: write the
+        /// variables (Heroku's config vars; a Render service's own and its env groups'; a Railway
+        /// service's own and the shared ones it references; a Vercel project's or a Netlify
+        /// site's for `--target`) to this `.env` file, which only you can read (0600),
         /// for `roll apps vars --from-file`. Several services get a file each, the service's
         /// name before the extension (`old.env`: `old.api.env`). The values are never printed
         /// and never in roll.toml; a database's and the platform's own are left out.
@@ -2572,7 +2588,7 @@ fn write_vars_out(file: &Path, force: bool, header: &str, vars: &[(String, Strin
     Ok(())
 }
 
-/// What `roll apps import` does with running services read from `platform` (Render, Railway):
+/// What `roll apps import` does with running services read from `platform` (Render, Railway, Vercel, Netlify):
 /// the notes, roll.toml written or printed, and each service's variables in a file of its own
 /// (`--vars-out`'s when there's one service), whose header says what was `left_out`. `None` when
 /// it's all been printed; else the JSON to print.
@@ -5649,6 +5665,33 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             }
             json!({ "toml": live.toml, "notes": live.notes, "services": live.services, "vars_file": vars_out, "written": written, "left_out": live.left_out })
         }
+        AppsCmd::Import { from, team, target, .. } if (team.is_some() && from.as_deref() != Some("vercel")) || (target.is_some() && !matches!(from.as_deref(), Some("vercel" | "netlify"))) => {
+            bail!("--team is Vercel's (`--from vercel --project NAME --team ID`), and --target Vercel's and Netlify's (`--from vercel` or `--from netlify`)")
+        }
+        AppsCmd::Import { from, write, project: Some(project), environment, team, target, vars_out, force, .. } if from.as_deref() == Some("vercel") => {
+            anyhow::ensure!(environment.is_none(), "--environment is Render's and Railway's: Vercel's variables are a target's (`--target preview`)");
+            // Before Vercel is asked anything: a file that's there is kept.
+            if let Some(f) = vars_out.as_deref().filter(|f| !force && f.symlink_metadata().is_ok()) {
+                bail!("{} is there already: name another file, or replace it with --force", f.display());
+            }
+            let live = crate::vercel::read(&crate::vercel::Select { project, team, target: target.unwrap_or_else(|| "production".into()) }).await?;
+            match imported_services("Vercel", "Vercel's own", live, vars_out.as_deref(), force, write, json_out)? {
+                Some(v) => v,
+                None => return Ok(()),
+            }
+        }
+        AppsCmd::Import { from, write, site: Some(site), target, vars_out, force, .. } => {
+            anyhow::ensure!(from.as_deref() == Some("netlify"), "--site reads a running Netlify site: say `--from netlify --site {site}`");
+            // Before Netlify is asked anything: a file that's there is kept.
+            if let Some(f) = vars_out.as_deref().filter(|f| !force && f.symlink_metadata().is_ok()) {
+                bail!("{} is there already: name another file, or replace it with --force", f.display());
+            }
+            let live = crate::netlify::read(&crate::netlify::Select { site, target: target.unwrap_or_else(|| "production".into()) }).await?;
+            match imported_services("Netlify", "Netlify's own", live, vars_out.as_deref(), force, write, json_out)? {
+                Some(v) => v,
+                None => return Ok(()),
+            }
+        }
         AppsCmd::Import { from, write, project: Some(project), environment, vars_out, force, .. } if from.as_deref() == Some("railway") => {
             let live = crate::railway::read(&crate::railway::Select { project, environment }).await?;
             match imported_services("Railway", "a link's to set, Railway's own, or a reference roll has nothing for", live, vars_out.as_deref(), force, write, json_out)? {
@@ -5675,7 +5718,10 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             }
         }
         AppsCmd::Import { file, from, write, vars_out, .. } => {
-            anyhow::ensure!(vars_out.is_none(), "--vars-out goes with a running app: `--from heroku --app NAME`, `--from render --service NAME`, or `--from railway --project NAME`");
+            anyhow::ensure!(vars_out.is_none(), "--vars-out goes with a running app: `--from heroku --app NAME`, `--from render --service NAME`, `--from railway --project NAME`, `--from vercel --project NAME`, or `--from netlify --site NAME`");
+            if let Some(k) = from.as_deref().filter(|k| matches!(*k, "vercel" | "netlify")) {
+                bail!("--from {k} reads a running {}, not a file: `--from {k} {}` (its vercel.json or netlify.toml here is read with it)", if k == "vercel" { "project" } else { "site" }, if k == "vercel" { "--project NAME" } else { "--site NAME" });
+            }
             let path = match file {
                 Some(f) => f,
                 None => {
