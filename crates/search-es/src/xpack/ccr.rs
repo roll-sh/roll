@@ -377,10 +377,16 @@ async fn authorize(ctx: &Ctx<'_>, raw: &str) -> EsResult<Reply> {
         return Err(EsError::illegal_argument("the follow request is too large"));
     }
     let asked = crate::json::parse(raw.as_bytes()).ok().flatten().unwrap_or(Value::Null);
-    let (Some(follower), Some(name)) = (asked.get("follower").and_then(Value::as_str), asked.get("index").and_then(Value::as_str)) else {
+    let Some(follower) = asked.get("follower").and_then(Value::as_str) else {
         return Err(EsError::illegal_argument("a follow request names its follower and the leader index"));
     };
     let st = ctx.state();
+    if asked.get("refresh").and_then(Value::as_bool) == Some(true) {
+        return refresh(ctx, follower, asked.get("index_uuid").and_then(Value::as_str).unwrap_or_default()).await;
+    }
+    let Some(name) = asked.get("index").and_then(Value::as_str) else {
+        return Err(EsError::illegal_argument("a follow request names its follower and the leader index"));
+    };
     let Some(idx) = st.metadata.indices.get(name) else {
         // Observed: an alias is refused by name, anything else missing is a 404.
         if st.metadata.indices.values().any(|i| i.aliases.contains_key(name)) {
@@ -417,6 +423,28 @@ async fn authorize(ctx: &Ctx<'_>, raw: &str) -> EsResult<Reply> {
         "index_uuid" => idx.uuid.clone(),
         "history" => history.map(Value::from).unwrap_or(Value::Null),
     })
+}
+
+/// A follower it already granted asks this cluster's tenure to say what it adopted (a tenure
+/// that loaded before it knew it was followed, or whose record a follower can't find): nothing
+/// is granted here, the grant must stand.
+async fn refresh(ctx: &Ctx<'_>, follower: &str, index_uuid: &str) -> EsResult<Reply> {
+    let key_id = match &crate::xpack::security::principal(ctx).kind {
+        crate::xpack::security::AuthKind::ApiKey(a) if a.cross_cluster => a.id.clone(),
+        _ => return Err(EsError::security(403, "not a cross-cluster API key")),
+    };
+    let grants = ctx.cluster.config.follow_grants.as_ref().ok_or_else(no_storage)?;
+    let st = ctx.state();
+    let granted = grants
+        .held(links::local_ref(ctx.cluster))
+        .into_iter()
+        .any(|g| g.follower == follower && g.index_uuid == index_uuid && g.key_id == key_id && grant_holds(&st, &g, ctx.now_ms));
+    if !granted {
+        return Err(EsError::security(403, format!("no cross-cluster replication grant for [{follower}] on this index")));
+    }
+    let storage = ctx.cluster.engine.follow_storage().ok_or_else(no_storage)?;
+    let history = storage.make_followable(ctx.cluster).await?;
+    Reply::ok(obj! { "cluster" => ctx.cluster.name.clone(), "history" => history.map(Value::from).unwrap_or(Value::Null) })
 }
 
 fn no_storage() -> EsError {

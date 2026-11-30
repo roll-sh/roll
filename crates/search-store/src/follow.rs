@@ -241,15 +241,18 @@ pub struct FollowBatch {
     pub files: Vec<(usize, u64, Vec<FollowOp>)>,
     /// Where the cursor stands once every file above is applied (files known skipped included).
     pub after: TailProgress,
-    /// The index in `files` of the first file of an open range, when every closed range before
-    /// it is read to its end: the leader filled its `seq_no` holes at that boundary (after its
-    /// replay, without a WAL record), and so must the follower, before that file.
+    /// Set when this read reaches the end of every closed range: the index in `files` where
+    /// the open range's files start (`files.len()` when there are none). The leader filled its
+    /// `seq_no` holes there (after its replay, without a WAL record), and so must the follower:
+    /// once per commit point it is based on, after the files before the index and before any
+    /// operation of the open range (filling later would take an operation still in flight for
+    /// a hole).
     pub boundary: Option<usize>,
-    /// Every closed range is read to its end and no open range follows in this batch: the
-    /// boundary is after the last file.
-    pub closed_done: bool,
     /// Why the read stopped short of everything the commit point names, if it did.
     pub waiting: Option<String>,
+    /// The commit point's open range belongs to a tenure that isn't the leader's current one:
+    /// nothing past what the follower trusted before was read from it.
+    pub stale_tenure: bool,
 }
 
 /// The most files one tail read takes (the rest comes with the next read).
@@ -357,8 +360,12 @@ impl Store {
     /// `after_seq_no` in the ranges `wal` (a trusted leader commit point's), from where
     /// `progress` stands. `view`: the look the commit point came from, which says whether an
     /// open range's tenure is still the current one; `None` reads closed ranges only (ranges
-    /// already closed for good: a stop being finished, a drain). At most `budget` bytes of
-    /// operations (and one file past it). See the module docs for what waits.
+    /// already closed for good: a stop being finished, a drain). `floor`: what the follower's
+    /// durable cursor says it applied before (a follower's new owner continuing from its commit
+    /// point): files up to it were trusted when they were applied, so they are read again
+    /// whatever tenure the leader is in now. At most `budget` bytes of operations (and one file
+    /// past it). See the module docs for what waits.
+    #[allow(clippy::too_many_arguments)]
     pub async fn read_follow_tail(
         &self,
         view: Option<&LeaderView>,
@@ -366,19 +373,21 @@ impl Store {
         wal: &[WalSource],
         after_seq_no: i64,
         progress: &TailProgress,
+        floor: Option<&TailProgress>,
         budget: usize,
     ) -> anyhow::Result<FollowBatch> {
         let w = self.wal();
         let mut out = FollowBatch { after: TailProgress { cursor: (0..wal.len()).map(|i| progress.cursor.get(i).copied().flatten()).collect() }, ..FollowBatch::default() };
         let listings = crate::wal::Listings::default();
         let mut bytes = 0usize;
+        // Every closed range so far is read to its end.
         let mut closed_done = true;
+        let mut open_seen = false;
         for (i, src) in wal.iter().enumerate() {
             if let Some(why) = &out.waiting {
                 // Ranges are a history in order: nothing of a later one before an earlier one
                 // is finished.
                 tracing::trace!(shard = %shard, why, "follower tail waits");
-                closed_done = false;
                 break;
             }
             let start = progress.next(i, src);
@@ -420,9 +429,21 @@ impl Store {
                     }
                 }
                 None => {
-                    closed_done &= out.waiting.is_none();
+                    if closed_done && !open_seen {
+                        out.boundary = Some(out.files.len());
+                    }
+                    open_seen = true;
                     if view.is_none_or(|v| !v.current(src)) {
+                        // Only what the follower trusted before, when its commit point says so.
+                        let trusted_to = floor.and_then(|f| f.cursor.get(i).copied().flatten());
+                        let mut f = start;
+                        while trusted_to.is_some_and(|t| f <= t) && present(f) && take.len() + out.files.len() < MAX_FILES {
+                            take.push(f);
+                            reach = Some(f);
+                            f += 1;
+                        }
                         out.waiting = Some(format!("the range of node [{}] belongs to an earlier tenure: waiting for the leader's commit point that closes it", src.node));
+                        out.stale_tenure = true;
                     } else {
                         // The run that opened the range ends where the node's next run starts.
                         let end = listed.run_end(src.from).unwrap_or(u64::MAX);
@@ -432,20 +453,18 @@ impl Store {
                             reach = Some(f);
                             f += 1;
                         }
-                        if !take.is_empty() && closed_done && out.boundary.is_none() {
-                            out.boundary = Some(out.files.len());
-                        }
                     }
-                    closed_done = false;
                 }
             }
             if !take.is_empty() {
                 let seqs: BTreeSet<u64> = take.iter().copied().collect();
                 let mut read: BTreeMap<u64, Vec<FollowOp>> = take.iter().map(|f| (*f, Vec::new())).collect();
-                let mut current = 0u64;
-                w.read_range(src, shard, after_seq_no, seqs, &mut |file| current = file, &mut |r| {
+                // (Both callbacks are told the file: an atomic, since they borrow it at once.)
+                let current = std::sync::atomic::AtomicU64::new(0);
+                w.read_range(src, shard, after_seq_no, seqs, &mut |file| current.store(file, std::sync::atomic::Ordering::Relaxed), &mut |r| {
                     bytes += r.payload.len();
-                    read.entry(current).or_default().push(FollowOp { seq_no: r.seq_no, mapping_version: r.mapping_version, payload: r.payload.to_vec() });
+                    let file = current.load(std::sync::atomic::Ordering::Relaxed);
+                    read.entry(file).or_default().push(FollowOp { seq_no: r.seq_no, mapping_version: r.mapping_version, payload: r.payload.to_vec() });
                     Ok(())
                 })
                 .await?;
@@ -460,7 +479,9 @@ impl Store {
                 out.waiting = Some("the read's byte budget".into());
             }
         }
-        out.closed_done = closed_done && out.waiting.is_none();
+        if closed_done && !open_seen && out.waiting.is_none() {
+            out.boundary = Some(out.files.len());
+        }
         Ok(out)
     }
 

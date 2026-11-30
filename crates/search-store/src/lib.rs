@@ -57,7 +57,7 @@ mod reset;
 pub use audit::AuditObject;
 pub use cache::{CacheStats, SegmentData, SegmentFetch, Verifier};
 pub use error::{Fenced, Refused, WalFull};
-pub use follow::{Adoption, FollowBatch, FollowOp, LeaderShard, LeaderView, TailProgress};
+pub use follow::{Adoption, FollowBatch, FollowOp, LeaderShard, LeaderView, TailProgress, close_at_cursor};
 pub use gc::GcStats;
 pub use keys::{LiveGen, SegmentId, SegmentKey, ShardId, ShardVersion, Version};
 pub use reset::{ResetOutcome, ResetTicket};

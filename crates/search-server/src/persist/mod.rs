@@ -89,7 +89,10 @@
 //! timed out) acknowledges only writes the WAL already holds: the rest get
 //! [`PersistError::Lost`] (503), never a 2xx for a write no log holds.
 
+pub mod follow;
 pub mod record;
+
+pub use follow::FollowConfig;
 
 use anyhow::Context;
 use bytes::Bytes;
@@ -285,6 +288,11 @@ pub struct ShardState {
     committing: AtomicBool,
     /// The engine flushed the shard (`_flush`): commit it before the request is answered.
     flush_wanted: AtomicBool,
+    /// A follower index's shard while it follows: its leader's tail ([`follow`]).
+    follow: Mutex<Option<follow::FollowShard>>,
+    /// A follower shard that stopped following and hasn't flushed what it applied yet: its
+    /// commit point still names its leader's (closed) ranges.
+    follow_stopping: AtomicBool,
 }
 
 impl ShardState {
@@ -303,6 +311,8 @@ impl ShardState {
             needs_replay: AtomicBool::new(false),
             committing: AtomicBool::new(false),
             flush_wanted: AtomicBool::new(false),
+            follow: Mutex::new(None),
+            follow_stopping: AtomicBool::new(false),
         }
     }
 
@@ -496,6 +506,13 @@ pub struct ClusterData {
     owner_checks: Mutex<Vec<(u64, OwnerCheck)>>,
     epoch: Instant,
     tasks: Arc<TaskCount>,
+    /// The cluster's follower indices between looks at their leaders ([`follow`]), by uuid.
+    follows: Mutex<HashMap<String, Arc<follow::FollowIndex>>>,
+    follow_cfg: Mutex<FollowConfig>,
+    /// The follow task runs.
+    follow_task: AtomicBool,
+    /// The cluster state version whose follow records were last settled.
+    follows_at: AtomicU64,
     /// Statistics: operations logged, their bytes, full commits, operations replayed at wake.
     pub records: AtomicU64,
     pub record_bytes: AtomicU64,
@@ -600,6 +617,10 @@ impl ClusterData {
             owner_checks: Mutex::new(Vec::new()),
             epoch: Instant::now(),
             tasks,
+            follows: Mutex::new(HashMap::new()),
+            follow_cfg: Mutex::new(FollowConfig::default()),
+            follow_task: AtomicBool::new(false),
+            follows_at: AtomicU64::new(u64::MAX),
             records: AtomicU64::new(0),
             record_bytes: AtomicU64::new(0),
             full_commits: AtomicU64::new(0),
@@ -723,6 +744,13 @@ impl ClusterData {
         stats.replay = t.elapsed();
         stats.records = records;
         stats.failed_records = failed;
+        // Follower indices: a following one reads its leader's tail before the cluster serves
+        // (it doesn't go back in time over a move to this node), and a stop a crash cut short
+        // is finished. A leader that can't be read now is read by the follow task.
+        self.follows_at.store(cluster.state().version, Ordering::SeqCst);
+        if let Err(e) = self.follow_settle(cluster, None).await {
+            tracing::warn!(cluster = self.cluster, error = %e.reason(), "settling follower indices at load failed; the follow task tries again");
+        }
         Ok(stats)
     }
 
@@ -884,7 +912,10 @@ impl ClusterData {
         }
         let mut failed = 0u64;
         let mut records = 0u64;
-        if let Some(mut rec) = c.recovery.take() {
+        // A following shard's WAL is its leader's, read by the follow task: the ordinary replay
+        // would freeze the leader's open range at what exists.
+        let ordinary = self.opened_follower(&mut c, st);
+        if let Some(mut rec) = c.recovery.take().filter(|_| ordinary) {
             let r = {
                 let (failed, records) = (&mut failed, &mut records);
                 let engine = &cluster.engine;
@@ -911,7 +942,8 @@ impl ClusterData {
             c.recovery = Some(rec);
             r.map_err(|e| PersistError::Failed(e.context(format!("replaying the WAL of shard {}", st.id))))?;
         }
-        let filled = se.shard.fill_seq_no_gaps();
+        // (A following shard fills its holes where its leader did: at the tenure boundary.)
+        let filled = if ordinary { se.shard.fill_seq_no_gaps() } else { 0 };
         if records == 0 && filled == 0 && se.shard.has_pending_changes() {
             // A graceful unload's commit with writes nobody had refreshed (refreshes disabled
             // or not due yet): the shard opened with the searcher it had, so the wake is
@@ -999,6 +1031,15 @@ impl ClusterData {
             self.fail("lease expired".into());
             return Err(PersistError::Lost("the cluster's lease expired before the write was acknowledged".into()));
         }
+        // Follower indices follow their records: a close stops one, an open starts it again.
+        let version = cluster.state().version;
+        if self.follows_at.swap(version, Ordering::SeqCst) != version
+            && !search_es::xpack::ccr::followers(&cluster.state()).is_empty()
+            && let Err(e) = self.follow_settle(cluster, None).await
+        {
+            tracing::debug!(cluster = self.cluster, error = %e.reason(), "settling follower indices failed; the follow task tries again");
+        }
+        self.ensure_follow_task(cluster);
         if !closed.is_empty() {
             // Elasticsearch flushes an index as it closes: its commit holds every document.
             self.commit_indices(cluster, &closed).await.map_err(|e| self.classify(e))?;
@@ -1314,7 +1355,13 @@ impl ClusterData {
     /// `unloading` (with the cluster): the last commit of this instance, which also writes when
     /// only the shard's statistics changed, flush and refresh counts included (other commits
     /// leave those to the next one).
-    async fn full_commit_locked(&self, c: &mut Commit, ie: &IndexEngine, n: u32, st: &ShardState, force: bool, unloading: Option<&Cluster>) -> anyhow::Result<()> {
+    ///
+    /// `follow_stop`: the commit of a follower shard that stopped following ([`follow`]). What
+    /// it applied becomes segments of its own, and its commit point stops naming its leader's
+    /// WAL; it isn't attached to this node's WAL (it has written nothing of its own, and
+    /// attaches at its first write like any idle shard).
+    #[allow(clippy::too_many_arguments)]
+    async fn full_commit_locked(&self, c: &mut Commit, ie: &IndexEngine, n: u32, st: &ShardState, force: bool, unloading: Option<&Cluster>, follow_stop: bool) -> anyhow::Result<()> {
         let se = ie.shard(n);
         let logged_before = st.log_bytes.load(Ordering::SeqCst);
         let translog = se.translog_mark();
@@ -1342,10 +1389,12 @@ impl ClusterData {
             se.committed(translog);
             return Ok(());
         }
-        // The manifest names the WAL this node appends to (and pending operations go there).
-        self.attach(c, st).await?;
-        if let Err(e) = self.append_pending(st) {
-            anyhow::bail!("logging the pending operations of shard {}: {}", st.id, e.to_es(&self.cluster).reason());
+        if !follow_stop {
+            // The manifest names the WAL this node appends to (and pending operations go there).
+            self.attach(c, st).await?;
+            if let Err(e) = self.append_pending(st) {
+                anyhow::bail!("logging the pending operations of shard {}: {}", st.id, e.to_es(&self.cluster).reason());
+            }
         }
         let numbers = ie.field_numbers();
         let mut refs = Vec::with_capacity(cut.segments.len());
@@ -1403,7 +1452,20 @@ impl ClusterData {
         let (from, next, age) = se.shard.retention_lease();
         let taken = unix_ms().saturating_sub(age.as_millis() as u64);
         m.user_data.insert(RETENTION_KEY.to_string(), format!("[{from},{next},{taken}]"));
-        let written = self.store.write_manifest(&self.cluster, &st.id, &m).await?;
+        let written = if follow_stop {
+            // Everything of the leader's ranges is in the segments now: let go of them.
+            m.wal.clear();
+            if let Some(f) = m.follow.as_mut() {
+                f.state = search_store::FollowState::Stopped;
+                f.cursor.clear();
+            }
+            let written = self.store.write_follow_manifest(&self.cluster, &st.id, &m).await?;
+            // Open here, replayed, not attached: its first write attaches it.
+            c.recovery = Some(self.store.recovered(&self.cluster, &st.id, written.clone()));
+            written
+        } else {
+            self.store.write_manifest(&self.cluster, &st.id, &m).await?
+        };
         c.uploaded = written.segments.iter().map(|r| (r.id.0, r.clone())).collect();
         c.manifest = Some(written);
         c.numbers_committed = numbers.len();
@@ -1423,7 +1485,15 @@ impl ClusterData {
         if c.deleted || c.detached || self.closed.load(Ordering::SeqCst) || st.needs_replay.load(Ordering::SeqCst) {
             return Ok(());
         }
-        self.full_commit_locked(&mut c, ie, n, st, force, None).await
+        if Self::is_following(st) {
+            // Never the ordinary commit: it would attach the shard and write its own segments.
+            return self.follow_checkpoint(&mut c, st).await;
+        }
+        if st.follow_stopping.load(Ordering::SeqCst) {
+            // Its stop finishes with its own commit ([`follow`]), which the follow task runs.
+            return Ok(());
+        }
+        self.full_commit_locked(&mut c, ie, n, st, force, None, false).await
     }
 
     fn spawn_full_commit(self: &Arc<Self>, cluster: &Arc<Cluster>, ie: Arc<IndexEngine>, n: u32, st: Arc<ShardState>) {
@@ -1644,10 +1714,16 @@ impl ClusterData {
         if c.deleted || c.detached {
             return Ok(());
         }
-        if let Some(ie) = ie
+        if Self::is_following(st) {
+            // An unload writes the cursor and nothing else: the next owner continues from it.
+            self.follow_checkpoint(&mut c, st).await?;
+        } else if st.follow_stopping.load(Ordering::SeqCst) {
+            // A stop that isn't finished: its commit point names exactly what to replay, and
+            // the next load finishes it.
+        } else if let Some(ie) = ie
             && !st.needs_replay.load(Ordering::SeqCst)
         {
-            self.full_commit_locked(&mut c, ie, st.id.shard, st, false, Some(cluster)).await?;
+            self.full_commit_locked(&mut c, ie, st.id.shard, st, false, Some(cluster), false).await?;
         }
         c.detached = true;
         let w = st.wal.write().take();
@@ -1763,6 +1839,10 @@ impl ShardStorage for ClusterData {
     fn snapshots(&self) -> Option<Arc<dyn SnapshotStorage>> {
         self.me.upgrade().map(|d| d as Arc<dyn SnapshotStorage>)
     }
+
+    fn follower(&self) -> Option<Arc<dyn search_es::xpack::ccr::FollowStorage>> {
+        self.me.upgrade().map(|d| d as Arc<dyn search_es::xpack::ccr::FollowStorage>)
+    }
 }
 
 // ---------------------------------------------------------------- snapshot contents
@@ -1803,8 +1883,12 @@ impl ClusterData {
             if self.closed.load(Ordering::SeqCst) || c.detached {
                 return Err(Unloaded.into());
             }
-            if !c.deleted && !st.needs_replay.load(Ordering::SeqCst) {
-                self.full_commit_locked(&mut c, ie, n, &st, false, None).await?;
+            if Self::is_following(&st) {
+                // A snapshot of a following shard is its leader's commit point: the cursor is
+                // written, nothing is flushed.
+                self.follow_checkpoint(&mut c, &st).await?;
+            } else if !c.deleted && !st.needs_replay.load(Ordering::SeqCst) && !st.follow_stopping.load(Ordering::SeqCst) {
+                self.full_commit_locked(&mut c, ie, n, &st, false, None, false).await?;
             }
             return Ok(c.manifest.clone());
         }

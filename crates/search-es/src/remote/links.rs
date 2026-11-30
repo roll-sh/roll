@@ -366,6 +366,20 @@ fn encode_query(s: &str) -> String {
     out
 }
 
+/// A request roll itself sends remote `alias` (no client behind it: a follower index asking its
+/// leader's owner to say what it adopted). It carries every remote index privilege, so what it
+/// may do is exactly what the link's key may: the key is the ceiling, as for a superuser's
+/// request.
+pub fn system_request(cluster: &crate::cluster::Cluster, method: &str, uri: &str) -> EsRequest {
+    let mut req = EsRequest::new(method, uri);
+    let roles = obj! { "roll" => obj! { "cluster" => crate::arr!["monitor_enrich", "monitor_stats"], "indices" => Value::Arr(vec![
+        obj! { "names" => crate::arr!["*"], "privileges" => crate::arr!["all"], "allow_restricted_indices" => false },
+    ]) } };
+    let access = obj! { "cluster" => cluster.name.clone(), "who" => "roll (cross-cluster replication)", "owner" => Value::Null, "roles" => Value::Arr(vec![roles]) };
+    req.headers.push((REMOTE_ACCESS_HEADER.into(), access.to_json()));
+    req
+}
+
 /// The client's query string without `drop`'s parameters (`?…`, or empty).
 pub fn query_string(ctx: &Ctx, drop: &[&str], add: &[(&str, &str)]) -> String {
     let mut parts: Vec<String> = ctx.query_pairs().iter().filter(|(k, _)| !drop.contains(&k.as_str())).map(|(k, v)| format!("{}={}", encode_query(k), encode_query(v))).collect();
