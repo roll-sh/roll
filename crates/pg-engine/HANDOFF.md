@@ -24800,6 +24800,70 @@ entries: their values are made from the key, so `run_rows` reads and copies each
 any of this round's code sees them. A fill that hands the probe the entry's key columns in
 place (`run_ios_ahead` reads nothing else) would leave the 85% it turns away uncopied.
 
+## Analytic CPU, round 21: a dense bitmap's scan walks a block's entries to its wanted keys (agent 352)
+
+BENCH "Analytic CPU, round 21" has the tables. Round 20's "Left" item 1 (q05: a dense bitmap that wants every sixth
+row of orders gained nothing, its rows pushed for the reader to drop at ~235 instructions each).
+
+**What changed** (`storage/sst.rs`, `storage/mod.rs`, `storage/batch.rs`, `exec/parscan.rs`; cand/a352-5).
+
+- `sst::Block::run_wanted`: from a row `Scan::position` handed out, the block's entries are walked to the next
+  wanted key and on through the block's other wanted keys. Each entry's key is made in a fixed buffer from the bytes
+  it shares with the one before (as `run_rows_to` makes them) and compared with the next wanted key; older versions
+  of a key are passed by their shared bytes alone; nothing is pushed but a wanted key's newest version at or before the
+  snapshot, and `decided` / `decided_ts` are left as `position` would leave them. Past the wanted key the keys'
+  reader is asked for the next one (`WantKeys::next`).
+- A wanted key a restart interval or more ahead is gone to from the restart before it (`Block::restart_for`: its key
+  is below the wanted one and stored whole), the entries between unread.
+- Past the block: when the last wanted key was its last row taken, the reader says which key comes next
+  (`WantKeys::after`); the rest of the block is passed unread when that key is in the next block, else the source
+  seeks by the file's index as round 20 did. The block the scan's range ends in goes a row at a time (round 20's way).
+- The walk stops for the merge (`position`) at an entry it doesn't read: a derived value, a key too long for its
+  buffer, a wanted key whose newest version is past the snapshot with an older version next, a key the reader can't
+  place. Any other shape of scan is `fill_batch`'s, as in round 20.
+- Round 20's seek at each row where the keys lie close, its stretches of every row read for the reader to drop, and
+  the seeks' measured reach (`KeyedState`, `WantKeys::reach` / `learn`, `KeySet::reach`) are gone.
+
+**Why the restart jump.** The walk alone (n11) took q05 -3.5% and q06 -7.4%, but q04 +4.5%, q15 +13.6%, q10 +1.1%:
+in their sparse sets (one wanted row in 25-28) walking each entry cost more than round 20's seek. With the jump every
+keyed query gains.
+
+**Measured** (plain dist, `tools/dist.sh`; **b11** = origin's `4764eb3cb` (round 20 landed), **n12** = this change
+(`5c30422e5`, the code of the candidate); TPC-H SF1 over the wire, 327's `tbench` (a warm-up pass, then each query in
+its own window), lane C at 5.4-7.0 foreign cores: user instructions; base three passes, new two; hashes equal in all):
+
+- q06 3.3024 -> 2.9043 G (**-12.1%**), q15 1.1776 -> 1.1214 G (-4.8%), q05 2.1384 -> 2.0709 G (**-3.2%**), q04
+  1.1093 -> 1.0806 G (-2.6%), q10 4.9190 -> 4.8913 G (-0.6%).
+- The 22: 75.580 -> 75.019 G (**-0.74%**); the other 17 queries -0.14% to +0.22%.
+- Range reads and point select (`l0probe.sh`, lane B at 6.7 foreign cores, one pair b11 -> n12, a path that doesn't
+  call the keyed fill): 100-row +0.11 / +0.01 / +0.08%, 1,000-row -0.05 / -2.28 / +0.03%, point select -0.74 / +0.05
+  / +0.03% (none newer / 30 in an L0 file / the memtable too). The -2.28% is the base's cell: 2,161,025 against
+  2,111,840 here and 2,111,040-2,111,904 in every earlier run of that cell; not a gain of this change.
+
+**Agent 357's `EntryWalk`** (`storage/walk.rs`, cand/a357-2: a last-level range walk for index key ranges, read on
+`2afb74e7c`): no overlap. It reads small ranges of an index's entries for lookups and `scan::probe_keys`; this reads a
+table's rows for a dense bitmap's `KeyedFill`. They meet only in sequence (a probe's keys read by `EntryWalk` may
+make the key set this walk wants); neither calls the other. Agent 358's work on reads over a database not freshly
+compacted (`storage/rels.rs` on `wip/a358`, no HANDOFF section yet) would widen where this applies: the walk runs only
+when one source alone has rows of the range, and an L0 file whose key span covers the range (another table's) makes
+it a second source today.
+
+**Checks.** `storage::tests::keyed_fills_hand_out_the_wanted_rows` now asserts that over the table alone at most the
+wanted rows and those of the blocks the ranges end in come (`<= wanted + 200`), with a dense set (every fifth key)
+added; `runs_take_newer_versions_in_their_loop`, `updated_rows_read_once_across_sources` and `parallel_scan` (14)
+pass. `tools/quick-check.sh` with `QC_CHECKED=1` and `QC_TESTS="parallel_scan crash_bulk
+storage_linked_gc crash_ctids big_tables heap_order_scan pk_clustered stored_filters disk_full"` on `da11e3084` (on
+`4764eb3cb`): 29 test binaries, clippy 16 warnings, none new in a changed file, tests 456 passed in 25 binaries, crash
+seeds 1-3 x 2 rounds, `power_cut_at_every_point` and `power_cut_after_a_full_disk_at_every_point`, checked 456 passed
+(verify-checked), regress 51,148 / 51,150 (0 newly differing), isolation 1,647 / 1,648, pg_dump 14,609 passed. `tools/crash-binary.py` seeds 1-3 and `--power drop` seed 1 against n12: ok.
+
+**Not done.** The shipped build's pair (PGO, 347's rule): to follow, as for round 20.
+
+**Left.** (1) Bitmaps over a table with newer versions in L0 or the memtable still read every row (`fill_batch`):
+`run_wanted` with `Sides` putting the newer versions in, as `run_patched` does. (2) The probe-keyed lineitem scan of
+q10 (354's `keyed_fits` path, its own reader of runs `in_run`) could use the same walk with the probe's key set as
+`WantKeys`.
+
 ## Analytic CPU, round 20: a dense bitmap's scan goes on to the next wanted key (agent 352)
 
 BENCH "Analytic CPU, round 20" has the tables. Agent 354's item 4 ("Analytic CPU, round 19": `KeyedFill` walks
