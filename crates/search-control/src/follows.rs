@@ -150,6 +150,6 @@ impl Control {
     /// The grants cluster `id` gave its followers (for tests and the operator).
     pub async fn follow_grants(&self, id: &str) -> crate::control::Result<Vec<FollowGrantRow>> {
         let c = self.get(id).await?;
-        Ok(self.store.follow_grants_of(&c.id).await.map_err(ControlError::Internal)?)
+        self.store.follow_grants_of(&c.id).await.map_err(ControlError::Internal)
     }
 }
