@@ -3244,7 +3244,7 @@ async fn the_audit_log_names_who_did_what_through_roll() {
     assert_eq!(s, 200, "{page}");
     let all = page["entries"].as_array().unwrap().clone();
     let did = |action: &str, outcome: &str| {
-        let found = all.iter().find(|x| x["event"] == "roll_control" && x["entry"]["event.action"] == action && x["entry"]["event.outcome"] == outcome);
+        let found = all.iter().find(|x| x["event"] == "roll_control" && x["actor"] == "usr_ana" && x["entry"]["event.action"] == action && x["entry"]["event.outcome"] == outcome);
         found.unwrap_or_else(|| panic!("no {outcome} {action} in {all:?}")).clone()
     };
     // Each thing she did, as hers, from her address, by its route's pattern.

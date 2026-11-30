@@ -317,7 +317,12 @@ async fn audited(c: &Control, d: &SearchCluster, req: Request, next: Next) -> Re
     }
     let status = resp.status().as_u16();
     let outcome = if status < 400 { Outcome::Success } else { Outcome::Failure };
-    // Where its entries are kept now: a delete moved them with its storage, a restore back.
+    // Where its entries are kept now: a delete moved them with its storage, a restore back (a
+    // key revoked on a deleted cluster finds them there too).
+    if !matches!(action, Some("cluster.delete" | "cluster.restore" | "cluster.key.delete" | "cluster.browser_key.revoke")) {
+        crate::audit::record(c, &via, Kept::Live(d), finished(outcome, status)).await;
+        return resp;
+    }
     match c.get(&d.id).await {
         Ok(live) => crate::audit::record(c, &via, Kept::Live(&live), finished(outcome, status)).await,
         Err(_) => match c.get_deleted(&d.id).await {
@@ -566,7 +571,9 @@ async fn create(State(c): State<AppState>, caller: Caller, method: Method, heade
             let forwarded = bytes::Bytes::from(serde_json::to_vec(&forwarded).map_err(|e| ControlError::Internal(e.into()))?);
             let mut headers = headers;
             headers.remove(axum::http::header::CONTENT_LENGTH);
-            if let Some(resp) = forward(&c, &parent.name, method, "/v1/search/clusters", &headers, forwarded).await {
+            // The parent's owner hears who asks from where, as a call about one cluster does.
+            let via = Arc::new(crate::audit::Via::of(&ext, false));
+            if let Some(resp) = crate::audit::scope(via, forward(&c, &parent.name, method, "/v1/search/clusters", &headers, forwarded)).await {
                 return Ok(resp);
             }
             let d = c.branch(&parent, &r.name, r.at, r.opts, caller.user(), caller.caps(&c)).await?;

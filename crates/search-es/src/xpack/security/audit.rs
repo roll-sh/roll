@@ -429,7 +429,7 @@ impl Request {
         let entry = Entry { origin: &self.snap.origin, request: Some(self), at_ms: crate::time::now_millis() };
         let mut v = build(event, &entry);
         if let (Some(actor), Value::Obj(m)) = (&self.actor, &mut v) {
-            ran_for(m, d, actor);
+            ran_for(m, d, actor, self.address.as_deref());
         }
         self.log.0.record(&self.snap.origin.cluster_name, Record { at_ms: entry.at_ms, event, entry: v.to_json(), actor: self.actor.clone() });
     }
@@ -603,15 +603,22 @@ fn record_failed_login(log: &AuditLog, snap: &Snapshot, req: &EsRequest, user: O
 }
 
 /// Names who roll's control plane made a request for, in an entry of the cluster's own: the
-/// user the authenticated one ran for. A request that already ran as another user of the
-/// cluster keeps Elasticsearch's own `user.run_by.*` (the entry's [`Record::actor`] still says
-/// who).
-fn ran_for(m: &mut Map, dialect: Dialect, actor: &str) {
+/// user the authenticated one ran for, and the address they reached roll at (Elasticsearch's
+/// entries of a security change name no origin of their own). A request that already ran as
+/// another user of the cluster keeps Elasticsearch's own `user.run_by.*` (the entry's
+/// [`Record::actor`] still says who).
+fn ran_for(m: &mut Map, dialect: Dialect, actor: &str, address: Option<&str>) {
     match dialect {
         Dialect::Elasticsearch => {
             if !m.contains_key("user.run_by.name") {
                 m.insert("user.run_by.name".into(), actor.into());
                 m.insert("user.run_by.realm".into(), ROLL_REALM.into());
+            }
+            if let Some(a) = address
+                && !m.contains_key("origin.address")
+            {
+                m.insert("origin.type".into(), "rest".into());
+                m.insert("origin.address".into(), a.into());
             }
         }
         Dialect::OpenSearch => {
