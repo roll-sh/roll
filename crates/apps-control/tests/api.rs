@@ -3632,6 +3632,125 @@ async fn a_previews_snapshot_goes_to_roll_previews_with_the_bypass() {
     assert_eq!(send("home&head=0dd", Some(bypass), png()).await.0, StatusCode::CONFLICT, "a picture of an older head: roll previews' head check");
 }
 
+/// A private preview's services on roll apps reach each other as on roll's own runtime (roll
+/// previews' #1451 and #1502): the preview's key, its own pages' preflights, a visitor handed on
+/// from one service's host to the other's, and a visitor's cookie refused on a request another
+/// site's page made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_private_previews_services_reach_each_other() {
+    let w = world().await;
+    let sha = |v: &str| { use sha2::Digest; sha2::Sha256::digest(v.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>() };
+    let (token, key) = ("visitor-token-0123456789abc", "rpk_0123456789abcdef0123");
+    let as_operator = |path: String, body: Value, person: bool| {
+        let mut r = Request::builder().method("PUT").uri(path).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
+        if person {
+            r.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, session: "ses_1".into() });
+        } else {
+            r.extensions_mut().insert(roll_auth::Operator);
+        }
+        let api = w.api.clone();
+        async move {
+            let resp = api.oneshot(r).await.unwrap();
+            let st = resp.status();
+            (st, serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
+        }
+    };
+    let mut svcs = Vec::new();
+    for name in ["web", "api"] {
+        let (svc, _) = image_service(&w, name, json!({"port": 80})).await;
+        let id = svc["id"].as_str().unwrap().to_string();
+        let pv = format!("/v1/apps/services/{id}/environments/pv-1");
+        let (st, e) = as_operator(pv.clone(), json!({"ephemeral": true, "access": {"token": token, "key_sha256": sha(key)}}), false).await;
+        assert_eq!(st, StatusCode::OK, "{e}");
+        assert!(!e.to_string().contains(&sha(key)), "never its hash");
+        let (_, d) = call(&w.api, "POST", &format!("{pv}/deploys"), Some(json!({}))).await;
+        settled(&w, &id, "pv-1", d["id"].as_str().unwrap()).await;
+        svcs.push((id, e["url"].as_str().unwrap().to_string()));
+    }
+    let [(web, web_o), (api, api_o)] = <[(String, String); 2]>::try_from(svcs).unwrap();
+    // The key is roll previews' to set, on its pv- environments only.
+    let key_on = |id: &str, env: &str| (format!("/v1/apps/services/{id}/environments/{env}"), json!({"access": {"token": token, "key_sha256": sha("another")}}));
+    let (path, body) = key_on(&api, "pv-1");
+    assert_eq!(as_operator(path, body, true).await.0, StatusCode::FORBIDDEN, "a person's");
+    let (path, body) = key_on(&api, "production");
+    assert_eq!(as_operator(path, body, false).await.0, StatusCode::BAD_REQUEST, "not a preview's");
+    let (web_h, api_h) = (host(&json!(web_o)), host(&json!(api_o)));
+    let ask = |method: &str, at: &str, path: &str, headers: &[(&str, &str)]| {
+        let mut r = Request::builder().method(method).uri(path).header("host", at);
+        for (k, v) in headers {
+            r = r.header(*k, *v);
+        }
+        let (public, req) = (w.public.clone(), r.body(Body::empty()).unwrap());
+        async move {
+            let resp = public.oneshot(req).await.unwrap();
+            let (st, hd) = (resp.status(), resp.headers().clone());
+            let b = resp.into_body().collect().await.unwrap().to_bytes();
+            (st, hd, serde_json::from_slice::<Value>(&b).unwrap_or(Value::Null))
+        }
+    };
+    // 1. One service calling the other with the preview's key: in, no cookie, no redirect.
+    let (st, _, body) = ask("GET", &api_h, "/me", &[("x-roll-preview-key", key)]).await;
+    assert_eq!((st, body["path"].as_str()), (StatusCode::OK, Some("/me")), "{body}");
+    assert_eq!(ask("GET", &api_h, "/me", &[("x-roll-preview-key", "rpk_not-the-key")]).await.0, StatusCode::UNAUTHORIZED);
+    // 2. A preflight from the preview's own page: roll's 204, never the app's; another site's
+    // falls to the gate.
+    let preflight = |origin: &str| ask("OPTIONS", &api_h, "/cart", &[("origin", origin), ("access-control-request-method", "POST"), ("access-control-request-headers", "content-type")]);
+    let (st, hd, body) = preflight(&web_o).await;
+    assert_eq!((st, &hd["access-control-allow-origin"], &hd["access-control-allow-credentials"], &hd["access-control-allow-headers"]), (StatusCode::NO_CONTENT, &web_o.parse::<axum::http::HeaderValue>().unwrap(), &"true".parse::<axum::http::HeaderValue>().unwrap(), &"content-type".parse::<axum::http::HeaderValue>().unwrap()));
+    assert_eq!(body, Value::Null, "the app never answered");
+    let (st, hd, _) = preflight("http://evil.example").await;
+    assert!(st == StatusCode::UNAUTHORIZED && !hd.contains_key("access-control-allow-origin"), "{st} {hd:?}");
+    // 3. A visitor let in at web is handed on to api and back, once: the token in each hop's URL
+    // only, nothing of the URL told to the next host.
+    let cookie = format!("roll_access_pv-1={token}");
+    let navigate = |cookie: &str| ask("GET", &web_h, "/cart?x=1", &[("cookie", cookie), ("sec-fetch-dest", "document"), ("accept", "text/html")]);
+    let (st, hd, _) = navigate(&cookie).await;
+    let q = |v: &str| percent_encoding::utf8_percent_encode(v, percent_encoding::NON_ALPHANUMERIC).to_string();
+    assert_eq!((st, hd["location"].to_str().unwrap()), (StatusCode::FOUND, format!("{api_o}/__roll/pass?roll_access={}&from={}&to=%2Fcart%3Fx%3D1", q(token), q(&web)).as_str()));
+    assert_eq!(hd["referrer-policy"], "no-referrer");
+    let mark = hd["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
+    assert!(mark.starts_with("roll_pass_pv-1="), "{mark}");
+    let pass = hd["location"].to_str().unwrap().trim_start_matches(&api_o).to_string();
+    let (st, hd, _) = ask("GET", &api_h, &pass, &[]).await;
+    assert_eq!((st, hd["location"].to_str().unwrap(), &hd["referrer-policy"]), (StatusCode::FOUND, format!("{web_o}/cart?x=1").as_str(), &"no-referrer".parse::<axum::http::HeaderValue>().unwrap()));
+    let set: Vec<&str> = hd.get_all("set-cookie").iter().map(|v| v.to_str().unwrap()).collect();
+    assert!(set.iter().any(|c| c.starts_with(&format!("{cookie};"))) && set.iter().any(|c| c.starts_with("roll_pass_pv-1=")), "{set:?}");
+    let (st, _, body) = navigate(&format!("{cookie}; {mark}")).await;
+    assert_eq!((st, body["cookie"].as_str()), (StatusCode::OK, Some("")), "once, and the app sees none of roll's cookies: {body}");
+    let (st, hd, _) = ask("GET", &api_h, &format!("/__roll/pass?roll_access=wrong-token-0123456789&from={}&to=%2F", q(&web)), &[]).await;
+    assert!(st == StatusCode::FOUND && hd.get("set-cookie").is_none() && hd["location"] == format!("{web_o}/").as_str(), "a grant that doesn't hold sets nothing: {hd:?}");
+    let (st, hd, _) = ask("GET", &api_h, &format!("/__roll/pass?roll_access={token}&from=svc_elsewhere&to=%2F"), &[]).await;
+    assert!(st == StatusCode::UNAUTHORIZED && hd.get("set-cookie").is_none(), "only from one of the preview's hosts");
+    // A link followed again by someone already in: its token off the URL the app sees.
+    let (_, _, body) = ask("GET", &api_h, "/cart?roll_share=x&y=1", &[("cookie", &cookie)]).await;
+    assert_eq!(body["query"], "y=1", "{body}");
+    // 4. A cookie's request another site's page made (its Origin): 403, never the app's; the
+    // preview's own page's goes on, and one without the cookie reads why.
+    let (st, hd, _) = ask("POST", &api_h, "/cart", &[("cookie", &cookie), ("origin", "http://shop-pv-2.apps.localhost:7080")]).await;
+    assert!(st == StatusCode::FORBIDDEN && !hd.contains_key("access-control-allow-origin"), "{st}");
+    assert_eq!(ask("POST", &api_h, "/cart", &[("cookie", &cookie), ("origin", &web_o)]).await.0, StatusCode::OK);
+    let (st, hd, _) = ask("GET", &api_h, "/me", &[("origin", &web_o), ("sec-fetch-dest", "empty")]).await;
+    assert_eq!((st, hd.get("access-control-allow-origin").and_then(|v| v.to_str().ok())), (StatusCode::UNAUTHORIZED, Some(web_o.as_str())));
+    // 5. No Origin (a `<script src>`): another host's page by its Referer, or a script naming no
+    // page, is refused; the preview's own page's script, and an image naming none, go on.
+    let subresource = |dest: &str, referer: Option<&str>| {
+        let mut h = vec![("cookie", cookie.as_str()), ("sec-fetch-site", "same-site"), ("sec-fetch-mode", "no-cors"), ("sec-fetch-dest", dest)];
+        h.extend(referer.map(|r| ("referer", r)));
+        let asked = ask("GET", &api_h, "/app.js", &h);
+        async move { asked.await.0 }
+    };
+    assert_eq!(subresource("script", Some("http://shop-pv-2.apps.localhost:7080/")).await, StatusCode::FORBIDDEN);
+    assert_eq!(subresource("image", Some("http://shop-pv-2.apps.localhost:7080/")).await, StatusCode::FORBIDDEN, "whatever it asks for");
+    assert_eq!(subresource("script", None).await, StatusCode::FORBIDDEN);
+    assert_eq!(subresource("script", Some(&format!("{web_o}/cart"))).await, StatusCode::OK);
+    assert_eq!(subresource("image", None).await, StatusCode::OK);
+    // A fork's preview (as roll previews says) registers no service worker.
+    let (st, _) = as_operator(format!("/v1/apps/services/{api}/environments/pv-1"), json!({"access": {"token": token, "untrusted": true}}), false).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ask("GET", &api_h, "/sw.js", &[("cookie", &cookie), ("service-worker", "script")]).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(ask("GET", &api_h, "/me", &[("x-roll-preview-key", key)]).await.0, StatusCode::OK, "the key it had stays");
+}
+
 /// A hostname another environment holds is taken by whoever proves its DNS (Vercel's "linked to
 /// another team"): a TXT record of the claimant's own at its challenge name, then one write moves
 /// it, and the holder is told. Where every tenant's CNAME points at one target (Cloudflare for

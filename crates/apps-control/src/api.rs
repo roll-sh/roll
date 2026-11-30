@@ -996,6 +996,12 @@ async fn put_env(State(apps): S, Path((id, env)): Path<(String, String)>, ext: E
     if put.get("closed_by").is_some() && !operator {
         return Err(Error::Forbidden("closed_by is the operator's to set (roll previews names its rules' maker)".into()));
     }
+    // A preview's key and its trust are roll previews' (it holds the key, and knows whose code it
+    // runs): anyone else's would open the preview to whoever holds a key of their own choosing,
+    // or let a fork's code register a service worker.
+    if put.get("access").is_some_and(|a| a.get("key_sha256").is_some() || a.get("untrusted").is_some()) && !operator {
+        return Err(Error::Forbidden("access.key_sha256 and access.untrusted are the operator's to set (roll previews sets them on its pv- environments)".into()));
+    }
     // A `pv-<id>` environment is roll previews' preview `pv_<id>` (its share links, notes and
     // snapshots find it by that name): only roll previews (the operator, in process) makes one,
     // so no tenant can name an environment after another's preview. A token's or a person's

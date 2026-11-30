@@ -595,7 +595,7 @@ pub(crate) const HORIZON: &str = include_str!("../assets/horizon.svg");
 
 /// What a visitor sees when roll answers instead of the app: the mark, a title and a line, dark
 /// or light as their system is. A 503 (waking, restarting, busy) looks again by itself.
-fn page(status: StatusCode, title: &str, text: &str) -> Response {
+pub(crate) fn page(status: StatusCode, title: &str, text: &str) -> Response {
     page_retrying(status, title, text, 5)
 }
 
@@ -895,16 +895,45 @@ pub(crate) fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// A private environment's gate ([`gate_access`]). On a preview's (`pv-`), a request from one of
+/// its own pages that it turns away gets a 401 that page may read, saying how to come in
+/// ([`crate::preview_gate::turned_away`]).
+async fn check_access(apps: &Arc<Apps>, service: &str, env: &str, req: &mut Request) -> Option<Response> {
+    let r = gate_access(apps, service, env, req).await?;
+    if r.status() == StatusCode::UNAUTHORIZED
+        && env.starts_with("pv-")
+        && let Some(readable) = crate::preview_gate::turned_away(apps, service, env, req.uri(), req.headers()).await
+    {
+        return Some(readable);
+    }
+    Some(r)
+}
+
 /// A private environment's gate (previews): `?roll_access=<token>` sets the host-only cookie
 /// `roll_access_<env>` and redirects to the same URL without the token; a request with a
 /// matching cookie goes on, the cookie taken out so the app never sees the token; anything else
 /// is a 401. `None` lets the request through.
-async fn check_access(apps: &Arc<Apps>, service: &str, env: &str, req: &mut Request) -> Option<Response> {
+/// A preview's (`pv-`) also takes its key, answers its own pages' preflights, hands a visitor on
+/// to its other hosts, and refuses a cookie's request another site's page made
+/// ([`crate::preview_gate`]).
+async fn gate_access(apps: &Arc<Apps>, service: &str, env: &str, req: &mut Request) -> Option<Response> {
     let access = match apps.access(service, env).await {
         Ok(Some(a)) => a,
         Ok(None) => return None,
         Err(_) => return Some(page(StatusCode::SERVICE_UNAVAILABLE, "Unavailable", "This environment's access couldn't be checked. Try again in a few seconds.")),
     };
+    let preview = env.starts_with("pv-");
+    if preview {
+        // A fork's code registers no service worker, whatever else the request carries.
+        let fork = access.untrusted || apps.gate(&apps.live(service, env)).await.map_or(true, |g| g.fork_csp.is_some());
+        if let Some(r) = crate::preview_gate::no_worker(fork, req) {
+            return Some(r);
+        }
+        // A preflight from one of the preview's own pages: roll's own 204, never the app's.
+        if let Some(r) = crate::preview_gate::preflight(apps, service, env, req.method(), req.headers()).await {
+            return Some(r);
+        }
+    }
     // A CORS preflight to a path `access.preflight` names: to the app (it carries no credentials;
     // the request it clears still meets the gate).
     if req.method() == axum::http::Method::OPTIONS
@@ -933,6 +962,12 @@ async fn check_access(apps: &Arc<Apps>, service: &str, env: &str, req: &mut Requ
     {
         return None;
     }
+    // One of a preview's services calling another (a page rendered on the server asking its
+    // API): roll previews' key (`ROLL_PREVIEW_KEY`) in `x-roll-preview-key`, no cookie, no
+    // redirect, the header never reaching the app (`x-roll-*` is stripped).
+    if preview && crate::preview_gate::keyed(access.key_hash.as_deref(), req) {
+        return None;
+    }
     // A preview's webhook URL (roll previews' `roll_hook`: Stripe's, GitHub's, which can't send a
     // header): its exact path with its token, any method, no cookie, no redirect, the token taken
     // out of the query before the app sees it. Anything else falls to the gate as it would.
@@ -947,6 +982,10 @@ async fn check_access(apps: &Arc<Apps>, service: &str, env: &str, req: &mut Requ
     // A roll previews share link (someone outside the team, until it ends) on a preview's
     // environment: asked of previews at every request, so a revoked one stops at once. Its cookie
     // never reaches the app, and its guest is no visitor session (`…/visitors` is people's).
+    // A visitor's access handed on from another of the preview's hosts.
+    if preview && req.uri().path() == crate::preview_gate::PASS_PATH {
+        return Some(crate::preview_gate::pass(apps, service, env, &access, req.uri(), req.headers()).await);
+    }
     if env.starts_with("pv-")
         && let Some(shares) = apps.preview_shares()
     {
@@ -955,6 +994,9 @@ async fn check_access(apps: &Arc<Apps>, service: &str, env: &str, req: &mut Requ
             && let Some(s) = shares.live(service, env, &t, false).await
         {
             take_cookie(req, &host_only(apps, format!("roll_access_{env}")));
+            if let Some(r) = crate::preview_gate::admitted(apps, service, env, req, Some(crate::preview_gate::Came::Share(t.clone()))).await {
+                return Some(r);
+            }
             req.extensions_mut().insert(ShareGuest { token: t, notes: s.notes });
             return None;
         }
@@ -995,6 +1037,9 @@ async fn check_access(apps: &Arc<Apps>, service: &str, env: &str, req: &mut Requ
             // In: the environment's shared token (a link they also came in by) stays roll's. The
             // app is told who (`x-roll-visitor`, set after every client's `x-roll-*` is gone).
             take_cookie(req, &host_only(apps, format!("roll_access_{env}")));
+            if preview && let Some(r) = crate::preview_gate::admitted(apps, service, env, req, Some(crate::preview_gate::Came::Session(t.clone()))).await {
+                return Some(r);
+            }
             // And a token it can check (`visitor_token`), for the name the visitor asked (no port,
             // no trailing dot).
             let raw = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
@@ -1025,6 +1070,9 @@ async fn check_access(apps: &Arc<Apps>, service: &str, env: &str, req: &mut Requ
             && apps.password_session_ok(service, env, &ph, &v).await
         {
             take_cookie(req, &host_only(apps, format!("roll_access_{env}")));
+            if preview {
+                return crate::preview_gate::admitted(apps, service, env, req, None).await;
+            }
             return None;
         }
         if req.uri().path() == crate::password::PATH && req.method() == axum::http::Method::POST {
@@ -1060,17 +1108,18 @@ async fn check_access(apps: &Arc<Apps>, service: &str, env: &str, req: &mut Requ
         });
     }
     // Every Cookie header, minus ours; ours must match.
-    let mut ok = false;
+    let mut ok = None;
     let mut kept = Vec::new();
     for v in req.headers().get_all(header::COOKIE).iter().filter_map(|v| v.to_str().ok()) {
         for c in v.split(';').map(str::trim).filter(|c| !c.is_empty()) {
             match c.strip_prefix(&format!("{name}=")) {
-                Some(t) => ok |= same(&token_hash(t), &hash),
+                Some(t) if same(&token_hash(t), &hash) => ok = Some(t.to_string()),
+                Some(_) => {}
                 None => kept.push(c.to_string()),
             }
         }
     }
-    if !ok {
+    let Some(token) = ok else {
         // No token, and no session: the password, or signing in, is the other way in.
         if password {
             let (to, page_load) = turned_away(req);
@@ -1083,12 +1132,15 @@ async fn check_access(apps: &Arc<Apps>, service: &str, env: &str, req: &mut Requ
             (None, true) => sign_in(apps, service, env, req),
             (None, false) => denied(apps, service, env).await,
         });
-    }
+    };
     req.headers_mut().remove(header::COOKIE);
     if !kept.is_empty()
         && let Ok(v) = HeaderValue::from_str(&kept.join("; "))
     {
         req.headers_mut().insert(header::COOKIE, v);
+    }
+    if preview {
+        return crate::preview_gate::admitted(apps, service, env, req, Some(crate::preview_gate::Came::Link(token))).await;
     }
     None
 }
@@ -1676,7 +1728,7 @@ fn take_bucket(req: &mut Request) -> Option<u8> {
 }
 
 /// One of roll's cookies, taken out of the cookies the app sees.
-fn take_cookie(req: &mut Request, name: &str) -> Option<String> {
+pub(crate) fn take_cookie(req: &mut Request, name: &str) -> Option<String> {
     let mut found = None;
     let mut kept = Vec::new();
     let mut ours = false;
@@ -1982,7 +2034,7 @@ async fn proxy_inner(apps: Arc<Apps>, service: &str, env: &str, deployment: Opti
     if !rewritten && !ours && let Some(turned_away) = check_access(&apps, service, env, &mut req).await {
         // The access link's own redirect is a way in, not a refusal.
         return match turned_away.status() {
-            StatusCode::UNAUTHORIZED => by("private", turned_away),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => by("private", turned_away),
             // The access couldn't be read (the store): roll's own answer, counted as one.
             StatusCode::SERVICE_UNAVAILABLE => by("unavailable", turned_away),
             _ => turned_away,

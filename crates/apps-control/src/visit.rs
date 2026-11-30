@@ -19,7 +19,7 @@ pub const PATH: &str = "/__roll/visit";
 /// Where a visitor signs out of the environment (Cloudflare Access's `/cdn-cgi/access/logout`).
 pub const LOGOUT: &str = "/__roll/logout";
 /// How long a ticket is good for, and a session.
-const TICKET_MS: i64 = 60_000;
+pub(crate) const TICKET_MS: i64 = 60_000;
 pub const SESSION_S: i64 = 12 * 3600;
 /// Sessions remembered on a node before the cache starts again.
 const CACHE_MAX: usize = 10_000;
@@ -370,7 +370,7 @@ impl Apps {
 
     /// The scheme, host and port the environment's names answer on here (`https://shop.example`,
     /// or `http://x.apps.localhost:7080` in development).
-    fn origin(&self, host: &str) -> String {
+    pub(crate) fn origin(&self, host: &str) -> String {
         let port = self.cfg.url_port.filter(|p| !((self.cfg.scheme == "http" && *p == 80) || (self.cfg.scheme == "https" && *p == 443)));
         match port {
             Some(p) => format!("{}://{host}:{p}", self.cfg.scheme),
