@@ -192,7 +192,7 @@ fn append(c: &Conn<'_>, mac: &Keyring, project: &str, entries: &[New], start: Op
     let start = start.unwrap_or(was_start);
     // Each row hashed onto the one before it.
     let mut hash = prev;
-    type Linked<'a> = (AuditEntry, String, String, Option<String>, Option<&'static str>, Option<String>, &'a Option<String>, &'a Option<String>);
+    type Linked<'a> = (AuditEntry, String, String, Option<String>, Option<&'static str>, Option<String>, &'a Option<String>);
     let linked: Vec<Linked<'_>> = entries
         .iter()
         .zip(first..)
@@ -626,7 +626,7 @@ pub(crate) fn write_digest(c: &Conn<'_>, mac: &Keyring, project: &str, now: i64,
         digest: Some(sign(&d)?),
         ..AuditEntry::default()
     };
-    let own = append(c, mac, project, &[(e, None, None, None)], Some(start))?;
+    let own = append(c, mac, project, &[(e, None, None)], Some(start))?;
     c.execute("UPDATE audit_heads SET digest_seq = ?, digest_at = ? WHERE project_id = ?", params![own, now, project])?;
     Ok(true)
 }
