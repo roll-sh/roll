@@ -1035,13 +1035,21 @@ Deleting a folder deletes what is under it, as one change.
 - **Comment**: at most 1,000 characters. **Tags**: at most 16, each 1–32 characters of
   `[a-z0-9-]`.
 - **Type**: `shared` (everyone with access reads it) or `personal`. A personal value is an override
-  that belongs to one person (their `usr_…`): when they read the environment from their session,
-  their personal value replaces the shared one. No other caller ever sees a personal value: not
-  another admin's session (every admin's session acts as the operator account, but each one's
-  personal values are that person's own), not the deployment's operator token, a token, a workload
-  identity's login, a sync, a deploy or anything roll resolves. Only a signed-in person owns one:
-  a set with `type: "personal"` from anything else is a 400, and so is reading a personal
-  history. Personal values written before this as the operator account (`owner` `operator`: every
+  that belongs to one person (their `usr_…`): when they read the environment as themselves,
+  their personal value replaces the shared one. "As themselves" is their session, or a client
+  they signed in (an `rlo_…` connection: the CLI after `roll login`, an MCP client they
+  connected), so `roll run`, `roll secrets export` and a reveal on their laptop read what the
+  dashboard shows them, and `roll secrets set KEY=v --personal` sets one. No other caller ever
+  sees a personal value: not another admin's session (every admin's session acts as the operator
+  account, but each one's personal values are that person's own), not the deployment's operator
+  token, a made token (`rlt_…`, whoever made it: those go to CI and services, and a deploy would
+  otherwise run on its maker's overrides), a workload identity's login, a sync, a deploy or
+  anything roll resolves. Only a person owns one: a set with `type: "personal"` from anything else
+  is a 400 that says to sign in (`roll login`, or the dashboard), and so is reading a personal
+  history; `GET /v1/secrets/whoami` answers `personal: true` for a caller who can, which is what
+  the dashboard offers its personal toggle by. A connection is looked up on every request, so a
+  revoked one reads and writes nothing, and what it set stays its person's. Nobody else sees a
+  personal value's changes either ("Changes and versions"). Personal values written before this as the operator account (`owner` `operator`: every
   admin's session and the operator's token shared them) can't be told apart by person, so nobody
   reads them any more and no rollback or old change request writes one again; health lists each
   (`operator_made`), whoever it was sets it again from their own session, and the operator's
@@ -1070,6 +1078,12 @@ new version of its secret, and a delete makes a tombstone version, so history is
 - **History** of an environment is its changes, newest first. A change's detail lists each key with
   what happened (`added`, `changed`, `deleted`, `comment`, `tags`, `link`), its old and new
   fingerprints, and never a value. Values of old versions can be revealed one at a time.
+  A personal value's change is its owner's alone, as the value is: for everyone else the detail
+  leaves that key out (its name and fingerprints too) and `keys` doesn't count it, and a change
+  that touched nothing else isn't in their list and is a 404. It is no event either (no
+  `secret.changed` or `secret.deleted`, so no webhook or channel hears of it; a change that also
+  wrote shared keys names only those). The audit log still has the write, by key name and actor,
+  never saying whose value it was.
 - **Point-in-time rollback.** `POST …/rollback {"to": seq}` or `{"at": ms}` computes the
   environment's state at that point from its versions and writes one new change that brings the
   environment back to it: it sets keys that changed, restores keys that were deleted and deletes
@@ -3666,6 +3680,7 @@ roll secrets allow-use apps.dns KEY… [--off]                   # a sensitive k
 roll secrets import  .env [--overwrite]                         # one change (.env or JSON)
 roll secrets edit                                               # the folder in $EDITOR, one change
 roll secrets set     KEY --generate 48                          # a random value made locally
+roll secrets set     KEY=VALUE --personal                       # your own override, read wherever you're signed in as yourself (roll login); not with a ROLL_TOKEN
 roll secrets health                                            # every finding, every environment, worst first
 roll secrets bind    KEY --host api.stripe.com… [--header 'Authorization: Bearer {}' | --query NAME] [--untrusted]   # for placeholders; unbind KEY takes it off
 roll secrets setup   [-p P -e ENV --path /] | --approve | --show | --clear   # this directory's project (alone: approve roll.toml's, or pick)
@@ -6294,7 +6309,8 @@ secrets' second checks ask the same grant (`GrantGrants`). A project they aren't
 the workspace does (sharing a folder with a project they can't see is refused the same way as with
 one that doesn't exist). Search, findings and `health --all` keep only what they may read. The
 audit log names the person by user id (`usr_…`), and their personal overrides are theirs (an
-admin's too: by their `usr_…`, never the operator account's). The
+admin's too: by their `usr_…`, never the operator account's), read and set from their session
+or a client they signed in (`rlo_…`), never through a token they made (`rlt_…`). The
 deployment key's state (`GET /v1/secrets/health`) is the operator's.
 
 | | viewer | developer | admin and owner |
@@ -7202,7 +7218,8 @@ folder (`folders: {"/app": ["DB_URL"], "/db": ["X"]}`, names only): a reader of 
 folders sees it, trimmed to the folders it may read and their keys (`keys`, `deleted`, `versions`,
 `folders`), so it never learns a key's name in a folder it can't read. Live and dynamic
 links store no value, so a resource's own credential changing is no `secret.changed` (a live link's
-`rotate` is `rotation.succeeded`). Keys have no trash: a deleted key's versions stay in its history
+`rotate` is `rotation.succeeded`). A personal value's write is no event either: nothing anyone
+else reads moved, and a change that also wrote shared keys names only those. Keys have no trash: a deleted key's versions stay in its history
 (its value until retention or a purge), and a rollback brings it back. Role changes in a project are
 roll-workspace's records, not secrets' audit rows: they're the workspace's own feed
 (docs/workspace.md, "Events"; roll MCP's `workspace.event`).
@@ -7458,11 +7475,11 @@ isn't in the workspace is 404.
 | `DELETE /environments/{env}/reach/cut-off?path=` | | 204: the folder's freeze lifted (a project admin's; 404 when it isn't frozen) |
 | `GET /environments/{env}/digest?path=&since=&wait=` | | `{digest}` (read: changes when the values would; a rule limited to some keys gets the digest of those keys alone, which no other key's write moves; a live link counts its value's keyed fingerprint as the product answers, read at most every 10 s, and at once when roll rotates it or the product's own password, reset or restore route changes it). With `since` (a digest the caller has) and `wait` (seconds, at most 25), a long poll: it answers as soon as the digest differs, else with the same one when `wait` runs out (at most 32 held per principal and 4096 per node; past that it answers at once); `roll run --watch`, `roll secrets render --watch` and the TS, Go and Python watches use it (and roll apps' redeploys in process, through `SecretSource::wait_digest`: one held poll per environment), so a change to the project's own values reaches them in a second or two (a live link's product-side change, or another project's shared folder, within about 10 s) |
 | `POST /environments/{env}/resolve` | `{path?, consumer, seal_to?, untrusted?, dynamic?, codes?, placeholders?, placeholder_minutes?, maker?}` | `Values` or `{sealed, context, problems, leases, dynamic, linked, followed, placeholders}` (`placeholders: true`: each key bound to hosts is an `rlph_…` placeholder in `values`, named in `placeholders`, for 1 to 43,200 minutes (default 1,440); refused for a workload identity's login; `maker`: who made the consumer, who must reveal here; not a sensitive key's for a reader that couldn't read it unless its binding has `untrusted`; not a key holding a reference, which is left out as a problem; `dynamic: false`: a consumer that can't renew leases, such as a preview's service, gets no dynamic credential; those keys are left out, named in `dynamic`; a key linked to a resource the ephemeral environment branched is left out and named in `followed`, in the clear beside a sealed box: names only) |
-| `GET /environments/{env}/changes?before=&limit=` | | `Change[]` newest first |
+| `GET /environments/{env}/changes?before=&limit=` | | `Change[]` newest first (without the changes that only wrote another person's personal values; `keys` never counts those) |
 | `POST /environments/{env}/changes` | `Batch` | 201 `Applied` |
 | `POST /environments/{env}/diff` | `{dotenv} \| {json}, path?` | `{added, changed, same, missing, references, linked}`: a local copy against the folder by fingerprint, names only (`reveal`, audited) |
 | `POST /environments/{env}/import` | `{dotenv \| json, path?, overwrite?, replace?, message?, request?, if_seq?}` (`json`'s array items may say `sensitive: true`: the key gets the tag) | 201 `Applied & {skipped}` or `{request, skipped}` |
-| `GET /environments/{env}/changes/{seq}?state=` | | `ChangeDetail` |
+| `GET /environments/{env}/changes/{seq}?state=` | | `ChangeDetail` (a personal value's item only for its owner; 404 for a change that only wrote another person's) |
 | `POST /environments/{env}/rollback` | `{to?: seq, at?: ms, message?, bypass?}` | 201 `Applied` |
 | `GET /compare?from=&to=&path=` | | `Compare` |
 | `POST /environments/{env}/promote?from=` | `{path?, keys?, message?}` | 201 `Applied` |
@@ -7633,7 +7650,7 @@ isn't in the workspace is 404.
 | `POST /transit/{name}/hmac` | `{input}` or `{items: […]}` | `{hmac}` or `{items}` (`write`; HMAC-SHA256) |
 | `POST /transit/{name}/hmac/verify` | `{input, hmac}` or `{items: […]}` | `{valid}` or `{items}` (`write`: it answers guesses) |
 | `GET /transit/{name}/public` | | `TransitPublicKey[]`: `{version, public_key (base64), pem, jwk}` for every version (`read`) |
-| `GET /v1/secrets/whoami` | | `{principal, project?, scopes?}` |
+| `GET /v1/secrets/whoami` | | `{principal, project?, scopes?, personal}` (`personal`: the caller can own personal values, "Secrets") |
 | `GET /v1/secrets/search?key=` | | `Place[]`: every project, environment and folder holding `key` (`PREFIX*` for a prefix) that the caller may read; never values |
 | `GET /v1/secrets/deleted` | | `DeletedProject[]`: `{project, name, environment?, deleted_at, deleted_by, purge_at}` for each deleted project, and each deleted environment (`environment`) of a project that isn't, in its recovery window that the caller may recover, soonest purged first |
 | `POST /recover` | | `{project, name, recovered_at, rotated, rotation_failed: string[]}`: a deleted project back, with its workspace project and canvas (`admin`, or the person whose project it was; audited as `project.recover`) |
