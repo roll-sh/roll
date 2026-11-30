@@ -703,7 +703,7 @@ impl Workspace {
                     params![owner, kind.as_str(), r#ref, id, x, y, added_at],
                 )?;
             }
-            Ok(Resource { kind, r#ref: r#ref.to_string(), x, y, added_at })
+            Ok::<_, Error>(Resource { kind, r#ref: r#ref.to_string(), x, y, added_at })
         })?;
         if let Some(from) = was {
             self.canvas_changed(id);
