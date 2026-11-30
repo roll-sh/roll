@@ -3,9 +3,31 @@ using System.Net.Http.Headers;
 namespace Roll.Secrets;
 
 /// <summary>Where a workload's OIDC token comes from when nothing else says.</summary>
-internal static class Oidc
+public static class Oidc
 {
-    public static async Task<string> TokenAsync(HttpClient http, string api, Func<string, string?> env, CancellationToken ct)
+    /// <summary>
+    /// The workload's OIDC token as a client made from the environment finds it (the Go, Python and
+    /// TypeScript clients too): <c>ROLL_OIDC_TOKEN</c>, the file <c>ROLL_OIDC_TOKEN_FILE</c> names
+    /// (read now: a projected token is replaced on disk), or GitHub Actions' token for the audience
+    /// <c>ROLL_OIDC_AUDIENCE</c> (by default <paramref name="api"/>, the API's own URL: a token
+    /// minted for one roll server isn't good at another). A token source for
+    /// <see cref="RollSecretsClient.LoginWithIdentityAsync"/>:
+    /// <c>ct =&gt; Oidc.TokenFromEnvAsync(api, ct: ct)</c>.
+    /// </summary>
+    /// <exception cref="RollSecretsException">There's no token, or GitHub Actions gave none.</exception>
+    public static async Task<string> TokenFromEnvAsync(string api, HttpClient? http = null, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(api);
+        static string? Env(string k) => Environment.GetEnvironmentVariable(k) is { } v && !string.IsNullOrWhiteSpace(v) ? v.Trim() : null;
+        if (http is not null)
+        {
+            return await TokenAsync(http, api, Env, ct).ConfigureAwait(false);
+        }
+        using var own = new HttpClient { Timeout = System.Threading.Timeout.InfiniteTimeSpan };
+        return await TokenAsync(own, api, Env, ct).ConfigureAwait(false);
+    }
+
+    internal static async Task<string> TokenAsync(HttpClient http, string api, Func<string, string?> env, CancellationToken ct)
     {
         if (env("ROLL_OIDC_TOKEN") is { } token)
         {
@@ -16,7 +38,7 @@ internal static class Oidc
             try
             {
                 // Read again for each login: Kubernetes replaces a projected token on disk.
-                return await File.ReadAllTextAsync(file, ct).ConfigureAwait(false);
+                return (await File.ReadAllTextAsync(file, ct).ConfigureAwait(false)).Trim();
             }
             catch (IOException)
             {
@@ -34,7 +56,7 @@ internal static class Oidc
             throw new RollSecretsException(400, "config", "ROLL_IDENTITY is set but there's no OIDC token: set ROLL_OIDC_TOKEN or ROLL_OIDC_TOKEN_FILE, or run in GitHub Actions with `permissions: id-token: write`");
         }
         // The server's own URL by default: a token minted for one roll server isn't good at another.
-        var audience = env("ROLL_OIDC_AUDIENCE") ?? api;
+        var audience = env("ROLL_OIDC_AUDIENCE") ?? api.TrimEnd('/');
         using var req = new HttpRequestMessage(HttpMethod.Get, url + (url.Contains('?') ? "&" : "?") + "audience=" + Uri.EscapeDataString(audience));
         req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearer);
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);

@@ -194,6 +194,15 @@ roll secrets set DATABASE_URL='postgres://app:${PASSWORD}@${staging.DB_HOST}/sho
 
 See ["References"](../secrets.md#references).
 
+To use a value of your own in place of the shared one, add `--personal`. Only you read it, and only
+as yourself: after `roll login`, or in the dashboard. A token (`rlt_…`), the operator's token and a
+workload's login can't set one, so on the server from step 0 it's refused. See
+["Secrets"](../secrets.md#secrets).
+
+```sh
+roll secrets set LOG_LEVEL=trace --personal
+```
+
 Coming from another secrets manager? [Moving from another manager](moving-from.md) imports from
 its API.
 
@@ -203,6 +212,11 @@ Don't paste the credentials of a roll resource. Link the key to the resource ins
 follows it when the password rotates or a new key is issued. In the dashboard, open the
 environment and choose **Link a resource**: a Postgres branch's URL, a Redis URL, a bucket's own
 access key, a stream's API key or a search API key. See ["Links"](../secrets.md#links).
+
+A Postgres branch's URL logs in as the branch's own role, never the project's superuser. Migrations
+run as it, but `CREATE EXTENSION` works only for extensions Postgres marks trusted (`pgcrypto`,
+`pg_trgm`…). Create any other extension with the project's own connection string or the
+dashboard's SQL editor.
 
 ## 6. Run a command with its values
 
@@ -239,7 +253,8 @@ Require an approval for every write to production:
 roll secrets envs protect production --approvals 1
 ```
 
-Writes to production then become change requests that someone else approves. See ["Protected
+Writes to production then become change requests that someone else approves. A write of only your
+own personal values isn't one: it applies at once, since nobody else reads them. See ["Protected
 environments and approvals"](../secrets.md#protected-environments-and-approvals).
 
 ## 8. Give CI and services their values
