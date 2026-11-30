@@ -822,18 +822,32 @@ store.
 
 **How a follow runs.** The follow call asks the leader's owner over the link (roll's own call:
 `GET _cluster/state` with `x-roll-ccr-authorize`, honoured only on a link's request). The leader
-checks the key's `replication` access to the index, gives itself a history id if it has none,
-writes its tenure's adoption record, freezes the ranges its shards replayed, and records the
-grant. The follower then creates its index from the leader's trusted state and reads its leader:
-every look is check the grant, look, read, confirm, apply.
+checks that the key's `replication` access and the follower cluster's user (its
+`remote_indices`, sent with the request) both carry replication of the index, gives itself a
+history id if it has none, writes its tenure's adoption record, freezes the ranges its shards
+replayed, and records the grant while no change of its own state can run. The follower then
+creates its index from the leader's trusted state and reads its leader: every look is check
+the grant, look, read, list the states again, confirm, apply.
 
 **Differences from the text above, decided while building.**
-- **A rebase always replays.** The follower opens its index again on the new commit point and
-  replays that commit point's ranges from their start. Keeping the buffer when the cursor lies
-  inside a range the new commit point names (section 2, "The invariant") is an optimization
-  left for later: the result is the same.
-- **Followers poll every second** (`FollowConfig::poll`), with a handful of listings per look.
-  The notification of slice 1b replaces that.
+- **A rebase keeps what the follower served.** The follower's commit point on the new base
+  carries its cursor onto the new base's ranges (the same node and tenure; a frozen copy of the
+  range it was reading qualifies). The index is built again on the new base's segments beside
+  the one that serves, brought to that cursor from the ranges, and only then put in its place:
+  searches never go back, and a stop at any moment closes at what was served. The buffer itself
+  isn't kept (section 2, "The invariant"): the operations between the new base and the cursor
+  are read again from the store.
+- **Followers poll.** A follower index looks at its leader every second
+  (`--search-follow-poll-ms`) while its looks find something, and half as often after each look
+  that finds nothing or fails, down to every 30 s (`--search-follow-idle-poll`). So an idle
+  follower's first new operation is up to 30 s late, and the ones after it a second. A look is
+  four listings (the markers twice, the states twice), one listing of the index's commit
+  points, one of the leader node's WAL, and a read of the adoption record: about 6 requests
+  per look, 720 an hour for an idle follower index. A cluster may have 64 follower indices
+  (`--search-follow-max-indices`), four of them looked at at once. The notification of slice
+  1b replaces polling.
+- **An operation the follower can't apply is held, never skipped.** It and everything after it
+  wait for a newer mapping, or come with the leader's segments at its next commit point.
 - **A stopping follower's ranges don't lapse.** The one-hour hold applies to a commit point
   that still follows (open ranges). A follower that stopped names its ranges closed at its
   cursor, a fixed set of files, and what it applied lives only there until its flush: the
@@ -844,17 +858,26 @@ every look is check the grant, look, read, confirm, apply.
 - **A closed range with a gap** waits only when it can't know better: a range its writer closed
   after shipping everything is marked so (`WalSource.shipped`), and a file missing from it is
   final.
-- **The follower-side user's `remote_indices` privileges** don't limit a follow yet: the key's
-  `replication` access decides. The secured reference runs settle what Elasticsearch does there.
+- **A deleted leader cluster doesn't drain.** The drain needs the look that finds the leader
+  gone to say which tenure was its last, and a deleted cluster's markers are gone with it. The
+  follower then keeps what it applied and trusted; the RPO is its lag at the delete (a poll
+  when it was reading, up to the idle poll when it wasn't), and the kept copy is promotion's
+  (slice 5). A deleted leader *index* drains: its cluster's markers are there. If the leader
+  also changed owner since the follower's last look, the follower closes at its cursor (the
+  range it was reading isn't the last tenure's).
+- **The follower cluster's user needs `cross_cluster_replication` on the leader index** in its
+  `remote_indices`, as Elastic's API key model documents it; the leader checks it with the
+  key's access and answers 403 for a name they don't carry, whether or not an index has it.
+  What Elasticsearch answers there wasn't observed (the secured runs).
 
 **Section 9's points.**
 
 | Point | Slice 1a |
 |---|---|
-| `held_at` on progress, on every generation | Settled. `held_at` moves when the cursor or the base does (never on a rewrite alone), the collector tests it on every retained generation, and the marks snapshot carries it (format 2). It's a field of its own: `written_ms` moves on every rewrite. The follower never counts on its hold: every look checks the leader's newest commit point before it reads a file, so a missing file is a rebase when the leader moved, and can't be missing when it didn't. Clock skew only moves the release. Test: `garbage_collection_keeps_what_a_follower_names_and_lets_go_of_a_stale_hold`. |
+| `held_at` on progress, on every generation | Settled. `held_at` moves when the cursor or the base does (never on a rewrite alone), the collector tests it on every retained generation, and the marks snapshot carries it (format 2). It's a field of its own: `written_ms` moves on every rewrite. The follower never counts on its hold: every look checks the leader's newest commit point before it reads a file, so a missing file is a rebase when the leader moved, and can't be missing when it didn't. Clock skew only moves the release. Test: `garbage_collection_keeps_what_a_follower_names_and_lets_go_of_a_stale_hold`. A rebase that wrote its commit point and couldn't open it opens the same one again and writes nothing, so a stuck follower's hold lapses too; a stop that nobody finished for over an hour is counted by the collector (`follow_stops_pending`). Tests also: `a_rebase_that_cant_open_writes_its_commit_point_once`, the collector's window case. |
 | Grants fail closed | Settled. A leader's state change deletes the grants it ends before it is saved (`drop_dead_grants` in `Cluster::update`: every change, whatever made it, so there's no list of paths to forget one from), every load evaluates them again (`reevaluate_grants`), the follower checks its grant first in every look (bootstraps and rebases included) and pauses when it is gone or expired, and removing a link deletes its grants. Test: `following_is_decided_on_the_leader_and_ends_with_its_grant` (a key that stops naming the index, a key invalidated, a link whose maker lost the leader, a link removed). Not tested path by path: a snapshot restore, a branch reset, a flavor switch and queued revocations, which all end in a state save or a load. |
 | A kept copy made after its owner was lost | Deferred with `promote` (slice 5). |
-| Records held for a mapping version at the drain | Settled: a drain applies what it reads against the mapping the follower has, and counts an operation it can't take as the leader's own replay does. |
+| Records held for a mapping version at the drain | Settled: the look that decides the drain copies the index's last mapping from the newest state of the leader's last tenure that still has it; an operation the engine still refuses is counted as the leader's own replay counts it. While it follows, such an operation is held, never skipped. Test: `an_operation_ahead_of_its_mapping_is_held_until_the_mapping_arrives`. |
 | Order of a new range | Settled: a rebase writes the follower's commit point, naming the range, before it opens the index on it. |
 | WAL format | Settled as "reader first": every node reads the mapping version, the follower holds a record on it, and the writer exists behind `WalConfig.mapping_versions`, off. Until the writer is on (slice 1b, a release later), the follower holds a record whose fields its mapping lacks until the leader's trusted state brings them. |
 | History id: rolls | Settled: a restore branches with a new id (`branch_with`), a reset carries its own in its intent. Test: `a_reset_and_a_restore_are_another_history`. |
@@ -863,17 +886,21 @@ every look is check the grant, look, read, confirm, apply.
 | History id: absent ids | Settled: a cluster without one gets it when it is first followed (and the state written then carries it). |
 | A branch of a follower cluster | Settled, as above; its records open paused (`pause_inherited`). |
 | A following shard never takes the ordinary commit path | Settled: a `_flush`, an unload and a snapshot write the cursor and nothing else; a close is a stop and a reopen a rebase. Test: `a_follower_serves_its_leaders_documents_and_keeps_them_when_paused`. |
-| The pause point is durable before the flush | Settled: the ranges closed at the cursor are one commit point, written before the flush. |
+| The pause point is durable before the flush | Settled: the ranges closed at what the shard served are one commit point, written before anything else; every operation up to it is applied before the flush, and a read that fails leaves the stop pending. Tests: `a_stop_whose_read_failed_once_still_reaches_its_stop_point`, `a_stop_right_after_a_rebase_keeps_what_the_follower_served`, `a_load_finishes_a_stop_at_exactly_its_stop_point`. |
 | An unfinished stop-flush keeps its cluster loaded | Settled for a running node (it counts as busy, and a load finishes it). After its owner is lost nothing loads the cluster on its own: its closed ranges are kept until something does. roll waking it is slice 1b's, with the leader's registry. |
 | The follow record and the shards' commit points | Settled: the record first, and every load and every look settles the shards to it. |
 | The adoption record's edges | Settled: the wake that writes it freezes shards that replayed records; a follower that finds a marker without a record asks the leader's owner; records go with older markers, are written once, and carry the history id (one of another history is replaced). Test: `only_the_leaders_history_is_applied`. |
-| A deleted leader drains before the follower flushes | Settled, when the follower was reading the leader's current tenure. Test: `a_follower_of_a_deleted_leader_index_keeps_every_acknowledged_document`. |
+| A deleted leader drains before the follower flushes | Settled for a deleted leader index, by the look that finds it gone: only the range of the tenure that look confirms as the leader's newest is finished. A deleted cluster doesn't drain (above). Tests: `a_follower_of_a_deleted_leader_index_keeps_every_acknowledged_document`, `a_drain_never_applies_a_deposed_owners_late_operation`. |
 | Promotion onto a kept copy | Deferred with `promote` (slice 5). |
 
 **Not in slice 1a.**
 - **The secured reference runs** (section 5): not made. The texts of the leader's refusals (a
-  key that doesn't replicate the index, a caller that isn't a cross-cluster key) are roll's own
-  until they are.
+  key or a user that doesn't carry replication of the index, a caller that isn't a
+  cross-cluster key) are roll's own until they are.
+- **One look per leader per round.** Each follower index looks at its leader by itself: the
+  markers, the adoption record and the states are read once per index, not once per leader.
+- **A grant outlives a deleted follower index** until its key or its link goes (a follow that
+  fails and an unfollow give theirs back).
 - **Metering** (section 6): a following follower is still billed as a branch, on everything its
   commit points name.
 - **Audit** of follow, pause and unfollow beyond what the request log has.

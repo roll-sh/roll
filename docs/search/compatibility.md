@@ -2507,9 +2507,15 @@ the rest are skipped by the tests' own prerequisites.
   (security off). A follower index is read-only by its follow record, with Elasticsearch's
   refusals for writes, `PUT _mapping` and alias actions, and shows
   `index.xpack.ccr.following_index`. Differences:
-  - `remote_cluster` must be a link to another roll search cluster in the same object store, and
-    the link's cross-cluster key must have `replication` access to the leader index (a 403 on the
-    follow otherwise; the text is roll's until the secured reference runs).
+  - `remote_cluster` must be a link to another roll search cluster in the same object store. The
+    link's cross-cluster key must have `replication` access to the leader index, and the caller
+    must hold `cross_cluster_replication` on it in its `remote_indices` for the remote (a 403
+    on the follow otherwise, the same whether or not the index exists; the text is roll's until
+    the secured reference runs).
+  - Answers that aren't Elasticsearch's: 503 `has no state a follower can trust yet` on a
+    follow whose leader is changing owner; 503 `hasn't finished pausing yet` on an unfollow
+    whose pause is still being finished; 400 when the cluster has its most follower indices
+    (64). `data_stream_name` is accepted and does nothing.
   - The follower shares its leader's segments and replays its write-ahead log from object
     storage: nothing is copied, and the leader does no work for it. The ten tuning fields are
     validated and echoed by `_ccr/info`, and change nothing.
@@ -2517,6 +2523,9 @@ the rest are skipped by the tests' own prerequisites.
     parse-time settings don't follow yet, and neither do `resume_follow`, `_ccr/stats`,
     `forget_follower` and auto-follow (they answer as not implemented).
   - A paused follower can't be resumed yet: unfollow it, or delete it and follow again.
+  - A follower index looks at its leader every second while it finds something and backs off
+    to every 30 s when it doesn't: the first operation after an idle period is up to 30 s late.
+  - `index.xpack.ccr.following_index` is a private setting: it can't be set or changed.
   - A `_flush` or force merge on a following index answers 200; while it follows, the index
     commits nothing of its own (its commit points are its leader's segments and its cursor).
 - Snapshot lifecycle management (`xpack/slm.rs`) runs on the same scheduler. A policy takes its
