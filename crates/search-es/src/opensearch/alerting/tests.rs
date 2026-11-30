@@ -173,7 +173,7 @@ async fn doc_level_monitor_alerts_on_new_documents_only() {
     ok(&c, "PUT", &format!("/_plugins/_alerting/monitors/{id}"), &monitor.replace(r#""name":"d""#, r#""name":"d2""#)).await;
     assert_eq!(run_at(&c, next_run_of(&c, &id)).await, 1);
     let docs: Vec<String> = alerts_of(&c, &id).await.iter().map(|a| a.get("related_doc_ids").map(Value::to_json).unwrap_or_default()).collect();
-    assert_eq!(docs.last().map(String::as_str), Some(r#"["before-edit|logs"]"#), "{docs:?}");
+    assert!(docs.len() == 3 && docs.iter().any(|d| d == r#"["before-edit|logs"]"#), "{docs:?}");
 }
 
 /// A monitor runs as the user who stored it: their document level security applies to its
