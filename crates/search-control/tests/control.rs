@@ -9033,6 +9033,125 @@ async fn otlp_logs_land_in_otel_data_streams_with_an_otel_key() {
     }
 }
 
+/// One unary gRPC call over cleartext HTTP/2 (prior knowledge, as a Collector's `otlp` exporter
+/// with `tls.insecure` makes it): `framed` is the call's bytes as sent, prefix included. The
+/// answer's `grpc-status`, `grpc-message`, message (without its prefix) and whether it carried
+/// `grpc-status-details-bin`.
+async fn grpc(addr: &str, method: &str, key: Option<&str>, encoding: Option<&str>, framed: Vec<u8>) -> (u32, String, Vec<u8>, bool) {
+    use http_body_util::BodyExt;
+    let io = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (mut send, conn) = hyper::client::conn::http2::handshake(hyper_util::rt::TokioExecutor::new(), hyper_util::rt::TokioIo::new(io)).await.unwrap();
+    tokio::spawn(conn);
+    let mut req = hyper::Request::post(format!("http://{addr}{method}")).header("content-type", "application/grpc").header("te", "trailers");
+    if let Some(k) = key {
+        req = req.header("authorization", format!("ApiKey {k}"));
+    }
+    if let Some(enc) = encoding {
+        req = req.header("grpc-encoding", enc);
+    }
+    let resp = send.send_request(req.body(http_body_util::Full::new(bytes::Bytes::from(framed))).unwrap()).await.unwrap();
+    assert_eq!((resp.status().as_u16(), resp.headers().get("content-type").and_then(|h| h.to_str().ok())), (200, Some("application/grpc")));
+    let got = resp.into_body().collect().await.unwrap();
+    let trailers = got.trailers().cloned().unwrap_or_default();
+    let text = |name: &str| trailers.get(name).and_then(|h| h.to_str().ok()).unwrap_or_default().to_string();
+    let body = got.to_bytes();
+    let message = match body.len() {
+        0 => Vec::new(),
+        n => {
+            assert_eq!((body[0], u32::from_be_bytes([body[1], body[2], body[3], body[4]]) as usize), (0, n - 5), "one uncompressed message");
+            body[5..].to_vec()
+        }
+    };
+    (text("grpc-status").parse().expect("a grpc-status trailer"), text("grpc-message"), message, trailers.contains_key("grpc-status-details-bin"))
+}
+
+/// OTLP over gRPC on the REST port is the OTLP/HTTP intake by another transport: an `otel` key's
+/// logs (gzip'd, as a Collector sends them), traces and metrics land in OpenTelemetry's data
+/// streams, a point the intake rejects comes back counted in the answer's `partial_success`, and
+/// what the intake refuses is refused with gRPC's status for it, nothing written.
+#[tokio::test]
+async fn otlp_over_grpc_writes_what_otlp_http_writes() {
+    use reqwest::Method;
+    let e = env().await;
+    let c = e.post("/v1/search/clusters", json!({"name": "otelgrpc"})).await;
+    let (u, p) = creds(&c);
+    let id = c["id"].as_str().unwrap().to_string();
+    let mut keys = Vec::new();
+    for access in ["otel", "read"] {
+        let (s, v) = e.call(Method::POST, &format!("/v1/search/clusters/{id}/keys"), Some(json!({"name": access, "access": access}))).await;
+        assert_eq!(s, 200, "{v}");
+        keys.push(v["api_key"].as_str().unwrap().to_string());
+    }
+    let (key, reader) = (keys[0].as_str(), keys[1].as_str());
+    let addr = e.es.trim_start_matches("http://").to_string();
+
+    // Protobuf by hand: a length-delimited field, a fixed 64-bit one, and a call's framing.
+    fn ld(n: u8, b: &[u8]) -> Vec<u8> {
+        assert!(b.len() < 128, "one length byte");
+        [&[n << 3 | 2, b.len() as u8][..], b].concat()
+    }
+    fn fixed(n: u8, v: u64) -> Vec<u8> {
+        [&[n << 3 | 1][..], &v.to_le_bytes()].concat()
+    }
+    fn frame(flag: u8, message: &[u8]) -> Vec<u8> {
+        [&[flag][..], &(message.len() as u32).to_be_bytes(), message].concat()
+    }
+    const LOGS: &str = "/opentelemetry.proto.collector.logs.v1.LogsService/Export";
+    const TRACES: &str = "/opentelemetry.proto.collector.trace.v1.TraceService/Export";
+    const METRICS: &str = "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export";
+
+    // ExportLogsServiceRequest { resource_logs { scope_logs { log_records { time_unix_nano, body { string_value } } } } }
+    let record = [fixed(1, 1_700_000_001_000_000_000), ld(5, &ld(1, b"GET /cart 200"))].concat();
+    let logs = ld(1, &ld(2, &ld(2, &record)));
+    let gz = {
+        use std::io::Write;
+        let mut w = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        w.write_all(&logs).unwrap();
+        w.finish().unwrap()
+    };
+    assert_eq!(grpc(&addr, LOGS, Some(key), Some("gzip"), frame(1, &gz)).await, (0, String::new(), vec![], false), "an empty ExportLogsServiceResponse");
+
+    // ExportTraceServiceRequest { resource_spans { scope_spans { spans { trace_id, span_id, name, start, end } } } }
+    let span = [ld(1, &[0xab; 16]), ld(2, &[1; 8]), ld(5, b"GET /cart"), fixed(7, 1_700_000_002_000_000_000), fixed(8, 1_700_000_002_250_000_000)].concat();
+    assert_eq!(grpc(&addr, TRACES, Some(key), None, frame(0, &ld(1, &ld(2, &ld(2, &span))))).await.0, 0);
+
+    // ExportMetricsServiceRequest { resource_metrics { scope_metrics { metrics { name, gauge { data_points {
+    // time_unix_nano, as_double }, data_points { as_double } } } } } }: the point without a time is
+    // rejected and counted, the other written.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64 - 60_000_000_000;
+    let points = [ld(1, &[fixed(3, now), fixed(4, 0.25f64.to_bits())].concat()), ld(1, &fixed(4, 0.5f64.to_bits()))].concat();
+    let metric = [ld(1, b"cpu.utilization"), ld(5, &points)].concat();
+    let (status, _, answer, _) = grpc(&addr, METRICS, Some(key), None, frame(0, &ld(1, &ld(2, &ld(2, &metric))))).await;
+    // ExportMetricsServiceResponse { partial_success { rejected_data_points: 1, error_message } }
+    assert!(status == 0 && answer[0] == 0x0a && answer[2..5] == [0x08, 1, 0x12], "{status} {answer:?}");
+
+    // Read back as the cluster's own user: what OTLP/HTTP would have written.
+    assert_eq!(e.es(&u, &p, Method::POST, "/logs-*.otel-*,traces-*.otel-*,metrics-*.otel-*/_refresh", None).await.0, 200);
+    let (_, v) = e.es(&u, &p, Method::POST, "/logs-*.otel-*/_search", None).await;
+    assert_eq!((&v["hits"]["total"]["value"], &v["hits"]["hits"][0]["_source"]["body"]["text"]), (&json!(1), &json!("GET /cart 200")), "{v}");
+    assert!(v["hits"]["hits"][0]["_index"].as_str().unwrap().contains("logs-generic.otel-default"), "{v}");
+    let (_, v) = e.es(&u, &p, Method::POST, "/traces-*.otel-*/_search", None).await;
+    assert_eq!((&v["hits"]["hits"][0]["_source"]["name"], &v["hits"]["hits"][0]["_source"]["duration"]), (&json!("GET /cart"), &json!(250000000)), "{v}");
+    let (_, v) = e.es(&u, &p, Method::POST, "/metrics-generic.otel-default/_search", None).await;
+    assert_eq!((&v["hits"]["total"]["value"], &v["hits"]["hits"][0]["_source"]["metrics"]["cpu.utilization"]), (&json!(1), &json!(0.25)), "{v}");
+
+    // Refused as the HTTP intake refuses, in gRPC's codes: no key (UNAUTHENTICATED), a read key
+    // (PERMISSION_DENIED), a message whose prefix says 2 GiB (RESOURCE_EXHAUSTED before any of it
+    // is read or allocated, and without retry details: it would never fit), a prefix longer than
+    // the message (INVALID_ARGUMENT), a compressed flag without `grpc-encoding` (INTERNAL, gRPC's
+    // rule) and a method that isn't OTLP's (UNIMPLEMENTED).
+    let plain = frame(0, &logs);
+    let huge = [&[0, 0x7f, 0xff, 0xff, 0xff][..], &logs].concat();
+    let short = [&[0, 0, 0, 0, logs.len() as u8 + 1][..], &logs].concat();
+    for (method, auth, framed, want) in [(LOGS, None, plain.clone(), 16), (LOGS, Some(reader), plain.clone(), 7), (LOGS, Some(key), huge, 8), (LOGS, Some(key), short, 3), (LOGS, Some(key), frame(1, &gz), 13), ("/grpc.health.v1.Health/Check", Some(key), plain, 12)] {
+        let (status, why, answer, details) = grpc(&addr, method, auth, None, framed).await;
+        assert!(status == want && !why.is_empty() && answer.is_empty() && !details, "{method}: {status} (want {want}) {why}");
+    }
+    assert_eq!(e.es(&u, &p, Method::POST, "/logs-*.otel-*/_refresh", None).await.0, 200);
+    let (_, v) = e.es(&u, &p, Method::POST, "/logs-*.otel-*/_count", None).await;
+    assert_eq!(v["count"], json!(1), "nothing a refused call carried was written: {v}");
+}
+
 /// Discover's saved searches are the cluster's, in roll's catalogue: kept under a unique name with
 /// who saved them (and who last changed them), listed by name, renamed or given a new view, and
 /// removed; a view that isn't the dashboard's (an unknown key, another flavor's language, a filter

@@ -1585,6 +1585,27 @@ Checked against Elasticsearch 9.5.5 (captures in
     reads and writes as on Elasticsearch (`-1` included); `_nodes/stats` and
     `_cat/circuit_breaker` show the effective limit, and refusals carry it as `bytes_limit`.
 
+## OpenTelemetry (`_otlp`, and OTLP over gRPC, an extension)
+
+`POST /_otlp/v1/logs`, `/_otlp/v1/traces` and `/_otlp/v1/metrics` take OTLP/HTTP as Elastic's
+managed OTLP endpoint does (the documents and where roll differs: [guides/logs.md](guides/logs.md);
+the design: [logs-end-to-end.md](logs-end-to-end.md)). Metrics are written as Elasticsearch
+9.5.5's own `/_otlp/v1/metrics` writes them, checked against a capture from it.
+
+**OTLP over gRPC is roll's own surface.** Elasticsearch 9.5.5's `_otlp` is HTTP only (Elastic's
+managed endpoint takes gRPC, so its clients' configuration carries over); roll serves
+`opentelemetry.proto.collector.logs.v1.LogsService/Export`,
+`…trace.v1.TraceService/Export` and `…metrics.v1.MetricsService/Export` on the REST port over
+HTTP/2, in the clear with prior knowledge or over TLS with the `h2` ALPN, on both flavors as
+the HTTP intake is. A call is the OTLP/HTTP request by another transport: the same
+keys (an `otel` key writes and never reads), limits, documents and `partial_success`, with
+the HTTP status as a gRPC one (401 `UNAUTHENTICATED`, 403 `PERMISSION_DENIED`, 400
+`INVALID_ARGUMENT`, 413 `RESOURCE_EXHAUSTED`, 429 `RESOURCE_EXHAUSTED` with `RetryInfo`, 503
+`UNAVAILABLE`) and Elasticsearch's error reason as `grpc-message`. Not served: gRPC on roll
+cloud's `<cluster>.search.<domain>` hostnames (the edge is HTTP/1.1), the REST API over HTTP/2
+(a client that offers both `http/1.1` and `h2` gets HTTP/1.1, as before), server reflection,
+the health service and `grpc-web`.
+
 ## Inference (`_inference`)
 
 The inference API of Elasticsearch 9.5.5's inference plugin (`crates/search-es/src/xpack/inference`):

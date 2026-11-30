@@ -445,6 +445,43 @@ mod tests {
         assert_eq!(read(2, b"ab", &[b"cd", b"e"]).await.unwrap_err(), TRAILING);
     }
 
+    /// A call's answer for what the intake answers: `(grpc-status, grpc-message, body, details)`.
+    async fn answered(status: u16, retry_after: Option<&'static str>, body: &'static [u8]) -> (String, String, Vec<u8>, Option<Vec<u8>>) {
+        let req = Request::post("http://c.search.test/opentelemetry.proto.collector.logs.v1.LogsService/Export").version(Version::HTTP_2).header("content-type", "application/grpc");
+        let r = call(req.body(frames(&[b"\0\0\0\0\x02ab"])).unwrap(), Duration::from_secs(5), |req| async move {
+            let head = |name: &str| req.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
+            // What the intake is handed: its own route in protobuf, the length as given, the host named.
+            assert_eq!((req.method().as_str(), req.uri().to_string().as_str(), req.version()), ("POST", "/_otlp/v1/logs", Version::HTTP_11));
+            assert_eq!([head("content-type"), head("content-length"), head("host")], [Some("application/x-protobuf".into()), Some("2".into()), Some("c.search.test".into())]);
+            assert_eq!(req.into_body().collect().await.unwrap().to_bytes(), &b"ab"[..]);
+            let mut r = Response::builder().status(status);
+            if let Some(s) = retry_after {
+                r = r.header("retry-after", s);
+            }
+            Some(r.body(http_body_util::Full::new(Bytes::from_static(body))).unwrap())
+        })
+        .await;
+        let got = r.into_body().collect().await.unwrap();
+        let t = got.trailers().cloned().unwrap_or_default();
+        let text = |name: &str| t.get(name).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+        let details = t.get("grpc-status-details-bin").map(|v| base64::engine::general_purpose::STANDARD_NO_PAD.decode(v.as_bytes()).unwrap());
+        (text("grpc-status"), text("grpc-message"), got.to_bytes().to_vec(), details)
+    }
+
+    #[tokio::test]
+    async fn the_intakes_answer_becomes_the_calls() {
+        // A 200's body is the answer's one message, a partial success included.
+        assert_eq!(answered(200, None, b"\x0a\x02\x08\x03").await, ("0".into(), String::new(), b"\0\0\0\0\x04\x0a\x02\x08\x03".to_vec(), None));
+        // Throttled: RESOURCE_EXHAUSTED, retryable because RetryInfo says when (its `Retry-After`).
+        let (status, why, body, details) = answered(429, Some("7"), br#"{"error":{"reason":"rejected: too many requests"},"status":429}"#).await;
+        assert_eq!((status.as_str(), why.as_str(), body.len()), ("8", "rejected: too many requests", 0));
+        assert_eq!(details.unwrap(), retry_details(Code::ResourceExhausted, "rejected: too many requests", 7));
+        // A read key's 403 and an owner that is moving: no details, and details only when told.
+        assert_eq!(answered(403, None, br#"{"error":{"reason":"no"}}"#).await, ("7".into(), "no".into(), vec![], None));
+        let (status, _, _, details) = answered(503, Some("2"), b"").await;
+        assert_eq!((status.as_str(), details.is_some()), ("14", true));
+    }
+
     #[test]
     fn statuses_and_retry_details_are_grpcs() {
         assert_eq!([code_of(401), code_of(403), code_of(429), code_of(413), code_of(400), code_of(503)], [Code::Unauthenticated, Code::PermissionDenied, Code::ResourceExhausted, Code::ResourceExhausted, Code::InvalidArgument, Code::Unavailable]);

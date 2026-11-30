@@ -1590,7 +1590,7 @@ Then:
   leader's tenure and what its adoption record names, keeps what it applied when it pauses,
   fails or stops, and holds leader WAL for at most an hour of progress; section 9 lists what the
   slice's PR settles);
-- item 18's OTLP over gRPC;
+- item 18's OTLP over gRPC (in review, `feature/search-otlp-grpc`);
 - item 15: judgment-list routes classified by the list's index (`_from_clicks` then needs read on
   its body index);
 - item 16 (cold start at size): download scheduling alone doesn't keep the win (first write
@@ -2048,8 +2048,13 @@ deterministic (#396).
      enforced, as Elasticsearch and OpenSearch do, on every create (explicit, auto-create, a data
      stream's backing index, rollover), on opening closed indices, and on restore, resize and
      downsample targets, so an `otel` key can't add data streams past it.
-   - OTLP over gRPC. Traces landed in #1236 (spans into `traces-*.otel-*`, their events as log
-     lines); metrics are in review (#1265: data points grouped into `metrics-*.otel-*` time series
+   - **OTLP over gRPC** (in review, `feature/search-otlp-grpc`; logs-end-to-end.md, "gRPC"):
+     the three `Export` methods a stock Collector's `otlp` exporter calls, on the REST port over
+     HTTP/2 (h2c, or TLS with `h2`), as a transport onto the HTTP intake, so keys, limits,
+     documents and `partial_success` are the same and refusals come back as gRPC's statuses
+     (`RetryInfo` with a throttle). Left: roll cloud's hostnames, whose edge is HTTP/1.1.
+     Traces landed in #1236 (spans into `traces-*.otel-*`, their events as log
+     lines) and metrics in #1265 (data points grouped into `metrics-*.otel-*` time series
      documents as Elasticsearch 9.5.5's own `/_otlp/v1/metrics` writes them, checked
      against a fixture captured from it).
    - **`_plugins/_alerting` on OpenSearch-flavor clusters** (in review,
