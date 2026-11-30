@@ -287,7 +287,7 @@ function OverviewTab({ db, info }: { db: RedisDb; info: RedisInfo }) {
           },
         ]}
       />
-      <div className="grid gap-4 lg:grid-cols-5">
+      <div className="grid items-start gap-4 lg:grid-cols-5">
         <Connection db={db} info={info} />
         <Quickstart db={db} />
       </div>

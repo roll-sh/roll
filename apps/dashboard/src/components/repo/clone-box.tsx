@@ -30,7 +30,7 @@ export function CopyBlock({ text }: { text: string }) {
   const [copied, setCopied] = useState(false);
   return (
     <div className="relative rounded-lg border border-line bg-bg">
-      <pre className="overflow-x-auto px-4 py-3 pr-10 font-mono text-[12px] leading-6">{text}</pre>
+      <pre className="whitespace-pre-wrap [overflow-wrap:anywhere] px-4 py-3 pr-10 font-mono text-[12px] leading-6">{text}</pre>
       <button
         type="button"
         onClick={() => {

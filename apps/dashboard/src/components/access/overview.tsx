@@ -244,7 +244,7 @@ export function ConnectPanel({ token }: { token?: string }) {
         </label>
         <p className="text-[13px] text-muted">{CLIENT_WHERE[client]}</p>
         <div className="relative rounded-lg border border-line bg-bg">
-          <pre className="overflow-x-auto p-3 pr-10 font-mono text-[12px] leading-relaxed">{cfg.text}</pre>
+          <pre className="whitespace-pre-wrap [overflow-wrap:anywhere] p-3 pr-10 font-mono text-[12px] leading-relaxed">{cfg.text}</pre>
           <span className="absolute top-2 right-2">
             <CopyButton id={`cfg-${client}`} text={cfg.text} copied={copied} onCopy={copy} />
           </span>

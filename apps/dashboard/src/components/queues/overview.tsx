@@ -119,7 +119,7 @@ export function QueuesOverview() {
             </Panel>
           </div>
 
-          <div className="grid gap-4 lg:grid-cols-5">
+          <div className="grid items-start gap-4 lg:grid-cols-5">
             <Panel title="Endpoints" className="lg:col-span-3">
               <ul>
                 {o.endpoints.amqp && <EndpointRow label="AMQP" note="0-9-1 · 1.0" value={o.endpoints.amqp} />}
