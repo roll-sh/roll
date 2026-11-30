@@ -633,7 +633,8 @@ export type PublicCertChange = { name?: string; domains?: string[]; dns_credenti
 export type KubernetesCluster = { id: string; name: string; api_url: string; has_ca: boolean; created_at: number; created_by: string };
 /** `token`: a service account token that may create tokens; `ca_pem`: the cluster's CA, when it isn't publicly trusted. */
 export type NewKubernetesCluster = { name: string; api_url: string; ca_pem?: string; token: string };
-export type WhoAmI = { principal: string; project?: string | null; scopes?: unknown };
+/** `personal`: the caller can own personal values (a signed-in person, or a client they signed in as themselves). */
+export type WhoAmI = { principal: string; project?: string | null; scopes?: unknown; personal?: boolean };
 
 /** A `roll-seal-v1` box (base64url fields): X25519 to the recipient, HKDF-SHA256, AES-256-GCM. */
 export type Sealed = { v: number; epk: string; nonce: string; ct: string };

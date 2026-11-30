@@ -811,19 +811,33 @@ impl LinkProvider for Postgres {
         self.0.call(Method::POST, &format!("/v1/endpoints/{}/query", enc(endpoint)), Some(json!({ "sql": format!("ALTER ROLE {role} VALID UNTIL '{at}'") }))).map(|_| ())
     }
     /// Ends the role's sessions and drops it. What it made (tables from a migration) is given to
-    /// `roll` first, so revoking a credential never drops data.
+    /// the database's owner role first, so revoking a credential never drops data. Never to the
+    /// superuser this runs as: a `SECURITY DEFINER` function the role left would then run as
+    /// `roll` for every login that may call it (`PUBLIC`, by default), and a view or a trigger
+    /// function likewise.
     fn revoke(&self, _: &str, h: &Json) -> roll_secrets::Result<()> {
         let (Some(role), Some(endpoint)) = (h["role"].as_str(), h["endpoint"].as_str()) else { return Ok(()) };
         if !role.starts_with("roll_") || !role[5..].bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
             return Err(Error::Internal("a lease names a role roll didn't make".into()));
         }
+        // Only the catalog's names resolve: the database's owner (never a superuser) may set its
+        // `search_path`, and this session is the superuser's.
         let sql = format!(
-            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '{role}'; \
-             DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') THEN EXECUTE 'REASSIGN OWNED BY {role} TO CURRENT_USER'; EXECUTE 'DROP OWNED BY {role}'; EXECUTE 'DROP ROLE {role}'; END IF; END $$;"
+            "SET search_path = pg_catalog, pg_temp; \
+             SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '{role}'; \
+             DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') THEN {OWNER_ROLE} EXECUTE 'REASSIGN OWNED BY {role} TO roll_owner'; EXECUTE 'DROP OWNED BY {role}'; EXECUTE 'DROP ROLE {role}'; END IF; END $$;"
         );
         self.0.call(Method::POST, &format!("/v1/endpoints/{}/query", enc(endpoint)), Some(json!({ "sql": sql }))).map(|_| ())
     }
 }
+
+/// Makes the database's owner role where no query has yet (inside a `DO` block): the role
+/// `pg_control::roles::OWNER_SQL` makes, with its attributes. Only the role: `OWNER_SQL` also
+/// takes the database and the superuser's own objects, which is a writer's query's to ask for,
+/// not a revoked credential's.
+const OWNER_ROLE: &str = "IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'roll_owner') THEN \
+     BEGIN CREATE ROLE roll_owner NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS; \
+     EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END; END IF;";
 
 /// A SCRAM-SHA-256 verifier (RFC 5802/7677, as Postgres stores it): Postgres takes it as a
 /// role's password, so the password itself never reaches the database.

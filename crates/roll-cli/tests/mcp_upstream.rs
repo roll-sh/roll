@@ -152,6 +152,13 @@ async fn an_upstream_is_registered_reviewed_and_removed_from_the_cli() {
     let reviewed = out(&roll(&api, &["mcp", "upstream", "review", "tracker", "--tool", &format!("search={search}"), "--tool", "create_issue", "--yes"], None));
     assert!(reviewed.contains("pinned for tracker: tracker__create_issue (write), tracker__search (read)"), "{reviewed}");
 
+    // A pinned tool is curated without unpinning it: listed under an alias, in the operator's own
+    // words (read from stdin), and `show` says so beside what the upstream listed.
+    let curated = out(&roll(&api, &["mcp", "upstream", "curate", "tracker", "create_issue", "--alias", "open", "--description-stdin"], Some("Open one issue.\n")));
+    assert!(curated.contains("tracker's create_issue: listed as tracker__open, with your description"), "{curated}");
+    let shown = out(&roll(&api, &["mcp", "upstream", "show", "tracker"], None));
+    assert!(shown.contains("    listed as: tracker__open") && shown.contains("      Open one issue.") && shown.contains("Open an issue"), "{shown}");
+
     // Its definition changes after the review: it's held, with what was pinned and what it is now.
     fake.lock().unwrap().changed = true;
     let held = out(&roll(&api, &["mcp", "upstream", "show", "tracker"], None));

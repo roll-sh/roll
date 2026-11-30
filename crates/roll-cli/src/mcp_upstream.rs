@@ -43,6 +43,9 @@ pub enum Upstream {
         #[arg(long)]
         yes: bool,
     },
+    /// Curate one pinned tool without unpinning it: list it under another name, describe it in
+    /// your own words, or hide it. Rules and calls still name the tool as the upstream does.
+    Curate(Curate),
     /// Remove an upstream, its pinned tools and every person's connection to it. Asks first;
     /// `--yes` doesn't.
     Remove {
@@ -114,6 +117,32 @@ pub struct Add {
     credential: Option<String>,
     #[arg(long, hide = true)]
     client_secret: Option<String>,
+}
+
+#[derive(Args)]
+pub struct Curate {
+    /// Its id (mcpu_…) or name.
+    upstream: String,
+    /// The tool's own name at the upstream (never an alias).
+    tool: String,
+    /// List it as `<upstream>__<alias>` instead of under its own name.
+    #[arg(long, value_name = "NAME", conflicts_with = "no_alias")]
+    alias: Option<String>,
+    /// List it under its own name again.
+    #[arg(long)]
+    no_alias: bool,
+    /// Read your description of it from stdin: what a model is told instead of the upstream's.
+    #[arg(long, conflicts_with = "no_description")]
+    description_stdin: bool,
+    /// Use the upstream's own description again.
+    #[arg(long)]
+    no_description: bool,
+    /// Keep it pinned, and neither listed nor callable.
+    #[arg(long, conflicts_with = "show")]
+    hide: bool,
+    /// Offer it again.
+    #[arg(long)]
+    show: bool,
 }
 
 /// Whether a reader can't see `c`, or it changes what they see around it: controls (escape
@@ -216,6 +245,10 @@ struct Row<'a> {
     hash: Option<String>,
     pinned: Option<&'a Value>,
     now: Option<&'a Value>,
+    /// How the operator curated it (a pinned tool's): `{alias, description, hidden}`.
+    curation: Option<&'a Value>,
+    /// Its name in an agent's list (a pinned tool's).
+    listed_as: Option<String>,
 }
 
 fn rows(d: &Value) -> Vec<Row<'_>> {
@@ -226,18 +259,37 @@ fn rows(d: &Value) -> Vec<Row<'_>> {
             Some("offered") => ("offered".to_string(), text(&t["hash"])),
             _ => (format!("held ({})", line(held)), if held == "changed" { text(&t["now_hash"]) } else { None }),
         };
-        Row { name: s(&t["name"]), action: cell(&t["action"]), state, hash, pinned: Some(&t["pinned"]), now: t.get("now") }
+        Row { name: s(&t["name"]), action: cell(&t["action"]), state, hash, pinned: Some(&t["pinned"]), now: t.get("now"), curation: t.get("curation"), listed_as: text(&t["listed_as"]) }
     });
     let unpinned = d["unpinned"].as_array().into_iter().flatten().map(|t| match (t["reason"].as_str(), text(&t["now_hash"])) {
-        (Some("new"), Some(hash)) => Row { name: s(&t["name"]), action: cell(&t["action"]), state: "new".into(), hash: Some(hash), pinned: None, now: t.get("now") },
-        _ => Row { name: s(&t["name"]), action: "-".into(), state: format!("can't be pinned: {}", cell(&t["reason"])), hash: None, pinned: None, now: None },
+        (Some("new"), Some(hash)) => Row { name: s(&t["name"]), action: cell(&t["action"]), state: "new".into(), hash: Some(hash), pinned: None, now: t.get("now"), curation: None, listed_as: None },
+        _ => Row { name: s(&t["name"]), action: "-".into(), state: format!("can't be pinned: {}", cell(&t["reason"])), hash: None, pinned: None, now: None, curation: None, listed_as: None },
     });
     pinned.chain(unpinned).collect()
 }
 
-/// A row as `show` and a review print it: its line, then what was pinned and what it lists now.
+/// How a pinned tool was curated, one line each: nothing for one that wasn't.
+fn curation_lines(r: &Row<'_>) -> Vec<String> {
+    let Some(c) = r.curation else { return Vec::new() };
+    let mut out = Vec::new();
+    if c["alias"].is_string() {
+        out.push(format!("    listed as: {}", r.listed_as.as_deref().map_or_else(|| cell(&c["alias"]), line)));
+    }
+    if c["hidden"] == true {
+        out.push("    hidden: pinned, and neither listed nor callable".to_string());
+    }
+    if let Some(d) = c["description"].as_str() {
+        out.push("    your description (a model reads it instead of the upstream's):".to_string());
+        out.extend(seen(d).split('\n').map(|l| format!("      {l}")));
+    }
+    out
+}
+
+/// A row as `show` and a review print it: its line, how it was curated, then what was pinned
+/// and what it lists now.
 fn print_row(r: &Row<'_>, say: &dyn Fn(String)) {
     say(format!("  {}  {}  {}  {}", line(&r.name), r.state, r.action, r.hash.as_deref().map_or_else(|| "-".to_string(), line)));
+    curation_lines(r).into_iter().for_each(say);
     match (r.pinned, r.now) {
         (Some(was), Some(now)) => {
             say(format!("    pinned:\n{}    now:\n{}", definition(was, "      "), definition(now, "      ")).trim_end().to_string());
@@ -290,6 +342,34 @@ fn from_stdin(what: &str) -> anyhow::Result<String> {
         bail!("{what} is empty: pipe it in (`… < file`, or from your password manager's command)");
     }
     Ok(value.to_string())
+}
+
+/// A curation's body from its flags: only what was named (a field left out stays as it is).
+fn curation(c: &Curate) -> anyhow::Result<Value> {
+    use std::io::Read;
+    let mut body = serde_json::Map::new();
+    if let Some(alias) = &c.alias {
+        body.insert("alias".into(), json!(alias));
+    } else if c.no_alias {
+        body.insert("alias".into(), Value::Null);
+    }
+    if c.description_stdin {
+        let mut text = String::new();
+        std::io::stdin().lock().take(64 << 10).read_to_string(&mut text)?;
+        if text.trim().is_empty() {
+            bail!("the description is empty: pipe it in (`… --description-stdin < description.txt`), or pass --no-description for the upstream's own");
+        }
+        body.insert("description".into(), json!(text.trim()));
+    } else if c.no_description {
+        body.insert("description".into(), Value::Null);
+    }
+    if c.hide || c.show {
+        body.insert("hidden".into(), json!(c.hide));
+    }
+    if body.is_empty() {
+        bail!("say what to change: --alias NAME or --no-alias, --description-stdin or --no-description, --hide or --show");
+    }
+    Ok(Value::Object(body))
 }
 
 fn new_upstream(a: Add) -> anyhow::Result<Value> {
@@ -469,6 +549,22 @@ pub async fn upstream(api: &Api, json_out: bool, cmd: Upstream) -> anyhow::Resul
             } else {
                 println!("pinned for {name}: {}", offered.join(", "));
             }
+        }
+        Upstream::Curate(c) => {
+            let body = curation(&c)?;
+            let path = format!("{}/tools/{}/curation", at(&c.upstream), urlencoding::encode(&c.tool));
+            let done = api.call(reqwest::Method::PUT, &path, Some(body)).await?;
+            if json_out {
+                println!("{}", json_text(&done));
+                return Ok(());
+            }
+            let now = &done["curation"];
+            let mut how = vec![format!("listed as {}", cell(&done["listed_as"]))];
+            how.push(if now["description"].is_string() { "with your description".into() } else { "with the upstream's description".to_string() });
+            if now["hidden"] == true {
+                how.push("hidden (neither listed nor callable)".into());
+            }
+            println!("{}'s {}: {}", line(&c.upstream), cell(&done["name"]), how.join(", "));
         }
         Upstream::Remove { upstream, yes } => {
             let up = find(api, &upstream).await?;
