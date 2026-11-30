@@ -188,6 +188,9 @@ pub(super) struct FollowIndex {
     dropping: Mutex<Option<Vec<ccr::Dropped>>>,
     /// Looks in a row that started over because the leader's state moved during them.
     restarts: std::sync::atomic::AtomicU32,
+    /// The leader's newest state whose mapping of the leader index the follower copied: a
+    /// drain's search for a later mapping stops there.
+    mapped: Mutex<Option<Version>>,
     /// Commit points a rebase wrote and then couldn't open, by shard: the next try opens them
     /// again instead of writing them again.
     rebased: Mutex<HashMap<u32, ShardManifest>>,
@@ -552,7 +555,7 @@ impl ClusterData {
             // A leader whose state changes during every look starves its follower: said, not
             // silent.
             let n = fi.restarts.fetch_add(1, Ordering::Relaxed) + 1;
-            if n % 32 == 0 {
+            if n.is_multiple_of(32) {
                 tracing::warn!(cluster = self.cluster, follower = %idx.name, looks = n, "the leader's state changed during each of the follower's last looks: nothing was applied");
             }
             return Ok(Pass::Again);
@@ -579,6 +582,7 @@ impl ClusterData {
         }
         // The mapping the leader's operations need, before any of them is applied.
         ccr::sync_mapping(cluster, &idx.uuid, &leader_idx).await.map_err(|e| anyhow::anyhow!("copying the leader's mapping: {}", e.reason()))?;
+        *fi.mapped.lock() = Some(sv);
         if !rebase.is_empty() {
             self.rebase_index(cluster, fi, &idx.uuid, &leader, &rec.leader_index_uuid, history, leader_idx.mapping_version, rebase).await?;
             return Ok(Pass::Again);
@@ -953,9 +957,9 @@ impl ClusterData {
         // The index's last mapping: the newest state of this tenure that still has it, among
         // every one retained (a leader writes states of its own after the delete; past what
         // is retained, an operation that needs a newer mapping holds the stop: `stop_replay`).
-        // States at or below the one the follower last looked at hold nothing newer than the
-        // mapping it copied then.
-        let seen = fi.leader.lock().as_ref().map(|s| s.version);
+        // States at or below the newest one whose mapping the follower copied hold nothing
+        // newer than that mapping.
+        let seen = *fi.mapped.lock();
         let mut last: Option<IndexMeta> = None;
         if !present {
             for v in store.leader_tenure_states(&view).await?.into_iter().filter(|v| *v != sv).take_while(|v| seen.is_none_or(|s| *v > s)) {
