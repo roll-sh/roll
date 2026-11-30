@@ -503,7 +503,7 @@ pub fn more_like_this(ctx: &QueryCtx, m: &crate::query::specialized::MoreLikeThi
         Some(fs) => {
             let mut out = Vec::new();
             for p in fs {
-                for n in ctx.table.matching(p) {
+                for n in ctx.matching(p) {
                     if let Some(f) = ctx.field(&n)
                         && (f.kind.is_text() || f.kind.is_keyword_like())
                     {

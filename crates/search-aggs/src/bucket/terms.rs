@@ -23,7 +23,8 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use search_index::search::ordinals::GlobalOrdinals;
-use search_index::{Searcher, SegmentContext};
+use search_index::query::nested::segment_bits;
+use search_index::{QueryRef, Searcher, SegmentContext};
 
 use crate::bucket::include::{IncludeExclude, LongFilter, StringFilter, bit};
 use crate::collect::{Aggregator, Batch, BindCtx, Subs, grow};
@@ -352,7 +353,19 @@ pub fn create(def: &AggDef, spec: &TermsSpec, ctx: &mut BindCtx<'_>) -> Result<B
         tracker: ctx.tracker(def),
         fbf,
         os_dense,
+        visible: if spec.min_doc_count == 0 { ctx.lookup.visible() } else { None },
     }))
+}
+
+/// The ordinals of `dv` (of `len` terms) that some live document matching `visible` holds, as
+/// a bit set.
+fn visible_ords(searcher: &Searcher, seg: &SegmentContext, visible: &QueryRef, dv: &DvOrds, len: u64) -> Result<Vec<u64>> {
+    let docs = segment_bits(searcher, seg, visible)?;
+    let mut bits = vec![0u64; (len as usize).div_ceil(64)];
+    for doc in docs.iter().filter(|d| seg.is_live(*d)) {
+        dv.for_each(doc, |o| bits[(o / 64) as usize] |= 1 << (o % 64));
+    }
+    Ok(bits)
 }
 
 /// `StringTermsAggregatorFromFilters.adaptIntoFiltersOrNull`: a top-level terms aggregation
@@ -500,6 +513,9 @@ struct TermsAgg {
     fbf: Option<Box<TermsFbf>>,
     /// OpenSearch's collection strategy for these global ordinals would be `dense`.
     os_dense: bool,
+    /// `min_doc_count: 0` for a reader that doesn't see every document
+    /// ([`crate::field::FieldLookup::visible`]): zero-count buckets come from these documents.
+    visible: Option<QueryRef>,
 }
 
 impl TermsAgg {
@@ -627,6 +643,12 @@ impl TermsAgg {
             return Ok(());
         }
         let segs: Vec<SegmentContext> = self.searcher.segments().to_vec();
+        let visible = self.visible.clone();
+        // The documents whose values count, in the modes that read them document by document.
+        let docs_seen = |seg: &SegmentContext| match &visible {
+            Some(q) => segment_bits(&self.searcher, seg, q).map(Some),
+            None => Ok(None),
+        };
         match &mut self.mode {
             Mode::Ords(st) => {
                 let Some(g) = st.gords.clone() else { return Ok(()) };
@@ -635,8 +657,12 @@ impl TermsAgg {
                     let dv = DvOrds::open(seg, st.field);
                     let Some(dict) = dv.dict() else { continue };
                     let accepted = st.filter.as_ref().map(|f| f.accepted_ords(dict));
+                    let held = match &visible {
+                        Some(q) => Some(visible_ords(&self.searcher, seg, q, &dv, dict.len())?),
+                        None => None,
+                    };
                     for o in 0..dict.len() {
-                        if accepted.as_ref().is_some_and(|a| !bit(a, o)) {
+                        if accepted.as_ref().is_some_and(|a| !bit(a, o)) || held.as_ref().is_some_and(|h| !bit(h, o)) {
                             continue;
                         }
                         let gord = g.global(seg.ord, o);
@@ -655,7 +681,11 @@ impl TermsAgg {
                 }
                 for seg in &segs {
                     let mut r = self.vs.bytes_reader(seg)?;
+                    let seen = docs_seen(seg)?;
                     for doc in 0..seg.max_doc() {
+                        if seen.as_ref().is_some_and(|s| !s.get(doc) || !seg.is_live(doc)) {
+                            continue;
+                        }
                         let n = r.load(doc, f32::NAN)?;
                         for i in 0..n {
                             let v = r.value(i);
@@ -674,7 +704,11 @@ impl TermsAgg {
                 }
                 for seg in &segs {
                     let mut r = self.vs.numeric_reader(seg)?;
+                    let seen = docs_seen(seg)?;
                     for doc in 0..seg.max_doc() {
+                        if seen.as_ref().is_some_and(|s| !s.get(doc) || !seg.is_live(doc)) {
+                            continue;
+                        }
                         if st.double {
                             let vals = r.doubles(doc, f32::NAN)?;
                             for &v in vals {

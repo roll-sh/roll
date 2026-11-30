@@ -615,6 +615,12 @@ pub(crate) fn open_pit_for(ctx: &Ctx, mut req: SearchRequest, ka: Duration, inde
             let table = t.table();
             let qctx = super::query::QueryCtx::new(ctx.cluster, &st, &t.idx, &table, &searcher, ctx.now_ms, t.reader()).in_remote(t.remote());
             let q = qctx.to_filter(f).map_err(|e| super::query::shard_exception(&t.idx, e))?;
+            // Counted over the documents the opener may read: a skip says nothing of the ones
+            // hidden from it (document level security, a filtered alias that bounds it).
+            let q = match (&t.filter.security, t.filter.build(&qctx).map_err(|e| super::query::shard_exception(&t.idx, e))?) {
+                (Some(_), Some(own)) => super::query::arc(search_index::query::BooleanQuery::new().add(search_index::query::Occur::Filter, q).add(search_index::query::Occur::Filter, own)),
+                _ => q,
+            };
             if searcher.count(&q).map_err(crate::engine::convert::index_error)? > 0 {
                 kept.push(t);
             }

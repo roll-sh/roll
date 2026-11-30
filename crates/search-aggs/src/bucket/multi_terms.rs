@@ -250,6 +250,7 @@ pub fn create(def: &AggDef, spec: &MultiTermsSpec, ctx: &mut BindCtx<'_>) -> Res
         doc_count_field: ctx.doc_count_field,
         tracker: ctx.tracker(def),
         searcher: ctx.searcher.clone(),
+        visible: if spec.min_doc_count == 0 { ctx.lookup.visible() } else { None },
     }))
 }
 
@@ -268,6 +269,8 @@ struct MultiTermsAgg {
     doc_count_field: Option<u32>,
     tracker: MemTracker,
     searcher: search_index::Searcher,
+    /// `min_doc_count: 0` for a reader that doesn't see every document: as `terms`'.
+    visible: Option<search_index::QueryRef>,
 }
 
 fn key_cmp(a: &[TermKey], b: &[TermKey]) -> Ordering {
@@ -300,7 +303,8 @@ impl MultiTermsAgg {
     }
 
     /// `min_doc_count: 0` (OpenSearch's `MultiTermsAggregator.collectZeroDocEntriesIfNeeded`):
-    /// every key tuple of every document of the shard gets a bucket, matched or not.
+    /// every key tuple of every document of the shard gets a bucket, matched or not (of every
+    /// document the reader sees, when it doesn't see them all).
     fn collect_zero_doc_entries(&mut self, owning: u32) -> Result<()> {
         if self.cfg.min_doc_count != 0 {
             return Ok(());
@@ -316,8 +320,12 @@ impl MultiTermsAgg {
                     Reader::Num(s.vs.numeric_reader(seg)?)
                 };
             }
+            let seen = match &self.visible {
+                Some(q) => Some(search_index::query::nested::segment_bits(&self.searcher, seg, q)?),
+                None => None,
+            };
             for doc in 0..seg.max_doc() {
-                if !seg.is_live(doc) {
+                if !seg.is_live(doc) || seen.as_ref().is_some_and(|s| !s.get(doc)) {
                     continue;
                 }
                 let mut any_empty = false;
