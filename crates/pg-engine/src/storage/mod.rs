@@ -579,6 +579,8 @@ pub struct Memtable {
     keys: KeyFilter,
     /// WAL file holding this memtable's commits.
     wal_seq: u64,
+    /// Its relations' keys, made once it is frozen (`frozen_rels`).
+    rels: std::sync::OnceLock<rels::Rels>,
 }
 
 /// A memtable's user keys as a filter: a 64-bit word a key, three of its bits set. A big
@@ -630,6 +632,7 @@ impl Memtable {
             prefixes: hot::PrefixBits::default(),
             keys: KeyFilter::new(bytes),
             wal_seq,
+            rels: std::sync::OnceLock::new(),
         }
     }
 
@@ -667,6 +670,20 @@ impl Memtable {
     /// it holds no key of.
     pub(super) fn may_hold_range(&self, start: &[u8], end: &[u8]) -> bool {
         end.is_empty() || hot::covering(start, end).is_none() || self.prefixes.may_hold(start)
+    }
+
+    /// The relations of its keys, each with its first and last key (`rels::Rels`). Only of a
+    /// frozen memtable (`Frozen::Mem`): commits insert under the commit lock, which a rotation
+    /// holds, so one frozen takes no more keys.
+    pub(super) fn frozen_rels(&self) -> &rels::Rels {
+        self.rels.get_or_init(|| rels::Rels::of_memtable(self))
+    }
+
+    /// Whether it holds a key in [start, end) (`end` not empty) now, by a seek: exact, where
+    /// `may_hold_range` says only whether it holds the range's relation. A key committed after
+    /// a reader's snapshot makes it true too (the reader then reads as it would have).
+    pub(super) fn holds_range(&self, start: &[u8], end: &[u8]) -> bool {
+        self.map.range::<[u8], _>((Bound::Included(start), Bound::Unbounded)).next().is_some_and(|e| sst::user_key(e.key()) < end)
     }
 
     /// Whether it may hold a key from `lo` to `hi` (both included): false when both are one
@@ -6297,7 +6314,8 @@ mod tests {
     /// a range's first row and sorted multi-gets of keys of a relation an upper file has no key
     /// of, of keys just outside and at the bounds of its keys of one, deleted there or by a range
     /// deletion, at a snapshot before its writes and after, read as a scan reads them; again
-    /// while another thread flushes and compacts.
+    /// while another thread flushes and compacts. A frozen memtable's relations likewise, and
+    /// the active memtable's keys by a seek.
     #[test]
     fn upper_files_passed_by_their_relations() {
         let dir = tempfile::tempdir().unwrap();
@@ -6330,6 +6348,10 @@ mod tests {
         assert!(r.may_hold_range(&key(7, 1010), &key(7, 1011)) && !r.may_hold_range(&key(7, 1011), &key(7, 2000)));
         assert!(r.may_hold_range(&key(7, 990), &key(7, 1001)) && !r.may_hold_range(&key(7, 990), &key(7, 1000)));
         assert!(r.may_hold_span(&key(7, 0), &key(7, 1000)) && !r.may_hold_span(&key(7, 0), &key(7, 999)));
+        // (The frozen memtable's, by seeks.)
+        let Frozen::Mem(m) = &v.imm[0] else { panic!("a frozen memtable") };
+        assert_eq!(m.frozen_rels().spans(), Some(vec![(key(9, 1999), key(9, 1999))]));
+        assert!(m.frozen_rels().may_hold_key(&key(9, 1999)) && !m.frozen_rels().may_hold_key(&key(9, 1998)) && !m.frozen_rels().may_hold_key(&key(7, 1999)));
         drop(v);
         let check = |s: &Arc<Store>, ts: u64, what: &str| {
             let all: BTreeMap<Vec<u8>, Bytes> = s.scan(b"", b"", ts).map(|r| r.unwrap()).collect();

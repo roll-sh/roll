@@ -14,10 +14,11 @@
 //! reader: the block index gives each block's last key, and only a block whose keys go from
 //! one relation to another is read), a deletion's key as any other. A file it is not made for
 //! (`MAX_READS`, `MAX_SPANS`, a key without a relation's prefix, a read that failed) may hold
-//! every key.
+//! every key. A frozen memtable has one too (`Memtable::frozen_rels`: made by seeks).
 
 use super::hot::{PREFIX, Prefix, covering};
 use super::sst::{BlockPos, SstReader, user_key};
+use std::ops::Bound;
 
 /// Blocks read to make one file's `Rels`, and relations kept: a file past either (thousands of
 /// small relations' keys: a schema being made) is not summed up.
@@ -136,13 +137,33 @@ impl Rels {
             prev.clear();
             prev.extend_from_slice(last);
         }
-        b.close();
-        let mut bits = [0; WORDS];
-        for s in &b.spans {
-            let (w, x) = bit(&s.prefix);
-            bits[w] |= x;
+        b.finish()
+    }
+
+    /// The relations of a frozen memtable's keys (one that takes no more writes, `Frozen::Mem`):
+    /// each relation's first key found by a seek from where the relation before ended, its last
+    /// by a seek back from the first key past its prefix.
+    pub(super) fn of_memtable(m: &super::Memtable) -> Rels {
+        let mut b = Builder { spans: Vec::new(), last: Vec::new() };
+        let mut from: Vec<u8> = Vec::new();
+        while let Some(e) = m.map.range::<[u8], _>((Bound::Included(from.as_slice()), Bound::Unbounded)).next() {
+            let first = user_key(e.key());
+            let Some(p) = first.first_chunk::<PREFIX>() else { return Rels::unknown() };
+            let past = prefix_after(p);
+            let last = match &past {
+                Some(past) => m.map.range::<[u8], _>((Bound::Unbounded, Bound::Excluded(past.as_slice()))).next_back(),
+                None => m.map.back(),
+            };
+            let Some(last) = last else { return Rels::unknown() };
+            if !b.note(first) || !b.note(user_key(last.key())) {
+                return Rels::unknown();
+            }
+            match past {
+                Some(past) => from = past,
+                None => break,
+            }
         }
-        Rels { bits, spans: b.spans.into() }
+        b.finish()
     }
 
     /// The relations and their first and last keys, for tests.
@@ -159,7 +180,23 @@ struct Builder {
     last: Vec<u8>,
 }
 
+/// The first 8 bytes past every key with prefix `p` (None: `p` is the last prefix).
+fn prefix_after(p: &Prefix) -> Option<Vec<u8>> {
+    let n = u64::from_be_bytes(*p).checked_add(1)?;
+    Some(n.to_be_bytes().to_vec())
+}
+
 impl Builder {
+    fn finish(mut self) -> Rels {
+        self.close();
+        let mut bits = [0; WORDS];
+        for s in &self.spans {
+            let (w, x) = bit(&s.prefix);
+            bits[w] |= x;
+        }
+        Rels { bits, spans: self.spans.into() }
+    }
+
     /// The next key (at or after the one before); false: not to be summed up.
     fn note(&mut self, key: &[u8]) -> bool {
         let Some(p) = key.first_chunk::<PREFIX>() else { return false };
