@@ -1255,7 +1255,9 @@ thirty-fourth review found them in the clear.
       from pg-control (`POST /v1/projects/{id}/branches {app_role: true}`, or
       `…/branches/{branch}/app-role` for one that has none; named as the branch, its own
       password; the branch then answers with an `app_connection_uri`): it owns the app's
-      database, schemas and objects, so migrations and seeds work, but it isn't a superuser and
+      database, schemas and objects (what the superuser owns there, and what the main branch's
+      own role, roll apps' `DATABASE_URL`, owns in the branch's copy), so migrations and seeds
+      work, but it isn't a superuser and
       holds none of the roles that read files or other sessions' statistics. So it can't read the
       branch's WAL (where the pages from before the rewrite are), files, or another database, and
       the parent's endpoint doesn't know it (the role is made on the branch, after the branch

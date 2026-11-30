@@ -439,6 +439,20 @@ struct RollResources {
 }
 
 impl RollResources {
+    /// A Postgres project's main (root) branch and its primary endpoint's id, from roll
+    /// postgres' own records: nothing here wakes the compute.
+    async fn postgres_main(&self, r#ref: &str) -> anyhow::Result<(Arc<pg_control::Control>, pg_control::store::Branch, String)> {
+        let c = self.postgres.clone().ok_or_else(|| anyhow::anyhow!("roll postgres isn't on this node"))?;
+        let r = r#ref.to_string();
+        blocking(move || {
+            let project = c.store.project(&r)?.ok_or_else(|| anyhow::anyhow!("no Postgres project {r}"))?;
+            let main = c.store.branches(&project.id)?.into_iter().find(|b| b.parent_id.is_none()).ok_or_else(|| anyhow::anyhow!("{r} has no main branch"))?;
+            let ep = c.store.endpoints(&project.id)?.into_iter().find(|e| e.branch_id == main.id && e.is_primary()).ok_or_else(|| anyhow::anyhow!("{r} has no endpoint"))?;
+            Ok((c, main, ep.id))
+        })
+        .await
+    }
+
     /// roll previews' branch adapter for a link's kind: its own role for a Postgres branch (never
     /// the project's superuser), a parent check before adopting or deleting a name, the product's
     /// owner reached through the API.
@@ -679,22 +693,35 @@ impl Resources for RollResources {
         b.delete(r#ref, id, name).await
     }
 
+    /// A Postgres link's owner role takes what was made since as the superuser (the SQL editor,
+    /// a deployment from before the link handed out the owner role, a restore to before the role
+    /// was): pg-control's `ensure_app_role` again, object by object in the app's own schemas.
+    async fn before_deploy(&self, kind: LinkKind, r#ref: &str) -> anyhow::Result<()> {
+        if kind != LinkKind::Postgres {
+            return Ok(());
+        }
+        let (c, main, _) = self.postgres_main(r#ref).await?;
+        c.ensure_app_role(&main.project_id, &main.id).await.map(drop).map_err(|e| {
+            anyhow::anyhow!("its owner role couldn't take what was made as the superuser ({e}), so a migration that changes those objects fails; the next deploy tries again, and so does POST /v1/projects/{}/branches/{}/app-role", main.project_id, main.id)
+        })
+    }
+
     async fn link_vars(&self, kind: LinkKind, r#ref: &str) -> anyhow::Result<Vec<(String, String)>> {
         match kind {
             // A tasks tenant: where its API is (as roll previews' tenant branch names it). Its
             // signing keys only the link's own key reads ([`Resources::link_vars_as`]).
             LinkKind::Tasks => Ok(vec![("ROLL_TASKS_URL".into(), format!("{}{}", self.api.0.trim_end_matches('/'), tasks_prefix(r#ref)))]),
+            // The main branch's owner role, never the project's superuser: the service's code
+            // would run programs on the compute with that (`COPY … TO PROGRAM`). Made the first
+            // time it's read, which wakes the compute; after that this reads roll's own records.
             LinkKind::Postgres => {
-                let c = self.postgres.clone().ok_or_else(|| anyhow::anyhow!("roll postgres isn't on this node"))?;
-                let r = r#ref.to_string();
-                blocking(move || {
-                    let project = c.store.project(&r)?.ok_or_else(|| anyhow::anyhow!("no Postgres project {r}"))?;
-                    let main = c.store.branches(&project.id)?.into_iter().find(|b| b.parent_id.is_none()).ok_or_else(|| anyhow::anyhow!("{r} has no main branch"))?;
-                    let ep = c.store.endpoints(&project.id)?.into_iter().find(|e| e.branch_id == main.id && e.is_primary()).ok_or_else(|| anyhow::anyhow!("{r} has no endpoint"))?;
-                    let uri = c.connection_uri(&project, &ep.id);
-                    Ok(vec![("DATABASE_URL".into(), uri)])
-                })
-                .await
+                let (c, main, ep) = self.postgres_main(r#ref).await?;
+                let main = match main.app_password {
+                    Some(_) => main,
+                    None => c.ensure_app_role(&main.project_id, &main.id).await.map_err(|e| anyhow::anyhow!("giving Postgres project {ref} its owner role: {e}"))?,
+                };
+                let uri = c.app_connection_uri(&main, &ep).ok_or_else(|| anyhow::anyhow!("Postgres project {ref} has no owner role"))?;
+                Ok(vec![("DATABASE_URL".into(), uri)])
             }
             LinkKind::Redis => {
                 let c = self.redis.clone().ok_or_else(|| anyhow::anyhow!("roll redis isn't on this node"))?;

@@ -1244,7 +1244,27 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   new key and revokes the old one (a compare-and-swap, so two changes at once can't both replace
   it); setting the same again keeps it (`api.rs::a_link_puts_its_variables_in_the_instances`). A NoSQL database, which has no keys of
   its own, gives its contact point and login (`CASSANDRA_*`). Postgres and Redis give their URLs,
-  read again at each deploy. A queue's link gets a vhost user of its own through roll secrets'
+  read again at each deploy. **A Postgres link's `DATABASE_URL` signs in as the database's owner
+  role, never the project's superuser** (Neon's `neondb_owner`): the main branch's own role from
+  pg-control (`ensure_app_role`, named as the branch, its own password), made the first time the
+  link is read. It owns the `main` database and the schemas, tables, views, sequences, routines
+  and types in it, so migrations run, and it's a member of `roll_owner` (what a write-only
+  token's SQL or a data copy left stays its to change). It isn't a superuser and holds no
+  predefined role: it can't run a program on the compute (`COPY … TO PROGRAM`, which the
+  superuser's string could, on the Docker network every compute shares), read or write the
+  server's files, make roles or databases, or install an extension that isn't trusted. A service
+  linked before this had the superuser's string: its next deploy has the owner role's, and each
+  deploy first hands the role what the superuser owns in the app's schemas (`ALTER … OWNER TO`,
+  object by object, roll's own SQL resolving only the catalog's names), so tables an earlier
+  deployment, the SQL editor or a restore left the superuser's are the app's to migrate. Left
+  as they are: an extension and its members, large objects, publications, event triggers,
+  foreign-data wrappers and servers, operators, collations and text search objects the
+  superuser made (hand one over as the operator: `ALTER … OWNER TO "<branch id>"`), and any
+  role the old string was used to make. If that step fails (the compute won't start), the
+  deploy's log says so and the deploy goes on. A restore in place makes the role again with
+  the same password; a branch of the database (an environment's own data, a preview) gets a
+  role of its own that takes the tables from the main branch's
+  (`pg-control/tests/e2e.rs::the_root_branchs_owner_role_migrates_and_is_no_superuser`). A queue's link gets a vhost user of its own through roll secrets'
   `queue` provider (`AMQP_URL` with that user, never the vhost admin's; `permission` configure by
   default), deleted when the link goes, which closes its connections. On one node a URL naming the host's
   loopback reaches it through a relay (below, "Links on one node"); on the fleet they're the public
