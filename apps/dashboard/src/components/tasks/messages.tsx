@@ -35,6 +35,7 @@ import {
   usePoll,
 } from "./ui";
 import { pressable } from "@/components/ui";
+import { confirmAction } from "@/components/confirm-dialog";
 
 const STATES: { value: MsgState | "all"; label: string }[] = [
   { value: "all", label: "All" },
@@ -236,7 +237,7 @@ export function MessageDrawer({ id, onClose }: { id: string; onClose: () => void
               <button
                 disabled={busy !== null}
                 onClick={async () => {
-                  if (!confirm("Purge this message and its attempt log? This can't be undone.")) return;
+                  if (!(await confirmAction("Purge this message and its attempt log? This can't be undone."))) return;
                   if ((await act("purge", () => tasks.purgeMessage(id))) !== undefined) onClose();
                 }}
                 className={`${btn} hover:text-danger`}

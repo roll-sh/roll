@@ -423,6 +423,16 @@ pages, storage's sign-in, streams; dark and light):
   components/ui.tsx: `useDismiss` (a press outside or Escape closes; Escape from inside hands focus
   back) and `walkArrows`. Previews' Branch button opens a form, not a menu: Tab is right there.
 
+- Twenty-six "Are you sure?" questions (deleting a queue, a topic, a branch, a vhost; purging,
+  revoking, force-closing) were the browser's own `confirm()` box: grey, unstyled, the site's
+  address as its title, and in Chrome a "prevent this page from creating more dialogs" box. They're
+  roll's dialog now (`confirmAction` in components/confirm-dialog.tsx, drawn by `ConfirmHost` in
+  the frame): the question as the title, the rest as the lead, the button named by its verb and red
+  when it removes something, and focus on Cancel then, so Enter can't delete. Nothing in the
+  dashboard calls `confirm()` any more.
+- An app's per-minute metrics table had its figures left-aligned under left-aligned headings; they
+  line up by place on the right now, as the service's other tables do.
+
 Looked at and left: agents' Connect and Shares put an icon before the heading; that's the agents
 surface's own system (docs/code/agents-design.md). Testers, seen by someone who isn't an admin,
 puts its heading inside the empty panel, like Account signed out.

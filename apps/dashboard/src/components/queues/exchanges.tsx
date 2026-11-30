@@ -9,6 +9,7 @@ import { useInitialVhost } from "./queue-list";
 import { QueuesShell } from "./shell";
 import { Badge, btn, dangerIconBtn, Empty, EmptyLoading, ErrorNote, Field, ICON, input, JsonInline, num, Panel, Pending, primary, Segmented, td, th, Toggle, VhostSelect } from "./ui";
 import { pressable } from "@/components/ui";
+import { confirmAction } from "@/components/confirm-dialog";
 
 const TYPES = ["direct", "fanout", "topic", "headers", "x-delayed-message"];
 
@@ -32,8 +33,8 @@ export function Exchanges() {
   const exchanges = (xs.data ?? []).filter((x) => !hideSystem || !(x.name === "" || x.name.startsWith("amq.")));
   const bindings = (bs.data ?? []).filter((b) => b.source !== "" && (focus === null || b.source === focus));
 
-  const removeExchange = (x: Exchange) => {
-    if (!confirm(`Delete exchange ${x.name}? Its ${x.bindings} binding${x.bindings === 1 ? "" : "s"} go with it.`)) return;
+  const removeExchange = async (x: Exchange) => {
+    if (!(await confirmAction(`Delete exchange ${x.name}? Its ${x.bindings} binding${x.bindings === 1 ? "" : "s"} go with it.`))) return;
     const before = xs.data;
     xs.mutate((d) => d.filter((e) => e.name !== x.name));
     run(`del-${x.name}`, async () => {

@@ -2,6 +2,7 @@ import { Eye, EyeOff, KeyRound, Plus, RotateCw, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { rel, tasks, TASKS_API, type ApiKey } from "@/lib/tasks-api";
 import { btn, CodeBlock, CopyButton, Empty, ICON, iconBtn, InlineError, input, Loading, Panel, primary, Spinner, useActions, useNow, usePoll } from "./ui";
+import { confirmAction } from "@/components/confirm-dialog";
 
 function mask(secret: string) {
   return `${secret.slice(0, 10)}${"•".repeat(16)}`;
@@ -50,9 +51,7 @@ function SigningKeys() {
           disabled={busy !== null || !k}
           onClick={async () => {
             if (
-              confirm(
-                "Rotate signing keys? The next key becomes current and a new next key is made. Receivers that only trust the current key will start rejecting requests once they stop matching.",
-              ) &&
+              (await confirmAction("Rotate signing keys? The next key becomes current and a new next key is made. Receivers that only trust the current key will start rejecting requests once they stop matching.")) &&
               (await run("rotate", () => tasks.rotateSigningKeys())) !== undefined
             )
               keys.reload();
@@ -132,7 +131,7 @@ function ApiKeys() {
                 title="Delete key"
                 disabled={busy !== null}
                 onClick={async () => {
-                  if (confirm(`Delete ${k.name}? Anything using it stops working.`) && (await run(`del-${k.id}`, () => tasks.deleteApiKey(k.id))) !== undefined)
+                  if ((await confirmAction(`Delete ${k.name}? Anything using it stops working.`)) && (await run(`del-${k.id}`, () => tasks.deleteApiKey(k.id))) !== undefined)
                     keys.reload();
                 }}
                 className={`${iconBtn} hover:text-danger`}
