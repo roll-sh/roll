@@ -748,6 +748,50 @@ async fn a_drain_holds_what_no_retained_mapping_can_take() {
     drain_after_more_states("server-follow-drain-hold", 0).await;
 }
 
+/// The way out of a follower held for good (a drain no retained mapping can take, as above):
+/// pause just pauses, an unfollow says what holds it (409) unless it chooses to drop it, and
+/// then names what it dropped. What came after the held operation is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stuck_follower_is_paused_and_unfollowed_by_dropping_what_holds_it() {
+    let objects = search_store::test_objects("server-follow-stuck-exit");
+    let world = Arc::new(World::default());
+    let leases = MemoryLeases::new();
+    let (n, store) = node_with(&objects, "n1", &world, &leases, 64, 0).await;
+    ok(&n, "lead", "PUT", "/logs", json!({ "settings": { "number_of_shards": 1, "number_of_replicas": 0 } })).await;
+    index(&n, "d0", json!({ "n": 0 })).await;
+    link(&world, &n, &n).await;
+    ok(&n, "foll", "PUT", "/logs-copy/_ccr/follow?wait_for_active_shards=1", json!({ "remote_cluster": "leader", "leader_index": "logs" })).await;
+    for (id, doc) in [("d1", json!({ "n": 1 })), ("tagged", json!({ "n": 2, "tag": "x" })), ("d2", json!({ "n": 3 }))] {
+        index(&n, id, doc).await;
+    }
+    ok(&n, "lead", "DELETE", "/logs", Value::Null).await;
+    for i in 0..8 {
+        ok(&n, "lead", "PUT", &format!("/other-{i}"), json!({ "settings": { "number_of_shards": 1, "number_of_replicas": 0 } })).await;
+    }
+    let l = n.get_loaded("foll").unwrap();
+    let held = l.data.as_ref().unwrap().follow_settle(&l.cluster, None).await.unwrap_err();
+    assert_eq!(held.status, 409, "{}", held.reason());
+    // Paused, though its stop can't finish.
+    assert_eq!(ok(&n, "foll", "POST", "/logs-copy/_ccr/pause_follow", Value::Null).await, json!({ "acknowledged": true }));
+    let info = ok(&n, "foll", "GET", "/logs-copy/_ccr/info", Value::Null).await;
+    assert_eq!(info["follower_indices"][0]["status"], "paused");
+    ok(&n, "foll", "POST", "/logs-copy/_close", Value::Null).await;
+    // An unfollow drops nothing it wasn't told to: it says what holds the follower.
+    let (status, v) = call(&n, "foll", "POST", "/logs-copy/_ccr/unfollow", Value::Null).await;
+    assert_eq!((status, v["error"]["type"].as_str()), (409, Some("illegal_state_exception")), "{v}");
+    let reason = v["error"]["reason"].as_str().unwrap();
+    assert!(reason.contains("can't apply") && reason.contains("drop_held_operations"), "{reason}");
+    let v = ok(&n, "foll", "POST", "/logs-copy/_ccr/unfollow?drop_held_operations=true", Value::Null).await;
+    assert_eq!((v["acknowledged"].as_bool(), v["dropped_operations"].as_i64(), v["dropped"][0]["id"].as_str()), (Some(true), Some(1), Some("tagged")), "{v}");
+    ok(&n, "foll", "POST", "/logs-copy/_open", Value::Null).await;
+    assert_eq!(docs(&n, "foll", "logs-copy").await.keys().collect::<Vec<_>>(), ["d0", "d1", "d2"]);
+    let shard = ShardId::new(follower_uuid(&n).await, 0);
+    assert!(store.read_manifest("foll", &shard).await.unwrap().unwrap().wal.is_empty(), "its commit point names none of the leader's WAL");
+    assert!(!l.data.as_ref().unwrap().follow_busy(&l.cluster), "nothing holds the cluster loaded or the leader's WAL any more");
+    ok(&n, "foll", "PUT", "/logs-copy/_doc/mine?refresh=true", json!({ "n": 9 })).await;
+    n.shutdown(Duration::from_secs(30)).await.unwrap();
+}
+
 /// The leader's owner is deposed while it authorizes a follow (another node claims the leader
 /// just before the grant is recorded, so it read the leader's grants without this one and would
 /// never revoke it): the grant is given back and nothing follows.
