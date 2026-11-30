@@ -13,7 +13,7 @@ use toml::{Table, Value};
 
 /// Vercel's own variables and what to do instead (docs/apps/moving-from.md, "Vercel", lists the
 /// same): `""` for one with nothing in its place.
-pub const VERCEL_OWN: [(&str, &str); 13] = [
+pub const VERCEL_OWN: [(&str, &str); 14] = [
     ("VERCEL", "read ROLL_SERVICE (set in every roll instance) instead"),
     ("VERCEL_ENV", "read ROLL_ENVIRONMENT (the environment's name, so a preview isn't the word preview) instead"),
     ("VERCEL_URL", "read ROLL_PUBLIC_URL (a URL with its scheme, not a hostname) instead"),
@@ -26,6 +26,7 @@ pub const VERCEL_OWN: [(&str, &str); 13] = [
     ("VERCEL_GIT_COMMIT_SHA", "read ROLL_GIT_COMMIT instead"),
     ("VERCEL_GIT_COMMIT_REF", "read ROLL_GIT_BRANCH instead"),
     ("VERCEL_GIT_COMMIT_MESSAGE", ""),
+    ("VERCEL_GIT_COMMIT_AUTHOR_LOGIN", ""),
     ("VERCEL_GIT_PULL_REQUEST_ID", ""),
 ];
 

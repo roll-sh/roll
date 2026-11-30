@@ -2427,7 +2427,7 @@ bucket and a stream credentials of their own, a NoSQL database its login. A link
 another app of the file, for its private and public URLs (Render's `fromService`); those are
 made after every app is, so the order doesn't matter, and a name can't be both an app and a
 database. An app's build (`[apps.<name>.build]`, Fly's `[build]`: `dockerfile`, `target` a
-stage of it, `install`, `build`, `start`; never an image's) is the service's build settings when
+stage of it, `install`, `build`, `start`, `output` a static build's directory; never an image's) is the service's build settings when
 it's made, and export writes them back; a Compose build's `dockerfile` and `target` come in as
 it. An app's other environments (`[apps.<name>.environments.<env>]`, never
 `production`: that's the app's own settings) are made with it, or brought to the file's branch
@@ -2759,6 +2759,62 @@ plain http on a loopback address. Nothing here was run against Railway itself: t
 written from Railway's published schema, and
 `roll-cli/tests/apps.rs::a_running_railway_project_is_imported_through_its_api` runs the CLI
 against a fake API that pages as Relay does.
+
+**A running Vercel project or Netlify site**: `roll apps import --from vercel --project NAME_OR_ID
+[--team ID]` and `roll apps import --from netlify --site NAME_OR_ID`, each with `[--target
+production|preview|development] [--write] [--vars-out FILE [--force]]`, read one project or site
+through the platform's REST API, from the CLI only (`roll-cli/src/vercel.rs`,
+`roll-cli/src/netlify.rs`, on the shared client: the same bounds, and no answer quoted), and the
+checkout the command runs in. The token comes from the environment only: `VERCEL_TOKEN` (a
+bearer token to `api.vercel.com`, with `--team` sent as `teamId` on every call) or
+`NETLIFY_AUTH_TOKEN` (a bearer token to `api.netlify.com/api/v1`); without one the command says
+where it's made. Vercel's reads are `GET /v9/projects/{idOrName}`, `/v9/projects/{id}/domains`
+(100 a page, following `pagination.next` as `until`, 20 pages at most) and
+`/v10/projects/{id}/env?decrypt=true`; Netlify's are `GET /sites/{id}` (a name is found among
+`/sites?name=&filter=all`, only an exact match; two are refused with each one's id and team) and
+`/accounts/{account_id}/env?site_id=`. `apps_build::imports::vercel_project_to_toml` and
+`netlify_site_to_toml` build one web service and are given the variables' names only, never a
+value:
+
+- `root` is Vercel's root directory or Netlify's base; `build.install` and `build.build` the
+  install and build commands (netlify.toml's `[build] command` over the site's, as Netlify reads
+  them); `build.output` the output or publish directory, for a static site only;
+- a project is a server (no `build.output`) when its Vercel framework is one roll runs as a
+  server (Next.js, Remix, Nuxt, SvelteKit, SolidStart and the server frameworks), when Netlify
+  builds it with `@netlify/plugin-nextjs` or publishes `.next`, or, for Vercel's "Other" and any
+  Netlify site, when its package depends on Next.js, Nuxt, Remix or SvelteKit; a framework whose
+  build only writes files is a static site; Astro, Angular and an unknown preset are left to the
+  build's detection. SvelteKit or Astro on the platform's adapter is a note saying which adapter
+  roll runs;
+- Vercel's crons (`crons.definitions`, unless `crons.disabledAt` is set) that the checkout's
+  vercel.json doesn't declare become `run.schedules` entries (`vercel-cron-N`) calling the same
+  path; the file's are a note, since every build adds them (`site_configs::vercel_crons`, read
+  for both);
+- each domain is a note with its `roll domains add`, a name and its `www` pair one command with
+  `--www` (`imports::domain_notes`, Render's too); a `vercel.app` or `netlify.app` name and a
+  Vercel domain of one Git branch are notes;
+- from the checkout, read as the build reads it (`site_configs`, `edge`, `functions`):
+  vercel.json's and netlify.toml's rules (applied at each build of a static site; each one roll
+  can't say named), `_redirects` and `_headers`, middleware (Next's own, or an edge function),
+  `api/` or `netlify/functions/` (`roll apps functions -s <name>`), Netlify's edge and scheduled
+  functions, build plugins and `[context]` blocks. Run elsewhere, a note says what wasn't read;
+- the Node version, development command, functions' region, ignored build step, deployment
+  protection and Netlify Forms, Identity and Blobs are notes.
+
+The variables are `--target`'s (production by default): Vercel's whose `target` holds it,
+Netlify's value for its context (`production`, `deploy-preview`, `dev`) or else for `all`. Vercel's
+sensitive variables, legacy secrets (`@name`) and an encrypted value it didn't decrypt, and
+Netlify's secret ones, are never written: a note names each one to set by hand. One set for a
+single branch only is a note. The platform's own (`imports::VERCEL_OWN`, `imports::NETLIFY_OWN`
+with Netlify's build settings such as `NODE_VERSION`, Vercel's `system` variables) and `PORT` are
+notes with each one's replacement, and stay out. They're written only by `--vars-out FILE`, by
+the writer Render's import uses (`apps.rs::imported_services`): a new 0600 file, refused if it
+exists unless `--force` (before the platform is asked anything), written last. `ROLL_VERCEL_API`
+and `ROLL_NETLIFY_API` point the CLI at another API for roll's own tests, and only take plain http
+on a loopback address. Nothing here was run against Vercel or Netlify themselves: the calls were
+written from their published API references, and
+`roll-cli/tests/apps.rs::a_vercel_project_and_a_netlify_site_are_imported_through_their_apis` runs
+the CLI against a fake of both.
 
 ## A Procfile's other processes
 

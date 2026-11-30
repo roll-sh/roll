@@ -66,7 +66,8 @@ pub struct AppEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run: Option<toml::Table>,
     /// How it builds (Fly's `[build]`): [`BUILD_KEYS`] (`dockerfile`, `target` a stage of it,
-    /// `install`, `build`, `start`), as a service's `build` takes them (checked by the API).
+    /// `install`, `build`, `start`, `output`), as a service's `build` takes them (checked by the
+    /// API).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<toml::Table>,
     /// Databases below, by name: their connection variables go in.
