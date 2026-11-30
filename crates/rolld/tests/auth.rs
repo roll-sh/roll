@@ -671,6 +671,11 @@ async fn every_control_plane_route_needs_the_operator_token() {
     assert!(ok.headers()["access-control-allow-headers"].to_str().unwrap().contains("authorization"));
     let foreign = preflight("https://evil.example").await.unwrap();
     assert!(foreign.headers().get("access-control-allow-origin").is_none(), "a foreign origin gets no CORS grant");
+    // A path no route serves answers the dashboard too: a 404 without CORS reads as rolld being
+    // unreachable.
+    let missing = http.get(format!("{api}/v1/no-such-route")).header("origin", DASHBOARD).bearer_auth(TOKEN).send().await.unwrap();
+    assert_eq!(missing.status(), 404);
+    assert_eq!(missing.headers().get("access-control-allow-origin").map(|v| v.to_str().unwrap()), Some(DASHBOARD), "an unrouted path's 404 carries CORS");
 }
 
 /// Invite `email` with the operator's token and sign in by email code (from the outbox): the
@@ -903,10 +908,10 @@ async fn a_service_transfer_is_decided_by_the_projects_on_each_side() {
     assert_eq!((read(old_token).await, read(new_token).await), (403, 200));
 }
 
-/// The services list a page at a time, for a token that reaches one project's (roll apps cuts the
-/// page, then rolld's gate drops the rows the token can't read): a page left empty still says
-/// where the next one starts (`X-Roll-Next-After`), so the token's own service on a later page is
-/// reached, and the last page says nothing.
+/// The services list a page at a time, for a token that reaches one project's: roll apps cuts
+/// each page from the services the token reads (rolld's gate filters the answer after, as ever), so
+/// where the next page starts (`X-Roll-Next-After`) never names another project's service, `after`
+/// doesn't take one either, and the token's own service on a later page is reached.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_narrowed_token_pages_past_services_it_cant_read() {
     let home = tempfile::tempdir().unwrap();
@@ -931,36 +936,44 @@ async fn a_narrowed_token_pages_past_services_it_cant_read() {
         assert!(status < 300, "{status} {answer}");
         answer["id"].as_str().unwrap_or_else(|| panic!("{answer}")).to_string()
     };
-    // Two projects, the older service in the one the token doesn't reach.
+    // Two projects, their services made in turn, the oldest in the one the token doesn't reach.
     let cookie = sign_in(&http, &api, &home.path().join("outbox"), "ada@example.com").await;
     let session: serde_json::Value = http.get(format!("{api}/v1/accounts/session")).header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
-    let mut services = Vec::new();
+    let mut projects = Vec::new();
     for name in ["theirs", "mine"] {
         let r = http.post(format!("{api}/v1/workspace/projects")).header("cookie", &cookie).header("origin", DASHBOARD).header("x-roll-csrf", session["csrf"].as_str().unwrap()).json(&serde_json::json!({ "name": name })).send().await.unwrap();
-        let project = made(r.status().as_u16(), r.json().await.unwrap_or_default());
-        let r = http.post(format!("{api}/v1/apps/services")).bearer_auth(TOKEN).json(&serde_json::json!({ "project": project, "name": "api", "source": { "kind": "upload" } })).send().await.unwrap();
-        services.push((project, made(r.status().as_u16(), r.json().await.unwrap_or_default())));
-        // Oldest first: the two never share a millisecond.
+        projects.push(made(r.status().as_u16(), r.json().await.unwrap_or_default()));
+    }
+    let mut services = Vec::new();
+    for (project, name) in [(0, "api"), (1, "api"), (0, "web"), (1, "web")] {
+        let r = http.post(format!("{api}/v1/apps/services")).bearer_auth(TOKEN).json(&serde_json::json!({ "project": projects[project], "name": name, "source": { "kind": "upload" } })).send().await.unwrap();
+        services.push(made(r.status().as_u16(), r.json().await.unwrap_or_default()));
+        // Oldest first: no two share a millisecond.
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    let [(_, theirs), (mine_project, mine)] = &services[..] else { unreachable!() };
-    let rules = serde_json::json!([{ "product": "apps", "resources": [{ "project": mine_project }], "actions": { "read": "allow" } }]);
+    let [theirs, mine, _, mine_later] = &services[..] else { unreachable!() };
+    let rules = serde_json::json!([{ "product": "apps", "resources": [{ "project": projects[1] }], "actions": { "read": "allow" } }]);
     let r = http.post(format!("{api}/v1/access/tokens")).bearer_auth(TOKEN).json(&serde_json::json!({ "name": "mine", "rules": rules })).send().await.unwrap();
     assert!(r.status().is_success(), "{}", r.status());
     let token = r.json::<serde_json::Value>().await.unwrap()["token"].as_str().unwrap().to_string();
-    let page = |after: Option<String>| {
-        let req = http.get(format!("{api}/v1/apps/services?limit=1{}", after.map(|a| format!("&after={a}")).unwrap_or_default())).bearer_auth(&token);
+    let page = |bearer: &str, after: Option<String>| {
+        let req = http.get(format!("{api}/v1/apps/services?limit=1{}", after.map(|a| format!("&after={a}")).unwrap_or_default())).bearer_auth(bearer);
         async move {
             let r = req.send().await.unwrap();
-            assert_eq!(r.status(), 200);
+            let status = r.status().as_u16();
             let next = r.headers().get("x-roll-next-after").map(|v| v.to_str().unwrap().to_string());
-            let ids: Vec<String> = r.json::<Vec<serde_json::Value>>().await.unwrap().iter().map(|s| s["id"].as_str().unwrap().to_string()).collect();
-            (ids, next)
+            let ids: Vec<String> = r.json::<Vec<serde_json::Value>>().await.unwrap_or_default().iter().map(|s| s["id"].as_str().unwrap().to_string()).collect();
+            (status, ids, next)
         }
     };
-    let (first, next) = page(None).await;
-    assert_eq!((first, next.as_deref()), (vec![], Some(theirs.as_str())), "the page held only the other project's service");
-    assert_eq!(page(next).await, (vec![mine.clone()], None), "its own service, on the last page");
+    // Its pages are its own services, and so is every cursor: nothing of the two between them.
+    let (_, first, next) = page(&token, None).await;
+    assert_eq!((first, next.as_deref()), (vec![mine.clone()], Some(mine.as_str())), "the first service it reads, and where its next one follows");
+    assert_eq!(page(&token, next).await, (200, vec![mine_later.clone()], None), "its own later service, on the last page");
+    // Another's id places no page of its own, as an id that names nothing doesn't.
+    assert_eq!(page(&token, Some(theirs.clone())).await.0, 400, "after takes only a service the token reads");
+    // The operator's pages are every service, as before.
+    assert_eq!(page(TOKEN, None).await, (200, vec![theirs.clone()], Some(theirs.clone())));
 }
 
 /// A search cluster homed in a project its owner doesn't manage, with no hand-over ever decided for

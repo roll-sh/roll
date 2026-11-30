@@ -696,6 +696,16 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // A search branch stays in the project its parent is at home in (docs/members.md): the
     // members who could branch it reach the copy, and no other project gains it.
     if let Some(s) = &search {
+        // Health alerts post to chat through roll code's installs, and send as far as their maker
+        // may still read the cluster, as roll-access decides it on every send.
+        s.control.set_alert_chat(std::sync::Arc::new(search::AlertChat { accounts: people.accounts.clone(), code: code.as_ref().map(|c| c.code.clone()) }));
+        let a = access.clone();
+        s.control.set_alert_makers(std::sync::Arc::new(move |maker, cluster| match maker {
+            // An operator's scoped token: while the gate would honour it and it still reaches the
+            // cluster.
+            search_control::alerts::Maker::Token(grant) => a.grant_reaches(grant, "search", "cluster", cluster, roll_auth::scope::Action::Read),
+            search_control::alerts::Maker::Person(user) => a.person_reaches(user, "search", "cluster", cluster, roll_auth::scope::Action::Read),
+        }));
         s.control.on_branch(search::home_branches(workspace.clone()));
         // A branch is made only in its parent's project: search checks a request's against it.
         s.control.set_home_of(search::home_of(workspace.clone()));
@@ -885,7 +895,11 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     router = router.merge(mcp);
     // The operator token in front of every product's routes (auth.rs); `/v1/info`, OAuth's public
     // endpoints and the 404s of products that are off answer before it. The gated router merges
-    // last so its fallback (401 without the token) stays the fallback.
+    // last so its fallback (401 without the token) stays the fallback. It's a fallback of its own,
+    // not axum's default: a later merge (apps' forwarded traffic, the edge) keeps a custom one but
+    // swaps a default one for the merged router's, which has no gate, CORS or access line, and a
+    // 404 without CORS reads in a browser as rolld being unreachable.
+    let router = router.fallback(|| async { axum::http::StatusCode::NOT_FOUND });
     let router = on
         .info_route(cluster.node_id().to_string())
         .merge(on.off_routes())

@@ -33,8 +33,9 @@ impl Resolver for DefaultBranch {
 
 /// Signed-in people: a cookie `rls_<user>` is that user's session; a user taken out is disabled.
 /// The people accounts knows, what they've been mailed (`user: subject`), and its SSO connections.
+/// The last: accounts' own lookups fail (its database didn't answer).
 #[derive(Default)]
-struct People(std::sync::Mutex<std::collections::HashMap<String, roll_auth::SignedIn>>, std::sync::Mutex<Vec<String>>, std::sync::Mutex<std::collections::HashMap<String, roll_auth::SsoTrust>>, std::sync::Mutex<std::collections::HashSet<String>>);
+struct People(std::sync::Mutex<std::collections::HashMap<String, roll_auth::SignedIn>>, std::sync::Mutex<Vec<String>>, std::sync::Mutex<std::collections::HashMap<String, roll_auth::SsoTrust>>, std::sync::Mutex<std::collections::HashSet<String>>, std::sync::atomic::AtomicBool);
 
 impl People {
     fn add(&self, user: &str, handle: &str) {
@@ -72,6 +73,9 @@ impl roll_auth::Sessions for People {
         Box::pin(async move { Ok(p) })
     }
     fn person_now(&self, user: &str) -> Result<Option<roll_auth::SignedIn>, String> {
+        if self.4.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("accounts database: it didn't answer".into());
+        }
         Ok(self.0.lock().unwrap().get(user).cloned())
     }
     /// Everyone's address is `<handle>@acme.test`.
@@ -1371,17 +1375,22 @@ async fn only_the_clients_the_policy_lists_connect() {
     let (_, client) = d.call("", Method::POST, "/v1/access/oauth/register", Some(json!({ "client_name": "Claude Code", "redirect_uris": [redirect] }))).await;
     let client_id = client["client_id"].as_str().unwrap();
     let (verifier, challenge) = ("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
-    let consent = json!({ "client_id": client_id, "redirect_uri": redirect, "code_challenge": challenge, "resource": "http://127.0.0.1:7070/v1/mcp", "rules": [{ "product": "postgres", "resources": "*", "actions": { "read": "allow" } }] });
+    let consent = json!({ "client_id": client_id, "redirect_uri": redirect, "code_challenge": challenge, "resource": "http://127.0.0.1:7070/v1/mcp", "rules": [{ "product": "postgres", "resources": "*", "actions": { "read": "allow" } }, { "product": "search", "resources": "*", "actions": { "read": "allow" } }] });
     let (s, out) = d.call(OPERATOR, Method::POST, "/v1/access/oauth/authorize", Some(consent.clone())).await;
     assert_eq!(s, StatusCode::OK, "{out}");
     let code = url::Url::parse(out["redirect"].as_str().unwrap()).unwrap().query_pairs().find(|(k, _)| k == "code").unwrap().1.to_string();
     let (_, tokens) = d.form("/v1/access/oauth/token", &[("grant_type", "authorization_code"), ("code", &code), ("redirect_uri", redirect), ("client_id", client_id), ("code_verifier", verifier), ("resource", "http://127.0.0.1:7070/v1/mcp")]).await;
     let (access, refresh) = (tokens["access_token"].as_str().unwrap(), tokens["refresh_token"].as_str().unwrap());
     assert_eq!(d.via_mcp(access, Method::GET, "/v1/projects").await, StatusCode::OK);
+    // What the connection set up that acts later (a search alert rule) stops with it.
+    let grant = d.via_mcp_body(access, Method::GET, "/v1/access").await.1["grant"]["id"].as_str().unwrap().to_string();
+    let reaches = || d.access.grant_reaches(&grant, "search", "cluster", "cl_x", roll_auth::scope::Action::Read);
+    assert!(reaches());
 
     assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "oauth_clients": ["claude.ai"] }))).await.0, StatusCode::OK);
     let (s, e) = d.via_mcp_body(access, Method::GET, "/v1/projects").await;
     assert!(s == StatusCode::UNAUTHORIZED && e.to_string().contains("policy"), "a loopback app isn't claude.ai: {s} {e}");
+    assert!(!reaches(), "its client isn't allowed");
     let refused = d.form("/v1/access/oauth/token", &[("grant_type", "refresh_token"), ("refresh_token", refresh), ("client_id", client_id)]).await;
     assert_eq!(refused.1["error"], "unauthorized_client", "{}", refused.1);
     assert_eq!(d.call(OPERATOR, Method::POST, "/v1/access/oauth/authorize", Some(consent)).await.0, StatusCode::FORBIDDEN);
@@ -1396,6 +1405,41 @@ async fn only_the_clients_the_policy_lists_connect() {
     assert_eq!(d.via_mcp(access, Method::GET, "/v1/projects").await, StatusCode::OK);
     let (s, next) = d.form("/v1/access/oauth/token", &[("grant_type", "refresh_token"), ("refresh_token", refresh), ("client_id", client_id)]).await;
     assert_eq!(s, StatusCode::OK, "{next}");
+}
+
+/// What an operator's token set up that acts later (a search alert rule) acts only while the gate
+/// would honour the token (`Access::standing`, the gate's own test) and its rules allow it: a
+/// live token reading the cluster does; one narrowed to another cluster, asking, not started yet,
+/// revoked, expired, idle past the policy, a person's or unknown doesn't.
+#[tokio::test]
+async fn a_tokens_later_work_stops_when_the_gate_would_refuse_it() {
+    use roll_access::Standing;
+    use roll_auth::scope::Action;
+    let d = Daemon::new(50);
+    d.people.add("usr_alice", "alice");
+    let read = |cluster: &str, answer: &str| json!([{ "product": "search", "resources": [{ "id": cluster }], "actions": { "read": answer } }]);
+    let reaches = |id: &str| d.access.grant_reaches(id, "search", "cluster", "cl_x", Action::Read);
+    let now = code_sql::now_ms();
+    let (_, live) = d.token(read("cl_x", "allow"), json!({})).await;
+    let (_, other) = d.token(read("cl_y", "allow"), json!({})).await;
+    let (_, asks) = d.token(read("cl_x", "ask"), json!({})).await;
+    let (_, later) = d.token(read("cl_x", "allow"), json!({ "not_before": now + 3_600_000, "expires_at": now + 86_400_000 })).await;
+    let (_, revoked) = d.token(read("cl_x", "allow"), json!({})).await;
+    assert_eq!(d.call(OPERATOR, Method::DELETE, &format!("/v1/access/tokens/{revoked}"), None).await.0, StatusCode::OK);
+    let (_, expires) = d.token(read("cl_x", "allow"), json!({ "expires_at": now + 3_600_000 })).await;
+    let (_, hers) = d.as_user("usr_alice", Method::POST, "/v1/access/tokens", Some(json!({ "name": "hers", "rules": read("cl_x", "allow") }))).await;
+    assert!(reaches(&live) && reaches(&expires));
+    // Expired: on a clock the test holds (`standing` is what `grant_reaches` asks).
+    let e = d.access.store.get(&expires).unwrap();
+    assert_eq!((d.access.standing(&e, now + 3_599_000), d.access.standing(&e, now + 3_600_000)), (Standing::Honoured, Standing::Unusable));
+    for (why, id) in [("another cluster", other.as_str()), ("ask", &asks), ("not started", &later), ("revoked", &revoked), ("a person's", hers["grant"]["id"].as_str().unwrap()), ("unknown", "grt_none")] {
+        assert!(!reaches(id), "{why}");
+    }
+    // Idle past the policy: the gate's answer and the later work's are one test.
+    assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "max_idle_days": 30 }))).await.0, StatusCode::OK);
+    let g = d.access.store.get(&live).unwrap();
+    assert_eq!((d.access.standing(&g, now), d.access.standing(&g, now + 31 * 86_400_000)), (Standing::Honoured, Standing::Idle));
+    assert!(reaches(&live));
 }
 
 /// A device signs in with a code (RFC 8628, `roll login` over SSH): it registers without a
@@ -1952,9 +1996,16 @@ async fn a_persons_token_acts_as_them() {
         // background work (a sync it made looks its grant up), at once too.
         use roll_auth::Grants as _;
         assert!(d.access.grant(&id).is_some());
+        // Accounts not answering for a moment isn't her gone: the lookup failed, and says so, so a
+        // product ends nothing for good on it.
+        d.people.4.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(d.access.try_grant(&id).is_err() && d.access.try_session("usr_alice").is_err());
+        d.people.4.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(d.access.try_grant(&id), Ok(Some(_))) && matches!(d.access.try_session("usr_alice"), Ok(Some(_))));
         d.people.remove("usr_alice");
         assert_eq!(d.call(&token, Method::GET, "/v1/workspace/projects", None).await.0, StatusCode::UNAUTHORIZED);
         assert!(d.access.grant(&id).is_none());
+        assert!(matches!(d.access.try_grant(&id), Ok(None)) && matches!(d.access.try_session("usr_alice"), Ok(None)), "gone, not an error");
 
         // An admin's token is theirs too: the operator's reach while they're an admin, their own once
         // they aren't, nothing once they're gone.

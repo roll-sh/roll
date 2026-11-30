@@ -1,14 +1,18 @@
 import { ChevronRight, RefreshCw } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import {
+  curationChange,
   definitionText,
   diffLines,
   gatewayApi,
   newUpstream,
+  NO_CURATION,
   offeredNames,
   reviewBody,
   reviewChanges,
   reviewRows,
+  seen,
+  type CuratedTool,
   type ReviewRow,
   type ToolAction,
   type Upstream,
@@ -237,6 +241,11 @@ export function UpstreamReview({ upstream, refresh, onGone }: { upstream: Upstre
       setBusy(false);
     }
   };
+  // A curation changes how one pin is offered, and nothing else that was read here.
+  const curated = (t: CuratedTool) => {
+    setDetail((d) => d && { ...d, tools: d.tools.map((x) => (x.name === t.name ? { ...x, listed_as: t.listed_as, curation: t.curation } : x)) });
+    void refresh();
+  };
   const count = pinnable.filter((r) => picked.has(r.name)).length;
   return (
     <div className="space-y-4 border-t border-line bg-panel-2 px-5 py-4 text-[12px]">
@@ -285,7 +294,16 @@ export function UpstreamReview({ upstream, refresh, onGone }: { upstream: Upstre
           </p>
           <ul className="divide-y divide-line">
             {rows.map((r) => (
-              <ToolRow key={r.name} r={r} listedAs={`${upstream.name}__${r.name}`} picked={picked.has(r.name)} onPick={() => toggle(r.name)} open={shown === r.name} onOpen={() => setShown((s) => (s === r.name ? null : r.name))} />
+              <ToolRow
+                key={r.name}
+                upstream={upstream}
+                r={r}
+                picked={picked.has(r.name)}
+                onPick={() => toggle(r.name)}
+                open={shown === r.name}
+                onOpen={() => setShown((s) => (s === r.name ? null : r.name))}
+                onCurated={curated}
+              />
             ))}
           </ul>
         </div>
@@ -336,8 +354,25 @@ export function UpstreamReview({ upstream, refresh, onGone }: { upstream: Upstre
   );
 }
 
-function ToolRow({ r, listedAs, picked, onPick, open, onOpen }: { r: ReviewRow; listedAs: string; picked: boolean; onPick: () => void; open: boolean; onOpen: () => void }) {
+function ToolRow({
+  upstream,
+  r,
+  picked,
+  onPick,
+  open,
+  onOpen,
+  onCurated,
+}: {
+  upstream: Upstream;
+  r: ReviewRow;
+  picked: boolean;
+  onPick: () => void;
+  open: boolean;
+  onOpen: () => void;
+  onCurated: (t: CuratedTool) => void;
+}) {
   const held = r.state === "changed" || r.state === "gone" || r.state === "unreachable";
+  const listedAs = r.listedAs ?? `${upstream.name}__${r.name}`;
   return (
     <li>
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2">
@@ -347,13 +382,88 @@ function ToolRow({ r, listedAs, picked, onPick, open, onOpen }: { r: ReviewRow; 
           <span className="min-w-0 truncate font-mono text-fg">{listedAs}</span>
         </button>
         {r.action && <ActionChip action={r.action} />}
+        {r.curation?.alias && (
+          <span className="text-subtle">
+            the server&apos;s <span className="font-mono">{r.name}</span>
+          </span>
+        )}
+        {r.curation?.hidden && <span className="text-fg">hidden</span>}
         <span className={`ml-auto ${held ? "text-fg" : r.state === "offered" ? "text-muted" : "text-subtle"}`}>
           {STATE_LABEL[r.state]}
           {r.state === "skipped" && r.reason ? `: ${r.reason}` : ""}
         </span>
       </div>
+      {open && r.pinned && <Curate upstream={upstream} r={r} onCurated={onCurated} />}
       {open && <Definition r={r} />}
     </li>
+  );
+}
+
+/**
+ * How a pinned tool is offered (the operator's): under another name, with a description in their
+ * own words beside the server's, or hidden. It's kept beside the pin, so saving it neither unpins
+ * the tool nor reads the server again, and rules and calls still name the tool by its own name.
+ */
+function Curate({ upstream, r, onCurated }: { upstream: Upstream; r: ReviewRow; onCurated: (t: CuratedTool) => void }) {
+  const was = r.curation ?? NO_CURATION;
+  const [alias, setAlias] = useState(was.alias ?? "");
+  const [description, setDescription] = useState(was.description ?? "");
+  const [hidden, setHidden] = useState(was.hidden);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const change = curationChange(was, { alias, description, hidden });
+  const own = typeof r.pinned?.description === "string" ? r.pinned.description : "";
+  const save = async () => {
+    if (!change) return;
+    setBusy(true);
+    setError(null);
+    try {
+      onCurated(await gatewayApi.curate(upstream.id, r.name, change));
+    } catch (e) {
+      setError(said(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const mono = `${input} w-full font-mono text-[12px]`;
+  return (
+    <form
+      className="space-y-3 border-t border-line px-3 py-3"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void save();
+      }}
+    >
+      <div className="grid gap-3 sm:grid-cols-2">
+        <Field label="Listed as" hint={`Empty lists it as ${r.name}. Rules and calls name it ${r.name} either way.`}>
+          <span className="flex items-center gap-1.5">
+            <span className="shrink-0 font-mono text-[12px] text-subtle">{upstream.name}__</span>
+            <input value={alias} onChange={(e) => setAlias(e.target.value)} placeholder={r.name} aria-label={`Alias for ${r.name}`} className={mono} spellCheck={false} autoComplete="off" />
+          </span>
+        </Field>
+        <label className="flex items-center gap-2 self-center text-muted">
+          <input type="checkbox" checked={hidden} onChange={(e) => setHidden(e.target.checked)} aria-label={`Hide ${r.name}`} />
+          Hidden: it stays pinned, and is neither listed nor callable
+        </label>
+      </div>
+      <div className="grid gap-3 sm:grid-cols-2">
+        <Field label="Your description" hint="What a model reads instead of the server's. Empty uses the server's own.">
+          <textarea value={description} onChange={(e) => setDescription(e.target.value)} rows={4} maxLength={2048} aria-label={`Description for ${r.name}`} className={`${input} w-full resize-y text-[12px] leading-5`} />
+        </Field>
+        <div className="min-w-0 space-y-1">
+          <span className="block text-[11px] text-subtle">The server&apos;s own description</span>
+          <pre aria-label={`The server's description of ${r.name}`} className="max-h-40 overflow-auto rounded-md border border-line bg-bg px-2 py-1.5 font-mono text-[11px] leading-5 whitespace-pre-wrap break-words text-muted">
+            {own ? seen(own) : "It has none."}
+          </pre>
+        </div>
+      </div>
+      <div className="flex items-center gap-2">
+        <button type="submit" disabled={busy || !change} className={btn}>
+          {busy ? <span className="shimmer">Saving…</span> : "Save how it's offered"}
+        </button>
+        <ErrorNote error={error} />
+      </div>
+    </form>
   );
 }
 

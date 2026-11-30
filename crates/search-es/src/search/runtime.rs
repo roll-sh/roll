@@ -515,12 +515,6 @@ impl RuntimeScope {
         super::scripts::ScriptExt::of_control(ctl)?.runtime.clone()
     }
 
-    /// The scope of a security filter on `idx`: the mapping's runtime fields only, none of the
-    /// request's (`None`: the mapping has none).
-    pub fn of_mapping(scripts: &Arc<crate::scripting::ScriptService>, st: Arc<crate::meta::ClusterState>, idx: &crate::meta::IndexMeta, table: &Arc<FieldTable>, shard: i32) -> EsResult<Option<Arc<RuntimeScope>>> {
-        RuntimeScope::build(scripts, st, idx, table, shard, None)
-    }
-
     /// The scope of the search running on this thread.
     pub fn ambient() -> Option<Arc<RuntimeScope>> {
         RuntimeScope::of_control(search_index::search::ambient_control().as_ref())
@@ -572,8 +566,8 @@ pub enum RuntimeSource {
     /// request's `runtime_mappings`.
     #[default]
     Ambient,
-    /// This scope only (`None`: no runtime fields). A security filter's is
-    /// [`RuntimeScope::of_mapping`]: a request's runtime field can't shadow a field it reads.
+    /// This scope only (`None`: no runtime fields, a security filter's: neither a request's
+    /// runtime field nor the mapping's can shadow a field it reads).
     Fixed(Option<Arc<RuntimeScope>>),
 }
 

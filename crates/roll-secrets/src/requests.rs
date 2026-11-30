@@ -376,7 +376,8 @@ impl Secrets {
             let cur = self.db.read(|c| crate::write::current(c, &env.id, &o.path, &o.key, &o.owner))?;
             // A sensitive key's values stay out of reach here too: reviewers approve without them.
             // …whether it's sensitive now or the request makes it so (a promote, a new key).
-            let hidden = !caller.runtime && (cur.as_ref().is_some_and(|c| crate::names::sensitive(&c.tags)) || o.tags.as_ref().is_some_and(|t| crate::names::sensitive(t)));
+            // Nor a personal value nobody owns any more (`access::unowned`): no one reads those.
+            let hidden = crate::access::unowned(&o.owner) || (!caller.runtime && (cur.as_ref().is_some_and(|c| crate::names::sensitive(&c.tags)) || o.tags.as_ref().is_some_and(|t| crate::names::sensitive(t))));
             let now = match &cur {
                 _ if hidden => None,
                 Some(cur) if cur.link.as_ref().is_none_or(|l| l.mode == crate::Mode::Managed) => cur.value.as_ref().map(|ct| dek.open(&crate::crypto::value_aad(project, &cur.id, cur.version), ct)).transpose()?,
@@ -630,6 +631,10 @@ impl Secrets {
                 };
                 ItemAction::Set { value, comment: o.comment.clone(), tags: o.tags.clone(), link: o.link.clone(), link_state: None, expires_at: o.expires_at }
             };
+            // Opened before personal values were a person's: it would write one nobody owns.
+            if crate::access::unowned(&o.owner) {
+                return Err(Error::Conflict("stale", format!("{id} changes a personal value of the operator account, which nobody owns any more: whoever opened it opens a new request from their own session")));
+            }
             items.push(Item { path: o.path.clone(), key: o.key.clone(), owner: o.owner.clone(), action });
         }
         let message = if r.message.is_empty() { format!("applied {id}") } else { format!("{} ({id})", r.message) };

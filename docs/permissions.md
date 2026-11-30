@@ -365,7 +365,7 @@ type Rule = {
 
 type Selector =
   | { project: string }             // a workspace project: every resource in it, as it is now
-  | { id: string; index?: string }; // one resource, by its product's id; search and secrets: only some indices or encryption keys
+  | { id: string; index?: string }; // one resource, by its product's id; search, secrets and mcp: only some indices, encryption keys or tools
 // A selector has exactly these fields: any other is refused, never dropped.
 
 type Product = "workspace" | "postgres" | "redis" | "storage" | "streams" | "nosql" | "queues"
@@ -394,7 +394,9 @@ A call of an upstream MCP server's tool through roll's gateway
 (`POST /v1/mcp/upstreams/{id}/tools/{tool}/call`) is classified from the tool's pin, never from
 what the request or the upstream says: `read` when its annotations said `readOnlyHint: true` at
 its last review, `delete` when they said `destructiveHint: true`, else `write`
-([mcp.md](mcp.md#what-a-call-is)). A tool that isn't pinned can't be called.
+([mcp.md](mcp.md#what-a-call-is)). A tool that isn't pinned can't be called, and neither can one
+the operator hid. Curating a pinned tool (its listed name, its description, hidden) never changes
+its action, and a rule names the tool by the upstream's own name, whatever it's listed as.
 
 A route whose effect depends on its body is classified from the body. Comments are stripped
 first, so they can't hide what runs, and anything that makes or changes credentials or privileges
@@ -666,8 +668,35 @@ not on the project. Roll secrets checks the key again itself (`Caller::need_key`
 request that names none (secrets' health and leaks filter only by environment and folder, so a
 key-limited token gets a 403 there), and roll secrets asks the grant about each key
 (`Grants::reaches_key`); with none reachable it's a 403. Creating a key stays the project's
-(`roll_auth::scope::sub_resources` lists the products that have such names; secrets' rows name
-`{name}` with `.index("name")`).
+(`roll_auth::scope::sub_resources` lists the products that have such names: search, secrets and
+mcp; secrets' rows name `{name}` with `.index("name")`).
+
+### An MCP upstream's tools
+
+A rule can grant some tools of an upstream MCP server roll fronts (docs/mcp.md, "Gateway"):
+`{id: "mcpu_1", index: "search,get_*"}`, names (letters, digits, `_`, `-`, `.`) and `prefix*`
+patterns, or `*` for every tool it has and gains. A name is the tool's own at the upstream
+(`search`), never the name an agent lists it under (`tracker__search`). As with encryption keys,
+names are literal: a call names one tool, so `_all`, a list or a `*` in a tool's place reaches
+none, and there are no exclusions. A rule without `index` is the whole upstream, as before. A
+rule may name a tool that isn't pinned (yet): pins change with each review, and a name reaches
+nothing until the operator pins it. The builder writes it `mcpu_1/search,get_*` and lists an
+upstream's pinned tools to tick.
+
+- It covers the call of one tool (`POST /v1/mcp/upstreams/{id}/tools/{tool}/call`; the row names
+  `{tool}` with `.index("tool")`) at the action that tool was pinned with: `read` on `search`
+  runs it only if it was pinned as a read. The gate decides it; the gateway checks nothing.
+- `/v1/mcp` lists a token only the tools a rule of its reaches (search mode too), and
+  `GET /v1/mcp/upstreams` keeps an upstream such a rule reads (the row filters by index,
+  `filters_index`) and answers only those tools in its `tools`. Both ask the grant about each
+  tool (`roll_mcp::gateway::reaches_tool`: `Grant::allows` with the tool as the resource's
+  `index`).
+- The upstream's own routes stay the upstream's: reading one (its pinned definitions, for whoever
+  reviews it), reviewing, removing and its connections need a rule for the whole upstream.
+- An `ask` rule on some tools asks about the tool called. The approval names it
+  (`mcpu_1/search`), and remembering it allows that tool only. A refusal's `widen` link and an
+  OAuth connection's step-up propose that one tool too, and tightening a token to what it used
+  writes the tools it called.
 
 ### Secrets' keys
 
@@ -1522,6 +1551,7 @@ The MCP gateway's routes are product `mcp` (its resources are upstream MCP serve
 | `POST /v1/mcp/upstreams/{id}/review` | mcp admin | pin what it lists now |
 | `DELETE /v1/mcp/upstreams/{id}` | mcp admin | remove it |
 | `POST /v1/mcp/upstreams/{id}/tools/{tool}/call` | mcp read, write or delete; a signed-in person on an upstream that takes their sign-in | one call of a pinned tool, as the action it was pinned with |
+| `PUT /v1/mcp/upstreams/{id}/tools/{tool}/curation` | mcp admin | how one pinned tool is offered: another name, the operator's own description, or hidden ([mcp.md](mcp.md#curating)); the pin and its action don't move |
 | `GET /v1/mcp/upstreams/{id}/connections` | mcp admin | who signed in to an upstream with their own account (never a token) |
 | `DELETE /v1/mcp/upstreams/{id}/connections/{user}` | mcp admin | drop one person's connection |
 | `POST /v1/mcp/upstreams/{id}/connect`, its `/callback`, `DELETE /v1/mcp/upstreams/{id}/connection` | a person, in their session | sign in to an upstream with their own account, and end it: never a token (no row; the gate refuses one) |

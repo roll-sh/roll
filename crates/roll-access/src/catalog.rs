@@ -76,12 +76,15 @@ pub struct Row {
     /// (apps' `variables_from`, secrets' promote `?from=`): it also needs `reveal` there.
     pub copies_from: Option<CopyFrom>,
     /// The path parameter naming indices of the resource (search's `{index}`): rules can grant
-    /// some indices of it (`{"id": "cl_1", "index": "logs-*"}`).
+    /// some indices of it (`{"id": "cl_1", "index": "logs-*"}`). An upstream MCP server's `{tool}`
+    /// too: some of its tools (`{"id": "mcpu_1", "index": "search,get_*"}`).
     pub index: Option<&'static str>,
     /// The product answers only what the caller's grant reaches per environment and path (secrets'
     /// health and leak scan): rules limited to some environments or paths match it too.
     pub filters_itself: bool,
     /// The product answers only the indices the grant reaches (`roll_auth::scope::Resource::filters_index`).
+    /// On a list (the MCP gateway's upstreams): an item a rule reaches in some indices only stays
+    /// in the answer, and the product leaves out of it what the grant doesn't reach there.
     pub filters_index: bool,
     /// A request under `…/environments/{env}/secrets/{key}` is about that one secret key
     /// ([`secret_key_in`] reads it from the request's path, never from a parameter's name): rules
@@ -1272,8 +1275,12 @@ static ROWS: &[Row] = &[
     row("*", "/v1/mcp", "access", R, Tgt::AnyGrant),
     // The MCP gateway (docs/mcp.md, "Gateway"): upstream MCP servers roll fronts. Registering,
     // removing and reviewing one decides what every agent is offered: admin. A call is the action
-    // its tool was pinned with.
-    row("GET", "/v1/mcp/upstreams", "mcp", R, list("id")),
+    // its tool was pinned with, on that tool (`{tool}` is the resource's `index`): a rule can name
+    // some of an upstream's tools (`{"id": "mcpu_1", "index": "search,get_*"}`), and one that
+    // names none is the whole upstream. The list keeps an upstream such a rule reaches, and the
+    // gateway answers only the tools the grant reaches in it; reading one (its pinned definitions,
+    // for whoever reviews it) stays the whole upstream's.
+    row("GET", "/v1/mcp/upstreams", "mcp", R, list("id")).filters_index(),
     row("POST", "/v1/mcp/upstreams", "mcp", ADMIN, Tgt::Product),
     row("GET", "/v1/mcp/upstreams/{id}", "mcp", R, one(&["id"], crate::upstreams::KIND)),
     row("DELETE", "/v1/mcp/upstreams/{id}", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
@@ -1282,7 +1289,10 @@ static ROWS: &[Row] = &[
     // other people's names, so the operator's (never a token of theirs: no row answers one).
     row("GET", "/v1/mcp/upstreams/{id}/connections", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
     row("DELETE", "/v1/mcp/upstreams/{id}/connections/{user}", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
-    row("POST", "/v1/mcp/upstreams/{id}/tools/{tool}/call", "mcp", Act::Pinned("tool"), one(&["id"], crate::upstreams::KIND)),
+    row("POST", "/v1/mcp/upstreams/{id}/tools/{tool}/call", "mcp", Act::Pinned("tool"), one(&["id"], crate::upstreams::KIND)).index("tool"),
+    // Curating a pinned tool (its listed name, its description, hidden) is a review decision:
+    // `admin` on the whole upstream, never a rule for one tool of it.
+    row("PUT", "/v1/mcp/upstreams/{id}/tools/{tool}/curation", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
     // rolld's own.
     row("GET", "/v1/info", "access", R, Tgt::AnyGrant),
     // ── workspace projects ──
@@ -1597,6 +1607,14 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/search/clusters/{id}/remotes", "search", R, one(PG, "cluster")),
     row("PUT", "/v1/search/clusters/{id}/remotes/{alias}", "search", ADMIN, one(PG, "cluster")).lends(Lend::Each(search_remote)),
     row("DELETE", "/v1/search/clusters/{id}/remotes/{alias}", "search", ADMIN, one(PG, "cluster")),
+    // Health alerts (search-control's `alerts`): a rule makes roll send what it observes of the
+    // cluster to a URL or a channel (write); their secrets are never answered.
+    row("GET", "/v1/search/clusters/{id}/alerts", "search", R, one(PG, "cluster")),
+    row("POST", "/v1/search/clusters/{id}/alerts", "search", W, one(PG, "cluster")),
+    row("GET", "/v1/search/clusters/{id}/alerts/{rule}", "search", R, one(PG, "cluster")),
+    row("DELETE", "/v1/search/clusters/{id}/alerts/{rule}", "search", D, one(PG, "cluster")),
+    row("POST", "/v1/search/clusters/{id}/alerts/{rule}/test", "search", W, one(PG, "cluster")),
+    row("GET", "/v1/search/clusters/{id}/alerts/{rule}/deliveries", "search", R, one(PG, "cluster")),
     // Inference endpoints keyed by a project's secret: making one changes the cluster as the
     // console does; roll secrets checks `reveal` on the secret itself, as the caller.
     row("GET", "/v1/search/clusters/{id}/inference/secrets", "search", R, one(PG, "cluster")),

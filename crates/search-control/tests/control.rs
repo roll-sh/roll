@@ -6781,6 +6781,196 @@ async fn the_embedding_pool_takes_turns_caps_queues_and_meters_cpu() {
     let _ = std::fs::remove_dir_all(&model);
 }
 
+/// Health alerts: a rule fires and recovers once each, delivered to a signed webhook and a chat
+/// channel of the maker's own install (never another's), each change once whatever the passes,
+/// and a change still owed superseded by the newer one (the webhook refused its first try, so
+/// only the recovery is sent again, with the newer `seq`); every send asks again whether the
+/// rule's maker (a person, an operator's token, each asked as what it is) may still read the
+/// cluster, a rule whose maker may not stops and says so, and a chat send asks whether the
+/// install is still theirs (its line saying when its state began); test sends are limited; and with private addresses
+/// refused, a webhook at one is refused when made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn health_alerts_fire_and_recover_once_each() {
+    use hmac::Mac;
+    use reqwest::Method;
+    use std::sync::Mutex;
+    type Seen = Arc<Mutex<Vec<(axum::http::HeaderMap, String)>>>;
+    async fn receiver() -> (u16, Seen) {
+        let seen: Seen = Arc::default();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let keep = seen.clone();
+        // The first POST is refused, so the change it carried is still owed when the next comes.
+        let router = axum::Router::new().fallback(move |headers: axum::http::HeaderMap, body: String| {
+            let mut seen = keep.lock().unwrap();
+            seen.push((headers, body));
+            let status = if seen.len() == 1 { axum::http::StatusCode::INTERNAL_SERVER_ERROR } else { axum::http::StatusCode::OK };
+            async move { status }
+        });
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        (port, seen)
+    }
+    #[derive(Default)]
+    struct Chat(Mutex<Vec<(String, String)>>, std::sync::atomic::AtomicBool);
+    #[async_trait::async_trait]
+    impl search_control::alerts::AlertChat for Chat {
+        async fn may_use(&self, _made_by: &str, platform: &str, install: &str) -> Result<bool, String> {
+            Ok(platform == "slack" && install == "chi_mine" && !self.1.load(std::sync::atomic::Ordering::SeqCst))
+        }
+        async fn post(&self, _install: &str, channel: &str, text: &str) -> Result<(), String> {
+            self.0.lock().unwrap().push((channel.to_string(), text.to_string()));
+            Ok(())
+        }
+    }
+    let (port, seen) = receiver().await;
+    // Tries again an hour on: nothing here is retried by the clock.
+    let e = env_with(|c| {
+        c.alerts_allow_private = true;
+        c.alert_retry = Duration::from_secs(3600);
+    })
+    .await;
+    let chat = Arc::new(Chat::default());
+    e.control.set_alert_chat(chat.clone());
+    // Who may still read the cluster: rolld asks roll-access (a person's rights, a token's); here a
+    // list of makers as the hook is told them.
+    let readers = Arc::new(Mutex::new(vec!["Person(\"usr_pat\")".to_string(), "Token(\"tok_ci\")".to_string()]));
+    let reads = readers.clone();
+    e.control.set_alert_makers(Arc::new(move |maker: search_control::alerts::Maker<'_>, _cluster: &str| reads.lock().unwrap().contains(&format!("{maker:?}"))));
+    let c = e.post("/v1/search/clusters", json!({"name": "watched"})).await;
+    let id = c["id"].as_str().unwrap().to_string();
+    let (u, p) = creds(&c);
+    let secret = "a-receivers-secret-0123";
+    let webhook = json!({"type": "webhook", "url": format!("http://127.0.0.1:{port}/hooks/roll"), "secret": secret});
+    let rule = json!({"name": "traffic stopped", "metric": "request_rate", "op": "<", "threshold": 0.05, "window": "2m", "targets": [webhook, {"type": "slack", "install": "chi_mine", "channel": "C1"}]});
+    // Someone else's install, a copied URL as a chat target, a bad window, a reference as a
+    // webhook's secret: refused.
+    let theirs = json!({"metric": "request_rate", "op": "<", "threshold": 1, "window": "2m", "targets": [{"type": "slack", "install": "chi_theirs", "channel": "C1"}]});
+    for bad in [theirs, json!({"metric": "p99_ms", "op": ">", "threshold": 1, "window": "5s", "targets": [webhook.clone()]}), json!({"metric": "p99_ms", "op": ">", "threshold": 1, "window": "5m", "targets": [{"type": "slack", "url": "https://hooks.slack.com/x"}]}), json!({"metric": "p99_ms", "op": ">", "threshold": 1, "window": "5m", "targets": [{"type": "webhook", "url": format!("http://127.0.0.1:{port}/hooks/roll"), "secret": "roll://production/ALERT_SECRET"}]})] {
+        let (s, v) = e.call(Method::POST, &format!("/v1/search/clusters/{id}/alerts"), Some(bad)).await;
+        assert_eq!(s, 400, "{v}");
+    }
+    let (s, r) = e.call(Method::POST, &format!("/v1/search/clusters/{id}/alerts"), Some(rule)).await;
+    assert_eq!(s, 201, "{r}");
+    assert_eq!((&r["state"], &r["targets"][0]["url"]), (&json!("ok"), &json!(format!("http://127.0.0.1:{port}/…"))), "the path and secret never shown: {r}");
+    assert!(!r.to_string().contains(secret));
+    let rule_id = r["id"].as_str().unwrap().to_string();
+
+    // No requests yet: it fires, once (the passes start the worker; waiting for it here).
+    for _ in 0..2 {
+        e.control.sample().await.unwrap();
+        e.control.deliver_alerts().await;
+    }
+    let state = |v: &Value| v["rules"][0]["state"].as_str().unwrap_or_default().to_string();
+    assert_eq!(state(&e.get(&format!("/v1/search/clusters/{id}/alerts")).await), "firing");
+    // Traffic again: it recovers, once.
+    for _ in 0..10 {
+        assert_eq!(e.es(&u, &p, Method::GET, "/", None).await.0, 200);
+    }
+    for _ in 0..2 {
+        e.control.sample().await.unwrap();
+        e.control.deliver_alerts().await;
+    }
+    assert_eq!(state(&e.get(&format!("/v1/search/clusters/{id}/alerts")).await), "ok");
+
+    // The webhook refused the firing; the recovery superseded it, so only the recovery came after.
+    let got = seen.lock().unwrap().clone();
+    let events: Vec<(String, i64)> = got.iter().map(|(_, b)| serde_json::from_str::<Value>(b).unwrap()).map(|v| (v["event"].as_str().unwrap().to_string(), v["seq"].as_i64().unwrap())).collect();
+    assert_eq!(events, [("search.alert.firing".to_string(), 1), ("search.alert.resolved".to_string(), 2)]);
+    for (h, body) in &got {
+        let ts = h["x-roll-timestamp"].to_str().unwrap();
+        let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+        mac.update(format!("{ts}.{body}").as_bytes());
+        assert_eq!(h["x-roll-signature-256"].to_str().unwrap(), format!("sha256={}", hex::encode(mac.finalize().into_bytes())));
+        let v: Value = serde_json::from_str(body).unwrap();
+        assert_eq!((&v["cluster"]["id"], &v["rule"]["id"], &v["rule"]["window"]), (&json!(id), &json!(rule_id), &json!("2m")), "{v}");
+    }
+    let posted = chat.0.lock().unwrap().clone();
+    assert_eq!(posted.len(), 2, "{posted:?}");
+    // Each line says when its state began (chat has no `seq`: a late line reads as the older one).
+    assert!(posted[0].1.contains("firing at ") && posted[1].1.contains("resolved at ") && posted.iter().all(|(ch, t)| ch == "C1" && t.contains("watched") && t.contains(" UTC")), "{posted:?}");
+    let d = e.get(&format!("/v1/search/clusters/{id}/alerts/{rule_id}/deliveries")).await;
+    let count = |status: &str| d["deliveries"].as_array().unwrap().iter().filter(|d| d["status"] == status).count();
+    assert_eq!((count("delivered"), count("superseded")), (3, 1), "{d}");
+
+    // The install no longer the maker's: a test send posts nothing and says why; another test
+    // send right after is refused.
+    chat.1.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (s, v) = e.call(Method::POST, &format!("/v1/search/clusters/{id}/alerts/{rule_id}/test"), Some(json!({}))).await;
+    assert_eq!(s, 202, "{v}");
+    let (s, v) = e.call(Method::POST, &format!("/v1/search/clusters/{id}/alerts/{rule_id}/test"), Some(json!({}))).await;
+    assert_eq!(s, 429, "{v}");
+    e.control.deliver_alerts().await;
+    assert_eq!(chat.0.lock().unwrap().len(), 2, "posted through an install that isn't the maker's any more");
+    let d = e.get(&format!("/v1/search/clusters/{id}/alerts/{rule_id}/deliveries")).await;
+    let chat_test = d["deliveries"].as_array().unwrap().iter().find(|d| d["event"] == "search.alert.test" && d["target"] == 1).cloned().unwrap_or_default();
+    assert!(chat_test["last_error"].as_str().is_some_and(|e| e.contains("no longer")), "{d}");
+
+    // A person's rule and an operator token's send while their maker may read the cluster, each
+    // asked as who they are; once one may not (a person removed, a token revoked), its rules send
+    // nothing, and say they stopped.
+    let rule_by = |maker: &'static str| {
+        let (e, id) = (&e, id.clone());
+        let body = json!({"metric": "month_cost_usd", "op": ">", "threshold": 1000, "targets": [{"type": "webhook", "url": format!("http://127.0.0.1:{port}/hooks/roll"), "secret": secret}]});
+        async move { e.control.create_alert(&id, maker, serde_json::from_value(body).unwrap()).await.unwrap()["id"].as_str().unwrap().to_string() }
+    };
+    let sent = |rule: String| {
+        let (e, id, seen) = (&e, id.clone(), seen.clone());
+        async move {
+            let before = seen.lock().unwrap().len();
+            assert_eq!(e.call(Method::POST, &format!("/v1/search/clusters/{id}/alerts/{rule}/test"), Some(json!({}))).await.0, 202);
+            e.control.deliver_alerts().await;
+            let d = e.get(&format!("/v1/search/clusters/{id}/alerts/{rule}/deliveries")).await;
+            let sent = seen.lock().unwrap().len() > before;
+            assert!(sent || d["deliveries"][0]["last_error"].as_str().is_some_and(|e| e.contains("may no longer read")), "{d}");
+            sent
+        }
+    };
+    assert!(sent(rule_by("usr_pat").await).await, "a person who may read the cluster");
+    // Theirs too, firing (any cost is >= 0).
+    let fires = json!({"metric": "month_cost_usd", "op": ">=", "threshold": 0, "targets": [{"type": "webhook", "url": format!("http://127.0.0.1:{port}/hooks/roll"), "secret": secret}]});
+    let fires = e.control.create_alert(&id, "usr_pat", serde_json::from_value(fires).unwrap()).await.unwrap()["id"].as_str().unwrap().to_string();
+    let before = seen.lock().unwrap().len();
+    e.control.sample().await.unwrap();
+    e.control.deliver_alerts().await;
+    assert_eq!(seen.lock().unwrap().len(), before + 1, "it fires");
+    readers.lock().unwrap().retain(|m| m != "Person(\"usr_pat\")");
+    assert!(!sent(rule_by("usr_pat").await).await, "a person who may no longer");
+    assert!(sent(rule_by("operator-token:tok_ci").await).await, "a token, asked as a token, that may");
+    readers.lock().unwrap().clear();
+    assert!(!sent(rule_by("operator-token:tok_ci").await).await, "a token that may no longer");
+    // One pass that finds a maker may not only skips their rules (a lookup that failed reads the
+    // same); the second in a row stops them.
+    e.control.sample().await.unwrap();
+    let rules = e.get(&format!("/v1/search/clusters/{id}/alerts")).await;
+    assert!(rules["rules"].as_array().unwrap().iter().all(|r| r["state"] != "maker_lost"), "{rules}");
+    e.control.sample().await.unwrap();
+    let rules = e.get(&format!("/v1/search/clusters/{id}/alerts")).await;
+    let all = rules["rules"].as_array().unwrap();
+    assert_eq!(all.iter().filter(|r| r["state"] == "maker_lost" && r["reason"].as_str().is_some_and(|why| why.contains("may no longer read"))).count(), 5, "{rules}");
+    assert_eq!(all.iter().find(|r| r["id"] == rule_id.as_str()).map(|r| r["state"].clone()), Some(json!("ok")), "the operator's rule runs on: {rules}");
+    // The person may read the cluster again: their rules start again, and the one that fires says
+    // so again (what it owed while stopped was never sent).
+    readers.lock().unwrap().push("Person(\"usr_pat\")".to_string());
+    let before = seen.lock().unwrap().len();
+    e.control.sample().await.unwrap();
+    e.control.deliver_alerts().await;
+    let rules = e.get(&format!("/v1/search/clusters/{id}/alerts")).await;
+    let state = |rule: &str| rules["rules"].as_array().unwrap().iter().find(|r| r["id"] == rule).map(|r| r["state"].clone());
+    assert_eq!((state(&fires), rules["rules"].as_array().unwrap().iter().filter(|r| r["state"] == "maker_lost").count()), (Some(json!("firing")), 2), "only the token's stay stopped: {rules}");
+    let got = seen.lock().unwrap()[before..].iter().map(|(_, b)| serde_json::from_str::<Value>(b).unwrap()).collect::<Vec<_>>();
+    assert!(got.len() == 1 && got[0]["event"] == "search.alert.firing" && got[0]["rule"]["id"] == fires.as_str() && got[0]["seq"] == 2, "{got:?}");
+
+    // Private addresses refused when made, written as an address or a name that is one.
+    let e = env().await;
+    let c = e.post("/v1/search/clusters", json!({"name": "guarded"})).await;
+    let id = c["id"].as_str().unwrap().to_string();
+    for host in ["127.0.0.1", "localhost."] {
+        let rule = json!({"metric": "month_cost_usd", "op": ">", "threshold": 1000, "targets": [{"type": "webhook", "url": format!("http://{host}:9/"), "secret": secret}]});
+        let (s, v) = e.call(Method::POST, &format!("/v1/search/clusters/{id}/alerts"), Some(rule)).await;
+        assert!(s == 400 && v.to_string().contains("private"), "{host}: {s} {v}");
+    }
+}
+
 /// Provider tokens are metered per cluster (not priced: the provider bills them): an answered
 /// completion's and a streamed one's, the provider's own figures, reach the cluster's usage on
 /// the next metering pass, the first's although the cluster unloaded in between, each once.

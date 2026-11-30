@@ -125,6 +125,13 @@ impl EnvSource for Engine {
         for other in services.iter().filter(|_| !replay) {
             set(&mut env, &format!("ROLL_PREVIEW_URL_{}", env_suffix(&other.name)), other.url.clone());
         }
+        // The key that opens them to it (`x-roll-preview-key`; the runtime's gate): its own
+        // preview's only, never a name its repo or rules chose, and out of what the preview shows.
+        env.retain(|(k, _)| k != "ROLL_PREVIEW_KEY");
+        if !replay && let Some(key) = self.store.service_key(&r.id)? {
+            self.add_masks(preview, vec![key.clone()]);
+            set(&mut env, "ROLL_PREVIEW_KEY", key);
+        }
         set(&mut env, "PORT", spec.port.to_string());
         set(&mut env, "ROLL_REPO", svc.repo.clone());
         set(&mut env, "ROLL_CHANGESET", rev.clone());
@@ -189,12 +196,13 @@ impl Engine {
 
     /// `github.login` with its `$NAME`s from the preview's own environment, as a start of its
     /// would get them (its secrets without dynamic credentials, then the project's and its own
-    /// variables; a reference never as text), each masked wherever the preview's words are kept.
+    /// variables; a reference never as text), each masked wherever the preview's words are kept,
+    /// as a value its steps type as written is (it may be a password someone pasted).
     pub(super) async fn login_for(&self, r: &Row, rule: &crate::settings::LoginRule) -> anyhow::Result<crate::ports::Login> {
-        let mut steps = rule.steps.clone();
+        let mut steps = rule.steps.steps().to_vec();
+        let mut used = rule.steps.literals();
         if !rule.names().is_empty() {
             let vars = self.login_vars(r).await?;
-            let mut used = Vec::new();
             for st in &mut steps {
                 if let crate::settings::Step::Type(_, text) = st
                     && let Some(name) = crate::settings::var_ref(text)
@@ -204,8 +212,8 @@ impl Engine {
                     *text = v;
                 }
             }
-            self.add_masks(&r.id, used);
         }
+        self.add_masks(&r.id, used);
         Ok(crate::ports::Login { page: rule.page.clone(), steps })
     }
 
