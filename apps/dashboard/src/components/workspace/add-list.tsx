@@ -1,6 +1,7 @@
 import { ChevronRight, KeyRound, Search } from "lucide-react";
-import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "@/components/link";
+import { walkArrows } from "@/components/ui";
 import type { ResourceKind, WorkspaceProject } from "@/lib/workspace-api";
 import { TEMPLATES } from "@/lib/templates";
 import { CREATABLE, KIND_BLURB, KIND_LABEL, resourceKey, type ResourceView } from "@/lib/workspace-resources";
@@ -51,17 +52,8 @@ export function AddList({
 
   // Arrows walk the search and the options (Linear's command menu): down from the search into the
   // list, up from the first option back to the search. Enter or Space on an option picks it.
-  const walk = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
-    const stops = [...e.currentTarget.querySelectorAll<HTMLElement>("input, button, a[href]")];
-    const at = stops.indexOf(document.activeElement as HTMLElement);
-    if (at < 0) return;
-    e.preventDefault();
-    stops[Math.min(stops.length - 1, Math.max(0, at + (e.key === "ArrowDown" ? 1 : -1)))]?.focus();
-  };
-
   return (
-    <div className="contents" onKeyDown={walk}>
+    <div className="contents" onKeyDown={walkArrows}>
       <div className="flex items-center gap-2 border-b border-line px-3 py-2.5 text-subtle">
         <Search className="size-3.5 shrink-0" />
         <input

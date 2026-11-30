@@ -1,6 +1,6 @@
 import { Check, ChevronsUpDown, FlaskConical, LogOut, Settings, UserRound, Users } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { codeApi, type Owner } from "@/lib/code-api";
 import { signOut, useSession } from "@/lib/accounts-api";
 import { getToken, setToken } from "@/lib/code-token";
@@ -9,6 +9,7 @@ import { seedColor } from "@/lib/agents-identity";
 import { showAgents } from "@/lib/agents-surface";
 import { tint } from "../agents/identity";
 import { chooseOwner, useShownOwner } from "../agents/use-connection";
+import { useDismiss, walkArrows } from "@/components/ui";
 
 const item = "flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-[12.5px] transition-colors hover:bg-white/[0.05]";
 
@@ -37,18 +38,17 @@ export function AccountMenu() {
   const [owners, setOwners] = useState<readonly Owner[] | null>(null);
   const [q, setQ] = useState("");
   const ref = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    const off = (e: PointerEvent) => !ref.current?.contains(e.target as Node) && setOpen(false);
-    const esc = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
-    window.addEventListener("pointerdown", off);
-    window.addEventListener("keydown", esc);
-    return () => {
-      window.removeEventListener("pointerdown", off);
-      window.removeEventListener("keydown", esc);
-    };
-  }, [open]);
+  const trigger = useRef<HTMLButtonElement>(null);
+  useDismiss(open, useCallback(() => setOpen(false), []), ref, trigger);
+  // Up or Down on the closed menu's button opens it; then the arrows walk its items.
+  const keys = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (!open && e.target === trigger.current && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+      e.preventDefault();
+      setOpen(true);
+      return;
+    }
+    walkArrows(e);
+  };
 
   useEffect(() => {
     if (!open || !(shown?.admin || (session.status === "signed_in" && session.user.admin)) || owners) return;
@@ -68,8 +68,9 @@ export function AccountMenu() {
   const admin = Boolean(user?.admin || shown?.admin);
   const list = (owners ?? []).filter((o) => o.name.includes(q.trim().toLowerCase()));
   return (
-    <div ref={ref} className="relative mt-1">
+    <div ref={ref} className="relative mt-1" onKeyDown={keys}>
       <button
+        ref={trigger}
         onClick={() => setOpen((o) => !o)}
         aria-expanded={open}
         className={`flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-white/[0.04] ${open ? "bg-white/[0.05]" : ""}`}
