@@ -1088,6 +1088,14 @@ the gate, with a fake upstream on loopback (a credential refused on the command 
 from stdin, a review that pins what was read and refuses another hash, a definition's escape
 sequence written out, a pinned tool curated and held at a stricter action, its limits set and shown, and removing).
 
+### In Terraform
+
+`roll_mcp_upstream` (`sdk/terraform-provider-roll`, its README) registers an upstream as code: its
+name, URL, `auth`, a credential that's write-only (never in the plan or the state) and its limits.
+Limits change in place; anything else registers it again, as the routes do. Reviewing and pinning
+its tools, and each tool's curation, aren't in Terraform yet: they stay a person's reading, in
+the dashboard or with `roll mcp upstream review`.
+
 ## Approvals
 
 A rule can say `ask` for an action. A tool call that needs it waits up to 55 seconds for the user to

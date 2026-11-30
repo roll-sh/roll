@@ -30,6 +30,7 @@ API, once, in front of every route, so no surface can do more than another.
 | Supabase MCP | `read_only` runs SQL as a read-only Postgres role; `project_ref` pins one project; feature groups | read-only SQL enforced by the database, not by parsing; project pinning; tools listed by what the token can do |
 | Neon MCP | branch-based workflows; tools for run SQL, migrations on a branch | branch tools; destructive actions marked as such |
 | Vercel / Linear MCP | OAuth 2.1 with dynamic client registration; consent per workspace | the MCP authorization spec end to end, with a consent screen that narrows the grant |
+| Tailscale ACL `tests`, AWS IAM Access Analyzer `check-no-new-access` | the policy carries assertions, and CI fails a change that grants too much | a file of expected decisions run through the evaluator (`roll token test`), and the same question in a Terraform plan ("Testing access as code") |
 | MCP authorization (2025-06-18, 2025-11-25) | protected resource metadata (RFC 9728), PKCE, resource indicators (RFC 8707), DCR (RFC 7591) | all of it ([mcp.md](mcp.md#authorization)) |
 
 Two things none of them combine and roll does: **ask** (an action that pauses until a person
@@ -1412,6 +1413,94 @@ and Google mail a sign-in from somewhere new): a leaked token is used from somew
   OAuth client put in a name (Slack's `<!channel>`, Discord's `[label](url)`) is dropped, and Slack
   text is escaped.
 
+## Testing access as code
+
+Rules widen by accident: a `*` where one project was meant, `allow` where `ask` was. A file of
+tests says what tokens must and must not be able to do, and `roll token test <file>` asks roll
+for each decision. Any that differs exits 1, so a change that grants too much fails in CI
+before it's applied (Tailscale's ACL `tests`, AWS Access Analyzer's `check-no-new-access`).
+
+```yaml
+# access-tests.yaml
+tokens:                       # rules nobody has made a token with yet
+  agent:
+    rules:
+      - product: postgres
+        resources: [{ project: prj_x4k9 }]
+        actions: { read: allow, write: allow, delete: ask }
+    ask_otherwise: false      # optional
+
+tests:
+  - name: the agent reads its project's databases
+    token: agent              # a name under tokens, a token's id (tok_…), or self
+    method: GET
+    path: /v1/projects/prj_ab12
+    expect: allow             # allow, ask or deny
+  - name: the agent asks before it deletes one
+    token: agent
+    method: DELETE
+    path: /v1/projects/prj_ab12
+    expect: ask
+  - name: the deploy token can't run SQL that writes
+    token: tok_7Qm2           # a token in use, by its id
+    method: POST
+    path: /v1/endpoints/ep_ab12/query
+    body: { sql: "delete from orders" }
+    expect: deny
+```
+
+Run with the operator's token, after someone changes `delete: ask` to `delete: allow` in that
+file's rules:
+
+```
+$ roll token test access-tests.yaml
+      TEST                                        TOKEN     EXPECT  GOT    ROUTE                          RESOURCE
+pass  the agent reads its project's databases     agent     allow   allow  GET /v1/projects/{id}          prj_ab12
+FAIL  the agent asks before it deletes one        agent     ask     allow  DELETE /v1/projects/{id}       prj_ab12
+pass  the deploy token can't run SQL that writes  tok_7Qm2  deny    deny   POST /v1/endpoints/{id}/query  -
+
+2 passed, 1 failed
+Error: 1 of 3 access tests failed
+$ echo $?
+1
+```
+
+Each row is roll's answer: the decision, the route the request matched and the resource it's
+about (only one the rules reach: a denied request names none). A test with no `name` is shown
+as its request.
+
+- The file is YAML (JSON is YAML too). It's read strictly: a key it doesn't know, a decision
+  that isn't `allow`, `ask` or `deny`, a `token` that is neither `self`, a `tok_…` id nor a name
+  under `tokens`, and a file with no tests are errors before anything is asked. A test is
+  `token`, `method`, `path` and `expect`, with `name`, `body` (when the decision reads it: SQL,
+  a copy) and `headers` (`x-roll-project` on a create) optional.
+- Every test is one `POST /v1/access/check`. The evaluator is the only judge: the command
+  matches no rule, route or resource itself, so a test can't pass in the file and fail at the
+  gate. Rules under `tokens` go to roll as written (`rules`, `ask_otherwise`): roll reads them
+  as it reads a new token's, and a mistake in them fails the tests that use them with roll's
+  reason.
+- Nothing is run, made or changed: the requests aren't sent, and proposed rules aren't stored.
+- A decision is about what exists: a path names a real resource, and roll resolves it (a
+  database's project, a service's environment) as it would for the request. Run the file against
+  the roll the rules are for.
+- Who may ask what is `check`'s rule: any credential asks about itself (`token: self`, the
+  credential the command runs with: `ROLL_TOKEN`, or `roll login`'s; the operator's own is always
+  `allow`); the operator (or a signed-in person, for their own tokens) asks about a token by id; the operator asks about
+  any `rules`; a token asks only about rules within its own, as it could only make such a token.
+  So CI needs no operator token to test proposed rules: a token whose rules cover them does.
+  A person's `rules` are decided as their own token's would be, held within their session.
+- A failed test prints roll's reason beneath its row when roll gives one; a test roll wouldn't
+  answer (no such token, rules wider than the caller's) fails with that refusal as its `error`.
+  `--json` prints `{passed, failed, tests: [{name, token, method, path, expect, pass, decision,
+  product, action, resource, route, why, error?}]}` and exits the same way.
+
+In Terraform, the same question is `data "roll_access_check"`: a plan asserts a decision in a
+`postcondition`, on the rules it's about to give a `roll_token`, and fails before anything is
+applied. The provider (`sdk/terraform-provider-roll`, its README) manages tokens (`roll_token`,
+`roll_secrets_token`), machine clients (`roll_machine_client`), this policy
+(`roll_access_policy`) and the MCP gateway's upstreams (`roll_mcp_upstream`; reviewing and
+curating their tools stays a person's).
+
 ## Revoking at once
 
 An incident's cut-off revokes many tokens in one write: `POST /v1/access/tokens/revoke {ids, why}`
@@ -1526,7 +1615,7 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | --- | --- | --- |
 | `GET /v1/access` | any grant | the caller: the operator, or its own grant (rules, expiry) |
 | `GET /v1/access/catalog` | any grant | products, actions, presets, every classified route, and `lifetime_caps` (`[{product, days, why}]`: products whose own policy caps the grants that reach them) |
-| `POST /v1/access/check` | any grant | `{method, path, body?, token?}` → `{decision, product, action, resource, route}`: what the evaluator would decide, without running it (a grant checks itself; the operator names `token`) |
+| `POST /v1/access/check` | any grant | `{method, path, body?, headers?, token?, rules?, ask_otherwise?}` → `{decision, product, action, resource, route, why?}`: what the evaluator would decide, without running it. A grant checks itself; the operator names `token`; with `rules` (and `ask_otherwise`), the decision a token made with them would get, never stored: the operator's any rules, a person's as their own token would be, a grant's only rules it covers (403 otherwise). `token` with `rules` is a 400 ("Testing access as code") |
 | `GET /v1/access/tokens` | access read | grants, newest first (no secrets), each with `activity`: its last day's requests `{allowed, denied, asked}`; `?product=` (and `&resource=`) only those with a rule on that product by name (naming that `{id}` or `{project}`), as a product's page lists its own tokens; `?kind=workload` the workload tokens instead |
 | `POST /v1/access/tokens` | access admin | `{name, rules, expires_at?, ip_allow?, rate_per_minute?, decoy?}` → 201 `{grant, token}`; `token` is shown this once; `decoy`: a honeytoken ("Decoy tokens"); 403 `reauth_required` from a session without a recent proof |
 | `GET /v1/access/tokens/{id}` | access read | a grant |
