@@ -1422,6 +1422,8 @@ pub struct SstReader {
     dict_at: Option<(u64, u64)>,
     /// Where its block index is in the file.
     index_at: (u64, u64),
+    /// The relations of its keys (`rels`), made when first asked for.
+    rels: std::sync::OnceLock<super::rels::Rels>,
 }
 
 /// The longest key `Block::run_rows` makes in a buffer of its own (a table's row keys are 12 to
@@ -4404,6 +4406,7 @@ impl SstReader {
             ddict,
             dict_at: dict,
             index_at: (f(0), f(1)),
+            rels: std::sync::OnceLock::new(),
         })
     }
 
@@ -4603,6 +4606,13 @@ impl SstReader {
             b.at(0, &mut pos);
             pos.index() < b.len() && user_key(pos.key()) <= hi
         })
+    }
+
+    /// The relations the file holds keys of, each with its first and last key there
+    /// (`rels::Rels`: what a read of a file above the last level asks before the file).
+    #[inline]
+    pub(super) fn rels(&self) -> &super::rels::Rels {
+        self.rels.get_or_init(|| super::rels::Rels::of(self))
     }
 
     /// Index of the first block whose last key is >= `key`.

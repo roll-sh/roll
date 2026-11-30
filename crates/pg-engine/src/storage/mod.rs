@@ -21,6 +21,7 @@ pub mod point;
 pub mod powerloss;
 pub mod rdel;
 pub mod rewrite;
+mod rels;
 pub mod row;
 pub mod sst;
 pub mod toast;
@@ -678,6 +679,12 @@ impl Memtable {
     /// it holds no key of.
     pub(super) fn may_hold_range(&self, start: &[u8], end: &[u8]) -> bool {
         end.is_empty() || hot::covering(start, end).is_none() || self.prefixes.may_hold(start)
+    }
+
+    /// Whether it may hold a key from `lo` to `hi` (both included): false when both are one
+    /// relation's and it holds no key of it.
+    pub(super) fn may_hold_span(&self, lo: &[u8], hi: &[u8]) -> bool {
+        lo.get(..hot::PREFIX) != hi.get(..hot::PREFIX) || self.prefixes.may_hold(lo)
     }
 }
 
@@ -6349,6 +6356,104 @@ mod tests {
                 point::First::Unknown => {}
             }
         }
+    }
+
+    /// Files above the last level passed by their relations' keys (`rels::Rels`): point reads,
+    /// a range's first row and sorted multi-gets of keys of a relation an upper file has no key
+    /// of, of keys just outside and at the bounds of its keys of one, deleted there or by a range
+    /// deletion, at a snapshot before its writes and after, read as a scan reads them; again
+    /// while another thread flushes and compacts.
+    #[test]
+    fn upper_files_passed_by_their_relations() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path(), StoreOptions { memtable_bytes: 64 << 10, sync: false, background: false, ..Default::default() }).unwrap();
+        // (Relations 7 and 9; a catalog key (relation 1) makes an upper file's range span both.)
+        let key = |rel: u8, i: u32| [&[0, 0, 0, rel, 0, 0, 0, 1][..], &i.to_be_bytes()].concat();
+        let val = |tag: &str, i: u32| Bytes::from(format!("{tag}{i}"));
+        for rel in [7, 9] {
+            s.commit((0..2000u32).map(|i| (key(rel, i), Some(val("l1-", i)))).collect(), |_| Ok(())).unwrap();
+        }
+        s.flush_memtables().unwrap();
+        s.compact().unwrap();
+        let old = s.visible_ts();
+        let _pin = s.pin(old);
+        // An L0 file: relation 7's keys 1000 to 1010 (1000 deleted) and a catalog key; a frozen
+        // memtable: relation 9's last key deleted; the active one: its first key written.
+        let mut w: Vec<_> = (1000..=1010u32).map(|i| (key(7, i), (i != 1000).then(|| val("l0-", i)))).collect();
+        w.insert(0, (key(1, 5), Some(val("cat", 5))));
+        s.commit(w, |_| Ok(())).unwrap();
+        s.flush_memtables().unwrap();
+        s.commit(vec![(key(9, 1999), None)], |_| Ok(())).unwrap();
+        s.rotate().unwrap();
+        s.commit(vec![(key(9, 0), Some(val("mem-", 0)))], |_| Ok(())).unwrap();
+        let v = s.view();
+        assert!(v.l0.len() == 1 && v.imm.len() == 1 && !v.l1.is_empty());
+        let r = v.l0[0].rels();
+        assert_eq!(r.spans(), Some(vec![(key(1, 5), key(1, 5)), (key(7, 1000), key(7, 1010))]));
+        assert!(r.may_hold_key(&key(7, 1000)) && r.may_hold_key(&key(7, 1010)) && r.may_hold_key(&key(7, 1005)));
+        assert!(!r.may_hold_key(&key(7, 999)) && !r.may_hold_key(&key(7, 1011)) && !r.may_hold_key(&key(9, 1005)));
+        assert!(r.may_hold_range(&key(7, 1010), &key(7, 1011)) && !r.may_hold_range(&key(7, 1011), &key(7, 2000)));
+        assert!(r.may_hold_range(&key(7, 990), &key(7, 1001)) && !r.may_hold_range(&key(7, 990), &key(7, 1000)));
+        assert!(r.may_hold_span(&key(7, 0), &key(7, 1000)) && !r.may_hold_span(&key(7, 0), &key(7, 999)));
+        drop(v);
+        let check = |s: &Arc<Store>, ts: u64, what: &str| {
+            let all: BTreeMap<Vec<u8>, Bytes> = s.scan(b"", b"", ts).map(|r| r.unwrap()).collect();
+            let mut r = s.point_reader(ts, true);
+            for rel in [7, 9] {
+                for i in 0..=2000u32 {
+                    let k = key(rel, i);
+                    assert_eq!(s.get_with(&mut r, &k, true).unwrap().and_then(|v| v.1), all.get(&k).cloned(), "{what}: get {rel}/{i}");
+                    let end = key(rel, i + 3);
+                    let first = all.range(k.clone()..end.clone()).next().map(|(k, v)| (k.clone(), v.clone()));
+                    match s.first_with(&mut r, &k, &end, true).unwrap() {
+                        point::First::Row(fk, fv) => assert_eq!(Some((fk, fv)), first.clone(), "{what}: first from {rel}/{i}"),
+                        point::First::None => assert_eq!(first, None, "{what}: first from {rel}/{i}"),
+                        point::First::Unknown => {}
+                    }
+                    let mut lent = None;
+                    match s.first_to(&mut r, &k, &end, &mut |v| lent = Some(Bytes::copy_from_slice(v))).unwrap() {
+                        point::First::Row(..) => assert_eq!(lent, first.map(|f| f.1), "{what}: first_to from {rel}/{i}"),
+                        point::First::None => assert_eq!(first, None, "{what}: first_to from {rel}/{i}"),
+                        point::First::Unknown => {}
+                    }
+                }
+            }
+            let batches: [(u8, u32, u8, u32); 9] =
+                [(7, 0, 7, 999), (7, 990, 7, 1020), (7, 1011, 7, 1499), (7, 1490, 7, 1610), (7, 1602, 7, 2000), (9, 0, 9, 10), (9, 1, 9, 1998), (9, 1990, 9, 2000), (7, 1995, 9, 5)];
+            for (ra, a, rb, b) in batches {
+                let keys: Vec<Vec<u8>> = if ra == rb { (a..=b).map(|i| key(ra, i)).collect() } else { (a..2000).map(|i| key(ra, i)).chain((0..=b).map(|i| key(rb, i))).collect() };
+                let want: Vec<Option<Bytes>> = keys.iter().map(|k| all.get(k).cloned()).collect();
+                assert_eq!(s.get_sorted(&keys, ts, true).unwrap(), want, "{what}: batch {ra}/{a} to {rb}/{b}");
+            }
+        };
+        check(&s, old, "before the writes");
+        check(&s, s.visible_ts(), "after the writes");
+        // A range deletion of relation 7's keys 1500 to 1599 in an L0 file of its own, with
+        // a key after it.
+        s.commit(vec![(rdel::marker_key(&key(7, 1500)), Some(Bytes::from(key(7, 1600)))), (key(7, 1601), Some(val("rd-", 1601)))], |_| Ok(())).unwrap();
+        s.flush_memtables().unwrap();
+        // (The frozen memtable and the active one written: three L0 files.)
+        assert_eq!(s.view().l0.len(), 3);
+        check(&s, old, "before the range deletion");
+        check(&s, s.visible_ts(), "after the range deletion");
+        // Writes flushed and compacted while readers read (each over the view it was made with).
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|sc| {
+            sc.spawn(|| {
+                for i in 0..6u32 {
+                    s.commit(vec![(key(7, 1700 + i), Some(val("bg-", i)))], |_| Ok(())).unwrap();
+                    s.flush_memtables().unwrap();
+                    if i % 3 == 2 {
+                        s.compact().unwrap();
+                    }
+                }
+                stop.store(true, Ordering::Release);
+            });
+            while !stop.load(Ordering::Acquire) {
+                check(&s, s.visible_ts(), "while flushing");
+            }
+        });
+        check(&s, s.visible_ts(), "after the flushes");
     }
 
     /// Point readers made one after another on a thread take the buffers the last one left
