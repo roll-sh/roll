@@ -711,6 +711,11 @@ const fn issued(field: &'static str, label: &'static str, secret: bool, suggest:
 /// Postgres: the branch's connection string (live), and roles of their own (managed or dynamic,
 /// made with `CREATE ROLE … VALID UNTIL` through the console's query route). Option `branch`
 /// (default `main`); option `permission` `read` or `write` (default) for a role.
+///
+/// Never the project's superuser `roll`: a linked value goes to code, and a superuser's
+/// `COPY … PROGRAM` is a shell in the compute. Every credential is the branch's own role's
+/// (pg-control's app role: it owns the app's database and objects, isn't a superuser and holds
+/// none of the roles that run programs or read the server's files) or a role made for the link.
 struct Postgres(Api);
 
 impl Postgres {
@@ -719,6 +724,52 @@ impl Postgres {
         let want = link.options.get("branch").and_then(Json::as_str).unwrap_or("main");
         p["branches"].as_array().into_iter().flatten().find(|b| b["name"] == want || b["id"] == want).cloned().ok_or_else(|| Error::Link(format!("postgres {project} has no branch {want}")))
     }
+
+    /// The branch's connection string as its own role, made the first time a link needs it
+    /// (which also gives it what the superuser made in the app's schemas). `again`: ask for
+    /// the role again even if the branch has one, so it takes what the superuser made since.
+    /// A read doesn't: asking wakes the compute, and a read happens on every resolve.
+    fn app_uri(&self, project: &str, branch: &Json, again: bool) -> roll_secrets::Result<String> {
+        if let (false, Some(uri)) = (again, branch["app_connection_uri"].as_str()) {
+            return Ok(uri.to_string());
+        }
+        let id = branch["id"].as_str().ok_or_else(|| Error::Link(format!("postgres {project}'s branch has no id")))?;
+        let made = self.0.call(Method::POST, &format!("/v1/projects/{}/branches/{}/app-role", enc(project), enc(id)), Some(json!({})))?;
+        made["app_connection_uri"].as_str().map(str::to_string).ok_or_else(|| Error::Link(format!("postgres {project}'s branch has no role of its own")))
+    }
+
+    /// A lease's handle, checked before any SQL runs on its word as the superuser: its role is
+    /// one `issue` makes ([`issued_role`]) and its endpoint is a branch's of the linked project.
+    /// `None`: it names neither, so nothing was issued.
+    fn handle<'a>(&self, project: &str, h: &'a Json) -> roll_secrets::Result<Option<(&'a str, &'a str)>> {
+        let (Some(role), Some(endpoint)) = (h["role"].as_str(), h["endpoint"].as_str()) else { return Ok(None) };
+        if !issued_role(role) {
+            return Err(Error::Internal("a lease names a role roll didn't make".into()));
+        }
+        let p = self.0.call(Method::GET, &format!("/v1/projects/{}", enc(project)), None)?;
+        if !p["branches"].as_array().into_iter().flatten().any(|b| b["endpoint"]["id"] == endpoint) {
+            return Err(Error::Internal("a lease names an endpoint that isn't its database's".into()));
+        }
+        Ok(Some((role, endpoint)))
+    }
+}
+
+/// Whether `role` is a name `issue` makes: `roll_` and 12 lowercase letters and digits, which
+/// also means nothing to escape. No other role is altered or dropped on a handle's word: not
+/// `roll_owner`, a branch's own role, or a role roll Postgres makes for a query.
+fn issued_role(role: &str) -> bool {
+    role.strip_prefix("roll_").is_some_and(|r| r.len() == 12 && r.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
+}
+
+/// A branch's connection string with `role` and `password` in place of its own (its own role's
+/// string where it has one, and no role is made to read it): what a role's URL and a decoy's
+/// both are, so one reads as the other.
+fn role_url(branch: &Json, role: &str, password: &str) -> roll_secrets::Result<String> {
+    let base = branch["app_connection_uri"].as_str().or(branch["connection_uri"].as_str()).ok_or_else(|| Error::Link("the branch has no endpoint".into()))?;
+    let mut url = url::Url::parse(base).map_err(|_| Error::Link("the branch's URL doesn't parse".into()))?;
+    let _ = url.set_username(role);
+    let _ = url.set_password(Some(password));
+    Ok(url.to_string())
 }
 
 impl LinkProvider for Postgres {
@@ -748,15 +799,17 @@ impl LinkProvider for Postgres {
     }
     fn read(&self, r#ref: &str, field: &str, link: &Link) -> roll_secrets::Result<Value> {
         let b = self.branch(r#ref, link)?;
-        let uri = b["connection_uri"].as_str().ok_or_else(|| Error::Link(format!("postgres {ref}'s branch has no endpoint")))?;
         match field {
-            "url" => Ok(Value::new(uri)),
-            part => url_part(uri, part),
+            // Where the branch is, which names no role: read as it is, and no role is made for it.
+            "host" | "port" | "database" => url_part(b["connection_uri"].as_str().ok_or_else(|| Error::Link(format!("postgres {ref}'s branch has no endpoint")))?, field),
+            // Who to be: the branch's own role, never the project's superuser.
+            "url" => Ok(Value::new(self.app_uri(r#ref, &b, false)?)),
+            "user" | "password" => url_part(&self.app_uri(r#ref, &b, false)?, field),
+            f => Err(Error::BadRequest(format!("postgres has no field {f}"))),
         }
     }
     fn issue(&self, r#ref: &str, _: &str, link: &Link, _: &str, ttl: Option<u64>) -> roll_secrets::Result<Issued> {
         let b = self.branch(r#ref, link)?;
-        let uri = b["connection_uri"].as_str().ok_or_else(|| Error::Link(format!("postgres {ref}'s branch has no endpoint")))?.to_string();
         let endpoint = b["endpoint"]["id"].as_str().ok_or_else(|| Error::Link(format!("postgres {ref}'s branch has no endpoint")))?.to_string();
         // Only letters and digits we made: nothing to escape.
         let role = format!("roll_{}", random(12));
@@ -765,65 +818,66 @@ impl LinkProvider for Postgres {
             Some(m) => format!("VALID UNTIL '{}'", chrono::Utc::now().checked_add_signed(chrono::Duration::minutes(m as i64 + 5)).unwrap_or_else(chrono::Utc::now).to_rfc3339()),
             None => String::new(),
         };
+        // Rows are the predefined roles', whoever owns the table (the branch's role, a role
+        // before this one, a writer query). Changing a table is its owner's: a role that may
+        // write has the branch's role's rights too (and through it `roll_owner`'s, which takes
+        // what revoked roles made), so a migration alters tables it didn't make. Its rights,
+        // not its name (`SET FALSE`): what this role makes is its own until it's revoked.
+        // A role that only reads needs no owner: the branch's own role isn't made (or asked to
+        // take the superuser's tables) for it.
         let grants = match link.options.get("permission").and_then(Json::as_str) {
-            Some("read") => "GRANT pg_read_all_data TO {r};",
-            _ => "GRANT pg_read_all_data, pg_write_all_data TO {r}; GRANT ALL ON SCHEMA public TO {r};",
+            Some("read") => "GRANT pg_read_all_data TO {r};".to_string(),
+            _ => {
+                let owner = url_part(&self.app_uri(r#ref, &b, true)?, "user")?;
+                let owner = format!("\"{}\"", owner.expose().replace('"', "\"\""));
+                format!("GRANT pg_read_all_data, pg_write_all_data TO {{r}}; GRANT ALL ON SCHEMA public TO {{r}}; GRANT {owner} TO {{r}} WITH INHERIT TRUE, SET FALSE;")
+            }
         }
         .replace("{r}", &role);
+        let url = role_url(&b, &role, &password)?;
         // The SCRAM verifier, not the password: a statement that fails is logged by the compute.
-        let sql = format!("CREATE ROLE {role} LOGIN PASSWORD '{}' {until}; {grants}", scram_verifier(&password));
+        let sql = format!("{CATALOG_ONLY} CREATE ROLE {role} LOGIN PASSWORD '{}' {until}; {grants}", scram_verifier(&password));
         self.0.call(Method::POST, &format!("/v1/endpoints/{}/query", enc(&endpoint)), Some(json!({ "sql": sql })))?;
-        let mut url = url::Url::parse(&uri).map_err(|_| Error::Link("the branch's URL doesn't parse".into()))?;
-        let _ = url.set_username(&role);
-        let _ = url.set_password(Some(&password));
         let parts = BTreeMap::from([
-            ("role_url".to_string(), Value::new(url.to_string())),
+            ("role_url".to_string(), Value::new(url)),
             ("role_user".to_string(), Value::new(role.clone())),
             ("role_password".to_string(), Value::new(password)),
         ]);
         Ok(Issued { expires_at: None, parts, handle: json!({ "role": role, "endpoint": endpoint }) })
     }
     /// A decoy role (docs/secrets.md, "Decoys"): named and passworded as `issue`'s roles are, in
-    /// the root branch's connection string. roll Postgres keeps no password for it: the proxy
+    /// the root branch's connection string ([`role_url`], as theirs: the same host and shape,
+    /// and nothing of the project's own role). roll Postgres keeps no password for it: the proxy
     /// refuses every login, as a wrong password, and reports it ([`tell_postgres_decoys`]).
     fn plant_decoy(&self, r#ref: &str) -> roll_secrets::Result<Planted> {
         let p = self.0.call(Method::GET, &format!("/v1/projects/{}", enc(r#ref)), None)?;
         let root = p["branches"].as_array().into_iter().flatten().find(|b| b["parent_id"].is_null());
-        let uri = root.and_then(|b| b["connection_uri"].as_str()).ok_or_else(|| Error::Link(format!("postgres {ref} has no endpoint")))?;
-        let mut url = url::Url::parse(uri).map_err(|_| Error::Link("the branch's URL doesn't parse".into()))?;
         let role = format!("roll_{}", random(12));
+        let value = role_url(root.ok_or_else(|| Error::Link(format!("postgres {ref} has no endpoint")))?, &role, &random(32))?;
         self.0.call(Method::POST, &format!("/v1/projects/{}/decoy-roles", enc(r#ref)), Some(json!({ "role": role })))?;
-        let _ = url.set_username(&role);
-        let _ = url.set_password(Some(&random(32)));
-        Ok(Planted { value: Value::new(url.to_string()), handle: decoy_handle(r#ref, &role) })
+        Ok(Planted { value: Value::new(value), handle: decoy_handle(r#ref, &role) })
     }
     fn remove_decoy(&self, handle: &str) -> roll_secrets::Result<()> {
         let (project, role) = handle.split_once('/').ok_or_else(|| Error::Internal("a postgres decoy's handle is project/role".into()))?;
         self.0.delete_gone(&format!("/v1/projects/{}/decoy-roles/{}", enc(project), enc(role)))
     }
     /// A renewed lease: the role's `VALID UNTIL` follows (with the same 5 minutes of slack).
-    fn renew(&self, _: &str, h: &Json, until: i64) -> roll_secrets::Result<()> {
-        let (Some(role), Some(endpoint)) = (h["role"].as_str(), h["endpoint"].as_str()) else { return Ok(()) };
-        if !role.starts_with("roll_") || !role[5..].bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
-            return Err(Error::Internal("a lease names a role roll didn't make".into()));
-        }
+    fn renew(&self, r#ref: &str, h: &Json, until: i64) -> roll_secrets::Result<()> {
+        let Some((role, endpoint)) = self.handle(r#ref, h)? else { return Ok(()) };
         let at = chrono::DateTime::from_timestamp_millis(until + 5 * 60_000).ok_or_else(|| Error::BadRequest("a time out of range".into()))?.to_rfc3339();
-        self.0.call(Method::POST, &format!("/v1/endpoints/{}/query", enc(endpoint)), Some(json!({ "sql": format!("ALTER ROLE {role} VALID UNTIL '{at}'") }))).map(|_| ())
+        self.0.call(Method::POST, &format!("/v1/endpoints/{}/query", enc(endpoint)), Some(json!({ "sql": format!("{CATALOG_ONLY} ALTER ROLE {role} VALID UNTIL '{at}'") }))).map(|_| ())
     }
     /// Ends the role's sessions and drops it. What it made (tables from a migration) is given to
     /// the database's owner role first, so revoking a credential never drops data. Never to the
     /// superuser this runs as: a `SECURITY DEFINER` function the role left would then run as
     /// `roll` for every login that may call it (`PUBLIC`, by default), and a view or a trigger
-    /// function likewise.
-    fn revoke(&self, _: &str, h: &Json) -> roll_secrets::Result<()> {
-        let (Some(role), Some(endpoint)) = (h["role"].as_str(), h["endpoint"].as_str()) else { return Ok(()) };
-        if !role.starts_with("roll_") || !role[5..].bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
-            return Err(Error::Internal("a lease names a role roll didn't make".into()));
-        }
-        // Only the catalog's names resolve: the database's owner (never a superuser) may set its
-        // `search_path`, and this session is the superuser's.
+    /// function likewise. Nor to the branch's own role, which owns the whole app: such a function
+    /// would run as it for a role that may only read. The branch's role is a member of
+    /// `roll_owner` ([`OWNER_ROLE`]), so the tables stay the app's to change.
+    fn revoke(&self, r#ref: &str, h: &Json) -> roll_secrets::Result<()> {
+        let Some((role, endpoint)) = self.handle(r#ref, h)? else { return Ok(()) };
         let sql = format!(
-            "SET search_path = pg_catalog, pg_temp; \
+            "{CATALOG_ONLY} \
              SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '{role}'; \
              DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') THEN {OWNER_ROLE} EXECUTE 'REASSIGN OWNED BY {role} TO roll_owner'; EXECUTE 'DROP OWNED BY {role}'; EXECUTE 'DROP ROLE {role}'; END IF; END $$;"
         );
@@ -831,13 +885,23 @@ impl LinkProvider for Postgres {
     }
 }
 
+/// What every statement the provider sends through the console's query route starts with: only
+/// the catalog's names resolve. The route runs the operator's SQL as the project's superuser
+/// under the database's own `search_path`, which the database's owner (the branch's own role,
+/// handed to code) can set to a schema of its own.
+const CATALOG_ONLY: &str = "SET search_path = pg_catalog, pg_temp;";
+
 /// Makes the database's owner role where no query has yet (inside a `DO` block): the role
 /// `pg_control::roles::OWNER_SQL` makes, with its attributes. Only the role: `OWNER_SQL` also
 /// takes the database and the superuser's own objects, which is a writer's query's to ask for,
-/// not a revoked credential's.
+/// not a revoked credential's. The database's own owner (a branch's role from before every one
+/// was made a member) joins it, so what a revoked role made is still the app's to change.
 const OWNER_ROLE: &str = "IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'roll_owner') THEN \
      BEGIN CREATE ROLE roll_owner NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS; \
-     EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END; END IF;";
+     EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END; END IF; \
+     EXECUTE COALESCE((SELECT format('GRANT roll_owner TO %I', o.rolname) FROM pg_database d JOIN pg_roles o ON o.oid = d.datdba \
+       WHERE d.datname = current_database() AND o.rolname <> 'roll_owner' AND o.rolname NOT LIKE 'pg\\_%' \
+         AND NOT (o.rolsuper OR o.rolcreaterole OR o.rolcreatedb OR o.rolreplication OR o.rolbypassrls)), 'SELECT 1');";
 
 /// A SCRAM-SHA-256 verifier (RFC 5802/7677, as Postgres stores it): Postgres takes it as a
 /// role's password, so the password itself never reaches the database.
@@ -2794,6 +2858,14 @@ fn for_code(e: Error) -> code_control::Error {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_postgres_lease_names_only_a_role_issue_makes() {
+        assert!(super::issued_role(&format!("roll_{}", super::random(12))));
+        for other in ["roll_owner", "roll_no_drop", "roll", "roll_", "br_abcdefgh2345", "roll_abcdefgh234", "roll_abcdefgh23456", "roll_ABCDEFGH2345", "roll_abcdefgh234\"", "roll_wr_abcdefgh"] {
+            assert!(!super::issued_role(other), "{other}");
+        }
+    }
+
+    #[test]
     fn a_search_branch_resolves_as_its_root_untrusted() {
         let holder = |copy| search_control::secret_refs::Holder { id: "srch_root".into(), copy, maker: "usr_ada".into() };
         assert_eq!(super::ForSearch::resource(&holder(false)).consumer(), "search:search:srch_root");
@@ -3196,7 +3268,7 @@ mod tests {
         let ask = apps_control::integrations::Reveal { keys: &keys, refs: &[], sensitive: false };
         assert!(apps.may_reveal(operator, &project, "production", "svc_web", ask).await);
         let rule = roll_auth::scope::Rule { product: "secrets".into(), resources: roll_auth::scope::Resources::Some(vec![roll_auth::scope::Selector::Project { project: "prj_other".into() }]), environments: None, paths: None, unprotected: false, keys: None, actions: std::collections::BTreeMap::from([(roll_auth::scope::Action::Reveal, roll_auth::scope::Effect::Allow)]) };
-        let grant = roll_auth::Grant { user: None, ask_otherwise: false, id: "tok_x".into(), name: "x".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![rule])) };
+        let grant = roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: "tok_x".into(), name: "x".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![rule])) };
         assert!(!apps.may_reveal(apps_control::integrations::Asker { operator: true, user: None, grant: Some(&grant) }, &project, "production", "svc_web", ask).await);
         // The read is the service's in the audit log.
         let audit = secrets.audit(&project, roll_secrets::AuditFilter::default(), &roll_secrets::Caller::operator()).unwrap();
@@ -3433,7 +3505,7 @@ mod tests {
         code.set(secrets.clone(), ws);
         let grant = |id: &str, on: &str| {
             let rule = roll_auth::scope::Rule { product: "secrets".into(), resources: roll_auth::scope::Resources::Some(vec![roll_auth::scope::Selector::Project { project: on.into() }]), environments: None, paths: None, unprotected: false, keys: None, actions: std::collections::BTreeMap::from([(roll_auth::scope::Action::Reveal, roll_auth::scope::Effect::Allow)]) };
-            roll_auth::Grant { user: None, ask_otherwise: false, id: id.into(), name: id.into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![rule])) }
+            roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: id.into(), name: id.into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![rule])) }
         };
         let refused = |r: anyhow::Result<code_control::Revealed>| r.err().and_then(|e| e.downcast::<code_control::Refused>().ok()).map(|r| r.0);
         // A token with code manage but no reveal here, and a code owner token (no one to roll

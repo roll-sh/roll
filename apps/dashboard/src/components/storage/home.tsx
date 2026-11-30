@@ -233,7 +233,7 @@ function BucketList({ buckets, info, mtd }: { buckets: Bucket[]; info: StorageIn
             >
               <div className="min-w-0">
                 <p className="flex items-center gap-2 truncate text-[13px]">
-                  <span className="truncate font-mono">{b.name}</span>
+                  <span title={b.name} className="truncate font-mono">{b.name}</span>
                   {b.public && <PublicBadge />}
                   {b.parent && (
                     <span className="flex items-center gap-1 truncate text-[11px] text-subtle">

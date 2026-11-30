@@ -275,7 +275,7 @@ const ACTIONS: [Action; 4] = [Action::Read, Action::Reveal, Action::Write, Actio
 /// What a scope (a token's, an identity's) may do at `slug:path`.
 fn here(project: &str, environments: &Option<Vec<String>>, paths: &Option<Vec<String>>, actions: &[Action], slug: &str, path: &str) -> Vec<Action> {
     // As roll-access would judge the same rule (an identity's login gets exactly this one).
-    let g = roll_auth::Grant { id: "".into(), name: "".into(), kind: roll_auth::GrantKind::Token, scope: std::sync::Arc::new(roll_auth::scope::Scope(vec![crate::access::rule(project, environments.clone(), paths.clone(), actions)])), user: None, ask_otherwise: false };
+    let g = roll_auth::Grant { id: "".into(), name: "".into(), kind: roll_auth::GrantKind::Token, scope: std::sync::Arc::new(roll_auth::scope::Scope(vec![crate::access::rule(project, environments.clone(), paths.clone(), actions)])), user: None, ask_otherwise: false, consented: false };
     granted(&g, project, slug, path)
 }
 

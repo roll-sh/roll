@@ -145,7 +145,7 @@ export function RefInput({ value, onValue, source, ...props }: { value: string; 
                   className={`flex min-h-7 cursor-pointer items-center gap-2 rounded-sm px-2 py-1 font-mono text-[12px] ${i === pick ? "bg-fg/[0.08] text-fg" : "text-soft"}`}
                 >
                   <Icon className="size-3.5 shrink-0 text-muted" />
-                  <span className="min-w-0 flex-1 truncate">{s.label}</span>
+                  <span title={s.label} className="min-w-0 flex-1 truncate">{s.label}</span>
                   <span className="shrink-0 font-sans text-[10.5px] text-subtle">{s.kind === "key" ? (s.insert.includes(".") ? s.insert.split(".")[0] : "here") : s.kind === "env" ? "environment" : "folder"}</span>
                 </div>
               );

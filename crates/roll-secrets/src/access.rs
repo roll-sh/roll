@@ -685,10 +685,12 @@ impl Caller {
         self
     }
 
-    /// This caller as the client `user` signed in themselves (an `rlo_…` connection: `roll login`,
-    /// an MCP client they connected): their personal values are its own, as in their session.
-    /// Never a token someone made (`rlt_…`), whoever made it: those go to CI and services, and a
-    /// deploy would read its maker's overrides.
+    /// This caller as the client `user` signed in themselves (a consented `rlo_…` connection,
+    /// [`roll_auth::Grant::consented`]: `roll login`, an MCP client they connected): their
+    /// personal values are its own, as in their session. Never a token someone made (`rlt_…`),
+    /// whoever made it: those go to CI and services, and a deploy would read its maker's
+    /// overrides. Nor a connection nobody asked them about (a machine client's, an app their
+    /// company's identity provider signed in for them).
     pub(crate) fn signed_in_by(mut self, user: Option<&str>) -> Caller {
         self.client_of = user.filter(|u| is_person(u)).map(str::to_string);
         self

@@ -84,7 +84,7 @@ export function TransfersPanel({ project, projectName, runner }: { project: stri
         {incoming.map((t) => (
           <li key={t.id} className="flex flex-wrap items-center justify-between gap-3 py-3">
             <div className="min-w-0">
-              <div className="truncate font-mono text-[13px] text-fg">{t.service_name}</div>
+              <div title={t.service_name} className="truncate font-mono text-[13px] text-fg">{t.service_name}</div>
               <div className="text-[12px] text-subtle">
                 offered by <span className="font-mono">{t.by ?? "its owner"}</span> from <span className="font-mono">{t.from_project}</span>, expires {until(t.expires_at)}
               </div>

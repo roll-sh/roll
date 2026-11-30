@@ -306,7 +306,7 @@ function Row({
     <div className="space-y-1">
       <p className="text-[11px] text-subtle">{label}</p>
       <div className="flex items-center gap-1 rounded-lg border border-line bg-bg px-2.5 py-2">
-        <code className="min-w-0 flex-1 truncate font-mono text-[11px]">{value}</code>
+        <code title={value} className="min-w-0 flex-1 truncate font-mono text-[11px]">{value}</code>
         <CopyButton id={id} text={value} copied={copied} onCopy={onCopy} />
       </div>
     </div>

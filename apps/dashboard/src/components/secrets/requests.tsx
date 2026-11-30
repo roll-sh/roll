@@ -107,7 +107,7 @@ export function RequestsPanel({ env, onChanged }: { env: Environment; onChanged:
 export function ItemWhat({ item }: { item: Item }) {
   return (
     <span className="flex min-w-0 items-center gap-2 text-[12px]">
-      <span className="truncate font-mono">{item.key}</span>
+      <span title={item.key} className="truncate font-mono">{item.key}</span>
       {item.type === "personal" && <span className="text-[10.5px] text-accent">personal</span>}
       {item.path !== "/" && <span className="font-mono text-[10.5px] text-subtle">{item.path}</span>}
       <span className="flex gap-1">
