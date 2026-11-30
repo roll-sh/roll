@@ -118,7 +118,7 @@ export function AwsRoles() {
               <div key={r.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2">
                 <Cloud className="size-3.5 text-muted" />
                 <span className="font-mono text-[12px]">{r.name}</span>
-                <span className="min-w-0 truncate font-mono text-[11.5px] text-subtle">{r.role_arn}</span>
+                <span title={r.role_arn} className="min-w-0 truncate font-mono text-[11.5px] text-subtle">{r.role_arn}</span>
                 <span className="rounded-full border border-line-2 px-1.5 text-[10.5px] text-muted">{r.trust === "oidc" ? "roll's issuer" : "ExternalId"}</span>
                 <span className="ml-auto text-[11px] text-subtle">
                   added {ago(r.created_at)} · <ActorMark who={r.created_by} />

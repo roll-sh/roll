@@ -187,7 +187,7 @@ export function Directories() {
               <div key={d.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2">
                 <Users className="size-3.5 text-muted" />
                 <span className="font-mono text-[12px]">{d.name}</span>
-                <span className="min-w-0 truncate font-mono text-[11.5px] text-subtle">{d.url}</span>
+                <span title={d.url} className="min-w-0 truncate font-mono text-[11.5px] text-subtle">{d.url}</span>
                 <span className="rounded border border-line-2 px-1 text-[10px] text-subtle">{d.flavor === "active_directory" ? "Active Directory" : "OpenLDAP"}</span>
                 {d.gateway && <span className="font-mono text-[11px] text-muted">through {d.gateway}</span>}
                 {d.managed_accounts.length > 0 && <span className="min-w-0 truncate font-mono text-[11px] text-muted">{d.managed_accounts.join(" ⇄ ")}</span>}

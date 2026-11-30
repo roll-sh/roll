@@ -21,7 +21,7 @@ export function RepoHeader({ repo }: { repo: Repo }) {
                 {repo.owner}
               </Link>
               <span className="font-normal text-line-2">/</span>
-              <Link href={`/${repo.full_name}`} className="truncate transition hover:text-accent">
+              <Link title={repo.name} href={`/${repo.full_name}`} className="truncate transition hover:text-accent">
                 {repo.name}
               </Link>
               <VisibilityBadge visibility={repo.visibility} />

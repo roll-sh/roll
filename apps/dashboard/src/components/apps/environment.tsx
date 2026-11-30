@@ -30,7 +30,7 @@ export function InstancesPanel({ service, env, runner }: { service: Service; env
           <li key={i.id} className="flex flex-wrap items-center justify-between gap-3 px-5 py-2.5 text-[13px]">
             <span className="flex min-w-0 items-center gap-3">
               <StateBadge state={i.state} />
-              <span className="truncate font-mono text-[12px]">{i.id}</span>
+              <span title={i.id} className="truncate font-mono text-[12px]">{i.id}</span>
             </span>
             <span className="flex items-center gap-3 font-mono text-[11.5px] text-subtle">
               {i.started_at && <span>since {clock(i.started_at, true)}</span>}

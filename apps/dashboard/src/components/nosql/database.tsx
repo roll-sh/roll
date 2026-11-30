@@ -178,7 +178,7 @@ export function NosqlDatabase({ id }: { id: string }) {
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div className="min-w-0">
           <h1 className="flex items-center gap-3 text-2xl font-semibold tracking-[-0.04em]">
-            <span className="truncate">{db.name}</span>
+            <span title={db.name} className="truncate">{db.name}</span>
             <DialectBadge dialect={db.dialect} />
           </h1>
           <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] text-muted">

@@ -122,7 +122,7 @@ export function CompareView() {
                     })}
                     className="accent-[var(--accent)] disabled:opacity-30"
                   />
-                  <span className="min-w-0 flex-1 truncate font-mono text-[12px]">{r.key}</span>
+                  <span title={r.key} className="min-w-0 flex-1 truncate font-mono text-[12px]">{r.key}</span>
                   <span className="w-20 text-right font-mono text-[11px] text-muted">{r.from === null ? "—" : `v${r.from}`}</span>
                   <span className="w-20 text-right font-mono text-[11px] text-muted">{r.to === null ? "—" : `v${r.to}`}</span>
                   <span className={`w-36 text-right text-[11.5px] whitespace-nowrap ${s.tone}`}>{r.status === "only_from" ? `only in ${from}` : r.status === "only_to" ? `only in ${to}` : s.label}</span>

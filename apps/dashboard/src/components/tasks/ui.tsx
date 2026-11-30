@@ -360,7 +360,7 @@ export function useOpenDetail() {
 export function IdLink({ kind, id, className = "" }: Detail & { className?: string }) {
   const open = useOpenDetail();
   return (
-    <button
+    <button title={id}
       type="button"
       onClick={(e) => {
         e.stopPropagation();

@@ -92,7 +92,7 @@ export function Vhosts() {
                   </span>
                   <div className="min-w-0 flex-1">
                     <p className="flex items-center gap-2 text-[13px]">
-                      <Link href={`/dashboard/queues/queues?vhost=${encodeURIComponent(v.name)}`} className="truncate font-mono hover:underline">
+                      <Link title={v.name} href={`/dashboard/queues/queues?vhost=${encodeURIComponent(v.name)}`} className="truncate font-mono hover:underline">
                         {v.name}
                       </Link>
                       <span className={`text-[11px] ${sleeping ? "text-subtle" : "text-ok"}`}>

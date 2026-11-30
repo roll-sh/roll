@@ -149,7 +149,7 @@ export function AccessTokens({ owner, reload }: { owner: string; reload: number 
             return (
               <li key={t.id} className="flex items-center gap-3 px-5 py-2.5 text-[13px]">
                 <KeyRound className="size-3.5 shrink-0 text-subtle" />
-                <span className="min-w-0 truncate">{t.name}</span>
+                <span title={t.name} className="min-w-0 truncate">{t.name}</span>
                 <span className="font-mono text-[11px] text-subtle">{line.id}</span>
                 <span className="ml-auto text-[11px] text-subtle">
                   created {ago(t.created_at)} · {line.used}
