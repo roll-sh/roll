@@ -210,9 +210,22 @@ async fn the_tail_is_a_prefix_and_shares_a_node_with_its_leader() {
     // A pause closes the range at exactly what was applied.
     let closed = search_store::close_at_cursor(&m.wal, &batch.after);
     assert_eq!((closed.len(), closed[0].from, closed[0].to), (1, from, Some(from + 2)));
+    // The leader's states are listed again after the tail was read: a state saved meanwhile
+    // (a mapping an operation just read may need) shows, and the pass applies nothing.
+    assert_eq!(store.leader_state_version(&view).await.unwrap(), view.state_version());
+    store.write_cluster("lead", &ClusterState::new("{\"mapping\":2}")).await.unwrap();
+    assert_ne!(store.leader_state_version(&view).await.unwrap(), view.state_version());
     // The leader still appends, and its own commit point still trims its own range.
     let lsn = w.append(3, b"op3").unwrap();
     store.wal().durable_remote(lsn).await.unwrap();
+    // A lost leader's open range is finished to its end only when it is the range of the
+    // tenure that the look which found the leader gone saw as its last (here: no leases, one
+    // writer). A range of any other tenure is closed at what the follower applied: its owner
+    // was deposed, and what it shipped since isn't the leader's history.
+    let drained = store.drain_ranges(&m.wal, &batch.after, None).await.unwrap();
+    assert_eq!((drained.len(), drained[0].to.is_some_and(|to| to > from + 2), drained[0].exact), (1, true, true), "{drained:?}");
+    let other_tenure = store.drain_ranges(&m.wal, &batch.after, Some(7)).await.unwrap();
+    assert_eq!((other_tenure.len(), other_tenure[0].to), (1, Some(from + 2)));
     let flushed = store.write_manifest("lead", &s, &ShardManifest { max_seq_no: 3, local_checkpoint: 3, ..m1 }).await.unwrap();
     assert!(flushed.wal[0].to.is_none() && flushed.wal[0].from > from);
     drop(w);
@@ -298,6 +311,42 @@ async fn garbage_collection_keeps_what_a_follower_names_and_lets_go_of_a_stale_h
     }
     assert!(!objects.exists(&seg1.key()).await.unwrap(), "after the rebase nobody names the merged-away segment");
     assert!(objects.exists(&seg2.key()).await.unwrap());
+
+    // Every retained generation is tested, not only the newest: with a point-in-time window an
+    // older commit point's open range counts while its successor is inside the window, and a
+    // follower's successor says nothing about the leader's node. A second follower keeps two
+    // generations: an old one that hasn't moved for over an hour, and a fresh one on a newer
+    // base. The old one's range holds nothing.
+    follower.delete_cluster("foll").await.unwrap();
+    let mut cfg = fast_config("nf2");
+    cfg.manifest_retain = 4;
+    let keeper = open(&objects, &temp_dir("fgc-f2"), cfg).await;
+    let mut cfg = fast_config("ngc");
+    cfg.manifest_retain_ms = 3_600_000;
+    let collector = open(&objects, &temp_dir("fgc-gc"), cfg).await;
+    let fs2 = shard("follIDX2", 0);
+    let (_, v_old, lm_old) = trusted(&keeper, "leadIDX").await.unwrap();
+    let held_file = lm_old.wal[0].from;
+    keeper.write_follow_manifest("foll2", &fs2, &following(&lm_old, v_old, &s, now_ms() - FOLLOW_HOLD_MS - 1)).await.unwrap();
+    // The leader moves past that file (its own retained commit points too).
+    let mut next = lm_old.clone();
+    for seq in 10..15 {
+        let lsn = w.append(seq, &payload("lead", seq)).unwrap();
+        leader.wal().durable_remote(lsn).await.unwrap();
+        leader.wal().sync_remote().await.unwrap();
+        next = leader.write_manifest("lead", &s, &ShardManifest { max_seq_no: seq, local_checkpoint: seq, ..next }).await.unwrap();
+    }
+    assert!(next.wal[0].from > held_file);
+    let (_, v_new, lm_new) = trusted(&keeper, "leadIDX").await.unwrap();
+    keeper.write_follow_manifest("foll2", &fs2, &following(&lm_new, v_new, &s, now_ms())).await.unwrap();
+    assert_eq!(keeper.read_manifests("foll2", &fs2).await.unwrap().len(), 2, "both generations are retained");
+    let gc = collector.collect_garbage(Duration::ZERO).await.unwrap();
+    assert!(gc.follow_holds_lapsed >= 1, "{gc:?}");
+    collector.collect_garbage(Duration::ZERO).await.unwrap();
+    assert!(!objects.exists(&keys::wal_key("nl", held_file)).await.unwrap(), "an older generation's lapsed hold kept no WAL, though its successor is inside the window");
+    assert!(objects.exists(&keys::wal_key("nl", lm_new.wal[0].from)).await.unwrap(), "the fresh generation's range is kept");
+    keeper.close().await.unwrap();
+    collector.close().await.unwrap();
     drop(w);
     leader.close().await.unwrap();
     follower.close().await.unwrap();

@@ -771,7 +771,11 @@ async fn a_branch_resets_on_its_owner() {
 /// its leader has and none twice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_follower_follows_a_leader_on_another_node_and_moves_with_its_cluster() {
-    let (a, b) = two_nodes("fleet-ccr", |c| c.follow.poll = Duration::from_millis(100)).await;
+    let (a, b) = two_nodes("fleet-ccr", |c| {
+        c.follow.poll = Duration::from_millis(100);
+        c.follow.idle_poll = Duration::from_millis(100);
+    })
+    .await;
     let http = reqwest::Client::new();
     let owner_of = |name: &str| if a.cluster.owns(&search_control::cluster::key(name)) { "a" } else { "b" };
     let (s, c) = call(&http, reqwest::Method::POST, format!("{}/v1/search/clusters", a.api), None, Some(json!({"name": "lead"}))).await;

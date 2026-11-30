@@ -35,7 +35,14 @@ struct World {
     /// The cross-cluster key a cluster's remotes present, by target: `(id, secret)`.
     keys: Mutex<HashMap<String, (String, String)>>,
     grants: Mutex<HashMap<String, Vec<Grant>>>,
+    /// How many more `follow_check`s are granted before the leader's answer is a denial.
+    checks_left: Mutex<Option<u32>>,
+    /// What happens in the store when a follower asks its leader's owner for its adoption
+    /// record: in the middle of a look, after its first listings and before its reads.
+    on_poke: Mutex<Option<Poke>>,
 }
+
+type Poke = Box<dyn FnOnce() -> futures::future::BoxFuture<'static, ()> + Send>;
 
 impl World {
     fn nodes(&self) -> Vec<Arc<Node>> {
@@ -69,6 +76,12 @@ impl Links for World {
         true
     }
     async fn send(&self, _local: &str, _alias: &str, target: &str, mut req: EsRequest) -> Result<EsResponse, EsError> {
+        let poke = req.header(search_es::xpack::ccr::AUTHORIZE_HEADER).is_some_and(|h| h.contains("refresh"));
+        let hook = if poke { self.on_poke.lock().unwrap().take() } else { None };
+        if let Some(hook) = hook {
+            hook().await;
+            return Err(EsError::new(500, "connect_transport_exception", "the leader's owner doesn't answer"));
+        }
         let Some((id, secret)) = self.keys.lock().unwrap().get(target).cloned() else { return Err(EsError::new(500, "connect_transport_exception", "no key")) };
         req.headers.retain(|(k, _)| !k.eq_ignore_ascii_case("authorization"));
         let token = base64::engine::general_purpose::STANDARD.encode(format!("{id}@{target}:{secret}"));
@@ -76,6 +89,12 @@ impl Links for World {
         Ok(self.on_owner(req).await)
     }
     async fn follow_check(&self, local: &str, _alias: &str, leader: &str, index_uuid: &str) -> FollowCheck {
+        if let Some(left) = self.checks_left.lock().unwrap().as_mut() {
+            if *left == 0 {
+                return FollowCheck::Denied("the key was invalidated".into());
+            }
+            *left -= 1;
+        }
         let granted = self.grants.lock().unwrap().get(leader).is_some_and(|g| g.iter().any(|g| g.follower == local && g.index_uuid == index_uuid));
         if granted { FollowCheck::Granted { leader: leader.to_string() } } else { FollowCheck::Denied("the leader revoked the follower's access".into()) }
     }
@@ -112,6 +131,11 @@ fn cache_dir(tag: &str) -> std::path::PathBuf {
 /// A fleet node on `objects`: acknowledgements wait for object storage, clusters are owned
 /// through `leases`.
 async fn node(objects: &search_store::Objects, id: &str, world: &Arc<World>, leases: &Arc<MemoryLeases>) -> (Arc<Node>, Store) {
+    node_with(objects, id, world, leases, 64).await
+}
+
+/// [`node`] whose clusters may have `max_indices` follower indices.
+async fn node_with(objects: &search_store::Objects, id: &str, world: &Arc<World>, leases: &Arc<MemoryLeases>, max_indices: usize) -> (Arc<Node>, Store) {
     let mut cfg = search_store::StoreConfig { node: id.to_string(), ..Default::default() };
     cfg.wal.sync_objects = true;
     cfg.wal.ship_interval = Duration::from_millis(20);
@@ -128,7 +152,7 @@ async fn node(objects: &search_store::Objects, id: &str, world: &Arc<World>, lea
             links: Some(world.clone()),
             follow_grants: Some(world.clone()),
             // The tests say when a follower looks at its leader.
-            follow: FollowConfig { poll: Duration::from_secs(3600), checkpoint: Duration::ZERO, check_ttl: Duration::ZERO, ..FollowConfig::default() },
+            follow: FollowConfig { poll: Duration::from_secs(3600), checkpoint: Duration::ZERO, check_ttl: Duration::ZERO, max_indices, ..FollowConfig::default() },
             ..NodeConfig::default()
         },
     );
@@ -139,11 +163,16 @@ async fn node(objects: &search_store::Objects, id: &str, world: &Arc<World>, lea
 }
 
 async fn call(n: &Arc<Node>, cluster: &str, method: &str, uri: &str, body: Value) -> (u16, Value) {
+    call_as(n, cluster, "pw", method, uri, body).await
+}
+
+/// A request as `user` (a cluster's own credentials, or `<native user>@<cluster>`).
+async fn call_as(n: &Arc<Node>, user: &str, password: &str, method: &str, uri: &str, body: Value) -> (u16, Value) {
     let raw = if body.is_null() { Vec::new() } else { serde_json::to_vec(&body).unwrap() };
     let mut r = EsRequest::json(method, uri, raw);
-    r.headers.push(("authorization".into(), common::basic(cluster, "pw")));
+    r.headers.push(("authorization".into(), common::basic(user, password)));
     if std::env::var_os("FOLLOW_TEST_TRACE").is_some() {
-        eprintln!("-> {cluster} {method} {uri}");
+        eprintln!("-> {user} {method} {uri}");
     }
     // (Boxed: the node's request future is large, and every caller would hold one inline.)
     let resp = Box::pin(n.handle(r)).await;
@@ -199,7 +228,7 @@ async fn a_follower_serves_its_leaders_documents_and_keeps_them_when_paused() {
     let objects = search_store::test_objects("server-follow");
     let world = Arc::new(World::default());
     let leases = MemoryLeases::new();
-    let (n, store) = node(&objects, "n1", &world, &leases).await;
+    let (n, store) = node_with(&objects, "n1", &world, &leases, 1).await;
     ok(&n, "lead", "PUT", "/logs", json!({ "settings": { "number_of_shards": 2, "number_of_replicas": 0 }, "mappings": { "properties": { "n": { "type": "integer" } } } })).await;
     for i in 0..6 {
         index(&n, &format!("d{i}"), json!({ "n": i })).await;
@@ -223,6 +252,29 @@ async fn refused_follows(n: &Arc<Node>) {
     ok(n, "lead", "PUT", "/other", Value::Null).await;
     let (status, v) = call(n, "foll", "PUT", "/x/_ccr/follow", json!({ "remote_cluster": "leader", "leader_index": "other" })).await;
     assert_eq!((status, v["error"]["type"].as_str()), (403, Some("security_exception")), "the key's replication access doesn't name it: {v}");
+    // The follower's own settings pass index creation's checks before the leader is asked.
+    for (key, value) in [("index.roll.suggestions.source", json!("x")), ("index.bogus_setting", json!("1")), ("index.number_of_replicas", json!("banana")), ("index.max_result_window", json!(2_000_000_000_000u64))] {
+        let (status, v) = call(n, "foll", "PUT", "/x/_ccr/follow", json!({ "remote_cluster": "leader", "leader_index": "logs", "settings": { key: value } })).await;
+        assert_eq!(status, 400, "{key}: {v}");
+    }
+    // A user of the follower cluster who may make follower indices but has no
+    // `remote_indices` privilege on the leader's index follows nothing, and can't tell an
+    // index that exists from one that doesn't.
+    ok(n, "foll", "PUT", "/_security/role/copier", json!({ "indices": [{ "names": ["copy-*"], "privileges": ["manage_follow_index", "read"] }] })).await;
+    ok(n, "foll", "PUT", "/_security/user/bob", json!({ "password": "bobpw123", "roles": ["copier"] })).await;
+    let mut answers = Vec::new();
+    for leader_index in ["logs", "missing"] {
+        let (status, v) = call_as(n, "bob@foll", "bobpw123", "PUT", "/copy-logs/_ccr/follow", json!({ "remote_cluster": "leader", "leader_index": leader_index })).await;
+        answers.push((status, v["error"]["type"].as_str().map(str::to_string)));
+    }
+    assert_eq!(answers, vec![(403, Some("security_exception".to_string())); 2]);
+    assert_eq!(call(n, "foll", "GET", "/copy-logs", Value::Null).await.0, 404, "nothing was made");
+    assert!(n.get_loaded("lead").is_some());
+    // With the privilege, the same user follows: tried below by the cluster's owner, and here
+    // only as far as the leader's yes (the name is then refused: its role names `copy-*`).
+    ok(n, "foll", "PUT", "/_security/role/copier", json!({ "indices": [{ "names": ["copy-*"], "privileges": ["manage_follow_index", "read"] }], "remote_indices": [{ "clusters": ["leader"], "names": ["logs"], "privileges": ["cross_cluster_replication"] }] })).await;
+    let (status, v) = call_as(n, "bob@foll", "bobpw123", "PUT", "/copy-logs/_ccr/follow", json!({ "remote_cluster": "leader", "leader_index": "missing" })).await;
+    assert_eq!((status, v["error"]["type"].as_str()), (403, Some("security_exception")), "its remote privileges name [logs] only: {v}");
 }
 
 async fn follows_read_only(n: &Arc<Node>) {
@@ -245,6 +297,23 @@ async fn follows_read_only(n: &Arc<Node>) {
     assert_eq!(status, 403);
     let (status, _) = call(n, "foll", "POST", "/_aliases", json!({ "actions": [{ "add": { "index": "logs-copy", "alias": "a" } }] })).await;
     assert_eq!(status, 403);
+    // Deletes that come through the by-query APIs are refused per document, as Elasticsearch
+    // refuses them, and leave the follower and the cluster's other writes as they were.
+    let before = docs(n, "foll", "logs-copy").await;
+    ok(n, "foll", "PUT", "/src/_doc/d3?refresh=true", json!({ "n": 3 })).await;
+    let refused = "a following engine does not accept operations without an assigned sequence number";
+    let (status, v) = call(n, "foll", "POST", "/logs-copy/_delete_by_query", json!({ "query": { "term": { "n": 1 } } })).await;
+    assert_eq!((status, v["deleted"].as_i64(), v["failures"][0]["cause"]["reason"].as_str()), (403, Some(0), Some(refused)), "{v}");
+    let (status, v) = call(n, "foll", "POST", "/logs-copy/_update_by_query", json!({ "script": { "source": "ctx.op = 'delete'" }, "query": { "term": { "n": 2 } } })).await;
+    assert_eq!((status, v["deleted"].as_i64(), v["failures"][0]["cause"]["reason"].as_str()), (403, Some(0), Some(refused)), "{v}");
+    let (status, v) = call(n, "foll", "POST", "/_reindex", json!({ "source": { "index": "src" }, "dest": { "index": "logs-copy" }, "script": { "source": "ctx.op = 'delete'" } })).await;
+    assert_eq!((status, v["deleted"].as_i64(), v["failures"][0]["cause"]["reason"].as_str()), (403, Some(0), Some(refused)), "{v}");
+    assert_eq!(docs(n, "foll", "logs-copy").await, before);
+    ok(n, "foll", "PUT", "/src/_doc/after?refresh=true", json!({ "n": 4 })).await;
+    // The cluster's follower indices are capped (one here).
+    let (status, v) = call(n, "foll", "PUT", "/logs-copy-2/_ccr/follow", json!({ "remote_cluster": "leader", "leader_index": "logs" })).await;
+    assert_eq!(status, 400, "{v}");
+    assert!(v["error"]["reason"].as_str().unwrap_or_default().contains("follower indices already"), "{v}");
 }
 
 /// The leader goes on (an update, a delete, a field its mapping didn't have), then flushes: a
@@ -422,4 +491,297 @@ async fn a_follower_of_a_deleted_leader_index_keeps_every_acknowledged_document(
     assert!(n.unload("foll").await);
     assert_eq!(docs(&n, "foll", "logs-copy").await, acknowledged);
     n.shutdown(Duration::from_secs(30)).await.unwrap();
+}
+
+async fn leader_uuid(n: &Arc<Node>) -> String {
+    let v = ok(n, "lead", "GET", "/logs/_settings", Value::Null).await;
+    v["logs"]["settings"]["index"]["uuid"].as_str().unwrap().to_string()
+}
+
+/// A leader and a follower of its index `logs` with `docs` documents, caught up: on one node,
+/// or the leader on `n1` and the follower on `n2`.
+async fn following(objects: &search_store::Objects, world: &Arc<World>, two_nodes: bool, docs_n: usize) -> ((Arc<Node>, Store), (Arc<Node>, Store)) {
+    let leases = MemoryLeases::new();
+    let lead = node(objects, "n1", world, &leases).await;
+    let foll = if two_nodes { node(objects, "n2", world, &leases).await } else { lead.clone() };
+    ok(&lead.0, "lead", "PUT", "/logs", json!({ "settings": { "number_of_shards": 1, "number_of_replicas": 0 } })).await;
+    for i in 0..docs_n {
+        index(&lead.0, &format!("d{i}"), json!({ "n": i })).await;
+    }
+    link(world, &lead.0, &foll.0).await;
+    ok(&foll.0, "foll", "PUT", "/logs-copy/_ccr/follow?wait_for_active_shards=1", json!({ "remote_cluster": "leader", "leader_index": "logs" })).await;
+    assert_eq!(docs(&foll.0, "foll", "logs-copy").await.len(), docs_n);
+    (lead, foll)
+}
+
+/// A stop (here: a deleted leader index, with a drain) whose read fails once stays pending:
+/// the next look brings the follower to its stop point before it lets go of the leader's
+/// ranges.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_whose_read_failed_once_still_reaches_its_stop_point() {
+    let objects = search_store::test_objects("server-follow-stop-read");
+    let world = Arc::new(World::default());
+    let ((n, store), _) = following(&objects, &world, false, 3).await;
+    // Every WAL object there is now was read by the follower already.
+    let read_before: std::collections::HashSet<String> = objects.list(&search_store::keys::wal_prefix("n1")).await.unwrap().into_iter().map(|(k, _)| k).collect();
+    for i in 3..6 {
+        index(&n, &format!("d{i}"), json!({ "n": i })).await;
+    }
+    let acknowledged = docs(&n, "lead", "logs").await;
+    assert_eq!(acknowledged.len(), 6);
+    ok(&n, "lead", "DELETE", "/logs", Value::Null).await;
+    // One read of the objects the follower hasn't read yet fails (a damaged answer).
+    let mut saved = Vec::new();
+    for (k, _) in objects.list(&search_store::keys::wal_prefix("n1")).await.unwrap() {
+        if search_store::keys::parse_wal_key(&k).is_some() && !read_before.contains(&k) {
+            let good = objects.get(&k).await.unwrap().unwrap();
+            objects.put(&k, bytes::Bytes::from_static(b"this read fails")).await.unwrap();
+            saved.push((k, good));
+        }
+    }
+    assert!(!saved.is_empty());
+    let l = n.get_loaded("foll").unwrap();
+    assert!(l.data.as_ref().unwrap().follow_settle(&l.cluster, None).await.is_err(), "the read failed");
+    let fs = ShardId::new(follower_uuid(&n).await, 0);
+    let pending = store.read_manifest("foll", &fs).await.unwrap().unwrap();
+    assert_eq!(pending.follow.as_ref().map(|f| f.state), Some(FollowState::Stopping), "the stop point is written and still names the ranges");
+    assert!(!pending.wal.is_empty());
+    // A look while the store still fails changes nothing; once it is healthy, the stop ends.
+    assert!(l.data.as_ref().unwrap().follow_settle(&l.cluster, None).await.is_err());
+    assert_eq!(store.read_manifest("foll", &fs).await.unwrap().unwrap().follow.map(|f| f.state), Some(FollowState::Stopping));
+    for (k, good) in saved {
+        objects.put(&k, good).await.unwrap();
+    }
+    settle(&n).await;
+    let m = store.read_manifest("foll", &fs).await.unwrap().unwrap();
+    assert!(m.wal.is_empty() && m.follow.as_ref().unwrap().state == FollowState::Stopped, "{m:?}");
+    assert_eq!(docs(&n, "foll", "logs-copy").await, acknowledged, "every acknowledged document, applied before the ranges were let go");
+    n.shutdown(Duration::from_secs(30)).await.unwrap();
+}
+
+/// A stop that arrives in the look right after a rebase (here: the leader's answer turns into
+/// a denial between the rebase and the tail). The follower keeps what it served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_right_after_a_rebase_keeps_what_the_follower_served() {
+    let objects = search_store::test_objects("server-follow-stop-rebase");
+    let world = Arc::new(World::default());
+    let ((n1, _store1), (n2, store2)) = following(&objects, &world, true, 4).await;
+    let served = docs(&n2, "foll", "logs-copy").await;
+    // The leader's owner is gone without a flush; n2 takes it over (a new tenure: a new commit
+    // point, the old range frozen), with exactly the documents it had.
+    assert!(n1.force_unload("lead").await);
+    assert_eq!(docs(&n2, "lead", "logs").await, served);
+    // The next look is granted (it rebases); the one after it is denied.
+    *world.checks_left.lock().unwrap() = Some(1);
+    settle(&n2).await;
+    let info = ok(&n2, "foll", "GET", "/logs-copy/_ccr/info", Value::Null).await;
+    assert_eq!(info["follower_indices"][0]["status"], "paused", "{info}");
+    let m = store2.read_manifest("foll", &ShardId::new(follower_uuid(&n2).await, 0)).await.unwrap().unwrap();
+    assert!(m.wal.is_empty() && m.follow.as_ref().unwrap().state == FollowState::Stopped, "{m:?}");
+    assert_eq!(docs(&n2, "foll", "logs-copy").await, served, "a paused follower serves what it served before the pause");
+    // And from its own segments alone.
+    assert!(n2.unload("foll").await);
+    assert_eq!(docs(&n2, "foll", "logs-copy").await, served);
+    n1.shutdown(Duration::from_secs(30)).await.unwrap();
+    n2.shutdown(Duration::from_secs(30)).await.unwrap();
+}
+
+/// One more operation of the leader's tenure `tenure`, shipped by `store` (a deposed owner's
+/// node) to object storage: `id` at `seq_no`.
+async fn ship_as(store: &Store, leader_shard: &ShardId, tenure: u64, id: &str, seq_no: i64) {
+    use search_es::engine::LoggedOp;
+    let w = store.wal().shard_at("lead", leader_shard, tenure).unwrap();
+    let op = search_server::persist::record::encode(&LoggedOp::Index { id, routing: None, source: br#"{"n":666}"#, seq_no, primary_term: 1, version: 1 });
+    let lsn = w.append(seq_no, &op).unwrap();
+    store.wal().durable_remote(lsn).await.unwrap();
+}
+
+/// The leader's open range and its tenure, from its newest commit point.
+async fn leader_tenure(store: &Store, leader_shard: &ShardId) -> u64 {
+    let m = store.read_manifest("lead", leader_shard).await.unwrap().unwrap();
+    m.wal.iter().find(|w| w.to.is_none()).and_then(|w| w.epoch).expect("the leader's open range, with its epoch")
+}
+
+/// The leader moves to another node; its deposed owner ships one more operation after the new
+/// owner froze the old range; then the leader index is deleted. The follower's drain doesn't
+/// apply the deposed owner's operation: the leader never had it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drain_never_applies_a_deposed_owners_late_operation() {
+    let objects = search_store::test_objects("server-follow-drain-deposed");
+    let world = Arc::new(World::default());
+    let ((n1, store1), (n2, _store2)) = following(&objects, &world, true, 3).await;
+    let leader_shard = ShardId::new(leader_uuid(&n1).await, 0);
+    let tenure = leader_tenure(&store1, &leader_shard).await;
+    // n1 is deposed without knowing (its cluster instance is dropped; its store goes on), and
+    // n2 takes the leader over: tenure 2 replays, says what it adopted and freezes tenure 1's
+    // range.
+    assert!(n1.force_unload("lead").await);
+    let leader_docs = docs(&n2, "lead", "logs").await;
+    assert_eq!(leader_docs.len(), 3);
+    assert!(leader_tenure(&store1, &leader_shard).await > tenure);
+    // After the freeze, so outside the leader's history for good.
+    ship_as(&store1, &leader_shard, tenure, "ghost", 3).await;
+    assert!(!docs(&n2, "lead", "logs").await.contains_key("ghost"));
+    ok(&n2, "lead", "DELETE", "/logs", Value::Null).await;
+    // The follower looks: its leader index is gone, and the range it was reading belongs to
+    // a tenure that isn't the leader's last.
+    settle(&n2).await;
+    assert_eq!(docs(&n2, "foll", "logs-copy").await, leader_docs, "nothing of a deposed owner that its leader never kept");
+    n1.shutdown(Duration::from_secs(30)).await.unwrap();
+    n2.shutdown(Duration::from_secs(30)).await.unwrap();
+}
+
+/// The leader's ownership moves while the follower looks at it (after the look's first
+/// listings, before its reads), and the deposed owner ships one more operation: the look
+/// doesn't stand, and nothing it read is applied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_takeover_during_a_look_applies_nothing_of_it() {
+    let objects = search_store::test_objects("server-follow-look-takeover");
+    let world = Arc::new(World::default());
+    let ((n, store), _) = following(&objects, &world, false, 3).await;
+    let before = docs(&n, "foll", "logs-copy").await;
+    let leader_shard = ShardId::new(leader_uuid(&n).await, 0);
+    let tenure = leader_tenure(&store, &leader_shard).await;
+    // The tenure's adoption record is gone, so the next look asks the leader's owner for it:
+    // that is when another node claims the leader, and the old owner's node ships once more.
+    objects.delete(&search_store::keys::adopted_key("lead", tenure)).await.unwrap();
+    let other = Store::open(objects.clone(), cache_dir("claimer"), search_store::StoreConfig { node: "n9".into(), ..Default::default() }).await.unwrap();
+    let (claimer, shipper, shard) = (other.clone(), store.clone(), leader_shard.clone());
+    *world.on_poke.lock().unwrap() = Some(Box::new(move || {
+        Box::pin(async move {
+            assert!(claimer.claim_next("lead").await.unwrap() > tenure);
+            ship_as(&shipper, &shard, tenure, "ghost", 3).await;
+        })
+    }));
+    let l = n.get_loaded("foll").unwrap();
+    let _ = l.data.as_ref().unwrap().follow_settle(&l.cluster, None).await;
+    assert!(world.on_poke.lock().unwrap().is_none(), "the look asked the leader's owner");
+    assert_eq!(docs(&n, "foll", "logs-copy").await, before, "an operation read under a marker that moved is never applied");
+    other.close().await.unwrap();
+    // (The leader on this node was deposed by the claim: its unload is refused its writes.)
+    let _ = n.shutdown(Duration::from_secs(30)).await;
+}
+
+/// A crash after the stop point is durable and before the flush: the next load replays exactly
+/// the closed ranges (the leader's records, under the leader's index uuid), finishes the stop,
+/// and applies nothing the leader wrote after the stop point.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_load_finishes_a_stop_at_exactly_its_stop_point() {
+    let objects = search_store::test_objects("server-follow-stop-load");
+    let world = Arc::new(World::default());
+    let ((n, store), _) = following(&objects, &world, false, 3).await;
+    for i in 3..6 {
+        index(&n, &format!("d{i}"), json!({ "n": i })).await;
+    }
+    settle(&n).await;
+    let served = docs(&n, "foll", "logs-copy").await;
+    assert_eq!(served.len(), 6);
+    let fs = ShardId::new(follower_uuid(&n).await, 0);
+    // The follower's commit point while it follows (the cursor is in it: checkpoints are
+    // written at once here).
+    let following = store.read_manifest("foll", &fs).await.unwrap().unwrap();
+    let f = following.follow.clone().unwrap();
+    assert_eq!(f.state, FollowState::Following);
+    ok(&n, "foll", "POST", "/logs-copy/_ccr/pause_follow", Value::Null).await;
+    // The leader goes on after the pause.
+    index(&n, "d6", json!({ "n": 6 })).await;
+    // As if the node had crashed after the stop point and before the flush: the newest commit
+    // point is the stop point (the ranges closed at the cursor), nothing flushed.
+    let mut stop = following.clone();
+    let closed = search_store::close_at_cursor(&following.wal, &search_store::TailProgress { cursor: f.cursor.clone() });
+    let sf = stop.follow.as_mut().unwrap();
+    sf.state = FollowState::Stopping;
+    sf.cursor = closed.iter().map(|s| s.to).collect();
+    stop.wal = closed;
+    store.write_follow_manifest("foll", &fs, &stop).await.unwrap();
+    assert!(n.force_unload("foll").await);
+    assert_eq!(docs(&n, "foll", "logs-copy").await, served, "exactly the stop point");
+    let m = store.read_manifest("foll", &fs).await.unwrap().unwrap();
+    assert!(m.wal.is_empty() && m.follow.as_ref().unwrap().state == FollowState::Stopped, "{m:?}");
+    n.shutdown(Duration::from_secs(30)).await.unwrap();
+}
+
+/// An operation that reaches the follower before the mapping it was written with (here: its
+/// field isn't in a `strict` mapping yet) is held with everything after it, never dropped or
+/// applied in part, and applied once the leader's mapping arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_operation_ahead_of_its_mapping_is_held_until_the_mapping_arrives() {
+    let objects = search_store::test_objects("server-follow-held");
+    let world = Arc::new(World::default());
+    let leases = MemoryLeases::new();
+    let (n, store) = node(&objects, "n1", &world, &leases).await;
+    ok(&n, "lead", "PUT", "/logs", json!({ "settings": { "number_of_shards": 1, "number_of_replicas": 0 }, "mappings": { "dynamic": "strict", "properties": { "n": { "type": "integer" } } } })).await;
+    index(&n, "d0", json!({ "n": 0 })).await;
+    link(&world, &n, &n).await;
+    ok(&n, "foll", "PUT", "/logs-copy/_ccr/follow?wait_for_active_shards=1", json!({ "remote_cluster": "leader", "leader_index": "logs" })).await;
+    // Two operations in the leader's log: the first uses a field the follower's mapping doesn't
+    // have yet (as when its WAL object is read before the state that maps it), the second one
+    // it has.
+    let leader_shard = ShardId::new(leader_uuid(&n).await, 0);
+    let tenure = leader_tenure(&store, &leader_shard).await;
+    {
+        use search_es::engine::LoggedOp;
+        let w = store.wal().shard_at("lead", &leader_shard, tenure).unwrap();
+        let ahead = search_server::persist::record::encode(&LoggedOp::Index { id: "ahead", routing: None, source: br#"{"n":1,"tag":"new"}"#, seq_no: 1, primary_term: 1, version: 1 });
+        w.append(1, &ahead).unwrap();
+        store.wal().sync_remote().await.unwrap();
+        let after = search_server::persist::record::encode(&LoggedOp::Index { id: "after", routing: None, source: br#"{"n":2}"#, seq_no: 2, primary_term: 1, version: 1 });
+        let lsn = w.append(2, &after).unwrap();
+        store.wal().durable_remote(lsn).await.unwrap();
+    }
+    settle(&n).await;
+    let held: Vec<String> = docs(&n, "foll", "logs-copy").await.into_keys().collect();
+    assert_eq!(held, ["d0"], "the operation is held, and so is the one after it");
+    // The leader's mapping arrives: both are applied, whole.
+    ok(&n, "lead", "PUT", "/logs/_mapping", json!({ "properties": { "tag": { "type": "keyword" } } })).await;
+    settle(&n).await;
+    let got = docs(&n, "foll", "logs-copy").await;
+    assert_eq!(got.keys().map(String::as_str).collect::<Vec<_>>(), ["after", "ahead", "d0"]);
+    assert_eq!(got["ahead"], (1, 1, r#"{"n":1,"tag":"new"}"#.to_string()));
+    let v = ok(&n, "foll", "POST", "/logs-copy/_search", json!({ "query": { "term": { "tag": "new" } } })).await;
+    assert_eq!(v["hits"]["total"]["value"], 1, "indexed with the field: {v}");
+    n.shutdown(Duration::from_secs(30)).await.unwrap();
+}
+
+/// A rebase whose commit point is written and can't be opened (a segment of the leader's that
+/// can't be fetched) writes it once: later looks open the same one, `held_at` included, so a
+/// follower that is stuck lets go of its leader's WAL like any that makes no progress.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rebase_that_cant_open_writes_its_commit_point_once() {
+    let objects = search_store::test_objects("server-follow-stuck-rebase");
+    let world = Arc::new(World::default());
+    let ((n1, _store1), (n2, store2)) = following(&objects, &world, true, 3).await;
+    let fs = ShardId::new(follower_uuid(&n2).await, 0);
+    // The leader commits (a new commit point with a segment the follower's node doesn't have),
+    // and the segment can't be fetched.
+    index(&n1, "d3", json!({ "n": 3 })).await;
+    ok(&n1, "lead", "POST", "/logs/_flush", Value::Null).await;
+    let leader = docs(&n1, "lead", "logs").await;
+    let mut hidden = Vec::new();
+    for (k, _) in objects.list(search_store::keys::SEG_PREFIX).await.unwrap() {
+        let data = objects.get(&k).await.unwrap().unwrap();
+        objects.delete(&k).await.unwrap();
+        hidden.push((k, data));
+    }
+    assert!(!hidden.is_empty());
+    let l = n2.get_loaded("foll").unwrap();
+    let data = l.data.as_ref().unwrap();
+    assert!(data.follow_settle(&l.cluster, None).await.is_err(), "the new base can't be opened");
+    let first = store2.read_manifest("foll", &fs).await.unwrap().unwrap();
+    let before = docs(&n2, "foll", "logs-copy").await;
+    assert_eq!(before.len(), 3, "the follower serves what it served");
+    for _ in 0..3 {
+        assert!(data.follow_settle(&l.cluster, None).await.is_err());
+    }
+    let again = store2.read_manifest("foll", &fs).await.unwrap().unwrap();
+    assert_eq!((again.generation, again.follow.as_ref().map(|f| f.held_at)), (first.generation, first.follow.as_ref().map(|f| f.held_at)), "nothing written again, and no newer hold");
+    // The segment is back: the same commit point opens, and the follower has its leader's
+    // documents.
+    for (k, data) in hidden {
+        objects.put(&k, data).await.unwrap();
+    }
+    settle(&n2).await;
+    assert_eq!(docs(&n2, "foll", "logs-copy").await, leader);
+    n1.shutdown(Duration::from_secs(30)).await.unwrap();
+    n2.shutdown(Duration::from_secs(30)).await.unwrap();
 }
