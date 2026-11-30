@@ -157,6 +157,15 @@ pub struct SearchCluster {
     /// ([`Store::set_project`]); `None` while it has none, or until the homes pass records it.
     #[serde(skip)]
     pub project_id: Option<String>,
+    /// Its point-in-time window in seconds, how far back it can be branched or reset (`None`:
+    /// the node's default, `--search-history`; at most `--search-history-max`).
+    pub history_s: Option<i64>,
+    /// When it is deleted on its own (Unix seconds): the copy a reset to a moment keeps of what
+    /// it replaced, for undoing it. `None`: never.
+    pub expires_at: Option<i64>,
+    /// What its history and backups keep beyond `stored_bytes` (`search_store::Store::kept_bytes`),
+    /// as metering last saw it; billed as storage with it.
+    pub kept_bytes: i64,
 }
 
 impl SearchCluster {
@@ -452,10 +461,10 @@ CREATE INDEX IF NOT EXISTS search_suggestions_due ON search_suggestions (due_at)
 "#;
 
 const COLS: &str = "id, name, region, flavor, password, idle_timeout_s, max_in_flight, max_body_mb, destructive_requires_name, \
-                    parent_id, parent_at, created_at, password_rotated_at, indices, docs, stored_bytes, owner, ip_allowlist, cors, browser_per_minute, inherit_pending, reindex_whitelist, made_by, protected, project_id, parent_now";
+                    parent_id, parent_at, created_at, password_rotated_at, indices, docs, stored_bytes, owner, ip_allowlist, cors, browser_per_minute, inherit_pending, reindex_whitelist, made_by, protected, project_id, parent_now, history_s, expires_at";
 /// What lookups read: [`COLS`] and where the cluster is loaded.
 const READ_COLS: &str = "id, name, region, flavor, password, idle_timeout_s, max_in_flight, max_body_mb, destructive_requires_name, \
-                         parent_id, parent_at, created_at, password_rotated_at, indices, docs, stored_bytes, owner, loaded_on, own_bytes, wake_at, restored_at, ip_allowlist, cors, browser_per_minute, inherit_pending, reindex_whitelist, made_by, protected, project_id, parent_now";
+                         parent_id, parent_at, created_at, password_rotated_at, indices, docs, stored_bytes, owner, loaded_on, own_bytes, wake_at, restored_at, ip_allowlist, cors, browser_per_minute, inherit_pending, reindex_whitelist, made_by, protected, project_id, parent_now, history_s, expires_at, kept_bytes";
 /// What deleted clusters' reads add to [`READ_COLS`].
 const DELETED_COLS: &str = "deleted_name, deleted_at, purge_at, stored_as, name";
 
@@ -496,16 +505,19 @@ fn row(r: &Row) -> code_sql::Result<SearchCluster> {
         protected: r.get(27)?,
         project_id: r.get(28)?,
         parent_now: r.get(29)?,
+        history_s: r.get(30)?,
+        expires_at: r.get(31)?,
+        kept_bytes: r.get(32)?,
     })
 }
 
 fn deleted_row(r: &Row) -> code_sql::Result<DeletedCluster> {
     let mut c = row(r)?;
-    // [`DELETED_COLS`] follow [`READ_COLS`]' 30 (0-29).
-    c.name = r.get(30)?;
+    // [`DELETED_COLS`] follow [`READ_COLS`]' 33 (0-32).
+    c.name = r.get(33)?;
     c.loaded_on = None;
     c.wake_at = None;
-    Ok(DeletedCluster { cluster: c, deleted_at: r.get(31)?, purge_at: r.get(32)?, stored_as: r.get(33)?, reserved: r.get(34)? })
+    Ok(DeletedCluster { cluster: c, deleted_at: r.get(34)?, purge_at: r.get(35)?, stored_as: r.get(36)?, reserved: r.get(37)? })
 }
 
 /// What the catalog keeps of an index's query suggestions (`crate::suggestions`): its settings
@@ -653,6 +665,12 @@ impl Store {
         db.add_column("search_clusters", "project_id", "TEXT")?;
         // Branches made before it aren't known to be copies made without `at` (`parent_now`).
         db.add_column("search_clusters", "parent_now", "INTEGER NOT NULL DEFAULT 0")?;
+        // Clusters from before per-cluster windows keep the node's (`history_s` NULL); nothing
+        // expired on its own; nothing kept beyond the latest commit points was counted.
+        db.add_column("search_clusters", "history_s", "INTEGER")?;
+        db.add_column("search_clusters", "expires_at", "INTEGER")?;
+        db.add_column("search_clusters", "kept_bytes", "INTEGER NOT NULL DEFAULT 0")?;
+        db.ensure_schema("CREATE INDEX IF NOT EXISTS search_clusters_expires ON search_clusters (expires_at) WHERE expires_at IS NOT NULL")?;
         // Hand-overs to a workspace project decided (a home set) and not done yet
         // ([`Store::owe_handover`]).
         db.ensure_schema("CREATE TABLE IF NOT EXISTS search_handovers (cluster_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, at INTEGER NOT NULL)")?;
@@ -815,7 +833,7 @@ impl Store {
                 return Ok(Inserted::Over(over));
             }
             x.execute(
-                &format!("INSERT INTO search_clusters ({COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)"),
+                &format!("INSERT INTO search_clusters ({COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)"),
                 params![
                     c.id,
                     c.name,
@@ -842,7 +860,9 @@ impl Store {
                     c.made_by,
                     c.protected,
                     c.project_id,
-                    c.parent_now
+                    c.parent_now,
+                    c.history_s,
+                    c.expires_at
                 ],
             )
             .map(|_| Inserted::Yes)
@@ -872,7 +892,7 @@ impl Store {
             }
             x.execute(
                 "UPDATE search_clusters SET flavor = ?2, password = ?3, idle_timeout_s = ?4, max_in_flight = ?5, max_body_mb = ?6,
-                 destructive_requires_name = ?7, password_rotated_at = ?8, ip_allowlist = ?9, cors = ?10, browser_per_minute = ?11, reindex_whitelist = ?12, protected = ?13 WHERE id = ?1",
+                 destructive_requires_name = ?7, password_rotated_at = ?8, ip_allowlist = ?9, cors = ?10, browser_per_minute = ?11, reindex_whitelist = ?12, protected = ?13, history_s = ?14, expires_at = ?15 WHERE id = ?1",
                 params![
                     c.id,
                     c.flavor,
@@ -886,7 +906,9 @@ impl Store {
                     cors_json(&c.cors),
                     c.browser_per_minute,
                     whitelist_json(&c.reindex_whitelist),
-                    c.protected
+                    c.protected,
+                    c.history_s,
+                    c.expires_at
                 ],
             )?;
             Ok::<_, code_sql::Error>(Ok(()))
@@ -1027,6 +1049,20 @@ impl Store {
     /// of a fleet polls, so it stays cheap however large the catalog grows.
     pub async fn always_on(&self) -> anyhow::Result<Vec<SearchCluster>> {
         self.many("AND idle_timeout_s = 0", None).await
+    }
+
+    /// Live clusters whose `expires_at` passed by `now` (Unix seconds): reset undo copies.
+    pub async fn expired(&self, now: i64) -> anyhow::Result<Vec<SearchCluster>> {
+        let sql = format!("SELECT {READ_COLS} FROM search_clusters WHERE {LIVE} AND expires_at IS NOT NULL AND expires_at <= ?1 ORDER BY expires_at LIMIT 100");
+        let mut v = self.db.read(|x| x.query(&sql, params![now], row))?;
+        self.reveal(v.iter_mut())?;
+        Ok(v)
+    }
+
+    /// Every live cluster's name and own window (`history_s`; `None`: the node's): what garbage
+    /// collection keeps of each one's history.
+    pub async fn history_windows(&self) -> anyhow::Result<Vec<(String, Option<i64>)>> {
+        Ok(self.db.read(|x| x.query(&format!("SELECT name, history_s FROM search_clusters WHERE {LIVE}"), params![], |r| Ok((r.get(0)?, r.get(1)?))))?)
     }
 
     /// Clusters branched from `id`.
@@ -1701,12 +1737,24 @@ impl Store {
     /// storage integral (one row per change: the update locks the cluster's row first, so nodes
     /// metering it at once during a handoff take turns).
     pub async fn set_stats(&self, id: &str, at: i64, indices: i64, docs: i64, stored_bytes: i64) -> anyhow::Result<()> {
+        self.set_stats_kept(id, at, indices, docs, stored_bytes, None).await
+    }
+
+    /// [`Store::set_stats`], with what the cluster's history and backups keep beyond its latest
+    /// commit points (`kept`; `None`: as last seen): the storage log holds both together, what is
+    /// billed.
+    pub async fn set_stats_kept(&self, id: &str, at: i64, indices: i64, docs: i64, stored_bytes: i64, kept: Option<i64>) -> anyhow::Result<()> {
         self.db.write(|x| {
-            x.execute("UPDATE search_clusters SET indices = ?2, docs = ?3, stored_bytes = ?4 WHERE id = ?1", params![id, indices, docs, stored_bytes])?;
+            x.execute(
+                "UPDATE search_clusters SET indices = ?2, docs = ?3, stored_bytes = ?4, kept_bytes = COALESCE(?5, kept_bytes) WHERE id = ?1",
+                params![id, indices, docs, stored_bytes, kept],
+            )?;
+            let kept: i64 = x.query_row("SELECT kept_bytes FROM search_clusters WHERE id = ?1", params![id], |r| r.get(0)).optional()?.unwrap_or(0);
+            let billed = stored_bytes.saturating_add(kept);
             let last: Option<i64> =
                 x.query_row("SELECT bytes FROM search_storage WHERE cluster_id = ?1 ORDER BY at DESC, rowid DESC LIMIT 1", params![id], |r| r.get(0)).optional()?;
-            if last != Some(stored_bytes) {
-                x.execute("INSERT INTO search_storage (cluster_id, at, bytes) VALUES (?1, ?2, ?3)", params![id, at, stored_bytes])?;
+            if last != Some(billed) {
+                x.execute("INSERT INTO search_storage (cluster_id, at, bytes) VALUES (?1, ?2, ?3)", params![id, at, billed])?;
             }
             Ok::<_, code_sql::Error>(())
         })?;
@@ -1998,6 +2046,9 @@ pub(crate) mod tests {
             protected: false,
             project_id: None,
             parent_now: false,
+            history_s: None,
+            expires_at: None,
+            kept_bytes: 0,
         }
     }
 

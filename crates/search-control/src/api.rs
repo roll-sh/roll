@@ -313,6 +313,8 @@ async fn info(State(c): State<AppState>, caller: Caller) -> Json<Value> {
         "tls": c.cfg.tls,
         "domain": c.cfg.domain,
         "history_retention_s": c.cfg.history_retention.as_secs(),
+        "history_max_s": c.history_max_s(),
+        "backup_days": if c.cfg.default_repository.is_some() { c.cfg.default_backup_days } else { 0 },
         "deleted_retention_s": c.cfg.deleted_retention.as_secs(),
         "defaults": c.cfg.defaults,
         "pricing": c.cfg.pricing,
@@ -349,6 +351,8 @@ struct ClusterView {
     /// Name of the parent (`parent_id` stays when the parent is deleted; this doesn't).
     parent_name: Option<String>,
     branches: Vec<BranchRef>,
+    /// Its point-in-time window in effect, seconds (`history_s`, else the node's default).
+    history_window_s: i64,
     /// Only when created or rotated.
     #[serde(skip_serializing_if = "Option::is_none")]
     password: Option<String>,
@@ -395,6 +399,7 @@ async fn view(c: &Control, caller: &Caller, mut d: SearchCluster, with_password:
         status,
         parent_name,
         branches,
+        history_window_s: c.window_s(&d),
         password: with_password.then(|| d.password.clone()),
         cluster: d,
     })
@@ -551,29 +556,81 @@ async fn branch(State(c): State<AppState>, caller: Caller, Path(id): Path<String
     Ok(Json(view(&c, &caller, d, true).await?).into_response())
 }
 
-/// `POST …/reset`'s body: the copy (or other branch) the branch is reset to, by id or name.
+/// `POST …/reset`'s body: what the cluster is reset to, one of a copy of it (or another
+/// branch), by id or name, and a moment (Unix seconds) inside its window.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ResetReq {
-    from: String,
+    from: Option<String>,
+    at: Option<i64>,
 }
 
-/// Resets a branch in place to a copy of it ([`Control::reset`]).
-async fn reset(State(c): State<AppState>, caller: Caller, Path(id): Path<String>, body: bytes::Bytes) -> Result<Response, ControlError> {
+/// Resets a cluster in place to a copy of it ([`Control::reset`]) or to a moment
+/// ([`Control::reset_at`]), and says so in roll's audit log.
+async fn reset(State(c): State<AppState>, caller: Caller, Path(id): Path<String>, ext: Extensions, body: bytes::Bytes) -> Result<Response, ControlError> {
     let r: ResetReq = serde_json::from_slice(&body).map_err(|e| ControlError::Invalid(format!("invalid request: {e}")))?;
     let b = c.get(&id).await?;
-    // The copy is one the caller may write, as branching it needs (the branch's check is the
-    // gate's); one it can't see is a 404.
-    let from = match c.get(&r.from).await {
-        Ok(f) if caller.may(&f, roll_auth::scope::Action::Write).await => f,
-        Ok(f) if caller.sees(&f).await => return Err(ControlError::Forbidden(format!("resetting from {} needs write on it", f.name))),
-        Ok(_) | Err(ControlError::NotFound(_)) => return Err(ControlError::NotFound(format!("no search cluster {}", r.from))),
-        Err(e) => return Err(e),
+    let audit = roll_auth::Audit::on(&ext);
+    let event = |detail: Value| roll_auth::ProductEvent::new("search", "cluster.reset").resource(&b.id).detail(detail);
+    let outcome = |e: &ControlError, ev: roll_auth::ProductEvent| match e {
+        ControlError::Invalid(_) | ControlError::NotFound(_) | ControlError::Forbidden(_) | ControlError::Conflict(_) => ev.refused(),
+        _ => ev.failed(),
     };
-    // On the branch's owner already: `per_cluster` sends every per-cluster route there.
-    let d = c.reset(&b, &from).await?;
+    // On the cluster's owner already: `per_cluster` sends every per-cluster route there.
+    let (d, undo) = match (r.from, r.at) {
+        (Some(from), None) => {
+            // The copy is one the caller may write, as branching it needs (the cluster's check
+            // is the gate's); one it can't see is a 404.
+            let from = match c.get(&from).await {
+                Ok(f) if caller.may(&f, roll_auth::scope::Action::Write).await => f,
+                Ok(f) if caller.sees(&f).await => return Err(ControlError::Forbidden(format!("resetting from {} needs write on it", f.name))),
+                Ok(_) | Err(ControlError::NotFound(_)) => return Err(ControlError::NotFound(format!("no search cluster {from}"))),
+                Err(e) => return Err(e),
+            };
+            let ev = event(json!({ "from": from.id, "from_name": from.name }));
+            match c.reset(&b, &from).await {
+                Ok(d) => {
+                    audit.record(ev);
+                    (d, None)
+                }
+                Err(e) => {
+                    audit.record(outcome(&e, ev));
+                    return Err(e);
+                }
+            }
+        }
+        (None, Some(at)) => {
+            let ev = event(json!({ "at": at }));
+            match c.reset_at(&b, at, caller.user(), caller.caps(&c)).await {
+                Ok((d, undo)) => {
+                    audit.record(roll_auth::ProductEvent { detail: Some(json!({ "at": at, "undo": undo.id, "undo_name": undo.name })), ..ev });
+                    // A person's undo copy goes where any branch of theirs goes; one the hook
+                    // can't place is deleted again, and the reset stands without it.
+                    let undo = match caller.is_all() {
+                        true => Some(undo),
+                        false => match c.branched(&b, &undo).await {
+                            Ok(()) => Some(undo),
+                            Err(e) => {
+                                tracing::warn!(cluster = b.name, error = %e, "a reset's undo copy couldn't be put in its cluster's project");
+                                None
+                            }
+                        },
+                    };
+                    (d, undo)
+                }
+                Err(e) => {
+                    audit.record(outcome(&e, ev));
+                    return Err(e);
+                }
+            }
+        }
+        _ => return Err(ControlError::Invalid("give one of from (a copy of the cluster) and at (Unix seconds inside its history window)".into())),
+    };
     let mut v = serde_json::to_value(view(&c, &caller, d, false).await?).map_err(|e| ControlError::Internal(e.into()))?;
     v["reset"] = json!("applied");
+    if let Some(u) = undo {
+        v["undo"] = json!({ "id": u.id, "name": u.name, "expires_at": u.expires_at });
+    }
     Ok(Json(v).into_response())
 }
 

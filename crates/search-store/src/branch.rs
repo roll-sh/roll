@@ -146,7 +146,7 @@ impl Store {
         }
         let all: Vec<ShardManifest> = history.into_iter().map(|(m, _)| m).collect();
         // Its WAL is kept for point-in-time use only while its successor is inside the window.
-        let window = self.config().manifest_retain_ms;
+        let window = self.history_window(parent);
         if let Some(next) = all.get(i + 1)
             && next.written_ms.saturating_add(window) <= now_ms()
         {

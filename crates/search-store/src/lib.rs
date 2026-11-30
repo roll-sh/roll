@@ -193,7 +193,8 @@ pub struct StoreConfig {
     /// Shard manifest generations kept per shard (at least 1)…
     pub manifest_retain: usize,
     /// …plus every generation (of manifests and cluster states) that was current at some
-    /// moment in the last this-many ms: the point-in-time branching window. 0: none.
+    /// moment in the last this-many ms: the point-in-time branching window. 0: none. A cluster
+    /// may have a window of its own ([`Store::set_history_window`]).
     pub manifest_retain_ms: u64,
     /// Cluster state generations kept per cluster (at least 1).
     pub state_retain: usize,
@@ -329,6 +330,10 @@ struct Inner {
     states: Mutex<HashMap<String, StateTrack>>,
     epochs: Mutex<HashMap<String, u64>>,
     gc: Mutex<gc::Memo>,
+    /// Clusters' own point-in-time windows (ms), where they differ from `manifest_retain_ms`.
+    windows: Mutex<HashMap<String, u64>>,
+    /// What [`Store::kept_bytes`] read of immutable commit points: their segments and sizes.
+    kept_memo: Mutex<HashMap<String, Arc<[(SegmentId, u64)]>>>,
     counters: StoreCounters,
     _lock: std::fs::File,
 }
@@ -413,6 +418,8 @@ impl Store {
                 states: Mutex::new(HashMap::new()),
                 epochs: Mutex::new(HashMap::new()),
                 gc: Mutex::new(gc::Memo::default()),
+                windows: Mutex::new(HashMap::new()),
+                kept_memo: Mutex::new(HashMap::new()),
                 counters: StoreCounters::default(),
                 _lock: lock,
             }),
@@ -421,6 +428,23 @@ impl Store {
 
     pub fn wal(&self) -> &Wal {
         &self.inner.wal
+    }
+
+    /// `cluster`'s own point-in-time window (`None`: the node's, `manifest_retain_ms`): how long
+    /// its commit points and states stay after they were replaced, and so how far back it can be
+    /// branched or reset. Its owner sets it as it loads the cluster, and garbage collection's node
+    /// before a pass, so every node that writes or collects the cluster's history keeps the same.
+    pub fn set_history_window(&self, cluster: &str, ms: Option<u64>) {
+        let mut w = self.inner.windows.lock();
+        match ms {
+            Some(ms) if ms != self.inner.cfg.manifest_retain_ms => drop(w.insert(cluster.to_string(), ms)),
+            _ => drop(w.remove(cluster)),
+        }
+    }
+
+    /// `cluster`'s point-in-time window, ms ([`Store::set_history_window`]).
+    pub fn history_window(&self, cluster: &str) -> u64 {
+        self.inner.windows.lock().get(cluster).copied().unwrap_or(self.inner.cfg.manifest_retain_ms)
     }
 
     pub fn objects(&self) -> &Objects {
@@ -867,7 +891,7 @@ impl Store {
         // window may start from: the oldest one goes only once its successor is outside the
         // window too (a time inside the window may fall before that successor).
         let keep = self.inner.cfg.manifest_retain.max(1);
-        let window = self.inner.cfg.manifest_retain_ms;
+        let window = self.history_window(cluster);
         let mut gone = 0;
         while versions.len() - gone > keep {
             let oldest = versions[gone];
@@ -921,7 +945,7 @@ impl Store {
         match versions.last() {
             None => {}
             Some(top) if top.deleted => {}
-            Some(_) if self.inner.cfg.manifest_retain_ms > 0 => {
+            Some(_) if self.history_window(cluster) > 0 => {
                 t.deleted = false;
                 self.put_manifest(&mut t, cluster, shard, ShardManifest::default(), Put::Tombstone).await?;
             }
@@ -1142,7 +1166,7 @@ impl Store {
         // Retention as for manifests: the newest N, plus the state current at any moment of the
         // point-in-time window (an old state goes once its successor is outside the window).
         let keep = self.inner.cfg.state_retain.max(1);
-        let window = self.inner.cfg.manifest_retain_ms;
+        let window = self.history_window(cluster);
         let mut gone = 0;
         while versions.len() - gone > keep {
             let oldest = versions[gone];
@@ -1226,6 +1250,68 @@ impl Store {
         }
         u.state_generation = self.list_versions(&keys::state_prefix(cluster), ".json.zst").await?.last().map(|v| v.generation);
         Ok(u)
+    }
+
+    /// What `cluster` keeps beyond its latest commit points, in segment bytes: the segments its
+    /// retained history (commit points inside its point-in-time window, a deleted index's until
+    /// garbage collection removes them) and its pins (snapshots in roll's own repositories) name
+    /// and its latest commit points don't. What its window and its backups cost to store; a
+    /// segment counts once however many of them name it. One listing of the cluster; each commit
+    /// point and pin is immutable, so it is read once ([`Inner::kept_memo`]).
+    pub async fn kept_bytes(&self, cluster: &str) -> anyhow::Result<u64> {
+        keys::validate_cluster(cluster)?;
+        let prefix = keys::cluster_prefix(cluster);
+        let mut tops: HashMap<(String, u32), (ShardVersion, String)> = HashMap::new();
+        let mut all: Vec<String> = Vec::new();
+        for (k, _) in self.inner.objects.list(&prefix).await? {
+            match keys::parse_cluster_key(&k) {
+                Some(keys::ClusterObject::Manifest { cluster: c, index_uuid, shard, version, deleted }) if c == cluster => {
+                    let v = ShardVersion { version, deleted };
+                    let top = tops.entry((index_uuid.to_string(), shard)).or_insert_with(|| (v, k.clone()));
+                    if v > top.0 {
+                        *top = (v, k.clone());
+                    }
+                    all.push(k);
+                }
+                Some(keys::ClusterObject::Pin { cluster: c, .. }) if c == cluster => all.push(k),
+                _ => {}
+            }
+        }
+        let latest: HashSet<&String> = tops.values().filter(|(v, _)| !v.deleted).map(|(_, k)| k).collect();
+        let missing: Vec<String> = {
+            let memo = self.inner.kept_memo.lock();
+            all.iter().filter(|k| !memo.contains_key(*k)).cloned().collect()
+        };
+        let fetched: Vec<anyhow::Result<(String, Option<Bytes>)>> = futures::stream::iter(missing.into_iter().map(|k| async move {
+            let raw = self.inner.objects.get(&k).await?;
+            anyhow::Ok((k, raw))
+        }))
+        .buffer_unordered(16)
+        .collect()
+        .await;
+        let mut memo = self.inner.kept_memo.lock();
+        // Bounded: clusters that left this node keep nothing here for long.
+        if memo.len() > 1 << 18 {
+            memo.clear();
+        }
+        for r in fetched {
+            // Gone since the listing (retention): it keeps nothing.
+            let (k, Some(raw)) = r? else { continue };
+            let m = ShardManifest::from_json(&raw).with_context(|| format!("{k} is damaged"))?;
+            memo.insert(k, m.segments.iter().map(|s| (s.id, s.bytes)).collect());
+        }
+        let listed: HashSet<&String> = all.iter().collect();
+        memo.retain(|k, _| !k.starts_with(&prefix) || listed.contains(k));
+        let live: HashSet<SegmentId> = latest.iter().filter_map(|k| memo.get(*k)).flat_map(|segs| segs.iter().map(|(id, _)| *id)).collect();
+        let mut kept: HashMap<SegmentId, u64> = HashMap::new();
+        for k in all.iter().filter(|k| !latest.contains(k)) {
+            for &(id, bytes) in memo.get(k).map(|s| &s[..]).unwrap_or_default() {
+                if !live.contains(&id) {
+                    kept.insert(id, bytes);
+                }
+            }
+        }
+        Ok(kept.values().sum())
     }
 
     /// Bytes segment downloads have read from object storage (cheap: one counter).

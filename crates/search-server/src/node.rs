@@ -1504,6 +1504,11 @@ impl Node {
         let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
         let received = data_store.as_ref().map_or(0, |ds| ds.received_bytes());
         let t = Instant::now();
+        // Before anything it writes: a reset carried out by this load, and every commit point
+        // after it, keep the cluster's own history.
+        if let Some(ds) = &data_store {
+            ds.set_history_window(&spec.name, spec.history.map(|d| d.as_millis() as u64));
+        }
         if let Some(ds) = &data_store
             && epoch > 0
         {
@@ -1818,6 +1823,9 @@ impl Node {
     /// catalog read may predate the change); unloaded clusters read the catalog when they wake.
     /// What the engine fixed at load (dialect, `destructive_requires_name`) needs a reload.
     pub fn update_spec(&self, spec: ClusterSpec) {
+        if let Some(ds) = self.stores.data() {
+            ds.set_history_window(&spec.name, spec.history.map(|d| d.as_millis() as u64));
+        }
         let loaded = {
             let map = self.clusters.read();
             match map.get(&spec.name) {
