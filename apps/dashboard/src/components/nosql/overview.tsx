@@ -132,7 +132,7 @@ function Endpoints({ db, info }: { db: NosqlDb; info: NosqlInfo }) {
         <div className="space-y-2 border-t border-line pt-4">
           <p className="text-[12px] text-subtle">Username</p>
           <div className="flex items-center gap-1 rounded-lg border border-line bg-bg px-2.5 py-2">
-            <code className="min-w-0 flex-1 truncate font-mono text-[11px]">{db.credentials.username}</code>
+            <code title={db.credentials.username} className="min-w-0 flex-1 truncate font-mono text-[11px]">{db.credentials.username}</code>
             <CopyButton id="user" text={db.credentials.username} copied={copied} onCopy={copy} />
           </div>
           <p className="text-[12px] text-subtle">Password</p>

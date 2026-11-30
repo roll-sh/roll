@@ -445,10 +445,10 @@ export function AttachedPolicies({ target, onChanged }: { target: PolicyTarget; 
               }
             >
               <p className="flex items-center gap-2 truncate text-[13px]">
-                <span className="truncate font-mono">{p.PolicyName}</span>
+                <span title={p.PolicyName} className="truncate font-mono">{p.PolicyName}</span>
                 {isAwsManaged(p.PolicyArn) && <Badge>AWS managed</Badge>}
               </p>
-              <p className="truncate font-mono text-[11px] text-subtle">{p.PolicyArn}</p>
+              <p title={p.PolicyArn} className="truncate font-mono text-[11px] text-subtle">{p.PolicyArn}</p>
             </Row>
           ))}
         </ul>
@@ -656,7 +656,7 @@ export function DetailHeader({
   return (
     <div className="flex items-start justify-between gap-3 border-b border-line px-5 py-4">
       <div className="min-w-0 space-y-0.5">
-        <h2 className="truncate font-mono text-[15px] font-medium">{name}</h2>
+        <h2 title={name} className="truncate font-mono text-[15px] font-medium">{name}</h2>
         <p className="truncate font-mono text-[11px] text-subtle" title={arn}>
           {arn}
         </p>

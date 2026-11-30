@@ -247,7 +247,7 @@ function Form({ env, path, taken, onWrite, onClose }: { env: Environment; path: 
             >
               <LinkKindTile kind={t.kind} />
               <span className="min-w-0 flex-1 leading-tight">
-                <span className="block truncate text-[12.5px] font-medium">{t.name}</span>
+                <span title={t.name} className="block truncate text-[12.5px] font-medium">{t.name}</span>
                 <span className="block truncate text-[10.5px] text-subtle">{kindOf(t.kind).label}</span>
               </span>
               {n > 0 && <span className="font-mono text-[10.5px] text-accent">{n}</span>}
@@ -426,7 +426,7 @@ function FieldRow({ f, p, set, taken }: { f: LinkField; p: Pick; set: (p: Partia
       <label className="flex w-40 min-w-0 items-center gap-2 text-[12px]">
         <input type="checkbox" checked={p.on} onChange={(e) => set({ on: e.target.checked })} className="accent-[var(--accent)]" />
         <span className="min-w-0 leading-tight">
-          <span className="block truncate">{f.label}</span>
+          <span title={f.label} className="block truncate">{f.label}</span>
           <span className="block truncate font-mono text-[10.5px] text-subtle">
             {f.field}
             {f.secret && " · secret"}
@@ -464,7 +464,7 @@ function CredentialGroup({ name, fields, pick, set, taken }: { name: string; fie
             <div key={f.field} className="flex items-center gap-2">
               <label className="flex w-40 min-w-0 items-center gap-2 text-[12px]">
                 <input type="checkbox" checked={p.on} onChange={(e) => set(f, { on: e.target.checked, mode })} className="accent-[var(--accent)]" />
-                <span className="min-w-0 truncate">{f.label}</span>
+                <span title={f.label} className="min-w-0 truncate">{f.label}</span>
               </label>
               <KeyInput p={p} set={(x) => set(f, { ...x, mode })} taken={taken} />
             </div>

@@ -42,7 +42,7 @@ export function QueuesTab() {
           <StateDot state={q.paused ? "paused" : (s?.active ?? 0) > 0 ? "live" : (s?.ready ?? 0) > 0 ? "pending" : "delivered"} title={q.paused ? "paused" : "running"} />
           <div className="min-w-0 flex-1">
             <p className="flex items-center gap-2 truncate text-[13px]">
-              <span className="truncate font-mono">{q.name}</span>
+              <span title={q.name} className="truncate font-mono">{q.name}</span>
               {q.paused && <Chip>paused</Chip>}
             </p>
             <p className="mt-0.5 flex flex-wrap gap-x-2 font-mono text-[11px] text-subtle">

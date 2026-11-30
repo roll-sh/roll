@@ -388,10 +388,10 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The rest of the 2026-11-30 review, interaction and consistency.** Tables (numbers in mono and right-aligned,
-   truncation with the full value in a tooltip; the test rolld needs rows seeded first: on it only
-   queues' Usage has numbers in a table, and those pass), and empty states' wording and first
-   action, compared side by side across products.
+1. **At phone width, the stat figures' sub-lines clip** ("scaled to zero", "wakes on the first
+   connection", a database's id): the figures grid keeps two columns at 390 px. Then empty states'
+   wording and first action, compared side by side across products. Tables passed: numbers are
+   mono through their table's class everywhere; an app's metrics were the one left-aligned table.
 
 Looked at and fixed in the 2026-11-30 review (the pages the earlier sweeps skipped: Deploy,
 Invites, Testers, agents' Connect and Shares, a token's page, queues' tabs, code's owner and repo
@@ -432,6 +432,12 @@ pages, storage's sign-in, streams; dark and light):
   dashboard calls `confirm()` any more.
 - An app's per-minute metrics table had its figures left-aligned under left-aligned headings; they
   line up by place on the right now, as the service's other tables do.
+
+- Names, keys, URLs and ids cut off with an ellipsis had no way to read them whole: 155 places
+  (`truncate` around a string with no `title`) show the full value on hover now. Measured on the
+  main pages: what's clipped with no tooltip is down to 3 at 1440 px (connection strings, which
+  copy whole) and 14 at 390 px (most of them the stat figures' sub-lines; Next).
+  `~/.cache/roll-polish/review-1130/truncscan.mjs` finds them; `overflow.mjs` measures the page.
 
 Looked at and left: agents' Connect and Shares put an icon before the heading; that's the agents
 surface's own system (docs/code/agents-design.md). Testers, seen by someone who isn't an admin,

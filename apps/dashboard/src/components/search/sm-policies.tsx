@@ -64,7 +64,7 @@ export function SmPolicies({
                   return (
                     <tr key={p.name} className="border-b border-line align-top last:border-0">
                       <td className="max-w-64 px-5 py-2.5">
-                        <button onClick={() => setEditing(p)} className="block max-w-full truncate text-left font-mono text-[12px] hover:underline">
+                        <button title={p.name} onClick={() => setEditing(p)} className="block max-w-full truncate text-left font-mono text-[12px] hover:underline">
                           {p.name}
                         </button>
                         <div className="truncate font-mono text-[11px] text-subtle">→ {pol.snapshot_config.repository}</div>
