@@ -108,10 +108,6 @@ impl Via {
             None => noted.push((action, detail)),
         }
     }
-
-    fn event<'a>(&'a self, action: &'a str, method: &'a str, route: &'a str, outcome: Outcome, status: u16, address: Option<&'a str>, detail: Option<&'a Value>) -> ControlEvent<'a> {
-        ControlEvent { action, actor: &self.actor, actor_name: self.actor_name.as_deref(), token: self.token.as_deref(), address, method, route, outcome, status, detail }
-    }
 }
 
 /// Runs a handler as `via`'s request: its calls to the cluster ([`attach`]) and what it notes
@@ -289,7 +285,7 @@ pub fn params(pattern: &str, path: &str) -> Option<Value> {
         }
         out.insert(name.to_string(), json!(v[..end]));
     }
-    (!out.is_empty()).then(|| Value::Object(out))
+    (!out.is_empty()).then_some(Value::Object(out))
 }
 
 /// Where a cluster's entries are kept now.
@@ -346,7 +342,18 @@ pub async fn record(control: &crate::Control, via: &Via, kept: Kept<'_>, f: Fini
             }
             (n, d) => d.or(n),
         };
-        let ev = via.event(action, f.method, f.route, f.outcome, f.status, address.as_deref(), detail.as_ref());
+        let ev = ControlEvent {
+            action,
+            actor: &via.actor,
+            actor_name: via.actor_name.as_deref(),
+            token: via.token.as_deref(),
+            address: address.as_deref(),
+            method: f.method,
+            route: f.route,
+            outcome: f.outcome,
+            status: f.status,
+            detail: detail.as_ref(),
+        };
         // The operator's log: what outlives the cluster's data. Never the detail (a tenant's
         // index names and paths).
         tracing::info!(target: "roll::search::audit", cluster = %c.id, name = %c.name, action, actor = %via.actor, address = address.as_deref().unwrap_or("-"), method = f.method, route = f.route, outcome = f.outcome.as_str(), status = f.status, "search audit");
