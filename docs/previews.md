@@ -1780,7 +1780,8 @@ thirty-fourth review found them in the clear.
       visit longer than the 12 hours its sign-in gave. A share link handed on is in the activity
       ("a share link opened it") as one followed at its first host is. Then the page's requests
       to its sibling services get in with `credentials: "include"` (a WebSocket, an image and a
-      form's post need nothing), and the services never see the cookies. A cookie on the first
+      form's post need nothing; a script or a stylesheet needs the `Referer` a browser sends
+      unless told not to, below), and the services never see the cookies. A cookie on the first
       host (`roll_pass_<preview>`: a hash of the way in and the services, never a token)
       remembers the round, so it happens once per link or session, and again when a service is
       added, or after 12 hours. Browsers send `Sec-Fetch-Dest` over HTTPS and on localhost only: a
@@ -1804,13 +1805,57 @@ thirty-fourth review found them in the clear.
       service. A page load names no origin and works as before, as does anything sent with the
       key, the bypass secret or a webhook's token. `Origin: null` (a form posted under
       `Referrer-Policy: no-referrer`, which any page may set) is the host's own only when the
-      browser says the request is same-origin (`Sec-Fetch-Site`). Not covered: a `GET` another
-      preview's page makes without `Origin` (an image, a `<script src>`) still arrives with the
-      cookie, because the two hosts are one site. That page can't read the answer, but an answer
-      that is itself a script (JSONP) runs in it. Telling such a request from the preview's own
-      page's needs `Referer`, which an app's `Referrer-Policy` may leave out, so roll doesn't
-      guess; a service that answers `GET`s with scripts holding a visitor's data should check
-      `Sec-Fetch-Site` itself, as it would behind any shared parent domain.
+      browser says the request is same-origin (`Sec-Fetch-Site`).
+    - *What another preview's page loads without `Origin`.* A `GET` a page makes without CORS
+      (a `<script src>`, a stylesheet, an image) names no `Origin`, and arrives with the cookie
+      all the same. That page can't read the answer, but an answer that is itself a script
+      (JSONP, or one that sets a global) runs in it, and a stylesheet styles it. So a request the
+      gate lets in by a cookie that names no `Origin` is judged by what the browser says of it:
+      Fetch Metadata (`Sec-Fetch-Site`, `Sec-Fetch-Mode`, `Sec-Fetch-Dest`), which a page can
+      neither set nor take off, and `Referer`, which a page can only leave out or shorten.
+      - From this host itself (`Sec-Fetch-Site: same-origin`), started by a person (`none`: the
+        address bar, a bookmark), or a navigation (`Sec-Fetch-Mode: navigate`: a link followed
+        from anywhere, a frame): let on, as before.
+      - From another host (`same-site` or `cross-site`) with a `Referer`: let on when it names
+        this host or another of the preview's own hosts; a 403 from any other, whatever it asks
+        for (an image too), which never reaches the service.
+      - From another host without a `Referer`: a 403 when the answer would run in the page that
+        asked or style it (`Sec-Fetch-Dest` is `script`, `style`, `worker`, `sharedworker`,
+        `serviceworker`, `json`, `audioworklet`, `paintworklet` or `xslt`); let on otherwise (an
+        image, a video, a `no-cors` fetch), since nothing of that answer is the page's to read.
+      - *Why a missing `Referer` is refused.* Any page can leave `Referer` out
+        (`Referrer-Policy: no-referrer`), another preview's too. A rule that refused only a
+        `Referer` naming another host would stop nobody who wanted past it, so the refusal
+        without one is the part that protects. Images stay let on: an app that sets `no-referrer`
+        and shows a sibling service's images is common, and an image's answer isn't read.
+      - *What it costs, and what an app does about it.* A preview's own page that loads a script
+        or a stylesheet from another of its services *and* sends that request no `Referer`
+        (`Referrer-Policy: no-referrer` or `same-origin` on the page, `referrerpolicy` or
+        `rel="noreferrer"` on the tag) gets the 403 as well, in a private preview only; its words
+        say what to do, and the browser's console shows them. Any of these fixes it:
+        `referrerpolicy="strict-origin"` on that `<script>` or `<link>` (or a page policy that
+        sends the origin: the browsers' default, `strict-origin-when-cross-origin`, does); the
+        tag loaded with CORS (`crossorigin="use-credentials"`, which sends `Origin`, and the
+        service answers `Access-Control-Allow-Origin` and `-Credentials` as for a `fetch`); or
+        the file served from the page's own host. A page that sends its origin, which is every
+        page that sets no policy, is unaffected.
+      - On a project's own preview domain the project's other hosts under that domain are
+        "another host" too: a page of theirs that loads something from a private preview with
+        the visitor's cookie gets the 403.
+      - **Not covered.**
+        - A browser that sends no Fetch Metadata: Safari before 16.4, and any browser over
+          plain HTTP on a name that isn't localhost. Its requests go on as before.
+        - Without a `Referer`, an image, media or `no-cors` request from another preview's page
+          still reaches the service with the cookie. Nothing of the answer is read (an image's
+          size and how long it took are), but a `GET` that changes something is made: a service
+          keeps its `GET`s safe, as it would behind any shared parent domain.
+        - Navigations: another preview's page can link to this one or frame it. Framing is the
+          app's to refuse (`frame-ancestors`).
+      - The full fix is the preview domain on the Public Suffix List, as `vercel.app` and
+        `netlify.app` are: every host is then its own site, and no cookie travels between
+        previews. A request to the list is public and the operator's to make, so it isn't made
+        here. A preview's own sibling hosts stop being one site then too, so the hand-off's
+        cookies need looking at with it.
     - *No service worker for a fork's code.* A service worker sees its host's navigations before
       roll does, with what their URLs carry (the link's token, a share link's, a ticket through
       `/__roll/pass`). A private preview of code from outside the repo answers a request for a
