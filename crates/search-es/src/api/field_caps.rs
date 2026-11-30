@@ -435,6 +435,12 @@ pub(crate) fn shards_can_match(ctx: &Ctx, st: &crate::meta::ClusterState, filter
     if idx.is_closed() || text.contains("\"_index_mode\"") || text.contains("\"_tier\"") {
         return true;
     }
+    // The rewrite reads the shard's terms and bounds, whoever's documents hold them (a
+    // `prefix` that finds no term, a range past the largest value): an index some documents of
+    // are hidden from the caller is never left out, so a skip says nothing of them.
+    if crate::xpack::security::dls::ReadSecurity::of(ctx).is_some_and(|s| s.hides_documents(crate::xpack::security::dls::READ, &idx.name)) {
+        return true;
+    }
     let Ok((q, _)) = crate::query::parse_query(filter, None, &[]) else { return true };
     let Ok(engine) = ctx.cluster.engine.index(ctx.cluster, st, idx) else { return true };
     let table = engine.table();

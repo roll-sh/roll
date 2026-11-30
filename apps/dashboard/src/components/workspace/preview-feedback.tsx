@@ -27,6 +27,9 @@ export interface PreviewFeedback {
   /** Their own requests through roll before the note, waiting on the preview for it (their
    * token, `rrq_…`): the lines themselves stay on roll. */
   through?: string;
+  /** Their session replay before the note, waiting on the preview for it (its token, `rrc_…`):
+   * the recording itself stays on roll. */
+  recording?: string;
 }
 
 /** The page's own words, kept to one inert line each. */
@@ -87,6 +90,7 @@ export function feedbackFrom(query: string): PreviewFeedback | undefined {
     browser: browserOf(s("fb_ua").slice(0, 300)),
     screen: /^rsc_[a-z2-7]{24}$/.test(s("fb_screen")) ? s("fb_screen") : undefined,
     through: /^rrq_[a-z2-7]{24}$/.test(s("fb_through")) ? s("fb_through") : undefined,
+    recording: /^rrc_[a-z2-7]{24}$/.test(s("fb_recording")) ? s("fb_recording") : undefined,
   };
 }
 
@@ -149,6 +153,7 @@ export function FeedbackForm({ preview: p, feedback: f, onPosted }: { preview: P
   const [withContext, setWithContext] = useState(true);
   const [withScreen, setWithScreen] = useState(true);
   const [withThrough, setWithThrough] = useState(true);
+  const [withRecording, setWithRecording] = useState(true);
   // Posted, but its picture didn't stay with it (gone past its half hour): said, the note stands.
   const [screenLost, setScreenLost] = useState<string | null>(null);
   const summary = contextSummary(f);
@@ -181,6 +186,8 @@ export function FeedbackForm({ preview: p, feedback: f, onPosted }: { preview: P
           if (f.screen && withScreen) await previewsApi.attachScreen(p.id, review.id, f.screen).catch((err: unknown) => (lost = errorText(err)));
           // Their requests through roll: the note stands without them (gone past their half hour).
           if (f.through && withThrough) await previewsApi.attachRequests(p.id, review.id, f.through).catch(() => {});
+          // Their session replay: the note stands without it too.
+          if (f.recording && withRecording) await previewsApi.attachRecording(p.id, review.id, f.recording).catch(() => {});
           setScreenLost(lost);
           setPosted(true);
           if (!lost) onPosted?.();
@@ -228,6 +235,12 @@ export function FeedbackForm({ preview: p, feedback: f, onPosted }: { preview: P
         <label className="flex items-center gap-2 text-[11.5px] text-soft">
           <input type="checkbox" checked={withThrough} onChange={(e) => setWithThrough(e.target.checked)} className="accent-accent" />
           Attach your requests through roll (the two minutes before the note)
+        </label>
+      )}
+      {f.recording && (
+        <label className="flex items-center gap-2 text-[11.5px] text-soft">
+          <input type="checkbox" checked={withRecording} onChange={(e) => setWithRecording(e.target.checked)} className="accent-accent" />
+          Attach the replay of your last minute on the page (nothing you typed is in it)
         </label>
       )}
       <div className="flex items-center justify-end gap-2">

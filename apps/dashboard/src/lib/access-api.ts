@@ -11,15 +11,15 @@ export const ACTIONS = ["read", "write", "delete", "reveal", "deploy", "admin", 
 export type Action = (typeof ACTIONS)[number];
 export type Effect = "allow" | "ask";
 
-/** `index`: only some named parts of it (search's indices, `logs-*,a`; secrets' encryption keys). */
+/** `index`: only some named parts of it (search's indices, `logs-*,a`; secrets' encryption keys; an MCP server's tools, `search,get_*`). */
 export type Selector = { project: string } | { id: string; index?: string };
 
 /** What a product's resources narrow to by name (`{id, index}`), as roll-auth's `sub_resources`. */
-export const SUB_RESOURCES: Record<string, string> = { search: "indices", secrets: "encryption keys" };
+export const SUB_RESOURCES: Record<string, string> = { search: "indices", secrets: "encryption keys", mcp: "tools" };
 
 /**
  * A selector as the builder writes it: an id, or `id/names` where the product has named parts
- * (`cl_1/logs-*`, `prj_1/payments`; neither an id nor such a name has a `/`).
+ * (`cl_1/logs-*`, `prj_1/payments`, `mcpu_1/search`; neither an id nor such a name has a `/`).
  */
 export const selectorText = (s: { id: string; index?: string }): string => (s.index ? `${s.id}/${s.index}` : s.id);
 export function selectorOf(product: string, text: string): { id: string; index?: string } {

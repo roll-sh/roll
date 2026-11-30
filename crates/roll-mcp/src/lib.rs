@@ -862,7 +862,8 @@ impl Ctx {
             }
         }
         // An upstream's tools, each by the action it was pinned with on that upstream: listed for
-        // a grant only where a rule of its reaches it (or it asks for anything else).
+        // a grant only where a rule of its reaches that tool (the upstream as a whole, or the
+        // tool by name), or it asks for anything else.
         for o in self.upstream.iter().filter(|o| self.reaches_upstream(o)) {
             out.push(std::borrow::Cow::Owned(o.definition.clone()));
         }
@@ -881,7 +882,7 @@ impl Ctx {
         // A person who isn't an admin has no use of the operator's shared credential.
         self.on("mcp") && self.reaches("mcp") && (o.oauth || !self.as_user) && self.pick.keeps(&o.name) && match &self.principal {
             Principal::Operator => true,
-            Principal::Grant(g) => g.ask_otherwise || g.allows(&roll_auth::scope::Resource::new("mcp", &o.upstream), o.action) != roll_auth::scope::Outcome::Deny,
+            Principal::Grant(g) => gateway::reaches_tool(g, &o.upstream, &o.tool, o.action),
         }
     }
 

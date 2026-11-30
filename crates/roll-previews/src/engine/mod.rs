@@ -521,6 +521,7 @@ impl Engine {
         }
         while set.join_next().await.is_some() {}
         self.tend_leases().await;
+        self.tend_bypasses().await;
         self.tend_drains().await;
         self.tend_tells().await;
         self.tend_fixed_notes().await;
@@ -1030,7 +1031,7 @@ pub use points::MAX_POINTS;
 pub mod shell;
 pub mod traces;
 pub use masks::ErrorMasks;
-pub use requests::error_span;
+pub use requests::{NoteRecording, error_span};
 mod requests;
 
 #[cfg(test)]

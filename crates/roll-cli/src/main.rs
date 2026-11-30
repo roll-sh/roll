@@ -1,5 +1,6 @@
 mod access;
 mod mcp_install;
+mod mcp_upstream;
 mod agent;
 mod automation;
 mod code;

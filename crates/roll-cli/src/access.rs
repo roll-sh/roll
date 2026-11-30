@@ -770,6 +770,11 @@ pub enum Mcp {
         #[arg(long, conflicts_with_all = ["install", "channel"])]
         off: bool,
     },
+    /// The MCP gateway's upstream MCP servers: register and review them, see who is connected.
+    Upstream {
+        #[command(subcommand)]
+        cmd: crate::mcp_upstream::Upstream,
+    },
     /// Where the audit log streams to (a SIEM): list them, or add, retry or remove one.
     Sinks {
         #[command(subcommand)]
@@ -1581,6 +1586,7 @@ pub async fn mcp(api: &Api, json_out: bool, cmd: Mcp) -> anyhow::Result<()> {
             let a = api.post(&format!("/v1/access/approvals/{id}/deny"), json!({ "reason": reason })).await?;
             if json_out { println!("{}", serde_json::to_string_pretty(&a)?) } else { println!("denied: {}", s(&a["summary"])) }
         }
+        Mcp::Upstream { cmd } => return crate::mcp_upstream::upstream(api, json_out, cmd).await,
         Mcp::Sinks { what } => {
             let out = match what {
                 Some(SinkCmd::Add { url, from_start }) => api.post("/v1/access/audit/sinks", json!({ "url": url, "from_start": from_start })).await?,
