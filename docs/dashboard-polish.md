@@ -301,8 +301,11 @@ submit)` in components/ui.tsx goes on the container instead: Enter in a text fie
 primary button does, under the button's own condition, unless the field took Enter itself. It's on
 New service, the secrets link dialog, search's query rules (new ruleset, a rule, the test) and
 migrate's source step, and a grant's name on MCP and access (not its rules builder).
-`apps/dashboard/scripts/enter-does-nothing.mjs` lists inputs with no form in their own file; the
-access policy, agent asks and approval rules panels are next.
+On MCP and access's policy, Enter in a number that saves when it's left (a token's longest
+lifetime, its idle days, the wait for a person) leaves it, so it saves; in the agent asks and
+approval rules' add rows it adds. `apps/dashboard/scripts/enter-does-nothing.mjs` lists inputs with
+no form in their own file (handlers on a container, as above, still count); search's watcher (6),
+access's machine clients (5), a project's preview settings (5) and access enterprise (4) are next.
 
 ## The project page
 
