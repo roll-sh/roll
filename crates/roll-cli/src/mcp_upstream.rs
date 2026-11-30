@@ -44,8 +44,9 @@ pub enum Upstream {
         yes: bool,
     },
     /// Curate one pinned tool without unpinning it: list it under another name, describe it in
-    /// your own words, hide it, or decide its calls as a stricter action than its annotations
-    /// gave it. Rules and calls still name the tool as the upstream does.
+    /// your own words, hide it, decide its calls as a stricter action than its annotations
+    /// gave it, or mark one of its arguments as its resource (a token's rule can then name the
+    /// values it may be called for). Rules and calls still name the tool as the upstream does.
     Curate(Curate),
     /// How many calls of an upstream's tools roll lets through a minute. Without a flag, the
     /// limits it has.
@@ -153,6 +154,14 @@ pub struct Curate {
     /// Decide its calls by its pinned action again.
     #[arg(long)]
     no_action: bool,
+    /// The one string argument of it a call is about (`repo`): a rule can then name the values a
+    /// token may call it for (`{"id": "mcpu_…", "index": "create_issue:acme/site"}`), and a call
+    /// without it is refused. A rule that names only the tool still reaches every value.
+    #[arg(long, value_name = "NAME", conflicts_with = "no_resource_arg")]
+    resource_arg: Option<String>,
+    /// A call is about the tool alone again: rules that name values of it reach nothing.
+    #[arg(long)]
+    no_resource_arg: bool,
 }
 
 #[derive(Args)]
@@ -275,7 +284,7 @@ struct Row<'a> {
     hash: Option<String>,
     pinned: Option<&'a Value>,
     now: Option<&'a Value>,
-    /// How the operator curated it (a pinned tool's): `{alias, description, hidden, action}`.
+    /// How the operator curated it (a pinned tool's): `{alias, description, hidden, action, resource_arg}`.
     curation: Option<&'a Value>,
     /// Its name in an agent's list (a pinned tool's).
     listed_as: Option<String>,
@@ -311,6 +320,9 @@ fn curation_lines(r: &Row<'_>) -> Vec<String> {
     if let Some(yours) = c["action"].as_str() {
         out.push(format!("    action: {}", held_at(yours, &r.action, r.pinned_action.as_deref())));
     }
+    if let Some(arg) = c["resource_arg"].as_str() {
+        out.push(format!("    resource: {}", about(arg, &r.name)));
+    }
     if let Some(d) = c["description"].as_str() {
         out.push("    your description (a model reads it instead of the upstream's):".to_string());
         out.extend(seen(d).split('\n').map(|l| format!("      {l}")));
@@ -327,6 +339,11 @@ fn held_at(yours: &str, decided: &str, pinned: Option<&str>) -> String {
     } else {
         format!("you hold it at {}, which changes nothing (its annotations say {pinned})", line(yours))
     }
+}
+
+/// A pinned tool's resource argument in words: what a call is about, and how a rule names it.
+fn about(arg: &str, tool: &str) -> String {
+    format!("a call is about its {} (a rule names values as {}:<value>)", line(arg), line(tool))
 }
 
 /// A row as `show` and a review print it: its line, how it was curated, then what was pinned
@@ -443,8 +460,13 @@ fn curation(c: &Curate) -> anyhow::Result<Value> {
     } else if c.no_action {
         body.insert("action".into(), Value::Null);
     }
+    if let Some(arg) = &c.resource_arg {
+        body.insert("resource_arg".into(), json!(arg));
+    } else if c.no_resource_arg {
+        body.insert("resource_arg".into(), Value::Null);
+    }
     if body.is_empty() {
-        bail!("say what to change: --alias NAME or --no-alias, --description-stdin or --no-description, --hide or --show, --action write|delete or --no-action");
+        bail!("say what to change: --alias NAME or --no-alias, --description-stdin or --no-description, --hide or --show, --action write|delete or --no-action, --resource-arg NAME or --no-resource-arg");
     }
     Ok(Value::Object(body))
 }
@@ -643,6 +665,9 @@ pub async fn upstream(api: &Api, json_out: bool, cmd: Upstream) -> anyhow::Resul
             }
             if let Some(yours) = now["action"].as_str() {
                 how.push(held_at(yours, &cell(&done["action"]), done["pinned_action"].as_str()).replacen("you hold it", "held", 1));
+            }
+            if let Some(arg) = now["resource_arg"].as_str() {
+                how.push(about(arg, &s(&done["name"])));
             }
             println!("{}'s {}: {}", line(&c.upstream), cell(&done["name"]), how.join(", "));
         }

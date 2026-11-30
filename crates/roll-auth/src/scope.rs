@@ -100,7 +100,9 @@ pub enum Selector {
         /// encryption keys; an upstream MCP server's tools, `search,get_*`), named as
         /// Elasticsearch names indices: each name or pattern a request's `{index}` lists must be
         /// one of these, or start with what's before one's trailing `*`. A request about the
-        /// resource as a whole never matches.
+        /// resource as a whole never matches. An upstream's tool may be narrowed once more, to
+        /// values of the one argument the operator marked as its resource (`create_issue:acme/site`,
+        /// `create_issue:acme/*`): [`VALUE_SEPARATOR`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         index: Option<String>,
     },
@@ -140,12 +142,112 @@ pub fn sub_resources(product: &str) -> Option<&'static str> {
 }
 
 /// A product whose parts are literal names, one to a request (secrets' encryption keys, an
-/// upstream's tools): what one name is. `None`: its requests name an index expression (search).
-fn literal_part(product: &str) -> Option<fn(&str) -> bool> {
+/// upstream's tools): what one name is, and whether a name carries a value under it (a call of an
+/// upstream's tool: the argument the operator marked as its resource). `None`: its requests name
+/// an index expression (search).
+#[derive(Clone, Copy)]
+struct Literal {
+    name: fn(&str) -> bool,
+    valued: bool,
+}
+
+fn literal_part(product: &str) -> Option<Literal> {
     match product {
-        "secrets" => Some(key_name),
-        "mcp" => Some(tool_name),
+        "secrets" => Some(Literal { name: key_name, valued: false }),
+        "mcp" => Some(Literal { name: tool_name, valued: true }),
         _ => None,
+    }
+}
+
+/// Between an upstream tool's name and the value of its resource argument, in what a call names
+/// (`create_issue:acme/site`) and in a rule (`create_issue:acme/site`, `create_issue:acme/*`). No
+/// tool's name holds one ([`tool_name`]), so the first one always ends the name.
+pub const VALUE_SEPARATOR: char = ':';
+
+/// A name, and the value under it: what a request names, or one entry of a rule's names (its
+/// name may then be a pattern, and so may its value).
+struct Part<'a> {
+    name: &'a str,
+    value: Option<&'a str>,
+}
+
+/// A value as a rule's entry holds it: something, with no space around it, and a `*` only at its
+/// end (the pattern "starts with"). A `,` never gets here: it ends the entry.
+fn rule_value(v: &str) -> bool {
+    !v.is_empty() && v.trim() == v && !v.strip_suffix('*').unwrap_or(v).contains('*')
+}
+
+/// A value a rule can name exactly as a request sent it: one a rule's entry holds that isn't a
+/// pattern there. Any other (it holds a `,`, ends in `*`, starts with a space…) is reached only
+/// by a pattern before it, or by a rule for the whole tool.
+fn nameable_value(v: &str) -> bool {
+    rule_value(v) && !v.ends_with('*') && !v.contains(',') && plain(v)
+}
+
+/// Whether a rule's name or pattern reaches exactly `asked`: the same text, or text starting with
+/// what's before the pattern's trailing `*`. `asked` is never read as a pattern.
+fn reaches(mine: &str, asked: &str) -> bool {
+    mine == asked || mine.strip_suffix('*').is_some_and(|prefix| asked.starts_with(prefix))
+}
+
+/// Whether a rule's name or pattern covers another rule's: the same, or one starting with what's
+/// before the pattern's trailing `*`.
+fn within(mine: &str, theirs: &str) -> bool {
+    mine == theirs || mine.strip_suffix('*').is_some_and(|prefix| theirs.strip_suffix('*').unwrap_or(theirs).starts_with(prefix))
+}
+
+impl Literal {
+    /// What a request names: one name, literally (a `*` or `,` in it names none), and for a
+    /// product whose names carry values, the one value after the first [`VALUE_SEPARATOR`],
+    /// exactly as sent: whatever it holds (a `,`, a `*`, another separator) is part of that one
+    /// value, never another name.
+    fn asked(self, s: &str) -> Option<Part<'_>> {
+        let (name, value) = match s.split_once(VALUE_SEPARATOR) {
+            Some((name, value)) if self.valued => (name, Some(value)),
+            _ => (s, None),
+        };
+        (self.name)(name).then_some(Part { name, value })
+    }
+
+    /// One entry of a rule: `*`, a name, a `prefix*` pattern, or one name with a value or a
+    /// `prefix*` pattern of values under it. A value is always under one name, never a pattern's.
+    fn entry(self, e: &str) -> Option<Part<'_>> {
+        match e.split_once(VALUE_SEPARATOR) {
+            Some((name, value)) if self.valued => ((self.name)(name) && rule_value(value)).then_some(Part { name, value: Some(value) }),
+            _ => (e == "*" || (self.name)(e.strip_suffix('*').unwrap_or(e))).then_some(Part { name: e, value: None }),
+        }
+    }
+
+    /// Literal names in a rule, comma separated. Names are literal: none of an index
+    /// expression's meanings (`_all`, `-` exclusions, date math). `None`: an entry isn't one.
+    fn entries(self, expr: &str) -> Option<Vec<Part<'_>>> {
+        expr.split(',').map(|e| self.entry(e.trim())).collect()
+    }
+
+    /// Whether the names `mine` lists reach what a request names. A rule's name reaches every
+    /// value under it; a rule's value reaches that value alone, so never a request that has none
+    /// (the tool has no resource argument now), unless the product answers value by value
+    /// (`any_value`: a listing of what the grant can call at all).
+    fn reaches(self, mine: &str, asked: &str, any_value: bool) -> bool {
+        let (Some(mine), Some(asked)) = (self.entries(mine), self.asked(asked)) else { return false };
+        mine.iter().any(|m| match (m.value, asked.value) {
+            (None, _) => reaches(m.name, asked.name),
+            (Some(mine), Some(asked_value)) => m.name == asked.name && reaches(mine, asked_value),
+            (Some(_), None) => any_value && m.name == asked.name,
+        })
+    }
+
+    /// Whether the names `mine` lists cover every name or pattern `theirs` lists: a name covers
+    /// every value under it, a value only the values it reaches, never the name as a whole.
+    fn covers(self, mine: &str, theirs: &str) -> bool {
+        let (Some(mine), Some(theirs)) = (self.entries(mine), self.entries(theirs)) else { return false };
+        theirs.iter().all(|t| {
+            mine.iter().any(|m| match (m.value, t.value) {
+                (None, _) => m.name == "*" || within(m.name, t.name),
+                (Some(mine), Some(theirs)) => m.name == t.name && within(mine, theirs),
+                (Some(_), None) => false,
+            })
+        })
     }
 }
 
@@ -162,7 +264,7 @@ impl Selector {
                         (None, _) => true,
                         (Some(mine), Some(asked)) => match literal_part(&r.product) {
                             // A request names one key or tool, literally: a `*` or `,` in its name names none.
-                            Some(name) => name(asked) && names_cover(name, mine, asked),
+                            Some(literal) => literal.reaches(mine, asked, r.filters_index),
                             None => index_covers(mine, asked),
                         },
                         // A list that answers only what the grant reaches, index by index (it asks
@@ -183,7 +285,7 @@ impl Selector {
             (Selector::Id { id: a, index: Some(mine) }, Selector::Id { id: b, index: Some(theirs) }) => {
                 a == b
                     && match literal_part(product) {
-                        Some(name) => names_cover(name, mine, theirs),
+                        Some(literal) => literal.covers(mine, theirs),
                         None => index_covers(mine, theirs),
                     }
             }
@@ -225,9 +327,23 @@ fn excludes(expr: &str) -> bool {
 
 /// An index expression a request used, as a rule can hold it: the names and patterns it lists
 /// (`logs-*,-logs-old` is `logs-*`, what a rule needs to cover that request); secrets' keys and
-/// an upstream's tools as they are.
+/// an upstream's tools as they are. A tool's value no rule can name exactly ([`nameable_value`])
+/// is the tool alone: the narrowest rule that still covers the request, and never the other
+/// names a `,` in the value would read as.
 pub fn rule_index(product: &str, expr: &str) -> String {
-    if literal_part(product).is_some() { expr.to_string() } else { index_names(expr).collect::<Vec<_>>().join(",") }
+    match literal_part(product) {
+        None => index_names(expr).collect::<Vec<_>>().join(","),
+        Some(literal) => match literal.asked(expr) {
+            Some(Part { name, value: Some(v) }) if !nameable_value(v) || expr.len() > 200 => name.to_string(),
+            _ => expr.to_string(),
+        },
+    }
+}
+
+/// What a call of an upstream's tool names when the tool has a resource argument: the tool, and
+/// the argument's value under it, as sent.
+pub fn valued_part(name: &str, value: &str) -> String {
+    format!("{name}{VALUE_SEPARATOR}{value}")
 }
 
 /// One encryption key's name as secrets names them: letters, digits, `-` and `_` (no pattern).
@@ -242,30 +358,14 @@ pub fn tool_name(n: &str) -> bool {
     !n.is_empty() && n.len() <= 200 && n.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
-/// Literal names in a rule (secrets' encryption keys, an upstream's tools; `name` says what one
-/// is): names, `prefix*` patterns or `*`, comma separated. Names are literal: none of an index
-/// expression's meanings (`_all`, `-` exclusions, date math).
-fn name_entries(name: fn(&str) -> bool, expr: &str) -> Option<Vec<&str>> {
-    let v: Vec<&str> = expr.split(',').map(str::trim).collect();
-    v.iter().all(|e| *e == "*" || name(e.strip_suffix('*').unwrap_or(e))).then_some(v)
-}
-
-/// Whether the names `mine` lists cover every name or pattern `asked` lists: the same name, or a
-/// name or pattern starting with what's before one of `mine`'s trailing `*`.
-fn names_cover(name: fn(&str) -> bool, mine: &str, asked: &str) -> bool {
-    let (Some(mine), Some(asked)) = (name_entries(name, mine), name_entries(name, asked)) else { return false };
-    asked.iter().all(|n| {
-        mine.iter().any(|m| *m == "*" || m == n || m.strip_suffix('*').is_some_and(|prefix| n.strip_suffix('*').unwrap_or(n).starts_with(prefix) && *n != "*"))
-    })
-}
-
 /// Whether an approval's `{index}` can be remembered as a rule as it stands: search's index
 /// expression is what the approved request read; a secrets request names one key, and anything
 /// else in its place (a `pay*` or `a,b` secrets answers 404 to) would remember as a pattern; a
-/// call of an upstream's tool names that one tool, the same way.
+/// call of an upstream's tool names that one tool, the same way, and with a resource argument
+/// that one value, when a rule can name it exactly ([`nameable_value`]).
 pub fn rememberable_part(product: &str, index: &str) -> bool {
     match literal_part(product) {
-        Some(name) => name(index),
+        Some(literal) => index.len() <= 200 && literal.asked(index).is_some_and(|p| p.value.is_none_or(nameable_value)),
         // A search request that excluded indices would remember as a rule reaching them.
         None => !excludes(index),
     }
@@ -378,7 +478,9 @@ pub struct Resource {
     pub filters_itself: bool,
     /// The product answers only the indices the caller's grant reaches (it asks
     /// [`crate::Grant::allows`] with each one's index): a rule limited to some indices matches it
-    /// though the request names none. Secrets' encryption key list.
+    /// though the request names none. Secrets' encryption key list. With an `index` that names an
+    /// upstream's tool and no value: a rule limited to some values of that tool matches it too
+    /// (what a grant is listed: a tool it can call for any value at all).
     pub filters_index: bool,
     /// The one secret key the request is about (secrets' `…/secrets/{key}`; not an encryption key,
     /// which is [`Resource::index`]).
@@ -589,6 +691,34 @@ impl Scope {
         Some(out)
     }
 
+    /// The values of one upstream tool's resource argument this scope reaches for `action`,
+    /// allowed or asked (`r.index` names the tool alone): `None` every value (some rule reaches
+    /// the tool as a whole), else the values and `prefix*` patterns its rules name under the
+    /// tool, each rule's other limits holding. What a grant is told of a tool it's listed.
+    pub fn values_reaching(&self, r: &Resource, action: Action) -> Option<Vec<String>> {
+        let literal = literal_part(&r.product).filter(|l| l.valued)?;
+        let Some(tool) = r.index.as_deref().and_then(|ix| literal.asked(ix)).filter(|p| p.value.is_none()) else { return Some(Vec::new()) };
+        if self.outcome(&Target::One(Resource { filters_index: false, ..r.clone() }), action) != Outcome::Deny {
+            return None;
+        }
+        let any = Target::One(Resource { filters_index: true, ..r.clone() });
+        let mut out = Vec::new();
+        for rule in self.0.iter().filter(|rule| rule.actions.contains_key(&action) && rule.matches(&any)) {
+            let Resources::Some(selectors) = &rule.resources else { continue };
+            for s in selectors {
+                if let Selector::Id { id, index: Some(ix) } = s
+                    && r.id.as_deref() == Some(id.as_str())
+                    && let Some(entries) = literal.entries(ix)
+                {
+                    out.extend(entries.iter().filter(|e| e.name == tool.name).filter_map(|e| e.value).map(str::to_string));
+                }
+            }
+        }
+        out.sort();
+        out.dedup();
+        Some(out)
+    }
+
     /// [`Scope::indices_reaching`] for a token held `within` a person's session (their own token):
     /// the patterns of each that the other reaches too, so a narrower session pattern
     /// (`tenant-a-*` within the token's `tenant-*`) is kept, never dropped.
@@ -651,11 +781,13 @@ impl Scope {
                             if let Some(kind) = sub_resources(&r.product) {
                                 let literal = literal_part(&r.product);
                                 let ok = match literal {
-                                    Some(name) => name_entries(name, ix).is_some(),
+                                    Some(literal) => literal.entries(ix).is_some(),
                                     None => index_names(ix).next().is_some(),
                                 };
                                 if !ok || ix.len() > 200 || !plain(ix) {
-                                    out.push(format!("{at}: `index` is 1-200 characters naming at least one of its {kind} or a pattern"));
+                                    // A value under a tool is the one more thing an entry may hold.
+                                    let valued = if literal.is_some_and(|l| l.valued) { " (a tool's value as `tool:value` or `tool:prefix*`: no `,`, no space around it, a `*` only at its end)" } else { "" };
+                                    out.push(format!("{at}: `index` is 1-200 characters naming at least one of its {kind} or a pattern{valued}"));
                                 } else if literal.is_none() && excludes(ix) {
                                     out.push(format!("{at}: `index` names {kind} and patterns, never an exclusion (`-logs-old`): name only what it reaches"));
                                 }
@@ -863,6 +995,52 @@ mod tests {
             let old: Vec<Old> = serde_json::from_str(&stored).unwrap_or_default();
             assert!(old.is_empty());
         }
+    }
+
+    /// A rule narrows an upstream's tool to values of its resource argument (`tool:value`): a
+    /// rule naming only the tool reaches every value, one naming a value reaches that value
+    /// alone, and a value is matched exactly as it was sent, whatever it holds.
+    #[test]
+    fn a_rule_names_values_under_an_upstreams_tool() {
+        let mcp = |index: &str, effect: &str| rule(serde_json::json!({ "product": "mcp", "resources": [{ "id": "mcpu_1", "index": index }], "actions": { "write": effect } }));
+        let call = |index: &str| Target::One(Resource { index: Some(index.into()), ..Resource::new("mcp", "mcpu_1") });
+        let r = mcp("create_issue:acme/site,create_issue:docs/*,close_issue", "allow");
+        for ok in ["create_issue:acme/site", "create_issue:docs/", "create_issue:docs/a,b", "create_issue:docs/*", "close_issue:anything", "close_issue:", "close_issue"] {
+            assert!(r.matches(&call(ok)), "{ok}");
+        }
+        // Exactly as sent: no case folding, no trimming, and nothing in a value reads as a
+        // second name, a pattern or another tool. A tool with no value now (the operator cleared
+        // its argument) isn't the value a rule named.
+        for no in ["create_issue:acme/other", "create_issue:acme/site ", "create_issue:Acme/site", "create_issue:acme/site,close_issue", "create_issue:*", "create_issue:", "create_issue", "delete_repo:acme/site", "create_issue:acme/site:x"] {
+            assert!(!r.matches(&call(no)), "{no}");
+        }
+        assert!(!r.matches(&Target::One(Resource::new("mcp", "mcpu_1"))), "the upstream itself");
+        // A listing answers value by value: the tool is there for a grant that reaches any value.
+        let listed = |tool: &str| Target::One(Resource { index: Some(tool.into()), filters_index: true, ..Resource::new("mcp", "mcpu_1") });
+        assert!(r.matches(&listed("create_issue")) && r.matches(&listed("close_issue")) && !r.matches(&listed("delete_repo")));
+        // Covering: the tool covers its values, a pattern the values it starts, never the reverse.
+        let (tool, one, some) = (mcp("create_issue", "allow"), mcp("create_issue:acme/site", "allow"), mcp("create_issue:acme/*", "allow"));
+        assert!(tool.covers(&one) && tool.covers(&some) && some.covers(&one) && mcp("create_*", "allow").covers(&one) && mcp("*", "allow").covers(&some));
+        assert!(!one.covers(&tool) && !one.covers(&some) && !some.covers(&tool) && !mcp("close_issue:acme/site", "allow").covers(&one));
+        // What a rule can hold: a value under one tool's name, a `*` only at its end.
+        let problems = |index: &str| Scope(vec![mcp(index, "allow")]).problems();
+        for ok in ["create_issue:acme/site", "create_issue:acme/*", "create_issue:*", "create_issue:https://x.test/a?b=c", "search,create_issue:acme/site"] {
+            assert!(problems(ok).is_empty(), "{ok}");
+        }
+        for no in ["create_issue:", "create_*:acme/site", "*:acme/site", "create_issue: acme/site", "create_issue:a*b", "create_issue:a`b", ":acme/site"] {
+            assert!(!problems(no).is_empty(), "{no}");
+        }
+        assert!(!Scope(vec![rule(serde_json::json!({ "product": "secrets", "resources": [{ "id": "prj_1", "index": "payments:x" }], "actions": { "write": "allow" } }))]).problems().is_empty(), "only an upstream's tools carry values");
+        // An approval is remembered, and a refusal proposes a rule, only as what was asked: a
+        // value a rule can't name exactly is never remembered, and proposes the tool, never the
+        // names a `,` in it would read as.
+        assert!(super::rememberable_part("mcp", "create_issue:acme/site") && !super::rememberable_part("mcp", "create_issue:a,delete_repo") && !super::rememberable_part("mcp", "create_issue:a*") && !super::rememberable_part("mcp", "create_issue:"));
+        assert_eq!((super::rule_index("mcp", "create_issue:acme/site"), super::rule_index("mcp", "create_issue:a,delete_repo")), ("create_issue:acme/site".to_string(), "create_issue".to_string()));
+        // What a grant is told of a tool it's listed: every value, or the ones its rules name.
+        let scope = Scope(vec![r.clone(), mcp("create_issue:ask/me", "ask")]);
+        let of = |tool: &str| scope.values_reaching(&Resource { index: Some(tool.into()), ..Resource::new("mcp", "mcpu_1") }, Action::Write);
+        assert_eq!((of("create_issue"), of("close_issue"), of("delete_repo")), (Some(vec!["acme/site".to_string(), "ask/me".to_string(), "docs/*".to_string()]), None, Some(Vec::new())));
+        assert_eq!(scope.outcome(&call("create_issue:ask/me"), Action::Write), Outcome::Ask);
     }
 
     /// What a grant reaches of a cluster for a route naming none of its indices: the whole of it,

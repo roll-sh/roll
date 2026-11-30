@@ -60,10 +60,17 @@ pub struct McpCall {
 /// upstream MCP server's tool): the action it was decided as, and the pin's hash then. The
 /// handler runs the call only while the pin it reads is still that one, so a review or a curated
 /// action between the decision and the call never runs a tool at an action nobody decided.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct DecidedPin {
     pub action: Action,
     pub hash: String,
+    /// The pin's resource argument then and the value the call was decided for
+    /// (`upstreams::Pinned::resource_value`): the handler sends the upstream that value of that
+    /// argument, or nothing.
+    pub resource: Option<(String, String)>,
+    /// The call's body as the gate parsed it, when it's JSON. The handler takes its `arguments`
+    /// from here, never from a second parse of the bytes: what was decided is what's sent.
+    pub body: Option<Arc<Value>>,
 }
 
 /// What a client calls itself, fit for a log line: one line, no control characters, at most 120
@@ -756,6 +763,8 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // decided as it was pinned, so only a grant that reaches that tool learns it's hidden (404).
     let mut pin: Option<DecidedPin> = None;
     let (mut unpinned, mut hidden) = (false, false);
+    // Why a call of a tool with a resource argument names no value to decide it by.
+    let mut no_value: Option<String> = None;
     if let catalog::Act::Pinned(tool_param) = row.act {
         let tool = params.iter().find(|(k, _)| k == tool_param).map(|(_, v)| v.clone()).unwrap_or_default();
         let upstream = match &target {
@@ -763,13 +772,32 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
             _ => String::new(),
         };
         let (a, t) = (access.clone(), tool.clone());
-        pin = match blocking(move || a.pinned_tool(&upstream, &t)).await {
-            Ok(p) => p.map(|p| {
-                hidden = p.curation.hidden;
-                DecidedPin { action: p.action(), hash: p.hash }
-            }),
+        let found = match blocking(move || a.pinned_tool(&upstream, &t)).await {
+            Ok(p) => p,
             Err(e) => return e.into_response(),
         };
+        if let Some(p) = found {
+            hidden = p.curation.hidden;
+            // A tool with a resource argument: the call is about that argument's value under the
+            // tool (`create_issue:acme/site`), read from the body as it was parsed here once.
+            // The handler sends the upstream these same arguments (`DecidedPin::body`).
+            let value = match p.resource_value(json_body.as_ref().map_or(&Value::Null, |b| &b["arguments"])) {
+                Ok(v) => v,
+                Err(why) => {
+                    no_value = Some(why);
+                    None
+                }
+            };
+            if let Target::One(r) = &mut target {
+                match &value {
+                    Some(v) => r.index = Some(roll_auth::scope::valued_part(&tool, v)),
+                    // No value to decide by: refused below, as a bad request to a grant that
+                    // reaches the tool for some value, as any other tool it can't call otherwise.
+                    None => r.filters_index = no_value.is_some(),
+                }
+            }
+            pin = Some(DecidedPin { action: p.action(), hash: p.hash, resource: p.curation.resource_arg.zip(value), body: json_body.clone().map(Arc::new) });
+        }
         unpinned = pin.is_none();
         // The audit row names the tool (the route's pattern doesn't); an MCP call's has its own.
         ctx.args = Some(json!({ "tool": tool }));
@@ -814,6 +842,12 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     if hidden && outcome != Outcome::Deny {
         ctx.audit(Some(row), Some(action), describe(&target), "deny", None, StatusCode::NOT_FOUND);
         return deny(StatusCode::NOT_FOUND, "hidden", "an operator hid this tool: it's pinned, and neither listed nor callable until they show it again".into(), json!({}));
+    }
+    // Never "every value", and nobody is asked to approve a call that names none. A grant with
+    // no rule for the tool at all is refused below as it is for any tool.
+    if let Some(why) = no_value.filter(|_| outcome != Outcome::Deny || ctx.grant.ask_otherwise) {
+        ctx.audit(Some(row), Some(action), describe(&target), "deny", None, StatusCode::BAD_REQUEST);
+        return deny(StatusCode::BAD_REQUEST, "resource_argument", why, json!({}));
     }
     // Putting a resource in a workspace project (or taking it out) changes which tokens reach it:
     // it also needs `admin` on that resource, where it is now, allowed outright.
@@ -983,7 +1017,9 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
             let widen = (ctx.grant.kind != "workload").then(|| {
                 let (id, index) = match (&lent, &target) {
                     (Some((_, id)), _) => (Some(id.clone()), None),
-                    (None, Target::One(r)) => (r.id.clone(), r.index.clone()),
+                    // As a rule can hold it: a tool's value no rule names exactly proposes the
+                    // tool, never the other names a `,` in the value would read as.
+                    (None, Target::One(r)) => (r.id.clone(), r.index.as_deref().map(|ix| roll_auth::scope::rule_index(about, ix))),
                     _ => (None, None),
                 };
                 let mut q = url::form_urlencoded::Serializer::new(String::new());
@@ -1017,7 +1053,14 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                 && about != "access"
                 && lent.is_none()
                 && asked_env.is_none()
-                && catalog::placement(row, &params).is_none();
+                && catalog::placement(row, &params).is_none()
+                // Only what a rule names exactly as it was asked: a tool's value that would read
+                // as a pattern or as other names (`acme/*`, `a,delete_repo`) proposes nothing,
+                // so what a client sends never shapes the rule its person is shown.
+                && match &target {
+                    Target::One(r) => r.index.as_deref().is_none_or(|ix| roll_auth::scope::rememberable_part(about, ix)),
+                    _ => true,
+                };
             let step_up = if worth {
                 let resources = match (&lent, &target) {
                     (Some((_, id)), _) => roll_auth::scope::Resources::Some(vec![roll_auth::scope::Selector::Id { id: id.clone(), index: None }]),
