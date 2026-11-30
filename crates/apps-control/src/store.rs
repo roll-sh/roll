@@ -1528,6 +1528,9 @@ impl Store {
         // A deleted service is kept this long (`DELETED_KEPT_MS`), stopped, until it's restored
         // or the prune sweep deletes it for good.
         db.add_column("services", "deleted_at", "INTEGER")?;
+        // Whether other builders' files name its commands when its build doesn't say
+        // (`build.read_builder_files`): a service made before they were read keeps its build.
+        db.add_column("services", "builder_files", "INTEGER NOT NULL DEFAULT 0")?;
         db.add_column("runs", "instance", "TEXT")?;
         db.add_column("domains", "warned_at", "INTEGER")?;
         // Targets made before filters follow every environment, previews too, as they did.
@@ -1836,8 +1839,15 @@ impl Store {
                 &format!("INSERT INTO services ({SERVICE_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?)"),
                 params![s.id, s.project, s.name, to_json(&s.source), to_json(&s.build), to_json(&s.run), s.created_at],
             )?;
+            c.execute("UPDATE services SET builder_files = 1 WHERE id = ?", [&s.id])?;
             Ok(())
         })
+    }
+
+    /// Whether other builders' files name a service's commands when its build doesn't say: one
+    /// made since roll reads them.
+    pub fn reads_builder_files(&self, id: &str) -> Result<bool> {
+        Ok(self.db.query_row("SELECT builder_files FROM services WHERE id = ?", [id], |r| r.get::<_, i64>(0)).optional()?.unwrap_or(0) == 1)
     }
 
     pub fn update_service(&self, s: &ServiceRow) -> Result<()> {

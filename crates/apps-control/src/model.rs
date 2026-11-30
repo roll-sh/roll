@@ -594,6 +594,13 @@ pub struct Build {
     /// Netlify's), from the repository's LFS server; off, the pointers are built as they are.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lfs: Option<bool>,
+    /// Other builders' files in the tree (`railpack.json`, `nixpacks.toml`) name its install,
+    /// build and start commands and its provider where nothing else does. Unset: they do for a
+    /// service made since roll reads them, and for one made before only a note in the plan says
+    /// what they'd change (a leftover file never changes its build at a push). False: never.
+    /// Their apt packages (and `Aptfile`'s) are installed either way.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_builder_files: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

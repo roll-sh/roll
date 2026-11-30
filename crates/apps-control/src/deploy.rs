@@ -1907,6 +1907,16 @@ impl Apps {
         // Variables kept as files are files in the build's steps too, at the same paths.
         let (sid, e) = (svc.id.clone(), d.environment.clone());
         overrides.build_files = self.db(move |s| s.variable_files(&sid, &e)).await?.into_iter().filter(|(k, _)| overrides.build_env.contains(k)).collect();
+        // Other builders' files name its commands if it was made since roll reads them, or says
+        // so; otherwise the plan only says what they'd change.
+        let read = match build_cfg.read_builder_files {
+            Some(r) => r,
+            None => {
+                let sid = svc.id.clone();
+                self.db(move |s| s.reads_builder_files(&sid)).await?
+            }
+        };
+        overrides.builder_files = if read { apps_build::BuilderFiles::Apply } else { apps_build::BuilderFiles::Note };
         // A Procfile's command for what this service runs (a cron's command is its own).
         overrides.process = match run.kind {
             _ if from_root => None,

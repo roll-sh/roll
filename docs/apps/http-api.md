@@ -345,6 +345,12 @@ type Build = {
   /** A Git URL service's Git LFS objects in place of their pointers (default false): from the
    *  repository's LFS batch API, checked against each pointer's sha256 and size, 2 GiB in all. */
   lfs?: boolean;
+  /** Other builders' files (`railpack.json`, `nixpacks.toml`) name its install, build and start
+   *  commands and its provider where nothing else does. Unset: they do for a service made since
+   *  roll reads them; for one made before, the plan only says what each would change (a leftover
+   *  file never changes its build at a push). false: never. Their apt packages, and `Aptfile`'s,
+   *  are installed either way. */
+  read_builder_files?: boolean;
 };
 
 type Run = {

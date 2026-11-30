@@ -146,6 +146,12 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
     A static site stays one: a file's start isn't run. With `railpack.json` and
     `nixpacks.toml` both there, `railpack.json`'s commands and provider win.
   - The tree's own Dockerfile says how it builds, so none of them is read beside one (said).
+  - Their commands and provider apply to a service made since roll reads these files, so its
+    first deploy builds as they say and so does every one after. A service made before keeps
+    its build: a leftover `railpack.json` or `nixpacks.toml` can't change its commands at its
+    next push. Its plan notes say what each would change (`nixpacks.toml's start would be …:
+    not taken`), and `build.read_builder_files = true` takes them (`false` never does). Their
+    packages, and `Aptfile`'s, only add to the image, so every service installs them.
 - **Config as code** (`roll.toml` `[app]` in the service's root, like `railway.json`): `builder`,
   `dockerfile`, `install`, `build`, `start`, `pre_deploy`, `health_path`, `watch`, `packages`. Read at each build;
   what it sets wins over the service's settings and is named in the build log and the plan's

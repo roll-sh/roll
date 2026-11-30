@@ -35,6 +35,9 @@ const WORKSPACES_MAX: usize = 50;
 
 /// A shared variable may reference another: this many rounds of them are filled in.
 const SHARED_ROUNDS: usize = 3;
+/// The most bytes a variable's value grows to as its shared variables are filled in: references
+/// that repeat (two of 2,000 each) would otherwise multiply past the CLI's memory.
+const FILLED_MAX: usize = 64 << 10;
 
 const Q_TOKEN: &str = "query { projectToken { projectId environmentId } }";
 const Q_WORKSPACES: &str = "query { me { workspaces { id name } } }";
@@ -401,20 +404,36 @@ pub async fn read(select: &Select) -> anyhow::Result<Live> {
         let mut used: Vec<String> = Vec::new();
         let vars = own
             .into_iter()
-            .map(|(name, mut value)| {
-                // A shared variable is the project's: its value is this service's where it's referenced.
+            .filter_map(|(var, mut value)| {
+                // A shared variable is the project's: its value is this service's where it's
+                // referenced, up to FILLED_MAX bytes (counted as it's filled, never made first).
+                let mut seen = Vec::new();
                 for _ in 0..SHARED_ROUNDS {
+                    let mut size = value.len();
                     let filled = replaced(&value, |f| {
                         let with = shared.get(f.var).filter(|_| f.namespace == Some("shared"))?;
-                        if !used.iter().any(|u| u == f.var) {
-                            used.push(f.var.to_string());
+                        size = size.saturating_add(with.len());
+                        if size > FILLED_MAX {
+                            return None;
+                        }
+                        if !seen.iter().any(|u| u == f.var) {
+                            seen.push(f.var.to_string());
                         }
                         Some(with.clone())
                     });
+                    if size > FILLED_MAX {
+                        notes.push(format!("{name}: {}: with its shared variables filled in it's over {} KiB, so it isn't in the variables", plain(&var), FILLED_MAX >> 10));
+                        return None;
+                    }
                     if filled == value {
                         break;
                     }
                     value = filled;
+                }
+                for u in seen {
+                    if !used.contains(&u) {
+                        used.push(u);
+                    }
                 }
                 let found = references(&value);
                 let whole = matches!(found.as_slice(), [one] if one.span == (0..value.len()));
@@ -427,7 +446,7 @@ pub async fn read(select: &Select) -> anyhow::Result<Live> {
                     .collect();
                 let lower = value.to_ascii_lowercase();
                 let connects = if refs.is_empty() { db_hosts.iter().position(|h| mentions(&lower, h)) } else { None };
-                Var { name, value, refs, whole, connects }
+                Some(Var { name: var, value, refs, whole, connects })
             })
             .collect();
         read.push((vars, used));

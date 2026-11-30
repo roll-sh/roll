@@ -108,6 +108,22 @@ pub struct Overrides {
     /// command when nothing above names one. None reads no Procfile.
     #[serde(skip)]
     pub process: Option<String>,
+    /// Whether other builders' files (`railpack.json`, `nixpacks.toml`; [`builders`]) name its
+    /// commands and provider, or only say in the plan's notes what they would change.
+    #[serde(skip)]
+    pub builder_files: BuilderFiles,
+}
+
+/// What other builders' files do to a plan ([`Overrides::builder_files`]). Their apt packages
+/// (Aptfile's, `aptPkgs`) are installed either way: they only add.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BuilderFiles {
+    /// Their commands and provider are taken where the service says nothing (a new service).
+    #[default]
+    Apply,
+    /// Not taken: a note says what each would change, and how to take them (a service made
+    /// before roll read them, whose build they'd change at its next push).
+    Note,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -334,19 +350,26 @@ pub fn plan(tree: &dyn Tree, overrides: &Overrides) -> Result<Plan, Error> {
         _ => builders::read(tree),
     };
     let set = overrides.trimmed();
+    let apply = overrides.builder_files == BuilderFiles::Apply;
+    let named_provider = if apply { files.provider } else { None };
     // Without them first: their `"..."` is what roll detects, and a static site stays one.
-    let detected = detect(tree, &set, files.provider);
+    let detected = detect(tree, &set, named_provider);
+    if let (false, Some((file, provider)), Ok(p)) = (apply, files.provider, &detected)
+        && p.provider != provider
+    {
+        files.notes.push(format!("{file} would build it as {}, not {}: {}", builders::provider_name(provider), builders::provider_name(p.provider), builders::NOT_TAKEN));
+    }
     let from_procfile = match (&overrides.process, &set.start, &detected) {
         (Some(process), None, Ok(p)) if !own_dockerfile && p.provider != Provider::Static => procfile.get(process.as_str()).map(|cmd| (process.clone(), cmd.clone())),
         _ => None,
     };
-    let taken = files.fill(&set, detected.as_ref().ok(), from_procfile.as_ref().map(|(process, _)| process.as_str()));
+    let taken = files.fill(&set, detected.as_ref().ok(), from_procfile.as_ref().map(|(process, _)| process.as_str()), apply);
     let file_packages = set.packages.is_empty() && !taken.packages.is_empty();
     let mut o = taken.overrides;
     if let Some((_, cmd)) = &from_procfile {
         o.start = Some(cmd.clone());
     }
-    let mut p = if taken.commands.is_empty() && from_procfile.is_none() { detected? } else { detect(tree, &o, files.provider)? };
+    let mut p = if taken.commands.is_empty() && from_procfile.is_none() { detected? } else { detect(tree, &o, named_provider)? };
     // Each says where it came from: a file's command isn't one the service set.
     let named = |notes: &mut Vec<String>, what: &str, cmd: &str, said: String| {
         let set = format!("{what} is set in the service: {cmd}");
