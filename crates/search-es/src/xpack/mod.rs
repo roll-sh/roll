@@ -17,6 +17,7 @@
 pub mod async_results;
 pub mod async_search;
 pub mod autoscaling;
+pub mod ccr;
 pub mod chat;
 pub mod downsample;
 pub mod enrich;
@@ -451,6 +452,10 @@ handlers! { ctx;
     SearchApplicationDeleteBehavioralAnalytics => entsearch::search_application::delete_analytics(ctx).await,
     SearchApplicationPostBehavioralAnalyticsEvent => entsearch::search_application::post_event(ctx).await,
 
+    CcrFollow => ccr::follow(ctx).await,
+    CcrPauseFollow => ccr::pause_follow(ctx).await,
+    CcrFollowInfo => ccr::follow_info(ctx),
+    CcrUnfollow => ccr::unfollow(ctx).await,
     IlmPutLifecycle => ilm::put_lifecycle(ctx).await,
     IlmGetLifecycle => ilm::get_lifecycle(ctx),
     IlmDeleteLifecycle => ilm::delete_lifecycle(ctx).await,

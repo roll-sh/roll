@@ -463,6 +463,8 @@ fn check_target(st: &ClusterState, t: &Target, args: &WriteArgs, expr: &str) -> 
     if t.index.is_closed() {
         return Err(EsError::closed_index(&t.index.name, &t.index.uuid));
     }
+    // A follower index takes only its leader's operations.
+    crate::xpack::ccr::refuse_write(st, &t.index)?;
     crate::meta::blocks::check(std::iter::once(t.index.as_ref()), crate::meta::blocks::Level::Write)?;
     Ok(())
 }

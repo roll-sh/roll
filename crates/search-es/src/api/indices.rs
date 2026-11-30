@@ -804,6 +804,7 @@ pub async fn put_mapping(ctx: &Ctx<'_>) -> EsResult<Reply> {
                 });
             }
             let indices: Vec<Arc<IndexMeta>> = names.iter().map(|n| st.metadata.indices[n].clone()).collect();
+            crate::xpack::ccr::refuse_mapping(st, indices.iter().map(|i| i.as_ref()))?;
             blocks::check(indices.iter().map(|i| i.as_ref()), Level::MetadataWrite)?;
             let mut warnings = Vec::new();
             let mut updated = Vec::new();

@@ -149,6 +149,27 @@ pub trait Links: Send + Sync {
     /// credentials, the target gone or no longer `local`'s owner's); any answer the remote
     /// gives is `Ok`.
     async fn send(&self, local: &str, alias: &str, target: &str, req: EsRequest) -> Result<EsResponse, EsError>;
+    /// Whether `local` may read, now, the index `index_uuid` of the cluster with identity
+    /// `leader` that it follows through its remote `alias` (cross-cluster replication): the
+    /// link still holds and still points at that very cluster, and the leader's grant stands
+    /// and hasn't expired. The answer names the leader's current name: objects are keyed by
+    /// name, and a name can be freed and taken again. Without a control plane nothing is
+    /// granted.
+    async fn follow_check(&self, _local: &str, _alias: &str, _leader: &str, _index_uuid: &str) -> FollowCheck {
+        FollowCheck::Denied("this node keeps no cross-cluster replication grants".into())
+    }
+}
+
+/// What [`Links::follow_check`] found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FollowCheck {
+    /// Granted: the leader cluster's current name.
+    Granted { leader: String },
+    /// The leader cluster is gone (deleted).
+    Gone,
+    /// Not (or no longer) allowed, and why: the link is gone or points elsewhere, the grant
+    /// was revoked or expired.
+    Denied(String),
 }
 
 impl std::fmt::Debug for dyn Links {

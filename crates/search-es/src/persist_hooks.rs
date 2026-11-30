@@ -125,6 +125,41 @@ impl Engine {
         Ok(ie)
     }
 
+    /// Opens the engine of `idx` again from what the storage now holds for its shards, in place
+    /// of the one that is open: a follower index whose leader wrote a new commit point (its
+    /// shards are that commit point's segments, numbered as `numbers`). The swap happens under
+    /// the engine's index map's lock, so no request opens the index in between; requests that
+    /// hold the old engine finish on it.
+    pub fn reopen_seeded(&self, cluster: &crate::Cluster, st: &ClusterState, idx: &IndexMeta, numbers: &[(String, u32)]) -> EsResult<Arc<IndexEngine>> {
+        let mut g = self.indices.write();
+        let analysis = Arc::new(cluster.index_analysis(st, idx)?);
+        let numbers = Numbers::seeded(numbers);
+        let ctx = idx.mapping_ctx();
+        let mut table = FieldTable::build(idx.mapping.clone(), analysis, &ctx, &numbers, &similarities(idx))?;
+        table.key = crate::engine::table_key(st, idx);
+        table.schema = table.schema.clone().with_index_sort(crate::engine::index_sort(idx, &table));
+        table.stripped_vectors = crate::engine::source_vectors::stripped(idx, &table);
+        let mut shards = Vec::new();
+        for i in 0..idx.number_of_shards() {
+            let shard = self.storage.open(&idx.uuid, i, table.schema.clone())?;
+            shards.push(Arc::new(ShardEngine {
+                id: i,
+                shard,
+                counters: ShardCounters::default(),
+                slow: Default::default(),
+                slowlog: self.slowlog.clone(),
+                dirty_since: AtomicI64::new(0),
+                last_search: AtomicI64::new(epoch_ms()),
+                request_cache: crate::engine::request_cache::ShardCache::new(cluster.request_cache.clone()),
+                log: self.storage.log(&idx.uuid, i),
+            }));
+        }
+        crate::engine::apply_shard_settings(idx, &shards);
+        let ie = Arc::new(IndexEngine::assemble(idx.uuid.clone(), idx.name.clone(), shards, numbers, table));
+        g.insert(idx.uuid.clone(), ie.clone());
+        Ok(ie)
+    }
+
     /// Read-only searchers over a durable snapshot's copy of an index ([`SnapshotStorage::load`]),
     /// for restoring it into `idx` (the restored index: the snapshot's mapping). Each shard's
     /// segments are read with the field numbering they were written with.

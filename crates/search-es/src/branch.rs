@@ -182,6 +182,8 @@ pub async fn mark_inherited(cluster: &Cluster) -> EsResult<()> {
                 r.insert("_roll".into(), Value::Obj(roll));
                 store::put(st, crate::opensearch::sm::POLICIES, id, Value::Obj(r), now)?;
             }
+            // Follower indices open paused: a branch doesn't follow.
+            crate::xpack::ccr::pause_inherited(st, now)?;
             let watches: Vec<(String, Value)> = st.metadata.xpack.iter(crate::xpack::watcher::WATCHES).map(|(k, v)| (k.clone(), v.clone())).collect();
             for (id, w) in &watches {
                 let Value::Obj(mut w) = w.clone() else { continue };

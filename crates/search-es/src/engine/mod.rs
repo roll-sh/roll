@@ -54,6 +54,12 @@ pub trait ShardStorage: Send + Sync {
     fn snapshots(&self) -> Option<Arc<dyn SnapshotStorage>> {
         None
     }
+
+    /// What follows other clusters' indices in the same object storage (`None`: shards in
+    /// memory can neither follow nor be followed; see [`crate::xpack::ccr::FollowStorage`]).
+    fn follower(&self) -> Option<Arc<dyn crate::xpack::ccr::FollowStorage>> {
+        None
+    }
 }
 
 /// Durable snapshot contents: search-server keeps each snapshotted shard as a pinned commit
@@ -1001,6 +1007,11 @@ impl Engine {
     /// The storage's durable snapshot contents, if it keeps them.
     pub fn snapshot_storage(&self) -> Option<Arc<dyn SnapshotStorage>> {
         self.storage.snapshots()
+    }
+
+    /// The storage's cross-cluster replication, if it has any.
+    pub fn follow_storage(&self) -> Option<Arc<dyn crate::xpack::ccr::FollowStorage>> {
+        self.storage.follower()
     }
 
     /// The engine of an existing (loaded) index, without creating one.
