@@ -1,6 +1,72 @@
 //! `roll preview …`: preview environments of workspace projects (docs/previews.md).
 
-use crate::{Api, ago, bytes, s};
+use crate::{Api, ago, bytes};
+
+/// A string from the API as the terminal gets it: [`printable`], since much of what `roll preview`
+/// prints is a preview's own words (its notes, a fork's page's drafts, its mail, its requests).
+fn s(v: &Value) -> String {
+    printable(&crate::s(v))
+}
+
+/// Text a preview's code or its visitors wrote, made safe to print: a control character (an escape
+/// sequence's start among them) or a bidirectional override becomes U+FFFD, so nothing in it can set
+/// the terminal's title, write its clipboard, move its cursor or reorder what's shown. Lines and
+/// tabs stay.
+fn printable(t: &str) -> String {
+    t.replace("\r\n", "\n")
+        .chars()
+        .map(|c| if (c.is_control() && c != '\n' && c != '\t') || matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}') { '\u{fffd}' } else { c })
+        .collect()
+}
+
+/// One line of a preview's log as the terminal gets it: its colours (SGR, `ESC [ … m`) kept, as
+/// logs have them, and every other escape (the title, the clipboard (OSC 52), links, cursor moves)
+/// and control character dropped or shown as U+FFFD.
+fn log_line(t: &str) -> String {
+    let mut out = String::with_capacity(t.len());
+    let mut it = t.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '\u{1b}' {
+            out.push(if (c.is_control() && c != '\t') || matches!(c, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}') { '\u{fffd}' } else { c });
+            continue;
+        }
+        match it.peek() {
+            // CSI: parameters and intermediates, then one final byte; only `m` is kept.
+            Some('[') => {
+                it.next();
+                let mut seq = String::from("\u{1b}[");
+                let mut fin = None;
+                for d in it.by_ref() {
+                    seq.push(d);
+                    if ('\u{40}'..='\u{7e}').contains(&d) {
+                        fin = Some(d);
+                        break;
+                    }
+                    if !('\u{20}'..='\u{3f}').contains(&d) {
+                        break;
+                    }
+                }
+                if fin == Some('m') && seq[2..seq.len() - 1].bytes().all(|b| b.is_ascii_digit() || b == b';') {
+                    out.push_str(&seq);
+                }
+            }
+            // OSC (and DCS, SOS, PM, APC): to BEL or ST, all dropped.
+            Some(']' | 'P' | 'X' | '^' | '_') => {
+                it.next();
+                while let Some(d) = it.next() {
+                    if d == '\u{7}' || (d == '\u{1b}' && it.next_if_eq(&'\\').is_some()) {
+                        break;
+                    }
+                }
+            }
+            // Any other escape: it and the character after it.
+            _ => {
+                it.next();
+            }
+        }
+    }
+    out
+}
 use anyhow::bail;
 use clap::Subcommand;
 use serde_json::{Map, Value, json};
@@ -1289,8 +1355,7 @@ pub async fn run(api: &Api, as_json: bool, cmd: Preview) -> anyhow::Result<()> {
             if let Some(mail) = read {
                 let text = api.open_stream(&format!("/v1/previews/{preview}/mail/{mail}")).await?.text().await?;
                 // The preview's code wrote it: no escape sequence of its reaches the terminal.
-                let text: String = text.replace("\r\n", "\n").chars().map(|c| if c.is_control() && c != '\n' && c != '\t' { '\u{fffd}' } else { c }).collect();
-                print!("{text}");
+                print!("{}", printable(&text));
                 return Ok(());
             }
             let v = api.get(&format!("/v1/previews/{preview}/mail")).await?;
@@ -1484,9 +1549,9 @@ pub async fn run(api: &Api, as_json: bool, cmd: Preview) -> anyhow::Result<()> {
                                 } else if !(std::mem::take(&mut fresh) && last.as_deref() == Some(data.as_str())) {
                                     // The service's stderr to ours, its stdout to ours.
                                     if event == "stderr" {
-                                        eprintln!("{data}");
+                                        eprintln!("{}", log_line(&data));
                                     } else {
-                                        println!("{data}");
+                                        println!("{}", log_line(&data));
                                     }
                                     last = Some(data);
                                 }
@@ -1502,7 +1567,7 @@ pub async fn run(api: &Api, as_json: bool, cmd: Preview) -> anyhow::Result<()> {
             let v = api.get(&path).await?;
             if !as_json {
                 for l in v["lines"].as_array().into_iter().flatten() {
-                    println!("{}", l.as_str().unwrap_or(""));
+                    println!("{}", log_line(l.as_str().unwrap_or("")));
                 }
                 return Ok(());
             }
@@ -1913,8 +1978,18 @@ async fn swap_to(url: String, headers: Vec<(String, String)>, port: u16) -> anyh
 
 #[cfg(test)]
 mod tests {
-    use super::{patch, try_steps};
+    use super::{log_line, patch, printable, try_steps};
     use serde_json::json;
+
+    #[test]
+    fn a_previews_words_reach_the_terminal_without_their_escapes() {
+        // A note (a fork's page wrote its draft): nothing that drives the terminal, no reordering.
+        let note = "looks off\u{1b}]0;owned\u{7}\u{1b}[2J here \u{202e}evil\nsecond line\ttab";
+        assert_eq!(printable(note), "looks off\u{fffd}]0;owned\u{fffd}\u{fffd}[2J here \u{fffd}evil\nsecond line\ttab");
+        // A log line keeps its colours and loses the clipboard (OSC 52), the title, links and cursor moves.
+        let log = "\u{1b}[1;31mERROR\u{1b}[0m boot \u{1b}]52;c;cm0gLXJm\u{7}\u{1b}]8;;https://evil.example\u{1b}\\link\u{1b}]8;;\u{1b}\\ \u{1b}[3A\u{1b}[?25l done\r";
+        assert_eq!(log_line(log), "\u{1b}[1;31mERROR\u{1b}[0m boot link  done\u{fffd}");
+    }
 
     #[test]
     fn try_words_are_steps_in_order() {
