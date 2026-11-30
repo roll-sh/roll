@@ -49,7 +49,7 @@ export const Route = createFileRoute("/dashboard/apps/alerts")({
     return (
       <AppShell crumb="Alert">
         <div className="mx-auto flex max-w-xl flex-col gap-4">
-          <h1 className="text-[22px] font-semibold tracking-[-0.04em]">Acknowledge an alert</h1>
+          <h1 className="text-2xl font-semibold tracking-[-0.04em]">Acknowledge an alert</h1>
           {!project || !alert ? (
             <p className="text-[13px] text-muted">This link doesn&apos;t say which alert: open it from the alert&apos;s message again.</p>
           ) : error ? (

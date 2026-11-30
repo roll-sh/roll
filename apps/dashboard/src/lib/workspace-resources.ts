@@ -112,7 +112,7 @@ function redis(d: RedisDb): ResourceView {
     name: d.name,
     sub: `${d.host}:${d.port}`,
     state: active ? "online" : "idle",
-    stateLabel: active ? "Active" : "Idle",
+    stateLabel: active ? "Active" : "Scaled to zero",
     meta: d.status.used_memory != null ? formatBytes(d.status.used_memory) : `${d.max_memory_mb} MB max`,
     connect: maskRedis(d.redis_url),
     copy: d.redis_url,
@@ -239,7 +239,8 @@ function vhost(v: VHost): ResourceView {
   return {
     kind: "queue",
     ref: v.name,
-    name: v.name,
+    // RabbitMQ's default vhost is named "/": alone, on a card or in a list, that reads as nothing.
+    name: v.name === "/" ? "/ (default vhost)" : v.name,
     sub: maskUri(v.amqp_url),
     state: asleep ? "idle" : "online",
     stateLabel: asleep ? "Scaled to zero" : "Running",

@@ -1,5 +1,5 @@
 import { ChevronRight, Plug, ShieldCheck } from "lucide-react";
-import { useEffect, useState, type KeyboardEvent } from "react";
+import { useEffect, useState, type KeyboardEvent, type ReactNode } from "react";
 import {
   accessApi,
   CLIENT_NAMES,
@@ -244,7 +244,7 @@ export function ConnectPanel({ token }: { token?: string }) {
         </label>
         <p className="text-[13px] text-muted">{CLIENT_WHERE[client]}</p>
         <div className="relative rounded-lg border border-line bg-bg">
-          <pre className="overflow-x-auto p-3 pr-10 font-mono text-[12px] leading-relaxed">{cfg.text}</pre>
+          <pre className="whitespace-pre-wrap [overflow-wrap:anywhere] p-3 pr-10 font-mono text-[12px] leading-relaxed">{cfg.text}</pre>
           <span className="absolute top-2 right-2">
             <CopyButton id={`cfg-${client}`} text={cfg.text} copied={copied} onCopy={copy} />
           </span>
@@ -831,102 +831,104 @@ function PolicyPanel() {
       })
       .catch(() => setP(null));
   }, []);
+  const [saved, setSaved] = useState(0);
+  useEffect(() => {
+    if (!saved) return;
+    const t = setTimeout(() => setSaved(0), 2000);
+    return () => clearTimeout(t);
+  }, [saved]);
   if (!p) return null;
   const save = async (next: Policy) => {
     setError(null);
     try {
       setP(await accessApi.setPolicy(next));
+      setSaved(Date.now());
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
   };
+  const days_ = (value: string, set: (v: string) => void, commit: (v: number | null) => void, label: string, placeholder = "∞") => (
+    <input
+      value={value}
+      onChange={(e) => set(e.target.value.replace(/\D/g, ""))}
+      onBlur={() => commit(value ? Number(value) : null)}
+      onKeyDown={commitOnEnter}
+      placeholder={placeholder}
+      inputMode="numeric"
+      aria-label={label}
+      className={`${input} w-16 text-center font-mono text-[12px]`}
+    />
+  );
+  const box = (checked: boolean, onChange: (v: boolean) => void, label: string) => (
+    <label className="flex items-center gap-1.5">
+      <input type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} />
+      {label}
+    </label>
+  );
   return (
-    <div className="space-y-2">
-      <div className="flex flex-wrap items-center gap-3 text-[12px] text-muted">
-        <span>Every token:</span>
-        <label className="flex items-center gap-1.5">
-          lives at most
-          <input
-            value={days}
-            onChange={(e) => setDays(e.target.value.replace(/\D/g, ""))}
-            onBlur={() => void save({ ...p, max_days: days ? Number(days) : null })}
-            placeholder="∞"
-            inputMode="numeric"
-            className={`${input} w-16 text-center font-mono text-[12px]`}
-            aria-label="Longest lifetime in days"
-            onKeyDown={commitOnEnter}
-          />
-          days
-        </label>
-        <label className="flex items-center gap-1.5">
-          <input type="checkbox" checked={Boolean(p.require_expiry)} onChange={(e) => void save({ ...p, require_expiry: e.target.checked })} />
-          must expire
-        </label>
-        <span className="flex flex-wrap items-center gap-1.5">
-          people's tokens that can
+    // Linear's settings: one setting a row, what it does on the left, its control on the right, and
+    // a word when a change has saved (each one saves on its own).
+    <Panel
+      title="Token policy"
+      aside={
+        <span aria-live="polite" className={`text-[11.5px] transition-opacity duration-200 ${saved ? "text-ok opacity-100" : "opacity-0"}`}>
+          Saved
+        </span>
+      }
+    >
+      <div className="divide-y divide-line text-[12.5px]">
+        <PolicyRow title="Longest lifetime" note="No token lives longer, whatever its maker picks.">
+          {days_(days, setDays, (v) => void save({ ...p, max_days: v }), "Longest lifetime in days")}
+          <span className="text-muted">days</span>
+          {box(Boolean(p.require_expiry), (v) => void save({ ...p, require_expiry: v }), "must expire")}
+        </PolicyRow>
+        <PolicyRow title="Unused tokens stop" note="A token nobody used for this long stops working.">
+          {days_(idle, setIdle, (v) => void save({ ...p, max_idle_days: v }), "Days unused before a token stops")}
+          <span className="text-muted">days unused</span>
+        </PolicyRow>
+        <PolicyRow title="People's tokens need your approval" note="When they can do any of these.">
           {APPROVABLE.map((act) => {
             const on = (p.approve_people ?? []).includes(act);
             return (
-              <label key={act} className="flex items-center gap-1">
-                <input
-                  type="checkbox"
-                  checked={on}
-                  onChange={() => void save({ ...p, approve_people: on ? (p.approve_people ?? []).filter((x) => x !== act) : [...(p.approve_people ?? []), act] })}
-                />
-                {act}
-              </label>
+              <span key={act}>
+                {box(on, () => void save({ ...p, approve_people: on ? (p.approve_people ?? []).filter((x) => x !== act) : [...(p.approve_people ?? []), act] }), act)}
+              </span>
             );
           })}
-          need your approval
-        </span>
-        <label className="flex items-center gap-1.5">
-          stops after
-          <input
-            value={idle}
-            onChange={(e) => setIdle(e.target.value.replace(/\D/g, ""))}
-            onBlur={() => void save({ ...p, max_idle_days: idle ? Number(idle) : null })}
-            placeholder="∞"
-            inputMode="numeric"
-            className={`${input} w-16 text-center font-mono text-[12px]`}
-            aria-label="Days unused before a token stops"
-            onKeyDown={commitOnEnter}
-          />
-          days unused
-        </label>
-        <label className="flex items-center gap-1.5">
-          people have
-          <input
-            value={wait}
-            onChange={(e) => setWait(e.target.value.replace(/\D/g, ""))}
-            onBlur={() => void save({ ...p, approval_wait_minutes: wait ? Number(wait) : null })}
-            placeholder="10"
-            inputMode="numeric"
-            className={`${input} w-16 text-center font-mono text-[12px]`}
-            aria-label="Minutes a request waits for a person"
-            onKeyDown={commitOnEnter}
-          />
-          minutes to decide
-        </label>
+        </PolicyRow>
+        <PolicyRow title="Time to decide" note="How long a request waits for a person.">
+          {days_(wait, setWait, (v) => void save({ ...p, approval_wait_minutes: v }), "Minutes a request waits for a person", "10")}
+          <span className="text-muted">minutes</span>
+        </PolicyRow>
+        <PolicyRow title="Agents through MCP" note="Whatever their token allows.">
+          {box(Boolean(p.mcp_lockdown), (v) => void save({ ...p, mcp_lockdown: v }), "always in lockdown")}
+          {box(Boolean(p.mcp_read_only), (v) => void save({ ...p, mcp_read_only: v }), "only read")}
+          {box(Boolean(p.mcp_require_grant), (v) => void save({ ...p, mcp_require_grant: v }), "never with the admin token")}
+        </PolicyRow>
+        <div className="space-y-2 px-5 py-3">
+          <ApprovalRules rules={p.approval_rules ?? []} save={(approval_rules) => save({ ...p, approval_rules })} />
+          <AgentAsks rules={p.agents_ask ?? []} save={(agents_ask) => save({ ...p, agents_ask })} />
+          <OAuthClients list={p.oauth_clients ?? []} save={(oauth_clients) => save({ ...p, oauth_clients })} />
+        </div>
+        {error && (
+          <div className="px-5 py-3">
+            <ErrorNote error={error} />
+          </div>
+        )}
       </div>
-      <ApprovalRules rules={p.approval_rules ?? []} save={(approval_rules) => save({ ...p, approval_rules })} />
-      <div className="flex flex-wrap items-center gap-3 text-[12px] text-muted">
-        <span>Agents (through MCP):</span>
-        <label className="flex items-center gap-1.5">
-          <input type="checkbox" checked={Boolean(p.mcp_lockdown)} onChange={(e) => void save({ ...p, mcp_lockdown: e.target.checked })} />
-          always in lockdown
-        </label>
-        <label className="flex items-center gap-1.5">
-          <input type="checkbox" checked={Boolean(p.mcp_read_only)} onChange={(e) => void save({ ...p, mcp_read_only: e.target.checked })} />
-          only read
-        </label>
-        <label className="flex items-center gap-1.5">
-          <input type="checkbox" checked={Boolean(p.mcp_require_grant)} onChange={(e) => void save({ ...p, mcp_require_grant: e.target.checked })} />
-          never with the admin token
-        </label>
+    </Panel>
+  );
+}
+
+/** One policy setting: what it is and does on the left, its controls on the right. */
+function PolicyRow({ title, note, children }: { title: string; note: string; children: ReactNode }) {
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2 px-5 py-3">
+      <div className="min-w-0">
+        <p className="text-fg">{title}</p>
+        <p className="text-[12px] text-subtle">{note}</p>
       </div>
-      <AgentAsks rules={p.agents_ask ?? []} save={(agents_ask) => save({ ...p, agents_ask })} />
-      <OAuthClients list={p.oauth_clients ?? []} save={(oauth_clients) => save({ ...p, oauth_clients })} />
-      <ErrorNote error={error} />
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-muted">{children}</div>
     </div>
   );
 }
@@ -1029,7 +1031,7 @@ function OAuthClients({ list, save }: { list: string[]; save: (next: string[]) =
         onChange={(e) => setEntry(e.target.value)}
         onKeyDown={(e) => e.key === "Enter" && void add()}
         placeholder="claude.ai, localhost, device, cursor:"
-        className={`${input} w-56 font-mono text-[12px]`}
+        className={`${input} w-80 max-w-full font-mono text-[12px]`}
         aria-label="An OAuth client that may connect"
       />
       {entry.trim() && (

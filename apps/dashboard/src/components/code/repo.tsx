@@ -208,7 +208,7 @@ function OverviewTab({
       />
       {repo.import && repo.import.state !== "done" && <ImportNote repo={repo} />}
       {/* min-w-0: a grid item is as wide as its widest line (the curl example), wider than a phone. */}
-      <div className="grid gap-4 lg:grid-cols-5 [&>*]:min-w-0">
+      <div className="grid items-start gap-4 lg:grid-cols-5 [&>*]:min-w-0">
         <Panel
           title="Landing"
           className="lg:col-span-3"
@@ -312,7 +312,7 @@ function ConnectPanel({ repo }: { repo: Repo }) {
         <div className="space-y-2">
           <p className="text-[12px] text-subtle">Land without a checkout</p>
           <div className="relative rounded-lg border border-line bg-bg">
-            <pre className="overflow-x-auto px-3 py-2 pr-9 font-mono text-[11px] leading-5">{land}</pre>
+            <pre className="whitespace-pre-wrap [overflow-wrap:anywhere] px-3 py-2 pr-9 font-mono text-[11px] leading-5">{land}</pre>
             <span className="absolute top-1.5 right-1.5">
               <CopyButton id="land" text={land} copied={copied} onCopy={copy} />
             </span>
