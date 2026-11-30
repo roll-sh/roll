@@ -639,7 +639,8 @@ someone looked can steer an agent (a "rug pull"). roll offers only what was revi
   acts on: its `name`, `title`, `description`, `inputSchema`, `outputSchema` and `annotations`
   (SHA-256, each object's keys in order, so the upstream's own ordering doesn't matter).
 - `tools/list` shows the pinned copy, never what the upstream lists now. Its annotations are the
-  ones the pinned action gives it, so a client's read-only mode and roll's gate agree.
+  ones its action gives it (the pinned one, or the stricter one the operator
+  [holds it at](#curating)), so a client's read-only mode and roll's gate agree.
 - What the upstream lists now is read again at most every 30 seconds (an upstream that didn't
   answer, every 10). A tool is listed and callable only while it hashes to its pin. One that
   changed, is new, or is gone is held: not listed, and a call answers 409. An upstream that can't be
@@ -656,12 +657,15 @@ tool here: `POST /v1/mcp/upstreams/{id}/tools/{tool}/call`.
 - **The action is the pin's.** The catalogue row says `Act::Pinned`: the gate reads the tool's pin
   and decides the call as `read` (the pinned `readOnlyHint` is `true`), else `delete` (the pinned
   `destructiveHint` is `true`), else `write` (a hint that isn't a boolean says nothing). The upstream's word decides nothing after the review: a tool that later claims to only
-  read is still the write it was pinned as, and held.
+  read is still the write it was pinned as, and held. An upstream that leaves a hint off is
+  pinned as less than it does, so the operator can hold a tool at a stricter action
+  ([Curating](#curating)): the call is then decided as the stricter of the two.
 - **A tool that isn't pinned has no action.** The gate decides it as a read of the upstream, so
   only a token that reaches the upstream learns it isn't there (404), and nobody is asked to
   approve it.
 - **The pin can't move under a decision.** The gate hands the route the action and hash it decided
-  by; the route reads the pin again and answers 409 `reviewed` if it's another.
+  by; the route reads the pin again and answers 409 `reviewed` if it's another: reviewed again,
+  or held at another action since.
 - `tools/list` shows a token only the tools its rules reach: product `mcp`, that upstream (or
   that tool of it by name), that tool's action (an `ask` counts).
 - The call is in the audit log as any tool's is: the tool's listed name, product `mcp`, the
@@ -674,7 +678,7 @@ tool here: `POST /v1/mcp/upstreams/{id}/tools/{tool}/call`.
 ### What a rule can name
 
 A rule on `mcp` names upstreams, and a token then reaches every tool pinned for them, each at the
-action it was pinned with. It can also name some of an upstream's tools, as Cloudflare's portals
+action it was pinned with (or the stricter one the operator holds it at). It can also name some of an upstream's tools, as Cloudflare's portals
 and Docker's gateway let an admin pick them:
 
 ```json
@@ -705,7 +709,8 @@ and Docker's gateway let an admin pick them:
 
 A pinned tool is offered as its upstream wrote it. The operator can change how one is offered
 without unpinning it, as Cloudflare's portals let an admin: list it under another name, describe
-it in their own words, or hide it.
+it in their own words, hide it, or decide its calls as a stricter action than its annotations
+gave it.
 
 ```sh
 curl -X PUT $ROLL_API_URL/v1/mcp/upstreams/tracker/tools/search/curation \
@@ -713,8 +718,10 @@ curl -X PUT $ROLL_API_URL/v1/mcp/upstreams/tracker/tools/search/curation \
   -d '{"alias": "find_issues", "description": "Find issues by keyword. Read-only."}'
 ```
 
-The body is `{alias?, description?, hidden?}`: a field left out stays as it is, and `null` clears
-it (`hidden: null` shows the tool). `{tool}` is always the upstream's own name for the tool.
+The body is `{alias?, description?, hidden?, action?}`: a field left out stays as it is, and
+`null` clears it (`hidden: null` shows the tool). `{tool}` is always the upstream's own name for
+the tool. The answer is the tool's `name`, `listed_as`, `action` (what a call is decided as),
+`pinned_action` (what its annotations said), `hash` and `curation`.
 
 - **It's a review decision:** `admin` on `mcp` for the whole upstream, like a review, never a
   rule for one tool of it. It has its own route rather than a field of the review's body because
@@ -740,8 +747,23 @@ it (`hidden: null` shows the tool). `{tool}` is always the upstream's own name f
   It isn't text from outside roll: it carries no `outside` mark, and lockdown, which withholds
   what an upstream answers, doesn't withhold it. Everything else stays the upstream's as pinned:
   the input schema, the title and the annotations.
-- **The action can't be curated.** It stays the one pinned from the annotations
-  ([What a call is](#what-a-call-is)).
+- **An action makes a tool stricter, never looser.** A pin's action is the upstream's own word
+  ([What a call is](#what-a-call-is)), and an upstream that leaves `destructiveHint` off a tool
+  that deletes things gets it pinned as `write`, which a token that may write and not delete can
+  then call. `{"action": "delete"}` holds it at `delete`. The order is `read`, then `write`,
+  then `delete`, and the tool's action is the stricter of the pinned one and the operator's:
+  - One looser than the pin's own is a 400 that says so and changes nothing (`read` on a tool
+    pinned as a write). `null` clears it, and the tool is decided as it was pinned again.
+  - It's the action everywhere one is read: the gate's decision for the call, the annotations
+    `tools/list` shows (so `delete` lists with `destructiveHint: true`, and a client's read-only
+    mode agrees), search mode, `tools[].action` of `GET /v1/mcp/upstreams`, and which tools a
+    token's rules reach. `GET /v1/mcp/upstreams/{id}` has both: `action`, and `pinned_action`
+    beside `curation.action`.
+  - It never loosens anything. Reviewed again with annotations that say as much or more
+    (pinned as `delete`, held at `write`), the operator's does nothing; with ones that say less,
+    it still holds.
+  - Changed while a call is being decided, that call is a 409 `reviewed`, as after a review: no
+    call runs at an action nobody decided.
 - **A hidden tool stays pinned and is offered to nobody:** it isn't in `tools/list`, search mode
   or the list's `tools`, and a call answers 404 `hidden`. For a token the gate says so, deciding
   the call as the tool was pinned: only a token that reaches the tool learns it's hidden, and
@@ -998,9 +1020,11 @@ through `lib/mcp-gateway-api.ts`) is all of the above for a person at a screen:
   the upstream (its name typed to confirm).
 - **An admin curates a pinned tool where they review it** ([Curating](#curating)): opened, a
   pinned tool has its alias (after `<upstream>__`), a description of the admin's beside the
-  server's own, and Hidden. Saving sends only what moved, asks nothing of the server and unpins
-  nothing; the row then shows the name agents list, the server's own name beside it, and
-  "hidden".
+  server's own, Hidden, and "Decided as": the action it was pinned as, or one of the stricter
+  ones (a looser one isn't offered; a tool pinned as `delete` has none). Saving sends only what
+  moved, asks nothing of the server and unpins nothing; the row then shows the name agents
+  list, the server's own name beside it, the action a call is decided as with what its
+  annotations say when that's less, and "hidden".
 - **An admin sets an upstream's limits and sees its health where they review it**
   ([Limits and health](#limits-and-health)): a row of calls, tool errors, unreachable, limited,
   p50 and p95 over the last 15 minutes on the node that answered, when it last failed and why,
@@ -1013,7 +1037,7 @@ through `lib/mcp-gateway-api.ts`) is all of the above for a person at a screen:
 
 Its tests are `apps/dashboard/src/components/access/mcp-servers.test.tsx`: a person's landing,
 Connect and Disconnect; an admin's review pinning the hashes it was shown, a tool curated by its
-own name, a limit saved beside its health, and a 409 read again.
+own name and held at a stricter action, a limit saved beside its health, and a 409 read again.
 
 ### From the CLI
 
@@ -1026,9 +1050,9 @@ its id or its name, and every command takes `--json`.
 | `roll mcp upstream list` | the upstreams the caller reaches: id, name, origin, auth, how many tools are pinned, when it was reviewed and, for a person, their own connection (`connected`, `reconnect` with why, `not connected`) |
 | `roll mcp upstream add <name> <url>` | register a `shared` upstream. `--credential-stdin` reads its credential from stdin, with `--header H` and `--scheme S` (`""` sends the value alone) saying where it goes |
 | `roll mcp upstream add <name> <url> --auth oauth` | register one that takes each person's own sign-in, with `--issuer`, `--client-id`, `--client-secret-stdin` and `--scopes` when roll's client there was registered by hand |
-| `roll mcp upstream show <id\|name>` | the upstream read again now: its limits, how its calls went over the last 15 minutes on the node that answered (calls, tool errors, unreachable, limited, p50 and p95, and the last error), each pinned tool with its state (`offered`, or `held` as `changed`, `gone` or `unreachable`), action and hash, how it was curated (`listed as`, `hidden`, your description), and each tool it lists that isn't pinned (`new`, or why it can't be pinned), with their definitions |
+| `roll mcp upstream show <id\|name>` | the upstream read again now: its limits, how its calls went over the last 15 minutes on the node that answered (calls, tool errors, unreachable, limited, p50 and p95, and the last error), each pinned tool with its state (`offered`, or `held` as `changed`, `gone` or `unreachable`), action (what a call is decided as) and hash, how it was curated (`listed as`, `hidden`, the action you hold it at beside what its annotations say, your description), and each tool it lists that isn't pinned (`new`, or why it can't be pinned), with their definitions |
 | `roll mcp upstream review <id\|name> --tool NAME… \| --all` | pin exactly the named tools, or every tool it lists now; whatever else was pinned stops being offered |
-| `roll mcp upstream curate <id\|name> <tool>` | how one pinned tool is offered ([Curating](#curating)): `--alias NAME` or `--no-alias`, `--description-stdin` (your description, read from stdin) or `--no-description`, `--hide` or `--show`. `<tool>` is the upstream's own name; what isn't named stays as it is |
+| `roll mcp upstream curate <id\|name> <tool>` | how one pinned tool is offered ([Curating](#curating)): `--alias NAME` or `--no-alias`, `--description-stdin` (your description, read from stdin) or `--no-description`, `--hide` or `--show`, `--action write\|delete` (decide its calls as a stricter action than it was pinned; a looser one is refused) or `--no-action`. `<tool>` is the upstream's own name; what isn't named stays as it is |
 | `roll mcp upstream limits <id\|name>` | its limits ([Limits and health](#limits-and-health)): `--per-minute N` (calls a minute across every caller), `--per-caller N` (for each caller), either as `0` for none, or `--none` for no limits. What isn't named stays as it is; without a flag it prints the limits it has |
 | `roll mcp upstream remove <id\|name>` | remove it, its pins and every person's connection; its name is typed back to confirm, or `--yes` |
 | `roll mcp upstream connections <id\|name>` | who is connected to an `oauth` upstream |
@@ -1062,7 +1086,7 @@ its id or its name, and every command takes `--json`.
 Its test is `crates/roll-cli/tests/mcp_upstream.rs`: the real binary against these routes behind
 the gate, with a fake upstream on loopback (a credential refused on the command line and taken
 from stdin, a review that pins what was read and refuses another hash, a definition's escape
-sequence written out, a pinned tool curated, its limits set and shown, and removing).
+sequence written out, a pinned tool curated and held at a stricter action, its limits set and shown, and removing).
 
 ## Approvals
 
@@ -2174,15 +2198,14 @@ code's tools through `/v1/mcp?toolsets=code`, where their session decides throug
    Disconnect, an admin's registering and reviewing). `roll mcp upstream …` is the same from a
    terminal ([From the CLI](#from-the-cli)), a rule names some of an upstream's tools
    ([What a rule can name](#what-a-rule-can-name)), the operator curates a pinned tool: another
-   name, their own description, or hidden ([Curating](#curating)), and limits an upstream's calls
+   name, their own description, hidden, or a stricter action than its annotations gave it
+   ([Curating](#curating)), and limits an upstream's calls
    and reads how they went ([Limits and health](#limits-and-health)). What's left, in order:
    a person's tokens in roll secrets once it has a home
    for a credential that is a person's and no project's (they're sealed in roll-access until
    then, and why is written there); a `roll://` reference as the shared credential once
    upstreams belong to a workspace project (`bind_ref` needs one).
-2. **Tightening a pinned tool's action:** the operator can make a tool stricter than its
-   annotations say (write → delete), never looser: an upstream that leaves out `destructiveHint`
-   is pinned as `write` (#1476's review).
+2. **The user's decisions on Postgres superusers** (found 2026-11-30 with roll secrets): (a) whether a tenant on the hosted fleet ever holds a project's superuser (the dashboard's SQL console, `admin` grants' SQL; Neon never gives it out), since `COPY … TO PROGRAM` is a shell in the compute container; (b) network isolation between computes (today one shared Docker network `roll`, with the host reachable through `host-gateway`; IMDS is blocked by hop limit 1). Meanwhile secrets, apps and previews hand code the branch's owner role (`app_connection_uri`), not the superuser.
 3. **stdio upstreams in containers** (Docker's MCP Gateway): only through the apps or previews runtime, never on a fleet node; larger, and the user's call before it starts.
 4. **Watched:** SEP-1913 (`sensitiveHint`, `privateHint` and `maliciousActivityHint` annotations, close to lockdown's marks) and the files extension (Claude says uploads are "rolling out soon").
 
