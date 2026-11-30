@@ -834,9 +834,15 @@ the grant, look, read, list the states again, confirm, apply.
   carries its cursor onto the new base's ranges (the same node and tenure; a frozen copy of the
   range it was reading qualifies). The index is built again on the new base's segments beside
   the one that serves, brought to that cursor from the ranges, and only then put in its place:
-  searches never go back, and a stop at any moment closes at what was served. The buffer itself
-  isn't kept (section 2, "The invariant"): the operations between the new base and the cursor
-  are read again from the store.
+  searches never go back, and a stop at any moment closes at what was served. A catch-up that
+  fails leaves the engine that serves in place, and the next look tries again on the commit
+  points already written. The buffer itself isn't kept (section 2, "The invariant"): the
+  operations between the new base and the cursor are read again from the store.
+- **What holds a follower shows in `_ccr/info`.** A follower index that read an operation it
+  can't apply (while it follows, at a rebase's catch-up, or on the way to a stop point) shows
+  `paused` with the reason as `fatal_exception`, until it applies it. Elasticsearch shows
+  `fatal_exception` in `_ccr/stats` (slice 1b); a read that fails and is tried again isn't
+  shown (that is stats' `read_exceptions`), only logged.
 - **Followers poll.** A follower index looks at its leader every second
   (`--search-follow-poll-ms`) while its looks find something, and half as often after each look
   that finds nothing or fails, down to every 30 s (`--search-follow-idle-poll`). So an idle
@@ -896,7 +902,7 @@ the grant, look, read, list the states again, confirm, apply.
 | `held_at` on progress, on every generation | Settled. `held_at` moves when the cursor or the base does (never on a rewrite alone), the collector tests it on every retained generation, and the marks snapshot carries it (format 2). It's a field of its own: `written_ms` moves on every rewrite. The follower never counts on its hold: every look checks the leader's newest commit point before it reads a file, so a missing file is a rebase when the leader moved, and can't be missing when it didn't. Clock skew only moves the release. Test: `garbage_collection_keeps_what_a_follower_names_and_lets_go_of_a_stale_hold`. A rebase that wrote its commit point and couldn't open it opens the same one again and writes nothing, so a stuck follower's hold lapses too; a stop that nobody finished for over an hour is counted by the collector (`follow_stops_pending`). Tests also: `a_rebase_that_cant_open_writes_its_commit_point_once`, the collector's window case. |
 | Grants fail closed | Settled. A leader's state change deletes the grants it ends before it is saved (`drop_dead_grants` in `Cluster::update`: every change, whatever made it, so there's no list of paths to forget one from), every load evaluates them again (`reevaluate_grants`), the follower checks its grant first in every look (bootstraps and rebases included) and pauses when it is gone or expired, and removing a link deletes its grants. Test: `following_is_decided_on_the_leader_and_ends_with_its_grant` (a key that stops naming the index, a key invalidated, a link whose maker lost the leader, a link removed). Not tested path by path: a snapshot restore, a branch reset, a flavor switch and queued revocations, which all end in a state save or a load. |
 | A kept copy made after its owner was lost | Deferred with `promote` (slice 5). |
-| Records held for a mapping version at the drain | Settled: the look that decides the drain copies the index's last mapping from the newest state of the leader's last tenure that still has it; an operation the engine still refuses is counted as the leader's own replay counts it. While it follows, such an operation is held, never skipped. Test: `an_operation_ahead_of_its_mapping_is_held_until_the_mapping_arrives`. |
+| Records held for a mapping version at the drain | Settled: the look that decides the drain copies the index's last mapping from the newest state of the leader's last tenure that still has it, searching every state retained. An operation the engine still refuses (no retained state has its mapping: a leader without a point-in-time window that wrote states of its own after the delete) holds the stop: the commit point stays `Stopping`, so the leader's ranges are kept, and `_ccr/info` shows the follower `paused` with the reason. A load of a stopping commit point replays it the same way. Nothing is applied with a mapping that lacks its fields and nothing is dropped; deleting the follower index ends it. While it follows, such an operation is held the same way. Tests: `a_drain_finds_the_last_mapping_in_any_retained_state`, `a_drain_holds_what_no_retained_mapping_can_take`, `an_operation_ahead_of_its_mapping_is_held_until_the_mapping_arrives`. |
 | Order of a new range | Settled: a rebase writes the follower's commit point, naming the range, before it opens the index on it. |
 | WAL format | Settled as "reader first": every node reads the mapping version, the follower holds a record on it, and the writer exists behind `WalConfig.mapping_versions`, off. Until the writer is on (slice 1b, a release later), the follower holds a record whose fields its mapping lacks until the leader's trusted state brings them. |
 | History id: rolls | Settled: a restore branches with a new id (`branch_with`), a reset carries its own in its intent. Test: `a_reset_and_a_restore_are_another_history`. |

@@ -2594,6 +2594,8 @@ the rest are skipped by the tests' own prerequisites.
     parse-time settings don't follow yet, and neither do `resume_follow`, `_ccr/stats`,
     `forget_follower` and auto-follow (they answer as not implemented).
   - A paused follower can't be resumed yet: unfollow it, or delete it and follow again.
+  - A follower held by an operation it can't apply shows `paused` in `_ccr/info`, with the
+    reason as `fatal_exception` (Elasticsearch's field of `_ccr/stats`), until it applies it.
   - A follower index looks at its leader every second while it finds something and backs off
     to every 30 s when it doesn't: the first operation after an idle period is up to 30 s late.
   - `index.xpack.ccr.following_index` is a private setting: it can't be set or changed.
