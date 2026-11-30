@@ -1650,7 +1650,14 @@ its network. Every credential of the link is one of two roles:
   or read and write the server's files. The link asks roll Postgres for the role the first time
   one of those fields resolves on a branch that has none (the root branch included; that wakes
   the compute once), and reads the branch's `app_connection_uri` after that. `host`, `port` and
-  `database` name no role and are read as before.
+  `database` name no role and are read as before. A leaked password is rotated at roll
+  Postgres: `POST …/app-role {"rotate": true}` (`Control::rotate_app_role`; reveal on the
+  project, as the route is) sets a new one on the compute before roll keeps it and answers the
+  new `app_connection_uri`. The old one logs in no more at once, and sessions it opened stay
+  until they end. roll apps' Postgres link hands out the same role (its `DATABASE_URL`), and its
+  link rotation calls the same function, so either side's rotation is the other's too: a
+  resolve reads the new one, and apps' running deployments keep the old one until they're
+  redeployed (apps' own rotation redeploys them, then ends the old sessions).
 - **The issued fields** are a role made for the link (`roll_` and 12 letters and digits). It
   holds `pg_read_all_data`, so it reads every table whoever owns it. With `permission: write`
   (the default) it also holds `pg_write_all_data` and everything on the schema `public`, and

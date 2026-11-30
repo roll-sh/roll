@@ -1331,8 +1331,8 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   `link.revoke_failed` (once; a target asks for it, it isn't sent by default) and a line in the
   log of each environment that uses the link. A Postgres link's credential is the database's
   own role (`DATABASE_URL`, read at each deploy): its password is replaced at the database
-  (`Resources::rotate`; pg-control's `swap_app_password`, set on the compute as roll's own SQL
-  before roll keeps it), and the role can't have two, so the old one stops working for new
+  (`Resources::rotate`; pg-control's `rotate_app_role`, the one behind `POST …/app-role
+  {"rotate": true}`, set on the compute as roll's own SQL before roll keeps it), and the role can't have two, so the old one stops working for new
   logins at once. So it rotates only when no other service links the database (400 naming
   them: their new connections would fail), and every environment that uses it is redeployed (a
   named one is 400 while others run with it). Its "revocation" ends the role's sessions that

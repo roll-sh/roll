@@ -825,7 +825,8 @@ impl Resources for RollResources {
     }
 
     /// A Postgres link's owner role gets a new password (a leaked `DATABASE_URL`): pg-control's
-    /// compare-and-swap, set on the compute before roll keeps it. What ends the old one's
+    /// `rotate_app_role`, the one behind `POST …/app-role {"rotate": true}` (roll secrets' link
+    /// hands out the same role, and reads its URL at each resolve). What ends the old one's
     /// sessions names the moment the role stopped taking it, on the compute's clock.
     async fn rotate(&self, kind: LinkKind, r#ref: &str) -> anyhow::Result<Option<apps_control::integrations::Rotated>> {
         if kind != LinkKind::Postgres {
@@ -836,10 +837,8 @@ impl Resources for RollResources {
             Some(_) => main,
             None => c.ensure_app_role(&main.project_id, &main.id).await.map_err(|e| anyhow::anyhow!("giving Postgres project {ref} its owner role: {e}"))?,
         };
-        let from = main.app_password.clone().ok_or_else(|| anyhow::anyhow!("Postgres project {ref} has no owner role"))?;
-        let to = pg_control::ids::new_password();
-        let at = c.swap_app_password(&main.project_id, &main.id, &from, &to).await.map_err(|e| anyhow::anyhow!("Postgres project {ref}'s owner role: {e}"))?;
-        let at = at.ok_or_else(|| anyhow::anyhow!("Postgres project {ref}'s owner role was given another password meanwhile: try again"))?;
+        let (rotated, from, at) = c.rotate_app_role(&main.project_id, &main.id).await.map_err(|e| anyhow::anyhow!("Postgres project {ref}'s owner role: {e}"))?;
+        let to = rotated.app_password.ok_or_else(|| anyhow::anyhow!("Postgres project {ref} has no owner role"))?;
         Ok(Some(apps_control::integrations::Rotated {
             kept: serde_json::json!({ "branch": main.id, "before": at }).to_string(),
             undo: serde_json::json!({ "branch": main.id, "from": to, "to": from, "since": at }).to_string(),

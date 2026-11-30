@@ -188,14 +188,28 @@ impl Control {
         self.branch_in(project_id, &branch.id)
     }
 
-    /// The branch's role's password `from` (the one kept now) replaced by `to`: a rotation (its
-    /// URL leaked: roll apps' link rotation), or one put back. Set on the compute first, as roll's
-    /// own SQL, and kept only once the role has it, as [`Control::ensure_app_role`] does: a crash
-    /// in between leaves the role with `to` and roll with `from`, which the next
-    /// `ensure_app_role` (each deploy runs it) puts back. `None` when the kept one isn't `from`
-    /// (it moved on): nothing changes. Otherwise the compute's clock once the role has `to`, in
-    /// unix ms: a session that began before then may have logged in with `from`
-    /// ([`Control::end_app_sessions`]). Sessions already open stay open, as Postgres keeps them.
+    /// A new password for the branch's role (its URL leaked: `POST …/app-role {"rotate": true}`,
+    /// roll apps' link rotation): the branch, with it; the password it replaced (what puts it
+    /// back, [`Control::swap_app_password`]); and the compute's clock once the role had the new
+    /// one. Sessions already open stay open, as Postgres keeps
+    /// them: [`Control::end_app_sessions`] ends them once nothing should run with the old one. A
+    /// branch with no role yet is a conflict: `ensure_app_role` makes one.
+    pub async fn rotate_app_role(self: &Arc<Self>, project_id: &str, branch_id: &str) -> Result<(Branch, String, i64)> {
+        let id = self.branch_in(project_id, branch_id)?.id;
+        let lock = self.lock(&format!("app-role:{id}"));
+        let _held = lock.lock().await;
+        let branch = self.branch_in(project_id, &id)?;
+        let Some(old) = branch.app_password.clone() else {
+            return Err(ControlError::Conflict(format!("branch {id} has no role of its own to rotate: POST …/app-role makes one")));
+        };
+        let at = self.repassword(&branch, &new_password()).await?;
+        Ok((self.branch_in(project_id, &id)?, old, at))
+    }
+
+    /// The branch's role's password `from` (the one kept now) replaced by `to`: a rotation put
+    /// back (roll apps' redeploy failed). `None` when the kept one isn't `from` (it moved on):
+    /// nothing changes. Otherwise the compute's clock once the role has `to`, as
+    /// [`Control::rotate_app_role`]'s.
     pub async fn swap_app_password(self: &Arc<Self>, project_id: &str, branch_id: &str, from: &str, to: &str) -> Result<Option<i64>> {
         let id = self.branch_in(project_id, branch_id)?.id;
         let lock = self.lock(&format!("app-role:{id}"));
@@ -204,10 +218,21 @@ impl Control {
         if branch.app_password.as_deref() != Some(from) {
             return Ok(None);
         }
+        self.repassword(&branch, to).await.map(Some)
+    }
+
+    /// Give the branch's role `to`, its `app-role:` lock held: set on the compute first, as roll's
+    /// own SQL (catalog names only, no trigger), and kept only once the role has it, as
+    /// [`Control::ensure_app_role`] does. A crash in between leaves the role with `to` and roll
+    /// with the old one, which the next `ensure_app_role` (each deploy runs it) puts back. The
+    /// compute's clock once the role has `to`, in unix ms: a session that began before then may
+    /// have logged in with the old one.
+    async fn repassword(self: &Arc<Self>, branch: &Branch, to: &str) -> Result<i64> {
         let ep = self.store.endpoint_for_branch(&branch.id)?.ok_or_else(|| ControlError::NotFound("primary endpoint".into()))?;
         let quote = |v: &str| format!("'{}'", v.replace('\'', "''"));
         let sql = format!(
-            "SET search_path = pg_catalog, pg_temp; DO $roll$ BEGIN EXECUTE format('ALTER ROLE %I PASSWORD %L', {}::text, {}::text); END $roll$;",
+            "{}DO $roll$ BEGIN EXECUTE format('ALTER ROLE %I PASSWORD %L', {}::text, {}::text); END $roll$;",
+            crate::roles::NO_TRIGGERS,
             quote(&branch.id),
             quote(to)
         );
@@ -217,7 +242,7 @@ impl Control {
         // this node: its clock is this one's, which answers if the compute can't.)
         let at = self.query(&ep.id, "SELECT (extract(epoch FROM pg_catalog.clock_timestamp()) * 1000)::bigint", SqlAs::Internal).await.ok();
         let at = at.as_ref().and_then(|r| r.last()).and_then(|r| r.rows.first()).and_then(|r| r.first().cloned().flatten()).and_then(|v| v.parse::<i64>().ok());
-        Ok(Some(at.unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64))))
+        Ok(at.unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)))
     }
 
     /// End the sessions of the branch's role that began after `after` (if given) and before
