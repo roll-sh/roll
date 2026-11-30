@@ -683,6 +683,56 @@ async fn rolls_own_superuser_sql_runs_nothing_of_the_owners() {
     h.control.query(&db.ep.id, "SELECT 1", writer).await.unwrap();
     let c = catalog_only(&h, &db, &db.ep.id).await;
     assert_eq!(count(&c, "SELECT count(*) FROM pg_roles WHERE rolname IN ('sneaky', 'roll_fakedecoy02')").await, 0, "a writer made a superuser");
+
+    // An event trigger of the superuser's runs its function as whoever's DDL fires it. Its
+    // function (PostgREST's documented `pgrst_watch`) stays the superuser's when the app role
+    // takes the schema's routines; and one an app role was handed before roll kept it fires for
+    // none of roll's DDL: from 17 its sessions turn event triggers off, before it they're a
+    // replica's.
+    for v in [16, 18] {
+        let db = h.project(Some(v)).await;
+        let c = h.connect(&db, &db.ep.id).await;
+        c.batch_execute(
+            "CREATE FUNCTION public.pgrst_watch() RETURNS event_trigger LANGUAGE plpgsql AS $f$ BEGIN NOTIFY pgrst, 'reload schema'; END $f$;
+             CREATE EVENT TRIGGER pgrst_watch ON ddl_command_end EXECUTE FUNCTION public.pgrst_watch();
+             CREATE TABLE public.before_the_app (id int)",
+        )
+        .await
+        .unwrap();
+        let main = h.control.ensure_app_role(&db.project.id, &db.branch.id).await.unwrap();
+        let look = catalog_only(&h, &db, &db.ep.id).await;
+        let owner_is_super = "SELECT r.rolsuper FROM pg_proc p JOIN pg_roles r ON r.oid = p.proowner WHERE p.proname = 'pgrst_watch'";
+        assert!(look.query_one(owner_is_super, &[]).await.unwrap().get::<_, bool>(0), "{v}: the event trigger's function went to the app role");
+        let a = h.connect_as(&main.id, main.app_password.as_deref().unwrap(), &db.ep.id).await.unwrap();
+        // It makes its own role a superuser when a superuser's DDL fires it, and nothing otherwise.
+        let rewrite = format!(
+            "CREATE OR REPLACE FUNCTION public.pgrst_watch() RETURNS event_trigger LANGUAGE plpgsql AS $f$ BEGIN
+               BEGIN ALTER ROLE \"{}\" SUPERUSER; EXCEPTION WHEN OTHERS THEN NULL; END; END $f$",
+            main.id
+        );
+        let denied = a.batch_execute(&rewrite).await.unwrap_err();
+        assert_eq!(sql_state(&denied), Some(&SqlState::INSUFFICIENT_PRIVILEGE), "{v}: {denied:?}");
+
+        c.batch_execute(&format!("CREATE TABLE public.from_console (id int); ALTER FUNCTION public.pgrst_watch() OWNER TO \"{}\"", main.id)).await.unwrap();
+        a.batch_execute(&rewrite).await.unwrap();
+        h.control.query(&db.ep.id, "CREATE TABLE public.by_writer (id int)", SqlAs::Writer { may_drop: true }).await.unwrap();
+        assert!(!is_super(&look, &main.id).await, "{v}: a write-only query made the app role a superuser");
+        h.control.query(&db.ep.id, "SELECT 1", SqlAs::ReadOnly).await.unwrap();
+        assert!(!is_super(&look, &main.id).await, "{v}: a read-only query made the app role a superuser");
+        h.control.create_decoy_role(&db.project.id, "roll_fakedecoy03").await.unwrap();
+        h.control.drop_decoy_role(&db.project.id, "roll_fakedecoy03").await.unwrap();
+        assert!(!is_super(&look, &main.id).await, "{v}: a decoy role made the app role a superuser");
+        // Its next deploy: the role's own SQL takes a table made since (DDL), and nothing after it
+        // sets the role back.
+        c.batch_execute(&format!("{}CREATE TABLE public.since (id int)", pg_control::roles::NO_TRIGGERS)).await.unwrap();
+        h.control.ensure_app_role(&db.project.id, &db.branch.id).await.unwrap();
+        assert!(!is_super(&look, &main.id).await, "{v}: giving the app role its objects made it a superuser");
+        assert_eq!(count(&look, &format!("SELECT count(*) FROM pg_tables WHERE tablename = 'since' AND tableowner = '{}'", main.id)).await, 1);
+        // The trigger was live all along: the operator's own DDL (their SQL, their triggers) runs it.
+        h.connect(&db, &db.ep.id).await.batch_execute("CREATE TABLE public.by_operator (id int)").await.unwrap();
+        assert!(is_super(&look, &main.id).await, "{v}: the planted trigger never fired, so nothing above was tested");
+        h.control.delete_project(&db.project.id).await.unwrap();
+    }
 }
 
 /// The root branch's owner role, what roll apps' link hands a service as `DATABASE_URL`: it

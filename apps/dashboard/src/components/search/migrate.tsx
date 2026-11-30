@@ -41,7 +41,7 @@ import {
   type TaskProgress,
 } from "@/lib/search-migrate";
 import { Field, Segmented } from "../redis/shared";
-import { btn, ErrorNote, input, Panel, primary } from "../ui";
+import { btn, enterSubmits, ErrorNote, input, Panel, primary } from "../ui";
 
 /** How often running copies are checked. */
 const POLL_MS = 1500;
@@ -391,7 +391,8 @@ export function MigratePanel({ cluster, existing, onClose, onChanged }: { cluste
         </button>
       }
     >
-      <div className="space-y-4 px-5 py-4">
+      {/* On the source step, Enter in a field lists the indices, as the button does. */}
+      <div className="space-y-4 px-5 py-4" onKeyDown={enterSubmits(!remote && !problem && busy === null, () => void inspect())}>
         {!remote && (
           <>
             <p className="text-[13px] text-muted">
