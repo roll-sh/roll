@@ -394,7 +394,9 @@ A call of an upstream MCP server's tool through roll's gateway
 (`POST /v1/mcp/upstreams/{id}/tools/{tool}/call`) is classified from the tool's pin, never from
 what the request or the upstream says: `read` when its annotations said `readOnlyHint: true` at
 its last review, `delete` when they said `destructiveHint: true`, else `write`
-([mcp.md](mcp.md#what-a-call-is)). A tool that isn't pinned can't be called.
+([mcp.md](mcp.md#what-a-call-is)). A tool that isn't pinned can't be called, and neither can one
+the operator hid. Curating a pinned tool (its listed name, its description, hidden) never changes
+its action, and a rule names the tool by the upstream's own name, whatever it's listed as.
 
 A route whose effect depends on its body is classified from the body. Comments are stripped
 first, so they can't hide what runs, and anything that makes or changes credentials or privileges
@@ -1549,6 +1551,7 @@ The MCP gateway's routes are product `mcp` (its resources are upstream MCP serve
 | `POST /v1/mcp/upstreams/{id}/review` | mcp admin | pin what it lists now |
 | `DELETE /v1/mcp/upstreams/{id}` | mcp admin | remove it |
 | `POST /v1/mcp/upstreams/{id}/tools/{tool}/call` | mcp read, write or delete; a signed-in person on an upstream that takes their sign-in | one call of a pinned tool, as the action it was pinned with |
+| `PUT /v1/mcp/upstreams/{id}/tools/{tool}/curation` | mcp admin | how one pinned tool is offered: another name, the operator's own description, or hidden ([mcp.md](mcp.md#curating)); the pin and its action don't move |
 | `GET /v1/mcp/upstreams/{id}/connections` | mcp admin | who signed in to an upstream with their own account (never a token) |
 | `DELETE /v1/mcp/upstreams/{id}/connections/{user}` | mcp admin | drop one person's connection |
 | `POST /v1/mcp/upstreams/{id}/connect`, its `/callback`, `DELETE /v1/mcp/upstreams/{id}/connection` | a person, in their session | sign in to an upstream with their own account, and end it: never a token (no row; the gate refuses one) |
