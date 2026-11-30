@@ -10,8 +10,8 @@
 //! snapshot only costs the reads it would have saved.
 //!
 //! Format: `"RSGM"`, a format version byte, the CRC32C of the rest, then a zstd frame of
-//! `count` entries, each `key, written_ms, head?, held_at?, segments[(id, live?)], wal sources`
-//! (`held_at` since format 2; a collector that only knows format 1 reads the manifests again), with
+//! `count` entries, each `key, written_ms, head?, held_at?, stopping_since?, segments[(id, live?)], wal sources`
+//! (the two follower times since format 2; a collector that only knows format 1 reads the manifests again), with
 //! unsigned LEB128 varints for counts and numbers and length-prefixed strings. Decoding never
 //! sizes an allocation from a count it read beyond what the bytes present can hold.
 
@@ -65,6 +65,7 @@ pub(crate) fn encode(entries: &[(String, Arc<Marks>)], level: i32) -> anyhow::Re
             None => body.push(0),
         }
         put_opt(&mut body, m.held_at);
+        put_opt(&mut body, m.stopping_since);
         put_varint(&mut body, m.segments.len() as u64);
         for (id, live) in m.segments.iter() {
             body.extend_from_slice(&id.0);
@@ -182,7 +183,7 @@ fn parse_body(body: &[u8], version: u8) -> Option<Vec<(String, Arc<Marks>)>> {
             1 => Some(WalHead { node: r.str()?.to_string(), file: r.varint()? }),
             _ => return None,
         };
-        let held_at = if version >= VERSION { r.opt()? } else { None };
+        let (held_at, stopping_since) = if version >= VERSION { (r.opt()?, r.opt()?) } else { (None, None) };
         let nseg = r.count(17)?;
         let mut segments = Vec::with_capacity(nseg);
         for _ in 0..nseg {
@@ -216,7 +217,7 @@ fn parse_body(body: &[u8], version: u8) -> Option<Vec<(String, Arc<Marks>)>> {
             // this snapshot.
             wal.push(WalSource { node, cluster, from, to, until_ms, since_ms: None, max_seq_no, skip, exact: false, epoch: None, shipped: false });
         }
-        out.push((key, Arc::new(Marks { segments: segments.into_boxed_slice(), wal: wal.into_boxed_slice(), head, written_ms, held_at })));
+        out.push((key, Arc::new(Marks { segments: segments.into_boxed_slice(), wal: wal.into_boxed_slice(), head, written_ms, held_at, stopping_since })));
     }
     (r.remaining() == 0).then_some(out)
 }
@@ -237,15 +238,16 @@ mod tests {
             head: Some(WalHead { node: "node-a".into(), file: 13 }),
             written_ms: 1_700_000_000_123,
             held_at: Some(1_700_000_000_456),
+            stopping_since: None,
         };
-        let b = Marks { segments: Box::new([]), wal: Box::new([]), head: None, written_ms: 0, held_at: None };
+        let b = Marks { segments: Box::new([]), wal: Box::new([]), head: None, written_ms: 0, held_at: None, stopping_since: Some(77) };
         vec![("search/c/c1/i/u/0/a.json".into(), Arc::new(a)), ("search/c/c2/i/é/3/b.json".into(), Arc::new(b))]
     }
 
     fn same(a: &[(String, Arc<Marks>)], b: &[(String, Arc<Marks>)]) -> bool {
         a.len() == b.len()
             && a.iter().zip(b).all(|((ka, ma), (kb, mb))| {
-                ka == kb && ma.segments == mb.segments && ma.wal == mb.wal && ma.head == mb.head && ma.written_ms == mb.written_ms && ma.held_at == mb.held_at
+                ka == kb && ma.segments == mb.segments && ma.wal == mb.wal && ma.head == mb.head && ma.written_ms == mb.written_ms && ma.held_at == mb.held_at && ma.stopping_since == mb.stopping_since
             })
     }
 

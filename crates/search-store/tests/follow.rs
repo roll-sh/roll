@@ -290,7 +290,8 @@ async fn garbage_collection_keeps_what_a_follower_names_and_lets_go_of_a_stale_h
     stopping.follow.as_mut().unwrap().state = FollowState::Stopping;
     follower.write_follow_manifest("foll", &fs, &stopping).await.unwrap();
     for _ in 0..2 {
-        assert_eq!(leader.collect_garbage(Duration::ZERO).await.unwrap().follow_holds_lapsed, 0);
+        let gc = leader.collect_garbage(Duration::ZERO).await.unwrap();
+        assert_eq!((gc.follow_holds_lapsed, gc.follow_stops_pending), (0, 1), "kept, and counted as a stop nobody finished: {gc:?}");
     }
     assert!(objects.exists(&keys::wal_key("nl", first_file)).await.unwrap(), "a stop's closed range is kept until its flush");
     // A follower that still follows and hasn't moved for over an hour: its ranges count for
