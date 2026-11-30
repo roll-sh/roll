@@ -16,7 +16,7 @@ import {
   type Usage,
 } from "@/lib/roll-api";
 import { AppShell } from "./app-shell";
-import { ago, btn, Connecting, input, Offline, primary, useCopy } from "./ui";
+import { ago, btn, Connecting, input, Offline, pressable, primary, useCopy } from "./ui";
 import { useMarkState } from "./mark-state";
 
 const POLL_MS = 2500;
@@ -398,7 +398,7 @@ function Branches({
           return (
             <li
               key={b.id}
-              onClick={() => onSelect(b.id)}
+              {...pressable(() => onSelect(b.id))}
               className={`rise flex cursor-pointer items-center gap-3 border-b border-line px-5 py-3 transition last:border-0 ${
                 active ? "bg-panel-2" : "hover:bg-panel-2/60"
               }`}

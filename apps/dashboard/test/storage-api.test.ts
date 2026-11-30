@@ -802,15 +802,15 @@ describe("helpers", () => {
     const now = 1_760_968_980_000;
     Date.now = () => now;
     try {
-      assert.equal(agoMs(now), "0s ago");
-      assert.equal(agoMs(now + 5_000), "0s ago"); // clock skew: never negative
-      assert.equal(agoMs(now - 59_999), "59s ago");
+      assert.equal(agoMs(now), "just now");
+      assert.equal(agoMs(now + 5_000), "just now"); // clock skew: never negative
+      assert.equal(agoMs(now - 59_999), "1m ago");
       assert.equal(agoMs(now - 60_000), "1m ago");
       assert.equal(agoMs(now - 3_599_000), "59m ago");
       assert.equal(agoMs(now - 3_600_000), "1h ago");
       assert.equal(agoMs(now - 86_399_000), "23h ago");
       assert.equal(agoMs(now - 86_400_000), "1d ago");
-      assert.equal(agoMs(now - 30 * 86_400_000), "30d ago");
+      assert.equal(agoMs(now - 30 * 86_400_000), "1mo ago");
 
       assert.equal(inMs(now - 1_000), "1m"); // already past: at least 1m
       assert.equal(inMs(now + 30_000), "1m");

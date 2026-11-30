@@ -18,7 +18,7 @@ import {
 import { operatorHeaders } from "@/lib/code-token";
 import { streamSse } from "@/lib/sse";
 import { AppShell } from "./app-shell";
-import { Connecting } from "./ui";
+import { Connecting, pressable } from "./ui";
 import { useMarkState } from "./mark-state";
 
 const POLL_MS = 2500;
@@ -433,7 +433,7 @@ function Topics({
             return (
               <li
                 key={t.id}
-                onClick={() => onSelect(t.name)}
+                {...pressable(() => onSelect(t.name))}
                 className={`rise flex cursor-pointer items-center gap-3 border-b border-line px-5 py-3 transition last:border-0 ${
                   active ? "bg-panel-2" : "hover:bg-panel-2/60"
                 }`}

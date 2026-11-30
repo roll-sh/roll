@@ -388,8 +388,31 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **A review of every page against Linear and Vercel, 2026-11-29 evening.** It refreshes this
-   list.
+1. **The rest of the 2026-11-30 review, interaction and consistency.** Menus and popovers
+   (position at the window's edge, arrow keys, Escape), tables (numbers in mono and right-aligned,
+   truncation with the full value in a tooltip), dates (relative against absolute, one format per
+   kind), and empty states' wording and first action, compared side by side across products.
+
+Looked at and fixed in the 2026-11-30 review (the pages the earlier sweeps skipped: Deploy,
+Invites, Testers, agents' Connect and Shares, a token's page, queues' tabs, code's owner and repo
+pages, storage's sign-in, streams; dark and light):
+- Deploy and Invites drew with no sidebar or header; both are in the frame now, and the framed
+  pages leave their padding to it (#1463).
+- With roll apps or the edge on, a path rolld doesn't serve answered a bare 404 without CORS, which
+  the dashboard read as "Can't reach rolld" (with the offline line). rolld's API now has a 404
+  fallback of its own that later router merges keep (#1462).
+- Sixteen rows and cells that open, select or expand on a click took no keyboard: Postgres
+  databases, stream topics, queues' users, connections and exchanges, the tasks lists and
+  schedules, an app's deployments, the NoSQL, search cluster, Discover and index browser tables,
+  and Redis's long values. They take Tab now, Enter or Space does what the click does, and the
+  focus ring is drawn inside the row (`pressable` in components/ui.tsx). `scripts/click-only.mjs`
+  lists every element with an `onClick` and no role, tabIndex or key handler. What it still lists
+  is on purpose: the canvas's cards, the drawer's backdrop, the marketing pieces, wrappers that
+  stop a click reaching the row, and tasks' error line, which a click dismisses.
+
+Looked at and left: agents' Connect and Shares put an icon before the heading; that's the agents
+surface's own system (docs/code/agents-design.md). Testers, seen by someone who isn't an admin,
+puts its heading inside the empty panel, like Account signed out.
 
 Looked at and fixed: two pages reached from chat messages, Chat identities and an alert's
 Acknowledge link, drew with no sidebar or header. Both are in the frame now. The alert page reads

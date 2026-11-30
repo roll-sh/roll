@@ -3,7 +3,7 @@ import { ChevronLeft, ChevronRight, KeyRound, RefreshCw, X } from "lucide-react"
 import { useCallback, useEffect, useState } from "react";
 import { isCqlError, nosqlApi, type CqlRows, type NosqlDb, type SchemaTable } from "@/lib/nosql-api";
 import { selectAll } from "@/lib/nosql-cql";
-import { btn, Connecting, CopyButton, EmptyPanel, input, Panel, useCopy } from "../ui";
+import { btn, Connecting, CopyButton, EmptyPanel, input, Panel, pressable, useCopy } from "../ui";
 import type { SchemaState } from "./database";
 
 const PAGE_SIZES = [25, 50, 100, 500];
@@ -192,7 +192,7 @@ export function DataBrowser({
                 {rows.rows.map((r, i) => (
                   <tr
                     key={i}
-                    onClick={() => setOpen(open === i ? null : i)}
+                    {...pressable(() => setOpen(open === i ? null : i))}
                     className={`cursor-pointer border-b border-line last:border-0 ${open === i ? "bg-panel-2" : "hover:bg-panel-2/60"}`}
                   >
                     {r.map((v, j) => (
