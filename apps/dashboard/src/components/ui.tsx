@@ -2,6 +2,7 @@ import { DotField, HorizonMark } from "@roll/brand";
 import { Check, Copy, Eye, EyeOff } from "lucide-react";
 import { useState, type ReactNode } from "react";
 import { ROLL_API } from "@/lib/roll-api";
+import { ago as since } from "@/lib/time";
 import { SkeletonLines, SkeletonList, SkeletonPage } from "./loading";
 import { useMarkBusy } from "./mark-state";
 
@@ -18,11 +19,7 @@ export const input =
 export const panel = "min-w-0 rounded-xl border border-line bg-panel";
 
 export function ago(ts: number) {
-  const s = Math.max(0, Math.floor(Date.now() / 1000) - ts);
-  if (s < 60) return `${s}s ago`;
-  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
-  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
-  return `${Math.floor(s / 86400)}d ago`;
+  return since(ts, Date.now() / 1000);
 }
 
 export function useCopy() {
