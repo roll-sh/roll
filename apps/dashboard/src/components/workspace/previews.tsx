@@ -1,11 +1,12 @@
-import { ExternalLink, GitBranch, Settings2 } from "lucide-react";
+import { ExternalLink, GitBranch, MessageSquare, Settings2 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { counts, matches, SHOW_LABEL, type PreviewShow } from "@/lib/preview-filter";
+import { counts, matches, openNotes, SHOW_LABEL, type PreviewShow } from "@/lib/preview-filter";
 import { checkSummary, openUrl, previewsApi, screenshotUrl, type Preview, type PreviewSettings, type PreviewUsage } from "@/lib/previews-api";
 import type { WorkspaceProject } from "@/lib/workspace-api";
 import { resourceKey, type ResourceView } from "@/lib/workspace-resources";
 import { Inspector } from "./inspector";
 import type { PreviewFeedback } from "./preview-feedback";
+import { ProjectNotes } from "./preview-notes";
 import { PreviewSettingsDialog } from "./preview-settings";
 import { PreviewSheet } from "./preview-sheet";
 import { errorText, host, money, previewOf, since, STATE_LABEL, StateDot, usePreviewMark, usePreviews } from "./previews-common";
@@ -29,6 +30,7 @@ export function ProjectPreviews({
   inventory,
   open: initial,
   go,
+  notes: notesFirst,
   feedback,
   resolve,
   reviewPage,
@@ -38,6 +40,8 @@ export function ProjectPreviews({
   inventory: Map<string, ResourceView>;
   open?: string;
   go?: string;
+  /** Open on the project's notes rather than its previews (`?view=notes`). */
+  notes?: boolean;
   /** A note from a preview page's feedback button, for the preview `open` names. */
   feedback?: PreviewFeedback;
   /** A note a preview page's Resolve names (its review id), for the preview `open` names. */
@@ -51,6 +55,10 @@ export function ProjectPreviews({
   const [openId, setOpenId] = useState<string | null>(initial ?? null);
   const [text, setText] = useState("");
   const [show, setShow] = useState<PreviewShow>("all");
+  // The project's open notes in the list's place, and the one whose thread the sheet shows.
+  const [inNotes, setInNotes] = useState(!!notesFirst);
+  const [picked, setPicked] = useState<{ preview: string; note: string } | null>(null);
+  const [resolved, setResolved] = useState(0);
   const [settings, setSettings] = useState<PreviewSettings | null>(null);
   const [settingsError, setSettingsError] = useState<string | null>(null);
   const [rules, setRules] = useState(false);
@@ -77,6 +85,11 @@ export function ProjectPreviews({
   }, [listed?.id, listed?.updated_at, listed?.screenshot_at, listed?.state]);
   const opened = listed && full && full.id === listed.id && full.updated_at >= listed.updated_at ? full : listed;
   const act = usePreviewMark(opened ? [opened] : list);
+  // Every preview's open notes together, and those nobody has answered: the Notes button's count.
+  const noted = (list ?? []).map(openNotes).reduce((a, n) => ({ open: a.open + n.open, unanswered: a.unanswered + n.unanswered }), { open: 0, unanswered: 0 });
+  // The note the sheet shows: the address's (a preview page's Reply or Resolve), else the one picked here.
+  const fromAddress = !!opened && opened.id === initial && !!resolve;
+  const thread = fromAddress ? resolve : opened && picked?.preview === opened.id ? picked.note : undefined;
 
   useEffect(() => setOpenId(initial ?? null), [initial]);
   // `&go=<service>`: on to that service's link, once (the preview's own 401 page sends here).
@@ -113,7 +126,8 @@ export function ProjectPreviews({
       <div className={`absolute inset-0 overflow-y-auto [scrollbar-width:thin] transition-[padding] duration-300 ease-drawer motion-reduce:transition-none ${opened ? "lg:pr-[356px]" : ""}`}>
         <div className="mx-auto w-full max-w-[960px] px-4 pt-5 pb-10">
           <header className="flex flex-wrap items-end gap-x-4 gap-y-3">
-            <div className="min-w-0 flex-1">
+            {/* Room for the summary line: on a narrow screen the buttons go under it, not beside. */}
+            <div className="min-w-0 flex-1 basis-[220px]">
               <h1 className="text-[18px] font-semibold tracking-[-0.045em]">Previews</h1>
               <p className="mt-0.5 font-mono text-[11px] text-subtle tabular-nums">
                 {usage ? (
@@ -134,6 +148,16 @@ export function ProjectPreviews({
               </p>
             </div>
             <div className="flex gap-1.5">
+              <button
+                className={`${btn} ${inNotes ? "border-line-3 bg-fg/[0.07]" : ""}`}
+                onClick={() => setInNotes((n) => !n)}
+                aria-pressed={inNotes}
+                title={noted.open ? `${noted.open} open ${noted.open === 1 ? "note" : "notes"} on this project's previews${noted.unanswered ? `, ${noted.unanswered} nobody has answered` : ""}` : "The notes people left on this project's previews"}
+              >
+                <MessageSquare className="size-3.5" strokeWidth={1.5} />
+                Notes
+                {noted.open > 0 && <span className={`font-mono tabular-nums ${noted.unanswered ? "text-accent" : "text-subtle"}`}>{noted.open}</span>}
+              </button>
               <button className={btn} onClick={() => setBranching((b) => !b)} aria-expanded={branching} disabled={!repos.length}>
                 <GitBranch className="size-3.5" strokeWidth={1.5} />
                 Preview a branch
@@ -172,8 +196,19 @@ export function ProjectPreviews({
           )}
 
           {error && !list && <p className="mt-4 rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[12px] text-danger">Previews didn't load: {error}</p>}
-          {list && list.length >= FILTER_FROM && <ListFilter list={list} text={text} show={show} onText={setText} onShow={setShow} />}
-          {list && list.length > 0 && (() => {
+          {inNotes && (
+            <ProjectNotes
+              projectId={project.id}
+              stamp={`${resolved}:${(list ?? []).map((p) => `${p.id}.${p.notes?.open ?? 0}.${p.notes?.unanswered ?? 0}`).join(",")}`}
+              open={thread && opened ? { preview: opened.id, note: thread } : null}
+              onOpen={(n) => {
+                setPicked({ preview: n.preview, note: n.id });
+                setOpenId(n.preview);
+              }}
+            />
+          )}
+          {!inNotes && list && list.length >= FILTER_FROM && <ListFilter list={list} text={text} show={show} onText={setText} onShow={setShow} />}
+          {!inNotes && list && list.length > 0 && (() => {
             // Filtered only once there are enough to need it (a short list is read at a glance).
             const shown = list.length >= FILTER_FROM ? list.filter((p) => matches(p, text, show)) : list;
             return shown.length ? (
@@ -198,8 +233,8 @@ export function ProjectPreviews({
               </p>
             );
           })()}
-          {list && list.length === 0 && <Empty repos={repos} onBranch={() => setBranching(true)} />}
-          {!list && !error && <div className="mt-6 text-[12.5px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>}
+          {!inNotes && list && list.length === 0 && <Empty repos={repos} onBranch={() => setBranching(true)} />}
+          {!inNotes && !list && !error && <div className="mt-6 text-[12.5px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>}
         </div>
       </div>
 
@@ -217,9 +252,15 @@ export function ProjectPreviews({
             }}
             onClose={() => setOpenId(null)}
             feedback={opened.id === initial ? feedback : undefined}
-            resolve={opened.id === initial ? resolve : undefined}
+            resolve={thread}
             reviewPage={opened.id === initial ? reviewPage : undefined}
-            onFeedbackPosted={onFeedbackPosted}
+            onFeedbackPosted={() => {
+              // A note picked here was resolved: the notes and the rows' counts are read again.
+              // One the address named is spent with its link.
+              if (fromAddress || feedback) return onFeedbackPosted?.();
+              setResolved((n) => n + 1);
+              void reload();
+            }}
           />
         )}
       </Inspector>
@@ -285,6 +326,21 @@ function NewAgainstMain({ preview: p }: { preview: Preview }) {
   return (
     <span className="shrink-0 rounded border border-danger/40 px-1 text-[10.5px] text-danger" title={`Its first page has ${added} ${added === 1 ? "problem" : "problems"} ${p.base_change.branch}'s doesn't: open it for which`}>
       {added} new {added === 1 ? "problem" : "problems"}
+    </span>
+  );
+}
+
+/** The notes open on its pages, counted by the list itself: quiet, in the accent only while one
+ * of them has no answer yet. */
+function OpenNotes({ preview: p }: { preview: Preview }) {
+  const { open, unanswered } = openNotes(p);
+  if (!open) return null;
+  return (
+    <span
+      className={`shrink-0 rounded border px-1 text-[10.5px] ${unanswered ? "border-accent/40 text-accent" : "border-line-2 text-muted"}`}
+      title={`${open} open ${open === 1 ? "note" : "notes"} on its pages${unanswered ? `, ${unanswered} nobody has answered` : ""}: Notes lists them`}
+    >
+      <span className="font-mono tabular-nums">{open > 99 ? "99+" : open}</span> {open === 1 ? "note" : "notes"}
     </span>
   );
 }
@@ -362,6 +418,7 @@ function Row({ preview: p, open, onOpen }: { preview: Preview; open: boolean; on
             </span>
           )}
           <NewAgainstMain preview={p} />
+          <OpenNotes preview={p} />
           <RecentErrors preview={p} />
           {p.reported_by && (
             <span className="shrink-0 rounded border border-line-2 px-1 text-[10.5px] text-muted" title={`${p.reported_by} reports this pull request (its roll/preview status and comment); this preview says nothing there`}>

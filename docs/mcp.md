@@ -602,12 +602,13 @@ name one by its id or its name. A rule names a whole upstream, or some of its to
 
 | route | who | what |
 | --- | --- | --- |
-| `GET /v1/mcp/upstreams` | mcp read; a signed-in person | the upstreams the caller's rules reach: `[{id, name, origin, auth, credential, oauth, protocol, reviewed_at, reviewed_by, created_at, created_by}]`; `origin` is the URL's scheme, host and port (a path or query can hold a key, so neither is answered); `credential` is `{header, scheme}` or `null`, never a value; `oauth` (an `oauth` upstream's) is `{issuer, client_id, client, scopes}`, never a secret. A person who isn't an admin sees the `oauth` upstreams only. For the person the request acts for, each `oauth` upstream carries `connection`: `{state, why, issuer, scopes, expires_at, connected_at, refreshed_at}` (`state` is `connected` or `reconnect`), or `null`. Each carries `tools`: what was pinned for it, `[{name, listed_as, action}]` (never a definition: that's the reviewer's to read, below), so a person sees what connecting gives their agent: `name` is the tool's own at the upstream (what a rule names), `listed_as` what an agent lists it as (`<upstream>__<alias>` once [curated](#curating)), and a hidden tool is in nobody's; a token is answered only the tools its rules reach |
-| `POST /v1/mcp/upstreams` | mcp admin | `{name, url, credential?: {header?, scheme?, value}}`, or `{name, url, auth: "oauth", oauth?: {issuer?, client_id?, client_secret?, scopes?}}` → 201 the upstream. `name`: 1 to 32 lowercase letters, digits and `-`, not one of roll's own tool prefixes. `credential` is the operator's alone to set (a token is refused it, 403), and so is an `oauth` upstream altogether |
-| `GET /v1/mcp/upstreams/{id}` | mcp read (the whole upstream) | the upstream, read again now: `reachable`, `error`, `tools` (each pinned tool: `name`, `listed_as`, `action`, `hash`, `state` `offered` or `held`, `held` `changed`, `gone` or `unreachable`, `pinned`, `curation` `{alias, description, hidden}` and, when it changed, `now` and `now_hash`; `state` is the pin against what the upstream lists, so a hidden tool says `offered` or `held` too and is offered to nobody) and `unpinned` (what it lists that isn't pinned: `{name, reason, now, now_hash, action}`) |
+| `GET /v1/mcp/upstreams` | mcp read; a signed-in person | the upstreams the caller's rules reach: `[{id, name, origin, auth, credential, oauth, protocol, reviewed_at, reviewed_by, created_at, created_by, limits}]`; `limits` is `{calls_per_minute, per_caller_per_minute}`, each a number or `null` ([Limits and health](#limits-and-health)); `origin` is the URL's scheme, host and port (a path or query can hold a key, so neither is answered); `credential` is `{header, scheme}` or `null`, never a value; `oauth` (an `oauth` upstream's) is `{issuer, client_id, client, scopes}`, never a secret. A person who isn't an admin sees the `oauth` upstreams only. For the person the request acts for, each `oauth` upstream carries `connection`: `{state, why, issuer, scopes, expires_at, connected_at, refreshed_at}` (`state` is `connected` or `reconnect`), or `null`. Each carries `tools`: what was pinned for it, `[{name, listed_as, action}]` (never a definition: that's the reviewer's to read, below), so a person sees what connecting gives their agent: `name` is the tool's own at the upstream (what a rule names), `listed_as` what an agent lists it as (`<upstream>__<alias>` once [curated](#curating)), and a hidden tool is in nobody's; a token is answered only the tools its rules reach |
+| `POST /v1/mcp/upstreams` | mcp admin | `{name, url, credential?: {header?, scheme?, value}}`, or `{name, url, auth: "oauth", oauth?: {issuer?, client_id?, client_secret?, scopes?}}`, either with `limits?: {calls_per_minute?, per_caller_per_minute?}` → 201 the upstream. `name`: 1 to 32 lowercase letters, digits and `-`, not one of roll's own tool prefixes. `credential` is the operator's alone to set (a token is refused it, 403), and so is an `oauth` upstream altogether |
+| `GET /v1/mcp/upstreams/{id}` | mcp read (the whole upstream) | the upstream, read again now: `reachable`, `error`, `tools` (each pinned tool: `name`, `listed_as`, `action`, `hash`, `state` `offered` or `held`, `held` `changed`, `gone` or `unreachable`, `pinned`, `curation` `{alias, description, hidden}` and, when it changed, `now` and `now_hash`; `state` is the pin against what the upstream lists, so a hidden tool says `offered` or `held` too and is offered to nobody) and `unpinned` (what it lists that isn't pinned: `{name, reason, now, now_hash, action}`). With `admin` on it, `stats` too: `{window_minutes, calls, tool_errors, unreachable, limited, p50_ms, p95_ms, last_error_at, last_error}`, how its calls went on the node that answered ([Limits and health](#limits-and-health)) |
+| `PATCH /v1/mcp/upstreams/{id}` | mcp admin | `{limits: {calls_per_minute?, per_caller_per_minute?} \| null}` → the upstream: how many calls of its tools roll lets through a minute. A limit left out stays as it is, `null` clears it, and `limits: null` clears both. 400 for a limit that isn't a whole number from 1 to 100,000 |
 | `POST /v1/mcp/upstreams/{id}/review` | mcp admin | read what the upstream lists and pin it → the upstream as `GET` answers it. With `{"tools": {"<name>": "<hash>"}}`, exactly those, each only if it still hashes so (the `now_hash` a `GET` showed): a tool that moved in between is a 409 `moved`, and nothing is pinned |
 | `DELETE /v1/mcp/upstreams/{id}` | mcp admin | remove it and its pins → 204 |
-| `POST /v1/mcp/upstreams/{id}/tools/{tool}/call` | mcp read, write or delete, as the tool was pinned, on the upstream or on that tool; a signed-in person on an `oauth` upstream | `{arguments?}` → `{upstream, tool, outside: true, is_error, blocks, upstream_structured}`; `{tool}` is the upstream's own name for it, never an alias; 404 `not_pinned` or `hidden`, 409 `held` or `reviewed`, 502 `upstream_unreachable`; on an `oauth` upstream 403 `no_person`, 409 `not_connected` or `reconnect` |
+| `POST /v1/mcp/upstreams/{id}/tools/{tool}/call` | mcp read, write or delete, as the tool was pinned, on the upstream or on that tool; a signed-in person on an `oauth` upstream | `{arguments?}` → `{upstream, tool, outside: true, is_error, blocks, upstream_structured}`; `{tool}` is the upstream's own name for it, never an alias; 404 `not_pinned` or `hidden`, 409 `held` or `reviewed`, 429 `upstream_rate_limited` or `upstream_busy` (with `Retry-After`), 502 `upstream_unreachable`; on an `oauth` upstream 403 `no_person`, 409 `not_connected` or `reconnect` |
 | `PUT /v1/mcp/upstreams/{id}/tools/{tool}/curation` | mcp admin | `{alias?, description?, hidden?}` → `{name, listed_as, action, hash, curation}`: how one pinned tool is offered ([Curating](#curating)). A field left out stays as it is, and `null` clears it; `{tool}` is the upstream's own name. 400 for an alias that isn't a tool's name or a description over 2 KiB, 404 unless the tool is pinned, 409 when another tool is listed under that alias |
 | `POST /v1/mcp/upstreams/{id}/connect` | a person, in their session | `{return_to?}` → `{authorize_url, expires_in}`: where their browser goes to authorize roll at the upstream. `return_to` is a path on the dashboard (`/dashboard/access` without one). 403 for a token (the gate's `operator_only`: these routes have no catalogue row), 403 `no_person` for the operator's token, 404 unless the upstream is `oauth`, 409 `issuer_changed` or `no_client`, 502 `upstream_unreachable` |
 | `GET /v1/mcp/upstreams/{id}/connect/callback` | the same person's browser | `?code=&state=` (and `iss`) → 303 to the dashboard page, with `?mcp_connect=connected` (or `denied`, `failed`, `expired`, `mismatch`) and `mcp_upstream=<name>` |
@@ -617,7 +618,7 @@ name one by its id or its name. A rule names a whole upstream, or some of its to
 | `DELETE /v1/mcp/upstreams/{id}/connections/{user}` | mcp admin | drop one person's connection → 204 |
 
 `mcp_list_upstreams` is the one tool roll has for them (the list, with the caller's own
-connection to each `oauth` upstream and, for a token, the tools it reaches in each); registering, reviewing, curating and removing are a person's call,
+connection to each `oauth` upstream and, for a token, the tools it reaches in each); registering, reviewing, curating, limiting and removing are a person's call,
 and so is signing in, so they have none (`no-tool.txt`).
 
 A token manages upstreams only with `admin` on `mcp`, and never sets a credential or registers
@@ -918,6 +919,67 @@ instructions. A metadata-only connection lists none of them.
 Its tests are in `crates/roll-mcp/tests/gateway.rs`, against a fake upstream on loopback, and
 for people's sign-ins a fake authorization server beside it.
 
+### Limits and health
+
+An upstream is someone else's server: it has limits of its own, it can be down, and one runaway
+agent can spend what every caller shares. The operator caps how many calls roll lets through, roll
+leaves an upstream alone when it says it's busy, and each node counts how its calls go.
+
+```sh
+curl -X PATCH $ROLL_API_URL/v1/mcp/upstreams/tracker \
+  -H "Authorization: Bearer $ROLL_ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"limits": {"calls_per_minute": 120, "per_caller_per_minute": 20}}'
+```
+
+- **Two limits, both optional, both the operator's** (`admin` on `mcp`, like a review; set at
+  registration or later). `calls_per_minute` is across every caller. `per_caller_per_minute` is
+  for each caller: the grant (a token), the person on an `oauth` upstream (whichever token of
+  theirs calls), or the operator's own token. Each is 1 to 100,000.
+- **Past a limit the call isn't sent.** It answers 429 `{code: "upstream_rate_limited",
+  retry_after, limit, per}` (`per` is `upstream` or `caller`; `limit` is what this node enforces)
+  with `Retry-After` and `RateLimit-Limit`, `RateLimit-Remaining: 0` and `RateLimit-Reset`,
+  before roll asks the upstream anything. A caller's own limit is taken first, so a caller over theirs spends none of
+  everyone's. Through `/v1/mcp` it's a tool error whose text says when to try again
+  (`structuredContent.retry_after`, in seconds): the connection itself isn't over anything, so
+  the request isn't a 429.
+- **It's the limiter a grant's own rate uses** ([permissions.md](permissions.md#rate-limits)): a
+  GCRA, so a full minute's worth may come at once, then one call every `60 s / limit`. A token's
+  `rate_per_minute` still applies, before any of this.
+- **On a fleet each node counts in memory and allows its share** (the limit over the nodes
+  serving requests, rounded up), exactly as a grant's rate is counted: no shared state, no write
+  per call. The fleet as a whole lets through about the limit; calls that all reach one node get
+  that node's share. A restart starts the count again.
+- **An upstream's own 429 is honoured.** When it answers 429 with `Retry-After` (in seconds), roll
+  sends it nothing for that long, at most 5 minutes, on that node: the call that got the 429 and
+  every call meanwhile answer 429 `{code: "upstream_busy", retry_after}` with `Retry-After`, and
+  nothing reaches the upstream. Its tools stay listed as it last listed them (no call runs
+  meanwhile, so nothing runs unchecked), and reading or reviewing it says it asked roll to wait.
+  The hold is the credential's: all of a `shared` upstream, and on an `oauth` upstream the person
+  whose token was refused, since such limits are per account. A 429 with no `Retry-After` (or one
+  written as a date) is passed on as `upstream_busy` and holds nothing.
+- **Stats are per upstream and per node**, in memory, over the last 15 minutes in one-minute
+  buckets. `GET /v1/mcp/upstreams/{id}` answers `stats` to whoever manages the upstream (the
+  operator, an admin, a token with `admin` on it; a token that only reads it gets none, since a
+  failure's reason can be about anyone's call):
+
+  | field | what |
+  | --- | --- |
+  | `calls` | every call of a pinned tool that got as far as the limits, however it went |
+  | `tool_errors` | the upstream's own errors: a result marked `isError`, or a JSON-RPC error |
+  | `unreachable` | it couldn't be reached, timed out, or didn't answer as an MCP server |
+  | `limited` | refused with a 429: a limit of the operator's, a hold, or the upstream's own 429 |
+  | `p50_ms`, `p95_ms` | how long the calls it answered took (results and its own errors); `null` when it answered none |
+  | `last_error_at`, `last_error` | when a call last failed, and why, cut to 300 characters: `{kind, text}` in roll's words (`unreachable`, `limited`), or `{kind: "tool_error", upstream_text, outside: true}` in the upstream's own, marked as its answers are |
+
+  A call refused before the limits (a tool that isn't pinned, is hidden or held, a person who
+  isn't connected) isn't counted: it says nothing about the upstream. Another node answers its
+  own counts, and a restart starts from nothing; the fleet's view is the metrics.
+- **Metrics.** With JSON logs, each node writes one Embedded Metric Format line a minute per
+  upstream that was called: `McpUpstreamCalls`, `McpUpstreamToolErrors`, `McpUpstreamUnreachable`
+  and `McpUpstreamLimited`, by `upstream` (docs/cloud/README.md, "Metrics"). The dimension is the
+  upstream's id and nothing else: never a tool's name, a call's arguments, or any part of its URL.
+  The call's own access line is the route's pattern, like every route's.
+
 ### In the dashboard
 
 "MCP servers" on `/dashboard/access` (`apps/dashboard/src/components/access/mcp-servers.tsx`,
@@ -939,13 +1001,19 @@ through `lib/mcp-gateway-api.ts`) is all of the above for a person at a screen:
   server's own, and Hidden. Saving sends only what moved, asks nothing of the server and unpins
   nothing; the row then shows the name agents list, the server's own name beside it, and
   "hidden".
+- **An admin sets an upstream's limits and sees its health where they review it**
+  ([Limits and health](#limits-and-health)): a row of calls, tool errors, unreachable, limited,
+  p50 and p95 over the last 15 minutes on the node that answered, when it last failed and why,
+  and the two limits to edit (empty is none). Saving sends only the limit that moved and asks
+  nothing of the server.
 - **A definition is only ever text.** It's the upstream's own words and, once pinned, a model's
   instructions: never HTML, never a link, and characters a reader can't see (controls,
   zero-width and bidirectional marks, Unicode's tag block) are written out as their code points.
+  A last error in the server's own words is shown the same way.
 
 Its tests are `apps/dashboard/src/components/access/mcp-servers.test.tsx`: a person's landing,
 Connect and Disconnect; an admin's review pinning the hashes it was shown, a tool curated by its
-own name, and a 409 read again.
+own name, a limit saved beside its health, and a 409 read again.
 
 ### From the CLI
 
@@ -958,9 +1026,10 @@ its id or its name, and every command takes `--json`.
 | `roll mcp upstream list` | the upstreams the caller reaches: id, name, origin, auth, how many tools are pinned, when it was reviewed and, for a person, their own connection (`connected`, `reconnect` with why, `not connected`) |
 | `roll mcp upstream add <name> <url>` | register a `shared` upstream. `--credential-stdin` reads its credential from stdin, with `--header H` and `--scheme S` (`""` sends the value alone) saying where it goes |
 | `roll mcp upstream add <name> <url> --auth oauth` | register one that takes each person's own sign-in, with `--issuer`, `--client-id`, `--client-secret-stdin` and `--scopes` when roll's client there was registered by hand |
-| `roll mcp upstream show <id\|name>` | the upstream read again now: each pinned tool with its state (`offered`, or `held` as `changed`, `gone` or `unreachable`), action and hash, how it was curated (`listed as`, `hidden`, your description), and each tool it lists that isn't pinned (`new`, or why it can't be pinned), with their definitions |
+| `roll mcp upstream show <id\|name>` | the upstream read again now: its limits, how its calls went over the last 15 minutes on the node that answered (calls, tool errors, unreachable, limited, p50 and p95, and the last error), each pinned tool with its state (`offered`, or `held` as `changed`, `gone` or `unreachable`), action and hash, how it was curated (`listed as`, `hidden`, your description), and each tool it lists that isn't pinned (`new`, or why it can't be pinned), with their definitions |
 | `roll mcp upstream review <id\|name> --tool NAME… \| --all` | pin exactly the named tools, or every tool it lists now; whatever else was pinned stops being offered |
 | `roll mcp upstream curate <id\|name> <tool>` | how one pinned tool is offered ([Curating](#curating)): `--alias NAME` or `--no-alias`, `--description-stdin` (your description, read from stdin) or `--no-description`, `--hide` or `--show`. `<tool>` is the upstream's own name; what isn't named stays as it is |
+| `roll mcp upstream limits <id\|name>` | its limits ([Limits and health](#limits-and-health)): `--per-minute N` (calls a minute across every caller), `--per-caller N` (for each caller), either as `0` for none, or `--none` for no limits. What isn't named stays as it is; without a flag it prints the limits it has |
 | `roll mcp upstream remove <id\|name>` | remove it, its pins and every person's connection; its name is typed back to confirm, or `--yes` |
 | `roll mcp upstream connections <id\|name>` | who is connected to an `oauth` upstream |
 | `roll mcp upstream drop <id\|name> <user>` | drop one person's connection |
@@ -993,7 +1062,7 @@ its id or its name, and every command takes `--json`.
 Its test is `crates/roll-cli/tests/mcp_upstream.rs`: the real binary against these routes behind
 the gate, with a fake upstream on loopback (a credential refused on the command line and taken
 from stdin, a review that pins what was read and refuses another hash, a definition's escape
-sequence written out, a pinned tool curated, and removing).
+sequence written out, a pinned tool curated, its limits set and shown, and removing).
 
 ## Approvals
 
@@ -1489,7 +1558,7 @@ previews are listed once those products are on.
 | `access_get_token` | One token. | `GET /v1/access/tokens/{id}` |
 | `access_tighten_token` | A token's rules narrowed to what it used (a proposal; applying it is the operator's). | `GET /v1/access/tokens/{id}/tighten` |
 | `access_token_networks` | The networks a token was used from, first and last seen. | `GET /v1/access/tokens/{id}/networks` |
-| `mcp_list_upstreams` | The other MCP servers roll fronts that this connection reaches (the [gateway](#gateway)): id, name, origin (never the path), whose credential a call carries (`auth`), where a shared one goes (never the value), your own connection to one that takes your sign-in, protocol, when its tools were last reviewed, and the tools pinned for it that this connection's rules reach (name and action). | `GET /v1/mcp/upstreams` |
+| `mcp_list_upstreams` | The other MCP servers roll fronts that this connection reaches (the [gateway](#gateway)): id, name, origin (never the path), whose credential a call carries (`auth`), where a shared one goes (never the value), your own connection to one that takes your sign-in, protocol, when its tools were last reviewed, its `limits` (the calls a minute its operator lets through), and the tools pinned for it that this connection's rules reach (name and action). | `GET /v1/mcp/upstreams` |
 | `workspace_list_projects` | Workspace projects, each with the resources on its canvas (kind, ref, position). | `GET /v1/workspace/projects` |
 | `workspace_get_project` | A workspace project and its resources. | `GET /v1/workspace/projects/{id}` |
 | `workspace_create_project` | A new workspace project to group resources. | `POST /v1/workspace/projects` |
@@ -2051,6 +2120,7 @@ previews are listed once those products are on.
 | `previews_list_mail` | The mail a preview's services sent, caught and never delivered (reveal). | `GET /v1/previews/{id}/mail` |
 | `previews_read_mail` | One caught message as text (reveal). | `GET /v1/previews/{id}/mail/{mail}` |
 | `previews_list_notes` | Notes left on a preview's pages that nobody has resolved yet, each with its reviewer's own requests through roll before it (read). | `GET /v1/previews/{id}/notes` |
+| `previews_project_notes` | The open notes across a project's previews, newest first, a page at a time: each with its preview and change, and whether nobody has answered it. Only the previews the token reads (read). | `GET /v1/previews/projects/{project}/notes` |
 | `previews_note_crop` | The element a preview note is about, as roll's browser cropped it at the reviewer's viewport and steps (roll previews #879), as an image the agent looks at. | `GET /v1/previews/{id}/notes/{note}/crop` |
 | `previews_resolve_note` | A note from the preview page's feedback button marked dealt with (write). | `POST /v1/previews/{id}/notes/{note}/resolve` |
 | `previews_note_to_work` | A note from a preview page made a work item on its change's repo (a GitHub issue on a repo mirrored there, a guest's note excepted), once a note (write; the repo's code too). | `POST /v1/previews/{id}/notes/{note}/work` |
@@ -2104,13 +2174,16 @@ code's tools through `/v1/mcp?toolsets=code`, where their session decides throug
    ([In the dashboard](#in-the-dashboard): a person's "MCP servers" with Connect and
    Disconnect, an admin's registering and reviewing). `roll mcp upstream …` is the same from a
    terminal ([From the CLI](#from-the-cli)), a rule names some of an upstream's tools
-   ([What a rule can name](#what-a-rule-can-name)), and the operator curates a pinned tool: another
-   name, their own description, or hidden ([Curating](#curating)). What's left, in order:
+   ([What a rule can name](#what-a-rule-can-name)), the operator curates a pinned tool: another
+   name, their own description, or hidden ([Curating](#curating)), and limits an upstream's calls
+   and reads how they went ([Limits and health](#limits-and-health)). What's left, in order:
    a person's tokens in roll secrets once it has a home
    for a credential that is a person's and no project's (they're sealed in roll-access until
    then, and why is written there); a `roll://` reference as the shared credential once
    upstreams belong to a workspace project (`bind_ref` needs one).
-2. **Per-upstream call limits, and latency and error counts per upstream on the dashboard.**
+2. **Tightening a pinned tool's action:** the operator can make a tool stricter than its
+   annotations say (write → delete), never looser: an upstream that leaves out `destructiveHint`
+   is pinned as `write` (#1476's review).
 3. **stdio upstreams in containers** (Docker's MCP Gateway): only through the apps or previews runtime, never on a fleet node; larger, and the user's call before it starts.
 4. **Watched:** SEP-1913 (`sensitiveHint`, `privateHint` and `maliciousActivityHint` annotations, close to lockdown's marks) and the files extension (Claude says uploads are "rolling out soon").
 

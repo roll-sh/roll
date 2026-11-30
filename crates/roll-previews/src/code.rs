@@ -28,6 +28,15 @@ const SPEC_CACHE: usize = 512;
 /// is read instead.
 const WORK_CHANGED_KEPT: usize = 1024;
 
+/// Repos named by events and not asked about yet: past this many, every project is discovered
+/// instead.
+const REPOS_CHANGED_KEPT: usize = 1024;
+
+/// The events that wake the engine: a change opened, pushed to, queued, approved, landed or
+/// closed and a git push to any branch (a branch preview follows its branch with no change to say
+/// so), whose repo's projects are discovered, and a work item, which only its notes follow.
+const WAKES: [&str; 3] = ["change", "push", "work"];
+
 pub struct CodeSource {
     code: Arc<Code>,
     nudge: broadcast::Sender<()>,
@@ -35,23 +44,56 @@ pub struct CodeSource {
     /// The work items that finished since the engine last asked ([`Source::work_changed`]):
     /// their numbers, and whether some went unheard.
     work_changed: Arc<Mutex<(HashSet<u64>, bool)>>,
+    /// The repos those events named since the engine last asked ([`Source::repos_changed`]):
+    /// their ids, and whether some went unheard.
+    repos_changed: Arc<Mutex<(HashSet<String>, bool)>>,
 }
 
 impl CodeSource {
-    /// Follow roll code: its `change` and `work` events nudge the engine (the reconciler reads
-    /// the database itself, so a dropped event costs one interval at most), and a `work` event
-    /// of an item done or closed names it for the next pass (a dropped one costs the notes'
-    /// sweep, `FIXED_NOTES_SWEPT_EVERY`).
+    /// Follow roll code: its `change` and `push` events and its landings nudge the engine and
+    /// name their repo for its next pass, which discovers only that repo's projects (the
+    /// reconciler reads the database itself, so a dropped event costs one sweep at most,
+    /// `engine::Config::discover_every`), and a `work` event of an item done or closed nudges it
+    /// and names the item (a dropped one costs the notes' sweep, `FIXED_NOTES_SWEPT_EVERY`).
     pub fn new(code: Arc<Code>) -> Arc<CodeSource> {
         let (nudge, _) = broadcast::channel(16);
         let mut events = code.subscribe();
         let tx = nudge.clone();
         let work_changed: Arc<Mutex<(HashSet<u64>, bool)>> = Arc::default();
         let changed = work_changed.clone();
+        let repos_changed: Arc<Mutex<(HashSet<String>, bool)>> = Arc::default();
+        let repos = repos_changed.clone();
+        let name = move |repo: Option<&str>| {
+            let mut repos = repos.lock();
+            match repo {
+                Some(id) if repos.0.len() < REPOS_CHANGED_KEPT || repos.0.contains(id) => {
+                    repos.0.insert(id.to_string());
+                }
+                // Too many to keep, or some went unheard: every project.
+                _ => repos.1 = true,
+            }
+        };
+        // Landings (a default branch other repos' services and the baseline follow), as roll
+        // code's store says them: only a nudge here too.
+        let mut landings = code.store.subscribe_all();
+        let (landed, landed_tx) = (name.clone(), nudge.clone());
+        tokio::spawn(async move {
+            loop {
+                match landings.recv().await {
+                    Ok(l) => landed(Some(&l.repo)),
+                    Err(broadcast::error::RecvError::Lagged(_)) => landed(None),
+                    Err(broadcast::error::RecvError::Closed) => return,
+                }
+                let _ = landed_tx.send(());
+            }
+        });
         tokio::spawn(async move {
             loop {
                 match events.recv().await {
-                    Ok(e) if e.kind == "change" || e.kind == "work" => {
+                    Ok(e) if WAKES.contains(&e.kind) => {
+                        if e.kind != "work" {
+                            name(Some(&e.repo_id));
+                        }
                         // Only a finished item resolves a note: claims, leases and edits name
                         // nothing. An event that doesn't say counts as one that might.
                         if e.kind == "work" && e.data["state"].as_str().is_none_or(|s| s == "done" || s == "closed") {
@@ -68,13 +110,14 @@ impl CodeSource {
                     Ok(_) => {}
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         changed.lock().1 = true;
+                        name(None);
                         let _ = tx.send(());
                     }
                     Err(broadcast::error::RecvError::Closed) => return,
                 }
             }
         });
-        Arc::new(CodeSource { code, nudge, specs: Mutex::new(HashMap::new()), work_changed })
+        Arc::new(CodeSource { code, nudge, specs: Mutex::new(HashMap::new()), work_changed, repos_changed })
     }
 
     fn repo(&self, full: &str) -> anyhow::Result<RepoRow> {
@@ -292,7 +335,7 @@ impl CodeSource {
                     .map(|(exp, sig)| format!("{}/v1/previews/{}/screenshot.png?diff=base&exp={exp}&sig={sig}", self.code.config.api_url.trim_end_matches('/'), p.id)),
                 issues: linear_issues(&p.title, p.branch.as_deref()),
                 notes: p
-                    .notes
+                    .note_links
                     .iter()
                     .map(|(n, link)| code_control::model::PreviewNoteLink {
                         path: n.path.clone(),
@@ -331,6 +374,13 @@ pub fn service_of(repo: &str, p: &PreviewSpec) -> ServiceSpec {
         hide: p.hide.clone(),
         watch: p.watch.clone(),
     }
+}
+
+/// A review as a note's or a reply's comment. roll code keeps a review's time in seconds; a
+/// note's `at` is milliseconds, as every time of a preview is (the page's button, the dashboard
+/// and the CLI read it so).
+fn comment(r: code_control::review::Review) -> crate::notes::Comment {
+    crate::notes::Comment { id: r.id, body: r.body, by: r.reviewer.name, at: r.created_at * 1000, outside: r.outside }
 }
 
 #[async_trait]
@@ -424,8 +474,16 @@ impl Source for CodeSource {
             .reviews(change)?
             .into_iter()
             .filter(|r| !r.dismissed && r.verdict == code_control::review::Verdict::Comment)
-            .map(|r| crate::notes::Comment { id: r.id, body: r.body, by: r.reviewer.name, at: r.created_at, outside: r.outside });
+            .map(comment);
         Ok(crate::notes::thread(comments))
+    }
+
+    async fn feedback_of(&self, changes: &[String]) -> anyhow::Result<std::collections::HashMap<String, Vec<crate::notes::Note>>> {
+        let mut by: std::collections::HashMap<String, Vec<crate::notes::Comment>> = std::collections::HashMap::new();
+        for r in self.code.db.preview_note_reviews(changes)? {
+            by.entry(r.change.clone()).or_default().push(comment(r));
+        }
+        Ok(by.into_iter().map(|(change, comments)| (change, crate::notes::thread(comments))).collect())
     }
 
     async fn comment(&self, change: &str, body: &str, by: &str, outside: bool) -> anyhow::Result<Option<String>> {
@@ -528,6 +586,23 @@ impl Source for CodeSource {
 
     fn nudges(&self) -> Option<broadcast::Receiver<()>> {
         Some(self.nudge.subscribe())
+    }
+
+    fn repos_changed(&self) -> crate::ports::ReposChanged {
+        let (ids, mut missed) = std::mem::take(&mut *self.repos_changed.lock());
+        let mut repos = Vec::with_capacity(ids.len());
+        for id in ids {
+            match self.code.db.repo_by_id(&id) {
+                Ok(Some(r)) => repos.push(r.full_name()),
+                // Gone from roll code: its previews go at the next sweep.
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(repo = %id, error = %e, "previews: reading a repo an event named");
+                    missed = true;
+                }
+            }
+        }
+        crate::ports::ReposChanged { repos, missed }
     }
 }
 

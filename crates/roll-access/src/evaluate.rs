@@ -1251,7 +1251,9 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         resp
     };
     let mut resp = resp;
-    if let Some((rate, remaining, reset)) = limit {
+    // A route that refused with a limit of its own (the MCP gateway's, on an upstream) says which
+    // limit that was: the grant's allowance isn't written over it.
+    if let Some((rate, remaining, reset)) = limit.filter(|_| !resp.headers().contains_key("ratelimit-limit")) {
         limit_headers(resp.headers_mut(), rate, remaining, reset);
     }
     // When the token stops working, on every answer (GitHub's `GitHub-Authentication-Token-
