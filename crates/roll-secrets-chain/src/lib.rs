@@ -5,6 +5,8 @@
 //! - Each project's rows are numbered `seq` 1, 2, 3… and each stores `hash = H(previous hash,
 //!   canonical(row))`, written in the row's own transaction (roll-secrets' audit.rs, `append`). The per-project
 //!   head (`audit_heads`) is updated in that transaction too, so two writers can't fork the chain.
+//!   A row's canonical form is v1, or v2 for a row v1 can't say (an admin account's, with
+//!   `as_operator`): old rows verify as they always did ([`canonical`]).
 //! - Every hour the sweeper appends a digest row (`audit.digest`) holding a JWS signed with roll's
 //!   digest key (EdDSA, a key of its own: never the issuer's): `{project, seq, hash, last_at, at,
 //!   start}` of the row before it. Sinks get it like any other row. Rewriting the chain before a
@@ -35,7 +37,15 @@ pub struct AuditEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hash: Option<String>,
     pub at: i64,
+    /// Who did it: a person (`usr_…`), a token (`token:tok_…`), something roll runs
+    /// (`app:<service>`, `sync:<id>`, `roll:audit`…), or `operator`, the deployment's own token.
+    /// An admin account's session is its person, with [`AuditEntry::as_operator`]; rows from
+    /// before that say `operator` for every admin account.
     pub actor: String,
+    /// Set where an admin account's session did it: the person in `actor` acted with the
+    /// operator's rights. Hashed in the v2 form ([`canonical`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub as_operator: bool,
     pub action: String,
     pub environment: Option<String>,
     pub path: Option<String>,
@@ -311,9 +321,15 @@ fn put_opt(out: &mut Vec<u8>, s: Option<&str>) {
 /// The bytes a row's hash covers: every field the API shows except `id` (the database's own) and
 /// the hash itself, each length-prefixed, so they mean the same on SQLite and Postgres and in an
 /// export.
+///
+/// Two forms, told apart by their label, so neither's bytes can pass as the other's:
+/// - v1: every row without [`AuditEntry::as_operator`], whenever it was written.
+/// - v2: v1's fields, then `as_operator` as one byte; only rows that set it. Rows written before
+///   it, and every row since that doesn't need it, hash as they always did. Dropping the flag
+///   from a row, or adding it, changes its hash.
 pub fn canonical(project: &str, e: &AuditEntry) -> Vec<u8> {
     let mut out = Vec::with_capacity(256 + e.summary.len());
-    put(&mut out, "roll-secrets:audit:v1");
+    put(&mut out, if e.as_operator { "roll-secrets:audit:v2" } else { "roll-secrets:audit:v1" });
     put(&mut out, project);
     out.extend_from_slice(&e.seq.unwrap_or(0).to_be_bytes());
     out.extend_from_slice(&e.at.to_be_bytes());
@@ -346,6 +362,9 @@ pub fn canonical(project: &str, e: &AuditEntry) -> Vec<u8> {
         }
     }
     put_opt(&mut out, e.digest.as_deref());
+    if e.as_operator {
+        out.push(1);
+    }
     out
 }
 
@@ -572,5 +591,47 @@ impl<'a> Walk<'a> {
         }
         self.v.ok = self.v.broken.is_none();
         self.v
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row() -> AuditEntry {
+        AuditEntry {
+            seq: Some(7),
+            at: 1_764_460_800_000,
+            actor: "operator".into(),
+            action: "secrets.reveal".into(),
+            environment: Some("production".into()),
+            path: Some("/api".into()),
+            keys: vec!["DB_URL".into(), "TEST_KEY".into()],
+            summary: "revealed 2 values".into(),
+            ip: Some("192.0.2.1".into()),
+            approval: Some(Approval { id: "apr_test".into(), by: vec!["usr_ada".into()], until: Some(1_764_464_400_000) }),
+            ..AuditEntry::default()
+        }
+    }
+
+    /// The v1 form, pinned: every row written before v2, and every row since that has nothing v2
+    /// adds, hashes as it did, so old chains and exports verify unchanged.
+    #[test]
+    fn a_v1_row_hashes_as_before() {
+        assert_eq!(link("", "prj_test", &row()), "bf24f889bd5730095102d3e4f4d5f67ae037e55c61dd1f4b9bb3c07a4fbd6d43");
+    }
+
+    /// The v2 form, pinned: an admin account's row names its person and says it acted as the
+    /// operator, and that flag is hashed: without it the row is a different (v1) row.
+    #[test]
+    fn a_v2_row_hashes_its_operator_flag() {
+        let admin = AuditEntry { actor: "usr_ada".into(), as_operator: true, ..row() };
+        assert_eq!(link("", "prj_test", &admin), "");
+        assert_ne!(link("", "prj_test", &admin), link("", "prj_test", &AuditEntry { as_operator: false, ..admin.clone() }));
+        let json = serde_json::to_value(&admin).unwrap();
+        assert_eq!(json["as_operator"], true);
+        let back: AuditEntry = serde_json::from_value(json).unwrap();
+        assert_eq!(link("", "prj_test", &back), link("", "prj_test", &admin));
+        assert!(serde_json::to_value(row()).unwrap().get("as_operator").is_none(), "a v1 row's export is as it was");
     }
 }
