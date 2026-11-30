@@ -434,6 +434,21 @@ async fn a_scoped_token_does_only_what_its_rules_say() {
         // It can ask what it may do without doing it.
         let (_, c) = d.call(&token, Method::POST, "/v1/access/check", Some(json!({ "method": "DELETE", "path": "/v1/projects/pa" }))).await;
         assert_eq!((c["decision"].as_str(), c["action"].as_str()), (Some("deny"), Some("delete")), "{c}");
+        // Rules nobody holds yet are decided as a token made with them would be (`rules`): the
+        // operator's any, a token's only within its own, and nothing is made of them.
+        let tokens = async || d.call(OPERATOR, Method::GET, "/v1/access/tokens", None).await.1.as_array().map(Vec::len);
+        let before = tokens().await;
+        let proposed = |rules: Value| json!({ "method": "DELETE", "path": "/v1/projects/pa", "rules": rules });
+        let (_, c) = d.call(OPERATOR, Method::POST, "/v1/access/check", Some(proposed(json!([{ "product": "postgres", "resources": "*", "actions": { "read": "allow", "delete": "ask" } }])))).await;
+        assert_eq!((c["decision"].as_str(), c["action"].as_str()), (Some("ask"), Some("delete")), "{c}");
+        let own = json!([{ "product": "postgres", "resources": [{ "project": project.id }], "actions": { "read": "allow" } }]);
+        let (s, c) = d.call(&token, Method::POST, "/v1/access/check", Some(proposed(own))).await;
+        assert_eq!((s, c["decision"].as_str()), (StatusCode::OK, Some("deny")), "{c}");
+        let (s, c) = d.call(&token, Method::POST, "/v1/access/check", Some(proposed(json!([{ "product": "postgres", "resources": "*", "actions": { "delete": "allow" } }])))).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "wider than its own: {c}");
+        let (s, _) = d.call(OPERATOR, Method::POST, "/v1/access/check", Some(json!({ "method": "GET", "path": "/v1/projects", "token": grant, "rules": [] }))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "a token or rules, never both");
+        assert_eq!(tokens().await, before, "a check stores nothing");
 
         // The operator's routes stay the operator's, and the token's own info is its own.
         let (s, me) = d.call(&token, Method::GET, "/v1/access", None).await;
