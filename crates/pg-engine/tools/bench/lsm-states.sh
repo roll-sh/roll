@@ -59,14 +59,17 @@ if [ "$what" = table ]; then
   exec python3 -I - "$@" <<'EOF'
 import sys, collections
 vals = collections.OrderedDict()   # (label, read) -> {state: (instr, hash)}
-states, reads = [], []
+states, reads, sums = [], [], {}
 for path in sys.argv[1:]:
     for line in open(path):
         p = line.split()
-        if len(p) < 5 or p[0] != 'R':
+        if len(p) < 5 or p[0] not in 'RH':
             continue
         label, state, read = p[1], p[2], p[3]
         kv = dict(x.split('=', 1) for x in p[4:] if '=' in x)
+        if p[0] == 'H':   # (a check of the rows read, no read of the table's)
+            sums.setdefault(label, {})[state] = kv['hash']
+            continue
         vals.setdefault((label, read), {})[state] = (float(kv['instr']), kv.get('hash', ''))
         if state not in states: states.append(state)
         if read not in reads: reads.append(read)
@@ -79,6 +82,7 @@ for label in labels:
     print('| read | a | ' + ' | '.join(s for s in states if s != 'a') + ' |')
     print('|---|---:|' + '---:|' * (len(states) - 1))
     tot = collections.defaultdict(float)
+    nq = 0
     for read in reads:
         row = vals.get((label, read), {})
         if 'a' not in row:
@@ -92,10 +96,13 @@ for label in labels:
             cells.append(f'{(v / a - 1) * 100:+.1f}%' + ('' if h == ha else ' HASH'))
         if read.startswith('q') and read[1:].isdigit() and all(s in row for s in states):
             for s in states: tot[s] += row[s][0]
+            nq += 1
         print(f'| {read} | {fmt(a)} | ' + ' | '.join(cells) + ' |')
+    if len(set(sums.get(label, {}).values())) > 1:
+        print(f'\nROWS DIFFER between states: {sums[label]}')
     if tot:
         a = tot['a']
-        print(f'| the 22 | {fmt(a)} | ' + ' | '.join(f'{(tot[s] / a - 1) * 100:+.1f}%' for s in states if s != 'a') + ' |')
+        print(f'| the {nq} queries | {fmt(a)} | ' + ' | '.join(f'{(tot[s] / a - 1) * 100:+.1f}%' for s in states if s != 'a') + ' |')
 EOF
 fi
 
@@ -146,15 +153,18 @@ srv_stop() {
   docker logs $SRV > "$W/logs/$SRV.log" 2>&1
   docker rm -f -v $SRV >/dev/null 2>&1
 }
-# The files above the last level and in it, as the manifest of database `bench` has them.
+# The files above the last level and in it, as the manifest of the biggest database (the
+# benchmark's) has them.
 manifest() {
   python3 -I - "$1" <<'EOF'
-import json, sys, glob, os
-for m in sorted(glob.glob(sys.argv[1] + '/base/*/MANIFEST')):
+import json, sys, glob
+best = None
+for m in glob.glob(sys.argv[1] + '/base/*/MANIFEST'):
     d = json.load(open(m))
-    if len(d.get('l1', [])) < 20 and not d.get('l0'): continue   # (the other databases: a few catalog files)
-    wal = len(glob.glob(os.path.dirname(m) + '/*.wal')) + len(glob.glob(os.path.dirname(m) + '/wal*'))
-    print('l0=%d %s l1=%d wal_files=%d' % (len(d.get('l0', [])), '[' + ','.join('%dkB/%d' % (x['size'] >> 10, x['entries']) for x in d.get('l0', [])) + ']', len(d.get('l1', [])), wal))
+    size = sum(x['size'] for x in d.get('l0', []) + d.get('l1', []))
+    if best is None or size > best[0]: best = (size, d)
+d = best[1]
+print('l0=%d %s l1=%d' % (len(d.get('l0', [])), '[' + ','.join('%dkB/%d' % (x['size'] >> 10, x['entries']) for x in d.get('l0', [])) + ']', len(d.get('l1', []))))
 EOF
 }
 perf_start() { # perf stat over the server's cgroup on its CPUs until perf_stop
@@ -284,7 +294,7 @@ for state in "$@"; do
       echo "R $LABEL $state $name instr=$((INSTR / n)) cycles=$((CYC / n)) reads=$n" >> "$OUT"
     done
     h=$(psqlc "SELECT sum(abalance), count(*) FROM pgbench_accounts WHERE aid BETWEEN $LO AND $HI" | md5sum | cut -c1-16)
-    echo "R $LABEL $state sum instr=1 hash=$h" >> "$OUT"
+    echo "H $LABEL $state sum hash=$h" >> "$OUT"
   fi
   echo "E $LABEL $state $SET $(manifest "$R")" >> "$OUT"
   srv_stop
