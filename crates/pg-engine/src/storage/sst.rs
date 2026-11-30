@@ -1425,6 +1425,8 @@ pub struct SstReader {
     dict_at: Option<(u64, u64)>,
     /// Where its block index is in the file.
     index_at: (u64, u64),
+    /// The relations of its keys (`rels`), made when first asked for.
+    rels: std::sync::OnceLock<super::rels::Rels>,
 }
 
 /// The longest key `Block::run_rows` makes in a buffer of its own (a table's row keys are 12 to
@@ -1791,6 +1793,36 @@ impl Block {
         pos.i += 1;
         if pos.i < self.len {
             self.read(pos);
+        }
+    }
+
+    /// `step` for a reader of keys alone (a compaction marking entries dead, `Store::
+    /// mark_runs`): the entry's key and whether it has a value (`has_value`), the value an
+    /// index entry's key derives not made for each (`value` of such a `pos` isn't asked).
+    pub fn step_key(&self, pos: &mut BlockPos) {
+        pos.i += 1;
+        if pos.i < self.len {
+            let b = &self.data[..];
+            let mut p = pos.next as usize;
+            let (shared, us, vf) = head(b, &mut p);
+            let unshared = us >> 2;
+            pos.shared = shared as u32;
+            pos.key.truncate(shared);
+            extend_short(&mut pos.key, &b[p..p + unshared]);
+            p += unshared;
+            if us & F_TS != 0 {
+                pos.key.extend_from_slice(&self.ts);
+            }
+            if us & F_DERIVED != 0 {
+                pos.val_len = DERIVED;
+            } else if vf == 0 {
+                pos.val_len = TOMBSTONE;
+            } else {
+                pos.val_off = pos.vnext;
+                pos.val_len = (vf - 1) as u32;
+                pos.vnext += pos.val_len;
+            }
+            pos.next = p as u32;
         }
     }
 
@@ -4442,6 +4474,7 @@ impl SstReader {
             ddict,
             dict_at: dict,
             index_at: (f(0), f(1)),
+            rels: std::sync::OnceLock::new(),
         })
     }
 
@@ -4641,6 +4674,13 @@ impl SstReader {
             b.at(0, &mut pos);
             pos.index() < b.len() && user_key(pos.key()) <= hi
         })
+    }
+
+    /// The relations the file holds keys of, each with its first and last key there
+    /// (`rels::Rels`: what a read of a file above the last level asks before the file).
+    #[inline]
+    pub(super) fn rels(&self) -> &super::rels::Rels {
+        self.rels.get_or_init(|| super::rels::Rels::of(self))
     }
 
     /// Index of the first block whose last key is >= `key`.
