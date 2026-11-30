@@ -100,7 +100,7 @@ export function Invites({ token: linked }: { token?: string }) {
             <ul className="divide-y divide-line">
               {list.map((i) => (
                 <li key={i.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-3 text-[13px]">
-                  <span className="min-w-0 flex-1 truncate font-medium">{i.project_name}</span>
+                  <span title={i.project_name} className="min-w-0 flex-1 truncate font-medium">{i.project_name}</span>
                   <span className="text-muted">as {i.role}</span>
                   <span className="font-mono text-[12px] text-subtle">until {when(i.expires_at)}</span>
                   <span className="w-full text-[12px] text-subtle">Open the link in your invite email to accept or decline it.</span>

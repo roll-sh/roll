@@ -357,7 +357,7 @@ function Visitors({ a }: { a: Analytics }) {
               <ul className="space-y-1">
                 {l.rows.slice(0, 8).map((r) => (
                   <li key={r.label} className="flex items-center justify-between gap-3 text-[12px]">
-                    <span className="min-w-0 truncate font-mono text-[11.5px]">{r.label}</span>
+                    <span title={r.label} className="min-w-0 truncate font-mono text-[11.5px]">{r.label}</span>
                     <span className="font-mono text-muted">{count(r.n)}</span>
                   </li>
                 ))}
@@ -478,7 +478,7 @@ function Errors({ groups, service, env }: { groups: ErrorGroup[]; service: strin
             <details>
               <summary className="flex cursor-pointer flex-wrap items-center gap-x-3 gap-y-1 text-[12px] [&::-webkit-details-marker]:hidden">
                 <span className="w-12 text-right font-mono text-danger">{count(g.count)}×</span>
-                <span className="min-w-0 flex-1 truncate font-mono text-[11.5px]">{g.title}</span>
+                <span title={g.title} className="min-w-0 flex-1 truncate font-mono text-[11.5px]">{g.title}</span>
                 <span className="text-[11px] text-subtle">
                   {g.kind === "line" ? "line" : `${g.kind} trace`} · {since(g.last_seen)}
                   {g.instances > 1 ? ` · ${g.instances} instances` : ""}
@@ -587,7 +587,7 @@ function Csp({ r }: { r: CspReports }) {
                   {g.disposition === "report" && <span className="ml-1.5 text-subtle">report-only</span>}
                 </td>
                 <td className="max-w-[14rem] truncate px-2 py-1.5 font-mono text-[11.5px] text-muted">{g.blocked}</td>
-                <td className="max-w-[14rem] truncate px-2 py-1.5 font-mono text-[11.5px] text-muted">{g.path}</td>
+                <td title={g.path} className="max-w-[14rem] truncate px-2 py-1.5 font-mono text-[11.5px] text-muted">{g.path}</td>
                 <td className="px-2 py-1.5 text-right font-mono">{count(g.count)}</td>
                 <td className="px-4 py-1.5 text-right text-subtle">{since(g.last_seen)}</td>
               </tr>

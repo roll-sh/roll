@@ -107,7 +107,7 @@ export function ProjectMembers({ project, onLeft }: { project: WorkspaceProject;
           <span className="text-muted">
             Invited <span className="text-fg">{link.email}</span>. The link works once, for 7 days, for that address only:
           </span>
-          <code className="min-w-0 flex-1 truncate font-mono text-[12px]">{link.url}</code>
+          <code title={link.url} className="min-w-0 flex-1 truncate font-mono text-[12px]">{link.url}</code>
           <button className={btn} onClick={() => copy("link", link.url)} aria-label="Copy the invite link">
             {copied === "link" ? <Check className="size-3.5" strokeWidth={1.5} /> : <Copy className="size-3.5" strokeWidth={1.5} />}
           </button>
@@ -161,7 +161,7 @@ export function ProjectMembers({ project, onLeft }: { project: WorkspaceProject;
           <ul className="divide-y divide-line">
             {invites.map((i) => (
               <li key={i.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2.5 text-[13px]">
-                <span className="min-w-0 flex-1 truncate">{i.email}</span>
+                <span title={i.email} className="min-w-0 flex-1 truncate">{i.email}</span>
                 <span className="text-muted">{i.role}</span>
                 <span className="font-mono text-[12px] text-subtle">expires {when(i.expires_at)}</span>
                 {grantable(me).includes(i.role) && (
@@ -209,7 +209,7 @@ function MemberRow({
             {m.user === self && <span className="ml-1.5 text-subtle">(you)</span>}
             {m.inactive && <span className="ml-1.5 text-[12px] text-subtle">can't sign in</span>}
           </div>
-          {m.email && <div className="truncate text-[12px] text-subtle">{m.email}</div>}
+          {m.email && <div title={m.email} className="truncate text-[12px] text-subtle">{m.email}</div>}
         </div>
         <div className="max-md:order-3 max-md:col-span-2 max-md:flex max-md:gap-3">
           {controls.changeRole ? (

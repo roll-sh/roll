@@ -1627,7 +1627,7 @@ and in the table below.
 
 | Kind | Live fields | Issued (managed or dynamic) | Rotate the resource |
 | --- | --- | --- | --- |
-| `postgres` | `url`, `host`, `port`, `user`, `password`, `database` (option `branch`, default `main`) | a role of its own, credential `role`: `role_url`, `role_user`, `role_password` (`CREATE ROLE … VALID UNTIL` through the console's query route; option `permission` `read` or `write`) | no |
+| `postgres` | `url`, `host`, `port`, `user`, `password`, `database` (option `branch`, default `main`): the branch's own role, never the project's superuser (below) | a role of its own, credential `role`: `role_url`, `role_user`, `role_password` (`CREATE ROLE … VALID UNTIL` through the console's query route; option `permission` `read` or `write`) | no |
 | `redis` | `url`, `host`, `port`, `password`, `rest_url`, `rest_token` | no (ACL users don't survive an unload) | yes: a new password |
 | `stream` | `bootstrap`, `security_protocol` | an API key, credential `key`: `username`, `password`, `properties` | no |
 | `bucket` | `bucket`, `endpoint`, `region` | an access key limited to the bucket, credential `key`: `access_key_id`, `secret_access_key` (option `permission` `read`, `write` or `admin`) | no |
@@ -1636,8 +1636,61 @@ and in the table below.
 
 Secrets of one environment linked to the same resource and credential share one issue: linking
 `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` gives one access key, and rotating either rotates
-both, in one change. A Postgres role made for a branch also exists in branches made from it later
-(roles live in the branch's data); it expires with `VALID UNTIL` either way. The role gets a SCRAM-SHA-256
+both, in one change.
+
+**A Postgres link never hands out the project's superuser.** A linked value goes to code, and a
+superuser's `COPY … TO PROGRAM` is a shell in the compute, which reaches the other containers on
+its network. Every credential of the link is one of two roles:
+
+- **The live fields** `url`, `user` and `password` are the branch's own role (roll Postgres'
+  app role, `POST /v1/projects/{id}/branches/{branch}/app-role`; named as the branch, with a
+  password of its own). It's the owner of the app's database: it owns the schemas, tables,
+  sequences, views, functions and types the superuser had made there, so migrations run as it. It
+  isn't a superuser, can't make roles or databases, and holds none of the roles that run programs
+  or read and write the server's files. The link asks roll Postgres for the role the first time
+  one of those fields resolves on a branch that has none (the root branch included; that wakes
+  the compute once), and reads the branch's `app_connection_uri` after that. `host`, `port` and
+  `database` name no role and are read as before.
+- **The issued fields** are a role made for the link (`roll_` and 12 letters and digits). It
+  holds `pg_read_all_data`, so it reads every table whoever owns it. With `permission: write`
+  (the default) it also holds `pg_write_all_data` and everything on the schema `public`, and
+  it's a member of the branch's own role (its rights, not its name: `WITH INHERIT TRUE, SET
+  FALSE`), so a migration can alter and drop the tables the app's role owns, and through that
+  role's membership the ones `roll_owner` took over from a revoked role. Asking for a `write`
+  role also asks roll Postgres for the branch's own role (made then, if the branch had none),
+  which hands it whatever the superuser made in the app's schemas since. A `read` role asks for
+  nothing: a database linked only to be read keeps its owner.
+
+**A link from before this change switches by itself.** Live fields are read on every resolve, so
+the next one answers with the branch's own role, and the app connects as the database's owner
+instead of the superuser `roll` from its next deploy or restart. What that changes for it:
+
+- Tables and other objects the superuser made in the app's schemas become the role's when it's
+  first made, so the app reads, writes and migrates them as before. That one statement changes
+  each table's owner, which waits for the table's lock, for 10 seconds at most: under a long
+  transaction the resolve fails with nothing changed, and the next one tries again.
+- `CREATE EXTENSION` works only for extensions Postgres marks trusted (`pgcrypto`, `citext`,
+  `hstore`, `pg_trgm`, `uuid-ossp`…). An untrusted one is the operator's to create, with the
+  project's own connection string or the dashboard's SQL editor.
+- Nothing runs as a superuser: no `COPY … PROGRAM` or server-side `COPY` to and from files (the
+  client's `\copy` and `COPY … FROM STDIN` work), no `pg_read_file`, no `CREATE ROLE`, `CREATE
+  DATABASE`, `ALTER SYSTEM` or event triggers, and row security applies to it on tables it doesn't
+  own (`BYPASSRLS` is off).
+- What the superuser makes later (the dashboard's SQL editor, the project's own connection
+  string) is the superuser's: the app's role can't read it until it's handed over (`ALTER TABLE …
+  OWNER TO`, or `POST …/app-role` again, which hands over everything; a `write` role's next issue
+  or rotation asks for that too). An issued role reads its rows either way, and a `write` role
+  writes them.
+- The `user` field is the role's name, no longer `roll`, and `password` is the role's own.
+- The project's superuser connection string still works for whoever holds it (the operator, the
+  dashboard). The link no longer reads it, but a deploy or a person that read `url` or `password`
+  before this change has seen the superuser's password, and roll Postgres has no route that
+  changes it yet: until it has one, that copy only ends with the project.
+
+A Postgres role made for a branch also exists in branches made from it later
+(roles live in the branch's data); it expires with `VALID UNTIL` either way. The branch's own role
+does too, and a branch that gets a role of its own takes what its ancestors' roles owned in its
+copy. The role gets a SCRAM-SHA-256
 verifier, never the password itself, so a failing statement can't put it in the compute's log.
 Revoking a role ends
 its sessions and gives what it made (a migration's tables) to the database's owner role `roll_owner`
@@ -1647,8 +1700,19 @@ ever given to the project's superuser `roll`: a `SECURITY DEFINER` function, whi
 call unless its maker said otherwise, would run as `roll` from then on. It runs as `roll_owner`
 instead, which can't make roles, run programs (`COPY … PROGRAM`) or read the server's files. It does
 own what revoked roles and writer queries made, so such a function can change those objects, which
-its maker couldn't always. The revoke's own SQL resolves names in `pg_catalog` only, whatever
-`search_path` the database sets.
+its maker couldn't always. That's also why a revoked role's objects don't go to the branch's own
+role: it owns the whole app, and such a function would run as it for a role that may only read.
+The branch's own role is a member of `roll_owner` (roll Postgres grants it when it makes the role
+after `roll_owner` exists, and a write-only query's SQL or this revoke grants it to the database's
+owner otherwise), so those tables stay the app's to change, and a `write` role reaches them through
+it. The provider's own SQL (making a role, renewing a lease,
+revoking) runs as the superuser through the console's query route, under the database's
+`search_path`, which the database's owner can set: each statement starts with `SET search_path =
+pg_catalog, pg_temp`, so only the catalog's names resolve.
+Renewing and revoking act on a lease's stored handle (a role and an endpoint), and check it
+before any SQL runs: the role is `roll_` and exactly 12 lowercase letters and digits, as issued
+(never `roll_owner`, a branch's own role or another role of roll's), and the endpoint is a
+branch's of the linked database.
 
 | `search` | `url`, `host`, `port`, `username` | a credential of its own with data access only (no keys or users; `"access": "data"`), or narrower with the options `permission` (`read`: searches and reads; `append`: adds to named data streams only, Elasticsearch flavor) and `names` (index names or patterns, a list or a comma-separated string; a data key on names gets none of the cluster's templates, pipelines or lifecycle policies); a key roll search doesn't say is the access and indices asked for, whatever else it says or if it says nothing, is deleted and refused, credential `key`: on an Elasticsearch cluster `api_key` (`Authorization: ApiKey …`), on an OpenSearch one an internal user, `user` (`<user>@<cluster>`, which the node routes) and `password`; a link to the field the cluster's flavor doesn't issue is refused when written, and switching a cluster's flavor carries no credential across (link the other fields again); an OpenSearch cluster's fields are offered and suggested under the names its clients read (`OPENSEARCH_URL`, `_HOST`, `_PORT`, `OPENSEARCH_USERNAME`/`_PASSWORD` for its user, `OPENSEARCH_CLUSTER` for the cluster's name); a dynamic one expires by itself 5 minutes after its lease | no (never the cluster's password) |
 
@@ -6629,8 +6693,10 @@ a decoy credential:
 - **`postgres`**: a connection string for a role of `resource`, a roll Postgres database the
   project may link (on its canvas, as a link's). It's the root branch's connection string with a
   role and password shaped like the ones links issue (`roll_` and 12 letters and digits, 32
-  characters). The role can never log in, and roll keeps no password for it: the password exists
-  only as the key's value.
+  characters), made by the function that makes an issued role's URL (from the branch's own
+  role's connection string where it has one), so the host, port, database and options are a
+  link's. The role can
+  never log in, and roll keeps no password for it: the password exists only as the key's value.
   - rolld's postgres `LinkProvider` asks roll Postgres for the role through a typed route,
     `POST /v1/projects/{id}/decoy-roles {role}` (`DELETE …/decoy-roles/{role}` drops it). roll
     Postgres makes it `NOLOGIN`, with no password, on the root branch (refused if the name exists),

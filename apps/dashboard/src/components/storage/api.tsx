@@ -115,7 +115,7 @@ function EndpointPanel({ view, className }: { view: StorageApiView; className?: 
           <div className="space-y-1">
             <p className="text-[12px] text-subtle">REST endpoint</p>
             <div className="flex items-center gap-1 rounded-lg border border-line bg-bg px-2.5 py-2">
-              <code className="min-w-0 flex-1 truncate font-mono text-[11px]">{view.endpoint}</code>
+              <code title={view.endpoint} className="min-w-0 flex-1 truncate font-mono text-[11px]">{view.endpoint}</code>
               <CopyButton id="endpoint" text={view.endpoint} copied={copied} onCopy={copy} />
             </div>
             <p className="text-[11px] text-subtle">The storage URL a Supabase client takes, e.g. for storage-js.</p>
@@ -130,7 +130,7 @@ function EndpointPanel({ view, className }: { view: StorageApiView; className?: 
           <div className="space-y-1">
             <p className="text-[12px] text-subtle">CDN</p>
             <div className="flex items-center gap-1 rounded-lg border border-line bg-bg px-2.5 py-2">
-              <code className="min-w-0 flex-1 truncate font-mono text-[11px]">{view.cdn_endpoint}</code>
+              <code title={view.cdn_endpoint} className="min-w-0 flex-1 truncate font-mono text-[11px]">{view.cdn_endpoint}</code>
               <CopyButton id="cdn" text={view.cdn_endpoint} copied={copied} onCopy={copy} />
             </div>
             <p className="text-[11px] text-subtle">
@@ -143,7 +143,7 @@ function EndpointPanel({ view, className }: { view: StorageApiView; className?: 
         <div className="space-y-1">
           <p className="text-[12px] text-subtle">Project</p>
           <div className="flex items-center gap-1 rounded-lg border border-line bg-bg px-2.5 py-2">
-            <code className="min-w-0 flex-1 truncate font-mono text-[11px]">{view.account_id}</code>
+            <code title={view.account_id} className="min-w-0 flex-1 truncate font-mono text-[11px]">{view.account_id}</code>
             <CopyButton id="account" text={view.account_id} copied={copied} onCopy={copy} />
           </div>
           <p className="text-[11px] text-subtle">Each storage account is one project, with its own keys and buckets.</p>

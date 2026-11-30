@@ -36,6 +36,9 @@ pub struct CreateRequest {
     /// Settings the system provides (`settingsSystemProvided`: the downsample target's):
     /// private ones allowed, applied over the request's.
     pub system: Settings,
+    /// A system index a plugin makes for itself: no index template applies (their settings,
+    /// pipelines and aliases are anyone's who may put a template).
+    pub no_templates: bool,
 }
 
 pub fn parse_create_body(body: Option<Map>) -> EsResult<CreateRequest> {
@@ -336,6 +339,7 @@ fn create_index_unhooked(st: &mut ClusterState, provided_name: &str, name: &str,
     }
     let hidden = req.settings.get("index.hidden") == Some("true");
     if backing.is_none()
+        && !req.no_templates
         && let Some((tname, t)) = templates::find_composable(&st.metadata, name, hidden)
         && t.data_stream.is_some()
     {
@@ -345,6 +349,7 @@ fn create_index_unhooked(st: &mut ClusterState, provided_name: &str, name: &str,
     }
     let mut composed = match &backing {
         Some(b) => templates::compose(&st.metadata, b.template)?,
+        None if req.no_templates => templates::Composed::default(),
         None => templates::for_new_index(&st.metadata, name, hidden)?,
     };
     if let Some(b) = &backing {

@@ -312,18 +312,34 @@ async fn links_resolve_to_working_credentials_and_follow_rotations_in_every_prod
         eprintln!("postgres: skipped (its computes run in Docker; ROLL_SECRETS_DOCKER=1 links it)");
         return;
     }
-    // Postgres (the branch's live URL, a managed role of its own): both connect; a rotated-out
-    // role can't once it's revoked, and what it made stays without becoming the superuser's.
+    // Postgres (the branch's live URL, a managed role of its own): both connect, neither as the
+    // project's superuser; a rotated-out role can't once it's revoked, and what it made stays
+    // without becoming the superuser's.
     let pg = r.post("/v1/projects", json!({ "name": "shopdb" })).await;
     let pid = pg["id"].as_str().unwrap();
-    p.link("postgres", pid, &[("DATABASE_URL", "url", "live"), ("APP_DATABASE_URL", "role_url", "managed")]).await;
-    let url = p.value("DATABASE_URL").await;
+    // A table from before the link, the superuser's (the operator's own SQL).
+    let endpoint = pg["branches"][0]["endpoint"]["id"].as_str().unwrap();
+    r.post(&format!("/v1/endpoints/{endpoint}/query"), json!({ "sql": "CREATE TABLE before_link (id int)" })).await;
+    p.link("postgres", pid, &[("DATABASE_URL", "url", "live"), ("PGUSER", "user", "live"), ("PGHOST", "host", "live"), ("APP_DATABASE_URL", "role_url", "managed")]).await;
+    let (url, user) = (p.value("DATABASE_URL").await, p.value("PGUSER").await);
     let branches = r.get(&format!("/v1/projects/{pid}")).await["branches"].clone();
     let main = branches.as_array().unwrap().iter().find(|b| b["name"] == "main").unwrap();
-    assert_eq!(url, main["connection_uri"].as_str().unwrap());
+    // The branch's own role's string: where the superuser's points, never its login.
+    assert_eq!(url, main["app_connection_uri"].as_str().unwrap());
+    let superuser = url::Url::parse(main["connection_uri"].as_str().unwrap()).unwrap();
+    assert_eq!(p.value("PGHOST").await, superuser.host_str().unwrap());
+    assert!(!url.contains(superuser.password().unwrap()) && user != superuser.username(), "the link hands out the superuser's login");
     assert!(pg_connects(&url, Duration::from_secs(90)).await, "the branch's URL connects");
+    assert_eq!(pg_rows(&url, "SELECT rolname, rolsuper FROM pg_roles WHERE rolname = current_user").await.unwrap(), [[user.as_str(), "f"]]);
+    assert!(pg_rows(&url, "COPY (SELECT 1) TO PROGRAM 'true'").await.is_err(), "the link's URL runs a program in the compute");
+    // It owns the app's tables: the one from before the link, and what it makes.
+    pg_rows(&url, "ALTER TABLE before_link ADD COLUMN note text; CREATE TABLE orders (id int)").await.unwrap();
     let old = p.value("APP_DATABASE_URL").await;
     assert!(pg_connects(&old, Duration::from_secs(30)).await, "the role's URL connects");
+    // The managed role reads and writes the app's table and migrates it, as no superuser either.
+    pg_rows(&old, "INSERT INTO orders VALUES (1); ALTER TABLE orders ADD COLUMN note text").await.unwrap();
+    assert_eq!(pg_rows(&old, "SELECT o.id, r.rolsuper FROM orders o, pg_roles r WHERE r.rolname = current_user").await.unwrap(), [["1", "f"]]);
+    assert!(pg_rows(&old, "COPY (SELECT 1) TO PROGRAM 'true'").await.is_err(), "a managed role runs a program in the compute");
     pg_rows(&old, "CREATE TABLE made (id int); CREATE FUNCTION run(q text) RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN EXECUTE q; END $$").await.unwrap();
     p.rotate("APP_DATABASE_URL").await;
     let new = p.value("APP_DATABASE_URL").await;
@@ -335,6 +351,9 @@ async fn links_resolve_to_working_credentials_and_follow_rotations_in_every_prod
     let owners = "SELECT r.rolname, r.rolsuper FROM pg_roles r WHERE r.oid IN ((SELECT relowner FROM pg_class WHERE relname = 'made'), (SELECT proowner FROM pg_proc WHERE proname = 'run'))";
     assert_eq!(pg_rows(&url, owners).await.unwrap(), [["roll_owner", "f"]]);
     assert!(pg_rows(&new, "SELECT run('COPY (SELECT 1) TO PROGRAM ''true''')").await.is_err(), "a program ran through the dropped role's function");
+    // The dropped role's table is still the app's to change: by its own role and by the new one.
+    pg_rows(&url, "ALTER TABLE made ADD COLUMN note text").await.unwrap();
+    pg_rows(&new, "ALTER TABLE made ADD COLUMN more text").await.unwrap();
 }
 
 /// The rows `sql` returns over `url`, as text.

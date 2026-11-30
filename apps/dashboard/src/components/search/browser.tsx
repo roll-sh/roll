@@ -391,7 +391,7 @@ function Keys({ cluster }: { cluster: SearchCluster }) {
                     <tr className="border-b border-line last:border-0">
                       <td className="max-w-56 px-3 py-2">
                         <div className="truncate">{k.name ?? <span className="text-subtle">unnamed</span>}</div>
-                        <div className="truncate font-mono text-[11px] text-subtle">{k.id}</div>
+                        <div title={k.id} className="truncate font-mono text-[11px] text-subtle">{k.id}</div>
                       </td>
                       <td className="px-3 py-2 text-muted">{reachOf(k)}</td>
                       <td className="max-w-56 truncate px-3 py-2 font-mono text-[11px] text-muted" title={k.filter ? JSON.stringify(k.filter) : undefined}>

@@ -85,7 +85,7 @@ export function PromotePanel({ project, projectName, runner }: { project: string
                 const d = done?.[r.service.id];
                 return (
                   <li key={r.service.id} className="flex items-center gap-3 px-3 py-2 text-[13px]">
-                    <span className="min-w-0 flex-1 truncate text-fg">{r.service.name}</span>
+                    <span title={r.service.name} className="min-w-0 flex-1 truncate text-fg">{r.service.name}</span>
                     <span className="font-mono text-[12px] text-muted">{r.revision?.slice(0, 7) ?? r.deployment}</span>
                     <span className="text-[12px] text-subtle">{since(r.at)}</span>
                     {d && (d.ok ? <span className="text-[12px] text-accent">promoted</span> : <span className="max-w-[40%] truncate text-[12px] text-danger" title={d.error}>{d.error}</span>)}

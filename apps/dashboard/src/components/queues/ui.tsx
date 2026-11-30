@@ -59,7 +59,7 @@ export function StatGrid({ stats, cols = 4 }: { stats: StatItem[]; cols?: 3 | 4 
     <div className={`grid grid-cols-2 gap-px overflow-hidden rounded-2xl border border-line bg-line ${lg}`}>
       {stats.map((s) => (
         <div key={s.label} className="min-w-0 bg-panel p-5">
-          <p className="truncate text-[12px] text-subtle">{s.label}</p>
+          <p title={s.label} className="truncate text-[12px] text-subtle">{s.label}</p>
           <p className="mt-2 truncate font-mono text-2xl font-semibold tracking-[-0.04em] tabular-nums">{s.value}</p>
           {s.hint !== undefined && <p className="mt-1 truncate text-[12px] text-muted">{s.hint}</p>}
         </div>
@@ -120,7 +120,7 @@ export function CopyButton({ text, label = "Copy" }: { text: string; label?: str
 export function CopyField({ value, className = "" }: { value: string; className?: string }) {
   return (
     <div className={`flex min-w-0 items-center gap-1 rounded-lg border border-line bg-bg px-2.5 py-1.5 ${className}`}>
-      <code className="min-w-0 flex-1 truncate font-mono text-[12px]">{value}</code>
+      <code title={value} className="min-w-0 flex-1 truncate font-mono text-[12px]">{value}</code>
       <CopyButton text={value} />
     </div>
   );

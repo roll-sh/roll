@@ -241,7 +241,7 @@ function WebhookRow({ repo, hook, busy, act }: { repo: string; hook: Webhook; bu
         </button>
         <span className={`inline-block size-1.5 shrink-0 rounded-full ${hook.active ? "bg-ok" : "bg-line-2"}`} title={hook.active ? "active" : "paused"} />
         <div className="min-w-0 flex-1">
-          <p className="truncate font-mono text-[12px]">{hook.url}</p>
+          <p title={hook.url} className="truncate font-mono text-[12px]">{hook.url}</p>
           <p className="truncate text-[11px] text-subtle">
             {eventsLabel(hook.events)} · added by {hook.created_by}
             {!hook.active && " · paused"}

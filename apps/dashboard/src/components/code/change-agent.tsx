@@ -32,7 +32,7 @@ export function ChangeAgent({ repo, number, conflict }: { repo: string; number: 
     <p className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[12.5px] text-muted">
       <Bot className="size-3.5 text-subtle" aria-hidden />
       Published by an agent:
-      <button type="button" onClick={() => showAgents({ kind: "thread", thread: thread.id })} className="min-w-0 truncate text-accent hover:underline">
+      <button title={thread.title} type="button" onClick={() => showAgents({ kind: "thread", thread: thread.id })} className="min-w-0 truncate text-accent hover:underline">
         {thread.title}
       </button>
       {conflict && <RebaseActions client={client} thread={thread} machine={machine} change={{ number, detail: thread.change?.detail ?? null }} onPublish={() => publishAgain(thread.id)} />}

@@ -106,7 +106,7 @@ roll secrets import -p ${project.name} --from aws --source <prefix>/ -e ${env.sl
           {rows.map((r) => (
             <div key={r.key} className="flex items-center gap-2 py-1 text-[12px]">
               <span className={`w-14 shrink-0 text-[11px] font-medium ${ACTION_TONE[r.action]}`}>{r.action === "replace" ? "replace" : r.action}</span>
-              <span className="min-w-0 flex-1 truncate font-mono">{r.key}</span>
+              <span title={r.key} className="min-w-0 flex-1 truncate font-mono">{r.key}</span>
               {r.over && <span className="truncate text-[11px] text-subtle">overrides the key {r.over}</span>}
               <span className="font-mono text-[10.5px] text-faint">line {r.line}</span>
             </div>
