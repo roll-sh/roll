@@ -886,10 +886,12 @@ impl LinkProvider for Postgres {
 }
 
 /// What every statement the provider sends through the console's query route starts with: only
-/// the catalog's names resolve. The route runs the operator's SQL as the project's superuser
-/// under the database's own `search_path`, which the database's owner (the branch's own role,
-/// handed to code) can set to a schema of its own.
-const CATALOG_ONLY: &str = "SET search_path = pg_catalog, pg_temp;";
+/// the catalog's names resolve, and no trigger fires ([`pg_control::roles::NO_TRIGGERS`]). The
+/// route runs the operator's SQL as the project's superuser under the database's own
+/// `search_path` and with its triggers. The database's owner (the branch's own role, handed to
+/// code) can set that path to a schema of its own, and can own the function of an event trigger,
+/// which runs as the superuser whose DDL fires it (`GRANT`, `REASSIGN OWNED`, `DROP OWNED`).
+const CATALOG_ONLY: &str = pg_control::roles::NO_TRIGGERS;
 
 /// Makes the database's owner role where no query has yet (inside a `DO` block): the role
 /// `pg_control::roles::OWNER_SQL` makes, with its attributes. Only the role: `OWNER_SQL` also
