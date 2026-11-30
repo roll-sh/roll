@@ -5,20 +5,26 @@ import {
   definitionText,
   diffLines,
   gatewayApi,
+  lastErrorText,
+  limitField,
+  limitsChange,
   newUpstream,
   NO_CURATION,
+  NO_LIMITS,
   offeredNames,
   reviewBody,
   reviewChanges,
   reviewRows,
   seen,
   type CuratedTool,
+  type Limits,
   type ReviewRow,
   type ToolAction,
   type Upstream,
   type UpstreamAuth,
   type UpstreamConnection,
   type UpstreamDetail,
+  type UpstreamStats,
 } from "@/lib/mcp-gateway-api";
 import { ApiError } from "@/lib/roll-api";
 import { btn, Confirm, Connecting, ErrorNote, input, primary } from "../ui";
@@ -284,6 +290,7 @@ export function UpstreamReview({ upstream, refresh, onGone }: { upstream: Upstre
           {note}
         </p>
       )}
+      <Health upstream={upstream} limits={detail.limits ?? NO_LIMITS} stats={detail.stats} onLimited={(limits) => setDetail((d) => d && { ...d, limits })} />
       {rows.length === 0 ? (
         detail.reachable && <p className="text-subtle">It lists no tools.</p>
       ) : (
@@ -351,6 +358,98 @@ export function UpstreamReview({ upstream, refresh, onGone }: { upstream: Upstre
         </Confirm>
       )}
     </div>
+  );
+}
+
+const count = (n: number) => n.toLocaleString("en-US");
+const took = (ms: number | null) => (ms === null ? "–" : ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`);
+
+const FAILED: Record<NonNullable<UpstreamStats["last_error"]>["kind"], string> = {
+  tool_error: "the server's own error",
+  unreachable: "it couldn't be reached",
+  limited: "held back by a limit",
+};
+
+/**
+ * One upstream's limits and how its calls went lately (the operator's). The limits are how many
+ * calls roll lets through a minute, in all and for each caller; the counts are the node's that
+ * answered, since each node keeps its own. A last error may be the server's own words: text.
+ */
+function Health({ upstream, limits, stats, onLimited }: { upstream: Upstream; limits: Limits; stats?: UpstreamStats; onLimited: (l: Limits) => void }) {
+  const [all, setAll] = useState(limits.calls_per_minute?.toString() ?? "");
+  const [each, setEach] = useState(limits.per_caller_per_minute?.toString() ?? "");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const change = limitsChange(limits, { all, each });
+  const off = limitField(all) === undefined || limitField(each) === undefined;
+  const save = async () => {
+    if (!change) return;
+    setBusy(true);
+    setError(null);
+    try {
+      onLimited((await gatewayApi.limit(upstream.id, change)).limits ?? NO_LIMITS);
+    } catch (e) {
+      setError(said(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const tiles: [label: string, value: string][] = stats
+    ? [
+        ["Calls", count(stats.calls)],
+        ["Tool errors", count(stats.tool_errors)],
+        ["Unreachable", count(stats.unreachable)],
+        ["Limited", count(stats.limited)],
+        ["p50", took(stats.p50_ms)],
+        ["p95", took(stats.p95_ms)],
+      ]
+    : [];
+  const number = `${input} w-24 font-mono text-[12px] tabular-nums`;
+  return (
+    <section aria-label={`${upstream.name}'s limits and health`} className="space-y-3">
+      {stats && (
+        <div className="space-y-1.5">
+          <dl className="grid grid-cols-3 gap-px overflow-hidden rounded-lg border border-line bg-line sm:grid-cols-6">
+            {tiles.map(([label, value]) => (
+              <div key={label} className="min-w-0 bg-panel px-3 py-2">
+                <dt className="truncate text-[11px] text-subtle">{label}</dt>
+                <dd className="mt-0.5 truncate font-mono text-[13px] text-fg tabular-nums">{value}</dd>
+              </div>
+            ))}
+          </dl>
+          <p className="text-subtle">
+            The last {stats.window_minutes} minutes, on the node that answered: each node counts its own.
+            {stats.last_error && stats.last_error_at !== null && (
+              <>
+                {" "}
+                Last failed {relative(stats.last_error_at)} ({FAILED[stats.last_error.kind]}): <span className="break-words text-muted">{lastErrorText(stats.last_error)}</span>
+              </>
+            )}
+          </p>
+        </div>
+      )}
+      <form
+        className="flex flex-wrap items-end gap-3"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void save();
+        }}
+      >
+        <Field label="Calls a minute, in all">
+          <input value={all} onChange={(e) => setAll(e.target.value)} placeholder="no limit" inputMode="numeric" aria-label={`Calls a minute to ${upstream.name}, in all`} className={number} autoComplete="off" />
+        </Field>
+        <Field label="Calls a minute, for each caller">
+          <input value={each} onChange={(e) => setEach(e.target.value)} placeholder="no limit" inputMode="numeric" aria-label={`Calls a minute to ${upstream.name}, for each caller`} className={number} autoComplete="off" />
+        </Field>
+        <button type="submit" disabled={busy || !change} className={btn}>
+          {busy ? <span className="shimmer">Saving…</span> : "Save limits"}
+        </button>
+        <span className="min-w-0 basis-full text-subtle sm:basis-auto">
+          {off ? "A limit is a whole number from 1 to 100,000, or empty for none." : "Past a limit a call is told when to come back (429) and never reaches the server. Each node allows its share."}
+        </span>
+        <ErrorNote error={error} />
+      </form>
+    </section>
   );
 }
 

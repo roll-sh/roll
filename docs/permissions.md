@@ -1469,6 +1469,10 @@ agent loop; it isn't billing.
   `Retry-After`, before anything is looked up or written: no audit row, no `last_used_at`, so a
   flood stays cheap. Over MCP the `/v1/mcp` request itself answers that `429` (the MCP SDKs raise it
   with its body, so the agent sees when to retry).
+- An MCP upstream has limits of its own, set by the operator and counted the same way, by the
+  same limiter ([mcp.md](mcp.md#limits-and-health)): past one, the call's route answers `429`
+  `upstream_rate_limited` with that limit in `RateLimit-*` (the grant's allowance isn't written
+  over it), and over MCP it's a tool error, since the connection itself isn't over anything.
 
 ## Storage
 
@@ -1547,8 +1551,9 @@ The MCP gateway's routes are product `mcp` (its resources are upstream MCP serve
 | --- | --- | --- |
 | `GET /v1/mcp/upstreams` | mcp read; a signed-in person | the upstreams the caller's rules reach (never a credential); a person who isn't an admin sees the ones that take their own sign-in |
 | `POST /v1/mcp/upstreams` | mcp admin | register one; its credential is the operator's alone to set, and so is one that takes people's own sign-in |
-| `GET /v1/mcp/upstreams/{id}` | mcp read | one, with its pinned tools and which are held |
+| `GET /v1/mcp/upstreams/{id}` | mcp read | one, with its pinned tools and which are held; with mcp admin on it, `stats` too (how its calls went lately) |
 | `POST /v1/mcp/upstreams/{id}/review` | mcp admin | pin what it lists now |
+| `PATCH /v1/mcp/upstreams/{id}` | mcp admin | its limits: how many calls of its tools roll lets through a minute, in all and for each caller ([mcp.md](mcp.md#limits-and-health)) |
 | `DELETE /v1/mcp/upstreams/{id}` | mcp admin | remove it |
 | `POST /v1/mcp/upstreams/{id}/tools/{tool}/call` | mcp read, write or delete; a signed-in person on an upstream that takes their sign-in | one call of a pinned tool, as the action it was pinned with |
 | `PUT /v1/mcp/upstreams/{id}/tools/{tool}/curation` | mcp admin | how one pinned tool is offered: another name, the operator's own description, or hidden ([mcp.md](mcp.md#curating)); the pin and its action don't move |

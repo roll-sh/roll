@@ -116,7 +116,10 @@ pub(crate) fn migrate(db: &code_sql::Db) -> code_sql::Result<()> {
     // A pin's curation ([`Curation`]): the operator's, beside what the upstream listed.
     db.add_column("mcp_upstream_tools", "alias", "TEXT")?;
     db.add_column("mcp_upstream_tools", "description", "TEXT")?;
-    db.add_column("mcp_upstream_tools", "hidden", "INTEGER NOT NULL DEFAULT 0")
+    db.add_column("mcp_upstream_tools", "hidden", "INTEGER NOT NULL DEFAULT 0")?;
+    // The operator's limits on its calls ([`Limits`]): NULL is no limit.
+    db.add_column("mcp_upstreams", "calls_per_minute", "INTEGER")?;
+    db.add_column("mcp_upstreams", "per_caller_per_minute", "INTEGER")
 }
 
 /// How an upstream takes its callers.
@@ -266,6 +269,39 @@ pub struct Upstream {
     pub reviewed_by: Option<String>,
     pub created_at: i64,
     pub created_by: String,
+    /// How many calls of its tools the operator lets through a minute.
+    pub limits: Limits,
+}
+
+/// The operator's limits on calls of an upstream's tools (docs/mcp.md, "Limits and health"), each
+/// a number of calls a minute or none. The registry only keeps them: roll-mcp's gateway counts
+/// the calls, in memory on each node, with the limiter a grant's own rate uses ([`crate::rate`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct Limits {
+    /// Across every caller.
+    pub calls_per_minute: Option<u32>,
+    /// For each caller: a grant, or the person on an `oauth` upstream.
+    pub per_caller_per_minute: Option<u32>,
+}
+
+/// A change to an upstream's limits: `None` leaves one as it is, `Some(None)` clears it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LimitsChange {
+    pub calls_per_minute: Option<Option<u32>>,
+    pub per_caller_per_minute: Option<Option<u32>>,
+}
+
+impl Limits {
+    /// These limits with `change` made.
+    pub fn with(self, change: &LimitsChange) -> Limits {
+        Limits { calls_per_minute: change.calls_per_minute.unwrap_or(self.calls_per_minute), per_caller_per_minute: change.per_caller_per_minute.unwrap_or(self.per_caller_per_minute) }
+    }
+
+    /// Why these can't be an upstream's limits, if they can't: each is 1 to [`crate::rate::MAX_RATE`].
+    pub fn problem(&self) -> Option<String> {
+        let off = |n: Option<u32>| n.is_some_and(|n| !(1..=crate::rate::MAX_RATE).contains(&n));
+        (off(self.calls_per_minute) || off(self.per_caller_per_minute)).then(|| format!("a limit is 1 to {} calls a minute, or null for none", crate::rate::MAX_RATE))
+    }
 }
 
 /// An upstream's address as an answer shows it: scheme, host and port. A path or query can hold a
@@ -334,7 +370,7 @@ pub struct Curate {
 
 const PIN: &str = "name, definition, hash, action, alias, description, hidden";
 
-const COLUMNS: &str = "id, name, url, cred_header, cred_scheme, protocol, reviewed_at, reviewed_by, created_at, created_by, auth, oauth_issuer, oauth_client_id, oauth_client_how, oauth_scopes";
+const COLUMNS: &str = "id, name, url, cred_header, cred_scheme, protocol, reviewed_at, reviewed_by, created_at, created_by, auth, oauth_issuer, oauth_client_id, oauth_client_how, oauth_scopes, calls_per_minute, per_caller_per_minute";
 
 fn upstream_row(r: &code_sql::Row<'_>) -> code_sql::Result<Upstream> {
     let header: Option<String> = r.get(3)?;
@@ -358,7 +394,13 @@ fn upstream_row(r: &code_sql::Row<'_>) -> code_sql::Result<Upstream> {
         reviewed_by: r.get(7)?,
         created_at: r.get(8)?,
         created_by: r.get(9)?,
+        limits: Limits { calls_per_minute: limit(r.get(15)?), per_caller_per_minute: limit(r.get(16)?) },
     })
+}
+
+/// A stored limit: a row that holds something else is the strictest one, never none.
+fn limit(stored: Option<i64>) -> Option<u32> {
+    stored.map(|n| n.clamp(1, crate::rate::MAX_RATE as i64) as u32)
 }
 
 fn pinned_row(r: &code_sql::Row<'_>) -> code_sql::Result<Pinned> {
@@ -476,8 +518,8 @@ impl Access {
     /// A new upstream. `seal` seals its credential to the new id (rolld's key); what's stored is
     /// only what it answers. With `oauth` it takes each person's own authorization, and no
     /// credential of the operator's.
-    pub fn create_upstream(&self, name: &str, url: &str, credential: Option<(CredentialView, SealFn<'_>)>, oauth: Option<NewOauth<'_>>, created_by: &str) -> Result<Upstream> {
-        if let Some(why) = name_problem(name) {
+    pub fn create_upstream(&self, name: &str, url: &str, credential: Option<(CredentialView, SealFn<'_>)>, oauth: Option<NewOauth<'_>>, limits: Limits, created_by: &str) -> Result<Upstream> {
+        if let Some(why) = name_problem(name).or_else(|| limits.problem()) {
             return Err(Error::BadRequest(why));
         }
         if oauth.is_some() && credential.is_some() {
@@ -505,10 +547,23 @@ impl Access {
                 return Err(Error::Conflict(format!("at most {UPSTREAMS_MAX} upstreams")));
             }
             c.execute(
-                "INSERT INTO mcp_upstreams (id, name, url, cred_header, cred_scheme, cred_sealed, protocol, reviewed_at, reviewed_by, created_at, created_by, auth, oauth_issuer, oauth_client_id, oauth_client_how, oauth_client_sealed, oauth_scopes) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?)",
-                params![id, name, url, sealed.as_ref().map(|s| s.header.clone()), sealed.as_ref().and_then(|s| s.scheme.clone()), sealed.as_ref().map(|s| s.sealed.clone()), now, created_by, auth.as_str(), issuer, client_id, how, client_sealed, scopes],
+                "INSERT INTO mcp_upstreams (id, name, url, cred_header, cred_scheme, cred_sealed, protocol, reviewed_at, reviewed_by, created_at, created_by, auth, oauth_issuer, oauth_client_id, oauth_client_how, oauth_client_sealed, oauth_scopes, calls_per_minute, per_caller_per_minute) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![id, name, url, sealed.as_ref().map(|s| s.header.clone()), sealed.as_ref().and_then(|s| s.scheme.clone()), sealed.as_ref().map(|s| s.sealed.clone()), now, created_by, auth.as_str(), issuer, client_id, how, client_sealed, scopes, limits.calls_per_minute.map(i64::from), limits.per_caller_per_minute.map(i64::from)],
             )?;
             Ok(c.query_row(&format!("SELECT {COLUMNS} FROM mcp_upstreams WHERE id = ?"), [&id], upstream_row)?)
+        })
+    }
+
+    /// Change an upstream's limits, by id: the upstream with them made.
+    pub fn limit_upstream(&self, id: &str, change: &LimitsChange) -> Result<Upstream> {
+        self.store.db.write(|c| {
+            let up = c.query_row(&format!("SELECT {COLUMNS} FROM mcp_upstreams WHERE id = ?"), [id], upstream_row).optional()?.ok_or_else(|| Error::NotFound(format!("no upstream {id}")))?;
+            let limits = up.limits.with(change);
+            if let Some(why) = limits.problem() {
+                return Err(Error::BadRequest(why));
+            }
+            c.execute("UPDATE mcp_upstreams SET calls_per_minute = ?, per_caller_per_minute = ? WHERE id = ?", params![limits.calls_per_minute.map(i64::from), limits.per_caller_per_minute.map(i64::from), id])?;
+            Ok(Upstream { limits, ..up })
         })
     }
 
