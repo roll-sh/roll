@@ -1,13 +1,13 @@
 //! A branch's own role (`app_role`): the role code is handed instead of the project's superuser.
 //! It owns the app's database, schemas and objects (migrations work) but isn't a superuser and
 //! holds none of the roles that read files or other sessions' statistics, so it can't read the
-//! branch's WAL (pages from before a mask, say) or another database. It's made on the branch,
-//! after the branch point, so the parent's endpoint doesn't know it.
+//! branch's WAL (pages from before a mask, say), run a program on the compute (`COPY … PROGRAM`)
+//! or reach another database. It's made on the branch, after the branch point, so the parent's
+//! endpoint doesn't know it.
 //!
-//! Any branch may have one, the root too (a linked app's connection string, roll secrets). A
-//! branch made from one that has a role starts with that role in its data, owning everything:
-//! every app role is a member of `roll_app` (no login, holds nothing), so the branch's own role
-//! finds the ones it was copied with, takes what they own and ends their logins there.
+//! The root branch has one too (roll apps' link hands it out as `DATABASE_URL`). A branch made
+//! after that carries the root's role in its copy, owning the tables, so a branch's role takes
+//! what its ancestors' roles own as it takes what the superuser owns.
 
 /// The loops that hand the objects `me` owns in the app's schemas to `role`: shared by a
 /// branch's app role and the database's owner role.
@@ -37,57 +37,37 @@ macro_rules! move_owned {
     };
 }
 
-/// Makes (or re-passwords) the role and gives it the app's objects: `{role}` and `{password}`
-/// are quoted literals. Extension members, the system schemas, and sequences owned by a column
-/// (they follow their table) are left as they are. Only the catalog's names resolve.
-///
-/// On a database in use (the root branch of a linked app) the first run changes the owner of
-/// every table the superuser made, which waits for each table's lock: no longer than
-/// `lock_timeout`, so a long transaction fails this (nothing changed; ask again) rather than
-/// queueing every other query on the table behind it.
+/// Makes (or re-passwords) the role and gives it the app's objects: what the superuser owns,
+/// and what the roles of the project's other branches (`{others}`: an array literal) own in
+/// this branch's copy. `{role}` and `{password}` are quoted literals. Extension members, the
+/// system schemas, and sequences owned by a column (they follow their table) are left as they
+/// are. Only the catalog's names resolve. Changing an owner locks the object: on a database in
+/// use (the root branch's, an app connected) it waits 10 s at most for each, then fails with
+/// nothing changed, never queueing the app's queries behind a long transaction.
 pub const ROLE_SQL: &str = concat!(
     r#"SET search_path = pg_catalog, pg_temp; SET lock_timeout = '10s'; DO $roll$
 DECLARE
   r record;
-  me oid := (SELECT oid FROM pg_roles WHERE rolname = current_user);
+  me oid;
   role text := {role};
   pw text := {password};
+  others text[] := {others};
 BEGIN
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = role) THEN
     EXECUTE format('ALTER ROLE %I LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS', role, pw);
   ELSE
     EXECUTE format('CREATE ROLE %I LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS', role, pw);
   END IF;
-  -- Another branch's role that came with this branch's data (its parent's, or the branch a reset
-  -- copied): what it owns here is this branch's role's, and its password opens nothing here.
-  -- Direct members only: a role granted an app role isn't one.
-  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'roll_app') THEN
-    BEGIN
-      CREATE ROLE roll_app NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
-    EXCEPTION WHEN duplicate_object OR unique_violation THEN
-      NULL; -- a query beside this one made it first
-    END;
-  END IF;
-  FOR r IN SELECT DISTINCT m.rolname FROM pg_auth_members a JOIN pg_roles g ON g.oid = a.roleid JOIN pg_roles m ON m.oid = a.member
-           WHERE g.rolname = 'roll_app' AND m.rolname <> role AND NOT m.rolsuper LOOP
-    EXECUTE format('REASSIGN OWNED BY %I TO %I', r.rolname, role);
-    EXECUTE format('ALTER ROLE %I NOLOGIN', r.rolname);
-  END LOOP;
-  EXECUTE format('GRANT roll_app TO %I', role);
   EXECUTE format('ALTER DATABASE %I OWNER TO %I', current_database(), role);
-  -- What the database's owner role takes over (SQL from a token that may only write, what a
-  -- revoked credential made) stays the app's to change: it's a member, whichever came first.
-  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'roll_owner') THEN
-    BEGIN
-      CREATE ROLE roll_owner NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
-    EXCEPTION WHEN duplicate_object OR unique_violation THEN
-      NULL;
-    END;
+  -- What the database's owner role took over (SQL from a token that may only write) stays the
+  -- app's to change: it's a member.
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'roll_owner') THEN
+    EXECUTE format('GRANT roll_owner TO %I', role);
   END IF;
-  EXECUTE format('GRANT roll_owner TO %I', role);
+  FOR me IN SELECT o.oid FROM pg_roles o WHERE o.rolname <> role AND (o.rolname = current_user OR (o.rolname = ANY (others) AND NOT o.rolsuper)) LOOP
 "#,
     move_owned!(),
-    "END\n$roll$;"
+    "  END LOOP;\nEND\n$roll$;"
 );
 
 /// The database's owner role (`roll_owner`, no login, never a superuser): it takes the
@@ -124,6 +104,13 @@ BEGIN
   END IF;
   IF (SELECT r2.rolsuper FROM pg_database d JOIN pg_roles r2 ON r2.oid = d.datdba WHERE d.datname = current_database()) THEN
     EXECUTE format('ALTER DATABASE %I OWNER TO %I', current_database(), role);
+  ELSE
+    -- The database is a branch's role's (made before this one was): what this role takes and
+    -- keeps (a writer's objects, a copy's) stays the app's to change, as a member.
+    FOR r IN SELECT o.rolname FROM pg_database d JOIN pg_roles o ON o.oid = d.datdba
+             WHERE d.datname = current_database() AND o.rolname <> role AND NOT pg_has_role(o.oid, role::name, 'MEMBER') LOOP
+      EXECUTE format('GRANT %I TO %I', role, r.rolname);
+    END LOOP;
   END IF;
   -- Dropping objects needs `delete`: a writer whose grant may not delete is a member of
   -- roll_no_drop, and an event trigger in roll_guard (the superuser's, never handed to an owner
@@ -187,8 +174,10 @@ WHERE NOT (o.rolsuper OR o.rolcreaterole OR o.rolcreatedb OR o.rolreplication OR
 /// `RESET` goes back to. The operator's own SQL keeps the database's path ([`crate::SqlAs::Owner`]).
 pub const CATALOG_ONLY: &str = "-c search_path=pg_catalog,pg_temp";
 
-/// `ROLE_SQL` for `role` with `password`.
-pub fn role_sql(role: &str, password: &str) -> String {
+/// `ROLE_SQL` for `role` with `password`, taking what `others` (the roles of the project's
+/// other branches) own here too.
+pub fn role_sql(role: &str, password: &str, others: &[String]) -> String {
     let quote = |v: &str| format!("'{}'", v.replace('\'', "''"));
-    ROLE_SQL.replace("{role}", &quote(role)).replace("{password}", &quote(password))
+    let others = format!("ARRAY[{}]::text[]", others.iter().map(|o| quote(o)).collect::<Vec<_>>().join(", "));
+    ROLE_SQL.replace("{role}", &quote(role)).replace("{password}", &quote(password)).replace("{others}", &others)
 }

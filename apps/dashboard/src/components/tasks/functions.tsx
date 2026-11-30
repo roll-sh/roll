@@ -41,6 +41,7 @@ import {
   usePoll,
 } from "./ui";
 import { pressable } from "@/components/ui";
+import { confirmAction } from "@/components/confirm-dialog";
 
 const FINAL: RunStatus[] = ["completed", "failed", "canceled"];
 
@@ -107,8 +108,8 @@ function Apps() {
               <button
                 title="Remove app"
                 disabled={busy !== null}
-                onClick={() => {
-                  if (confirm(`Remove ${a.id}? Its runs in progress are canceled.`)) act(`del-${a.id}`, () => tasks.deleteApp(a.id));
+                onClick={async () => {
+                  if ((await confirmAction(`Remove ${a.id}? Its runs in progress are canceled.`))) act(`del-${a.id}`, () => tasks.deleteApp(a.id));
                 }}
                 className={`${iconBtn} hover:text-danger`}
               >
@@ -358,7 +359,7 @@ export function RunDrawer({ id, onClose }: { id: string; onClose: () => void }) 
               <button
                 disabled={busy !== null}
                 onClick={async () => {
-                  if (confirm("Cancel this run?") && (await run("run-cancel", () => tasks.cancelRun(id))) !== undefined) r.reload();
+                  if ((await confirmAction("Cancel this run?")) && (await run("run-cancel", () => tasks.cancelRun(id))) !== undefined) r.reload();
                 }}
                 className={btn}
               >

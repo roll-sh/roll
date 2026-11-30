@@ -5,20 +5,27 @@ import {
   definitionText,
   diffLines,
   gatewayApi,
+  lastErrorText,
+  limitField,
+  limitsChange,
   newUpstream,
   NO_CURATION,
+  NO_LIMITS,
   offeredNames,
   reviewBody,
   reviewChanges,
   reviewRows,
   seen,
+  stricterThan,
   type CuratedTool,
+  type Limits,
   type ReviewRow,
   type ToolAction,
   type Upstream,
   type UpstreamAuth,
   type UpstreamConnection,
   type UpstreamDetail,
+  type UpstreamStats,
 } from "@/lib/mcp-gateway-api";
 import { ApiError } from "@/lib/roll-api";
 import { btn, Confirm, Connecting, ErrorNote, input, primary } from "../ui";
@@ -243,7 +250,7 @@ export function UpstreamReview({ upstream, refresh, onGone }: { upstream: Upstre
   };
   // A curation changes how one pin is offered, and nothing else that was read here.
   const curated = (t: CuratedTool) => {
-    setDetail((d) => d && { ...d, tools: d.tools.map((x) => (x.name === t.name ? { ...x, listed_as: t.listed_as, curation: t.curation } : x)) });
+    setDetail((d) => d && { ...d, tools: d.tools.map((x) => (x.name === t.name ? { ...x, listed_as: t.listed_as, action: t.action, curation: t.curation } : x)) });
     void refresh();
   };
   const count = pinnable.filter((r) => picked.has(r.name)).length;
@@ -284,6 +291,7 @@ export function UpstreamReview({ upstream, refresh, onGone }: { upstream: Upstre
           {note}
         </p>
       )}
+      <Health upstream={upstream} limits={detail.limits ?? NO_LIMITS} stats={detail.stats} onLimited={(limits) => setDetail((d) => d && { ...d, limits })} />
       {rows.length === 0 ? (
         detail.reachable && <p className="text-subtle">It lists no tools.</p>
       ) : (
@@ -354,6 +362,98 @@ export function UpstreamReview({ upstream, refresh, onGone }: { upstream: Upstre
   );
 }
 
+const count = (n: number) => n.toLocaleString("en-US");
+const took = (ms: number | null) => (ms === null ? "–" : ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`);
+
+const FAILED: Record<NonNullable<UpstreamStats["last_error"]>["kind"], string> = {
+  tool_error: "the server's own error",
+  unreachable: "it couldn't be reached",
+  limited: "held back by a limit",
+};
+
+/**
+ * One upstream's limits and how its calls went lately (the operator's). The limits are how many
+ * calls roll lets through a minute, in all and for each caller; the counts are the node's that
+ * answered, since each node keeps its own. A last error may be the server's own words: text.
+ */
+function Health({ upstream, limits, stats, onLimited }: { upstream: Upstream; limits: Limits; stats?: UpstreamStats; onLimited: (l: Limits) => void }) {
+  const [all, setAll] = useState(limits.calls_per_minute?.toString() ?? "");
+  const [each, setEach] = useState(limits.per_caller_per_minute?.toString() ?? "");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const change = limitsChange(limits, { all, each });
+  const off = limitField(all) === undefined || limitField(each) === undefined;
+  const save = async () => {
+    if (!change) return;
+    setBusy(true);
+    setError(null);
+    try {
+      onLimited((await gatewayApi.limit(upstream.id, change)).limits ?? NO_LIMITS);
+    } catch (e) {
+      setError(said(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const tiles: [label: string, value: string][] = stats
+    ? [
+        ["Calls", count(stats.calls)],
+        ["Tool errors", count(stats.tool_errors)],
+        ["Unreachable", count(stats.unreachable)],
+        ["Limited", count(stats.limited)],
+        ["p50", took(stats.p50_ms)],
+        ["p95", took(stats.p95_ms)],
+      ]
+    : [];
+  const number = `${input} w-24 font-mono text-[12px] tabular-nums`;
+  return (
+    <section aria-label={`${upstream.name}'s limits and health`} className="space-y-3">
+      {stats && (
+        <div className="space-y-1.5">
+          <dl className="grid grid-cols-3 gap-px overflow-hidden rounded-lg border border-line bg-line sm:grid-cols-6">
+            {tiles.map(([label, value]) => (
+              <div key={label} className="min-w-0 bg-panel px-3 py-2">
+                <dt className="truncate text-[11px] text-subtle">{label}</dt>
+                <dd className="mt-0.5 truncate font-mono text-[13px] text-fg tabular-nums">{value}</dd>
+              </div>
+            ))}
+          </dl>
+          <p className="text-subtle">
+            The last {stats.window_minutes} minutes, on the node that answered: each node counts its own.
+            {stats.last_error && stats.last_error_at !== null && (
+              <>
+                {" "}
+                Last failed {relative(stats.last_error_at)} ({FAILED[stats.last_error.kind]}): <span className="break-words text-muted">{lastErrorText(stats.last_error)}</span>
+              </>
+            )}
+          </p>
+        </div>
+      )}
+      <form
+        className="flex flex-wrap items-end gap-3"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void save();
+        }}
+      >
+        <Field label="Calls a minute, in all">
+          <input value={all} onChange={(e) => setAll(e.target.value)} placeholder="no limit" inputMode="numeric" aria-label={`Calls a minute to ${upstream.name}, in all`} className={number} autoComplete="off" />
+        </Field>
+        <Field label="Calls a minute, for each caller">
+          <input value={each} onChange={(e) => setEach(e.target.value)} placeholder="no limit" inputMode="numeric" aria-label={`Calls a minute to ${upstream.name}, for each caller`} className={number} autoComplete="off" />
+        </Field>
+        <button type="submit" disabled={busy || !change} className={btn}>
+          {busy ? <span className="shimmer">Saving…</span> : "Save limits"}
+        </button>
+        <span className="min-w-0 basis-full text-subtle sm:basis-auto">
+          {off ? "A limit is a whole number from 1 to 100,000, or empty for none." : "Past a limit a call is told when to come back (429) and never reaches the server. Each node allows its share."}
+        </span>
+        <ErrorNote error={error} />
+      </form>
+    </section>
+  );
+}
+
 function ToolRow({
   upstream,
   r,
@@ -387,6 +487,11 @@ function ToolRow({
             the server&apos;s <span className="font-mono">{r.name}</span>
           </span>
         )}
+        {r.action && r.pinnedAction && r.pinnedAction !== r.action && (
+          <span className="text-subtle">
+            its annotations say <span className="font-mono">{r.pinnedAction}</span>
+          </span>
+        )}
         {r.curation?.hidden && <span className="text-fg">hidden</span>}
         <span className={`ml-auto ${held ? "text-fg" : r.state === "offered" ? "text-muted" : "text-subtle"}`}>
           {STATE_LABEL[r.state]}
@@ -401,17 +506,24 @@ function ToolRow({
 
 /**
  * How a pinned tool is offered (the operator's): under another name, with a description in their
- * own words beside the server's, or hidden. It's kept beside the pin, so saving it neither unpins
- * the tool nor reads the server again, and rules and calls still name the tool by its own name.
+ * own words beside the server's, hidden, or decided as a stricter action than its annotations
+ * gave it (never a looser one: only stricter ones are offered). It's kept beside the pin, so
+ * saving it neither unpins the tool nor reads the server again, and rules and calls still name
+ * the tool by its own name.
  */
 function Curate({ upstream, r, onCurated }: { upstream: Upstream; r: ReviewRow; onCurated: (t: CuratedTool) => void }) {
   const was = r.curation ?? NO_CURATION;
   const [alias, setAlias] = useState(was.alias ?? "");
   const [description, setDescription] = useState(was.description ?? "");
   const [hidden, setHidden] = useState(was.hidden);
+  const [action, setAction] = useState<ToolAction | null>(was.action ?? null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const change = curationChange(was, { alias, description, hidden });
+  const change = curationChange(was, { alias, description, hidden, action });
+  const pinnedAs = r.pinnedAction ?? r.action ?? "write";
+  // Only stricter ones, and the one it's held at now if a later review's annotations overtook it.
+  const stricter = stricterThan(pinnedAs);
+  const held = was.action && !stricter.includes(was.action) ? [was.action, ...stricter] : stricter;
   const own = typeof r.pinned?.description === "string" ? r.pinned.description : "";
   const save = async () => {
     if (!change) return;
@@ -445,6 +557,18 @@ function Curate({ upstream, r, onCurated }: { upstream: Upstream; r: ReviewRow; 
           <input type="checkbox" checked={hidden} onChange={(e) => setHidden(e.target.checked)} aria-label={`Hide ${r.name}`} />
           Hidden: it stays pinned, and is neither listed nor callable
         </label>
+        {held.length > 0 && (
+          <Field label="Decided as" hint={`Its annotations say ${pinnedAs}. A token needs the action you choose to call it; a tool is only ever made stricter.`}>
+            <select value={action ?? ""} onChange={(e) => setAction((e.target.value || null) as ToolAction | null)} aria-label={`Action for ${r.name}`} className={`${input} font-mono text-[12px]`}>
+              <option value="">{pinnedAs} (as pinned)</option>
+              {held.map((a) => (
+                <option key={a} value={a}>
+                  {a}
+                </option>
+              ))}
+            </select>
+          </Field>
+        )}
       </div>
       <div className="grid gap-3 sm:grid-cols-2">
         <Field label="Your description" hint="What a model reads instead of the server's. Empty uses the server's own.">

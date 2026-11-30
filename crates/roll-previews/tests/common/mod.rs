@@ -37,6 +37,8 @@ pub struct FakeCode {
     pub closed: Mutex<HashMap<u64, String>>,
     /// The work items roll code's events named since the engine last asked.
     pub changed: Mutex<roll_previews::ports::WorkChanged>,
+    /// The repos roll code's events named since the engine last asked.
+    pub repos_changed: Mutex<roll_previews::ports::ReposChanged>,
     /// Notes whose tracker issue the tracker said is done, until the engine tells it back.
     pub tracked: Mutex<Vec<roll_previews::ports::TrackedClosed>>,
     /// Comments roll itself said on changes: (change, body).
@@ -170,6 +172,9 @@ impl Source for FakeCode {
     }
     fn nudges(&self) -> Option<tokio::sync::broadcast::Receiver<()>> {
         None
+    }
+    fn repos_changed(&self) -> roll_previews::ports::ReposChanged {
+        std::mem::take(&mut *self.repos_changed.lock())
     }
 }
 
@@ -305,7 +310,7 @@ impl Brancher for FakeData {
         }
         self.delete(parent, snapshot, name).await
     }
-    async fn mask(&self, _parent: &str, branch: &str, _kept: Option<&str>, columns: &std::collections::BTreeMap<String, String>) -> anyhow::Result<()> {
+    async fn mask(&self, _parent: &str, branch: &str, _kept: Option<&str>, columns: &std::collections::BTreeMap<String, String>, _salt: &roll_previews::mask::Salt) -> anyhow::Result<()> {
         if self.fail_masks.load(Ordering::SeqCst) > 0 {
             self.fail_masks.fetch_sub(1, Ordering::SeqCst);
             anyhow::bail!("the compute didn't start");
@@ -892,6 +897,27 @@ pub struct Env {
     pub search: Arc<FakeData>,
     pub apps: Arc<FakeApps>,
     pub project: String,
+}
+
+impl Env {
+    /// What the previews database keeps, to look for a value at rest: SQLite's file and its WAL,
+    /// or on Postgres (`ROLL_CODE_TEST_DATABASE`) every row of every table.
+    pub fn at_rest(&self) -> String {
+        let file = self._dir.path().join("previews.db");
+        if !std::env::var(code_sql::TEST_DATABASE_ENV).is_ok_and(|u| !u.is_empty()) {
+            return ["previews.db", "previews.db-wal"].iter().map(|f| String::from_utf8_lossy(&std::fs::read(file.with_file_name(f)).unwrap_or_default()).into_owned()).collect();
+        }
+        // The schema the store made for this file.
+        let db = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(file), "previews").unwrap();
+        db.read(|c| {
+            let mut rows = Vec::new();
+            for table in c.query("SELECT tablename FROM pg_tables WHERE schemaname = current_schema()", (), |r| r.get::<_, String>(0))? {
+                rows.extend(c.query(&format!("SELECT CAST(t AS TEXT) FROM \"{table}\" t"), (), |r| r.get::<_, String>(0))?);
+            }
+            Ok::<_, code_sql::Error>(rows.join("\n"))
+        })
+        .unwrap()
+    }
 }
 
 pub fn change(id: &str, n: i64) -> ChangeInfo {

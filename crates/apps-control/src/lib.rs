@@ -3321,6 +3321,25 @@ impl Apps {
         Ok(view)
     }
 
+    /// Before a deploy: each resource the environment reads as it is (not a preview's, not a
+    /// branch of its own) gets ready for it ([`integrations::Resources::before_deploy`]). What
+    /// couldn't be is returned, a line each for the deploy's log; the deploy goes on.
+    pub(crate) async fn ready_links(self: &Arc<Self>, svc: &ServiceRow, env: &EnvRow) -> Vec<String> {
+        if env.ephemeral {
+            return Vec::new();
+        }
+        let (sid, e) = (svc.id.clone(), env.name.clone());
+        let Ok((links, own_data)) = self.db(move |s| Ok((s.links_minted(&sid)?, s.env_data(&sid, &e)?))).await else { return Vec::new() };
+        let mut said = Vec::new();
+        for (kind, r, _, _) in links.into_iter().filter(|(k, ..)| *k != LinkKind::Service && !(own_data && k.branches())) {
+            if let Err(e) = self.deps.resources.before_deploy(kind, &r).await {
+                tracing::warn!(service = %svc.id, kind = kind.as_str(), r#ref = %r, error = %e, "apps: a link's resource wasn't made ready for the deploy");
+                said.push(format!("{} {r}: {e:#}", kind.as_str()));
+            }
+        }
+        said
+    }
+
     /// An environment with data of its own: a branch of each database it links that has none
     /// yet (a link made since, or the first time), made by the resource's product.
     pub(crate) async fn ensure_branches(self: &Arc<Self>, svc: &ServiceRow, env: &str) -> anyhow::Result<()> {

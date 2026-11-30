@@ -756,7 +756,7 @@ impl Postgres {
 
 /// Whether `role` is a name `issue` makes: `roll_` and 12 lowercase letters and digits, which
 /// also means nothing to escape. No other role is altered or dropped on a handle's word: not
-/// `roll_owner` or `roll_app`, a branch's own role, or a role roll Postgres makes for a query.
+/// `roll_owner`, a branch's own role, or a role roll Postgres makes for a query.
 fn issued_role(role: &str) -> bool {
     role.strip_prefix("roll_").is_some_and(|r| r.len() == 12 && r.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
 }
@@ -2860,7 +2860,7 @@ mod tests {
     #[test]
     fn a_postgres_lease_names_only_a_role_issue_makes() {
         assert!(super::issued_role(&format!("roll_{}", super::random(12))));
-        for other in ["roll_owner", "roll_app", "roll_no_drop", "roll", "roll_", "br_abcdefgh2345", "roll_abcdefgh234", "roll_abcdefgh23456", "roll_ABCDEFGH2345", "roll_abcdefgh234\"", "roll_wr_abcdefgh"] {
+        for other in ["roll_owner", "roll_no_drop", "roll", "roll_", "br_abcdefgh2345", "roll_abcdefgh234", "roll_abcdefgh23456", "roll_ABCDEFGH2345", "roll_abcdefgh234\"", "roll_wr_abcdefgh"] {
             assert!(!super::issued_role(other), "{other}");
         }
     }

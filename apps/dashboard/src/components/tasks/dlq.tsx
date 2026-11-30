@@ -3,6 +3,7 @@ import { useState } from "react";
 import { tasks } from "@/lib/tasks-api";
 import { MessageList } from "./messages";
 import { btn, Empty, ICON, iconBtn, InlineError, input, LoadMore, Loading, Panel, Spinner, useActions, usePoll } from "./ui";
+import { confirmAction } from "@/components/confirm-dialog";
 
 export function DlqTab() {
   const { run, busy } = useActions();
@@ -23,9 +24,9 @@ export function DlqTab() {
       actions={
         <button
           disabled={busy !== null || items.length === 0}
-          onClick={() => {
+          onClick={async () => {
             const scope = queue ? `in ${queue}` : "";
-            if (confirm(`Retry every dead-lettered message ${scope}? They're sent again now with a fresh retry budget.`))
+            if ((await confirmAction(`Retry every dead-lettered message ${scope}? They're sent again now with a fresh retry budget.`)))
               act("retry-all", () => tasks.retryDlq(queue ? { queue } : { all: true }));
           }}
           className={btn}
@@ -68,8 +69,8 @@ export function DlqTab() {
               <button
                 title="Delete"
                 disabled={busy !== null}
-                onClick={() => {
-                  if (confirm("Delete this message from the dead-letter queue?")) act(`del-${m.id}`, () => tasks.deleteDlq(m.id));
+                onClick={async () => {
+                  if ((await confirmAction("Delete this message from the dead-letter queue?"))) act(`del-${m.id}`, () => tasks.deleteDlq(m.id));
                 }}
                 className={`${iconBtn} hover:text-danger`}
               >

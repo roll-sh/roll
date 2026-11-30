@@ -388,10 +388,10 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The rest of the 2026-11-30 review, interaction and consistency.** Menus and popovers
-   (position at the window's edge, arrow keys, Escape), tables (numbers in mono and right-aligned,
-   truncation with the full value in a tooltip), dates (relative against absolute, one format per
-   kind), and empty states' wording and first action, compared side by side across products.
+1. **The rest of the 2026-11-30 review, interaction and consistency.** Tables (numbers in mono and right-aligned,
+   truncation with the full value in a tooltip; the test rolld needs rows seeded first: on it only
+   queues' Usage has numbers in a table, and those pass), and empty states' wording and first
+   action, compared side by side across products.
 
 Looked at and fixed in the 2026-11-30 review (the pages the earlier sweeps skipped: Deploy,
 Invites, Testers, agents' Connect and Shares, a token's page, queues' tabs, code's owner and repo
@@ -409,6 +409,29 @@ pages, storage's sign-in, streams; dark and light):
   lists every element with an `onClick` and no role, tabIndex or key handler. What it still lists
   is on purpose: the canvas's cards, the drawer's backdrop, the marketing pieces, wrappers that
   stop a click reaching the row, and tasks' error line, which a click dismisses.
+
+- How long ago: seven functions said it seven ways ("12s ago" and "0s ago", "just now", "400d ago",
+  "1y ago", a date after 60 days). `lib/time.ts`'s `ago` is the one way now ("just now", then m, h,
+  d, mo, y), and the others call it (#1466). The agents surface keeps T3's "5 min ago".
+
+- The project's Add menu, a command menu (type to filter, Enter takes the first match), took no
+  arrows, and Escape dropped focus on the page. Arrows now walk the search and the options (down
+  into the list, up back to the search), and Escape gives focus back to Add.
+- The account menu and roll code's ref picker took no arrows either, and Escape inside them, or
+  inside secrets' Notify me, dropped focus on the page. Up or Down on their button opens them, the
+  arrows walk their items, and Escape gives focus back to the button. The pieces are shared in
+  components/ui.tsx: `useDismiss` (a press outside or Escape closes; Escape from inside hands focus
+  back) and `walkArrows`. Previews' Branch button opens a form, not a menu: Tab is right there.
+
+- Twenty-six "Are you sure?" questions (deleting a queue, a topic, a branch, a vhost; purging,
+  revoking, force-closing) were the browser's own `confirm()` box: grey, unstyled, the site's
+  address as its title, and in Chrome a "prevent this page from creating more dialogs" box. They're
+  roll's dialog now (`confirmAction` in components/confirm-dialog.tsx, drawn by `ConfirmHost` in
+  the frame): the question as the title, the rest as the lead, the button named by its verb and red
+  when it removes something, and focus on Cancel then, so Enter can't delete. Nothing in the
+  dashboard calls `confirm()` any more.
+- An app's per-minute metrics table had its figures left-aligned under left-aligned headings; they
+  line up by place on the right now, as the service's other tables do.
 
 Looked at and left: agents' Connect and Shares put an icon before the heading; that's the agents
 surface's own system (docs/code/agents-design.md). Testers, seen by someone who isn't an admin,

@@ -1683,8 +1683,8 @@ instead of the superuser `roll` from its next deploy or restart. What that chang
 
 A Postgres role made for a branch also exists in branches made from it later
 (roles live in the branch's data); it expires with `VALID UNTIL` either way. The branch's own role
-does too, and a branch that gets a role of its own takes what its parent's role owned there and
-ends that role's logins on it. The role gets a SCRAM-SHA-256
+does too, and a branch that gets a role of its own takes what its ancestors' roles owned in its
+copy. The role gets a SCRAM-SHA-256
 verifier, never the password itself, so a failing statement can't put it in the compute's log.
 Revoking a role ends
 its sessions and gives what it made (a migration's tables) to the database's owner role `roll_owner`
@@ -1696,9 +1696,10 @@ instead, which can't make roles, run programs (`COPY … PROGRAM`) or read the s
 own what revoked roles and writer queries made, so such a function can change those objects, which
 its maker couldn't always. That's also why a revoked role's objects don't go to the branch's own
 role: it owns the whole app, and such a function would run as it for a role that may only read.
-The branch's own role is a member of `roll_owner` (roll Postgres grants it with the role, and the
-revoke grants it to the database's owner again), so those tables stay the app's to change, and a
-`write` role reaches them through it. The provider's own SQL (making a role, renewing a lease,
+The branch's own role is a member of `roll_owner` (roll Postgres grants it when it makes the role
+after `roll_owner` exists, and a write-only query's SQL or this revoke grants it to the database's
+owner otherwise), so those tables stay the app's to change, and a `write` role reaches them through
+it. The provider's own SQL (making a role, renewing a lease,
 revoking) runs as the superuser through the console's query route, under the database's
 `search_path`, which the database's owner can set: each statement starts with `SET search_path =
 pg_catalog, pg_temp`, so only the catalog's names resolve.

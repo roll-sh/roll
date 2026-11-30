@@ -67,14 +67,31 @@ fn in_words(ms: i64) -> String {
 /// Previews converged at once.
 const PARALLEL: usize = 4;
 
+/// What a pass does besides converging the previews that are due.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pass {
+    /// Everything: every project discovered, and the housekeeping ([`Engine::pass`]).
+    Whole,
+    /// The loop's own, each [`Config::interval`]: the projects something named, the sweep when
+    /// it's due, and the housekeeping.
+    Timer,
+    /// One an event or a request woke: the projects something named, the sweep when it's due.
+    Woken,
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     /// Services answer on `<label>.<domain>`.
     pub domain: String,
     pub scheme: String,
     pub port: Option<u16>,
-    /// A pass at least this often.
+    /// A pass at least this often: the previews that are due, the projects something asked
+    /// about, and this node's housekeeping (leases, drains, refused egress).
     pub interval: Duration,
+    /// How often the discovering node looks at every project whatever was heard of it (the
+    /// sweep): what no event, request or converge says (a TTL running out, a repo put on or taken
+    /// off a canvas, a branch moved without a push) waits this long at most.
+    pub discover_every: Duration,
     /// How often branches' sizes and costs are read again.
     pub usage_every: Duration,
     /// How often a settled sleeping preview goes through a whole converge (its secrets
@@ -103,6 +120,7 @@ impl Default for Config {
             scheme: "http".into(),
             port: None,
             interval: Duration::from_secs(15),
+            discover_every: Duration::from_secs(60),
             usage_every: Duration::from_secs(300),
             settled_every: Duration::from_secs(3600),
             mail: None,
@@ -291,6 +309,11 @@ pub struct Engine {
     paths_seen: Mutex<HashMap<(String, String), HeadPaths>>,
     /// One pass at a time.
     passing: tokio::sync::Mutex<()>,
+    /// The projects to discover on the next pass ([`Engine::want`]): a repo of theirs changed,
+    /// something was asked of them, or one of their previews was just converged.
+    discover_wanted: Mutex<std::collections::HashSet<String>>,
+    /// When every project was last discovered (every [`Config::discover_every`]).
+    swept: Mutex<Option<std::time::Instant>>,
     /// When old masked bases were last looked for (every [`BASES_SWEPT_EVERY`]).
     bases_swept: parking_lot::Mutex<Option<std::time::Instant>>,
     /// When every unresolved note's work item was last read (every
@@ -370,6 +393,8 @@ impl Engine {
             warm_wanted: Mutex::new(Vec::new()),
             deploying_since: Mutex::new(HashMap::new()),
             passing: tokio::sync::Mutex::new(()),
+            discover_wanted: Mutex::new(std::collections::HashSet::new()),
+            swept: Mutex::new(None),
             bases_swept: parking_lot::Mutex::new(None),
             fixed_notes_swept: parking_lot::Mutex::new(None),
             drains: std::sync::OnceLock::new(),
@@ -395,19 +420,25 @@ impl Engine {
         })
     }
 
-    /// Run passes until the engine is dropped: every `interval`, and as soon as something is
-    /// asked of it or roll code nudges.
+    /// Run passes until the engine is dropped: a timer pass every `interval`, and a pass as soon
+    /// as something is asked of it or roll code nudges (however many nudges came meanwhile, one).
     pub fn start(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let this = Arc::downgrade(self);
         let mut nudges = self.source.nudges();
         tokio::spawn(async move {
+            let mut timer = tokio::time::Instant::now();
             loop {
                 let Some(e) = this.upgrade() else { return };
                 // Every node converges the previews it holds; the leader also discovers.
-                if let Err(err) = e.pass().await {
+                let pass = if tokio::time::Instant::now() >= timer { Pass::Timer } else { Pass::Woken };
+                if let Err(err) = e.run(pass).await {
                     warn!(error = %err, "previews: a pass failed");
                 }
-                let interval = e.cfg.interval;
+                // The next timer pass an interval after this one ends, however long it took; a
+                // woken pass doesn't put it off.
+                if pass == Pass::Timer {
+                    timer = tokio::time::Instant::now() + e.cfg.interval;
+                }
                 let kicked = async {
                     match nudges.as_mut() {
                         Some(n) => {
@@ -419,7 +450,12 @@ impl Engine {
                 tokio::select! {
                     _ = e.kick.notified() => {}
                     _ = kicked => {}
-                    _ = tokio::time::sleep(interval) => {}
+                    _ = tokio::time::sleep_until(timer) => {}
+                }
+                // A burst of events is one pass: what each named is kept until the pass asks
+                // ([`Source::repos_changed`]), and one that comes after this wakes the next.
+                if let Some(n) = nudges.as_mut() {
+                    while matches!(n.try_recv(), Ok(()) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))) {}
                 }
                 drop(e);
             }
@@ -433,9 +469,21 @@ impl Engine {
         Stats { converges: get(&c.converges), converge_failures: get(&c.converge_failures), screenshots: get(&c.screenshots), screenshot_failures: get(&c.screenshot_failures) }
     }
 
-    /// Converge soon.
+    /// Pass soon: the previews that are due converge.
     pub fn kick(&self) {
         self.kick.notify_one();
+    }
+
+    /// Discover `project` on the next pass (its changes, branches, slots, TTLs), whichever node
+    /// discovers: a pass that hears nothing of a project leaves it to the sweep.
+    pub fn want(&self, project: &str) {
+        self.discover_wanted.lock().insert(project.to_string());
+    }
+
+    /// Something was asked of `project`: discover it and converge what's due, soon.
+    pub fn kick_project(&self, project: &str) {
+        self.want(project);
+        self.kick();
     }
 
     /// A service of `id` came up: a preview waiting on it (a health check asked while it was still
@@ -454,6 +502,31 @@ impl Engine {
         }
     }
 
+    /// Every project with previews on is discovered, and the previews of those with previews
+    /// off go (never for rules that don't parse).
+    async fn sweep(&self) -> Result<()> {
+        let started = std::time::Instant::now();
+        let enabled = self.store.enabled_projects()?;
+        *self.swept.lock() = Some(started);
+        self.discover_wanted.lock().remove(crate::store::DISCOVER_ALL);
+        for (project, settings) in &enabled {
+            if let Err(e) = self.discover(project, settings).await {
+                warn!(%project, error = %e, "previews: discovering");
+                self.want(project);
+            }
+        }
+        let off = self.store.disabled_projects()?;
+        if off.is_empty() {
+            return Ok(());
+        }
+        for r in self.store.rows(None)? {
+            if r.desired == Desired::Active && off.contains(&r.project_id) {
+                self.mark_deleted(&r.id, "previews were turned off for the project")?;
+            }
+        }
+        Ok(())
+    }
+
     /// One pass: discover, then converge every preview that's due.
     /// Whether a screenshot run is queued or running for any preview: one asked for while
     /// another runs goes again after it, so a caller that writes screenshots itself (a test)
@@ -462,15 +535,107 @@ impl Engine {
         !self.shots_running.lock().is_empty()
     }
 
+    /// A whole pass: every project is discovered (the sweep) and this node's housekeeping runs,
+    /// whatever was heard and whenever they last did.
     pub async fn pass(self: &Arc<Self>) -> Result<()> {
-        let _one = self.passing.lock().await;
-        if (self.leader)() {
-            let enabled = self.store.enabled_projects()?;
-            for (project, settings) in &enabled {
-                if let Err(e) = self.discover(project, settings).await {
-                    warn!(%project, error = %e, "previews: discovering");
+        self.run(Pass::Whole).await
+    }
+
+    /// The pass an event or a request wakes. It discovers only the projects something named (a
+    /// roll code event's repo, a request, a converge: [`Engine::want`]) and converges only the
+    /// previews that are due, read by `next_at`'s index: what it costs follows what changed, not
+    /// how many previews there are. Every project is still discovered each
+    /// [`Config::discover_every`] (and when roll code's feed lagged), and the engine's own loop
+    /// also makes a timer pass each [`Config::interval`], with this node's housekeeping.
+    pub async fn tick(self: &Arc<Self>) -> Result<()> {
+        self.run(Pass::Woken).await
+    }
+
+    /// Discover one project something named: its previews under its rules, or, with previews
+    /// turned off, its previews gone (never for rules that don't parse).
+    async fn discover_named(&self, project: &str) -> anyhow::Result<()> {
+        match self.store.stored_settings(project)? {
+            Some(s) if s.enabled => self.discover(project, &s).await?,
+            Some(_) => {
+                for r in self.store.rows(Some(project))?.into_iter().filter(|r| r.desired == Desired::Active) {
+                    self.mark_deleted(&r.id, "previews were turned off for the project")?;
                 }
             }
+            None => {}
+        }
+        Ok(())
+    }
+
+    /// The projects to discover on this pass, or `None` for all of them (the sweep). On a node
+    /// that doesn't discover, what it heard is handed to the one that does through the database
+    /// ([`Engine::hand_over`]), and nothing is discovered here.
+    fn to_discover(&self, pass: Pass) -> Result<Option<Vec<String>>> {
+        // The repos roll code's events named since the last pass: their projects are wanted.
+        let changed = self.source.repos_changed();
+        let mut unheard = changed.missed;
+        for repo in &changed.repos {
+            match self.workspace.projects_of(roll_workspace::Kind::Repo.as_str(), repo) {
+                Ok(projects) => self.discover_wanted.lock().extend(projects),
+                Err(e) => {
+                    warn!(%repo, error = %e, "previews: reading a repo's projects");
+                    unheard = true;
+                }
+            }
+        }
+        // One that may have missed an event wants every project: kept with what's wanted, so a
+        // read that fails below, or a node that doesn't discover, loses none of it.
+        if unheard {
+            self.want(crate::store::DISCOVER_ALL);
+        }
+        if !(self.leader)() {
+            self.hand_over();
+            return Ok(Some(Vec::new()));
+        }
+        // What other nodes asked for, taken before anything is read: asked again meanwhile, it's
+        // discovered again.
+        let asked = self.store.take_discovery_wanted()?;
+        let mut wanted: Vec<String> = std::mem::take(&mut *self.discover_wanted.lock()).into_iter().chain(asked).collect();
+        // Everything, when asked, when an event may have gone unheard, and every `discover_every`.
+        let everything = pass == Pass::Whole || wanted.iter().any(|p| p == crate::store::DISCOVER_ALL) || self.swept.lock().is_none_or(|t| t.elapsed() >= self.cfg.discover_every);
+        if everything {
+            // Until the sweep has read the projects, it's still wanted ([`Engine::sweep`]).
+            self.want(crate::store::DISCOVER_ALL);
+            return Ok(None);
+        }
+        wanted.sort();
+        wanted.dedup();
+        Ok(Some(wanted))
+    }
+
+    /// On a node that doesn't discover: the projects wanted here are written for the node that
+    /// does ([`Store::want_discovery`]), which takes them on its next pass. This node sweeps as
+    /// soon as discovering becomes its job: what the last one still held in memory is gone.
+    fn hand_over(&self) {
+        *self.swept.lock() = None;
+        let wanted: Vec<String> = std::mem::take(&mut *self.discover_wanted.lock()).into_iter().collect();
+        if !wanted.is_empty()
+            && let Err(e) = self.store.want_discovery(&wanted)
+        {
+            warn!(error = %e, "previews: asking for projects to be discovered (tried again next pass)");
+            self.discover_wanted.lock().extend(wanted);
+        }
+    }
+
+    async fn run(self: &Arc<Self>, pass: Pass) -> Result<()> {
+        let _one = self.passing.lock().await;
+        match self.to_discover(pass)? {
+            Some(wanted) => {
+                for project in &wanted {
+                    if let Err(e) = self.discover_named(project).await {
+                        warn!(%project, error = %e, "previews: discovering");
+                        self.want(project);
+                    }
+                }
+            }
+            // The sweep. One that fails before it has read the projects is made again next pass.
+            None => self.sweep().await?,
+        }
+        if (self.leader)() {
             // Masked bases no longer branched from, once nothing comes from them.
             let sweep = { let mut at = self.bases_swept.lock(); let due = at.is_none_or(|t| t.elapsed() >= BASES_SWEPT_EVERY); if due { *at = Some(std::time::Instant::now()); } due };
             if sweep {
@@ -481,16 +646,9 @@ impl Engine {
                     }
                 }
             }
-            // Previews turned off: the project's previews go (never for rules that don't parse).
-            let off = self.store.disabled_projects()?;
-            for r in self.store.rows(None)? {
-                if r.desired == Desired::Active && off.contains(&r.project_id) {
-                    self.mark_deleted(&r.id, "previews were turned off for the project")?;
-                }
-            }
         }
         let now = self.store.now_ms()?;
-        let due: Vec<Row> = self.store.rows(None)?.into_iter().filter(|r| r.next_at <= now).collect();
+        let due = self.store.due_rows(now)?;
         let sem = Arc::new(tokio::sync::Semaphore::new(PARALLEL));
         let mut set = tokio::task::JoinSet::new();
         for r in due {
@@ -506,7 +664,7 @@ impl Engine {
             let permit = sem.clone().acquire_owned().await.map_err(|e| Error::Internal(e.to_string()))?;
             let cluster = self.cluster.get().cloned();
             set.spawn(async move {
-                let id = r.id.clone();
+                let (id, project) = (r.id.clone(), r.project_id.clone());
                 // Cut short if this node loses the preview's lease meanwhile (a partition): the
                 // new holder converges it, never both at once.
                 match (&cluster, &guard) {
@@ -515,18 +673,37 @@ impl Engine {
                     }
                     _ => this.converge_one(r).await,
                 }
+                // What a converge leaves is the project's next discovery's to read (a slot freed
+                // for a waiting preview, a head up whose browser checks are due, a notice).
+                this.want(&project);
                 drop((permit, guard));
                 id
             });
         }
         while set.join_next().await.is_some() {}
-        self.tend_leases().await;
-        self.tend_bypasses().await;
-        self.tend_drains().await;
+        // What those converges left for the discovering node, when that's another: told now,
+        // not at this node's next pass.
+        if !(self.leader)() {
+            self.hand_over();
+        }
+        // What only time makes due, and what reads every preview this node may hold: on the
+        // timer, however many passes events and requests wake in between.
+        let timer = pass != Pass::Woken;
+        if timer {
+            self.tend_leases().await;
+            self.tend_bypasses().await;
+        }
+        // Which previews a node holds isn't stored, so they're all read: once for both.
+        let held = if timer { self.store.rows(None).ok() } else { None };
+        if let Some(rows) = &held {
+            self.tend_drains(rows).await;
+        }
         self.tend_tells().await;
         self.tend_fixed_notes().await;
         self.tend_routes();
-        self.note_refused_egress().await;
+        if let Some(rows) = held {
+            self.note_refused_egress(rows).await;
+        }
         // Services those converges deployed at a new head, woken so their first visit is warm (a
         // few at a time, off the pass).
         let warm: Vec<(String, String)> = std::mem::take(&mut *self.warm_wanted.lock());
@@ -765,10 +942,11 @@ impl Engine {
 
     /// What the egress proxies of this node's previews refused since they were last asked: said
     /// in each preview's activity, a host once.
-    async fn note_refused_egress(&self) {
-        let Ok(rows) = self.store.rows(None) else { return };
+    async fn note_refused_egress(&self, rows: Vec<Row>) {
+        // Each project's rules read once, however many previews it has.
+        let mut rules: HashMap<String, Option<Settings>> = HashMap::new();
         for r in rows.into_iter().filter(|r| r.desired == Desired::Active) {
-            let Ok(s) = self.store.settings(&r.project_id) else { continue };
+            let Some(s) = rules.entry(r.project_id.clone()).or_insert_with(|| self.store.settings(&r.project_id).ok()) else { continue };
             if s.egress_for(r.trusted) != crate::settings::EgressRule::Roll || s.egress_hosts.is_empty() {
                 continue;
             }
@@ -908,6 +1086,13 @@ pub(super) fn mask_digest_of(cols: Option<&BTreeMap<String, String>>) -> String 
         }
     }
     format!("{h:016x}")
+}
+
+/// What a masked base is kept under: its rules, and the project whose salt masked it (two
+/// projects with one parent and the same rules don't share one: each masks with its own salt).
+pub(crate) fn mask_base_digest(project: &str, cols: &BTreeMap<String, String>) -> String {
+    let both: BTreeMap<String, String> = cols.iter().map(|(k, v)| (k.clone(), v.clone())).chain([(String::new(), project.to_string())]).collect();
+    mask_digest_of(Some(&both))
 }
 
 /// The shares of `max_usd_month` (percent) a project is told about, once a month each.

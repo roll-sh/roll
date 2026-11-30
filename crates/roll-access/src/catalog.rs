@@ -27,8 +27,9 @@ pub enum Act {
     GitPush,
     /// The action pinned for the tool this path parameter names, on the upstream the row's target
     /// names (the MCP gateway, docs/mcp.md "Gateway"): `read`, `write` or `delete`, from the tool's
-    /// annotations as the operator last reviewed them (`Access::pinned_action`; the evaluator
-    /// reads it). A tool that isn't pinned has no action, and the call is refused.
+    /// annotations as the operator last reviewed them, or the stricter one the operator holds it
+    /// at (`upstreams::Pinned::action`; the evaluator reads it). A tool that isn't pinned has no
+    /// action, and the call is refused.
     Pinned(&'static str),
 }
 
@@ -1283,6 +1284,8 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/mcp/upstreams", "mcp", R, list("id")).filters_index(),
     row("POST", "/v1/mcp/upstreams", "mcp", ADMIN, Tgt::Product),
     row("GET", "/v1/mcp/upstreams/{id}", "mcp", R, one(&["id"], crate::upstreams::KIND)),
+    // Its limits (how many calls a minute roll lets through to it): the operator's, like a review.
+    row("PATCH", "/v1/mcp/upstreams/{id}", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
     row("DELETE", "/v1/mcp/upstreams/{id}", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
     row("POST", "/v1/mcp/upstreams/{id}/review", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
     // Who is connected to an upstream that takes people's own sign-in, and dropping one of them:
@@ -1290,8 +1293,8 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/mcp/upstreams/{id}/connections", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
     row("DELETE", "/v1/mcp/upstreams/{id}/connections/{user}", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
     row("POST", "/v1/mcp/upstreams/{id}/tools/{tool}/call", "mcp", Act::Pinned("tool"), one(&["id"], crate::upstreams::KIND)).index("tool"),
-    // Curating a pinned tool (its listed name, its description, hidden) is a review decision:
-    // `admin` on the whole upstream, never a rule for one tool of it.
+    // Curating a pinned tool (its listed name, its description, hidden, a stricter action) is a
+    // review decision: `admin` on the whole upstream, never a rule for one tool of it.
     row("PUT", "/v1/mcp/upstreams/{id}/tools/{tool}/curation", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
     // rolld's own.
     row("GET", "/v1/info", "access", R, Tgt::AnyGrant),
@@ -2186,6 +2189,10 @@ static ROWS: &[Row] = &[
     // A project's preview settings carry the variable values every preview's services get
     // (`env`, and per service `env_for`): API keys among them. A preview's own are reveal.
     row("GET", "/v1/previews/projects/{project}/settings", "previews", R, one(&["project"], "project")).reveals(&["env", "env_for"]),
+    // A project's open notes across its previews: each note is its preview's (`preview`), so a
+    // grant that names some previews answers theirs and no others. The handler narrows by the
+    // same decision before it pages them; this filters what it answers too.
+    row("GET", "/v1/previews/projects/{project}/notes", "previews", R, Tgt::List { items: Some("notes"), id_field: "preview", kind: None }),
     // A project's CI bypass secret for private previews: made (and shown once) is reveal.
     row("POST", "/v1/previews/projects/{project}/bypass", "previews", REVEAL, one(&["project"], "project")),
     row("GET", "/v1/previews/projects/{project}/bypass", "previews", ADMIN, one(&["project"], "project")),

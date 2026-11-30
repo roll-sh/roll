@@ -22,8 +22,8 @@ pub enum Upstream {
     /// Register an upstream MCP server (Streamable HTTP). None of its tools is offered until it's
     /// reviewed (`roll mcp upstream review`).
     Add(Add),
-    /// An upstream read again now: its pinned tools (offered or held), what it lists that isn't
-    /// pinned, and each definition as text.
+    /// An upstream read again now: its limits, how its calls went lately, its pinned tools
+    /// (offered or held), what it lists that isn't pinned, and each definition as text.
     Show {
         /// Its id (mcpu_…) or name.
         upstream: String,
@@ -44,8 +44,12 @@ pub enum Upstream {
         yes: bool,
     },
     /// Curate one pinned tool without unpinning it: list it under another name, describe it in
-    /// your own words, or hide it. Rules and calls still name the tool as the upstream does.
+    /// your own words, hide it, or decide its calls as a stricter action than its annotations
+    /// gave it. Rules and calls still name the tool as the upstream does.
     Curate(Curate),
+    /// How many calls of an upstream's tools roll lets through a minute. Without a flag, the
+    /// limits it has.
+    Limits(Limits),
     /// Remove an upstream, its pinned tools and every person's connection to it. Asks first;
     /// `--yes` doesn't.
     Remove {
@@ -143,6 +147,28 @@ pub struct Curate {
     /// Offer it again.
     #[arg(long)]
     show: bool,
+    /// Decide its calls as a stricter action than its annotations gave it (never a looser one).
+    #[arg(long, value_name = "ACTION", value_parser = ["write", "delete"], conflicts_with = "no_action")]
+    action: Option<String>,
+    /// Decide its calls by its pinned action again.
+    #[arg(long)]
+    no_action: bool,
+}
+
+#[derive(Args)]
+pub struct Limits {
+    /// Its id (mcpu_…) or name.
+    upstream: String,
+    /// Calls a minute across every caller (0: no such limit).
+    #[arg(long, value_name = "N")]
+    per_minute: Option<u32>,
+    /// Calls a minute for each caller, a token or a person on an upstream that takes a sign-in
+    /// (0: no such limit).
+    #[arg(long, value_name = "N")]
+    per_caller: Option<u32>,
+    /// No limits.
+    #[arg(long, conflicts_with_all = ["per_minute", "per_caller"])]
+    none: bool,
 }
 
 /// Whether a reader can't see `c`, or it changes what they see around it: controls (escape
@@ -238,14 +264,18 @@ fn definition(d: &Value, indent: &str) -> String {
 /// `reviewRows`.
 struct Row<'a> {
     name: String,
+    /// What a call of it is decided as: a pinned tool's stricter of its annotations' and the
+    /// operator's own.
     action: String,
+    /// What its annotations said at its review (a pinned tool's).
+    pinned_action: Option<String>,
     /// offered; held as changed, gone or unreachable; new; or why it can't be pinned.
     state: String,
     /// The hash pinning it now would send: what it lists now. None: it can't be pinned as it is.
     hash: Option<String>,
     pinned: Option<&'a Value>,
     now: Option<&'a Value>,
-    /// How the operator curated it (a pinned tool's): `{alias, description, hidden}`.
+    /// How the operator curated it (a pinned tool's): `{alias, description, hidden, action}`.
     curation: Option<&'a Value>,
     /// Its name in an agent's list (a pinned tool's).
     listed_as: Option<String>,
@@ -259,11 +289,11 @@ fn rows(d: &Value) -> Vec<Row<'_>> {
             Some("offered") => ("offered".to_string(), text(&t["hash"])),
             _ => (format!("held ({})", line(held)), if held == "changed" { text(&t["now_hash"]) } else { None }),
         };
-        Row { name: s(&t["name"]), action: cell(&t["action"]), state, hash, pinned: Some(&t["pinned"]), now: t.get("now"), curation: t.get("curation"), listed_as: text(&t["listed_as"]) }
+        Row { name: s(&t["name"]), action: cell(&t["action"]), pinned_action: text(&t["pinned_action"]), state, hash, pinned: Some(&t["pinned"]), now: t.get("now"), curation: t.get("curation"), listed_as: text(&t["listed_as"]) }
     });
     let unpinned = d["unpinned"].as_array().into_iter().flatten().map(|t| match (t["reason"].as_str(), text(&t["now_hash"])) {
-        (Some("new"), Some(hash)) => Row { name: s(&t["name"]), action: cell(&t["action"]), state: "new".into(), hash: Some(hash), pinned: None, now: t.get("now"), curation: None, listed_as: None },
-        _ => Row { name: s(&t["name"]), action: "-".into(), state: format!("can't be pinned: {}", cell(&t["reason"])), hash: None, pinned: None, now: None, curation: None, listed_as: None },
+        (Some("new"), Some(hash)) => Row { name: s(&t["name"]), action: cell(&t["action"]), pinned_action: None, state: "new".into(), hash: Some(hash), pinned: None, now: t.get("now"), curation: None, listed_as: None },
+        _ => Row { name: s(&t["name"]), action: "-".into(), pinned_action: None, state: format!("can't be pinned: {}", cell(&t["reason"])), hash: None, pinned: None, now: None, curation: None, listed_as: None },
     });
     pinned.chain(unpinned).collect()
 }
@@ -278,11 +308,25 @@ fn curation_lines(r: &Row<'_>) -> Vec<String> {
     if c["hidden"] == true {
         out.push("    hidden: pinned, and neither listed nor callable".to_string());
     }
+    if let Some(yours) = c["action"].as_str() {
+        out.push(format!("    action: {}", held_at(yours, &r.action, r.pinned_action.as_deref())));
+    }
     if let Some(d) = c["description"].as_str() {
         out.push("    your description (a model reads it instead of the upstream's):".to_string());
         out.extend(seen(d).split('\n').map(|l| format!("      {l}")));
     }
     out
+}
+
+/// The operator's own action for a pinned tool, beside what its annotations said: it decides only
+/// while it's the stricter of the two.
+fn held_at(yours: &str, decided: &str, pinned: Option<&str>) -> String {
+    let pinned = pinned.map_or_else(|| "-".to_string(), line);
+    if yours == decided && pinned != decided {
+        format!("you hold it at {} (its annotations say {pinned})", line(yours))
+    } else {
+        format!("you hold it at {}, which changes nothing (its annotations say {pinned})", line(yours))
+    }
 }
 
 /// A row as `show` and a review print it: its line, how it was curated, then what was pinned
@@ -299,6 +343,28 @@ fn print_row(r: &Row<'_>, say: &dyn Fn(String)) {
     }
 }
 
+/// An upstream's limits in words.
+fn limits_text(l: &Value) -> String {
+    let said: Vec<String> = [("calls_per_minute", "in all"), ("per_caller_per_minute", "from each caller")].into_iter().filter_map(|(k, whose)| Some(format!("{} calls a minute {whose}", l[k].as_u64()?))).collect();
+    if said.is_empty() { "none".to_string() } else { said.join(", ") }
+}
+
+/// How an upstream's calls went lately, on the node that answered: counts, how long the answered
+/// ones took, and the last failure (its reason may be the upstream's own words).
+fn print_stats(st: &Value) {
+    let n = |k: &str| st[k].as_u64().unwrap_or(0);
+    let took = match (st["p50_ms"].as_u64(), st["p95_ms"].as_u64()) {
+        (Some(p50), Some(p95)) => format!("; p50 {p50} ms, p95 {p95} ms"),
+        _ => String::new(),
+    };
+    println!("calls (last {} min, this node): {}, {} tool errors, {} unreachable, {} limited{took}", n("window_minutes"), n("calls"), n("tool_errors"), n("unreachable"), n("limited"));
+    if let (Some(at), Some(e)) = (st["last_error_at"].as_i64(), st["last_error"].as_object()) {
+        let why = e.get("upstream_text").or_else(|| e.get("text")).map(cell).unwrap_or_default();
+        let whose = if e.get("outside") == Some(&Value::Bool(true)) { ", in its own words" } else { "" };
+        println!("last error: {} ({}{whose}): {why}", crate::ago(at / 1000), e.get("kind").map(cell).unwrap_or_default());
+    }
+}
+
 /// The header of `show`: the upstream as the list has it, and whether it answered.
 fn print_upstream(d: &Value) {
     let reviewed = match d["reviewed_at"].as_i64() {
@@ -311,6 +377,12 @@ fn print_upstream(d: &Value) {
     }
     if let Some(o) = d["oauth"].as_object() {
         println!("sign-in: at {}, as client {}, scopes {}", cell(&o["issuer"]), cell(&o["client_id"]), cell(&o["scopes"]));
+    }
+    if d["limits"].is_object() {
+        println!("limits: {}", limits_text(&d["limits"]));
+    }
+    if d["stats"].is_object() {
+        print_stats(&d["stats"]);
     }
     if d["reachable"] == false {
         println!("unreachable: {}", cell(&d["error"]));
@@ -366,8 +438,13 @@ fn curation(c: &Curate) -> anyhow::Result<Value> {
     if c.hide || c.show {
         body.insert("hidden".into(), json!(c.hide));
     }
+    if let Some(action) = &c.action {
+        body.insert("action".into(), json!(action));
+    } else if c.no_action {
+        body.insert("action".into(), Value::Null);
+    }
     if body.is_empty() {
-        bail!("say what to change: --alias NAME or --no-alias, --description-stdin or --no-description, --hide or --show");
+        bail!("say what to change: --alias NAME or --no-alias, --description-stdin or --no-description, --hide or --show, --action write|delete or --no-action");
     }
     Ok(Value::Object(body))
 }
@@ -564,7 +641,30 @@ pub async fn upstream(api: &Api, json_out: bool, cmd: Upstream) -> anyhow::Resul
             if now["hidden"] == true {
                 how.push("hidden (neither listed nor callable)".into());
             }
+            if let Some(yours) = now["action"].as_str() {
+                how.push(held_at(yours, &cell(&done["action"]), done["pinned_action"].as_str()).replacen("you hold it", "held", 1));
+            }
             println!("{}'s {}: {}", line(&c.upstream), cell(&done["name"]), how.join(", "));
+        }
+        Upstream::Limits(l) => {
+            let limit = |n: u32| if n == 0 { Value::Null } else { json!(n) };
+            let up = if l.none {
+                api.call(reqwest::Method::PATCH, &at(&l.upstream), Some(json!({ "limits": null }))).await?
+            } else if l.per_minute.is_some() || l.per_caller.is_some() {
+                // Only what was named changes.
+                let named: serde_json::Map<String, Value> = [("calls_per_minute", l.per_minute), ("per_caller_per_minute", l.per_caller)].into_iter().filter_map(|(k, n)| Some((k.to_string(), limit(n?)))).collect();
+                api.call(reqwest::Method::PATCH, &at(&l.upstream), Some(json!({ "limits": named }))).await?
+            } else {
+                find(api, &l.upstream).await?
+            };
+            if json_out {
+                println!("{}", json_text(&json!({ "upstream": up["id"], "name": up["name"], "limits": up["limits"] })));
+                return Ok(());
+            }
+            println!("{}: {}", cell(&up["name"]), match limits_text(&up["limits"]).as_str() {
+                "none" => "no limits".to_string(),
+                said => said.to_string(),
+            });
         }
         Upstream::Remove { upstream, yes } => {
             let up = find(api, &upstream).await?;

@@ -114,7 +114,7 @@ pub const INDEX_MODES: &[&str] = &["standard", "time_series", "logsdb", "lookup"
 
 /// Sorted by key.
 pub static INDEX_SETTINGS: &[IndexSetting] = &[
-    s!("index.allocation.existing_shards_allocator", D("gateway_allocator"), Str, Static),
+    s!("index.allocation.existing_shards_allocator", D("gateway_allocator"), Str, Private),
     s!("index.allocation.max_retries", D("5"), Int(0, i32::MAX as i64), Dynamic),
     s!("index.analyze.max_char_count", D("1000000"), Int(1, i32::MAX as i64), Dynamic),
     s!("index.analyze.max_token_count", D("10000"), Int(1, MAX_ANALYZE_TOKENS), Dynamic),
@@ -689,9 +689,14 @@ pub fn validate_user_settings_in(d: Dialect, settings: &Settings, creating: bool
     Ok(())
 }
 
+/// Whether `key` is a private setting (managed by the server).
+pub fn is_private(d: Dialect, key: &str) -> bool {
+    lookup_in(d, key).is_some_and(|def| def.scope == Scope::Private)
+}
+
 /// Private settings (managed by the server) can't be given at creation.
 pub fn reject_private(d: Dialect, settings: &Settings) -> Result<(), EsError> {
-    let private: Vec<&String> = settings.keys().filter(|k| lookup_in(d, k).is_some_and(|def| def.scope == Scope::Private)).collect();
+    let private: Vec<&String> = settings.keys().filter(|k| is_private(d, k)).collect();
     if !private.is_empty() {
         let errs: Vec<String> = private.iter().map(|k| format!("private index setting [{k}] can not be set explicitly")).collect();
         let mut e = EsError::action_request_validation(&errs);

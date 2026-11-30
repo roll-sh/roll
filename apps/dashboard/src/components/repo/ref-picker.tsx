@@ -1,8 +1,8 @@
 import { useNavigate } from "@tanstack/react-router";
 import { ChevronDown, GitBranch } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { codeApi, shortId, type Ref } from "@/lib/code-api";
-import { Connecting } from "../ui";
+import { Connecting, useDismiss, walkArrows } from "../ui";
 
 /** Switch the page to another ref, keeping the section and path. `to` builds the URL for a rev. */
 export function RefPicker({ repo, rev, kind, path = "" }: { repo: string; rev: string; kind: "tree" | "blob" | "commits"; path?: string }) {
@@ -16,17 +16,17 @@ export function RefPicker({ repo, rev, kind, path = "" }: { repo: string; rev: s
     codeApi.refs(repo).then(setRefs, () => setRefs([]));
   }, [open, refs, repo]);
 
-  useEffect(() => {
-    if (!open) return;
-    const close = (e: MouseEvent) => !box.current?.contains(e.target as Node) && setOpen(false);
-    const esc = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
-    document.addEventListener("mousedown", close);
-    document.addEventListener("keydown", esc);
-    return () => {
-      document.removeEventListener("mousedown", close);
-      document.removeEventListener("keydown", esc);
-    };
-  }, [open]);
+  const trigger = useRef<HTMLButtonElement>(null);
+  useDismiss(open, useCallback(() => setOpen(false), []), box, trigger);
+  // Up or Down on the closed picker's button opens it; then the arrows walk the refs.
+  const keys = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (!open && e.target === trigger.current && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+      e.preventDefault();
+      setOpen(true);
+      return;
+    }
+    walkArrows(e);
+  };
 
   const to = (r: string) => {
     const p = path.split("/").filter(Boolean).map(encodeURIComponent).join("/");
@@ -36,8 +36,9 @@ export function RefPicker({ repo, rev, kind, path = "" }: { repo: string; rev: s
   const label = rev.startsWith("cs_") || /^[0-9a-f]{40,64}$/.test(rev) ? shortId(rev) : rev;
 
   return (
-    <div ref={box} className="relative">
+    <div ref={box} className="relative" onKeyDown={keys}>
       <button
+        ref={trigger}
         type="button"
         onClick={() => setOpen((o) => !o)}
         className="flex max-w-56 items-center gap-1.5 rounded-lg border border-line bg-panel px-2.5 py-1.5 font-mono text-[12px] transition hover:border-line-2"
@@ -65,7 +66,7 @@ export function RefPicker({ repo, rev, kind, path = "" }: { repo: string; rev: s
                       setOpen(false);
                       navigate({ href: to(r.name) });
                     }}
-                    className={`flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left font-mono text-[12px] hover:bg-panel-2 ${
+                    className={`flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left font-mono text-[12px] hover:bg-panel-2 focus-visible:bg-panel-2 ${
                       r.name === rev ? "text-fg" : "text-muted"
                     }`}
                   >

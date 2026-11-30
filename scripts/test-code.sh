@@ -11,7 +11,8 @@
 # `roll-cloud-cluster-ddb-<checkout>`, removed afterwards) when Docker is there, and skips it otherwise.
 #
 # Opt in (AGENTS.md says when each must run):
-#   --docker  the stores again on Postgres 18 (ROLL_CODE_TEST_DATABASE), checks and previews in real
+#   --docker  the stores again on Postgres 18 (ROLL_CODE_TEST_DATABASE; the workspace's and roll
+#             previews' too, as a cluster runs them), checks and previews in real
 #             Docker, the Fargate runner's bundles on MinIO, roll code's in-process cluster again
 #             with its leases on DynamoDB Local, and a
 #             three-node cluster of real `rolld` containers through a kill, a rolling restart and a
@@ -117,7 +118,7 @@ if [[ $docker == 1 ]]; then
     for _ in $(seq 60); do docker exec "$pg" pg_isready -U roll -h 127.0.0.1 >/dev/null 2>&1 && break; sleep 1; done
     pg_url="postgres://roll:roll@127.0.0.1:$port/roll?sslmode=disable"
     test_args() {
-      case "$1" in code-sql | roll-cluster | code-store | code-control | roll-cli) default_args "$@" ;; *) return 1 ;; esac
+      case "$1" in code-sql | roll-cluster | code-store | code-control | roll-workspace | roll-previews | roll-cli) default_args "$@" ;; *) return 1 ;; esac
     }
     start_dynamodb
     ROLL_CODE_TEST_DATABASE=$pg_url RUST_CLIPPY=0 rust_tests code-pg "${targets[@]}"

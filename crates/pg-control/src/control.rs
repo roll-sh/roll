@@ -167,23 +167,22 @@ impl Control {
     }
 
     /// Give a branch a role of its own (idempotent: the same password once it has one), made on
-    /// the branch's compute; again after anything that replaces its data (a reset, a restore).
-    /// Any branch, the root too: the project's superuser stays the operator's, and a linked app
-    /// gets this role instead.
-    ///
-    /// The password is kept only once the role has it, so a branch that answers with an
-    /// `app_connection_uri` has the role: a first call that fails leaves nothing to hand out.
+    /// the branch's compute; again after anything that replaces its data (a reset, a restore), and
+    /// whenever it should take what was made since as the superuser. The root branch's is what
+    /// roll apps' link hands out. The password is kept only once the role has it, so a branch
+    /// with one has had its role made; two calls at once make it one after the other.
     pub async fn ensure_app_role(self: &Arc<Self>, project_id: &str, branch_id: &str) -> Result<Branch> {
-        let branch = self.branch_in(project_id, branch_id)?;
-        let ep = self.store.endpoint_for_branch(&branch.id)?.ok_or_else(|| ControlError::NotFound("primary endpoint".into()))?;
-        // One at a time per branch: two first calls would each make a password, and the one kept
-        // might not be the one the role got.
-        let lock = self.lock(&format!("app-role:{}", branch.id));
+        let id = self.branch_in(project_id, branch_id)?.id;
+        let lock = self.lock(&format!("app-role:{id}"));
         let _held = lock.lock().await;
-        let stored = self.branch_in(project_id, &branch.id)?.app_password;
-        let password = stored.clone().unwrap_or_else(crate::ids::new_password);
-        self.query(&ep.id, &crate::roles::role_sql(&branch.id, &password), SqlAs::Internal).await?;
-        if stored.is_none() {
+        let branch = self.branch_in(project_id, &id)?;
+        let password = branch.app_password.clone().unwrap_or_else(crate::ids::new_password);
+        let ep = self.store.endpoint_for_branch(&branch.id)?.ok_or_else(|| ControlError::NotFound("primary endpoint".into()))?;
+        // An ancestor's role came with the branch's copy and owns the tables there: this one takes
+        // them. Only a branch's role that is in this data is found; none is a superuser.
+        let others: Vec<String> = self.store.branches(&branch.project_id)?.into_iter().filter(|b| b.id != branch.id && b.app_password.is_some()).map(|b| b.id).collect();
+        self.query(&ep.id, &crate::roles::role_sql(&branch.id, &password, &others), SqlAs::Internal).await?;
+        if branch.app_password.is_none() {
             self.store.set_app_password(&branch.id, &password)?;
         }
         self.branch_in(project_id, &branch.id)
