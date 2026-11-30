@@ -376,7 +376,7 @@ export function InferenceTab({ cluster, onOpenConsole }: { cluster: SearchCluste
                     return (
                       <tr key={e.inference_id} className="border-b border-line last:border-0">
                         <td className="max-w-64 px-3 py-2">
-                          <div className="truncate font-mono text-[12px]">{e.inference_id}</div>
+                          <div title={e.inference_id} className="truncate font-mono text-[12px]">{e.inference_id}</div>
                           {(builtIn || typeof s.url === "string") && (
                             <div className="truncate text-[11px] text-subtle">{builtIn ? "built in · needs ML nodes" : String(s.url)}</div>
                           )}

@@ -176,7 +176,7 @@ export function RedisDatabase({ id }: { id: string }) {
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div className="min-w-0">
           <h1 className="flex items-center gap-3 text-2xl font-semibold tracking-[-0.04em]">
-            <span className="truncate">{db.name}</span>
+            <span title={db.name} className="truncate">{db.name}</span>
           </h1>
           <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] text-muted">
             <RedisStateDot state={db.status.state} />
@@ -314,7 +314,7 @@ function Connection({ db, info }: { db: RedisDb; info: RedisInfo }) {
         <div className="space-y-2">
           <p className="text-[12px] text-subtle">REST URL</p>
           <div className="flex items-center gap-1 rounded-lg border border-line bg-bg px-2.5 py-2">
-            <code className="min-w-0 flex-1 truncate font-mono text-[11px]">{db.rest_url}</code>
+            <code title={db.rest_url} className="min-w-0 flex-1 truncate font-mono text-[11px]">{db.rest_url}</code>
             <CopyButton id="rest" text={db.rest_url} copied={copied} onCopy={copy} />
           </div>
           <p className="text-[12px] text-subtle">REST token</p>
@@ -566,7 +566,7 @@ function BranchesTab({ db, all, busy, run }: { db: RedisDb; all: RedisDb[]; busy
                 >
                   <RedisStateDot state={b.status.state} />
                   <div className="min-w-0 flex-1">
-                    <p className="truncate text-[13px]">{b.name}</p>
+                    <p title={b.name} className="truncate text-[13px]">{b.name}</p>
                     <p className="font-mono text-[11px] text-subtle">
                       {b.id} · data as of {b.parent_at != null ? formatTime(b.parent_at) : "—"}
                     </p>

@@ -105,7 +105,7 @@ export function StorageBucket({ name }: { name: string }) {
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div className="min-w-0">
           <h1 className="flex items-center gap-3 text-2xl font-semibold tracking-[-0.04em]">
-            <span className="truncate font-mono">{bucket.name}</span>
+            <span title={bucket.name} className="truncate font-mono">{bucket.name}</span>
             {bucket.public && <PublicBadge />}
           </h1>
           <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] text-muted">
@@ -337,7 +337,7 @@ function BranchesTab({ bucket, all, busy, run }: { bucket: Bucket; all: Bucket[]
                 <Link href={href(b.name)} className="flex items-center gap-3 px-5 py-3 transition hover:bg-panel-2/60">
                   <GitBranch className="size-4 shrink-0 text-subtle" />
                   <div className="min-w-0 flex-1">
-                    <p className="truncate font-mono text-[13px]">{b.name}</p>
+                    <p title={b.name} className="truncate font-mono text-[13px]">{b.name}</p>
                     <p className="font-mono text-[11px] text-subtle">
                       objects as of {b.parent ? formatDate(b.parent.at) : "—"} · {formatBytes(b.bytes)} own
                     </p>
@@ -439,7 +439,7 @@ function ConnectTab({ bucket, info }: { bucket: Bucket; info: StorageInfo }) {
               <div key={r.label} className="space-y-1">
                 <p className="text-[12px] text-subtle">{r.label}</p>
                 <div className="flex items-center gap-1 rounded-lg border border-line bg-bg px-2.5 py-2">
-                  <code className="min-w-0 flex-1 truncate font-mono text-[11px]">{r.value}</code>
+                  <code title={r.value} className="min-w-0 flex-1 truncate font-mono text-[11px]">{r.value}</code>
                   <CopyButton id={r.label} text={r.value} copied={copied} onCopy={copy} />
                 </div>
                 {r.hint && <p className="text-[11px] text-subtle">{r.hint}</p>}
