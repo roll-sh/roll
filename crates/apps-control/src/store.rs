@@ -12,7 +12,7 @@ use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine;
 use code_sql::{Db, OptionalExtension, params};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// A delivery due ([`Store::due_deliveries`]): its id, target, event seq, tries so far, and
 /// whether it's an escalation (no one acknowledged the alert in time).
@@ -276,6 +276,18 @@ CREATE TABLE IF NOT EXISTS drain_links (
     ref TEXT NOT NULL,
     kept TEXT NOT NULL
 );
+-- A drain's key to revoke from `due` (unix ms, the database's clock): one replaced, after a grace
+-- (batches on their way, other nodes, still send with it), or one whose drain went. Tried again,
+-- waiting twice as long each time (an hour at most), until it's gone; a pass claims a row first.
+CREATE TABLE IF NOT EXISTS retired_drain_keys (
+    kind TEXT NOT NULL,
+    ref TEXT NOT NULL,
+    kept TEXT NOT NULL,
+    due INTEGER NOT NULL,
+    tries INTEGER NOT NULL DEFAULT 0,
+    claimed_at INTEGER,
+    PRIMARY KEY (kind, ref, kept)
+);
 CREATE TABLE IF NOT EXISTS log_drains (
     id TEXT PRIMARY KEY,
     project TEXT NOT NULL,
@@ -463,6 +475,16 @@ CREATE TABLE IF NOT EXISTS sandboxes (
 ) WITHOUT ROWID;
 -- Branches whose delete failed, tried again each minute until it works.
 CREATE TABLE IF NOT EXISTS orphan_branches (
+    kind TEXT NOT NULL,
+    ref TEXT NOT NULL,
+    kept TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (kind, ref, kept)
+) WITHOUT ROWID;
+-- Data copies' own logins (`data_copy`): recorded when made, forgotten once ended, so one a
+-- stopped node left is ended by whoever has the service next.
+CREATE TABLE IF NOT EXISTS copy_logins (
+    service TEXT NOT NULL,
     kind TEXT NOT NULL,
     ref TEXT NOT NULL,
     kept TEXT NOT NULL,
@@ -1520,6 +1542,9 @@ impl Store {
         // A deleted service is kept this long (`DELETED_KEPT_MS`), stopped, until it's restored
         // or the prune sweep deletes it for good.
         db.add_column("services", "deleted_at", "INTEGER")?;
+        // Whether other builders' files name its commands when its build doesn't say
+        // (`build.read_builder_files`): a service made before they were read keeps its build.
+        db.add_column("services", "builder_files", "INTEGER NOT NULL DEFAULT 0")?;
         db.add_column("runs", "instance", "TEXT")?;
         db.add_column("domains", "warned_at", "INTEGER")?;
         // Targets made before filters follow every environment, previews too, as they did.
@@ -1835,8 +1860,15 @@ impl Store {
                 &format!("INSERT INTO services ({SERVICE_COLS}) VALUES (?, ?, ?, ?, ?, ?, ?)"),
                 params![s.id, s.project, s.name, to_json(&s.source), to_json(&s.build), to_json(&s.run), s.created_at],
             )?;
+            c.execute("UPDATE services SET builder_files = 1 WHERE id = ?", [&s.id])?;
             Ok(())
         })
+    }
+
+    /// Whether other builders' files name a service's commands when its build doesn't say: one
+    /// made since roll reads them.
+    pub fn reads_builder_files(&self, id: &str) -> Result<bool> {
+        Ok(self.db.query_row("SELECT builder_files FROM services WHERE id = ?", [id], |r| r.get::<_, i64>(0)).optional()?.unwrap_or(0) == 1)
     }
 
     pub fn update_service(&self, s: &ServiceRow) -> Result<()> {
@@ -3770,6 +3802,53 @@ impl Store {
                 params![service, kind.as_str(), r#ref, hash, kept, since, until],
             )?;
             Ok(true)
+        })
+    }
+
+    /// The ids of the services (not deleted) that link `kind` `ref`.
+    pub fn linking(&self, kind: LinkKind, r#ref: &str) -> Result<Vec<String>> {
+        Ok(self.db.query(
+            "SELECT s.id FROM links l JOIN services s ON s.id = l.service WHERE l.kind = ? AND l.ref = ? AND s.deleted_at IS NULL ORDER BY s.id",
+            params![kind.as_str(), r#ref],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// The names of the services other than `service` that link `kind` `ref` (a deleted one
+    /// that could be restored reads the link again then).
+    pub fn others_linking(&self, service: &str, kind: LinkKind, r#ref: &str) -> Result<Vec<String>> {
+        Ok(self.db.query(
+            "SELECT s.name FROM links l JOIN services s ON s.id = l.service WHERE l.kind = ? AND l.ref = ? AND l.service <> ? AND s.deleted_at IS NULL ORDER BY s.name",
+            params![kind.as_str(), r#ref, service],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// A rotation of the resource's own credential that a link hands out (a database's role;
+    /// [`crate::integrations::Resources::rotate`]), done: `old` (what ends what logged in with the
+    /// old one) waits until no deployment made up to `until` runs, as a rotated key does.
+    pub fn rotated_held(&self, service: &str, kind: LinkKind, r#ref: &str, old: &str, until: i64) -> Result<()> {
+        let (hash, kept) = self.revocation_row(service, kind, r#ref, old);
+        self.db.execute(
+            "INSERT INTO link_revocations (service, kind, ref, hash, sealed, since, until) VALUES (?, ?, ?, ?, ?, 0, ?) ON CONFLICT (service, kind, ref, hash) DO UPDATE SET until = excluded.until",
+            params![service, kind.as_str(), r#ref, hash, kept, until],
+        )?;
+        Ok(())
+    }
+
+    /// Such a rotation whose redeploy failed, the old one put back: `old` no longer waits, and
+    /// `new` (what ends what logged in with the new one) waits for the deployments made in
+    /// `window`, as [`Store::roll_back_link_minted`]'s does.
+    pub fn rolled_back_held(&self, service: &str, kind: LinkKind, r#ref: &str, old: &str, new: &str, window: (i64, i64)) -> Result<()> {
+        let (old_hash, _) = self.revocation_row(service, kind, r#ref, old);
+        let (hash, kept) = self.revocation_row(service, kind, r#ref, new);
+        self.db.write(|c| {
+            c.execute("DELETE FROM link_revocations WHERE service = ? AND kind = ? AND ref = ? AND hash = ?", params![service, kind.as_str(), r#ref, old_hash])?;
+            c.execute(
+                "INSERT INTO link_revocations (service, kind, ref, hash, sealed, since, until) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (service, kind, ref, hash) DO NOTHING",
+                params![service, kind.as_str(), r#ref, hash, kept, window.0, window.1],
+            )?;
+            Ok(())
         })
     }
 
@@ -5833,6 +5912,23 @@ impl Store {
         Ok(())
     }
 
+    /// A data copy's login, recorded as soon as it's made (`kept`: what ends it; never its URL).
+    pub fn add_copy_login(&self, service: &str, kind: LinkKind, r#ref: &str, kept: &str) -> Result<()> {
+        self.db.execute("INSERT INTO copy_logins (service, kind, ref, kept, at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (kind, ref, kept) DO NOTHING", params![service, kind.as_str(), r#ref, kept, self.now()?])?;
+        Ok(())
+    }
+
+    /// The oldest `limit` copy logins still to end: each one's service, and what ends it.
+    pub fn copy_logins(&self, limit: usize) -> Result<Vec<(String, LinkKind, String, String)>> {
+        let rows: Vec<(String, String, String, String)> = self.db.query("SELECT service, kind, ref, kept FROM copy_logins ORDER BY at LIMIT ?", [limit as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        rows.into_iter().map(|(s, k, r, kept)| Ok((s, LinkKind::parse(&k)?, r, kept))).collect()
+    }
+
+    pub fn forget_copy_login(&self, kind: LinkKind, r#ref: &str, kept: &str) -> Result<()> {
+        self.db.execute("DELETE FROM copy_logins WHERE kind = ? AND ref = ? AND kept = ?", params![kind.as_str(), r#ref, kept])?;
+        Ok(())
+    }
+
     /// Whether the environment's schedules run (`scheduled`, default true).
     pub fn scheduled(&self, service: &str, env: &str) -> Result<bool> {
         Ok(self.db.query_row("SELECT 1 FROM env_unscheduled WHERE service = ? AND env = ?", [service, env], |_| Ok(())).optional()?.is_none())
@@ -6227,16 +6323,53 @@ impl Store {
     /// A search drain that had no metrics data stream gets one: its headers are its new key's
     /// (minted for both streams), and what revokes that key replaces the old one's, in one write.
     /// What revokes the old key (it's ended after this).
-    pub fn rekey_drain_for_metrics(&self, project: &str, id: &str, stream: &str, headers: &[(String, String)], kept: &str) -> Result<Option<String>> {
+    pub fn rekey_drain_for_metrics(&self, project: &str, id: &str, stream: &str, headers: &[(String, String)], kept: &str, grace_ms: i64) -> Result<()> {
         let h = self.seal_drain_headers(id, headers);
         let names = to_json(&headers.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>());
+        let due = self.now()? + grace_ms;
         self.db.write(|c| {
             if c.execute("UPDATE log_drains SET metrics_stream = ?, metrics = 1, headers_sealed = ?, header_names = ? WHERE id = ? AND project = ? AND metrics_stream IS NULL", params![stream, h, names, id, project])? == 0 {
                 return Err(Error::Conflict(format!("log drain {id} changed meanwhile")));
             }
-            let old: Option<String> = c.query_row("SELECT kept FROM drain_links WHERE drain = ?", [id], |r| r.get(0)).optional()?;
+            let old: Option<(String, String, String)> = c.query_row("SELECT kind, ref, kept FROM drain_links WHERE drain = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
             c.execute("UPDATE drain_links SET kept = ? WHERE drain = ?", params![kept, id])?;
-            Ok(old)
+            if let Some((kind, r, old)) = old {
+                retire_drain_key(c, &kind, &r, &old, due)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// The retired drain keys due at `now` that no pass has claimed (or whose claim lapsed after
+    /// five minutes), each claimed for this one: (kind, ref, kept).
+    pub fn claim_retired_drain_keys(&self, now: i64) -> Result<Vec<(String, String, String)>> {
+        self.db.write(|c| {
+            let rows: Vec<(String, String, String)> = c.query(
+                "SELECT kind, ref, kept FROM retired_drain_keys WHERE due <= ? AND (claimed_at IS NULL OR claimed_at < ?) ORDER BY due LIMIT 100",
+                params![now, now - 300_000],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            for (k, r, kept) in &rows {
+                c.execute("UPDATE retired_drain_keys SET claimed_at = ? WHERE kind = ? AND ref = ? AND kept = ?", params![now, k, r, kept])?;
+            }
+            Ok(rows)
+        })
+    }
+
+    /// A claimed retired drain key revoked (`ok`: the row goes), or failed at `now`: let go and
+    /// tried again after a wait that doubles from ten seconds to an hour at most, never given up.
+    pub fn finish_retired_drain_key(&self, kind: &str, r#ref: &str, kept: &str, ok: bool, now: i64) -> Result<()> {
+        let key = params![kind, r#ref, kept];
+        if ok {
+            self.db.execute("DELETE FROM retired_drain_keys WHERE kind = ? AND ref = ? AND kept = ?", key)?;
+            return Ok(());
+        }
+        self.db.write(|c| {
+            let Some(tries) = c.query_row("SELECT tries FROM retired_drain_keys WHERE kind = ? AND ref = ? AND kept = ?", key, |r| r.get::<_, i64>(0)).optional()? else { return Ok(()) };
+            let tries = tries + 1;
+            let wait = (10_000i64 << (tries - 1).clamp(0, 20)).min(3_600_000);
+            c.execute("UPDATE retired_drain_keys SET claimed_at = NULL, tries = ?, due = ? WHERE kind = ? AND ref = ? AND kept = ?", params![tries, now + wait, kind, r#ref, kept])?;
+            Ok(())
         })
     }
 
@@ -6245,10 +6378,14 @@ impl Store {
         Ok(self.db.query_row("SELECT kind, ref FROM drain_links WHERE drain = ?", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?)
     }
 
-    /// Whether some search drain takes the environments' minutes (what [`crate::Apps::flush_meters`]
-    /// hands the drainer only then).
-    pub fn drains_take_minutes(&self) -> Result<bool> {
-        Ok(self.db.query_row("SELECT 1 FROM log_drains WHERE metrics = 1 AND metrics_stream IS NOT NULL LIMIT 1", (), |r| r.get::<_, i64>(0)).optional()?.is_some())
+    /// The services of the projects with a search drain that takes the environments' minutes
+    /// (only theirs [`crate::Apps::flush_meters`] hands the drainer).
+    pub fn services_draining_minutes(&self) -> Result<HashSet<String>> {
+        Ok(self
+            .db
+            .query("SELECT id FROM services WHERE deleted_at IS NULL AND project IN (SELECT project FROM log_drains WHERE metrics = 1 AND metrics_stream IS NOT NULL)", (), |r| r.get(0))?
+            .into_iter()
+            .collect())
     }
 
     /// Whether any drain asks for request lines and for build lines (the log tap's gate).
@@ -6298,7 +6435,8 @@ impl Store {
             .collect())
     }
 
-    /// A drain gone, with (a bucket drain's) the minted key to revoke, in one write.
+    /// A drain gone, with (a bucket drain's) the minted key to revoke, in one write: the key is
+    /// retired in it too, so a revocation that fails is tried again ([`Store::claim_retired_drain_keys`]).
     pub fn delete_drain(&self, project: &str, id: &str) -> Result<Option<(String, String, String)>> {
         self.db.write(|c| {
             if c.execute("DELETE FROM log_drains WHERE id = ? AND project = ?", [id, project])? == 0 {
@@ -6306,6 +6444,9 @@ impl Store {
             }
             let link: Option<(String, String, String)> = c.query_row("SELECT kind, ref, kept FROM drain_links WHERE drain = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
             c.execute("DELETE FROM drain_links WHERE drain = ?", [id])?;
+            if let Some((kind, r, kept)) = &link {
+                retire_drain_key(c, kind, r, kept, 0)?;
+            }
             Ok(link)
         })
     }
@@ -6661,6 +6802,12 @@ fn job_row(r: &code_sql::Row<'_>) -> code_sql::Result<Job> {
         retries: r.get::<_, i64>(8)? as u32,
         parallelism: r.get::<_, i64>(9)? as u32,
     })
+}
+
+/// A drain's key retired in the caller's transaction, to be revoked from `due` ([`Store::claim_retired_drain_keys`]).
+fn retire_drain_key(c: &code_sql::Conn<'_>, kind: &str, r#ref: &str, kept: &str, due: i64) -> code_sql::Result<()> {
+    c.execute("INSERT INTO retired_drain_keys (kind, ref, kept, due) VALUES (?, ?, ?, ?) ON CONFLICT (kind, ref, kept) DO NOTHING", params![kind, r#ref, kept, due])?;
+    Ok(())
 }
 
 /// Write an event in the caller's transaction. Its sequence number is the next of a counter in

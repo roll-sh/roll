@@ -14,9 +14,13 @@
 //! - A wake's calls (start, unpause, logs, inspect, wait, stop) go straight to the daemon's socket
 //!   ([`Engine`]) when it's local: no `docker` process per call. Everything made at deploy time
 //!   (pull, create, build, networks) stays on the CLI.
+//! - `ROLL_APPS_DOCKER_RUNTIME` (gVisor's `runsc`) is the OCI runtime of every container that
+//!   runs a customer's code or reads its bytes; [`Runtime::check_node`] refuses a start when the
+//!   daemon has no runtime of that name, and probes the cloud's metadata endpoint from an
+//!   instances' network ([`metadata_probe`]).
 
 use super::engine::Engine;
-use super::{BuildJob, Builder, InstanceSpec, LABEL, Runtime, Usage, free_port};
+use super::{BuildJob, Builder, InstanceSpec, LABEL, MetadataEndpoint, Runtime, Usage, free_port};
 use crate::logs::{LogSink, Stream, pump};
 use anyhow::{Context, bail};
 use async_trait::async_trait;
@@ -25,6 +29,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::process::Command;
 
@@ -123,6 +128,28 @@ pub struct Docker {
     /// How rolld reaches closed web instances ([`super::ingress`]): their networks have no
     /// address of the host's, so their sandboxes answer on a unix socket instead.
     ingress: Option<super::ingress::Ingress>,
+    /// The OCI runtime of every container that runs a customer's code or reads its bytes
+    /// (`ROLL_APPS_DOCKER_RUNTIME`: gVisor's `runsc`): instances and their sidecars, cron runs,
+    /// jobs, pre-deploy and teardown commands, sandboxes, and what reads an image's files or a
+    /// volume. None: the daemon's default. roll's own helpers (network sandboxes, wakers, relays)
+    /// run no customer code and keep the default.
+    oci_runtime: Option<String>,
+    /// What the metadata probe found ([`Runtime::check_node`]).
+    metadata: Arc<Mutex<MetadataEndpoint>>,
+}
+
+/// Whether a second container can join a container's network namespace under `runtime` and
+/// find its network there (the network sandbox, the waker, sidecars, `dial`'s relay): the
+/// kernel's runtimes, yes; gVisor's `runsc` (and VM runtimes such as Kata) take the namespace's
+/// addresses into a network stack of their own, so a joined container finds nothing.
+fn shares_netns(runtime: Option<&str>) -> bool {
+    runtime.is_none_or(|r| matches!(r, "runc" | "crun" | "youki" | "io.containerd.runc.v2"))
+}
+
+/// Network sandboxes on unless `ROLL_APPS_NETNS=0`; with no say, on where the runtime
+/// [`shares_netns`].
+fn netns_wanted(runtime: Option<&str>) -> bool {
+    std::env::var("ROLL_APPS_NETNS").map_or_else(|_| shares_netns(runtime), |v| v != "0")
 }
 
 /// The sandbox holding `instance`'s network, its aliases and its published port.
@@ -198,7 +225,7 @@ impl Docker {
                 }
                 .await;
                 match made {
-                    Ok(()) => match engine.create(&spec.name, &joined(engine_config(spec, None, &[], None)?, &sandbox)).await {
+                    Ok(()) => match engine.create(&spec.name, &self.under_runtime(joined(engine_config(spec, None, &[], None)?, &sandbox))).await {
                         Ok(id) => {
                             self.known.lock().containers.insert(spec.name.clone(), (id, host_port, Some(nanos(spec.cpu))));
                             // Without a waker a stopped instance only wakes through rolld.
@@ -227,7 +254,7 @@ impl Docker {
                     }
                 }
             }
-            match engine.create(&spec.name, &engine_config(spec, host_port, &extra, host_gateway.as_deref())?).await {
+            match engine.create(&spec.name, &self.under_runtime(engine_config(spec, host_port, &extra, host_gateway.as_deref())?)).await {
                 Ok(id) => {
                     self.known.lock().containers.insert(spec.name.clone(), (id, host_port, Some(nanos(spec.cpu))));
                     return Ok(());
@@ -268,6 +295,7 @@ impl Docker {
             "--log-driver".into(),
             "local".into(),
         ];
+        args.extend(self.runtime_args().into_iter().map(String::from));
         if let Some(g) = &host_gateway {
             args.extend(["--add-host".into(), format!("host.docker.internal:{g}")]);
         }
@@ -340,7 +368,8 @@ impl Docker {
     pub fn new(scratch: PathBuf) -> Docker {
         // Env files a stopped process left behind (they hold variables' values).
         let _ = std::fs::remove_dir_all(&scratch);
-        let netns = std::env::var("ROLL_APPS_NETNS").map_or(true, |v| v != "0");
+        let oci_runtime = std::env::var("ROLL_APPS_DOCKER_RUNTIME").ok().map(|r| r.trim().to_string()).filter(|r| !r.is_empty());
+        let netns = netns_wanted(oci_runtime.as_deref());
         let engine = Engine::local();
         let relay = engine.is_some() && !cfg!(target_os = "macos") && std::env::var("ROLL_APPS_LINK_RELAY").map_or(true, |v| v != "0");
         let links = relay.then(|| super::links::Links::new(scratch.with_file_name("links")));
@@ -348,7 +377,28 @@ impl Docker {
         let private = std::env::var("ROLL_APPS_EGRESS_ALLOW_PRIVATE").is_ok_and(|v| v == "1");
         let egress = relay.then(|| super::egress::Proxies::new(scratch.with_file_name("egress"), private));
         let ingress = relay.then(|| super::ingress::Ingress::new(scratch.with_file_name("ingress")));
-        Docker { known: Mutex::new(Known::default()), scratch, engine, netns, links, egress, ingress }
+        Docker { known: Mutex::new(Known::default()), scratch, engine, netns, links, egress, ingress, oci_runtime, metadata: Arc::new(Mutex::new(MetadataEndpoint::Unchecked)) }
+    }
+
+    /// Under `runtime` rather than whatever `ROLL_APPS_DOCKER_RUNTIME` says (a test's), network
+    /// sandboxes as [`netns_wanted`] then says.
+    pub fn with_oci_runtime(mut self, runtime: Option<String>) -> Docker {
+        self.netns = netns_wanted(runtime.as_deref());
+        self.oci_runtime = runtime;
+        self
+    }
+
+    /// `--runtime <it>` for a `docker run`/`create` of customer code, when one is set.
+    fn runtime_args(&self) -> Vec<&str> {
+        self.oci_runtime.iter().flat_map(|r| ["--runtime", r.as_str()]).collect()
+    }
+
+    /// An Engine API create config under the configured runtime.
+    fn under_runtime(&self, mut config: serde_json::Value) -> serde_json::Value {
+        if let Some(r) = &self.oci_runtime {
+            config["HostConfig"]["Runtime"] = serde_json::json!(r);
+        }
+        config
     }
 
     /// With or without network sandboxes, whatever `ROLL_APPS_NETNS` says (a measurement
@@ -569,7 +619,7 @@ impl Docker {
         let mut made = Vec::new();
         for sc in &spec.sidecars {
             let name = super::sidecar_name(&spec.name, &sc.name);
-            let config = sidecar_config(spec, sc, &holder)?;
+            let config = self.under_runtime(sidecar_config(spec, sc, &holder)?);
             let r = match engine.create(&name, &config).await {
                 // Pulled when the deployment was made; a host that's lost it since pulls it again.
                 Err(e) if e.to_string().contains("No such image") => {
@@ -701,6 +751,38 @@ impl Runtime for Docker {
         }
     }
 
+    async fn check_node(&self) -> anyhow::Result<()> {
+        if let Some(want) = &self.oci_runtime {
+            // `GET /info`'s `Runtimes`: the names the daemon was configured with.
+            match docker(&["info", "--format", "{{json .Runtimes}}"]).await {
+                Ok(out) => {
+                    let have: Vec<String> = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&out).map(|m| m.keys().cloned().collect()).unwrap_or_default();
+                    if !have.contains(want) {
+                        bail!("ROLL_APPS_DOCKER_RUNTIME={want}, but the Docker daemon has no runtime of that name (it has {}): install it and add it to the daemon's \"runtimes\" (/etc/docker/daemon.json), or unset ROLL_APPS_DOCKER_RUNTIME", have.join(", "));
+                    }
+                    tracing::info!(runtime = %want, "apps: customer containers run under {want}");
+                }
+                // A daemon that's down can't be asked; every create fails until it has the runtime.
+                Err(e) => tracing::warn!(runtime = %want, error = %format!("{e:#}"), "apps: couldn't ask Docker for its runtimes"),
+            }
+        }
+        if std::env::var("ROLL_APPS_METADATA_CHECK").is_ok_and(|v| v == "0") {
+            return Ok(());
+        }
+        // In the background: the probe's image may need pulling, and nothing waits on it.
+        *self.metadata.lock() = MetadataEndpoint::Checking;
+        let (slot, runtime) = (self.metadata.clone(), self.oci_runtime.clone());
+        tokio::spawn(async move {
+            let found = metadata_verdict(metadata_probe(runtime.as_deref()).await);
+            *slot.lock() = found;
+        });
+        Ok(())
+    }
+
+    fn node(&self) -> Option<super::NodeStatus> {
+        Some(super::NodeStatus { oci_runtime: self.oci_runtime.clone(), metadata_endpoint: *self.metadata.lock() })
+    }
+
     fn can_suspend(&self) -> bool {
         true
     }
@@ -773,6 +855,9 @@ impl Runtime for Docker {
     async fn create(&self, spec: &InstanceSpec) -> anyhow::Result<()> {
         if !spec.sidecars.is_empty() && self.engine.is_none() {
             bail!("sidecars need Docker on a local socket");
+        }
+        if !spec.sidecars.is_empty() && !shares_netns(self.oci_runtime.as_deref()) {
+            bail!("sidecars share their instance's network namespace, which containers under this node's runtime ({}, ROLL_APPS_DOCKER_RUNTIME) can't", self.oci_runtime.as_deref().unwrap_or_default());
         }
         self.create_container(spec).await?;
         if let Err(e) = self.create_sidecars(spec).await {
@@ -958,6 +1043,10 @@ impl Runtime for Docker {
     }
 
     async fn network_container(&self, name: &str) -> Option<String> {
+        // Under gVisor a joined container finds no network: no helper reaches it from inside.
+        if !shares_netns(self.oci_runtime.as_deref()) {
+            return None;
+        }
         if self.sandbox(name).await.is_some() {
             return Some(sandbox_name(name));
         }
@@ -1218,7 +1307,11 @@ impl Runtime for Docker {
         // Never `-v` a volume that isn't there (Docker would make an empty one).
         docker(&["volume", "inspect", name]).await.ok()?;
         let mount = format!("{name}:/data:ro");
-        let out = docker(&["run", "--rm", "--network", "none", "--label", &format!("{LABEL}=usage"), "-v", &mount, VOLUME_IMAGE, "du", "-skx", "/data"]).await.ok()?;
+        let label = format!("{LABEL}=usage");
+        let mut args = vec!["run", "--rm", "--network", "none", "--label", &label, "-v", &mount];
+        args.extend(self.runtime_args());
+        args.extend([VOLUME_IMAGE, "du", "-skx", "/data"]);
+        let out = docker(&args).await.ok()?;
         out.split_whitespace().next()?.parse::<u64>().ok().map(|kib| kib * 1024)
     }
 
@@ -1227,10 +1320,20 @@ impl Runtime for Docker {
         // A relay in the instance's own network namespace (whatever network it's on, closed
         // ones too), its stdin and stdout one connection to the port on its loopback: the link
         // relays' pinned socat, no capability, gone with the connection.
-        let target = self.network_container(name).await.unwrap_or_else(|| name.to_string());
+        // Under a runtime whose network a joined container can't see (gVisor), the relay is on
+        // the instance's network instead and dials its address there: a port the app binds on
+        // its loopback only isn't reached that way.
+        let (network, to) = match shares_netns(self.oci_runtime.as_deref()) {
+            true => (format!("container:{}", self.network_container(name).await.unwrap_or_else(|| name.to_string())), format!("TCP:127.0.0.1:{port}")),
+            false => {
+                let out = docker(&["inspect", "-f", "{{range $n, $e := .NetworkSettings.Networks}}{{$n}} {{$e.IPAddress}}\n{{end}}", name]).await?;
+                let (net, ip) = out.lines().find_map(|l| l.split_once(' ').filter(|(_, ip)| !ip.trim().is_empty())).context("the instance has no address to dial")?;
+                (net.to_string(), format!("TCP:{}:{port}", ip.trim()))
+            }
+        };
         let mut child = Command::new("docker")
-            .args(["run", "-i", "--rm", "--network", &format!("container:{target}"), "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only", "--memory", "32m", "--pids-limit", "16", "--label", &format!("{LABEL}.role=dial")])
-            .args([super::links::IMAGE, "-", &format!("TCP:127.0.0.1:{port}")])
+            .args(["run", "-i", "--rm", "--network", &network, "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only", "--memory", "32m", "--pids-limit", "16", "--label", &format!("{LABEL}.role=dial")])
+            .args([super::links::IMAGE, "-", &to])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -1359,7 +1462,9 @@ impl Runtime for Docker {
         anyhow::ensure!(name.starts_with(super::PREFIX), "{name} isn't a roll apps volume");
         let mount = format!("{name}:/data:ro");
         let mut child = Command::new("docker")
-            .args(["run", "--rm", "--network", "none", "--label", &format!("{LABEL}=backup"), "-v", &mount, VOLUME_IMAGE, "tar", "c", "-C", "/data", "."])
+            .args(["run", "--rm", "--network", "none", "--label", &format!("{LABEL}=backup")])
+            .args(self.runtime_args())
+            .args(["-v", &mount, VOLUME_IMAGE, "tar", "c", "-C", "/data", "."])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -1374,7 +1479,9 @@ impl Runtime for Docker {
         anyhow::ensure!(dir.starts_with('/') && !dir.contains(".."), "{dir} isn't an absolute path");
         // The image's own tar (a static plan's is busybox), no network, its entrypoint replaced.
         let mut child = Command::new("docker")
-            .args(["run", "--rm", "--network", "none", "--label", &format!("{LABEL}=export"), "--entrypoint", "tar", image, "c", "-C", dir, "."])
+            .args(["run", "--rm", "--network", "none", "--label", &format!("{LABEL}=export")])
+            .args(self.runtime_args())
+            .args(["--entrypoint", "tar", image, "c", "-C", dir, "."])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -1389,7 +1496,9 @@ impl Runtime for Docker {
         anyhow::ensure!(name.starts_with(super::PREFIX), "{name} isn't a roll apps volume");
         let mount = format!("{name}:/data");
         let mut child = Command::new("docker")
-            .args(["run", "--rm", "-i", "--network", "none", "--label", &format!("{LABEL}=restore"), "-v", &mount, VOLUME_IMAGE, "sh", "-c", RESTORE])
+            .args(["run", "--rm", "-i", "--network", "none", "--label", &format!("{LABEL}=restore")])
+            .args(self.runtime_args())
+            .args(["-v", &mount, VOLUME_IMAGE, "sh", "-c", RESTORE])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -1818,6 +1927,52 @@ async fn closed_builder(egress: &super::BuildEgress) -> anyhow::Result<()> {
         Ok(_) => Ok(()),
         Err(e) if e.to_string().contains("existing instance") => Ok(()),
         Err(e) => Err(e.context("a closed build's builder")),
+    }
+}
+
+/// The metadata probe's script: data from the metadata endpoint by any cloud's way of asking (a
+/// GET with GCP's and Azure's headers, at the paths AWS, GCP, Azure, Hetzner, DigitalOcean and
+/// OpenStack serve; AWS's IMDSv2 token), each at most 2 s, all at once. Prints `answered` once
+/// for each that gave data. An answer that isn't data (IMDSv2's 401 to a plain GET) doesn't
+/// count: with a hop limit of 1 the token never reaches a container, so nothing can be read.
+const METADATA_PROBE: &str = r#"m=169.254.169.254
+get() { wget -q -T 2 -O /dev/null --header 'Metadata-Flavor: Google' --header 'Metadata: true' "http://$m$1" 2>/dev/null && echo answered; }
+for p in / /latest/meta-data/ /computeMetadata/v1/ '/metadata/instance?api-version=2021-02-01' /hetzner/v1/metadata /metadata/v1/ /openstack/latest/meta_data.json; do get "$p" & done
+{ printf 'PUT /latest/api/token HTTP/1.0\r\nHost: %s\r\nX-aws-ec2-metadata-token-ttl-seconds: 60\r\n\r\n' "$m" | nc -w 2 "$m" 80 2>/dev/null | head -n 1 | grep -q ' 200' && echo answered; } &
+wait"#;
+
+/// Whether the cloud's metadata endpoint gives data to a container on an instances' network:
+/// [`METADATA_PROBE`] in a container under the instances' runtime, on a network made as an open
+/// environment's is. Both are named `roll-apps-probe-<random>`, labelled `sh.roll.apps=probe`,
+/// and removed whatever happened.
+async fn metadata_probe(runtime: Option<&str>) -> anyhow::Result<bool> {
+    let name = format!("{}probe-{}", super::PREFIX, crate::model::random(10));
+    let label = format!("{LABEL}=probe");
+    docker(&["network", "create", "--label", &label, &name]).await.context("the probe's network")?;
+    let mut args = vec!["run", "--name", &name, "--label", &label, "--network", &name, "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only", "--memory", "32m", "--pids-limit", "64"];
+    let runtime_args: Vec<&str> = runtime.iter().flat_map(|r| ["--runtime", *r]).collect();
+    args.extend(runtime_args);
+    args.extend([VOLUME_IMAGE, "sh", "-c", METADATA_PROBE]);
+    // Its image may need pulling first.
+    let ran = docker_within(&args, Some(Duration::from_secs(300))).await;
+    let _ = docker(&["rm", "-f", &name]).await;
+    let _ = docker(&["network", "rm", &name]).await;
+    Ok(ran.context("the probe's container")?.lines().any(|l| l.trim() == "answered"))
+}
+
+/// A probe's outcome as the node shows it, logged: an error when instances could read the host's
+/// cloud credentials.
+fn metadata_verdict(probed: anyhow::Result<bool>) -> MetadataEndpoint {
+    match probed {
+        Ok(true) => {
+            tracing::error!("apps: containers on this node get data from the cloud's metadata endpoint (169.254.169.254), so instances could read the host's credentials: require IMDSv2 with a hop limit of 1 (AWS), or block 169.254.169.254 from Docker's networks (docs/apps/README.md, \"Isolation\")");
+            MetadataEndpoint::Reachable
+        }
+        Ok(false) => MetadataEndpoint::Blocked,
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "apps: the metadata endpoint probe didn't run");
+            MetadataEndpoint::Unchecked
+        }
     }
 }
 

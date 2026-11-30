@@ -12,6 +12,12 @@ public class SealTests
     internal static readonly Sealed VectorBox = new(1, "aAGjVaESpknkSH_uG48K1a_unnp97Gh4uRwOYWrjHkk", "yct4_uAUdnUKxskR",
         "-UbR7dzvRmoXgBHnbyoW00qyGY07tIB_0vx6VrXQhPPRNns7PU3irIJq5M5Xjto");
 
+    // Sealed by rolld itself (crates/roll-secrets/src/crypto.rs `seal_to`, through POST …/resolve
+    // with `seal_to`) to the same key: the vector of @roll/secrets' test/seal.test.ts.
+    private const string RolldContext = "roll-secrets:prj_fzuo337olof3:sdk-vector:app:web";
+    private static readonly Sealed RolldBox = new(1, "9PO9fuY7QZoMBtaL5PMjpi6H10M9S1AwI39B8G0vFwU", "ksbfrm7uIhUUg1Fd",
+        "ynCWA9hcEEbY57aJSraE_2EF7dVVVHEZcQKs45UeXnOWMVc3Fg6lLgCp2YO8kBSphzOUGSYDPA1XdwZl6A7UrOU");
+
     internal static SealKey Vector() => SealKey.FromPrivateBytes(B64.Decode(VectorKey));
 
     [Fact]
@@ -23,6 +29,9 @@ public class SealTests
         Assert.Throws<CryptographicException>(() => k.Open(VectorBox with { Ct = VectorBox.Ct[..^2] + "AA" }, VectorContext));
         using var other = SealKey.Generate();
         Assert.Throws<CryptographicException>(() => other.Open(VectorBox, VectorContext));
+        Assert.Equal("{\"DATABASE_URL\":\"postgres://app:hunter2@db/main\"}", Encoding.UTF8.GetString(k.Open(RolldBox, RolldContext)));
+        Assert.Throws<CryptographicException>(() => k.Open(RolldBox, "roll-secrets:prj_fzuo337olof3:sdk-vector:app:api"));
+        Assert.Throws<CryptographicException>(() => other.Open(RolldBox, RolldContext));
         // The public key seal_to sends, as Node's own X25519 derives it from the vector's key.
         Assert.Equal("B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9_AsrhtHHw", k.PublicKey);
         Assert.DoesNotContain(VectorKey, k.ToString());

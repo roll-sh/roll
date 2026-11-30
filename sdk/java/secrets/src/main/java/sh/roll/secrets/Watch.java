@@ -95,7 +95,15 @@ public final class Watch implements AutoCloseable {
                         if (stopped) {
                             return;
                         }
-                        o.onChange.accept(v);
+                        try {
+                            o.onChange.accept(v);
+                        } catch (RuntimeException e) {
+                            // Nothing took the first values: they're delivered again next round.
+                            if (before == null) {
+                                last = null;
+                            }
+                            throw e;
+                        }
                     }
                 }
             } catch (RuntimeException e) {

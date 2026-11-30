@@ -1120,7 +1120,7 @@ impl Secrets {
             if revoked.is_some() {
                 return Ok(());
             }
-            c.execute("UPDATE ca_certs SET revoked_at = ?, revoked_by = ? WHERE ca_id = ? AND serial = ?", params![now, caller.principal, id, serial])?;
+            c.execute("UPDATE ca_certs SET revoked_at = ?, revoked_by = ? WHERE ca_id = ? AND serial = ?", params![now, caller.did(), id, serial])?;
             let names: Vec<String> = serde_json::from_str(&names).unwrap_or_default();
             audit::record(c, self.keys()?, project, caller, "ca.revoke", None, None, &[], &format!("{ca} revoked {serial} ({})", names.join(", ")), now)
         })?;

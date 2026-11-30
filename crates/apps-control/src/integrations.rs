@@ -706,9 +706,22 @@ pub trait Resources: Send + Sync {
         anyhow::bail!("roll search isn't on this node")
     }
     /// Revoke what [`Resources::link`] made (`kept`: what it said to keep, a key's id) when
-    /// the link goes.
+    /// the link goes; or end what logged in with a credential [`Resources::rotate`] replaced
+    /// (its [`Rotated::kept`]).
     async fn unlink(&self, _kind: LinkKind, _ref: &str, _kept: &str) -> anyhow::Result<()> {
         Ok(())
+    }
+    /// A new credential in place of the resource's own one that the link hands out (a Postgres
+    /// project's owner role's password, which [`Resources::link_vars`] reads at each deploy): the
+    /// old one stops working for new logins at once. `None`: this kind has none.
+    async fn rotate(&self, _kind: LinkKind, _ref: &str) -> anyhow::Result<Option<Rotated>> {
+        Ok(None)
+    }
+    /// The credential [`Resources::rotate`] replaced put back (`undo`: its [`Rotated::undo`]), if
+    /// the resource still has the one it made: what [`Resources::unlink`] then takes to end the
+    /// sessions of that one. `None`: it moved on (rotated again), and nothing changed.
+    async fn unrotate(&self, _kind: LinkKind, _ref: &str, _undo: &str) -> anyhow::Result<Option<String>> {
+        Ok(None)
     }
     /// A branch of the linked resource for one environment (`data: "branch"`; Railway's
     /// environments' own databases), named `name` (apps' own, unguessable): its own copy of the
@@ -721,6 +734,41 @@ pub trait Resources: Send + Sync {
     /// Delete what [`Resources::branch`] made, once no environment uses it.
     async fn unbranch(&self, _kind: LinkKind, _ref: &str, _kept: &str) -> anyhow::Result<()> {
         Ok(())
+    }
+    /// What ends a login of a data copy's own on a linked Postgres database
+    /// (`crate::data_copy`), said before the login is made: the copy records it first, so a
+    /// process that stops while making the login still leaves what ends it. Nothing is made here.
+    /// `app_roles`: who the environment's own variables sign in to this database as, for the
+    /// end to let change what the copy made. None: this kind issues no login for a copy, which
+    /// then connects as the link does.
+    async fn copy_login_reserve(&self, _kind: LinkKind, _ref: &str, _app_roles: &[String]) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
+    /// The login [`Resources::copy_login_reserve`] named (`kept`), made: a role for the copy that
+    /// may create in the database, good for `ttl_minutes` and ended with
+    /// [`Resources::end_copy_login`]. Never the database's own login.
+    async fn copy_login(&self, kind: LinkKind, _ref: &str, _kept: &str, _ttl_minutes: u64) -> anyhow::Result<CopyLogin> {
+        anyhow::bail!("{} issues no login for a copy", kind.as_str())
+    }
+    /// The extensions a copy's source uses (each with the schema it's in there), made in the
+    /// target before the restore by who may make them, which the copy's own login may not.
+    /// `kept`: the copy's login. The names are whatever the source's server said. What couldn't
+    /// be made, each with why (none made then). None: this product makes none, and the copy's
+    /// own login tries.
+    async fn copy_extensions(&self, _kind: LinkKind, _ref: &str, _kept: &str, _extensions: &[(String, String)]) -> anyhow::Result<Option<Vec<(String, String)>>> {
+        Ok(None)
+    }
+    /// End what [`Resources::copy_login`] made (`kept`), whether or not it was ever made or is
+    /// still there: what the role made stays, owned by a role of the database's that is no
+    /// superuser.
+    async fn end_copy_login(&self, _kind: LinkKind, _ref: &str, _kept: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    /// The roll Postgres database a connection URL reaches, when it's one of roll's own (its
+    /// endpoint's address, as a link gives it): its id, as a link's `ref` names it. None: a
+    /// database somewhere else.
+    async fn roll_database(&self, _url: &url::Url) -> Option<String> {
+        None
     }
     /// How far `group` is behind on `stream` (messages, every partition): what a worker with
     /// `run.scale` follows.
@@ -764,6 +812,36 @@ pub struct StreamRecord {
 pub struct Minted {
     pub vars: Vec<(String, String)>,
     pub kept: String,
+}
+
+/// A data copy's own login ([`Resources::copy_login`]). Its `Debug` never shows the URL.
+#[derive(Clone)]
+pub struct CopyLogin {
+    /// The database's URL with the copy's role, as rolld reaches it.
+    pub url: String,
+    /// What ends it again.
+    pub kept: String,
+    /// The image whose client tools match the server (the official `postgres` at its major
+    /// version), pinned by digest, when the product knows it.
+    pub image: Option<String>,
+}
+
+impl std::fmt::Debug for CopyLogin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CopyLogin").field("url", &"<redacted>").field("image", &self.image).finish()
+    }
+}
+
+/// roll apps' use of a `roll://` reference as a data copy's source (`SecretSource::use_once`): read
+/// for that one copy as whoever asked, kept by nothing, and given only to the copy's container.
+pub const DATA_COPY_USE: &str = "apps.datacopy";
+
+/// What [`Resources::rotate`] did: `kept` is what [`Resources::unlink`] takes to end what logged
+/// in with the old credential, once nothing runs with it; `undo` puts the old one back (it holds
+/// it: kept in memory only, never stored or printed).
+pub struct Rotated {
+    pub kept: String,
+    pub undo: String,
 }
 
 /// No data products on this node: links can't be made.

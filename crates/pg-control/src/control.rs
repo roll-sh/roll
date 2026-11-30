@@ -188,6 +188,82 @@ impl Control {
         self.branch_in(project_id, &branch.id)
     }
 
+    /// A new password for the branch's role (its URL leaked: `POST …/app-role {"rotate": true}`,
+    /// roll apps' link rotation): the branch, with it; the password it replaced (what puts it
+    /// back, [`Control::swap_app_password`]); and the compute's clock once the role had the new
+    /// one. Sessions already open stay open, as Postgres keeps
+    /// them: [`Control::end_app_sessions`] ends them once nothing should run with the old one. A
+    /// branch with no role yet is a conflict: `ensure_app_role` makes one.
+    pub async fn rotate_app_role(self: &Arc<Self>, project_id: &str, branch_id: &str) -> Result<(Branch, String, i64)> {
+        let id = self.branch_in(project_id, branch_id)?.id;
+        let lock = self.lock(&format!("app-role:{id}"));
+        let _held = lock.lock().await;
+        let branch = self.branch_in(project_id, &id)?;
+        let Some(old) = branch.app_password.clone() else {
+            return Err(ControlError::Conflict(format!("branch {id} has no role of its own to rotate: POST …/app-role makes one")));
+        };
+        let at = self.repassword(&branch, &new_password()).await?;
+        Ok((self.branch_in(project_id, &id)?, old, at))
+    }
+
+    /// The branch's role's password `from` (the one kept now) replaced by `to`: a rotation put
+    /// back (roll apps' redeploy failed). `None` when the kept one isn't `from` (it moved on):
+    /// nothing changes. Otherwise the compute's clock once the role has `to`, as
+    /// [`Control::rotate_app_role`]'s.
+    pub async fn swap_app_password(self: &Arc<Self>, project_id: &str, branch_id: &str, from: &str, to: &str) -> Result<Option<i64>> {
+        let id = self.branch_in(project_id, branch_id)?.id;
+        let lock = self.lock(&format!("app-role:{id}"));
+        let _held = lock.lock().await;
+        let branch = self.branch_in(project_id, &id)?;
+        if branch.app_password.as_deref() != Some(from) {
+            return Ok(None);
+        }
+        self.repassword(&branch, to).await.map(Some)
+    }
+
+    /// Give the branch's role `to`, its `app-role:` lock held: set on the compute first, as roll's
+    /// own SQL (catalog names only, no trigger), and kept only once the role has it, as
+    /// [`Control::ensure_app_role`] does. A crash in between leaves the role with `to` and roll
+    /// with the old one, which the next `ensure_app_role` (each deploy runs it) puts back. The
+    /// compute's clock once the role has `to`, in unix ms: a session that began before then may
+    /// have logged in with the old one.
+    async fn repassword(self: &Arc<Self>, branch: &Branch, to: &str) -> Result<i64> {
+        let ep = self.store.endpoint_for_branch(&branch.id)?.ok_or_else(|| ControlError::NotFound("primary endpoint".into()))?;
+        let quote = |v: &str| format!("'{}'", v.replace('\'', "''"));
+        let sql = format!(
+            "{}DO $roll$ BEGIN EXECUTE format('ALTER ROLE %I PASSWORD %L', {}::text, {}::text); END $roll$;",
+            crate::roles::NO_TRIGGERS,
+            quote(&branch.id),
+            quote(to)
+        );
+        self.query(&ep.id, &sql, SqlAs::Internal).await?;
+        self.store.set_app_password(&branch.id, to)?;
+        // Read after the change committed: a login from then on needs `to`. (The compute runs on
+        // this node: its clock is this one's, which answers if the compute can't.)
+        let at = self.query(&ep.id, "SELECT (extract(epoch FROM pg_catalog.clock_timestamp()) * 1000)::bigint", SqlAs::Internal).await.ok();
+        let at = at.as_ref().and_then(|r| r.last()).and_then(|r| r.rows.first()).and_then(|r| r.first().cloned().flatten()).and_then(|v| v.parse::<i64>().ok());
+        Ok(at.unwrap_or_else(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)))
+    }
+
+    /// End the sessions of the branch's role that began after `after` (if given) and before
+    /// `before` (unix ms, the compute's clock; [`Control::swap_app_password`]): what logged in with
+    /// a password it no longer has. On every running endpoint of the branch (its replicas take
+    /// the password from the primary); one that isn't running has none. How many were ended.
+    pub async fn end_app_sessions(self: &Arc<Self>, project_id: &str, branch_id: &str, after: Option<i64>, before: i64) -> Result<u64> {
+        let branch = self.branch_in(project_id, branch_id)?;
+        let since = after.map(|a| format!(" AND backend_start >= pg_catalog.to_timestamp({a}::float8 / 1000)")).unwrap_or_default();
+        let sql = format!(
+            "SELECT count(pg_catalog.pg_terminate_backend(pid)) FROM pg_catalog.pg_stat_activity WHERE usename = '{}' AND backend_start < pg_catalog.to_timestamp({before}::float8 / 1000){since}",
+            branch.id.replace('\'', "''")
+        );
+        let mut ended = 0;
+        for ep in self.store.endpoints(&branch.project_id)?.into_iter().filter(|e| e.branch_id == branch.id && e.state == EndpointState::Running) {
+            let r = self.query(&ep.id, &sql, SqlAs::Internal).await?;
+            ended += r.last().and_then(|r| r.rows.first()).and_then(|r| r.first().cloned().flatten()).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        }
+        Ok(ended)
+    }
+
     pub(crate) fn project_or_404(&self, id: &str) -> Result<Project> {
         self.store.project(id)?.ok_or_else(|| ControlError::NotFound(format!("project {id}")))
     }
@@ -633,13 +709,17 @@ impl Control {
     /// refuses its writes, whatever the SQL does (`SET`, `COMMIT; …`, procedures). A standby can't
     /// make the role, and its only user is the superuser: read-only SQL runs on the primary.
     pub async fn query(self: &Arc<Self>, endpoint_id: &str, sql: &str, as_: SqlAs) -> Result<Vec<QueryResult>> {
-        self.query_tagged(endpoint_id, sql, as_, "roll-console").await
+        Ok(self.query_tagged(endpoint_id, sql, as_, "roll-console").await?.results)
     }
 
     /// [`Control::query`] whose session shows `app` as its `application_name` (`pg_stat_activity`):
     /// the API names who sent it (`roll tok_…`), so an agent's queries can be told from others'.
     /// `app` is an id roll made (letters, digits, `_`, `-`, spaces).
-    pub async fn query_tagged(self: &Arc<Self>, endpoint_id: &str, sql: &str, as_: SqlAs, app: &str) -> Result<Vec<QueryResult>> {
+    ///
+    /// Its `notices` are what roll did to the database before the SQL ran: an event trigger it
+    /// disabled because its function wasn't a superuser's ([`crate::roles::TAKE_BACK`]). They're
+    /// logged here too, and follow the error of SQL that fails.
+    pub async fn query_tagged(self: &Arc<Self>, endpoint_id: &str, sql: &str, as_: SqlAs, app: &str) -> Result<QueryOutput> {
         let ep = self.endpoint_or_404(endpoint_id)?;
         let project = self.project_or_404(&ep.project_id)?;
         let addr = self.ensure_running(endpoint_id).await?;
@@ -648,10 +728,21 @@ impl Control {
         // awaited to the end.
         let app: String = app.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ' ')).take(63).collect();
         let (sql, password, pg_version) = (sql.to_string(), project.password.clone(), project.pg_version);
-        let out = tokio::spawn(async move { run_sql(addr, &password, pg_version, &sql, as_, &app).await }).await;
+        let out = tokio::spawn(async move {
+            let mut notices = Vec::new();
+            let out = run_sql(addr, &password, pg_version, &sql, as_, &app, &mut notices).await;
+            (notices, out)
+        })
+        .await;
         self.connection_closed(endpoint_id);
-        let out = out.map_err(|e| ControlError::Internal(anyhow::anyhow!("the query task failed: {e}")))?;
-        let messages = out?;
+        let (notices, out) = out.map_err(|e| ControlError::Internal(anyhow::anyhow!("the query task failed: {e}")))?;
+        for notice in &notices {
+            warn!(endpoint = endpoint_id, project = %project.id, "{notice}");
+        }
+        let messages = match out {
+            Err(ControlError::Invalid(e)) if !notices.is_empty() => return Err(ControlError::Invalid(format!("{e}\nBefore it ran: {}", notices.join("\n")))),
+            out => out?,
+        };
 
         let mut results = Vec::new();
         let mut current = QueryResult::default();
@@ -673,7 +764,7 @@ impl Control {
                 _ => {}
             }
         }
-        Ok(results)
+        Ok(QueryOutput { results, notices })
     }
 
     // ── decoy roles ──
@@ -929,38 +1020,88 @@ pub enum SqlAs {
     Internal,
 }
 
-async fn run_sql(addr: SocketAddr, password: &str, pg_version: u32, sql: &str, as_: SqlAs, app: &str) -> Result<Vec<tokio_postgres::SimpleQueryMessage>> {
+/// Drives a session of roll's own and keeps what its take-back said it did: the warnings that
+/// carry [`crate::roles::TOOK_BACK`]. Only for a session that runs nothing but roll's SQL (someone
+/// else's could raise the same).
+async fn told(mut connection: tokio_postgres::Connection<tokio_postgres::Socket, tokio_postgres::tls::NoTlsStream>) -> Vec<String> {
+    let mut said = Vec::new();
+    while let Some(Ok(message)) = std::future::poll_fn(|cx| connection.poll_message(cx)).await {
+        if let tokio_postgres::AsyncMessage::Notice(notice) = message
+            && notice.code().code() == crate::roles::TOOK_BACK
+        {
+            said.push(notice.message().to_string());
+        }
+    }
+    said
+}
+
+/// Ends a session. What its take-back said goes to `notices`: `None` for a session whose
+/// take-back failed (nothing it said was kept; the next one does it again) or whose SQL wasn't
+/// roll's.
+async fn close(client: tokio_postgres::Client, connection: JoinHandle<Vec<String>>, notices: Option<&mut Vec<String>>) {
+    drop(client);
+    let said = connection.await.unwrap_or_default();
+    if let Some(notices) = notices {
+        notices.extend(said);
+    }
+}
+
+async fn run_sql(
+    addr: SocketAddr,
+    password: &str,
+    pg_version: u32,
+    sql: &str,
+    as_: SqlAs,
+    app: &str,
+    notices: &mut Vec<String>,
+) -> Result<Vec<tokio_postgres::SimpleQueryMessage>> {
     let conn = |user: &str, password: &str| {
         format!("host={} port={} user={user} password={password} dbname=main connect_timeout=10 application_name='{app}'", addr.ip(), addr.port())
     };
-    // Everything roll itself runs as the superuser resolves only the catalog's names and fires no
-    // event trigger. The operator's SQL is theirs: it keeps the database's path and triggers, as
-    // their own connection would.
-    let pinned = if as_ == SqlAs::Owner { String::new() } else { format!(" options='{}'", crate::roles::catalog_only(pg_version)) };
+    let catalog_only = crate::roles::catalog_only(pg_version);
     let connect = |info: String| async move {
         let (client, connection) = tokio_postgres::connect(&info, tokio_postgres::NoTls).await.map_err(|e| ControlError::Internal(e.into()))?;
-        Ok::<_, ControlError>((client, tokio::spawn(connection)))
+        Ok::<_, ControlError>((client, tokio::spawn(told(connection))))
     };
+    // Everything roll itself runs as the superuser resolves only the catalog's names and fires no
+    // event trigger, and starts by taking back every event trigger's function that isn't a
+    // superuser's (an app role that an older roll handed one could have rewritten it), with its
+    // trigger disabled: before 17 a connection can't turn event triggers off, and roll's DDL here
+    // (a query role's `DROP OWNED`, the app role's objects) runs as a replica's, where one a
+    // superuser set `ENABLE ALWAYS` or `ENABLE REPLICA` still fires.
+    //
+    // The operator's SQL is theirs: it keeps the database's path and triggers, as their own
+    // connection would. So the take-back runs before it on a session of roll's own, or their DDL
+    // (for a `login` trigger, their session) would run the app role's function as the superuser.
+    // That session writes whatever the database's owner set (`default_transaction_read_only`),
+    // and if it fails their SQL doesn't run.
+    if as_ == SqlAs::Owner {
+        let (roll, roll_conn) = connect(conn("roll", password) + &format!(" options='{catalog_only} -c default_transaction_read_only=off'")).await?;
+        let took = roll.batch_execute(crate::roles::TAKE_BACK).await;
+        close(roll, roll_conn, took.is_ok().then_some(&mut *notices)).await;
+        took.map_err(|e| {
+            ControlError::Invalid(format!(
+                "before SQL runs as the superuser, roll takes event triggers' functions back from roles that aren't superusers, which failed: {}",
+                pg_error_text(&e)
+            ))
+        })?;
+    }
+    let pinned = if as_ == SqlAs::Owner { String::new() } else { format!(" options='{catalog_only}'") };
     let (admin, admin_conn) = connect(conn("roll", password) + &pinned).await?;
-    // Before 17 a connection can't turn event triggers off: roll's DDL here (a query role's
-    // `DROP OWNED`, a decoy's) runs as a replica's, where no trigger fires but one a superuser
-    // set `ENABLE ALWAYS`.
     if as_ != SqlAs::Owner
-        && let Err(e) = admin.batch_execute(crate::roles::NO_TRIGGERS).await
+        && let Err(e) = admin.batch_execute(crate::roles::TAKE_BACK).await
     {
-        drop(admin);
-        let _ = admin_conn.await;
+        close(admin, admin_conn, None).await;
         return Err(ControlError::Internal(anyhow::anyhow!("pinning roll's session: {}", pg_error_text(&e))));
     }
     if matches!(as_, SqlAs::Owner | SqlAs::Internal) {
         let messages = admin.simple_query(sql).await;
-        drop(admin);
-        let _ = admin_conn.await;
+        // The operator's session is theirs: nothing it says is roll's.
+        close(admin, admin_conn, (as_ == SqlAs::Internal).then_some(&mut *notices)).await;
         return messages.map_err(|e| ControlError::Invalid(pg_error_text(&e)));
     }
     if admin.query_one("SELECT pg_is_in_recovery()", &[]).await.map(|r| r.get::<_, bool>(0)).unwrap_or(true) {
-        drop(admin);
-        let _ = admin_conn.await;
+        close(admin, admin_conn, Some(notices)).await;
         return Err(ControlError::Invalid(match as_ {
             SqlAs::ReadOnly => "read-only SQL runs on a branch's primary endpoint, not a read replica".into(),
             _ => "SQL that may write runs on a branch's primary endpoint; on a read replica, send it read_only".into(),
@@ -1006,8 +1147,7 @@ async fn run_sql(addr: SocketAddr, password: &str, pg_version: u32, sql: &str, a
             };
             if let Err(e) = made.await {
                 let _ = admin.batch_execute(&format!("DROP ROLE IF EXISTS {role}")).await;
-                drop(admin);
-                let _ = admin_conn.await;
+                close(admin, admin_conn, Some(notices)).await;
                 return Err(ControlError::Internal(anyhow::anyhow!("making the writer role: {}", pg_error_text(&e))));
             }
             role
@@ -1028,8 +1168,7 @@ async fn run_sql(addr: SocketAddr, password: &str, pg_version: u32, sql: &str, a
     if let Err(e) = admin.batch_execute(&format!("{keep}DROP OWNED BY {role}; DROP ROLE {role}")).await {
         tracing::warn!(role, error = %pg_error_text(&e), "dropping a query role");
     }
-    drop(admin);
-    let _ = admin_conn.await;
+    close(admin, admin_conn, Some(notices)).await;
     messages
 }
 
@@ -1062,6 +1201,14 @@ pub struct QueryResult {
     pub columns: Vec<String>,
     pub rows: Vec<Vec<Option<String>>>,
     pub affected: u64,
+}
+
+/// What SQL on an endpoint answered ([`Control::query_tagged`]): each statement's result, and
+/// what roll did to the database before it ran.
+#[derive(Default)]
+pub struct QueryOutput {
+    pub results: Vec<QueryResult>,
+    pub notices: Vec<String>,
 }
 
 /// The proxy's view of the control plane. Wrapping the `Arc` lets `wake` start computes that
