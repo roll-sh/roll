@@ -109,6 +109,8 @@ impl Engine {
             let shard = self.storage.open(&idx.uuid, i, table.schema.clone())?;
             shards.push(Arc::new(ShardEngine {
                 id: i,
+                instance: rand::random(),
+                opened_seq: shard.max_seq_no(),
                 shard,
                 counters: ShardCounters::default(),
                 slow: Default::default(),

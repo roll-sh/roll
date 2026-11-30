@@ -94,7 +94,20 @@ pub fn normalize(v: &Value, previous: Option<&Value>) -> EsResult<Map> {
         }
     }
     out.insert("params".into(), Value::Obj(params));
-    out.insert("headers".into(), r.get("headers").cloned().unwrap_or_else(Value::object));
+    let headers = r.get("headers").cloned().unwrap_or_else(Value::object);
+    // The host is the template's: a `Host` header would name another site on the same address,
+    // where the template's secrets would go.
+    if headers.as_object().is_some_and(|h| h.keys().any(|k| k.trim().eq_ignore_ascii_case("host"))) {
+        return Err(parse_err("could not parse http request template. the [Host] header can't be set: [host] names the host"));
+    }
+    if let Some(bad) = headers.as_object().and_then(|h| h.keys().find(|k| reqwest::header::HeaderName::from_bytes(k.as_bytes()).is_err())) {
+        return Err(parse_err(format!("could not parse http request template. [{bad}] isn't a valid HTTP header name")));
+    }
+    // A literal value with a line break can never be sent (a template renders at send time).
+    if let Some((name, _)) = headers.as_object().and_then(|h| h.iter().find(|(_, v)| v.as_str().is_some_and(|t| t.contains(['\r', '\n', '\0'])))) {
+        return Err(parse_err(format!("could not parse http request template. the value of header [{name}] isn't a valid HTTP header value")));
+    }
+    out.insert("headers".into(), headers);
     if let Some(a) = r.get("auth") {
         let user = a.pointer(&["basic", "username"]).map(Value::to_es_string);
         let pass = a.pointer(&["basic", "password"]).map(Value::to_es_string);
@@ -140,12 +153,26 @@ pub fn normalize(v: &Value, previous: Option<&Value>) -> EsResult<Map> {
     Ok(out)
 }
 
-/// Whether stored template `p` goes where `out` does: the same scheme, port and host, the host
-/// compared as a URL would have it (lower case, punycode, no trailing dot), so the same place
-/// spelled another way (`url` or `host`) is the same.
+/// Whether stored template `p` goes where `out` does: the same scheme, port and host (the host
+/// compared as a URL would have it: lower case, punycode, no trailing dot, so the same place
+/// spelled another way, `url` or `host`, is the same), the same method, the same path and params
+/// (each given back redacted or unchanged), and exactly the stored header names. A kept secret never follows the request to
+/// another endpoint of the same host.
 fn same_place(p: &Value, out: &Map) -> bool {
     let host = |h: Option<&Value>| h.map(|h| canonical_host(&h.to_es_string()));
-    p.get("scheme") == out.get("scheme") && p.get("port") == out.get("port") && host(p.get("host")) == host(out.get("host"))
+    let kept = |given: Option<&Value>, stored: Option<&Value>| given.is_some_and(|g| g.as_str() == Some(REDACTED)) || given == stored;
+    let params = |v: Option<&Value>| v.and_then(Value::as_object).cloned().unwrap_or_default();
+    let (given_params, stored_params) = (params(out.get("params")), params(p.get("params")));
+    let params_kept = given_params.len() == stored_params.len() && given_params.iter().all(|(k, v)| stored_params.contains_key(k) && kept(Some(v), stored_params.get(k)));
+    let names = |v: Option<&Value>| v.and_then(Value::as_object).map(|m| m.keys().cloned().collect::<std::collections::BTreeSet<_>>()).unwrap_or_default();
+    let headers_kept = names(out.get("headers")) == names(p.get("headers"));
+    p.get("scheme") == out.get("scheme")
+        && p.get("port") == out.get("port")
+        && host(p.get("host")) == host(out.get("host"))
+        && p.get("method") == out.get("method")
+        && kept(out.get("path"), p.get("path"))
+        && params_kept
+        && headers_kept
 }
 
 /// A host as a URL has it: lower case, international names in punycode, no trailing dot.
@@ -558,11 +585,17 @@ fn connect_error(e: &reqwest::Error, host: &str, port: i64) -> EsError {
 
 /// Sends a request.
 pub async fn send(cluster: &Cluster, req: &Request) -> EsResult<Response> {
-    let egress = crate::egress::Egress::of_cluster(cluster, ALLOW_PRIVATE);
+    send_with(cluster, req, ALLOW_PRIVATE, "watches").await
+}
+
+/// Sends a request of a feature whose node setting `allow_private` lifts the address check
+/// (`who` names the feature in the refusal): watches, notification channels.
+pub async fn send_with(cluster: &Cluster, req: &Request, allow_private: &str, who: &str) -> EsResult<Response> {
+    let egress = crate::egress::Egress::of_cluster(cluster, allow_private);
     let url = req.url();
     let parsed = reqwest::Url::parse(&url).map_err(|_| EsError::illegal_argument(format!("Malformed URL [{}]", req.shown_url())))?;
     match egress.check_url_now(&parsed).await {
-        Err(crate::egress::Refused::Private(_)) => return Err(EsError::illegal_argument(format!("host [{}] is a private address, which watches may not connect to unless [{ALLOW_PRIVATE}] is set", req.host))),
+        Err(crate::egress::Refused::Private(_)) => return Err(EsError::illegal_argument(format!("host [{}] is a private address, which {who} may not connect to unless [{allow_private}] is set", req.host))),
         Err(e) => return Err(EsError::illegal_argument(format!("host [{}]: {e}", req.host))),
         Ok(()) => {}
     }
@@ -623,10 +656,18 @@ mod tests {
         assert_eq!(normalize(&obj! { "url" => "https://" }, None).unwrap_err().reason(), "Malformed URL [https://]");
         let again = |url: &str| obj! { "url" => url, "auth" => obj! { "basic" => obj! { "username" => "u", "password" => REDACTED } } };
         assert_eq!(normalize(&again("http://h.example/q"), None).unwrap_err().reason(), "found redacted password in field [password]");
-        let kept = normalize(&again("http://h.example/q"), Some(&Value::Obj(t.clone()))).unwrap();
+        let kept = normalize(&again("http://h.example/p?a=b"), Some(&Value::Obj(t.clone()))).unwrap();
         assert_eq!(kept.get("auth").and_then(|a| a.pointer(&["basic", "password"])), Some(&Value::from("s")));
-        // A redacted password doesn't follow the request to another host, port or scheme.
-        for moved in ["http://attacker.example/q", "http://h.example:8080/q", "https://h.example/q"] {
+        // A redacted password doesn't follow the request to another host, port or scheme, nor
+        // to another path, params or method on the same host.
+        // Nor with a header added beside it, and a template never sets `Host`.
+        let mut added = again("http://h.example/p?a=b");
+        if let Value::Obj(m) = &mut added {
+            m.insert("headers".into(), obj! { "X-HTTP-Method-Override" => "DELETE" });
+        }
+        assert_eq!(normalize(&added, Some(&Value::Obj(t.clone()))).unwrap_err().reason(), "found redacted password in field [password]");
+        assert!(normalize(&obj! { "url" => "http://h.example/p", "headers" => obj! { "host" => "attacker.example" } }, None).unwrap_err().reason().contains("[Host]"));
+        for moved in ["http://attacker.example/p?a=b", "http://h.example:8080/p?a=b", "https://h.example/p?a=b", "http://h.example/q", "http://h.example/p?a=c"] {
             assert_eq!(normalize(&again(moved), Some(&Value::Obj(t.clone()))).unwrap_err().reason(), "found redacted password in field [password]", "{moved}");
         }
         // A templated host renders wherever the payload says, even unchanged.
