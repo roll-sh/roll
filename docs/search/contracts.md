@@ -18,6 +18,12 @@ heartbeat publishes its pin), `--search-domain`, `--search-idle-unload` (300 s),
 `--search-client-ip-header` with `--search-trusted-proxies` (a trusted proxy's client address, for
 IP allowlists),
 `--search-history` (point-in-time window, 86400 s), `--search-gc-interval` (3600 s),
+`--search-follow-poll-ms` (1000), `--search-follow-idle-poll` (30 s) and
+`--search-follow-max-indices` (64) for cross-cluster replication's follower indices (how often
+one looks at its leader while it finds something, the most it waits when it doesn't, and how
+many a cluster may have; set them the same on every node of a fleet: they are read by a
+cluster's owner, so a cluster would otherwise change pace and cap when it moves, and follower
+indices above a lower cap keep following),
 `--search-test-features`, `--no-search`;
 `rolld --search-only` runs only search and its API (over TLS with the REST certificate when the
 REST listener serves TLS; the record then sets `Beat.api_tls`). On SIGTERM its whole stop takes at
@@ -1065,8 +1071,15 @@ pub struct Version { pub epoch: u64, pub generation: u64, pub token: u64 }   // 
 pub struct Fenced { cluster, epoch, owner_epoch }  pub struct WalFull { unshipped_bytes, limit }  // typed errors: anyhow downcast_ref
 pub struct ShardManifest { generation, epoch /* set by store */, written_ms /* set by store */, segments: Vec<SegmentRef { id, bytes, max_doc, del_count, live: Option<LiveGen> }>,
                            max_seq_no, local_checkpoint /* -1 = none */, primary_term, mapping_version,
-                           user_data: BTreeMap<String,String>, wal: Vec<WalSource> /* maintained by the store */, base: Option<BranchBase>, wal_head }
-pub struct ClusterState { generation, epoch, written_ms /* set by store */, json: Bytes /* opaque JSON from search-es */ }
+                           user_data: BTreeMap<String,String>, wal: Vec<WalSource> /* maintained by the store */, base: Option<BranchBase>, wal_head,
+                           history: Option<String> /* the cluster's history id, set by the store */,
+                           follow: Option<Follow> /* a follower index's shard: cross-cluster-replication.md */ }
+pub struct ClusterState { generation, epoch, written_ms /* set by store */, history: Option<String>, json: Bytes /* opaque JSON from search-es */ }
+// A follower shard (cross-cluster replication, same object store): its state is leader commit point `base` plus the replay of
+// that commit point's WAL ranges (the manifest's `wal`, the leader's own) up to `cursor`. The collector honours those ranges
+// only while `held_at` (the last progress) is younger than FOLLOW_HOLD_MS (an hour).
+pub struct Follow { leader: String, shard: ShardId /* the leader's */, history: Option<String>, base: Version, cursor: Vec<Option<u64>>,
+                    held_at: u64, state: FollowState /* Following | Stopping (ranges closed at the cursor) | Stopped */ }
 
 pub struct Store;   // one per node, Clone
 impl Store {
@@ -1094,6 +1107,18 @@ impl Store {
     pub async fn recover_shards(&self, cluster: &str) -> Result<Vec<ShardRecovery>>;   // wake: every shard, one LIST + concurrent GETs
     pub async fn read_latest_manifests(&self, cluster: &str) -> Result<Vec<(ShardId, ShardManifest)>>;
     pub async fn replay(&self, rec: &mut ShardRecovery, f: &mut (dyn FnMut(&WalRecord) -> Result<()> + Send)) -> Result<ReplayStats>;
+    // following another cluster's shards in the same store (follow.rs; cross-cluster-replication.md section 2)
+    pub fn history(&self, cluster: &str) -> Option<String>;  pub fn roll_history(&self, cluster: &str) -> String;   // the cluster's history id
+    pub async fn branch_with(&self, parent: &str, child: &str, at_ms: Option<u64>, new_history: bool) -> Result<()>;  // a restore is another history
+    pub async fn write_adoption(&self, cluster: &str) -> Result<bool>;   // leader: what this tenure read after its claim (never a new listing)
+    pub async fn look_at_leader(&self, leader: &str, index_uuid: &str) -> Result<LeaderView>;   // follower: markers, adoption record, versions
+    pub async fn leader_state(&self, view: &LeaderView, v: Version) -> Result<Option<ClusterState>>;
+    pub async fn leader_manifest(&self, view: &LeaderView, shard: u32, v: Version) -> Result<Option<ShardManifest>>;
+    pub async fn read_follow_tail(&self, view: Option<&LeaderView>, leader_shard: &ShardId, wal: &[WalSource], after_seq_no: i64,
+                                  progress: &TailProgress, floor: Option<&TailProgress>, budget: usize) -> Result<FollowBatch>;   // object storage only, a prefix cursor
+    pub async fn confirm_leader(&self, view: &LeaderView) -> Result<bool>;   // the look stands: its marker is still the newest (lists after the reads)
+    pub async fn drain_ranges(&self, wal: &[WalSource], progress: &TailProgress, finish: bool) -> Result<Vec<WalSource>>;   // a lost leader's range, closed for good
+    pub async fn write_follow_manifest(&self, cluster: &str, shard: &ShardId, m: &ShardManifest) -> Result<ShardManifest>;   // fenced; wal and follow as given
     pub async fn attach_shard(&self, rec: ShardRecovery) -> Result<(WalShard, ShardManifest)>;
     pub async fn write_manifest(&self, cluster: &str, shard: &ShardId, m: &ShardManifest) -> Result<ShardManifest>; // flush; trims WAL
     pub async fn detach_shard(&self, wal: WalShard) -> Result<()>;            // unload (flush first)
@@ -1132,7 +1157,10 @@ impl Wal {
     pub fn pinning_shards(&self) -> Vec<PinningShard>;   // shards with uncommitted ops, oldest pinned WAL file first: flush candidates
 }
 pub struct WalRecord<'a> { pub at_ms: u64, pub seq_no: i64, pub epoch: u64 /* ownership epoch it was appended under, 0: none */,
+                          pub mapping_version: u64 /* the index mapping version the operation needs, 0: not recorded */,
                           pub cluster: &'a str, pub index_uuid: &'a str, pub shard: u32, pub payload: &'a [u8] }
+// The mapping version is read by every node since cross-cluster replication's slice 1a and written only with
+// WalConfig.mapping_versions (off: a node from before the field can't read such a record, so the writer follows the reader by a release).
 // Wal::shard(cluster, shard) = shard_at(cluster, shard, 0); Wal::shard_at(.., epoch): every record of the handle carries the epoch.
 // attach_shard registers with the store's epoch of the cluster and opens a WalSource { epoch: Some(e) } (e > 0): replay of that
 // range skips records of any other epoch (a deposed owner's), whatever their time or file.
@@ -1197,6 +1225,7 @@ Object keys (never reused; a rewritten object gets a new key):
 | `search/c/<cluster>/state/<epoch:020>-<gen:020>-<token:016x>.json.zst` | cluster metadata: indices, mappings, settings, aliases, templates, pipelines |
 | `search/c/<cluster>/i/<index uuid>/<shard>/<epoch:020>-<gen:020>-<token:016x>.json` | a shard manifest (commit point); latest = highest (epoch, gen); the random token keeps keys unique when a cluster name is reused; 20 digits hold any u64 epoch |
 | `search/c/<cluster>/i/<index uuid>/<shard>/<epoch:020>-<gen:020>-<token:016x>.deleted.json` | a deleted shard's tombstone (kept while the point-in-time window needs the shard's history) |
+| `search/c/<cluster>/adopted/<epoch:020>.json`                | a followed cluster's tenure saying what it adopted: the state and commit point versions it read after its claim (written once per tenure, create-only; a follower trusts an older tenure's object only when the current tenure's record names it) |
 | `search/gc/pending.json`                                     | garbage collector state (first sighting of unreferenced objects) |
 | `search/gc/marks.bin`                                        | garbage collector's memory of what each manifest key references (a restarted collector reads only new manifests) |
 

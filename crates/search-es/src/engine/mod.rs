@@ -54,6 +54,12 @@ pub trait ShardStorage: Send + Sync {
     fn snapshots(&self) -> Option<Arc<dyn SnapshotStorage>> {
         None
     }
+
+    /// What follows other clusters' indices in the same object storage (`None`: shards in
+    /// memory can neither follow nor be followed; see [`crate::xpack::ccr::FollowStorage`]).
+    fn follower(&self) -> Option<Arc<dyn crate::xpack::ccr::FollowStorage>> {
+        None
+    }
 }
 
 /// Durable snapshot contents: search-server keeps each snapshotted shard as a pinned commit
@@ -133,6 +139,12 @@ impl LoggedOp<'_> {
         }
     }
 }
+
+/// Marks ([`EsError::hidden`]) the refusal of a replayed operation whose fields the index's
+/// mapping lacks ([`Engine::replay`]): the mapping is older than the operation. A recovery
+/// counts that as a lost mapping; a follower index holds the operation until its leader's
+/// mapping arrives.
+pub const MAPPING_BEHIND: &str = "roll.mapping_behind";
 
 /// A shard's operation log (search-server's WAL). Writes call [`ShardLog::check`] before
 /// applying an operation and [`ShardLog::append`] once the shard applied it; an error from
@@ -309,6 +321,9 @@ pub struct ShardEngine {
     pub request_cache: request_cache::ShardCache,
     /// Where applied operations are logged (search-server's WAL; `None` in memory).
     pub log: Option<Arc<dyn ShardLog>>,
+    /// Its index is a follower index (`crate::xpack::ccr`): read-only to clients. Kept current
+    /// by [`Engine::index`], which every request takes its engine from with the state it runs on.
+    follower: std::sync::atomic::AtomicBool,
     /// This shard instance (a random id; a reload or takeover opens a new one) and the highest
     /// sequence number it opened with, from durable state (before anything is replayed or
     /// written). An alerting monitor's position from an earlier instance is trusted only up to it.
@@ -483,6 +498,20 @@ impl ShardEngine {
         sub(&c.translog_ops, mark.0);
         sub(&c.translog_bytes, mark.1);
         c.translog_modified_ms.store(self.now(), Ordering::Relaxed);
+    }
+
+    /// The shard's write entry: every client operation (an index, a delete, a copy that keeps
+    /// its seq_no) asks here before it is applied, whatever API it came through. A follower
+    /// index takes only its leader's operations, which don't pass here ([`Engine::replay`]);
+    /// then the operation log says whether there is room ([`ShardLog::check`]).
+    pub fn check_write(&self) -> EsResult<()> {
+        if self.follower.load(Ordering::Relaxed) {
+            return Err(crate::xpack::ccr::read_only());
+        }
+        if let Some(log) = &self.log {
+            log.check()?;
+        }
+        Ok(())
     }
 
     /// Called after every write.
@@ -1008,6 +1037,11 @@ impl Engine {
         self.storage.snapshots()
     }
 
+    /// The storage's cross-cluster replication, if it has any.
+    pub fn follow_storage(&self) -> Option<Arc<dyn crate::xpack::ccr::FollowStorage>> {
+        self.storage.follower()
+    }
+
     /// The engine of an existing (loaded) index, without creating one.
     pub fn loaded(&self, uuid: &str) -> Option<Arc<IndexEngine>> {
         self.indices.read().get(uuid).cloned()
@@ -1044,6 +1078,7 @@ impl Engine {
                             last_search: AtomicI64::new(epoch_ms()),
                             request_cache: request_cache::ShardCache::new(cluster.request_cache.clone()),
                             log: self.storage.log(&idx.uuid, i),
+                            follower: std::sync::atomic::AtomicBool::new(crate::xpack::ccr::is_follower(st, idx)),
                             instance: rand::random(),
                             opened_seq: shard.max_seq_no(),
                             shard,
@@ -1056,6 +1091,14 @@ impl Engine {
                 }
             }
         };
+        // Whether the index is a follower as the request's state has it (a pause keeps it one;
+        // only unfollow ends it).
+        let follower = crate::xpack::ccr::is_follower(st, idx);
+        if ie.shards.first().is_some_and(|s| s.follower.load(Ordering::Relaxed) != follower) {
+            for s in &ie.shards {
+                s.follower.store(follower, Ordering::Relaxed);
+            }
+        }
         self.sync_table(cluster, st, idx, &ie)?;
         Ok(ie)
     }
