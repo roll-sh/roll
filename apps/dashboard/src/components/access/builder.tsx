@@ -19,6 +19,7 @@ import {
   type Preset,
   type Rule,
 } from "@/lib/access-api";
+import { gatewayApi } from "@/lib/mcp-gateway-api";
 import { loadInventory, resourcesByProduct } from "@/lib/workspace-resources";
 import { useWorkspace } from "@/lib/workspace-store";
 import { input } from "../ui";
@@ -55,8 +56,16 @@ export function Builder({
       .then((inv) => setCanvas(resourcesByProduct(inv)))
       .catch(() => {});
   }, []);
+  // The MCP servers roll fronts aren't on a canvas: the gateway lists the ones the caller reaches.
+  const [upstreams, setUpstreams] = useState<{ id: string; name: string }[]>([]);
+  useEffect(() => {
+    gatewayApi
+      .upstreams()
+      .then((l) => setUpstreams(l.map((u) => ({ id: u.id, name: u.name }))))
+      .catch(() => {});
+  }, []);
   // Secrets' resources are the workspace's projects themselves (no canvas kind of their own).
-  const inventory = { ...canvas, secrets: ws.projects.map((p) => ({ id: p.id, name: p.name })) };
+  const inventory = { ...canvas, mcp: upstreams, secrets: ws.projects.map((p) => ({ id: p.id, name: p.name })) };
 
   const apply = (p: Preset) => {
     setPreset(p.id);
@@ -351,11 +360,17 @@ const PARTS: Record<string, { one: string; note: string; load: (id: string) => P
     note: "a token with only these uses them (encrypt, decrypt, sign, verify), never the project's secrets or other keys.",
     load: (id) => accessApi.encryptionKeys(id).then((l) => l.map((k) => k.name)),
   },
+  // What the operator pinned for the server, by the tool's own name there.
+  mcp: {
+    one: "tool",
+    note: "a token with only these calls them, never the server's other tools or ones it's given later.",
+    load: (id) => gatewayApi.upstreams().then((l) => (l.find((u) => u.id === id)?.tools ?? []).map((t) => t.name)),
+  },
 };
 
 /**
- * Some named parts of a resource, ticked by name (`cl_1/logs-a`, `prj_1/payments`): loaded when
- * opened. A pattern (`cl_1/logs-*`) is typed in "Add by id".
+ * Some named parts of a resource, ticked by name (`cl_1/logs-a`, `prj_1/payments`,
+ * `mcpu_1/search`): loaded when opened. A pattern (`cl_1/logs-*`) is typed in "Add by id".
  */
 function Parts({ product, of, chosen, toggle }: { product: string; of: { id: string; name: string }; chosen: string[]; toggle: (id: string) => void }) {
   const [names, setNames] = useState<string[] | null>(null);

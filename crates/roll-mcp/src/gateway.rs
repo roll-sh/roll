@@ -231,6 +231,15 @@ fn by(ext: &Extensions) -> String {
     }
 }
 
+/// Whether a grant might call one pinned tool of an upstream: some rule of its reaches that tool
+/// (the upstream as a whole, or its name: `{"id": "mcpu_…", "index": "search,get_*"}`) at the
+/// action it was pinned with, allowed or asked, or it asks for anything else. What `/v1/mcp`
+/// lists and what the upstreams' list answers; the gate decides each call the same way.
+pub fn reaches_tool(grant: &roll_auth::Grant, upstream: &str, tool: &str, action: Action) -> bool {
+    let tool = roll_auth::scope::Resource { index: Some(tool.to_string()), ..roll_auth::scope::Resource::new("mcp", upstream) };
+    grant.ask_otherwise || grant.allows(&tool, action) != roll_auth::scope::Outcome::Deny
+}
+
 /// The routes, for rolld's API router (behind its gate): `/v1/mcp` calls them through it.
 pub fn routes(gateway: Arc<Gateway>) -> Router {
     Router::new()
@@ -248,9 +257,11 @@ type G = State<Arc<Gateway>>;
 /// isn't an admin sees the ones that take their own sign-in. For whoever the request acts for,
 /// each of those carries `connection`: theirs, or `null`. Each carries `tools`: what was pinned
 /// for it, by name and action alone (a definition is text from outside roll, read by whoever
-/// reviews it: `GET /v1/mcp/upstreams/{id}`).
+/// reviews it: `GET /v1/mcp/upstreams/{id}`). A token is answered only the tools it reaches
+/// ([`reaches_tool`]): the gate keeps the upstreams its rules read, whole or in some tools.
 async fn list(State(g): G, ext: Extensions) -> Result<Json<Value>, Error> {
     let (a, operator) = (g.access.clone(), g.operator(&ext));
+    let grant = roll_auth::Grant::on(&ext).cloned();
     let who = connect::person(&ext).map(|p| p.user.clone());
     let rows = blocking(move || {
         let mine = match &who {
@@ -264,7 +275,8 @@ async fn list(State(g): G, ext: Extensions) -> Result<Json<Value>, Error> {
                 v["connection"] = mine.iter().find(|c| c.upstream == up.id).map_or(Value::Null, connect::own_view);
             }
             let pins = a.pinned(&up.id)?;
-            v["tools"] = pins.iter().map(|p| json!({ "name": p.name, "listed_as": format!("{}{}{}", up.name, upstreams::SEPARATOR, p.name), "action": p.action })).collect();
+            let reached = pins.iter().filter(|p| grant.as_ref().is_none_or(|g| reaches_tool(g, &up.id, &p.name, p.action)));
+            v["tools"] = reached.map(|p| json!({ "name": p.name, "listed_as": format!("{}{}{}", up.name, upstreams::SEPARATOR, p.name), "action": p.action })).collect();
             out.push(v);
         }
         Ok(out)
