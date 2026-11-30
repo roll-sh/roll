@@ -98,6 +98,9 @@ pub struct SearchConfig {
     pub domain: Option<String>,
     /// Default idle time before a cluster unloads (a cluster's own `idle_timeout_s` wins).
     pub idle_unload: Duration,
+    /// How follower indices are driven (cross-cluster replication: how often they look at
+    /// their leaders, how often they write their cursor).
+    pub follow: search_server::persist::FollowConfig,
     /// Local disk cache budget for segments.
     pub cache_bytes: u64,
     /// Acknowledge writes once the WAL is in object storage (ephemeral disks; always on in a
@@ -192,6 +195,7 @@ impl SearchConfig {
             public_url: None,
             domain: None,
             idle_unload: Duration::from_secs(300),
+            follow: search_server::persist::FollowConfig::default(),
             cache_bytes: 10 << 30,
             sync_objects: false,
             history_retention: Duration::from_secs(86_400),
@@ -1055,6 +1059,7 @@ impl Control {
         let hooks = Arc::new(ControlHooks { meter: MeterHooks(meter.clone()), wakes: wakes.clone(), control: OnceLock::new() });
         let secret_refs = Arc::new(crate::secret_refs::CatalogRefs { store: store.clone(), secrets: OnceLock::new() });
         let links = Arc::new(crate::remotes::ControlLinks::new(cfg.domain.clone()));
+        let grants = Arc::new(crate::follows::ControlGrants::default());
         let node = Node::with_hooks(
             Arc::new(SqlCatalog { store: store.clone(), wakes: wakes.clone() }),
             Arc::new(GuardedStores { inner: ObjectStores::new(data.clone()), store: store.clone(), wakes: wakes.clone() }),
@@ -1071,6 +1076,8 @@ impl Control {
                 max_analysis_bytes: cfg.max_analysis_bytes,
                 default_repository: cfg.default_repository.clone(),
                 links: Some(links.clone()),
+                follow_grants: Some(grants.clone()),
+                follow: cfg.follow,
                 sites: Some(Arc::new(crate::sites::CatalogSites { store: store.clone() })),
                 audit: cfg.audit.clone(),
                 embedder: cfg.embed.clone().map(search_server::embed::EmbedPool::new),
@@ -1108,6 +1115,7 @@ impl Control {
         // Nothing can load before the node is handed out, so the hook always finds the control.
         let _ = hooks.control.set(Arc::downgrade(&control));
         links.set(Arc::downgrade(&control));
+        grants.set(Arc::downgrade(&control));
         let _ = control.me.set(Arc::downgrade(&control));
         control.start_metering();
         control.start_gc();

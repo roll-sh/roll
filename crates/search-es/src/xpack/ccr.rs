@@ -294,6 +294,12 @@ pub trait FollowGrants: Send + Sync {
     async fn revoke(&self, leader: &str, grants: &[Grant]) -> EsResult<()>;
 }
 
+impl std::fmt::Debug for dyn FollowGrants {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FollowGrants")
+    }
+}
+
 /// Whether cross-cluster key `key_id` replicates index `index` in state `st` at `now_ms`: it
 /// exists, isn't invalidated or expired, and its `replication` access names the index. (A key
 /// with `replication` can't carry document or field level security: Elasticsearch refuses to

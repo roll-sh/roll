@@ -297,6 +297,11 @@ impl ClusterData {
             FollowCheck::Granted { leader } => leader,
             FollowCheck::Gone => return Ok(Pass::LeaderGone("index_not_found_exception: the leader cluster was deleted".into())),
             FollowCheck::Denied(why) => return Ok(Pass::Denied(format!("security_exception: {why}"))),
+            FollowCheck::Unknown(why) => {
+                // Not cached: asked again by the next look, which reads nothing until it is told.
+                *fi.check.lock() = None;
+                anyhow::bail!("whether the leader may still be followed can't be told now: {why}");
+            }
         };
         let store = &self.store;
         let view = store.look_at_leader(&leader, &rec.leader_index_uuid).await?;

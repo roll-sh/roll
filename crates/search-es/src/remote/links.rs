@@ -170,6 +170,9 @@ pub enum FollowCheck {
     /// Not (or no longer) allowed, and why: the link is gone or points elsewhere, the grant
     /// was revoked or expired.
     Denied(String),
+    /// It couldn't be told (the catalog can't be reached): the follower reads nothing now and
+    /// asks again.
+    Unknown(String),
 }
 
 impl std::fmt::Debug for dyn Links {
