@@ -208,6 +208,13 @@ impl Daemon {
     async fn tool(&self, token: &str, name: &str) -> Value {
         self.rpc(token, "/v1/mcp", "tools/call", json!({ "name": name, "arguments": {} })).await
     }
+
+    /// A token the operator makes with these rules.
+    async fn token(&self, rules: Value) -> String {
+        let (s, made) = self.http(OPERATOR, Method::POST, "/v1/access/tokens", Some(json!({ "name": "agent", "rules": rules }))).await;
+        assert_eq!(s, StatusCode::CREATED, "{made}");
+        made["token"].as_str().unwrap().to_string()
+    }
 }
 
 /// The whole of phase 1: the operator registers an upstream and reviews its tools; they're listed
@@ -314,13 +321,76 @@ async fn an_upstreams_tools_run_through_rolls_gate_as_they_were_reviewed() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    let decided = |tool: &str, decision: &str, action: &str| log.as_array().unwrap().iter().any(|e| e["tool"] == tool && e["decision"] == decision && e["action"] == action && e["product"] == "mcp" && e["resource"] == id.as_str());
+    let decided = |tool: &str, decision: &str, action: &str| {
+        let resource = format!("{id}/{}", tool.trim_start_matches("tracker__"));
+        log.as_array().unwrap().iter().any(|e| e["tool"] == tool && e["decision"] == decision && e["action"] == action && e["product"] == "mcp" && e["resource"] == resource.as_str())
+    };
     assert!(decided("tracker__search", "allow", "read") && decided("tracker__create_issue", "deny", "write") && decided("tracker__create_issue", "allow", "read"), "{log}");
     // Removed, its tools are gone; and nothing roll ever answered held the credential.
     assert_eq!(d.http(OPERATOR, Method::DELETE, &format!("/v1/mcp/upstreams/{id}"), None).await.0, StatusCode::NO_CONTENT);
     assert_eq!(d.names(OPERATOR).await, ["modern__create_issue", "modern__search"]);
     let said = d.said.lock().unwrap().join("\n");
     assert!(said.contains("tracker__search") && !said.contains(UPSTREAM_KEY) && !said.contains(&UPSTREAM_KEY.chars().rev().collect::<String>()), "the credential in an answer");
+}
+
+/// A rule can name some of an upstream's tools (`{"id": "mcpu_…", "index": "search"}`), by the
+/// tool's own name there: the token lists and calls those alone, by any way in, and the
+/// upstreams' list answers it only them. An `ask` rule on one tool asks about that tool, and its
+/// approval, remembered, covers that tool and no other.
+#[tokio::test]
+async fn a_rule_names_some_of_an_upstreams_tools() {
+    // Both tools read here (`create_issue` says so), so only a rule's names tell them apart.
+    let fake: Fake = Arc::new(Mutex::new(Upstream { changed: true, ..Default::default() }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route("/mcp", axum::routing::post(legacy)).with_state(fake.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let d = Daemon::new(true);
+    let (s, made) = d.http(OPERATOR, Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "tracker", "url": format!("{base}/mcp") }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    let id = made["id"].as_str().unwrap().to_string();
+    assert_eq!(d.http(OPERATOR, Method::POST, &format!("/v1/mcp/upstreams/{id}/review"), None).await.0, StatusCode::OK);
+    let call = |tool: &str| format!("/v1/mcp/upstreams/{id}/tools/{tool}/call");
+    let rule = |index: &str, effect: &str| json!([{ "product": "mcp", "resources": [{ "id": id, "index": index }], "actions": { "read": effect } }]);
+    let pinned = |list: &Value| -> Vec<String> { list[0]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect() };
+
+    // One tool by name: the only one listed (search mode too) and the only one that runs.
+    let one = d.token(rule("search", "allow")).await;
+    assert_eq!(d.names(&one).await, ["tracker__search"]);
+    let found = d.rpc(&one, "/v1/mcp?tools=search", "tools/call", json!({ "name": "roll_find_tools", "arguments": { "query": "tracker issue" } })).await;
+    let found: Vec<&str> = found["structuredContent"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).filter(|n| n.contains("__")).collect();
+    assert_eq!(found, ["tracker__search"]);
+    assert_eq!(d.tool(&one, "tracker__search").await["isError"], false);
+    assert_eq!(d.tool(&one, "tracker__create_issue").await["structuredContent"]["http_status"], 403);
+    assert_eq!(d.http(&one, Method::POST, &call("create_issue"), Some(json!({}))).await.0, StatusCode::FORBIDDEN);
+    // The upstreams' list keeps the upstream, with the tools the token reaches; the upstream
+    // itself (its pinned definitions, for whoever reviews it) is a rule's for all of it.
+    let (s, list) = d.http(&one, Method::GET, "/v1/mcp/upstreams", None).await;
+    assert_eq!((s, list.as_array().map(Vec::len), pinned(&list)), (StatusCode::OK, Some(1), vec!["search".to_string()]), "{list}");
+    assert_eq!(pinned(&d.http(OPERATOR, Method::GET, "/v1/mcp/upstreams", None).await.1), ["create_issue", "search"]);
+    assert_eq!(d.http(&one, Method::GET, &format!("/v1/mcp/upstreams/{id}"), None).await.0, StatusCode::FORBIDDEN);
+    // A pattern names every tool it starts; a name is the tool's own, never `<upstream>__<tool>`.
+    assert_eq!(d.names(&d.token(rule("create_*", "allow")).await).await, ["tracker__create_issue"]);
+    assert!(d.names(&d.token(rule("tracker__search", "allow")).await).await.is_empty());
+    let (s, refused) = d.http(OPERATOR, Method::POST, "/v1/access/tokens", Some(json!({ "name": "agent", "rules": rule("search issues", "allow") }))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{refused}");
+
+    // An `ask` rule on one tool: listed, and a call waits for a person, who is told which tool.
+    let asker = d.token(rule("search", "ask")).await;
+    assert_eq!(d.names(&asker).await, ["tracker__search"]);
+    let (s, pending) = d.http(&asker, Method::POST, &call("search"), Some(json!({}))).await;
+    assert_eq!((s, pending["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "{pending}");
+    assert_eq!(d.http(&asker, Method::POST, &call("create_issue"), Some(json!({}))).await.1["code"], "forbidden", "nobody is asked about another tool");
+    let approval = pending["approval"].as_str().unwrap();
+    let (_, asked) = d.http(OPERATOR, Method::GET, &format!("/v1/access/approvals/{approval}"), None).await;
+    let tool = format!("{id}/search");
+    assert_eq!((asked["resource"].as_str(), asked["scope_index"].as_str()), (Some(tool.as_str()), Some("search")), "{asked}");
+    assert!(asked["summary"].as_str().unwrap().contains(&tool), "{asked}");
+    // Remembered, it's that tool from now on: the other is still refused.
+    assert_eq!(d.http(OPERATOR, Method::POST, &format!("/v1/access/approvals/{approval}/approve"), Some(json!({ "remember": "1h" }))).await.0, StatusCode::OK);
+    assert_eq!(d.http(&asker, Method::POST, &call("search"), Some(json!({}))).await.0, StatusCode::OK);
+    assert_eq!(d.http(&asker, Method::POST, &call("create_issue"), Some(json!({}))).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(d.names(&asker).await, ["tracker__search"]);
 }
 
 /// The fake authorization server and the upstream it guards (`/work`): which accounts hold which

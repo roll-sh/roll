@@ -241,6 +241,9 @@ pub struct GuestNote {
     /// Their own requests through roll before the note (`POST /__roll/requests`'s token).
     #[serde(default)]
     pub through: String,
+    /// Their session replay before the note (`POST /__roll/recording`'s token).
+    #[serde(default)]
+    pub recording: String,
 }
 
 /// The most of its reviewer's own requests through roll a note carries, newest first.

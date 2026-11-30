@@ -12,6 +12,7 @@ import { isProblem, logFilter, logLevel } from "@/lib/preview-logs";
 import { formatBytes } from "@/lib/roll-api";
 import { Head, Label, Rows, Stat, Tabs } from "./inspector";
 import { FeedbackForm, replyBody, replyOf, type PreviewFeedback } from "./preview-feedback";
+import { NoteReplay } from "./preview-replay";
 import { errorText, host, money, previewOf, since, STATE_LABEL, StateDot } from "./previews-common";
 import { Connecting } from "../ui";
 
@@ -1643,6 +1644,8 @@ function NoteThread({ previewId, change, review, where, onDone }: { previewId: s
   const [made, setMade] = useState<number | null>(null);
   // Its reviewer's own requests through roll before it, when they kept them.
   const [requests, setRequests] = useState<RequestLine[]>([]);
+  // Whether it keeps a session replay (read only when it's opened).
+  const [recorded, setRecorded] = useState(false);
   const [replies, setReplies] = useState<{ id: string; by: string; text: string }[]>([]);
   const [reply, setReply] = useState("");
   const [state, setState] = useState<"idle" | "busy" | "done">("idle");
@@ -1677,6 +1680,7 @@ function NoteThread({ previewId, change, review, where, onDone }: { previewId: s
             const mine = n.notes.find((x) => x.id === review);
             setMade(mine?.work?.number ?? null);
             setRequests(mine?.requests ?? []);
+            setRecorded(mine?.recording === true);
           },
           () => {},
         );
@@ -1711,6 +1715,7 @@ function NoteThread({ previewId, change, review, where, onDone }: { previewId: s
         </figure>
       )}
       {requests.length > 0 && <NoteRequests previewId={previewId} requests={requests} />}
+      {recorded && <NoteReplay previewId={previewId} note={review} />}
       {replies.map((r) => (
         <div key={r.id} className="mt-1.5 border-l border-line-2 pl-2">
           <p className="text-subtle">{r.by}</p>

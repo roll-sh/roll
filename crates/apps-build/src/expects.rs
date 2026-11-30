@@ -2,7 +2,9 @@
 //! Heroku's `app.json` and Render's `sync: false` asking before the first deploy): the names in
 //! the root's `.env.example` (or `.env.sample`, `.env.template`, `.env.dist`, `example.env`), so
 //! New service asks for them before the build rather than explaining the crash after. Names
-//! only: what an example file holds beside them is never read into the plan.
+//! only: what an example file holds beside them is never read into the plan. The lines are read
+//! as every `.env` is (`roll_secrets_ref::dotenv_names`), so a quoted value's inner lines aren't
+//! names.
 
 use crate::Tree;
 
@@ -15,17 +17,9 @@ const MAX: usize = 100;
 pub fn expected(tree: &dyn Tree) -> Option<(&'static str, Vec<String>)> {
     let (file, text) = FILES.iter().find_map(|f| tree.read(f).and_then(|b| String::from_utf8(b).ok()).map(|t| (*f, t)))?;
     let mut names: Vec<String> = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        let line = line.strip_prefix("export ").map(str::trim_start).unwrap_or(line);
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let Some((name, _)) = line.split_once('=') else { continue };
-        let name = name.trim();
-        let ok = name.len() <= 128 && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_') && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-        if ok && !names.iter().any(|n| n == name) {
-            names.push(name.to_string());
+    for name in roll_secrets_ref::dotenv_names(&text, false) {
+        if name.len() <= 128 && !names.contains(&name) {
+            names.push(name);
             if names.len() == MAX {
                 break;
             }

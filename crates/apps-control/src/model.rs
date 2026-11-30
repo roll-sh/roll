@@ -217,6 +217,14 @@ pub struct LogDrain {
     /// How its lines go: `ndjson` (roll's own, signed), `otlp` (OpenTelemetry logs over
     /// OTLP/HTTP JSON) or `syslog` (RFC 5424 over TLS, RFC 5425's framing).
     pub format: String,
+    /// A search drain's: whether the environments' own minutes (requests, latency, CPU, memory,
+    /// instances) go to its metrics data stream too. Absent on every other drain.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<bool>,
+    /// A search drain's metrics data stream (`metrics-roll.apps.otel-<namespace>`), once it has
+    /// one: its key appends there too.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metrics_stream: Option<String>,
 }
 
 /// How a drain's lines can go ([`LogDrain::format`]).

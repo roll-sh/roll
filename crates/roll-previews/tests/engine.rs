@@ -144,11 +144,26 @@ async fn a_webhook_url_reaches_roll_apps_gate() {
 /// A trusted preview's screenshots and agents' runs (`try`) sign in to the app first
 /// (`github.login`), a `$NAME` typed as the preview's own secret's value (which `Debug` never
 /// shows), and the activity or the run's answer says how it went; a fork's are taken signed out,
-/// which they say, its code never given what's typed.
+/// which they say, its code never given what's typed. A value typed as written (it may be a
+/// password someone pasted) is typed too, and is never said again: the settings answer `***`
+/// for it, it's sealed in the database, a write that sends `***` back keeps it, and the run's
+/// words hide it.
 #[tokio::test]
 async fn screenshots_sign_in_first_on_a_trusted_preview() {
-    let login = json!({ "page": "/login", "steps": [{ "type": ["#email", "qa@acme.dev"] }, { "type": ["#password", "$E2E_PASSWORD"] }, { "press": "Enter" }] });
+    let login = json!({ "page": "/login", "steps": [{ "type": ["#email", "qa@acme.dev"] }, { "type": ["#password", "$E2E_PASSWORD"] }, { "type": ["#pin", "pasted-pin-4821"] }, { "press": "Enter" }] });
     let e = env(json!({ "enabled": true, "github": { "screenshot": true, "baseline": false, "login": login } }));
+    // What `GET …/settings` answers (the store's settings, as JSON), to every reader.
+    let answered = || serde_json::to_value(e.engine.store.settings(&e.project).unwrap()).unwrap()["github"]["login"]["steps"].clone();
+    assert_eq!(answered(), json!([{ "type": ["#email", "***"] }, { "type": ["#password", "$E2E_PASSWORD"] }, { "type": ["#pin", "***"] }, { "press": "Enter" }]));
+    for file in ["previews.db", "previews.db-wal"] {
+        let bytes = std::fs::read(e._dir.path().join(file)).unwrap_or_default();
+        assert!(!bytes.windows(15).any(|w| w == b"pasted-pin-4821"), "sealed at rest: {file}");
+    }
+    // Read and written back with a step more: each `***` is the value its selector had.
+    let mut back = answered();
+    back.as_array_mut().unwrap().insert(0, json!({ "wait": 50 }));
+    let s = e.engine.store.settings(&e.project).unwrap().patched(&json!({ "github": { "login": { "page": "/login", "steps": back } } })).unwrap();
+    e.engine.store.put_settings(&e.project, &s).unwrap();
     e.secrets.values.lock().push(("E2E_PASSWORD".into(), "hunter2-from-staging".into()));
     let mut png = Vec::new();
     image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 0, 255])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
@@ -167,18 +182,20 @@ async fn screenshots_sign_in_first_on_a_trusted_preview() {
     let (ours, fork) = (e.engine.store.row_by_change("chg_in").unwrap().unwrap(), e.engine.store.row_by_change("chg_fork").unwrap().unwrap());
     let asked = |id: &str| e.apps.logins.lock().iter().rev().find(|(p, _)| p == id).map(|(_, l)| l.clone()).expect("a screenshot run");
     let l = asked(&ours.id).expect("signed in");
-    assert_eq!((l.page.as_str(), &l.steps[1]), ("/login", &roll_previews::settings::Step::Type("#password".into(), "hunter2-from-staging".into())));
+    assert_eq!((l.page.as_str(), &l.steps[2]), ("/login", &roll_previews::settings::Step::Type("#password".into(), "hunter2-from-staging".into())));
+    assert_eq!(l.steps[3], roll_previews::settings::Step::Type("#pin".into(), "pasted-pin-4821".into()), "typed as it was written");
     assert!(!format!("{l:?}").contains("hunter2"), "never in a Debug: {l:?}");
     let said = |id: &str| e.engine.store.activity(id).unwrap().into_iter().map(|a| a.message).collect::<Vec<_>>();
     assert!(said(&ours.id).iter().any(|m| m == "screenshots: signed in through /login before its pages"), "{:?}", said(&ours.id));
     assert!(asked(&fork.id).is_none(), "a fork's run signs in with nothing");
     assert!(said(&fork.id).iter().any(|m| m.starts_with("screenshots taken signed out: a fork's preview")), "{:?}", said(&fork.id));
     // An agent's run the same way.
-    *e.apps.tried.lock() = Some(roll_previews::ports::Tried { status: 200, text: "Dashboard".into(), ..Default::default() });
+    *e.apps.tried.lock() = Some(roll_previews::ports::Tried { status: 200, text: "Dashboard: wrong pin pasted-pin-4821".into(), ..Default::default() });
     let run = e.engine.try_page(&ours.id, None, "/account", &[]).await.unwrap();
     let l = e.apps.try_logins.lock().last().cloned().flatten().expect("signed in");
-    assert_eq!(l.steps[1], roll_previews::settings::Step::Type("#password".into(), "hunter2-from-staging".into()));
+    assert_eq!(l.steps[2], roll_previews::settings::Step::Type("#password".into(), "hunter2-from-staging".into()));
     assert_eq!(run.login.as_deref(), Some("signed in through /login first"));
+    assert_eq!(run.text, "Dashboard: wrong pin ***", "what the page echoes of it is hidden, as its logs are");
     let run = e.engine.try_page(&fork.id, None, "/account", &[]).await.unwrap();
     assert!(e.apps.try_logins.lock().last().cloned().flatten().is_none(), "a fork's run signs in with nothing");
     assert!(run.login.as_deref().is_some_and(|l| l.starts_with("signed out: a fork's preview")), "{:?}", run.login);
@@ -291,6 +308,16 @@ async fn recent_requests_are_replayed_against_mains_preview() {
     assert_eq!(got, vec![("/api/cart", 500, 200, vec![]), ("/api/items", 200, 200, vec!["price".to_string()])], "GETs only, each once, never roll's own paths or one that signs out");
     assert!(done.requests.iter().all(|q| q.differs()), "a lost field differs as a status does");
     assert_eq!(done.ok, Some(false));
+    // A replay still running when a push moves the head (its record: asked at the head before,
+    // no outcome yet) is the preview's one replay: a second would delete the copies under it.
+    let going = roll_previews::Replay { head: "cs_before_the_push".into(), ok: None, at: e.engine.store.now_ms().unwrap(), ..done };
+    e.engine.store.set_runtime_fact(&p.id, "replay", Some(&going)).unwrap();
+    assert!(e.engine.store.preview(&p.id).unwrap().replay.is_none(), "shown only at its own head");
+    match e.engine.replay(&p.id, "ada").await {
+        Err(roll_previews::Error::Conflict(m)) => assert!(m.contains("before its last push"), "{m}"),
+        other => panic!("a second replay ran over the first: {other:?}"),
+    }
+    e.engine.store.set_runtime_fact::<roll_previews::Replay>(&p.id, "replay", None).unwrap();
     e.engine.store.update(&p.id, |r| r.trusted = false).unwrap();
     assert!(matches!(e.engine.replay(&p.id, "ada").await, Err(roll_previews::Error::Conflict(_))), "a fork's paths aren't sent to main's");
 }
@@ -2222,7 +2249,7 @@ async fn a_deploy_hook_builds_its_branches_previews_again() {
     e.code.open(ChangeInfo { branch: Some("fix/typo".into()), ..change("chg_2", 2) });
     e.engine.pass().await.unwrap();
     let cart = e.engine.store.row_by_change("chg_1").unwrap().unwrap();
-    let (hook, path) = e.engine.create_hook(&e.project, "CMS", &["feat/*".into()]).unwrap();
+    let (hook, path) = e.engine.create_hook(&e.project, "CMS", &["feat/*".into()], "operator", None).unwrap();
     let secret = path.strip_prefix("/v1/previews/hooks/").unwrap();
     assert!(secret.starts_with("rlb_") && roll_auth::credentials::checksum_ok(secret), "a roll secret leak scanning finds: {secret}");
     assert!(e.engine.store.hooks(&e.project).unwrap().iter().all(|h| h.id == hook.id), "listed, without its secret");
@@ -2258,7 +2285,7 @@ async fn a_leaked_bypass_secret_stops_opening_previews() {
     e.code.open(change("chg_b", 1));
     e.engine.pass().await.unwrap();
     let p = e.engine.store.row_by_change("chg_b").unwrap().unwrap();
-    let (secret, _) = e.engine.store.rotate_bypass(&e.project).unwrap();
+    let (secret, _) = e.engine.store.rotate_bypass(&e.project, "operator", None).unwrap();
     e.engine.store.update(&p.id, |r| r.next_at = 0).unwrap();
     e.engine.pass().await.unwrap();
     let on_apps = || e.apps.bypass.lock().get(&(p.id.clone(), "web".to_string())).cloned().flatten();

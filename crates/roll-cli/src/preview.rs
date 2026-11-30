@@ -1564,7 +1564,7 @@ pub async fn run(api: &Api, as_json: bool, cmd: Preview) -> anyhow::Result<()> {
                         println!("{secret}");
                         eprintln!("send it as `{}: <secret>`; it's shown only now (the old one stopped working)", v["header"].as_str().unwrap_or("x-roll-preview-bypass"));
                     }
-                    (None, true) => println!("a bypass secret is set (made {}); --rotate makes a new one", s(&v["created_at"])),
+                    (None, true) => println!("a bypass secret is set (made {}{}); --rotate makes a new one", s(&v["created_at"]), v["made_by"].as_str().map(|by| format!(" by {by}")).unwrap_or_default()),
                     (None, false) => println!("no bypass secret; --rotate makes one"),
                 }
                 return Ok(());
@@ -1827,7 +1827,8 @@ pub async fn run(api: &Api, as_json: bool, cmd: Preview) -> anyhow::Result<()> {
                 for h in v["hooks"].as_array().into_iter().flatten() {
                     let branches: Vec<&str> = h["branches"].as_array().into_iter().flatten().filter_map(|b| b.as_str()).collect();
                     let ran = h["fired_at"].as_i64().map_or("not run yet".to_string(), |t| format!("ran {} ago", ago(t / 1000)));
-                    println!("{}  {:<20} {}  {ran}", s(&h["id"]), s(&h["name"]), branches.join(","));
+                    let by = h["made_by"].as_str().map(|by| format!("  by {by}")).unwrap_or_default();
+                    println!("{}  {:<20} {}  {ran}{by}", s(&h["id"]), s(&h["name"]), branches.join(","));
                 }
                 return Ok(());
             }
