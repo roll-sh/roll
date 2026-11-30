@@ -689,7 +689,7 @@ pub fn get_one(ctx: &Ctx, idx: &Arc<IndexMeta>, id: &str, args: &GetArgs) -> EsR
     let Some(doc) = doc else { return Ok(None) };
     // Document level security: a document the reader may not see is not found.
     if let Some(sec) = crate::xpack::security::dls::ReadSecurity::of(ctx)
-        && let Some(q) = sec.documents(ctx.cluster, crate::xpack::security::dls::READ, &idx.name)?
+        && let Some(q) = sec.documents(ctx.cluster, crate::xpack::security::read_restricted_as(ctx), &idx.name)?
         && !crate::search::matches_doc(ctx.cluster, &st, idx, &engine, shard, id, &q, args.realtime)?
     {
         return Ok(None);
@@ -740,7 +740,7 @@ pub fn render_get(ctx: &Ctx, index: &str, id: &str, got: Option<&GotDoc>, args: 
     let engine = ctx.cluster.engine.index(ctx.cluster, &st, &g.index)?;
     let table = engine.table();
     let view = crate::fetch::SourceView { idx: &g.index, table: &table, force_synthetic: args.force_synthetic, search: false };
-    let fls = crate::xpack::security::dls::ReadSecurity::of(ctx).and_then(|s| s.fields(crate::xpack::security::dls::READ, &g.index.name));
+    let fls = crate::xpack::security::dls::ReadSecurity::of(ctx).and_then(|s| s.fields(crate::xpack::security::read_restricted_as(ctx), &g.index.name));
     if let Some(src) = crate::fetch::render_source_view(&d.fields, &fs, &view)? {
         m.insert("_source".into(), match &fls {
             Some(f) => f.filter_source(src),
@@ -835,7 +835,7 @@ pub fn get_source(ctx: &Ctx, head: bool) -> EsResult<Reply> {
     let engine = ctx.cluster.engine.index(ctx.cluster, &st, &g.index)?;
     let table = engine.table();
     let view = crate::fetch::SourceView { idx: &g.index, table: &table, force_synthetic: args.force_synthetic, search: false };
-    let fls = crate::xpack::security::dls::ReadSecurity::of(ctx).and_then(|s| s.fields(crate::xpack::security::dls::READ, &g.index.name));
+    let fls = crate::xpack::security::dls::ReadSecurity::of(ctx).and_then(|s| s.fields(crate::xpack::security::read_restricted_as(ctx), &g.index.name));
     match crate::fetch::render_source_view(&g.doc.fields, &FetchSource { fetch: true, ..fs }, &view)?.map(|v| match &fls {
         Some(f) => f.filter_source(v),
         None => v,

@@ -493,6 +493,30 @@ body {
     opacity: 0;
   }
 }
+/* A click in a note's session replay (components/workspace/preview-replay.tsx): one ring, out and
+   gone, while it plays. Paused or with reduced motion it's a still ring. */
+@keyframes replay-click {
+  from {
+    opacity: 0.9;
+    transform: scale(0.4);
+  }
+  to {
+    opacity: 0;
+    transform: scale(1);
+  }
+}
+
+.replay-click {
+  animation: replay-click 0.3s ease-out both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .replay-click {
+    animation: none;
+    opacity: 0.7;
+  }
+}
+
 /* Detail drawers slide in from the right. */
 @keyframes drawer-in {
   from {

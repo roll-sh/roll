@@ -350,7 +350,8 @@ pub fn name_problem(name: &str) -> Option<String> {
 /// Whether an upstream's tool can be listed under `<upstream>__<tool>` and named in a path:
 /// MCP's own characters for a tool name, within its length.
 pub fn tool_name_ok(name: &str) -> bool {
-    !name.is_empty() && name.len() <= TOOL_NAME_MAX && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    // What a rule can name (`{"id": "mcpu_…", "index": "<tool>"}`): never a tool no rule could.
+    name.len() <= TOOL_NAME_MAX && roll_auth::scope::tool_name(name)
 }
 
 /// The action a call of a tool is, from its annotations as reviewed: a tool that says it only

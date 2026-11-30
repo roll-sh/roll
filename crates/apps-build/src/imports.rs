@@ -11,7 +11,7 @@ use crate::project::ProjectError;
 use toml::{Table, Value};
 
 mod render_live;
-pub use render_live::{RENDER_OWN, RenderDatabase, RenderImport, RenderImported, RenderLive, RenderService, RenderVar, render_services_to_toml};
+pub use render_live::{RENDER_OWN, RenderDatabase, RenderImport, RenderImported, RenderLive, RenderPart, RenderService, RenderVar, render_services_to_toml};
 
 fn err(m: impl Into<String>) -> ProjectError {
     ProjectError(m.into())
