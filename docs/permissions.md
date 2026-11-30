@@ -62,6 +62,18 @@ Revoking a refresh token (`POST /v1/access/oauth/revoke`, RFC 7009) revokes its 
 "its client revoked it", so a client that signs out leaves nothing listed as live; revoking an
 access token ends only that one.
 
+An OAuth connection is **consented** when its person signed the client in themselves: they
+allowed it on the consent screen (the authorization-code flow), or approved its device code
+(`roll login`). It's written once, when the grant is made, and a refresh, a step-up or a later
+assertion never changes it. Nothing else is consented: a scoped token, a session, a workload's
+login, a machine client (made for automation, whoever made it), an enterprise app's connection
+(the company's identity provider signed it in; nobody was asked), or the operator's own
+connection, which is no person's. A product reads it beside the grant
+(`roll_auth::Grant::consented`) for what belongs to the person rather than to their rights: roll
+secrets' personal values follow it (docs/secrets.md, "Secrets"). Rights never depend on it.
+Connections made before roll kept it count as consented unless an enterprise app's sign-in or a
+machine client made them.
+
 ### Signing the CLI in
 
 `roll login` signs a person's CLI in through the browser, as `gh auth login` and Doppler's,
@@ -316,7 +328,11 @@ roll token acting as that person, with no consent screen and no roll sign-in.
   the app's rules, acting as the person, so never past what their account reaches; waiting for an
   admin when roll's people policy says so, `access_denied` until then) and an hour's access token
   on it. A connection revoked or denied in roll stays so (the provider can't hand it back); one that
-  lapsed (expired, or idle past roll's policy) is replaced. No refresh token: the app asks the provider again. `scope: read-only` in the assertion
+  lapsed (expired, or idle past roll's policy) is replaced. It's never a consented connection
+  ("Principals"): the person wasn't asked, so it reads no personal value of theirs. An app named
+  by its documents (Claude) has the client id a person may also have signed in themselves; that
+  connection stays theirs: a provider's sign-in gets a connection of its own, never a token on
+  that one, and a change to the app's rules leaves it as the person allowed it. No refresh token: the app asks the provider again. `scope: read-only` in the assertion
   narrows the token to reads. Each sign-in is a `sign_in` row in the audit log with the provider
   and the person's subject there.
 - Revoking the person's connection ends its tokens and keeps them out of that app; removing the

@@ -21,7 +21,7 @@ function Incidents({ project, incidents, runner, reload }: { project: string; in
         return (
           <li key={i.id} className="space-y-2 px-5 py-3 text-[12.5px]">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="min-w-0 flex-1 truncate text-fg">{i.title}</span>
+              <span title={i.title} className="min-w-0 flex-1 truncate text-fg">{i.title}</span>
               <span className={open ? "text-accent" : "text-muted"}>{i.state}</span>
               <span className="text-subtle">{i.automatic ? "opened by its check" : "posted"} {since(i.started_at)}</span>
             </div>
@@ -93,11 +93,11 @@ function OwnDomain({ project, runner }: { project: string; runner: Runner }) {
     <div className="space-y-2 border-t border-line px-5 py-4 text-[12.5px]">
       <div className="flex flex-wrap items-center gap-2">
         {d.status === "active" ? (
-          <a href={`${d.tls === "issued" ? "https" : "http"}://${d.hostname}`} target="_blank" rel="noreferrer" className="min-w-0 flex-1 truncate font-mono text-[12px] text-accent hover:underline">
+          <a title={d.hostname} href={`${d.tls === "issued" ? "https" : "http"}://${d.hostname}`} target="_blank" rel="noreferrer" className="min-w-0 flex-1 truncate font-mono text-[12px] text-accent hover:underline">
             {d.hostname}
           </a>
         ) : (
-          <span className="min-w-0 flex-1 truncate font-mono text-[12px] text-fg">{d.hostname}</span>
+          <span title={d.hostname} className="min-w-0 flex-1 truncate font-mono text-[12px] text-fg">{d.hostname}</span>
         )}
         <span className="text-[12px] text-muted">{d.status === "active" ? (d.tls === "issued" || d.tls === "none" ? "verified" : `certificate ${d.tls}`) : "waiting for its DNS"}</span>
         {d.status !== "active" && (

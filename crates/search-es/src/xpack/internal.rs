@@ -127,6 +127,16 @@ pub fn principal_of(u: &Value) -> Option<crate::xpack::security::Principal> {
     Some(p)
 }
 
+/// The principal a job stored ([`stored_user`]) as it is now: an OpenSearch internal user (the
+/// opensearch dialect) is looked up again, with the roles and backend roles its mapping gives it
+/// now (`None` once it's gone); anyone else is [`principal_of`].
+pub fn principal_now(cluster: &Cluster, u: &Value) -> Option<crate::xpack::security::Principal> {
+    if cluster.dialect == crate::cluster::Dialect::OpenSearch && u.get("api_key").is_none() {
+        return crate::xpack::security::opensearch::lookup_user(cluster, &u.get("username")?.to_es_string());
+    }
+    principal_of(u)
+}
+
 /// Why the principal a job stored ([`principal_of`]) may no longer act, checked before each of
 /// its runs with the lookups authentication makes: its API key is gone, invalidated or expired;
 /// its file, native or reserved user (an OpenSearch internal user, on that dialect) is gone or

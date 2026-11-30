@@ -154,7 +154,7 @@ export function ConnectPanel({ token }: { token?: string }) {
       }
       aside={
         <span className="flex min-w-0 items-center gap-1 rounded-lg border border-line bg-bg px-2 py-1">
-          <code className="truncate font-mono text-[11px] text-muted">{url}</code>
+          <code title={url} className="truncate font-mono text-[11px] text-muted">{url}</code>
           <CopyButton id="url" text={url} copied={copied} onCopy={copy} />
         </span>
       }
@@ -594,11 +594,11 @@ export function GrantRow({ g, refresh, linked = true, kindLabel }: { g: Grant; r
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             {linked ? (
-              <Link href={`/dashboard/access/tokens/${encodeURIComponent(g.id)}`} className="truncate text-[14px] font-medium hover:underline">
+              <Link title={g.name} href={`/dashboard/access/tokens/${encodeURIComponent(g.id)}`} className="truncate text-[14px] font-medium hover:underline">
                 {g.name}
               </Link>
             ) : (
-              <span className="truncate text-[14px] font-medium">{g.name}</span>
+              <span title={g.name} className="truncate text-[14px] font-medium">{g.name}</span>
             )}
             <span className="rounded border border-line px-1.5 text-[11px] text-subtle">{kindLabel ?? (g.kind === "oauth" ? (g.client?.name ?? "OAuth") : g.kind)}</span>
             {g.pending && status === "active" && <span className="rounded border border-accent/50 px-1.5 text-[11px] text-accent">waits for an admin</span>}

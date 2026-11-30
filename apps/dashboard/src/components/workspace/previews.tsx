@@ -410,7 +410,7 @@ function Row({ preview: p, open, onOpen }: { preview: Preview; open: boolean; on
       <div className="pointer-events-none relative px-3 py-2.5">
         <div className="flex items-center gap-2 text-[13px]">
           <StateDot state={p.state} />
-          <span className="min-w-0 truncate font-medium text-soft">{p.title}</span>
+          <span title={p.title} className="min-w-0 truncate font-medium text-soft">{p.title}</span>
           {what && <span className="shrink-0 font-mono text-[11px] text-muted">{what}</span>}
           {toReview(p) && (
             <span className="shrink-0 rounded border border-accent/40 px-1 text-[10.5px] text-accent" title={`Differs from ${p.visual_review?.branch} by ${Math.max(p.visual_review?.percent ?? 0, 0.1).toFixed(1)}%: waiting for a visual review`}>
@@ -430,7 +430,7 @@ function Row({ preview: p, open, onOpen }: { preview: Preview; open: boolean; on
               baseline
             </span>
           )}
-          <span className="min-w-0 truncate font-mono text-[11px] text-subtle max-sm:hidden">{p.repo}</span>
+          <span title={p.repo} className="min-w-0 truncate font-mono text-[11px] text-subtle max-sm:hidden">{p.repo}</span>
           <span className="ml-auto shrink-0 text-[11px] text-subtle" title={new Date(p.last_active_at).toLocaleString()}>
             {p.state === "ready" || p.state === "sleeping" ? `${STATE_LABEL[p.state]} · ${since(p.last_active_at)}` : STATE_LABEL[p.state]}
           </span>

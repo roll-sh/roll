@@ -239,7 +239,7 @@ function AccessKeys({ user }: { user: string }) {
               >
                 <p className="flex items-center gap-2 text-[13px]">
                   <KeyRound className="size-3.5 shrink-0 text-subtle" />
-                  <span className="truncate font-mono">{k.AccessKeyId}</span>
+                  <span title={k.AccessKeyId} className="truncate font-mono">{k.AccessKeyId}</span>
                   <Badge tone={active ? "ok" : "muted"}>{active ? "active" : "inactive"}</Badge>
                 </p>
                 <p className="truncate pl-5.5 text-[11px] text-subtle">

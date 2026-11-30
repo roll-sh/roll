@@ -272,6 +272,9 @@ to content on the 1.6 Mbit/s, 150 ms link (4111–4143 ms), with the same 392 Ki
 - **The secrets page's views are one select** below `md`: Overview, each environment (with its
   count), then the project's views (Health with what's to fix). The bar ran off the right edge
   with no sign of the rest.
+- **The figures (`Stats`) wrap instead of clipping** below `sm`: two share a row at 390 px, and a
+  word value ("scaled to zero") or its sub-line ("wakes on the first connection") was cut off with
+  no tooltip. The value is 18 px there (20 px from `sm`) and both lines wrap.
 
 ## Keys (`components/go-keys.tsx`)
 
@@ -290,6 +293,14 @@ asked. Typing lists the pages of the products this rolld runs, every project and
 every resource (with its project), each matched by the start of any word ("shop sec", "cache"), from
 the workspace store the sidebar already holds, so nothing is fetched. ↑ ↓ pick, Enter opens, and the
 last row still asks roll. The input is a combobox over a listbox, so a screen reader follows the pick.
+
+**Enter submits** (2026-11-30). In New token and New service, Enter in a field did nothing: their
+inputs had no form. New token's fields are a form now (its rules builder stays outside, so its
+buttons don't submit); New service, whose sheet is full of pickers, deploys on Enter in a field once
+it's ready, unless the field handles Enter itself. `apps/dashboard/scripts/enter-does-nothing.mjs`
+lists the 143 inputs left with no form around them in their file (some sit in a parent's form, and
+New service's are handled on the sheet); the secrets link dialog (12), search migrate (12), access
+overview (8) and query rules (8) are the next to look at.
 
 ## The project page
 
@@ -388,10 +399,10 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The rest of the 2026-11-30 review, interaction and consistency.** Tables (numbers in mono and right-aligned,
-   truncation with the full value in a tooltip; the test rolld needs rows seeded first: on it only
-   queues' Usage has numbers in a table, and those pass), and empty states' wording and first
-   action, compared side by side across products.
+1. **At phone width, the stat figures' sub-lines clip** ("scaled to zero", "wakes on the first
+   connection", a database's id): the figures grid keeps two columns at 390 px. Then empty states'
+   wording and first action, compared side by side across products. Tables passed: numbers are
+   mono through their table's class everywhere; an app's metrics were the one left-aligned table.
 
 Looked at and fixed in the 2026-11-30 review (the pages the earlier sweeps skipped: Deploy,
 Invites, Testers, agents' Connect and Shares, a token's page, queues' tabs, code's owner and repo
@@ -432,6 +443,12 @@ pages, storage's sign-in, streams; dark and light):
   dashboard calls `confirm()` any more.
 - An app's per-minute metrics table had its figures left-aligned under left-aligned headings; they
   line up by place on the right now, as the service's other tables do.
+
+- Names, keys, URLs and ids cut off with an ellipsis had no way to read them whole: 155 places
+  (`truncate` around a string with no `title`) show the full value on hover now. Measured on the
+  main pages: what's clipped with no tooltip is down to 3 at 1440 px (connection strings, which
+  copy whole) and 14 at 390 px (most of them the stat figures' sub-lines; Next).
+  `~/.cache/roll-polish/review-1130/truncscan.mjs` finds them; `overflow.mjs` measures the page.
 
 Looked at and left: agents' Connect and Shares put an icon before the heading; that's the agents
 surface's own system (docs/code/agents-design.md). Testers, seen by someone who isn't an admin,

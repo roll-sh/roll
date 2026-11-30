@@ -173,7 +173,7 @@ export function SearchClusterPage({ id }: { id: string }) {
     >
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div className="min-w-0">
-          <h1 className="truncate text-2xl font-semibold tracking-[-0.04em]">{cluster.name}</h1>
+          <h1 title={cluster.name} className="truncate text-2xl font-semibold tracking-[-0.04em]">{cluster.name}</h1>
           <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] text-muted">
             <SearchStateDot state={cluster.status.state} />
             <span>{stateLabel(cluster.status.state)}</span>
@@ -367,7 +367,7 @@ function Connection({ cluster, info }: { cluster: SearchCluster; info: SearchInf
           <div key={r.id} className="space-y-1">
             <p className="text-[12px] text-subtle">{r.label}</p>
             <div className="flex items-center gap-1 rounded-lg border border-line bg-bg px-2.5 py-2">
-              <code className="min-w-0 flex-1 truncate font-mono text-[11px]">{r.value}</code>
+              <code title={r.value} className="min-w-0 flex-1 truncate font-mono text-[11px]">{r.value}</code>
               <CopyButton id={r.id} text={r.value} copied={copied} onCopy={copy} />
             </div>
           </div>
@@ -763,7 +763,7 @@ function BranchesTab({
                 <Link href={`/dashboard/search/${b.id}`} className="flex items-center gap-3 px-5 py-3 transition hover:bg-panel-2/60">
                   <GitBranch className="size-3.5 text-subtle" />
                   <div className="min-w-0 flex-1">
-                    <p className="truncate text-[13px]">{b.name}</p>
+                    <p title={b.name} className="truncate text-[13px]">{b.name}</p>
                     <p className="font-mono text-[11px] text-subtle">
                       {b.id} · data as of {b.parent_at != null ? formatTime(b.parent_at) : "—"}
                     </p>
