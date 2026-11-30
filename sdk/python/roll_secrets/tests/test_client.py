@@ -294,6 +294,8 @@ class Answers(BaseHTTPRequestHandler):
         q = dict(urllib.parse.parse_qsl(u.query))
         if u.path == env + "production/values" and q.get("format"):
             return self.answer(200, f"# {q['format']} resolve={q.get('resolve')}\nA='fake'\n".encode(), "text/plain")
+        if u.path == env + "production/values" and q.get("resolve") == "false":
+            return self.answer(200, {"values": {"A": "${development.FAKE}"}, "problems": [], "leases": [], "dynamic": [], "linked": []})
         if u.path == env + "production/values":
             return self.answer(200, {"values": {"DB_HOST": "db.internal", "DB_PASSWORD": "fake-pw"}, "problems": [], "leases": [], "dynamic": [], "linked": ["DB_HOST", "DB_PASSWORD"],
                                      "links": [{"name": "DB_HOST", "kind": "postgres", "ref": "pg_1"}, {"name": "DB_PASSWORD", "kind": "postgres", "ref": "pg_1"}],
@@ -303,6 +305,11 @@ class Answers(BaseHTTPRequestHandler):
         if u.path == env + "gone/values":
             return self.answer(410, {"error": "the project was deleted", "code": "gone"})
         self.answer(502, b"<html>upstream down</html>", "text/html")
+
+    def do_POST(self):
+        # The delta route always resolves: a resolve=false read never asks it.
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self.answer(200, {"delta": False, "digest": "d1", "values": {"A": "fake-resolved"}, "problems": [], "leases": [], "dynamic": [], "linked": [], "stamps": {}})
 
 
 class AnswersAndRefusals(unittest.TestCase):
@@ -315,6 +322,8 @@ class AnswersAndRefusals(unittest.TestCase):
         self.assertEqual(v.links[0], roll_secrets.Link("DB_HOST", "postgres", "pg_1"))
         self.assertEqual((v.plain, v.sensitive, v.withheld), (["DB_HOST"], ["DB_PASSWORD"], ["SIGNING_KEY"]))
         self.assertEqual(c.export("production", "dotenv", resolve=False), "# dotenv resolve=false\nA='fake'\n")
+        cached = roll_secrets.Client(c.api, "rlt_x", project="prj_1", cache_ttl=3600)
+        self.assertEqual(cached.values("production", resolve=False).values, {"A": "${development.FAKE}"}, "a kept resolve=false read")
         for env, want in {"previews": (403, "maker_unreachable", "whoever chose the reference can no longer reveal there"), "gone": (410, "gone", "the project was deleted"), "down": (502, None, "502 Bad Gateway")}.items():
             with self.assertRaises(roll_secrets.SecretsError) as e:
                 c.values(env)

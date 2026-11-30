@@ -296,7 +296,7 @@ class Client:
                 with self._lock:
                     self._cache.pop(url, None)
             return v
-        return copy.deepcopy(self._cached(e, q, keep_dynamic=not dynamic))
+        return copy.deepcopy(self._cached(e, q, keep_dynamic=not dynamic, delta=resolve))
 
     def export(self, env: str, format: str, path: str = "", dynamic: bool = True, resolve: bool = True) -> str:
         """``env``'s values under ``path`` as text in ``format``: ``dotenv``, ``shell``, ``json``,
@@ -305,11 +305,13 @@ class Client:
         url = self._env(env) + "/values" + _values_q(path, dynamic, resolve, format)
         return self._authed(lambda token: self._send(token, "GET", url, raw=True))
 
-    def _cached(self, e: str, q: str, keep_dynamic: bool = False) -> Values:
+    def _cached(self, e: str, q: str, keep_dynamic: bool = False, delta: bool = True) -> Values:
         """Kept for ``cache_ttl``, then asks for what changed since the kept answer
         (``…/values/delta``; the full set when nothing is kept). Where that fails, a conditional
         read: a 304 keeps the values. ``e`` is the environment's route, ``q`` the query;
-        ``keep_dynamic``: read with ``dynamic=false``, so naming dynamic keys holds no credential."""
+        ``keep_dynamic``: read with ``dynamic=false``, so naming dynamic keys holds no credential;
+        ``delta=False`` (a ``resolve=false`` read, which the delta route doesn't take: it always
+        resolves): conditional reads only."""
         url = e + "/values" + q
         with self._lock:
             hit = self._cache.get(url)
@@ -317,7 +319,7 @@ class Client:
             return hit[0].values
         held = hit[0] if hit else _Held()
         off = held.off
-        if not off and not self._no_delta:
+        if delta and not off and not self._no_delta:
             h = replace(held)
             v = self._try_delta(e + "/values/delta" + q, h)
             if v is not None:

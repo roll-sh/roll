@@ -339,7 +339,7 @@ func (c *Client) Values(ctx context.Context, env, path string, opts ...ValuesOpt
 	}
 	q, o := valuesQuery(path, "", opts)
 	if c.CacheTTL > 0 {
-		v, err := c.cachedValues(ctx, e, q, o.noDynamic)
+		v, err := c.cachedValues(ctx, e, q, o.noDynamic, o.unresolved)
 		if err != nil {
 			return nil, err
 		}
@@ -713,8 +713,9 @@ func (v *Values) clone() *Values {
 // cachedValues answers from memory within CacheTTL, else asks for what changed since the kept
 // answer (`…/values/delta`; the full set when nothing is kept). Where that fails, a conditional
 // read: a 304 keeps the values. e is the environment's route, q the query; noDynamic: read with
-// `dynamic=false`, so naming dynamic keys holds no credential.
-func (c *Client) cachedValues(ctx context.Context, e, q string, noDynamic bool) (*Values, error) {
+// `dynamic=false`, so naming dynamic keys holds no credential; unresolved: `resolve=false`, which
+// the delta route doesn't take (it always resolves), so only conditional reads.
+func (c *Client) cachedValues(ctx context.Context, e, q string, noDynamic, unresolved bool) (*Values, error) {
 	now := time.Now
 	if c.Now != nil {
 		now = c.Now
@@ -727,7 +728,7 @@ func (c *Client) cachedValues(ctx context.Context, e, q string, noDynamic bool) 
 		return hit.values, nil
 	}
 	off := hit.off
-	if !off && !c.noDelta.Load() {
+	if !off && !unresolved && !c.noDelta.Load() {
 		h := hit.held
 		v, err := c.readDelta(ctx, e+"/values/delta"+q, &h)
 		if err == nil {

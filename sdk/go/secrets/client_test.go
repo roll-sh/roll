@@ -398,9 +398,16 @@ func TestAnswersExportsAndRefusalsAsRolldGivesThem(t *testing.T) {
 				_, _ = fmt.Fprintf(w, "# %s resolve=%s\nA='fake'\n", f, r.URL.Query().Get("resolve"))
 				return
 			}
+			if r.URL.Query().Get("resolve") == "false" {
+				answer(200, map[string]any{"values": map[string]string{"A": "${development.FAKE}"}, "problems": []any{}, "leases": []string{}, "dynamic": []string{}, "linked": []string{}})
+				return
+			}
 			answer(200, map[string]any{"values": map[string]string{"DB_HOST": "db.internal", "DB_PASSWORD": "fake-pw"}, "problems": []any{}, "leases": []string{}, "dynamic": []string{},
 				"linked": []string{"DB_HOST", "DB_PASSWORD"}, "links": []map[string]string{{"name": "DB_HOST", "kind": "postgres", "ref": "pg_1"}, {"name": "DB_PASSWORD", "kind": "postgres", "ref": "pg_1"}},
 				"plain": []string{"DB_HOST"}, "sensitive": []string{"DB_PASSWORD"}, "withheld": []string{"SIGNING_KEY"}})
+		case env + "production/values/delta":
+			// The delta route always resolves: a resolve=false read never asks it.
+			answer(200, map[string]any{"delta": false, "digest": "d1", "values": map[string]string{"A": "fake-resolved"}, "problems": []any{}, "leases": []string{}, "dynamic": []string{}, "linked": []string{}, "stamps": map[string]string{}})
 		case env + "previews/values":
 			answer(403, map[string]string{"error": "whoever chose the reference can no longer reveal there", "code": "maker_unreachable"})
 		case env + "gone/values":
@@ -420,6 +427,10 @@ func TestAnswersExportsAndRefusalsAsRolldGivesThem(t *testing.T) {
 	}
 	if text, err := c.Export(ctx, "production", "", "dotenv", Unresolved()); err != nil || text != "# dotenv resolve=false\nA='fake'\n" {
 		t.Fatalf("%q %v", text, err)
+	}
+	cached := &Client{API: srv.URL, Token: "rlt_x", Project: "prj_1", CacheTTL: time.Hour}
+	if v, err := cached.Values(ctx, "production", "", Unresolved()); err != nil || v.Values["A"] != "${development.FAKE}" {
+		t.Fatalf("a kept resolve=false read: %+v %v", v, err)
 	}
 	for env, want := range map[string]Error{
 		"previews": {Status: 403, Code: "maker_unreachable", Message: "whoever chose the reference can no longer reveal there"},
