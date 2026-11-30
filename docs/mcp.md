@@ -2371,8 +2371,9 @@ code's tools through `/v1/mcp?toolsets=code`, where their session decides throug
    with roll secrets' `bind_ref` when it's set, its maker stored where no tenant writes it, and
    read with `resolve_as` on each call (the maker re-checked every time), never logged or
    answered; refused for the deployment's upstreams, which belong to no project. Also: the
-   dashboard's "Add a server" for a project's admin (today the API and the CLI), and upstreams
-   per group (a group's role on a project already reaches them).
+   dashboard's "Add a server" for a project's admin (today the API and the CLI), `project` on
+   Terraform's `roll_mcp_upstream`, and upstreams per group (a group's role on a project already
+   reaches them).
 2. **The user's decisions on Postgres superusers** (found 2026-11-30 with roll secrets): (a) whether a tenant on the hosted fleet ever holds a project's superuser (the dashboard's SQL console, `admin` grants' SQL; Neon never gives it out), since `COPY … TO PROGRAM` is a shell in the compute container; (b) network isolation between computes (today one shared Docker network `roll`, with the host reachable through `host-gateway`; IMDS is blocked by hop limit 1). Meanwhile secrets, apps and previews hand code the branch's owner role (`app_connection_uri`), not the superuser.
 3. **Access as code with assertions** (Tailscale ACL tests, AWS Access Analyzer's check-no-new-access): `roll token test <file>` runs allow/ask/deny lines through `POST /v1/access/check`; Terraform resources for general tokens, the policy and upstreams.
 4. **Upstream prompts and resources, and URL elicitation through the gateway** (Cloudflare portals, Docker): pinned and held as tools are, each a route with a catalogue row; sampling stays off.
