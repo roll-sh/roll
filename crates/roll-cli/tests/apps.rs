@@ -1,7 +1,7 @@
 //! `roll apps …` end to end: roll apps (its fake runtime, no Docker) and the workspace API run in
 //! process, and the real `roll` binary talks to them through `ROLL_API_URL`.
 
-use apps_control::integrations::{NoResources, NoSecrets, NoTls, StaticDns};
+use apps_control::integrations::{NoSecrets, NoTls, StaticDns};
 use apps_control::runtime::fake::Fake;
 use apps_control::store::{Sealer, Store};
 use apps_control::{Apps, AppsConfig, Deps};
@@ -9,6 +9,19 @@ use serde_json::Value;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
+
+/// One Postgres database to link, `main`; nothing else (as a node with no data products).
+struct OneDb;
+
+#[async_trait::async_trait]
+impl apps_control::integrations::Resources for OneDb {
+    async fn link_vars(&self, kind: apps_control::model::LinkKind, r#ref: &str) -> anyhow::Result<Vec<(String, String)>> {
+        match (kind.as_str(), r#ref) {
+            ("postgres", "main") => Ok(vec![("DATABASE_URL".into(), "postgres://app:link-pw@db.roll.test:5432/main".into())]),
+            _ => anyhow::bail!("roll {} isn't on this node", kind.as_str()),
+        }
+    }
+}
 
 struct T {
     api: String,
@@ -31,7 +44,7 @@ async fn start() -> T {
         builder: fake,
         sources: None,
         secrets: Arc::new(NoSecrets),
-        resources: Arc::new(NoResources),
+        resources: Arc::new(OneDb),
         resolver: Arc::new(StaticDns::default()),
         tls: Arc::new(NoTls),
         objects: None,
@@ -62,6 +75,17 @@ impl T {
             .output()
             .await
             .unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+    }
+
+    /// `roll apps <args>` with `input` on its stdin.
+    async fn run_stdin(&self, args: &[&str], input: &str) -> (Option<i32>, String, String) {
+        use tokio::io::AsyncWriteExt;
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_roll")).arg("apps").args(args).current_dir(self.work.path()).env("ROLL_API_URL", &self.api).env_remove("ROLL_API_KEY").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(input.as_bytes()).await.unwrap();
+        drop(stdin);
+        let out = child.wait_with_output().await.unwrap();
         (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
     }
 
@@ -138,6 +162,39 @@ async fn variables_and_an_environment_through_the_cli() {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(t.work.path().join("pulled.env")).unwrap().permissions().mode() & 0o777, 0o600);
     }
+}
+
+/// `roll apps data copy`: the old database's URL comes on stdin and is kept as a sealed variable
+/// (never an argument), the copy's rows and totals are printed as the job's log has them, and
+/// the CLI exits as the copy did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_database_is_copied_in_from_a_url_on_stdin() {
+    let t = start().await;
+    t.ok(&["create", "api", "-p", "acme", "--image", "nginx:1.27", "--port", "80"]).await;
+    for _ in 0..200 {
+        if t.json(&["deploys", "-s", "api", "-p", "acme"]).await[0]["status"] == "active" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    // Nowhere to look, then nothing to copy into.
+    let (code, _, err) = t.run(&["data", "copy", "-s", "api", "-p", "acme"]).await;
+    assert!(code != Some(0) && err.contains("--from-var") && err.contains("--from-url"), "{err}");
+    let (code, _, err) = t.run(&["data", "copy", "-s", "api", "-p", "acme", "--from-var", "OLD_DATABASE_URL"]).await;
+    assert!(code != Some(0) && err.contains("isn't linked to a Postgres database"), "{err}");
+    t.ok(&["link", "postgres", "main", "-s", "api", "-p", "acme"]).await;
+    let (code, out, err) = t.run_stdin(&["data", "copy", "-s", "api", "-p", "acme", "--from-url"], "postgres://old:s3cr3t-old@93.184.216.34:5432/shop?sslmode=require\n").await;
+    assert_eq!(code, Some(0), "{err}\n{out}");
+    assert!(out.contains("public.users: 2 rows") && out.contains("copied 2 tables, 7 rows in "), "{out}");
+    assert!(err.contains("kept as the sealed variable OLD_DATABASE_URL"), "{err}");
+    assert!(!format!("{out}{err}").contains("s3cr3t-old") && !format!("{out}{err}").contains("93.184.216.34"), "no part of the URL is printed: {out}{err}");
+    let vars = t.json(&["vars", "-s", "api", "-p", "acme"]).await;
+    let kept = vars["vars"].as_array().unwrap().iter().find(|v| v["name"] == "OLD_DATABASE_URL").expect("the variable").clone();
+    assert_eq!(kept["sealed"], true, "{kept}");
+    // By its name from then on; a variable that isn't there fails before anything runs.
+    assert_eq!(t.run(&["data", "copy", "-s", "api", "-p", "acme", "--from-var", "OLD_DATABASE_URL"]).await.0, Some(0));
+    let (code, _, err) = t.run(&["data", "copy", "-s", "api", "-p", "acme", "--from-var", "NOPE"]).await;
+    assert!(code != Some(0) && err.contains("has no variable NOPE"), "{err}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
