@@ -31,8 +31,9 @@ pub struct ProjectFile {
     pub databases: BTreeMap<String, DbEntry>,
 }
 
-/// The build settings a project file's app may set (`[apps.<name>.build]`).
-pub const BUILD_KEYS: [&str; 5] = ["dockerfile", "target", "install", "build", "start"];
+/// The build settings a project file's app may set (`[apps.<name>.build]`): `output` is a static
+/// build's directory (Vercel's output directory, Netlify's publish directory).
+pub const BUILD_KEYS: [&str; 9] = ["builder", "builder_image", "run_image", "dockerfile", "target", "install", "build", "start", "output"];
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,8 +65,9 @@ pub struct AppEntry {
     /// Any other run setting, as `[app.run]` takes it (checked by the API).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run: Option<toml::Table>,
-    /// How it builds (Fly's `[build]`): [`BUILD_KEYS`] (`dockerfile`, `target` a stage of it,
-    /// `install`, `build`, `start`), as a service's `build` takes them (checked by the API).
+    /// How it builds (Fly's `[build]`): [`BUILD_KEYS`] (`builder` and a `buildpacks` one's
+    /// images, `dockerfile`, `target` a stage of it, `install`, `build`, `start`, `output`), as a
+    /// service's `build` takes them (checked by the API).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<toml::Table>,
     /// Databases below, by name: their connection variables go in.

@@ -81,8 +81,11 @@ export type Source =
   | { kind: "git"; url: string; root?: string };
 
 export interface Build {
-  builder: "auto" | "dockerfile" | "functions";
+  builder: "auto" | "dockerfile" | "functions" | "buildpacks";
   dockerfile?: string;
+  /** builder "buildpacks": its builder image (default Heroku's, pinned) and the image the app runs on. */
+  builder_image?: string;
+  run_image?: string;
   install?: string;
   build?: string;
   start?: string;
@@ -378,8 +381,8 @@ export interface ProjectImport {
       source: { kind: "repo"; repo: string; root: string | null } | { kind: "git"; url: string; root: string | null } | { kind: "image"; image: string } | { kind: "upload"; root: string };
       branch: string | null;
       run: Partial<Run>;
-      /** Its `[apps.<name>.build]`: dockerfile, target (a stage), install, build, start. */
-      build?: Partial<Pick<Build, "dockerfile" | "target" | "install" | "build" | "start">>;
+      /** Its `[apps.<name>.build]`: builder (and a buildpacks one's images), dockerfile, target (a stage), install, build, start, output. */
+      build?: Partial<Pick<Build, "builder" | "builder_image" | "run_image" | "dockerfile" | "target" | "install" | "build" | "start" | "output">>;
       /** A database's kind, or `service`: another app of the file, by its name. */
       links: { kind: "postgres" | "redis" | "bucket" | "stream" | "nosql" | "search" | "service"; name: string }[];
       /** What it's set to as it is. */
@@ -1008,7 +1011,7 @@ export interface NewDeploy {
 export type DeployTrigger = "push" | "manual" | "rollback" | "upload" | "api" | "settings" | "promote";
 
 export interface Plan {
-  provider: "dockerfile" | "deno" | "node" | "python" | "go" | "rust" | "ruby" | "php" | "java" | "dotnet" | "elixir" | "scala" | "clojure" | "gleam" | "swift" | "dart" | "shell" | "static" | "functions";
+  provider: "dockerfile" | "deno" | "node" | "python" | "go" | "rust" | "ruby" | "php" | "java" | "dotnet" | "elixir" | "scala" | "clojure" | "gleam" | "swift" | "dart" | "shell" | "static" | "functions" | "buildpacks";
   framework: string | null;
   language_version: string | null;
   install: string | null;
@@ -2189,6 +2192,8 @@ export const appsApi = {
   privateNetwork: (id: string, e: string) => call<PrivateNetwork>("GET", `${env(id, e)}/private-network`),
   setPrivateNetwork: (id: string, e: string, body: { secret: string; routes: { name: string; target: string }[]; kind?: "wireguard" | "tailscale"; login_server?: string }) => call<PrivateNetwork>("PUT", `${env(id, e)}/private-network`, body),
   deletePrivateNetwork: (id: string, e: string) => call<void>("DELETE", `${env(id, e)}/private-network`),
+  /** Copy a Postgres database into the linked one; the answer is the job it runs as (docs/apps/http-api.md, `…/data/copy`). */
+  dataCopy: (id: string, e: string, body: ({ from_var: string } | { from_secret_ref: string }) & { into_existing?: boolean; link?: string }) => call<Job>("POST", `${env(id, e)}/data/copy`, body),
   sandboxes: (id: string, e: string) => call<Sandbox[]>("GET", `${env(id, e)}/sandboxes`),
   createSandbox: (id: string, e: string, body: { image?: string; ttl_s?: number; cpu?: number; memory_mb?: number; variables?: boolean; network?: "none" | "environment" }) => call<Sandbox>("POST", `${env(id, e)}/sandboxes`, body),
   sandboxExec: (id: string, e: string, s: string, body: { command: string; timeout_s?: number }) => call<SandboxRun>("POST", `${env(id, e)}/sandboxes/${encodeURIComponent(s)}/exec`, body),

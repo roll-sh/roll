@@ -10,11 +10,16 @@ The standard library, but for sealed resolves, which need `cryptography`
 ```python
 import roll_secrets
 
-# ROLL_API_URL and ROLL_TOKEN (a roll token with a rule on the project), or ROLL_IDENTITY for a
+# ROLL_API_URL and ROLL_TOKEN (a roll token with a rule on the project; a person's own sign-in,
+# `roll login`'s, also reads their personal overrides), or ROLL_IDENTITY for a
 # workload identity's login with the workload's own OIDC token or, on AWS, its own IAM role (a
 # signed GetCallerIdentity; docs/secrets.md, "AWS IAM"): no long-lived token in CI.
 c = roll_secrets.from_env()
 v = c.values("production")                       # v.values["DATABASE_URL"]
+# v.plain: linked keys a log may show (a host, a port); v.sensitive: never show them.
+
+# As text: dotenv, shell, json, yaml, docker or kubernetes; resolve=False leaves references as written.
+env = c.export("production", "dotenv", resolve=False)
 
 key = roll_secrets.generate_key()               # sealed to a key only this process holds
 v = c.resolve_sealed("production", "app:web", key)

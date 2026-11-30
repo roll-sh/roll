@@ -106,7 +106,7 @@ export interface GoalDraft {
   id: string;
 }
 
-export const goalDraftKey = (owner: string) => `roll:agents:goal:${owner}`;
+export { goalDraftKey } from "@/lib/agents-compose";
 
 export function emptyGoalDraft(): GoalDraft {
   return { text: "", kind: "orchestrate", project: null, picked: false, choice: null, id: commandId() };

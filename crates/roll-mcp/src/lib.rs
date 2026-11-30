@@ -865,7 +865,15 @@ impl Ctx {
         // a grant only where a rule of its reaches that tool (the upstream as a whole, or the
         // tool by name), or it asks for anything else.
         for o in self.upstream.iter().filter(|o| self.reaches_upstream(o)) {
-            out.push(std::borrow::Cow::Owned(o.definition.clone()));
+            let mut listed = o.definition.clone();
+            // A grant that reaches it for some values only of its resource argument is told
+            // which, in roll's words: a model needn't find out by being refused.
+            if let Principal::Grant(g) = &self.principal
+                && let Some(note) = gateway::narrowed_note(g, o)
+            {
+                listed["description"] = json!(format!("{} {note}", listed["description"].as_str().unwrap_or_default()));
+            }
+            out.push(std::borrow::Cow::Owned(listed));
         }
         if self.readonly {
             out.retain(|t| t["annotations"]["readOnlyHint"].as_bool() == Some(true));
@@ -882,7 +890,7 @@ impl Ctx {
         // A person who isn't an admin has no use of the operator's shared credential.
         self.on("mcp") && self.reaches("mcp") && (o.oauth || !self.as_user) && self.pick.keeps(&o.name) && match &self.principal {
             Principal::Operator => true,
-            Principal::Grant(g) => gateway::reaches_tool(g, &o.upstream, &o.tool, o.action),
+            Principal::Grant(g) => gateway::reaches_tool(g, &o.upstream, &o.tool, o.action, o.resource_arg.is_some()),
         }
     }
 
@@ -1672,6 +1680,7 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>) -
             ip: ctx.ip.map(|i| i.to_string()),
             duration_ms: started.elapsed().as_millis() as i64,
             client: ctx.client.as_deref().map(str::to_string),
+            user: None,
         };
         let access = access.clone();
         if let Some(e) = access.store.queue_audit(e) {
@@ -1812,6 +1821,7 @@ async fn refused_audit(ctx: &Arc<Ctx>, name: &str, found: &guard::Found, started
         ip: ctx.ip.map(|i| i.to_string()),
         duration_ms: started.elapsed().as_millis() as i64,
         client: ctx.client.as_deref().map(str::to_string),
+        user: None,
     };
     if let Some(e) = access.store.queue_audit(e) {
         let _ = tokio::task::spawn_blocking(move || access.store.audit(&e)).await;

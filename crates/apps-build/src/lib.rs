@@ -10,6 +10,7 @@
 
 pub mod app;
 mod builders;
+pub mod buildpacks;
 mod caches;
 mod cargo;
 mod clojure;
@@ -78,6 +79,11 @@ pub struct Overrides {
     pub builder: Builder,
     /// The Dockerfile's path in the tree when `builder` is `dockerfile` (default `Dockerfile`).
     pub dockerfile: Option<String>,
+    /// The builder image when `builder` is `buildpacks` (default [`buildpacks::BUILDER`]).
+    pub builder_image: Option<String>,
+    /// The image a buildpacks build runs on (default: [`buildpacks::RUN_IMAGE`] with the default
+    /// builder, the builder image itself with another).
+    pub run_image: Option<String>,
     pub install: Option<String>,
     pub build: Option<String>,
     pub start: Option<String>,
@@ -108,6 +114,22 @@ pub struct Overrides {
     /// command when nothing above names one. None reads no Procfile.
     #[serde(skip)]
     pub process: Option<String>,
+    /// Whether other builders' files (`railpack.json`, `nixpacks.toml`; [`builders`]) name its
+    /// commands and provider, or only say in the plan's notes what they would change.
+    #[serde(skip)]
+    pub builder_files: BuilderFiles,
+}
+
+/// What other builders' files do to a plan ([`Overrides::builder_files`]). Their apt packages
+/// (Aptfile's, `aptPkgs`) are installed either way: they only add.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BuilderFiles {
+    /// Their commands and provider are taken where the service says nothing (a new service).
+    #[default]
+    Apply,
+    /// Not taken: a note says what each would change, and how to take them (a service made
+    /// before roll read them, whose build they'd change at its next push).
+    Note,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -121,6 +143,20 @@ pub enum Builder {
     /// Run a static site's functions (`netlify/functions/`, `api/`) as a small Node service
     /// ([`functions`]).
     Functions,
+    /// Cloud Native Buildpacks: the builder image's buildpacks detect and build it ([`buildpacks`]).
+    Buildpacks,
+}
+
+impl Builder {
+    /// Its name in settings and roll.toml.
+    pub fn name(self) -> &'static str {
+        match self {
+            Builder::Auto => "auto",
+            Builder::Dockerfile => "dockerfile",
+            Builder::Functions => "functions",
+            Builder::Buildpacks => "buildpacks",
+        }
+    }
 }
 
 /// How a tree builds and runs (`Plan` in docs/apps/http-api.md).
@@ -243,6 +279,8 @@ pub enum Provider {
     Static,
     /// A static site's functions ([`functions`]).
     Functions,
+    /// Cloud Native Buildpacks ([`buildpacks`]).
+    Buildpacks,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -251,8 +289,8 @@ pub enum Error {
         "couldn't tell how to build this: found no Dockerfile, package.json, deno.json, \
          requirements.txt, pyproject.toml, go.mod, Cargo.toml, Gemfile, composer.json, index.php, \
          pom.xml, build.gradle, a .csproj, mix.exs, build.sbt, project.clj, deps.edn, gleam.toml, \
-         Package.swift, pubspec.yaml, index.html or start.sh at the root{0}; add a Dockerfile or set the \
-         root directory"
+         Package.swift, pubspec.yaml, index.html or start.sh at the root{0}; add a Dockerfile, set the \
+         root directory, or set builder = \"buildpacks\" to build it with Cloud Native Buildpacks"
     )]
     NothingDetected(String),
     #[error("the Dockerfile path {0:?} must be a relative path inside the source, without `..`")]
@@ -326,6 +364,10 @@ pub fn plan(tree: &dyn Tree, overrides: &Overrides) -> Result<Plan, Error> {
     // the service doesn't, unless the tree's own Dockerfile has its CMD.
     // A static site stays one (its files served, nothing running) whatever a Procfile says.
     let procfile = procfile(tree);
+    // The builder image's buildpacks decide everything a provider would.
+    if overrides.builder == Builder::Buildpacks {
+        return buildpacks::plan(tree, &overrides.trimmed(), &procfile);
+    }
     let own_dockerfile = overrides.builder == Builder::Dockerfile || tree.read("Dockerfile").is_some();
     // Other builders' files: what they say where the service says nothing, over roll's guesses.
     let mut files = match (own_dockerfile, overrides.builder) {
@@ -334,19 +376,26 @@ pub fn plan(tree: &dyn Tree, overrides: &Overrides) -> Result<Plan, Error> {
         _ => builders::read(tree),
     };
     let set = overrides.trimmed();
+    let apply = overrides.builder_files == BuilderFiles::Apply;
+    let named_provider = if apply { files.provider } else { None };
     // Without them first: their `"..."` is what roll detects, and a static site stays one.
-    let detected = detect(tree, &set, files.provider);
+    let detected = detect(tree, &set, named_provider);
+    if let (false, Some((file, provider)), Ok(p)) = (apply, files.provider, &detected)
+        && p.provider != provider
+    {
+        files.notes.push(format!("{file} would build it as {}, not {}: {}", builders::provider_name(provider), builders::provider_name(p.provider), builders::NOT_TAKEN));
+    }
     let from_procfile = match (&overrides.process, &set.start, &detected) {
         (Some(process), None, Ok(p)) if !own_dockerfile && p.provider != Provider::Static => procfile.get(process.as_str()).map(|cmd| (process.clone(), cmd.clone())),
         _ => None,
     };
-    let taken = files.fill(&set, detected.as_ref().ok(), from_procfile.as_ref().map(|(process, _)| process.as_str()));
+    let taken = files.fill(&set, detected.as_ref().ok(), from_procfile.as_ref().map(|(process, _)| process.as_str()), apply);
     let file_packages = set.packages.is_empty() && !taken.packages.is_empty();
     let mut o = taken.overrides;
     if let Some((_, cmd)) = &from_procfile {
         o.start = Some(cmd.clone());
     }
-    let mut p = if taken.commands.is_empty() && from_procfile.is_none() { detected? } else { detect(tree, &o, files.provider)? };
+    let mut p = if taken.commands.is_empty() && from_procfile.is_none() { detected? } else { detect(tree, &o, named_provider)? };
     // Each says where it came from: a file's command isn't one the service set.
     let named = |notes: &mut Vec<String>, what: &str, cmd: &str, said: String| {
         let set = format!("{what} is set in the service: {cmd}");
@@ -654,7 +703,11 @@ fn found(tree: &dyn Tree) -> String {
     if let Some(sln) = tree.list("").into_iter().find(|f| f.ends_with(".sln")) {
         seen.push(format!("{sln}: a .NET solution (set the root directory to its project)"));
     }
-    if seen.is_empty() { String::new() } else { format!(" (found {}, which roll doesn't build itself)", seen.join("; ")) }
+    let mut said = if seen.is_empty() { String::new() } else { format!(" (found {}, which roll doesn't build itself)", seen.join("; ")) };
+    if let Some(why) = buildpacks::hint(tree) {
+        said.push_str(&format!(" ({why}: builder = \"buildpacks\" may build it)"));
+    }
+    said
 }
 
 impl Overrides {
@@ -668,6 +721,8 @@ impl Overrides {
         Overrides {
             builder: self.builder,
             dockerfile: clean(&self.dockerfile),
+            builder_image: clean(&self.builder_image),
+            run_image: clean(&self.run_image),
             install: clean(&self.install),
             build: clean(&self.build),
             start: clean(&self.start),
@@ -679,6 +734,7 @@ impl Overrides {
             build_env: self.build_env.clone(),
             build_files: self.build_files.clone(),
             process: self.process.clone(),
+            builder_files: self.builder_files,
         }
     }
 }

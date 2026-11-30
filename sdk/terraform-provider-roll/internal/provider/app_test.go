@@ -758,6 +758,16 @@ resource "roll_app_environment" "open" {
 				Check:            resource.ComposeAggregateTestCheckFunc(settingIs("web", "run", "health_path", "/healthz"), settingIs("web", "run", "cpu", 2)),
 			},
 			{
+				// Staging's access changed by hand (its password taken off): the state can't show it.
+				PreConfig: func() {
+					f.mu.Lock()
+					defer f.mu.Unlock()
+					for id, e := range f.envs {
+						if strings.HasSuffix(id, "/staging") {
+							e["access"] = map[string]any{"signed_in": false}
+						}
+					}
+				},
 				// Changed in place: the service's size and run settings (a key taken out is its default again, and so is its whole build), the variable's value, the environment's branch, the drain's filters, the link's prefix and the target's filters (their secrets stay).
 				Config: changed(drainURL),
 				Check: resource.ComposeAggregateTestCheckFunc(
@@ -787,13 +797,13 @@ resource "roll_app_environment" "open" {
 					},
 					resource.TestCheckResourceAttr("roll_app_service.web", "max_instances", "3"),
 					resource.TestCheckResourceAttr("roll_app_environment.staging", "branch", "develop"),
-					// Only its branch changed: its `access` didn't go again (the password set once
-					// more would sign its visitors out).
+					// Only its branch changed, and its `access` went again whole, so the hand's change
+					// is put back (the same password keeps its hash: its visitors stay signed in).
 					func(*terraform.State) error {
 						f.mu.Lock()
 						defer f.mu.Unlock()
 						for id, body := range f.puts {
-							if _, sent := body["access"]; strings.HasSuffix(id, "/staging") && (sent || body["branch"] != "develop") {
+							if strings.HasSuffix(id, "/staging") && (fmt.Sprint(body["access"]) != "map[password:staging's password signed_in:true]" || body["branch"] != "develop") {
 								return fmt.Errorf("staging's PUT: %v", body)
 							}
 						}

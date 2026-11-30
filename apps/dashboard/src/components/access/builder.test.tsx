@@ -15,7 +15,7 @@ vi.mock("@/lib/access-api", async (orig) => ({
 }));
 vi.mock("@/lib/workspace-store", () => ({ useWorkspace: () => ({ projects: [{ id: "prj_shop", name: "shop" }] }) }));
 vi.mock("@/lib/mcp-gateway-api", () => ({
-  gatewayApi: { upstreams: async () => [{ id: "mcpu_1", name: "tracker", tools: [{ name: "search", listed_as: "tracker__search", action: "read" }, { name: "create_issue", listed_as: "tracker__create_issue", action: "write" }] }] },
+  gatewayApi: { upstreams: async () => [{ id: "mcpu_1", name: "tracker", tools: [{ name: "search", listed_as: "tracker__search", action: "read" }, { name: "create_issue", listed_as: "tracker__create_issue", action: "write", resource_arg: "repo" }] }] },
 }));
 
 /**
@@ -81,5 +81,8 @@ describe("the builder", () => {
     await userEvent.click(await screen.findByRole("checkbox", { name: "tracker tool search" }));
     await waitFor(() => expect(seen.at(-1)).toEqual([{ product: "mcp", resources: [{ id: "mcpu_1", index: "search" }], actions: { read: "allow" } }]));
     expect(screen.getByText(/MCP servers · read · tracker tools search/)).toBeTruthy();
+    // A tool the operator gave a resource argument takes the values it may be called for.
+    await userEvent.type(screen.getByLabelText("tracker create_issue repo values"), "acme/site{Enter}");
+    await waitFor(() => expect(seen.at(-1)?.[0].resources).toEqual([{ id: "mcpu_1", index: "search" }, { id: "mcpu_1", index: "create_issue:acme/site" }]));
   });
 });

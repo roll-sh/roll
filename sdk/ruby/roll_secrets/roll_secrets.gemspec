@@ -5,7 +5,7 @@ require_relative "lib/roll_secrets/version"
 Gem::Specification.new do |s|
   s.name = "roll_secrets"
   s.version = RollSecrets::VERSION
-  s.summary = "A client for roll secrets: values, sealed resolves, digests, watching for changes and transit keys"
+  s.summary = "A client for roll secrets: values and exports, sealed resolves, digests, watching for changes, one key's record, value, writes and TOTP codes, and transit keys"
   s.description = "The same surface as @roll/secrets and roll's Go and Python clients, on Ruby's standard library only (net/http, json, openssl)."
   s.authors = ["roll"]
   s.files = Dir["lib/**/*.rb"] + ["README.md"]

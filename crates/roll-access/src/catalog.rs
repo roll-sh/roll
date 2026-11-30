@@ -29,7 +29,9 @@ pub enum Act {
     /// names (the MCP gateway, docs/mcp.md "Gateway"): `read`, `write` or `delete`, from the tool's
     /// annotations as the operator last reviewed them, or the stricter one the operator holds it
     /// at (`upstreams::Pinned::action`; the evaluator reads it). A tool that isn't pinned has no
-    /// action, and the call is refused.
+    /// action, and the call is refused. The body is read too: a tool the operator gave a resource
+    /// argument is called for that argument's value (`upstreams::Pinned::resource_value`), which
+    /// goes under the tool in the resource's `index` (`create_issue:acme/site`).
     Pinned(&'static str),
 }
 
@@ -320,7 +322,7 @@ pub type Sources = Vec<(String, Option<String>)>;
 
 impl Row {
     pub fn needs_body(&self) -> bool {
-        self.admin_if_field.is_some() || self.project_in_body.is_some() || self.path_body.is_some() || matches!(self.act, Act::Body(_) | Act::Raw(_)) || matches!(self.copies_from, Some(CopyFrom::Body(_) | CopyFrom::Each(_))) || matches!(self.lends, Some(Lend::Each(_)))
+        self.admin_if_field.is_some() || self.project_in_body.is_some() || self.path_body.is_some() || matches!(self.act, Act::Body(_) | Act::Raw(_) | Act::Pinned(_)) || matches!(self.copies_from, Some(CopyFrom::Body(_) | CopyFrom::Each(_))) || matches!(self.lends, Some(Lend::Each(_)))
     }
 
     /// Whether a JSON body has the shape this row decides from: an object (an array where the row
@@ -1278,7 +1280,9 @@ static ROWS: &[Row] = &[
     // removing and reviewing one decides what every agent is offered: admin. A call is the action
     // its tool was pinned with, on that tool (`{tool}` is the resource's `index`): a rule can name
     // some of an upstream's tools (`{"id": "mcpu_1", "index": "search,get_*"}`), and one that
-    // names none is the whole upstream. The list keeps an upstream such a rule reaches, and the
+    // names none is the whole upstream. A tool with a resource argument is called for one value
+    // of it, under the tool (`"index": "create_issue:acme/site"`); a rule that names only the tool
+    // reaches every value. The list keeps an upstream such a rule reaches, and the
     // gateway answers only the tools the grant reaches in it; reading one (its pinned definitions,
     // for whoever reviews it) stays the whole upstream's.
     row("GET", "/v1/mcp/upstreams", "mcp", R, list("id")).filters_index(),
@@ -2168,6 +2172,9 @@ static ROWS: &[Row] = &[
     row("DELETE", "/v1/apps/services/{id}/environments/{env}/private-network", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")),
     // A sandbox runs any command, with the environment's variables when asked, and reads back
     // any file: admin, as a shell is (seeing which there are is read).
+    // A data copy writes the linked database from a source the caller only names (a variable,
+    // a reference read as them): deploy on production, write elsewhere, as a deploy there is.
+    row("POST", "/v1/apps/services/{id}/environments/{env}/data/copy", "apps", Act::ProductionIf("env"), one(PG, "service")).env(EnvFrom::Param("env")),
     row("GET", "/v1/apps/services/{id}/environments/{env}/sandboxes", "apps", R, one(PG, "service")).env(EnvFrom::Param("env")),
     row("POST", "/v1/apps/services/{id}/environments/{env}/sandboxes", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")),
     row("GET", "/v1/apps/services/{id}/environments/{env}/sandboxes/{sbx}", "apps", R, one(PG, "service")).env(EnvFrom::Param("env")),
