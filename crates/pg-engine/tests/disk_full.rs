@@ -320,6 +320,77 @@ impl Work {
     }
 }
 
+/// Bulk DELETEs whose scans keep the rows they leave for the table's file
+/// (`storage::rewrite`): three quarters of a table of 20,000 rows each (so the compaction its
+/// deletions force would write the table again whatever L0 held of it), the rows it leaves
+/// updated before. In an engine of its own beside the first, on the same disk: here a
+/// megabyte of a transaction's writes goes in as files of its own, as a big table's
+/// statements' do, the table is too big to model (its DELETE's scan reads the rows as
+/// stored) and a few thousand deletions count as the many that make a compaction due,
+/// while the statements above keep the first engine's sizes. The disk fills under the
+/// statement's own writes (53100, the rows as before), under the rows' file as the
+/// background writes it and under the manifest as the file goes in (the statement
+/// succeeded: the rows are gone either way, and the rewrite, given up, leaves no file).
+/// Returns the table's rows and their v's sum, as acknowledged.
+fn rewriting_deletes(disk: &mut Disk, dir: &Path) -> (u64, u64) {
+    use pg_engine::storage::rewrite::{DROPPED, INSTALLED, with_limits};
+    use std::sync::atomic::Ordering;
+    disk.leave(ROOM);
+    let engine = pg_engine::storage::with_txn_spill_bytes(1 << 20, || open(dir));
+    let go = |disk: &mut Disk| -> (u64, u64) {
+        let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+        let idle = || {
+            let waited = std::time::Instant::now();
+            while engine.background_running_for_test() {
+                assert!(waited.elapsed() < Duration::from_secs(120), "the engine's background work doesn't end");
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        };
+        // (d: 1 for the rows the DELETEs take, three of four.)
+        const ROWS: &str = "g, 0, md5(g::text) || md5((g + 1)::text) || md5((g + 2)::text) || md5((g + 3)::text), CASE WHEN g % 4 = 0 THEN 0 ELSE 1 END";
+        let must = |s: &mut pg_engine::session::Session, sql: &str| {
+            s.query(sql).unwrap_or_else(|e| panic!("{sql}, with space on the disk: {e:?}"));
+        };
+        let mut rw = (0u64, 0u64);
+        let (installed, dropped) = (INSTALLED.load(Ordering::Relaxed), DROPPED.load(Ordering::Relaxed));
+        let mut failed = 0;
+        for k in (0..=3 << 20).step_by(256 << 10).chain([ROOM]) {
+            // (The table anew each time: the rows a DELETE takes lie among those it leaves,
+            // as they were loaded, so the rewrite's first look meets them.)
+            disk.leave(ROOM);
+            must(&mut s, "DROP TABLE IF EXISTS rw");
+            idle();
+            disk.leave(ROOM);
+            must(&mut s, "CREATE TABLE rw (id int NOT NULL, v int, pad text, d int) WITH (autovacuum_enabled = off)");
+            must(&mut s, &format!("INSERT INTO rw SELECT {ROWS} FROM generate_series(1, 20000) g"));
+            must(&mut s, "CREATE UNIQUE INDEX rw_id ON rw (id)");
+            must(&mut s, "UPDATE rw SET v = v + 1 WHERE d = 0");
+            rw = (20_000, 5_000);
+            // (The files as they are from here: a rewrite starts with no compaction running.)
+            idle();
+            disk.leave(k);
+            match s.query("DELETE FROM rw WHERE d = 1") {
+                Ok(_) => rw.0 = 5_000,
+                Err(e) => {
+                    assert_eq!(e.code, "53100", "the DELETE with {k} bytes free: {e:?}");
+                    failed += 1;
+                }
+            }
+            // (Its file going in, or the compaction, on the full disk still.)
+            idle();
+            let have = s.query("SELECT count(*), sum(v) FROM rw").unwrap_or_else(|e| panic!("the table after its DELETE with {k} bytes free: {e:?}"));
+            assert_eq!(format!("{:?}", have.last().unwrap().rows), format!("[[Int8({}), Int8({})]]", rw.0, rw.1), "the table after its DELETE with {k} bytes free");
+        }
+        let (installed, dropped) = (INSTALLED.load(Ordering::Relaxed) - installed, DROPPED.load(Ordering::Relaxed) - dropped);
+        assert!(installed > 0, "no DELETE's rewrite went in, with space or without: {}", pg_engine::storage::rewrite::last_why());
+        assert!(dropped > 0, "the full disk dropped no DELETE's rewrite");
+        eprintln!("{TEST}: of 14 rewriting DELETEs the full disk failed {failed} and dropped the rewrites of {dropped}; {installed} went in");
+        disk.leave(ROOM);
+        rw
+    };
+    pg_engine::exec::sizing::with_max_versions(500, || with_limits(2048, 2048, || go(disk)))
+}
+
 fn work(dir: &Path, filler: &Path) {
     let engine = open(dir);
     let addr = pg_engine::server::spawn(engine.clone(), "127.0.0.1:0", ServerOptions { auth: AuthMethod::Trust }).unwrap().to_string();
@@ -402,8 +473,12 @@ fn work(dir: &Path, filler: &Path) {
         }
         ok
     });
+    // A bulk DELETE whose scan keeps the rows it leaves for the table's file
+    // (`storage::rewrite`), in an engine of its own on the same disk.
+    let rw = rewriting_deletes(&mut w.disk, &dir.with_file_name("data-rw"));
     w.disk.leave(ROOM);
     w.check("at the end");
+    println!("rw {} {}", rw.0, rw.1);
     for (b, (n, v)) in &w.m.rows {
         println!("batch {b} {n} {v}");
     }
@@ -449,6 +524,7 @@ fn in_namespace() {
     assert!(out.status.success(), "{}", nested(&out));
     eprint!("{}", stderr.lines().filter(|l| l.starts_with(TEST)).map(|l| format!("{l}\n")).collect::<String>());
     let mut want = Model::default();
+    let mut rw = None;
     for l in stdout.lines() {
         // (The first line follows libtest's "test ... " on its line.)
         let f: Vec<&str> = l.split(' ').collect();
@@ -459,6 +535,7 @@ fn in_namespace() {
             [.., "table", t] => {
                 want.tables.insert(t.to_string());
             }
+            [.., "rw", n, v] => rw = Some(format!("[[Int8({n}), Int8({v})]]")),
             _ => {}
         }
     }
@@ -467,6 +544,12 @@ fn in_namespace() {
     let addr = pg_engine::server::spawn(engine.clone(), "127.0.0.1:0", ServerOptions { auth: AuthMethod::Trust }).unwrap().to_string();
     let mut c = raw::Raw::connect(&addr, "postgres");
     assert_eq!(read(&mut c), want, "after the crash: the data (left) against what was acknowledged");
+    engine.shutdown();
+    let engine = open(&dir.with_file_name("data-rw"));
+    let mut s = engine.connect(1, "postgres", "postgres", "t").unwrap();
+    let have = s.query("SELECT count(*), sum(v) FROM rw").unwrap();
+    assert_eq!(Some(format!("{:?}", have.last().unwrap().rows)), rw, "after the crash: the rewritten table");
+    drop(s);
     engine.shutdown();
 }
 

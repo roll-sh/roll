@@ -184,7 +184,7 @@ pub fn hash64_2(b: &[u8]) -> u64 {
 
 /// How many bytes `a` and `b` start with alike, 8 at a time.
 #[inline]
-fn common_prefix(a: &[u8], b: &[u8]) -> usize {
+pub(super) fn common_prefix(a: &[u8], b: &[u8]) -> usize {
     let n = a.len().min(b.len());
     let mut i = 0;
     while i + 8 <= n {
@@ -4212,6 +4212,20 @@ impl SstReader {
                 Some(Arc::new(set))
             }
         };
+        // (Its last blocks whose every entry is dead are no blocks of the reader: nothing of
+        // them is read. A commit's file left without a table's rows, which were its last
+        // (`storage::rewrite`), has megabytes of them, and a reader would load each block to
+        // pass over it.)
+        if let Some(set) = &dead {
+            let whole = |b: usize| index.at[b].2 > 0 && set.block(b).is_some_and(|w| w.iter().map(|x| x.count_ones()).sum::<u32>() == index.at[b].2);
+            let mut blocks = index.at.len();
+            while blocks > 1 && whole(blocks - 1) {
+                blocks -= 1;
+            }
+            if blocks < index.at.len() {
+                index.truncate(blocks);
+            }
+        }
         let cache_id = cache.next_file_id();
         Ok(SstReader {
             meta,
@@ -4629,6 +4643,14 @@ impl BlockIndex {
     fn key(&self, i: usize) -> &[u8] {
         let start = if i == 0 { 0 } else { self.ends[i - 1] as usize };
         &self.keys[start..self.ends[i] as usize]
+    }
+
+    /// The index of its first `blocks` blocks alone.
+    fn truncate(&mut self, blocks: usize) {
+        self.keys.truncate(self.ends[blocks - 1] as usize);
+        self.ends.truncate(blocks);
+        self.at.truncate(blocks);
+        self.index_words();
     }
 
     fn index_words(&mut self) {

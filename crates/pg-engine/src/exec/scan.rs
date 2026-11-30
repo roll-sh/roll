@@ -6384,7 +6384,7 @@ impl Node for ScanNode {
     /// A plain sequential scan's rows with their keys (a DELETE's source), as `next` would
     /// return them: as stored where its filter is decided over the stored values (or it has
     /// none) and nothing is out of line, else as `emit` makes them.
-    fn each_keyed(&mut self, f: &mut dyn FnMut(&[u8], super::Stored<'_>) -> Result<()>, ctx: &ExecCtx) -> Result<Option<()>> {
+    fn each_keyed(&mut self, f: &mut dyn FnMut(&[u8], super::Stored<'_>) -> Result<()>, mut rest: Option<&mut dyn super::Rest>, ctx: &ExecCtx) -> Result<Option<()>> {
         let p = &self.plan;
         if self.par.is_some()
             || self.emitted > 0
@@ -6413,8 +6413,29 @@ impl Node for ScanNode {
         }
         self.par_tried = true;
         let filtered = p.filter.is_some();
+        // (The rows left out go to `rest` as stored when the scan reads all of the table's,
+        // forward, a batch at a time from the store, `next_plain`: told once when it doesn't.)
+        if let Some(r) = &mut rest {
+            let rows = index_prefix(p.table.oid, 0);
+            let whole = self.ranges.len() == 1 && self.ranges[0].0 == rows && self.ranges[0].1 == prefix_end(&rows);
+            if !whole || self.cur_range != 0 || self.iter.is_some() || self.rev || self.skip.is_some() || p.current_of.is_some() {
+                r.none();
+                rest = None;
+            }
+        }
+        // (Where in the store's batch they are: `rest` is shown the batch once its last row
+        // is read, before the scan fills it again, and no row is copied for it.)
+        let mut left: Vec<u32> = Vec::new();
         loop {
             ctx.check()?;
+            if let Some(r) = &mut rest
+                && self.held
+                && self.rb.remaining() <= 1
+                && !left.is_empty()
+            {
+                r.batch(&self.rb, &left);
+                left.clear();
+            }
             if !self.next_raw_ref(ctx)? {
                 return Ok(Some(()));
             }
@@ -6429,11 +6450,23 @@ impl Node for ScanNode {
                 false if filtered => self.filter_kernel(bytes, None, ctx),
                 false => Some(true),
             };
+            // (A row left out, for `rest`: as stored only when it came in the store's batch,
+            // of a scan that leaves out-of-line values where they are, `seek`.)
+            let stored = one.is_none() && self.toast.is_some();
+            let mut leave = |rest: &mut Option<&mut dyn super::Rest>| match rest {
+                Some(_) if stored => left.push(rb.pos() as u32),
+                Some(r) => {
+                    r.none();
+                    *rest = None;
+                }
+                None => {}
+            };
             let r = match pass {
                 Some(pass) => {
                     self.count_row(ctx);
                     if !pass {
                         ctx.filtered(self.key);
+                        leave(&mut rest);
                         Ok(())
                     } else {
                         self.emitted += 1;
@@ -6442,7 +6475,10 @@ impl Node for ScanNode {
                 }
                 None => match self.emit(key, bytes, ctx) {
                     Ok(Some(row)) => f(key, super::Stored::Row(row)),
-                    Ok(None) => Ok(()),
+                    Ok(None) => {
+                        leave(&mut rest);
+                        Ok(())
+                    }
                     Err(e) => Err(e),
                 },
             };

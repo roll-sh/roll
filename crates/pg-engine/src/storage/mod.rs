@@ -20,6 +20,7 @@ pub mod point;
 #[cfg(feature = "powerloss")]
 pub mod powerloss;
 pub mod rdel;
+pub mod rewrite;
 pub mod row;
 pub mod sst;
 pub mod toast;
@@ -463,11 +464,20 @@ pub struct StoreOptions {
     /// Near the L0 trigger, L0's files are merged into one L0 file while the L1 files they
     /// would be merged with are big beside them (`Store::merge_l0`; off: always into L1).
     pub l0_merge: bool,
+    /// A bulk DELETE's scan writes the rows it leaves as the table's file, in place of the
+    /// compaction its deletions force (`rewrite`; on by default, `ROLL_SCAN_REWRITE=0` turns
+    /// it off: the compaction then merges the files as before).
+    pub scan_rewrite: bool,
 }
 
 /// `StoreOptions::colblocks`' default: `ROLL_COLBLOCKS=1`.
 fn colblocks_default() -> bool {
     std::env::var("ROLL_COLBLOCKS").is_ok_and(|v| v == "1")
+}
+
+/// `StoreOptions::scan_rewrite`'s default: on, unless `ROLL_SCAN_REWRITE=0`.
+fn scan_rewrite_default() -> bool {
+    !std::env::var("ROLL_SCAN_REWRITE").is_ok_and(|v| v == "0")
 }
 
 /// When a store writes its marked files (`Store::mark_dead`) again without their dead
@@ -548,6 +558,7 @@ impl Default for StoreOptions {
             copy_blocks: true,
             colblocks: colblocks_default(),
             l0_merge: true,
+            scan_rewrite: scan_rewrite_default(),
         }
     }
 }
@@ -869,6 +880,13 @@ pub struct Store {
     linked_bottom: AtomicBool,
     /// L1 blocks compactions copied as they were (`Compacted::copy_blocks`).
     copied_blocks: AtomicU64,
+    /// Committed statements' rewrites of the tables they scanned, waiting to take their
+    /// base files' place (`rewrite`), and whether there are any.
+    rewrites: Mutex<Vec<rewrite::Pending>>,
+    rewrites_any: AtomicBool,
+    /// Held (read) while a rewrite's files are written (`Store::settle`): `close` waits for
+    /// that to end, as it does for `reclaim`'s.
+    rewriting: parking_lot::RwLock<()>,
     closed: AtomicBool,
     /// Small ranges scanned whole again and again, kept as version chains (`hot`).
     hot: hot::Hot,
@@ -1173,6 +1191,9 @@ impl Store {
             closing: AtomicBool::new(false),
             linked_bottom: AtomicBool::new(false),
             copied_blocks: AtomicU64::new(0),
+            rewrites: Mutex::new(Vec::new()),
+            rewrites_any: AtomicBool::new(false),
+            rewriting: parking_lot::RwLock::new(()),
             closed: AtomicBool::new(false),
             hot: hot::Hot::default(),
             dead: Arc::default(),
@@ -2144,6 +2165,24 @@ impl Store {
         after: impl FnOnce(u64),
         linked: Vec<Arc<SstReader>>,
     ) -> Result<u64> {
+        self.commit_rewriting(keys, writes, check, each, after, linked, None)
+    }
+
+    /// `commit_sorted` of a transaction that holds a statement's rewrite of its table
+    /// (`rewrite`): the files, and which of `linked` hold that statement's deletions of the
+    /// table's rows. The rewrite waits from this commit on to take the table's place
+    /// (`install_rewrites`); a commit that fails drops it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_rewriting(
+        self: &Arc<Self>,
+        keys: usize,
+        writes: &mut dyn Iterator<Item = Result<(Vec<u8>, Option<Bytes>)>>,
+        check: impl FnOnce(&Store, &mut Vec<(Vec<u8>, Option<Bytes>)>) -> Result<()>,
+        each: &dyn Fn(&Store, &[u8]) -> Result<()>,
+        after: impl FnOnce(u64),
+        linked: Vec<Arc<SstReader>>,
+        rewrite: Option<(rewrite::Prepared, Vec<usize>)>,
+    ) -> Result<u64> {
         let ts;
         {
             let mut c = self.commit.lock();
@@ -2154,7 +2193,7 @@ impl Store {
             check(self, &mut extra)?;
             sort_writes(&mut extra);
             ts = self.assigned.load(Ordering::Acquire) + 1;
-            self.ingest_stream_locked(&mut c, ts, keys, writes, extra, each, linked)?;
+            self.ingest_stream_locked(&mut c, ts, keys, writes, extra, each, linked, rewrite)?;
             after(ts);
         }
         self.schedule_background();
@@ -2177,7 +2216,7 @@ impl Store {
         // (A transaction's writes come sorted; others are sorted here.)
         sort_writes(&mut writes);
         let n = writes.len();
-        self.ingest_stream_locked(c, ts, n, &mut writes.into_iter().map(Ok), Vec::new(), &|_, _| Ok(()), Vec::new())
+        self.ingest_stream_locked(c, ts, n, &mut writes.into_iter().map(Ok), Vec::new(), &|_, _| Ok(()), Vec::new(), None)
     }
 
     /// `ingest_locked` of `writes` coming in key order (strictly ascending), merged with
@@ -2193,6 +2232,7 @@ impl Store {
         extra: Vec<(Vec<u8>, Option<Bytes>)>,
         each: &dyn Fn(&Store, &[u8]) -> Result<()>,
         linked: Vec<Arc<SstReader>>,
+        rewrite: Option<(rewrite::Prepared, Vec<usize>)>,
     ) -> Result<()> {
         // (Its writes don't go through `apply_hot`.)
         self.hot.clear();
@@ -2289,12 +2329,17 @@ impl Store {
             files.iter().for_each(|f| f.mark_obsolete());
             Err(e)
         };
+        let linked_at = files.len();
         for run in &linked {
             match self.link_run(run, ts) {
                 Ok(r) => files.push(r),
                 Err(e) => return fail(&files, e),
             }
         }
+        // (A rewrite of a table the transaction scanned, `rewrite`: the runs holding its
+        // deletions by their files' ids, to go with the table's old files once the commit is
+        // in. A commit that fails below drops it, and its files with it.)
+        let rewrite = rewrite.map(|(p, runs)| (p, runs.iter().map(|&i| files[linked_at + i].meta.id).collect::<Vec<u64>>()));
         // (Linked runs no other source holds keys of go to L1 at once: written once, never
         // compacted. L1 changes under `bg` only; when busy, they go to L0 as the others.)
         let bg = if linked.is_empty() { None } else { self.bg.try_lock() };
@@ -2331,6 +2376,11 @@ impl Store {
             *m = next;
             // (Handed out before its versions can be read: `last_assigned_ts`.)
             self.assigned.store(ts, Ordering::Release);
+            // (The commit is in: its rewrite waits from before a view holds its files, so no
+            // compaction finds them without it.)
+            if let Some((p, deletes)) = rewrite {
+                self.add_rewrite(rewrite::Pending::new(p, deletes, ts));
+            }
             let mut v = self.view.write();
             let mut l1 = v.l1.clone();
             let mut imm: Vec<Frozen> = Vec::new();
@@ -2553,6 +2603,9 @@ impl Store {
                     this.bg_running.store(false, Ordering::Release);
                     this.schedule_reclaim();
                     if let Err(e) = r {
+                        // (A statement's rewrite still waiting goes with it: on a full disk
+                        // its files are the space the next attempt needs.)
+                        this.drop_rewrites();
                         warn!(dir = %this.dir.display(), error = %e, "background flush/compaction failed");
                         break;
                     }
@@ -2703,6 +2756,22 @@ impl Store {
     /// versions no snapshot can see; or when L0 holds only small files whose keys are in small
     /// L1 files, for little (`small_bytes`).
     pub fn maybe_compact(&self) -> Result<()> {
+        // A statement's rewrite of its table (`rewrite`) goes in first, in the place of the
+        // files its deletions' compaction would merge: after the same wait for its commit's
+        // own snapshot, its rows written here (where the compaction would have written
+        // them), and whether or not a compaction is due.
+        if self.rewrites_wait() {
+            let (newest, before) = self.view.with(|v| {
+                let newest = v.l0.iter().map(|s| s.meta.max_ts).max().unwrap_or(0);
+                (newest, v.l0.iter().map(|s| s.meta.max_ts).filter(|&t| t < newest).max().unwrap_or(0))
+            });
+            self.wait_unpinned(newest, before);
+            self.settle_rewrites();
+            let _g = self.bg.lock();
+            if !self.closed.load(Ordering::Acquire) {
+                self.install_rewrites()?;
+            }
+        }
         let (n, bytes, newest, before) = self.view.with(|v| {
             let newest = v.l0.iter().map(|s| s.meta.max_ts).max().unwrap_or(0);
             let before = v.l0.iter().map(|s| s.meta.max_ts).filter(|&t| t < newest).max().unwrap_or(0);
@@ -2912,6 +2981,9 @@ impl Store {
         if self.closed.load(Ordering::Acquire) {
             return Ok(());
         }
+        // (A statement's rewrite of its table first: its base files and deletions are then
+        // no inputs.)
+        self.install_rewrites()?;
         let view = self.view();
         if view.l0.is_empty() {
             return Ok(());
@@ -3433,6 +3505,10 @@ impl Store {
             self.collect_ranges()?;
             self.rewrite_linked_l1_for_close()?;
         }
+        // (Rewrites still waiting: their files go while the directory is this store's, and
+        // the threads writing some, which `closing` stops, are waited for.)
+        self.drop_rewrites();
+        drop(self.rewriting.write());
         if self.closed.swap(true, Ordering::AcqRel) {
             return Ok(());
         }

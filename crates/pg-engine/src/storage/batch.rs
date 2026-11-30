@@ -388,6 +388,8 @@ struct Ent {
 }
 
 const OWN: u32 = u32::MAX;
+/// `RowBatch::place`'s buffer index of a value in the batch's own bytes.
+pub(super) const OWN_BUF: u32 = OWN;
 
 /// A batch of (key, value) rows and a cursor over them (`pos`).
 #[derive(Default)]
@@ -444,6 +446,23 @@ impl RowBatch {
     #[inline]
     pub fn key(&self, i: usize) -> &[u8] {
         &self.keys[self.key_start(i)..self.ents[i].key_end as usize]
+    }
+
+    /// Where row `i`'s value is: its buffer's index (`bufs`; `OWN_BUF`: the batch's own
+    /// bytes, `own`), the place in it and its length.
+    #[inline]
+    pub(super) fn place(&self, i: usize) -> (u32, u32, u32) {
+        let e = self.ents[i];
+        (e.buf, e.off, e.len)
+    }
+
+    /// The buffers its rows' values lie in, and its own bytes (`place`).
+    pub(super) fn bufs(&self) -> &[Bytes] {
+        &self.bufs
+    }
+
+    pub(super) fn own(&self) -> &[u8] {
+        &self.own
     }
 
     /// Row `i`'s value's length.
