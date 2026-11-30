@@ -388,8 +388,10 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The rest of the 2026-11-30 review, interaction and consistency.** Menus and popovers
-   (position at the window's edge, arrow keys, Escape), tables (numbers in mono and right-aligned,
+1. **The rest of the 2026-11-30 review, interaction and consistency.** Menus: the account menu
+   (`workspace/account.tsx`), roll code's ref picker (`repo/ref-picker.tsx`), secrets' notify menu
+   and previews' menu close on Escape but take no arrows (the Add menu's `walk` in add-list.tsx is
+   the pattern); then their position at the window's edge. Tables (numbers in mono and right-aligned,
    truncation with the full value in a tooltip; the test rolld needs rows seeded first: on it only
    queues' Usage has numbers in a table, and those pass), and empty states' wording and first
    action, compared side by side across products.
@@ -417,9 +419,7 @@ pages, storage's sign-in, streams; dark and light):
 
 - The project's Add menu, a command menu (type to filter, Enter takes the first match), took no
   arrows, and Escape dropped focus on the page. Arrows now walk the search and the options (down
-  into the list, up back to the search), and Escape gives focus back to Add. The other menus
-  outside the agents surface are disclosures, Base UI's own (keys built in), or pickers already
-  driven by keys.
+  into the list, up back to the search), and Escape gives focus back to Add.
 
 Looked at and left: agents' Connect and Shares put an icon before the heading; that's the agents
 surface's own system (docs/code/agents-design.md). Testers, seen by someone who isn't an admin,
