@@ -26,9 +26,6 @@ pub const KEY_HEADER: &str = "x-roll-preview-key";
 pub const PASS_PATH: &str = "/__roll/pass";
 /// The most hosts a visitor's access is handed on to (a browser follows about 20 redirects).
 const PASS_HOSTS: usize = 8;
-/// How long a host remembers it handed a visitor's access on ([`pass_cookie`]), in seconds: a
-/// signed-in session's life, after which a page load goes round once more.
-const PASS_REMEMBERED_S: i64 = crate::visit::SESSION_S;
 /// The query parameters that let a visitor in (a link's token, a share link's): roll's own,
 /// taken off a URL before the app sees it.
 const GRANTS: [&str; 2] = ["roll_access", "roll_share"];
@@ -56,9 +53,10 @@ pub(crate) type Seen = (Instant, u64, Arc<PreviewHosts>);
 #[derive(Debug)]
 struct PreviewService {
     id: String,
-    /// Its environment has a gate: a visitor's access is handed on only to such a host (a
-    /// public one would pass `/__roll/pass`, with the token in it, to its app).
-    private: bool,
+    /// Its environment's gate: a visitor's access is handed on only to a host with one (a public
+    /// one would pass `/__roll/pass`, with the token in it, to its app), and a session only to
+    /// one that takes its kind of login ([`takes`]).
+    access: Option<crate::model::Access>,
     /// Its name on the apps domain.
     generated: String,
     /// Its label under the project's active preview domain.
@@ -93,6 +91,10 @@ impl PreviewHosts {
         self.origins().any(|o| o.eq_ignore_ascii_case(origin))
     }
 
+    fn access(&self, service: &str) -> Option<&crate::model::Access> {
+        self.services.iter().find(|s| s.id == service)?.access.as_ref()
+    }
+
     /// The round a visitor at `service`'s `host` goes: the private services' origins on the same
     /// kind of name (the apps domain's, or the preview domain's), `service`'s own among them.
     /// None when `host` is neither of `service`'s (a custom domain is handed nothing on).
@@ -109,7 +111,7 @@ impl PreviewHosts {
         Some(
             self.services
                 .iter()
-                .filter(|s| s.private)
+                .filter(|s| s.access.is_some())
                 .filter_map(|s| match labelled {
                     true => s.labelled.as_deref().map(|o| (s.id.as_str(), o)),
                     false => Some((s.id.as_str(), s.generated.as_str())),
@@ -122,6 +124,31 @@ impl PreviewHosts {
 /// The services a visitor in at `from` is handed on to, in order.
 fn others<'a>(round: &'a [(&'a str, &'a str)], from: &'a str) -> impl Iterator<Item = &'a (&'a str, &'a str)> {
     round.iter().filter(move |(id, _)| *id != from).take(PASS_HOSTS)
+}
+
+/// The services of a round from `from` still to visit after `here` (all of them at `from`).
+fn after<'a>(round: &'a [(&'a str, &'a str)], from: &'a str, here: &str) -> Vec<&'a (&'a str, &'a str)> {
+    let all: Vec<_> = others(round, from).collect();
+    match all.iter().position(|(id, _)| *id == here) {
+        Some(i) => all[i + 1..].to_vec(),
+        None if here == from => all,
+        None => Vec::new(),
+    }
+}
+
+/// Whether an environment's gate takes a session handed on for `user` and the `login` that let
+/// them in: a roll login only where people sign in to roll (`signed_in`), a provider's
+/// (`sso:<entry> <email>`) only where `sso` is that provider and its `allow` names that entry, as
+/// [`Apps::visitor`] checks it at every request.
+fn takes(access: &crate::model::Access, user: &str, login: &str) -> bool {
+    match login.strip_prefix("sso:") {
+        Some(rest) => {
+            let entry = rest.rsplit_once(' ').map_or(rest, |(e, _)| e);
+            let provider = user.strip_prefix("sso:").and_then(|r| r.split(':').next());
+            access.sso.as_ref().is_some_and(|s| Some(s.provider.as_str()) == provider && s.allow.iter().any(|a| a == entry))
+        }
+        None => access.signed_in,
+    }
 }
 
 impl Apps {
@@ -137,7 +164,7 @@ impl Apps {
             return Some(v);
         }
         let (sid, e) = (service.to_string(), env.to_string());
-        type Row = (String, String, bool, Option<String>, Vec<String>);
+        type Row = (String, String, Option<crate::model::Access>, Option<String>, Vec<String>);
         let (wildcard, rows): (Option<String>, Vec<Row>) = self
             .db(move |s| {
                 let project = s.service(&sid)?.project;
@@ -151,8 +178,8 @@ impl Apps {
                     let Ok(row) = s.environment(&svc.id, &e) else { continue };
                     let label = s.preview_host(&svc.id, &e)?;
                     let domains = s.domains(&svc.id, &e)?.into_iter().filter(|d| d.status == crate::model::DomainStatus::Active).map(|d| d.hostname).collect();
-                    let private = s.access(&svc.id, &e)?.is_some();
-                    rows.push((svc.id, row.slug, private, label, domains));
+                    let access = s.access(&svc.id, &e)?;
+                    rows.push((svc.id, row.slug, access, label, domains));
                 }
                 Ok((wildcard, rows))
             })
@@ -161,9 +188,9 @@ impl Apps {
         let under = wildcard.as_deref().and_then(|w| w.strip_prefix("*."));
         let services = rows
             .into_iter()
-            .map(|(id, slug, private, label, domains)| PreviewService {
+            .map(|(id, slug, access, label, domains)| PreviewService {
                 id,
-                private,
+                access,
                 generated: self.url(&slug),
                 labelled: label.zip(under).map(|(l, u)| self.origin(&format!("{l}.{u}"))),
                 domains: domains.iter().map(|d| self.origin(d)).collect(),
@@ -229,11 +256,11 @@ pub(crate) async fn preflight(apps: &Arc<Apps>, service: &str, env: &str, method
     Some(r)
 }
 
-/// How a visitor is in at this host, as what hands them on: the link's token, a share link's,
-/// or their session here (a signed-in person's).
+/// How a visitor is in at this host, as what hands them on: the link's token, a share link's
+/// (with when it ends, in ms), or their session here (a signed-in person's).
 pub(crate) enum Came {
     Link(String),
-    Share(String),
+    Share(String, i64),
     Session(String),
 }
 
@@ -243,7 +270,7 @@ impl Came {
     fn mark(&self, round: &[(&str, &str)]) -> String {
         let (kind, token) = match self {
             Came::Link(t) => ("link", t),
-            Came::Share(t) => ("share", t),
+            Came::Share(t, _) => ("share", t),
             Came::Session(t) => ("session", t),
         };
         let hosts: Vec<&str> = round.iter().map(|(_, o)| *o).collect();
@@ -361,7 +388,8 @@ fn encode(v: &str) -> String {
 /// the preview's other services, so the page's requests to them (`credentials: "include"`) carry
 /// a cookie of each host's own. Nothing is set on a parent domain (every preview shares it):
 /// the browser goes through [`PASS_PATH`] on each other host and back, once per way in (a cookie
-/// here remembers it; a new link, session or service starts another round). Only a navigation a
+/// here remembers it for as long as the way in lasts, a link's for the browser's session; a new
+/// link, share, session or service starts another round). Only a navigation a
 /// browser says is one (`Sec-Fetch-Dest: document`): a browser keeps the cookie that ends the
 /// round, and a script sending a pasted cookie, which may keep none, is never sent round in
 /// circles.
@@ -375,35 +403,53 @@ async fn hand_on(apps: &Arc<Apps>, service: &str, env: &str, method: &Method, ur
     let host = headers.get(header::HOST).and_then(|h| h.to_str().ok())?;
     let hosts = apps.preview_hosts(service, env).await?;
     let round = hosts.round(service, host)?;
-    let &(first, first_origin) = others(&round, service).next()?;
     let (name, mark) = (pass_cookie(apps, env), came.mark(&round));
     if remembered.is_some_and(|v| same(v, &mark)) {
         return None;
     }
-    let grant = grant(apps, service, first, env, came).await?;
+    let stop = next_stop(apps, &hosts, &round, service, service, env, came).await?;
     let to = uri.path_and_query().map_or("/", |p| p.as_str());
-    let mut r = passed_on(&format!("{first_origin}{PASS_PATH}?{grant}&from={}&to={}", encode(service), encode(to)))?;
-    r.headers_mut().append(header::SET_COOKIE, roll_cookie(apps, &name, &mark, Some(PASS_REMEMBERED_S))?);
+    let mut r = passed_on(&format!("{}{PASS_PATH}?{}&from={}&to={}", stop.origin, stop.grant, encode(service), encode(to)))?;
+    r.headers_mut().append(header::SET_COOKIE, roll_cookie(apps, &name, &mark, stop.life)?);
     Some(r)
 }
 
-/// What lets the visitor in at `next` (another of the preview's services): the link's or the
-/// share link's token, as the links roll hands out carry them (taken off the URL at once), or,
-/// for a session at `here`, a one-use ticket (a minute) to `next` for its person and roll login,
-/// carrying when that session ends.
-async fn grant(apps: &Arc<Apps>, here: &str, next: &str, env: &str, came: &Came) -> Option<String> {
+/// The next host of a round, what lets the visitor in there, and how long the way in lasts in
+/// seconds (none: the browser's session, a link's).
+struct Stop<'a> {
+    origin: &'a str,
+    grant: String,
+    life: Option<i64>,
+}
+
+/// A link's or a share link's token as the links roll hands out carry it (taken off the URL at once).
+fn carried(param: &str, token: &str) -> String {
+    format!("{param}={}", encode(token))
+}
+
+/// Where a visitor in at `here` goes next on the round from `from`: for the link's or the share
+/// link's token, the next host (a host it doesn't hold at passes it on, [`pass`]); for a session
+/// at `here`, the next host whose gate takes its login ([`takes`]), with a one-use ticket (a
+/// minute) to it for the session's person and login, carrying when that session ends.
+async fn next_stop<'a>(apps: &Arc<Apps>, hosts: &PreviewHosts, round: &'a [(&'a str, &'a str)], from: &'a str, here: &str, env: &str, came: &Came) -> Option<Stop<'a>> {
+    let rest = after(round, from, here);
+    let now = code_sql::now_ms();
     match came {
-        Came::Link(t) => Some(format!("roll_access={}", encode(t))),
-        Came::Share(t) => Some(format!("roll_share={}", encode(t))),
+        Came::Link(t) => rest.first().map(|&&(_, origin)| Stop { origin, grant: carried("roll_access", t), life: None }),
+        Came::Share(t, ends) => rest.first().map(|&&(_, origin)| Stop { origin, grant: carried("roll_share", t), life: Some(((ends - now) / 1000).max(1)) }),
         Came::Session(t) => {
+            // Nobody further on signs anyone in: no session to read.
+            if !rest.iter().any(|(id, _)| hosts.access(id).is_some_and(|a| a.signed_in || a.sso.is_some())) {
+                return None;
+            }
             let (hash, sid, e) = (token_hash(t), here.to_string(), env.to_string());
             let (user, until, login) = apps.db(move |s| s.visit_session(&hash, &sid, &e)).await.ok()??;
-            let now = code_sql::now_ms();
             let login = login.filter(|_| until > now)?;
+            let &&(next, origin) = rest.iter().find(|(id, _)| hosts.access(id).is_some_and(|a| takes(a, &user, &login)))?;
             let ticket = format!("rlv_{}", crate::model::random(32));
             let (hash, sid, e) = (token_hash(&ticket), next.to_string(), env.to_string());
             apps.db(move |s| s.put_pass_ticket(&hash, &sid, &e, &user, &login, now + crate::visit::TICKET_MS, until)).await.ok()?;
-            Some(format!("ticket={ticket}"))
+            Some(Stop { origin, grant: format!("ticket={ticket}"), life: Some(((until - now) / 1000).max(1)) })
         }
     }
 }
@@ -411,9 +457,12 @@ async fn grant(apps: &Arc<Apps>, here: &str, next: &str, env: &str, came: &Came)
 /// [`PASS_PATH`] on one of the preview's hosts: what the visitor came in by at host `from` (the
 /// link's token, a share link's, or a hand-on ticket for a session) becomes this host's own
 /// cookie, as it would have here, and the browser goes on to the next service, or back to
-/// `from` at the page it asked for. Only ever to one of the preview's own hosts; a grant that
-/// doesn't hold sets nothing and goes straight back. The app never sees any of it. A session
-/// opened here ends with the one it came from: going from host to host renews nothing.
+/// `from` at the page it asked for. Only ever to one of the preview's own hosts. A grant that
+/// doesn't hold sets nothing: the link's or a share link's token goes on to the next host (one
+/// sibling with another token or no shares stops nobody else's cookie), a ticket straight back.
+/// A ticket opens a session only for a login this host's gate takes ([`takes`]). The app never
+/// sees any of it. A session opened here ends with the one it came from: going from host to
+/// host renews nothing.
 pub(crate) async fn pass(apps: &Arc<Apps>, service: &str, env: &str, access: &crate::model::Access, uri: &Uri, headers: &HeaderMap) -> Response {
     let nowhere = || crate::public::page(StatusCode::UNAUTHORIZED, "This preview is private", "Open it from its link in roll (the change, the pull request or the dashboard).");
     let param = |k: &str| {
@@ -430,20 +479,30 @@ pub(crate) async fn pass(apps: &Arc<Apps>, service: &str, env: &str, access: &cr
     // How they're in here now, and this host's cookie for it: its name, value and life in
     // seconds, each as it would be had they come in here (a share link's ends with the link).
     let mut came = None;
-    if let Some(t) = param("roll_access")
-        && access.token_hash.as_deref().is_some_and(|h| same(&token_hash(&t), h))
-    {
-        came = Some((host_only(apps, format!("roll_access_{env}")), t.clone(), Came::Link(t), None));
-    } else if let Some(t) = param("roll_share")
-        && let Some(shares) = apps.preview_shares()
-        && let Some(s) = shares.live(service, env, &t, true).await
-    {
-        came = Some((host_only(apps, format!("roll_share_{env}")), t.clone(), Came::Share(t), Some(((s.ends_ms - now) / 1000).max(1))));
+    // A link's or share link's token that doesn't hold here, to pass on.
+    let mut not_here = None;
+    if let Some(t) = param("roll_access") {
+        if access.token_hash.as_deref().is_some_and(|h| same(&token_hash(&t), h)) {
+            came = Some((host_only(apps, format!("roll_access_{env}")), t.clone(), Came::Link(t), None));
+        } else {
+            not_here = Some(carried("roll_access", &t));
+        }
+    } else if let Some(t) = param("roll_share") {
+        let live = match apps.preview_shares() {
+            Some(shares) => shares.live(service, env, &t, true).await,
+            None => None,
+        };
+        match live {
+            Some(s) => came = Some((host_only(apps, format!("roll_share_{env}")), t.clone(), Came::Share(t, s.ends_ms), Some(((s.ends_ms - now) / 1000).max(1)))),
+            None => not_here = Some(carried("roll_share", &t)),
+        }
     } else if (access.signed_in || access.sso.is_some())
         && let Some(t) = param("ticket")
     {
         let (hash, sid, e) = (token_hash(&t), service.to_string(), env.to_string());
-        if let Ok(Some((user, login, until))) = apps.db(move |s| s.take_pass_ticket(&hash, &sid, &e, now)).await {
+        if let Ok(Some((user, login, until))) = apps.db(move |s| s.take_pass_ticket(&hash, &sid, &e, now)).await
+            && takes(access, &user, &login)
+        {
             let session = format!("rls_{}", crate::model::random(32));
             let ends = until.min(now + crate::visit::SESSION_S * 1000);
             let (hash, sid, e) = (token_hash(&session), service.to_string(), env.to_string());
@@ -452,14 +511,17 @@ pub(crate) async fn pass(apps: &Arc<Apps>, service: &str, env: &str, access: &cr
             }
         }
     }
-    let Some((name, value, came, life)) = came else { return passed_on(&home).unwrap_or_else(nowhere) };
-    // The service after this one, in their order; after the last, back where they were.
-    let next = match others(&round, &from).skip_while(|(id, _)| *id != service).nth(1) {
-        Some(&(id, origin)) => grant(apps, service, id, env, &came).await.map(|g| format!("{origin}{PASS_PATH}?{g}&from={}&to={}", encode(&from), encode(&to))),
-        None => None,
+    let onward = |origin: &str, grant: &str| format!("{origin}{PASS_PATH}?{grant}&from={}&to={}", encode(&from), encode(&to));
+    let Some((name, value, came, life)) = came else {
+        let next = not_here.and_then(|g| after(&round, &from, service).first().map(|&&(_, origin)| onward(origin, &g)));
+        return passed_on(next.as_deref().unwrap_or(&home)).unwrap_or_else(nowhere);
     };
+    // The service after this one that takes the way in, in their order; after the last, back
+    // where they were.
+    let next = next_stop(apps, &hosts, &round, &from, service, env, &came).await.map(|s| onward(s.origin, &s.grant));
     let Some(mut r) = passed_on(next.as_deref().unwrap_or(&home)) else { return nowhere() };
-    for c in [roll_cookie(apps, &name, &value, life), roll_cookie(apps, &pass_cookie(apps, env), &came.mark(&round), Some(PASS_REMEMBERED_S))].into_iter().flatten() {
+    // This host's round is done for as long as the way in lasts.
+    for c in [roll_cookie(apps, &name, &value, life), roll_cookie(apps, &pass_cookie(apps, env), &came.mark(&round), life)].into_iter().flatten() {
         r.headers_mut().append(header::SET_COOKIE, c);
     }
     r

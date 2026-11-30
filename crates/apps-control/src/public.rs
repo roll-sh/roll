@@ -994,7 +994,7 @@ async fn gate_access(apps: &Arc<Apps>, service: &str, env: &str, req: &mut Reque
             && let Some(s) = shares.live(service, env, &t, false).await
         {
             take_cookie(req, &host_only(apps, format!("roll_access_{env}")));
-            if let Some(r) = crate::preview_gate::admitted(apps, service, env, req, Some(crate::preview_gate::Came::Share(t.clone()))).await {
+            if let Some(r) = crate::preview_gate::admitted(apps, service, env, req, Some(crate::preview_gate::Came::Share(t.clone(), s.ends_ms))).await {
                 return Some(r);
             }
             req.extensions_mut().insert(ShareGuest { token: t, notes: s.notes });

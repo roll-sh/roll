@@ -401,16 +401,17 @@ impl Apps {
         if until <= now {
             return None;
         }
-        // Their account went, they may no longer open the project, or the roll login that let
-        // them in ended (they signed out, or revoked it): the session ends now. A visitor a
-        // provider signed in: while what let them in is still in the environment's `sso.allow`.
+        // Their account went, they may no longer open the project, the roll login that let them
+        // in ended (they signed out, or revoked it), or the environment no longer lets roll's
+        // people in (`signed_in`): the session ends now. A visitor a provider signed in: while
+        // what let them in is still in the environment's `sso.allow`.
         // `sso:<entry> <email>`: a group's entry can hold spaces, an email can't.
         let sso = login.as_deref().and_then(|l| l.strip_prefix("sso:")).map(|r| r.rsplit_once(' ').unwrap_or((r, "")));
         let still = match sso {
             // And the provider still vouches for them: an organisation's SSO connection removed,
             // or its domain no longer its, ends its visitors' sessions too.
             Some((entry, email)) => self.access(service, env).await.ok().flatten().and_then(|a| a.sso).is_some_and(|s| s.allow.iter().any(|a| a == entry)) && self.still_vouched(&user, email),
-            None => self.may_open(service, &user).await && self.login_live(&user, login.as_deref()).await,
+            None => self.access(service, env).await.ok().flatten().is_some_and(|a| a.signed_in) && self.may_open(service, &user).await && self.login_live(&user, login.as_deref()).await,
         };
         if !still {
             self.visits.lock().remove(&hash);

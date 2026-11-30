@@ -1094,10 +1094,16 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
     load (`Sec-Fetch-Dest: document`) let in by a cookie is sent through `/__roll/pass` on each
     other private service's host of the same kind (at most 8) and back: the link's token, a share
     link's, or for a signed-in person a one-use ticket (a minute) whose session ends when the one
-    it came from does. Each hop is `no-store` with `Referrer-Policy: no-referrer`; `roll_pass_<env>`
-    (a hash, never a token) remembers the round. `/__roll/pass` sends only to the preview's own
-    hosts and sets nothing for a grant that doesn't hold. A visitor's link and share tokens come
-    off the URL before the app sees it.
+    it came from does. A ticket goes only to a host that takes its login (a roll login where
+    `signed_in`, a provider's where `sso` names it), skipping the others. Each hop is `no-store`
+    with `Referrer-Policy: no-referrer`; `roll_pass_<env>` (a hash of the way in, never a token)
+    remembers the round for as long as the way in lasts (a link's for the browser's session).
+    `/__roll/pass` sends only to the preview's own hosts and sets nothing for a grant that doesn't
+    hold: a link's or share link's token goes on to the next host, a ticket back. A visitor's link
+    and share tokens come off the URL before the app sees it.
+    A ticket is bound to no browser, as on roll previews' runtime (#1451): a member who reads their
+    own ticket off the redirect can plant their identity in another browser within its minute (login
+    CSRF).
   - **From elsewhere**: a request a visitor's cookie lets in is a 403 (no CORS header, never the
     app) when its `Origin` is neither this host nor one of the preview's (`null` only with
     `Sec-Fetch-Site: same-origin`), or, without `Origin`, when the browser says another host
