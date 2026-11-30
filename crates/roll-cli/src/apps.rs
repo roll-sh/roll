@@ -1408,8 +1408,9 @@ pub enum AppsCmd {
     /// The project's log drains: list them, `--add <https url>` (prints its signing secret
     /// once; `--format otlp` for a collector's `/v1/logs`, `--format syslog` for
     /// `syslog+tls://host:port`, `--format s3` for `https://<endpoint>/<bucket>[/<prefix>]` with
-    /// `--header aws-access-key-id=… --header aws-secret-access-key=…`), `--edit <id>`, `--test
-    /// <id>`, or `--remove <id>`.
+    /// `--header aws-access-key-id=… --header aws-secret-access-key=…`), `--search <cluster>` (logs
+    /// and each minute's metrics into a roll search cluster), `--edit <id>`, `--test <id>`, or
+    /// `--remove <id>`.
     Drains {
         #[command(flatten)]
         target: Target,
@@ -1432,6 +1433,11 @@ pub enum AppsCmd {
         /// With `--search`: how long the stream keeps them (1–3650 days, default 30).
         #[arg(long, requires = "search")]
         retention_days: Option<u32>,
+        /// With `--search` or `--edit`: each environment's minutes (requests, latency, CPU, memory,
+        /// instances) into the cluster's metrics data stream too. On for a new search drain;
+        /// `--metrics false` leaves them out.
+        #[arg(long, num_args = 0..=1, default_missing_value = "true", value_name = "BOOL")]
+        metrics: Option<bool>,
         /// With `--add`: how its lines go: `ndjson` (the default, signed), `otlp` (OpenTelemetry
         /// logs over OTLP/HTTP JSON) or `syslog` (RFC 5424 over TLS).
         #[arg(long, requires = "add", value_parser = ["ndjson", "otlp", "syslog", "s3"])]
@@ -5814,10 +5820,13 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             }
             v
         }
-        AppsCmd::Drains { target, add, bucket, prefix, search, namespace, retention_days, format, source, only_env, only_service, previews, every_env, every_service, header, edit, test, remove } => {
+        AppsCmd::Drains { target, add, bucket, prefix, search, namespace, retention_days, metrics, format, source, only_env, only_service, previews, every_env, every_service, header, edit, test, remove } => {
             let given = source.is_some() || !only_env.is_empty() || !only_service.is_empty() || previews.is_some() || !header.is_empty();
             if given && add.is_none() && edit.is_none() && bucket.is_none() && search.is_none() {
                 bail!("--source, --only-env, --only-service, --previews and --header go with --add or --edit");
+            }
+            if metrics.is_some() && search.is_none() && edit.is_none() {
+                bail!("--metrics goes with --search or --edit (a search drain's)");
             }
             let svc = service(api, &target).await?;
             let path = format!("/v1/apps/projects/{}/drains", enc(&s(&svc["project"])));
@@ -5848,7 +5857,10 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 }
                 settings.insert("headers".into(), Value::Object(h));
             }
-            let row = |d: &Value| format!("{}  {}{}  {}{}", s(&d["id"]), s(&d["host"]), d["format"].as_str().filter(|f| *f != "ndjson").map(|f| format!("  {f}")).unwrap_or_default(), d["sources"].as_array().map(|a| a.iter().map(s).collect::<Vec<_>>().join(",")).unwrap_or_default(), d["headers"].as_array().filter(|a| !a.is_empty()).map(|a| format!("  headers {}", a.iter().map(s).collect::<Vec<_>>().join(", "))).unwrap_or_default());
+            if let Some(m) = metrics {
+                settings.insert("metrics".into(), json!(m));
+            }
+            let row = |d: &Value| format!("{}  {}{}  {}{}{}", s(&d["id"]), s(&d["host"]), d["format"].as_str().filter(|f| *f != "ndjson").map(|f| format!("  {f}")).unwrap_or_default(), d["sources"].as_array().map(|a| a.iter().map(s).collect::<Vec<_>>().join(",")).unwrap_or_default(), d["metrics_stream"].as_str().filter(|_| d["metrics"] == true).map(|m| format!("  metrics into {m}")).unwrap_or_default(), d["headers"].as_array().filter(|a| !a.is_empty()).map(|a| format!("  headers {}", a.iter().map(s).collect::<Vec<_>>().join(", "))).unwrap_or_default());
             if let Some(id) = test {
                 let r = api.post(&format!("{path}/{}/test", enc(&id)), json!({})).await?;
                 if !json_out {
@@ -5861,7 +5873,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 r
             } else if let Some(id) = edit {
                 if settings.is_empty() {
-                    bail!("nothing to change: --source, --only-env, --only-service, --previews or --header");
+                    bail!("nothing to change: --source, --only-env, --only-service, --previews, --header or --metrics");
                 }
                 let d = api.call(reqwest::Method::PATCH, &format!("{path}/{}", enc(&id)), Some(Value::Object(settings))).await?;
                 if !json_out {
