@@ -42,7 +42,7 @@ fn following(m: &ShardManifest, v: Version, leader_shard: &ShardId, held_at: u64
         max_seq_no: m.max_seq_no,
         local_checkpoint: m.local_checkpoint,
         wal: m.wal.clone(),
-        follow: Some(Follow { leader: "lead".into(), shard: leader_shard.clone(), history: None, base: v, cursor: vec![None; m.wal.len()], held_at, state: FollowState::Following }),
+        follow: Some(Follow { leader: "lead".into(), shard: leader_shard.clone(), history: None, base: v, cursor: vec![None; m.wal.len()], held_at, state: FollowState::Following, reached: Vec::new() }),
         ..ShardManifest::default()
     }
 }

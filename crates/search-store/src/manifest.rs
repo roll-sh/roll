@@ -154,6 +154,50 @@ pub struct Follow {
     /// this is younger than [`FOLLOW_HOLD_MS`].
     pub held_at: u64,
     pub state: FollowState,
+    /// A stopped shard: how far it had applied its leader's WAL when it stopped, by node and
+    /// tenure (its commit point no longer names the ranges). A shard that follows again
+    /// continues from there: what it served before is the least it serves after.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reached: Vec<Reached>,
+}
+
+/// A point in one node's WAL up to which a follower shard applied one tenure's records of its
+/// leader: every file of that node up to `file`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reached {
+    pub node: String,
+    /// The cluster name the records were written under (the leader's).
+    pub cluster: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<u64>,
+    pub file: u64,
+}
+
+impl Reached {
+    /// What a cursor over ranges `wal` stands for.
+    pub fn of(wal: &[WalSource], cursor: &[Option<u64>]) -> Vec<Reached> {
+        wal.iter()
+            .zip(cursor.iter().chain(std::iter::repeat(&None)))
+            .filter_map(|(s, c)| c.map(|file| Reached { node: s.node.clone(), cluster: s.cluster.clone(), epoch: s.epoch, file }))
+            .collect()
+    }
+
+    /// Where a follower that reached `reached` stands in the ranges `wal` of another commit
+    /// point of the same leader history: per range, the newest file of it the follower had
+    /// applied (`None`: nothing of it, or everything it applied is before the range, in the
+    /// commit point's segments). File numbers are a node's own, and one tenure writes a shard
+    /// from one place at a time, so the node and the epoch name the range.
+    pub fn carry(reached: &[Reached], wal: &[WalSource]) -> Vec<Option<u64>> {
+        wal.iter()
+            .map(|s| {
+                reached
+                    .iter()
+                    .filter(|r| r.node == s.node && r.cluster == s.cluster && r.epoch == s.epoch && r.file >= s.from)
+                    .map(|r| s.to.map_or(r.file, |to| r.file.min(to)))
+                    .max()
+            })
+            .collect()
+    }
 }
 
 impl Follow {
@@ -356,6 +400,7 @@ mod tests {
                 cursor: vec![Some(6)],
                 held_at: 1234,
                 state: FollowState::Following,
+                reached: Vec::new(),
             }),
         };
         let back = ShardManifest::from_json(&m.to_json()).unwrap();
@@ -374,6 +419,15 @@ mod tests {
         let stopping = Follow { state: FollowState::Stopping, ..f.clone() };
         assert!(stopping.holds_wal() && !stopping.hold_lapses(), "closed at the cursor: kept until its flush");
         assert!(!Follow { state: FollowState::Stopped, ..f }.holds_wal());
+        // A cursor carried onto another commit point's ranges: the same node and tenure, never
+        // past a range's end, and nothing of a range the cursor is before or of another tenure.
+        let open = WalSource { epoch: Some(3), ..WalSource::open("n1", "lead", 10) };
+        let reached = Reached::of(std::slice::from_ref(&open), &[Some(14)]);
+        assert_eq!(reached, vec![Reached { node: "n1".into(), cluster: "lead".into(), epoch: Some(3), file: 14 }]);
+        let frozen = WalSource { to: Some(12), ..open.clone() };
+        let later = WalSource { from: 15, ..open.clone() };
+        let next_tenure = WalSource { epoch: Some(4), ..WalSource::open("n2", "lead", 1) };
+        assert_eq!(Reached::carry(&reached, &[frozen, later, next_tenure, open]), vec![Some(12), None, None, Some(14)]);
     }
 
     #[test]
