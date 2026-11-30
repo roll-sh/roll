@@ -2250,7 +2250,7 @@ mod tests {
         // these values refuse (by whichever of its indexes is checked first): the mask fails and
         // names the one that wasn't followed.
         server.connect("parent").await.batch_execute("DROP EVENT TRIGGER watch; CREATE UNIQUE INDEX seats_code_number ON seats (((doc->>'code')::int))").await.unwrap();
-        let refused = server.try_branch("refused", &rules, "salt-a").await.err().expect("a dense path under an index that isn't followed fails the mask");
+        let Err(refused) = server.try_branch("refused", &rules, "salt-a").await else { panic!("a dense path under an index that isn't followed fails the mask") };
         assert!(refused.contains("refused a masked value") && refused.contains("seats_code_number reads doc by more than a path") && refused.contains("in one pass") && !refused.contains("salt-a"), "{refused}");
     }
 }
