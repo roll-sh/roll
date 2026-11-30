@@ -223,13 +223,18 @@ impl PointReader {
     /// `first_in_l1` with the row's value lent to `f` (`first_raw_to`).
     fn first_in_l1_to(&mut self, start: &[u8], end: &[u8], f: &mut dyn FnMut(&[u8])) -> Result<Option<First>> {
         let view = &*self.view;
-        if !view.imm.is_empty() || !view.l0.is_empty() || view.l1.is_empty() || !view.rdels.is_empty() || (!view.mem.is_empty() && view.mem.may_hold_range(start, end)) {
+        if ((!view.imm.is_empty() || !view.l0.is_empty()) && above_may_hold_range(view, start, end))
+            || view.l1.is_empty()
+            || !view.rdels.is_empty()
+            || (!view.mem.is_empty() && view.mem.may_hold_range(start, end))
+        {
             return Ok(None);
         }
         let ts = self.ts;
+        let slot = view.imm.len() + view.l0.len();
         let Bufs { held, pos, .. } = &mut self.bufs;
         let mut first = Some(First::None);
-        file_first(&view.l1, held.get_mut(0), start, pos, &mut |block, pos| {
+        file_first(&view.l1, held.get_mut(slot), start, pos, &mut |block, pos| {
             let k = pos.key();
             let uk = user_key(k);
             first = if !end.is_empty() && uk >= end {
@@ -253,22 +258,27 @@ impl PointReader {
     }
 
     /// `first_raw` by one seek, when L1 is the only source that may hold a key of
-    /// [start, end) (no frozen source, no L0 file, a memtable without keys of the range's
-    /// relation, no range deletion): its first entry at or after `start` is the newest version
+    /// [start, end) (no frozen source and no L0 file with a key of the range,
+    /// `above_may_hold_range`; a memtable without keys of the range's relation; no range
+    /// deletion): its first entry at or after `start` is the newest version
     /// of the smallest key there, the answer when the snapshot sees it and it holds a row.
     /// None: not decided by it (a newer version, a deletion: the search above). (`first_raw`
     /// sought that entry, then sought the key's newest version again through `newest`.)
     fn first_in_l1(&mut self, start: &[u8], end: &[u8]) -> Result<Option<First>> {
         let view = &*self.view;
-        if !view.imm.is_empty() || !view.l0.is_empty() || view.l1.is_empty() || !view.rdels.is_empty() || (!view.mem.is_empty() && view.mem.may_hold_range(start, end)) {
+        if ((!view.imm.is_empty() || !view.l0.is_empty()) && above_may_hold_range(view, start, end))
+            || view.l1.is_empty()
+            || !view.rdels.is_empty()
+            || (!view.mem.is_empty() && view.mem.may_hold_range(start, end))
+        {
             return Ok(None);
         }
         let ts = self.ts;
+        let slot = view.imm.len() + view.l0.len();
         let Bufs { held, pos, .. } = &mut self.bufs;
-        // (No entry at or after `start`: no row, as `smallest_key` finding none. L1's slot is
-        // the first.)
+        // (No entry at or after `start`: no row, as `smallest_key` finding none.)
         let mut first = Some(First::None);
-        file_first(&view.l1, held.get_mut(0), start, pos, &mut |block, pos| {
+        file_first(&view.l1, held.get_mut(slot), start, pos, &mut |block, pos| {
             let k = pos.key();
             let uk = user_key(k);
             first = if !end.is_empty() && uk >= end {
@@ -343,7 +353,13 @@ impl PointReader {
         let Bufs { held, pos, seek, .. } = bufs;
         let l1 = view.l1.as_slice();
         let slot = view.imm.len() + view.l0.len();
-        let newer = !view.mem.is_empty() || !view.imm.is_empty() || !view.l0.is_empty();
+        // (Asked once a batch: sources above the last level that hold none of its keys'
+        // relation, or none of it from the first key to the last, are asked for no key.)
+        let newer = (!view.mem.is_empty() || !view.imm.is_empty() || !view.l0.is_empty())
+            && match (keys.first(), keys.last()) {
+                (Some(lo), Some(hi)) => above_may_hold_span(view, lo.as_ref(), hi.as_ref()),
+                _ => false,
+            };
         // Each key: its seek key (in `seek`), a newer source's version, or where in L1 it is.
         seek.clear();
         // (Its own, not in the buffers every point read moves and drops.)
@@ -694,8 +710,10 @@ fn smallest_key(view: &View, from: &[u8], end: &[u8], held: &mut [Held], pos: &m
         })
         .chain(view.l0.iter().map(|s| Some(std::slice::from_ref(s))))
         .chain(std::iter::once(Some(view.l1.as_slice())));
+    let l1 = view.imm.len() + view.l0.len();
     for (slot, ssts) in files.enumerate() {
-        if let Some(ssts) = ssts.filter(|s| !s.is_empty()) {
+        // (A file above the last level without a key of the range isn't read.)
+        if let Some(ssts) = ssts.filter(|s| !s.is_empty() && (slot == l1 || s[0].rels().may_hold_range(from, end))) {
             file_first(ssts, held.get_mut(slot), from, pos, &mut |_, p| take(p.key()))?;
         }
     }
@@ -770,7 +788,7 @@ pub(super) fn newest(
     for f in &view.imm {
         let hit = match f {
             Frozen::Mem(m) => mem_get(m, key, seek),
-            Frozen::Sst(s) => file_get(std::slice::from_ref(s), true, held.get_mut(slot), key, seek, pos)?,
+            Frozen::Sst(s) => above_get(s, held.get_mut(slot), key, seek, pos)?,
         };
         if hit.is_some() {
             return Ok(hit);
@@ -778,7 +796,7 @@ pub(super) fn newest(
         slot += 1;
     }
     for s in &view.l0 {
-        if let Some(hit) = file_get(std::slice::from_ref(s), true, held.get_mut(slot), key, seek, pos)? {
+        if let Some(hit) = above_get(s, held.get_mut(slot), key, seek, pos)? {
             return Ok(Some(hit));
         }
         slot += 1;
@@ -803,7 +821,7 @@ pub(super) fn newest_after(view: &View, key: &[u8], seek: &[u8], ts: u64) -> Res
         let hit = match f {
             // (A frozen memtable takes no more commits: its newest is final.)
             Frozen::Mem(m) if m.max_ts.load(std::sync::atomic::Ordering::Acquire) > ts => mem_get(m, key, seek),
-            Frozen::Sst(s) if newer(s) => file_get(std::slice::from_ref(s), true, None, key, seek, &mut pos)?,
+            Frozen::Sst(s) if newer(s) => above_get(s, None, key, seek, &mut pos)?,
             _ => None,
         };
         if hit.is_some() {
@@ -811,7 +829,7 @@ pub(super) fn newest_after(view: &View, key: &[u8], seek: &[u8], ts: u64) -> Res
         }
     }
     for s in view.l0.iter().filter(|s| newer(s)) {
-        if let Some(hit) = file_get(std::slice::from_ref(s), true, None, key, seek, &mut pos)? {
+        if let Some(hit) = above_get(s, None, key, seek, &mut pos)? {
             return Ok(Some(hit));
         }
     }
@@ -831,7 +849,7 @@ fn newest_above_l1(view: &View, key: &[u8], seek: &[u8], held: &mut [Held], pos:
     for f in &view.imm {
         let hit = match f {
             Frozen::Mem(m) => mem_get(m, key, seek),
-            Frozen::Sst(s) => file_get(std::slice::from_ref(s), true, held.get_mut(slot), key, seek, pos)?,
+            Frozen::Sst(s) => above_get(s, held.get_mut(slot), key, seek, pos)?,
         };
         if hit.is_some() {
             return Ok(hit);
@@ -839,12 +857,44 @@ fn newest_above_l1(view: &View, key: &[u8], seek: &[u8], held: &mut [Held], pos:
         slot += 1;
     }
     for s in &view.l0 {
-        if let Some(hit) = file_get(std::slice::from_ref(s), true, held.get_mut(slot), key, seek, pos)? {
+        if let Some(hit) = above_get(s, held.get_mut(slot), key, seek, pos)? {
             return Ok(Some(hit));
         }
         slot += 1;
     }
     Ok(None)
+}
+
+/// `file_get` of one file above the last level (a frozen source's, an L0 file): a key of a
+/// relation the file holds no key of, or before or after its keys of it (`Rels`), asks
+/// neither the file's filter nor a block.
+#[inline]
+fn above_get(s: &Arc<SstReader>, held: Option<&mut Held>, key: &[u8], seek: &[u8], pos: &mut BlockPos) -> Result<Option<Version>> {
+    if !s.rels().may_hold_key(key) {
+        return Ok(None);
+    }
+    file_get(std::slice::from_ref(s), true, held, key, seek, pos)
+}
+
+/// Whether a frozen source or an L0 file of `view` may hold a user key in [start, end) (the
+/// active memtable is the caller's to ask): a frozen memtable by its relations, a file by
+/// its keys of the range's relation (`Rels::may_hold_range`).
+#[inline(never)]
+fn above_may_hold_range(view: &View, start: &[u8], end: &[u8]) -> bool {
+    view.imm.iter().any(|f| match f {
+        Frozen::Mem(m) => !m.is_empty() && m.may_hold_range(start, end),
+        Frozen::Sst(s) => s.rels().may_hold_range(start, end),
+    }) || view.l0.iter().any(|s| s.rels().may_hold_range(start, end))
+}
+
+/// Whether a source of `view` above the last level may hold a user key from `lo` to `hi`
+/// (both included; a sorted batch's first and last key): a memtable by its relations, a file
+/// by its keys of theirs (`Rels::may_hold_span`).
+#[inline(never)]
+fn above_may_hold_span(view: &View, lo: &[u8], hi: &[u8]) -> bool {
+    view.memtables().any(|m| !m.is_empty() && m.may_hold_span(lo, hi))
+        || view.imm.iter().any(|f| matches!(f, Frozen::Sst(s) if s.rels().may_hold_span(lo, hi)))
+        || view.l0.iter().any(|s| s.rels().may_hold_span(lo, hi))
 }
 
 fn mem_get(m: &Memtable, key: &[u8], seek: &[u8]) -> Option<Version> {
