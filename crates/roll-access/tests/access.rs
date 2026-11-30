@@ -196,6 +196,15 @@ fn postgres() -> Router {
             }),
         )
         .route("/v1/search/clusters/{id}/keys", post(|ext: axum::http::Extensions| async move { axum::Json(seen(&ext)) }))
+        // A product saying what it did, in its own words, for the audit log (`roll_auth::Audit`):
+        // who did it isn't the handler's to say. Its detail names a credential it shouldn't.
+        .route(
+            "/v1/search/clusters/{id}/reset",
+            post(|ext: axum::http::Extensions, axum::extract::Path(id): axum::extract::Path<String>| async move {
+                roll_auth::Audit::on(&ext).record(roll_auth::ProductEvent::new("search", "cluster.reset").resource(id).detail(json!({ "indices": 3, "password": "hunter2" })));
+                StatusCode::NO_CONTENT
+            }),
+        )
         .route("/v1/search/clusters/{id}/indices", get(|| async { axum::Json(json!([])) }))
         .route("/v1/search/clusters/{id}/request", post(|ext: axum::http::Extensions| async move { axum::Json(json!({ "reveal": ext.get::<roll_auth::Capable>().is_some_and(|c| c.has(roll_auth::scope::Action::Reveal)) })) }))
         .route("/v1/search/clusters/{id}/indices/{index}/bulk", post(|body: String| async move { axum::Json(json!({ "lines": body.lines().count() })) }))
@@ -270,6 +279,7 @@ impl Daemon {
         workspace.on_event(Box::new(move |e| a.member_event(e).map_err(|e| e.to_string())));
         let gate = roll_auth::Gate::with_sessions(Some(roll_auth::AdminToken::new(OPERATOR).unwrap()), rules, people.clone(), roll_auth::Origins::Local, "http://localhost:3000");
         gate.set_authorizer(Arc::new(roll_access::evaluate::Evaluator(access.clone())));
+        gate.set_audit(Arc::new(roll_access::audit::Products(access.clone())));
         let gated = postgres()
             .merge(roll_workspace::router(workspace.clone()))
             .merge(roll_access::api::router(access.clone()))
@@ -1616,6 +1626,7 @@ async fn the_audit_log_keeps_changes_for_its_days_and_streams_them() {
             ip: None,
             duration_ms: 1,
             client: None,
+            user: None,
         };
         // One more than a prune's batch (store.rs `PRUNE_BATCH`), so it takes two.
         for n in 0..5_001 {
@@ -1671,6 +1682,7 @@ async fn the_audit_log_keeps_changes_for_its_days_and_streams_them() {
             ip: None,
             duration_ms: 1,
             client: None,
+            user: None,
         };
         for n in 0..3 {
             d.access.store.audit(&row(n));
@@ -1723,7 +1735,10 @@ async fn a_persons_token_past_the_policy_waits_for_an_admin() {
     let consent = json!({ "client_id": client["client_id"], "redirect_uri": "http://127.0.0.1:43112/cb", "code_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM", "rules": [{ "product": "workspace", "resources": "*", "actions": { "reveal": "allow" } }] });
     assert_eq!(d.as_user("usr_alice", Method::POST, "/v1/access/oauth/authorize", Some(consent)).await.0, StatusCode::OK);
     let (_, hers) = d.as_user("usr_alice", Method::GET, "/v1/access/tokens", None).await;
-    assert!(hers.as_array().unwrap().iter().any(|g| g["kind"] == "oauth" && g["pending"] == true), "{hers}");
+    let connection = hers.as_array().unwrap().iter().find(|g| g["kind"] == "oauth" && g["pending"] == true).unwrap_or_else(|| panic!("{hers}"));
+    // She allowed it herself, on the consent screen; a token she made is hers, but nobody's sign-in.
+    let consented = |id: &Value| d.access.store.get(id.as_str().unwrap()).unwrap().consented;
+    assert_eq!((consented(&connection["id"]), consented(&early["grant"]["id"])), (true, false));
     let read = json!([{ "product": "workspace", "resources": "*", "actions": { "read": "allow" } }]);
     let reveal = json!([{ "product": "workspace", "resources": "*", "actions": { "read": "allow", "reveal": "allow" } }]);
     // She's told first what waits (the builder and consent screen say so before she makes one).
@@ -2726,9 +2741,19 @@ async fn the_checkup_names_what_needs_attention() {
     for t in [&wide, &fit] {
         assert_eq!(d.call(t, Method::GET, "/v1/projects", None).await.0, StatusCode::OK);
     }
-    // The audit writer records the calls after they're answered: wait for both, not a fixed time.
+    // The audit writer records the calls after they're answered, and when each token was last
+    // used is written by another task (the checkup reads both): wait for all of it, not a fixed
+    // time.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while ![&wide_id, &fit_id].iter().all(|id| d.access.store.activity().unwrap().contains_key(id.as_str())) {
+    loop {
+        let audited = [&wide_id, &fit_id].iter().all(|id| d.access.store.activity().unwrap().contains_key(id.as_str()));
+        let mut used = true;
+        for id in [&wide_id, &fit_id] {
+            used &= d.call(OPERATOR, Method::GET, &format!("/v1/access/tokens/{id}"), None).await.1["last_used_at"].is_i64();
+        }
+        if audited && used {
+            break;
+        }
         assert!(std::time::Instant::now() < deadline, "the calls were never audited");
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
@@ -2820,6 +2845,32 @@ async fn a_product_lists_the_tokens_that_reach_its_resource() {
         drop(store);
         assert_eq!(named(&Store::new(db).unwrap()), want);
     }
+}
+
+/// Only a connection its person signed in themselves is consented (`roll_auth::Grant::consented`:
+/// roll secrets' personal values follow it), and connections made before roll kept that get the
+/// same answer on the next start.
+#[tokio::test(flavor = "multi_thread")]
+async fn connections_from_before_consent_was_kept_get_theirs_on_start() {
+    use roll_access::store::{ClientKey, Issuer, NewGrant, Store};
+    let dir = tempfile::tempdir().unwrap();
+    let db = test_db(dir.path().join("consented.db"), "consented");
+    let store = Store::new(db.clone()).unwrap();
+    let new = |name: &str| NewGrant { name: name.into(), rules: serde_json::from_value(json!([{ "product": "secrets", "resources": "*", "actions": { "read": "allow" } }])).unwrap(), ..Default::default() };
+    let client = store.register_client("roll CLI", None, &["http://127.0.0.1:43113/cb".to_string()]).unwrap();
+    let code_flow = |name: &str, by: Issuer<'_>| store.issue_code(&client, &new(name), by, "http://127.0.0.1:43113/cb", "challenge", None).unwrap().1;
+    let hers = code_flow("her CLI", Issuer { created_by: "usr_alice", user: Some("usr_alice") });
+    let operators = code_flow("the operator's", Issuer { created_by: "operator", user: None });
+    let machine = store.create_machine_client(&new("her CI"), ClientKey::Secret, Issuer { created_by: "usr_alice", user: Some("usr_alice") }).unwrap().1.id;
+    let enterprise = store.create(&new("Claude (via Okta)"), roll_auth::GrantKind::Oauth, "enterprise:https://acme.okta.example", Some("ent_claude"), Some("usr_alice")).unwrap().0.id;
+    let token = store.create(&new("her token"), roll_auth::GrantKind::Token, "usr_alice", None, Some("usr_alice")).unwrap().0.id;
+    let consented = |store: &Store| [&hers, &operators, &machine, &enterprise, &token].map(|id| store.get(id).unwrap().consented);
+    let want = [true, false, false, false, false];
+    assert_eq!(consented(&store), want, "as each is made");
+    db.write(|c| c.execute("UPDATE grants SET consented = NULL", ())).unwrap();
+    assert_eq!(consented(&store), [false; 5], "no answer is no consent");
+    drop(store);
+    assert_eq!(consented(&Store::new(db).unwrap()), want, "from before the column: by how each was made");
 }
 
 /// Workloads' tokens: a workload that proved who it is gets one for minutes; a machine's secret
@@ -2987,6 +3038,9 @@ async fn an_enterprise_idp_signs_a_person_in_to_an_app() {
     let token = got["access_token"].as_str().unwrap().to_string();
     let (_, me) = d.call(&token, Method::GET, "/v1/access", None).await;
     assert_eq!((me["grant"]["user"].as_str(), me["grant"]["created_by"].as_str()), (Some("usr_alice"), Some(format!("enterprise:{okta}").as_str())), "it acts as alice: {me}");
+    // Her company signed it in, not she: a product is told so (roll secrets' personal values).
+    let asked = roll_auth::Grants::grant(&*d.access, me["grant"]["id"].as_str().unwrap()).map(|g| g.consented);
+    assert_eq!(asked, Some(false), "nobody was asked");
     assert_eq!(d.call(&token, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "from-claude" }))).await.0, StatusCode::CREATED);
     // A policy that requires an end and names no length doesn't stop sign-ins: the connection is
     // made again, ending in a day.
@@ -3108,12 +3162,22 @@ async fn an_enterprise_idp_signs_a_person_in_to_an_app() {
     let (_, again) = d.call(OPERATOR, Method::POST, &format!("/v1/access/enterprise/apps/{client_id}/rotate"), Some(json!({ "keep_old_for_s": 3600 }))).await;
     assert!(again["old_until"].is_null() && again["leaked"].is_null(), "a leaked secret is never kept: {again}");
     let secret3 = again["client_secret"].as_str().unwrap().to_string();
+    // The same client as alice signed it in herself (an app named by its documents has the id her
+    // own sign-in used), and newer: that connection stays hers. The provider's sign-in never lands
+    // on it.
+    {
+        use roll_access::store::{Client, Issuer, NewGrant};
+        let client = Client { id: client_id.clone(), name: "Claude".into(), uri: None, redirect_uris: vec![], created_at: 0, last_used_at: None };
+        let new = NewGrant { name: "Claude".into(), rules: serde_json::from_value(json!([{ "product": "workspace", "resources": "*", "actions": { "read": "allow" } }])).unwrap(), ..Default::default() };
+        d.access.store.issue_code(&client, &new, Issuer { created_by: "usr_alice", user: Some("usr_alice") }, "http://127.0.0.1:43114/cb", "challenge", None).unwrap();
+    }
     let (_, back) = sign_in(idjag(claims("j24", "alice@acme.test", &api, &client_id)), secret3).await;
     let token4 = back["access_token"].as_str().unwrap_or_else(|| panic!("{back}")).to_string();
     assert_eq!(d.call(&token4, Method::GET, "/v1/access", None).await.1["grant"]["id"], me["grant"]["id"], "the same connection");
     let token2 = token4;
-    // Removing the app ends its people's tokens (alice's and root's; bob's was revoked already).
-    assert_eq!(d.call(OPERATOR, Method::DELETE, &format!("/v1/access/enterprise/apps/{client_id}"), None).await.1["revoked"], 2);
+    // Removing the app ends its people's tokens (alice's, her own sign-in of the client and
+    // root's; bob's was revoked already).
+    assert_eq!(d.call(OPERATOR, Method::DELETE, &format!("/v1/access/enterprise/apps/{client_id}"), None).await.1["revoked"], 3);
     assert_eq!(d.call(&token2, Method::GET, "/v1/access", None).await.0, StatusCode::UNAUTHORIZED);
 }
 
@@ -3456,6 +3520,76 @@ async fn a_session_is_its_roles_and_a_removal_revokes_what_it_confines() {
     }
 }
 
+/// "Who changed this?" (docs/permissions.md, "Audit"): a person's request that changes something
+/// is one audit row, allowed or refused, whoever decided it: their memberships (a member product),
+/// the product itself (an admin acting as the operator), or the gate (a route that isn't theirs).
+/// The row has who, the route's pattern and what it was about, never the body; their reads leave
+/// none. A product's own event (`roll_auth::Audit`) lands in the same log, by whoever the request
+/// was: a person's session, or a token.
+#[tokio::test]
+async fn a_persons_changes_are_audit_rows_and_a_products_event_is_the_requesters() {
+    let d = Daemon::new(0);
+    for (u, h) in [("usr_bob", "bob"), ("usr_root", "root")] {
+        d.people.add(u, h);
+    }
+    d.people.set_admin("usr_root", true);
+    let secret = json!({ "name": "ci", "password": "hunter2", "access": "append" });
+    // Rows written in one millisecond come back in no set order: compared sorted.
+    let sorted = |rows: Vec<Value>| {
+        let mut rows: Vec<String> = rows.iter().map(Value::to_string).collect();
+        rows.sort();
+        rows
+    };
+
+    // Bob's own cluster: he reads it (no row), is refused a key on someone else's, and deletes his.
+    assert_eq!(d.as_user("usr_bob", Method::GET, "/v1/search/clusters/cl_bobs", None).await.0, StatusCode::OK);
+    assert_eq!(d.as_user("usr_bob", Method::POST, "/v1/search/clusters/cl_home/keys?why=hunter2", Some(secret.clone())).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(d.as_user("usr_bob", Method::DELETE, "/v1/search/clusters/cl_bobs", None).await.0, StatusCode::OK);
+    // The operator's API isn't his: the gate's own refusal is a row too.
+    assert_eq!(d.as_user("usr_bob", Method::DELETE, "/v1/projects/pa", None).await.0, StatusCode::FORBIDDEN);
+    // An admin acts as the operator, and is still a person.
+    assert_eq!(d.as_user("usr_root", Method::DELETE, "/v1/projects/pa", None).await.0, StatusCode::OK);
+
+    let log = d.audit_until("/v1/access/audit?source=session", |l| l.as_array().is_some_and(|l| l.len() >= 4)).await;
+    let rows: Vec<Value> = log.as_array().unwrap().iter().map(|e| json!([e["user"], e["method"], e["route"], e["product"], e["action"], e["resource"], e["decision"], e["status"], e["args"]["session"]])).collect();
+    assert_eq!(
+        sorted(rows),
+        sorted(vec![
+            json!(["usr_bob", "POST", "/v1/search/clusters/{id}/keys", "search", "write", "cl_home", "deny", 404, "ses_1"]),
+            json!(["usr_bob", "DELETE", "/v1/search/clusters/{id}", "search", "delete", "cl_bobs", "allow", 200, "ses_1"]),
+            json!(["usr_bob", "DELETE", "/v1/projects/{id}", "postgres", "delete", "pa", "deny", 403, "ses_1"]),
+            json!(["usr_root", "DELETE", "/v1/projects/{id}", "postgres", "delete", "pa", "allow", 200, "ses_1"]),
+        ]),
+        "{log}"
+    );
+    // Not a token's row (no grant), named by the person; and nothing of the body or the query.
+    let first = log.as_array().unwrap().iter().find(|e| e["route"] == "/v1/search/clusters/{id}/keys").unwrap();
+    assert_eq!((first["grant_id"].as_str(), first["grant_name"].as_str()), (None, Some("bob")), "{first}");
+    assert!(!log.to_string().contains("hunter2") && !log.to_string().contains("why="), "{log}");
+    // By person: an admin asks who did what; a person sees their own.
+    let (_, bobs) = d.call(OPERATOR, Method::GET, "/v1/access/audit?user=usr_bob", None).await;
+    assert_eq!(bobs.as_array().unwrap().len(), 3, "{bobs}");
+    let (_, own) = d.as_user("usr_bob", Method::GET, "/v1/access/audit", None).await;
+    assert!(own.as_array().unwrap().len() == 3 && own.as_array().unwrap().iter().all(|e| e["user"] == "usr_bob"), "{own}");
+
+    // A product's own event, by a person's session and by a token: the same handler, the same
+    // words, each attributed to its requester. A field named like a credential is never kept.
+    assert_eq!(d.as_user("usr_bob", Method::POST, "/v1/search/clusters/cl_bobs/reset", None).await.0, StatusCode::NO_CONTENT);
+    let (token, grant) = d.token(json!([{ "product": "search", "resources": "*", "actions": { "delete": "allow" } }]), json!({})).await;
+    assert_eq!(d.call(&token, Method::POST, "/v1/search/clusters/cl_other/reset", None).await.0, StatusCode::NO_CONTENT);
+    let log = d.audit_until("/v1/access/audit?source=product", |l| l.as_array().is_some_and(|l| l.len() >= 2)).await;
+    let rows: Vec<Value> = log.as_array().unwrap().iter().map(|e| json!([e["grant_id"], e["user"], e["args"]["session"], e["route"], e["action"], e["resource"], e["decision"], e["args"]["detail"]])).collect();
+    let detail = json!({ "indices": 3, "password": "[redacted]" });
+    assert_eq!(
+        sorted(rows),
+        sorted(vec![
+            json!([null, "usr_bob", "ses_1", "/v1/search/clusters/{id}/reset", "cluster.reset", "cl_bobs", "allow", detail]),
+            json!([grant, null, null, "/v1/search/clusters/{id}/reset", "cluster.reset", "cl_other", "allow", detail]),
+        ]),
+        "{log}"
+    );
+}
+
 /// The security review's finding 1: a person's token can claim `admin` on every resource of a
 /// product they don't reach, so its rules never let them put someone else's resource on their
 /// canvas or make their project its home (which would hand its credentials to their secrets). Only
@@ -3538,6 +3672,7 @@ async fn an_agents_activity_and_feedback_reach_the_operator() {
                 ip: None,
                 duration_ms: 5,
                 client: None,
+                user: None,
             });
         }
         let jumps = d.access.store.failure_jumps(now, &|_| false).unwrap();

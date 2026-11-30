@@ -14,7 +14,7 @@ import {
   type Rule,
 } from "@/lib/access-api";
 import { accountsApi, type SsoConnection } from "@/lib/accounts-api";
-import { btn, Confirm, CopyButton, ErrorNote, input, Panel, primary, useCopy } from "../ui";
+import { btn, Confirm, CopyButton, enterSubmits, ErrorNote, input, Panel, primary, useCopy } from "../ui";
 import { Builder } from "./builder";
 import { relative } from "./shell";
 
@@ -150,7 +150,8 @@ function NewIdp({ onAdd, onCancel }: { onAdd: (idp: EnterpriseIdp) => Promise<bo
     setBusy(false);
   };
   return (
-    <div className="rise space-y-4 p-5">
+    // Enter in a field adds the provider, as the button does.
+    <div className="rise space-y-4 p-5" onKeyDown={enterSubmits(!busy && !problem, () => void add())}>
       {connections.length > 0 && (
         <label className="block space-y-1.5">
           <span className="block text-[12px] text-subtle">The same provider as people&apos;s single sign-on (its issuer, and the domains its DNS records proved)</span>
@@ -508,7 +509,8 @@ function NewApp({ onMade, onCancel, idps }: { onMade: (m: EnterpriseApp & { clie
     <div className="rise space-y-4 p-5">
       <p className="text-[12px] text-muted">The most it may do for a person: never more than that person&apos;s own account reaches.</p>
       <Builder catalog={catalog} rules={rules} onChange={setRules} />
-      <label className="block space-y-1.5">
+      {/* Enter in the name creates it, as the button does; the rules builder's fields don't. */}
+      <label className="block space-y-1.5" onKeyDown={enterSubmits(!busy && problems.length === 0, () => void create())}>
         <span className="block text-[12px] text-subtle">Name</span>
         <input autoFocus value={name} onChange={(e) => setName(e.target.value)} placeholder="Claude, the support desk" maxLength={64} className={`${input} w-full sm:w-1/2`} />
       </label>

@@ -33,6 +33,7 @@
 //! whatever the route and whether or not the operator's token is set, so a token's limits hold
 //! everywhere. It sends allowed requests on with [`Operator`] and a [`Grant`] in their extensions.
 
+pub mod audit;
 pub mod credentials;
 pub mod lockdown;
 pub mod mcp;
@@ -40,6 +41,7 @@ pub mod roles;
 pub mod scope;
 pub mod totp;
 
+pub use audit::{Actor, Audit, AuditLog, AuditTo, EventOutcome, ProductEvent};
 use axum::extract::{MatchedPath, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
@@ -170,6 +172,13 @@ pub struct Grant {
     pub user: Option<Arc<str>>,
     /// What `scope` doesn't allow asks a person instead of being refused.
     pub ask_otherwise: bool,
+    /// `user` signed this client in themselves: they allowed it on roll's consent screen (the
+    /// authorization-code flow) or approved its device code. False for everything else: tokens,
+    /// sessions, workloads, machine clients, and an app their company's identity provider signed
+    /// in for them (enterprise-managed, docs/permissions.md), which nobody was asked about. What
+    /// belongs to the person rather than to their rights (roll secrets' personal values) follows
+    /// this, never `kind`.
+    pub consented: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -390,6 +399,20 @@ pub trait Authorizer: Send + Sync + 'static {
     /// yet see it as before.
     fn handle_session(&self, req: Request, next: Next) -> Pin<Box<dyn Future<Output = Response> + Send + 'static>> {
         Box::pin(next.run(req))
+    }
+    /// A signed-in person's state-changing request (not a GET, HEAD or OPTIONS) that
+    /// [`Authorizer::handle_session`] doesn't decide: an admin's (who acts as the operator), one on
+    /// a route that's public or a product's own, or one the gate refused itself (`refused`: its
+    /// answer; `next` is then never run). The authorizer answers it as given and writes its audit
+    /// row (docs/permissions.md, "Audit"): the gate calls exactly one of the two for such a
+    /// request, so each is one row.
+    fn witness(&self, req: Request, next: Next, refused: Option<Response>) -> Pin<Box<dyn Future<Output = Response> + Send + 'static>> {
+        Box::pin(async move {
+            match refused {
+                Some(r) => r,
+                None => next.run(req).await,
+            }
+        })
     }
 }
 
@@ -620,6 +643,8 @@ pub struct Gate {
     sessions: Option<Arc<dyn Sessions>>,
     /// The client's address, for a person's session from an allowed network only.
     client_ip: OnceLock<ClientIpFn>,
+    /// Where products' own events go ([`Audit`]), set once.
+    audit: OnceLock<Arc<dyn AuditLog>>,
     /// Origins a write with a session cookie may come from (the dashboard's, and the API's own).
     origins: Origins,
     own_origin: Option<HeaderValue>,
@@ -630,7 +655,7 @@ pub struct Gate {
 
 impl Gate {
     pub fn new(token: Option<AdminToken>, rules: Vec<Rule>) -> Arc<Self> {
-        Arc::new(Self { token, rules, authorizer: OnceLock::new(), sessions: None, client_ip: OnceLock::new(), origins: Origins::List(Vec::new()), own_origin: None, hosted: OnceLock::new() })
+        Arc::new(Self { token, rules, authorizer: OnceLock::new(), sessions: None, client_ip: OnceLock::new(), audit: OnceLock::new(), origins: Origins::List(Vec::new()), own_origin: None, hosted: OnceLock::new() })
     }
 
     /// Scoped tokens' evaluator, set once when it's ready (before serving).
@@ -649,11 +674,17 @@ impl Gate {
         let _ = self.authorizer.set(a);
     }
 
+    /// The audit log products' events go to (set once): every request then carries [`AuditTo`],
+    /// which [`Audit::on`] reads.
+    pub fn set_audit(&self, log: Arc<dyn AuditLog>) {
+        let _ = self.audit.set(log);
+    }
+
     /// A gate that also signs people in with session cookies. `origins`: the dashboard's
     /// (`ROLL_DASHBOARD_ORIGIN`); `own`: the API's public URL, whose origin may send writes too.
     pub fn with_sessions(token: Option<AdminToken>, rules: Vec<Rule>, sessions: Arc<dyn Sessions>, origins: Origins, own: &str) -> Arc<Self> {
         let own_origin = origin_of(own).and_then(|o| HeaderValue::from_str(&o).ok());
-        Arc::new(Self { token, rules, authorizer: OnceLock::new(), sessions: Some(sessions), client_ip: OnceLock::new(), origins, own_origin, hosted: OnceLock::new() })
+        Arc::new(Self { token, rules, authorizer: OnceLock::new(), sessions: Some(sessions), client_ip: OnceLock::new(), audit: OnceLock::new(), origins, own_origin, hosted: OnceLock::new() })
     }
 
     /// The access of a route pattern (as the router has it): its longest matching rule's, else
@@ -692,6 +723,12 @@ pub async fn check(State(gate): State<Arc<Gate>>, mut req: Request, next: Next) 
         && req.extensions().get::<ClientIp>().is_none()
     {
         req.extensions_mut().insert(ClientIp(ip));
+    }
+    // Where the product's own events go, whoever the request turns out to be (`Audit::on` reads
+    // who from what's in the request when the handler runs).
+    if let Some(log) = gate.audit.get() {
+        let method = Some(req.method().clone());
+        req.extensions_mut().insert(AuditTo { log: log.clone(), method });
     }
     let presented = bearer(req.headers());
     if let (Some(token), Some(p)) = (&gate.token, presented)
@@ -827,6 +864,9 @@ pub async fn check(State(gate): State<Arc<Gate>>, mut req: Request, next: Next) 
             }
         }
     }
+    // A person's request that changes something is an audit row, allowed or refused: the
+    // authorizer writes it, deciding the request (`handle_session`) or only watching it (`witness`).
+    let witnessed = signed_in.is_some() && !safe(req.method());
     if gate.token.is_none() || signed_in == Some(true) {
         // A person's session on a route it may call is their memberships' grant (docs/members.md),
         // with or without the operator's token: it's who they are, not whether roll checks tokens.
@@ -836,7 +876,7 @@ pub async fn check(State(gate): State<Arc<Gate>>, mut req: Request, next: Next) 
         {
             return a.handle_session(req, next).await;
         }
-        return next.run(req).await;
+        return gate.answer(witnessed, req, next, None).await;
     }
     let access = req.extensions().get::<MatchedPath>().map_or(Access::Operator, |m| gate.access(m.as_str()));
     if signed_in == Some(false)
@@ -845,18 +885,19 @@ pub async fn check(State(gate): State<Arc<Gate>>, mut req: Request, next: Next) 
     {
         return a.handle_session(req, next).await;
     }
-    match access {
-        Access::Public(_) | Access::Product(_) => next.run(req).await,
-        Access::Credential(_) if authorization => next.run(req).await,
-        Access::User(_) if signed_in.is_some() => next.run(req).await,
-        Access::UserOrCredential(_) if authorization || signed_in.is_some() => next.run(req).await,
-        _ if signed_in.is_some() => error(
+    let refused = match access {
+        Access::Public(_) | Access::Product(_) => None,
+        Access::Credential(_) if authorization => None,
+        Access::User(_) if signed_in.is_some() => None,
+        Access::UserOrCredential(_) if authorization || signed_in.is_some() => None,
+        _ if signed_in.is_some() => Some(error(
             StatusCode::FORBIDDEN,
             "your account can use roll code, agents, projects, secrets, previews and search; this API is for roll's admins for now",
             "operator_only",
-        ),
-        _ => unauthorized(),
-    }
+        )),
+        _ => Some(unauthorized()),
+    };
+    gate.answer(witnessed, req, next, refused).await
 }
 
 fn safe(m: &Method) -> bool {
@@ -869,6 +910,18 @@ fn is_upgrade(headers: &HeaderMap) -> bool {
 }
 
 impl Gate {
+    /// The request run, or the gate's own refusal: through the authorizer when it's a person's
+    /// state-changing request (`witnessed`), which answers the same and writes its audit row.
+    async fn answer(&self, witnessed: bool, req: Request, next: Next, refused: Option<Response>) -> Response {
+        if witnessed && let Some(a) = self.authorizer.get() {
+            return a.witness(req, next, refused).await;
+        }
+        match refused {
+            Some(r) => r,
+            None => next.run(req).await,
+        }
+    }
+
     /// The CSRF header matches the session, and the origin (when sent) is one we serve.
     fn csrf_ok(&self, headers: &HeaderMap, session_token: &str) -> bool {
         let header_ok = headers.get(CSRF_HEADER).and_then(|v| v.to_str().ok()).is_some_and(|v| constant_eq(v.trim().as_bytes(), csrf_token(session_token).as_bytes()));

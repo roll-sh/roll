@@ -1430,6 +1430,25 @@ async fn a_repo_service_builds_its_plan_deploys_on_push_and_rolls_back_without_a
 /// Each environment keeps its newest built deployments to roll back to; older ones are pruned
 /// (history only, their images gone unless another deployment runs the same one), a rollback to
 /// one is refused with why, and the list pages back through all of them.
+/// `builder = "buildpacks"`: the builder is asked for the lifecycle's build (the pinned
+/// builder's phases as a step, the app on its run image) and the image deploys as any other; an
+/// image setting that isn't one `FROM` word is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_buildpacks_service_builds_with_the_lifecycle() {
+    let w = world().await;
+    let bad = json!({ "project": w.project, "name": "bp", "source": {"kind": "repo", "repo": "acme/site"}, "build": {"builder": "buildpacks", "builder_image": "x\nRUN id"} });
+    assert_eq!(call(&w.api, "POST", "/v1/apps/services", Some(bad)).await.0, StatusCode::BAD_REQUEST);
+    let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "bp", "source": {"kind": "repo", "repo": "acme/site"}, "build": {"builder": "buildpacks"} }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{svc}");
+    let id = svc["id"].as_str().unwrap().to_string();
+    let d = settled(&w, &id, "production", svc["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    assert_eq!((d["status"].as_str(), d["plan"]["provider"].as_str()), (Some("active"), Some("buildpacks")), "{d}");
+    let (_, df) = w.fake.built.lock().last().cloned().unwrap();
+    for line in [format!("FROM {} AS build", apps_build::buildpacks::BUILDER), "/cnb/lifecycle/builder -platform".into(), format!("FROM {}\n", apps_build::buildpacks::RUN_IMAGE), "ENTRYPOINT [\"/cnb/roll/start\"]".into()] {
+        assert!(df.contains(&line), "no {line:?} in {df}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn old_deployments_are_pruned_past_what_an_environment_keeps() {
     let w = world_with(|c| {
@@ -2776,7 +2795,7 @@ async fn two_environments_are_compared_and_synced() {
     // A token that reads both but reveals neither isn't told which values differ (setting one
     // here and comparing would tell production's).
     let scope: roll_auth::scope::Scope = serde_json::from_value(json!([{"product": "apps", "resources": "*", "actions": {"read": "allow", "write": "allow"}}])).unwrap();
-    let grant = roll_auth::Grant { id: "tok_t".into(), name: "ci".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(scope), user: None, ask_otherwise: false };
+    let grant = roll_auth::Grant { id: "tok_t".into(), name: "ci".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(scope), user: None, ask_otherwise: false, consented: false };
     let mut req = Request::builder().uri(format!("{base}/staging/diff?from=production")).body(Body::empty()).unwrap();
     req.extensions_mut().insert(grant);
     req.extensions_mut().insert(roll_auth::Operator);
@@ -6609,7 +6628,7 @@ async fn a_service_moves_to_another_project() {
     call(&w.api, "PATCH", &format!("{env}/variables"), Some(json!({"unset": ["API_KEY"]}))).await;
     // A token with admin on this service alone can't take it into another project.
     let scope: roll_auth::scope::Scope = serde_json::from_value(json!([{"product": "apps", "resources": [{"id": id}], "actions": {"admin": "allow"}}])).unwrap();
-    let grant = roll_auth::Grant { id: "tok_m".into(), name: "ci".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(scope), user: None, ask_otherwise: false };
+    let grant = roll_auth::Grant { id: "tok_m".into(), name: "ci".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(scope), user: None, ask_otherwise: false, consented: false };
     let mut req = Request::builder().method("POST").uri(&mv).header("content-type", "application/json").body(Body::from(json!({"project": other}).to_string())).unwrap();
     req.extensions_mut().insert(grant);
     req.extensions_mut().insert(roll_auth::Operator);
@@ -6719,7 +6738,7 @@ async fn a_service_is_transferred_to_another_owner_who_accepts_it() {
     // Its old owner's admin on apps in its own project isn't the target's.
     let accept = format!("/v1/apps/transfers/{tid}/accept");
     let scope: roll_auth::scope::Scope = serde_json::from_value(json!([{"product": "apps", "resources": [{"project": w.project}], "actions": {"admin": "allow"}}])).unwrap();
-    let grant = roll_auth::Grant { id: "tok_t".into(), name: "ci".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(scope), user: None, ask_otherwise: false };
+    let grant = roll_auth::Grant { id: "tok_t".into(), name: "ci".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(scope), user: None, ask_otherwise: false, consented: false };
     let mut req = Request::builder().method("POST").uri(&accept).body(Body::empty()).unwrap();
     req.extensions_mut().insert(grant);
     req.extensions_mut().insert(roll_auth::Operator);
@@ -8150,7 +8169,7 @@ async fn reference_variables_are_filled_at_the_deploy() {
     assert!(log.to_string().contains("SELF: MISSING"), "{log}");
     // A token that may write apps but not reveal db's values can't reference them.
     let scope: roll_auth::scope::Scope = serde_json::from_value(json!([{"product": "apps", "resources": "*", "actions": {"write": "allow", "read": "allow"}}])).unwrap();
-    let grant = roll_auth::Grant { id: "tok_t".into(), name: "ci".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(scope), user: None, ask_otherwise: false };
+    let grant = roll_auth::Grant { id: "tok_t".into(), name: "ci".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(scope), user: None, ask_otherwise: false, consented: false };
     let mut req = Request::builder()
         .method("PATCH")
         .uri(format!("/v1/apps/services/{id}/environments/production/variables"))
@@ -10288,7 +10307,7 @@ async fn a_closed_environment_uses_its_keys_without_seeing_them() {
     assert_eq!(put(None, false).await, StatusCode::FORBIDDEN);
     // Nor a token, even one the operator made (it carries the operator marker beside its grant).
     let scope: roll_auth::scope::Scope = serde_json::from_value(json!([{"product": "apps", "resources": "*", "actions": {"admin": "allow"}}])).unwrap();
-    let grant = roll_auth::Grant { id: "tok_ci".into(), name: "ci".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(scope), user: None, ask_otherwise: false };
+    let grant = roll_auth::Grant { id: "tok_ci".into(), name: "ci".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(scope), user: None, ask_otherwise: false, consented: false };
     let mut req = Request::builder().method("PUT").uri(format!("{base}/staging")).header("content-type", "application/json").body(Body::from(json!({"closed_by": "usr_admin"}).to_string())).unwrap();
     req.extensions_mut().insert(grant);
     req.extensions_mut().insert(roll_auth::Operator);

@@ -280,6 +280,11 @@ pub struct Grant {
     /// Narrowed to reading for this request (`scope=read-only`): never asks.
     #[serde(skip)]
     pub read_only: bool,
+    /// Its person signed the client in themselves, on the consent screen or by approving its
+    /// device code ([`roll_auth::Grant::consented`]). Written once, when the grant is made:
+    /// nothing a client sends later (a refresh, a step-up, an assertion) changes it.
+    #[serde(skip)]
+    pub consented: bool,
 }
 
 /// Who an access token is for (`grant_secrets.audience`): `None`, roll's whole API.
@@ -388,11 +393,22 @@ fn check_oauth_grant(new: &NewGrant) -> Result<()> {
     check_rate(new.rate_per_minute)
 }
 
-/// A consented client's grant, inside a write: unusable (no secret) until its code or device
-/// request is exchanged. The client is kept from then on (its signed id stops working after a
-/// day, a kept client doesn't).
-fn insert_oauth_grant(c: &code_sql::Conn<'_>, grant_id: &str, client: &Client, new: &NewGrant, by: Issuer<'_>, now: i64) -> Result<()> {
+/// How an OAuth client's grant came to be ([`Grant::consented`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SignedIn {
+    /// Its person allowed it themselves: the consent screen, or a device code they approved.
+    ByPerson,
+    /// Made for automation with a credential of its own (a machine client): nobody signs in.
+    Machine,
+}
+
+/// An OAuth client's grant, inside a write: unusable (no secret) until its code or device
+/// request is exchanged (or, a machine client's, until it asks for a token). The client is kept
+/// from then on (its signed id stops working after a day, a kept client doesn't).
+fn insert_oauth_grant(c: &code_sql::Conn<'_>, grant_id: &str, client: &Client, new: &NewGrant, by: Issuer<'_>, signed_in: SignedIn, now: i64) -> Result<()> {
     let Issuer { created_by, user } = by;
+    // Only a person consents: the operator's own connection (no `user`) has no personal anything.
+    let consented = signed_in == SignedIn::ByPerson && user.is_some();
     // The same room a token takes: everyone's, and its person's.
     let count: i64 = c.query_row("SELECT COUNT(*) FROM grants WHERE revoked_at IS NULL AND kind <> 'workload'", (), |r| r.get(0))?;
     if count as usize >= MAX_GRANTS {
@@ -409,8 +425,8 @@ fn insert_oauth_grant(c: &code_sql::Conn<'_>, grant_id: &str, client: &Client, n
     let rules = serde_json::to_string(&new.rules).unwrap_or_default();
     let ip = serde_json::to_string(&new.ip_allow).unwrap_or_default();
     c.execute(
-        "INSERT INTO grants (id, name, kind, rules, expires_at, not_before, ip_allow, created_by, created_at, client_id, rate_per_minute, user_id, ask_otherwise, pending) VALUES (?, ?, 'oauth', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        params![grant_id, new.name.trim(), rules, new.expires_at, new.not_before, ip, created_by, now, client.id, new.rate_per_minute.map(i64::from), user, new.ask_otherwise, new.pending],
+        "INSERT INTO grants (id, name, kind, rules, expires_at, not_before, ip_allow, created_by, created_at, client_id, rate_per_minute, user_id, ask_otherwise, pending, consented) VALUES (?, ?, 'oauth', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        params![grant_id, new.name.trim(), rules, new.expires_at, new.not_before, ip, created_by, now, client.id, new.rate_per_minute.map(i64::from), user, new.ask_otherwise, new.pending, consented],
     )?;
     name_rules(c, grant_id)?;
     Ok(())
@@ -581,6 +597,11 @@ pub struct AuditEvent {
     /// at most 120 characters; what the client says, so a hint, never a proof).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client: Option<String>,
+    /// The person who did it (`usr_…`), when a person did: their session's request, their own
+    /// token's, a product's event for either, a change they made to tokens or accounts. What
+    /// `?user=` finds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
 }
 
 /// The window [`Store::failure_jumps`] looks at, and how many server errors in it count.
@@ -595,6 +616,8 @@ pub struct AuditQuery {
     pub product: Option<String>,
     pub decision: Option<String>,
     pub source: Option<String>,
+    /// The person who did it (`usr_…`): their sessions' requests and their own tokens'.
+    pub user: Option<String>,
     /// What it was about: this resource, or anything under it (`cl_1` finds `cl_1/logs-a`).
     pub resource: Option<String>,
     pub action: Option<String>,
@@ -603,6 +626,9 @@ pub struct AuditQuery {
     /// Only these grants' rows (a user's own tokens); set by the route, never from the query.
     #[serde(skip)]
     pub grants: Option<Vec<String>>,
+    /// With `grants`: this person's own rows too (what they did signed in). Set by the route.
+    #[serde(skip)]
+    pub mine: Option<String>,
 }
 
 /// An approval's states: waiting for a person, decided either way, past its time, or spent on the
@@ -675,7 +701,7 @@ fn audit_writer(db: Db, rx: std::sync::mpsc::Receiver<AuditEvent>, pending: Arc<
     }
 }
 
-const AUDIT_FIELDS: &str = "id, at, grant_id, grant_name, source, tool, method, route, product, action, resource, decision, approval, status, args, ip, duration_ms, client";
+const AUDIT_FIELDS: &str = "id, at, grant_id, grant_name, source, tool, method, route, product, action, resource, decision, approval, status, args, ip, duration_ms, client, user_id";
 
 /// Text as a row may hold it: Postgres refuses a NUL (a path can carry `%00`).
 fn text(s: &str) -> code_sql::Value {
@@ -686,7 +712,7 @@ fn opt(s: &Option<String>) -> code_sql::Value {
     s.as_deref().map_or(code_sql::Value::Null, text)
 }
 
-fn audit_values(e: &AuditEvent) -> [code_sql::Value; 18] {
+fn audit_values(e: &AuditEvent) -> [code_sql::Value; 19] {
     use code_sql::Value::{Int, Null};
     [
         text(&e.id),
@@ -707,6 +733,7 @@ fn audit_values(e: &AuditEvent) -> [code_sql::Value; 18] {
         opt(&e.ip),
         Int(e.duration_ms),
         opt(&e.client),
+        opt(&e.user),
     ]
 }
 
@@ -714,7 +741,7 @@ fn audit_values(e: &AuditEvent) -> [code_sql::Value; 18] {
 /// settling time). A batch that fails is written row by row, so one bad row loses only itself.
 fn write_audit(db: &Db, events: &[AuditEvent]) {
     let insert = |rows: &[AuditEvent]| -> std::result::Result<(), code_sql::Error> {
-        let marks = format!("({})", vec!["?"; 18].join(", "));
+        let marks = format!("({})", vec!["?"; 19].join(", "));
         let sql = format!("INSERT INTO audit ({AUDIT_FIELDS}) VALUES {}", vec![marks.as_str(); rows.len()].join(", "));
         let args: Vec<code_sql::Value> = rows.iter().flat_map(audit_values).collect();
         db.write_unsynced(|c| {
@@ -735,9 +762,9 @@ fn write_audit(db: &Db, events: &[AuditEvent]) {
 /// The longest an old secret keeps working after a rotation (Stripe's limit too).
 pub const MAX_KEEP_OLD_MS: i64 = 7 * 86_400_000;
 
-/// A grant's columns, as `grant_row` reads them (28 of them: a query may add its own after).
+/// A grant's columns, as `grant_row` reads them (29 of them: a query may add its own after).
 const GRANT_COLUMNS: &str = "g.id, g.name, g.kind, g.rules, g.expires_at, g.ip_allow, g.created_by, g.created_at, g.last_used_at, g.last_used_ip, g.revoked_at, \
-     c.id, c.name, c.uri, c.redirect_uris, c.created_at, c.last_used_at, g.rate_per_minute, g.user_id, g.revoked_why, g.temp_rules, g.ask_otherwise, g.not_before, g.pending, g.approved_at, g.decided_by, g.hint, g.decoy";
+     c.id, c.name, c.uri, c.redirect_uris, c.created_at, c.last_used_at, g.rate_per_minute, g.user_id, g.revoked_why, g.temp_rules, g.ask_otherwise, g.not_before, g.pending, g.approved_at, g.decided_by, g.hint, g.decoy, g.consented";
 const GRANT_FROM: &str = "grants g LEFT JOIN oauth_clients c ON c.id = g.client_id";
 
 /// A secret as a list may show it: its prefix and its last four characters (`rlt_…a1b2`). The last
@@ -800,10 +827,11 @@ fn grant_row(r: &code_sql::Row<'_>) -> code_sql::Result<Grant> {
         temporary: r.get::<_, Option<String>>(20)?.and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default(),
         ask_otherwise: r.get::<_, Option<bool>>(21)?.unwrap_or(false),
         mcp_only: false,
+        consented: r.get::<_, Option<bool>>(28)?.unwrap_or(false),
     })
 }
 
-pub(crate) const AUDIT_COLUMNS: &str = "id, at, grant_id, grant_name, source, tool, method, route, product, action, resource, decision, approval, status, args, ip, duration_ms, client";
+pub(crate) const AUDIT_COLUMNS: &str = "id, at, grant_id, grant_name, source, tool, method, route, product, action, resource, decision, approval, status, args, ip, duration_ms, client, user_id";
 
 pub(crate) fn audit_row(r: &code_sql::Row<'_>) -> code_sql::Result<AuditEvent> {
     let a: Option<String> = r.get(14)?;
@@ -826,6 +854,7 @@ pub(crate) fn audit_row(r: &code_sql::Row<'_>) -> code_sql::Result<AuditEvent> {
         ip: r.get(15)?,
         duration_ms: r.get(16)?,
         client: r.get(17)?,
+        user: r.get(18)?,
     })
 }
 
@@ -1004,6 +1033,11 @@ impl Store {
         if !db.has_column("audit", "client")? {
             db.add_column("audit", "client", "TEXT")?;
         }
+        // The person who did it (`?user=`): only rows a person made pay for the index.
+        if !db.has_column("audit", "user_id")? {
+            db.add_column("audit", "user_id", "TEXT")?;
+        }
+        db.ensure_schema("CREATE INDEX IF NOT EXISTS audit_user ON audit (user_id, at) WHERE user_id IS NOT NULL;")?;
         // What environment and path a request was about (a remembered approval keeps to them), and
         // who approved it so far (a policy can ask for several people).
         // ...and the route's own rule a lend's approval covers too (`also`).
@@ -1085,13 +1119,37 @@ impl Store {
             db.add_column("grants", "chain", "TEXT")?;
         }
         db.ensure_schema("CREATE INDEX IF NOT EXISTS grants_chain ON grants (chain) WHERE chain IS NOT NULL;")?;
+        // Whether its person signed the client in themselves ([`Grant::consented`]). No default:
+        // an OAuth grant without an answer is one [`Store::backfill_consented`] hasn't seen.
+        if !db.has_column("grants", "consented")? {
+            db.add_column("grants", "consented", "INTEGER")?;
+        }
         let (audit_tx, rx) = std::sync::mpsc::sync_channel(AUDIT_QUEUE);
         let (writer, audit_pending) = (db.clone(), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
         let pending = audit_pending.clone();
         std::thread::Builder::new().name("roll-access-audit".into()).spawn(move || audit_writer(writer, rx, pending)).map_err(|e| Error::Internal(e.to_string()))?;
         let store = Store { db, touched: Default::default(), audit_tx, audit_pending };
         store.backfill_names()?;
+        store.backfill_consented()?;
         Ok(store)
+    }
+
+    /// OAuth grants with no answer yet for `consented` (made before the column, or by a node
+    /// that didn't write it during an upgrade) get theirs from how each was made: a person's, by
+    /// the consent screen or a device code, which is every OAuth grant that isn't an enterprise
+    /// app's sign-in (`created_by` `enterprise:<issuer>`) or a machine client's own (`mcl_…`, the
+    /// confidential client its row names). Every start checks, so one that stopped halfway is
+    /// finished; a grant that has its answer is never touched again.
+    fn backfill_consented(&self) -> Result<()> {
+        self.db.write(|c| {
+            c.execute(
+                "UPDATE grants SET consented = CASE WHEN user_id IS NOT NULL AND created_by NOT LIKE 'enterprise:%' AND COALESCE(substr(client_id, 1, 4), '') <> 'mcl_' \
+                 AND id NOT IN (SELECT grant_id FROM oauth_clients WHERE confidential = 1 AND grant_id IS NOT NULL) THEN 1 ELSE 0 END \
+                 WHERE kind = 'oauth' AND consented IS NULL",
+                (),
+            )?;
+            Ok::<_, Error>(())
+        })
     }
 
     /// Tokens whose `grant_names` don't match their rules (made before the table, or written by a
@@ -1191,6 +1249,8 @@ impl Store {
     }
 
     /// A new grant; `user`: whose own token it is (it acts as them), `None` for the operator's.
+    /// Never a consented one ([`Grant::consented`]): a person's own sign-in goes through
+    /// [`Store::issue_code`] or [`Store::approve_device`].
     pub fn create(&self, new: &NewGrant, kind: GrantKind, created_by: &str, client_id: Option<&str>, user: Option<&str>) -> Result<(Grant, String)> {
         check_name(&new.name)?;
         check_rules(&new.rules)?;
@@ -1231,7 +1291,7 @@ impl Store {
             }
             let shown = (kind == GrantKind::Token).then(|| hint(&token));
             c.execute(
-                "INSERT INTO grants (id, name, kind, rules, expires_at, ip_allow, created_by, created_at, client_id, rate_per_minute, user_id, ask_otherwise, not_before, pending, hint, decoy) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO grants (id, name, kind, rules, expires_at, ip_allow, created_by, created_at, client_id, rate_per_minute, user_id, ask_otherwise, not_before, pending, hint, decoy, consented) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
                 params![id, new.name.trim(), kind_s, rules, new.expires_at, ip, created_by, now, client_id, new.rate_per_minute.map(i64::from), user, new.ask_otherwise, new.not_before, new.pending, shown, new.decoy],
             )?;
             name_rules(c, &id)?;
@@ -1952,18 +2012,27 @@ impl Store {
         let limit = q.limit.unwrap_or(100).clamp(1, 1000) as i64;
         let mut sql = format!("SELECT {AUDIT_COLUMNS} FROM audit WHERE at < ?");
         let mut args: Vec<code_sql::Value> = vec![code_sql::Value::Int(q.before.unwrap_or(i64::MAX))];
-        for (col, v) in [("grant_id", &q.grant), ("product", &q.product), ("decision", &q.decision), ("source", &q.source), ("action", &q.action)] {
+        for (col, v) in [("grant_id", &q.grant), ("product", &q.product), ("decision", &q.decision), ("source", &q.source), ("action", &q.action), ("user_id", &q.user)] {
             if let Some(v) = v.as_deref().filter(|v| !v.is_empty()) {
                 sql.push_str(&format!(" AND {col} = ?"));
                 args.push(code_sql::Value::Text(v.to_string()));
             }
         }
         if let Some(ids) = &q.grants {
-            if ids.is_empty() {
+            // A person's own: their tokens' rows, and what they did themselves.
+            let mut own: Vec<String> = Vec::new();
+            if !ids.is_empty() {
+                own.push(format!("grant_id IN ({})", vec!["?"; ids.len()].join(", ")));
+                args.extend(ids.iter().map(|i| code_sql::Value::Text(i.clone())));
+            }
+            if let Some(me) = &q.mine {
+                own.push("user_id = ?".into());
+                args.push(code_sql::Value::Text(me.clone()));
+            }
+            if own.is_empty() {
                 return Ok(Vec::new());
             }
-            sql.push_str(&format!(" AND grant_id IN ({})", vec!["?"; ids.len()].join(", ")));
-            args.extend(ids.iter().map(|i| code_sql::Value::Text(i.clone())));
+            sql.push_str(&format!(" AND ({})", own.join(" OR ")));
         }
         // "Who touched this?": the resource, or what's under it (its indices, its objects).
         // As a range (`x/` up to `x0`, the character after `/`): exact in both databases (SQLite's
@@ -2396,7 +2465,7 @@ impl Store {
         let now = code_sql::now_ms();
         check_oauth_grant(new)?;
         self.db.write(|c| {
-            insert_oauth_grant(c, &grant_id, client, new, by, now)?;
+            insert_oauth_grant(c, &grant_id, client, new, by, SignedIn::ByPerson, now)?;
             c.execute(
                 "INSERT INTO oauth_codes (hash, client_id, grant_id, redirect_uri, challenge, resource, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 params![hash(&code), client.id, grant_id, redirect_uri, challenge, resource, now + CODE_TTL_MS],
@@ -2618,6 +2687,7 @@ impl Store {
                     ip: None,
                     duration_ms: 0,
                     client: None,
+                    user: None,
                 });
                 Err(Error::OAuth("invalid_grant", "this refresh token was just used: use the tokens that answer gave".into()))
             }
@@ -2644,6 +2714,7 @@ impl Store {
                     ip: None,
                     duration_ms: 0,
                     client: None,
+                    user: None,
                 });
                 Err(Error::OAuth("invalid_grant", "this refresh token was already used, so the connection was revoked: connect again".into()))
             }

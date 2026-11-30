@@ -20,7 +20,7 @@ impl Access {
             None => Vec::new(),
         };
         let id = session.map_or_else(|| format!("session:{user}"), str::to_string);
-        Ok(roll_auth::Grant { id: id.into(), name: "session".into(), kind: roll_auth::GrantKind::Session, scope: Arc::new(roll_auth::roles::session_scope(&memberships)), user: Some(user.into()), ask_otherwise: false })
+        Ok(roll_auth::Grant { id: id.into(), name: "session".into(), kind: roll_auth::GrantKind::Session, scope: Arc::new(roll_auth::roles::session_scope(&memberships)), user: Some(user.into()), ask_otherwise: false, consented: false })
     }
 
     /// A membership change, after its write (rolld runs this for every `MemberEvent`): it goes in
@@ -60,6 +60,7 @@ impl Access {
             ip: e.ip.clone(),
             duration_ms: 0,
             client: None,
+            user: Some(e.actor.clone()).filter(|a| a.starts_with("usr_")),
         });
         let Some(user) = e.removal() else { return Ok(()) };
         // Still in through a group: their tokens confined to it keep working, narrowed by the grant.
@@ -106,6 +107,7 @@ impl Access {
                     ip: None,
                     duration_ms: 0,
                     client: None,
+                    user: None,
                 });
             }
         }

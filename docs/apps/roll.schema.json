@@ -375,13 +375,22 @@
           "enum": [
             "auto",
             "dockerfile",
-            "functions"
+            "functions",
+            "buildpacks"
           ],
-          "description": "auto: detect; dockerfile: build the tree's own Dockerfile; functions: run a static site's netlify/functions and api/ as a Node service."
+          "description": "auto: detect; dockerfile: build the tree's own Dockerfile; functions: run a static site's netlify/functions and api/ as a Node service; buildpacks: Cloud Native Buildpacks (the builder image's buildpacks detect and build it)."
         },
         "dockerfile": {
           "type": "string",
           "description": "The Dockerfile's path in the tree (builder = \"dockerfile\")."
+        },
+        "builder_image": {
+          "type": "string",
+          "description": "builder = \"buildpacks\": the builder image (default Heroku's heroku/builder:24, pinned by digest)."
+        },
+        "run_image": {
+          "type": "string",
+          "description": "builder = \"buildpacks\": the image the app runs on (default the builder's run image; with another builder, the builder image itself)."
         },
         "install": {
           "type": "string",
@@ -543,6 +552,12 @@
         "dockerfile": {
           "$ref": "#/definitions/settings/properties/dockerfile"
         },
+        "builder_image": {
+          "$ref": "#/definitions/settings/properties/builder_image"
+        },
+        "run_image": {
+          "$ref": "#/definitions/settings/properties/run_image"
+        },
         "install": {
           "$ref": "#/definitions/settings/properties/install"
         },
@@ -604,6 +619,12 @@
         },
         "dockerfile": {
           "$ref": "#/definitions/settings/properties/dockerfile"
+        },
+        "builder_image": {
+          "$ref": "#/definitions/settings/properties/builder_image"
+        },
+        "run_image": {
+          "$ref": "#/definitions/settings/properties/run_image"
         },
         "install": {
           "$ref": "#/definitions/settings/properties/install"

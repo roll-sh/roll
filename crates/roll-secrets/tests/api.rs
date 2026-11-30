@@ -1642,7 +1642,7 @@ impl Gate {
         let mut tokens = self.tokens.lock().unwrap();
         let n = self.made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let (secret, id) = (format!("rlt_test{n}"), format!("tok_{n}"));
-        let grant = roll_auth::Grant { ask_otherwise: false, user: user.map(Into::into), id: id.clone().into(), name: name.into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![rule])) };
+        let grant = roll_auth::Grant { ask_otherwise: false, consented: false, user: user.map(Into::into), id: id.clone().into(), name: name.into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![rule])) };
         tokens.insert(secret.clone(), grant);
         self.owners.lock().unwrap().insert(id.clone(), user.map(Into::into));
         (secret, id)
@@ -1655,8 +1655,16 @@ impl Gate {
     /// `user`'s OAuth connection (`rlo_…`: an MCP client they authorized) with `rule`; its id.
     fn oauth(&self, name: &str, rule: roll_auth::scope::Rule, user: &str) -> String {
         let (secret, id) = self.grant(name, rule, Some(user));
-        self.tokens.lock().unwrap().get_mut(&secret).expect("just made").kind = roll_auth::GrantKind::Oauth;
+        self.signed_in(&secret, true);
         id
+    }
+
+    /// `secret`'s grant becomes an OAuth connection: one its person signed in themselves
+    /// (`consented`), or one made for them (an enterprise app's, their company's sign-in).
+    fn signed_in(&self, secret: &str, consented: bool) {
+        let mut tokens = self.tokens.lock().unwrap();
+        let grant = tokens.get_mut(secret).expect("just made");
+        (grant.kind, grant.consented) = (roll_auth::GrantKind::Oauth, consented);
     }
 }
 
@@ -1671,7 +1679,7 @@ struct Granted {
 /// A person's session grant as roll-access builds it: their memberships' roles, now.
 fn session_of(ws: &roll_workspace::Workspace, user: &str) -> roll_auth::Grant {
     let scope = roll_auth::roles::session_scope(&ws.memberships_of(user).unwrap());
-    roll_auth::Grant { id: format!("session:{user}").into(), name: "session".into(), kind: roll_auth::GrantKind::Session, scope: Arc::new(scope), user: Some(user.into()), ask_otherwise: false }
+    roll_auth::Grant { id: format!("session:{user}").into(), name: "session".into(), kind: roll_auth::GrantKind::Session, scope: Arc::new(scope), user: Some(user.into()), ask_otherwise: false, consented: false }
 }
 
 impl roll_auth::Grants for Granted {
@@ -2191,15 +2199,18 @@ async fn references_imports_and_personal_values_resolve_and_cycles_are_reported(
     assert_eq!((unowned().await, shared_for("root").await), (0, json!("mine")), "root's own stays");
 
     // A client its person signed in as themselves (`rlo_…`: the CLI after `roll login`) is them: it
-    // reads their overrides and sets them. A token they made (`rlt_…`: CI's, a service's) never is.
+    // reads their overrides and sets them. A token they made (`rlt_…`: CI's, a service's) never is,
+    // nor is a connection they weren't asked about (an app their company's sign-in connected).
     let everything = || roll_secrets::access::rule(&api.project, None, None, &[roll_secrets::Action::Read, roll_secrets::Action::Reveal, roll_secrets::Action::Write]);
     let made = api.gate.issue("ci", everything(), Some("usr_root"));
     let (cli, cli_id) = api.gate.grant("cli", everything(), Some("usr_root"));
-    api.gate.tokens.lock().unwrap().get_mut(&cli).expect("just made").kind = roll_auth::GrantKind::Oauth;
+    api.gate.signed_in(&cli, true);
+    let (app, _) = api.gate.grant("the company's app", everything(), Some("usr_root"));
+    api.gate.signed_in(&app, false);
     let shared_as = async |t: &str| api.req(Method::GET, "/environments/staging/values", None, Some(t)).await.1["values"]["SHARED"].clone();
-    assert_eq!((shared_as(&cli).await, shared_as(&made).await), (json!("mine"), json!("from-staging")));
+    assert_eq!((shared_as(&cli).await, shared_as(&made).await, shared_as(&app).await), (json!("mine"), json!("from-staging"), json!("from-staging")));
     let personal = async |t: Option<&str>| api.req(Method::GET, "/v1/secrets/whoami", None, t).await.1["personal"].clone();
-    assert_eq!((personal(Some(&cli)).await, personal(Some(&made)).await, personal(None).await), (json!(true), json!(false), json!(false)), "what the dashboard offers its toggle by");
+    assert_eq!((personal(Some(&cli)).await, personal(Some(&made)).await, personal(Some(&app)).await, personal(None).await), (json!(true), json!(false), json!(false), json!(false)), "what the dashboard offers its toggle by");
     let from_cli = Some(json!({ "value": "from-the-cli", "type": "personal" }));
     let (s, e) = api.req(Method::PUT, "/environments/staging/secrets/SHARED", from_cli.clone(), Some(&made)).await;
     assert!(s == StatusCode::BAD_REQUEST && e.to_string().contains("roll login"), "the refusal says what to do: {s} {e}");
@@ -2742,7 +2753,7 @@ async fn links_read_live_values_issue_managed_credentials_rotate_and_lease_dynam
             keys: None,
             actions: BTreeMap::from([(A::Read, Effect::Allow), (A::Reveal, Effect::Allow)]),
         };
-        roll_auth::Grant { user: None, ask_otherwise: false, id: "tok_tf".into(), name: "tf".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(Scope(vec![rule])) }
+        roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: "tok_tf".into(), name: "tf".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(Scope(vec![rule])) }
     };
     let as_reader = |method: Method, path: String, body: Option<Value>| {
         let mut req = Request::builder().method(method).uri(format!("/v1/secrets/projects/{}{path}", api.project)).header("content-type", "application/json").body(body.map_or(Body::empty(), |b| Body::from(b.to_string()))).unwrap();
@@ -6293,7 +6304,7 @@ async fn a_rule_naming_one_encryption_key_reaches_it_alone() {
         keys: None,
         actions: BTreeMap::from([(A::Read, Effect::Allow), (A::Write, Effect::Allow)]),
     };
-    let grant = roll_auth::Grant { user: None, ask_otherwise: false, id: "tok_pay".into(), name: "pay".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(Scope(vec![rule])) };
+    let grant = roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: "tok_pay".into(), name: "pay".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(Scope(vec![rule])) };
     let call = |method: Method, path: &str, body: Option<Value>| {
         let mut req = Request::builder().method(method).uri(format!("/v1/secrets/projects/{}{path}", api.project)).header("content-type", "application/json").body(body.map_or(Body::empty(), |b| Body::from(b.to_string()))).unwrap();
         req.extensions_mut().insert(roll_auth::Operator);
@@ -6332,7 +6343,7 @@ async fn key_scoped_rule_reaches_only_its_keys() {
         keys: Some(vec!["STRIPE_KEY".into()]),
         actions: BTreeMap::from([(A::Read, Effect::Allow), (A::Reveal, Effect::Allow), (A::Write, Effect::Allow)]),
     };
-    let grant = roll_auth::Grant { user: None, ask_otherwise: false, id: "tok_stripe".into(), name: "stripe".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(Scope(vec![rule])) };
+    let grant = roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: "tok_stripe".into(), name: "stripe".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(Scope(vec![rule])) };
     let call = |method: Method, path: &str, body: Option<Value>| {
         let mut req = Request::builder().method(method).uri(format!("/v1/secrets/projects/{}{path}", api.project)).header("content-type", "application/json").body(body.map_or(Body::empty(), |b| Body::from(b.to_string()))).unwrap();
         req.extensions_mut().insert(roll_auth::Operator);
@@ -6377,7 +6388,7 @@ async fn a_roll_access_grant_reaches_only_what_its_rules_name() {
         keys: None,
         actions: BTreeMap::from([(A::Read, Effect::Allow), (A::Reveal, Effect::Allow)]),
     };
-    let grant = roll_auth::Grant { user: None, ask_otherwise: false, id: "tok_ci".into(), name: "ci".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(Scope(vec![rule])) };
+    let grant = roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: "tok_ci".into(), name: "ci".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(Scope(vec![rule])) };
     // As rolld's gate passes a grant's request on: the operator marker and the grant.
     let call = |path: String| {
         let mut req = Request::builder().uri(format!("/v1/secrets/projects/{}{path}", api.project)).body(Body::empty()).unwrap();
@@ -6446,7 +6457,7 @@ async fn a_signed_in_person_manages_only_their_own_projects_secrets() {
         keys: None,
         actions: BTreeMap::from([(roll_auth::scope::Action::Read, roll_auth::scope::Effect::Allow)]),
     };
-    let grant = roll_auth::Grant { ask_otherwise: false, user: Some("usr_ada".into()), id: "tok_ada".into(), name: "ada".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![everything])) };
+    let grant = roll_auth::Grant { ask_otherwise: false, consented: false, user: Some("usr_ada".into()), id: "tok_ada".into(), name: "ada".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![everything])) };
     for (project, want) in [(&mine, StatusCode::OK), (&api.project, StatusCode::NOT_FOUND)] {
         let mut req = Request::builder().uri(at(project, "/environments")).body(Body::empty()).unwrap();
         req.extensions_mut().insert(grant.clone());

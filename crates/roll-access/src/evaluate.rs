@@ -60,10 +60,17 @@ pub struct McpCall {
 /// upstream MCP server's tool): the action it was decided as, and the pin's hash then. The
 /// handler runs the call only while the pin it reads is still that one, so a review or a curated
 /// action between the decision and the call never runs a tool at an action nobody decided.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct DecidedPin {
     pub action: Action,
     pub hash: String,
+    /// The pin's resource argument then and the value the call was decided for
+    /// (`upstreams::Pinned::resource_value`): the handler sends the upstream that value of that
+    /// argument, or nothing.
+    pub resource: Option<(String, String)>,
+    /// The call's body as the gate parsed it, when it's JSON. The handler takes its `arguments`
+    /// from here, never from a second parse of the bytes: what was decided is what's sent.
+    pub body: Option<Arc<Value>>,
 }
 
 /// What a client calls itself, fit for a log line: one line, no control characters, at most 120
@@ -90,6 +97,10 @@ impl roll_auth::Authorizer for Evaluator {
 
     fn handle_session(&self, req: Request, next: Next) -> Pin<Box<dyn Future<Output = Response> + Send + 'static>> {
         Box::pin(decide_session(self.0.clone(), req, next))
+    }
+
+    fn witness(&self, req: Request, next: Next, refused: Option<Response>) -> Pin<Box<dyn Future<Output = Response> + Send + 'static>> {
+        Box::pin(crate::audit::witness(self.0.clone(), req, next, refused))
     }
 }
 
@@ -329,9 +340,11 @@ struct Ctx {
     about: Option<&'static str>,
     /// What made the request ([`client_name`]).
     client: Option<String>,
-    /// A person's session (docs/members.md): decided like a token, but not a token's request, so
-    /// it isn't in the access log (their own audit is each product's).
+    /// A person's session (docs/members.md): decided like a token, but not a token's request. One
+    /// that changes something is a row of its own kind (`by`); a read is none.
     session: bool,
+    /// Whose row a session's request is, when it's one ([`crate::audit::By::of`]).
+    by: Option<crate::audit::By>,
     /// A person's grant decides it (their session, or a token of theirs): a list's items are
     /// resolved as [`Access::resource_as`] resolves them for a person.
     person: bool,
@@ -340,6 +353,23 @@ struct Ctx {
 impl Ctx {
     fn audit(&self, row: Option<&Row>, action: Option<Action>, resource: Option<String>, decision: &str, approval: Option<&str>, status: StatusCode) {
         if self.session {
+            // A person's request that changes something is a row; their reads aren't.
+            let Some(by) = &self.by else { return };
+            let e = crate::audit::SessionRow {
+                by,
+                method: &self.method,
+                route: &self.route,
+                product: self.about.or(row.map(|r| r.product)),
+                action: action.map(|a| a.as_str()),
+                resource,
+                decision,
+                status: status.as_u16(),
+                args: self.args.as_ref(),
+                ip: self.ip,
+                started: self.started,
+                client: self.client.as_deref(),
+            };
+            crate::audit::write(&self.access, e.event());
             return;
         }
         let e = AuditEvent {
@@ -361,6 +391,8 @@ impl Ctx {
             ip: self.ip.map(|i| i.to_string()),
             duration_ms: self.started.elapsed().as_millis() as i64,
             client: self.client.clone(),
+            // A person's own token: theirs, for `?user=`.
+            user: self.grant.user.clone(),
         };
         if let Some(e) = self.access.store.queue_audit(e) {
             let access = self.access.clone();
@@ -475,7 +507,7 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
             crate::rate::Verdict::Allowed { remaining, reset } => limit = Some((rate, remaining, reset)),
         }
     }
-    let mut ctx = Ctx { access: access.clone(), grant, started, ip, mcp: req.extensions().get::<McpCall>().cloned(), method: req.method().as_str().to_string(), route, args: None, list_prefix: None, about: None, client: None, session: false, person: false };
+    let mut ctx = Ctx { access: access.clone(), grant, started, ip, mcp: req.extensions().get::<McpCall>().cloned(), method: req.method().as_str().to_string(), route, args: None, list_prefix: None, about: None, client: None, session: false, by: None, person: false };
     ctx.client = match ctx.mcp.as_ref().and_then(|m| m.client.clone()) {
         Some(c) => Some(c.to_string()),
         None => req.headers().get(axum::http::header::USER_AGENT).and_then(|v| v.to_str().ok()).and_then(client_name),
@@ -570,19 +602,21 @@ async fn decide_session(access: Arc<Access>, req: Request, next: Next) -> Respon
     let Some(person) = req.extensions().get::<roll_auth::SignedIn>().cloned() else { return next.run(req).await };
     let route = req.extensions().get::<MatchedPath>().map_or_else(|| "unmatched".to_string(), |m| m.as_str().to_string());
     let method = req.method().as_str().to_string();
+    // What the product decides itself is only watched: one that changes something is an audit row
+    // all the same (`audit::witness`), as the ones their memberships decide are below.
     // A person's own (making a project, which they then own): the product decides.
     if catalog::PERSON_OWN.iter().any(|(m, r)| *m == method && *r == route) {
-        return next.run(req).await;
+        return crate::audit::witness(access, req, next, None).await;
     }
     let path = req.extensions().get::<axum::extract::OriginalUri>().map_or_else(|| req.uri().path().to_string(), |o| o.0.path().to_string());
     match catalog::find(&method, &route, &path) {
         Some(f) if roll_auth::roles::MEMBER_PRODUCTS.contains(&f.row.product) => {}
-        _ => return next.run(req).await,
+        _ => return crate::audit::witness(access, req, next, None).await,
     }
     // A create that names no project makes the person's own (their search cluster): the product
     // makes it theirs and holds it to their caps. Named in a project, the project's role decides.
     if catalog::PERSON_OWN_UNPLACED.iter().any(|(m, r)| *m == method && *r == route) && !req.headers().contains_key(PROJECT_HEADER) {
-        return next.run(req).await;
+        return crate::audit::witness(access, req, next, None).await;
     }
     let (a, u, ses) = (access.clone(), person.user.clone(), person.session.clone());
     // A person roll acts for (`roll_auth::ActAsPerson`) has no session: named for them, as a
@@ -593,7 +627,9 @@ async fn decide_session(access: Arc<Access>, req: Request, next: Next) -> Respon
     };
     let stored = Grant { id: grant.id.to_string(), name: grant.name.to_string(), kind: "session", rules: (*grant.scope).clone(), user: Some(person.user.clone()), ..Default::default() };
     let ip = client_ip(&req, &access.config);
-    let ctx = Ctx { access: access.clone(), grant: stored, started: Instant::now(), ip, mcp: None, method, route, args: None, list_prefix: None, about: None, client: None, session: true, person: true };
+    let by = crate::audit::By::of(&req, &person);
+    let client = req.headers().get(header::USER_AGENT).and_then(|v| v.to_str().ok()).and_then(client_name);
+    let ctx = Ctx { access: access.clone(), grant: stored, started: Instant::now(), ip, mcp: None, method, route, args: None, list_prefix: None, about: None, client, session: true, by, person: true };
     judge(ctx, req, next, Judge { session: true, as_user: true, decided_before: false, approved_before: false, limit: None, person: Some(person), within: None }).await
 }
 
@@ -756,6 +792,8 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // decided as it was pinned, so only a grant that reaches that tool learns it's hidden (404).
     let mut pin: Option<DecidedPin> = None;
     let (mut unpinned, mut hidden) = (false, false);
+    // Why a call of a tool with a resource argument names no value to decide it by.
+    let mut no_value: Option<String> = None;
     if let catalog::Act::Pinned(tool_param) = row.act {
         let tool = params.iter().find(|(k, _)| k == tool_param).map(|(_, v)| v.clone()).unwrap_or_default();
         let upstream = match &target {
@@ -763,13 +801,32 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
             _ => String::new(),
         };
         let (a, t) = (access.clone(), tool.clone());
-        pin = match blocking(move || a.pinned_tool(&upstream, &t)).await {
-            Ok(p) => p.map(|p| {
-                hidden = p.curation.hidden;
-                DecidedPin { action: p.action(), hash: p.hash }
-            }),
+        let found = match blocking(move || a.pinned_tool(&upstream, &t)).await {
+            Ok(p) => p,
             Err(e) => return e.into_response(),
         };
+        if let Some(p) = found {
+            hidden = p.curation.hidden;
+            // A tool with a resource argument: the call is about that argument's value under the
+            // tool (`create_issue:acme/site`), read from the body as it was parsed here once.
+            // The handler sends the upstream these same arguments (`DecidedPin::body`).
+            let value = match p.resource_value(json_body.as_ref().map_or(&Value::Null, |b| &b["arguments"])) {
+                Ok(v) => v,
+                Err(why) => {
+                    no_value = Some(why);
+                    None
+                }
+            };
+            if let Target::One(r) = &mut target {
+                match &value {
+                    Some(v) => r.index = Some(roll_auth::scope::valued_part(&tool, v)),
+                    // No value to decide by: refused below, as a bad request to a grant that
+                    // reaches the tool for some value, as any other tool it can't call otherwise.
+                    None => r.filters_index = no_value.is_some(),
+                }
+            }
+            pin = Some(DecidedPin { action: p.action(), hash: p.hash, resource: p.curation.resource_arg.zip(value), body: json_body.clone().map(Arc::new) });
+        }
         unpinned = pin.is_none();
         // The audit row names the tool (the route's pattern doesn't); an MCP call's has its own.
         ctx.args = Some(json!({ "tool": tool }));
@@ -814,6 +871,12 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     if hidden && outcome != Outcome::Deny {
         ctx.audit(Some(row), Some(action), describe(&target), "deny", None, StatusCode::NOT_FOUND);
         return deny(StatusCode::NOT_FOUND, "hidden", "an operator hid this tool: it's pinned, and neither listed nor callable until they show it again".into(), json!({}));
+    }
+    // Never "every value", and nobody is asked to approve a call that names none. A grant with
+    // no rule for the tool at all is refused below as it is for any tool.
+    if let Some(why) = no_value.filter(|_| outcome != Outcome::Deny || ctx.grant.ask_otherwise) {
+        ctx.audit(Some(row), Some(action), describe(&target), "deny", None, StatusCode::BAD_REQUEST);
+        return deny(StatusCode::BAD_REQUEST, "resource_argument", why, json!({}));
     }
     // Putting a resource in a workspace project (or taking it out) changes which tokens reach it:
     // it also needs `admin` on that resource, where it is now, allowed outright.
@@ -952,7 +1015,11 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         if outcome == Outcome::Deny && matches!(row.target, Tgt::List { .. }) {
             outcome = Outcome::Allow;
         } else if outcome == Outcome::Deny {
-            return refuse_session(&scope, &target, action, row.product, named.as_deref());
+            let refusal = refuse_session(&scope, &target, action, row.product, named.as_deref());
+            // The row says what decided it, as a token's refusal does (a lent resource, when one did).
+            ctx.about = lent.as_ref().map(|(p, _)| *p);
+            ctx.audit(Some(row), Some(action), lent.as_ref().map(|(_, id)| id.clone()).or_else(|| describe(&target)), "deny", None, refusal.status());
+            return refusal;
         }
     }
     let resource = lent.as_ref().map(|(_, id)| id.clone()).or_else(|| describe(&target));
@@ -983,7 +1050,9 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
             let widen = (ctx.grant.kind != "workload").then(|| {
                 let (id, index) = match (&lent, &target) {
                     (Some((_, id)), _) => (Some(id.clone()), None),
-                    (None, Target::One(r)) => (r.id.clone(), r.index.clone()),
+                    // As a rule can hold it: a tool's value no rule names exactly proposes the
+                    // tool, never the other names a `,` in the value would read as.
+                    (None, Target::One(r)) => (r.id.clone(), r.index.as_deref().map(|ix| roll_auth::scope::rule_index(about, ix))),
                     _ => (None, None),
                 };
                 let mut q = url::form_urlencoded::Serializer::new(String::new());
@@ -1017,7 +1086,14 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                 && about != "access"
                 && lent.is_none()
                 && asked_env.is_none()
-                && catalog::placement(row, &params).is_none();
+                && catalog::placement(row, &params).is_none()
+                // Only what a rule names exactly as it was asked: a tool's value that would read
+                // as a pattern or as other names (`acme/*`, `a,delete_repo`) proposes nothing,
+                // so what a client sends never shapes the rule its person is shown.
+                && match &target {
+                    Target::One(r) => r.index.as_deref().is_none_or(|ix| roll_auth::scope::rememberable_part(about, ix)),
+                    _ => true,
+                };
             let step_up = if worth {
                 let resources = match (&lent, &target) {
                     (Some((_, id)), _) => roll_auth::scope::Resources::Some(vec![roll_auth::scope::Selector::Id { id: id.clone(), index: None }]),
@@ -1137,6 +1213,9 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         let approved = outcome == Outcome::Ask && (!decided_before || approved_before);
         let decision = if approved { format!("{}{ASKED}", ctx.grant.id) } else { ctx.grant.id.to_string() };
         parts.extensions.insert(roll_cluster::Decided(decision));
+    } else if let Some(by) = &ctx.by {
+        // A person's change is logged here: the owner it's sent on to writes no second row.
+        parts.extensions.insert(roll_cluster::Decided(crate::audit::hop(&by.user)));
     }
     // roll's own work for the grant has no token to forward: a forward carries the grant (signed),
     // and the owner's gate acts for it again (rolld's `act_as_from_hop`).
@@ -1174,6 +1253,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         scope: if lent_rules.is_empty() { scope.clone() } else { std::sync::Arc::new(Scope(scope.0.iter().cloned().chain(lent_rules).collect())) },
         user: ctx.grant.user.as_deref().map(Into::into),
         ask_otherwise: ctx.grant.ask_otherwise,
+        consented: ctx.grant.consented,
     });
     // The route's own resource in another of its indices: the same decision, the index changed
     // (search's evaluate reads a judgment list's index beside the one it evaluates). Only an
@@ -1271,7 +1351,9 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         let approval_used = approved.as_ref().map(|a| a.id.to_string());
         ctx.about = None;
         ctx.audit(Some(row), Some(own.0), own.1, decision, approval_used.as_deref(), resp.status());
-        for (product, a, r) in seconds {
+        // A token's second checks are each a row (what it used, to tighten it to); a person's
+        // request is one row.
+        for (product, a, r) in seconds.into_iter().filter(|_| !session) {
             ctx.about = Some(product);
             ctx.audit(Some(row), Some(a), r, decision, approval_used.as_deref(), resp.status());
         }
@@ -1560,7 +1642,7 @@ fn sha2_of(b: &[u8]) -> [u8; 32] {
 }
 
 /// A path parameter, percent-decoded (`RawPathParams` keeps them as sent).
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned()
 }
 

@@ -886,10 +886,12 @@ impl LinkProvider for Postgres {
 }
 
 /// What every statement the provider sends through the console's query route starts with: only
-/// the catalog's names resolve. The route runs the operator's SQL as the project's superuser
-/// under the database's own `search_path`, which the database's owner (the branch's own role,
-/// handed to code) can set to a schema of its own.
-const CATALOG_ONLY: &str = "SET search_path = pg_catalog, pg_temp;";
+/// the catalog's names resolve, and no trigger fires ([`pg_control::roles::NO_TRIGGERS`]). The
+/// route runs the operator's SQL as the project's superuser under the database's own
+/// `search_path` and with its triggers. The database's owner (the branch's own role, handed to
+/// code) can set that path to a schema of its own, and can own the function of an event trigger,
+/// which runs as the superuser whose DDL fires it (`GRANT`, `REASSIGN OWNED`, `DROP OWNED`).
+const CATALOG_ONLY: &str = pg_control::roles::NO_TRIGGERS;
 
 /// Makes the database's owner role where no query has yet (inside a `DO` block): the role
 /// `pg_control::roles::OWNER_SQL` makes, with its attributes. Only the role: `OWNER_SQL` also
@@ -3268,7 +3270,7 @@ mod tests {
         let ask = apps_control::integrations::Reveal { keys: &keys, refs: &[], sensitive: false };
         assert!(apps.may_reveal(operator, &project, "production", "svc_web", ask).await);
         let rule = roll_auth::scope::Rule { product: "secrets".into(), resources: roll_auth::scope::Resources::Some(vec![roll_auth::scope::Selector::Project { project: "prj_other".into() }]), environments: None, paths: None, unprotected: false, keys: None, actions: std::collections::BTreeMap::from([(roll_auth::scope::Action::Reveal, roll_auth::scope::Effect::Allow)]) };
-        let grant = roll_auth::Grant { user: None, ask_otherwise: false, id: "tok_x".into(), name: "x".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![rule])) };
+        let grant = roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: "tok_x".into(), name: "x".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![rule])) };
         assert!(!apps.may_reveal(apps_control::integrations::Asker { operator: true, user: None, grant: Some(&grant) }, &project, "production", "svc_web", ask).await);
         // The read is the service's in the audit log.
         let audit = secrets.audit(&project, roll_secrets::AuditFilter::default(), &roll_secrets::Caller::operator()).unwrap();
@@ -3505,7 +3507,7 @@ mod tests {
         code.set(secrets.clone(), ws);
         let grant = |id: &str, on: &str| {
             let rule = roll_auth::scope::Rule { product: "secrets".into(), resources: roll_auth::scope::Resources::Some(vec![roll_auth::scope::Selector::Project { project: on.into() }]), environments: None, paths: None, unprotected: false, keys: None, actions: std::collections::BTreeMap::from([(roll_auth::scope::Action::Reveal, roll_auth::scope::Effect::Allow)]) };
-            roll_auth::Grant { user: None, ask_otherwise: false, id: id.into(), name: id.into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![rule])) }
+            roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: id.into(), name: id.into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![rule])) }
         };
         let refused = |r: anyhow::Result<code_control::Revealed>| r.err().and_then(|e| e.downcast::<code_control::Refused>().ok()).map(|r| r.0);
         // A token with code manage but no reveal here, and a code owner token (no one to roll

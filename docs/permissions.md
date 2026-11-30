@@ -62,6 +62,18 @@ Revoking a refresh token (`POST /v1/access/oauth/revoke`, RFC 7009) revokes its 
 "its client revoked it", so a client that signs out leaves nothing listed as live; revoking an
 access token ends only that one.
 
+An OAuth connection is **consented** when its person signed the client in themselves: they
+allowed it on the consent screen (the authorization-code flow), or approved its device code
+(`roll login`). It's written once, when the grant is made, and a refresh, a step-up or a later
+assertion never changes it. Nothing else is consented: a scoped token, a session, a workload's
+login, a machine client (made for automation, whoever made it), an enterprise app's connection
+(the company's identity provider signed it in; nobody was asked), or the operator's own
+connection, which is no person's. A product reads it beside the grant
+(`roll_auth::Grant::consented`) for what belongs to the person rather than to their rights: roll
+secrets' personal values follow it (docs/secrets.md, "Secrets"). Rights never depend on it.
+Connections made before roll kept it count as consented unless an enterprise app's sign-in or a
+machine client made them.
+
 ### Signing the CLI in
 
 `roll login` signs a person's CLI in through the browser, as `gh auth login` and Doppler's,
@@ -316,7 +328,11 @@ roll token acting as that person, with no consent screen and no roll sign-in.
   the app's rules, acting as the person, so never past what their account reaches; waiting for an
   admin when roll's people policy says so, `access_denied` until then) and an hour's access token
   on it. A connection revoked or denied in roll stays so (the provider can't hand it back); one that
-  lapsed (expired, or idle past roll's policy) is replaced. No refresh token: the app asks the provider again. `scope: read-only` in the assertion
+  lapsed (expired, or idle past roll's policy) is replaced. It's never a consented connection
+  ("Principals"): the person wasn't asked, so it reads no personal value of theirs. An app named
+  by its documents (Claude) has the client id a person may also have signed in themselves; that
+  connection stays theirs: a provider's sign-in gets a connection of its own, never a token on
+  that one, and a change to the app's rules leaves it as the person allowed it. No refresh token: the app asks the provider again. `scope: read-only` in the assertion
   narrows the token to reads. Each sign-in is a `sign_in` row in the audit log with the provider
   and the person's subject there.
 - Revoking the person's connection ends its tokens and keeps them out of that app; removing the
@@ -713,6 +729,40 @@ rule may name a tool that isn't pinned (yet): pins change with each review, and 
 nothing until the operator pins it. The builder writes it `mcpu_1/search,get_*` and lists an
 upstream's pinned tools to tick.
 
+A tool the operator gave a resource argument (docs/mcp.md, "A tool's resource") is narrowed once
+more, to values of that argument: `{id: "mcpu_1", index: "create_issue:acme/site"}`.
+
+- **Why `index`, as `tool:value`.** The resource of such a call is upstream, tool, value, and
+  `index` is the selector that already names a part under a resource by a literal name. The
+  value goes after the tool in the same entry, so it can't be read apart from its tool, and
+  everything that reads `index` (covering, `ask`, remembered approvals, `widen`, step-up,
+  tightening, the list filter) carries it with no second field to forget. `paths` was the other
+  candidate and was turned down: it's rule-wide, so one rule couldn't hold `create_issue` for one
+  repository and `search` for all; its match is "under a folder" (`/acme` covers `/acme/site`),
+  not a name's; and it needs a canonical `/a/b` spelling, where a tool's value must be matched
+  exactly as sent.
+- **Entries.** `tool` (every value), `tool:value` (that value), `tool:prefix*` (values starting
+  so) and `tool:*`. A tool's name has no `:` (`VALUE_SEPARATOR`), so the first one ends it. The
+  literal-name rules hold: no `_all`, no exclusions, a `*` only at the end, a comma ends an
+  entry, and a value is under one tool's name (`create_*:x` is refused).
+- **A rule naming only the tool reaches every value; one naming a value reaches only that
+  value.** `create_issue` covers `create_issue:acme/site`, never the reverse. A value rule
+  reaches nothing on a tool that has no resource argument now.
+- **Exactly as sent.** A request names one tool and one value, whatever the value holds: a `,`,
+  a `*` or another `:` in it is part of that value, never a second name or a pattern. A value no
+  rule can name exactly (a comma, a trailing `*`, a space at either end, over the 200 characters
+  of `index`) is reached by a pattern or by the tool; its approval isn't remembered, `widen`
+  and tightening propose the tool alone for it (`rule_index`), and an OAuth connection's step-up
+  proposes nothing for it (what a client sends never shapes the rule its person is shown).
+- **Where the value comes from.** The gate reads it from the call's JSON body, parsed once
+  (`Act::Pinned` rows read the body; `upstreams::Pinned::resource_value`), and hands the route
+  that parse (`DecidedPin`). A missing or non-string argument is a 400 to a grant that reaches
+  the tool for some value, never "every value". `POST /v1/access/check` decides the same way,
+  from the `body` it's given.
+- **Listing.** A tool is listed to a grant that reaches any value of it: `reaches_tool` asks
+  with the tool as `index` and `filters_index`, which on a tool's name means "value by value".
+  `Scope::values_reaching` is what the grant is then told.
+
 - It covers the call of one tool (`POST /v1/mcp/upstreams/{id}/tools/{tool}/call`; the row names
   `{tool}` with `.index("tool")`) at the action that tool was pinned with, or the stricter one
   the operator holds it at: `read` on `search` runs it only if it was pinned as a read and isn't
@@ -882,11 +932,12 @@ token's: the row, the resource, the rules. Making a project is the person's own
   cluster reaches the cluster in them). search narrows lists and checks a remote cluster with it.
 - `POST /v1/access/check` decides a person's token as the gate does: held within their session,
   and on what the request lends.
-- Session requests aren't access-log rows (they aren't a token's), allowed or refused: a refused
-  session request leaves no audit row either, only its answer. search records what anyone
-  changes on a cluster through `/v1/search` in that cluster's own audit log, a session's
-  requests included (docs/search/README.md, "Audit log": who, from which address, the route's
-  pattern, the outcome), and each entry is shaped as a product event for this log's sinks. Membership changes are
+- A session's request that changes something (anything but a GET, HEAD or OPTIONS) is an audit
+  row, allowed or refused (`source: "session"`, "Audit" below): who, the route, what it was
+  about and how it ended. Its reads aren't rows. search also records what anyone changes on a
+  cluster through `/v1/search`, a session's requests included, as `source: "product"` rows
+  (`product=search`, `cluster.delete`, `cluster.allowlist.set`, …; resource the cluster's id) and
+  in that cluster's own audit log (docs/search/README.md, "Audit log"). Membership changes have rows of their own too
   (`product=workspace`: `member.invite`, `member.accept`, `member.role`, `member.remove`,
   `member.leave`, `home.set`, …).
 - A person (their session, or a token of theirs) puts a resource on a canvas, or makes a project
@@ -1091,14 +1142,15 @@ Approvals can also go to a Slack or Discord channel, through roll code's chat op
 
 ## Audit
 
-Every request made with a grant, every MCP tool call by anyone, and every change to tokens and
-access made from a session or with the operator's token writes one audit row:
+Every request made with a grant, every MCP tool call by anyone, every request of a signed-in
+person that changes something, every change to tokens and access made from a session or with the
+operator's token, and every event a product records itself writes one audit row:
 
 ```ts
 type AuditEvent = {
   id: string; at: number;
   grant_id: string | null; grant_name: string | null; // null: the operator; a change's: the token it's about
-  source: "api" | "mcp" | "access" | "leak" | "workload" | "accounts" | "gateway";
+  source: "api" | "mcp" | "session" | "product" | "access" | "leak" | "workload" | "accounts" | "gateway";
   tool: string | null;
   method: string; route: string;      // the route pattern, never the path
   product: Product | null; action: Action | null; resource: string | null;
@@ -1111,8 +1163,73 @@ type AuditEvent = {
   client?: string;                     // what made it, as it says: an MCP client's name and version
                                        // (from initialize, carried in the session id), else its
                                        // User-Agent; one line, at most 120 characters
+  user?: string;                       // the person who did it (usr_…), when a person did
 };
 ```
+
+- **A person's requests** (`source: "session"`): "who changed this?" has an answer for people as
+  it has for tokens. Every request a signed-in person makes with a method other than GET, HEAD or
+  OPTIONS is one row, allowed or refused, written by the gate:
+  - **What it holds:** `user` (their `usr_…`), `grant_name` their handle (a row of theirs has no
+    `grant_id`: a session isn't a token), `args.session` the session's public id (`ses_…`, never
+    its cookie), the route pattern, the product, action and resource as the catalogue has them
+    for tokens, the decision, the status the request ended with, the client's address, its
+    User-Agent and the duration. Never a body, a query string or a header: `args` holds the
+    session and only what a token's row holds for the same route (a pinned tool's name).
+  - **Who decided it:** on a member product's route their memberships decide, and the row is
+    that decision: `allow`, or `deny` with the 403 or 404 they were answered. Everywhere else
+    the gate only watches (`roll_auth::Authorizer::witness`): an admin's request (it goes on as
+    the operator's, and is still that person's row), roll code's and agents' routes, a person's
+    own creates, and a route that isn't theirs (`deny`, 403). There `allow` means the gate let
+    it through and `status` says how the product answered; the action is the route's by its
+    method (one only a body decides is left out: no body is read), and the resource is the one
+    the path names, resolved as a token's is, so `?resource=` finds both.
+  - **One row a request:** a copy's or a link's second checks are a token's rows (what it used,
+    to tighten it to), not a person's. A request sent on to the resource's owner node is logged
+    by the node that took it; the owner writes none.
+  - **What isn't one:** reads (a dashboard page is dozens of them; the cost is a row each).
+    `/v1/accounts/*` (roll-accounts records every write there itself, sign-ins and sign-outs
+    included: `source: "accounts"`, docs/accounts.md "Audit"). A change to tokens and access
+    that worked (`source: "access"`, below; a refused or failed one is a `session` row). The MCP
+    endpoint itself (each tool call is its row). A request stopped before it counts as theirs:
+    no CSRF header, a network their company doesn't allow, a second factor still owed.
+  - **The operator's token** (`ROLL_ADMIN_TOKEN`) is as before: its changes to tokens and
+    access and its MCP tool calls are rows, its other requests aren't (it's one shared secret,
+    not a person: give people accounts and automation tokens, and every change has a name).
+  - A person's own token's requests are `api` or `mcp` rows as any token's, with `user` set, so
+    `?user=usr_…` answers with everything they did, signed in or through a token of theirs.
+- **Products' own events** (`source: "product"`): the gate knows a route; a product knows what
+  it did (`cluster.delete`, `ip_allow.set`, `password.rotate`). A handler records it through
+  its request:
+
+  ```rust
+  let audit = roll_auth::Audit::on(&ext); // the request's extensions
+  // … do it …
+  audit.record(roll_auth::ProductEvent::new("search", "cluster.delete").resource(&id).detail(json!({ "indices": 3 })));
+  ```
+
+  - **Who did it** is never the product's to say: `Audit::on` reads what the gate left in the
+    request (`roll_auth::Actor`: the grant, the person and their session, the client's address,
+    the approval that let it run), so an event can't be attributed to anyone else. A token's
+    event has its `grant_id` and name; a person's has `user`, their handle and `args.session`;
+    the operator's has neither.
+  - **The event:** `product`, `action` (a word, `<thing>.<verb>`), `resource` (the product's
+    id, what `?resource=` finds), the route pattern (the request's own unless the event names
+    another), an outcome (done: `allow`, 200; `.refused()`: `deny`, 403; `.failed()`: `allow`,
+    500) and `detail`.
+  - **`detail` never holds a value or a secret:** names, ids, counts and what changed in words
+    (`{"added": 2, "removed": 1}`), never a password, key, token, connection string or a
+    secret's value. It's kept as `args.detail`, at most 4 KiB as JSON (larger, it's dropped
+    whole and the row says `detail_dropped`), and a field named like a credential is replaced
+    with `"[redacted]"` all the same, as arguments are below.
+  - **Where it goes:** the same log, filters and sinks. `record` queues the row and returns; it
+    never waits on the database. It's beside the gate's row for the request, not instead of
+    it: the request's row says a route was called, the event says what that did.
+  - **Wiring:** rolld hands the gate roll-access's writer (`Gate::set_audit`,
+    `roll_access::audit::Products`), and the gate puts `roll_auth::AuditTo` in every request. A
+    router without it (a product's own tests) records nothing; a test reads what a handler
+    recorded by layering an `AuditTo` of its own. Work with no request (a background job) has
+    no caller to attribute and doesn't use this.
 
 - **Changes** (`source: "access"`, as GitHub's audit log has `personal_access_token.create` and
   Stripe a key's history): a token made (`create`), changed, rotated, revoked, approved, denied or
@@ -1140,7 +1257,8 @@ type AuditEvent = {
   (PagerDuty's integration key on an apps notification) and is redacted.
 - The log is kept for 90 days (`ROLL_ACCESS_AUDIT_DAYS`; older rows are deleted 5,000 at a time,
   so a large prune never holds the database's write lock) and read through `/v1/access/audit`,
-  filtered by grant, product, decision and time.
+  filtered by grant, person, product, decision, source and time. A person reading it sees their
+  own tokens' rows and what they did themselves.
 - An OAuth connection (each `roll login`, each MCP client's) that ended as long ago as the log
   keeps is forgotten with its secrets, networks and approvals, and so is a kept client no grant
   names any more: neither piles up. Scoped tokens stay listed.
@@ -1552,7 +1670,7 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | `GET /v1/access/approvals/decided` | any grant (its own), a person (their tokens'), the operator (all) | `{events, next}`: approvals decided after `?after=` (each decision's `seq`, given in the deciding write, so none is missed), oldest first, `?limit=` (at most 500); `?latest=1` answers only the newest place (not with `after`). Each says its `id`, `state`, `product`, `action`, `resource`, `tool`, `summary`, `decided_by` and `reason`, never the request's arguments. MCP Events' `access.approval` reads it |
 | `POST /v1/access/approvals/{id}/approve` | operator | `{remember?: "1h" \| "8h" \| "1d" \| "7d" \| "30d" \| "always"}`: also allow the same action on the same resource ("Remembered approvals") |
 | `POST /v1/access/approvals/{id}/deny` | operator | `{reason?}` |
-| `GET /v1/access/audit` | access read | `?grant=&product=&action=&decision=&source=&resource=&before=&limit=`; `resource` is who touched it: that resource or anything under it (`cl_1` finds `cl_1/logs-a`); `&format=jsonl` answers one event per line and `&format=csv` a row each (UTC times, every cell quoted; a formula character is defused with `'` at a cell's start and after a `;`, tab or `|` inside it, which some spreadsheets split on), as a download (the audit page and `roll mcp audit --format csv` or `jsonl`). Rows that name people (`usr_` ids: an account event's actor, a change's `by`, a resource) carry `actor_handle` and `resource_handle`, disabled and deleted people too, looked up for each answer; the CSV has them as its last two columns |
+| `GET /v1/access/audit` | access read | `?grant=&user=&product=&action=&decision=&source=&resource=&before=&limit=`; `user` is who did it (a person's `usr_…`: their sessions' requests and their own tokens'); `resource` is who touched it: that resource or anything under it (`cl_1` finds `cl_1/logs-a`); `&format=jsonl` answers one event per line and `&format=csv` a row each (UTC times, every cell quoted; a formula character is defused with `'` at a cell's start and after a `;`, tab or `|` inside it, which some spreadsheets split on), as a download (the audit page and `roll mcp audit --format csv` or `jsonl`). Rows that name people (`usr_` ids: an account event's actor, a change's `by`, a resource) carry `actor_handle` and `resource_handle`, disabled and deleted people too, looked up for each answer; the CSV has them, then `user`, as its last columns |
 | `POST /v1/access/leaks/github` | public (GitHub's signature) | GitHub secret scanning reports: `[{token, type, url, source}]` → `[{token_hash, token_type, label}]`; live tokens are revoked |
 | `GET /v1/access/audit/sinks` | operator | where the log streams: `Sink[]` (`{id, url, status, error, cursor_at, delivered_at, created_at, created_by}`) |
 | `POST /v1/access/audit/sinks` | operator | `{url, from_start?}` → 201 `{sink, secret}`; the secret is shown this once |

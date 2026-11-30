@@ -1038,14 +1038,15 @@ Deleting a folder deletes what is under it, as one change.
 - **Type**: `shared` (everyone with access reads it) or `personal`. A personal value is an override
   that belongs to one person (their `usr_…`): when they read the environment as themselves,
   their personal value replaces the shared one. "As themselves" is their session, or a client
-  they signed in (an `rlo_…` connection: the CLI after `roll login`, an MCP client they
-  connected), so `roll run`, `roll secrets export` and a reveal on their laptop read what the
+  they signed in themselves (a consented `rlo_…` connection, docs/permissions.md, "Principals":
+  the CLI after `roll login`, an MCP client they connected on the consent screen), so `roll run`, `roll secrets export` and a reveal on their laptop read what the
   dashboard shows them, and `roll secrets set KEY=v --personal` sets one. No other caller ever
   sees a personal value: not another admin's session (every admin's session acts as the operator
   account, but each one's personal values are that person's own), not the deployment's operator
   token, a made token (`rlt_…`, whoever made it: those go to CI and services, and a deploy would
-  otherwise run on its maker's overrides), a workload identity's login, a sync, a deploy or
-  anything roll resolves. Only a person owns one: a set with `type: "personal"` from anything else
+  otherwise run on its maker's overrides), a machine client, an app their company's identity
+  provider signed in for them (enterprise-managed: nobody asked them, so it reads the shared
+  values), a workload identity's login, a sync, a deploy or anything roll resolves. Only a person owns one: a set with `type: "personal"` from anything else
   is a 400 that says to sign in (`roll login`, or the dashboard), and so is reading a personal
   history; `GET /v1/secrets/whoami` answers `personal: true` for a caller who can, which is what
   the dashboard offers its personal toggle by. A connection is looked up on every request, so a
