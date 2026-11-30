@@ -621,6 +621,8 @@ impl Database {
             entry_deletes_owned: Vec::new(),
             entry_deletes_bytes: 0,
             entry_deletes_direct: None,
+            entry_deletes_plain: false,
+            rewrite: None,
             rdels: Vec::new(),
             gen_fresh: true,
             sink: None,
@@ -1269,6 +1271,12 @@ pub struct TxnState {
     entry_deletes_bytes: usize,
     /// How the statement's earlier batch of them went in (true: as a run).
     entry_deletes_direct: Option<bool>,
+    /// The statement's runs of them get no filters (`plain_entry_deletes`).
+    entry_deletes_plain: bool,
+    /// A table's rows as a bulk DELETE's scan wrote them again (`storage::rewrite`): given to
+    /// the store with the commit, when the transaction's writes in the table are then that
+    /// statement's deletions alone (`rewrite_runs`); dropped with it otherwise.
+    rewrite: Option<crate::storage::rewrite::Prepared>,
     /// Key ranges it deleted whole (`delete_range`), each at its marker write's journal
     /// place: older versions in the range, its own and the store's, are gone from there on.
     rdels: Vec<crate::storage::rdel::RangeDel>,
@@ -3106,12 +3114,97 @@ impl TxnState {
         Ok(())
     }
 
+    /// A rewrite of the rows in [start, end) (a table's) by a statement scanning all of them
+    /// at `snap` and deleting some (`storage::rewrite`), when its files can take the table's
+    /// place: the statement's deletions go in as runs of their own (no savepoint open,
+    /// nothing of the transaction's in the range: `put_entry_deletes_of`'s test), the
+    /// snapshot is the one its row locks are checked against, and the store's files allow it
+    /// (`Store::rewrite_rows`; `per_row`: the deletions a deleted row makes). One a
+    /// transaction.
+    pub fn start_rewrite(&self, start: &[u8], end: &[u8], snap: u64, per_row: u64) -> Result<Option<crate::storage::rewrite::Rewrite>> {
+        if self.read_only
+            || self.prepared
+            || !self.savepoints.is_empty()
+            || self.rewrite.is_some()
+            || self.sink.is_some()
+            || !self.rdels.is_empty()
+            || self.ddl_reads.is_some()
+            || snap != self.snapshot_ts
+            || self.writes.range::<[u8], _>((Bound::Included(start), Bound::Excluded(end))).next().is_some()
+            || self.runs.as_ref().is_some_and(|r| r.scan(start, end, LATEST).next().is_some())
+        {
+            return Ok(None);
+        }
+        self.db.store.rewrite_rows(start, end, snap, per_row)
+    }
+
+    /// The statement's rewrite is done (`start_rewrite`): kept for the commit.
+    pub fn keep_rewrite(&mut self, p: crate::storage::rewrite::Prepared) {
+        self.rewrite = Some(p);
+    }
+
+    /// The linked runs (by their place in `linked`) that hold rewrite `p`'s deletions and
+    /// nothing else, when the commit's writes in its range are those deletions alone: nothing
+    /// in the buffer (`writes`) or in the runs merged into the commit (`runs`, the linked ones
+    /// taken out), and the linked runs with keys in the range hold deletions alone (a later
+    /// statement's write to the table, which the files know nothing of, drops the rewrite: its
+    /// deferred deletes in `put_entry_deletes_of`). A run of deletions that holds other
+    /// tables' or indexes' too (many runs merged, `spill::LINKED_MERGE_FAN`) isn't one of
+    /// them: it stays where the commit puts it, its deletions of the table's rows deleting
+    /// nothing the new file holds, until a compaction drops it.
+    fn rewrite_runs(
+        p: &crate::storage::rewrite::Prepared,
+        writes: &BTreeMap<Vec<u8>, Ent>,
+        runs: &Runs,
+        linked: &[Arc<crate::storage::sst::SstReader>],
+    ) -> Option<Vec<usize>> {
+        let (start, end) = p.range();
+        if writes.range::<[u8], _>((Bound::Included(start), Bound::Excluded(end))).next().is_some() || runs.scan(start, end, LATEST).next().is_some() {
+            crate::storage::rewrite::note("rewrite dropped at commit: other writes of the transaction in the table".into());
+            return None;
+        }
+        let mut at = Vec::new();
+        let (mut deletes, mut others) = (0, false);
+        for (i, f) in linked.iter().enumerate() {
+            let (first, last) = (crate::storage::sst::user_key(&f.meta.first_key), crate::storage::sst::user_key(&f.meta.last_key));
+            if last < start || first >= end {
+                continue;
+            }
+            if f.meta.deletes != f.meta.entries {
+                crate::storage::rewrite::note("rewrite dropped at commit: a run of the table's with values".into());
+                return None;
+            }
+            match first < start || last >= end {
+                true => others = true,
+                false => {
+                    at.push(i);
+                    deletes += f.meta.entries;
+                }
+            }
+        }
+        // (The runs of its rows alone hold as many deletions as it deleted rows, or fewer
+        // where a merged run holds some.)
+        let its = if others { deletes <= p.deleted() } else { deletes == p.deleted() };
+        if !its {
+            crate::storage::rewrite::note(format!("rewrite dropped at commit: its deletions aren't the runs' ({deletes} there, {} deleted)", p.deleted()));
+        }
+        its.then_some(at)
+    }
+
     /// The statement's deferred index entry deletes go in (`defer_entry_delete`): it ends,
     /// or something is about to read what it wrote (its AFTER triggers).
     pub fn flush_entry_deletes(&mut self) -> Result<()> {
         let r = self.put_entry_deletes();
         self.entry_deletes_direct = None;
+        self.entry_deletes_plain = false;
         r
+    }
+
+    /// Whether the running statement's deferred deletes go in as runs without filters: its
+    /// deletions make a compaction due at its commit (`storage::rewrite::Rewrite::sure`),
+    /// which merges the runs away, so their filters would be made for nothing.
+    pub fn plain_entry_deletes(&mut self, plain: bool) {
+        self.entry_deletes_plain = plain;
     }
 
     fn put_entry_deletes(&mut self) -> Result<()> {
@@ -3150,6 +3243,15 @@ impl TxnState {
         }
         let mut keys: Vec<&[u8]> = owned.iter().map(Vec::as_slice).chain(keys.iter().map(|r| &buf[r.0 as usize..r.1 as usize])).collect();
         sort_by_key_after(&mut keys, 0, |k| k);
+        // (A table's rewrite an earlier statement left, `keep_rewrite`: more of the table's
+        // rows go now, which its files hold. Given up.)
+        if let Some(p) = &self.rewrite {
+            let (start, end) = p.range();
+            let at = keys.partition_point(|k| *k < start);
+            if keys.get(at).is_some_and(|k| *k < end) {
+                self.rewrite = None;
+            }
+        }
         let direct = match self.entry_deletes_direct {
             Some(d) => d,
             // (Each index's entries start with its table's and its own id: 8 bytes.)
@@ -3180,7 +3282,7 @@ impl TxnState {
         self.derived.clear();
         let dir = self.db.store.spill_dir().join(self.id.to_string());
         let runs = Self::runs_in(&mut self.runs, dir, &self.rdels, self.db.store.compress());
-        runs.write_deletes(&mut keys.into_iter(), cid, ts)?;
+        runs.write_deletes(&mut keys.into_iter(), cid, ts, self.entry_deletes_plain)?;
         DELETE_RUNS.fetch_add(1, Ordering::Relaxed);
         self.wrote = true;
         self.cur_xid();
@@ -4415,6 +4517,8 @@ impl TxnState {
     /// ROLLBACK TO SAVEPOINT: undo writes after it; the savepoint stays.
     pub fn rollback_to(&mut self, name: &str) -> Result<()> {
         self.derived.clear();
+        // (A rewrite starts with no savepoint open: one from before it isn't here.)
+        self.rewrite = None;
         // (What a load measured may be rolled back.)
         self.loads.clear();
         let i = self.find_savepoint(name, ("RollbackToSavepoint", 4593))?;
@@ -4679,6 +4783,10 @@ impl TxnState {
         // (`Store::commit_sorted`), instead of being merged into it.
         let mut linked = Vec::new();
         let mut linked_tables: Vec<u32> = Vec::new();
+        // (A statement's rewrite of its table, `storage::rewrite`, with the linked runs that
+        // hold its deletions; dropped here when the commit holds anything else of the table.)
+        let mut rewrite = None;
+        let prepared = self.rewrite.take();
         match self.runs.take() {
             None => {
                 writes.reserve(self.writes.len());
@@ -4709,6 +4817,7 @@ impl TxnState {
                 (linked, linked_tables) = runs.take_linkable(|a, b| {
                     writes.range::<[u8], _>((Bound::Included(a), Bound::Included(b))).next().is_some()
                 });
+                rewrite = prepared.and_then(|p| Self::rewrite_runs(&p, &self.writes, &runs, &linked).map(|at| (p, at)));
                 let keys = self.writes.len() + runs.entries();
                 spilled = Some((keys, spilled_writes(std::mem::take(&mut self.writes), runs)));
             }
@@ -4866,7 +4975,7 @@ impl TxnState {
                 Ok(())
             };
             let mut catalog_records = std::mem::take(&mut writes);
-            self.db.store.commit_sorted(
+            self.db.store.commit_rewriting(
                 keys,
                 &mut stream,
                 |s, extra| {
@@ -4876,6 +4985,7 @@ impl TxnState {
                 &each,
                 publish_catalog,
                 linked,
+                rewrite,
             )
         } else if writes.is_empty() {
             Ok(self.db.store.visible_ts())

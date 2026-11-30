@@ -115,6 +115,17 @@ pub enum Stored<'a> {
     Row(Row),
 }
 
+/// `Node::each_keyed`'s taker of the rows its filter leaves out, as stored: shown in the
+/// store's batches, so no row is copied for it.
+pub trait Rest {
+    /// The scan can't give them so (a row not as stored, or a scan that isn't of all the
+    /// table's rows in key order): nothing more is taken.
+    fn none(&mut self);
+    /// A batch of the store's the scan has read to its end: its rows `left` (their indexes,
+    /// ascending) are the ones left out. (The batch is the scan's to fill again after.)
+    fn batch(&mut self, batch: &crate::storage::batch::RowBatch, left: &[u32]);
+}
+
 /// A running plan node.
 pub trait Node {
     fn next(&mut self, ctx: &ExecCtx) -> Result<Option<Row>>;
@@ -140,8 +151,10 @@ pub trait Node {
     /// filter decided over the stored values, nothing out of line), else decoded as `next`
     /// makes it (`Stored::Row`, the key after the columns). A plain sequential scan with its
     /// key, under a DELETE (`DeleteNode`'s batches). None: this node can't, and nothing was
-    /// read.
-    fn each_keyed(&mut self, _f: &mut dyn FnMut(&[u8], Stored<'_>) -> Result<()>, _ctx: &ExecCtx) -> Result<Option<()>> {
+    /// read. `rest` (when given) gets every other row the scan read, as stored, in the
+    /// store's batches (`Rest`): the rows the statement leaves, for the table's file
+    /// (`storage::rewrite`).
+    fn each_keyed(&mut self, _f: &mut dyn FnMut(&[u8], Stored<'_>) -> Result<()>, _rest: Option<&mut dyn Rest>, _ctx: &ExecCtx) -> Result<Option<()>> {
         Ok(None)
     }
 
