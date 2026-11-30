@@ -534,7 +534,12 @@ behind the `Apps` trait:
     The pull request then hears one voice: previews' `roll/preview` and comment. A roll apps
     older than that, such as a node not yet upgraded on a fleet, refuses the field. Then the
     environment is made without it, and both report.
-  - The branches' URLs and the project's overrides are set as its variables.
+  - The branches' URLs and the project's overrides are set as its variables, with
+    `ROLL_PREVIEW_KEY` (Safety, "Its own services").
+  - A private preview's environment is made with its gate's `access`: the link's `token` or
+    `signed_in: true`, the bypass secret's `bypass_sha256`, the preview key's `key_sha256`
+    (`null`: none), `untrusted` (the code is a fork's) and its webhook URLs (`webhooks`). Hashes
+    only, never a secret (`Target::apps_access`).
   - Every variable of a link to a branched resource comes from the branch, under roll apps'
     names (a stream's `KAFKA_BROKERS`/`KAFKA_USERNAME`/`KAFKA_PASSWORD`, a bucket's
     `AWS_ENDPOINT_URL`, a search cluster's `ELASTICSEARCH_API_KEY` or `OPENSEARCH_URL`/
@@ -1758,6 +1763,19 @@ thirty-fourth review found them in the clear.
       follows) and then read whatever that code can, from outside, for as long as the preview
       lives, around the egress rule. Its pages' calls from the browser still work (below).
       Either way a fork's key opens only the fork's own preview.
+      **On roll apps too.** A service roll apps serves gets the same `ROLL_PREVIEW_KEY` in its
+      `pv-` environment's variables (set over any of that name, sealed there like every variable
+      previews sets, hidden in what the preview shows), so a service on roll's runtime and one on
+      roll apps call each other with one key. roll apps' gate gets only its SHA-256, in the
+      environment's `access` next to the bypass secret's: `key_sha256` (`null` when the preview has
+      none, such as a fork's under `egress_forks: "roll"`, which drops the one roll apps holds),
+      and `untrusted`, whether the code is from outside the repo. A request carrying the key gets
+      in with no cookie and no redirect, as on the runtime. The key is in the variables' config
+      fingerprint, so a rebuild's new key (or a fork's turning into the repo's own) deploys the
+      environment again; the fingerprint keeps a hash of the variables, never the key.
+      roll apps' gate for its `pv-` environments takes these fields from `roll-apps/pv-gate`;
+      a roll apps without it refuses the deploy (`400 access.key_sha256 isn't a field`).
+      `engine.rs::a_webhook_url_reaches_roll_apps_gate`.
     - *A page's preflight.* A browser sends a CORS preflight without credentials, so no cookie
       could let one in. An `OPTIONS` with `Access-Control-Request-Method` whose `Origin` is one
       of the preview's own hosts (its services', and the earlier pushes it keeps) is answered by
