@@ -86,6 +86,9 @@ impl Engine {
         values.push(self.store.trace_token(id)?);
         values.push(self.store.mail_password(id)?);
         values.extend(self.store.service_key(id)?);
+        // What the app's sign-in types as written (`github.login`): it may be a password someone
+        // pasted, and the app's code can print what it's sent.
+        values.extend(s.github.login.iter().flat_map(|l| l.steps.literals()));
         let mut all = self.log_masks.lock();
         let m = all.entry(id.to_string()).or_default();
         m.read_at = now;

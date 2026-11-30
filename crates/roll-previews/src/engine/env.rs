@@ -196,12 +196,13 @@ impl Engine {
 
     /// `github.login` with its `$NAME`s from the preview's own environment, as a start of its
     /// would get them (its secrets without dynamic credentials, then the project's and its own
-    /// variables; a reference never as text), each masked wherever the preview's words are kept.
+    /// variables; a reference never as text), each masked wherever the preview's words are kept,
+    /// as a value its steps type as written is (it may be a password someone pasted).
     pub(super) async fn login_for(&self, r: &Row, rule: &crate::settings::LoginRule) -> anyhow::Result<crate::ports::Login> {
-        let mut steps = rule.steps.clone();
+        let mut steps = rule.steps.steps().to_vec();
+        let mut used = rule.steps.literals();
         if !rule.names().is_empty() {
             let vars = self.login_vars(r).await?;
-            let mut used = Vec::new();
             for st in &mut steps {
                 if let crate::settings::Step::Type(_, text) = st
                     && let Some(name) = crate::settings::var_ref(text)
@@ -211,8 +212,8 @@ impl Engine {
                     *text = v;
                 }
             }
-            self.add_masks(&r.id, used);
         }
+        self.add_masks(&r.id, used);
         Ok(crate::ports::Login { page: rule.page.clone(), steps })
     }
 
