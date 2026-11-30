@@ -25,6 +25,7 @@ pub mod row;
 pub mod sst;
 pub mod toast;
 pub mod wal;
+pub mod walk;
 
 use crate::error::{Result, internal};
 use bytes::Bytes;
