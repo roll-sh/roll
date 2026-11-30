@@ -185,11 +185,11 @@ impl Secrets {
             c.execute("DELETE FROM folder_policies WHERE env_id = ? AND path = ?", [&env.id, &path])?;
             c.execute(
                 "INSERT INTO folder_policies (env_id, path, approvals, approvers, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?)",
-                params![env.id, path, approvals, json(&approvers), now, caller.principal],
+                params![env.id, path, approvals, json(&approvers), now, caller.did()],
             )?;
             let event = crate::events::Event::new(crate::events::Kind::AccessChanged, serde_json::json!({ "what": "folder", "approvals": approvals }));
             audit::record_event(c, self.keys()?, project, caller, "folder.policy", Some(slug), Some(&path), &[], &format!("changes to {path} need {approvals} approval{}", if approvals == 1 { "" } else { "s" }), now, event)?;
-            Ok(FolderPolicy { path: path.clone(), approvals, approvers: approvers.clone(), created_at: now, created_by: caller.principal.clone() })
+            Ok(FolderPolicy { path: path.clone(), approvals, approvers: approvers.clone(), created_at: now, created_by: caller.did().to_string() })
         })
     }
 

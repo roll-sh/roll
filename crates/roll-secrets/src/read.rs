@@ -2017,7 +2017,7 @@ impl Secrets {
     /// own person's. A caller with no person has no personal history (400).
     fn owner_of(&self, kind: Option<SecretType>, caller: &Caller) -> Result<String> {
         match kind {
-            Some(SecretType::Personal) => caller.owner().map(str::to_string).ok_or_else(|| Error::BadRequest(format!("{} owns no personal values: a personal value belongs to a signed-in person", caller.did()))),
+            Some(SecretType::Personal) => caller.need_owner().map(str::to_string),
             _ => Ok(String::new()),
         }
     }
