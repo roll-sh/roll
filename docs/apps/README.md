@@ -107,6 +107,53 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
   command. A multi-stage Dockerfile whose last stage isn't what runs is built at its stage with
   `build.target` (`--target`, a stage's name and never a flag; the tree's own Dockerfile only;
   Fly's `build.target`, Render's Docker target; `docker.rs::generated_node_python_and_go_images_build_and_answer`).
+- **Buildpacks** (`builder = "buildpacks"`, as Heroku, Fly and Cloud Run offer;
+  `apps-build/src/buildpacks.rs`): the builder image's Cloud Native Buildpacks detect and build
+  the tree instead of roll's providers. Set it in Settings → Build, with `roll apps set --builder
+  buildpacks`, in `build.builder`, or in `roll.toml` `[app] builder`. It's never switched on by
+  itself. When roll's detection can't build a tree, the error suggests it, and says why when the
+  tree looks built with buildpacks: a `project.toml`, a `.buildpacks`, an `app.json` naming
+  buildpacks, or a `Procfile`.
+  - **The builder**: Heroku's `heroku/builder:24` (Ubuntu 24.04, amd64 and arm64; Node.js,
+    Python, Ruby, Go, Java, Scala, PHP, .NET and the Procfile), pinned by its index digest
+    `sha256:c9d2766e…`, with its run image `heroku/heroku:24@sha256:99154626…`. It's what Heroku
+    runs and what Fly launches with, and it reads a Procfile as Heroku does, so an app moved from
+    either builds the same way. Paketo's builders hold more stacks but none of Heroku's
+    behaviour. `build.builder_image` names another builder. A builder's run image is recorded in
+    its own metadata, which a Dockerfile can't read, so with another builder the app runs on the
+    builder image itself unless `build.run_image` names its run image.
+  - **How it runs**: there's no `pack` and no Docker socket. `pack` drives the lifecycle in
+    containers on a Docker daemon and exports to that daemon or a registry, so a build container
+    would need the socket, which is the host. Instead the generated Dockerfile runs the
+    lifecycle's `detector` and `builder` phases in one `RUN` step on the builder image, as its
+    own user. A last stage on the run image does the exporter's work: it copies the app, the
+    launch layers (build and cache layers stay behind), the launch SBOM and the launcher.
+    Platform API 0.12. So it's an ordinary BuildKit build on every builder (one node's Docker,
+    CodeBuild), with what a Dockerfile build has:
+    - BuildKit's sandbox and the node's limits;
+    - a closed environment's network and proxy;
+    - the variables as BuildKit secrets. Each is also written where the lifecycle hands a
+      platform's variables to buildpacks (`<platform>/env/<NAME>`), in a directory removed
+      before the step ends, so it's in no layer;
+    - the deployment's own tag and `sh.roll.apps` labels, so rollbacks, scanning and provenance
+      work unchanged.
+    The generated Dockerfile is in the build log, as every generated one is.
+  - **What runs**: the image's entrypoint runs the buildpacks' process for the service: `web`, a
+    worker's `worker`, or else their default process. If none of these exists, the build fails
+    and names the processes they made. A start command (`build.start`) runs instead. roll runs
+    every command in an instance with `sh`: `run.start`, a cron's command, pre-deploy, `roll
+    apps shell`. In the image, `sh` on the PATH runs the command through the launcher, so it gets
+    the buildpacks' PATH and variables (`node` is on it) once. The Procfile's `release:` is the
+    web service's pre-deploy, as with roll's own providers.
+  - **Not carried over, and noted**: install and build commands (the buildpacks decide),
+    `packages` (Heroku's builder installs `.deb` packages from `project.toml`), and the OTel agent
+    and profiler. Nothing is cached between builds but BuildKit's layers: saving the lifecycle's
+    cache is the exporter's job. Each build downloads its runtime again; a tiny Node app takes
+    about 30 s with the images present (`docker.rs::a_buildpacks_build_runs_on_the_pinned_builder`).
+  - **Imports** set it where the source used buildpacks, with a note that names them: Heroku's
+    `app.json` `buildpacks`, a live Heroku app on any stack but `container` (with its buildpack
+    installations), Railway's `HEROKU` and `PAKETO` builders, and Fly's `[build] builder` or
+    `buildpacks`.
 - **System packages** (Nixpacks' `aptPkgs`, Heroku's Aptfile): `build.packages` or roll.toml
   `[app] packages = ["ffmpeg", "chromium"]` (Settings → Build, `roll apps set --packages`), so
   an app that needs ffmpeg, Chromium or libvips doesn't need a Dockerfile. A generated
@@ -147,7 +194,7 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
     `nixpacks.toml` both there, `railpack.json`'s commands and provider win.
   - The tree's own Dockerfile says how it builds, so none of them is read beside one (said).
 - **Config as code** (`roll.toml` `[app]` in the service's root, like `railway.json`): `builder`,
-  `dockerfile`, `install`, `build`, `start`, `pre_deploy`, `health_path`, `watch`, `packages`. Read at each build;
+  `dockerfile`, `builder_image`, `run_image`, `install`, `build`, `start`, `pre_deploy`, `health_path`, `watch`, `packages`. Read at each build;
   what it sets wins over the service's settings and is named in the build log and the plan's
   notes (`POST /v1/apps/plan` shows it too). It's checked as the API checks settings, an unknown
   key is an error (a typo never silently does nothing), and it must be a regular file. The
@@ -179,7 +226,8 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
 - **Why a generated Dockerfile instead of Nix or buildpacks' lifecycle**: BuildKit's layer cache
   makes dependency installs incremental, multi-stage builds give slim runtime images (cold
   starts scale with image size), and one build path (Dockerfile → BuildKit) serves detected and
-  user Dockerfiles alike.
+  user Dockerfiles alike. Buildpacks take the same path: their lifecycle runs as a build step
+  ("Buildpacks" above).
 - **Where builds run**: locally, `docker build` (BuildKit) on this host, at most
   `ROLL_APPS_BUILDS` (2) at once per node; more wait their turn, saying so in their log. A build
   that isn't a preview's has one more slot of its own when every one is taken (Vercel's
