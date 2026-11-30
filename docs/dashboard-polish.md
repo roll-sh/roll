@@ -415,6 +415,12 @@ pages, storage's sign-in, streams; dark and light):
   "1y ago", a date after 60 days). `lib/time.ts`'s `ago` is the one way now ("just now", then m, h,
   d, mo, y), and the others call it (#1466). The agents surface keeps T3's "5 min ago".
 
+- The project's Add menu, a command menu (type to filter, Enter takes the first match), took no
+  arrows, and Escape dropped focus on the page. Arrows now walk the search and the options (down
+  into the list, up back to the search), and Escape gives focus back to Add. The other menus
+  outside the agents surface are disclosures, Base UI's own (keys built in), or pickers already
+  driven by keys.
+
 Looked at and left: agents' Connect and Shares put an icon before the heading; that's the agents
 surface's own system (docs/code/agents-design.md). Testers, seen by someone who isn't an admin,
 puts its heading inside the empty panel, like Account signed out.

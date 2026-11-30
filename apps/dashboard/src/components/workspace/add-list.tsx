@@ -1,5 +1,5 @@
 import { ChevronRight, KeyRound, Search } from "lucide-react";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import type { ResourceKind, WorkspaceProject } from "@/lib/workspace-api";
 import { TEMPLATES } from "@/lib/templates";
@@ -49,8 +49,19 @@ export function AddList({
   const loose = inline ? [] : [...ws.inventory.values()].filter((v) => !placed.has(resourceKey(v)) && match(v.name + KIND_LABEL[v.kind]));
   const nothing = !kinds.length && !templates.length && !secrets && !loose.length;
 
+  // Arrows walk the search and the options (Linear's command menu): down from the search into the
+  // list, up from the first option back to the search. Enter or Space on an option picks it.
+  const walk = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+    const stops = [...e.currentTarget.querySelectorAll<HTMLElement>("input, button, a[href]")];
+    const at = stops.indexOf(document.activeElement as HTMLElement);
+    if (at < 0) return;
+    e.preventDefault();
+    stops[Math.min(stops.length - 1, Math.max(0, at + (e.key === "ArrowDown" ? 1 : -1)))]?.focus();
+  };
+
   return (
-    <>
+    <div className="contents" onKeyDown={walk}>
       <div className="flex items-center gap-2 border-b border-line px-3 py-2.5 text-subtle">
         <Search className="size-3.5 shrink-0" />
         <input
@@ -114,7 +125,7 @@ export function AddList({
         ))}
         {nothing && <p className="px-2 py-3 text-[12px] text-subtle">Nothing matches.</p>}
       </div>
-    </>
+    </div>
   );
 }
 
@@ -133,7 +144,7 @@ function Option({ icon, title, sub, right, onClick, href }: { icon: ReactNode; t
       {href && <ChevronRight className="size-3.5 text-subtle" />}
     </>
   );
-  const cls = "flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-fg/[0.05]";
+  const cls = "flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-fg/[0.05] focus-visible:bg-fg/[0.07]";
   return href ? (
     <Link href={href} className={cls}>
       {body}
