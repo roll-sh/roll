@@ -7,8 +7,10 @@ The standard library only, but for sealed resolves, which need ``cryptography`` 
 extra).
 
 A client holds a roll token (``rlt_…``, roll-access's) with a rule on one project, the operator
-token, or the short-lived token a workload identity's login gives (``login``,
-``login_with_identity``, ``from_env``).
+token, the short-lived token a workload identity's login gives (``login``,
+``login_with_identity``, ``from_env``), or a person's own sign-in (a connection they signed in
+themselves: ``roll login``'s ``rlo_…``). Only that last one reads the person's personal overrides
+in ``values`` (docs/secrets.md, "Secrets"); ``set`` and ``delete`` act on the shared value.
 """
 
 from __future__ import annotations
@@ -31,6 +33,7 @@ __all__ = [
     "Client",
     "Values",
     "Problem",
+    "Link",
     "SecretInfo",
     "Source",
     "SecretsError",
@@ -74,13 +77,25 @@ class Followed:
     field: str
 
 
+@dataclass
+class Link:
+    """A linked key and what it links: the provider's resource kind and the resource."""
+
+    name: str
+    kind: str
+    ref: str
+
+
 @dataclass(repr=False)
 class Values:
     """An environment's values. ``dynamic`` keys hold a credential that ends with its lease
     (``leases``; ``renew`` keeps it); ``linked`` keys come from a link to a resource; ``followed``
     keys link a resource a preview branched, and aren't in ``values``; ``withheld`` are sensitive
-    keys left out (only roll's runtimes and syncs read them). ``digest`` is the folder's digest the
-    values were read against, when the read asked for it (a cached or delta read does)."""
+    keys left out (only roll's runtimes and syncs read them), ``sensitive`` those included (a
+    runtime's read: never show them). ``links`` names what each ``linked`` key links, and
+    ``plain`` the linked keys whose link field isn't a credential (a host, a port), which a log may
+    show; every other value is a secret. ``digest`` is the folder's digest the values were read
+    against, when the read asked for it (a cached or delta read does)."""
 
     values: Dict[str, str]
     problems: List[Problem] = field(default_factory=list)
@@ -89,6 +104,9 @@ class Values:
     linked: List[str] = field(default_factory=list)
     followed: List[Followed] = field(default_factory=list)
     withheld: List[str] = field(default_factory=list)
+    links: List[Link] = field(default_factory=list)
+    plain: List[str] = field(default_factory=list)
+    sensitive: List[str] = field(default_factory=list)
     digest: str = ""
 
     def __repr__(self) -> str:
@@ -105,6 +123,9 @@ class Values:
             linked=list(d.get("linked") or []),
             followed=[Followed(f["name"], f["kind"], f["parent"], f["field"]) for f in d.get("followed") or []],
             withheld=list(d.get("withheld") or []),
+            links=[Link(x["name"], x["kind"], x["ref"]) for x in d.get("links") or []],
+            plain=list(d.get("plain") or []),
+            sensitive=list(d.get("sensitive") or []),
             digest=d.get("digest") or "",
         )
 
@@ -174,6 +195,16 @@ def _q(path: str) -> str:
     return "?path=" + urllib.parse.quote(path, safe="") if path else ""
 
 
+def _values_q(path: str, dynamic: bool = True, resolve: bool = True, format: str = "") -> str:
+    """``…/values``' query: ``path``, then ``format``, ``resolve=false`` and ``dynamic=false``."""
+    q = [("format", format)] if format else []
+    q += [("resolve", "false")] if not resolve else []
+    q += [("dynamic", "false")] if not dynamic else []
+    if not q:
+        return _q(path)
+    return (_q(path) + "&" if path else "?") + urllib.parse.urlencode(q)
+
+
 class Client:
     """Reads one project's secrets."""
 
@@ -218,7 +249,7 @@ class Client:
                 raise
             return do(self._login.token(self, stale=token))
 
-    def _send(self, token: str, method: str, path: str, body: Any = None) -> Any:
+    def _send(self, token: str, method: str, path: str, body: Any = None, raw: bool = False) -> Any:
         data = None if body is None else json.dumps(body).encode()
         req = urllib.request.Request(self.api + path, data=data, method=method)
         if token:
@@ -234,6 +265,8 @@ class Client:
             except ValueError:
                 err = {}
             raise SecretsError(err.get("error") or f"{e.code} {e.reason}", e.code, err.get("code")) from None
+        if raw:
+            return text.decode()
         return json.loads(text) if text else None
 
     def project_id(self) -> str:
@@ -249,14 +282,13 @@ class Client:
     def _env(self, env: str) -> str:
         return f"/v1/secrets/projects/{urllib.parse.quote(self.project_id(), safe='')}/environments/{urllib.parse.quote(env, safe='')}"
 
-    def values(self, env: str, path: str = "", fresh: bool = False, dynamic: bool = True) -> Values:
-        """``env``'s values under ``path`` (the root by default), references resolved. ``fresh``
-        skips ``cache_ttl`` (a watch that saw the digest move reads anew). ``dynamic=False`` issues
-        no dynamic credential (for a reader that can't renew a lease): those keys are left out and
-        named in ``Values.dynamic``, and such an answer can be kept."""
-        e, q = self._env(env), _q(path)
-        if not dynamic:
-            q += ("&" if q else "?") + "dynamic=false"
+    def values(self, env: str, path: str = "", fresh: bool = False, dynamic: bool = True, resolve: bool = True) -> Values:
+        """``env``'s values under ``path`` (the root by default), references resolved
+        (``resolve=False``: as written). ``fresh`` skips ``cache_ttl`` (a watch that saw the digest
+        move reads anew). ``dynamic=False`` issues no dynamic credential (for a reader that can't
+        renew a lease): those keys are left out and named in ``Values.dynamic``, and such an answer
+        can be kept."""
+        e, q = self._env(env), _values_q(path, dynamic, resolve)
         url = e + "/values" + q
         if self.cache_ttl <= 0 or fresh:
             v = Values._of(self._call("GET", url))
@@ -265,6 +297,13 @@ class Client:
                     self._cache.pop(url, None)
             return v
         return copy.deepcopy(self._cached(e, q, keep_dynamic=not dynamic))
+
+    def export(self, env: str, format: str, path: str = "", dynamic: bool = True, resolve: bool = True) -> str:
+        """``env``'s values under ``path`` as text in ``format``: ``dotenv``, ``shell``, ``json``,
+        ``yaml``, ``docker`` (an ``--env-file``) or ``kubernetes`` (a Secret). Never kept by
+        ``cache_ttl``."""
+        url = self._env(env) + "/values" + _values_q(path, dynamic, resolve, format)
+        return self._authed(lambda token: self._send(token, "GET", url, raw=True))
 
     def _cached(self, e: str, q: str, keep_dynamic: bool = False) -> Values:
         """Kept for ``cache_ttl``, then asks for what changed since the kept answer
@@ -460,7 +499,7 @@ class Client:
 
     def digest(self, env: str, path: str = "", since: Optional[str] = None, wait: float = 0) -> str:
         """Moves whenever ``env``'s values under ``path`` would; reads no value. With ``since`` and
-        ``wait`` (seconds, at most 60), a long poll: it answers as soon as the digest differs from
+        ``wait`` (seconds, at most 25, the server's limit), a long poll: it answers as soon as the digest differs from
         ``since``, or with the same one when ``wait`` runs out."""
         q = _q(path)
         if since and wait >= 1:
@@ -527,7 +566,12 @@ class Client:
                         p = v.problems[0]
                         raise SecretsError(f"{env} doesn't resolve: {p.key}: {p.problem}", 409, "unresolved")
                     leases = v.leases
-                    on_change(v)
+                    try:
+                        on_change(v)
+                    except Exception:
+                        if before is None:
+                            last = None  # nothing running yet: try again next time
+                        raise
             except Exception as e:  # noqa: BLE001 - the watch goes on, as documented
                 fail(e)
             if not held and stop.wait(every):

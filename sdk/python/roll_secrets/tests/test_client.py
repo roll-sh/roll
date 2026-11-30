@@ -18,6 +18,10 @@ from roll_secrets import _unb64
 KEY = X25519PrivateKey.from_private_bytes(_unb64("AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA"))
 CONTEXT = "roll-secrets:prj_a:production:app:web"
 BOX = {"v": 1, "epk": "aAGjVaESpknkSH_uG48K1a_unnp97Gh4uRwOYWrjHkk", "nonce": "yct4_uAUdnUKxskR", "ct": "-UbR7dzvRmoXgBHnbyoW00qyGY07tIB_0vx6VrXQhPPRNns7PU3irIJq5M5Xjto"}
+# @roll/secrets' own vector (packages/secrets/test/seal.test.ts): sealed by rolld
+# (crates/roll-secrets/src/crypto.rs seal_to, through POST …/resolve with seal_to) to the same key.
+FROM_RUST_CONTEXT = "roll-secrets:prj_fzuo337olof3:sdk-vector:app:web"
+FROM_RUST = {"v": 1, "epk": "9PO9fuY7QZoMBtaL5PMjpi6H10M9S1AwI39B8G0vFwU", "nonce": "ksbfrm7uIhUUg1Fd", "ct": "ynCWA9hcEEbY57aJSraE_2EF7dVVVHEZcQKs45UeXnOWMVc3Fg6lLgCp2YO8kBSphzOUGSYDPA1XdwZl6A7UrOU"}
 
 
 class Printing(unittest.TestCase):
@@ -32,6 +36,10 @@ class Printing(unittest.TestCase):
 
 class SealedBoxes(unittest.TestCase):
     def test_a_box_sealed_by_roll_opens_only_for_its_context(self):
+        self.assertEqual(roll_secrets.public_key(KEY), "B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9_AsrhtHHw")
+        self.assertEqual(roll_secrets.open_sealed(FROM_RUST, KEY, FROM_RUST_CONTEXT), b'{"DATABASE_URL":"postgres://app:hunter2@db/main"}')
+        with self.assertRaises(ValueError):
+            roll_secrets.open_sealed(FROM_RUST, KEY, "roll-secrets:prj_fzuo337olof3:sdk-vector:app:api")
         self.assertEqual(roll_secrets.open_sealed(BOX, KEY, CONTEXT), b'{"DB_URL":"postgres://db/shop"}')
         with self.assertRaises(ValueError):
             roll_secrets.open_sealed(BOX, KEY, "roll-secrets:prj_a:staging:app:web")
@@ -265,6 +273,52 @@ class ATransitKey(unittest.TestCase):
         self.assertEqual(Echo.sent[0], {"path": "/v1/secrets/projects/prj_1/transit/cards/encrypt", "plaintext": "aMOpbGxvIOKckw==", "context": "order:42"})
         self.assertEqual(cards.decrypt(ct, "order:42").decode(), "héllo ✓")
         self.assertEqual(cards.decrypt(cards.encrypt(bytes([0, 255, 128, 7]))), bytes([0, 255, 128, 7]))
+
+
+class Answers(BaseHTTPRequestHandler):
+    """An answer's lists as rolld gives them, an export as text, and refusals."""
+
+    def log_message(self, *_):
+        pass
+
+    def answer(self, status, body, kind="application/json"):
+        data = body if isinstance(body, bytes) else json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", kind)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        env = "/v1/secrets/projects/prj_1/environments/"
+        u = urllib.parse.urlsplit(self.path)
+        q = dict(urllib.parse.parse_qsl(u.query))
+        if u.path == env + "production/values" and q.get("format"):
+            return self.answer(200, f"# {q['format']} resolve={q.get('resolve')}\nA='fake'\n".encode(), "text/plain")
+        if u.path == env + "production/values":
+            return self.answer(200, {"values": {"DB_HOST": "db.internal", "DB_PASSWORD": "fake-pw"}, "problems": [], "leases": [], "dynamic": [], "linked": ["DB_HOST", "DB_PASSWORD"],
+                                     "links": [{"name": "DB_HOST", "kind": "postgres", "ref": "pg_1"}, {"name": "DB_PASSWORD", "kind": "postgres", "ref": "pg_1"}],
+                                     "plain": ["DB_HOST"], "sensitive": ["DB_PASSWORD"], "withheld": ["SIGNING_KEY"]})
+        if u.path == env + "previews/values":
+            return self.answer(403, {"error": "whoever chose the reference can no longer reveal there", "code": "maker_unreachable"})
+        if u.path == env + "gone/values":
+            return self.answer(410, {"error": "the project was deleted", "code": "gone"})
+        self.answer(502, b"<html>upstream down</html>", "text/html")
+
+
+class AnswersAndRefusals(unittest.TestCase):
+    def test_answers_exports_and_refusals_as_rolld_gives_them(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Answers)
+        threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+        self.addCleanup(server.shutdown)
+        c = roll_secrets.Client(f"http://127.0.0.1:{server.server_address[1]}", "rlt_x", project="prj_1")
+        v = c.values("production")
+        self.assertEqual(v.links[0], roll_secrets.Link("DB_HOST", "postgres", "pg_1"))
+        self.assertEqual((v.plain, v.sensitive, v.withheld), (["DB_HOST"], ["DB_PASSWORD"], ["SIGNING_KEY"]))
+        self.assertEqual(c.export("production", "dotenv", resolve=False), "# dotenv resolve=false\nA='fake'\n")
+        for env, want in {"previews": (403, "maker_unreachable", "whoever chose the reference can no longer reveal there"), "gone": (410, "gone", "the project was deleted"), "down": (502, None, "502 Bad Gateway")}.items():
+            with self.assertRaises(roll_secrets.SecretsError) as e:
+                c.values(env)
+            self.assertEqual((e.exception.status, e.exception.code, str(e.exception)), want, env)
 
 
 class Writes(BaseHTTPRequestHandler):
