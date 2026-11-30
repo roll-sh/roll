@@ -235,8 +235,11 @@ final class Json {
         return b.toString();
     }
 
+    /** A field written as {@code null} (a plain null in a map isn't sent at all). */
+    static final Object NULL = new Object();
+
     private static void write(StringBuilder b, Object v) {
-        if (v == null) {
+        if (v == null || v == NULL) {
             b.append("null");
         } else if (v instanceof String) {
             quote(b, (String) v);
@@ -307,6 +310,12 @@ final class Json {
     static long num(Map<String, Object> o, String k) {
         Object v = o.get(k);
         return v instanceof Number ? ((Number) v).longValue() : 0;
+    }
+
+    /** A number that may be null or missing. */
+    static Long optNum(Map<String, Object> o, String k) {
+        Object v = o.get(k);
+        return v instanceof Number ? ((Number) v).longValue() : null;
     }
 
     static List<String> strings(Map<String, Object> o, String k) {

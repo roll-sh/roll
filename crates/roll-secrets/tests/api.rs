@@ -6055,6 +6055,7 @@ async fn an_encryption_key_encrypts_for_apps_and_never_leaves_roll() {
 #[tokio::test]
 async fn reads_unlike_the_reader_are_alerted() {
     let api = Api::new().await;
+    api.ok(Method::PUT, "/environments/production/secrets/API_KEY", Some(json!({ "value": "fake-alert-value" }))).await;
     api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "notify_url": "https://hooks.example/T0/B0/x" }))).await;
     let sweep = || {
         let s = api.secrets.clone();
@@ -6090,6 +6091,26 @@ async fn reads_unlike_the_reader_are_alerted() {
     // The audit log keeps them too: the environment's activity, and audit sinks.
     let logged = api.ok(Method::GET, "/audit?action=secrets.alert", None).await;
     assert_eq!(logged.as_array().map(Vec::len), Some(2), "{logged}");
+
+    // Admin accounts' sessions act as the operator, but the log names each one's person, so
+    // their reveals are counted apart: 29 each is no alert (58 between them), and a 30th is its
+    // person's alone.
+    let reveal = async |admin: &str| {
+        let (s, v) = api.signed_in(admin, true, Method::GET, &format!("/v1/secrets/projects/{}/environments/production/secrets/API_KEY/value", api.project), None).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    };
+    for _ in 0..29 {
+        reveal("root").await;
+        reveal("kim").await;
+    }
+    sweep().await;
+    assert_eq!(api.sent.0.lock().unwrap().len(), 2, "no admin has revealed 30");
+    reveal("root").await;
+    sweep().await;
+    let sent = api.sent.0.lock().unwrap().clone();
+    assert_eq!((sent.len(), &sent[2]["alert"]), (3, &json!({ "kind": "many_reveals", "actor": "usr_root", "count": 30 })), "{sent:?}");
+    let kims = api.ok(Method::GET, "/audit?actor=usr_kim&action=secrets.reveal", None).await;
+    assert_eq!((kims.as_array().map(Vec::len), &kims[0]["as_operator"]), (Some(29), &json!(true)), "{kims}");
 }
 
 /// A decoy key (docs/secrets.md, "Decoys") reads like any other key, and using its token raises
@@ -7299,10 +7320,15 @@ async fn reach_names_who_and_what_can_read_a_folder() {
     assert!(!r.to_string().contains("fake-dev"), "names, never a value");
 
     // An admin account backs the project up from their session, a member of nothing here. The
-    // audit log's actor is `operator`, as every admin's is, but the backup is theirs: once
-    // they're no admin it's said as anyone's, in health, in reach and in the log.
+    // session acts as the operator, but the backup is theirs: once they're no admin it's said as
+    // anyone's, in health, in reach and in the log.
     let (s, b) = api.signed_in("root", true, Method::POST, &at("/backup"), Some(json!({ "recipient": roll_secrets::crypto::public_key(&[5u8; 32]) }))).await;
     assert!(s == StatusCode::OK && b["warnings"] == json!([]), "{b}");
+    // Its row names them, with the operator's rights, and the chain verifies with it (v2).
+    let (_, log) = api.as_ada(Method::GET, &at("/audit?action=project.backup&limit=1"), None).await;
+    assert_eq!((log[0]["actor"].as_str(), &log[0]["as_operator"]), (Some("usr_root"), &json!(true)), "{log}");
+    let v = api.ok(Method::GET, &format!("/v1/secrets/projects/{team}/audit/verify"), None).await;
+    assert_eq!(v["ok"], true, "{v}");
     let (_, health) = api.as_ada(Method::GET, &at("/health"), None).await;
     assert!(!health.as_array().unwrap().iter().any(|f| f["key"] == "usr_root"), "still an admin: {health}");
     *api.people.root_demoted.lock().unwrap() = true;

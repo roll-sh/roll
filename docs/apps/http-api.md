@@ -101,7 +101,7 @@ route as. "deploy*" means `deploy` when `{env}` is `production`, else `write`.
 | `GET /v1/apps/services/{id}/links` | | `Link[]` | read |
 | `PUT /v1/apps/services/{id}/links/{kind}/{ref}` | `{prefix?, indices?, access?}` (`indices` and `access`: a search link's only, 400 on another kind: its key only for those index names or patterns (1–50, `tenant-*`), and `read` or `append`, create documents on exact names only (400 with a pattern); none: read and write documents. Roll search's keys route checks them again) | `Link` (a kind that makes a credential per link makes it here, once; setting the link again keeps it, unless its `indices` or `access` change: then a new key made with them replaces it and the old one is revoked) | write |
 | `DELETE /v1/apps/services/{id}/links/{kind}/{ref}` | | 204 (revokes a credential the link made) | write |
-| `POST /v1/apps/services/{id}/links/{kind}/{ref}/rotate` | `{ environment? }` (only that one redeployed; default: every environment that uses the link, not previews or one with data of its own) | `{ kind, ref, deployments: { environment, id, status }[], waiting: string[], live }`: a new credential made as linking makes one, stored in place of the old (sealed), the environments redeployed with it and followed until they're live. The old one is revoked once no deployment made before the rotation runs, is live or is still to go live in an environment that uses the link (its instances drained; `waiting`: the ones not redeployed, which keep it until their next deploy), and no template or instance there read the variables while it was current, by a pass every 10 s that survives a restart. A revocation that fails is tried again after a wait that doubles from 10 s to an hour, and never dropped until it works; the link's `revoking` counts those waiting, and one failing for an hour is `link.revoke_failed` (once) and a line in the log of each environment that uses the link. The rotation runs to its end even if the client goes away. 202 when a redeploy is still going or waits for an approval. 409 when a redeploy failed or couldn't start: the old credential is put back and still works, the new one is revoked once nothing runs with it; 409 when the link changed meanwhile. 400 for a link with no credential of its own (`postgres`, `redis`, `nosql`, `service`) or an environment that doesn't use it; 404 for no such link. Audited as `audit.link.rotated` as soon as the new one is stored (the environments, never a value), and again with `rolled_back` when a failed redeploy puts the old one back | admin (its credentials; reveal on the resource, as linking it), and deploy unless `environment` names one other than production (none: every environment that uses it, production among them) |
+| `POST /v1/apps/services/{id}/links/{kind}/{ref}/rotate` | `{ environment? }` (only that one redeployed; default: every environment that uses the link, not previews or one with data of its own) | `{ kind, ref, deployments: { environment, id, status }[], waiting: string[], live }`: a new credential made as linking makes one, stored in place of the old (sealed), the environments redeployed with it and followed until they're live. The old one is revoked once no deployment made before the rotation runs, is live or is still to go live in an environment that uses the link (its instances drained; `waiting`: the ones not redeployed, which keep it until their next deploy), and no template or instance there read the variables while it was current, by a pass every 10 s that survives a restart. A revocation that fails is tried again after a wait that doubles from 10 s to an hour, and never dropped until it works; the link's `revoking` counts those waiting, and one failing for an hour is `link.revoke_failed` (once) and a line in the log of each environment that uses the link. The rotation runs to its end even if the client goes away. 202 when a redeploy is still going or waits for an approval. 409 when a redeploy failed or couldn't start: the old credential is put back and still works, the new one is revoked once nothing runs with it; 409 when the link changed meanwhile. A `postgres` link's credential is the database's own role: its password is replaced at the database, so the old one stops working for new logins at once, its sessions from before end once nothing that may hold it runs, and a failed redeploy puts it back only when no redeploy went live with the new one (otherwise the 409 says the new one stays); 400 when another service links the database too, or `environment` names one while others use the link. 400 for a link with no credential of its own (`redis`, `nosql`, `service`) or an environment that doesn't use it; 404 for no such link. Audited as `audit.link.rotated` as soon as the new one is stored (the environments, never a value), and again with `rolled_back` when a failed redeploy puts the old one back | admin (its credentials; reveal on the resource, as linking it), and deploy unless `environment` names one other than production (none: every environment that uses it, production among them) |
 | `GET /v1/apps/projects/{project}/notifications` | | `NotifyTarget[]` (the URL never returned, only its host) | read |
 | `POST /v1/apps/projects/{project}/notifications` | `{ kind?: "webhook" \| "slack" \| "discord" \| "email" \| "pagerduty" \| "opsgenie", url, routing_key?, api_key?, region?, events?, environments?, services?, previews?, escalate?: { after_min: number /* 5–1440 */; to: string /* another of the project's targets */ } }` (environments: names; services: names or ids, kept as ids; previews: default false; `email` takes no `url`: it's the project's owner, 400 with one, for a project without an owner, or where mail isn't set up; `pagerduty` takes its integration's `routing_key`, `opsgenie` its `api_key`, each sealed and never returned, and `region` `us` or `eu`, no `url`: the service's own API) | 201 `NotifyTarget` (+ `secret` once, for a webhook) | reveal for a webhook (its secret comes back), write for Slack, Discord, email, PagerDuty and Opsgenie |
 | `PATCH /v1/apps/projects/{project}/notifications/{nid}` | `{ events?, environments?, services?, previews?, escalate? }` (given ones replace, the rest stay; null is a new target's default: the default events, every environment and service, no previews, no escalation; any other field 400: a new URL is a new target; `escalate.to` must be another of the project's targets with no loop back through theirs, 400 otherwise) | `NotifyTarget` (its URL and secret unchanged) | reveal (it can send a webhook more) |
@@ -296,9 +296,16 @@ type Source =
   | { kind: "git"; url: string /* a public repository: https://, no credentials, a public address (400 otherwise) */; root?: string } /* each deploy fetches its branch's head shallowly; a new commit deploys within five minutes */;
 
 type Build = {
-  /** auto: detect (a Dockerfile wins); dockerfile: use `dockerfile`. */
-  builder: "auto" | "dockerfile" | "functions"; // functions: a static site's netlify/functions and api/ as a Node service ("Functions in a static site")
+  /** auto: detect (a Dockerfile wins); dockerfile: use `dockerfile`; buildpacks: Cloud Native
+   *  Buildpacks (the builder image's buildpacks detect and build it, README "Buildpacks"). */
+  builder: "auto" | "dockerfile" | "functions" | "buildpacks"; // functions: a static site's netlify/functions and api/ as a Node service ("Functions in a static site")
   dockerfile?: string; // path in the tree, default "Dockerfile"
+  /** builder "buildpacks": the builder image (default Heroku's heroku/builder:24, pinned by digest)
+   *  and the image the app runs on (default: that builder's run image, pinned; with another
+   *  builder, the builder image itself). Image references: name[:tag][@sha256:…], letters,
+   *  digits and . _ - / : @, at most 255 (400 otherwise). */
+  builder_image?: string;
+  run_image?: string;
   install?: string;    // overrides the detected commands
   build?: string;
   start?: string;
@@ -345,6 +352,12 @@ type Build = {
   /** A Git URL service's Git LFS objects in place of their pointers (default false): from the
    *  repository's LFS batch API, checked against each pointer's sha256 and size, 2 GiB in all. */
   lfs?: boolean;
+  /** Other builders' files (`railpack.json`, `nixpacks.toml`) name its install, build and start
+   *  commands and its provider where nothing else does. Unset: they do for a service made since
+   *  roll reads them; for one made before, the plan only says what each would change (a leftover
+   *  file never changes its build at a push). false: never. Their apt packages, and `Aptfile`'s,
+   *  are installed either way. */
+  read_builder_files?: boolean;
 };
 
 type Run = {
@@ -815,7 +828,7 @@ type ProjectImport = {
     source: { kind: "repo"; repo: string; root: string | null } | { kind: "git"; url: string; root: string | null } | { kind: "image"; image: string } | { kind: "upload"; root: string };
     branch: string | null;    // a repo's production branch
     run: Patch<Run>;          // the run settings the entry names
-    build: Partial<Build>;    // its [apps.<name>.build]: dockerfile, target (a stage), install, build, start (a Compose build's dockerfile and target too)
+    build: Partial<Build>;    // its [apps.<name>.build]: builder, builder_image, run_image, dockerfile, target (a stage), install, build, start, output (a Compose build's dockerfile and target too; an import's builder = "buildpacks" where the source chose buildpacks)
     links: { kind: "postgres" | "redis" | "bucket" | "stream" | "nosql" | "service"; name: string }[]; // databases below by name, or another app of the file (`service`)
     environments: { [env: string]: { branch: string | null; run: object /* an environment's own run settings */; variables: { [name: string]: string } /* set when it's made */ } }; // besides production
     variables: { [name: string]: string }; // set when the service is made, never over what it has
@@ -828,7 +841,7 @@ type ProjectImport = {
 type PlanRequest = { repo: string; revision?: string; root?: string } | { git: string /* a Git URL, fetched at its branch's head as its deploy would be */; branch?: string; root?: string; git_login?: { username: string; password: string } /* a private repository's */ } | { files: Record<string, string> };
 
 type Plan = {
-  provider: "dockerfile" | "deno" | "node" | "python" | "go" | "rust" | "ruby" | "php" | "java" | "dotnet" | "elixir" | "scala" | "clojure" | "gleam" | "swift" | "dart" | "shell" | "static" | "functions";
+  provider: "dockerfile" | "deno" | "node" | "python" | "go" | "rust" | "ruby" | "php" | "java" | "dotnet" | "elixir" | "scala" | "clojure" | "gleam" | "swift" | "dart" | "shell" | "static" | "functions" | "buildpacks";
   framework: string | null;  // next, django, rails, spring…
   language_version: string | null;
   install: string | null;

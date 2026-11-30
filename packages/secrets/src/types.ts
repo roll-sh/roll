@@ -405,7 +405,8 @@ export type MachineChain = { chain: string; state: "waiting" | "live" | "ended" 
 export type NewToken = { name: string; environments?: string[]; paths?: string[]; only_keys?: string[]; actions: Action[]; expires_at?: number; ttl_days?: number; allowed_ips?: string[] };
 /** `approval`: the approval that let the request through roll-access's gate (an `ask` approved; `until` when a rule it remembered allowed it). */
 /** `seq` and `hash` place a row in its project's chain (absent on rows from before it); an `audit.digest` row's `digest` is roll's signed JWS of it. */
-export type AuditEntry = { id: number; seq?: number; hash?: string; at: number; actor: string; action: string; environment: string | null; path: string | null; keys: string[]; summary: string; ip: string | null; approval?: Approval; digest?: string };
+/** `actor` is who did it; `as_operator` marks an admin account's session (the actor is its person, acting with the operator's rights). Older rows say `operator` for every admin. */
+export type AuditEntry = { id: number; seq?: number; hash?: string; at: number; actor: string; as_operator?: boolean; action: string; environment: string | null; path: string | null; keys: string[]; summary: string; ip: string | null; approval?: Approval; digest?: string };
 /** Where the chain breaks: `edited`, `missing`, `rewritten`, `signature`, `pulled`, `truncated`, `cut`, `unchained`, `gap`, `head` or `stale`. */
 export type AuditBreak = { seq?: number; reason: string; detail: string };
 /** `GET …/audit/verify`: rows `from`–`head` walked, signed by a digest `through` a row. `legacy`: digests roll's issuer key signed before the digest key (they count); `pulled`: digests on keys pulled in an emergency (they don't), each covered by the good digest at `countersigned`, or not (`null`: a `pulled` break). */

@@ -26,6 +26,8 @@ const MAX_BYTES: usize = 64 << 10;
 const MAX_COMMAND: usize = 2000;
 /// How many names a note lists before "and N more".
 const SHOWN: usize = 8;
+/// Why a file's command or provider isn't taken ([`crate::BuilderFiles::Note`]), and how to.
+pub(crate) const NOT_TAKEN: &str = "not taken, as this service was made before roll read other builders' files (set build.read_builder_files to true to take them)";
 
 /// A command's parts as a file wrote them: `None` is its `"..."`, standing for what roll detects.
 type Parts = Vec<Option<String>>;
@@ -343,7 +345,10 @@ impl Found {
     /// says nothing. `detected` is the plan without them: their `"..."` stands for its commands,
     /// and a static site keeps serving its files. `procfile` is the process whose Procfile line
     /// names this service's start.
-    pub(crate) fn fill(&mut self, set: &Overrides, detected: Option<&Plan>, procfile: Option<&str>) -> Taken {
+    ///
+    /// Not `apply`ing them ([`crate::BuilderFiles::Note`]), a command that would change the
+    /// plan's is said instead of taken.
+    pub(crate) fn fill(&mut self, set: &Overrides, detected: Option<&Plan>, procfile: Option<&str>, apply: bool) -> Taken {
         let mut o = set.clone();
         let mut commands = Vec::new();
         let site = detected.is_some_and(|p| p.start.as_deref() == Some(static_site::START));
@@ -372,6 +377,11 @@ impl Found {
                     }
                     if cmd.len() > MAX_COMMAND || cmd.contains('\0') {
                         Some(format!("a command is at most {MAX_COMMAND} characters"))
+                    } else if !apply {
+                        if found != Some(cmd.as_str()) {
+                            self.notes.push(format!("{file}'s {} would be {}: {NOT_TAKEN}", slot.name(), clean(&cmd)));
+                        }
+                        continue;
                     } else {
                         *into = Some(cmd);
                         from = Some(file);
@@ -446,6 +456,11 @@ fn shown(names: &[String]) -> String {
         out.push_str(&format!(" and {} more", names.len() - SHOWN));
     }
     out
+}
+
+/// A provider as the plan names it (`node`, `python`).
+pub(crate) fn provider_name(p: Provider) -> String {
+    serde_json::to_value(p).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
 }
 
 /// JSON without its comments (`//`, `/* */`) and trailing commas: railpack.json may have both.
@@ -567,6 +582,17 @@ runImage = "debian:bookworm-slim"
         assert!(!p.dockerfile.contains("not-for-the-image") && !p.dockerfile.contains("NODE_ENV") && !p.notes.iter().any(|n| n.contains("not-for-the-image")), "a variable's value goes nowhere");
         says(&p, "nixpacks.toml's lint commands aren't run");
         says(&p, "nixpacks.toml's phases.setup.cacheDirectories, start.runImage have no equivalent in roll");
+        // A service made before roll read these files: what they'd change is said, not taken, and
+        // its packages (which only add) still are.
+        let note = Overrides { builder_files: crate::BuilderFiles::Note, ..Overrides::default() };
+        let old = web(&files, note.clone());
+        assert!(old.start.as_deref() != Some("gunicorn app.wsgi") && old.install.as_deref() != p.install.as_deref(), "{old:#?}");
+        says(&old, "nixpacks.toml's start would be gunicorn app.wsgi: not taken, as this service was made before roll read other builders' files (set build.read_builder_files to true");
+        says(&old, "nixpacks.toml's install would be pip install");
+        assert!(old.dockerfile.contains("--no-install-recommends wget &&") && !old.notes.iter().any(|n| n.contains("from nixpacks.toml: gunicorn")), "{:#?}", old.notes);
+        let node = web(&[NODE, ("nixpacks.toml", "providers = [\"python\"]")], note);
+        assert_eq!(node.provider, Provider::Node);
+        says(&node, "nixpacks.toml would build it as python, not node: not taken");
         // One that doesn't parse is said, and the build is roll's own.
         let broken = web(&[NODE, ("nixpacks.toml", "[phases.build\ncmds = 1")], Overrides::default());
         says(&broken, "nixpacks.toml doesn't parse, so nothing is taken from it");

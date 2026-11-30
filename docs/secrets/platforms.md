@@ -55,8 +55,9 @@ for the identity's id, which `identities add` prints.
      - run: make test            # DATABASE_URL and the rest are in the environment
    ```
 
-   The action masks every value before it prints anything. Its other inputs (`token`, `export`,
-   `client-id`, `scan`) are in ["GitHub Actions"](../secrets.md#github-actions).
+   The action masks every value before it prints anything. It leaves out a value whose name steers
+   the runner's programs (`PATH`, `NODE_OPTIONS`…) and names it; `allow` sets one. Its other inputs
+   (`token`, `export`, `client-id`, `scan`) are in ["GitHub Actions"](../secrets.md#github-actions).
 
 Or use the CLI on the runner. With `ROLL_IDENTITY` set, `roll` logs in with the job's own token.
 This job checks the environment and the repository before it runs the tests:
@@ -492,11 +493,14 @@ When `roll run` doesn't fit the tool, use one of these:
   npx prisma migrate dev                    # in another
   ```
 
-  It doesn't work on Windows. See ["A local `.env`"](../secrets.md#a-local-env).
+  A value whose name steers this machine's programs (`PATH`, `NODE_OPTIONS`…) is left out of it
+  and named, as `roll run` leaves it out; `--allow NAME` serves one. It doesn't work on Windows.
+  See ["A local `.env`"](../secrets.md#a-local-env).
 - **Several apps on one machine**: run `roll secrets agent` and read values over HTTP, as on a VM.
   See [A VM or a server](#a-vm-or-a-server).
 - **Your shell**: with direnv, put `eval "$(roll secrets export --format shell)"` in the
-  directory's `.envrc`. See ["The shell"](../secrets.md#the-shell).
+  directory's `.envrc`. The same names are left out of it; add `--allow NAME` to export one. See
+  ["The shell"](../secrets.md#the-shell).
 - **Docker builds and Compose**: run them under `roll run`. See ["Docker builds and
   Compose"](../secrets.md#docker-builds-and-compose).
 - **A committed config with no values**: write `roll://` references in it and run with `roll run
