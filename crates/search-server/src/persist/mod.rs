@@ -506,6 +506,9 @@ pub struct ClusterData {
     owner_checks: Mutex<Vec<(u64, OwnerCheck)>>,
     epoch: Instant,
     tasks: Arc<TaskCount>,
+    /// The cluster this stores, once it is loaded ([`ClusterData::bind`]): requests hand their
+    /// follower work to a task of its own, which needs the cluster for as long as it runs.
+    bound: std::sync::OnceLock<Weak<Cluster>>,
     /// The cluster's follower indices between looks at their leaders ([`follow`]), by uuid.
     follows: Mutex<HashMap<String, Arc<follow::FollowIndex>>>,
     follow_cfg: Mutex<FollowConfig>,
@@ -617,6 +620,7 @@ impl ClusterData {
             owner_checks: Mutex::new(Vec::new()),
             epoch: Instant::now(),
             tasks,
+            bound: std::sync::OnceLock::new(),
             follows: Mutex::new(HashMap::new()),
             follow_cfg: Mutex::new(FollowConfig::default()),
             follow_task: AtomicBool::new(false),
@@ -1033,11 +1037,18 @@ impl ClusterData {
         }
         // Follower indices follow their records: a close stops one, an open starts it again.
         let version = cluster.state().version;
-        if self.follows_at.swap(version, Ordering::SeqCst) != version
-            && !search_es::xpack::ccr::followers(&cluster.state()).is_empty()
-            && let Err(e) = self.follow_settle(cluster, None).await
-        {
-            tracing::debug!(cluster = self.cluster, error = %e.reason(), "settling follower indices failed; the follow task tries again");
+        if self.follows_at.swap(version, Ordering::SeqCst) != version && !search_es::xpack::ccr::followers(&cluster.state()).is_empty() {
+            // (On a task of its own: it opens indices and flushes.)
+            let (me, cl) = (self.clone(), cluster.clone());
+            let guard = TaskGuard::new(&self.tasks);
+            let settled = tokio::spawn(async move {
+                let _guard = guard;
+                me.follow_settle(&cl, None).await
+            })
+            .await;
+            if let Ok(Err(e)) = settled {
+                tracing::debug!(cluster = self.cluster, error = %e.reason(), "settling follower indices failed; the follow task tries again");
+            }
         }
         self.ensure_follow_task(cluster);
         if !closed.is_empty() {

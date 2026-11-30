@@ -1630,6 +1630,7 @@ impl Node {
         cluster.enable_background_tasks();
         if let Some(d) = &data {
             // Follower indices keep reading their leaders.
+            d.bind(&cluster);
             d.ensure_follow_task(&cluster);
         }
         if data.is_some() {

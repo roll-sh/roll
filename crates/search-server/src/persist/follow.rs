@@ -45,8 +45,8 @@ use search_es::xpack::ccr::{self, FollowRecord, FollowStatus, FollowStorage, Lea
 use search_es::{Cluster, EsError, EsResult};
 use search_store::{Follow, FollowBatch, FollowState, LeaderShard, ShardId, ShardManifest, TailProgress, Version, WalSource};
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 /// How a cluster's follower indices are driven.
@@ -178,6 +178,11 @@ impl FollowShard {
 }
 
 impl ClusterData {
+    /// The loaded cluster this stores (once, at its load).
+    pub fn bind(&self, cluster: &Arc<Cluster>) {
+        let _ = self.bound.set(Arc::downgrade(cluster));
+    }
+
     pub fn set_follow_config(&self, cfg: FollowConfig) {
         *self.follow_cfg.lock() = cfg;
     }
@@ -785,7 +790,17 @@ impl FollowStorage for ClusterData {
     }
 
     async fn settle(&self, cluster: &Cluster, index_uuid: Option<&str>) -> EsResult<()> {
-        self.follow_settle(cluster, index_uuid).await
+        // On a task of its own: a rebase opens an index and replays operations, a stop flushes,
+        // and neither fits on top of the frames of the request that asked.
+        let (Some(me), Some(cl)) = (self.me.upgrade(), self.bound.get().and_then(Weak::upgrade)) else { return self.follow_settle(cluster, index_uuid).await };
+        let only = index_uuid.map(str::to_string);
+        let guard = TaskGuard::new(&self.tasks);
+        tokio::spawn(async move {
+            let _guard = guard;
+            me.follow_settle(&cl, only.as_deref()).await
+        })
+        .await
+        .unwrap_or_else(|e| Err(EsError::internal(format!("settling follower indices failed: {e}"))))
     }
 
     async fn released(&self, _cluster: &Cluster, index_uuid: &str, shards: u32) -> EsResult<bool> {

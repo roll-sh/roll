@@ -35,7 +35,9 @@ Reproduce the YAML numbers with `scripts/search-yaml-suites.sh roll` (set `ROLL_
   Elasticsearch passes. What's left, largest first: x-pack
   `platinum` (1,080 of 1,412; machine learning is most of it), plugins roll doesn't ship
   (`mapper-annotated-text`, `-murmur3` and `-size`, `ingest-attachment`, `ingest-otel`, `prometheus`), `apm-data`'s templates and
-  pipelines (1 of 26), cross-cluster replication (none),
+  pipelines (1 of 26), cross-cluster replication (follow, pause, info and unfollow between
+  linked roll clusters in one object store; resume, stats, auto-follow and `forget_follower` not
+  yet; its YAML suite needs a remote to the cluster itself, which roll's links don't make),
   `mapper-unsigned-long` (33 of 34: a `terms` aggregation across `long` and `unsigned_long`
   indices), `logsdb` (233 of 234: the `@timestamp` doc values skipper, measured and declined; see
   [`logsdb` and runtime fields](#logsdb-and-runtime-fields)). In `platinum` besides machine learning:

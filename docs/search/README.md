@@ -2465,3 +2465,13 @@ deterministic (#396).
    references, observed), the follower in the same store, another region's store, promotion,
    security, metering, and the slices to build, starting with a same-store, same-owner follower
    on Elasticsearch's flavor.
+
+   **Slice 1a is built**: `PUT /<index>/_ccr/follow`, `POST …/_ccr/pause_follow`,
+   `GET …/_ccr/info` and `POST …/_ccr/unfollow` on Elasticsearch's flavor, between linked
+   clusters in one object store. A follower names its leader's segments and replays its WAL tail
+   (no copy); it trusts only what the leader's current owner wrote or adopted; a paused or failed
+   follower keeps what it applied in segments of its own; garbage collection lets go of a
+   follower's hold on its leader's WAL after an hour without progress. The design doc's "Slice 1a
+   as built" says what was settled and what waits. Next: slice 1b (resume, `_ccr/stats`, the
+   settings and alias sync, the leader's notification instead of polling, the retention view,
+   `forget_follower`).
