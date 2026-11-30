@@ -335,11 +335,16 @@ async fn get(ctx: &Ctx<'_>, s: Store, param: &str) -> EsResult<Reply> {
             if !exists {
                 return Err(srw(500, "Failed to get document").caused_by(EsError::index_not_found(s.index)));
             }
-            // Measured before the search parses it.
-            if let Some(b) = read_bytes(ctx.cluster, s, id).await?
-                && b.len() > MAX_LIST_BYTES
-            {
-                return Err(too_big(&format!("document [{id}]"), b.len()));
+            // A judgment list is measured before the search parses it (the other stores' documents
+            // are bounded where they're made), its read charged at its peak.
+            if s.index == JUDGMENTS.index {
+                let mut memory = search_aggs::memory::MemTracker::with_label(Some(ctx.cluster.breakers.request_budget().clone()), "<search relevance judgment>");
+                memory.ensure(MAX_LIST_BYTES * (PARSED + 1)).map_err(crate::search::aggs::agg_error)?;
+                if let Some(b) = read_bytes(ctx.cluster, s, id).await?
+                    && b.len() > MAX_LIST_BYTES
+                {
+                    return Err(too_big(&format!("document [{id}]"), b.len()));
+                }
             }
             let body = obj! { "query" => obj! { "term" => obj! { "_id" => id } } };
             let v = internal::call_system(ctx.cluster, "POST", &format!("/{}/_search", s.index), Some(&body)).await?;
@@ -643,7 +648,8 @@ async fn ubi_ratings(ctx: &Ctx<'_>, index: &str, max_rank: u32, start: &str, end
     }
     let body = obj! {
         "size" => 5000, "query" => obj! { "bool" => obj! { "filter" => Value::Arr(filter) } },
-        "_source" => Value::Arr(vec![Value::from("user_query"), Value::from("action_name"), Value::from("event_attributes")]),
+        // Only the leaves read: an event's other attributes never come back.
+        "_source" => Value::Arr(["user_query", "action_name", "event_attributes.object.object_id", "event_attributes.position.ordinal"].into_iter().map(Value::from).collect()),
     };
     let mut page = internal::call_as(ctx, ctx.cluster, "POST", &format!("/{}/_search?scroll=1m", crate::xpack::enc(index)), Some(&body)).await?;
     // Per query (in the order first met): its cells, (document, position) → (impressions, clicks).
@@ -655,9 +661,11 @@ async fn ubi_ratings(ctx: &Ctx<'_>, index: &str, max_rank: u32, start: &str, end
     // anything is stored.
     let mut kept = 0usize;
     let mut refused: Option<EsError> = None;
+    let none = Vec::new();
     let scroll_id = loop {
-        let hits = page.pointer(&["hits", "hits"]).and_then(Value::as_array).cloned().unwrap_or_default();
-        for h in &hits {
+        // Read where it lies: a page is held once.
+        let hits = page.pointer(&["hits", "hits"]).and_then(Value::as_array).unwrap_or(&none);
+        for h in hits {
             let s = h.get("_source");
             let get = |p: &[&str]| s.and_then(|s| s.pointer(p));
             let (Some(q), Some(d), Some(pos), Some(a)) = (
@@ -796,7 +804,9 @@ async fn put_experiment(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let pointwise = ty == "POINTWISE_EVALUATION";
     for (i, j) in judgments.iter().enumerate() {
         // The most a read can bring is reserved before it, then what it brought.
-        memory.ensure(held + MAX_LIST_BYTES).map_err(crate::search::aggs::agg_error)?;
+        // The read path parses the document before it answers its bytes, so its peak is the
+        // parsed tree and the text.
+        memory.ensure(held + MAX_LIST_BYTES * (PARSED + 1)).map_err(crate::search::aggs::agg_error)?;
         let Some(text) = read_bytes(ctx.cluster, JUDGMENTS, j).await? else { return Err(srw(400, format!("Judgment [{j}] does not exist"))) };
         if text.len() > MAX_LIST_BYTES {
             return Err(too_big(&format!("judgment [{j}]"), text.len()));

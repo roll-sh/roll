@@ -570,7 +570,7 @@ impl Control {
         }
         let v: Value = serde_json::from_slice(&out).unwrap_or(Value::Null);
         let hit = &v["hits"]["hits"][0];
-        let doc = if hit["_id"] == jid { hit["_source"].clone() } else { Value::Null };
+        let doc = if hit["_id"] == jid { &hit["_source"] } else { &Value::Null };
         // A list that isn't there: 404, or the plugin's 500 before its store is made.
         let unmade = status == 500 && v["error"]["caused_by"]["type"] == "index_not_found_exception";
         if status == 404 || unmade || (status == 200 && doc.is_null()) {
@@ -579,7 +579,7 @@ impl Control {
         if status != 200 {
             return Err(refused(status, &out));
         }
-        workbench_judgments(jid, &doc)
+        workbench_judgments(jid, doc)
     }
 
     /// The metering pass's part, for the clusters loaded here: deletes the lists built from clicks
