@@ -4045,11 +4045,9 @@ Ranked again on 2026-11-30, afternoon, from a seventeenth review done in this th
 delegated reviews stopped on the API's rate limit), against Vercel's toolbar and comments,
 Netlify's previews, Railway and Render, and the gaps the landings above left written down.
 
-1. **A preview's words never reach a terminal as escapes** (security): `roll preview notes` prints
-   a note's text, its replies, `by` and path as they are (a fork's page's draft keeps the page's
-   words, and one click posts it), and `roll preview logs` passes every escape sequence, the
-   terminal's title, clipboard (OSC 52) and links included. Notes printable only; logs keep their
-   colours (SGR) and lose the rest, as `roll preview mail` already does.
+1. **A preview's words never reach a terminal as escapes** (security), in review in its own pull
+   request: everything `roll preview` prints of a preview's words is printable only, and its logs
+   keep their colours only.
 2. **Another preview's page reading this one's answers as a script** (security): a `GET` without
    `Origin` (`<script src>`) from another preview on the same preview domain still carries the
    visitor's cookie ("Not covered", in the gate). Turned away when its `Referer` names a host
