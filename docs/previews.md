@@ -4041,20 +4041,44 @@ code event waking only its repo's previews (#1472); the store's SQL running on P
 fleet's store does, where 14 of its tests had failed (#1487); and code-preview's previews and
 checks given their branch's own role, never the project's superuser (#1488, found by roll MCP).
 
-The seventeenth product review is running; its ranking goes here.
+Ranked again on 2026-11-30, afternoon, from a seventeenth review done in this thread (three
+delegated reviews stopped on the API's rate limit), against Vercel's toolbar and comments,
+Netlify's previews, Railway and Render, and the gaps the landings above left written down.
+
+1. **A preview's words never reach a terminal as escapes** (security): `roll preview notes` prints
+   a note's text, its replies, `by` and path as they are (a fork's page's draft keeps the page's
+   words, and one click posts it), and `roll preview logs` passes every escape sequence, the
+   terminal's title, clipboard (OSC 52) and links included. Notes printable only; logs keep their
+   colours (SGR) and lose the rest, as `roll preview mail` already does.
+2. **Another preview's page reading this one's answers as a script** (security): a `GET` without
+   `Origin` (`<script src>`) from another preview on the same preview domain still carries the
+   visitor's cookie ("Not covered", in the gate). Turned away when its `Referer` names a host
+   outside the preview, and for good once the preview domain is a public suffix, as
+   `vercel.app` and `netlify.app` are (a request to the Public Suffix List is the operator's).
+3. **A preview's end on time, not on the next sweep**: since #1472 a TTL running out, a repo taken
+   off a canvas or no longer trusted, and a mirrored branch that moved wait for the 60 s sweep. The
+   TTL as the preview's due time, and the workspace's changes as nudges.
+4. **The idle timer pass reading only what's due**: each node still reads every preview every
+   15 s for drains and refused egress; which previews a node holds kept where a pass reads it.
+5. **A unique index over a `jsonb` path's expression**: masking rewrites a plain unique column in
+   two passes, an expression index over a path in one, so a dense one can refuse the rewrite.
+
 
 Blocked on other threads or unowned:
 
-1. **A private preview's services reaching each other on roll apps** (roll apps' gate,
+1. **The masks' salt kept out of a server that logs every statement** (pg-control): with
+   `log_statement = all` the masking statement is logged with its salt; pg-control's internal
+   session for it would turn that logging off.
+2. **A private preview's services reaching each other on roll apps** (roll apps' gate,
    `apps-control/src/public.rs`): the service key, own-origin preflights and the hand-off
    between `pv-` hosts that #1451 gave roll's runtime (its pull request says what it needs).
-2. **The event feed waiting for your own events in roll MCP's follower too**: its feeds follow
+3. **The event feed waiting for your own events in roll MCP's follower too**: its feeds follow
    `GET /v1/previews/events`.
-3. **Restore points for buckets**: buckets need a put-back on roll storage's side (roll storage
+4. **Restore points for buckets**: buckets need a put-back on roll storage's side (roll storage
    refuses to delete a bucket that has branches). Search's landed, on roll search's reset from a
    copy (#1149).
-4. **Writes replayed on roll apps services** (their proxy keeps no bodies yet).
-5. **Previews for the members thread's next products**: search is a member product (#808).
+5. **Writes replayed on roll apps services** (their proxy keeps no bodies yet).
+6. **Previews for the members thread's next products**: search is a member product (#808).
     Checked on 2026-11-27: a member's previews of a project with a cluster keep their role (the
     data sheet is `reveal`, and a search branch answers 409 there; mask suggestions read only
     clusters the project trusts, which every member role reads; the columns are read as the
@@ -4072,7 +4096,7 @@ Blocked on other threads or unowned:
     That isn't worth it while previews' own routes cover what members need.
 
     roll apps follows once its routes become member routes.
-6. **Watches on pg-control**: the data step's Postgres compute start; cheap branches on ext4
+7. **Watches on pg-control**: the data step's Postgres compute start; cheap branches on ext4
     through overlay volumes; recovery to a time seconds old (unowned).
 
 Not to build: more lab checks on the first page (each adds noise to every pull request), or a
