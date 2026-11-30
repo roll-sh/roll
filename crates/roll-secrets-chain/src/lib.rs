@@ -626,7 +626,7 @@ mod tests {
     #[test]
     fn a_v2_row_hashes_its_operator_flag() {
         let admin = AuditEntry { actor: "usr_ada".into(), as_operator: true, ..row() };
-        assert_eq!(link("", "prj_test", &admin), "");
+        assert_eq!(link("", "prj_test", &admin), "4c6a9f1c8c02a409519febfc30fd49c01b0ee1090cb91b4bda24a295161d765b");
         assert_ne!(link("", "prj_test", &admin), link("", "prj_test", &AuditEntry { as_operator: false, ..admin.clone() }));
         let json = serde_json::to_value(&admin).unwrap();
         assert_eq!(json["as_operator"], true);
