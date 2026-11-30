@@ -208,7 +208,48 @@ fn approvals(reviews: &[Review], author: &str, st: &Standing) -> i64 {
     by.len() as i64
 }
 
-fn view(c: &Conn<'_>, env: &EnvRow, r: RequestRow, st: &Standing) -> Result<Request> {
+/// An environment's sensitive keys (`write::sensitive_now`), read once for the views that need
+/// them: a list's requests share it.
+type Sensitive = std::cell::OnceCell<BTreeSet<(String, String)>>;
+
+/// A request's items as `caller` sees them.
+/// - A fingerprint only where it may reveal the key, as everywhere (`Caller::sees_key`): a
+///   reviewer who may not reveal approves from names and what changed, and
+///   `…/requests/{id}/values` is for those who may.
+/// - No personal value's item but the caller's own. A request no longer takes one
+///   (`Secrets::open_request_hooked`); one opened before still holds it, for its author alone.
+fn shown_items(c: &Conn<'_>, env: &EnvRow, r: &RequestRow, caller: &Caller, sensitive: &Sensitive) -> Result<Vec<ItemDiff>> {
+    let mut items: Vec<ItemDiff> = from_json(&r.items);
+    if items.iter().any(|i| i.kind == SecretType::Personal) {
+        let ops: Vec<StoredOp> = serde_json::from_slice(&r.ops).unwrap_or_default();
+        items.retain(|i| i.kind != SecretType::Personal || ops.iter().any(|o| o.path == i.path && o.key == i.key && Some(o.owner.as_str()) == caller.owner()));
+    }
+    let project = &env.project_id;
+    items
+        .into_iter()
+        .map(|i| {
+            if (i.from_fp.is_none() && i.to_fp.is_none()) || !caller.sees_key(project, &env.slug, &i.path, &i.key, false) {
+                return Ok(i.veiled());
+            }
+            let now = match sensitive.get() {
+                Some(s) => s,
+                None => {
+                    let s = crate::write::sensitive_now(c, &env.id)?;
+                    sensitive.get_or_init(|| s)
+                }
+            };
+            let is = now.contains(&(i.path.clone(), i.key.clone()));
+            Ok(i.seen_by(caller, project, &env.slug, is))
+        })
+        .collect()
+}
+
+fn view(c: &Conn<'_>, env: &EnvRow, r: RequestRow, st: &Standing, caller: &Caller) -> Result<Request> {
+    view_with(c, env, r, st, caller, &Sensitive::new())
+}
+
+fn view_with(c: &Conn<'_>, env: &EnvRow, r: RequestRow, st: &Standing, caller: &Caller, sensitive: &Sensitive) -> Result<Request> {
+    let items = shown_items(c, env, &r, caller, sensitive)?;
     let reviews: Vec<Review> = from_json(&r.reviews);
     let gates = request_gates(c, env, &r)?;
     let needed = gates.iter().map(|g| g.approvals).max().unwrap_or(1);
@@ -224,7 +265,7 @@ fn view(c: &Conn<'_>, env: &EnvRow, r: RequestRow, st: &Standing) -> Result<Requ
         by: r.by,
         at: r.at,
         state: r.state,
-        items: from_json(&r.items),
+        items,
         reviews,
         applied_seq: r.applied_seq,
         action: r.action,
@@ -294,7 +335,11 @@ fn plan(c: &Conn<'_>, dek: &Dek, env: &EnvRow, items: &[Item]) -> Result<Vec<Ite
             }
         };
         if !what.is_empty() {
-            out.push(ItemDiff { key: i.key.clone(), path: i.path.clone(), kind, what, from_fp: cur.map(|c| c.0), to_fp });
+            // A sensitive key's fingerprints are in no diff (as `apply` leaves them out): the key
+            // is one now, or the request makes it one.
+            let sensitive = cur.as_ref().is_some_and(|c| crate::names::sensitive(&from_json::<Vec<String>>(&c.2))) || matches!(&i.action, ItemAction::Set { tags: Some(t), .. } if crate::names::sensitive(t));
+            let item = ItemDiff { key: i.key.clone(), path: i.path.clone(), kind, what, from_fp: cur.map(|c| c.0), to_fp, owner: i.owner.clone() };
+            out.push(if sensitive { item.veiled() } else { item });
         }
     }
     Ok(out)
@@ -324,6 +369,7 @@ impl Secrets {
             let env = envs::by_slug(c, project, slug)?;
             let mut cursor = start.clone();
             let mut out = Vec::new();
+            let sensitive = Sensitive::new();
             for _ in 0..REQUEST_PAGES {
                 let mut sql = format!("SELECT {COLUMNS} FROM requests WHERE env_id = ?");
                 let mut args = vec![code_sql::Value::Text(env.id.clone())];
@@ -342,7 +388,7 @@ impl Secrets {
                 for (i, r) in rows.into_iter().enumerate() {
                     cursor = Some((r.at, r.id.clone()));
                     if caller.allows(Action::Read, &Scope::at(project, slug, &r.path)) {
-                        out.push(view(c, &env, r, &st)?);
+                        out.push(view_with(c, &env, r, &st, caller, &sensitive)?);
                         if out.len() as i64 == limit {
                             let next = if last_page && i + 1 == n { None } else { cursor_of(cursor.as_ref()) };
                             return Ok(RequestPage { requests: out, next });
@@ -372,7 +418,9 @@ impl Secrets {
             caller.need(Action::Reveal, &Scope::at(project, slug, &o.path))?;
         }
         let mut out = Vec::with_capacity(ops.len());
-        for (n, o) in ops.iter().enumerate() {
+        // A personal value's op (a request opened before they stopped taking one) is its
+        // person's alone: left out for anyone else, as `shown_items` leaves its item out.
+        for (n, o) in ops.iter().enumerate().filter(|(_, o)| o.owner.is_empty() || Some(o.owner.as_str()) == caller.owner()) {
             let cur = self.db.read(|c| crate::write::current(c, &env.id, &o.path, &o.key, &o.owner))?;
             // A sensitive key's values stay out of reach here too: reviewers approve without them.
             // …whether it's sensitive now or the request makes it so (a promote, a new key).
@@ -412,7 +460,7 @@ impl Secrets {
         self.project(project)?;
         let r = self.db.read(|c| {
             let env = envs::by_slug(c, project, slug)?;
-            view(c, &env, load(c, &env, id)?, &st)
+            view(c, &env, load(c, &env, id)?, &st, caller)
         })?;
         caller.need(Action::Read, &Scope::at(project, slug, &r.path))?;
         Ok(r)
@@ -441,6 +489,26 @@ impl Secrets {
     /// opens it (it may run again when the write retries: database only).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_request_hooked(&self, project: &str, slug: &str, path: &str, message: String, items: Vec<Item>, expect: &[(usize, i64)], caller: &Caller, hook: &dyn Fn(&Conn<'_>, &str) -> Result<()>) -> Result<Request> {
+        // A personal value is no part of a change request. A request shows its reviewers what
+        // they approve, and a personal value's key is its person's alone; and there's nothing to
+        // approve, since no one else and no runtime ever reads it (`write::own_alone`: it's
+        // written directly, in a protected environment too). So a request carries its shared ops
+        // only, and the caller's own personal ones are written with it, as their own change in
+        // the transaction that opens it (both or neither). `expect` indexes `all`.
+        let all = items;
+        let (own, items): (Vec<Item>, Vec<Item>) = all.iter().cloned().partition(|i| !i.owner.is_empty());
+        if let Some(i) = own.iter().find(|i| Some(i.owner.as_str()) != caller.owner()) {
+            return Err(Error::BadRequest(format!("{} is someone else's personal value: a request never carries one", i.key)));
+        }
+        if let (Some(i), true) = (own.first(), items.is_empty()) {
+            return Err(Error::BadRequest(format!(
+                "{} is a personal value, which a change request doesn't carry: its reviewers would see it, and only you read it, so it needs no approval. Set it directly, in a protected environment too (`roll secrets set {}=… --personal`)",
+                i.key, i.key
+            )));
+        }
+        for i in &own {
+            caller.need(if matches!(i.action, ItemAction::Delete) { Action::Delete } else { Action::Write }, &Scope::at(project, slug, &i.path).key(&i.key))?;
+        }
         let st = self.standing(project, slug, None);
         let path = path.to_string();
         let members = if items.iter().any(|i| matches!(i.action, ItemAction::Set { link: Some(Some(_)), .. })) { self.members(project)? } else { Default::default() };
@@ -457,7 +525,7 @@ impl Secrets {
         if items.is_empty() {
             return Err(Error::BadRequest("a request changes at least one key".into()));
         }
-        self.check_types(project, &items)?;
+        self.check_types(project, &all)?;
         let dek = self.project(project)?;
         let id = names::new_id("req", 12);
         let ops: Vec<StoredOp> = items
@@ -482,10 +550,13 @@ impl Secrets {
         let author = self.approver_of(caller);
         self.db.write(|c| {
             let env = envs::by_slug(c, project, slug)?;
-            crate::write::check_versions(c, &env.id, &items, expect)?;
+            crate::write::check_versions(c, &env.id, &all, expect)?;
             let diff = plan(c, &dek, &env, &items)?;
             if diff.is_empty() {
                 return Err(Error::BadRequest("the request changes nothing".into()));
+            }
+            if !own.is_empty() {
+                crate::write::apply(c, &dek, self.keys()?, &env, &own, crate::write::Via::Write, &message, caller, now)?;
             }
             let base_seq: i64 = c.query_row("SELECT seq FROM projects WHERE project_id = ?", [project], |r| r.get(0))?;
             c.execute(
@@ -502,7 +573,7 @@ impl Secrets {
                 crate::notices::queue(c, project, &env.id, slug, &id, &caller.principal, &message, &keys, link, now)?;
             }
             hook(c, &id)?;
-            view(c, &env, load(c, &env, &id)?, &st)
+            view(c, &env, load(c, &env, &id)?, &st, caller)
         })
     }
 
@@ -584,7 +655,7 @@ impl Secrets {
                     audit::record_event(c, self.keys()?, project, caller, &action, Some(slug), Some(&r.path), &[], &summary, now, event)?
                 }
             }
-            view(c, &env, load(c, &env, id)?, &st)
+            view(c, &env, load(c, &env, id)?, &st, caller)
         })
     }
 
@@ -634,6 +705,11 @@ impl Secrets {
             // Opened before personal values were a person's: it would write one nobody owns.
             if crate::access::unowned(&o.owner) {
                 return Err(Error::Conflict("stale", format!("{id} changes a personal value of the operator account, which nobody owns any more: whoever opened it opens a new request from their own session")));
+            }
+            // Opened before requests stopped taking personal values: its reviewers approved a
+            // key they can no longer see, so it isn't applied on their word.
+            if !o.owner.is_empty() {
+                return Err(Error::Conflict("stale", format!("{id} sets a personal value, which a change request no longer carries: its author sets {} directly (it needs no approval) and opens a new request for the rest", o.key)));
             }
             items.push(Item { path: o.path.clone(), key: o.key.clone(), owner: o.owner.clone(), action });
         }
@@ -702,7 +778,7 @@ impl Secrets {
             c.execute("UPDATE requests SET state = 'closed' WHERE id = ?", [id])?;
             let event = crate::events::Event::new(crate::events::Kind::RequestDecided, serde_json::json!({ "request": id, "type": "change", "state": "closed" }));
             audit::record_event(c, self.keys()?, project, caller, "request.close", Some(slug), Some(&r.path), &[], &format!("closed {id}"), now, event)?;
-            view(c, &env, load(c, &env, id)?, &st)
+            view(c, &env, load(c, &env, id)?, &st, caller)
         })
     }
 }
@@ -733,7 +809,7 @@ impl Secrets {
                 let link = self.web_url.as_ref().map(|w| format!("{}/dashboard/projects/{project}/secrets?env={}", w.trim_end_matches('/'), env.slug));
                 crate::notices::queue(c, project, &env.id, &env.slug, &id, &caller.principal, &message, &[], link, now)?;
             }
-            view(c, &env, load(c, &env, &id)?, &st)
+            view(c, &env, load(c, &env, &id)?, &st, caller)
         })
     }
 
@@ -745,7 +821,7 @@ impl Secrets {
     pub(crate) fn open_rotate_request(&self, c: &Conn<'_>, project: &str, env: &EnvRow, path: &str, key: &str, credential: &str, by: &Caller, now: i64) -> Result<String> {
         let id = names::new_id("req", 12);
         let message = format!("rotate {key}: its value leaked");
-        let item = ItemDiff { key: key.to_string(), path: path.to_string(), kind: SecretType::Shared, what: vec!["rotated".into()], from_fp: None, to_fp: None };
+        let item = ItemDiff { key: key.to_string(), path: path.to_string(), kind: SecretType::Shared, what: vec!["rotated".into()], from_fp: None, to_fp: None, owner: String::new() };
         let base_seq: i64 = c.query_row("SELECT seq FROM projects WHERE project_id = ?", [project], |r| r.get(0))?;
         c.execute(
             &format!("INSERT INTO requests ({COLUMNS}, project_id, credential) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, '[]', NULL, ?, NULL, ?, ?, ?)"),
@@ -833,7 +909,7 @@ impl Secrets {
             Ok(())
         })?;
         // The environment is deleted now: its request is read by id.
-        self.db.read(|c| view(c, &env, load(c, &env, &id)?, st))
+        self.db.read(|c| view(c, &env, load(c, &env, &id)?, st, caller))
     }
 
     /// The project's members' roles now and, for a request being applied, which of its reviewers

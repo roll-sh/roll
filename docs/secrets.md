@@ -789,7 +789,8 @@ data key encrypts every value                     (aad "roll-secrets:v1:<project
 - **Fingerprints.** Each version stores `fp`, the first 8 bytes of HMAC-SHA256(fingerprint key,
   value), where the fingerprint key is derived from the project's data key. The overview grid uses
   fingerprints to flag environments whose values differ, without revealing any value. They reveal
-  equality inside one project only.
+  equality inside one project only. A fingerprint is shown only to a caller who may reveal its
+  key ("Tokens and permissions"): equal values have equal fingerprints, so one tests a guess.
 - **Never in the clear outside a reveal.** Values never appear in logs, `Debug` output, errors,
   audit rows or change summaries. The `Value` type redacts itself in `Debug` and `Display` and is
   zeroized on drop. Error messages name keys, never values.
@@ -1035,13 +1036,21 @@ Deleting a folder deletes what is under it, as one change.
 - **Comment**: at most 1,000 characters. **Tags**: at most 16, each 1–32 characters of
   `[a-z0-9-]`.
 - **Type**: `shared` (everyone with access reads it) or `personal`. A personal value is an override
-  that belongs to one person (their `usr_…`): when they read the environment from their session,
-  their personal value replaces the shared one. No other caller ever sees a personal value: not
-  another admin's session (every admin's session acts as the operator account, but each one's
-  personal values are that person's own), not the deployment's operator token, a token, a workload
-  identity's login, a sync, a deploy or anything roll resolves. Only a signed-in person owns one:
-  a set with `type: "personal"` from anything else is a 400, and so is reading a personal
-  history. Personal values written before this as the operator account (`owner` `operator`: every
+  that belongs to one person (their `usr_…`): when they read the environment as themselves,
+  their personal value replaces the shared one. "As themselves" is their session, or a client
+  they signed in (an `rlo_…` connection: the CLI after `roll login`, an MCP client they
+  connected), so `roll run`, `roll secrets export` and a reveal on their laptop read what the
+  dashboard shows them, and `roll secrets set KEY=v --personal` sets one. No other caller ever
+  sees a personal value: not another admin's session (every admin's session acts as the operator
+  account, but each one's personal values are that person's own), not the deployment's operator
+  token, a made token (`rlt_…`, whoever made it: those go to CI and services, and a deploy would
+  otherwise run on its maker's overrides), a workload identity's login, a sync, a deploy or
+  anything roll resolves. Only a person owns one: a set with `type: "personal"` from anything else
+  is a 400 that says to sign in (`roll login`, or the dashboard), and so is reading a personal
+  history; `GET /v1/secrets/whoami` answers `personal: true` for a caller who can, which is what
+  the dashboard offers its personal toggle by. A connection is looked up on every request, so a
+  revoked one reads and writes nothing, and what it set stays its person's. Nobody else sees a
+  personal value's changes either ("Changes and versions"). Personal values written before this as the operator account (`owner` `operator`: every
   admin's session and the operator's token shared them) can't be told apart by person, so nobody
   reads them any more and no rollback or old change request writes one again; health lists each
   (`operator_made`), whoever it was sets it again from their own session, and the operator's
@@ -1070,11 +1079,21 @@ new version of its secret, and a delete makes a tombstone version, so history is
 - **History** of an environment is its changes, newest first. A change's detail lists each key with
   what happened (`added`, `changed`, `deleted`, `comment`, `tags`, `link`), its old and new
   fingerprints, and never a value. Values of old versions can be revealed one at a time.
+  The fingerprints (`from_fp`, `to_fp`, a version's and a snapshot's `fp`) are there only for a
+  caller who may reveal the key, decided key by key; anyone else gets the names and what happened.
+  A personal value's change is its owner's alone, as the value is: for everyone else the detail
+  leaves that key out (its name and fingerprints too) and `keys` doesn't count it, and a change
+  that touched nothing else isn't in their list and is a 404. It is no event either (no
+  `secret.changed` or `secret.deleted`, so no webhook or channel hears of it; a change that also
+  wrote shared keys names only those). The audit log has the write in a row of its own, which
+  only its person reads ("Audit log").
 - **Point-in-time rollback.** `POST …/rollback {"to": seq}` or `{"at": ms}` computes the
   environment's state at that point from its versions and writes one new change that brings the
   environment back to it: it sets keys that changed, restores keys that were deleted and deletes
   keys that didn't exist yet. Rollback never rewrites history: the rollback itself can be rolled
-  back.
+  back. It is of the shared keys and the caller's own personal values: another person's
+  overrides are left as they are (neither taken back nor restored, and never in its answer),
+  and each person rolls their own back with their own rollback.
 - **Snapshot.** `GET …/changes/{seq}` with `?state=1` lists every key as it was after that change
   (metadata and fingerprints).
 - **Values as they were.** `GET …/values?seq=` (or `?at=` a time) answers a folder's own values as
@@ -1337,7 +1356,11 @@ isn't: "public certificate web's private key is also linked into development"), 
 `weak`, `backup_left` (someone who may no longer back the project up took a backup in its history,
 `history_days` or else 90 days, that carried registrations' keys: `key` the person, the detail what
 it carried and what to do, re-issue a CA, rotate a credential; only for its admins; offboarding
-writes a `backup.left` audit row saying the same, and that a schedule they set up stops),
+writes a `backup.left` audit row saying the same, and that a schedule they set up stops; an admin
+account's backup from their session is theirs too, though its audit row's actor is `operator`:
+the row keeps who took it beside it (`taken_by`, outside the chain and every export), and
+offboarding visits each project they backed up, member or not; one taken from an admin's session
+before that was kept is the operator's, which nothing flags),
 `unplaced` (a key bound to hosts without a `header` or `query`, from before a placement
 was required: a trusted reader's placeholder may ride in any header, and an untrusted consumer's
 doesn't swap; see "Using a key without seeing it"), `public_repo_no_leak_rotation` (a warning: a
@@ -1616,8 +1639,15 @@ both, in one change. A Postgres role made for a branch also exists in branches m
 (roles live in the branch's data); it expires with `VALID UNTIL` either way. The role gets a SCRAM-SHA-256
 verifier, never the password itself, so a failing statement can't put it in the compute's log.
 Revoking a role ends
-its sessions and gives what it made (a migration's tables) to `roll` before dropping it, so revoking
-a credential never drops data.
+its sessions and gives what it made (a migration's tables) to the database's owner role `roll_owner`
+before dropping it, so revoking a credential never drops data. `roll_owner` (docs/permissions.md;
+made here if no query has made it yet) can't log in and is never a superuser. Nothing a role made is
+ever given to the project's superuser `roll`: a `SECURITY DEFINER` function, which every login may
+call unless its maker said otherwise, would run as `roll` from then on. It runs as `roll_owner`
+instead, which can't make roles, run programs (`COPY … PROGRAM`) or read the server's files. It does
+own what revoked roles and writer queries made, so such a function can change those objects, which
+its maker couldn't always. The revoke's own SQL resolves names in `pg_catalog` only, whatever
+`search_path` the database sets.
 
 | `search` | `url`, `host`, `port`, `username` | a credential of its own with data access only (no keys or users; `"access": "data"`), or narrower with the options `permission` (`read`: searches and reads; `append`: adds to named data streams only, Elasticsearch flavor) and `names` (index names or patterns, a list or a comma-separated string; a data key on names gets none of the cluster's templates, pipelines or lifecycle policies); a key roll search doesn't say is the access and indices asked for, whatever else it says or if it says nothing, is deleted and refused, credential `key`: on an Elasticsearch cluster `api_key` (`Authorization: ApiKey …`), on an OpenSearch one an internal user, `user` (`<user>@<cluster>`, which the node routes) and `password`; a link to the field the cluster's flavor doesn't issue is refused when written, and switching a cluster's flavor carries no credential across (link the other fields again); an OpenSearch cluster's fields are offered and suggested under the names its clients read (`OPENSEARCH_URL`, `_HOST`, `_PORT`, `OPENSEARCH_USERNAME`/`_PASSWORD` for its user, `OPENSEARCH_CLUSTER` for the cluster's name); a dynamic one expires by itself 5 minutes after its lease | no (never the cluster's password) |
 
@@ -3666,6 +3696,7 @@ roll secrets allow-use apps.dns KEY… [--off]                   # a sensitive k
 roll secrets import  .env [--overwrite]                         # one change (.env or JSON)
 roll secrets edit                                               # the folder in $EDITOR, one change
 roll secrets set     KEY --generate 48                          # a random value made locally
+roll secrets set     KEY=VALUE --personal                       # your own override, read wherever you're signed in as yourself (roll login); not with a ROLL_TOKEN
 roll secrets health                                            # every finding, every environment, worst first
 roll secrets bind    KEY --host api.stripe.com… [--header 'Authorization: Bearer {}' | --query NAME] [--untrusted]   # for placeholders; unbind KEY takes it off
 roll secrets setup   [-p P -e ENV --path /] | --approve | --show | --clear   # this directory's project (alone: approve roll.toml's, or pick)
@@ -6238,9 +6269,17 @@ that follow from it:
   `access::reaches` asks it per key, and `Grants::limits_keys` skips that for every other caller.
   `roll secrets tokens create … --key STRIPE_KEY` makes one. (Encryption keys are another
   thing: `{id, index}`, below.)
-- **Fingerprints** are shown only to a caller who may reveal the value: a writer could otherwise
-  test guesses against values it can't read. The grid's and compare's statuses still say whether
-  two environments match, to a caller who can read both.
+- **Fingerprints** are shown only to a caller who may reveal the value: a reader or a writer could
+  otherwise test guesses against values it can't read (write a guess to a key it may write, and
+  compare). It is one rule, decided key by key (a rule limited to some keys shows theirs alone),
+  wherever one appears: a key's row in the list and its grid cell, its versions, a change's items
+  and snapshot, a change request's items, and the answer to a write (a writer who may not reveal
+  gets `from_fp` and `to_fp` as `null` for its own change too). Compare says `hidden` for a key
+  the caller may not reveal on both sides. A sensitive key's fingerprints show to nobody, and
+  aren't written into a change's or a request's diff at all. Nothing else answers one: events,
+  the audit log and exports carry names and versions only, and a digest (`…/digest`, readable
+  without `reveal`) is a hash over keys' versions and links, with no stored value's fingerprint
+  in it.
 - Token scopes name environments by slug: a token for `pr-117` reaches a new `pr-117` made after the
   old one was deleted (it needs `reveal` on the new one's base to make it).
 
@@ -6294,7 +6333,8 @@ secrets' second checks ask the same grant (`GrantGrants`). A project they aren't
 the workspace does (sharing a folder with a project they can't see is refused the same way as with
 one that doesn't exist). Search, findings and `health --all` keep only what they may read. The
 audit log names the person by user id (`usr_…`), and their personal overrides are theirs (an
-admin's too: by their `usr_…`, never the operator account's). The
+admin's too: by their `usr_…`, never the operator account's), read and set from their session
+or a client they signed in (`rlo_…`), never through a token they made (`rlt_…`). The
 deployment key's state (`GET /v1/secrets/health`) is the operator's.
 
 | | viewer | developer | admin and owner |
@@ -6367,9 +6407,12 @@ and the operator always pass):
   secret request and a lease end with the token or its person, whichever comes first (`dead_exports` on every read,
   `member_changed`). Identities, gateways, backups and ACME bindings stay bound to the token that
   made them, as before members, so revoking a leaked token stops them; an admin's session's are
-  the person's, as above. A test (`no_maker_column_is_written_from_a_callers_principal`) fails on
-  any maker column written from a caller's `principal`, but for the reviewed ones that are only
-  shown (`maker-not-did.txt`);
+  the person's, as above. So are the ones that are only shown: who made a folder policy or an
+  encryption key, who froze a folder, who asked for a public certificate's revocation and who had
+  a CA sign a CSR. A test (`no_maker_column_is_written_from_a_callers_principal`)
+  fails on a maker column bound from a caller's `principal` in the statement that writes it. It
+  reads text and follows no call, so a principal handed to a function that does the write is
+  read by hand (`maker-not-did.txt` lists those known);
 - a workload identity logs in only while its maker's session allows every action of its rule in
   each of its environments and folders, and the token it gets runs within that session too (it's
   the maker's, so `Within` caps it on each request);
@@ -6651,7 +6694,8 @@ which is who a decoy is for. `Caller::sees_decoys` is the one check. Their audit
 exports leave the alert rows out, and sinks a token made never get them. The hash chain covers
 every field of a row, so redacting a row would fail `audit verify` as surely as leaving it out; an
 export without those rows has a gap at each, as any filtered export does (verify the log with `GET
-…/audit/verify`, or offline with an operator's or a session's export). Such a gap only says some
+…/audit/verify`, or offline with the operator token's export; a session's has the decoys' rows,
+and a gap only where another person wrote a personal value). Such a gap only says some
 decoy was used at some time, never which key: with no plant row, nothing in a token's view sits
 next to a decoy's own write. Nothing marks a decoy in the grid, reach or a sync's target: syncing a
 decoy into CI, or exporting it into an old config, is the point.
@@ -6974,6 +7018,22 @@ approval). A request:
 Rotation of a managed link and dynamic leases on a protected environment don't need approval: they
 don't change what the secret is, only its credential.
 
+A **personal value** is no part of a change request, and needs no approval. A request shows its
+reviewers what they approve, and a personal value's key is its person's alone; and an approval
+guards what the environment's readers and runtimes get, which a personal value never reaches. So:
+
+- a write of only the caller's own personal values applies at once, in a protected environment
+  and under a folder's change policy, on the caller's own `write` there (a typed key's rule,
+  references and every other check on a write still apply);
+- a batch that also changes a shared key is 409 `approval_required` as a whole, as before, and
+  the request the client then opens with the same operations (`POST …/requests`) carries the
+  shared ones only: its personal ones are written as the caller's own change, in the transaction
+  that opens the request (both or neither);
+- `POST …/requests` with nothing but personal ops is a 400 that says to set them directly;
+- `…/requests/{id}/values` never opens a personal value for anyone but its person. A request
+  opened before this that holds a personal op shows that item to its author alone, and applying
+  it is 409 `stale`.
+
 **Change policies per folder**, as Infisical's approval policies on secret paths: a folder of an
 environment that isn't protected as a whole can still take changes only through approved requests.
 `PUT …/environments/{env}/folder-policies?path=/payments {approvals?, approvers?}` (admin;
@@ -7078,6 +7138,24 @@ allows it. The dashboard's audit log and an environment's
 activity show it as "approved by …". This is how roll secrets does access requests (a time-boxed
 `reveal` an approver grants, as Infisical's and 1Password's): a token that asks for `reveal`.
 Listing metadata isn't audited. Revealing, exporting, resolving and every write are.
+
+**A personal value's write** is recorded in a row of its own, apart from the row for the shared
+keys of the same change, and that row is its person's alone: `GET …/audit` and its exports leave
+it out for everyone else (another member, another admin's session, a token, whoever made it), as
+the change view and the events feed do. The key of someone's override is named to nobody else.
+The row is left out whole, never answered with its keys masked: the chain covers every field of a
+row, so a masked row in an export would read as `edited`, where a missing one is a gap, as in any
+filtered export. Two callers read every row:
+
+- the deployment's operator token, whose export (`audit --format jsonl`) is the one that verifies
+  offline from end to end;
+- `GET …/audit/verify`, which walks the stored chain whoever asks, and answers no row.
+
+A person's own export has their rows and gaps at other people's. An audit sink still receives
+every row in order (making one is `admin`, and audited): a SIEM's copy has to verify. Rows
+written before this named a change's shared and personal keys together and stay as they are.
+What reads a personal value (`secrets.reveal`, `secrets.export`) is recorded as any read, naming
+the keys read.
 `GET …/audit?env=&key=&actor=&action=&before=&limit=&digests=` reads it newest first (`digests=false`
 leaves out roll's hourly signed digests, as the dashboard's list does). Rows are kept for 400
 days, and each project's rows are a hash chain roll signs hourly ("Tamper evidence" below).
@@ -7151,7 +7229,8 @@ on Postgres.
 in Slack when production's secrets change, a rotation fails or a leak is found". A subscription is
 the person's own: `POST …/notifications {kinds?, environment?, channel}`, with `kinds` as the feed
 takes them (exact, or a family as `rotation.*`; none is every kind), `environment` (they must read
-it), and `channel` one of `{slack: {install, channel}}`, `{discord: {install, channel}}` or
+it; a token of theirs must read all of what it subscribes them to, the environment it names or
+else the whole project, since they're told as themselves and not as the token), and `channel` one of `{slack: {install, channel}}`, `{discord: {install, channel}}` or
 `{email: "own"}`. Mail goes to their own account's address, never to one anyone names (roll
 accounts' mailer, as roll apps' notifications). A Slack or Discord channel goes through one of roll
 code's chat installs (docs/code/chatops.md), and only an install of the person's own roll code
@@ -7202,7 +7281,8 @@ folder (`folders: {"/app": ["DB_URL"], "/db": ["X"]}`, names only): a reader of 
 folders sees it, trimmed to the folders it may read and their keys (`keys`, `deleted`, `versions`,
 `folders`), so it never learns a key's name in a folder it can't read. Live and dynamic
 links store no value, so a resource's own credential changing is no `secret.changed` (a live link's
-`rotate` is `rotation.succeeded`). Keys have no trash: a deleted key's versions stay in its history
+`rotate` is `rotation.succeeded`). A personal value's write is no event either: nothing anyone
+else reads moved, and a change that also wrote shared keys names only those. Keys have no trash: a deleted key's versions stay in its history
 (its value until retention or a purge), and a rollback brings it back. Role changes in a project are
 roll-workspace's records, not secrets' audit rows: they're the workspace's own feed
 (docs/workspace.md, "Events"; roll MCP's `workspace.event`).
@@ -7367,7 +7447,8 @@ with signed digests, so such a change shows:
   of their own gets neither a digest nor a cloud to accept their signature.
 - **Offline.** `roll secrets audit verify -p prj_… --file audit.jsonl --jwks keys.json` checks an
   export (`audit --format jsonl`, unfiltered: a filtered one has gaps, and so has a token's where a
-  decoy's rows were, see Decoys) on the machine it runs on.
+  decoy's rows were, see Decoys, and anyone's but the operator token's where another person wrote
+  a personal value, see "Audit log") on the machine it runs on.
   `--jwks` is required: the digest JWKS as saved earlier from `/v1/secrets/audit/jwks` and kept
   apart from roll, since keys fetched from the server being checked would vouch for themselves.
   Save it once, and again after each rotation of the digest key (an emergency's names the pulled
@@ -7456,18 +7537,18 @@ isn't in the workspace is 404.
 | `GET /environments/{env}/reach?path=&key=` | | `Reach` (a project admin's): tokens and identities that reach it, syncs, live leases and attributed shares, projects it's shared with, folders that import it, readers in 30 days, `frozen` |
 | `POST /environments/{env}/reach/cut-off?path=&key=` | `{why, tokens?, identities?, leases?, placeholders?, shares?, syncs?, backups?, freeze?}` | `CutOff`: what was cut, what was left to the operator (`skipped`: tokens reaching beyond the project) and what failed, with why (a project admin's; idempotent) |
 | `DELETE /environments/{env}/reach/cut-off?path=` | | 204: the folder's freeze lifted (a project admin's; 404 when it isn't frozen) |
-| `GET /environments/{env}/digest?path=&since=&wait=` | | `{digest}` (read: changes when the values would; a rule limited to some keys gets the digest of those keys alone, which no other key's write moves; a live link counts its value's keyed fingerprint as the product answers, read at most every 10 s, and at once when roll rotates it or the product's own password, reset or restore route changes it). With `since` (a digest the caller has) and `wait` (seconds, at most 25), a long poll: it answers as soon as the digest differs, else with the same one when `wait` runs out (at most 32 held per principal and 4096 per node; past that it answers at once); `roll run --watch`, `roll secrets render --watch` and the TS, Go and Python watches use it (and roll apps' redeploys in process, through `SecretSource::wait_digest`: one held poll per environment), so a change to the project's own values reaches them in a second or two (a live link's product-side change, or another project's shared folder, within about 10 s) |
+| `GET /environments/{env}/digest?path=&since=&wait=` | | `{digest}` (read: changes when the values would; a rule limited to some keys gets the digest of those keys alone, which no other key's write moves; a live link counts its value's keyed fingerprint as the product answers, read at most every 10 s, and at once when roll rotates it or the product's own password, reset or restore route changes it). With `since` (a digest the caller has) and `wait` (seconds, at most 25), a long poll: it answers as soon as the digest differs, else with the same one when `wait` runs out (at most 32 held per caller, an admin's session counting as its person and not as the one `operator`, and 4096 per node; past that it answers at once); `roll run --watch`, `roll secrets render --watch` and the TS, Go and Python watches use it (and roll apps' redeploys in process, through `SecretSource::wait_digest`: one held poll per environment), so a change to the project's own values reaches them in a second or two (a live link's product-side change, or another project's shared folder, within about 10 s) |
 | `POST /environments/{env}/resolve` | `{path?, consumer, seal_to?, untrusted?, dynamic?, codes?, placeholders?, placeholder_minutes?, maker?}` | `Values` or `{sealed, context, problems, leases, dynamic, linked, followed, placeholders}` (`placeholders: true`: each key bound to hosts is an `rlph_…` placeholder in `values`, named in `placeholders`, for 1 to 43,200 minutes (default 1,440); refused for a workload identity's login; `maker`: who made the consumer, who must reveal here; not a sensitive key's for a reader that couldn't read it unless its binding has `untrusted`; not a key holding a reference, which is left out as a problem; `dynamic: false`: a consumer that can't renew leases, such as a preview's service, gets no dynamic credential; those keys are left out, named in `dynamic`; a key linked to a resource the ephemeral environment branched is left out and named in `followed`, in the clear beside a sealed box: names only) |
-| `GET /environments/{env}/changes?before=&limit=` | | `Change[]` newest first |
+| `GET /environments/{env}/changes?before=&limit=` | | `Change[]` newest first (without the changes that only wrote another person's personal values; `keys` never counts those) |
 | `POST /environments/{env}/changes` | `Batch` | 201 `Applied` |
 | `POST /environments/{env}/diff` | `{dotenv} \| {json}, path?` | `{added, changed, same, missing, references, linked}`: a local copy against the folder by fingerprint, names only (`reveal`, audited) |
 | `POST /environments/{env}/import` | `{dotenv \| json, path?, overwrite?, replace?, message?, request?, if_seq?}` (`json`'s array items may say `sensitive: true`: the key gets the tag) | 201 `Applied & {skipped}` or `{request, skipped}` |
-| `GET /environments/{env}/changes/{seq}?state=` | | `ChangeDetail` |
-| `POST /environments/{env}/rollback` | `{to?: seq, at?: ms, message?, bypass?}` | 201 `Applied` |
+| `GET /environments/{env}/changes/{seq}?state=` | | `ChangeDetail` (a personal value's item only for its owner; 404 for a change that only wrote another person's; fingerprints only where the caller may reveal the key: `null` in an item, `""` in `state`) |
+| `POST /environments/{env}/rollback` | `{to?: seq, at?: ms, message?, bypass?}` | 201 `Applied` (shared keys and the caller's own personal values) |
 | `GET /compare?from=&to=&path=` | | `Compare` |
 | `POST /environments/{env}/promote?from=` | `{path?, keys?, message?}` | 201 `Applied` |
 | `GET /environments/{env}/requests?state=&limit=&before=` | | `Request[]`, newest first (200 at most); with `limit` (1-200) or `before`: `{requests: Request[], next?}`, `next` the next page's `before` while more may follow (`state` filters in SQL, one of `Request.state`'s or a 400, folder reach after it: a page is read again, 10 times at most, until it's full) |
-| `POST /environments/{env}/requests` | `Batch` | 201 `Request` |
+| `POST /environments/{env}/requests` | `Batch` | 201 `Request` of the shared ops (the caller's `type: "personal"` ops are written with it, needing no approval; 400 when there are no others) |
 | `GET /environments/{env}/requests/{id}` | | `Request` |
 | `GET /environments/{env}/requests/{id}/values` | | `RequestValue[]` (`reveal`; audited: the value now and the one proposed) |
 | `POST /environments/{env}/requests/{id}/review` | `{verdict: "approve"\|"reject", comment?}` | `Request` |
@@ -7492,7 +7573,7 @@ isn't in the workspace is 404.
 | `POST /v1/secrets/login` | `{identity, token}`, `{identity, aws: {method, url, headers, body}}` or `{identity, machine}` | `{token, expires_at, project, identity}` (public; `aws`: a signed `GetCallerIdentity`, "AWS IAM"; `machine`: a machine credential) |
 | `POST /v1/secrets/login/bootstrap` | `{identity, token}` | `{identity, chain, secret, expires_at, refresh_at}` (public: a bootstrap token for a machine credential, `rlmc_…`; 401 for one used already, which revokes its machine) |
 | `POST /v1/secrets/login/refresh` | `{identity, credential}` | as `…/login/bootstrap` (public: the current machine credential for the next; the one presented is spent) |
-| `GET /audit?env=&key=&actor=&action=&before=&since=&limit=&digests=&format=` | | `AuditEntry[]` newest first, or CSV/JSONL with `format`; `digests=false` leaves out `audit.digest` rows |
+| `GET /audit?env=&key=&actor=&action=&before=&since=&limit=&digests=&format=` | | `AuditEntry[]` newest first, or CSV/JSONL with `format`; `digests=false` leaves out `audit.digest` rows; without the rows of other people's personal writes, except for the operator token |
 | `GET /events?after=&limit=&kinds=&environment=&latest=` | | `{events: SecretsEvent[], next}` in commit order after the cursor (`limit` 1–500, default 100; `kinds` comma-separated, a family as `request.*` (`secret.*` is `secret.changed`, `secret.deleted` and `secret.leaked`), 400 for an unknown one; `environment` needs read there); `latest=1` answers `{events: [], next}` at the head, 400 with `after` ("Events") |
 | `GET /required` | | `Required[]` |
 | `PUT /required` | `Required[]` | `Required[]` (replaces the list; `admin`) |
@@ -7633,7 +7714,7 @@ isn't in the workspace is 404.
 | `POST /transit/{name}/hmac` | `{input}` or `{items: […]}` | `{hmac}` or `{items}` (`write`; HMAC-SHA256) |
 | `POST /transit/{name}/hmac/verify` | `{input, hmac}` or `{items: […]}` | `{valid}` or `{items}` (`write`: it answers guesses) |
 | `GET /transit/{name}/public` | | `TransitPublicKey[]`: `{version, public_key (base64), pem, jwk}` for every version (`read`) |
-| `GET /v1/secrets/whoami` | | `{principal, project?, scopes?}` |
+| `GET /v1/secrets/whoami` | | `{principal, project?, scopes?, personal}` (`personal`: the caller can own personal values, "Secrets") |
 | `GET /v1/secrets/search?key=` | | `Place[]`: every project, environment and folder holding `key` (`PREFIX*` for a prefix) that the caller may read; never values |
 | `GET /v1/secrets/deleted` | | `DeletedProject[]`: `{project, name, environment?, deleted_at, deleted_by, purge_at}` for each deleted project, and each deleted environment (`environment`) of a project that isn't, in its recovery window that the caller may recover, soonest purged first |
 | `POST /recover` | | `{project, name, recovered_at, rotated, rotation_failed: string[]}`: a deleted project back, with its workspace project and canvas (`admin`, or the person whose project it was; audited as `project.recover`) |
@@ -7695,7 +7776,7 @@ type Op =
 type Batch = { path?: string; message?: string; ops: Op[]; if_seq?: number; confirm?: string /* public certificate ids a 409 confirm_required named, comma separated */ };
 type Written = { change: Change | null; secret: Secret | null; warnings: string[] };
 type Applied = { change: Change | null; items: Item[]; warnings: string[]; request?: Request }; // change: null when nothing changed; request: opened instead (promote into a protected environment)
-type Item = { key: string; path: string; type: "shared" | "personal"; what: string[]; from_fp: string | null; to_fp: string | null };
+type Item = { key: string; path: string; type: "shared" | "personal"; what: string[]; from_fp: string | null; to_fp: string | null }; // fingerprints: null unless the caller may reveal the key
 type Change = { seq: number; environment: string; path: string; message: string; by: string; at: number; keys: number; kind: "write" | "rollback" | "promote" | "rotate" | "request" | "rename" };
 type ChangeDetail = Change & { items: Item[]; state?: { key: string; path: string; version: number; fp: string; comment: string; tags: string[]; link: Link | null; at: number }[] };
 // what: added | changed | deleted | comment | tags | link | rotated
@@ -7787,7 +7868,9 @@ tokens(id PK, project_id, name, hash UNIQUE, prefix, environments, paths, action
 identities(id PK, project_id, name, issuer, audience, subject, claims, environments, paths,
        actions, ttl_minutes, created_at, created_by, last_used_at, last_subject)
 audit(id INTEGER PK, project_id, at, actor, action, env_id, path, keys, summary, ip, approval,
-      seq, hash, digest, event, event_data)  -- UNIQUE (project_id, seq); digest: an audit.digest row's JWS; event: the feed's kind ("Events")
+      seq, hash, digest, event, event_data, taken_by, personal_of)  -- UNIQUE (project_id, seq); digest: an audit.digest row's JWS; event: the feed's kind ("Events");
+      -- taken_by: on a backup's or a verify's row from an admin's session, the person (its actor is `operator`); outside the chain and every export
+      -- personal_of: on the row of a personal value's write, its person (`usr_…`): the reads answer the row to them and the operator token only; outside the chain and every export
 audit_heads(project_id PK, seq, hash, at, digest_seq, digest_at, start_seq, mac)  -- mac: HMAC under ROLL_SECRET_KEY
 event_marks(project_id, mark, at, PRIMARY KEY (project_id, mark))  -- events written once a day
 notifications(id PK, project_id, user_id, kinds, environment, channel, install, target, cursor, state,

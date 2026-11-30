@@ -2,7 +2,7 @@ import { useLocation, useNavigate } from "@tanstack/react-router";
 import { ArrowLeftRight, ChevronDown, ChevronRight, FileKey, HeartPulse, KeyRound, Lock, Plug, Radio, RefreshCw, ScrollText, Settings2, ShieldCheck, type LucideIcon } from "lucide-react";
 import { createContext, useContext, useEffect, useMemo, type ReactNode } from "react";
 import { Link } from "@/components/link";
-import { secretsApi, type Environment, type Link as SecretLink, type Required, type SecretsApi } from "@/lib/secrets-api";
+import { secretsApi, secretsWhoami, type Environment, type Link as SecretLink, type Required, type SecretsApi } from "@/lib/secrets-api";
 import { stringifySearch, type Search } from "@/lib/search";
 import { movedPanel } from "@/lib/secrets-tabs";
 import type { WorkspaceProject } from "@/lib/workspace-api";
@@ -53,6 +53,8 @@ type Ctx = {
   /** Expired, missing and exposed findings across the project (`…/health`): the Health tab's count. */
   serious: number;
   reloadRequired: () => void;
+  /** Whether the caller can own personal values (a signed-in person, `whoami`): the operator's token and a made token can't. */
+  personal: boolean;
 };
 
 const SecretsCtx = createContext<Ctx | null>(null);
@@ -79,6 +81,7 @@ function Surface({ project, search }: { project: WorkspaceProject; search: Searc
   const api = useMemo(() => secretsApi(project.id), [project.id]);
   const overview = useLoad(() => api.overview(), [api]);
   const required = useLoad(() => api.required(), [api]);
+  const who = useLoad(() => secretsWhoami(), []);
   // Again whenever the environments do (a write reloads them): findings follow writes.
   const health = useLoad(() => api.health(), [api, overview.data]);
   const envs = overview.data?.environments ?? [];
@@ -100,6 +103,8 @@ function Surface({ project, search }: { project: WorkspaceProject; search: Searc
     resourceName: (l) => ws.inventory.get(resourceKey({ kind: l.kind as never, ref: l.ref }))?.name ?? l.ref,
     required: required.data ?? [],
     reloadRequired: required.reload,
+    // Offered until the API says otherwise: it refuses the save either way.
+    personal: who.data?.personal !== false,
     serious: (health.data ?? []).filter((f) => f.issue === "decoy_used" || f.issue === "expired" || f.issue === "missing" || f.issue === "exposed" || f.issue === "public").length,
   };
 
@@ -145,7 +150,7 @@ function Surface({ project, search }: { project: WorkspaceProject; search: Searc
           <>
             <Link href={`/dashboard/projects/${project.id}`} className="flex min-w-0 items-center gap-2 rounded-md py-0.5 pr-1.5 pl-0.5 transition-colors hover:bg-white/[0.05]" title="The project's canvas">
               <ProjectIcon project={project} className="size-5" />
-              <span className="truncate">{project.name}</span>
+              <span title={project.name} className="truncate">{project.name}</span>
             </Link>
             <ChevronRight className="size-3.5 shrink-0 text-faint" />
             <Link href={secretsHref(project.id)} className="flex items-center gap-1.5 rounded-md px-1 py-0.5 transition-colors hover:bg-white/[0.05]">

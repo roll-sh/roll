@@ -1,8 +1,13 @@
 //! A branch's own role (`app_role`): the role code is handed instead of the project's superuser.
 //! It owns the app's database, schemas and objects (migrations work) but isn't a superuser and
 //! holds none of the roles that read files or other sessions' statistics, so it can't read the
-//! branch's WAL (pages from before a mask, say) or another database. It's made on the branch,
-//! after the branch point, so the parent's endpoint doesn't know it.
+//! branch's WAL (pages from before a mask, say), run a program on the compute (`COPY … PROGRAM`)
+//! or reach another database. It's made on the branch, after the branch point, so the parent's
+//! endpoint doesn't know it.
+//!
+//! The root branch has one too (roll apps' link hands it out as `DATABASE_URL`). A branch made
+//! after that carries the root's role in its copy, owning the tables, so a branch's role takes
+//! what its ancestors' roles own as it takes what the superuser owns.
 
 /// The loops that hand the objects `me` owns in the app's schemas to `role`: shared by a
 /// branch's app role and the database's owner role.
@@ -32,16 +37,21 @@ macro_rules! move_owned {
     };
 }
 
-/// Makes (or re-passwords) the role and gives it the app's objects: `{role}` and `{password}`
-/// are quoted literals. Extension members, the system schemas, and sequences owned by a column
-/// (they follow their table) are left as they are. Only the catalog's names resolve.
+/// Makes (or re-passwords) the role and gives it the app's objects: what the superuser owns,
+/// and what the roles of the project's other branches (`{others}`: an array literal) own in
+/// this branch's copy. `{role}` and `{password}` are quoted literals. Extension members, the
+/// system schemas, and sequences owned by a column (they follow their table) are left as they
+/// are. Only the catalog's names resolve. Changing an owner locks the object: on a database in
+/// use (the root branch's, an app connected) it waits 10 s at most for each, then fails with
+/// nothing changed, never queueing the app's queries behind a long transaction.
 pub const ROLE_SQL: &str = concat!(
-    r#"SET search_path = pg_catalog, pg_temp; DO $roll$
+    r#"SET search_path = pg_catalog, pg_temp; SET lock_timeout = '10s'; DO $roll$
 DECLARE
   r record;
-  me oid := (SELECT oid FROM pg_roles WHERE rolname = current_user);
+  me oid;
   role text := {role};
   pw text := {password};
+  others text[] := {others};
 BEGIN
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = role) THEN
     EXECUTE format('ALTER ROLE %I LOGIN PASSWORD %L NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS', role, pw);
@@ -54,22 +64,36 @@ BEGIN
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'roll_owner') THEN
     EXECUTE format('GRANT roll_owner TO %I', role);
   END IF;
+  FOR me IN SELECT o.oid FROM pg_roles o WHERE o.rolname <> role AND (o.rolname = current_user OR (o.rolname = ANY (others) AND NOT o.rolsuper)) LOOP
 "#,
     move_owned!(),
-    "END\n$roll$;"
+    "  END LOOP;\nEND\n$roll$;"
 );
 
 /// The database's owner role (`roll_owner`, no login, never a superuser): it takes the
 /// database and the objects the project's superuser owns in the app's schemas, so SQL from a
 /// token that may only write runs as a member of it, never as the superuser (docs/mcp.md,
 /// decision 6). Idempotent and cheap after the first run; run before each such query, it also
-/// takes what was made since through the superuser's own connection string.
+/// takes what was made since through the superuser's own connection string, and replaces the
+/// drop guard's function when its body isn't today's. Two at once are fine.
 pub const OWNER_SQL: &str = concat!(
     r#"SET search_path = pg_catalog, pg_temp; DO $roll$
 DECLARE
   r record;
   me oid := (SELECT oid FROM pg_roles WHERE rolname = current_user);
   role text := 'roll_owner';
+  -- The event trigger's body. pg_has_role answers true for a superuser and any role, so the
+  -- session's own role is looked at first: the project's superuser (the operator's SQL, a grant
+  -- that may admin, roll's own work) drops; any other member, direct or through another role,
+  -- doesn't. A role that can't be found counts as no superuser.
+  guard text := $f$
+    BEGIN
+      IF pg_catalog.pg_has_role(session_user, 'roll_no_drop', 'MEMBER')
+         AND NOT COALESCE((SELECT r.rolsuper FROM pg_catalog.pg_roles r WHERE r.rolname = session_user), false) THEN
+        RAISE EXCEPTION 'dropping needs delete on this endpoint: ask for it (access_request_access) and run it again'
+          USING ERRCODE = 'insufficient_privilege';
+      END IF;
+    END $f$;
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = role) THEN
     BEGIN
@@ -80,6 +104,13 @@ BEGIN
   END IF;
   IF (SELECT r2.rolsuper FROM pg_database d JOIN pg_roles r2 ON r2.oid = d.datdba WHERE d.datname = current_database()) THEN
     EXECUTE format('ALTER DATABASE %I OWNER TO %I', current_database(), role);
+  ELSE
+    -- The database is a branch's role's (made before this one was): what this role takes and
+    -- keeps (a writer's objects, a copy's) stays the app's to change, as a member.
+    FOR r IN SELECT o.rolname FROM pg_database d JOIN pg_roles o ON o.oid = d.datdba
+             WHERE d.datname = current_database() AND o.rolname <> role AND NOT pg_has_role(o.oid, role::name, 'MEMBER') LOOP
+      EXECUTE format('GRANT %I TO %I', role, r.rolname);
+    END LOOP;
   END IF;
   -- Dropping objects needs `delete`: a writer whose grant may not delete is a member of
   -- roll_no_drop, and an event trigger in roll_guard (the superuser's, never handed to an owner
@@ -91,22 +122,23 @@ BEGIN
       NULL;
     END;
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_event_trigger WHERE evtname = 'roll_no_drop') THEN
-    CREATE SCHEMA IF NOT EXISTS roll_guard;
-    EXECUTE format('ALTER SCHEMA roll_guard OWNER TO %I', current_user);
-    REVOKE ALL ON SCHEMA roll_guard FROM PUBLIC;
-    GRANT USAGE ON SCHEMA roll_guard TO PUBLIC;
-    CREATE OR REPLACE FUNCTION roll_guard.no_drop() RETURNS event_trigger LANGUAGE plpgsql SET search_path = pg_catalog AS $f$
+  -- Made once, and made again when its body isn't this one (a database from before a fix).
+  IF NOT EXISTS (SELECT 1 FROM pg_event_trigger t JOIN pg_proc p ON p.oid = t.evtfoid WHERE t.evtname = 'roll_no_drop' AND p.prosrc = guard) THEN
     BEGIN
-      IF pg_has_role(session_user, 'roll_no_drop', 'MEMBER') THEN
-        RAISE EXCEPTION 'dropping needs delete on this endpoint: ask for it (access_request_access) and run it again'
-          USING ERRCODE = 'insufficient_privilege';
+      CREATE SCHEMA IF NOT EXISTS roll_guard;
+      EXECUTE format('ALTER SCHEMA roll_guard OWNER TO %I', current_user);
+      REVOKE ALL ON SCHEMA roll_guard FROM PUBLIC;
+      GRANT USAGE ON SCHEMA roll_guard TO PUBLIC;
+      EXECUTE format('CREATE OR REPLACE FUNCTION roll_guard.no_drop() RETURNS event_trigger LANGUAGE plpgsql SET search_path = pg_catalog AS %L', guard);
+      IF NOT EXISTS (SELECT 1 FROM pg_event_trigger WHERE evtname = 'roll_no_drop') THEN
+        CREATE EVENT TRIGGER roll_no_drop ON sql_drop EXECUTE FUNCTION roll_guard.no_drop();
       END IF;
-    END $f$;
-    BEGIN
-      CREATE EVENT TRIGGER roll_no_drop ON sql_drop EXECUTE FUNCTION roll_guard.no_drop();
-    EXCEPTION WHEN duplicate_object THEN
-      NULL;
+    EXCEPTION WHEN duplicate_object OR duplicate_schema OR duplicate_function OR unique_violation OR internal_error THEN
+      -- A query beside this one was making it ("tuple concurrently updated" is an internal
+      -- error): it committed before this failed, so it's there now, or this is another failure.
+      IF NOT EXISTS (SELECT 1 FROM pg_event_trigger t JOIN pg_proc p ON p.oid = t.evtfoid WHERE t.evtname = 'roll_no_drop' AND p.prosrc = guard) THEN
+        RAISE;
+      END IF;
     END;
   END IF;
 "#,
@@ -134,8 +166,18 @@ WHERE NOT (o.rolsuper OR o.rolcreaterole OR o.rolcreatedb OR o.rolreplication OR
   AND NOT EXISTS (SELECT 1 FROM pg_roles s WHERE (s.rolsuper OR s.rolname IN ('pg_execute_server_program', 'pg_read_server_files', 'pg_write_server_files'))
                   AND s.oid <> o.oid AND pg_has_role(o.oid, s.oid, 'MEMBER'))"#;
 
-/// `ROLE_SQL` for `role` with `password`.
-pub fn role_sql(role: &str, password: &str) -> String {
+/// Startup options of every session roll opens for its own SQL as the project's superuser: only
+/// the catalog's names resolve. The database's owner is a role handed to customer code (a
+/// branch's app role, a writer through `roll_owner`), and an owner can `ALTER DATABASE … SET
+/// search_path` to a schema of its own, where a function named as one roll calls would run as
+/// the superuser. A setting sent at connect outranks the database's and the role's, and is what
+/// `RESET` goes back to. The operator's own SQL keeps the database's path ([`crate::SqlAs::Owner`]).
+pub const CATALOG_ONLY: &str = "-c search_path=pg_catalog,pg_temp";
+
+/// `ROLE_SQL` for `role` with `password`, taking what `others` (the roles of the project's
+/// other branches) own here too.
+pub fn role_sql(role: &str, password: &str, others: &[String]) -> String {
     let quote = |v: &str| format!("'{}'", v.replace('\'', "''"));
-    ROLE_SQL.replace("{role}", &quote(role)).replace("{password}", &quote(password))
+    let others = format!("ARRAY[{}]::text[]", others.iter().map(|o| quote(o)).collect::<Vec<_>>().join(", "));
+    ROLE_SQL.replace("{role}", &quote(role)).replace("{password}", &quote(password)).replace("{others}", &others)
 }

@@ -82,12 +82,12 @@ impl Engine {
         let at = self.store.now_ms()?;
         let asked = crate::Rehearsal { head: r.build().to_string(), by: by.to_string(), at, ok: None, ms: None, error: None };
         self.store.set_runtime_fact(id, "rehearsal", Some(&asked))?;
-        self.store.update(id, |row| {
+        let r = self.store.update(id, |row| {
             row.next_at = 0;
             row.attempts = 0;
         })?;
         self.store.log(id, &format!("{by} asked to rehearse the release on today's data"))?;
-        self.kick();
+        self.kick_project(&r.project_id);
         self.store.view(self.store.row(id)?)
     }
 
@@ -109,7 +109,7 @@ impl Engine {
             }
         })?;
         self.store.log(id, &format!("{by} asked to put the data back to restore point {point}"))?;
-        self.kick();
+        self.kick_project(&r.project_id);
         self.store.view(r)
     }
 

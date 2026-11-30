@@ -318,7 +318,7 @@ function Form({
                       />
                       <p className="mt-1 text-[11px] text-subtle">
                         {r.kind === "postgres"
-                          ? "Rewritten in each preview's branch before anything serves it, one column per line: schema.table.column = null, redact, hash, email or fixed:<value>. With any rule here, a column that looks like people's data and has none is masked too: keep leaves one as it is. The parent is untouched."
+                          ? "Rewritten in each preview's branch before anything serves it, one column per line: schema.table.column = null, redact, hash, email or fixed:<value>, or one that reads like the data: name, first_name, last_name, phone, address, street, city, postcode, or format (same length, separators and kinds of character). The same value gets the same output in every preview of the project. Inside a json or jsonb column: schema.table.column.profile.email = a rule (contacts.phone masks every contact's). With any rule here, a column that looks like people's data and has none is masked too: keep leaves one as it is. The parent is untouched."
                           : r.kind === "search"
                             ? "Rewritten in each preview's branch before anything serves it, one field per line: index.field (nested: index.a.b) = redact, remove or email. The parent is untouched."
                             : "Masked in previews, one column per line: keyspace.table.column = mask function. The parent is untouched."}
@@ -868,7 +868,7 @@ function Hooks({ projectId }: { projectId: string }) {
         <ul className="mb-2 divide-y divide-line rounded-md border border-line-2">
           {hooks.map((h) => (
             <li key={h.id} className="flex items-center gap-2 px-2.5 py-1.5 text-[12px]">
-              <span className="min-w-0 truncate font-medium">{h.name}</span>
+              <span title={h.name} className="min-w-0 truncate font-medium">{h.name}</span>
               <span className="min-w-0 truncate font-mono text-[11px] text-muted">{h.branches.join(", ")}</span>
               <span className="ml-auto shrink-0 text-[11px] text-subtle">
                 {h.made_by ? `by ${h.made_by} · ` : ""}
@@ -895,7 +895,7 @@ function Hooks({ projectId }: { projectId: string }) {
       ) : null}
       {made && (
         <span className="mb-2 flex items-center gap-2">
-          <code className={`${field} flex h-8 min-w-0 flex-1 items-center truncate font-mono text-[12px]`}>{made.url}</code>
+          <code title={made.url} className={`${field} flex h-8 min-w-0 flex-1 items-center truncate font-mono text-[12px]`}>{made.url}</code>
           <button type="button" className={btn} onClick={() => navigator.clipboard?.writeText(made.url).then(() => setCopied(true), () => setCopied(false))}>
             {copied ? "Copied" : "Copy"}
           </button>

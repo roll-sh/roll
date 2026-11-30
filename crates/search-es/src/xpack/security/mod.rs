@@ -566,8 +566,9 @@ impl Effective {
     /// Whether `index` is restricted ([`privileges::is_restricted`]: a role must allow restricted
     /// indices to reach it): on Elasticsearch `.tasks` too, the task results of every principal,
     /// a hidden system index there ([`crate::api::tasks::hide_results_index`]). OpenSearch keeps
-    /// it as an ordinary index, which its roles name (`kibana_server`, `kibana_user`): the plugin
-    /// has no restricted indices.
+    /// it as an ordinary index, which its roles name (`kibana_server`, `kibana_user`); its
+    /// restricted indices are the ones its security plugin keeps as system indices (alerting's
+    /// and notifications', [`privileges::is_restricted`]).
     pub fn restricted(&self, index: &str) -> bool {
         privileges::is_restricted(index)
             || (self.dialect == crate::cluster::Dialect::Elasticsearch && index == crate::api::tasks::RESULTS_INDEX)
@@ -1773,7 +1774,8 @@ impl AliasAuth {
         if let Some(r) = &self.dls
             && indices.iter().any(|i| r.restricts("indices:data/read/search", i))
         {
-            return Err(EsError::security(403, "Alias requests are not allowed for users who have field or document level security enabled on one of the indices"));
+            // `IndicesAliasesRequestInterceptor`: a bad request (400), not a denial.
+            return Err(EsError::security(400, "Alias requests are not allowed for users who have field or document level security enabled on one of the indices"));
         }
         if indices.iter().any(|i| aliases.iter().any(|a| !eff.no_wider(a, i, st.metadata.data_streams.contains_key(i)))) {
             return Err(EsError::security(403, "Adding an alias is not allowed when the alias has more permissions than any of the indices"));

@@ -287,7 +287,7 @@ function RowDetail({
           return (
             <div key={c.name} className="grid grid-cols-[minmax(0,12rem)_minmax(0,1fr)_auto] items-start gap-3 px-5 py-2">
               <dt className="min-w-0">
-                <p className="truncate font-mono text-[12px]">{c.name}</p>
+                <p title={c.name} className="truncate font-mono text-[12px]">{c.name}</p>
                 <p className="truncate font-mono text-[10px] text-subtle">
                   {c.type}
                   {key && ` · ${key}`}

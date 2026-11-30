@@ -1871,7 +1871,7 @@ pub async fn restore(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let include_aliases = body.get("include_aliases").map(|v| crate::units::parse_bool(&v.to_es_string())).transpose()?.unwrap_or(true);
     let rename_pattern = body.get("rename_pattern").map(Value::to_es_string);
     let rename_replacement = body.get("rename_replacement").map(Value::to_es_string);
-    let index_settings = match body.get("index_settings") {
+    let mut index_settings = match body.get("index_settings") {
         Some(v @ Value::Obj(_)) => {
             let mut s = Settings::from_json(v)?;
             s.normalize_prefix("index.");
@@ -1879,6 +1879,12 @@ pub async fn restore(ctx: &Ctx<'_>) -> EsResult<Reply> {
         }
         _ => Settings::default(),
     };
+    // A null pattern removes nothing on restore, as in Elasticsearch (it keeps the key as an
+    // archived setting): never the unmodifiable settings below, nor any other.
+    let null_globs: Vec<String> = index_settings.keys().filter(|k| k.contains('*') && index_settings.get_value(k).is_some_and(|v| *v == crate::meta::settings::SettingValue::Null)).cloned().collect();
+    for k in &null_globs {
+        index_settings.remove(k);
+    }
     let ignore_settings: Vec<String> = body
         .get("ignore_index_settings")
         .map(str_list)
@@ -1886,13 +1892,16 @@ pub async fn restore(ctx: &Ctx<'_>) -> EsResult<Reply> {
         .into_iter()
         .map(|k| if k.starts_with("index.") { k } else { format!("index.{k}") })
         .collect();
-    for k in index_settings.keys().chain(ignore_settings.iter()) {
-        if matches!(k.as_str(), "index.number_of_shards" | "index.uuid" | "index.creation_date" | "index.version.created") {
-            return Err(EsError::new(500, "snapshot_restore_exception", format!("[{repo}:{snap}] cannot modify setting [{k}] on restore")));
-        }
+    // `RestoreService`'s unmodifiable settings, and its unremovable ones (those and the replicas).
+    const UNMODIFIABLE: [&str; 5] = ["index.number_of_shards", "index.version.created", "index.uuid", "index.creation_date", "index.history.uuid"];
+    if let Some(k) = index_settings.keys().find(|k| UNMODIFIABLE.contains(&k.as_str())) {
+        return Err(EsError::new(500, "snapshot_restore_exception", format!("[{repo}:{snap}] cannot modify setting [{k}] on restore")));
     }
-    // As at creation: no request sets one of roll's private settings, or takes one away.
-    // Elasticsearch's own (a mount's `index.store.snapshot.*`) come through here as before.
+    if let Some(k) = ignore_settings.iter().find(|k| UNMODIFIABLE.contains(&k.as_str()) || *k == "index.number_of_replicas") {
+        return Err(EsError::new(500, "snapshot_restore_exception", format!("[{repo}:{snap}] cannot remove setting [{k}] on restore")));
+    }
+    // Elasticsearch takes its own private settings here (only creation refuses them); roll's own
+    // (`index.roll.*`) no request sets or takes away.
     let mut named = Settings::default();
     for k in index_settings.keys().chain(ignore_settings.iter()).filter(|k| k.starts_with("index.roll.")) {
         named.set(k.clone(), "");
@@ -1986,6 +1995,15 @@ pub async fn restore(ctx: &Ctx<'_>) -> EsResult<Reply> {
             };
             crate::meta::names::validate_index_name(&target)?;
             let mut idx = IndexMeta::from_json_in(&target, stored, st.dialect)?;
+            // A bucket's snapshot is whatever its keys' holders wrote: roll's own private settings
+            // (a Workbench store's marker, a suggestions index's source) come back only from the
+            // cluster's own repository or a node's file system, never from a bucket.
+            if !(r.roll_managed() || r.ty == "fs") {
+                let roll: Vec<String> = idx.settings.keys().filter(|k| k.starts_with("index.roll.") && crate::meta::index_settings::is_private(st.dialect, k)).cloned().collect();
+                for k in roll {
+                    idx.settings.remove(&k);
+                }
+            }
             if let Some(existing) = st.metadata.indices.get(&target) {
                 if !existing.is_closed() {
                     return Err(EsError::new(500, "snapshot_restore_exception", format!(

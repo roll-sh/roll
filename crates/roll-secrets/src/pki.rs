@@ -1026,7 +1026,7 @@ impl Secrets {
             (Some(d), None) => Some(u64::from(d) * 24 * 60),
             (None, m) => m,
         };
-        self.sign_read(project, id, csr, names, minutes, "csr", &caller.principal, |c, signed, now| {
+        self.sign_read(project, id, csr, names, minutes, "csr", caller.did(), |c, signed, now| {
             let summary = format!("{ca_name} signed a CSR for {} (serial {})", signed.names.join(", "), signed.serial);
             audit::record(c, self.keys()?, project, caller, "ca.sign", None, None, &[], &summary, now)
         })

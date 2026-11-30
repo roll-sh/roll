@@ -2,6 +2,7 @@ import { Plus, Radio, Trash2, X } from "lucide-react";
 import { useState } from "react";
 import { rel, tasks, type Topic, type TopicEndpoint } from "@/lib/tasks-api";
 import { btn, CopyButton, Empty, ICON, iconBtn, InlineError, input, Loading, Panel, primary, useActions, useNow, usePoll } from "./ui";
+import { confirmAction } from "@/components/confirm-dialog";
 
 /** "https://a.com/x billing" → {url, name}; one endpoint per line. */
 function parseEndpoints(text: string): TopicEndpoint[] {
@@ -84,8 +85,8 @@ function TopicRow({ topic: t, act }: { topic: Topic; act: (key: string, fn: () =
         <button
           title="Delete topic"
           disabled={busy !== null}
-          onClick={() => {
-            if (confirm(`Delete topic ${t.name}? Messages already fanned out keep going.`)) act(`del-${t.name}`, () => tasks.deleteTopic(t.name));
+          onClick={async () => {
+            if ((await confirmAction(`Delete topic ${t.name}? Messages already fanned out keep going.`))) act(`del-${t.name}`, () => tasks.deleteTopic(t.name));
           }}
           className={`${iconBtn} hover:text-danger`}
         >
@@ -95,7 +96,7 @@ function TopicRow({ topic: t, act }: { topic: Topic; act: (key: string, fn: () =
       <ul className="ml-12 mr-5 border-l border-line">
         {t.endpoints.map((e) => (
           <li key={e.url} className="group flex items-center gap-2 py-1 pl-3">
-            <code className="min-w-0 flex-1 truncate font-mono text-[12px]">{e.url}</code>
+            <code title={e.url} className="min-w-0 flex-1 truncate font-mono text-[12px]">{e.url}</code>
             {e.name && <span className="text-[11px] text-subtle">{e.name}</span>}
             <span className="opacity-0 transition group-hover:opacity-100">
               <CopyButton text={e.url} />

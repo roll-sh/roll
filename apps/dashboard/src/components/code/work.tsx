@@ -111,7 +111,7 @@ export function WorkTab({ repo, tick, busy, run }: { repo: Repo; tick: number; b
             <ul className={`${panel} rise mt-2`}>
               {closed.map((i) => (
                 <li key={i.id} className="flex items-center gap-3 border-b border-line px-4 py-2 text-[13px] text-muted last:border-0">
-                  <span className="min-w-0 flex-1 truncate">{i.title}</span>
+                  <span title={i.title} className="min-w-0 flex-1 truncate">{i.title}</span>
                   <SourceBadge source={i.source} url={i.github_url} />
                   <span className="text-[11px] text-subtle">{ago(i.updated_at)}</span>
                 </li>

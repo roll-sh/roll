@@ -1,6 +1,6 @@
 import { DotField, HorizonMark } from "@roll/brand";
 import { Check, Copy, Eye, EyeOff } from "lucide-react";
-import { useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { ROLL_API } from "@/lib/roll-api";
 import { ago as since } from "@/lib/time";
 import { SkeletonLines, SkeletonList, SkeletonPage } from "./loading";
@@ -107,6 +107,44 @@ export function CopyButton({
 }
 
 /**
+ * A menu's or popover's dismissal: a press outside `root`, or Escape, closes it. Escape also gives
+ * the keyboard back to `trigger` when it was inside: a closed panel is unmounted or inert, and focus
+ * would fall to the page.
+ */
+export function useDismiss(open: boolean, close: () => void, root: RefObject<HTMLElement | null>, trigger?: RefObject<HTMLElement | null>) {
+  useEffect(() => {
+    if (!open) return;
+    const away = (e: PointerEvent) => root.current && !root.current.contains(e.target as Node) && close();
+    const esc = (e: globalThis.KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      const inside = !!root.current?.contains(document.activeElement);
+      close();
+      if (inside) trigger?.current?.focus();
+    };
+    document.addEventListener("pointerdown", away);
+    document.addEventListener("keydown", esc);
+    return () => {
+      document.removeEventListener("pointerdown", away);
+      document.removeEventListener("keydown", esc);
+    };
+  }, [open, close, root, trigger]);
+}
+
+/**
+ * Arrow keys walk the controls inside the element the handler is on (a menu with its trigger, a
+ * command menu's search and options): down to the next, up to the previous, holding at the ends.
+ * Anything in a closed (inert) panel is skipped.
+ */
+export function walkArrows(e: KeyboardEvent<HTMLElement>) {
+  if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+  const stops = [...e.currentTarget.querySelectorAll<HTMLElement>("input, button:not(:disabled), a[href]")].filter((el) => !el.closest("[inert]"));
+  const at = stops.indexOf(document.activeElement as HTMLElement);
+  if (at < 0) return;
+  e.preventDefault();
+  stops[Math.min(stops.length - 1, Math.max(0, at + (e.key === "ArrowDown" ? 1 : -1)))]?.focus();
+}
+
+/**
  * A row or cell that opens, selects or expands on a click, by keyboard too: it takes Tab, and Enter
  * or Space on it (not on a button inside it) does what the click does. Spread it on the element in
  * place of `onClick`; `[data-press]` draws its focus ring inside it, so a scrolled table can't clip
@@ -196,10 +234,12 @@ export function Stats({
       }`}
     >
       {items.map((s) => (
-        <div key={s.label} className="min-w-0 bg-panel p-5">
+        <div key={s.label} className="min-w-0 bg-panel p-4 sm:p-5">
           <p className="text-[12px] text-subtle">{s.label}</p>
-          <p className="mt-2 truncate font-mono text-xl font-semibold tracking-[-0.03em] tabular-nums">{s.value}</p>
-          <div className={`mt-1 truncate text-[12px] ${s.tone === "ok" ? "text-ok" : "text-muted"}`}>{s.hint ?? " "}</div>
+          {/* On a phone two figures share a row: a word value ("scaled to zero") and the sub-line wrap
+              rather than cut off. */}
+          <p className="mt-2 font-mono text-lg leading-tight font-semibold tracking-[-0.03em] tabular-nums break-words sm:truncate sm:text-xl">{s.value}</p>
+          <div className={`mt-1 text-[12px] leading-snug sm:truncate ${s.tone === "ok" ? "text-ok" : "text-muted"}`}>{s.hint ?? " "}</div>
         </div>
       ))}
     </div>

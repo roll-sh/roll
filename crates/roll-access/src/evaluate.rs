@@ -58,8 +58,8 @@ pub struct McpCall {
 
 /// On a request the gate let through to a route decided by `catalog::Act::Pinned` (a call of an
 /// upstream MCP server's tool): the action it was decided as, and the pin's hash then. The
-/// handler runs the call only while the pin it reads is still that one, so a review between the
-/// decision and the call never runs a tool at an action nobody decided.
+/// handler runs the call only while the pin it reads is still that one, so a review or a curated
+/// action between the decision and the call never runs a tool at an action nobody decided.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecidedPin {
     pub action: Action,
@@ -749,7 +749,8 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         ctx.audit(Some(row), None, None, "deny", None, StatusCode::BAD_REQUEST);
         return deny(StatusCode::BAD_REQUEST, "bad_request", why, json!({}));
     }
-    // A call of an upstream's tool is the action the tool was pinned with. One that isn't pinned
+    // A call of an upstream's tool is the action the tool was pinned with, or the stricter one
+    // the operator holds it at (`Pinned::action`). One that isn't pinned
     // has none: it's decided as a read, so only a grant that reaches the upstream learns it isn't
     // there (404), and nobody is asked about a tool that can't run. One the operator hid is
     // decided as it was pinned, so only a grant that reaches that tool learns it's hidden (404).
@@ -765,7 +766,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         pin = match blocking(move || a.pinned_tool(&upstream, &t)).await {
             Ok(p) => p.map(|p| {
                 hidden = p.curation.hidden;
-                DecidedPin { action: p.action, hash: p.hash }
+                DecidedPin { action: p.action(), hash: p.hash }
             }),
             Err(e) => return e.into_response(),
         };
@@ -1251,7 +1252,9 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         resp
     };
     let mut resp = resp;
-    if let Some((rate, remaining, reset)) = limit {
+    // A route that refused with a limit of its own (the MCP gateway's, on an upstream) says which
+    // limit that was: the grant's allowance isn't written over it.
+    if let Some((rate, remaining, reset)) = limit.filter(|_| !resp.headers().contains_key("ratelimit-limit")) {
         limit_headers(resp.headers_mut(), rate, remaining, reset);
     }
     // When the token stops working, on every answer (GitHub's `GitHub-Authentication-Token-

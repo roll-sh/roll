@@ -1,6 +1,6 @@
 import { Bot, Eye, Plus, Settings } from "lucide-react";
 import { useLocation, useNavigate } from "@tanstack/react-router";
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { ResourceKind, WorkspaceProject } from "@/lib/workspace-api";
 import { freeSpot, missing, resourceKey, service as serviceView, suggestName, type ResourceView } from "@/lib/workspace-resources";
 import { useWorkspace, workspace, type WorkspaceState } from "@/lib/workspace-store";
@@ -48,6 +48,8 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
   const navigate = useNavigate();
   const [selected, setSelected] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
+  // Escape in the Add menu gives the keyboard back to the button that opened it.
+  const addButton = useRef<HTMLButtonElement>(null);
   const [error, setError] = useState<string | null>(null);
   // `?settings=services` (a service's Settings links here) opens the project's settings there.
   const asked = useLocation({ select: (l) => (l.search as { settings?: string }).settings });
@@ -132,8 +134,8 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
       crumb={
         <button onClick={() => setSettings(true)} className="flex min-w-0 items-center gap-2 rounded-md py-0.5 pr-1.5 pl-0.5 transition-colors hover:bg-white/[0.05]" title="Project settings">
           <ProjectIcon project={project} className="size-5" />
-          <span className="truncate">{project.name}</span>
-          {project.description && <span className="truncate font-normal text-subtle max-lg:hidden">{project.description}</span>}
+          <span title={project.name} className="truncate">{project.name}</span>
+          {project.description && <span title={project.description} className="truncate font-normal text-subtle max-lg:hidden">{project.description}</span>}
         </button>
       }
       actions={
@@ -175,7 +177,7 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
             {working > 0 && <span className="pulse-dot size-1.5 rounded-full bg-accent" aria-label={`${working} working`} />}
           </button>
           {canvas && (
-            <button className={btn} onClick={() => setAdding((a) => !a)} aria-expanded={adding}>
+            <button ref={addButton} className={btn} onClick={() => setAdding((a) => !a)} aria-expanded={adding}>
               <Plus className="size-3.5" />
               Add
             </button>
@@ -233,7 +235,10 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
           />
         )}
         <ProjectAgents open={agentsOpen} repos={repos} onClose={() => setAgentsOpen(false)} />
-        <AddMenu open={canvas && adding} ws={ws} project={project} onClose={() => setAdding(false)} onNew={stage} onAttach={attach} />
+        <AddMenu open={canvas && adding} ws={ws} project={project} onClose={() => {
+            setAdding(false);
+            addButton.current?.focus();
+          }} onNew={stage} onAttach={attach} />
         {error && (
           <button
             onClick={() => setError(null)}

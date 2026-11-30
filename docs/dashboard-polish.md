@@ -272,6 +272,9 @@ to content on the 1.6 Mbit/s, 150 ms link (4111–4143 ms), with the same 392 Ki
 - **The secrets page's views are one select** below `md`: Overview, each environment (with its
   count), then the project's views (Health with what's to fix). The bar ran off the right edge
   with no sign of the rest.
+- **The figures (`Stats`) wrap instead of clipping** below `sm`: two share a row at 390 px, and a
+  word value ("scaled to zero") or its sub-line ("wakes on the first connection") was cut off with
+  no tooltip. The value is 18 px there (20 px from `sm`) and both lines wrap.
 
 ## Keys (`components/go-keys.tsx`)
 
@@ -290,6 +293,14 @@ asked. Typing lists the pages of the products this rolld runs, every project and
 every resource (with its project), each matched by the start of any word ("shop sec", "cache"), from
 the workspace store the sidebar already holds, so nothing is fetched. ↑ ↓ pick, Enter opens, and the
 last row still asks roll. The input is a combobox over a listbox, so a screen reader follows the pick.
+
+**Enter submits** (2026-11-30). In New token and New service, Enter in a field did nothing: their
+inputs had no form. New token's fields are a form now (its rules builder stays outside, so its
+buttons don't submit); New service, whose sheet is full of pickers, deploys on Enter in a field once
+it's ready, unless the field handles Enter itself. `apps/dashboard/scripts/enter-does-nothing.mjs`
+lists the 143 inputs left with no form around them in their file (some sit in a parent's form, and
+New service's are handled on the sheet); the secrets link dialog (12), search migrate (12), access
+overview (8) and query rules (8) are the next to look at.
 
 ## The project page
 
@@ -388,10 +399,10 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The rest of the 2026-11-30 review, interaction and consistency.** Menus and popovers
-   (position at the window's edge, arrow keys, Escape), tables (numbers in mono and right-aligned,
-   truncation with the full value in a tooltip), dates (relative against absolute, one format per
-   kind), and empty states' wording and first action, compared side by side across products.
+1. **At phone width, the stat figures' sub-lines clip** ("scaled to zero", "wakes on the first
+   connection", a database's id): the figures grid keeps two columns at 390 px. Then empty states'
+   wording and first action, compared side by side across products. Tables passed: numbers are
+   mono through their table's class everywhere; an app's metrics were the one left-aligned table.
 
 Looked at and fixed in the 2026-11-30 review (the pages the earlier sweeps skipped: Deploy,
 Invites, Testers, agents' Connect and Shares, a token's page, queues' tabs, code's owner and repo
@@ -409,6 +420,35 @@ pages, storage's sign-in, streams; dark and light):
   lists every element with an `onClick` and no role, tabIndex or key handler. What it still lists
   is on purpose: the canvas's cards, the drawer's backdrop, the marketing pieces, wrappers that
   stop a click reaching the row, and tasks' error line, which a click dismisses.
+
+- How long ago: seven functions said it seven ways ("12s ago" and "0s ago", "just now", "400d ago",
+  "1y ago", a date after 60 days). `lib/time.ts`'s `ago` is the one way now ("just now", then m, h,
+  d, mo, y), and the others call it (#1466). The agents surface keeps T3's "5 min ago".
+
+- The project's Add menu, a command menu (type to filter, Enter takes the first match), took no
+  arrows, and Escape dropped focus on the page. Arrows now walk the search and the options (down
+  into the list, up back to the search), and Escape gives focus back to Add.
+- The account menu and roll code's ref picker took no arrows either, and Escape inside them, or
+  inside secrets' Notify me, dropped focus on the page. Up or Down on their button opens them, the
+  arrows walk their items, and Escape gives focus back to the button. The pieces are shared in
+  components/ui.tsx: `useDismiss` (a press outside or Escape closes; Escape from inside hands focus
+  back) and `walkArrows`. Previews' Branch button opens a form, not a menu: Tab is right there.
+
+- Twenty-six "Are you sure?" questions (deleting a queue, a topic, a branch, a vhost; purging,
+  revoking, force-closing) were the browser's own `confirm()` box: grey, unstyled, the site's
+  address as its title, and in Chrome a "prevent this page from creating more dialogs" box. They're
+  roll's dialog now (`confirmAction` in components/confirm-dialog.tsx, drawn by `ConfirmHost` in
+  the frame): the question as the title, the rest as the lead, the button named by its verb and red
+  when it removes something, and focus on Cancel then, so Enter can't delete. Nothing in the
+  dashboard calls `confirm()` any more.
+- An app's per-minute metrics table had its figures left-aligned under left-aligned headings; they
+  line up by place on the right now, as the service's other tables do.
+
+- Names, keys, URLs and ids cut off with an ellipsis had no way to read them whole: 155 places
+  (`truncate` around a string with no `title`) show the full value on hover now. Measured on the
+  main pages: what's clipped with no tooltip is down to 3 at 1440 px (connection strings, which
+  copy whole) and 14 at 390 px (most of them the stat figures' sub-lines; Next).
+  `~/.cache/roll-polish/review-1130/truncscan.mjs` finds them; `overflow.mjs` measures the page.
 
 Looked at and left: agents' Connect and Shares put an icon before the heading; that's the agents
 surface's own system (docs/code/agents-design.md). Testers, seen by someone who isn't an admin,

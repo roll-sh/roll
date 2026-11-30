@@ -200,7 +200,7 @@ export function Deployments({
                           {worst(d.vulnerabilities)}
                         </span>
                       )}
-                      <span className="truncate">{d.id}</span>
+                      <span title={d.id} className="truncate">{d.id}</span>
                     </p>
                     {d.error && <p className="mt-1 line-clamp-2 text-[12px] text-danger">{d.error}</p>}
                     {d.fix && <p className="mt-1 text-[12px] text-muted">How to fix it: {d.fix}</p>}

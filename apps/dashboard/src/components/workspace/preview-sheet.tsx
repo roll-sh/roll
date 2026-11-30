@@ -185,7 +185,7 @@ export function PreviewSheet({
             )}
             {resolve && p.change && (
               <div className="mb-3">
-                <NoteThread previewId={p.id} change={p.change} review={resolve} where={p} onDone={onFeedbackPosted} />
+                <NoteThread key={resolve} previewId={p.id} change={p.change} review={resolve} where={p} onDone={onFeedbackPosted} />
               </div>
             )}
             {reviewPage !== undefined && <PageFromReview p={p} page={reviewPage} busy={busy} gone={gone} run={run} />}
@@ -322,7 +322,7 @@ export function PreviewSheet({
                     <li key={`${c.service}/${c.name}`} className="text-[12px]">
                       <div className="flex items-center gap-2">
                         <span className={`size-1.5 shrink-0 rounded-full ${c.state === "passed" ? "bg-ok" : c.state === "failed" ? "bg-danger" : "bg-accent motion-safe:animate-pulse"}`} />
-                        <span className="min-w-0 truncate">{c.name}</span>
+                        <span title={c.name} className="min-w-0 truncate">{c.name}</span>
                         <span className="shrink-0 text-subtle">{c.service}</span>
                         <span className={`ml-auto shrink-0 font-mono text-[11px] ${c.state === "failed" ? "text-danger" : "text-subtle"}`}>{c.state === "pending" ? "running" : c.state}</span>
                       </div>
@@ -978,7 +978,7 @@ function Webhooks({ id }: { id: string }) {
         <ul className="space-y-1">
           {open.map((x) => (
             <li key={x.id} className="flex items-center gap-2 text-[11.5px]">
-              <span className="min-w-0 truncate font-mono text-subtle">{x.path}</span>
+              <span title={x.path} className="min-w-0 truncate font-mono text-subtle">{x.path}</span>
               <span className="min-w-0 flex-1 truncate text-muted">
                 {x.label ? `${x.label} · ` : ""}
                 {x.hits} {x.hits === 1 ? "request" : "requests"}
@@ -2147,7 +2147,7 @@ function Waterfall({ spans }: { spans: TraceSpan[] }) {
       {spans.map((s) => (
         <div key={s.span} className="font-mono text-[10px]" title={(s.attrs ?? []).map(([k, v]) => `${k}=${v}`).join("\n")}>
           <div className="flex items-baseline gap-2">
-            <span className={`min-w-0 flex-1 truncate ${s.error ? "text-danger" : "text-muted"}`}>{s.name}</span>
+            <span title={s.name} className={`min-w-0 flex-1 truncate ${s.error ? "text-danger" : "text-muted"}`}>{s.name}</span>
             <span className="text-subtle">{Math.round((s.end - s.start) / 1e6)} ms</span>
           </div>
           <div className="relative h-1 rounded-full bg-line">

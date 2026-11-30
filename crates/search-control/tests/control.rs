@@ -4420,6 +4420,13 @@ async fn a_branch_acts_as_none_of_its_parents() {
         // The watch came inactive: the webhook gets one call per execution of the parent's.
         let (_, v) = e.es(&bu, &bp, Method::GET, "/_watcher/watch/ping", None).await;
         assert_eq!(v["status"]["state"]["active"], false, "{v}");
+        // The parent's watch runs every second: wait for its first call before stopping it, or a
+        // fast run deactivates it before it ever ran and there is nothing to count.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while hooks.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(std::time::Instant::now() < deadline, "the parent's watch never ran");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         let (s, v) = e.es(&u, &p, Method::PUT, "/_watcher/watch/ping/_deactivate", None).await;
         assert_eq!(s, 200, "{v}");
         // Once the last execution recorded itself: as many calls as the parent's executions (the

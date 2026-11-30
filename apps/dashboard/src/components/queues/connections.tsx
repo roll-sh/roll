@@ -5,6 +5,7 @@ import { useAction, usePoll } from "./hooks";
 import { QueuesShell } from "./shell";
 import { Badge, Busy, dangerIconBtn, Empty, EmptyLoading, ErrorNote, ICON, input, num, Panel, td, th } from "./ui";
 import { pressable } from "@/components/ui";
+import { confirmAction } from "@/components/confirm-dialog";
 
 export function Connections() {
   const conns = usePoll("connections", qapi.connections);
@@ -25,8 +26,8 @@ export function Connections() {
   );
   const channels = (chans.data ?? []).filter((c) => focus === null || c.connection === focus);
 
-  const close = (c: Connection) => {
-    if (!confirm(`Force-close ${c.name || c.peer}? The client gets CONNECTION_FORCED and its unacked messages are requeued.`)) return;
+  const close = async (c: Connection) => {
+    if (!(await confirmAction(`Force-close ${c.name || c.peer}? The client gets CONNECTION_FORCED and its unacked messages are requeued.`))) return;
     const before = conns.data;
     conns.mutate((d) => d.filter((x) => x.id !== c.id));
     if (focus === c.id) setFocus(null);
@@ -79,7 +80,7 @@ export function Connections() {
                       <p className="flex min-w-0 items-center gap-1.5">
                         {c.tls && <Lock {...ICON} className="size-3 shrink-0 text-subtle" aria-label="TLS" />}
                         <span className="truncate font-mono text-[12px]">{c.peer}</span>
-                        {c.name && c.name !== c.peer && <span className="truncate text-[12px] text-subtle">{c.name}</span>}
+                        {c.name && c.name !== c.peer && <span title={c.name} className="truncate text-[12px] text-subtle">{c.name}</span>}
                       </p>
                       {c.client && <p className="truncate text-[11px] text-subtle">{c.client}</p>}
                     </td>

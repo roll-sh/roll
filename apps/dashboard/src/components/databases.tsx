@@ -18,6 +18,7 @@ import {
 import { AppShell } from "./app-shell";
 import { ago, btn, Connecting, input, Offline, pressable, primary, useCopy } from "./ui";
 import { useMarkState } from "./mark-state";
+import { confirmAction } from "@/components/confirm-dialog";
 
 const POLL_MS = 2500;
 
@@ -213,8 +214,8 @@ export function Databases() {
               </span>
               <button
                 className="inline-flex items-center gap-1.5 hover:text-danger"
-                onClick={() => {
-                  if (confirm(`Delete ${project.name} and all of its branches? This can't be undone.`)) {
+                onClick={async () => {
+                  if ((await confirmAction(`Delete ${project.name} and all of its branches? This can't be undone.`))) {
                     run("delete-project", async () => {
                       await api.deleteProject(project.id);
                       setProjectId(null);
@@ -607,8 +608,8 @@ function BranchSettings({
         <div className="mt-auto border-t border-line px-5 py-3">
           <button
             disabled={busy !== null}
-            onClick={() => {
-              if (confirm(`Delete branch ${branch.name}?`)) run("delete-branch", () => api.deleteBranch(project.id, branch.id));
+            onClick={async () => {
+              if ((await confirmAction(`Delete branch ${branch.name}?`))) run("delete-branch", () => api.deleteBranch(project.id, branch.id));
             }}
             className="inline-flex items-center gap-1.5 text-[12px] text-subtle hover:text-danger"
           >

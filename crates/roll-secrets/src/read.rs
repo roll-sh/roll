@@ -1973,7 +1973,16 @@ impl Secrets {
             if v.is_empty() {
                 return Err(Error::NotFound(format!("no secret {key} in {slug}:{path}")));
             }
-            Ok(v)
+            // A version's fingerprint only where the caller may reveal the key, as its row in
+            // the list shows one ([`Caller::sees`]). None of a key that's sensitive now (an older
+            // version holds the same value), nor of a version written while it was.
+            let now_sensitive = owner.is_empty() && crate::write::sensitive_now(c, &env.id)?.contains(&(path.clone(), key.to_string()));
+            Ok(v.into_iter()
+                .map(|v| {
+                    let shown = caller.sees_key(project, slug, &path, key, now_sensitive || names::sensitive(&v.tags));
+                    Version { fp: v.fp.filter(|_| shown), ..v }
+                })
+                .collect())
         })
     }
 
@@ -2017,7 +2026,7 @@ impl Secrets {
     /// own person's. A caller with no person has no personal history (400).
     fn owner_of(&self, kind: Option<SecretType>, caller: &Caller) -> Result<String> {
         match kind {
-            Some(SecretType::Personal) => caller.owner().map(str::to_string).ok_or_else(|| Error::BadRequest(format!("{} owns no personal values: a personal value belongs to a signed-in person", caller.did()))),
+            Some(SecretType::Personal) => caller.need_owner().map(str::to_string),
             _ => Ok(String::new()),
         }
     }

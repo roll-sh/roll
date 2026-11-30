@@ -350,6 +350,7 @@ impl Loaded {
         !self.cluster.tasks.is_empty()
             || self.cluster.jobs.busy()
             || self.cluster.xpack.connector_syncs.busy()
+            || self.cluster.xpack.alerting_runs.busy()
             // A following cluster stays loaded (a sleeping follower would lag without bound),
             // and so does one whose follower hasn't finished stopping.
             || self.data.as_ref().is_some_and(|d| d.follow_busy(&self.cluster))
@@ -2134,7 +2135,7 @@ impl Node {
             // A running task (a reindex from remote, a by-query run in the background) would be
             // lost with the cluster: it stays. So does a running connector sync: unloaded, it's
             // suspended, and its job is due at once, which would load the cluster straight back.
-            if l.in_flight() > 0 || !l.cluster.tasks.is_empty() || l.cluster.xpack.connector_syncs.busy() || !self.may_drop(&l, "memory budget") {
+            if l.in_flight() > 0 || !l.cluster.tasks.is_empty() || l.cluster.xpack.connector_syncs.busy() || l.cluster.xpack.alerting_runs.busy() || !self.may_drop(&l, "memory budget") {
                 continue;
             }
             if self.unload_with(&l.name, true, Some(&l)).await {
