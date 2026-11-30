@@ -5,6 +5,7 @@ import { JsonEditor, parseObject } from "./args-editor";
 import { useAction, usePoll } from "./hooks";
 import { QueuesShell } from "./shell";
 import { Badge, btn, dangerIconBtn, Empty, ErrorNote, Field, ICON, iconBtn, input, JsonInline, Panel, Pending, primary, td, th, VhostSelect } from "./ui";
+import { confirmAction } from "@/components/confirm-dialog";
 
 const APPLY_TO = ["all", "queues", "classic_queues", "quorum_queues", "streams", "exchanges"];
 
@@ -63,8 +64,8 @@ export function Policies() {
       editing: true,
     });
 
-  const remove = (p: Policy) => {
-    if (!confirm(`Delete policy ${p.name} on vhost ${p.vhost}?`)) return;
+  const remove = async (p: Policy) => {
+    if (!(await confirmAction(`Delete policy ${p.name} on vhost ${p.vhost}?`))) return;
     const before = poll.data;
     poll.mutate((d) => d.filter((x) => !(x.vhost === p.vhost && x.name === p.name)));
     run(`del-${p.vhost}-${p.name}`, async () => {

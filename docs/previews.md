@@ -452,11 +452,39 @@ state. A pass of the reconciler:
    carries `teardown` (its exit code and output's tail) and the pull request's comment reads
    "deleted. Its teardown failed:" with that output in a fence it can't close.
 
-The reconciler runs every 15 s, and right away when roll code emits a `change` or `landed`
-event (the broadcast is only a nudge, so a dropped event costs at most one interval). In a
-cluster, discovering previews is one node's job (`singleton("previews")`). Each preview has a
-lease of its own (`preview:<id>`), placed by rendezvous so previews spread over the nodes, and
-the lease's holder converges it, runs its services and serves its hosts. The other nodes
+The reconciler passes every 15 s, and right away when something is asked of it or roll code
+says something changed. What a pass costs follows what changed, not how many projects and
+previews there are:
+
+- **A pass converges only the previews that are due**, read by `next_at`'s index
+  (`Store::due_rows`): with nothing due it reads no preview.
+- **A pass discovers only the projects something named** (`Engine::want`):
+  - a roll code event's repo's projects: a `change` or `push` event, or a landing, names its
+    repo (`Source::repos_changed`), and the projects with that repo on their canvas are looked up
+    (`Workspace::projects_of`). A `work` event names only its work item, for the notes;
+  - the project of a request (a preview made, refreshed, reset or deleted, its rules saved, a
+    deploy hook, a Git URL service's push);
+  - the project of a preview that was just converged (a slot it freed, its head's browser
+    checks, a notice that's due).
+- **Every project is discovered on the sweep**, every 60 s (`Config::discover_every`), and at
+  once when roll code's feed lagged. Only the sweep finds what nothing says: a TTL running out,
+  a repo put on or taken off a canvas, a settled preview's usage. The broadcast is only a nudge,
+  so a dropped event costs one sweep at most. A sweep that's wanted stays wanted until it has
+  read the projects: a read that fails leaves it for the next pass.
+- **The housekeeping that reads every preview** (dynamic credentials' leases, log drains,
+  refused egress) runs on the timer pass only, however many passes events wake in between. A
+  burst of events is one pass.
+
+In a cluster, discovering previews is one node's job (`singleton("previews")`). roll code's
+events are heard on their repo's owner, and a preview is converged on its lease's holder: either
+may be another node. That node writes the projects it wants discovered to `discover_wanted`, as
+its pass starts and again once its converges end, and the discovering node takes them on its
+next pass (one read when there are none; `*` in a project's place asks for the sweep, when that
+node's feed lagged). A node that discovering passes to sweeps on its first pass, since what the
+node before it still held in memory is gone. Each
+preview has a lease of its own (`preview:<id>`), placed by rendezvous so previews spread over
+the nodes, and the lease's holder converges it, runs its services and serves its hosts: every
+node reads the previews that are due, and converges only the ones it holds. The other nodes
 forward its hosts, and its `sleep`, `wake` and `logs`, to that holder, and a node that loses a
 preview's lease stops its containers. Only the reconciler writes a preview's resources and
 services. The API writes only the desired state (and asks the reconciler to run).
@@ -1349,7 +1377,9 @@ thirty-fourth review found them in the clear.
       from pg-control (`POST /v1/projects/{id}/branches {app_role: true}`, or
       `…/branches/{branch}/app-role` for one that has none; named as the branch, its own
       password; the branch then answers with an `app_connection_uri`): it owns the app's
-      database, schemas and objects, so migrations and seeds work, but it isn't a superuser and
+      database, schemas and objects (what the superuser owns there, and what the main branch's
+      own role, roll apps' `DATABASE_URL`, owns in the branch's copy), so migrations and seeds
+      work, but it isn't a superuser and
       holds none of the roles that read files or other sessions' statistics. So it can't read the
       branch's WAL (where the pages from before the rewrite are), files, or another database, and
       the parent's endpoint doesn't know it (the role is made on the branch, after the branch
@@ -2641,14 +2671,26 @@ land on the change.
 database's `previews` schema shared by every node. Every read-then-write is one `Db::write`
 closure.
 
+The SQL is written once, in SQLite's dialect, and `code_sql` translates only placeholders and
+`INSERT OR IGNORE` for Postgres, so a statement must be one both run: `IS [NOT] DISTINCT FROM ?`
+(never `IS ?`), no operator between two parameters (compute it first), a `CAST(? AS TEXT)` on a
+parameter that is only compared with `NULL`, and never a negative `LIMIT`. The crate's tests run
+on Postgres too with `ROLL_CODE_TEST_DATABASE` (`pnpm test:code --docker`): run it after
+touching the store's SQL.
+
 A converge holds its preview with a lease in `next_at` (5 minutes; a crash is retried when it
 ends). A request meanwhile (a variable removed, a push, a keep, a rules change) sets `next_at` to
 0, which bumps `generation`, and the converge settles only if `generation` didn't move, so the
 request is converged next, never lost. A deploy a backend accepted but hasn't finished counts as
 sent: what it carried is recorded, so a change back to how it was before is sent again.
 
+`previews` has an index on `next_at` (`previews_next_at`): a pass reads the previews that are due
+by it, and a settled one's `next_at` is the largest there is. `discover_wanted` holds the projects
+a node that doesn't discover asked the one that does to look at, until that node takes them.
+
 ```sql
 settings(project_id TEXT PRIMARY KEY, json TEXT NOT NULL, updated_at INTEGER NOT NULL)
+discover_wanted(project_id TEXT PRIMARY KEY, at INTEGER NOT NULL)   -- `*`: every project
 previews(id TEXT PRIMARY KEY, project_id TEXT NOT NULL, slug TEXT NOT NULL UNIQUE,
          repo TEXT NOT NULL, change_id TEXT UNIQUE, branch TEXT, number INTEGER, title TEXT NOT NULL,
          github_pr INTEGER, head TEXT NOT NULL, trusted INTEGER NOT NULL,

@@ -724,7 +724,7 @@ mod tests {
         let token = serde_json::from_str::<serde_json::Value>(&body).unwrap()["draft"].as_str().unwrap().to_string();
         assert!(token.starts_with("rdr_") && token.len() == 28 && !body.contains('記'), "a token for roll's window's address, never the note: {body}");
         // At rest it's sealed, bound to its preview and its row.
-        let file = || String::from_utf8_lossy(&std::fs::read(&db).unwrap()).to_string() + &std::fs::read(db.with_extension("db-wal")).map(|w| String::from_utf8_lossy(&w).to_string()).unwrap_or_default();
+        let file = || store.at_rest(&db);
         assert!(file().contains(&hex::encode(format!("preview-note-draft:{id}:{token}"))) && !file().contains("記記"), "sealed at rest");
         // The page that sent it hears only whether roll posted it.
         let state = |host: &str, cookie: Option<String>, token: &str| {
@@ -849,7 +849,7 @@ mod tests {
         let token = serde_json::from_str::<serde_json::Value>(&body).unwrap()["recording"].as_str().unwrap().to_string();
         assert!(token.starts_with("rrc_") && !body.contains("Pay now"), "a token, never the recording: {body}");
         // At rest it's sealed, bound to its preview and its row: nothing of the page in the file.
-        let file = String::from_utf8_lossy(&std::fs::read(&db).unwrap()).to_string() + &std::fs::read(db.with_extension("db-wal")).map(|w| String::from_utf8_lossy(&w).to_string()).unwrap_or_default();
+        let file = store.at_rest(&db);
         assert!(file.contains(&hex::encode(format!("preview-note-recording:{id}:{token}"))) && !file.contains("Pay now"), "sealed at rest");
         // Ada's note (`rev_1`) takes it: its author only, a token once.
         let attach = |preview: &str, who: &str, token: &str| {

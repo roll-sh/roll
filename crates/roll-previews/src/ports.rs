@@ -678,8 +678,25 @@ pub trait Source: Send + Sync {
     async fn masking(&self, _repos: &[String], _notice: &MaskingNotice) -> anyhow::Result<()> {
         Ok(())
     }
-    /// A receiver that fires when roll code changed something (a nudge to converge sooner).
+    /// A receiver that fires when roll code changed something (a nudge to pass sooner); what
+    /// changed is [`Source::repos_changed`]'s to say.
     fn nudges(&self) -> Option<tokio::sync::broadcast::Receiver<()>>;
+    /// The repos the source said changed since this was last asked (roll code's `change` and
+    /// `push` events, and its landings): only their projects are discovered until the next sweep.
+    /// A source that can't say which answers `missed`, and every project is.
+    fn repos_changed(&self) -> ReposChanged {
+        ReposChanged { repos: Vec::new(), missed: true }
+    }
+}
+
+/// The repos a [`Source`] said changed ([`Source::repos_changed`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReposChanged {
+    /// Their names (`owner/name`, as a project's canvas has them).
+    pub repos: Vec<String>,
+    /// Some may have gone unheard (the feed lagged, or a repo couldn't be read): every project is
+    /// discovered.
+    pub missed: bool,
 }
 
 /// The work items a [`Source`] said changed ([`Source::work_changed`]).

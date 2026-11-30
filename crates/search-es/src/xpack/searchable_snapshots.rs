@@ -74,10 +74,12 @@ pub async fn mount(ctx: &Ctx<'_>) -> EsResult<Reply> {
         (data.uuid.clone(), s.uuid.clone(), uuid)
     };
 
-    let mut settings = match body.get("index_settings") {
-        Some(Value::Obj(m)) => m.clone(),
-        _ => Map::new(),
-    };
+    // The client's settings, flattened and prefixed as restore reads them, so the mount's own
+    // below win over any spelling of them (as Elasticsearch's mount does).
+    let mut settings = Map::new();
+    if let Some(v @ Value::Obj(_)) = body.get("index_settings") {
+        flatten("", v, &mut settings);
+    }
     let mut set = |k: &str, v: &str| {
         settings.insert(k.to_string(), Value::from(v));
     };
@@ -119,6 +121,20 @@ pub async fn mount(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let uri = format!("/_snapshot/{}/{}/_restore?wait_for_completion={wait}", enc(&repo), enc(&snap));
     let r = internal::call(ctx.cluster, "POST", &uri, Some(&restore)).await?;
     Reply::ok(r)
+}
+
+/// `v`'s leaves under `prefix` as dotted `index.`-prefixed keys.
+fn flatten(prefix: &str, v: &Value, out: &mut Map) {
+    match v {
+        Value::Obj(m) => {
+            for (k, x) in m {
+                flatten(&if prefix.is_empty() { k.clone() } else { format!("{prefix}.{k}") }, x, out);
+            }
+        }
+        leaf => {
+            out.insert(if prefix.starts_with("index.") { prefix.to_string() } else { format!("index.{prefix}") }, leaf.clone());
+        }
+    }
 }
 
 /// The mounted indices among `expressions` (all of them when empty), with their shard counts.

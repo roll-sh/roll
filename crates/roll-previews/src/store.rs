@@ -40,6 +40,14 @@ CREATE TABLE IF NOT EXISTS previews (
     updated_at INTEGER NOT NULL
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS previews_project ON previews (project_id);
+-- A pass reads the previews that are due by this (`Store::due_rows`); a settled one's is the
+-- largest there is, past every read.
+CREATE INDEX IF NOT EXISTS previews_next_at ON previews (next_at);
+-- Projects a node that doesn't discover asked the one that does to look at (`Store::want_discovery`).
+CREATE TABLE IF NOT EXISTS discover_wanted (
+    project_id TEXT PRIMARY KEY,
+    at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS resources (
     preview_id TEXT NOT NULL,
     kind TEXT NOT NULL,
@@ -1003,6 +1011,9 @@ fn kept_aad(id: &str, kind: Kind, parent: &str, of: &str) -> String {
     format!("preview-kept:{id}:{}:{parent}:{of}", kind.as_str())
 }
 
+/// In `discover_wanted`, in a project's place: every project (a node's feed lagged).
+pub const DISCOVER_ALL: &str = "*";
+
 fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Row> {
     let desired: String = r.get(11)?;
     let state: String = r.get(12)?;
@@ -1259,13 +1270,16 @@ impl Store {
     // ── settings ──
 
     pub fn settings(&self, project: &str) -> Result<Settings> {
-        let raw: Option<String> = self.db.read(|c| c.query_row("SELECT json FROM settings WHERE project_id = ?", [project], |r| r.get(0)).optional())?;
         // Only checked settings are stored; a row that doesn't parse (an older version's) is the
         // defaults with previews off, never a guess.
-        match raw.and_then(|s| serde_json::from_str::<Settings>(&s).ok()) {
-            Some(s) => self.open_rules(project, s),
-            None => Ok(Settings::default()),
-        }
+        Ok(self.stored_settings(project)?.unwrap_or_default())
+    }
+
+    /// A project's rules as stored: `None` when it has none, or they don't parse (a newer
+    /// version's, say), which is neither on nor off.
+    pub fn stored_settings(&self, project: &str) -> Result<Option<Settings>> {
+        let raw: Option<String> = self.db.read(|c| c.query_row("SELECT json FROM settings WHERE project_id = ?", [project], |r| r.get(0)).optional())?;
+        raw.and_then(|s| serde_json::from_str::<Settings>(&s).ok()).map(|s| self.open_rules(project, s)).transpose()
     }
 
     /// The rules' variables (`env`, `env_for`) with each pasted value sealed (`v1:…`, bound to
@@ -1643,6 +1657,7 @@ impl Store {
             c.execute("DELETE FROM masking_notices WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM visit_sessions WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM visit_tickets WHERE project_id = ?", [project])?;
+            c.execute("DELETE FROM discover_wanted WHERE project_id = ?", [project])?;
             Ok::<_, Error>(())
         })
     }
@@ -1718,6 +1733,41 @@ impl Store {
             Some(p) => c.query(&format!("SELECT {COLUMNS} FROM previews WHERE project_id = ? ORDER BY created_at DESC, id"), [p], row),
             None => c.query(&format!("SELECT {COLUMNS} FROM previews ORDER BY created_at DESC, id"), (), row),
         })?)
+    }
+
+    /// The previews a pass converges: those whose `next_at` has come, newest first (read by
+    /// `previews_next_at`, so a pass with nothing due reads no row).
+    pub fn due_rows(&self, now: i64) -> Result<Vec<Row>> {
+        Ok(self.db.read(|c| c.query(&format!("SELECT {COLUMNS} FROM previews WHERE next_at <= ? ORDER BY created_at DESC, id"), params![now], row))?)
+    }
+
+    /// Ask the node that discovers to look at `projects` on its next pass (a node that heard of a
+    /// change to them and doesn't discover itself); [`DISCOVER_ALL`] asks for every project.
+    pub fn want_discovery(&self, projects: &[String]) -> Result<()> {
+        let now = self.now_ms()?;
+        self.db.write(|c| {
+            for p in projects {
+                c.execute("INSERT INTO discover_wanted (project_id, at) VALUES (?, ?) ON CONFLICT (project_id) DO NOTHING", params![p, now])?;
+            }
+            Ok::<_, Error>(())
+        })
+    }
+
+    /// The projects other nodes asked to be discovered, each handed out once: taken before they're
+    /// discovered, so one asked for again meanwhile is discovered again. One read when there are
+    /// none.
+    pub fn take_discovery_wanted(&self) -> Result<Vec<String>> {
+        let any: Vec<String> = self.db.read(|c| c.query("SELECT project_id FROM discover_wanted LIMIT 1", (), |r| r.get(0)))?;
+        if any.is_empty() {
+            return Ok(any);
+        }
+        self.db.write(|c| {
+            let wanted: Vec<String> = c.query("SELECT project_id FROM discover_wanted ORDER BY project_id", (), |r| r.get(0))?;
+            for p in &wanted {
+                c.execute("DELETE FROM discover_wanted WHERE project_id = ?", [p])?;
+            }
+            Ok::<_, Error>(wanted)
+        })
     }
 
     /// Change a preview's row in one write. `f` gets the row as stored and edits it; the edit is
@@ -2326,13 +2376,13 @@ impl Store {
         if self.reported_by(id)?.as_deref() == by {
             return Ok(false);
         }
-        Ok(self.db.write(|c| Ok::<_, Error>(c.execute("UPDATE previews SET reported_by = ? WHERE id = ? AND reported_by IS NOT ?", params![by, id, by])?))? > 0)
+        Ok(self.db.write(|c| Ok::<_, Error>(c.execute("UPDATE previews SET reported_by = ? WHERE id = ? AND reported_by IS DISTINCT FROM ?", params![by, id, by])?))? > 0)
     }
 
     /// The active previews of `repo`'s `branch` in every project (a Git URL service's branch has
     /// one in each project whose canvas holds the service).
     pub fn branch_rows(&self, repo: &str, branch: Option<&str>) -> Result<Vec<Row>> {
-        Ok(self.db.read(|c| c.query(&format!("SELECT {COLUMNS} FROM previews WHERE repo = ? AND branch IS ? AND desired = 'active' ORDER BY id"), params![repo, branch], row))?)
+        Ok(self.db.read(|c| c.query(&format!("SELECT {COLUMNS} FROM previews WHERE repo = ? AND branch IS NOT DISTINCT FROM ? AND desired = 'active' ORDER BY id"), params![repo, branch], row))?)
     }
 
     pub fn set_goes_at(&self, id: &str, at: Option<i64>) -> Result<()> {
@@ -2518,10 +2568,7 @@ impl Store {
                  a11y = excluded.a11y, health = excluded.health, text = excluded.text, links = excluded.links, page_reports = excluded.page_reports, api = excluded.api",
                 params![id, head, shots.png, shots.phone, pages, now, shots.speed, shots.a11y, shots.health, shots.text, shots.links, page_reports, shots.api],
             )?;
-            let old: Vec<String> = c.query(&format!("SELECT head FROM base_history WHERE preview_id = ? ORDER BY at DESC LIMIT -1 OFFSET {BASE_HISTORY}"), [id], |r| r.get(0))?;
-            for h in &old {
-                c.execute("DELETE FROM base_history WHERE preview_id = ? AND head = ?", [id, h.as_str()])?;
-            }
+            c.execute(&format!("DELETE FROM base_history WHERE preview_id = ? AND head NOT IN (SELECT head FROM base_history WHERE preview_id = ? ORDER BY at DESC LIMIT {BASE_HISTORY})"), [id, id])?;
             Ok::<_, Error>(())
         })
     }
@@ -3542,7 +3589,7 @@ impl Store {
     /// Records a firing at `now` unless the hook fired less than `every` ms ago: whether it
     /// counts (a CMS that saves often makes one rebuild a minute, not one a save).
     pub fn fire_hook(&self, id: &str, now: i64, every: i64) -> Result<bool> {
-        Ok(self.db.write(|c| Ok::<_, Error>(c.execute("UPDATE hooks SET fired_at = ?1 WHERE id = ?2 AND (fired_at IS NULL OR fired_at <= ?1 - ?3)", params![now, id, every])?))? > 0)
+        Ok(self.db.write(|c| Ok::<_, Error>(c.execute("UPDATE hooks SET fired_at = ?1 WHERE id = ?2 AND (fired_at IS NULL OR fired_at <= ?3)", params![now, id, now - every])?))? > 0)
     }
 
     /// One more rebuild asked of a preview (a deploy hook): its services are built again at their
@@ -3807,7 +3854,7 @@ impl Store {
     pub fn point_data(&self, id: &str, point: Option<&str>) -> Result<Vec<PointData>> {
         let rows = self.db.read(|c| {
             c.query(
-                "SELECT point, kind, parent, name, ref, kept, source, mask FROM restore_points WHERE preview_id = ? AND (? IS NULL OR point = ?) ORDER BY at",
+                "SELECT point, kind, parent, name, ref, kept, source, mask FROM restore_points WHERE preview_id = ? AND (CAST(? AS TEXT) IS NULL OR point = ?) ORDER BY at",
                 params![id, point, point],
                 |r| {
                     let kind: String = r.get(1)?;
@@ -4173,7 +4220,7 @@ impl Store {
                  ON CONFLICT (preview_id) DO UPDATE SET number = excluded.number, url = excluded.url, fork = excluded.fork",
                 params![id, number, url, fork],
             )?;
-            c.execute("UPDATE git_pulls SET approved_head = NULL, approved_by = NULL WHERE preview_id = ?1 AND approved_head IS NOT ?2", params![id, head])?;
+            c.execute("UPDATE git_pulls SET approved_head = NULL, approved_by = NULL WHERE preview_id = ?1 AND approved_head IS DISTINCT FROM ?2", params![id, head])?;
             Ok::<_, Error>(())
         })
     }
@@ -5075,6 +5122,27 @@ pub fn month_start(now_ms: i64) -> i64 {
 }
 
 #[cfg(test)]
+impl Store {
+    /// What the database keeps, for tests that look for a value at rest: SQLite's `file` and its
+    /// WAL (free pages too), or on Postgres (`ROLL_CODE_TEST_DATABASE`) every row of every table.
+    pub(crate) fn at_rest(&self, file: &std::path::Path) -> String {
+        if self.db.backend() == code_sql::Backend::Sqlite {
+            let wal = std::path::PathBuf::from(format!("{}-wal", file.display()));
+            return [file, &wal].iter().map(|f| String::from_utf8_lossy(&std::fs::read(f).unwrap_or_default()).into_owned()).collect();
+        }
+        self.db
+            .read(|c| {
+                let mut rows = Vec::new();
+                for table in c.query("SELECT tablename FROM pg_tables WHERE schemaname = current_schema()", (), |r| r.get::<_, String>(0))? {
+                    rows.extend(c.query(&format!("SELECT CAST(t AS TEXT) FROM \"{table}\" t"), (), |r| r.get::<_, String>(0))?);
+                }
+                Ok::<_, code_sql::Error>(rows.join("\n"))
+            })
+            .unwrap()
+    }
+}
+
+#[cfg(test)]
 mod tests {
 
     #[test]
@@ -5180,7 +5248,8 @@ mod tests {
             .unwrap();
         // Long since in the database file itself, not only its WAL.
         store.db.write_erasing(|_| Ok::<_, code_sql::Error>(())).unwrap();
-        assert!(std::fs::read(dir.path().join("p.db")).unwrap().windows(13).any(|w| w == b"sk_test_51Hx9"), "the premise: it's in the file");
+        let file = dir.path().join("p.db");
+        assert!(store.at_rest(&file).contains("sk_test_51Hx9"), "the premise: it's in the file");
         store.set_sealer(std::sync::Arc::new(Hex)).unwrap();
         // Read back as written, through the key.
         assert_eq!(store.vars(&a.id).unwrap()["STRIPE_KEY"], "sk_test_51Hx9");
@@ -5193,12 +5262,10 @@ mod tests {
         // And what a product hands out from now on.
         store.set_resource(&a.id, Kind::Stream, "st_1", |r| r.kept = Some("sasl_secret_43".into())).unwrap();
         assert_eq!(store.resources(&a.id).unwrap()[0].kept.as_deref(), Some("sasl_secret_43"));
-        // Nothing of it in the file, its free pages or its WAL.
-        for f in ["p.db", "p.db-wal"] {
-            let bytes = std::fs::read(dir.path().join(f)).unwrap_or_default();
-            for v in ["sk_test_51Hx9", "tok_rules_77", "pw_login_88", "5c4e7f00aa11bb22", "sasl_secret_42", "sasl_secret_43"] {
-                assert!(!bytes.windows(v.len()).any(|w| w == v.as_bytes()), "{v} in {f}");
-            }
+        // Nothing of it in the file, its free pages or its WAL (on Postgres: in no row).
+        let kept = store.at_rest(&file);
+        for v in ["sk_test_51Hx9", "tok_rules_77", "pw_login_88", "5c4e7f00aa11bb22", "sasl_secret_42", "sasl_secret_43"] {
+            assert!(!kept.contains(v), "{v} at rest");
         }
         // Bound to its row: copied onto another preview, it doesn't open.
         let sealed: String = store.db.read(|c| c.query_row("SELECT vars FROM previews WHERE id = ?", [a.id.as_str()], |r| r.get(0))).unwrap();
