@@ -1,4 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
+import { AppShell } from "@/components/app-shell";
 import { Invites } from "@/components/workspace/invites";
 import { pageHead } from "@/lib/head";
 
@@ -7,6 +8,10 @@ export const Route = createFileRoute("/dashboard/invites")({
   head: () => pageHead({ title: "Invites" }),
   component: function InvitesRoute() {
     const { token } = Route.useSearch() as { token?: string };
-    return <Invites token={typeof token === "string" ? token : undefined} />;
+    return (
+      <AppShell crumb="Invites">
+        <Invites token={typeof token === "string" ? token : undefined} />
+      </AppShell>
+    );
   },
 });

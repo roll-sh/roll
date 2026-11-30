@@ -1616,8 +1616,15 @@ both, in one change. A Postgres role made for a branch also exists in branches m
 (roles live in the branch's data); it expires with `VALID UNTIL` either way. The role gets a SCRAM-SHA-256
 verifier, never the password itself, so a failing statement can't put it in the compute's log.
 Revoking a role ends
-its sessions and gives what it made (a migration's tables) to `roll` before dropping it, so revoking
-a credential never drops data.
+its sessions and gives what it made (a migration's tables) to the database's owner role `roll_owner`
+before dropping it, so revoking a credential never drops data. `roll_owner` (docs/permissions.md;
+made here if no query has made it yet) can't log in and is never a superuser. Nothing a role made is
+ever given to the project's superuser `roll`: a `SECURITY DEFINER` function, which every login may
+call unless its maker said otherwise, would run as `roll` from then on. It runs as `roll_owner`
+instead, which can't make roles, run programs (`COPY … PROGRAM`) or read the server's files. It does
+own what revoked roles and writer queries made, so such a function can change those objects, which
+its maker couldn't always. The revoke's own SQL resolves names in `pg_catalog` only, whatever
+`search_path` the database sets.
 
 | `search` | `url`, `host`, `port`, `username` | a credential of its own with data access only (no keys or users; `"access": "data"`), or narrower with the options `permission` (`read`: searches and reads; `append`: adds to named data streams only, Elasticsearch flavor) and `names` (index names or patterns, a list or a comma-separated string; a data key on names gets none of the cluster's templates, pipelines or lifecycle policies); a key roll search doesn't say is the access and indices asked for, whatever else it says or if it says nothing, is deleted and refused, credential `key`: on an Elasticsearch cluster `api_key` (`Authorization: ApiKey …`), on an OpenSearch one an internal user, `user` (`<user>@<cluster>`, which the node routes) and `password`; a link to the field the cluster's flavor doesn't issue is refused when written, and switching a cluster's flavor carries no credential across (link the other fields again); an OpenSearch cluster's fields are offered and suggested under the names its clients read (`OPENSEARCH_URL`, `_HOST`, `_PORT`, `OPENSEARCH_USERNAME`/`_PASSWORD` for its user, `OPENSEARCH_CLUSTER` for the cluster's name); a dynamic one expires by itself 5 minutes after its lease | no (never the cluster's password) |
 

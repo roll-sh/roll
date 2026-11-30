@@ -14,7 +14,7 @@ import {
   type Resp,
 } from "@/lib/redis-api";
 import { useMarkState } from "../mark-state";
-import { btn, Connecting, CopyButton, input, Panel, primary, useCopy } from "../ui";
+import { btn, Connecting, CopyButton, input, Panel, pressable, primary, useCopy } from "../ui";
 
 type Api = ReturnType<typeof dataApi>;
 
@@ -555,7 +555,7 @@ function Cell({ value, narrow }: { value: string; narrow?: boolean }) {
   const long = value.length > 160 || value.includes("\n");
   return (
     <td
-      onClick={() => long && setOpen((o) => !o)}
+      {...(long ? pressable(() => setOpen((o) => !o)) : {})}
       className={`px-5 py-1.5 ${narrow ? "w-16 text-subtle" : ""} ${long ? "cursor-pointer" : ""}`}
       title={long && !open ? "Click to expand" : undefined}
     >

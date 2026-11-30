@@ -885,6 +885,12 @@ async fn a_previews_logs_and_job_output_hide_its_secrets() {
     e.apps.seed_exit.store(0, Ordering::SeqCst);
     e.engine.store.update(&p.id, |r| r.next_at = 0).unwrap();
     e.engine.pass().await.unwrap();
+    // The key its services call each other with too, on an engine that started none of them (after
+    // a restart or a move): from the store.
+    let key = e.engine.store.service_key(&p.id).unwrap().unwrap();
+    *e.apps.log.lock() = vec![format!("x-roll-preview-key: {key}")];
+    let fresh = roll_previews::Engine::new(e.engine.cfg.clone(), e.engine.store.clone(), e.ws.clone(), e.code.clone(), vec![e.pg.clone(), e.redis.clone(), e.search.clone()], e.apps.clone(), e.secrets.clone(), Box::new(|| true));
+    assert_eq!(fresh.logs(&p.id, None, 10).await.unwrap().1, ["x-roll-preview-key: ***"]);
     *e.apps.log.lock() = vec!["listening on :3000".into(), "charging with sk_test_51Hx9".into()];
     let (_, lines) = e.engine.logs(&p.id, None, 10).await.unwrap();
     assert_eq!(lines, ["listening on :3000", "charging with ***"]);
@@ -1993,6 +1999,9 @@ async fn a_start_s_dynamic_credentials_live_as_long_as_it_runs() {
     let held = || e.engine.store.leases(Some(&p.id)).unwrap().into_iter().map(|l| l.lease).collect::<Vec<_>>();
     let (_, vars) = e.engine.env(&p.id, "web").await.unwrap();
     assert_eq!((password(&vars).as_deref(), held()), (Some("pw-1"), vec!["lease-1".to_string()]));
+    // And the preview's key for its other services (`x-roll-preview-key`), by name.
+    let key = e.engine.store.service_key(&p.id).unwrap();
+    assert!(key.is_some() && vars.iter().find(|(k, _)| k == "ROLL_PREVIEW_KEY").map(|(_, v)| v.clone()) == key, "{vars:?}");
     e.apps.running.lock().insert(web.clone());
     e.engine.pass().await.unwrap();
     assert!(e.secrets.renewed.lock().is_empty() && e.secrets.revoked.lock().is_empty(), "far from its end: left alone");

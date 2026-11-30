@@ -39,7 +39,7 @@ import {
 import { esJson, esRaw, formatCount, type SavedSearch, type SearchCluster, searchApi } from "@/lib/search-api";
 import { cellText, hitSortTexts, hitSources, nextSort, sortField, sourceCells, TIME_PRESETS, timeBuckets, timeFieldOf, type TimeBucket } from "@/lib/search-docs";
 import { Segmented } from "../redis/shared";
-import { btn, Connecting, input } from "../ui";
+import { btn, Connecting, input, pressable } from "../ui";
 import { FieldChart } from "./discover-chart";
 import { RequestList, RequestsButton } from "./discover-requests";
 import { SavedSearches } from "./discover-saved";
@@ -911,7 +911,7 @@ function Documents({
             return (
               <Fragment key={key}>
                 <tr
-                  onClick={() => onOpen(isOpen ? null : key)}
+                  {...pressable(() => onOpen(isOpen ? null : key))}
                   aria-expanded={isOpen}
                   aria-current={mark === key ? "true" : undefined}
                   className={`cursor-pointer border-b border-line align-top transition hover:bg-panel-2/60 ${mark === key ? "bg-panel-2" : ""}`}

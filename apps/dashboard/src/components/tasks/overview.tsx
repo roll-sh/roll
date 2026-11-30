@@ -25,6 +25,7 @@ import {
   useNow,
   usePoll,
 } from "./ui";
+import { pressable } from "@/components/ui";
 
 const METRICS: { key: keyof UsageCounters; label: string }[] = [
   { key: "published", label: "Published" },
@@ -274,7 +275,7 @@ function Backlog({ stats, go }: { stats: Stats | null; go: (t: Tab) => void }) {
             return (
               <li
                 key={q.name}
-                onClick={() => go("queues")}
+                {...pressable(() => go("queues"))}
                 className="flex cursor-pointer items-center gap-3 border-b border-line px-5 py-2.5 transition last:border-0 hover:bg-panel-2/60"
               >
                 <StateDot state={q.paused ? "paused" : s.active > 0 ? "live" : total > 0 ? "pending" : "delivered"} />
