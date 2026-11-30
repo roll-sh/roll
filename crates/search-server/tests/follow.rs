@@ -247,11 +247,14 @@ async fn a_follower_serves_its_leaders_documents_and_keeps_them_when_paused() {
 async fn refused_follows(n: &Arc<Node>) {
     let (status, v) = call(n, "foll", "PUT", "/x/_ccr/follow", json!({ "remote_cluster": "nope", "leader_index": "logs" })).await;
     assert_eq!((status, v["error"]["type"].as_str()), (404, Some("no_such_remote_cluster_exception")), "{v}");
-    let (status, v) = call(n, "foll", "PUT", "/x/_ccr/follow", json!({ "remote_cluster": "leader", "leader_index": "missing" })).await;
+    let (status, v) = call(n, "foll", "PUT", "/x/_ccr/follow", json!({ "remote_cluster": "leader", "leader_index": "logs-missing" })).await;
     assert_eq!((status, v["error"]["type"].as_str()), (404, Some("index_not_found_exception")), "{v}");
+    // A name the key's replication access doesn't cover answers the same whether it exists or not.
     ok(n, "lead", "PUT", "/other", Value::Null).await;
-    let (status, v) = call(n, "foll", "PUT", "/x/_ccr/follow", json!({ "remote_cluster": "leader", "leader_index": "other" })).await;
-    assert_eq!((status, v["error"]["type"].as_str()), (403, Some("security_exception")), "the key's replication access doesn't name it: {v}");
+    for name in ["other", "missing"] {
+        let (status, v) = call(n, "foll", "PUT", "/x/_ccr/follow", json!({ "remote_cluster": "leader", "leader_index": name })).await;
+        assert_eq!((status, v["error"]["type"].as_str()), (403, Some("security_exception")), "{name}: {v}");
+    }
     // The follower's own settings pass index creation's checks before the leader is asked.
     for (key, value) in [("index.roll.suggestions.source", json!("x")), ("index.bogus_setting", json!("1")), ("index.number_of_replicas", json!("banana")), ("index.max_result_window", json!(2_000_000_000_000u64))] {
         let (status, v) = call(n, "foll", "PUT", "/x/_ccr/follow", json!({ "remote_cluster": "leader", "leader_index": "logs", "settings": { key: value } })).await;
