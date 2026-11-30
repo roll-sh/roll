@@ -115,7 +115,12 @@ impl EntryWalk {
                 Some(j) => match (view.imm.get(j), j.checked_sub(view.imm.len()).and_then(|k| view.l0.get(k))) {
                     (Some(Frozen::Mem(m)), _) if m.is_empty() || !m.may_hold_range(start, end) => continue,
                     (Some(Frozen::Mem(m)), _) => mem_next(m, start),
-                    (Some(Frozen::Sst(f)), _) | (None, Some(f)) => file_next(f, start)?,
+                    // (Where the file's relations' first and last keys say its next key is at
+                    // the earliest, when that is past the range: kept as a seek's answer.)
+                    (Some(Frozen::Sst(f)), _) | (None, Some(f)) => match f.rels().clear_from(start) {
+                        Some(to) if to.as_deref().is_none_or(|t| end <= t) => to,
+                        _ => file_next(f, start)?,
+                    },
                     (None, None) => continue,
                 },
             };

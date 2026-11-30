@@ -423,6 +423,47 @@ pgbench, X
 | range100 | 308.6 k | +0.8% | +0.6% | +1.8% | +1.5% | +3.1% | +0.9% |
 | range1k | 2064.2 k | +0.1% | +0.1% | +0.4% | +0.8% | +1.6% | +0.2% |
 
+### Second candidate (cand/a358-2): range reads pass the same files
+
+B2 = cand/a358 on `626b32688`, N4 = cand/a358-2 on it (HANDOFF's "Second candidate"). The gate
+rule's states a, b, d; user instructions a read. "N4 a": N4 against B2 in state a; the b and d
+columns: each arm against its own state a. TPC-H's B2 the mean of two lane holds, pgbench's state a
+of two pairs in both orders. Every hash equal.
+
+| read | B2 a | N4 a | B2 b | N4 b | B2 d | N4 d |
+|---|---:|---:|---:|---:|---:|---:|
+| q01 | 7.395 G | +0.00% | +0.0% | +0.0% | +0.0% | +0.0% |
+| q02 | 2.173 G | -0.06% | +1.2% | +0.2% | +3.4% | +0.6% |
+| q03 | 3.462 G | -0.09% | +0.4% | +0.3% | +1.0% | +1.0% |
+| q04 | 0.988 G | -0.04% | +1.2% | +1.0% | +4.8% | +4.6% |
+| q05 | 1.971 G | -0.06% | +0.2% | +0.2% | +0.6% | +0.6% |
+| q06 | 3.304 G | -0.02% | +0.0% | -0.0% | +0.0% | +0.0% |
+| q07 | 2.379 G | -0.12% | +0.5% | +0.4% | +1.5% | +1.4% |
+| q08 | 1.184 G | -0.02% | +0.7% | +0.6% | +1.7% | +1.6% |
+| q09 | 7.205 G | -0.03% | +0.7% | +0.7% | +2.0% | +2.0% |
+| q10 | 4.732 G | -0.08% | +0.0% | +0.1% | +0.4% | +0.3% |
+| q11 | 0.727 G | -0.00% | -0.1% | -0.3% | +0.3% | -0.2% |
+| q12 | 5.925 G | +0.00% | +0.0% | +0.0% | +0.1% | +0.0% |
+| q13 | 3.881 G | -0.93% | -0.6% | +0.2% | -0.4% | +0.1% |
+| q14 | 1.337 G | -0.01% | +0.5% | +0.5% | +2.3% | +2.4% |
+| q15 | 1.178 G | -0.02% | +0.0% | +0.0% | +0.2% | +0.1% |
+| q16 | 2.173 G | -0.02% | +0.0% | +0.0% | +0.2% | +0.0% |
+| q17 | 1.634 G | -0.00% | +0.1% | +0.0% | +0.3% | +0.1% |
+| q18 | 15.039 G | +0.07% | +0.4% | +0.0% | +0.7% | -0.1% |
+| q19 | 0.459 G | -0.03% | +0.2% | +0.0% | +0.6% | +0.2% |
+| q20 | 0.831 G | +0.05% | +4.7% | +0.7% | +10.5% | +2.0% |
+| q21 | 4.838 G | -0.04% | +0.7% | +0.6% | +3.0% | +3.0% |
+| q22 | 0.585 G | -0.02% | +0.7% | +0.4% | +2.1% | +1.2% |
+| keyed_batch | 0.262 G | -0.03% | +0.3% | +0.1% | +1.0% | +0.2% |
+| keyed_batch_io | 0.172 G | -0.01% | +0.5% | +0.1% | +1.5% | +0.3% |
+| keyed_single | 0.995 G | -0.01% | +0.9% | +0.8% | +2.2% | +2.3% |
+| keyed_single_io | 0.708 G | -0.02% | +9.3% | +1.0% | +27.7% | +3.1% |
+| point_simple | 39.2 k | +0.18% | +0.2% | +0.0% | +3.0% | +3.2% |
+| point | 34.5 k | -0.01% | +0.4% | +0.7% | +2.4% | +2.1% |
+| range100 | 308.8 k | +0.01% | +2.2% | +0.6% | +4.9% | +2.0% |
+| range1k | 2065.0 k | +0.00% | +0.9% | +0.2% | +1.8% | +0.4% |
+| **the 22** | 73.399 G | -0.06% | +0.3% | +0.2% | +1.1% | +0.7% |
+
 ## Point selects, outside the session, round 2: transaction settings, the API's clock, notice lists (2026-11-27, agent 336)
 
 HANDOFF "Point selects, outside the session, round 2" has what changed. Plain dist `bench`
@@ -2708,6 +2749,33 @@ applied unchanged): **b4** origin's head, **n4** this candidate on it (`574a3e61
   instructions an op (+0.04%), `range_scan_100` 378,421.5 / 378,425.6 (+0.00%).
 - `tools/crash-binary.py` seed 1 against n4's plain binary: ok in 61 s.
 
+
+## Analytic CPU, round 21: a dense bitmap's scan walks a block's entries to its wanted keys (2026-11-30, agent 352)
+
+HANDOFF "Analytic CPU, round 21" has what it means. Plain dist builds (`tools/dist.sh`): **b11** = origin's `4764eb3cb`
+(round 20 landed), **n11** = the walk alone (`1541e150c`), **n12** = with the restart jump (`5c30422e5`: the
+candidate's code).
+
+### TPC-H SF1 (lane C at 5.4-7.0 foreign cores; `~/.cache/a352/tbench`; G user instructions of the server's cgroup; hashes equal in every pass)
+
+| | base b11 (three passes) | walk alone n11 (two) | with the restart jump n12 (two) |
+|---|---|---|---|
+| q04 | 1.1093 | 1.1597 (+4.55%) | 1.0806 (-2.59%) |
+| q05 | 2.1384 | 2.0630 (-3.53%) | 2.0709 (-3.16%) |
+| q06 | 3.3024 | 3.0571 (-7.43%) | 2.9043 (-12.05%) |
+| q10 | 4.9190 | 4.9710 (+1.06%) | 4.8913 (-0.56%) |
+| q15 | 1.1776 | 1.3381 (+13.63%) | 1.1214 (-4.78%) |
+| the 22 | 75.580 | 75.537 (-0.06%) | 75.019 (-0.74%) |
+
+The other 17 queries, n12 against b11: q01 +0.05%, q02 -0.01%, q03 -0.00%, q07 -0.01%, q08 +0.02%, q09 -0.00%, q11 -0.14%, q12 +0.11%, q13 -0.14%, q14 +0.19%, q16 -0.07%, q17 +0.22%, q18 +0.02%, q19 +0.02%, q20 -0.05%, q21 +0.12%, q22 +0.02%.
+
+### Range reads and point select (lane B at 6.7 foreign cores; `l0probe.sh`, one pair b11 -> n12; user instructions a read)
+
+| | point select | 100 rows | 1,000 rows |
+|---|---|---|---|
+| none newer | 45,581 -> 45,238 (-0.75%) | 309,232 -> 309,569 (+0.11%) | 2,072,686 -> 2,071,607 (-0.05%) |
+| 3 / 30 in an L0 file | 36,516 -> 36,536 (+0.05%) | 315,384 -> 315,416 (+0.01%) | 2,161,025 -> 2,111,840 (the base's cell: 2.11 M in every other run) |
+| and 3 / 30 in the memtable | 36,548 -> 36,561 (+0.04%) | 321,268 -> 321,540 (+0.08%) | 2,154,505 -> 2,155,143 (+0.03%) |
 
 ## Analytic CPU, round 20: a dense bitmap's scan goes on to the next wanted key (2026-11-29, agent 352)
 

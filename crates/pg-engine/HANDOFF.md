@@ -10635,6 +10635,45 @@ and confirm on PGO:
 Agent 218's short-transaction stack (ten steps, `wip/a218`) was gated this way and landed: BENCH
 "Profile-guided build", part 2.
 
+## Bulk writes, round 31, second part: the compaction marks the index files by the deletion runs as they lie (agent 351)
+
+`cand/a351-4`: one code commit on origin's `626b32688f` (`cand/a351-3` landed) and this section;
+measured on `cand/a351-3` before it landed. Round 31's Left item 3: after `cand/a351-3` the bulk DELETE's step still marks the two
+index files' dead entries in the compaction its deletions force (`mark_dead`: 500,000 entries for
+the 250,000 rows), through the general merge: a `Cursor` a deletion run, the merge's heap, each
+run's blocks read back with every entry's value made (an index entry's value is derived from its
+key), then each key found in the file.
+
+**Built** (`Store::mark_runs`): when every L0 file with keys in an L1 file's range holds deletions
+alone (at most `MARK_RUNS` = 8, none past the horizon, none with a dead-entry set of its own: a bulk
+DELETE's commit leaves one or two such runs a table or index), the runs' keys are read block by
+block as they lie (`RunKeys`: the smallest of a few heads, no cursor, no heap) and the file's
+entries are passed by their keys alone (`Block::step_key`: an index entry's derived value isn't
+made for each one passed; `Block::seek_on` within the block, as the merge does). Every other case
+goes the old way (`mark_merged`, the old body). The entries marked are the same: the test
+`storage::tests::mark_runs_marks_as_the_merge_does` compares both sets (a table's rows and an
+index's entries, keys with an older version a snapshot kept, two runs whose keys interleave, keys
+the file doesn't hold before, between and after its own).
+
+**Results** (plain dist, lane C, foreign load 6.7 cores; n19 = `cand/a351-3`'s code commit
+`931a181a2f`, n20 = this one; two pairs in both orders, the same to the instruction):
+- DELETE with its compaction **6.140 -> 6.065-6.066 G (-1.2%)**: the background thread 3.451 ->
+  3.376 G; the statement's thread level (2.679 / 2.680). Against the base `4764eb3cbf` (6.672):
+  -9.1% for both candidates together.
+- The count after 0.347 / 0.347; the rows, sums and sizes equal; the dead-entry sets equal (the
+  test above).
+- `tools/quick-check.sh` with `QC_CHECKED=1` and `QC_TESTS="big_tables crash_bulk
+  storage_linked_gc disk_full"`: clippy 16 warnings, none new in a changed file; 483 tests in 27 binaries; crash_random seeds 1-3
+  x 2 and both power-cut tests; regress 51,148 / 51,150, 0 newly differing; isolation 1,647 /
+  1,648; pg_dump_tap 14,609 passed: all ok (2,255 s, on `ff316f71a7`, on `cand/a351-3`); again after
+  the rebase onto `626b32688f` (441 tests in the 21 binaries the change picks, the same crash runs,
+  regress, isolation and pg_dump_tap): all ok (2,176 s). `tools/crash-binary.py` seeds 1-3 and `--power drop` seeds
+  1-3 against n20: ok.
+
+**Left**: what remains of the marking is the index files' blocks decompressed (an entry's place
+is found by reading its block) and the dead-entry sets' building; a run whose keys cover whole
+blocks of the file could mark them without reading them.
+
 ## Bulk writes, round 31: the bulk DELETE's scan keeps the rows for the table's file, written after the commit; what "one pass" is worth, and where the step goes now (agent 351)
 
 BENCH "Bulk writes, round 31" has the measurements (lane C, agent 344's harness copied to
@@ -17074,7 +17113,9 @@ frozen memtable or a merged L0 file above it (the L0 merge of cand/a352-3 keeps 
 agent 357 found one small L0 file of another table costing TPC-H's lookups 10-50%. Measured on
 origin's `4764eb3cb`; rebased onto `46c059321` (cand/a357-2: `storage/walk.rs`, which reads a
 lookup's entry ranges from L1 when no upper source has a key of them: no file of this change; the
-numbers here are from before it, and its walk takes some of the range reads "Left" names).
+numbers here are from before it, and its walk takes some of the range reads "Left" names), then
+onto `626b32688` (cand/a351-2: the bulk DELETE's rewrite, `storage/rewrite.rs`; a conflict in the
+module list alone).
 
 ### The harness: `tools/bench/lsm-states.sh`
 
@@ -17195,7 +17236,7 @@ cores in every hold (no pair met the 1.0 rule: instructions decide, their run-to
   was wrong for an unbounded `end` (`first_raw(start, [])`): `ingested_commits_and_crash_recovery`
   and `range_deletions_and_crash_recovery` failed on it.
 
-### For agent 352 (range reads) and agent 357 (`storage/walk.rs`)
+### For agent 352 (range reads) and agent 357 (`storage/walk.rs`): taken in cand/a358-2 (below)
 
 The rest of the not-fresh cost is the merging scan's: `sources` / `same_sources` keep a file above
 the last level whenever its first and last key span the range (`SstReader::overlaps`), and a small
@@ -17241,8 +17282,8 @@ Not in `tools/quick-check.sh`: quick-check runs tests, not lanes.
 
 ### Left
 
-- The range reads' upper sources (above, for agent 352): X's two lines bring b, c, d and g
-  within 2% on the 22; e and f's memtable cursors after them.
+- The range reads' upper sources (above, for agent 352): taken in cand/a358-2 (below); e and f's
+  memtable cursors after them.
 - The shipped (PGO) build's pair, merged-profile by 347's rule: not built (the plain pairs hand
   in; the new code is out of line: `above_may_hold_range`, `above_may_hold_span` and
   `Rels::span` are `#[inline(never)]`; `above_get` and `Rels::may_hold_key` are inline, a bit test
@@ -17264,7 +17305,45 @@ each) and `--power drop` seed 1 (85 s): ok. The dropped patch's bug was caught b
 `ingested_commits_and_crash_recovery` and `range_deletions_and_crash_recovery` (they pass on N).
 Quick-check again after the rebase onto `46c059321`: on `a24d5eaf2`, the same options: all ok (406 tests in 20 binaries, again verify-checked;
 crash_random seeds 1-3 x 2 and both power cut cases; regress 0 newly differing; isolation 1,647 /
-1,648; pg_dump_tap 14,609 passed).
+1,648; pg_dump_tap 14,609 passed). And after the rebase onto `626b32688`: on `ea903c339`, the same options, all ok (410 tests in 20 binaries, again
+verify-checked; crash_random seeds 1-3 x 2 and both power cut cases; regress 0 newly differing;
+isolation 1,647 / 1,648; pg_dump_tap 14,609 passed).
+
+### Second candidate (cand/a358-2): range reads pass the same files
+
+The coordinator's call (2026-11-30): agent 352 busy elsewhere, agent 357 done, so this candidate
+takes the two range-read changes above. **What changed** (`storage/mod.rs`, `storage/walk.rs`,
+`storage/rels.rs`):
+- The merging scan's sources (`sources`, and `same_sources`, which decides whether a reseek can
+  move the cursors in place) leave out a file above the last level that holds no key of the range:
+  `upper_holds_range`, the file's first and last key (`SstReader::overlaps`, as before), then its
+  relations' (`Rels::may_hold_range`). Out of line: with it in the closures, a fresh load's 100-row
+  read took +0.14% in two pairs (both orders; nothing above the last level, so the change never
+  ran: the two functions' shape), level once outlined.
+- `EntryWalk::above_clear` (agent 357's walk) keeps, for an upper file, the gap its relations give
+  (`Rels::clear_from(start)`: no key from `start` to the relation's first key in the file, or to the
+  next relation's prefix when the file has none of the relation from `start` on) as it keeps a
+  seek's answer, with no seek. (A first build only skipped such a file, keeping no gap: q04 in
+  state d +0.56% against cand/a358, every range asking the spans again where the seek's gap had
+  been two compares; with the gap q04 is -0.04% / +0.0% in a / d.)
+- Test: `upper_files_passed_by_their_relations` reads each three-key range by a scan and by a walk
+  as well, against the merging scan of everything; `clear_from` before, at, inside and after a
+  file's span and for a relation the file lacks.
+
+**Measured** (the gate rule's states a, b, d; plain dist; **B2** = cand/a358 on origin's
+`626b32688`, **N4** = this candidate on it; TPC-H's B2 from two lane holds, pgbench's state a from
+two pairs in both orders; every hash equal; foreign load 2.1-6.2 cores: instructions decide). The
+22 against cand/a358 in the same state: a -0.06%, b -0.20%, d -0.41%; q20 -3.8 / -7.6% in b / d,
+q02 -1.0 / -2.8%, 311's keyed index-only fetch -7.6 / -19.3%; the 100-row read +2.2 -> +0.6% and
++4.9 -> +2.0% of state a, the 1,000-row +0.9 -> +0.2% and +1.8 -> +0.4%. State a: every query
+within +-0.1% of cand/a358 but q13 (-0.93%, its spread) and q07 (-0.12%); pgbench's reads within
++-0.2% (the point selects' own spread is +-1% at these loads). BENCH has the table. With agent 357's
+walk landed (it reads most lookups' ranges itself), cand/a358 alone had brought the 22 to +0.3% /
++1.1% of a in b / d; this takes them to +0.2% / +0.7%. q04 (+4.6% in d) and q21 (+3.0%) are what is
+left in d: their semi / anti joins' entries over the L0 file of the read's own table (state c's
+lineitem rows), which a read needs.
+
+**Verification**: @@QC4@@
 
 ## Point and range reads, round 6: 32 clients, idle footprint (agent 250)
 
@@ -25007,6 +25086,70 @@ entries: their values are made from the key, so `run_rows` reads and copies each
 (`Block::read`, `RowBatch::push_copy`): q16's 800,000 entries cost 480 instructions each before
 any of this round's code sees them. A fill that hands the probe the entry's key columns in
 place (`run_ios_ahead` reads nothing else) would leave the 85% it turns away uncopied.
+
+## Analytic CPU, round 21: a dense bitmap's scan walks a block's entries to its wanted keys (agent 352)
+
+BENCH "Analytic CPU, round 21" has the tables. Round 20's "Left" item 1 (q05: a dense bitmap that wants every sixth
+row of orders gained nothing, its rows pushed for the reader to drop at ~235 instructions each).
+
+**What changed** (`storage/sst.rs`, `storage/mod.rs`, `storage/batch.rs`, `exec/parscan.rs`; cand/a352-5).
+
+- `sst::Block::run_wanted`: from a row `Scan::position` handed out, the block's entries are walked to the next
+  wanted key and on through the block's other wanted keys. Each entry's key is made in a fixed buffer from the bytes
+  it shares with the one before (as `run_rows_to` makes them) and compared with the next wanted key; older versions
+  of a key are passed by their shared bytes alone; nothing is pushed but a wanted key's newest version at or before the
+  snapshot, and `decided` / `decided_ts` are left as `position` would leave them. Past the wanted key the keys'
+  reader is asked for the next one (`WantKeys::next`).
+- A wanted key a restart interval or more ahead is gone to from the restart before it (`Block::restart_for`: its key
+  is below the wanted one and stored whole), the entries between unread.
+- Past the block: when the last wanted key was its last row taken, the reader says which key comes next
+  (`WantKeys::after`); the rest of the block is passed unread when that key is in the next block, else the source
+  seeks by the file's index as round 20 did. The block the scan's range ends in goes a row at a time (round 20's way).
+- The walk stops for the merge (`position`) at an entry it doesn't read: a derived value, a key too long for its
+  buffer, a wanted key whose newest version is past the snapshot with an older version next, a key the reader can't
+  place. Any other shape of scan is `fill_batch`'s, as in round 20.
+- Round 20's seek at each row where the keys lie close, its stretches of every row read for the reader to drop, and
+  the seeks' measured reach (`KeyedState`, `WantKeys::reach` / `learn`, `KeySet::reach`) are gone.
+
+**Why the restart jump.** The walk alone (n11) took q05 -3.5% and q06 -7.4%, but q04 +4.5%, q15 +13.6%, q10 +1.1%:
+in their sparse sets (one wanted row in 25-28) walking each entry cost more than round 20's seek. With the jump every
+keyed query gains.
+
+**Measured** (plain dist, `tools/dist.sh`; **b11** = origin's `4764eb3cb` (round 20 landed), **n12** = this change
+(`5c30422e5`, the code of the candidate); TPC-H SF1 over the wire, 327's `tbench` (a warm-up pass, then each query in
+its own window), lane C at 5.4-7.0 foreign cores: user instructions; base three passes, new two; hashes equal in all):
+
+- q06 3.3024 -> 2.9043 G (**-12.1%**), q15 1.1776 -> 1.1214 G (-4.8%), q05 2.1384 -> 2.0709 G (**-3.2%**), q04
+  1.1093 -> 1.0806 G (-2.6%), q10 4.9190 -> 4.8913 G (-0.6%).
+- The 22: 75.580 -> 75.019 G (**-0.74%**); the other 17 queries -0.14% to +0.22%.
+- Range reads and point select (`l0probe.sh`, lane B at 6.7 foreign cores, one pair b11 -> n12, a path that doesn't
+  call the keyed fill): 100-row +0.11 / +0.01 / +0.08%, 1,000-row -0.05 / -2.28 / +0.03%, point select -0.74 / +0.05
+  / +0.03% (none newer / 30 in an L0 file / the memtable too). The -2.28% is the base's cell: 2,161,025 against
+  2,111,840 here and 2,111,040-2,111,904 in every earlier run of that cell; not a gain of this change.
+
+**Agent 357's `EntryWalk`** (`storage/walk.rs`, cand/a357-2: a last-level range walk for index key ranges, read on
+`2afb74e7c`): no overlap. It reads small ranges of an index's entries for lookups and `scan::probe_keys`; this reads a
+table's rows for a dense bitmap's `KeyedFill`. They meet only in sequence (a probe's keys read by `EntryWalk` may
+make the key set this walk wants); neither calls the other. Agent 358's work on reads over a database not freshly
+compacted (`storage/rels.rs` on `wip/a358`, no HANDOFF section yet) would widen where this applies: the walk runs only
+when one source alone has rows of the range, and an L0 file whose key span covers the range (another table's) makes
+it a second source today.
+
+**Checks.** `storage::tests::keyed_fills_hand_out_the_wanted_rows` now asserts that over the table alone at most the
+wanted rows and those of the blocks the ranges end in come (`<= wanted + 200`), with a dense set (every fifth key)
+added; `runs_take_newer_versions_in_their_loop`, `updated_rows_read_once_across_sources` and `parallel_scan` (14)
+pass. `tools/quick-check.sh` with `QC_CHECKED=1` and `QC_TESTS="parallel_scan crash_bulk
+storage_linked_gc crash_ctids big_tables heap_order_scan pk_clustered stored_filters disk_full"` on `da11e3084` (on
+`4764eb3cb`): 29 test binaries, clippy 16 warnings, none new in a changed file, tests 456 passed in 25 binaries, crash
+seeds 1-3 x 2 rounds, `power_cut_at_every_point` and `power_cut_after_a_full_disk_at_every_point`, checked 456 passed
+(verify-checked), regress 51,148 / 51,150 (0 newly differing), isolation 1,647 / 1,648, pg_dump 14,609 passed. `tools/crash-binary.py` seeds 1-3 and `--power drop` seed 1 against n12: ok.
+
+**Not done.** The shipped build's pair (PGO, 347's rule): to follow, as for round 20.
+
+**Left.** (1) Bitmaps over a table with newer versions in L0 or the memtable still read every row (`fill_batch`):
+`run_wanted` with `Sides` putting the newer versions in, as `run_patched` does. (2) The probe-keyed lineitem scan of
+q10 (354's `keyed_fits` path, its own reader of runs `in_run`) could use the same walk with the probe's key set as
+`WantKeys`.
 
 ## Analytic CPU, round 20: a dense bitmap's scan goes on to the next wanted key (agent 352)
 
