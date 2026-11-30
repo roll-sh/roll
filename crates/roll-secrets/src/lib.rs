@@ -548,10 +548,14 @@ impl Secrets {
         // The events feed (events.rs): a row's event, written with it.
         db.add_column("audit", "event", "TEXT")?;
         db.add_column("audit", "event_data", "TEXT")?;
-        // Who took a backup or ran a verify, where the actor doesn't say (audit.rs, `New`).
+        // Who took a backup or ran a verify from an admin's session, on rows from when the actor
+        // said `operator` (audit.rs, `New`): read for those rows, no longer written.
         db.add_column("audit", "taken_by", "TEXT")?;
         // Whose personal value a write's row is about (audit.rs, `Row::personal_of`).
         db.add_column("audit", "personal_of", "TEXT")?;
+        // An admin account's session did it: the actor is its person (audit.rs, `entry`; hashed
+        // in the chain's v2 form). Absent on every other row.
+        db.add_column("audit", "as_operator", "INTEGER")?;
         db.ensure_schema(events::SCHEMA)?;
         db.ensure_schema(notifications::SCHEMA)?;
         // When a subscription was last taken (or retries): a pass takes the oldest first.

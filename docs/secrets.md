@@ -1358,10 +1358,10 @@ isn't: "public certificate web's private key is also linked into development"), 
 `history_days` or else 90 days, that carried registrations' keys: `key` the person, the detail what
 it carried and what to do, re-issue a CA, rotate a credential; only for its admins; offboarding
 writes a `backup.left` audit row saying the same, and that a schedule they set up stops; an admin
-account's backup from their session is theirs too, though its audit row's actor is `operator`:
-the row keeps who took it beside it (`taken_by`, outside the chain and every export), and
-offboarding visits each project they backed up, member or not; one taken from an admin's session
-before that was kept is the operator's, which nothing flags),
+account's backup from their session is theirs too (its audit row's actor is the person; a row
+from before that keeps them beside it, `taken_by`), and offboarding visits each project they
+backed up, member or not; one taken from an admin's session before either was kept is the
+operator's, which nothing flags),
 `unplaced` (a key bound to hosts without a `header` or `query`, from before a placement
 was required: a trusted reader's placeholder may ride in any header, and an untrusted consumer's
 doesn't swap; see "Using a key without seeing it"), `public_repo_no_leak_rotation` (a warning: a
@@ -2934,7 +2934,8 @@ sweeper:
   digest key (signed within the hour of the upgrade), so `audit verify` stays `ok`; it lists the
   pulled kid in `pulled`, `countersigned` by that digest.
 - **Audited.** Each operator's rotation, either kind, is an `issuer.rotate` row (actor
-  `operator`) in every project's audit log: the key signs for all of them.
+  `operator`, or an admin account's person with `as_operator`) in every project's audit log: the
+  key signs for all of them.
 ### Kubernetes service-account tokens
 A short-lived token of a Kubernetes service account for each lease, as Vault's Kubernetes secrets
 engine gives, so a pod, a CI job or a person gets cluster access for minutes rather than a token
@@ -6462,7 +6463,7 @@ and the operator always pass):
 - what an admin's session makes is the person's (`Caller::maker`, recorded through
   `Secrets::maker_of`, or `Caller::did` for a folder shared with another project, a one-time share,
   a secret request, a gateway, an ACME binding, a placeholder and a dynamic lease, so offboarding
-  revokes an admin's leases too), though the audit log names it `operator`: it acts only while
+  revokes an admin's leases too), and the audit log names the person (`as_operator`): it acts only while
   they're still an admin or a member who may. Rows from before that are `operator`, which always
   passes; health flags them (`operator_made`), except leases, which end at their expiry;
 - what a person **registers** through a token of theirs (a sink, a notify URL, a provider) is
@@ -7194,8 +7195,9 @@ may only tighten it`.
 
 ### Audit log
 
-Every read of values and every write is recorded: time, principal (`operator`, `token:tok_…`,
-`app:…`), action, environment, path, keys, a summary and the client address (as rolld's gate saw
+Every read of values and every write is recorded: time, who (`actor`: a person's `usr_…`,
+`token:tok_…`, `app:…`, `operator` for the deployment's own token), action, environment, path,
+keys, a summary and the client address (as rolld's gate saw
 it, MCP's calls included; else the peer's, or with `ROLL_CODE_TRUST_FORWARDED_FOR` the last
 `X-Forwarded-For` entry, the one the trusted proxy appended: earlier ones are the client's to
 write). A value never is. A request that roll-access's gate let through because a person approved
@@ -7205,6 +7207,21 @@ allows it. The dashboard's audit log and an environment's
 activity show it as "approved by …". This is how roll secrets does access requests (a time-boxed
 `reveal` an approver grants, as Infisical's and 1Password's): a token that asks for `reveal`.
 Listing metadata isn't audited. Revealing, exporting, resolving and every write are.
+
+**An admin account's session** acts with the operator's rights but is recorded as its person:
+`actor` is their `usr_…`, and `as_operator` is `true` (in CSV, an `as_operator` column), so the row
+still says it had the operator's rights. Vault's audit entries name the token's entity whatever its
+policies (`auth.entity_id`, `auth.display_name`,
+https://developer.hashicorp.com/vault/docs/audit/schema), and Infisical's name the user
+(`actor.metadata.userId`, https://infisical.com/docs/documentation/platform/audit-logs). So read
+alerts count each admin apart, reach and insights name who read, offboarding and health find an
+admin's backups, an SSH certificate's key id names them for sshd's log, and the events feed,
+audit sinks and exports say who did it; `actor=usr_…` finds what one admin did. `operator` is the
+deployment's own token (`ROLL_ADMIN_TOKEN`, no session) alone. Rows written before this say
+`operator` for every admin and stay so (the chain covers them): their readers take them as they
+are, so an old row counts toward the operator's alerts, not an admin's. A backup's row from the
+last of them may keep its person beside it (`taken_by`, outside the chain), which offboarding,
+health and reach still read.
 
 **A personal value's write** is recorded in a row of its own, apart from the row for the shared
 keys of the same change, and that row is its person's alone: `GET …/audit` and its exports leave
@@ -7388,7 +7405,12 @@ with signed digests, so such a change shows:
 - **The chain.** Each row has a `seq` (1, 2, 3… per project) and `hash = sha256(previous hash,
   row)`, written in the row's own transaction. The row's bytes are a length-prefixed encoding of
   every field the API shows but `id` (`crates/roll-secrets-chain`, `canonical`), so they hash the same from SQLite,
-  Postgres or an export. The project's head (`audit_heads`) is updated in that transaction too:
+  Postgres or an export. There are two forms, told apart by a label hashed first, so neither's bytes
+  pass as the other's: v1, and v2 (v1's fields, then `as_operator`) for an admin account's rows
+  alone. Rows written before v2, and every row since that isn't an admin's, hash as they always
+  did; dropping the flag from a row or adding it changes its hash. An export with v2 rows verifies
+  offline with a `roll` from this release on (an older one reads such a row as v1 and calls it
+  `edited`). The project's head (`audit_heads`) is updated in that transaction too:
   writers queue on the head's row lock (or SQLite's one writer), and a unique index on
   `(project_id, seq)` refuses a second row at one number anyway, so racing writers, on one node or
   several, never fork the chain.
@@ -7486,7 +7508,8 @@ with signed digests, so such a change shows:
   `<kid>` in the same write: its private half is wiped (so no database edit makes it roll's again)
   and it moves to the JWKS's `pulled`. Every project's head is made due, and the rotation signs
   every chain under the new key before it answers (`{kid, pulled, signed}`). Each is an
-  `audit.key.rotate` row (actor `operator`) in every project's log, either kind of rotation. Then:
+  `audit.key.rotate` row (actor `operator`, or an admin account's person with `as_operator`) in
+  every project's log, either kind of rotation. Then:
   a digest on a pulled key never vouches for anything itself, whatever time it claims (an attacker
   chooses that too). It's reported in `pulled`; the chain walks through it, and the next digest
   under a good key covers it (its hash runs through every row before it, and roll signs it only
@@ -7902,7 +7925,7 @@ type Sync = {
 };
 type NewSync = { environment: string; path?: string; kind: string; target: Record<string, unknown>; keys?: string[]; prefix?: string };
 type SyncKind = { kind: string; label: string; values: boolean; signed: boolean; certificate: boolean; fields: { name: string; label: string; required: boolean; placeholder: string }[] }; // certificate: keys names one managed pki key
-type AuditEntry = { id: number; seq?: number; hash?: string; at: number; actor: string; action: string; environment: string | null; path: string | null; keys: string[]; summary: string; ip: string | null; approval?: Approval; digest?: string };
+type AuditEntry = { id: number; seq?: number; hash?: string; at: number; actor: string; as_operator?: boolean; action: string; environment: string | null; path: string | null; keys: string[]; summary: string; ip: string | null; approval?: Approval; digest?: string };
 type AuditVerification = { ok: boolean; from: number | null; through: number | null; signed_at: number | null; head: number | null; rows: number; digests: number; unchained: number; broken: { seq?: number; reason: string; detail: string } | null; legacy?: { signer: "issuer key"; digests: number; through: number }; pulled?: { kid: string; pulled_at: number; digests: number; first: number; last: number; countersigned: number | null }[] }; // digests: the ones that vouch (digest key and legacy); pulled: digests on pulled keys, countersigned by the next good digest's own row, or null (a `pulled` break)
 // The approval that let the request through roll-access's gate (docs/permissions.md, "What a
 // product is told about an approval"): an `ask` approved (no `until`), or a rule an approval
@@ -7935,8 +7958,9 @@ tokens(id PK, project_id, name, hash UNIQUE, prefix, environments, paths, action
 identities(id PK, project_id, name, issuer, audience, subject, claims, environments, paths,
        actions, ttl_minutes, created_at, created_by, last_used_at, last_subject)
 audit(id INTEGER PK, project_id, at, actor, action, env_id, path, keys, summary, ip, approval,
-      seq, hash, digest, event, event_data, taken_by, personal_of)  -- UNIQUE (project_id, seq); digest: an audit.digest row's JWS; event: the feed's kind ("Events");
-      -- taken_by: on a backup's or a verify's row from an admin's session, the person (its actor is `operator`); outside the chain and every export
+      seq, hash, digest, event, event_data, taken_by, personal_of, as_operator)  -- UNIQUE (project_id, seq); digest: an audit.digest row's JWS; event: the feed's kind ("Events");
+      -- as_operator: 1 on an admin account's row (its actor is the person); in the chain (v2)
+      -- taken_by: on a backup's or a verify's row from an admin's session from before the actor named the person (it said `operator`); read, no longer written; outside the chain and every export
       -- personal_of: on the row of a personal value's write, its person (`usr_…`): the reads answer the row to them and the operator token only; outside the chain and every export
 audit_heads(project_id PK, seq, hash, at, digest_seq, digest_at, start_seq, mac)  -- mac: HMAC under ROLL_SECRET_KEY
 event_marks(project_id, mark, at, PRIMARY KEY (project_id, mark))  -- events written once a day
