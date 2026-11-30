@@ -43,7 +43,7 @@ use search_es::meta::IndexMeta;
 use search_es::remote::links::{self, FollowCheck};
 use search_es::xpack::ccr::{self, FollowRecord, FollowStatus, FollowStorage, LeaderState};
 use search_es::{Cluster, EsError, EsResult};
-use search_store::{Follow, FollowBatch, FollowState, LeaderShard, LeaderView, ShardId, ShardManifest, TailProgress, Version, WalSource};
+use search_store::{Follow, FollowBatch, FollowState, LeaderShard, ShardId, ShardManifest, TailProgress, Version, WalSource};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
