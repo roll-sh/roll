@@ -173,8 +173,11 @@ impl apps_control::integrations::DomainTls for FakeTls {
 /// roll secrets' search provider, through search's keys route).
 struct FakeResources;
 
-/// The roles the fake made and ended for data copies, in order.
+/// The roles the fake made and ended for data copies, and the extensions it made for them, in
+/// order.
 static COPY_LOGINS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// The tools' image the fake names for `main`: pinned, as rolld's is.
+const COPY_IMAGE: &str = "postgres:17.11-alpine@sha256:eee6c6e1b0894fa4fe0075eb054af9fd1cf39a35321c2d4110626cfe506411fb";
 /// What the fake branched and deleted for environments' own data, in order.
 static BRANCHED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// What the fake made and revoked for `logs` links, in order.
@@ -198,14 +201,23 @@ impl apps_control::integrations::Resources for FakeResources {
     }
 
     /// A data copy's own role on `main` (a Postgres 17), never the link's `app` login.
-    async fn copy_login(&self, kind: apps_control::model::LinkKind, r#ref: &str, _ttl_minutes: u64) -> anyhow::Result<Option<apps_control::integrations::CopyLogin>> {
+    async fn copy_login(&self, kind: apps_control::model::LinkKind, r#ref: &str, _ttl_minutes: u64, app_roles: &[String]) -> anyhow::Result<Option<apps_control::integrations::CopyLogin>> {
         if (kind.as_str(), r#ref) != ("postgres", "main") {
             return Ok(None);
         }
         let mut made = COPY_LOGINS.lock();
-        let role = format!("roll_copy{}", made.len() / 2);
-        made.push(format!("made {role}"));
-        Ok(Some(apps_control::integrations::CopyLogin { url: format!("postgres://{role}:role-pw-{role}@db.roll.test:5432/main"), kept: role, major: Some(17) }))
+        let role = format!("roll_copy{}", made.iter().filter(|m| m.starts_with("made ")).count());
+        made.push(format!("made {role} for {}", app_roles.join(",")));
+        Ok(Some(apps_control::integrations::CopyLogin { url: format!("postgres://{role}:role-pw-{role}@db.roll.test:5432/main"), kept: role, image: Some(COPY_IMAGE.into()) }))
+    }
+
+    /// The source's extensions, made by the database's owner; it has no `postgis`.
+    async fn copy_extensions(&self, _kind: apps_control::model::LinkKind, _ref: &str, kept: &str, extensions: &[(String, String)]) -> anyhow::Result<Option<Vec<(String, String)>>> {
+        let unmade: Vec<(String, String)> = extensions.iter().filter(|(n, _)| n == "postgis").map(|(n, _)| (n.clone(), "roll Postgres doesn't have it".to_string())).collect();
+        if unmade.is_empty() {
+            COPY_LOGINS.lock().push(format!("extensions {} for {kept}", extensions.iter().map(|(n, s)| format!("{s}.{n}")).collect::<Vec<_>>().join(",")));
+        }
+        Ok(Some(unmade))
     }
 
     async fn end_copy_login(&self, _kind: apps_control::model::LinkKind, _ref: &str, kept: &str) -> anyhow::Result<()> {
@@ -4362,7 +4374,9 @@ async fn a_project_that_requires_signed_images_refuses_unsigned_ones() {
 
 /// Moving a database's data in: Postgres' own tools in a container on the environment's network,
 /// the source's URL only ever in that container's environment, the target signed in to as a role
-/// of the copy's own; a target with tables, a private source and another project's roll database
+/// of the copy's own that is recorded until it's ended, the source's extensions made first by
+/// the database's owner; a target with tables, a private source, another project's roll database
+/// (by a token, or by the session a token acts within) and an extension the target can't have
 /// are refused.
 #[tokio::test]
 async fn a_data_copy_runs_postgres_tools_with_the_source_in_their_environment_and_refuses_what_it_must() {
@@ -4375,6 +4389,7 @@ async fn a_data_copy_runs_postgres_tools_with_the_source_in_their_environment_an
         "OLD_DATABASE_URL": "postgres://old:s3cr3t-old@93.184.216.34:6543/shop?sslmode=require",
         "INSIDE_URL": "postgres://old:s3cr3t-in@10.0.0.5/shop",
         "ORDERS_URL": "postgres://app:s3cr3t-orders@db.roll.test:5432/orders",
+        "APP_DATABASE_URL": "postgres://roll_app1:s3cr3t-app@db.roll.test:5432/main",
     }, "seal": ["OLD_DATABASE_URL"]});
     assert_eq!(call(&w.api, "PATCH", &format!("{env}/variables"), Some(vars)).await.0, StatusCode::OK);
     // Nothing to copy into yet; then the service's own link.
@@ -4397,6 +4412,13 @@ async fn a_data_copy_runs_postgres_tools_with_the_source_in_their_environment_an
     assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     let said = String::from_utf8(resp.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
     assert!(said.contains("another project") && !said.contains("s3cr3t"), "{said}");
+    // A person's token that may, within a session that may not: both are asked.
+    let all: roll_auth::scope::Scope = serde_json::from_value(json!([{"product": "*", "resources": "*", "actions": {"read": "allow", "write": "allow", "deploy": "allow"}}])).unwrap();
+    let session = roll_auth::Grant { id: "usr_u".into(), name: "u".into(), kind: roll_auth::GrantKind::Session, scope: Arc::new(serde_json::from_value(json!([{"product": "apps", "resources": "*", "actions": {"read": "allow", "write": "allow", "deploy": "allow"}}])).unwrap()), user: Some("usr_u".into()), ask_otherwise: false };
+    let mut req = Request::post(&copy).header("content-type", "application/json").body(Body::from(json!({"from_var": "ORDERS_URL"}).to_string())).unwrap();
+    req.extensions_mut().insert(roll_auth::Grant { id: "tok_p".into(), name: "mine".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(all), user: Some("usr_u".into()), ask_otherwise: false });
+    req.extensions_mut().insert(roll_auth::SessionGrant(session));
+    assert_eq!(w.api.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN, "the session the token acts within can't read it");
     assert!(w.fake.copies.lock().is_empty() && COPY_LOGINS.lock().is_empty(), "nothing ran, no role was made");
 
     let ended = |job: String| {
@@ -4413,28 +4435,49 @@ async fn a_data_copy_runs_postgres_tools_with_the_source_in_their_environment_an
             panic!("copy {job} never ended");
         }
     };
-    // The copy: a job, in the official image at the database's version, on the app's network.
+    // The copy: a job, in the official image at the database's version (pinned), on the app's
+    // network. The source has an extension beside its tables and one in a schema of its own.
+    *w.fake.copy_source_extensions.lock() = vec![("pgcrypto".into(), "public".into(), 4), ("citext".into(), "ext".into(), 0)];
     let (st, job) = call(&w.api, "POST", &copy, Some(json!({"from_var": "OLD_DATABASE_URL"}))).await;
     assert_eq!(st, StatusCode::ACCEPTED, "{job}");
     assert_eq!(job["command"], "data copy: OLD_DATABASE_URL into postgres main");
     let (job, log) = ended(job["id"].as_str().unwrap().to_string()).await;
     assert_eq!((job["status"].as_str(), job["exit_code"].as_i64()), (Some("succeeded"), Some(0)), "{job} {log}");
     assert!(log.contains("public.users: 2 rows") && log.contains("copied 2 tables, 7 rows in "), "{log}");
-    let spec = w.fake.copies.lock()[0].clone();
+    // Two containers: the look, then the copy.
+    let ran = w.fake.copies.lock().clone();
+    assert_eq!(ran.iter().map(|s| s.vars.iter().find(|(n, _)| n == "ROLL_COPY_STEP").map(|(_, v)| v.as_str())).collect::<Vec<_>>(), [Some("look"), Some("copy")]);
+    let spec = ran[1].clone();
     let app = w.fake.instances(&id).into_iter().map(|(n, _, _)| n).find_map(|n| w.fake.spec(&n)).expect("the app's instance");
-    assert_eq!((spec.image.as_str(), spec.port, &spec.network), ("postgres:17-alpine", None, &app.network));
+    assert_eq!((spec.image.as_str(), spec.port, &spec.network), (COPY_IMAGE, None, &app.network));
     let var = |k: &str| spec.vars.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+    // The owner made the extensions, so the copy's login makes none; the dump leaves out the
+    // schema made with one.
+    assert_eq!((var("ROLL_COPY_EXTENSIONS"), var("ROLL_COPY_SKIP_SCHEMAS")), (Some(""), Some("ext")));
+    assert!(log.contains("the source's extensions, made first: citext, pgcrypto") || log.contains("the source's extensions, made first: pgcrypto, citext"), "{log}");
     // The source as the tools' environment, dialed at the address that was checked; the target
     // as the copy's own role. Neither in the command, the job or its log.
     assert_eq!((var("ROLL_COPY_SRC_HOST"), var("ROLL_COPY_SRC_HOSTADDR"), var("ROLL_COPY_SRC_PORT"), var("ROLL_COPY_SRC_PASSWORD"), var("ROLL_COPY_SRC_SSLMODE")), (Some("93.184.216.34"), Some("93.184.216.34"), Some("6543"), Some("s3cr3t-old"), Some("require")));
     assert_eq!((var("ROLL_COPY_DST_USER"), var("ROLL_COPY_DST_PASSWORD"), var("ROLL_COPY_DST_DATABASE"), var("ROLL_COPY_INTO_EXISTING")), (Some("roll_copy0"), Some("role-pw-roll_copy0"), Some("main"), Some("0")));
     assert!(spec.vars.iter().all(|(k, _)| k.starts_with("ROLL_COPY_") || k == "ROLL_INSTANCE"), "none of the app's variables: {:?}", spec.vars.iter().map(|(k, _)| k).collect::<Vec<_>>());
     let command = spec.command.clone().unwrap();
-    assert!(command.contains("pg_dump --no-owner --no-acl") && command.contains("BEGIN;"), "{command}");
+    assert!(command.contains("pg_dump --no-owner --no-acl") && command.contains("BEGIN;") && command.contains("--restrict-key") && command.contains("--exclude-extension"), "{command}");
     for secret in ["s3cr3t-old", "93.184.216.34", "role-pw", "postgres://"] {
         assert!(!command.contains(secret) && !job.to_string().contains(secret) && !log.contains(secret), "{secret} in the command, the job or its log");
     }
-    assert_eq!(*COPY_LOGINS.lock(), ["made roll_copy0", "ended roll_copy0"], "its role is gone with it");
+    // Its role knows who the app signs in to this database as (a variable of its own), and is
+    // gone with the copy, its record too.
+    assert_eq!(*COPY_LOGINS.lock(), ["made roll_copy0 for roll_app1", "extensions public.pgcrypto,ext.citext for roll_copy0", "ended roll_copy0"], "its role is gone with it");
+    assert!(w.apps.store.copy_logins(10).unwrap().is_empty(), "and nothing is left to end");
+
+    // An extension the target can't have: said by its name, nothing copied, the role ended.
+    w.fake.copy_source_extensions.lock().push(("postgis".into(), "public".into(), 9));
+    let (_, job) = call(&w.api, "POST", &copy, Some(json!({"from_var": "OLD_DATABASE_URL"}))).await;
+    let (job, log) = ended(job["id"].as_str().unwrap().to_string()).await;
+    assert_eq!((job["status"].as_str(), job["exit_code"].as_i64()), (Some("failed"), Some(69)), "{job}");
+    assert!(log.contains("postgis (roll Postgres doesn't have it)") && log.contains("Nothing was copied") && !log.contains("rows in"), "{log}");
+    assert_eq!((w.fake.copies.lock().len(), COPY_LOGINS.lock().last().cloned()), (3, Some("ended roll_copy1".to_string())), "only the look ran");
+    w.fake.copy_source_extensions.lock().clear();
 
     // A target with tables: refused by the check in the container, nothing copied; said to go on.
     w.fake.copy_target_tables.store(3, Ordering::SeqCst);
@@ -4445,7 +4488,15 @@ async fn a_data_copy_runs_postgres_tools_with_the_source_in_their_environment_an
     let (_, job) = call(&w.api, "POST", &copy, Some(json!({"from_var": "OLD_DATABASE_URL", "into_existing": true}))).await;
     let (job, log) = ended(job["id"].as_str().unwrap().to_string()).await;
     assert_eq!(job["status"], "succeeded", "{job} {log}");
-    assert_eq!(COPY_LOGINS.lock().len(), 6, "each copy's own role, made and ended");
+    let logins = COPY_LOGINS.lock().clone();
+    assert_eq!((logins.iter().filter(|l| l.starts_with("made ")).count(), logins.iter().filter(|l| l.starts_with("ended ")).count()), (4, 4), "each copy's own role, made and ended: {logins:?}");
+
+    // A role a process that stopped left (recorded, used by no copy here): whoever has the
+    // service next ends it.
+    w.apps.store.add_copy_login(&id, apps_control::model::LinkKind::Postgres, "main", "roll_left").unwrap();
+    w.apps.resume_service(&id).await;
+    assert_eq!(COPY_LOGINS.lock().last().map(String::as_str), Some("ended roll_left"));
+    assert!(w.apps.store.copy_logins(10).unwrap().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

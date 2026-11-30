@@ -469,6 +469,16 @@ CREATE TABLE IF NOT EXISTS orphan_branches (
     at INTEGER NOT NULL,
     PRIMARY KEY (kind, ref, kept)
 ) WITHOUT ROWID;
+-- Data copies' own logins (`data_copy`): recorded when made, forgotten once ended, so one a
+-- stopped node left is ended by whoever has the service next.
+CREATE TABLE IF NOT EXISTS copy_logins (
+    service TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    ref TEXT NOT NULL,
+    kept TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (kind, ref, kept)
+) WITHOUT ROWID;
 -- Environments whose schedules don't run (scheduled: false): a cron's and run.schedules.
 CREATE TABLE IF NOT EXISTS env_unscheduled (
     service TEXT NOT NULL,
@@ -5786,6 +5796,23 @@ impl Store {
 
     pub fn forget_orphan_branch(&self, kind: LinkKind, r#ref: &str, kept: &str) -> Result<()> {
         self.db.execute("DELETE FROM orphan_branches WHERE kind = ? AND ref = ? AND kept = ?", params![kind.as_str(), r#ref, kept])?;
+        Ok(())
+    }
+
+    /// A data copy's login, recorded as soon as it's made (`kept`: what ends it; never its URL).
+    pub fn add_copy_login(&self, service: &str, kind: LinkKind, r#ref: &str, kept: &str) -> Result<()> {
+        self.db.execute("INSERT INTO copy_logins (service, kind, ref, kept, at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (kind, ref, kept) DO NOTHING", params![service, kind.as_str(), r#ref, kept, self.now()?])?;
+        Ok(())
+    }
+
+    /// The oldest `limit` copy logins still to end: each one's service, and what ends it.
+    pub fn copy_logins(&self, limit: usize) -> Result<Vec<(String, LinkKind, String, String)>> {
+        let rows: Vec<(String, String, String, String)> = self.db.query("SELECT service, kind, ref, kept FROM copy_logins ORDER BY at LIMIT ?", [limit as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        rows.into_iter().map(|(s, k, r, kept)| Ok((s, LinkKind::parse(&k)?, r, kept))).collect()
+    }
+
+    pub fn forget_copy_login(&self, kind: LinkKind, r#ref: &str, kept: &str) -> Result<()> {
+        self.db.execute("DELETE FROM copy_logins WHERE kind = ? AND ref = ? AND kept = ?", params![kind.as_str(), r#ref, kept])?;
         Ok(())
     }
 

@@ -2454,6 +2454,8 @@ impl Apps {
         if self.db(move |s| s.fail_orphans(&sid, &spare, took)).await.is_ok_and(|n| n > 0) {
             self.changed(service);
         }
+        // A data copy an earlier process ran left its login: ended now, with its job failed.
+        self.retry_copy_logins().await;
         let sid = service.to_string();
         let Ok(envs) = self.db(move |s| s.environments(&sid)).await else { return };
         for e in envs {
@@ -3570,6 +3572,7 @@ impl Apps {
             self.intercepts_checked.store(now, std::sync::atomic::Ordering::Relaxed);
             self.refresh_intercepts(&services, now).await;
             self.retry_orphan_branches().await;
+            self.retry_copy_logins().await;
             self.reap_sandboxes(now).await;
             self.peering_pass().await;
         }

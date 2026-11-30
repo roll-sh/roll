@@ -453,6 +453,9 @@ pub struct Apps {
     running_jobs: Mutex<HashMap<String, String>>,
     /// Which of them are data copies (`data_copy`): one at a time in an environment.
     copies: Mutex<std::collections::HashSet<String>>,
+    /// The copies' own logins this process still uses (what ends each, `copy_logins`' `kept`):
+    /// the minute's pass ends every other one of a service this node has.
+    copy_logins: Mutex<std::collections::HashSet<String>>,
     /// Cron runs this process runs now (a takeover's cleanup spares them).
     /// Cron runs going on this node: run id → (service, environment).
     pub(crate) running_runs: Mutex<HashMap<String, (String, String)>>,
@@ -917,6 +920,7 @@ impl Apps {
             cancels: Mutex::new(HashMap::new()),
             running_jobs: Mutex::new(HashMap::new()),
             copies: Mutex::default(),
+            copy_logins: Mutex::default(),
             running_runs: Mutex::default(),
             hosts: Mutex::default(),
             hosts_gen: Default::default(),

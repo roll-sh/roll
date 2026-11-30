@@ -681,44 +681,57 @@ impl Resources for RollResources {
 
     /// A data copy's own role on a Postgres project (roll secrets' provider makes it, as a
     /// managed link's: `CREATE ROLE … VALID UNTIL`, write and create, never the project's
-    /// password), and the server's major version for the tools' image.
-    async fn copy_login(&self, kind: LinkKind, r#ref: &str, ttl_minutes: u64) -> anyhow::Result<Option<apps_control::integrations::CopyLogin>> {
+    /// password), and the image of the tools at the server's major version: the one its computes
+    /// are pinned to (`pg_control::config::IMAGES`), never a tag that moves.
+    async fn copy_login(&self, kind: LinkKind, r#ref: &str, ttl_minutes: u64, app_roles: &[String]) -> anyhow::Result<Option<apps_control::integrations::CopyLogin>> {
         let (LinkKind::Postgres, Some(c)) = (kind, self.postgres.clone()) else { return Ok(None) };
-        let (api, r) = (self.products.clone(), r#ref.to_string());
+        let (api, r, app_roles) = (self.products.clone(), r#ref.to_string(), app_roles.to_vec());
         blocking(move || {
             let project = c.store.project(&r)?.ok_or_else(|| anyhow::anyhow!("no Postgres project {r}"))?;
-            let (url, handle) = crate::secrets::postgres_copy_role(&api, &r, ttl_minutes).map_err(|e| anyhow::anyhow!("{e}"))?;
-            Ok(Some(apps_control::integrations::CopyLogin { url: url.expose().to_string(), kept: handle.to_string(), major: Some(project.pg_version) }))
+            let image = pg_control::config::IMAGES.iter().find(|(v, _)| *v == project.pg_version).map(|(_, i)| i.to_string());
+            let (url, handle) = crate::secrets::postgres_copy_role(&api, &r, ttl_minutes, &app_roles).map_err(|e| anyhow::anyhow!("{e}"))?;
+            Ok(Some(apps_control::integrations::CopyLogin { url: url.expose().to_string(), kept: handle.to_string(), image }))
         })
         .await
     }
 
-    async fn end_copy_login(&self, kind: LinkKind, r#ref: &str, kept: &str) -> anyhow::Result<()> {
+    /// The source's extensions made on the copy's endpoint as the project's owner, which the
+    /// copy's role isn't.
+    async fn copy_extensions(&self, kind: LinkKind, _ref: &str, kept: &str, extensions: &[(String, String)]) -> anyhow::Result<Option<Vec<(String, String)>>> {
+        if kind != LinkKind::Postgres {
+            return Ok(None);
+        }
+        let (api, handle, extensions) = (self.products.clone(), serde_json::from_str::<serde_json::Value>(kept)?, extensions.to_vec());
+        blocking(move || crate::secrets::postgres_copy_extensions(&api, &handle, &extensions).map(Some).map_err(|e| anyhow::anyhow!("{e}"))).await
+    }
+
+    /// The copy's role dropped, what it made given to the database's owner role (never the
+    /// project's superuser: `crate::secrets::postgres_end_copy_role`).
+    async fn end_copy_login(&self, kind: LinkKind, _ref: &str, kept: &str) -> anyhow::Result<()> {
         if kind != LinkKind::Postgres {
             return Ok(());
         }
-        let (api, r, handle) = (self.products.clone(), r#ref.to_string(), serde_json::from_str::<serde_json::Value>(kept)?);
-        blocking(move || crate::secrets::postgres_end_role(&api, &r, &handle).map_err(|e| anyhow::anyhow!("{e}"))).await
+        let (api, handle) = (self.products.clone(), serde_json::from_str::<serde_json::Value>(kept)?);
+        blocking(move || crate::secrets::postgres_end_copy_role(&api, &handle).map_err(|e| anyhow::anyhow!("{e}"))).await
     }
 
     /// A URL that connects to one of this deployment's own endpoints, as `connection_uri` writes
     /// them (`<endpoint>.<domain>`, or the proxy's own host with `options=endpoint=<endpoint>`):
-    /// the endpoint's project.
+    /// the endpoint's project. The endpoint is read as the proxy reads it
+    /// (`pg_proxy::protocol::take_endpoint_option`: the last one `options` names, `--endpoint=`
+    /// and `-c endpoint=` too, before the host's), so both always mean the same database.
     async fn roll_database(&self, url: &url::Url) -> Option<String> {
         let c = self.postgres.clone()?;
         let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
         if url.port().unwrap_or(5432) != c.config.public_port {
             return None;
         }
-        let endpoint = match &c.config.public_domain {
-            Some(domain) => host.strip_suffix(&format!(".{}", domain.to_ascii_lowercase()))?.to_string(),
-            None => {
-                if host != c.config.public_host.to_ascii_lowercase() {
-                    return None;
-                }
-                url.query_pairs().find(|(k, _)| k == "options").and_then(|(_, v)| v.split_whitespace().find_map(|o| o.strip_prefix("endpoint=").map(str::to_string)))?
-            }
-        };
+        let named = c.config.public_domain.as_ref().and_then(|domain| host.strip_suffix(&format!(".{}", domain.to_ascii_lowercase())).map(str::to_string));
+        if named.is_none() && host != c.config.public_host.to_ascii_lowercase() {
+            return None;
+        }
+        let options = url.query_pairs().find(|(k, _)| k == "options").map(|(_, v)| v.into_owned()).unwrap_or_default();
+        let endpoint = pg_proxy::protocol::take_endpoint_option(&options).0.or(named)?;
         blocking(move || Ok(c.store.endpoint(&endpoint)?.map(|e| e.project_id))).await.ok().flatten()
     }
 

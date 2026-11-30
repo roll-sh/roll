@@ -2244,7 +2244,7 @@ async fn data_copy(State(apps): S, Path((id, env)): Path<(String, String)>, ext:
     let body = body(&b)?;
     // What it was asked for: names, never the URL they hold.
     let asked = json!({ "from_var": body.get("from_var"), "from_secret_ref": body.get("from_secret_ref"), "into_existing": body.get("into_existing").and_then(Value::as_bool).unwrap_or(false), "link": body.get("link") });
-    let job = apps.start_data_copy(&id, &env, body, asker(&ext)).await?;
+    let job = apps.start_data_copy(&id, &env, body, asker(&ext), [roll_auth::Grant::on(&ext), roll_auth::SessionGrant::on(&ext)]).await?;
     let mut data = asked;
     data["job"] = json!(job.id);
     apps.audit("data.copy_started", &id, &env, actor(&ext), data).await;

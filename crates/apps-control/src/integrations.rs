@@ -718,12 +718,22 @@ pub trait Resources: Send + Sync {
     /// A login of a data copy's own on a linked Postgres database (`crate::data_copy`): a role
     /// made for the copy that may create in the database, good for `ttl_minutes` and ended with
     /// [`Resources::end_copy_login`]. Never the database's own login where the product can issue
-    /// one. None: this kind issues none, and the copy connects as the link does.
-    async fn copy_login(&self, _kind: LinkKind, _ref: &str, _ttl_minutes: u64) -> anyhow::Result<Option<CopyLogin>> {
+    /// one. `app_roles`: who the environment's own variables sign in to this database as, for
+    /// the end to let change what the copy made. None: this kind issues none, and the copy
+    /// connects as the link does.
+    async fn copy_login(&self, _kind: LinkKind, _ref: &str, _ttl_minutes: u64, _app_roles: &[String]) -> anyhow::Result<Option<CopyLogin>> {
         Ok(None)
     }
-    /// End what [`Resources::copy_login`] made (`kept`): what the role made stays, the
-    /// database's own.
+    /// The extensions a copy's source uses (each with the schema it's in there), made in the
+    /// target before the restore by who may make them, which the copy's own login may not.
+    /// `kept`: the copy's login. The names are whatever the source's server said. What couldn't
+    /// be made, each with why (none made then). None: this product makes none, and the copy's
+    /// own login tries.
+    async fn copy_extensions(&self, _kind: LinkKind, _ref: &str, _kept: &str, _extensions: &[(String, String)]) -> anyhow::Result<Option<Vec<(String, String)>>> {
+        Ok(None)
+    }
+    /// End what [`Resources::copy_login`] made (`kept`), whether or not it's still there: what
+    /// the role made stays, owned by a role of the database's that is no superuser.
     async fn end_copy_login(&self, _kind: LinkKind, _ref: &str, _kept: &str) -> anyhow::Result<()> {
         Ok(())
     }
@@ -784,13 +794,14 @@ pub struct CopyLogin {
     pub url: String,
     /// What ends it again.
     pub kept: String,
-    /// The server's major version, when the product knows it: the tools' image follows it.
-    pub major: Option<u32>,
+    /// The image whose client tools match the server (the official `postgres` at its major
+    /// version), pinned by digest, when the product knows it.
+    pub image: Option<String>,
 }
 
 impl std::fmt::Debug for CopyLogin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CopyLogin").field("url", &"<redacted>").field("major", &self.major).finish()
+        f.debug_struct("CopyLogin").field("url", &"<redacted>").field("image", &self.image).finish()
     }
 }
 
