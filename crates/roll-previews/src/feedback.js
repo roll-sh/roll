@@ -1,6 +1,8 @@
 // roll previews' feedback button (docs/previews.md, "Feedback on the preview page"). The preview's
 // proxy adds it to the pages of people who came in through roll. It holds no credential: it picks
-// an element, takes a note, and opens roll, where the signed-in person posts it on the change. A
+// an element, takes a note, and opens roll, where the signed-in person posts it on the change. The
+// note waits on this host for roll's window (`/__roll/draft`), which gets only its token, and the
+// form keeps the reviewer's text until roll says it was posted. A
 // share link's guest (the link takes notes) posts it from here instead, with a name, through the
 // preview's own host (`/__roll/notes`, the link's cookie); they see only their link's notes.
 (() => {
@@ -184,8 +186,14 @@ textarea{min-height:72px;resize:vertical}
     rec.querySelector("span").textContent = `Attach a replay of my last ${recorder.seconds()} s here (nothing I typed)`;
     rec.hidden = false;
   };
+  // Sent once a note: a second Send of the same form (roll's window didn't open) asks again for
+  // the token it got, not for another upload.
+  let replaySent = null;
   const sendRecording = () => {
     if (!taken || !rec.querySelector("input").checked) return "";
+    return (replaySent = replaySent || uploadRecording());
+  };
+  const uploadRecording = () => {
     const sent = fetch("/__roll/recording", { method: "POST", credentials: "same-origin", headers: { "content-type": "application/json" }, body: taken })
       .then((r) => (r.ok ? r.json() : null))
       .then((j) => (j && typeof j.recording === "string" ? j.recording : ""))
@@ -506,8 +514,50 @@ textarea{min-height:72px;resize:vertical}
     document.removeEventListener("mousemove", move, true);
     document.removeEventListener("click", pick, true);
   };
+  // A note on its way to roll (a team reviewer's): kept on this host under a token, which is all
+  // roll's window gets, so a long note never rides in an address. The form stays as it was until
+  // this host says roll posted it (asked every 2 s, and when this page has the focus back): a
+  // window the browser blocked, a sign-in that failed or one closed too soon loses nothing, and
+  // Send opens roll again with the same draft. Only where roll previews keeps drafts (sealed);
+  // elsewhere (roll apps' hosts) the name is unset and the note goes in the address as before.
+  const DRAFT = typeof __ROLL_DRAFT__ !== "undefined" && __ROLL_DRAFT__;
+  let handed = null, asking = 0;
+  const posted = () => {
+    const mine = handed;
+    if (!mine || document.hidden) return;
+    fetch(`/__roll/draft?draft=${encodeURIComponent(mine.draft)}`, { credentials: "same-origin", cache: "no-store" })
+      .then(async (r) => {
+        if (handed !== mine) return;
+        if (r.status === 404) {
+          // Past its half hour: the text is still here, to send again.
+          unhand();
+          say("roll didn't post it in half an hour. Send it again.");
+        } else if (r.ok && (await r.json()).posted === true) {
+          reset();
+          load();
+        }
+      })
+      .catch(() => {});
+  };
+  const say = (text) => { said.hidden = false; said.textContent = text; };
+  const unhand = () => {
+    handed = null;
+    clearInterval(asking);
+    removeEventListener("focus", posted);
+    form.querySelector(".go").textContent = GUEST ? "Send" : "Post in roll";
+  };
+  const hand = (q, text) => {
+    unhand();
+    handed = { draft: q.get("fb_draft"), q, text };
+    asking = setInterval(posted, 2000);
+    addEventListener("focus", posted);
+    form.querySelector(".go").textContent = "Open roll again";
+    say("Post it in roll's window. Your note stays here until roll has it.");
+  };
   const reset = () => {
     stop();
+    unhand();
+    replaySent = null;
     picked = null;
     screen = null;
     through = null;
@@ -551,18 +601,38 @@ textarea{min-height:72px;resize:vertical}
   });
   $(".cancel").addEventListener("click", reset);
   document.addEventListener("keydown", (e) => { if (e.key === "Escape" && (picking || !form.hidden)) reset(); });
+  let sending = false;
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
-    if (!picked || !note.value.trim()) return;
-    // Its picture's token (sent when it was taken; waited for only if it's still on its way).
-    const shot = screen ? await screen : "";
-    const own = through && thru.querySelector("input").checked ? await through : null;
-    const replay = await sendRecording();
+    if (!picked || !note.value.trim() || sending) return;
+    // Already on its way and unchanged: roll's window again, with the same draft (opened on this
+    // click itself, so a browser that blocked the first one lets this one through).
+    if (handed && handed.text === note.value.trim()) return openRoll(handed.q);
     const ctx = {
       steps: steps.map(([t, what]) => `${Math.max(0, Math.round((Date.now() - t) / 1000))}s before · ${what}`),
       errors,
       requests: [...failed.values()].slice(-5),
     };
+    const text = note.value.trim();
+    // A team reviewer's note goes to this host while its replay does (roll's window opens on
+    // this click, so neither waits for the other).
+    const draft = { path: location.pathname, selector: picked.selector, box: picked.box, viewport: `${innerWidth}x${innerHeight}`, note: text, ...ctx, ua: navigator.userAgent.slice(0, 300) };
+    sending = true;
+    const keeping = !GUEST && DRAFT
+      ? fetch("/__roll/draft", { method: "POST", credentials: "same-origin", headers: { "content-type": "application/json" }, body: JSON.stringify(draft) })
+          .then(async (r) => {
+            if (!r.ok) throw new Error((await r.text()).slice(0, 200) || `${r.status}`);
+            const j = await r.json();
+            return typeof j.draft === "string" ? { draft: j.draft } : {};
+          })
+          .catch((err) => ({ error: err.message }))
+      : null;
+    // Its picture's token (sent when it was taken; waited for only if it's still on its way).
+    const shot = screen ? await screen : "";
+    const own = through && thru.querySelector("input").checked ? await through : null;
+    const replay = await sendRecording();
+    const kept = keeping ? await keeping : {};
+    sending = false;
     if (GUEST) {
       try { localStorage.setItem("roll_guest_name", name.value.trim()); } catch {}
       const go = form.querySelector(".go");
@@ -582,27 +652,34 @@ textarea{min-height:72px;resize:vertical}
         .finally(() => { go.disabled = false; });
       return;
     }
+    // Not kept (this host couldn't take it): nothing opens, and the text stays to send again.
+    if (kept.error) return say(`Not sent: ${kept.error}`);
     // The path only: a query can hold a token (a sign-in callback, a reset link), and the note
-    // may end up on a public pull request.
-    const q = new URLSearchParams({
-      fb_path: location.pathname,
-      fb_selector: picked.selector,
-      fb_box: picked.box,
-      fb_viewport: `${innerWidth}x${innerHeight}`,
-      fb_note: note.value.trim(),
-      fb_errors: JSON.stringify(errors),
-      fb_steps: JSON.stringify(steps.map(([t, what]) => `${Math.max(0, Math.round((Date.now() - t) / 1000))}s before · ${what}`)),
-      fb_requests: JSON.stringify([...failed.values()].slice(-5)),
-      fb_ua: navigator.userAgent.slice(0, 300),
-    });
+    // may end up on a public pull request. With a draft kept, roll's window gets its token and
+    // reads the rest from roll; without (nothing kept sealed here), it rides in the address.
+    const q = kept.draft
+      ? new URLSearchParams({ fb_draft: kept.draft })
+      : new URLSearchParams({
+          fb_path: draft.path,
+          fb_selector: draft.selector,
+          fb_box: draft.box,
+          fb_viewport: draft.viewport,
+          fb_note: text,
+          fb_errors: JSON.stringify(ctx.errors),
+          fb_steps: JSON.stringify(ctx.steps),
+          fb_requests: JSON.stringify(ctx.requests),
+          fb_ua: draft.ua,
+        });
     if (shot) q.set("fb_screen", shot);
     if (own) q.set("fb_through", own.through);
     if (replay) q.set("fb_recording", replay);
     // In a small window of roll's that posts it and closes (its form alone), the page's own list
     // read again when this one has the focus back; the whole dashboard where a popup can't open.
-    // `noopener` either way: the page gets no handle on roll's window.
+    // `noopener` either way: the page gets no handle on roll's window, so only this host can
+    // say the note was posted: until it does, the form keeps the text.
     openRoll(q);
-    reset();
+    if (kept.draft) hand(q, text);
+    else reset();
   });
   // roll's small window for a note, a reply or a resolve (its form or thread alone), the page's
   // own list read again when this one has the focus back; the whole dashboard where a popup can't

@@ -191,6 +191,74 @@ pub struct GuestNote {
     pub recording: String,
 }
 
+/// The largest draft read from a page (`POST /__roll/draft`): a 4,000-character note is 12 KiB
+/// in UTF-8 at most, and what happened on the page about as much again.
+pub const DRAFT_MAX: usize = 64 << 10;
+/// A note's length at most, as the page's form and roll's count it (UTF-16 units).
+pub const NOTE_CHARS: usize = 4000;
+/// The most drafts waiting for roll's window, per preview: the oldest go.
+pub const DRAFTS_WAITING: usize = 20;
+
+/// A note's draft as a team reviewer's page sent it (`POST /__roll/draft`), kept sealed on roll
+/// until roll's window posts it: what the page's button used to put in that window's address.
+/// All of it is the page's words (a fork's preview's code can send any), so roll's window reads
+/// it as it read the address: text to show and to cut, never anything to follow.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Draft {
+    pub path: String,
+    #[serde(default)]
+    pub selector: String,
+    /// The element's place on the page (`left,top,width,height`).
+    #[serde(default, rename = "box")]
+    pub place: String,
+    #[serde(default)]
+    pub viewport: String,
+    pub note: String,
+    #[serde(default)]
+    pub errors: Vec<String>,
+    #[serde(default)]
+    pub steps: Vec<String>,
+    #[serde(default)]
+    pub requests: Vec<String>,
+    /// The browser's user agent.
+    #[serde(default)]
+    pub ua: String,
+}
+
+impl Draft {
+    /// A draft read from what a page sent, bounded: a note of 1 to [`NOTE_CHARS`] (one past it
+    /// is refused, never cut: it's the reviewer's own words), and the page's own names and
+    /// lines cut to what roll's window shows of them (5 errors and failed requests, 20 steps,
+    /// 200 characters each).
+    pub fn read(bytes: &[u8]) -> Result<Draft, String> {
+        let mut d: Draft = serde_json::from_slice(bytes).map_err(|_| "expected {path, selector?, box?, viewport?, note, errors?, steps?, requests?, ua?}".to_string())?;
+        d.note = d.note.trim().to_string();
+        if d.note.is_empty() || d.note.encode_utf16().count() > NOTE_CHARS {
+            return Err(format!("a note is 1 to {NOTE_CHARS} characters"));
+        }
+        let cut = |s: &mut String, n: usize| {
+            if let Some((at, _)) = s.char_indices().nth(n) {
+                s.truncate(at);
+            }
+        };
+        let last = |l: &mut Vec<String>, most: usize| {
+            let over = l.len().saturating_sub(most);
+            l.drain(..over);
+            l.iter_mut().for_each(|s| cut(s, 200));
+        };
+        cut(&mut d.path, 2000);
+        cut(&mut d.selector, 300);
+        cut(&mut d.place, 64);
+        cut(&mut d.viewport, 32);
+        cut(&mut d.ua, 300);
+        last(&mut d.errors, 5);
+        last(&mut d.requests, 5);
+        last(&mut d.steps, 20);
+        Ok(d)
+    }
+}
+
 /// The most of its reviewer's own requests through roll a note carries, newest first.
 pub const NOTE_REQUESTS: usize = 50;
 /// How far back they go from when the note's form opened (ms).

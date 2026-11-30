@@ -644,6 +644,32 @@ export async function noteRecording(id: string, note: string): Promise<NoteRecor
   return (await res.json()) as NoteRecording;
 }
 
+/** A note waiting on roll for its window (`GET …/drafts/{draft}`), as its reviewer's page sent
+ * it. The page's own words (a fork's preview's marked `outside`): text to show, never to follow. */
+export interface NoteDraft {
+  draft: string;
+  outside?: boolean;
+  path: string;
+  selector: string;
+  box: string;
+  viewport: string;
+  note: string;
+  errors: string[];
+  steps: string[];
+  requests: string[];
+  ua: string;
+}
+
+/** The draft a preview page's button kept for roll's window (`fb_draft`, its token), or `null`
+ * when none waits: its note was posted already, or its half hour ended. */
+export async function noteDraft(id: string, draft: string): Promise<NoteDraft | null> {
+  const res = await fetch(`${ROLL_API}${one(id)}/drafts/${encodeURIComponent(draft)}`, withSession({ headers: apiHeaders(), cache: "no-store" }));
+  onApiStatus(res.status);
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`.trim());
+  return (await res.json()) as NoteDraft;
+}
+
 export async function screenshotUrl(id: string, previous = false, phone = false, base = false, page?: string, diff?: "base" | "previous"): Promise<string> {
   const q = [previous ? "previous=1" : "", phone ? "view=phone" : "", base ? "base=1" : "", page ? `page=${encodeURIComponent(page)}` : "", diff ? `diff=${diff}` : ""].filter(Boolean).join("&");
   const res = await fetch(`${ROLL_API}${one(id)}/screenshot${q ? `?${q}` : ""}`, withSession({ headers: apiHeaders(), cache: "no-store" }));
@@ -701,6 +727,9 @@ export const previewsApi = {
    * the last two minutes before its form opened; a guest's and a fork's preview's marked `outside`),
    * and whether it keeps a session replay (`recording`: `noteRecording` reads it). */
   notes: (id: string) => call<{ notes: { id: string; path: string; note: string; by: string; work?: { number: number; url: string }; requests?: RequestLine[]; recording?: boolean }[] }>("GET", `${one(id)}/notes`),
+  /** The draft this note was posted from (`fb_draft`, the token the page's button got for it):
+   * its author's only, once. The page that kept the reviewer's text then lets go of it. */
+  claimDraft: (id: string, note: string, draft: string) => call<{ note: string; draft: true }>("POST", `${one(id)}/notes/${encodeURIComponent(note)}/draft`, { draft }),
   /** Its reviewer's session replay (`fb_recording`, a token the page's button got when the note
    * was sent), kept as the note's: its author's only, once. */
   attachRecording: (id: string, note: string, recording: string) => call<{ note: string; recording: true }>("POST", `${one(id)}/notes/${encodeURIComponent(note)}/recording`, { recording }),

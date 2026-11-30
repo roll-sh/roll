@@ -45,6 +45,8 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/previews/{id}/notes/{note}/screen", post(attach_screen))
         .route("/v1/previews/{id}/notes/{note}/requests", post(attach_requests))
         .route("/v1/previews/{id}/notes/{note}/recording", get(note_recording).post(attach_recording))
+        .route("/v1/previews/{id}/notes/{note}/draft", post(attach_draft))
+        .route("/v1/previews/{id}/drafts/{draft}", get(note_draft))
         .route("/v1/previews/{id}/mail", get(mails))
         .route("/v1/previews/{id}/mail/{mail}", get(mail_raw))
         .route("/v1/previews/{id}/screenshot.png", get(screenshot_link))
@@ -740,6 +742,54 @@ async fn attach_recording(AxState(e): S, Path((id, note)): Path<(String, String)
     };
     e.attach_recording(&id, &note, &body.recording, by.as_deref()).await?;
     Ok(Json(serde_json::json!({ "note": note, "recording": true })))
+}
+
+/// A draft's token as links carry it (`rdr_…`).
+fn draft_ok(draft: &str) -> bool {
+    draft.len() <= 64 && draft.strip_prefix("rdr_").is_some_and(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttachDraft {
+    draft: String,
+}
+
+/// A note's draft became this note (its `draft` token, which the page's button gave roll's
+/// window): the note's author's only, once. The page that sent it then lets go of the text.
+async fn attach_draft(AxState(e): S, Path((id, note)): Path<(String, String)>, who: Option<axum::Extension<roll_auth::SignedIn>>, grant: Option<axum::Extension<roll_auth::Grant>>, Json(body): Json<AttachDraft>) -> crate::Result<Json<serde_json::Value>> {
+    check_id(&id)?;
+    if !crate::store::note_id_ok(&note) || !draft_ok(&body.draft) {
+        return Err(Error::BadRequest("expected a note id and {draft: \"rdr_…\"}".into()));
+    }
+    let by = match (who, grant) {
+        (Some(axum::Extension(u)), None) => Some(aliases_of(&e, Some(&u)).await?),
+        (_, Some(axum::Extension(g))) => Some(vec![format!("token:{}", g.name)]),
+        (None, None) => None,
+    };
+    e.attach_draft(&id, &note, &body.draft, by.as_deref()).await?;
+    Ok(Json(serde_json::json!({ "note": note, "draft": true })))
+}
+
+/// A note waiting for roll's window, as its reviewer's page sent it: `{draft, outside?, path,
+/// selector, box, viewport, note, errors, steps, requests, ua}`. The page's words (a fork's
+/// preview's marked outside): text to show and cut, never anything to follow. Never cached.
+async fn note_draft(AxState(e): S, Path((id, draft)): Path<(String, String)>) -> crate::Result<Response> {
+    check_id(&id)?;
+    if !draft_ok(&draft) {
+        return Err(Error::NotFound("no such draft waiting".into()));
+    }
+    let kept = blocking(e.clone(), {
+        let (id, draft) = (id.clone(), draft.clone());
+        move |e| e.note_draft(&id, &draft)
+    })
+    .await?;
+    let mut body = serde_json::to_value(&kept).map_err(|err| Error::Internal(err.to_string()))?;
+    body["draft"] = serde_json::json!(draft);
+    if !e.store.row(&id)?.trusted {
+        body["outside"] = serde_json::json!(true);
+    }
+    Ok(outside_if_untrusted(&e, &id, ([(axum::http::header::CACHE_CONTROL, "private, no-store"), (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff")], Json(body)).into_response()))
 }
 
 /// A note's session replay: `{note, origin, outside?, recording}`, for the dashboard's player.
