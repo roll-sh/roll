@@ -5,11 +5,10 @@ import { KIND_HOME, fleet, mapBox, spendByKind, tally, viewsOf, type Step, type 
 import type { WorkspaceProject } from "@/lib/workspace-api";
 import { CARD_H, CARD_W, KIND_LABEL, missing, monthOf, projectMonth, resourceKey, usd, type ResourceState, type ResourceView } from "@/lib/workspace-resources";
 import { spendOf, type WorkspaceState } from "@/lib/workspace-store";
-import { tint } from "../agents/identity";
 import { Skeleton } from "../loading";
 import { KIND_ICON, KindTile } from "./kind";
 import { openNewProject } from "./new-project";
-import { ProjectIcon, iconColor } from "./project-icon";
+import { ProjectIcon } from "./project-icon";
 
 /** A panel on Home: the sheet's frame, a title row, then whatever it holds. */
 export function Panel({ id, title, aside, children, className = "" }: { id?: string; title: string; aside?: ReactNode; children: ReactNode; className?: string }) {
@@ -152,25 +151,20 @@ function MonthTicks({ elapsed, days }: { elapsed: number; days: number }) {
   );
 }
 
-const SHOWN_PROJECTS = 6;
 /** An amount as its figure reads, in cents: a bar is drawn from this, so "$0.00" never has one. */
 const cents = (v: number) => Math.round(v * 100);
 
 /**
  * The month's spend: so far and where it's heading, how far through the month it is, then where
- * the money goes: by project (one bar, each project in its own colour) and by product.
+ * the money goes by product. Each project's own figure is on its card beside this, so it isn't
+ * listed again here.
  * `known` false: the workspace didn't load, so there are no figures (never "$0.00").
  */
 export function MonthPanel({ ws, known, ready }: { ws: WorkspaceState; known: boolean; ready: boolean }) {
   const month = monthOf(new Date());
   const total = spendOf(ws, ws.projects.flatMap((p) => p.resources));
-  const rows = ws.projects.map((p) => ({ p, usd: spendOf(ws, p.resources).usd })).sort((a, b) => b.usd - a.usd);
-  const top = rows.slice(0, SHOWN_PROJECTS);
-  const rest = rows.slice(SHOWN_PROJECTS);
-  const restUsd = rest.reduce((n, r) => n + r.usd, 0);
   const kinds = spendByKind(ws.projects, ws.spend);
   const most = Math.max(0, ...kinds.map((k) => cents(k.usd)));
-  const billed = rows.reduce((n, r) => n + cents(r.usd), 0);
   const figure = (v: string) => (known ? v : ready ? "—" : <Skeleton className="h-5 w-20" />);
 
   return (
@@ -187,40 +181,6 @@ export function MonthPanel({ ws, known, ready }: { ws: WorkspaceState; known: bo
         <div className="mt-3">
           <MonthTicks elapsed={month.elapsed} days={month.days} />
         </div>
-
-        {known && rows.length > 0 && (
-          <>
-            <h3 className="mt-5 text-[11px] font-medium text-subtle">By project</h3>
-            <div className="mt-2 flex h-2 gap-0.5 overflow-hidden rounded-full bg-fg/[0.06]">
-              {rows
-                .filter((r) => cents(r.usd) > 0)
-                .map(({ p, usd: v }) => (
-                  <i key={p.id} title={`${p.name} · ${usd(v)}`} className="h-full min-w-[3px] bg-(--tint)" style={{ ...tint(iconColor(p)), width: `${(cents(v) / billed) * 100}%` }} />
-                ))}
-            </div>
-            <ul className="mt-2.5 space-y-1.5">
-              {top.map(({ p, usd: v }) => (
-                <li key={p.id} className="flex items-center gap-2 text-[12px]">
-                  {/* Its icon, not a swatch: two projects can share a colour, never a face. */}
-                  <ProjectIcon project={p} className="size-4" />
-                  <Link href={`/dashboard/projects/${p.id}`} title={p.name} className="min-w-0 flex-1 truncate text-muted transition-colors hover:text-fg">
-                    {p.name}
-                  </Link>
-                  <span className="font-mono text-[11.5px]">{usd(v)}</span>
-                  <span className="w-[68px] text-right font-mono text-[11px] text-subtle">≈ {usd(projectMonth(v, month))}</span>
-                </li>
-              ))}
-              {rest.length > 0 && (
-                <li className="flex items-center gap-2 text-[12px] text-subtle">
-                  <i aria-hidden className="size-4 shrink-0 rounded-[25%] bg-fg/10" />
-                  <span className="flex-1">{rest.length} more</span>
-                  <span className="font-mono text-[11.5px] text-fg">{usd(restUsd)}</span>
-                  <span className="w-[68px] text-right font-mono text-[11px]">≈ {usd(projectMonth(restUsd, month))}</span>
-                </li>
-              )}
-            </ul>
-          </>
-        )}
 
         {known && kinds.length > 0 && (
           <>
