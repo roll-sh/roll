@@ -10,6 +10,7 @@
 
 pub mod app;
 mod builders;
+pub mod buildpacks;
 mod caches;
 mod cargo;
 mod clojure;
@@ -78,6 +79,11 @@ pub struct Overrides {
     pub builder: Builder,
     /// The Dockerfile's path in the tree when `builder` is `dockerfile` (default `Dockerfile`).
     pub dockerfile: Option<String>,
+    /// The builder image when `builder` is `buildpacks` (default [`buildpacks::BUILDER`]).
+    pub builder_image: Option<String>,
+    /// The image a buildpacks build runs on (default: [`buildpacks::RUN_IMAGE`] with the default
+    /// builder, the builder image itself with another).
+    pub run_image: Option<String>,
     pub install: Option<String>,
     pub build: Option<String>,
     pub start: Option<String>,
@@ -121,6 +127,20 @@ pub enum Builder {
     /// Run a static site's functions (`netlify/functions/`, `api/`) as a small Node service
     /// ([`functions`]).
     Functions,
+    /// Cloud Native Buildpacks: the builder image's buildpacks detect and build it ([`buildpacks`]).
+    Buildpacks,
+}
+
+impl Builder {
+    /// Its name in settings and roll.toml.
+    pub fn name(self) -> &'static str {
+        match self {
+            Builder::Auto => "auto",
+            Builder::Dockerfile => "dockerfile",
+            Builder::Functions => "functions",
+            Builder::Buildpacks => "buildpacks",
+        }
+    }
 }
 
 /// How a tree builds and runs (`Plan` in docs/apps/http-api.md).
@@ -243,6 +263,8 @@ pub enum Provider {
     Static,
     /// A static site's functions ([`functions`]).
     Functions,
+    /// Cloud Native Buildpacks ([`buildpacks`]).
+    Buildpacks,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -251,8 +273,8 @@ pub enum Error {
         "couldn't tell how to build this: found no Dockerfile, package.json, deno.json, \
          requirements.txt, pyproject.toml, go.mod, Cargo.toml, Gemfile, composer.json, index.php, \
          pom.xml, build.gradle, a .csproj, mix.exs, build.sbt, project.clj, deps.edn, gleam.toml, \
-         Package.swift, pubspec.yaml, index.html or start.sh at the root{0}; add a Dockerfile or set the \
-         root directory"
+         Package.swift, pubspec.yaml, index.html or start.sh at the root{0}; add a Dockerfile, set the \
+         root directory, or set builder = \"buildpacks\" to build it with Cloud Native Buildpacks"
     )]
     NothingDetected(String),
     #[error("the Dockerfile path {0:?} must be a relative path inside the source, without `..`")]
@@ -326,6 +348,10 @@ pub fn plan(tree: &dyn Tree, overrides: &Overrides) -> Result<Plan, Error> {
     // the service doesn't, unless the tree's own Dockerfile has its CMD.
     // A static site stays one (its files served, nothing running) whatever a Procfile says.
     let procfile = procfile(tree);
+    // The builder image's buildpacks decide everything a provider would.
+    if overrides.builder == Builder::Buildpacks {
+        return buildpacks::plan(tree, &overrides.trimmed(), &procfile);
+    }
     let own_dockerfile = overrides.builder == Builder::Dockerfile || tree.read("Dockerfile").is_some();
     // Other builders' files: what they say where the service says nothing, over roll's guesses.
     let mut files = match (own_dockerfile, overrides.builder) {
@@ -654,7 +680,11 @@ fn found(tree: &dyn Tree) -> String {
     if let Some(sln) = tree.list("").into_iter().find(|f| f.ends_with(".sln")) {
         seen.push(format!("{sln}: a .NET solution (set the root directory to its project)"));
     }
-    if seen.is_empty() { String::new() } else { format!(" (found {}, which roll doesn't build itself)", seen.join("; ")) }
+    let mut said = if seen.is_empty() { String::new() } else { format!(" (found {}, which roll doesn't build itself)", seen.join("; ")) };
+    if let Some(why) = buildpacks::hint(tree) {
+        said.push_str(&format!(" ({why}: builder = \"buildpacks\" may build it)"));
+    }
+    said
 }
 
 impl Overrides {
@@ -668,6 +698,8 @@ impl Overrides {
         Overrides {
             builder: self.builder,
             dockerfile: clean(&self.dockerfile),
+            builder_image: clean(&self.builder_image),
+            run_image: clean(&self.run_image),
             install: clean(&self.install),
             build: clean(&self.build),
             start: clean(&self.start),
