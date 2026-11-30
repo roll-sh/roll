@@ -505,6 +505,13 @@ provider "roll" {
   token   = "rlt_terraform"
   project = "prj_a"
 }`, srv.URL)
+	drainWO := func(url string) string {
+		return fmt.Sprintf(`
+resource "roll_app_log_drain" "plain" {
+  url_wo         = %q
+  url_wo_version = 1
+}`, url)
+	}
 	config := func(max int, level string, run string, more string) string {
 		return fmt.Sprintf(`%s
 resource "roll_app_service" "web" {
@@ -711,6 +718,18 @@ resource "roll_app_environment" "open" {
 					},
 					resource.TestCheckResourceAttr("roll_app_service.web", "max_instances", "3"),
 					resource.TestCheckResourceAttr("roll_app_environment.staging", "branch", "develop"),
+					// Only its branch changed: its `access` didn't go again (the password set once
+					// more would sign its visitors out).
+					func(*terraform.State) error {
+						f.mu.Lock()
+						defer f.mu.Unlock()
+						for id, body := range f.puts {
+							if _, sent := body["access"]; strings.HasSuffix(id, "/staging") && (sent || body["branch"] != "develop") {
+								return fmt.Errorf("staging's PUT: %v", body)
+							}
+						}
+						return nil
+					},
 					func(*terraform.State) error { return loginIs(f, "site", "deploy:glpat-2") },
 					resource.TestCheckResourceAttr("roll_app_link.orders", "vars.0", "SHOP_DATABASE_URL"),
 					resource.TestCheckResourceAttr("roll_app_notification.hook", "environments.0", "production"),
@@ -752,6 +771,24 @@ resource "roll_app_environment" "open" {
 				ImportStateIdFunc: func(s *terraform.State) (string, error) {
 					return s.RootModule().Resources["roll_app_domain.www"].Primary.Attributes["id"], nil
 				},
+			},
+			// A drain moved from url to url_wo: the same URL stays the drain it is, and another one
+			// on the same host (a token added) is another drain, not the old URL kept silently.
+			{Config: provider + `
+resource "roll_app_log_drain" "plain" {
+  url = "https://logs.example.com/in"
+}`},
+			{
+				Config:             provider + drainWO("https://logs.example.com/in"),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+				ConfigPlanChecks:   resource.ConfigPlanChecks{PostApplyPreRefresh: []plancheck.PlanCheck{plancheck.ExpectResourceAction("roll_app_log_drain.plain", plancheck.ResourceActionUpdate)}},
+			},
+			{
+				Config:             provider + drainWO("https://logs.example.com/in?token=tok_new"),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+				ConfigPlanChecks:   resource.ConfigPlanChecks{PostApplyPreRefresh: []plancheck.PlanCheck{plancheck.ExpectResourceAction("roll_app_log_drain.plain", plancheck.ResourceActionReplace)}},
 			},
 		},
 		CheckDestroy: func(*terraform.State) error {
