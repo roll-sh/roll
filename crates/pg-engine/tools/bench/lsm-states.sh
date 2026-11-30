@@ -26,7 +26,7 @@
 #   f  frozen memtables waiting for their flush (b's and c's writes into memtables of 256 KiB,
 #      their flush held back: roll-engine's hidden --memtable-kb and --flush-delay-ms)
 #   g  a merged L0 file (b's write, then c's again and again into memtables of 256 KiB, each
-#      flushed by itself, until the third flush brings the L0 merge; then a clean restart)
+#      flushed by itself, until a flush brings the L0 merge: one L0 file, the memtable empty)
 #
 # Reads. tpch (SF 1, lane c): the 22 queries, each run once to warm and once measured; the keyed
 # fetch in agent 311's forms (batch: 80 rows of one sorted batch of keys a lookup; single: one
@@ -59,14 +59,17 @@ if [ "$what" = table ]; then
   exec python3 -I - "$@" <<'EOF'
 import sys, collections
 vals = collections.OrderedDict()   # (label, read) -> {state: (instr, hash)}
-states, reads = [], []
+states, reads, sums = [], [], {}
 for path in sys.argv[1:]:
     for line in open(path):
         p = line.split()
-        if len(p) < 5 or p[0] != 'R':
+        if len(p) < 5 or p[0] not in 'RH':
             continue
         label, state, read = p[1], p[2], p[3]
         kv = dict(x.split('=', 1) for x in p[4:] if '=' in x)
+        if p[0] == 'H':   # (a check of the rows read, no read of the table's)
+            sums.setdefault(label, {})[state] = kv['hash']
+            continue
         vals.setdefault((label, read), {})[state] = (float(kv['instr']), kv.get('hash', ''))
         if state not in states: states.append(state)
         if read not in reads: reads.append(read)
@@ -79,6 +82,7 @@ for label in labels:
     print('| read | a | ' + ' | '.join(s for s in states if s != 'a') + ' |')
     print('|---|---:|' + '---:|' * (len(states) - 1))
     tot = collections.defaultdict(float)
+    nq = 0
     for read in reads:
         row = vals.get((label, read), {})
         if 'a' not in row:
@@ -92,10 +96,13 @@ for label in labels:
             cells.append(f'{(v / a - 1) * 100:+.1f}%' + ('' if h == ha else ' HASH'))
         if read.startswith('q') and read[1:].isdigit() and all(s in row for s in states):
             for s in states: tot[s] += row[s][0]
+            nq += 1
         print(f'| {read} | {fmt(a)} | ' + ' | '.join(cells) + ' |')
+    if len(set(sums.get(label, {}).values())) > 1:
+        print(f'\nROWS DIFFER between states: {sums[label]}')
     if tot:
         a = tot['a']
-        print(f'| the 22 | {fmt(a)} | ' + ' | '.join(f'{(tot[s] / a - 1) * 100:+.1f}%' for s in states if s != 'a') + ' |')
+        print(f'| the {nq} queries | {fmt(a)} | ' + ' | '.join(f'{(tot[s] / a - 1) * 100:+.1f}%' for s in states if s != 'a') + ' |')
 EOF
 fi
 
@@ -146,27 +153,32 @@ srv_stop() {
   docker logs $SRV > "$W/logs/$SRV.log" 2>&1
   docker rm -f -v $SRV >/dev/null 2>&1
 }
-# The files above the last level and in it, as the manifest of database `bench` has them.
+# The files above the last level and in it, as the manifest of the biggest database (the
+# benchmark's) has them.
 manifest() {
   python3 -I - "$1" <<'EOF'
 import json, sys, glob, os
-for m in sorted(glob.glob(sys.argv[1] + '/base/*/MANIFEST')):
+best = None
+for m in glob.glob(sys.argv[1] + '/base/*/MANIFEST'):
     d = json.load(open(m))
-    if len(d.get('l1', [])) < 20 and not d.get('l0'): continue   # (the other databases: a few catalog files)
-    wal = len(glob.glob(os.path.dirname(m) + '/*.wal')) + len(glob.glob(os.path.dirname(m) + '/wal*'))
-    print('l0=%d %s l1=%d wal_files=%d' % (len(d.get('l0', [])), '[' + ','.join('%dkB/%d' % (x['size'] >> 10, x['entries']) for x in d.get('l0', [])) + ']', len(d.get('l1', [])), wal))
+    size = sum(x['size'] for x in d.get('l0', []) + d.get('l1', []))
+    if best is None or size > best[0]: best = (size, d, os.path.dirname(m))
+_, d, db = best
+# (A WAL file a memtable: more than one, frozen memtables not written yet.)
+wal = len(glob.glob(db + '/*.wal'))
+print('l0=%d %s l1=%d wal=%d' % (len(d.get('l0', [])), '[' + ','.join('%dkB/%d' % (x['size'] >> 10, x['entries']) for x in d.get('l0', [])) + ']', len(d.get('l1', [])), wal))
 EOF
 }
 perf_start() { # perf stat over the server's cgroup on its CPUs until perf_stop
-  rm -f "$W/perf/stat" "$W/perf/pid"
-  docker exec -d $PERF sh -c "perf stat -a -C $SCPU -x, -e instructions:u,cycles:u -G $CGN,$CGN -o /p/stat & echo \$! > /p/pid; wait"
-  local i=0; until [ -s "$W/perf/pid" ] || [ $i -ge 100 ]; do sleep 0.05; i=$((i + 1)); done; sleep 0.3
+  rm -f "$W/perf/$N.stat" "$W/perf/$N.pid"
+  docker exec -d $PERF sh -c "perf stat -a -C $SCPU -x, -e instructions:u,cycles:u -G $CGN,$CGN -o /p/$N.stat & echo \$! > /p/$N.pid; wait"
+  local i=0; until [ -s "$W/perf/$N.pid" ] || [ $i -ge 100 ]; do sleep 0.05; i=$((i + 1)); done; sleep 0.3
 }
 perf_stop() {
-  local p; p=$(cat "$W/perf/pid"); case $p in ''|*[!0-9]*) echo "no perf pid" >&2; return 1 ;; esac
+  local p; p=$(cat "$W/perf/$N.pid"); case $p in ''|*[!0-9]*) echo "no perf pid" >&2; return 1 ;; esac
   docker exec $PERF kill -INT "$p"
-  local i=0; until grep -q cycles "$W/perf/stat" 2>/dev/null || [ $i -ge 100 ]; do sleep 0.05; i=$((i + 1)); done
-  INSTR=$(awk -F, '$3 == "instructions:u" {print $1}' "$W/perf/stat"); CYC=$(awk -F, '$3 == "cycles:u" {print $1}' "$W/perf/stat")
+  local i=0; until grep -q cycles "$W/perf/$N.stat" 2>/dev/null || [ $i -ge 100 ]; do sleep 0.05; i=$((i + 1)); done
+  INSTR=$(awk -F, '$3 == "instructions:u" {print $1}' "$W/perf/$N.stat"); CYC=$(awk -F, '$3 == "cycles:u" {print $1}' "$W/perf/$N.stat")
 }
 
 if [ "$what" = load ]; then
@@ -241,16 +253,17 @@ for state in "$@"; do
     d) srv_start "$R" || exit 1; other 1; restart; same; restart; other 2; restart ;;
     e) srv_start "$R" || exit 1; other 1; same ;;
     f) srv_start "$R" $SMALL --flush-delay-ms 86400000 || exit 1; other 1; same ;;
-    g) # (Writes until the third flush has brought the merge: L0 at two files, then at one. The
-       # commit that fills a memtable is its last, so the restart's memtable is empty.)
+    g) # (Writes until a flush has brought the merge: L0 at two files or more, then at one.
+       # Each commit waits for the flush and merge its memtable's rotation started, so the
+       # active memtable is empty when the merge is seen; no restart, whose close writes the
+       # memtable and the size records as more L0 files.)
        srv_start "$R" $SMALL || exit 1; other 1
        seen=0; i=0
        until [ $seen = 2 ] && [ "$(l0)" = 1 ]; do
-         same1 $((i % 8)); i=$((i + 1)); sleep 0.3
-         [ "$(l0)" = 2 ] && seen=2
+         same1 $((i % 8)); i=$((i + 1)); sleep 1
+         [ "$(l0)" -ge 2 ] && seen=2
          [ $i -lt 200 ] || { echo "state g: no merge after $i commits: $(manifest "$R")" >&2; exit 1; }
-       done
-       restart ;;
+       done ;;
     *) echo "state $state?" >&2; exit 2 ;;
   esac
   echo "S $LABEL $state $SET $(manifest "$R") $(date -u +%FT%TZ)" >> "$OUT"
@@ -284,7 +297,7 @@ for state in "$@"; do
       echo "R $LABEL $state $name instr=$((INSTR / n)) cycles=$((CYC / n)) reads=$n" >> "$OUT"
     done
     h=$(psqlc "SELECT sum(abalance), count(*) FROM pgbench_accounts WHERE aid BETWEEN $LO AND $HI" | md5sum | cut -c1-16)
-    echo "R $LABEL $state sum instr=1 hash=$h" >> "$OUT"
+    echo "H $LABEL $state sum hash=$h" >> "$OUT"
   fi
   echo "E $LABEL $state $SET $(manifest "$R")" >> "$OUT"
   srv_stop
