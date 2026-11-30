@@ -47,12 +47,15 @@ async fn get(public: &axum::Router, host: &str) -> (StatusCode, Duration) {
 /// `postgres/main`'s `DATABASE_URL` is whatever [`LOOPBACK_DB`] says, when a test sets it.
 struct LoopbackDb;
 static LOOPBACK_DB: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// `postgres/copied`'s, for the data copy's test: a real Postgres on this host's loopback.
+static COPIED_DB: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 #[async_trait::async_trait]
 impl apps_control::integrations::Resources for LoopbackDb {
     async fn link_vars(&self, kind: apps_control::model::LinkKind, r#ref: &str) -> anyhow::Result<Vec<(String, String)>> {
         match (kind.as_str(), r#ref, LOOPBACK_DB.lock().unwrap().clone()) {
             ("postgres", "main", Some(url)) => Ok(vec![("DATABASE_URL".into(), url)]),
+            ("postgres", "copied", _) => COPIED_DB.lock().unwrap().clone().map(|url| vec![("DATABASE_URL".into(), url)]).ok_or_else(|| anyhow::anyhow!("no postgres copied")),
             _ => anyhow::bail!("no {} {ref}", kind.as_str()),
         }
     }
@@ -859,6 +862,80 @@ async fn a_sandbox_runs_commands_and_files_on_docker() {
     assert!(inspect("network") && inspect("container"));
     assert_eq!(call(&w.api, "DELETE", &format!("{base}/{sid}"), None, "application/json", None).await.0, StatusCode::NO_CONTENT);
     assert!(!inspect("network") && !inspect("container"));
+    delete_for_good(&w.api, &id).await;
+}
+
+/// A data copy on real Docker: two Postgres servers on this host's loopback (as roll's own proxy
+/// is), the old one's rows copied into the linked one by the official image's tools on the
+/// service's network, each table's rows and the totals in the job's log; a second copy finds
+/// the target with tables and changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_data_copy_moves_rows_between_two_postgres_servers_on_docker() {
+    let Some(w) = docker_world_with(None, |c| c.allow_private = true).await else { return };
+    let docker = |args: &[&str]| {
+        let o = std::process::Command::new("docker").args(args).output().unwrap();
+        (o.status.success(), String::from_utf8_lossy(&o.stdout).trim().to_string())
+    };
+    // Removed by their exact names, a failing run's too.
+    struct Gone([String; 2]);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            for name in &self.0 {
+                let _ = std::process::Command::new("docker").args(["rm", "-f", "-v", name]).output();
+            }
+        }
+    }
+    let tag = w.project.trim_start_matches("prj_").to_lowercase();
+    let servers = Gone([format!("roll-apps-test-copy-src-{tag}"), format!("roll-apps-test-copy-dst-{tag}")]);
+    let mut urls = Vec::new();
+    for name in &servers.0 {
+        assert!(docker(&["run", "-d", "--name", name, "--memory", "512m", "-p", "127.0.0.1::5432", "-e", "POSTGRES_PASSWORD=copy-pw", "postgres:18-alpine"]).0, "{name} didn't start");
+        let port = docker(&["port", name, "5432/tcp"]).1.rsplit(':').next().unwrap().to_string();
+        urls.push(format!("postgres://postgres:copy-pw@127.0.0.1:{port}/postgres"));
+    }
+    for name in &servers.0 {
+        // Over TCP: the image's first start answers on its socket alone while it sets up.
+        let ready = || docker(&["exec", name, "pg_isready", "-q", "-h", "127.0.0.1", "-U", "postgres"]).0;
+        let began = Instant::now();
+        while !ready() {
+            assert!(began.elapsed() < Duration::from_secs(90), "{name} never came up");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+    let sql = "create table users (id int primary key, name text); insert into users select g, 'user ' || g from generate_series(1, 300) g; create schema shop; create table shop.orders (id serial primary key, user_id int references users (id)); insert into shop.orders (user_id) select (g % 300) + 1 from generate_series(1, 1200) g";
+    assert!(docker(&["exec", &servers.0[0], "psql", "-U", "postgres", "-q", "-v", "ON_ERROR_STOP=1", "-c", sql]).0);
+    *COPIED_DB.lock().unwrap() = Some(urls[1].clone());
+
+    let (id, _) = deploy_container(&w, "copy").await;
+    let env = format!("/v1/apps/services/{id}/environments/production");
+    assert_eq!(call(&w.api, "PUT", &format!("/v1/apps/services/{id}/links/postgres/copied"), Some(json!({})), "application/json", None).await.0, StatusCode::OK);
+    assert_eq!(call(&w.api, "PATCH", &format!("{env}/variables"), Some(json!({"set": {"OLD_DATABASE_URL": urls[0]}, "seal": ["OLD_DATABASE_URL"]})), "application/json", None).await.0, StatusCode::OK);
+    let copy = || async {
+        let (st, job) = call(&w.api, "POST", &format!("{env}/data/copy"), Some(json!({"from_var": "OLD_DATABASE_URL"})), "application/json", None).await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{job}");
+        let job = job["id"].as_str().unwrap().to_string();
+        let began = Instant::now();
+        loop {
+            let (_, j) = call(&w.api, "GET", &format!("{env}/jobs/{job}"), None, "application/json", None).await;
+            if j["status"] != "running" {
+                let (_, log) = call(&w.api, "GET", &format!("{env}/jobs/{job}/logs"), None, "application/json", None).await;
+                return (j, log.as_array().unwrap().iter().map(|l| l["text"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>().join("\n"));
+            }
+            assert!(began.elapsed() < Duration::from_secs(240), "the copy never ended");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    let (job, log) = copy().await;
+    assert_eq!((job["status"].as_str(), job["exit_code"].as_i64()), (Some("succeeded"), Some(0)), "{job}\n{log}");
+    assert!(log.contains("public.users: 300 rows") && log.contains("shop.orders: 1200 rows") && log.contains("copied 2 tables, 1500 rows in "), "{log}");
+    assert!(!log.contains("copy-pw"), "no password in the log: {log}");
+    let counts = docker(&["exec", &servers.0[1], "psql", "-U", "postgres", "-At", "-c", "select (select count(*) from users), (select count(*) from shop.orders)"]).1;
+    assert_eq!(counts, "300|1200", "the rows are in the linked database");
+    // Again: it has tables now.
+    let (job, log) = copy().await;
+    assert_eq!((job["status"].as_str(), job["exit_code"].as_i64()), (Some("failed"), Some(64)), "{job}\n{log}");
+    assert!(log.contains("refused: postgres copied isn't empty (it has 2 tables"), "{log}");
+    *COPIED_DB.lock().unwrap() = None;
     delete_for_good(&w.api, &id).await;
 }
 

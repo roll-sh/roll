@@ -150,7 +150,7 @@ pub fn render_services_to_toml(r: &RenderLive<'_>) -> Result<RenderImport, Proje
     let mut dbs: BTreeMap<&str, String> = BTreeMap::new();
     for d in r.databases {
         let (what, kind, sets, moves) = match d.kind {
-            "postgres" => ("Postgres", "postgres", "DATABASE_URL", "move its rows with pg_dump and pg_restore"),
+            "postgres" => ("Postgres", "postgres", "DATABASE_URL", "move its rows with roll apps data copy --from-url (the old database's external URL on stdin)"),
             _ => ("Key Value", "redis", "REDIS_URL", "its keys don't move"),
         };
         let shown = plain(d.name);

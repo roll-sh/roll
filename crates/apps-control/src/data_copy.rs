@@ -151,9 +151,12 @@ impl Conn {
         Ok(c)
     }
 
-    /// As the container's variables, under `ROLL_COPY_<side>_`.
+    /// As the container's variables, under `ROLL_COPY_<side>_`. `ADDRESS` is the host and port
+    /// in one (nothing reads it in the container): where the runtime sees which of this node's
+    /// link relays the container needs on its network (`runtime::links::ports`).
     fn vars(&self, side: &str) -> Vec<(String, String)> {
         [
+            ("ADDRESS", format!("{}:{}", self.host, self.port)),
             ("HOST", self.host.clone()),
             ("HOSTADDR", self.hostaddr.clone()),
             ("PORT", self.port.to_string()),
@@ -236,7 +239,12 @@ impl Apps {
                 let reached = url::Url::parse(&self.deps.runtime.reach(url.as_str())).map_err(|_| Error::Internal("the source's address couldn't be rewritten for the container".into()))?;
                 source = Conn::parse(&reached, "the source")?;
             }
-            None if self.cfg.allow_private => {}
+            // The operator allows private addresses (local development): a database on this
+            // host's loopback is reached as a link's is.
+            None if self.cfg.allow_private => {
+                let reached = url::Url::parse(&self.deps.runtime.reach(url.as_str())).map_err(|_| Error::Internal("the source's address couldn't be rewritten for the container".into()))?;
+                source = Conn::parse(&reached, "the source")?;
+            }
             None => source.hostaddr = public_address(&url).await?,
         }
 
