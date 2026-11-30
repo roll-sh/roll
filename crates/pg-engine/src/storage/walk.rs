@@ -12,9 +12,9 @@
 //! read it): no source above it, a memtable, a frozen source or an L0 file, has a key of the
 //! range (`EntryWalk::above_clear`: each one's next key at or after the range's start is
 //! looked up once and kept, so ranges that follow one another ask a source nothing until
-//! they pass that key), no range deletion is pending, and the store doesn't write column
-//! blocks (storage format 5 reads its blocks its own way). Every other range is the
-//! merging scan's, as before.
+//! they pass that key), and no range deletion is pending. Every other range is the merging
+//! scan's, as before. (In a store writing column blocks, storage format 5, too: an index's
+//! entries are never column blocks, and a table's row in one is read through `Block::value`.)
 
 use super::cache::CachedBlock;
 use super::{Frozen, Memtable, View};
@@ -43,8 +43,6 @@ pub struct EntryWalk {
     /// Per source above the last level (the memtable, the frozen sources, L0's files, in that
     /// order), keys it is known to hold no version of (`Gap`; None: not looked up yet).
     above: Vec<Option<Gap>>,
-    /// Its store writes column blocks: no range is read here.
-    cols: bool,
     /// Ranges read (`RANGES`).
     ranges: u64,
 }
@@ -91,7 +89,7 @@ impl super::Store {
     pub fn entry_walk(&self, ts: u64) -> EntryWalk {
         let view = self.view();
         let above = (0..1 + view.imm.len() + view.l0.len()).map(|_| None).collect();
-        EntryWalk { view, ts, file: 0, idx: 0, block: None, pos: BlockPos::default(), decided: Vec::new(), above, cols: self.opts.colblocks, ranges: 0 }
+        EntryWalk { view, ts, file: 0, idx: 0, block: None, pos: BlockPos::default(), decided: Vec::new(), above, ranges: 0 }
     }
 }
 
@@ -133,7 +131,7 @@ impl EntryWalk {
     /// source above the last level has a key of the range, or a range deletion is pending),
     /// `f` not called.
     pub fn range(&mut self, start: &[u8], end: &[u8], f: &mut dyn FnMut(&[u8]) -> bool) -> Result<bool> {
-        if self.cols || !self.view.rdels.is_empty() || end.is_empty() || !self.above_clear(start, end)? {
+        if !self.view.rdels.is_empty() || end.is_empty() || !self.above_clear(start, end)? {
             return Ok(false);
         }
         let view = &*self.view;
