@@ -115,7 +115,7 @@ function GroupRow({
     <li className="px-4 py-3">
       <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-3 md:grid-cols-[minmax(0,1.6fr)_7rem_minmax(0,1fr)_7rem_auto]">
         <div className="min-w-0">
-          <div className="truncate text-[13px] font-medium">{g.name}</div>
+          <div title={g.name} className="truncate text-[13px] font-medium">{g.name}</div>
           <div className="truncate text-[12px] text-subtle">
             <span className="font-mono">{g.members}</span> {g.members === 1 ? "person" : "people"}
             {scim && " · kept by your identity provider"}

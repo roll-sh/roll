@@ -127,7 +127,7 @@ export function CodeBrowser({ repo }: { repo: Repo }) {
                           className="flex w-full items-center gap-2.5 px-5 py-2 text-left text-[13px] transition hover:bg-panel-2/60 disabled:cursor-default disabled:hover:bg-transparent"
                         >
                           {entryIcon(e)}
-                          <span className="min-w-0 flex-1 truncate">{e.name}</span>
+                          <span title={e.name} className="min-w-0 flex-1 truncate">{e.name}</span>
                           {e.mode === "100755" && <span className="font-mono text-[10px] text-subtle">exec</span>}
                           {e.size != null && e.kind === "file" && (
                             <span className="font-mono text-[11px] text-subtle">{formatBytes(e.size)}</span>
@@ -177,7 +177,7 @@ function FileView({ repo, rev, path, size }: { repo: Repo; rev: string; path: st
   return (
     <section className={panel}>
       <div className="flex items-center gap-2 border-b border-line px-4 py-2.5">
-        <span className="min-w-0 flex-1 truncate font-mono text-[12px]">{path}</span>
+        <span title={path} className="min-w-0 flex-1 truncate font-mono text-[12px]">{path}</span>
         {text != null && <span className="font-mono text-[11px] text-subtle">{lines.length} lines</span>}
         {size != null && <span className="font-mono text-[11px] text-subtle">{formatBytes(size)}</span>}
         {text != null && <BlameToggle on={blame.on} onToggle={blame.toggle} />}

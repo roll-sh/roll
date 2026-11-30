@@ -46,7 +46,7 @@ export function Home() {
                   <div className="flex items-center gap-2.5">
                     <ProjectIcon project={p} className="size-8" />
                     <div className="min-w-0 flex-1 leading-tight">
-                      <div className="truncate text-[13px] font-semibold tracking-[-0.015em]">{p.name}</div>
+                      <div title={p.name} className="truncate text-[13px] font-semibold tracking-[-0.015em]">{p.name}</div>
                       <div className={`truncate text-subtle ${p.description ? "text-[11px]" : "font-mono text-[10.5px]"}`}>
                         {p.description || `${p.resources.length} ${p.resources.length === 1 ? "resource" : "resources"}`}
                       </div>
@@ -111,7 +111,7 @@ export function Home() {
               const s = spendOf(ws, p.resources);
               return (
                 <div key={p.id} className="flex items-center border-t border-line px-3 py-2 text-[12.5px]">
-                  <span className="flex-1 truncate">{p.name}</span>
+                  <span title={p.name} className="flex-1 truncate">{p.name}</span>
                   <span className="w-24 text-right font-mono text-[12px]">{s.pending && !s.usd ? "…" : usd(s.usd)}</span>
                   <span className="w-24 text-right font-mono text-[12px] text-subtle">{usd(projectMonth(s.usd, month))}</span>
                 </div>
@@ -130,8 +130,8 @@ export function Home() {
               <Link key={resourceKey(v)} href={v.href} className="flex items-center gap-2.5 border-t border-line px-3 py-2 first:border-t-0 hover:bg-white/[0.02]">
                 <KindTile kind={v.kind} />
                 <span className="min-w-0 flex-1 leading-tight">
-                  <span className="block truncate text-[12.5px] font-medium">{v.name}</span>
-                  <span className="block truncate font-mono text-[10.5px] text-subtle">{v.sub}</span>
+                  <span title={v.name} className="block truncate text-[12.5px] font-medium">{v.name}</span>
+                  <span title={v.sub} className="block truncate font-mono text-[10.5px] text-subtle">{v.sub}</span>
                 </span>
                 <span className="text-[11px] text-muted">{KIND_LABEL[v.kind]}</span>
               </Link>

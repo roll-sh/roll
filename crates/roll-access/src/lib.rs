@@ -165,6 +165,7 @@ mod policy_tests {
                 temporary: vec![],
                 ask_otherwise: false,
                 mcp_only: false,
+                consented: false,
             };
             let now = 100 * day;
             assert!(p.idle(&g(0, None), now), "made 100 days ago, never used");
@@ -2039,7 +2040,7 @@ impl roll_auth::Grants for Access {
                 return Ok(None);
             }
         }
-        Ok(Some(roll_auth::Grant { id: g.id.as_str().into(), name: g.name.as_str().into(), kind: g.kind(), scope: Arc::new(g.effective_rules(code_sql::now_ms(), |r| self.policy_now().asks_again(r))), user: g.user.as_deref().map(Into::into), ask_otherwise: g.ask_otherwise }))
+        Ok(Some(roll_auth::Grant { id: g.id.as_str().into(), name: g.name.as_str().into(), kind: g.kind(), scope: Arc::new(g.effective_rules(code_sql::now_ms(), |r| self.policy_now().asks_again(r))), user: g.user.as_deref().map(Into::into), ask_otherwise: g.ask_otherwise, consented: g.consented }))
     }
 
     /// A person's session grant now (their memberships), for what they made that acts later:

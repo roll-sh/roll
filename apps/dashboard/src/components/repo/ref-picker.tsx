@@ -46,7 +46,7 @@ export function RefPicker({ repo, rev, kind, path = "" }: { repo: string; rev: s
         aria-expanded={open}
       >
         <GitBranch className="size-3.5 shrink-0 text-subtle" />
-        <span className="truncate">{label}</span>
+        <span title={label} className="truncate">{label}</span>
         <ChevronDown className="size-3 shrink-0 text-subtle" />
       </button>
       {open && (
@@ -70,7 +70,7 @@ export function RefPicker({ repo, rev, kind, path = "" }: { repo: string; rev: s
                       r.name === rev ? "text-fg" : "text-muted"
                     }`}
                   >
-                    <span className="truncate">{r.name}</span>
+                    <span title={r.name} className="truncate">{r.name}</span>
                     <span className="text-[10px] text-subtle">{shortId(r.changeset)}</span>
                   </button>
                 </li>

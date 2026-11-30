@@ -117,7 +117,7 @@ export function DrainsPanel({ project, projectName, runner }: { project: string;
           <ul className="divide-y divide-line rounded-lg border border-line">
             {drains.map((d) => (
               <li key={d.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2">
-                <span className="min-w-0 truncate font-mono text-[12px]">{d.host}</span>
+                <span title={d.host} className="min-w-0 truncate font-mono text-[12px]">{d.host}</span>
                 <span className="min-w-0 flex-1 text-[11.5px] text-subtle">{label(d)}</span>
                 {tested[d.id] && <span className="text-[11.5px] text-muted">{tested[d.id]}</span>}
                 <span className="text-[11.5px] text-subtle">added {since(d.created_at, Date.now())}</span>

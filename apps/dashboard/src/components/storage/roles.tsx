@@ -77,7 +77,7 @@ export function RolesTab({ buckets }: { buckets: Bucket[] }) {
                       <p className="flex items-center gap-2 truncate text-[13px]">
                         <span className="font-mono">{r.name}</span>
                         <span className="rounded-md border border-line px-1.5 py-px font-mono text-[10px] text-muted">{r.permission}</span>
-                        {r.description && <span className="truncate text-[12px] text-subtle">{r.description}</span>}
+                        {r.description && <span title={r.description} className="truncate text-[12px] text-subtle">{r.description}</span>}
                       </p>
                       <p className="truncate font-mono text-[11px] text-subtle" title={r.arn}>
                         {r.arn}

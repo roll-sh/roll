@@ -80,6 +80,21 @@ fn run_of(t: &mut Table) -> &mut Table {
     t.entry("run").or_insert_with(|| Value::Table(Table::new())).as_table_mut().expect("a table")
 }
 
+/// A service its platform built with buildpacks: built with roll's (`builder = "buildpacks"`).
+fn with_buildpacks(t: &mut Table) {
+    let b = t.entry("build").or_insert_with(|| Value::Table(Table::new())).as_table_mut().expect("a table");
+    b.insert("builder".into(), Value::String("buildpacks".into()));
+}
+
+/// Railway's buildpack builders (`HEROKU`, `PAKETO`): whose they were, as a note says it.
+fn railway_buildpacks(builder: &str) -> Option<&'static str> {
+    match builder.to_ascii_uppercase().as_str() {
+        "HEROKU" => Some("Heroku's buildpacks"),
+        "PAKETO" => Some("Paketo's buildpacks (roll's default builder is Heroku's: build.builder_image names another)"),
+        _ => None,
+    }
+}
+
 fn vars_of(t: &mut Table) -> &mut Table {
     t.entry("variables").or_insert_with(|| Value::Table(Table::new())).as_table_mut().expect("a table")
 }
@@ -235,6 +250,9 @@ pub fn fly_to_toml(text: &str) -> Result<(String, Vec<String>), ProjectError> {
             Some(img) => t.insert("image".into(), Value::String(img.into())),
             None => t.insert("root".into(), Value::String(".".into())),
         };
+        if f.get("build").is_some_and(|b| b.get("image").is_none() && (b.get("builder").is_some() || b.get("buildpacks").is_some())) {
+            with_buildpacks(t);
+        }
         if let Some(c) = cmd {
             t.insert("start".into(), Value::String(c.clone()));
         }
@@ -279,6 +297,10 @@ pub fn fly_to_toml(text: &str) -> Result<(String, Vec<String>), ProjectError> {
                 run_of(t).insert("cpu".into(), Value::Float(c as f64));
             }
         }
+    }
+    if let Some(b) = f.get("build").filter(|b| b.get("image").is_none() && (b.get("builder").is_some() || b.get("buildpacks").is_some())) {
+        let named: Vec<String> = b.get("builder").into_iter().chain(b.get("buildpacks").and_then(Value::as_array).into_iter().flatten()).filter_map(Value::as_str).map(plain).take(10).collect();
+        out.notes.push(format!("{app}: Fly built it with buildpacks ({}): build.builder = \"buildpacks\", with roll's default builder (Heroku's; build.builder_image and build.run_image name others)", named.join(", ")));
     }
     if f.get("build").and_then(|b| b.get("dockerfile")).is_some() {
         out.notes.push(format!("{app}: its Dockerfile is used as roll finds it (build.dockerfile in its root's roll.toml names another)"));
@@ -339,6 +361,10 @@ pub fn railway_to_toml(text: &str) -> Result<(String, Vec<String>), ProjectError
     }
     if let Some(b) = v["build"]["buildCommand"].as_str() {
         notes.push(format!("web: its build command ({b}) isn't carried over: roll detects the build (roll.toml [app] build in its root sets one)"));
+    }
+    if let Some(whose) = v["build"]["builder"].as_str().and_then(railway_buildpacks) {
+        with_buildpacks(t);
+        notes.push(format!("web: Railway built it with {whose}: build.builder = \"buildpacks\""));
     }
     notes.push("web: named web; rename it in the file if the project has more than one".into());
     out.notes.extend(notes);
@@ -407,6 +433,10 @@ pub fn heroku_to_toml(app_json: &str, procfile: Option<&str>) -> Result<(String,
     }
     let base = v["name"].as_str().map(name_of).filter(|n| !n.is_empty());
     let single = procs.len() == 1;
+    // Its buildpacks (`[{"url": "heroku/nodejs"}]`): named in a note. Heroku builds every app with
+    // buildpacks, so they aren't a choice to carry over: roll's detection builds faster and smaller,
+    // and its error offers `builder = "buildpacks"` when it can't.
+    let buildpacks: Option<Vec<String>> = v["buildpacks"].as_array().map(|a| a.iter().filter_map(|b| b["url"].as_str().or(b.as_str())).map(plain).take(10).collect());
     for (kind, cmd) in &procs {
         let name = heroku_service(base.as_deref(), kind, single);
         let t = out.app(&name)?;
@@ -446,8 +476,9 @@ pub fn heroku_to_toml(app_json: &str, procfile: Option<&str>) -> Result<(String,
     if v["scripts"]["postdeploy"].is_string() {
         out.notes.push("scripts.postdeploy isn't carried over: a pre-deploy command (run.pre_deploy) runs before each deploy goes live".into());
     }
-    if v["buildpacks"].is_array() {
-        out.notes.push("buildpacks aren't carried over: roll detects the build".into());
+    if let Some(names) = buildpacks {
+        let named = if names.is_empty() { String::new() } else { format!(" ({})", names.join(", ")) };
+        out.notes.push(format!("app.json's buildpacks{named}: roll detects the build; when it can't, build.builder = \"buildpacks\" builds it with Heroku's Cloud Native Buildpacks builder (a classic buildpack it doesn't hold isn't run)"));
     }
     out.finish()
 }
@@ -566,6 +597,8 @@ pub struct HerokuApp<'a> {
     pub config_vars: Option<&'a [String]>,
     /// The Procfile in the checkout, read only for a `release:` the formation doesn't list.
     pub procfile: Option<&'a str>,
+    /// `GET /apps/{app}/buildpack-installations`, when it could be read.
+    pub buildpacks: Option<&'a serde_json::Value>,
     /// Its latest release's version and its slug's commit.
     pub release: Option<(i64, Option<&'a str>)>,
 }
@@ -699,7 +732,11 @@ pub fn heroku_app_to_toml(h: &HerokuApp<'_>) -> Result<HerokuImport, ProjectErro
     if let (Some(stack), region) = (h.app["stack"]["name"].as_str(), h.app["region"]["name"].as_str()) {
         out.notes.push(match stack {
             "container" => format!("{shown}: built from heroku.yml's Dockerfile on Heroku: roll builds the Dockerfile it finds in the root (roll.toml [app] build.dockerfile names another); heroku.yml's release and run commands aren't read"),
-            _ => format!("{shown}: the {} stack and its buildpacks aren't carried over: roll detects the build", plain(stack)),
+            _ => {
+                let names: Vec<String> = h.buildpacks.and_then(|b| b.as_array()).into_iter().flatten().filter_map(|b| b["buildpack"]["name"].as_str().or(b["buildpack"]["url"].as_str())).map(plain).take(10).collect();
+                let named = if names.is_empty() { String::new() } else { format!(" ({})", names.join(", ")) };
+                format!("{shown}: built with buildpacks{named} on the {} stack: roll detects the build; when it can't, build.builder = \"buildpacks\" builds it with Heroku's Cloud Native Buildpacks builder", plain(stack))
+            }
         });
         if let Some(r) = region {
             out.notes.push(format!("{shown}: Heroku's region ({}) isn't carried over", plain(r)));

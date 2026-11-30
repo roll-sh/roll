@@ -1174,6 +1174,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         scope: if lent_rules.is_empty() { scope.clone() } else { std::sync::Arc::new(Scope(scope.0.iter().cloned().chain(lent_rules).collect())) },
         user: ctx.grant.user.as_deref().map(Into::into),
         ask_otherwise: ctx.grant.ask_otherwise,
+        consented: ctx.grant.consented,
     });
     // The route's own resource in another of its indices: the same decision, the index changed
     // (search's evaluate reads a judgment list's index beside the one it evaluates). Only an

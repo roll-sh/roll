@@ -7,6 +7,7 @@ import { Dialog } from "../agents/ui/dialog";
 import { Segmented } from "../agents/ui/toggle-group";
 import { KIND_ICON } from "../workspace/kind";
 import { useSecrets } from "./secrets-page";
+import { enterSubmits } from "@/components/ui";
 import { ErrorNote, field, sized, ghost, primary, useLoad } from "./ui";
 import { Connecting } from "@/components/ui";
 
@@ -233,8 +234,10 @@ function Form({ env, path, taken, onWrite, onClose }: { env: Environment; path: 
   // Fields of one credential sit together; the rest one by one.
   const groups = target ? groupFields(target.fields) : [];
 
+  const canLink = !(!chosen.length || !!badKey || !!dupKey || !ttlOk || !namesOk || !rotateOk || !principalsOk || !clusterOk || !githubOk || !accountOk || !k8sTtlOk || busy);
   return (
-    <div className="grid gap-3 sm:grid-cols-[200px_minmax(0,1fr)]">
+    // Enter in a field links, as the button does once it's enabled.
+    <div className="grid gap-3 sm:grid-cols-[200px_minmax(0,1fr)]" onKeyDown={enterSubmits(canLink, () => void submit())}>
       <div className="flex flex-col gap-0.5 sm:max-h-[420px] sm:overflow-y-auto">
         {targets.data.map((t) => {
           const id = `${t.kind}:${t.ref}`;
@@ -247,7 +250,7 @@ function Form({ env, path, taken, onWrite, onClose }: { env: Environment; path: 
             >
               <LinkKindTile kind={t.kind} />
               <span className="min-w-0 flex-1 leading-tight">
-                <span className="block truncate text-[12.5px] font-medium">{t.name}</span>
+                <span title={t.name} className="block truncate text-[12.5px] font-medium">{t.name}</span>
                 <span className="block truncate text-[10.5px] text-subtle">{kindOf(t.kind).label}</span>
               </span>
               {n > 0 && <span className="font-mono text-[10.5px] text-accent">{n}</span>}
@@ -383,7 +386,7 @@ function Form({ env, path, taken, onWrite, onClose }: { env: Environment; path: 
         <button className={ghost} onClick={onClose}>
           Cancel
         </button>
-        <button className={primary} disabled={!chosen.length || !!badKey || !!dupKey || !ttlOk || !namesOk || !rotateOk || !principalsOk || !clusterOk || !githubOk || !accountOk || !k8sTtlOk || busy} onClick={submit}>
+        <button className={primary} disabled={!canLink} onClick={submit}>
           {busy ? "Linking…" : `Link ${chosen.length || ""}`.trim()}
         </button>
       </div>
@@ -426,7 +429,7 @@ function FieldRow({ f, p, set, taken }: { f: LinkField; p: Pick; set: (p: Partia
       <label className="flex w-40 min-w-0 items-center gap-2 text-[12px]">
         <input type="checkbox" checked={p.on} onChange={(e) => set({ on: e.target.checked })} className="accent-[var(--accent)]" />
         <span className="min-w-0 leading-tight">
-          <span className="block truncate">{f.label}</span>
+          <span title={f.label} className="block truncate">{f.label}</span>
           <span className="block truncate font-mono text-[10.5px] text-subtle">
             {f.field}
             {f.secret && " · secret"}
@@ -464,7 +467,7 @@ function CredentialGroup({ name, fields, pick, set, taken }: { name: string; fie
             <div key={f.field} className="flex items-center gap-2">
               <label className="flex w-40 min-w-0 items-center gap-2 text-[12px]">
                 <input type="checkbox" checked={p.on} onChange={(e) => set(f, { on: e.target.checked, mode })} className="accent-[var(--accent)]" />
-                <span className="min-w-0 truncate">{f.label}</span>
+                <span title={f.label} className="min-w-0 truncate">{f.label}</span>
               </label>
               <KeyInput p={p} set={(x) => set(f, { ...x, mode })} taken={taken} />
             </div>

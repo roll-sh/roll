@@ -186,7 +186,9 @@ type = "worker"
 ```
 
 Not carried over, and said in a note: any other add-on (set its variables yourself),
-`scripts.postdeploy`, and `buildpacks`. roll detects the build.
+and `scripts.postdeploy`. When `app.json` names `buildpacks`, a note names them and roll
+detects the build. If it can't, set `build.builder = "buildpacks"` to build with Cloud Native
+Buildpacks (Heroku's own builder). A classic buildpack that the builder doesn't have isn't run.
 
 Keep the `Aptfile` of Heroku's apt buildpack in the repo: a build installs its packages, and
 the plan's notes name them (`packages from Aptfile: ffmpeg`). Packages set in `roll.toml` `[app]`
@@ -278,7 +280,9 @@ Not carried over, and said in a note:
 - **A second add-on of one kind.** Declare a second `[databases.<name>]` and link it.
 - **Each custom domain.** The note has the `roll domains add` command for it. See ["Move a
   domain"](#move-a-domain).
-- **The stack, the buildpacks and the region.** roll detects the build.
+- **The region.** For an app on a buildpack stack, a note names its buildpacks and roll
+  detects the build. If it can't, set `build.builder = "buildpacks"` (Heroku's own builder). An
+  app on the `container` stack builds its Dockerfile.
 - **The release that runs.** The note names its version and its commit, so that you can deploy
   the same commit. There is no note if the latest release is not the one that runs.
 - **A process type that is scaled to 0.** It is declared. Take it out of `roll.toml` to leave it
@@ -347,7 +351,8 @@ Then switch over:
 | `heroku container:push` | `roll deploy --local-image <image>` |
 | Heroku Scheduler | a service of type `cron` with a `schedule` |
 
-No equivalent yet: add-ons other than Postgres and Redis, and buildpacks.
+No equivalent yet: add-ons other than Postgres and Redis, and classic buildpacks. Builds use
+Cloud Native Buildpacks with `--builder buildpacks`.
 
 ## Railway
 

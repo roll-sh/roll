@@ -339,7 +339,7 @@ impl Loaded {
     /// Running OpenSearch jobs (ISM steps) and connector syncs write through the cluster like
     /// requests do.
     fn pinned(&self) -> bool {
-        !self.cluster.tasks.is_empty() || self.cluster.jobs.busy() || self.cluster.xpack.connector_syncs.busy()
+        !self.cluster.tasks.is_empty() || self.cluster.jobs.busy() || self.cluster.xpack.connector_syncs.busy() || self.cluster.xpack.alerting_runs.busy()
     }
 
     /// Whether open scrolls or points in time keep the cluster loaded at `now_ms`: until the
@@ -2104,7 +2104,7 @@ impl Node {
             // A running task (a reindex from remote, a by-query run in the background) would be
             // lost with the cluster: it stays. So does a running connector sync: unloaded, it's
             // suspended, and its job is due at once, which would load the cluster straight back.
-            if l.in_flight() > 0 || !l.cluster.tasks.is_empty() || l.cluster.xpack.connector_syncs.busy() || !self.may_drop(&l, "memory budget") {
+            if l.in_flight() > 0 || !l.cluster.tasks.is_empty() || l.cluster.xpack.connector_syncs.busy() || l.cluster.xpack.alerting_runs.busy() || !self.may_drop(&l, "memory budget") {
                 continue;
             }
             if self.unload_with(&l.name, true, Some(&l)).await {

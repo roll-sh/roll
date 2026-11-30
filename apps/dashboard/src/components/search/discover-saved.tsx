@@ -135,7 +135,7 @@ export function SavedSearches({
                 </form>
               ) : (
                 <button type="button" onClick={() => open(s.id)} disabled={busy} className="flex min-w-0 flex-1 items-baseline gap-2 text-left" aria-label={`Open ${s.name}`}>
-                  <span className={`truncate text-[13px] ${opened?.id === s.id ? "text-accent" : "text-fg"}`}>{s.name}</span>
+                  <span title={s.name} className={`truncate text-[13px] ${opened?.id === s.id ? "text-accent" : "text-fg"}`}>{s.name}</span>
                   <span className="truncate font-mono text-[11px] text-subtle">
                     {s.view} · {s.mode}
                   </span>

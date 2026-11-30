@@ -167,7 +167,7 @@ function Projects({ pathname }: { pathname: string }) {
             >
               <ProjectIcon project={p} className="size-6" />
               <span className="min-w-0 flex-1 leading-tight">
-                <span className="block truncate text-[12.5px] font-medium">{p.name}</span>
+                <span title={p.name} className="block truncate text-[12.5px] font-medium">{p.name}</span>
                 <span className="flex items-center gap-1 truncate text-[10.5px] text-subtle">
                   {working > 0 ? (
                     <>

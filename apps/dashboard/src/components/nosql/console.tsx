@@ -387,7 +387,7 @@ export function CqlConsole({ db, schema: st, prefill }: { db: NosqlDb; schema: S
                   className={`flex cursor-pointer items-center gap-2 px-2.5 py-1 ${i === comp.active ? "bg-panel-2 text-fg" : "text-muted"}`}
                 >
                   <span className="w-12 shrink-0 text-[10px] text-subtle">{c.kind}</span>
-                  <span className="min-w-0 flex-1 truncate">{c.label}</span>
+                  <span title={c.label} className="min-w-0 flex-1 truncate">{c.label}</span>
                   {c.detail && <span className="shrink-0 truncate text-[10px] text-subtle">{c.detail}</span>}
                 </li>
               ))}

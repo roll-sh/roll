@@ -485,7 +485,7 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
     >
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div className="min-w-0">
-          <h1 className="truncate text-2xl font-semibold tracking-[-0.04em]">{service.name}</h1>
+          <h1 title={service.name} className="truncate text-2xl font-semibold tracking-[-0.04em]">{service.name}</h1>
           <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] text-muted">
             <StateBadge state={st} />
             {/* What's up now: a sleeping or frozen instance isn't one serving. */}
