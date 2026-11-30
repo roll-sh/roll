@@ -149,7 +149,7 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
     `packages` (Heroku's builder installs `.deb` packages from `project.toml`), and the OTel agent
     and profiler. Nothing is cached between builds but BuildKit's layers: saving the lifecycle's
     cache is the exporter's job. Each build downloads its runtime again; a tiny Node app takes
-    about 30 s with the images present (`docker.rs::a_buildpacks_build_runs_on_the_pinned_builder`).
+    about a minute from upload to live with the builder images already pulled (`docker.rs::a_buildpacks_build_runs_on_the_pinned_builder`).
   - **Imports** set it where the source used buildpacks, with a note that names them: Heroku's
     `app.json` `buildpacks`, a live Heroku app on any stack but `container` (with its buildpack
     installations), Railway's `HEROKU` and `PAKETO` builders, and Fly's `[build] builder` or
