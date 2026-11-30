@@ -89,7 +89,7 @@ export function IconEditor({
                 key={e}
                 type="button"
                 onClick={() => set({ kind: "emoji", emoji: e, color })}
-                className={`grid size-7 place-items-center rounded-md text-[15px] transition-colors hover:bg-white/[0.06] ${value?.kind === "emoji" && value.emoji === e ? "bg-white/[0.08] shadow-[0_0_0_1px_var(--line-3)]" : ""}`}
+                className={`grid size-7 place-items-center rounded-md text-[15px] transition-colors hover:bg-fg/[0.06] ${value?.kind === "emoji" && value.emoji === e ? "bg-fg/[0.08] shadow-[0_0_0_1px_var(--line-3)]" : ""}`}
               >
                 {e}
               </button>

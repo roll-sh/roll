@@ -11,7 +11,7 @@ import { tint } from "../agents/identity";
 import { chooseOwner, useShownOwner } from "../agents/use-connection";
 import { useDismiss, walkArrows } from "@/components/ui";
 
-const item = "flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-[12.5px] transition-colors hover:bg-white/[0.05]";
+const item = "flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-[12.5px] transition-colors hover:bg-fg/[0.05]";
 
 function Avatar({ name, size = 22 }: { name: string; size?: number }) {
   return (
@@ -73,7 +73,7 @@ export function AccountMenu() {
         ref={trigger}
         onClick={() => setOpen((o) => !o)}
         aria-expanded={open}
-        className={`flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-white/[0.04] ${open ? "bg-white/[0.05]" : ""}`}
+        className={`flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-fg/[0.04] ${open ? "bg-fg/[0.05]" : ""}`}
       >
         <Avatar name={user?.name || owner} />
         <span className="min-w-0 flex-1 leading-tight">
