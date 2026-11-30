@@ -347,7 +347,7 @@ impl Control {
 
     /// After a restore finishes recovery, drop the restore-only settings.
     pub(crate) async fn finish_recovery(&self, port: u16, password: &str) -> Result<()> {
-        let conn_str = format!("host=127.0.0.1 port={port} user=roll password={password} dbname=main connect_timeout=10");
+        let conn_str = format!("host=127.0.0.1 port={port} user=roll password={password} dbname=main connect_timeout=10 options='{}'", crate::roles::CATALOG_ONLY);
         let (client, connection) =
             tokio_postgres::connect(&conn_str, tokio_postgres::NoTls).await.map_err(|e| ControlError::Internal(e.into()))?;
         let handle = tokio::spawn(connection);
