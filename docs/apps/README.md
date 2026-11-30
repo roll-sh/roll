@@ -107,7 +107,7 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
   command. A multi-stage Dockerfile whose last stage isn't what runs is built at its stage with
   `build.target` (`--target`, a stage's name and never a flag; the tree's own Dockerfile only;
   Fly's `build.target`, Render's Docker target; `docker.rs::generated_node_python_and_go_images_build_and_answer`).
-- **System packages** (Railpack's `aptPkgs`, Heroku's Aptfile): `build.packages` or roll.toml
+- **System packages** (Nixpacks' `aptPkgs`, Heroku's Aptfile): `build.packages` or roll.toml
   `[app] packages = ["ffmpeg", "chromium"]` (Settings → Build, `roll apps set --packages`), so
   an app that needs ffmpeg, Chromium or libvips doesn't need a Dockerfile. A generated
   Dockerfile installs them after each `FROM` of an image (a stage built on an earlier one has
@@ -116,6 +116,36 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
   `libvips42=8.14.1-3` too), at most 50, so nothing in one is a shell's. A static site (no
   container) and a distroless runtime (Go's, no package manager) refuse them; the tree's own
   Dockerfile is left alone (it says what it installs).
+- **Other builders' files** (`apps-build/src/builders.rs`): a repo that comes from Heroku or
+  Railway has an `Aptfile`, a `nixpacks.toml` or a `railpack.json` at its root, and a build
+  reads them. What the service's settings or `roll.toml` set wins over them, and they win over
+  what roll detects. Every value taken is a note that names its file (`start from
+  nixpacks.toml: gunicorn app.wsgi`, `packages from Aptfile: ffmpeg`), and so is everything
+  roll has no equivalent for. A file that doesn't parse, isn't UTF-8 or is over 64 KiB is a
+  note too, never a failed build.
+
+  | File | Read | Said in a note, not carried over |
+  | --- | --- | --- |
+  | `Aptfile` | a package a line (`#` comments) → packages | a `.deb` by URL, a `:repo:` line, a name `packages` doesn't take (by line number, never the line: a URL can hold a login) |
+  | `nixpacks.toml` | `[phases.<name>] aptPkgs` → packages; `[phases.install] cmds` → install; `[phases.build] cmds` → build; `[start] cmd` → start; `providers` → the provider | `nixPkgs` and `nixLibs` (roll has no Nix; named), `[variables]` (named), another phase's `cmds`, every other key |
+  | `railpack.json` (comments and trailing commas allowed) | `buildAptPackages` and `deploy.aptPackages` → packages; `steps.install.commands` → install; `steps.build.commands` → build; `deploy.startCommand` → start; `provider` → the provider | `packages` (tool versions, not apt packages: roll takes a runtime's version from the repo's own files), `variables` of a step or of `deploy` (named), another step's commands, a command that copies a file, writes one or adds to `PATH`, every other key |
+
+  - Packages from the files are added after the ones set (`build.packages`, `roll.toml`), each
+    name once; where both pin a package, the set pin stays. Where nothing can install them (a
+    static site, a distroless runtime) a file's packages are a note, where set ones are an
+    error.
+  - A list of commands runs joined with `&&`. `"..."` in one stands for the command roll
+    detects, as it does in both builders.
+  - `variables` never become values in the image or on the service: the note names them, and
+    the person adds the ones the app needs to the service's variables.
+  - A provider a file names builds the tree when its files are there, whichever provider comes
+    first in roll's order (a `package.json` beside a `deno.json`). The note says so only when
+    it changed the answer. Nixpacks' `providers = ["...", "python"]` adds to what's detected,
+    and roll builds with one provider, so it's said and changes nothing.
+  - A `Procfile` line for the service's process stays its start command, over a file's start.
+    A static site stays one: a file's start isn't run. With `railpack.json` and
+    `nixpacks.toml` both there, `railpack.json`'s commands and provider win.
+  - The tree's own Dockerfile says how it builds, so none of them is read beside one (said).
 - **Config as code** (`roll.toml` `[app]` in the service's root, like `railway.json`): `builder`,
   `dockerfile`, `install`, `build`, `start`, `pre_deploy`, `health_path`, `watch`, `packages`. Read at each build;
   what it sets wins over the service's settings and is named in the build log and the plan's
