@@ -3807,19 +3807,17 @@ impl Store {
     }
 
     /// Such a rotation whose redeploy failed, the old one put back: `old` no longer waits, and
-    /// `new` (what ends what logged in with the new one, when the resource put the old one back)
-    /// waits for the deployments made in `window`, as [`Store::roll_back_link_minted`]'s does.
-    pub fn rolled_back_held(&self, service: &str, kind: LinkKind, r#ref: &str, old: &str, new: Option<&str>, window: (i64, i64)) -> Result<()> {
+    /// `new` (what ends what logged in with the new one) waits for the deployments made in
+    /// `window`, as [`Store::roll_back_link_minted`]'s does.
+    pub fn rolled_back_held(&self, service: &str, kind: LinkKind, r#ref: &str, old: &str, new: &str, window: (i64, i64)) -> Result<()> {
         let (old_hash, _) = self.revocation_row(service, kind, r#ref, old);
-        let new = new.map(|n| self.revocation_row(service, kind, r#ref, n));
+        let (hash, kept) = self.revocation_row(service, kind, r#ref, new);
         self.db.write(|c| {
             c.execute("DELETE FROM link_revocations WHERE service = ? AND kind = ? AND ref = ? AND hash = ?", params![service, kind.as_str(), r#ref, old_hash])?;
-            if let Some((hash, kept)) = &new {
-                c.execute(
-                    "INSERT INTO link_revocations (service, kind, ref, hash, sealed, since, until) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (service, kind, ref, hash) DO NOTHING",
-                    params![service, kind.as_str(), r#ref, hash, kept, window.0, window.1],
-                )?;
-            }
+            c.execute(
+                "INSERT INTO link_revocations (service, kind, ref, hash, sealed, since, until) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (service, kind, ref, hash) DO NOTHING",
+                params![service, kind.as_str(), r#ref, hash, kept, window.0, window.1],
+            )?;
             Ok(())
         })
     }

@@ -702,6 +702,7 @@ impl Overrides {
             build_env: self.build_env.clone(),
             build_files: self.build_files.clone(),
             process: self.process.clone(),
+            builder_files: self.builder_files,
         }
     }
 }

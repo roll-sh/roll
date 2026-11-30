@@ -1329,9 +1329,18 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   tried again after a wait that doubles from 10 s to an hour at most, until it works. The link
   shows `revoking: <n>` meanwhile (a count, never which), and one failing for an hour is
   `link.revoke_failed` (once; a target asks for it, it isn't sent by default) and a line in the
-  log of each environment that uses the link. A kind with no credential of its own (`postgres`,
-  `redis`, `nosql`, `service`) answers 400: their variables are the resource's, read at each
-  deploy. Audited as `audit.link.rotated` as soon as the new credential is stored, and again with
+  log of each environment that uses the link. A Postgres link's credential is the database's
+  own role (`DATABASE_URL`, read at each deploy): its password is replaced at the database
+  (`Resources::rotate`; pg-control's `swap_app_password`, set on the compute as roll's own SQL
+  before roll keeps it), and the role can't have two, so the old one stops working for new
+  logins at once. So it rotates only when no other service links the database (400 naming
+  them: their new connections would fail), and every environment that uses it is redeployed (a
+  named one is 400 while others run with it). Its "revocation" ends the role's sessions that
+  began before the change (`pg_terminate_backend`, on the same pass and the same rules, once
+  nothing that may hold the old one runs). A failed redeploy puts the old password back only
+  when no redeploy went live with the new one; otherwise the new one stays and the 409 says
+  which environments run with it. A kind with no credential of its own (`redis`, `nosql`,
+  `service`) answers 400: their variables are the resource's, read at each deploy. Audited as `audit.link.rotated` as soon as the new credential is stored, and again with
   `rolled_back` when a failed redeploy puts the old one back, never with a value
   (`api.rs::a_link_puts_its_variables_in_the_instances`).
 
@@ -2735,7 +2744,9 @@ value:
 
 The variables are read unrendered, so a reference (`${{ Postgres.DATABASE_URL }}`) is seen as
 it's written. A shared variable a service references is filled in with its value (three rounds,
-for a shared variable that reads another), and a note names it and the services that share it.
+for a shared variable that reads another, up to 64 KiB: a value that would grow past that, such
+as references repeated thousands of times, is left out with a note), and a note names it and the
+services that share it.
 Each other reference is resolved by name (`RailwayRef`: its namespace only when it's a service
 or database of the environment, its variable only when it's a variable's name, so nothing else
 of a value reaches the mapping):

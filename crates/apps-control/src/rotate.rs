@@ -8,7 +8,8 @@
 //! replaced at the database ([`crate::integrations::Resources::rotate`]), which Postgres can't
 //! keep two of, so the old one stops working for new logins at once. Its "revocation" ends the
 //! sessions that logged in with it. Only a link no other service shares rotates this way, and
-//! every environment that uses it is redeployed (one named alone is refused when others run).
+//! every environment that uses it is redeployed (one named alone is refused when others run). A
+//! redeploy that fails puts the old password back only when no other went live with the new one.
 //!
 //! The old credential is revoked by [`Apps::revoke_pass`], never by the request: only once no
 //! deployment that may hold it runs, is live, or is still to go live (its instances drained), and
@@ -189,40 +190,51 @@ impl Apps {
         }
         if let Some(why) = failed {
             // The old one back, and the new one revoked once what went live with it is gone.
-            let back = match cred {
+            let (back, message) = match cred {
                 Credential::Minted { old, new } => {
                     let now = self.db(|s| s.now()).await?;
                     let (sid, r) = (service.to_string(), r#ref.to_string());
-                    self.db(move |s| s.roll_back_link_minted(&sid, kind, &r, &old, &new, (until, now))).await?
+                    let back = self.db(move |s| s.roll_back_link_minted(&sid, kind, &r, &old, &new, (until, now))).await?;
+                    (back, match back {
+                        true => format!("{why}: the link keeps its old credential, which still works; the new one is revoked once nothing runs with it"),
+                        false => format!("{why}, and the link changed meanwhile (rotated again or unlinked): its old credential isn't revoked while anything runs with it"),
+                    })
                 }
-                Credential::Held(rotated) => {
-                    let new = match self.deps.resources.unrotate(kind, r#ref, &rotated.undo).await {
-                        Ok(new) => new,
-                        Err(e) => {
-                            tracing::warn!(service, kind = kind.as_str(), r#ref, error = %e, "apps: a rotation whose redeploy failed couldn't put the old credential back");
-                            None
-                        }
-                    };
-                    let now = self.db(|s| s.now()).await?;
-                    let (sid, r, old, n) = (service.to_string(), r#ref.to_string(), rotated.kept, new.clone());
-                    // Put back, the old one's sessions stay; not put back, they end as planned.
-                    if n.is_some() {
-                        self.db(move |s| s.rolled_back_held(&sid, kind, &r, &old, n.as_deref(), (until, now))).await?;
-                    }
-                    new.is_some()
-                }
+                Credential::Held(rotated) => self.roll_back_held(service, kind, r#ref, rotated, &settled, until, why).await?,
             };
             self.settings_changed();
             self.changed(service);
             self.audit("link.rotated", service, "", actor, json!({ "kind": kind.as_str(), "ref": r#ref, "rolled_back": back })).await;
-            return Err(Error::Conflict(match back {
-                true => format!("{why}: the link keeps its old credential, which still works; the new one is revoked once nothing runs with it"),
-                false if held => format!("{why}, and the database's old credential couldn't be put back (rotated again meanwhile, or the database didn't answer): the new one stays, and what still runs with the old one opens no new connection until it's redeployed"),
-                false => format!("{why}, and the link changed meanwhile (rotated again or unlinked): its old credential isn't revoked while anything runs with it"),
-            }));
+            return Err(Error::Conflict(message));
         }
         let live = settled.iter().all(|d| !d.status.pending() && d.status != DeployStatus::Ready);
         Ok(Rotation { kind, r#ref: r#ref.to_string(), deployments: settled, waiting, live })
+    }
+
+    /// A rotation of the database's own credential whose redeploy failed (`why`). The role has one
+    /// password, so the old one goes back only when no redeploy runs, or may still go live, with
+    /// the new one: then what ends the new one's sessions waits for the deployments made since
+    /// `until`. Whether it went back, and what to answer.
+    #[allow(clippy::too_many_arguments)]
+    async fn roll_back_held(self: &Arc<Self>, service: &str, kind: LinkKind, r#ref: &str, rotated: crate::integrations::Rotated, settled: &[Redeployed], until: i64, why: String) -> Result<(bool, String)> {
+        let with_new: Vec<&str> = settled.iter().filter(|d| !matches!(d.status, DeployStatus::Failed | DeployStatus::Canceled)).map(|d| d.environment.as_str()).collect();
+        if !with_new.is_empty() {
+            return Ok((false, format!("{why}: the database's new credential stays, as {} run{} with it; what still runs with the old one opens no new connection until it's redeployed", with_new.join(", "), if with_new.len() == 1 { "s" } else { "" })));
+        }
+        let new = match self.deps.resources.unrotate(kind, r#ref, &rotated.undo).await {
+            Ok(new) => new,
+            Err(e) => {
+                tracing::warn!(service, kind = kind.as_str(), r#ref, error = %e, "apps: a rotation whose redeploy failed couldn't put the old credential back");
+                None
+            }
+        };
+        let Some(n) = new else {
+            return Ok((false, format!("{why}, and the database's old credential couldn't be put back (rotated again meanwhile, or the database didn't answer): the new one stays, and what still runs with the old one opens no new connection until it's redeployed")));
+        };
+        let now = self.db(|s| s.now()).await?;
+        let (sid, r, old) = (service.to_string(), r#ref.to_string(), rotated.kept);
+        self.db(move |s| s.rolled_back_held(&sid, kind, &r, &old, &n, (until, now))).await?;
+        Ok((true, format!("{why}: the link keeps its old credential, which works again; the new one's sessions end once nothing runs with it")))
     }
 
     /// Follow `made` (environment, deployment) until none is queued or in progress, for

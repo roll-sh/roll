@@ -695,6 +695,10 @@ impl Build {
             build_env: Vec::new(),
             build_files: Vec::new(),
             process: None,
+            builder_files: match self.read_builder_files {
+                Some(false) => apps_build::BuilderFiles::Note,
+                _ => apps_build::BuilderFiles::Apply,
+            },
         }
     }
 }
