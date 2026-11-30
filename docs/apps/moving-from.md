@@ -20,20 +20,23 @@ file"](README.md#a-project-in-one-file) for `roll.toml` and
    ["From the running app"](#from-the-running-app) for Heroku and ["From the running
    service"](#from-the-running-service) for Render.
 
-Every move has the same four parts:
+Every move has the same five parts:
 
 1. **The services.** `roll apps import` turns the platform's file into `roll.toml` entries, and
    `roll up --all` makes them. See ["Move the services"](#move-the-services).
 2. **The variables.** You export them to a `.env` file and set them with
    `roll apps vars --from-file`. See ["Move the variables"](#move-the-variables).
-3. **The domains.** You add each hostname to its roll service and change its DNS records. See
+3. **The data.** `roll apps data copy` copies the old Postgres database into the roll one. See
+   ["Move the data"](#move-the-data).
+4. **The domains.** You add each hostname to its roll service and change its DNS records. See
    ["Move a domain"](#move-a-domain).
-4. **The platform's own variables.** Code that reads `HEROKU_APP_NAME` or `VERCEL_URL` reads a
+5. **The platform's own variables.** Code that reads `HEROKU_APP_NAME` or `VERCEL_URL` reads a
    `ROLL_*` variable instead. Each platform's section has the table.
 
 Only Heroku's and Render's imports can read what runs; the others read files. `roll apps import` moves no data. A database that the import declares is a new, empty roll
-database. Move its rows with the database's own tools (for Postgres, `pg_dump` and `pg_restore`)
-before you change the DNS records.
+database. Move a Postgres database's rows with `roll apps data copy` before you change the DNS
+records. See ["Move the data"](#move-the-data). Move a Redis database or a volume with its own
+tools: roll copies neither yet.
 
 ## Move the services
 
@@ -84,6 +87,47 @@ rm old.env
 
 Values that several services share belong in the project's roll secrets instead. Every service of
 the project gets them. See [Getting started with roll secrets](../secrets/getting-started.md).
+
+## Move the data
+
+`roll apps data copy` copies the old Postgres database into the roll database that a service
+links. It runs `pg_dump` and `psql` in a container beside the service, in one transaction: a copy
+that fails changes nothing, and you can run it again. The rules are in the reference, ["Moving a
+database's data in"](README.md#moving-a-databases-data-in).
+
+1. Deploy the service that links the database first (`roll up --all`). The copy runs on its
+   network, into the database it links.
+2. Stop writes to the old database: put the old app in maintenance mode, or scale it to zero. The
+   copy reads one snapshot, and rows written after it starts are not copied.
+3. Give the old database's URL on stdin, never as an argument, and copy:
+
+   ```sh
+   heroku config:get DATABASE_URL -a old-app | roll apps data copy -s api --from-url
+   ```
+
+   `--from-url` keeps the URL as the sealed variable `OLD_DATABASE_URL` of the environment, then
+   copies from it. If the variable is there already, name it instead:
+   `roll apps data copy -s api --from-var OLD_DATABASE_URL`.
+4. Read the output. Each table prints its rows as it lands, and the last line has the totals:
+
+   ```text
+   public.users: 48211 rows
+   public.orders: 864793 rows
+   copied 12 tables, 913004 rows in 41.7 s
+   ```
+
+5. Remove the variable, so the old database's password is not part of the next deploy:
+
+   ```sh
+   roll apps vars -u OLD_DATABASE_URL -s api
+   ```
+
+- The URL must be one that the internet can reach. Each platform's section says where it is.
+- Use the database's direct URL. `pg_dump` does not work through a pooler in transaction mode
+  (PgBouncer, a `-pooler` host).
+- The roll database must be empty. `--into-existing` copies into one that has tables. If the dump
+  makes a name that is already there, the copy fails and changes nothing.
+- Add `-e staging` to copy into another environment's database.
 
 ## Move a domain
 
@@ -146,6 +190,9 @@ has no `ROLL_GIT_COMMIT`. See ["Secrets and environments"](README.md#secrets-and
 `roll apps import` reads `app.json` and the `Procfile` beside it. With no `app.json`, it reads the
 `Procfile` alone. To read the running app instead, with its dyno sizes, add-ons, domains and
 config vars, see ["From the running app"](#from-the-running-app).
+
+The database's URL for ["Move the data"](#move-the-data) is the app's `DATABASE_URL` config var:
+`heroku config:get DATABASE_URL -a <app>`.
 
 | In Heroku | In roll.toml |
 | --- | --- |
@@ -343,6 +390,9 @@ No equivalent yet: add-ons other than Postgres and Redis, and buildpacks.
 so the import makes one service and names it `web`. Rename it in `roll.toml` if the project has
 more than one.
 
+The database's URL for ["Move the data"](#move-the-data) is the Postgres service's
+`DATABASE_PUBLIC_URL` variable. Its `DATABASE_URL` names a host that only answers inside Railway.
+
 | In `railway.json` | In roll.toml |
 | --- | --- |
 | `deploy.startCommand` | `start` |
@@ -403,6 +453,9 @@ No equivalent yet: a choice of region.
 ## Render
 
 `roll apps import` reads `render.yaml`, the Blueprint.
+
+The database's URL for ["Move the data"](#move-the-data) is the "External Database URL" on the
+database's page. The internal one only answers inside Render.
 
 | In `render.yaml` | In roll.toml |
 | --- | --- |
@@ -595,6 +648,10 @@ No equivalent yet: a choice of region.
 
 `roll apps import` reads `fly.toml`.
 
+For ["Move the data"](#move-the-data), the database needs an address that the internet can
+reach. A Fly Postgres app answers on its private network only, unless you gave it a public
+address.
+
 | In `fly.toml` | In roll.toml |
 | --- | --- |
 | `app` | the service's name, when the file has one process |
@@ -659,6 +716,9 @@ the repository. Deploy the project's folder instead:
 ```sh
 roll up
 ```
+
+The database is the storage provider's, not Vercel's. For ["Move the data"](#move-the-data), use
+the provider's direct (unpooled) URL.
 
 roll detects the framework (Next.js, Astro, SvelteKit, Nuxt, Remix, Vite) and builds it. A
 framework with a server runs as a web service. A build that only writes files is served as a
