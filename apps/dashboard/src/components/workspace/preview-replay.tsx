@@ -189,7 +189,7 @@ function Player({ data }: { data: NoteRecording }) {
               if (!playing && time >= length) go(0);
               setPlaying(!playing);
             }}
-            className="grid size-6 shrink-0 place-items-center rounded-md border border-line-2 text-fg transition-colors hover:bg-white/[0.05] disabled:opacity-40"
+            className="grid size-6 shrink-0 place-items-center rounded-md border border-line-2 text-fg transition-colors hover:bg-fg/[0.05] disabled:opacity-40"
           >
             {playing ? <Pause className="size-3.5" strokeWidth={1.5} /> : <Play className="size-3.5" strokeWidth={1.5} />}
           </button>

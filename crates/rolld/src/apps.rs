@@ -234,6 +234,18 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> anyhow::Result<T> + Sen
     tokio::task::spawn_blocking(f).await?
 }
 
+/// [`crate::secrets::Internal`] on this node's roll Postgres: a data copy's SQL as the project's
+/// superuser, through pg-control's `SqlAs::Internal`, never the console's query route. Made on
+/// the runtime, called from [`blocking`]'s thread.
+fn copy_sql(c: Arc<pg_control::Control>) -> impl Fn(&str, &str) -> roll_secrets::Result<Option<crate::secrets::Rows>> + Send + 'static {
+    let rt = tokio::runtime::Handle::current();
+    move |endpoint, sql| match rt.block_on(c.query(endpoint, sql, pg_control::SqlAs::Internal)) {
+        Ok(results) => Ok(Some(results.into_iter().flat_map(|r| r.rows).collect())),
+        Err(pg_control::control::ControlError::NotFound(_)) => Ok(None),
+        Err(e) => Err(roll_secrets::Error::Link(e.to_string())),
+    }
+}
+
 #[async_trait]
 impl Sources for CodeSources {
     async fn resolve(&self, repo: &str, branch: Option<&str>) -> anyhow::Result<Revision> {
@@ -707,6 +719,74 @@ impl Resources for RollResources {
         // it here), as roll previews' deletes do.
         b.retire(r#ref, id, k["kept"].as_str()).await?;
         b.delete(r#ref, id, name).await
+    }
+
+    /// What ends a data copy's own role on a Postgres project, named before the role is made.
+    async fn copy_login_reserve(&self, kind: LinkKind, r#ref: &str, app_roles: &[String]) -> anyhow::Result<Option<String>> {
+        if kind != LinkKind::Postgres || self.postgres.is_none() {
+            return Ok(None);
+        }
+        let (api, r, app_roles) = (self.products.clone(), r#ref.to_string(), app_roles.to_vec());
+        blocking(move || crate::secrets::postgres_copy_handle(&api, &r, &app_roles).map(|h| Some(h.to_string())).map_err(|e| anyhow::anyhow!("{e}"))).await
+    }
+
+    /// The role made (roll secrets' provider makes it, as a managed link's: `CREATE ROLE … VALID
+    /// UNTIL`, write and create, never the project's password), and the image of the tools at the
+    /// server's major version: the one its computes are pinned to
+    /// (`pg_control::config::IMAGES`), never a tag that moves.
+    async fn copy_login(&self, kind: LinkKind, r#ref: &str, kept: &str, ttl_minutes: u64) -> anyhow::Result<apps_control::integrations::CopyLogin> {
+        let (LinkKind::Postgres, Some(c)) = (kind, self.postgres.clone()) else { anyhow::bail!("{} issues no login for a copy", kind.as_str()) };
+        let (api, r, handle, kept) = (self.products.clone(), r#ref.to_string(), serde_json::from_str::<serde_json::Value>(kept)?, kept.to_string());
+        let internal = copy_sql(c.clone());
+        blocking(move || {
+            let project = c.store.project(&r)?.ok_or_else(|| anyhow::anyhow!("no Postgres project {r}"))?;
+            let image = pg_control::config::IMAGES.iter().find(|(v, _)| *v == project.pg_version).map(|(_, i)| i.to_string());
+            let url = crate::secrets::postgres_copy_role(&api, &internal, &r, &handle, ttl_minutes).map_err(|e| anyhow::anyhow!("{e}"))?;
+            Ok(apps_control::integrations::CopyLogin { url: url.expose().to_string(), kept, image })
+        })
+        .await
+    }
+
+    /// The source's extensions made on the copy's endpoint as the project's owner, which the
+    /// copy's role isn't.
+    async fn copy_extensions(&self, kind: LinkKind, _ref: &str, kept: &str, extensions: &[(String, String)]) -> anyhow::Result<Option<Vec<(String, String)>>> {
+        if kind != LinkKind::Postgres {
+            return Ok(None);
+        }
+        let c = self.postgres.clone().ok_or_else(|| anyhow::anyhow!("roll postgres isn't on this node"))?;
+        let (internal, handle, extensions) = (copy_sql(c), serde_json::from_str::<serde_json::Value>(kept)?, extensions.to_vec());
+        blocking(move || crate::secrets::postgres_copy_extensions(&internal, &handle, &extensions).map(Some).map_err(|e| anyhow::anyhow!("{e}"))).await
+    }
+
+    /// The copy's role dropped, what it made given to the database's owner role (never the
+    /// project's superuser: `crate::secrets::postgres_end_copy_role`).
+    async fn end_copy_login(&self, kind: LinkKind, _ref: &str, kept: &str) -> anyhow::Result<()> {
+        if kind != LinkKind::Postgres {
+            return Ok(());
+        }
+        let c = self.postgres.clone().ok_or_else(|| anyhow::anyhow!("roll postgres isn't on this node"))?;
+        let (internal, handle) = (copy_sql(c), serde_json::from_str::<serde_json::Value>(kept)?);
+        blocking(move || crate::secrets::postgres_end_copy_role(&internal, &handle).map_err(|e| anyhow::anyhow!("{e}"))).await
+    }
+
+    /// A URL that connects to one of this deployment's own endpoints, as `connection_uri` writes
+    /// them (`<endpoint>.<domain>`, or the proxy's own host with `options=endpoint=<endpoint>`):
+    /// the endpoint's project. The endpoint is read as the proxy reads it
+    /// (`pg_proxy::protocol::take_endpoint_option`: the last one `options` names, `--endpoint=`
+    /// and `-c endpoint=` too, before the host's), so both always mean the same database.
+    async fn roll_database(&self, url: &url::Url) -> Option<String> {
+        let c = self.postgres.clone()?;
+        let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+        if url.port().unwrap_or(5432) != c.config.public_port {
+            return None;
+        }
+        let named = c.config.public_domain.as_ref().and_then(|domain| host.strip_suffix(&format!(".{}", domain.to_ascii_lowercase())).map(str::to_string));
+        if named.is_none() && host != c.config.public_host.to_ascii_lowercase() {
+            return None;
+        }
+        let options = url.query_pairs().find(|(k, _)| k == "options").map(|(_, v)| v.into_owned()).unwrap_or_default();
+        let endpoint = pg_proxy::protocol::take_endpoint_option(&options).0.or(named)?;
+        blocking(move || Ok(c.store.endpoint(&endpoint)?.map(|e| e.project_id))).await.ok().flatten()
     }
 
     /// A Postgres link's owner role takes what was made since as the superuser (the SQL editor,
@@ -1305,6 +1385,15 @@ impl roll_accounts::VisitGate for AppsVisitGate {
 mod tests {
     use super::*;
     use axum::routing::{delete, get, post};
+
+    /// A data copy's tools are never a tag that moves: the image roll apps falls back to is the
+    /// one roll Postgres' newest computes are pinned to, by digest, and every version's is.
+    #[test]
+    fn a_data_copys_tools_are_the_computes_pinned_images() {
+        let newest = pg_control::config::IMAGES.iter().max_by_key(|(v, _)| *v).unwrap().1;
+        assert_eq!(apps_control::data_copy::DEFAULT_IMAGE, newest);
+        assert!(pg_control::config::IMAGES.iter().all(|(_, i)| i.contains("@sha256:")));
+    }
 
     /// `run.push` against the real broker's HTTP API: a group's records come back as they were
     /// sent (key, value and headers, through base64), a commit moves the group so a fresh consumer

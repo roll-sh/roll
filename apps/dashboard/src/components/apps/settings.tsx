@@ -1385,7 +1385,7 @@ function SectionNav({ sections, project }: { sections: [string, string][]; proje
           e.preventDefault();
           go(id);
         }}
-        className={`block whitespace-nowrap rounded-md px-2 py-1 text-[13px] transition-colors duration-150 ${marked === id ? "bg-white/[0.05] text-fg" : "text-muted hover:text-fg"}`}
+        className={`block whitespace-nowrap rounded-md px-2 py-1 text-[13px] transition-colors duration-150 ${marked === id ? "bg-fg/[0.05] text-fg" : "text-muted hover:text-fg"}`}
       >
         {label}
       </a>

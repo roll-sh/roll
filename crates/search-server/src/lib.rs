@@ -9,6 +9,7 @@
 //!   limits and unloads idle clusters.
 //! - [`http`] is the hyper HTTP/1.1 listener (keep-alive, pipelining, TLS with SNI routing,
 //!   PROXY protocol, gzip); `http_head` answers malformed first request heads as Netty does.
+//! - [`grpc`]: OTLP over gRPC on the same port (HTTP/2), a transport onto the OTLP/HTTP intake.
 //! - [`store::ObjectStores`] keeps clusters on object storage through `search-store`: metadata
 //!   as cluster states, shards through [`persist`] (WAL cut records, segments, manifests).
 //!   [`catalog::MemoryStores`] keeps everything in memory.
@@ -31,6 +32,7 @@ pub mod browser;
 pub mod catalog;
 pub mod cors;
 pub mod embed;
+pub mod grpc;
 pub mod http;
 mod http_head;
 pub mod lease;
