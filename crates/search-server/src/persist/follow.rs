@@ -423,6 +423,16 @@ impl ClusterData {
         let st = cluster.state();
         let Some(idx) = st.metadata.indices.values().find(|i| i.uuid == uuid).cloned() else { return Ok(()) };
         let now = unix_ms();
+        // A shard that stopped following may have been committed as an ordinary shard since (a
+        // forced flush attaches it): it lets go of this node's WAL before it follows again.
+        let attached: Vec<Arc<ShardState>> = self.shards.lock().get(uuid).map(|m| m.values().cloned().collect()).unwrap_or_default();
+        for s in attached {
+            let _c = s.commit.lock().await;
+            let w = s.wal.write().take();
+            if let Some(w) = w {
+                self.store.detach_shard(w).await?;
+            }
+        }
         let mut manifests: HashMap<u32, ShardManifest> = HashMap::new();
         for (n, v, m) in rebase {
             let shard = ShardId::new(uuid, n);

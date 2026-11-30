@@ -330,11 +330,18 @@ fn unfollowable(idx: &IndexMeta) -> bool {
     idx.is_hidden() || idx.system || idx.name.starts_with('.')
 }
 
-/// Whether `grant` still holds in state `st`: its index is there and followable, and its key
-/// still replicates it.
+/// Whether `grant` still holds in state `st`: its index is followable and its key still
+/// replicates it. A grant whose index was deleted stands while its key does: nothing more is
+/// written to a deleted index, and what its follower has left to read is what the key replicated
+/// while the index existed. The follower then finishes its leader's last range and fails
+/// (`index_not_found_exception`) instead of being cut off short of acknowledged operations.
 pub fn grant_holds(st: &ClusterState, grant: &Grant, now_ms: i64) -> bool {
-    let Some(idx) = st.metadata.indices.values().find(|i| i.uuid == grant.index_uuid) else { return false };
-    !unfollowable(idx) && key_replicates(st, &grant.key_id, &idx.name, now_ms)
+    match st.metadata.indices.values().find(|i| i.uuid == grant.index_uuid) {
+        Some(idx) => !unfollowable(idx) && key_replicates(st, &grant.key_id, &idx.name, now_ms),
+        None => st.metadata.xpack.get(crate::xpack::security::api_keys::KEYS, &grant.key_id).is_some_and(|k| {
+            k.get("invalidated").and_then(Value::as_bool) != Some(true) && k.get("expiration").and_then(Value::as_i64).is_none_or(|e| e > now_ms)
+        }),
+    }
 }
 
 /// Before a state change of a leader is saved: the grants it ends are deleted first, so a
