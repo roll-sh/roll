@@ -2590,9 +2590,11 @@ Settings → API Keys). Render has no single app, so the command picks services:
 (`GET /services?name=`, only an exact match counts; two with the name are refused with each
 one's id, type and URL) or by its id (`srv-…`, `crn-…`), or a project's environment by their
 names or ids (`/projects`, `/environments?projectId=`, `/services?environmentId=`, without
-previews). Every list follows Render's cursors, 100 items a page, up to 2,000 items. It then
+previews). Every list follows Render's cursors, 100 items a page, up to 2,000 items; a full page
+that comes with no cursor (a list answered bare) may not be the last, and a note says so. It then
 reads the workspace's Postgres and Key Value instances (`/postgres`, `/key-value`, and `/redis`
-where Render still answers it; names and ids only, never a connection), its env groups (the ones
+where Render still answers it: only a 404 there reads as none, any other refusal fails the
+import; names and ids only, never a connection), its env groups (the ones
 linked to a service read, each with its variables), and per service its variables, its secret
 files (names kept, contents dropped) and, for a web service or a static site, its custom domains.
 `apps_build::imports::render_services_to_toml` builds what the Blueprint importer builds, and is
@@ -2614,18 +2616,31 @@ given the variables' names only, so no value can reach roll.toml or a note:
   so none is kept); autoscaling is its range, with `run.cpu_target` and `run.memory_target` for a
   web service (a worker's targets are a note: it follows its work with `run.scale`);
 - the disk is `run.volume` with its mount path and size (500 GB at most), and a note that the
-  volume is new and empty: the data doesn't move. One instance writes a volume, so no count is set;
+  volume is new and empty: the data doesn't move. One instance writes a volume, and on Render it's
+  always on, so `run.min_instances = 1` (a new roll service keeps none), with a note; a Free one
+  keeps none;
 - a Postgres or Key Value instance is a roll database with its name (`-db` or `-kv` after it if
-  a service has the name), linked from each service with a variable whose value names the
-  instance's id (its connection string, internal or external, or its host). One of the
-  environment that nothing connects to is a note. Render's API answers a variable's value, not
-  where it comes from, so a database's password, user or name held in a variable of its own
-  isn't recognised;
+  a service has the name), linked from a service with a variable whose value names the
+  instance's id (its connection string, internal or external, or its host). A link in roll.toml
+  has no prefix, so a service links one of a kind: the one its own `DATABASE_URL` (or
+  `REDIS_URL`) connects to, else the first its variables name. A second one is declared and not
+  linked, with a note that has its `roll apps link <kind> <ref> --prefix … -s <service>` (a
+  Postgres database's id, a Redis one's name); so is
+  one whose service keeps that name for something else. One of the environment that nothing
+  connects to is a note. Render's API answers a variable's value, not where it comes from, so a
+  database's password, user or name held in a variable of its own isn't recognised (a note names
+  the ones under a link's name, `PGUSER` and the like, which would replace the link's);
+- a variable that names a linked database is left out of the variables only under a name the link
+  sets (`DATABASE_URL` and its `PG*` parts, or `REDIS_URL`). Under another name
+  (`CELERY_BROKER_URL`, `DB_HOST`), roll.toml gives it a reference to the link's
+  (`${{ REDIS_URL }}`, `${{ DATABASE_URL }}`, `${{ PGHOST }}`: the CLI says only whether the value
+  is the database's URL, its host or something else, never the value), and one that's neither
+  its URL nor a Postgres host is a note that names it and says to set it;
 - each custom domain is a note with its `roll domains add <host> -s <service>`, a name and its
   `www` pair (`redirectForName`) one command with `--www`;
 - secret files, a registry credential, a build filter, an IP allow list, the region, a suspended
   service and services of more than one repository are notes;
-- the variables that are a database's connection and Render's own (`PORT`, `RENDER_*`;
+- the variables that name a Render database and Render's own (`PORT`, `RENDER_*`;
   `imports::RENDER_OWN` has each one's `ROLL_*`) are notes, and stay out of the variables.
 
 The variables are read either way (which database a service uses is only in their values), and
@@ -3121,7 +3136,9 @@ production over doesn't turn it off.
 Credentials stay out of the plan and the state (write-only attributes, Terraform 1.11+, each
 with a `…_version` to bump when it changes). `settings` refuses `access.password` and
 `access.token`: they're `access_password_wo` and `access_token_wo`, put into the PUT's `access`
-beside whatever `settings` says of it (the API takes `access` whole, so they go with every PUT).
+beside whatever `settings` says of it. The API takes `access` whole, so they go together, and only
+in an apply that changes `access` (in `settings`, or a `…_version`): one that changes a branch
+sends no `access`, and roll leaves it as it is.
 `roll_app_log_drain` is a project's log drain (a URL with its format and headers, or a roll
 storage bucket, or a roll search cluster; its sources and filters change in place;
 `prj_…/<id>`). roll seals its URL and headers and never answers them, so a change made to them
@@ -3130,7 +3147,8 @@ elsewhere isn't detected: `headers_wo` is write-only and replaces the drain's he
 (kept in the state, sensitive) refuses a login. Its signing secret is the one credential the
 state keeps: roll gives it once, when the drain is made, and the receiver needs it. An imported
 drain's URL is taken as the file states it, unless its host isn't the one roll answers, which
-plans a new drain. The provider's README has each resource's rules.
+plans a new drain. A drain moved from `url` to `url_wo` is made again unless `url_wo` is the URL
+`url` had (the old one would stay otherwise). The provider's README has each resource's rules.
 
 ## An image built on your machine
 
