@@ -291,6 +291,14 @@ every resource (with its project), each matched by the start of any word ("shop 
 the workspace store the sidebar already holds, so nothing is fetched. ↑ ↓ pick, Enter opens, and the
 last row still asks roll. The input is a combobox over a listbox, so a screen reader follows the pick.
 
+**Enter submits** (2026-11-30). In New token and New service, Enter in a field did nothing: their
+inputs had no form. New token's fields are a form now (its rules builder stays outside, so its
+buttons don't submit); New service, whose sheet is full of pickers, deploys on Enter in a field once
+it's ready, unless the field handles Enter itself. `apps/dashboard/scripts/enter-does-nothing.mjs`
+lists the 143 inputs left with no form around them in their file (some sit in a parent's form, and
+New service's are handled on the sheet); the secrets link dialog (12), search migrate (12), access
+overview (8) and query rules (8) are the next to look at.
+
 ## The project page
 
 - **An empty project** shows one list of what it can run (`workspace/add-list.tsx`, Railway's
