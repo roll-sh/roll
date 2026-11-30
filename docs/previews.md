@@ -1224,8 +1224,9 @@ thirty-fourth review found them in the clear.
         through a keyed permutation of that number's range (a Feistel network, 8 rounds of
         SHA-256 over the salt), each 16 keyed by the ones before it. It's one-to-one: different
         values never come out the same. What it keeps is what it shows: a value's length and
-        shape are the real one's, and a value with few possibilities (a 2-digit code) has few
-        outputs, so use `redact` or `null` where the shape itself says too much.
+        shape are the real one's, values that start with the same 16 letters and digits start
+        with the same 16 in the branch, and a value with few possibilities (a 2-digit code) has
+        few outputs, so use `redact` or `null` where the shape itself says too much.
       - **The salt** is the project's: derived (HMAC-SHA-256 over the project's id) from the
         store's key, which is kept sealed with `ROLL_SECRET_KEY`, so every node derives the same
         one, no project's says anything of another's, and nothing more is stored. It's in no

@@ -11,10 +11,10 @@
 -- One-to-one: the characters that change are read 16 at a time as one number (each position its
 -- own radix) and put through a keyed Feistel permutation of that number's range (8 rounds, each
 -- keyed by 60 bits of SHA-256 over the salt, the halves' sizes, the round and the other half); a
--- later 16 is
--- keyed by the ones before it, as they were. Two different values never come out the same, so a
--- unique index holds. (The hash is written out in each round: calling a function for it doubled
--- the rewrite's time.)
+-- later 16 is keyed by the ones before it, as they were (so values that start with the same 16
+-- start with the same 16 here). Two different values never come out the same, so a unique index
+-- holds. (The hash is written out in each round: calling a function for it doubled the rewrite's
+-- time.)
 CREATE FUNCTION pg_temp.roll_format(salt text, v text, keep int) RETURNS text LANGUAGE plpgsql IMMUTABLE AS $roll$
 DECLARE
   ch text[] := string_to_array(v, NULL);
@@ -61,13 +61,15 @@ BEGIN
 END
 $roll$;
 
--- A value set aside (`park`) and taken back (`unpark`): its first character moved to the last
--- private-use plane, which no value and no rule's output starts with. A one-to-one rule writes
--- values of the kind the column already holds, so a row's new value can be one a row not yet
--- rewritten still has, which a unique index refuses though no two rows end up the same: such a
--- column is rewritten to its new values set aside, then to the values themselves (`mask.rs`). The
--- length stays the value's own. Only where the database's encoding has that plane (UTF-8), and a
--- first character past the first plane stays as it is.
+-- A value set aside (`park`) and taken back (`unpark`). A one-to-one rule writes values of the
+-- kind the column already holds, so a row's new value can be one a row not yet rewritten still
+-- has, which a unique index refuses though no two rows end up the same: such a column is
+-- rewritten to its new values set aside, then to the values themselves (`mask.rs`).
+--
+-- Set aside: the first character moved to the last private-use plane, so the length stays the
+-- value's own. Values aren't expected to start in that plane; one that does is taken back moved
+-- too (masked all the same, but two such could then be one, and the mask fail). Only where the
+-- database's encoding has the plane (UTF-8).
 CREATE FUNCTION pg_temp.roll_park(v text) RETURNS text LANGUAGE sql IMMUTABLE AS $roll$
   SELECT CASE WHEN v <> '' AND ascii(v) < 65536 AND getdatabaseencoding() = 'UTF8' THEN chr(1048576 + ascii(v)) || substr(v, 2) ELSE v END
 $roll$;
