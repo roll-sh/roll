@@ -17236,7 +17236,7 @@ cores in every hold (no pair met the 1.0 rule: instructions decide, their run-to
   was wrong for an unbounded `end` (`first_raw(start, [])`): `ingested_commits_and_crash_recovery`
   and `range_deletions_and_crash_recovery` failed on it.
 
-### For agent 352 (range reads) and agent 357 (`storage/walk.rs`)
+### For agent 352 (range reads) and agent 357 (`storage/walk.rs`): taken in cand/a358-2 (below)
 
 The rest of the not-fresh cost is the merging scan's: `sources` / `same_sources` keep a file above
 the last level whenever its first and last key span the range (`SstReader::overlaps`), and a small
@@ -17282,8 +17282,8 @@ Not in `tools/quick-check.sh`: quick-check runs tests, not lanes.
 
 ### Left
 
-- The range reads' upper sources (above, for agent 352): X's two lines bring b, c, d and g
-  within 2% on the 22; e and f's memtable cursors after them.
+- The range reads' upper sources (above, for agent 352): taken in cand/a358-2 (below); e and f's
+  memtable cursors after them.
 - The shipped (PGO) build's pair, merged-profile by 347's rule: not built (the plain pairs hand
   in; the new code is out of line: `above_may_hold_range`, `above_may_hold_span` and
   `Rels::span` are `#[inline(never)]`; `above_get` and `Rels::may_hold_key` are inline, a bit test
@@ -17308,6 +17308,42 @@ crash_random seeds 1-3 x 2 and both power cut cases; regress 0 newly differing; 
 1,648; pg_dump_tap 14,609 passed). And after the rebase onto `626b32688`: on `ea903c339`, the same options, all ok (410 tests in 20 binaries, again
 verify-checked; crash_random seeds 1-3 x 2 and both power cut cases; regress 0 newly differing;
 isolation 1,647 / 1,648; pg_dump_tap 14,609 passed).
+
+### Second candidate (cand/a358-2): range reads pass the same files
+
+The coordinator's call (2026-11-30): agent 352 busy elsewhere, agent 357 done, so this candidate
+takes the two range-read changes above. **What changed** (`storage/mod.rs`, `storage/walk.rs`,
+`storage/rels.rs`):
+- The merging scan's sources (`sources`, and `same_sources`, which decides whether a reseek can
+  move the cursors in place) leave out a file above the last level that holds no key of the range:
+  `upper_holds_range`, the file's first and last key (`SstReader::overlaps`, as before), then its
+  relations' (`Rels::may_hold_range`). Out of line: with it in the closures, a fresh load's 100-row
+  read took +0.14% in two pairs (both orders; nothing above the last level, so the change never
+  ran: the two functions' shape), level once outlined.
+- `EntryWalk::above_clear` (agent 357's walk) keeps, for an upper file, the gap its relations give
+  (`Rels::clear_from(start)`: no key from `start` to the relation's first key in the file, or to the
+  next relation's prefix when the file has none of the relation from `start` on) as it keeps a
+  seek's answer, with no seek. (A first build only skipped such a file, keeping no gap: q04 in
+  state d +0.56% against cand/a358, every range asking the spans again where the seek's gap had
+  been two compares; with the gap q04 is -0.04% / +0.0% in a / d.)
+- Test: `upper_files_passed_by_their_relations` reads each three-key range by a scan and by a walk
+  as well, against the merging scan of everything; `clear_from` before, at, inside and after a
+  file's span and for a relation the file lacks.
+
+**Measured** (the gate rule's states a, b, d; plain dist; **B2** = cand/a358 on origin's
+`626b32688`, **N4** = this candidate on it; TPC-H's B2 from two lane holds, pgbench's state a from
+two pairs in both orders; every hash equal; foreign load 2.1-6.2 cores: instructions decide). The
+22 against cand/a358 in the same state: a -0.06%, b -0.20%, d -0.41%; q20 -3.8 / -7.6% in b / d,
+q02 -1.0 / -2.8%, 311's keyed index-only fetch -7.6 / -19.3%; the 100-row read +2.2 -> +0.6% and
++4.9 -> +2.0% of state a, the 1,000-row +0.9 -> +0.2% and +1.8 -> +0.4%. State a: every query
+within +-0.1% of cand/a358 but q13 (-0.93%, its spread) and q07 (-0.12%); pgbench's reads within
++-0.2% (the point selects' own spread is +-1% at these loads). BENCH has the table. With agent 357's
+walk landed (it reads most lookups' ranges itself), cand/a358 alone had brought the 22 to +0.3% /
++1.1% of a in b / d; this takes them to +0.2% / +0.7%. q04 (+4.6% in d) and q21 (+3.0%) are what is
+left in d: their semi / anti joins' entries over the L0 file of the read's own table (state c's
+lineitem rows), which a read needs.
+
+**Verification**: @@QC4@@
 
 ## Point and range reads, round 6: 32 clients, idle footprint (agent 250)
 
