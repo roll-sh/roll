@@ -23,10 +23,11 @@
 //! name is another one ([`Store::branch_with`]): what followed the cluster before must not take
 //! the restored one for a newer write of the same history.
 //!
-//! A follower shard ([`crate::Follow`]) branches to the leader commit point it was based on
-//! and nothing after it: its tail lives in its leader's WAL, which garbage collection lets go
-//! of once the follower stops holding it, and a branch may wait for days to be loaded. The
-//! branch's shard is an ordinary one, marked as having stopped following.
+//! A follower shard that follows ([`crate::Follow`]) branches to the leader commit point it was
+//! based on and nothing after it: its tail lives in its leader's WAL, which garbage collection
+//! lets go of once the follower stops holding it, and a branch may wait for days to be loaded.
+//! The branch's shard is an ordinary one, marked as having stopped following. One that was
+//! stopping keeps its closed ranges, which don't lapse.
 
 use crate::keys::{self, ShardId};
 use crate::manifest::{BranchBase, ClusterState, ShardManifest, successor_cap};
@@ -136,9 +137,11 @@ impl Store {
         };
         m.user_data.retain(|k, _| !k.starts_with(crate::manifest::INSTANCE_DATA_PREFIX));
         if let Some(f) = &mut m.follow
-            && f.holds_wal()
+            && f.hold_lapses()
         {
-            // The leader commit point it was based on, and nothing of the leader's WAL.
+            // The leader commit point it was based on, and nothing of the leader's WAL. (A shard
+            // that is stopping keeps its ranges: they are closed at what it applied and never
+            // lapse, so the copy finishes the stop when it loads.)
             f.state = crate::manifest::FollowState::Stopped;
             f.cursor.clear();
             m.wal.clear();

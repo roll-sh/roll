@@ -217,7 +217,8 @@ impl Engine {
                     return Err(EsError::illegal_state(format!(
                         "replaying [{id}] (seq_no {seq_no}) into [{}][{shard}]: the mapping lacks fields the operation added",
                         idx.name
-                    )));
+                    ))
+                    .with_hidden(crate::engine::MAPPING_BEHIND, crate::json::Value::Bool(true)));
                 }
                 crate::search::index_time::apply(scripts, st, &idx.mapping, &value, &mut parsed)?;
                 let stored = crate::write::stored_doc(idx, &table, &src, &value, crate::xcontent::XContentType::Json);

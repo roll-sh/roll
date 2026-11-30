@@ -69,6 +69,12 @@ enum Loaded {
 #[derive(Default)]
 pub(crate) struct Listings(parking_lot::Mutex<HashMap<String, Arc<NodeListing>>>);
 
+impl std::fmt::Debug for Listings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Listings({} nodes)", self.0.lock().len())
+    }
+}
+
 /// One node's WAL objects and run markers, both sorted.
 #[derive(Default)]
 pub(crate) struct NodeListing {

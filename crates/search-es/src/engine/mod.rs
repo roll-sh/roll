@@ -140,6 +140,12 @@ impl LoggedOp<'_> {
     }
 }
 
+/// Marks ([`EsError::hidden`]) the refusal of a replayed operation whose fields the index's
+/// mapping lacks ([`Engine::replay`]): the mapping is older than the operation. A recovery
+/// counts that as a lost mapping; a follower index holds the operation until its leader's
+/// mapping arrives.
+pub const MAPPING_BEHIND: &str = "roll.mapping_behind";
+
 /// A shard's operation log (search-server's WAL). Writes call [`ShardLog::check`] before
 /// applying an operation and [`ShardLog::append`] once the shard applied it; an error from
 /// either fails the write with it.

@@ -158,6 +158,9 @@ pub struct LeaderView {
     adoption: Option<Adoption>,
     states: Vec<Version>,
     shards: BTreeMap<u32, Vec<ShardVersion>>,
+    /// The listings of nodes' WAL objects made on this look, one per node: every shard of the
+    /// index reads its tail against the same one.
+    listings: std::sync::Arc<crate::wal::Listings>,
 }
 
 impl LeaderView {
@@ -340,13 +343,24 @@ impl Store {
         for v in shards.values_mut() {
             v.sort_unstable();
         }
-        Ok(LeaderView { cluster: cluster.to_string(), index_uuid: index_uuid.to_string(), epoch, adoption, states, shards })
+        Ok(LeaderView { cluster: cluster.to_string(), index_uuid: index_uuid.to_string(), epoch, adoption, states, shards, listings: Default::default() })
     }
 
     /// Whether everything read on `view`'s strength may be trusted: the newest ownership marker
     /// is still the one the look began with (a listing that starts now, after those reads).
     pub async fn confirm_leader(&self, view: &LeaderView) -> anyhow::Result<bool> {
         Ok(self.owner_markers(&view.cluster).await?.last().copied() == view.epoch)
+    }
+
+    /// The newest cluster state of the leader a follower may trust now, by the look's own
+    /// marker and adoption record: a listing made when it is called. The leader saves a mapping
+    /// before it logs an operation that needs it, and a look lists the states before it reads
+    /// the WAL, so a follower asks again after its tail reads: when this is still the version
+    /// the look found ([`LeaderView::state_version`]), the mapping it has is at least as new as
+    /// every operation it just read.
+    pub async fn leader_state_version(&self, view: &LeaderView) -> anyhow::Result<Option<Version>> {
+        let states = self.list_versions(&keys::state_prefix(&view.cluster), ".json.zst").await?;
+        Ok(trusted(&states, |v| v.epoch, view.epoch, view.adoption.as_ref().and_then(|a| a.state)))
     }
 
     /// The leader's cluster state at `v` ([`LeaderView::state_version`]); `None`: gone since
@@ -368,8 +382,9 @@ impl Store {
     /// already closed for good: a stop being finished, a drain). `floor`: what the follower's
     /// durable cursor says it applied before (a follower's new owner continuing from its commit
     /// point): files up to it were trusted when they were applied, so they are read again
-    /// whatever tenure the leader is in now. At most `budget` bytes of operations (and one file
-    /// past it). See the module docs for what waits.
+    /// whatever tenure the leader is in now. `budget` bytes of operations end the read between
+    /// two ranges; within one range it takes up to [`MAX_FILES`] files whatever they hold. See
+    /// the module docs for what waits.
     #[allow(clippy::too_many_arguments)]
     pub async fn read_follow_tail(
         &self,
@@ -383,7 +398,9 @@ impl Store {
     ) -> anyhow::Result<FollowBatch> {
         let w = self.wal();
         let mut out = FollowBatch { after: TailProgress { cursor: (0..wal.len()).map(|i| progress.cursor.get(i).copied().flatten()).collect() }, ..FollowBatch::default() };
-        let listings = crate::wal::Listings::default();
+        // One listing per node per look, whichever shard asks first.
+        let listings = view.map(|v| v.listings.clone()).unwrap_or_default();
+        let listings = &*listings;
         let mut bytes = 0usize;
         // Every closed range so far is read to its end.
         let mut closed_done = true;
@@ -396,7 +413,7 @@ impl Store {
                 break;
             }
             let start = progress.next(i, src);
-            let listed = w.node_listing(&src.node, &listings).await?;
+            let listed = w.node_listing(&src.node, listings).await?;
             let present = |f: u64| listed.files.binary_search(&f).is_ok();
             // What to read of this range, and how far the cursor may move over what isn't there.
             let mut take: Vec<u64> = Vec::new();
