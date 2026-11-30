@@ -6063,9 +6063,9 @@ impl ScanNode {
             keyed: None,
             ahead: None,
         };
-        // (An index-only scan below a probe: its entries probed before they are made rows.
-        // Not in a store writing column blocks: storage format 5 has its reads to itself.)
-        let ahead = if ctx.sess.db.store.colblocks() { None } else { super::parscan::IosAhead::of(&d) };
+        // (An index-only scan below a probe: its entries probed before they are made rows. In a
+        // store writing column blocks too: an index's entries are never column blocks.)
+        let ahead = super::parscan::IosAhead::of(&d);
         let d = Decode { ahead, ..d };
         Ok(ParScan::start(scans, workers, pool, d))
     }
