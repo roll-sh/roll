@@ -985,6 +985,40 @@ impl Engine {
         Ok(NoteRecording { json, origin, guest: owner != "team" })
     }
 
+    /// `POST /__roll/draft`: a note as a team reviewer's page sent it (`bytes`), bounded
+    /// ([`crate::notes::Draft::read`]) and kept sealed for roll's window (the token it answers),
+    /// so the note itself never rides in that window's address. `None` where nothing can be
+    /// kept sealed. A fork's preview's too: a draft is read as untrusted data wherever it's read,
+    /// and posts nothing by itself.
+    pub fn keep_draft(&self, id: &str, bytes: &[u8]) -> Result<Option<String>> {
+        if self.store.row(id)?.change_id.is_none() {
+            return Err(Error::BadRequest("only a change's preview has notes".into()));
+        }
+        if !self.store.keeps_drafts() {
+            return Ok(None);
+        }
+        let draft = crate::notes::Draft::read(bytes).map_err(Error::BadRequest)?;
+        self.store.keep_draft(id, &draft)
+    }
+
+    /// `GET …/drafts/{draft}`: a waiting draft, for roll's window to show and post.
+    pub fn note_draft(&self, id: &str, token: &str) -> Result<crate::notes::Draft> {
+        self.store.row(id)?;
+        self.store.draft(id, token)?.ok_or_else(|| Error::NotFound("no such draft waiting (they wait half an hour, and a note takes one once)".into()))
+    }
+
+    /// `POST …/notes/{note}/draft`: the draft became this note (posted by roll's window), so the
+    /// page that sent it stops keeping the reviewer's text. Only the note's author says so
+    /// (`by`: every name the caller goes by; `None` for the operator), and a token is taken once.
+    pub async fn attach_draft(&self, id: &str, note: &str, token: &str, by: Option<&[String]>) -> Result<()> {
+        let r = self.store.row(id)?;
+        self.own_note(&r, note, by).await?;
+        if !self.store.claim_draft(id, token, note)? {
+            return Err(Error::NotFound("no such draft waiting (they wait half an hour, and a note takes one once)".into()));
+        }
+        Ok(())
+    }
+
     /// `POST /__roll/requests`: a visitor's own requests through roll (`lines`, as the proxy that
     /// answered them kept them, newest first), kept until their note claims them (the token it
     /// answers), at most [`crate::notes::NOTE_REQUESTS`], their paths masked as the preview's

@@ -434,6 +434,17 @@ CREATE TABLE IF NOT EXISTS note_recordings (
     note_id TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (preview_id, token)
 );
+-- A note's draft from a team reviewer's page (`POST /__roll/draft`): what they wrote and where,
+-- sealed, kept under a token for roll's window to read and post. The note it became claims it
+-- (`note_id`), which empties `sealed`: the row then only says it was posted, until it ends.
+CREATE TABLE IF NOT EXISTS note_drafts (
+    preview_id TEXT NOT NULL,
+    token TEXT NOT NULL,
+    sealed TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    note_id TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (preview_id, token)
+);
 CREATE TABLE IF NOT EXISTS leases (
     preview_id TEXT NOT NULL,
     service TEXT NOT NULL,
@@ -975,6 +986,10 @@ fn write_aad(preview: &str, id: &str) -> String {
 /// What a note's recording is sealed to: its preview and its row.
 fn recording_aad(preview: &str, token: &str) -> String {
     format!("preview-note-recording:{preview}:{token}")
+}
+
+fn draft_aad(preview: &str, token: &str) -> String {
+    format!("preview-note-draft:{preview}:{token}")
 }
 
 fn vars_aad(id: &str) -> String {
@@ -1784,7 +1799,7 @@ impl Store {
             if let Some((project, change, head)) = gone {
                 emit(c, now, "deleted", &project, id, change.as_deref(), &serde_json::json!({ "head": head }))?;
             }
-            for t in ["resources", "services", "pinned", "pinned_data", "restore_points", "shares", "guest_notes", "note_tells", "visit_tickets", "visit_sessions", "visits", "activity", "replay_writes", "screenshots", "page_shots", "visual_page_accepts", "visual_page_refusals", "mail", "resolved_notes", "note_work", "base_history", "leases", "note_crops", "own_screens", "note_requests", "note_recordings", "git_pulls", "git_reports", "runtime_facts", "gone_pushes", "run_usage", "service_spend", "previews"] {
+            for t in ["resources", "services", "pinned", "pinned_data", "restore_points", "shares", "guest_notes", "note_tells", "visit_tickets", "visit_sessions", "visits", "activity", "replay_writes", "screenshots", "page_shots", "visual_page_accepts", "visual_page_refusals", "mail", "resolved_notes", "note_work", "base_history", "leases", "note_crops", "own_screens", "note_requests", "note_recordings", "note_drafts", "git_pulls", "git_reports", "runtime_facts", "gone_pushes", "run_usage", "service_spend", "previews"] {
                 let col = if t == "previews" { "id" } else { "preview_id" };
                 c.execute(&format!("DELETE FROM {t} WHERE {col} = ?"), [id])?;
             }
@@ -4032,6 +4047,11 @@ impl Store {
         self.sealer.get().is_some()
     }
 
+    /// Whether notes' drafts are kept here ([`Store::keep_draft`]): only sealed, as recordings.
+    pub fn keeps_drafts(&self) -> bool {
+        self.sealer.get().is_some()
+    }
+
     /// Keep a recording (cleaned: [`crate::recording::clean`]) a visitor's page sent through
     /// `service`, sealed with the deployment key and bound to its preview and row, until their
     /// note claims it: as long as a picture waits ([`SCREEN_WAITS_MS`]), at most
@@ -4090,6 +4110,56 @@ impl Store {
     /// A note's recording, gone (its note is: [`Store::resolve_note`] drops a resolved one's).
     pub fn drop_recording(&self, id: &str, note: &str) -> Result<()> {
         self.db.write(|c| c.execute("DELETE FROM note_recordings WHERE preview_id = ? AND note_id = ? AND note_id <> ''", params![id, note]).map(drop).map_err(Error::from))
+    }
+
+    // ── note_drafts: a note a reviewer wrote on the page, waiting for roll's window to post it ──
+
+    /// Keep a note's draft (bounded: [`crate::notes::Draft::read`]) a team reviewer's page sent,
+    /// sealed with the deployment key and bound to its preview and row, for roll's window to
+    /// read and post: as long as a picture waits ([`SCREEN_WAITS_MS`]), at most
+    /// [`crate::notes::DRAFTS_WAITING`] waiting per preview. Its token, or `None` without the
+    /// key (nothing is kept in the clear).
+    pub fn keep_draft(&self, id: &str, draft: &crate::notes::Draft) -> Result<Option<String>> {
+        let Some(sealer) = self.sealer.get() else { return Ok(None) };
+        let now = self.now_ms()?;
+        let token = format!("rdr_{}", new_token());
+        let json = serde_json::to_string(draft).map_err(|e| Error::Internal(e.to_string()))?;
+        let sealed = sealer.seal(&draft_aad(id, &token), &json);
+        self.db.write(|c| {
+            c.execute("DELETE FROM note_drafts WHERE at <= ?", [now - SCREEN_WAITS_MS])?;
+            c.execute("INSERT INTO note_drafts (preview_id, token, sealed, at) VALUES (?, ?, ?, ?)", params![id, token, sealed, now])?;
+            c.execute(
+                "DELETE FROM note_drafts WHERE preview_id = ? AND note_id = '' AND token NOT IN (SELECT token FROM note_drafts WHERE preview_id = ? AND note_id = '' ORDER BY at DESC, token LIMIT ?)",
+                params![id, id, crate::notes::DRAFTS_WAITING as i64],
+            )?;
+            Ok::<_, Error>(())
+        })?;
+        Ok(Some(token))
+    }
+
+    /// A waiting draft, opened: read as often as roll's window asks (a reload, a sign-in on the
+    /// way), until its note claims it or its half hour ends. `None` when there's none, or it
+    /// doesn't open with this key.
+    pub fn draft(&self, id: &str, token: &str) -> Result<Option<crate::notes::Draft>> {
+        let now = self.now_ms()?;
+        let sealed: Option<String> = self.db.read(|c| c.query_row("SELECT sealed FROM note_drafts WHERE preview_id = ? AND token = ? AND note_id = '' AND at > ?", params![id, token, now - SCREEN_WAITS_MS], |r| r.get(0)).optional())?;
+        let (Some(sealed), Some(sealer)) = (sealed, self.sealer.get()) else { return Ok(None) };
+        Ok(sealer.open(&draft_aad(id, token), &sealed).and_then(|json| serde_json::from_str(&json).ok()))
+    }
+
+    /// A waiting draft became `note`: a token once. Its words go (the note has them); what stays
+    /// until its half hour ends is that it was posted ([`Store::draft_posted`]). Whether it did.
+    pub fn claim_draft(&self, id: &str, token: &str, note: &str) -> Result<bool> {
+        let now = self.now_ms()?;
+        self.db.write(|c| Ok::<_, Error>(c.execute("UPDATE note_drafts SET note_id = ?1, sealed = '' WHERE preview_id = ?2 AND token = ?3 AND note_id = '' AND at > ?4", params![note, id, token, now - SCREEN_WAITS_MS])? > 0))
+    }
+
+    /// Whether a draft's note was posted, for the page that sent it: `None` once it's gone (its
+    /// half hour ended, or it never was).
+    pub fn draft_posted(&self, id: &str, token: &str) -> Result<Option<bool>> {
+        let now = self.now_ms()?;
+        let note: Option<String> = self.db.read(|c| c.query_row("SELECT note_id FROM note_drafts WHERE preview_id = ? AND token = ? AND at > ?", params![id, token, now - SCREEN_WAITS_MS], |r| r.get(0)).optional())?;
+        Ok(note.map(|n| !n.is_empty()))
     }
 
     // ── git_pulls: the pull request a Git URL service's preview is of (roll apps' `GitPull`) ──

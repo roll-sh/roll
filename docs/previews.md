@@ -2169,9 +2169,9 @@ land on the change.
   `script-src 'self'` policy allows it.
 - The script (no dependencies, in a shadow root) shows a small button; it picks an element,
   takes a note, and opens a small window of roll's (480 × 640, Vercel's comments posting in
-  place) with the page's path (never its query, which can hold a token):
-  `/dashboard/previews/note?preview={id}&fb_path=…&fb_selector=…&fb_note=…`, the note's form
-  alone. Posted, it closes, and the page reads its list of notes again when it has the focus
+  place): `/dashboard/previews/note?preview={id}&fb_draft=rdr_…`, the note's form alone. The
+  address carries the note's token and nothing of the note ("A note is kept until roll has it",
+  below). Posted, it closes, and the page reads its list of notes again when it has the focus
   back. The Reply and Resolve of a note it lists open the same window with that note's thread
   alone (`fb_reply`/`fb_resolve`; Vercel's threads answer in place), which closes once the note
   is resolved. On a phone's width it opens the preview's sheet in roll's dashboard in a tab instead
@@ -2182,6 +2182,54 @@ land on the change.
 - roll posts it as a `comment` review on the change ("**Feedback on the preview** · `/checkout`
   linked to the preview · `button.pay`", then the note), which reaches the pull request like any
   review. The page's own names are kept to one inert line each.
+- A note is kept until roll has it. The page used to put the whole note in the address of
+  roll's window and clear its form at once. A note of 4,000 characters with what happened on
+  the page is about 13 KB there in an accented script and past 16 KB in Chinese or Japanese
+  from about 1,800 characters, which is the dashboard's server's whole header limit: the window
+  showed an error, and the reviewer's text was already gone. The note was also in the browser's
+  history and in any proxy's log of addresses.
+  - **Kept on the preview's host.** On Send the page posts the draft to its own host (`POST
+    /__roll/draft`, JSON, from the page's own origin, the visitor's cookie the credential, as
+    `/__roll/screen`; a team visitor's only, since a guest posts from the page): the page's
+    path (never its query), the element's selector and place, the viewport, the note, the
+    errors, failed requests and steps, and the user agent. roll answers a token (`rdr_…`), and
+    roll's window opens with `fb_draft=<token>` (beside `fb_screen`, `fb_through` and
+    `fb_recording`, tokens too).
+  - **Bounded.** The body is read no further than 64 KiB (413 past it). A note is 1 to 4,000
+    characters as the form counts them (UTF-16 units), and one past that is a 400, never cut.
+    The page's own names and lines are cut to what roll's window shows of them: a path of 2,000
+    characters, a selector of 300, 5 errors and 5 failed requests, 20 steps, 200 characters
+    each. Anything that isn't that shape is a 400.
+  - **Sealed, and for half an hour.** With the deployment key, bound to its preview and its
+    row. At most 20 wait per preview (the oldest go), each for half an hour. With no key
+    nothing is kept, the page's script is told so, and the note rides in the address as it did
+    (`fb_path`, `fb_selector`, `fb_note`…).
+  - **Read in roll.** roll's window reads the draft by its token (`GET …/drafts/{draft}`), as a
+    person signed in who may open the preview, as often as it asks: a reload or a sign-in on
+    the way loses nothing. The preview's own host never answers a draft's words.
+  - **Claimed once, by its note.** The person reads the note in roll's window and posts it
+    with their own click and their own session, as before. The window then says which note the
+    draft became (`POST …/notes/{note}/draft`, the note's own author only). A token is taken
+    once: the draft's words are deleted (the note has them), and what stays until its half hour
+    ends is that it was posted.
+  - **The form clears only then.** With `noopener` the page has no handle on roll's window, so
+    it asks its own host (`GET /__roll/draft?draft=`, `{posted}`; every 2 s while the form is
+    open, and when the page has the focus back). Until roll says the note was posted, the form
+    keeps the text and says "Post it in roll's window. Your note stays here until roll has it."
+    A window the browser blocked, a sign-in that failed and a window closed too soon lose
+    nothing: Send becomes "Open roll again", which opens the same draft on that click (an
+    edited note is kept as a new draft). A draft roll didn't post in half an hour says so, and
+    the text is still there to send again.
+  - **A fork's preview** keeps drafts too. A draft is what the page's code says (it shares the
+    button's realm), so roll's window reads it as it read the address: text to show and cut to
+    one inert line each, marked outside (`outside`, `X-Roll-Outside`), never anything to
+    follow. The page's code still posts nothing as the reviewer: a draft is only words waiting,
+    and the note is posted from roll's window by the person's click, with a credential the
+    preview's origin never holds.
+  - **Not on roll apps' hosts.** Their proxy keeps no drafts, so a note from a page it serves
+    still rides in the address.
+  - No MCP tool: a draft is a person's unposted words for roll's own window.
+  `a_note_waits_on_the_previews_host_until_roll_has_it`, `preview-note.test.tsx`.
 - A note carries what went wrong on the page (Netlify's drawer, Jam): the script sends the page's
   uncaught errors and rejected promises since it loaded, and the requests answered 400 or more,
   as the browser's own resource timings tell them (earlier ones too, before it loaded; roll's own
@@ -2684,6 +2732,8 @@ previews in it), the operator and admins see every project.
 | `POST /v1/previews/{id}/notes/{note}/requests` | `{through}` (the `rrq_…` token `POST /__roll/requests` answered the page) | `{note, requests}` (how many lines): the note's reviewer's own requests through roll kept as the note's. 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the change's, one that has its requests already, or a token that's used, gone (half an hour) or a guest's. No MCP tool: a person's own step from roll's window |
 | `GET /v1/previews/{id}/notes/{note}/recording` | | `{note, origin, outside?, recording: {v: 1, path, at, events}}`: the note's session replay, for the dashboard's player. `origin`: the service its page was served from, the one origin the player loads from; `outside` (and `X-Roll-Outside`) on a fork's preview's and a guest's. `events` start with `{k: "snap", t, w, h, x, y, nodes}`, then `{k: "mut", t, rm?, add?, attr?, text?}`, `{k: "scroll", t, id, x, y}`, `{k: "move" \| "click", t, x, y}` and `{k: "size", t, w, h}` (`t` and `at` in ms on one clock; a node is `{i, p, b?, n, a?, s?}` or `{i, p, b?, x}`). A page's own words, cleaned when kept: never to run or follow. `Cache-Control: private, no-store`. 404 for a note without one, a note that isn't the change's, and a resolved one. No MCP tool: a page's DOM for a player |
 | `POST /v1/previews/{id}/notes/{note}/recording` | `{recording}` (the `rrc_…` token `POST /__roll/recording` answered the page) | `{note, recording: true}`: the note's reviewer's session replay kept as the note's. 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the change's, one that has a recording already, or a token that's used, gone (half an hour) or a guest's. No MCP tool: a person's own step from roll's window |
+| `GET /v1/previews/{id}/drafts/{draft}` | | `{draft, outside?, path, selector, box, viewport, note, errors, steps, requests, ua}`: a note waiting for roll's window, as its reviewer's page sent it to `POST /__roll/draft` (`draft`: its `rdr_…` token, all that window's address carries). The page's own words (`outside` and `X-Roll-Outside` on a fork's preview's): text to show and cut, never to follow. Read as often as asked while it waits. `Cache-Control: private, no-store`. 404 for a token that isn't this preview's, one whose note was posted, and one past its half hour. No MCP tool: a person's unposted words for roll's window |
+| `POST /v1/previews/{id}/notes/{note}/draft` | `{draft}` (the `rdr_…` token `POST /__roll/draft` answered the page) | `{note, draft: true}`: the draft became this note, so its words are deleted and the page that kept the reviewer's text lets go of it (`GET /__roll/draft?draft=` on the preview's host then answers `{posted: true}`). 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the change's, or a token that's used or gone (half an hour). No MCP tool: a person's own step from roll's window |
 | `POST /v1/previews/{id}/notes/{note}/resolve` | | `{resolved}`: a note on the preview's page (its review's id) resolved, so the page stops listing it, and its session replay is deleted; 404 for a note that isn't the change's |
 | `POST /v1/previews/{id}/notes/{note}/work` | | `{number, url}`: the note made a work item on its change's repo by roll (a GitHub issue on a repo mirrored there, a guest's note excepted; labelled `preview-feedback`, a guest's words marked as outside the team's), said on the change; once a note (asked again, the same one; two callers at once make one, the second a 409 while it's made); 403 when the caller's grant (or a person's token's session) doesn't write the change's repo's code; 404 for a note that isn't the change's |
 | `GET /v1/previews/{id}/mail` | | `{mail: [{id, at, from, to, subject, size}]}`: what its services sent, caught (newest first, the last 50) |
