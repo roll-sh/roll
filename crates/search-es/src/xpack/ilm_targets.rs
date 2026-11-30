@@ -750,6 +750,23 @@ mod tests {
         ok(&c, "GET", "/restored-ss-000001/_searchable_snapshots/stats", "").await;
         assert_eq!(at(&ok(&c, "GET", "/ss/_count", "").await, &["count"]).as_i64(), Some(1));
         assert_eq!(history(&c, "ss-000001").await.last().map(String::as_str), Some("cold/searchable_snapshot/complete"));
+        // As in Elasticsearch: a mount's own settings win over the client's (any spelling); a
+        // restore never sets or takes away an unmodifiable setting, a null pattern included.
+        let snapped = indices[0].as_str().unwrap_or_default();
+        let mount = format!(r#"{{"index":"{snapped}","renamed_index":"x","index_settings":{{"index":{{"store":{{"snapshot":{{"repository_name":"y"}}}}}}}}}}"#);
+        let (s, v) = call(&c, "POST", &format!("/_snapshot/repo/{snapshot}/_mount?wait_for_completion=true"), &mount).await;
+        assert_eq!(s, 200, "{v}");
+        assert_eq!(c.state().metadata.indices["x"].settings.get("index.store.snapshot.repository_name"), Some("repo"));
+        let restore = |settings: &str| format!(r#"{{"indices":"{snapped}","rename_pattern":".+","rename_replacement":"r","index_settings":{settings}}}"#);
+        let (s, v) = call(&c, "POST", &format!("/_snapshot/repo/{snapshot}/_restore"), &restore(r#"{"index.history.uuid":"h"}"#)).await;
+        assert!(s == 500 && v.to_string().contains("cannot modify setting [index.history.uuid]"), "{s} {v}");
+        let (s, v) = call(&c, "POST", &format!("/_snapshot/repo/{snapshot}/_restore?wait_for_completion=true"), &restore(r#"{"index.number_of_*":null,"index.u*":null}"#)).await;
+        assert_eq!(s, 200, "{v}");
+        let r = &c.state().metadata.indices["r"];
+        assert!(r.settings.get("index.number_of_shards").is_some() && r.settings.get("index.uuid").is_some());
+        for i in ["x", "r"] {
+            ok(&c, "DELETE", &format!("/{i}"), "").await;
+        }
         settle(&c, now + DAY + 60_000).await;
         assert!(!c.state().metadata.indices.contains_key("restored-ss-000001"));
         assert_eq!(call(&c, "GET", &format!("/_snapshot/repo/{snapshot}"), "").await.0, 404, "the delete phase deletes the snapshot");

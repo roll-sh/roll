@@ -168,10 +168,14 @@ Reproduce the YAML numbers with `scripts/search-yaml-suites.sh roll` (set `ROLL_
     `_plugins/_search_relevance`: any other write (documents, `_bulk`, by-query, `_reindex`
     into one), mapping, settings or block change answers 403 `cluster_block_exception`, and a
     store can't be cloned, split or shrunk. Its marker is a private setting: no creation,
-    `_settings`, template or restore (`index_settings`, `ignore_index_settings`, which refuse
-    roll's private settings) sets or removes one. A store restores as one only under its own
-    name, with the settings it was snapshotted with and its pipelines `_none` whatever the
-    snapshot says; restored under another name it's a plain index. No ingest or search pipeline
+    `_settings`, template or restore (`index_settings` and `ignore_index_settings` refuse roll's
+    own private settings) sets or removes one. A store restores as one only under its own name,
+    from the cluster's own repository or a node's file system (a bucket's snapshot never brings
+    back roll's private settings), with the settings it was snapshotted with and its pipelines
+    `_none` whatever the snapshot says; restored under another name it's a plain index. A
+    backup of the stores in a bucket of one's own therefore restores as plain indices: delete
+    them (the Workbench makes its stores again) and put the query sets, configurations and
+    judgment lists again through the Workbench. No ingest or search pipeline
     runs on a store, a template's included. A store's `…/_search` searches the store itself,
     never an alias or data stream of its name. Deleting a store is allowed (the Workbench
     makes it again); an index of a store's name made some other way is refused (409), never
@@ -2593,7 +2597,12 @@ the rest are skipped by the tests' own prerequisites.
     `_recovery` and `_cat/recovery` show each shard's files and bytes as they're read (type
     `SNAPSHOT`, stage `INDEX` then `DONE`). `indices`, `ignore_unavailable`, `rename_pattern` and
     `rename_replacement`, `include_aliases`, `partial`, `index_settings` and
-    `ignore_index_settings` apply as on Elasticsearch, and `include_global_state` restores the
+    `ignore_index_settings` apply as on Elasticsearch: Elasticsearch's own private settings are
+    taken there (only creation refuses them), roll's own (`index.roll.*`) aren't, and
+    `RestoreService`'s unmodifiable settings answer its 500 (`cannot modify setting`, and
+    `cannot remove setting` for those and `index.number_of_replicas` in
+    `ignore_index_settings`); a null pattern in `index_settings` removes nothing. A mount's own
+    settings win over any spelling of them in its `index_settings`. `include_global_state` restores the
     snapshot's component and index templates, legacy templates, ingest pipelines and lifecycle
     policies one by one through the APIs that set them (as the requester; those Elasticsearch
     manages itself, `_meta.managed`, and dot-names are left out); what roll refuses is reported
