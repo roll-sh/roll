@@ -234,10 +234,12 @@ export function Stats({
       }`}
     >
       {items.map((s) => (
-        <div key={s.label} className="min-w-0 bg-panel p-5">
+        <div key={s.label} className="min-w-0 bg-panel p-4 sm:p-5">
           <p className="text-[12px] text-subtle">{s.label}</p>
-          <p className="mt-2 truncate font-mono text-xl font-semibold tracking-[-0.03em] tabular-nums">{s.value}</p>
-          <div className={`mt-1 truncate text-[12px] ${s.tone === "ok" ? "text-ok" : "text-muted"}`}>{s.hint ?? " "}</div>
+          {/* On a phone two figures share a row: a word value ("scaled to zero") and the sub-line wrap
+              rather than cut off. */}
+          <p className="mt-2 font-mono text-lg leading-tight font-semibold tracking-[-0.03em] tabular-nums break-words sm:truncate sm:text-xl">{s.value}</p>
+          <div className={`mt-1 text-[12px] leading-snug sm:truncate ${s.tone === "ok" ? "text-ok" : "text-muted"}`}>{s.hint ?? " "}</div>
         </div>
       ))}
     </div>

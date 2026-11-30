@@ -272,6 +272,9 @@ to content on the 1.6 Mbit/s, 150 ms link (4111–4143 ms), with the same 392 Ki
 - **The secrets page's views are one select** below `md`: Overview, each environment (with its
   count), then the project's views (Health with what's to fix). The bar ran off the right edge
   with no sign of the rest.
+- **The figures (`Stats`) wrap instead of clipping** below `sm`: two share a row at 390 px, and a
+  word value ("scaled to zero") or its sub-line ("wakes on the first connection") was cut off with
+  no tooltip. The value is 18 px there (20 px from `sm`) and both lines wrap.
 
 ## Keys (`components/go-keys.tsx`)
 
