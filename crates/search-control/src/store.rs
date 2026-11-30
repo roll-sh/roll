@@ -1510,17 +1510,14 @@ impl Store {
     }
 
     /// Forgets cluster `cluster_id`'s credentials for remote `alias`; returns them. The
-    /// replication grants the link's target gave the cluster go in the same transaction, unless
-    /// another of its links still reaches that target: whoever removes a link deletes its grants.
+    /// replication grants the link's target gave the cluster for the link's key go in the same
+    /// transaction: whoever removes a link deletes its grants.
     pub async fn delete_remote(&self, cluster_id: &str, alias: &str) -> anyhow::Result<Option<RemoteLink>> {
         Ok(self.db.write(|x| {
             let old = x.query_row(&format!("SELECT {REMOTE_COLS} FROM search_remotes WHERE cluster_id = ?1 AND alias = ?2"), params![cluster_id, alias], remote_row).optional()?;
             if let Some(old) = &old {
                 x.execute("DELETE FROM search_remotes WHERE cluster_id = ?1 AND alias = ?2", params![cluster_id, alias])?;
-                x.execute(
-                    "DELETE FROM search_follow_grants WHERE follower_id = ?1 AND leader_id = ?2 AND NOT EXISTS (SELECT 1 FROM search_remotes WHERE cluster_id = ?1 AND target_id = ?2)",
-                    params![cluster_id, old.target_id],
-                )?;
+                x.execute("DELETE FROM search_follow_grants WHERE follower_id = ?1 AND leader_id = ?2 AND key_id = ?3", params![cluster_id, old.target_id, old.key_id])?;
             }
             Ok::<_, code_sql::Error>(old)
         })?)

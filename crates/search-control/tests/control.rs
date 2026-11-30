@@ -9243,3 +9243,104 @@ async fn opensearch_flavor_clusters_link_with_the_remotes_own_mappings() {
     assert_eq!(e.call(Method::DELETE, "/v1/search/clusters/os-near/remotes/r", None).await.0, 204);
     assert_eq!(es_as(&e, &far, Method::GET, &format!("{api}/internalusers/{user}"), None).await.0, 404);
 }
+
+/// Cross-cluster replication between a person's clusters (docs/search/cross-cluster-replication.md,
+/// sections 2 and 5): a follow is decided on the leader, in its own security state, and written
+/// down as a grant; the follower reads only while the grant stands and the link holds. A key
+/// that stops naming the index, a key invalidated, a link whose maker lost the leader and a
+/// link removed each end the follower's reads, and it keeps what it applied. No clock is waited
+/// on: the follow task's poll is an hour, and the test asks the follower to look at its leader.
+#[tokio::test]
+async fn following_is_decided_on_the_leader_and_ends_with_its_grant() {
+    use reqwest::Method;
+    use search_server::persist::FollowConfig;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let e = env_with(|c| c.follow = FollowConfig { poll: Duration::from_secs(3600), checkpoint: Duration::ZERO, check_ttl: Duration::ZERO, ..FollowConfig::default() }).await;
+    let holds = Arc::new(AtomicBool::new(true));
+    let h = holds.clone();
+    e.control.set_link_makers(Arc::new(move |maker: &str, _target: &str| maker == "usr_ann" && h.load(Ordering::SeqCst)));
+    let mut made = Vec::new();
+    for name in ["ann-lead", "ann-copy"] {
+        let (s, c) = e.call_as("ann", Method::POST, "/v1/search/clusters", Some(json!({ "name": name }))).await;
+        assert_eq!(s, 200, "{c}");
+        made.push(creds(&c));
+    }
+    let ((lead, lead_pw), (copy, copy_pw)) = (made[0].clone(), made[1].clone());
+    for index in ["logs-a", "logs-b", "logs-c", "private"] {
+        let (s, v) = e.es(&lead, &lead_pw, Method::PUT, &format!("/{index}/_doc/1?refresh=true"), Some(json!({ "m": index }))).await;
+        assert_eq!(s, 201, "{v}");
+    }
+    // Linked with a key that replicates `logs-*` only.
+    let (s, link) = e.call_as("ann", Method::PUT, "/v1/search/clusters/ann-copy/remotes/leader", Some(json!({ "cluster": "ann-lead", "access": { "replication": [{ "names": ["logs-*"] }] } }))).await;
+    assert_eq!(s, 200, "{link}");
+    let key_id = link["key_id"].as_str().unwrap().to_string();
+    let follow = |index: &'static str, leader: &'static str, alias: &'static str| {
+        let (e, copy, copy_pw) = (&e, copy.clone(), copy_pw.clone());
+        async move { e.es(&copy, &copy_pw, Method::PUT, &format!("/{index}/_ccr/follow?wait_for_active_shards=1"), Some(json!({ "remote_cluster": alias, "leader_index": leader }))).await }
+    };
+    let status_of = |index: &'static str| {
+        let (e, copy, copy_pw) = (&e, copy.clone(), copy_pw.clone());
+        async move { e.es(&copy, &copy_pw, Method::GET, &format!("/{index}/_ccr/info"), None).await.1["follower_indices"][0]["status"].as_str().unwrap_or_default().to_string() }
+    };
+    let hits = |index: &'static str| {
+        let (e, copy, copy_pw) = (&e, copy.clone(), copy_pw.clone());
+        async move { e.es(&copy, &copy_pw, Method::GET, &format!("/{index}/_search"), None).await.1["hits"]["total"]["value"].as_i64() }
+    };
+    // The follower looks at its leaders now.
+    let settle = || async {
+        let l = e.control.node.get_loaded("ann-copy").expect("the follower is loaded");
+        let _ = l.data.as_ref().unwrap().follow_settle(&l.cluster, None).await;
+    };
+
+    // What the key doesn't replicate can't be followed: the leader says no.
+    let (s, v) = follow("copy-p", "private", "leader").await;
+    assert_eq!((s, v["error"]["type"].as_str()), (403, Some("security_exception")), "{v}");
+    for (f, l) in [("copy-a", "logs-a"), ("copy-b", "logs-b")] {
+        let (s, v) = follow(f, l, "leader").await;
+        assert_eq!((s, v["index_following_started"].as_bool()), (200, Some(true)), "{v}");
+    }
+    assert_eq!((hits("copy-a").await, hits("copy-b").await), (Some(1), Some(1)));
+    let grants = e.control.follow_grants("ann-lead").await.unwrap();
+    assert_eq!(grants.len(), 2, "{grants:?}");
+    assert!(grants.iter().all(|g| g.key_id == key_id), "the grant names the key that replicates the index: {grants:?}");
+
+    // The key's access changes on the leader and no longer names `logs-a`: that grant is gone
+    // when the change is acknowledged, and the follower stops reading it.
+    let (s, v) = e.es(&lead, &lead_pw, Method::PUT, &format!("/_security/cross_cluster/api_key/{key_id}"), Some(json!({ "access": { "replication": [{ "names": ["logs-b", "logs-c"] }] } }))).await;
+    assert_eq!(s, 200, "{v}");
+    let grants = e.control.follow_grants("ann-lead").await.unwrap();
+    assert_eq!(grants.len(), 1, "{grants:?}");
+    for index in ["logs-a", "logs-b"] {
+        assert_eq!(e.es(&lead, &lead_pw, Method::PUT, &format!("/{index}/_doc/2?refresh=true"), Some(json!({ "m": 2 }))).await.0, 201);
+    }
+    settle().await;
+    assert_eq!((status_of("copy-a").await.as_str(), hits("copy-a").await), ("paused", Some(1)), "cut off: it keeps what it had and reads nothing new");
+    assert_eq!((status_of("copy-b").await.as_str(), hits("copy-b").await), ("active", Some(2)));
+
+    // A link whose maker may no longer administer the leader doesn't hold: no new follow.
+    holds.store(false, Ordering::SeqCst);
+    let (s, v) = follow("copy-c", "logs-c", "leader").await;
+    assert!(s >= 400, "{v}");
+    assert_eq!(e.es(&copy, &copy_pw, Method::GET, "/copy-c", None).await.0, 404, "nothing was made");
+    holds.store(true, Ordering::SeqCst);
+
+    // The key is invalidated on the leader: every grant it carried goes with it.
+    let (s, v) = e.es(&lead, &lead_pw, Method::DELETE, "/_security/api_key", Some(json!({ "ids": [key_id] }))).await;
+    assert_eq!(s, 200, "{v}");
+    assert!(e.control.follow_grants("ann-lead").await.unwrap().is_empty());
+    assert_eq!(e.es(&lead, &lead_pw, Method::PUT, "/logs-b/_doc/3?refresh=true", Some(json!({ "m": 3 }))).await.0, 201);
+    settle().await;
+    assert_eq!((status_of("copy-b").await.as_str(), hits("copy-b").await), ("paused", Some(2)));
+
+    // A second link, then removed: whoever removes a link deletes its grants.
+    let (s, v) = e.call_as("ann", Method::PUT, "/v1/search/clusters/ann-copy/remotes/again", Some(json!({ "cluster": "ann-lead", "access": { "replication": [{ "names": ["logs-c"] }] } }))).await;
+    assert_eq!(s, 200, "{v}");
+    let (s, v) = follow("copy-c", "logs-c", "again").await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(e.control.follow_grants("ann-lead").await.unwrap().len(), 1);
+    assert_eq!(e.call_as("ann", Method::DELETE, "/v1/search/clusters/ann-copy/remotes/again", None).await.0, 204);
+    assert!(e.control.follow_grants("ann-lead").await.unwrap().is_empty());
+    settle().await;
+    assert_eq!((status_of("copy-c").await.as_str(), hits("copy-c").await), ("paused", Some(1)));
+    e.control.shutdown().await.unwrap();
+}

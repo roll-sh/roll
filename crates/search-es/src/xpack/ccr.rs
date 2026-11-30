@@ -612,9 +612,14 @@ fn name_taken(name: &str) -> EsError {
 async fn ask_leader(ctx: &Ctx<'_>, links: &Arc<dyn Links>, alias: &str, target: &str, leader_index: &str) -> EsResult<Value> {
     let mut req: EsRequest = links::request(ctx, alias, "GET", "/_cluster/state/version", None);
     req.headers.push((AUTHORIZE_HEADER.into(), obj! { "follower" => links::local_ref(ctx.cluster), "index" => leader_index }.to_json()));
-    let resp = match tokio::time::timeout(links::wait(ctx.cluster), links.send(links::local_ref(ctx.cluster), alias, target, req)).await {
-        Ok(r) => r?,
-        Err(_) => return Err(EsError::new(500, "connect_transport_exception", format!("Unable to connect to [{alias}]"))),
+    // On a task of its own, as every link request is: the leader's part runs in this process
+    // when this node owns it too, and a request inside a request needs a stack of its own.
+    let (l, local, to, at, wait) = (links.clone(), links::local_ref(ctx.cluster).to_string(), alias.to_string(), target.to_string(), links::wait(ctx.cluster));
+    let sent = tokio::spawn(async move { tokio::time::timeout(wait, l.send(&local, &to, &at, req)).await });
+    let resp = match sent.await {
+        Ok(Ok(r)) => r?,
+        Ok(Err(_)) => return Err(EsError::new(500, "connect_transport_exception", format!("Unable to connect to [{alias}]"))),
+        Err(e) => return Err(EsError::internal(format!("asking remote cluster [{alias}] failed: {e}"))),
     };
     let v = crate::json::parse(&resp.body).ok().flatten().unwrap_or(Value::Null);
     if resp.status >= 300 {

@@ -397,11 +397,15 @@ impl ClusterData {
         let mut req = links::system_request(cluster, "GET", "/_cluster/state/version");
         let ask = serde_json::json!({ "follower": links::local_ref(cluster), "index_uuid": rec.leader_index_uuid, "refresh": true });
         req.headers.push((ccr::AUTHORIZE_HEADER.into(), ask.to_string()));
-        match tokio::time::timeout(links::wait(cluster), l.send(links::local_ref(cluster), &rec.remote_cluster, leader, req)).await {
-            Ok(Ok(r)) if r.status < 300 => {}
-            Ok(Ok(r)) => tracing::debug!(cluster = self.cluster, leader, status = r.status, "the leader refused to say what it adopted"),
-            Ok(Err(e)) => tracing::debug!(cluster = self.cluster, leader, error = %e.reason(), "asking the leader what it adopted failed"),
-            Err(_) => tracing::debug!(cluster = self.cluster, leader, "asking the leader what it adopted timed out"),
+        // On a task of its own (a request inside whatever asked the follower to look).
+        let (local, alias, to, wait) = (links::local_ref(cluster).to_string(), rec.remote_cluster.clone(), leader.to_string(), links::wait(cluster));
+        let sent = tokio::spawn(async move { tokio::time::timeout(wait, l.send(&local, &alias, &to, req)).await });
+        match sent.await {
+            Ok(Ok(Ok(r))) if r.status < 300 => {}
+            Ok(Ok(Ok(r))) => tracing::debug!(cluster = self.cluster, leader, status = r.status, "the leader refused to say what it adopted"),
+            Ok(Ok(Err(e))) => tracing::debug!(cluster = self.cluster, leader, error = %e.reason(), "asking the leader what it adopted failed"),
+            Ok(Err(_)) => tracing::debug!(cluster = self.cluster, leader, "asking the leader what it adopted timed out"),
+            Err(e) => tracing::debug!(cluster = self.cluster, leader, error = %e, "asking the leader what it adopted failed"),
         }
     }
 
