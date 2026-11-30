@@ -52,7 +52,7 @@ export function Invites({ token: linked }: { token?: string }) {
   };
 
   return (
-    <div className="mx-auto flex w-full max-w-2xl flex-col gap-4 px-4 py-8">
+    <div className="mx-auto flex w-full max-w-2xl flex-col gap-4">
       <div>
         <h1 className="text-[22px] font-semibold tracking-[-0.045em]">Invites</h1>
         <p className="text-[13px] text-muted">Projects people have invited you to. Each invite is for your address only.</p>

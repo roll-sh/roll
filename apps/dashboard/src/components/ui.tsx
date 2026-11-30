@@ -1,7 +1,8 @@
 import { DotField, HorizonMark } from "@roll/brand";
 import { Check, Copy, Eye, EyeOff } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { useState, type KeyboardEvent, type ReactNode } from "react";
 import { ROLL_API } from "@/lib/roll-api";
+import { ago as since } from "@/lib/time";
 import { SkeletonLines, SkeletonList, SkeletonPage } from "./loading";
 import { useMarkBusy } from "./mark-state";
 
@@ -18,11 +19,7 @@ export const input =
 export const panel = "min-w-0 rounded-xl border border-line bg-panel";
 
 export function ago(ts: number) {
-  const s = Math.max(0, Math.floor(Date.now() / 1000) - ts);
-  if (s < 60) return `${s}s ago`;
-  if (s < 3600) return `${Math.floor(s / 60)}m ago`;
-  if (s < 86400) return `${Math.floor(s / 3600)}h ago`;
-  return `${Math.floor(s / 86400)}d ago`;
+  return since(ts, Date.now() / 1000);
 }
 
 export function useCopy() {
@@ -107,6 +104,25 @@ export function CopyButton({
       {copied === id ? <Check className="size-3.5 text-ok" /> : <Copy className="size-3.5" />}
     </button>
   );
+}
+
+/**
+ * A row or cell that opens, selects or expands on a click, by keyboard too: it takes Tab, and Enter
+ * or Space on it (not on a button inside it) does what the click does. Spread it on the element in
+ * place of `onClick`; `[data-press]` draws its focus ring inside it, so a scrolled table can't clip
+ * the ring.
+ */
+export function pressable(onPress: () => void) {
+  return {
+    tabIndex: 0,
+    "data-press": "",
+    onClick: onPress,
+    onKeyDown: (e: KeyboardEvent) => {
+      if (e.target !== e.currentTarget || (e.key !== "Enter" && e.key !== " ")) return;
+      e.preventDefault();
+      onPress();
+    },
+  };
 }
 
 export function ErrorNote({ error }: { error: string | null }) {

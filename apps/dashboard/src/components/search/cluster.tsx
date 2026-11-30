@@ -20,7 +20,7 @@ import {
 } from "@/lib/search-api";
 import { AppShell } from "../app-shell";
 import { formatTime, fromLocalInput, now, POLL_MS, Segmented, toLocalInput } from "../redis/shared";
-import { ago, btn, Confirm, Connecting, CopyButton, EmptyPanel, ErrorNote, input, Offline, Panel, primary, Stats, useCopy } from "../ui";
+import { ago, btn, Confirm, Connecting, CopyButton, EmptyPanel, ErrorNote, input, Offline, Panel, pressable, primary, Stats, useCopy } from "../ui";
 import { AnalyzeTab } from "./analyze";
 import { DataStreams } from "./data-streams";
 import { ImportPanel } from "./import";
@@ -637,7 +637,7 @@ function IndicesTab({ cluster, samples, onSamples, onOpenConsole, onManageKeys }
                   {rows.map((r) => (
                     <tr
                       key={r.uuid || r.index}
-                      onClick={() => setSelected(r.index === selected ? null : r.index)}
+                      {...pressable(() => setSelected(r.index === selected ? null : r.index))}
                       aria-selected={r.index === selected}
                       className={`rise cursor-pointer border-b border-line transition last:border-0 hover:bg-panel-2/60 ${
                         r.index === selected ? "bg-panel-2" : ""
