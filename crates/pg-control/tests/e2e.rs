@@ -685,6 +685,75 @@ async fn rolls_own_superuser_sql_runs_nothing_of_the_owners() {
     assert_eq!(count(&c, "SELECT count(*) FROM pg_roles WHERE rolname IN ('sneaky', 'roll_fakedecoy02')").await, 0, "a writer made a superuser");
 }
 
+/// The root branch's owner role, what roll apps' link hands a service as `DATABASE_URL`: it
+/// migrates what an app made as the superuser before the link handed out this role, and what
+/// is made as the superuser later once it's asked for again, but it is no superuser: no program
+/// on the compute, none of the server's files, no role of its own making. A branch made after
+/// it takes the tables from it, as a preview's role must.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_root_branchs_owner_role_migrates_and_is_no_superuser() {
+    let h = harness!();
+    let db = h.project(None).await;
+    // An app from before: its table, and a function that runs what it's given, the superuser's.
+    let c = h.connect(&db, &db.ep.id).await;
+    seed(&c, 10).await;
+    c.batch_execute("CREATE FUNCTION run(q text) RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN EXECUTE q; END $$").await.unwrap();
+
+    let main = h.control.ensure_app_role(&db.project.id, &db.branch.id).await.unwrap();
+    let password = main.app_password.clone().unwrap();
+    let uri = h.control.app_connection_uri(&main, &db.ep.id).unwrap();
+    assert!(uri.starts_with(&format!("postgres://{}:", main.id)) && !uri.contains(&db.project.password), "the role's own login, never the project's password");
+    let a = h.connect_as(&main.id, &password, &db.ep.id).await.unwrap();
+    let powers = "SELECT rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls
+                    OR pg_has_role(current_user, 'pg_execute_server_program', 'MEMBER')
+                    OR pg_has_role(current_user, 'pg_read_server_files', 'MEMBER')
+                    OR pg_has_role(current_user, 'pg_write_server_files', 'MEMBER')
+                  FROM pg_roles WHERE rolname = current_user";
+    assert!(!a.query_one(powers, &[]).await.unwrap().get::<_, bool>(0), "the owner role holds a superuser's power");
+    let take_over = format!("ALTER ROLE \"{}\" SUPERUSER", main.id);
+    for sql in [
+        "COPY (SELECT 1) TO PROGRAM 'true'",
+        "COPY t FROM PROGRAM 'true'",
+        "SELECT pg_read_file('/etc/passwd')",
+        // The function is the role's own now, so it runs as no superuser.
+        "SELECT run('COPY (SELECT 1) TO PROGRAM ''true''')",
+        "CREATE ROLE sneaky SUPERUSER",
+        take_over.as_str(),
+    ] {
+        let denied = a.batch_execute(sql).await.expect_err(sql);
+        assert_eq!(sql_state(&denied), Some(&SqlState::INSUFFICIENT_PRIVILEGE), "{sql}: {denied:?}");
+    }
+    // Its migrations: a table of its own, and the one made as the superuser before it.
+    a.batch_execute(
+        "CREATE TABLE app_made (id int); ALTER TABLE app_made ADD COLUMN note text;
+         ALTER TABLE t ADD COLUMN app_note text; CREATE INDEX ON t (v); CREATE SCHEMA app; DROP FUNCTION run(text)",
+    )
+    .await
+    .unwrap();
+
+    // Made as the superuser since (the SQL editor): the role's once it's asked for again, which
+    // each deploy does, with the same password.
+    c.batch_execute("CREATE TABLE from_console (id int)").await.unwrap();
+    let denied = a.batch_execute("ALTER TABLE from_console ADD COLUMN x int").await.unwrap_err();
+    assert_eq!(sql_state(&denied), Some(&SqlState::INSUFFICIENT_PRIVILEGE), "{denied:?}");
+    let again = h.control.ensure_app_role(&db.project.id, &db.branch.id).await.unwrap();
+    assert_eq!(again.app_password, main.app_password);
+    a.batch_execute("ALTER TABLE from_console ADD COLUMN x int").await.unwrap();
+    // What a write-only token's SQL makes is `roll_owner`'s, a role made only now: the owner role
+    // is its member (roll apps' data copies leave theirs to it too), so it stays the app's to change.
+    h.control.query(&db.ep.id, "CREATE TABLE public.by_token (id int)", SqlAs::Writer { may_drop: false }).await.unwrap();
+    a.batch_execute("ALTER TABLE by_token ADD COLUMN x int").await.unwrap();
+    assert!(a.query_one("SELECT pg_has_role(current_user, 'roll_owner', 'MEMBER')", &[]).await.unwrap().get::<_, bool>(0));
+
+    // A branch made now carries the root's role, owning the tables: the branch's own role takes
+    // them, and migrates.
+    let dev = h.control.create_branch(&db.project.id, "dev", None, None).await.unwrap();
+    let dev = h.control.ensure_app_role(&db.project.id, &dev.id).await.unwrap();
+    let d = h.connect_as(&dev.id, dev.app_password.as_deref().unwrap(), &h.primary(&dev).id).await.unwrap();
+    d.batch_execute("ALTER TABLE t ADD COLUMN dev_note text; ALTER TABLE app_made ADD COLUMN dev_note text; DROP TABLE from_console").await.unwrap();
+    assert!(!d.query_one(powers, &[]).await.unwrap().get::<_, bool>(0));
+}
+
 // ── branching ──
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -836,12 +905,18 @@ async fn restore_in_place_keeps_the_endpoint() {
     let good = unix_now();
     tokio::time::sleep(Duration::from_millis(2100)).await;
     c.batch_execute("DELETE FROM t WHERE id > 100").await.unwrap();
+    // Its owner role (an app's `DATABASE_URL`) is made after the point it goes back to.
+    let role = h.control.ensure_app_role(&db.project.id, &db.branch.id).await.unwrap();
     flush(&h, &c, &db.branch.id).await;
     tokio::time::sleep(Duration::from_millis(1100)).await;
     drop(c);
 
     let backup = h.control.restore_branch(&db.project.id, &db.branch.id, Target::Time(good)).await.unwrap();
     assert!(backup.name.starts_with("main_old_"), "backup branch {}", backup.name);
+    // The point has no such role: made again, same password, owning the table.
+    let a = h.connect_as(&role.id, role.app_password.as_deref().unwrap(), &db.ep.id).await.expect("the owner role logs in after a restore to before it was made");
+    a.batch_execute("ALTER TABLE t ADD COLUMN after_restore int; ALTER TABLE t DROP COLUMN after_restore").await.unwrap();
+    drop(a);
 
     // Same endpoint, same connection string, earlier data.
     let c = h.connect(&db, &db.ep.id).await;
