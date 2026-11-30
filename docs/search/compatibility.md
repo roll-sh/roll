@@ -2446,6 +2446,24 @@ the rest are skipped by the tests' own prerequisites.
   series end time) at its due time, and wakes a sleeping cluster for it. It polls at those
   intervals only while a write could meet a size or document condition, or a failure is
   retried, and that poll never wakes a cluster.
+- Cross-cluster replication (`xpack/ccr.rs`; [cross-cluster-replication.md](cross-cluster-replication.md)):
+  `PUT /<index>/_ccr/follow`, `POST …/_ccr/pause_follow`, `GET …/_ccr/info` and
+  `POST …/_ccr/unfollow`, with Elasticsearch's answers and errors as observed on a 9.5.5 pair
+  (security off). A follower index is read-only by its follow record, with Elasticsearch's
+  refusals for writes, `PUT _mapping` and alias actions, and shows
+  `index.xpack.ccr.following_index`. Differences:
+  - `remote_cluster` must be a link to another roll search cluster in the same object store, and
+    the link's cross-cluster key must have `replication` access to the leader index (a 403 on the
+    follow otherwise; the text is roll's until the secured reference runs).
+  - The follower shares its leader's segments and replays its write-ahead log from object
+    storage: nothing is copied, and the leader does no work for it. The ten tuning fields are
+    validated and echoed by `_ccr/info`, and change nothing.
+  - The follower copies the leader's mapping before the operations that need it. Aliases and the
+    parse-time settings don't follow yet, and neither do `resume_follow`, `_ccr/stats`,
+    `forget_follower` and auto-follow (they answer as not implemented).
+  - A paused follower can't be resumed yet: unfollow it, or delete it and follow again.
+  - A `_flush` or force merge on a following index answers 200; while it follows, the index
+    commits nothing of its own (its commit points are its leader's segments and its cursor).
 - Snapshot lifecycle management (`xpack/slm.rs`) runs on the same scheduler. A policy takes its
   snapshot (its `config`, `metadata.policy` added, named from its date-math `name` plus a random
   suffix) on its Quartz cron schedule in UTC or its interval, as the user who last put it, and

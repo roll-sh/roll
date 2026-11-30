@@ -9255,7 +9255,13 @@ async fn following_is_decided_on_the_leader_and_ends_with_its_grant() {
     use reqwest::Method;
     use search_server::persist::FollowConfig;
     use std::sync::atomic::{AtomicBool, Ordering};
-    let e = env_with(|c| c.follow = FollowConfig { poll: Duration::from_secs(3600), checkpoint: Duration::ZERO, check_ttl: Duration::ZERO, ..FollowConfig::default() }).await;
+    let e = env_with(|c| {
+        c.follow = FollowConfig { poll: Duration::from_secs(3600), checkpoint: Duration::ZERO, check_ttl: Duration::ZERO, ..FollowConfig::default() };
+        // A follower reads what is in object storage: with acknowledgements that wait for it (a
+        // fleet's setting) the test needn't wait for the WAL's ship interval.
+        c.sync_objects = true;
+    })
+    .await;
     let holds = Arc::new(AtomicBool::new(true));
     let h = holds.clone();
     e.control.set_link_makers(Arc::new(move |maker: &str, _target: &str| maker == "usr_ann" && h.load(Ordering::SeqCst)));

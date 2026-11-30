@@ -85,8 +85,10 @@ impl FollowGrants for ControlGrants {
 
     async fn load(&self, leader: &str) -> EsResult<()> {
         let c = self.control()?;
-        let leader_id = self.id_of(&c, leader).await?;
-        let rows = c.store.follow_grants_of(&leader_id).await.map_err(unavailable)?;
+        // One read at every load of every cluster: `leader` is the cluster's catalog id (how a
+        // cluster of the control plane names itself), which is what the rows are keyed by. A
+        // cluster without one has no rows and can't be followed.
+        let rows = c.store.follow_grants_of(leader).await.map_err(unavailable)?;
         let grants = rows.into_iter().map(|r| Grant { follower: r.follower_id, index_uuid: r.index_uuid, key_id: r.key_id, expires_ms: r.expires_at }).collect();
         self.held.lock().insert(leader.to_string(), grants);
         Ok(())
