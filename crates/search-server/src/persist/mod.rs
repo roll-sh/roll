@@ -293,6 +293,9 @@ pub struct ShardState {
     /// A follower shard that stopped following and hasn't flushed what it applied yet: its
     /// commit point still names its leader's (closed) ranges.
     follow_stopping: AtomicBool,
+    /// What of those closed ranges this instance still has to apply before the flush
+    /// ([`follow::StopReplay`]): the flush waits for it, whatever interrupts the replay.
+    follow_stop: Mutex<Option<follow::StopReplay>>,
 }
 
 impl ShardState {
@@ -313,6 +316,7 @@ impl ShardState {
             flush_wanted: AtomicBool::new(false),
             follow: Mutex::new(None),
             follow_stopping: AtomicBool::new(false),
+            follow_stop: Mutex::new(None),
         }
     }
 
@@ -1471,11 +1475,14 @@ impl ClusterData {
         m.user_data.insert(RETENTION_KEY.to_string(), format!("[{from},{next},{taken}]"));
         let written = if follow_stop {
             // Everything of the leader's ranges is in the segments now: let go of them.
-            m.wal.clear();
             if let Some(f) = m.follow.as_mut() {
+                // How far it got, kept beside the segments: a shard that follows again (its
+                // index reopened) starts no earlier than this.
+                f.reached = search_store::Reached::of(&m.wal, &f.cursor);
                 f.state = search_store::FollowState::Stopped;
                 f.cursor.clear();
             }
+            m.wal.clear();
             let written = self.store.write_follow_manifest(&self.cluster, &st.id, &m).await?;
             // Open here, replayed, not attached: its first write attaches it.
             c.recovery = Some(self.store.recovered(&self.cluster, &st.id, written.clone()));

@@ -126,13 +126,12 @@ impl Engine {
         Ok(ie)
     }
 
-    /// Opens the engine of `idx` again from what the storage now holds for its shards, in place
-    /// of the one that is open: a follower index whose leader wrote a new commit point (its
-    /// shards are that commit point's segments, numbered as `numbers`). The swap happens under
-    /// the engine's index map's lock, so no request opens the index in between; requests that
-    /// hold the old engine finish on it.
-    pub fn reopen_seeded(&self, cluster: &crate::Cluster, st: &ClusterState, idx: &IndexMeta, numbers: &[(String, u32)]) -> EsResult<Arc<IndexEngine>> {
-        let mut g = self.indices.write();
+    /// Builds an engine of `idx` from what the storage now holds for its shards, beside the one
+    /// that is open: a follower index whose leader wrote a new commit point (its shards are that
+    /// commit point's segments, numbered as `numbers`). Nothing serves it until
+    /// [`Engine::install`]: the caller first brings it to where the open one is
+    /// ([`Engine::replay_on`]), so a search never sees less than the one before it did.
+    pub fn build_seeded(&self, cluster: &crate::Cluster, st: &ClusterState, idx: &IndexMeta, numbers: &[(String, u32)]) -> EsResult<Arc<IndexEngine>> {
         let analysis = Arc::new(cluster.index_analysis(st, idx)?);
         let numbers = Numbers::seeded(numbers);
         let ctx = idx.mapping_ctx();
@@ -157,9 +156,13 @@ impl Engine {
             }));
         }
         crate::engine::apply_shard_settings(idx, &shards);
-        let ie = Arc::new(IndexEngine::assemble(idx.uuid.clone(), idx.name.clone(), shards, numbers, table));
-        g.insert(idx.uuid.clone(), ie.clone());
-        Ok(ie)
+        Ok(Arc::new(IndexEngine::assemble(idx.uuid.clone(), idx.name.clone(), shards, numbers, table)))
+    }
+
+    /// Puts `ie` ([`Engine::build_seeded`]) in the place of its index's open engine: requests
+    /// from here on get it; those that hold the old one finish on it.
+    pub fn install(&self, ie: Arc<IndexEngine>) {
+        self.indices.write().insert(ie.uuid.clone(), ie);
     }
 
     /// Read-only searchers over a durable snapshot's copy of an index ([`SnapshotStorage::load`]),
@@ -201,6 +204,11 @@ impl Engine {
         let Some(ie) = self.loaded(&idx.uuid) else {
             return Err(EsError::illegal_state(format!("replaying into index [{}] that isn't open", idx.name)));
         };
+        Engine::replay_on(&ie, scripts, st, idx, shard, op)
+    }
+
+    /// [`Engine::replay`] into engine `ie` of `idx`, installed or not ([`Engine::build_seeded`]).
+    pub fn replay_on(ie: &IndexEngine, scripts: &crate::scripting::ScriptService, st: &crate::meta::ClusterState, idx: &IndexMeta, shard: u32, op: &LoggedOp<'_>) -> EsResult<()> {
         if shard as usize >= ie.shards.len() {
             return Err(EsError::illegal_state(format!("replaying into shard [{}][{shard}] of an index with {} shards", idx.name, ie.shards.len())));
         }

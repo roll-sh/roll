@@ -48,7 +48,9 @@
 //!
 //! [`close_at_cursor`] closes the ranges at exactly what was applied (a pause, a stop);
 //! [`Store::drain_ranges`] closes a lost leader's open range at what exists, as a new owner
-//! would (no later owner can contradict it), so the follower can finish it before it flushes.
+//! would, so the follower can finish it before it flushes: only the range of the tenure that
+//! the look which found the leader gone saw as its newest (no later owner can contradict
+//! that one; an earlier tenure's may hold its deposed owner's late objects).
 
 use crate::keys::{self, ShardId, ShardVersion, Version};
 use crate::manifest::{ClusterState, ShardManifest};
@@ -507,45 +509,51 @@ impl Store {
         Ok(out)
     }
 
-    /// A lost leader's ranges, closed for good so its follower can finish them: an open range
-    /// is closed at the newest file that exists, with the files missing below it recorded as
-    /// skipped, as a new owner's freeze would, when `finish` (the leader cluster or index is
-    /// gone and the range's tenure was its last: no later owner can contradict the freeze);
-    /// otherwise, and for every range a read never reached, at what `progress` applied.
-    pub async fn drain_ranges(&self, wal: &[WalSource], progress: &TailProgress, finish: bool) -> anyhow::Result<Vec<WalSource>> {
+    /// A lost leader's ranges, closed for good so its follower can finish them before it flushes
+    /// (the leader index or cluster is gone: nothing more will be written to them).
+    ///
+    /// `tenure`: the leader's newest ownership marker in the look that found the leader gone
+    /// (`None`: it never had one). Only that tenure's open range is closed at the newest file
+    /// that exists, with the files missing below it recorded as skipped, as a new owner's
+    /// freeze would: no later owner exists to contradict it. An open range of any other tenure
+    /// is closed at what `progress` says the follower applied and trusted, and no further: its
+    /// owner was deposed since, and what it shipped after its successor's freeze isn't the
+    /// leader's history. A range the leader closed itself stays whole: it is history already.
+    pub async fn drain_ranges(&self, wal: &[WalSource], progress: &TailProgress, tenure: Option<u64>) -> anyhow::Result<Vec<WalSource>> {
         let w = self.wal();
         let listings = crate::wal::Listings::default();
         let mut out = Vec::with_capacity(wal.len());
-        let mut reached = true;
         for (i, src) in wal.iter().enumerate() {
-            let applied = progress.cursor.get(i).copied().flatten();
-            let done = src.to.is_some_and(|to| applied.is_some_and(|a| a >= to) || to < src.from);
-            if src.to.is_none() && finish && reached {
-                if src.node == self.node() {
-                    // Whatever this node still holds of the leader's goes to object storage first.
-                    w.sync_remote().await?;
+            match src.to {
+                Some(to) if to >= src.from => out.push(src.clone()),
+                Some(_) => {}
+                None if src.epoch == tenure => {
+                    if src.node == self.node() {
+                        // Whatever this node still holds of the leader's goes to object storage first.
+                        w.sync_remote().await?;
+                    }
+                    out.push(w.freeze_at_listing(src, &listings).await?);
                 }
-                out.push(w.freeze_at_listing(src, &listings).await?);
-                continue;
-            }
-            if let Some(a) = applied {
-                let to = src.to.map_or(a, |t| t.min(a));
-                if to >= src.from {
-                    // A closed range the leader froze keeps its own end when the follower got
-                    // there or may still (`finish`): its files are all in object storage.
-                    let keep_end = src.to.is_some() && finish && reached;
-                    out.push(WalSource { to: if keep_end { src.to } else { Some(to) }, ..src.clone() });
-                    reached &= done || keep_end;
-                    continue;
+                None => {
+                    if let Some(applied) = progress.cursor.get(i).copied().flatten()
+                        && applied >= src.from
+                    {
+                        out.push(WalSource { to: Some(applied), ..src.clone() });
+                    }
                 }
             }
-            if src.to.is_some() && finish && reached {
-                out.push(src.clone());
-                continue;
-            }
-            reached = false;
         }
         Ok(out)
+    }
+
+    /// The states the leader's current tenure wrote (without leases: its one writer's), newest
+    /// first: where a follower finds the last mapping of an index the newest state no longer
+    /// has. Trusted like the rest of the look, once [`Store::confirm_leader`] says so.
+    pub async fn leader_tenure_states(&self, view: &LeaderView) -> anyhow::Result<Vec<Version>> {
+        let mut states = self.list_versions(&keys::state_prefix(&view.cluster), ".json.zst").await?;
+        states.retain(|v| v.epoch == view.epoch.unwrap_or(0));
+        states.reverse();
+        Ok(states)
     }
 
     /// Write a follower shard's commit point as given: its segments, WAL ranges and

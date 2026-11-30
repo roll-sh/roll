@@ -5,44 +5,64 @@
 //! answers the `_ccr` API; search-store says what of a leader may be trusted and reads its WAL
 //! tail. This module is what brings a follower index's shards to what its record says
 //! ([`ClusterData::follow_settle`]), from requests that change a record, from a load, and from
-//! the cluster's follow task every [`FollowConfig::poll`]:
+//! the cluster's follow task:
 //!
 //! - **Following** (the record says so and the index is open): each shard's state is one trusted
 //!   leader commit point M plus the replay of M's WAL ranges up to the shard's cursor.
 //!   - When the leader's newest trusted commit point isn't the shard's base (its first one, a
-//!     leader flush or merge, a new tenure's freeze, a reset or restore), the follower **rebases**:
-//!     it writes a commit point of its own naming M's segments and ranges, then opens the index
-//!     again on them. What it had buffered is dropped and replayed from M's ranges: always
-//!     correct, and what slice 1a does every time (keeping the buffer when the cursor lies
-//!     inside a range the new commit point names is an optimization for later).
-//!   - Otherwise it reads the tail past its cursor, confirms the leader's ownership marker
-//!     didn't move while it read, and applies the operations as a recovery applies them (by
-//!     `seq_no`, so applying one twice is a no-op).
-//!   - The follower's commit point always names a range before the first operation of it is
-//!     applied (the rebase writes it first), and is rewritten with the cursor when the cursor
-//!     moved and [`FollowConfig::checkpoint`] passed. Its `held_at` is when the cursor or the
-//!     base last moved: garbage collection lets go of the leader's WAL an hour after a follower
-//!     stopped making progress.
+//!     leader flush or merge, a new tenure's freeze, a reset or restore), the follower **rebases**
+//!     ([`ClusterData::rebase_index`]). Its own commit point on the new base is written first,
+//!     with the cursor it had carried onto the new base's ranges, so every range is named
+//!     before an operation of it is applied and what the follower served is never less than
+//!     its durable stop point. The index is then built again on the new base's segments beside
+//!     the one that serves, brought to that carried cursor, and only then put in its place: a
+//!     search never sees less than the one before it did.
+//!   - Otherwise it reads the tail past its cursor, lists the leader's states again (a mapping
+//!     is saved before the operation that needs it is logged, so when the newest state is
+//!     still the one the look began with, the mapping the follower has is at least as new as
+//!     every operation it read), confirms the leader's ownership marker didn't move while it
+//!     read, and applies the operations as a recovery applies them (by `seq_no`, so applying
+//!     one twice is a no-op). An operation the follower can't apply is **held**, with every
+//!     one after it, never skipped: it is applied when a newer mapping arrives, or comes with
+//!     the leader's segments at its next commit point.
+//!   - The follower's commit point is rewritten with the cursor when the cursor moved and
+//!     [`FollowConfig::checkpoint`] passed. Its `held_at` is when the cursor or the base last
+//!     moved in a shard that serves it: a rebase that can't open its commit point keeps the
+//!     time of the one before, so garbage collection lets go of the leader's WAL an hour after
+//!     a follower stopped making progress, however it is stuck.
 //!   - A following shard never takes the ordinary commit path: a `_flush`, the unload's commit
 //!     and a snapshot's write the cursor and nothing else. It flushes no segment and writes no
 //!     WAL record of its own.
-//! - **Stopped** (paused, failed, or the index is closed): the shard first makes the point it
-//!   stops at durable (its ranges closed at the cursor, in one commit point), then flushes what
-//!   it applied into segments of its own, then writes a commit point without the leader's
-//!   ranges. A crash anywhere in between reloads to exactly that point and finishes. A follower
-//!   whose leader is gone first reads its leader's last range to its end (a drain), since no
-//!   later owner can contradict it. From then on it is an ordinary shard that happens to share
-//!   segments: it sleeps safely, and its first write (after unfollow) attaches it lazily.
+//! - **Stopped** (paused, failed, or the index is closed), in three steps a failure can
+//!   interrupt and a later look or a load continues ([`ClusterData::stop_follower`]):
+//!   1. the stop point: its ranges closed at what the shard served (this instance's cursor or
+//!      an earlier one's, whichever is further), in one commit point;
+//!   2. every operation up to the stop point applied ([`StopReplay`]): the flush waits for
+//!      this, and a read that fails leaves it pending;
+//!   3. the flush into segments of its own, and a commit point without the leader's ranges.
+//!
+//!   A follower whose leader index is gone first reads its leader's last range to its end (a
+//!   drain), when the look that finds it gone says the range's tenure was the leader's last
+//!   ([`ClusterData::drain_tenure`]): no later owner can contradict that one. From then on it
+//!   is an ordinary shard that happens to share segments: it sleeps safely, and its first
+//!   write (after unfollow) attaches it lazily.
+//!
+//! **Pace.** Each follower index is looked at every [`FollowConfig::poll`] while its looks find
+//! something, and half as often after each look that finds nothing or fails, down to every
+//! [`FollowConfig::idle_poll`]: an idle follower's first new operation waits that long at
+//! most, the ones after it a poll. [`FollowConfig::concurrency`] indices are looked at at
+//! once, so one slow leader doesn't hold the others back.
 
 use super::record;
 use super::{ClusterData, Commit, NUMBERS_KEY, PersistError, RETENTION_KEY, ShardState, TOMBSTONES_KEY, TaskGuard, unix_ms};
 use anyhow::Context;
 use parking_lot::Mutex;
-use search_es::meta::IndexMeta;
+use search_es::engine::{Engine, IndexEngine, MAPPING_BEHIND};
+use search_es::meta::{ClusterState, IndexMeta};
 use search_es::remote::links::{self, FollowCheck};
 use search_es::xpack::ccr::{self, FollowRecord, FollowStatus, FollowStorage, LeaderState};
 use search_es::{Cluster, EsError, EsResult};
-use search_store::{Follow, FollowBatch, FollowState, LeaderShard, ShardId, ShardManifest, TailProgress, Version, WalSource};
+use search_store::{Follow, FollowBatch, FollowState, LeaderShard, Reached, ShardId, ShardManifest, TailProgress, Version, WalSource};
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
@@ -51,22 +71,43 @@ use std::time::{Duration, Instant};
 /// How a cluster's follower indices are driven.
 #[derive(Clone, Copy, Debug)]
 pub struct FollowConfig {
-    /// How often a following index looks at its leader. Followers poll in slice 1a (the leader's
-    /// notification comes with slice 1b), and each look is a handful of listings.
+    /// How often a following index looks at its leader while its looks find something.
+    /// Followers poll in slice 1a (the leader's notification comes with slice 1b).
     pub poll: Duration,
+    /// The longest a following index waits between looks: the wait doubles after each look
+    /// that moved nothing (or failed) up to this, and goes back to `poll` when one moves. An
+    /// idle follower's first new operation is this late at most.
+    pub idle_poll: Duration,
     /// How often, at most, a following shard's commit point is rewritten with its cursor.
     pub checkpoint: Duration,
     /// Bytes of operations one tail read buffers per shard before applying them.
     pub read_bytes: usize,
     /// How long a leader's answer to "may I follow" is reused.
     pub check_ttl: Duration,
+    /// The most follower indices one cluster may have: each costs object-store requests for
+    /// as long as it follows.
+    pub max_indices: usize,
+    /// Follower indices of one cluster looked at at once.
+    pub concurrency: usize,
 }
 
 impl Default for FollowConfig {
     fn default() -> Self {
-        FollowConfig { poll: Duration::from_secs(1), checkpoint: Duration::from_secs(600), read_bytes: 32 << 20, check_ttl: Duration::from_secs(10) }
+        FollowConfig {
+            poll: Duration::from_secs(1),
+            idle_poll: Duration::from_secs(30),
+            checkpoint: Duration::from_secs(600),
+            read_bytes: 32 << 20,
+            check_ttl: Duration::from_secs(10),
+            max_indices: 64,
+            concurrency: 4,
+        }
     }
 }
+
+/// How long the leader's owner is left alone after it was asked for its adoption record,
+/// doubling from the first to the second.
+const POKE_BACKOFF: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(60));
 
 /// A following shard's tail, in memory.
 pub(super) struct FollowShard {
@@ -78,7 +119,8 @@ pub(super) struct FollowShard {
     after_seq_no: i64,
     /// What this instance of the shard applied.
     progress: TailProgress,
-    /// What the shard's commit point says an earlier instance applied.
+    /// What the shard's commit point says was applied before (by an earlier instance, or on
+    /// the base before this one): the least a stop keeps.
     floor: TailProgress,
     /// The cursor in the newest commit point written.
     written: TailProgress,
@@ -86,9 +128,27 @@ pub(super) struct FollowShard {
     held_at: u64,
     /// The `seq_no` holes at the tenure boundary were filled.
     filled: bool,
-    /// The last tail read found the open range's tenure to be the leader's current one: only
-    /// then may a lost leader's range be finished to its end.
-    open_current: bool,
+}
+
+impl FollowShard {
+    /// What the shard serves or has served: this instance's cursor or the floor, per range.
+    fn reach(&self) -> TailProgress {
+        TailProgress { cursor: self.progress.cursor.iter().zip(&self.floor.cursor).map(|(p, f)| (*p).max(*f)).collect() }
+    }
+
+    /// Whether this instance applied everything up to the floor.
+    fn at_floor(&self) -> bool {
+        self.progress.cursor.iter().zip(&self.floor.cursor).all(|(p, f)| p >= f)
+    }
+}
+
+/// A stopping shard's way to its stop point: the closed ranges of its commit point and how
+/// far this instance applied them. The flush runs only once it is gone.
+pub(super) struct StopReplay {
+    leader_shard: ShardId,
+    closed: Vec<WalSource>,
+    after_seq_no: i64,
+    at: TailProgress,
 }
 
 /// What the follow task remembers of one follower index between looks.
@@ -100,8 +160,16 @@ pub(super) struct FollowIndex {
     /// The leader's state last read.
     leader: Mutex<Option<LeaderSeen>>,
     checkpointed: Mutex<Option<Instant>>,
-    /// Why the last pass read nothing, if it failed.
+    /// Why the last pass read nothing, if it failed, or what it holds.
     pub(super) last_error: Mutex<Option<String>>,
+    /// Commit points a rebase wrote and then couldn't open, by shard: the next try opens them
+    /// again instead of writing them again.
+    rebased: Mutex<HashMap<u32, ShardManifest>>,
+    /// When the follow task looks next (`None`: now) and how long it waited last.
+    pace: Mutex<(Option<Instant>, Duration)>,
+    /// When the leader's owner was last asked for its adoption record, and how long to leave
+    /// it alone.
+    poked: Mutex<Option<(Instant, Duration)>>,
 }
 
 /// What a follower index kept of its leader's cluster state.
@@ -125,16 +193,27 @@ enum Pass {
     /// Something moved and more may be waiting: look again now.
     Again,
     Done,
+    /// An operation is held (and why): nothing after it is applied until it can be.
+    Held(String),
     /// The leader cluster or the leader index is gone.
     LeaderGone(String),
     /// The follower may not read its leader (any more).
     Denied(String),
 }
 
+/// What applying a batch of a shard's tail came to.
+struct Applied {
+    /// Files were applied (or passed): more may be waiting.
+    moved: bool,
+    /// The operation that couldn't be applied, and why: it and everything after it wait.
+    held: Option<String>,
+}
+
 /// A follower shard's commit point on leader commit point `m` (version `v`): the leader's
 /// segments and ranges, and what recovery needs of its commit data (field numbering, recent
-/// tombstones, the retention lease). Nothing of the leader's running statistics.
-fn follower_manifest(m: &ShardManifest, v: Version, leader: &str, leader_shard: &ShardId, history: Option<String>, now: u64) -> ShardManifest {
+/// tombstones, the retention lease). Nothing of the leader's running statistics. `cursor`:
+/// where the follower already stands in `m`'s ranges.
+fn follower_manifest(m: &ShardManifest, v: Version, leader: &str, leader_shard: &ShardId, history: Option<String>, held_at: u64, cursor: Vec<Option<u64>>) -> ShardManifest {
     let mut out = ShardManifest {
         segments: m.segments.clone(),
         max_seq_no: m.max_seq_no,
@@ -149,15 +228,7 @@ fn follower_manifest(m: &ShardManifest, v: Version, leader: &str, leader_shard: 
             out.user_data.insert(k.to_string(), v.clone());
         }
     }
-    out.follow = Some(Follow {
-        leader: leader.to_string(),
-        shard: leader_shard.clone(),
-        history,
-        base: v,
-        cursor: vec![None; m.wal.len()],
-        held_at: now,
-        state: FollowState::Following,
-    });
+    out.follow = Some(Follow { leader: leader.to_string(), shard: leader_shard.clone(), history, base: v, cursor, held_at, state: FollowState::Following, reached: Vec::new() });
     out
 }
 
@@ -175,8 +246,24 @@ impl FollowShard {
             floor,
             held_at: f.held_at,
             filled: false,
-            open_current: false,
         })
+    }
+}
+
+/// How far a follower shard got in its leader's WAL, from its commit point `m` (and, while it
+/// follows in this instance, from `live`), when that was the leader history `history` of
+/// leader shard `leader_shard`: what a rebase carries onto its new base.
+fn reached_of(m: Option<&ShardManifest>, live: Option<&FollowShard>, history: &Option<String>, leader_shard: &ShardId) -> Vec<Reached> {
+    let Some(f) = m.and_then(|m| m.follow.as_ref()) else { return Vec::new() };
+    // Another history (a restore, a reset) or another leader shard: nothing carries over.
+    if f.history != *history || f.shard != *leader_shard {
+        return Vec::new();
+    }
+    match (live, f.state, m) {
+        (Some(l), _, _) => Reached::of(&l.wal, &l.reach().cursor),
+        (None, FollowState::Stopped, _) => f.reached.clone(),
+        (None, _, Some(m)) => Reached::of(&m.wal, &f.cursor),
+        (None, _, None) => Vec::new(),
     }
 }
 
@@ -190,7 +277,7 @@ impl ClusterData {
         *self.follow_cfg.lock() = cfg;
     }
 
-    fn follow_config(&self) -> FollowConfig {
+    pub(super) fn follow_config(&self) -> FollowConfig {
         *self.follow_cfg.lock()
     }
 
@@ -218,45 +305,83 @@ impl ClusterData {
         })
     }
 
-    /// Brings every follower index (or the one named) to what its record says, once. The first
-    /// error is returned after every index had its turn.
+    /// Brings every follower index (or the one named) to what its record says, once, now. The
+    /// first error is returned after every index had its turn.
     pub async fn follow_settle(&self, cluster: &Cluster, only: Option<&str>) -> EsResult<()> {
+        let st = cluster.state();
+        let uuids: Vec<String> = ccr::followers(&st).into_iter().map(|(idx, _)| idx.uuid.clone()).filter(|u| only.is_none_or(|o| o == u)).collect();
+        self.settle_many(cluster, uuids).await
+    }
+
+    /// One round of the follow task: the follower indices whose look is due.
+    async fn follow_round(&self, cluster: &Cluster) -> EsResult<()> {
+        let st = cluster.state();
+        let now = Instant::now();
+        let uuids: Vec<String> = ccr::followers(&st).into_iter().map(|(idx, _)| idx.uuid.clone()).filter(|u| self.follow_index(u).pace.lock().0.is_none_or(|due| due <= now)).collect();
+        self.settle_many(cluster, uuids).await
+    }
+
+    /// How long the follow task sleeps: until the first follower index is due, a poll at least.
+    fn next_look(&self, cluster: &Cluster) -> Duration {
+        let poll = self.follow_config().poll;
+        let now = Instant::now();
+        let st = cluster.state();
+        let first = ccr::followers(&st).iter().map(|(idx, _)| self.follow_index(&idx.uuid).pace.lock().0.map_or(Duration::ZERO, |due| due.saturating_duration_since(now))).min();
+        first.unwrap_or(poll).max(poll)
+    }
+
+    /// Settles follower indices `uuids`, [`FollowConfig::concurrency`] at once.
+    async fn settle_many(&self, cluster: &Cluster, uuids: Vec<String>) -> EsResult<()> {
+        use futures::StreamExt;
         if self.closed.load(Ordering::SeqCst) {
             return Err(PersistError::Lost(super::Unloaded.to_string()).to_es(&self.cluster));
         }
-        let st = cluster.state();
-        let mut first = None;
-        for (idx, _) in ccr::followers(&st) {
-            if only.is_some_and(|u| u != idx.uuid) {
-                continue;
-            }
-            if let Err(e) = self.settle_index(cluster, &idx.uuid).await {
-                first.get_or_insert(e);
-            }
+        // (Futures built in a loop, not an iterator closure: those aren't provably `Send` in a
+        // spawned request future.)
+        let mut futs = Vec::with_capacity(uuids.len());
+        for u in &uuids {
+            futs.push(self.settle_paced(cluster, u));
         }
+        let results: Vec<EsResult<bool>> = futures::stream::iter(futs).buffer_unordered(self.follow_config().concurrency.max(1)).collect().await;
         // Follow state of indices that are gone.
+        let st = cluster.state();
         self.follows.lock().retain(|u, _| st.metadata.indices.values().any(|i| &i.uuid == u));
-        match first {
+        match results.into_iter().find_map(Result::err) {
             Some(e) => Err(e),
             None => Ok(()),
         }
     }
 
-    async fn settle_index(&self, cluster: &Cluster, uuid: &str) -> EsResult<()> {
+    /// [`ClusterData::settle_index`], then when the follow task looks at the index next: after
+    /// a poll when this look moved something, twice as late as last time when it didn't.
+    async fn settle_paced(&self, cluster: &Cluster, uuid: &str) -> EsResult<bool> {
+        let r = Box::pin(self.settle_index(cluster, uuid)).await;
+        let cfg = self.follow_config();
+        let fi = self.follow_index(uuid);
+        let mut pace = fi.pace.lock();
+        let wait = match r {
+            Ok(true) => cfg.poll,
+            _ => (pace.1.max(cfg.poll) * 2).min(cfg.idle_poll.max(cfg.poll)),
+        };
+        *pace = (Some(Instant::now() + wait), wait);
+        r
+    }
+
+    /// Brings one follower index to what its record says. Returns whether anything moved.
+    async fn settle_index(&self, cluster: &Cluster, uuid: &str) -> EsResult<bool> {
         let fi = self.follow_index(uuid);
         let _g = fi.lock.lock().await;
+        let mut moved = false;
         // Several passes: a rebase is followed by its tail, a stop by its flush.
         for _ in 0..8 {
             // The record as it is now (a pass may have changed it, and so may a request).
             let st = cluster.state();
-            let Some(idx) = st.metadata.indices.values().find(|i| i.uuid == uuid).cloned() else { return Ok(()) };
-            let Some(rec) = ccr::record(&st, uuid) else { return Ok(()) };
+            let Some(idx) = st.metadata.indices.values().find(|i| i.uuid == uuid).cloned() else { return Ok(moved) };
+            let Some(rec) = ccr::record(&st, uuid) else { return Ok(moved) };
             if rec.status != FollowStatus::Following || idx.is_closed() {
-                // A failed follower finishes its leader's last range first, when it may.
-                let drain = rec.status == FollowStatus::Failed;
-                let r = self.stop_index(cluster, &idx, drain).await.map_err(|e| self.classify(e).to_es(&self.cluster));
+                let r = self.stop_follower(cluster, &fi, &idx, &rec).await.map_err(|e| self.classify(e).to_es(&self.cluster));
                 *fi.last_error.lock() = r.as_ref().err().map(|e| e.reason().to_string());
-                return r;
+                return r.map(|worked| moved || worked);
             }
             let pass = match self.follow_pass(cluster, &fi, &idx, &rec).await {
                 Ok(p) => p,
@@ -269,15 +394,24 @@ impl ClusterData {
                     return Err(e);
                 }
             };
-            *fi.last_error.lock() = None;
             match pass {
-                Pass::Again => continue,
-                Pass::Done => return Ok(()),
+                Pass::Again => {
+                    *fi.last_error.lock() = None;
+                    moved = true;
+                }
+                Pass::Done => {
+                    *fi.last_error.lock() = None;
+                    return Ok(moved);
+                }
+                Pass::Held(why) => {
+                    *fi.last_error.lock() = Some(why);
+                    return Ok(moved);
+                }
                 Pass::LeaderGone(why) => ccr::stop(cluster, uuid, FollowStatus::Failed, &why).await?,
                 Pass::Denied(why) => ccr::stop(cluster, uuid, FollowStatus::Paused, &why).await?,
             }
         }
-        Ok(())
+        Ok(moved)
     }
 
     /// Whether the follower may read its leader now, and under which name ([`FollowCheck`]),
@@ -289,12 +423,16 @@ impl ClusterData {
         {
             return c.clone();
         }
-        let c = match cluster.config.links.as_ref() {
-            Some(l) => l.follow_check(links::local_ref(cluster), &rec.remote_cluster, &rec.leader_cluster, &rec.leader_index_uuid).await,
-            None => FollowCheck::Denied("this node reaches no linked clusters".into()),
-        };
+        let c = Self::ask_follow_check(cluster, rec).await;
         *fi.check.lock() = Some((Instant::now(), c.clone()));
         c
+    }
+
+    async fn ask_follow_check(cluster: &Cluster, rec: &FollowRecord) -> FollowCheck {
+        match cluster.config.links.as_ref() {
+            Some(l) => l.follow_check(links::local_ref(cluster), &rec.remote_cluster, &rec.leader_cluster, &rec.leader_index_uuid).await,
+            None => FollowCheck::Denied("this node reaches no linked clusters".into()),
+        }
     }
 
     /// One look at the leader of a following index: a rebase when a shard's base moved, else
@@ -319,10 +457,12 @@ impl ClusterData {
             *fi.check.lock() = None;
             return Ok(Pass::LeaderGone("index_not_found_exception: the leader cluster was deleted".into()));
         }
-        if !view.has_adoption() {
+        if view.has_adoption() {
+            *fi.poked.lock() = None;
+        } else {
             // A tenure that doesn't know it's followed (or never served): ask its owner to say
             // what it adopted. Until it does, only what it wrote itself can be trusted.
-            self.poke_leader(cluster, rec, &leader).await;
+            self.poke_leader(cluster, fi, rec, &leader).await;
         }
         // The leader's state, when it moved.
         let Some(sv) = view.state_version() else { return Ok(Pass::Done) };
@@ -366,6 +506,14 @@ impl ClusterData {
                 tails.push((n, st, batch));
             }
         }
+        // The leader saves a mapping before it logs an operation that needs it, and this look
+        // listed the states before it read commit points and WAL objects: when the newest
+        // state is no longer the one the look began with, an operation just read may need a
+        // mapping this pass doesn't have. Nothing is applied then; the next pass begins with
+        // the newer state.
+        if store.leader_state_version(&view).await? != Some(sv) {
+            return Ok(Pass::Again);
+        }
         // Everything above was read on the look's strength: it stands only if the leader's
         // newest marker is still the one the look began with (a listing that starts now).
         if !store.confirm_leader(&view).await? {
@@ -380,27 +528,49 @@ impl ClusterData {
         }
         if history != rec.leader_history {
             // Another history of the leader (a restore, a reset): the follower moves to it
-            // whole. Every shard's base differs there, so the rebase below drops what was
-            // buffered; nothing of two histories is ever served together.
+            // whole. Every shard's base differs there, and nothing of where it stood in the
+            // old history is carried onto the new one ([`reached_of`]): nothing of two
+            // histories is ever served together.
             ccr::set_history(cluster, &idx.uuid, history.clone()).await.map_err(|e| anyhow::anyhow!("recording the leader's history: {}", e.reason()))?;
         }
         // The mapping the leader's operations need, before any of them is applied.
         ccr::sync_mapping(cluster, &idx.uuid, &leader_idx).await.map_err(|e| anyhow::anyhow!("copying the leader's mapping: {}", e.reason()))?;
         if !rebase.is_empty() {
-            self.rebase_index(cluster, &idx.uuid, &leader, &rec.leader_index_uuid, history, rebase).await?;
+            self.rebase_index(cluster, fi, &idx.uuid, &leader, &rec.leader_index_uuid, history, leader_idx.mapping_version, rebase).await?;
             return Ok(Pass::Again);
         }
+        let state = cluster.state();
+        let Some(idx) = state.metadata.indices.values().find(|i| i.uuid == idx.uuid).cloned() else { return Ok(Pass::Done) };
+        // The engine's field table follows the mapping just copied.
+        let ie = cluster.engine.index(cluster, &state, &idx).map_err(|e| anyhow::anyhow!("opening follower index [{}]: {}", idx.name, e.reason()))?;
         let mut again = false;
+        let mut held = None;
         for (n, st, batch) in tails {
-            again |= self.apply_tail(cluster, &idx.uuid, n, &st, batch, leader_idx.mapping_version)?;
+            let a = self.apply_batch(cluster, &state, &ie, &idx, n, &st, batch, leader_idx.mapping_version)?;
+            again |= a.moved && a.held.is_none();
+            held = held.or(a.held);
         }
         self.checkpoint_due(fi, &idx.uuid, shards).await?;
-        Ok(if again { Pass::Again } else { Pass::Done })
+        Ok(match held {
+            Some(why) => Pass::Held(why),
+            None if again => Pass::Again,
+            None => Pass::Done,
+        })
     }
 
-    /// Asks the leader's owner, as the link, to say what its tenure adopted (best effort: the
-    /// next look tries again).
-    async fn poke_leader(&self, cluster: &Cluster, rec: &FollowRecord, leader: &str) {
+    /// Asks the leader's owner, as the link, to say what its tenure adopted (best effort: a
+    /// later look tries again, each time after twice as long).
+    async fn poke_leader(&self, cluster: &Cluster, fi: &FollowIndex, rec: &FollowRecord, leader: &str) {
+        {
+            let mut poked = fi.poked.lock();
+            if let Some((at, wait)) = *poked
+                && at.elapsed() < wait
+            {
+                return;
+            }
+            let wait = poked.map_or(POKE_BACKOFF.0, |(_, w)| (w * 2).min(POKE_BACKOFF.1));
+            *poked = Some((Instant::now(), wait));
+        }
         let Some(l) = cluster.config.links.clone() else { return };
         let mut req = links::system_request(cluster, "GET", "/_cluster/state/version");
         let ask = serde_json::json!({ "follower": links::local_ref(cluster), "index_uuid": rec.leader_index_uuid, "refresh": true });
@@ -417,19 +587,28 @@ impl ClusterData {
         }
     }
 
-    /// Opens follower index `uuid` again on new leader commit points (`rebase`: shard, version,
-    /// commit point): each rebased shard's own commit point is written first, naming the
-    /// leader's segments and ranges, so every range is named before an operation of it is
-    /// applied. Shards whose base didn't move reopen on the commit point they have.
-    async fn rebase_index(&self, cluster: &Cluster, uuid: &str, leader: &str, leader_uuid: &str, history: Option<String>, rebase: Vec<(u32, Version, ShardManifest)>) -> anyhow::Result<()> {
+    /// Moves follower index `uuid` onto new leader commit points (`rebase`: shard, version,
+    /// commit point). See the module docs: the commit point first (with the cursor carried),
+    /// then the index built beside the serving one and brought to that cursor, then the swap.
+    #[allow(clippy::too_many_arguments)]
+    async fn rebase_index(
+        &self,
+        cluster: &Cluster,
+        fi: &FollowIndex,
+        uuid: &str,
+        leader: &str,
+        leader_uuid: &str,
+        history: Option<String>,
+        leader_mapping: u64,
+        rebase: Vec<(u32, Version, ShardManifest)>,
+    ) -> anyhow::Result<()> {
         let _g = self.opening.lock().await;
         let st = cluster.state();
         let Some(idx) = st.metadata.indices.values().find(|i| i.uuid == uuid).cloned() else { return Ok(()) };
-        let now = unix_ms();
+        let old: Vec<Arc<ShardState>> = self.shards.lock().get(uuid).map(|m| m.values().cloned().collect()).unwrap_or_default();
         // A shard that stopped following may have been committed as an ordinary shard since (a
         // forced flush attaches it): it lets go of this node's WAL before it follows again.
-        let attached: Vec<Arc<ShardState>> = self.shards.lock().get(uuid).map(|m| m.values().cloned().collect()).unwrap_or_default();
-        for s in attached {
+        for s in &old {
             let _c = s.commit.lock().await;
             let w = s.wal.write().take();
             if let Some(w) = w {
@@ -439,20 +618,40 @@ impl ClusterData {
         let mut manifests: HashMap<u32, ShardManifest> = HashMap::new();
         for (n, v, m) in rebase {
             let shard = ShardId::new(uuid, n);
-            let fm = follower_manifest(&m, v, leader, &ShardId::new(leader_uuid, n), history.clone(), now);
-            manifests.insert(n, self.store.write_follow_manifest(&self.cluster, &shard, &fm).await?);
-        }
-        for n in 0..idx.number_of_shards() {
-            if manifests.contains_key(&n) {
+            let leader_shard = ShardId::new(leader_uuid, n);
+            // The commit point an earlier try wrote for this base and couldn't open: opened
+            // again as it is, `held_at` included. A follower stuck on a rebase writes nothing,
+            // and its hold on its leader's WAL lapses like any other that makes no progress.
+            let pending = fi.rebased.lock().get(&n).cloned();
+            if let Some(p) = pending.as_ref().filter(|p| p.follow.as_ref().is_some_and(|f| f.base == v && f.history == history)) {
+                manifests.insert(n, p.clone());
                 continue;
             }
-            // Its base stands: the commit point it has (with the cursor it reached, so a crash
-            // after this point continues from there).
-            if let Some(s) = self.shard_state(uuid, n) {
-                let mut c = s.commit.lock().await;
-                self.follow_checkpoint(&mut c, &s).await?;
-                manifests.extend(c.manifest.clone().map(|m| (n, m)));
+            // Where the shard stands now, carried onto the new base's ranges: its floor there.
+            let reached = match old.iter().find(|s| s.id.shard == n) {
+                Some(s) => {
+                    let c = s.commit.lock().await;
+                    reached_of(c.manifest.as_ref(), s.follow.lock().as_ref(), &history, &leader_shard)
+                }
+                None => Vec::new(),
+            };
+            // The base moved, which is progress, unless the try before this one never served
+            // its base: then the time of the last real progress stands.
+            let held_at = pending.as_ref().and_then(|p| p.follow.as_ref()).map_or_else(unix_ms, |f| f.held_at);
+            let fm = follower_manifest(&m, v, leader, &leader_shard, history.clone(), held_at, Reached::carry(&reached, &m.wal));
+            let written = self.store.write_follow_manifest(&self.cluster, &shard, &fm).await?;
+            fi.rebased.lock().insert(n, written.clone());
+            manifests.insert(n, written);
+        }
+        for s in &old {
+            if manifests.contains_key(&s.id.shard) {
+                continue;
             }
+            // Its base stands: the commit point it has (with the cursor it reached, so the
+            // shard built below starts from there).
+            let mut c = s.commit.lock().await;
+            self.follow_checkpoint(&mut c, s).await?;
+            manifests.extend(c.manifest.clone().map(|m| (s.id.shard, m)));
         }
         let mut prepared = Vec::new();
         let mut numbers: Vec<(String, u32)> = Vec::new();
@@ -464,48 +663,98 @@ impl ClusterData {
             }
             prepared.push((key, p));
         }
-        {
-            // The shards the engine opens next come from `prepared`; what this instance held of
-            // the index is dropped with the old engine.
+        // The shards the engine builds next come from `prepared`. The states of the engine
+        // that serves stay with it; the map gets the new ones.
+        let before = {
             let mut p = self.prepared.lock();
-            self.shards.lock().remove(uuid);
+            let before = self.shards.lock().remove(uuid);
             for (key, pr) in prepared {
                 p.insert(key, pr);
             }
-        }
+            before
+        };
         self.opening_now.store(true, Ordering::SeqCst);
-        let opened = cluster.engine.reopen_seeded(cluster, &st, &idx, &numbers);
+        let built = cluster.engine.build_seeded(cluster, &st, &idx, &numbers);
         self.opening_now.store(false, Ordering::SeqCst);
         // Whatever wasn't opened must not wait for a replay that never comes.
         self.prepared.lock().retain(|(u, _), _| u != uuid);
-        opened.map_err(|e| anyhow::anyhow!("opening follower index [{}] on its leader's segments: {}", idx.name, e.reason()))?;
+        self.has_prepared.store(!self.prepared.lock().is_empty(), Ordering::SeqCst);
+        let ie = match built {
+            Ok(ie) => ie,
+            Err(e) => {
+                // The engine that serves goes on as it was, with its states.
+                let mut shards = self.shards.lock();
+                match before {
+                    Some(b) => shards.insert(uuid.to_string(), b),
+                    None => shards.remove(uuid),
+                };
+                anyhow::bail!("opening follower index [{}] on its leader's segments: {}", idx.name, e.reason());
+            }
+        };
         let states: Vec<Arc<ShardState>> = self.shards.lock().get(uuid).map(|m| m.values().cloned().collect()).unwrap_or_default();
-        for s in states {
+        for s in &states {
             let mut c = s.commit.lock().await;
             // Nothing of the node's own WAL to replay: the tail is the leader's.
             c.recovery = None;
             *s.follow.lock() = c.manifest.as_ref().and_then(FollowShard::of);
             s.needs_replay.store(false, Ordering::SeqCst);
         }
-        self.has_prepared.store(!self.prepared.lock().is_empty(), Ordering::SeqCst);
-        Ok(())
+        // To where the follower was, before anything is served from the new base.
+        let mut behind = None;
+        for s in &states {
+            if let Err(e) = self.catch_up(cluster, &st, &ie, &idx, s, leader_mapping).await {
+                behind.get_or_insert(e);
+            }
+        }
+        // The states of the engine being replaced write nothing any more (a `_flush` or a
+        // snapshot that still holds one would write the old base as the newest commit point).
+        for s in &old {
+            let mut c = s.commit.lock().await;
+            *s.follow.lock() = None;
+            c.detached = true;
+        }
+        cluster.engine.install(ie);
+        fi.rebased.lock().clear();
+        // (A catch-up that failed is finished by the next look's tail, which reads up to the
+        // floor whatever the leader's tenure is; a stop meanwhile closes at the floor and
+        // replays to it. Until then searches see less than before.)
+        match behind {
+            Some(e) => Err(e.context(format!("follower index [{}] moved to its leader's new commit point and isn't back where it was yet", idx.name))),
+            None => Ok(()),
+        }
     }
 
-    /// Applies what a tail read brought, file by file, moving the cursor over each file
-    /// applied. An operation that needs a newer mapping than the follower has holds its file
-    /// (and what follows) for the next look. Returns whether more may be waiting.
-    fn apply_tail(&self, cluster: &Cluster, uuid: &str, n: u32, st: &ShardState, batch: FollowBatch, leader_mapping: u64) -> anyhow::Result<bool> {
-        let state = cluster.state();
-        let Some(idx) = state.metadata.indices.values().find(|i| i.uuid == uuid).cloned() else { return Ok(false) };
-        // The engine's field table follows the mapping just copied.
-        let ie = cluster.engine.index(cluster, &state, &idx).map_err(|e| anyhow::anyhow!("opening follower index [{}]: {}", idx.name, e.reason()))?;
+    /// Brings a shard just built on a new base to its floor (where the follower stood before),
+    /// from the new base's ranges: the ranges the leader closed, which are its history
+    /// already, and of the open one what the follower had trusted before. Nothing new is read.
+    async fn catch_up(&self, cluster: &Cluster, state: &ClusterState, ie: &IndexEngine, idx: &IndexMeta, st: &ShardState, leader_mapping: u64) -> anyhow::Result<()> {
+        loop {
+            let Some((leader_shard, wal, after, progress, floor, done)) = st.follow.lock().as_ref().map(|f| (f.leader_shard.clone(), f.wal.clone(), f.after_seq_no, f.progress.clone(), f.floor.clone(), f.at_floor())) else { return Ok(()) };
+            if done {
+                return Ok(());
+            }
+            let batch = self.store.read_follow_tail(None, &leader_shard, &wal, after, &progress, Some(&floor), self.follow_config().read_bytes).await?;
+            let waiting = batch.waiting.clone();
+            let a = self.apply_batch(cluster, state, ie, idx, st.id.shard, st, batch, leader_mapping)?;
+            if let Some(why) = a.held {
+                anyhow::bail!("{why}");
+            }
+            if !a.moved {
+                anyhow::bail!("shard {} can't read its leader's WAL up to where it was: {}", st.id, waiting.unwrap_or_default());
+            }
+        }
+    }
+
+    /// Applies what a tail read brought to shard `n` of engine `ie`, file by file, moving the
+    /// cursor over each file applied. An operation that can't be applied (it needs a mapping
+    /// the follower doesn't have yet, or the engine refuses it) holds its file and everything
+    /// after it: it is never skipped and never applied in part.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_batch(&self, cluster: &Cluster, state: &ClusterState, ie: &IndexEngine, idx: &IndexMeta, n: u32, st: &ShardState, batch: FollowBatch, leader_mapping: u64) -> anyhow::Result<Applied> {
         let se = ie.shard(n);
         let mut applied = 0u64;
-        let mut held = false;
+        let mut held = None;
         let files = batch.files.len();
-        if let Some(f) = st.follow.lock().as_mut() {
-            f.open_current = !batch.stale_tenure;
-        }
         let fill = |st: &ShardState| {
             let mut g = st.follow.lock();
             if let Some(f) = g.as_mut()
@@ -522,23 +771,20 @@ impl ClusterData {
             }
             for op in &ops {
                 if op.mapping_version > leader_mapping {
-                    held = true;
+                    held = Some(format!("the operation at seq_no {} of shard {} needs version {} of the leader's mapping", op.seq_no, st.id, op.mapping_version));
                     break 'files;
                 }
                 let logged = record::decode(&op.payload).with_context(|| format!("the leader's WAL record at seq_no {} of shard {}", op.seq_no, st.id))?;
-                se.logged(&logged);
-                if let Err(e) = cluster.engine.replay(&cluster.scripts, &state, &idx, n, &logged) {
-                    if e.reason().contains("the mapping lacks fields") {
-                        // The leader's state with the mapping isn't in the store yet (or isn't
-                        // trusted yet): hold the record until it is.
-                        held = true;
-                        break 'files;
-                    }
-                    // Accepted by the leader once; refusing it here means the shard changed
-                    // under it. Keep the rest of the history, as a recovery does.
-                    tracing::error!(shard = %st.id, seq_no = op.seq_no, error = %e.reason(), "applying a leader's operation failed");
-                    se.shard.mark_seq_no_processed(op.seq_no);
+                if let Err(e) = Engine::replay_on(ie, &cluster.scripts, state, idx, n, &logged) {
+                    // The leader accepted it, so the follower lacks something: the mapping it
+                    // was parsed with (not in the store yet, or not trusted yet), or a state
+                    // the leader's next commit point brings whole. Held either way.
+                    let lacks = if e.hidden(MAPPING_BEHIND).is_some() { " (its mapping isn't here yet)" } else { "" };
+                    tracing::warn!(shard = %st.id, seq_no = op.seq_no, error = %e.reason(), "holding a leader's operation the follower can't apply yet");
+                    held = Some(format!("the operation at seq_no {} of shard {} can't be applied yet{lacks}: {}", op.seq_no, st.id, e.reason()));
+                    break 'files;
                 }
+                se.logged(&logged);
                 applied += 1;
             }
             if let Some(f) = st.follow.lock().as_mut() {
@@ -547,7 +793,7 @@ impl ClusterData {
                 f.held_at = unix_ms();
             }
         }
-        if !held {
+        if held.is_none() {
             if batch.boundary == Some(files) {
                 fill(st);
             }
@@ -555,10 +801,13 @@ impl ClusterData {
             if let Some(f) = st.follow.lock().as_mut()
                 && f.progress != batch.after
             {
+                let before = f.progress.clone();
                 for (c, a) in f.progress.cursor.iter_mut().zip(&batch.after.cursor) {
                     *c = (*c).max(*a);
                 }
-                f.held_at = unix_ms();
+                if f.progress != before {
+                    f.held_at = unix_ms();
+                }
             }
         }
         if applied > 0 {
@@ -567,14 +816,14 @@ impl ClusterData {
                 se.clear_request_cache();
             }
         }
-        Ok(!held && files > 0)
+        Ok(Applied { moved: files > 0, held })
     }
 
     /// Writes the shard's commit point again with its cursor, when the cursor moved since the
     /// last one: what an unload, a `_flush` and the periodic checkpoint do for a following
     /// shard. Nothing else of a following shard is ever committed.
     pub(super) async fn follow_checkpoint(&self, c: &mut Commit, st: &ShardState) -> anyhow::Result<()> {
-        let Some((cursor, held_at)) = st.follow.lock().as_ref().filter(|f| f.progress != f.written && f.progress.cursor.iter().zip(&f.written.cursor).any(|(p, w)| p > w)).map(|f| (f.progress.clone(), f.held_at)) else {
+        let Some((cursor, held_at)) = st.follow.lock().as_ref().filter(|f| f.progress.cursor.iter().zip(&f.written.cursor).any(|(p, w)| p > w)).map(|f| (f.progress.clone(), f.held_at)) else {
             return Ok(());
         };
         let Some(mut m) = c.manifest.clone() else { return Ok(()) };
@@ -585,7 +834,7 @@ impl ClusterData {
         let written = self.store.write_follow_manifest(&self.cluster, &st.id, &m).await?;
         c.manifest = Some(written);
         if let Some(f) = st.follow.lock().as_mut() {
-            f.written = cursor;
+            f.written = TailProgress { cursor: cursor.cursor.iter().zip(&f.written.cursor).map(|(p, w)| (*p).max(*w)).collect() };
         }
         Ok(())
     }
@@ -606,30 +855,85 @@ impl ClusterData {
         Ok(())
     }
 
-    /// Stops the shards of a follower index that still name their leader's WAL: the stop point
-    /// first, then what it takes to reach it, then the flush. `drain`: the leader is gone, so
-    /// its last range is finished first when no later owner can contradict that.
-    async fn stop_index(&self, cluster: &Cluster, idx: &Arc<IndexMeta>, drain: bool) -> anyhow::Result<()> {
+    /// Whether a failed follower may finish its leader's last range before it flushes, and of
+    /// which tenure: decided by one look that finds the leader index gone, never by an earlier
+    /// one. `Some(tenure)`: the leader's newest ownership marker in that look, confirmed after
+    /// its reads (`Some(None)`: it has no leases). `None`: don't (the leader cluster is gone
+    /// and nothing in the store says which tenure was its last, the follower may not read it,
+    /// or the index is there after all): the follower keeps what it applied and trusted.
+    ///
+    /// The same look brings the leader index's last mapping from the newest state of that
+    /// tenure that still has the index, so the operations the drain reads are applied with
+    /// the mapping they were written with.
+    async fn drain_tenure(&self, cluster: &Cluster, idx: &IndexMeta, rec: &FollowRecord) -> anyhow::Result<Option<Option<u64>>> {
+        let leader = match Self::ask_follow_check(cluster, rec).await {
+            FollowCheck::Granted { leader } => leader,
+            FollowCheck::Gone | FollowCheck::Denied(_) => return Ok(None),
+            FollowCheck::Unknown(why) => anyhow::bail!("whether the leader may still be read can't be told now: {why}"),
+        };
+        let store = &self.store;
+        let view = store.look_at_leader(&leader, &rec.leader_index_uuid).await?;
+        if view.gone() {
+            return Ok(None);
+        }
+        let Some(sv) = view.state_version() else { return Ok(None) };
+        let Some(state) = store.leader_state(&view, sv).await? else { return Ok(None) };
+        let in_state = |json: &[u8]| ccr::index_in_state(json, &rec.leader_index_uuid, cluster.dialect).map_err(|e| anyhow::anyhow!("the leader's state: {}", e.reason()));
+        let present = in_state(&state.json)?.is_some();
+        let tombstone = (0..idx.number_of_shards()).any(|n| view.shard(n) == LeaderShard::Deleted);
+        if present && !tombstone {
+            return Ok(None);
+        }
+        // The index's last mapping: the newest state of this tenure that still has it.
+        let mut last: Option<IndexMeta> = None;
+        if !present {
+            for v in store.leader_tenure_states(&view).await?.into_iter().filter(|v| *v != sv).take(8) {
+                let Some(state) = store.leader_state(&view, v).await? else { continue };
+                last = in_state(&state.json)?;
+                if last.is_some() {
+                    break;
+                }
+            }
+        }
+        if !store.confirm_leader(&view).await? {
+            return Ok(None);
+        }
+        if let Some(leader_idx) = last {
+            ccr::sync_mapping(cluster, &idx.uuid, &leader_idx).await.map_err(|e| anyhow::anyhow!("copying the leader's last mapping: {}", e.reason()))?;
+        }
+        Ok(Some(view.epoch))
+    }
+
+    /// Stops the shards of a follower index that still name their leader's WAL (see the module
+    /// docs for the three steps). Returns whether there was anything to stop.
+    async fn stop_follower(&self, cluster: &Cluster, fi: &FollowIndex, idx: &Arc<IndexMeta>, rec: &FollowRecord) -> anyhow::Result<bool> {
         let states: Vec<(u32, Arc<ShardState>)> = self.shards.lock().get(&idx.uuid).map(|m| m.iter().map(|(n, s)| (*n, s.clone())).collect()).unwrap_or_default();
         if states.iter().all(|(_, s)| !Self::is_following(s) && !s.follow_stopping.load(Ordering::SeqCst)) {
-            return Ok(());
+            return Ok(false);
         }
+        // A failed follower finishes its leader's last range first, when this look says it may.
+        let drain = match rec.status == FollowStatus::Failed && states.iter().any(|(_, s)| Self::is_following(s)) {
+            true => self.drain_tenure(cluster, idx, rec).await?,
+            false => None,
+        };
+        *fi.check.lock() = None;
         let state = cluster.state();
-        let ie = cluster.engine.index(cluster, &state, idx).map_err(|e| anyhow::anyhow!("opening follower index [{}]: {}", idx.name, e.reason()))?;
+        let Some(idx) = state.metadata.indices.values().find(|i| i.uuid == idx.uuid).cloned() else { return Ok(false) };
+        let ie = cluster.engine.index(cluster, &state, &idx).map_err(|e| anyhow::anyhow!("opening follower index [{}]: {}", idx.name, e.reason()))?;
         for (n, st) in states {
             let mut c = st.commit.lock().await;
             if c.deleted || c.detached {
                 continue;
             }
-            let following = st.follow.lock().as_ref().map(|f| (f.leader_shard.clone(), f.wal.clone(), f.after_seq_no, f.progress.clone(), f.floor.clone(), f.open_current));
-            if let Some((leader_shard, wal, after, progress, floor, open_current)) = following {
-                // What this instance applied, or an earlier one did (a stop right after a load
-                // must not close the ranges below what the shard served before).
-                let reach = TailProgress { cursor: progress.cursor.iter().zip(&floor.cursor).map(|(p, f)| (*p).max(*f)).collect() };
-                // A drain is sound only for the tenure the follower was reading: an open range
-                // of an earlier one may hold a deposed owner's late object.
-                let closed = if drain && open_current { self.store.drain_ranges(&wal, &reach, true).await? } else { search_store::close_at_cursor(&wal, &reach) };
-                // The stop point, durable before anything else: a crash from here reloads to it.
+            // 1. The stop point, durable before anything else: a crash from here reloads to it.
+            let following = st.follow.lock().as_ref().map(|f| (f.leader_shard.clone(), f.wal.clone(), f.after_seq_no, f.progress.clone(), f.reach()));
+            if let Some((leader_shard, wal, after_seq_no, progress, reach)) = following {
+                // What the shard served: this instance's cursor, or the floor of its commit
+                // point where this instance hasn't got back to it (just loaded, just rebased).
+                let closed = match drain {
+                    Some(tenure) => self.store.drain_ranges(&wal, &reach, tenure).await?,
+                    None => search_store::close_at_cursor(&wal, &reach),
+                };
                 let Some(mut m) = c.manifest.clone() else { continue };
                 let Some(f) = m.follow.as_mut() else { continue };
                 f.state = FollowState::Stopping;
@@ -638,52 +942,75 @@ impl ClusterData {
                 f.cursor = closed.iter().map(|s| s.to).collect();
                 m.wal = closed.clone();
                 c.manifest = Some(self.store.write_follow_manifest(&self.cluster, &st.id, &m).await?);
-                *st.follow.lock() = None;
+                // What of the stop point this instance has applied already.
+                let at = TailProgress {
+                    cursor: closed
+                        .iter()
+                        .map(|s| {
+                            let applied = wal.iter().position(|w| w.node == s.node && w.from == s.from && w.epoch == s.epoch).and_then(|i| progress.cursor.get(i).copied().flatten());
+                            applied.map(|a| s.to.map_or(a, |to| a.min(to)))
+                        })
+                        .collect(),
+                };
+                *st.follow_stop.lock() = Some(StopReplay { leader_shard, closed, after_seq_no, at });
                 st.follow_stopping.store(true, Ordering::SeqCst);
-                // What the stop point holds that this instance hasn't applied: the rest of a
-                // drained range, or everything when it just loaded.
-                let mut at = TailProgress { cursor: closed.iter().map(|s| wal.iter().position(|w| w.node == s.node && w.from == s.from && w.epoch == s.epoch).and_then(|i| progress.cursor.get(i).copied().flatten())).collect() };
-                let state = cluster.state();
-                let Some(idx) = state.metadata.indices.values().find(|i| i.uuid == idx.uuid).cloned() else { continue };
-                let se = ie.shard(n);
-                let mut filled = false;
-                loop {
-                    let batch = self.store.read_follow_tail(None, &leader_shard, &closed, after, &at, None, self.follow_config().read_bytes).await?;
-                    let more = batch.waiting.is_some() && !batch.files.is_empty();
-                    for (i, (_, _, ops)) in batch.files.iter().enumerate() {
-                        if batch.boundary == Some(i) && !filled {
-                            se.shard.fill_seq_no_gaps();
-                            filled = true;
-                        }
-                        for op in ops {
-                            let logged = record::decode(&op.payload).with_context(|| format!("the leader's WAL record at seq_no {} of shard {}", op.seq_no, st.id))?;
-                            se.logged(&logged);
-                            // The stored mapping is what there is now: an operation it can't
-                            // take is counted as the leader's own replay counts it.
-                            if let Err(e) = cluster.engine.replay(&cluster.scripts, &state, &idx, n, &logged) {
-                                tracing::error!(shard = %st.id, seq_no = op.seq_no, error = %e.reason(), "applying a leader's operation failed");
-                                se.shard.mark_seq_no_processed(op.seq_no);
-                            }
-                        }
-                    }
-                    if batch.boundary == Some(batch.files.len()) && !filled {
-                        se.shard.fill_seq_no_gaps();
-                        filled = true;
-                    }
-                    at = batch.after;
-                    if !more {
-                        break;
-                    }
-                }
-                se.shard.refresh().map_err(|e| anyhow::anyhow!("refreshing follower shard {}: {e}", st.id))?;
+                *st.follow.lock() = None;
             }
-            if st.follow_stopping.load(Ordering::SeqCst) && !st.needs_replay.load(Ordering::SeqCst) {
-                // What it applied goes into segments of its own, and the commit point lets go
-                // of the leader's WAL.
+            // 2. Everything up to the stop point, applied. An error leaves it pending.
+            self.stop_replay(cluster, &ie, &idx, n, &st).await?;
+            // 3. What it applied goes into segments of its own, and the commit point lets go of
+            // the leader's WAL. (A shard that loaded a stop point replayed it at the load.)
+            if st.follow_stopping.load(Ordering::SeqCst) && st.follow_stop.lock().is_none() && !st.needs_replay.load(Ordering::SeqCst) {
                 self.full_commit_locked(&mut c, &ie, n, &st, true, None, true).await?;
                 st.follow_stopping.store(false, Ordering::SeqCst);
             }
         }
+        Ok(true)
+    }
+
+    /// Applies what is left of a stopping shard's closed ranges ([`StopReplay`]). Returns only
+    /// once every range is read to its end; a read that fails, or a file that isn't there,
+    /// leaves the replay where it is for the next look.
+    async fn stop_replay(&self, cluster: &Cluster, ie: &IndexEngine, idx: &IndexMeta, n: u32, st: &ShardState) -> anyhow::Result<()> {
+        if st.follow_stop.lock().is_none() {
+            return Ok(());
+        }
+        let se = ie.shard(n);
+        let state = cluster.state();
+        loop {
+            let Some((leader_shard, closed, after, at)) = st.follow_stop.lock().as_ref().map(|s| (s.leader_shard.clone(), s.closed.clone(), s.after_seq_no, s.at.clone())) else { return Ok(()) };
+            let batch = self.store.read_follow_tail(None, &leader_shard, &closed, after, &at, None, self.follow_config().read_bytes).await?;
+            let read = batch.files.len();
+            for (range, file, ops) in &batch.files {
+                for op in ops {
+                    let logged = record::decode(&op.payload).with_context(|| format!("the leader's WAL record at seq_no {} of shard {}", op.seq_no, st.id))?;
+                    se.logged(&logged);
+                    // Nothing newer will come for a shard that stops: an operation the engine
+                    // refuses is counted as the leader's own recovery counts it.
+                    if let Err(e) = Engine::replay_on(ie, &cluster.scripts, &state, idx, n, &logged) {
+                        tracing::error!(shard = %st.id, seq_no = op.seq_no, error = %e.reason(), "applying a leader's operation failed");
+                        se.shard.mark_seq_no_processed(op.seq_no);
+                    }
+                }
+                // This file is applied: a retry continues after it.
+                if let Some(s) = st.follow_stop.lock().as_mut() {
+                    let c = &mut s.at.cursor[*range];
+                    *c = Some(c.map_or(*file, |x| x.max(*file)));
+                }
+            }
+            match batch.waiting {
+                None => break,
+                Some(why) if read == 0 => anyhow::bail!("shard {} hasn't reached its stop point: {why}", st.id),
+                Some(_) => {}
+            }
+        }
+        // The leader fills its holes after its replay; so does a shard that has everything up
+        // to its stop point and follows no more.
+        se.shard.fill_seq_no_gaps();
+        if se.shard.refresh().map_err(|e| anyhow::anyhow!("refreshing follower shard {}: {e}", st.id))? {
+            se.clear_request_cache();
+        }
+        *st.follow_stop.lock() = None;
         Ok(())
     }
 
@@ -707,8 +1034,9 @@ impl ClusterData {
         }
     }
 
-    /// Starts the cluster's follow task when a follower index has work: it looks at the
-    /// leaders every [`FollowConfig::poll`] and ends when nothing follows any more.
+    /// Starts the cluster's follow task when a follower index has work: it looks at each
+    /// leader when its follower's look is due (see the module docs, "Pace") and ends when
+    /// nothing follows any more.
     pub fn ensure_follow_task(self: &Arc<Self>, cluster: &Arc<Cluster>) {
         if !self.follow_busy(cluster) || self.follow_task.swap(true, Ordering::SeqCst) {
             return;
@@ -723,15 +1051,19 @@ impl ClusterData {
                 if me.closed.load(Ordering::SeqCst) {
                     break;
                 }
+                let wait = match weak.upgrade() {
+                    Some(cl) => me.next_look(&cl),
+                    None => break,
+                };
                 tokio::select! {
-                    _ = tokio::time::sleep(me.follow_config().poll) => {}
+                    _ = tokio::time::sleep(wait) => {}
                     _ = closing => break,
                 }
                 let Some(cl) = weak.upgrade() else { break };
                 if me.closed.load(Ordering::SeqCst) {
                     break;
                 }
-                if let Err(e) = me.follow_settle(&cl, None).await {
+                if let Err(e) = me.follow_round(&cl).await {
                     tracing::debug!(cluster = me.cluster, error = %e.reason(), "following failed; trying again");
                 }
                 if !me.follow_busy(&cl) {
@@ -814,6 +1146,10 @@ impl FollowStorage for ClusterData {
         })
         .await
         .unwrap_or_else(|e| Err(EsError::internal(format!("settling follower indices failed: {e}"))))
+    }
+
+    fn max_followers(&self) -> usize {
+        self.follow_config().max_indices
     }
 
     async fn released(&self, _cluster: &Cluster, index_uuid: &str, shards: u32) -> EsResult<bool> {

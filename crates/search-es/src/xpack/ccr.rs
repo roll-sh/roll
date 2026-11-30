@@ -271,6 +271,10 @@ pub trait FollowStorage: Send + Sync {
     /// durable.
     async fn settle(&self, cluster: &Cluster, index_uuid: Option<&str>) -> EsResult<()>;
 
+    /// The most follower indices the cluster may have (each one costs object-store requests
+    /// for as long as it follows).
+    fn max_followers(&self) -> usize;
+
     /// Whether no shard of the follower index names any of its leader's WAL any more: what
     /// unfollow needs before it removes the record (whoever would finish a stop goes with it).
     async fn released(&self, cluster: &Cluster, index_uuid: &str, shards: u32) -> EsResult<bool>;
