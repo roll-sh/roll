@@ -6288,6 +6288,30 @@ pub struct DeleteNode {
     uncounted: Vec<(u32, i64)>,
     /// Its rows go in batches (`BulkDelete`), taken when it starts.
     bulk: Option<BulkDelete>,
+    /// The table's rows it left, written again as its scan read them (`storage::rewrite`):
+    /// the transaction's once its deletions are in (`finish`).
+    rewrite: Option<crate::storage::rewrite::Prepared>,
+}
+
+/// A bulk DELETE's keeper of the rows it leaves (`storage::rewrite`), shared by the scan's two
+/// takers: the rows left go to it, the batches tell it what they deleted.
+type Rewriting = std::cell::RefCell<Option<crate::storage::rewrite::Rewrite>>;
+
+/// A bulk DELETE's scan's rows left out, for its rewrite (`Node::each_keyed`'s `rest`).
+struct Left<'a>(&'a Rewriting);
+
+impl super::Rest for Left<'_> {
+    fn none(&mut self) {
+        if let Some(w) = self.0.borrow_mut().as_mut() {
+            w.stop("a row not as stored, or a scan of a part");
+        }
+    }
+
+    fn batch(&mut self, batch: &crate::storage::batch::RowBatch, left: &[u32]) {
+        if let Some(w) = self.0.borrow_mut().as_mut() {
+            w.keep_batch(batch, left);
+        }
+    }
 }
 
 /// A DELETE whose rows nothing reads but its own index entries' deletes (`DeleteNode::
@@ -6431,6 +6455,7 @@ impl DeleteNode {
         let bulk = BulkDelete::of(&plan, defer_entries, seen.is_some(), capture, ctx);
         Ok(DeleteNode {
             bulk,
+            rewrite: None,
             defer_entries,
             uncounted: Vec::new(),
             plan,
@@ -6550,28 +6575,52 @@ impl DeleteNode {
     /// keys: false when it can't (nothing was read).
     fn delete_bulk(&mut self, mut bulk: BulkDelete, ctx: &ExecCtx) -> Result<bool> {
         let mut source = std::mem::replace(&mut self.source, Box::new(super::nodes::VecNode::new(Vec::new())));
+        // The rows it leaves written as the table's file while it reads them, where the
+        // compaction its deletions force would read the table again to write them
+        // (`storage::rewrite`: a statement of its own snapshot, the table's files as they
+        // have to be; it starts writing only once enough rows went).
+        let rewriting: Rewriting = std::cell::RefCell::new({
+            let rows = crate::storage::keys::index_prefix(self.plan.table.oid, 0);
+            // (A deleted row's deletions: its own and one an index over all the rows.)
+            let per_row = 1 + self.plan.indexes.iter().filter(|b| super::scan::stores_entries(b) && b.predicate.is_none()).count() as u64;
+            let txn = ctx.txn.borrow();
+            match ctx.snapshot() {
+                Some(s) if !self.plan.table.temporary => txn.start_rewrite(&rows, &crate::storage::keys::prefix_end(&rows), s.ts(), per_row)?,
+                _ => None,
+            }
+        });
+        let mut left = Left(&rewriting);
+        let rest: Option<&mut dyn super::Rest> = if rewriting.borrow().is_some() { Some(&mut left) } else { None };
         let r = source.each_keyed(
             &mut |key, row| match row {
                 super::Stored::Bytes(bytes) => {
                     bulk.push(key, bytes);
                     if bulk.ends.len() >= BULK_DELETE_BATCH {
-                        self.delete_batch(&mut bulk, ctx)?;
+                        self.delete_batch(&mut bulk, &rewriting, ctx)?;
                     }
                     Ok(())
                 }
-                // (A row decoded: those before it first, in their order.)
+                // (A row decoded: those before it first, in their order. Deleted the old
+                // way, in the transaction's buffer: no rewrite.)
                 super::Stored::Row(src) => {
-                    self.delete_batch(&mut bulk, ctx)?;
+                    self.delete_batch(&mut bulk, &rewriting, ctx)?;
+                    if let Some(w) = rewriting.borrow_mut().as_mut() {
+                        w.stop("a row deleted the old way");
+                    }
                     self.delete_one(src, ctx).map(|_| ())
                 }
                 super::Stored::Cols(..) => Err(crate::error::internal("a scan's columns for a DELETE")),
             },
+            rest,
             ctx,
         );
         self.source = source;
         match r? {
             Some(()) => {
-                self.delete_batch(&mut bulk, ctx)?;
+                self.delete_batch(&mut bulk, &rewriting, ctx)?;
+                if let Some(w) = rewriting.into_inner() {
+                    self.rewrite = w.finish();
+                }
                 Ok(true)
             }
             None => Ok(false),
@@ -6579,13 +6628,13 @@ impl DeleteNode {
     }
 
     /// Delete the batch's rows, in their order, as `delete_one` deletes each.
-    fn delete_batch(&mut self, bulk: &mut BulkDelete, ctx: &ExecCtx) -> Result<()> {
-        let r = self.delete_batch_rows(bulk, ctx);
+    fn delete_batch(&mut self, bulk: &mut BulkDelete, rewriting: &Rewriting, ctx: &ExecCtx) -> Result<()> {
+        let r = self.delete_batch_rows(bulk, rewriting, ctx);
         bulk.clear();
         r
     }
 
-    fn delete_batch_rows(&mut self, bulk: &mut BulkDelete, ctx: &ExecCtx) -> Result<()> {
+    fn delete_batch_rows(&mut self, bulk: &mut BulkDelete, rewriting: &Rewriting, ctx: &ExecCtx) -> Result<()> {
         let n = bulk.ends.len();
         if n == 0 {
             return Ok(());
@@ -6629,6 +6678,18 @@ impl DeleteNode {
                 }
                 i += 1;
             }
+        }
+        // (The rows' rewrite, `storage::rewrite`, holds none of the batch's rows: every one
+        // has to go, unchanged since the snapshot, or the file would lose a row kept, or its
+        // deletion leave a newer version behind.)
+        if let Some(w) = rewriting.borrow_mut().as_mut() {
+            match gone.len() == n && newer.is_empty() {
+                true => w.deleted(n as u64),
+                false => w.stop("a row changed since the snapshot"),
+            }
+            // (Deletions that make the compaction due at commit need no filters: their runs
+            // are merged then, with or without the rewrite.)
+            ctx.txn.borrow_mut().plain_entry_deletes(w.sure());
         }
         if gone.is_empty() {
             return Ok(());
@@ -6700,6 +6761,10 @@ impl DeleteNode {
         crate::ext::postgres_fdw::modify::forget_member_rows();
         if self.defer_entries {
             ctx.txn.borrow_mut().flush_entry_deletes()?;
+            // (Its deletions are in: the rows' rewrite goes with the commit.)
+            if let Some(p) = self.rewrite.take() {
+                ctx.txn.borrow_mut().keep_rewrite(p);
+            }
             // (Before the AFTER triggers, which may read them.)
             self.count_deleted(ctx);
         }

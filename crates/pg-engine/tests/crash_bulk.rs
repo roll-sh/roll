@@ -250,6 +250,146 @@ fn compactions_after_deletes() {
     }
 }
 
+/// (A batch: with its primary key's and its index's entries, deleting one makes past the
+/// deletions a compaction is due for, `storage::deletions_due`.)
+const REW_ROWS: i64 = 30_000;
+
+/// The child of `kill_around_a_bulk_delete_and_its_rewrite`: round k loads batch k into
+/// table r, updates every even id of the table (new versions over the table's files, in the
+/// commit's own file), then deletes every older batch by a sequential scan, each statement a
+/// transaction: the DELETE's scan writes the rows it leaves as the table's file
+/// (`storage::rewrite`), which takes the old files' place some time after its COMMIT
+/// returned. After that COMMIT, `k` goes into the log (fsynced), and the rewrites put in
+/// place so far into `installed`.
+#[test]
+fn rewrite_child() {
+    let Ok(dir) = std::env::var("CRASH_REWRITE_DIR") else {
+        return;
+    };
+    // (As `big_tables::bulk_delete_rewrites_the_table`: the table too big to model, so its
+    // DELETE's scan reads the rows as stored, the one a rewrite takes; a few thousand
+    // deletions as the many that make a compaction due.)
+    pg_engine::exec::sizing::with_max_versions(500, || pg_engine::storage::rewrite::with_limits(2048, 2048, || rewrite_work(Path::new(&dir))));
+}
+
+fn rewrite_work(dir: &Path) {
+    // (A megabyte of a transaction's writes goes to files of its own: a load's rows are the
+    // table's files as they are, and an UPDATE's a file past the small ones a compaction
+    // merges at once.)
+    let eng = pg_engine::storage::with_txn_spill_bytes(1 << 20, || open(&dir.join("data")));
+    let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+    for sql in [
+        "CREATE TABLE IF NOT EXISTS r (id int NOT NULL, v text, k int, n int) WITH (autovacuum_enabled = off)",
+        // (deduplicate_items off: with it on, the size estimate of an index too big to
+        // model overflows in a debug build when a load at one end follows an UPDATE's
+        // entries, `sizing::btest::BtEst::merged`: HANDOFF "Bulk writes, round 31".)
+        "CREATE UNIQUE INDEX IF NOT EXISTS r_id ON r (id) WITH (deduplicate_items = off)",
+        "CREATE INDEX IF NOT EXISTS r_k ON r (k, id) WITH (deduplicate_items = off)",
+        "SET enable_indexscan = off",
+        "SET enable_bitmapscan = off",
+    ] {
+        s.query(sql).unwrap();
+    }
+    let mut log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("committed")).unwrap();
+    let first = match &s.query("SELECT coalesce(max(k), 0) FROM r").unwrap().last().unwrap().rows[0][0] {
+        pg_engine::types::Value::Int4(m) => *m as i64 + 1,
+        v => panic!("{v:?}"),
+    };
+    for k in first..first + 1000 {
+        s.query(&format!(
+            "INSERT INTO r SELECT g, md5(g::text) || md5((g + 1)::text) || md5((g + 2)::text), {k}, 0 FROM generate_series({}, {}) g",
+            k * REW_ROWS,
+            (k + 1) * REW_ROWS - 1
+        ))
+        .unwrap();
+        s.query("UPDATE r SET n = n + 1 WHERE id % 2 = 0").unwrap();
+        // (The store's background work on the two commits done: a rewrite starts only then.)
+        let waited = std::time::Instant::now();
+        while eng.background_running_for_test() && waited.elapsed() < Duration::from_secs(60) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        s.query(&format!("DELETE FROM r WHERE k < {k}")).unwrap();
+        writeln!(log, "{k}").unwrap();
+        log.sync_all().unwrap();
+        let installed = pg_engine::storage::rewrite::INSTALLED.load(std::sync::atomic::Ordering::Relaxed);
+        std::fs::write(dir.join("installed"), installed.to_string()).unwrap();
+    }
+}
+
+/// kill -9 around bulk DELETEs whose scans rewrite the table: between a DELETE's commit and
+/// its file going in the old files and the deletions are there, during it one or the other.
+/// So every statement whose COMMIT returned is there whole and the one cut short all or
+/// nothing: each batch has all its rows or none, none older than the last logged DELETE's,
+/// every even id of a batch updated as often as the others, and the indexes agree with the
+/// rows.
+#[test]
+fn kill_around_a_bulk_delete_and_its_rewrite() {
+    std::thread::Builder::new().stack_size(64 << 20).spawn(|| pg_engine::exec::sizing::with_max_versions(500, around_a_rewrite)).unwrap().join().unwrap();
+}
+
+fn around_a_rewrite() {
+    let tmp = tempfile::tempdir().unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let mut installed = 0u64;
+    for (round, ms) in [300u64, 900, 1700].into_iter().enumerate() {
+        let mut child = std::process::Command::new(&exe)
+            .args(["--exact", "rewrite_child", "--nocapture", "--test-threads=1"])
+            .env("CRASH_REWRITE_DIR", tmp.path())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = std::time::Instant::now();
+        let committed = |p: &Path| std::fs::read_to_string(p.join("committed")).unwrap_or_default();
+        while committed(tmp.path()).lines().count() < 3 * (round + 1) && start.elapsed() < Duration::from_secs(300) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(ms));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        installed += std::fs::read_to_string(tmp.path().join("installed")).ok().and_then(|n| n.trim().parse::<u64>().ok()).unwrap_or(0);
+
+        let done: Vec<i64> = committed(tmp.path()).lines().map(|l| l.parse().unwrap()).collect();
+        assert!(!done.is_empty(), "round {round}: nothing committed");
+        let max = *done.iter().max().unwrap();
+        let eng = open(&tmp.path().join("data"));
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        // Each batch there: whole, its even ids updated alike, its odd ones never.
+        let batches = s
+            .query("SELECT k, count(*), min(n) FILTER (WHERE id % 2 = 0), max(n) FILTER (WHERE id % 2 = 0), max(n) FILTER (WHERE id % 2 = 1), min(id), max(id) FROM r GROUP BY k ORDER BY k")
+            .unwrap();
+        let rows = &batches.last().unwrap().rows;
+        let int = |v: &pg_engine::types::Value| match v {
+            pg_engine::types::Value::Int4(x) => *x as i64,
+            pg_engine::types::Value::Int8(x) => *x,
+            v => panic!("round {round}: {v:?}"),
+        };
+        assert!(matches!(rows.len(), 1 | 2), "round {round}: {} batches after {max}", rows.len());
+        let mut evens = Vec::new();
+        for r in rows {
+            let (k, n, lo, hi, odd, first, last) = (int(&r[0]), int(&r[1]), int(&r[2]), int(&r[3]), int(&r[4]), int(&r[5]), int(&r[6]));
+            assert_eq!((n, first, last), (REW_ROWS, k * REW_ROWS, (k + 1) * REW_ROWS - 1), "round {round}: batch {k}");
+            assert_eq!((lo, odd), (hi, 0), "round {round}: batch {k}'s updates");
+            assert!(k >= max, "round {round}: batch {k} after batch {max}'s DELETE");
+            evens.push((k, hi));
+        }
+        // (A batch is updated in its own round and in the next: an older one once more.)
+        match evens[..] {
+            [(k, n)] => assert_eq!(n, 1, "round {round}: batch {k} alone"),
+            [(a, x), (b, y)] => assert!(b == a + 1 && (x, y) == (y + 1, y) && y <= 1, "round {round}: batches {a} and {b} updated {x} and {y} times"),
+            _ => unreachable!(),
+        }
+        let total = one(&mut s, "SELECT count(*), sum(n), sum(k) FROM r");
+        s.query("SET enable_seqscan = off").unwrap();
+        s.query("SET enable_bitmapscan = off").unwrap();
+        assert_eq!(one(&mut s, "SELECT count(*), sum(n), sum(k) FROM r WHERE k >= 0"), total, "round {round}");
+        assert_eq!(one(&mut s, "SELECT count(*), sum(n), sum(k) FROM r WHERE id >= 0"), total, "round {round}");
+        drop(s);
+        eng.shutdown();
+    }
+    assert!(installed > 0, "no DELETE's rewrite went in");
+}
+
 const PART_ROWS: i64 = 5_000;
 
 /// The child of `kill_during_compactions_of_many_tables`: batch k adds `PART_ROWS` rows to
