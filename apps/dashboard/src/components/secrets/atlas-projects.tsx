@@ -150,8 +150,8 @@ export function AtlasProjects() {
               <div key={a.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2">
                 <Leaf className="size-3.5 text-muted" />
                 <span className="font-mono text-[12px]">{a.name}</span>
-                <span className="min-w-0 truncate font-mono text-[11.5px] text-subtle">{a.group_id}</span>
-                <span className="min-w-0 truncate font-mono text-[11px] text-subtle">{a.client_id}</span>
+                <span title={a.group_id} className="min-w-0 truncate font-mono text-[11.5px] text-subtle">{a.group_id}</span>
+                <span title={a.client_id} className="min-w-0 truncate font-mono text-[11px] text-subtle">{a.client_id}</span>
                 {a.managed_users.length > 0 && <span className="min-w-0 truncate font-mono text-[11px] text-muted">{a.managed_users.join(" ⇄ ")}</span>}
                 {a.roles.length > 0 && <span className="min-w-0 truncate font-mono text-[11px] text-muted">dynamic as {a.roles.join(", ")}</span>}
                 <span className="ml-auto text-[11px] text-subtle">

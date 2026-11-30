@@ -189,7 +189,7 @@ function BatchPanel({ queue, batch, repo }: { queue: Queue; batch: QueueEntry[];
                 } ${sg.tested ? "" : "opacity-50"} hover:border-line-2`}
               >
                 <span className="font-mono text-[11px] text-subtle">#{sg.number ?? "?"}</span>
-                <span className="truncate">{sg.title}</span>
+                <span title={sg.title} className="truncate">{sg.title}</span>
               </Link>
             </li>
           ))}
@@ -235,7 +235,7 @@ function Lane({
           <li key={e.id} className="rise flex items-center gap-3 px-5 py-2.5">
             <span className="w-8 shrink-0 text-right font-mono text-[12px] text-subtle tabular-nums">{e.position ?? "—"}</span>
             <Link href={`/dashboard/code/${repo.full_name}/changes/${e.number}`} className="min-w-0 flex-1 hover:text-fg">
-              <p className="truncate text-[13px]">{e.title}</p>
+              <p title={e.title} className="truncate text-[13px]">{e.title}</p>
               <p className="truncate font-mono text-[11px] text-subtle">
                 #{e.number} · {e.author}
                 {e.enqueued_by && e.enqueued_by !== e.author && ` · queued by ${e.enqueued_by}`}
@@ -286,7 +286,7 @@ function RecentRow({ entry: e, repo, now }: { entry: QueueEntry; repo: Repo; now
       <div className="flex items-center gap-3">
         {ejected ? <CircleX className="size-3.5 shrink-0 text-danger" /> : <GitMerge className="size-3.5 shrink-0 text-ok" />}
         <Link href={`/dashboard/code/${repo.full_name}/changes/${e.number}`} className="min-w-0 flex-1 hover:text-fg">
-          <p className="truncate text-[13px]">{e.title}</p>
+          <p title={e.title} className="truncate text-[13px]">{e.title}</p>
           <p className="truncate font-mono text-[11px] text-subtle">
             #{e.number} · {e.author} · {ejected ? "ejected" : "landed"} after {formatWait(waitSeconds(e, now))}
           </p>

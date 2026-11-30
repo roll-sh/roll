@@ -138,8 +138,8 @@ function NoteRow({ note: n, open, onOpen }: { note: ProjectNote; open: boolean; 
         </div>
         <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11.5px] text-muted">
           <span className="shrink-0">{n.by}</span>
-          <span className="max-w-[260px] truncate font-mono text-[11px] text-subtle">{n.path}</span>
-          <span className="min-w-0 truncate">{n.title}</span>
+          <span title={n.path} className="max-w-[260px] truncate font-mono text-[11px] text-subtle">{n.path}</span>
+          <span title={n.title} className="min-w-0 truncate">{n.title}</span>
           <span className="shrink-0 font-mono text-[11px] text-subtle">{previewOf({ github_pr: n.github_pr, number: n.number, branch: null })}</span>
           {answers > 0 && (
             <span className="shrink-0 text-subtle">

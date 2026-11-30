@@ -108,49 +108,59 @@ export function NewToken() {
                 </label>
               </div>
             </Panel>
-            <Panel title="Name, lifetime and network">
-              <div className="grid gap-4 p-5 sm:grid-cols-2 lg:grid-cols-4">
-                <label className="block space-y-1.5">
-                  <span className="block text-[12px] text-subtle">Name</span>
-                  <input ref={nameField} value={name} onChange={(e) => setName(e.target.value)} placeholder="ci, cursor on my laptop" maxLength={64} className={`${input} w-full`} />
-                </label>
-                <label className="block space-y-1.5">
-                  <span className="block text-[12px] text-subtle">Expires after</span>
-                  <select value={expiry} onChange={(e) => setExpiry(Number(e.target.value))} className={`${input} w-full`}>
-                    {EXPIRIES.map((x, i) => (
-                      <option key={x.label} value={i}>
-                        {x.label}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label className="block space-y-1.5">
-                  <span className="block text-[12px] text-subtle">Starts (optional: it works only from then on)</span>
-                  <input type="datetime-local" value={starts} onChange={(e) => setStarts(e.target.value)} className={`${input} w-full font-mono text-[12px]`} />
-                </label>
-                <label className="block space-y-1.5">
-                  <span className="block text-[12px] text-subtle">Only from (optional)</span>
-                  <input value={ips} onChange={(e) => setIps(e.target.value)} placeholder="10.0.0.0/8, 203.0.113.4" className={`${input} w-full font-mono text-[12px]`} />
-                </label>
-                <label className="block space-y-1.5">
-                  <span className="block text-[12px] text-subtle">Requests a minute (optional)</span>
-                  <input value={rateText} onChange={(e) => setRateText(e.target.value)} inputMode="numeric" placeholder="No limit" className={`${input} w-full font-mono text-[12px]`} />
-                </label>
+            {/* Enter in a field creates the token, as the button does (it's disabled while something's wrong).
+                The rules builder stays outside: its buttons aren't the form's. */}
+            <form
+              className="space-y-6"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!busy && problems.length === 0) void create();
+              }}
+            >
+              <Panel title="Name, lifetime and network">
+                <div className="grid gap-4 p-5 sm:grid-cols-2 lg:grid-cols-4">
+                  <label className="block space-y-1.5">
+                    <span className="block text-[12px] text-subtle">Name</span>
+                    <input ref={nameField} value={name} onChange={(e) => setName(e.target.value)} placeholder="ci, cursor on my laptop" maxLength={64} className={`${input} w-full`} />
+                  </label>
+                  <label className="block space-y-1.5">
+                    <span className="block text-[12px] text-subtle">Expires after</span>
+                    <select value={expiry} onChange={(e) => setExpiry(Number(e.target.value))} className={`${input} w-full`}>
+                      {EXPIRIES.map((x, i) => (
+                        <option key={x.label} value={i}>
+                          {x.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="block space-y-1.5">
+                    <span className="block text-[12px] text-subtle">Starts (optional: it works only from then on)</span>
+                    <input type="datetime-local" value={starts} onChange={(e) => setStarts(e.target.value)} className={`${input} w-full font-mono text-[12px]`} />
+                  </label>
+                  <label className="block space-y-1.5">
+                    <span className="block text-[12px] text-subtle">Only from (optional)</span>
+                    <input value={ips} onChange={(e) => setIps(e.target.value)} placeholder="10.0.0.0/8, 203.0.113.4" className={`${input} w-full font-mono text-[12px]`} />
+                  </label>
+                  <label className="block space-y-1.5">
+                    <span className="block text-[12px] text-subtle">Requests a minute (optional)</span>
+                    <input value={rateText} onChange={(e) => setRateText(e.target.value)} inputMode="numeric" placeholder="No limit" className={`${input} w-full font-mono text-[12px]`} />
+                  </label>
+                </div>
+              </Panel>
+              <ErrorNote error={error} />
+              <div className="flex items-center gap-3">
+                <button type="submit" disabled={busy || problems.length > 0} className={primary}>
+                  {busy ? <span className="shimmer">Creating…</span> : "Create token"}
+                </button>
+                <Link href="/dashboard/access" className={btn}>
+                  Cancel
+                </Link>
+                {problems.length > 0 && <span className="text-[12px] text-subtle">{problems[0]}</span>}
+                {problems.length === 0 && waitsForAdmin(me, rules, askOtherwise) && (
+                  <span className="text-[12px] text-accent">It reaches what an admin approves first: it works once one does (they're mailed).</span>
+                )}
               </div>
-            </Panel>
-            <ErrorNote error={error} />
-            <div className="flex items-center gap-3">
-              <button onClick={create} disabled={busy || problems.length > 0} className={primary}>
-                {busy ? <span className="shimmer">Creating…</span> : "Create token"}
-              </button>
-              <Link href="/dashboard/access" className={btn}>
-                Cancel
-              </Link>
-              {problems.length > 0 && <span className="text-[12px] text-subtle">{problems[0]}</span>}
-              {problems.length === 0 && waitsForAdmin(me, rules, askOtherwise) && (
-                <span className="text-[12px] text-accent">It reaches what an admin approves first: it works once one does (they're mailed).</span>
-              )}
-            </div>
+            </form>
           </>
         )}
       </div>

@@ -118,7 +118,7 @@ function TreeItem({
       style={{ paddingLeft: `${16 + depth * 14}px` }}
     >
       <Icon className="size-3.5 shrink-0 text-subtle" />
-      <span className="min-w-0 flex-1 truncate font-mono text-[12px]">{label}</span>
+      <span title={label} className="min-w-0 flex-1 truncate font-mono text-[12px]">{label}</span>
       {meta && <span className="shrink-0 font-mono text-[10px] text-subtle">{meta}</span>}
     </button>
   );
@@ -427,7 +427,7 @@ function TypeInfo({ ks, name }: { ks: SchemaKeyspace; name: string }) {
       <ul className="px-5 py-3 font-mono text-[12px]">
         {(u?.fields ?? []).map((f) => (
           <li key={f.name} className="flex gap-4 py-1">
-            <span className="w-40 truncate">{f.name}</span>
+            <span title={f.name} className="w-40 truncate">{f.name}</span>
             <span className="text-muted">{f.type}</span>
           </li>
         ))}

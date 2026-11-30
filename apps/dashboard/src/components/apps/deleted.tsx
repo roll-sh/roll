@@ -46,7 +46,7 @@ export function DeletedPanel({ project, projectName, runner }: { project: string
             ) : (
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="min-w-0">
-                  <div className="truncate font-mono text-[13px] text-fg">{s.name}</div>
+                  <div title={s.name} className="truncate font-mono text-[13px] text-fg">{s.name}</div>
                   <div className="text-[12px] text-subtle">
                     deleted {since(s.deleted_at)}, gone for good {until(s.purge_at)}
                   </div>
