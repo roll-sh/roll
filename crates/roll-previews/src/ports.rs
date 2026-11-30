@@ -1231,6 +1231,11 @@ pub trait Apps: Send + Sync {
     }
     /// What it's doing on this node (`None`: never started here).
     fn status(&self, preview: &str, service: &str) -> Option<ServiceState>;
+    /// The services running on this node now, as `(preview, service)`: every one [`Apps::status`]
+    /// would say is `Running`, from what the backend itself holds (nothing is read to answer).
+    /// The engine's timer pass follows their output from this, without reading the previews. No
+    /// default, as `warm`.
+    fn running(&self) -> Vec<(String, String)>;
     /// Asleep but frozen, not stopped (the runtime's warm window): its process, and whatever
     /// credentials it holds, come back on the next request. No default: a backend that wraps
     /// another must pass it on (a frozen service's leases were revoked when one didn't).
