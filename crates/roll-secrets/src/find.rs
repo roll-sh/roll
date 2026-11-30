@@ -100,7 +100,7 @@ impl Secrets {
         let path = names::path(path)?;
         caller.need(Action::Reveal, &Scope::at(project, slug, &path))?;
         let dek = self.project(project)?;
-        let have: std::collections::BTreeMap<String, crate::read::Entry> = self.view(project, slug, &path, caller, false, Action::Reveal)?.into_iter().filter(|e| e.row.owner.is_empty()).map(|e| (e.row.key.clone(), e)).collect();
+        let have: std::collections::BTreeMap<String, crate::read::Entry> = self.view(project, slug, &path, caller, true, Action::Reveal)?.into_iter().filter(|e| e.row.owner.is_empty()).map(|e| (e.row.key.clone(), e)).collect();
         let mut d = FileDiff::default();
         let local: std::collections::BTreeMap<&str, &crate::dotenv::Entry> = entries.iter().map(|e| (e.key.as_str(), e)).collect();
         for (key, e) in &local {

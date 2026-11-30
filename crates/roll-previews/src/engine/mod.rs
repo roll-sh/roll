@@ -1038,7 +1038,7 @@ pub use points::MAX_POINTS;
 pub mod shell;
 pub mod traces;
 pub use masks::ErrorMasks;
-pub use requests::error_span;
+pub use requests::{NoteRecording, error_span};
 mod requests;
 
 #[cfg(test)]

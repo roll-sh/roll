@@ -74,6 +74,10 @@ func (f *fakeApps) drain(parts []string, method string, body map[string]any) (in
 		id := fmt.Sprintf("drn_%d", f.next)
 		u, _ := url.Parse(fmt.Sprint(body["url"]))
 		d := map[string]any{"id": id, "project": "prj_a", "host": u.Host, "format": "ndjson", "headers": []any{}}
+		// A search drain: its minutes too, unless it says not.
+		if body["search"] != nil {
+			d["host"], d["format"], d["metrics"] = "search.example.com", "search", body["metrics"] != false
+		}
 		for _, k := range []string{"format", "sources", "environments", "services", "previews"} {
 			if body[k] != nil {
 				d[k] = body[k]
@@ -111,7 +115,7 @@ func (f *fakeApps) drain(parts []string, method string, body map[string]any) (in
 			switch k {
 			case "headers":
 				f.sealed[parts[0]]["headers"] = v
-			case "sources", "environments", "services", "previews":
+			case "sources", "environments", "services", "previews", "metrics":
 				d[k] = v
 			default:
 				return 400, map[string]string{"error": k + " can't be changed (a new URL or format is a new drain)"}
@@ -415,6 +419,10 @@ resource "roll_app_log_drain" "logs" {
   services           = [roll_app_service.web.id]
   %s
 }
+resource "roll_app_log_drain" "search" {
+  search = "sc_logs"
+  %s
+}
 resource "roll_app_link" "orders" {
   service = roll_app_service.web.id
   kind    = "postgres"
@@ -497,6 +505,13 @@ provider "roll" {
   token   = "rlt_terraform"
   project = "prj_a"
 }`, srv.URL)
+	drainWO := func(url string) string {
+		return fmt.Sprintf(`
+resource "roll_app_log_drain" "plain" {
+  url_wo         = %q
+  url_wo_version = 1
+}`, url)
+	}
 	config := func(max int, level string, run string, more string) string {
 		return fmt.Sprintf(`%s
 resource "roll_app_service" "web" {
@@ -561,9 +576,9 @@ resource "roll_app_domain" "www" {
 	}
 	var drain string // the drain's id, as the first step made it
 	const drainURL = "https://logs.example.com/v1/logs?token=tok_drain"
-	first := config(2, "info", encoded, fmt.Sprintf(more, "glpat-1", "main", drainURL, `sources = ["runtime", "http"]`, `prefix = "ORDERS"`, `events = ["deploy.failed"]`, "id = roll_app_service.web.id"))
+	first := config(2, "info", encoded, fmt.Sprintf(more, "glpat-1", "main", drainURL, `sources = ["runtime", "http"]`, `metrics = false`, `prefix = "ORDERS"`, `events = ["deploy.failed"]`, "id = roll_app_service.web.id"))
 	changed := func(drainURL string) string {
-		return config(3, "debug", `run = jsonencode({ health_path = "/healthz", health_every_s = 30 })`, fmt.Sprintf(more, "glpat-2", "develop", drainURL, `environments = ["production"]`, `prefix = "SHOP"`, `environments = ["production"]`, `name = "web"`))
+		return config(3, "debug", `run = jsonencode({ health_path = "/healthz", health_every_s = 30 })`, fmt.Sprintf(more, "glpat-2", "develop", drainURL, `environments = ["production"]`, `metrics = true`, `prefix = "SHOP"`, `environments = ["production"]`, `name = "web"`))
 	}
 	unchanged := resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{plancheck.ExpectEmptyPlan()}}
 	value := func(k string) any {
@@ -623,6 +638,8 @@ resource "roll_app_environment" "open" {
 					// The drain: its URL and header went in, and only its host comes back.
 					resource.TestCheckResourceAttr("roll_app_log_drain.logs", "host", "logs.example.com"),
 					resource.TestCheckResourceAttr("roll_app_log_drain.logs", "sources.#", "2"),
+					// A search drain's minutes are left out when the file says so.
+					resource.TestCheckResourceAttr("roll_app_log_drain.search", "metrics", "false"),
 					func(s *terraform.State) error {
 						a := s.RootModule().Resources["roll_app_log_drain.logs"].Primary.Attributes
 						drain = a["id"]
@@ -655,7 +672,7 @@ resource "roll_app_environment" "open" {
 			},
 			// The same settings written another way plan nothing, and neither do roll's defaults for
 			// the settings the configuration doesn't name (cpu, concurrency, the builder).
-			{Config: config(2, "info", byHand, fmt.Sprintf(more, "glpat-1", "main", drainURL, `sources = ["runtime", "http"]`, `prefix = "ORDERS"`, `events = ["deploy.failed"]`, "id = roll_app_service.web.id")), ConfigPlanChecks: unchanged},
+			{Config: config(2, "info", byHand, fmt.Sprintf(more, "glpat-1", "main", drainURL, `sources = ["runtime", "http"]`, `metrics = false`, `prefix = "ORDERS"`, `events = ["deploy.failed"]`, "id = roll_app_service.web.id")), ConfigPlanChecks: unchanged},
 			{
 				// A setting the configuration names, changed elsewhere, is put back; one it doesn't name is left.
 				PreConfig: func() {
@@ -683,6 +700,16 @@ resource "roll_app_environment" "open" {
 					resource.TestCheckResourceAttr("roll_app_log_drain.logs", "sources.0", "runtime"),
 					resource.TestCheckResourceAttr("roll_app_log_drain.logs", "sources.#", "1"),
 					resource.TestCheckResourceAttr("roll_app_log_drain.logs", "environments.0", "production"),
+					// A search drain's metrics change in place.
+					resource.TestCheckResourceAttr("roll_app_log_drain.search", "metrics", "true"),
+					func(s *terraform.State) error {
+						f.mu.Lock()
+						defer f.mu.Unlock()
+						if d := f.drains[s.RootModule().Resources["roll_app_log_drain.search"].Primary.Attributes["id"]]; d == nil || d["metrics"] != true {
+							return fmt.Errorf("the search drain was made again, or kept its metrics off: %v", d)
+						}
+						return nil
+					},
 					func(s *terraform.State) error {
 						if a := s.RootModule().Resources["roll_app_log_drain.logs"].Primary.Attributes; a["id"] != drain || a["secret"] != "whsec_"+drain {
 							return fmt.Errorf("the drain was made again: %s, not %s", a["id"], drain)
@@ -691,6 +718,18 @@ resource "roll_app_environment" "open" {
 					},
 					resource.TestCheckResourceAttr("roll_app_service.web", "max_instances", "3"),
 					resource.TestCheckResourceAttr("roll_app_environment.staging", "branch", "develop"),
+					// Only its branch changed: its `access` didn't go again (the password set once
+					// more would sign its visitors out).
+					func(*terraform.State) error {
+						f.mu.Lock()
+						defer f.mu.Unlock()
+						for id, body := range f.puts {
+							if _, sent := body["access"]; strings.HasSuffix(id, "/staging") && (sent || body["branch"] != "develop") {
+								return fmt.Errorf("staging's PUT: %v", body)
+							}
+						}
+						return nil
+					},
 					func(*terraform.State) error { return loginIs(f, "site", "deploy:glpat-2") },
 					resource.TestCheckResourceAttr("roll_app_link.orders", "vars.0", "SHOP_DATABASE_URL"),
 					resource.TestCheckResourceAttr("roll_app_notification.hook", "environments.0", "production"),
@@ -732,6 +771,24 @@ resource "roll_app_environment" "open" {
 				ImportStateIdFunc: func(s *terraform.State) (string, error) {
 					return s.RootModule().Resources["roll_app_domain.www"].Primary.Attributes["id"], nil
 				},
+			},
+			// A drain moved from url to url_wo: the same URL stays the drain it is, and another one
+			// on the same host (a token added) is another drain, not the old URL kept silently.
+			{Config: provider + `
+resource "roll_app_log_drain" "plain" {
+  url = "https://logs.example.com/in"
+}`},
+			{
+				Config:             provider + drainWO("https://logs.example.com/in"),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+				ConfigPlanChecks:   resource.ConfigPlanChecks{PostApplyPreRefresh: []plancheck.PlanCheck{plancheck.ExpectResourceAction("roll_app_log_drain.plain", plancheck.ResourceActionUpdate)}},
+			},
+			{
+				Config:             provider + drainWO("https://logs.example.com/in?token=tok_new"),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+				ConfigPlanChecks:   resource.ConfigPlanChecks{PostApplyPreRefresh: []plancheck.PlanCheck{plancheck.ExpectResourceAction("roll_app_log_drain.plain", plancheck.ResourceActionReplace)}},
 			},
 		},
 		CheckDestroy: func(*terraform.State) error {

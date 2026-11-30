@@ -1575,6 +1575,8 @@ struct Gate {
     secrets: std::sync::OnceLock<Arc<Secrets>>,
     /// Workload logins' grants: roll-access's token list leaves them out.
     workloads: Mutex<std::collections::BTreeSet<String>>,
+    /// roll-access's reads fail (its database didn't answer): a lookup is an error, never "gone".
+    down: std::sync::atomic::AtomicBool,
     /// Every grant's person, revoked ones too (roll-access keeps revoked rows).
     owners: Mutex<BTreeMap<String, Option<String>>>,
     /// Machine chains (roll-access's bootstrap tokens, none exchanged here): when each ends, and
@@ -1692,6 +1694,20 @@ impl roll_auth::Grants for Granted {
     fn session(&self, user: &str) -> Option<roll_auth::Grant> {
         roll_secrets::People::person(&*self.people, user).ok().flatten()?;
         Some(session_of(&self.ws, user))
+    }
+
+    fn try_grant(&self, id: &str) -> Result<Option<roll_auth::Grant>, String> {
+        if self.gate.down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("access database: it didn't answer".into());
+        }
+        Ok(self.grant(id))
+    }
+
+    fn try_session(&self, user: &str) -> Result<Option<roll_auth::Grant>, String> {
+        if self.gate.down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("access database: it didn't answer".into());
+        }
+        Ok(self.session(user))
     }
 }
 
@@ -2036,7 +2052,7 @@ async fn every_write_is_a_version_and_an_environment_rolls_back_to_any_change() 
         ("/environments/staging/changes", json!({ "ops": [{ "op": "set", "key": "TOKEN", "type": "personal", "tags": ["api"] }] })),
     ] {
         let method = if url.ends_with("/changes") { Method::POST } else { Method::PUT };
-        let (s, v) = api.call(method, url, Some(body)).await;
+        let (s, v) = api.signed_in("root", true, method, &format!("/v1/secrets/projects/{}{url}", api.project), Some(body)).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{url}: {v}");
         assert!(v.to_string().contains("a new secret needs a value"), "{v}");
     }
@@ -2144,12 +2160,35 @@ async fn references_imports_and_personal_values_resolve_and_cycles_are_reported(
     let s = api.ok(Method::GET, "/environments/development/secrets/SHARED", None).await;
     assert_eq!(s["source"], json!({ "kind": "import", "environment": "staging", "path": "/" }));
 
-    // A personal value replaces the shared one for its owner only.
-    api.ok(Method::PUT, "/environments/staging/secrets/SHARED", Some(json!({ "value": "mine", "type": "personal" }))).await;
-    assert_eq!(api.values("staging", "/").await["values"]["SHARED"], "mine");
+    // A personal value replaces the shared one for its owner only: a person. Every admin's session
+    // is the operator account, as the deployment's token is, and none of them reads another's.
+    let admin = async |who: &str, method: Method, rest: &str, body: Option<Value>| api.signed_in(who, true, method, &format!("/v1/secrets/projects/{}{rest}", api.project), body).await;
+    let shared_for = async |who: &str| admin(who, Method::GET, "/environments/staging/values", None).await.1["values"]["SHARED"].clone();
+    let mine = Some(json!({ "value": "mine", "type": "personal" }));
+    assert_eq!(admin("root", Method::PUT, "/environments/staging/secrets/SHARED", mine.clone()).await.0, StatusCode::OK);
+    assert_eq!(shared_for("root").await, "mine");
+    assert_eq!(shared_for("eve").await, "from-staging", "another admin's session");
+    assert_eq!(api.values("staging", "/").await["values"]["SHARED"], "from-staging", "the operator's token");
     let token = api.token(json!({ "name": "ci", "actions": ["read", "reveal"] }));
     let (_, v) = api.req(Method::GET, "/environments/staging/values", None, Some(token.as_str())).await;
     assert_eq!(v["values"]["SHARED"], "from-staging");
+    let (s, file) = api.call(Method::GET, "/environments/staging/values?format=dotenv", None).await;
+    assert!(s == StatusCode::OK && file.to_string().contains("from-staging") && !file.to_string().contains("mine"), "nor its .env download: {file}");
+    let history = admin("eve", Method::GET, "/environments/staging/secrets/SHARED/versions?type=personal", None).await;
+    assert_eq!(history.0, StatusCode::NOT_FOUND, "nor its history: {}", history.1);
+    // The operator's token is nobody: it owns no personal value.
+    let (s, e) = api.call(Method::PUT, "/environments/staging/secrets/SHARED", mine).await;
+    assert!(s == StatusCode::BAD_REQUEST && e.to_string().contains("belongs to a signed-in person"), "{s} {e}");
+    // One the operator account was given before personal values were people's is nobody's: no one
+    // reads it, health lists it, and the operator's token deletes it.
+    assert_eq!(admin("eve", Method::PUT, "/environments/staging/secrets/SHARED", Some(json!({ "value": "an-old-one", "type": "personal" }))).await.0, StatusCode::OK);
+    api.db.write(|c| c.execute("UPDATE secrets SET owner = 'operator' WHERE owner = 'usr_eve'", ()).and_then(|_| c.execute("UPDATE versions SET owner = 'operator' WHERE owner = 'usr_eve'", ()))).unwrap();
+    assert_eq!(shared_for("eve").await, "from-staging");
+    assert_eq!(api.values("staging", "/").await["values"]["SHARED"], "from-staging");
+    let unowned = || async { api.ok(Method::GET, "/health", None).await.as_array().unwrap().iter().filter(|f| f["issue"] == "operator_made" && f["key"] == "SHARED").count() };
+    assert_eq!(unowned().await, 1);
+    api.ok(Method::DELETE, "/environments/staging/secrets/SHARED?type=personal", None).await;
+    assert_eq!((unowned().await, shared_for("root").await), (0, json!("mine")), "root's own stays");
 }
 
 #[tokio::test]
@@ -3754,12 +3793,14 @@ async fn a_scan_finds_values_only_its_caller_may_reveal() {
     assert_eq!((s, v), (StatusCode::OK, json!([])));
     // Nor someone else's personal value, even to a caller who may reveal the folder: only its owner
     // ever sees it.
-    api.ok(Method::PUT, "/environments/production/secrets/DB_PASSWORD", Some(json!({ "value": "mine-only-7f3k2", "type": "personal" }))).await;
+    let as_root = async |method: Method, rest: &str, body: Value| api.signed_in("root", true, method, &format!("/v1/secrets/projects/{}{rest}", api.project), Some(body)).await;
+    assert_eq!(as_root(Method::PUT, "/environments/production/secrets/DB_PASSWORD", json!({ "value": "mine-only-7f3k2", "type": "personal" })).await.0, StatusCode::OK);
     let mine = json!({ "candidates": ["mine-only-7f3k2"] });
     let reveal = api.token(json!({ "name": "ci", "actions": ["read", "reveal"] }));
     let (_, v) = api.req(Method::POST, "/leaks", Some(mine.clone()), Some(reveal.as_str())).await;
     assert_eq!(v, json!([]));
-    assert_eq!(api.ok(Method::POST, "/leaks", Some(mine)).await[0]["key"], "DB_PASSWORD", "its owner finds it");
+    assert_eq!(api.ok(Method::POST, "/leaks", Some(mine.clone())).await, json!([]), "nor the operator's token, which every admin's session shares");
+    assert_eq!(as_root(Method::POST, "/leaks", mine).await.1[0]["key"], "DB_PASSWORD", "its owner finds it");
     // A credential guard's scan (roll MCP, `X-Roll-Guard: 1`) is audited apart from a person's.
     let req = Request::builder().method(Method::POST).uri(format!("/v1/secrets/projects/{}/leaks", api.project)).header("content-type", "application/json").header("authorization", format!("Bearer {reveal}")).header("x-roll-guard", "1").body(Body::from(json!({ "candidates": ["sk_live_51Hx9Q2abc"] }).to_string())).unwrap();
     assert_eq!(api.router.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
@@ -7839,6 +7880,24 @@ async fn a_secret_request_lands_an_outside_value_once_as_a_change() {
     assert_eq!(api.secrets.cancel_leaked_value_request(leaked_token, "found in a test"), Some(format!("secret request {}", leaked["id"].as_str().unwrap())));
     assert_eq!(api.call(Method::GET, &format!("/v1/secrets/value-requests/{leaked_token}"), None).await.0, StatusCode::GONE);
     assert_eq!(api.secrets.cancel_leaked_value_request(leaked_token, "again"), None, "once");
+    // roll-access not answering for a moment isn't its asker gone: the page is an error a retry
+    // gets past, and the request stays open. Only an asker who's really gone closes it.
+    let asker = api.token(json!({ "name": "asker", "actions": ["read", "write"] }));
+    let (s, flaky) = api.req(Method::POST, "/environments/staging/value-requests", Some(json!({ "keys": ["FLAKY"] })), Some(&asker)).await;
+    assert_eq!(s, StatusCode::CREATED, "{flaky}");
+    let page = format!("/v1/secrets/value-requests/{}", flaky["token"].as_str().unwrap());
+    api.gate.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (s, e) = api.call(Method::GET, &page, None).await;
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{e}");
+    api.gate.down.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(api.call(Method::GET, &page, None).await.0, StatusCode::OK, "still open once roll-access answers");
+    api.gate.tokens.lock().unwrap().retain(|secret, _| *secret != asker);
+    assert_eq!(api.call(Method::GET, &page, None).await.0, StatusCode::GONE, "its asker's token revoked");
+    // A workload identity's login can't ask: nothing answers as it once its token ends.
+    let mut login = roll_secrets::Caller::operator();
+    login.principal = "identity:idn_1".into();
+    let refused = api.secrets.create_value_request(&api.project, "staging", "/", serde_json::from_value(json!({ "keys": ["FROM_CI"] })).unwrap(), &login);
+    assert!(matches!(refused, Err(roll_secrets::Error::Forbidden(_))), "{refused:?}");
 
     // An answer is stored as sent, never as a reference, and never replayed.
     api.set("production", "DB_PASSWORD", "fake-production-password").await;
