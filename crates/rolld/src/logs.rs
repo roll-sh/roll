@@ -542,6 +542,73 @@ impl PreviewMetrics {
     }
 }
 
+// ---- the MCP gateway's metrics ----
+
+/// Publishes what this node's MCP gateway sent each upstream in the last minute (JSON logs only):
+/// `McpUpstreamCalls`, `McpUpstreamToolErrors`, `McpUpstreamUnreachable` and `McpUpstreamLimited`
+/// by `upstream`, which is the upstream's id (`mcpu_…`) and nothing else: never a tool's name, a
+/// call's arguments, or any part of its URL. An upstream nothing called writes no line.
+pub struct GatewayMetrics {
+    gateway: std::sync::Weak<roll_mcp::gateway::Gateway>,
+    last: std::sync::Mutex<std::collections::HashMap<String, roll_mcp::gateway::Counts>>,
+}
+
+impl GatewayMetrics {
+    pub fn start(gateway: &Arc<roll_mcp::gateway::Gateway>) {
+        if !json_on() {
+            return;
+        }
+        let m = GatewayMetrics { gateway: Arc::downgrade(gateway), last: Default::default() };
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(ClusterMetrics::EVERY);
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                let Some(lines) = m.changed() else { return };
+                for (upstream, d) in lines {
+                    write_line(line("INFO", "metrics", "mcp gateway", Self::fields(&upstream, d)));
+                }
+            }
+        });
+    }
+
+    fn fields(upstream: &str, d: roll_mcp::gateway::Counts) -> Map<String, Value> {
+        let mut f = Map::new();
+        f.insert("service".into(), SERVICE.into());
+        f.insert("product".into(), "mcp".into());
+        f.insert("upstream".into(), upstream.into());
+        f.insert("McpUpstreamCalls".into(), d.calls.into());
+        f.insert("McpUpstreamToolErrors".into(), d.tool_errors.into());
+        f.insert("McpUpstreamUnreachable".into(), d.unreachable.into());
+        f.insert("McpUpstreamLimited".into(), d.limited.into());
+        f.insert("_aws".into(), emf(&[("McpUpstreamCalls", "Count"), ("McpUpstreamToolErrors", "Count"), ("McpUpstreamUnreachable", "Count"), ("McpUpstreamLimited", "Count")], &[&["upstream"], &["product"]]));
+        f
+    }
+
+    /// Each upstream's counts since the last look, for the ones that were called. `None` once
+    /// the gateway is gone.
+    fn changed(&self) -> Option<Vec<(String, roll_mcp::gateway::Counts)>> {
+        let now: std::collections::HashMap<String, roll_mcp::gateway::Counts> = self.gateway.upgrade()?.counts().into_iter().collect();
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::new();
+        for (id, n) in &now {
+            // A removed upstream's counts start again if its id ever does (it never does).
+            let was = last.get(id).copied().unwrap_or_default();
+            let d = roll_mcp::gateway::Counts {
+                calls: n.calls.saturating_sub(was.calls),
+                tool_errors: n.tool_errors.saturating_sub(was.tool_errors),
+                unreachable: n.unreachable.saturating_sub(was.unreachable),
+                limited: n.limited.saturating_sub(was.limited),
+            };
+            if d != roll_mcp::gateway::Counts::default() {
+                out.push((id.clone(), d));
+            }
+        }
+        *last = now;
+        Some(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -604,5 +671,9 @@ mod tests {
         let l = line("INFO", "metrics", "secrets", SecretsMetrics::fields("i-1", now, last));
         check_emf(&l);
         assert_eq!((l["SecretsReads"].as_u64(), l["SecretsSyncFailures"].as_u64(), l["SecretsLeasesLive"].as_u64()), (Some(15), Some(0), Some(3)));
+        // The MCP gateway's line names an upstream by its id alone.
+        let l = line("INFO", "metrics", "mcp gateway", GatewayMetrics::fields("mcpu_1", roll_mcp::gateway::Counts { calls: 7, tool_errors: 1, unreachable: 2, limited: 3 }));
+        check_emf(&l);
+        assert_eq!((l["upstream"].as_str(), l["McpUpstreamCalls"].as_u64(), l["McpUpstreamLimited"].as_u64()), (Some("mcpu_1"), Some(7), Some(3)));
     }
 }

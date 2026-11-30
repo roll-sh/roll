@@ -475,7 +475,7 @@ impl Secrets {
             })
         })?;
         let all_creds: BTreeSet<String> = others.iter().filter_map(|(k, t)| self.syncs.get(k).ok().map(|tg| tg.credentials(t))).flatten().chain(creds.iter().cloned()).collect();
-        let have: BTreeSet<String> = self.view(project, &n.environment, &path, caller, false, Action::Read)?.into_iter().filter(|e| e.row.owner.is_empty()).map(|e| e.row.key).collect();
+        let have: BTreeSet<String> = self.view(project, &n.environment, &path, caller, true, Action::Read)?.into_iter().filter(|e| e.row.owner.is_empty()).map(|e| e.row.key).collect();
         let prefix = n.prefix.clone().unwrap_or_default();
         let names: Vec<String> = have.iter().filter(|k| !all_creds.contains(*k) && n.keys.as_ref().is_none_or(|ks| ks.contains(k))).map(|k| format!("{prefix}{k}")).collect();
         if let Some(why) = names.iter().find_map(|n| target.refuses(n)) {
@@ -557,7 +557,7 @@ impl Secrets {
         let creds = target.credentials(&n.target);
         let wanted: Vec<String> = match &keys {
             Some(ks) => ks.clone(),
-            None => self.view(project, &n.environment, &path, caller, false, Action::Read)?.into_iter().filter(|e| e.row.owner.is_empty()).map(|e| e.row.key).collect(),
+            None => self.view(project, &n.environment, &path, caller, true, Action::Read)?.into_iter().filter(|e| e.row.owner.is_empty()).map(|e| e.row.key).collect(),
         };
         if let Some(why) = wanted.iter().filter(|k| !creds.contains(*k)).find_map(|k| target.refuses(&format!("{prefix}{k}"))) {
             return Err(Error::BadRequest(why));
@@ -669,7 +669,7 @@ impl Secrets {
         let credentials = match creds.is_empty() {
             true => BTreeMap::new(),
             false => {
-                let all: Vec<_> = self.view(project, env, path, &caller, false, Action::Reveal)?.into_iter().filter(|e| e.row.owner.is_empty()).collect();
+                let all: Vec<_> = self.view(project, env, path, &caller, true, Action::Reveal)?.into_iter().filter(|e| e.row.owner.is_empty()).collect();
                 let mut resolver = Resolver::new(self, project, env, &dek, &caller, true, &caller.principal)?;
                 resolver.no_dynamic = true;
                 let credentials = sync_credentials(&mut resolver, &all, &creds, r)?;
@@ -932,7 +932,7 @@ impl Secrets {
             })
         })?;
         let all_creds: BTreeSet<String> = others.iter().filter_map(|(k, t)| self.syncs.get(k).ok().map(|tg| tg.credentials(t))).flatten().chain(creds.iter().cloned()).collect();
-        let all: Vec<_> = self.view(project, env, path, caller, false, Action::Reveal)?.into_iter().filter(|e| e.row.owner.is_empty()).collect();
+        let all: Vec<_> = self.view(project, env, path, caller, true, Action::Reveal)?.into_iter().filter(|e| e.row.owner.is_empty()).collect();
         let entries: Vec<_> = all.iter().filter(|e| !all_creds.contains(&e.row.key) && r.info.keys.as_ref().is_none_or(|k| k.contains(&e.row.key))).collect();
         let name = |k: &str| format!("{}{k}", r.info.prefix);
         let mut stamps: BTreeMap<String, String> = entries.iter().map(|e| (name(&e.row.key), stamp(e))).collect();
@@ -1071,7 +1071,7 @@ impl Secrets {
         if env.kind == envs::Kind::Ephemeral && !env.trusted {
             return Err(Error::BadRequest(format!("{slug} is an untrusted environment: a {kind} sync would send a private key out of roll from code nobody vetted")));
         }
-        let entries = self.view(project, slug, path, caller, false, Action::Reveal)?;
+        let entries = self.view(project, slug, path, caller, true, Action::Reveal)?;
         let e = entries.iter().find(|e| e.row.key == *key && e.row.owner.is_empty()).ok_or_else(|| Error::BadRequest(format!("{key} isn't in {slug}:{path}")))?;
         managed_pki(e, kind)
     }

@@ -793,6 +793,7 @@ pub async fn put_mapping(ctx: &Ctx<'_>) -> EsResult<Reply> {
     }
     let exprs = index_expressions(ctx);
     let opts = ctx.indices_options(IndicesOptions { allow_no_indices: false, ..IndicesOptions::STRICT_EXPAND })?;
+    crate::xpack::security::check_index_change(ctx, &exprs, &opts)?;
     let write_only = ctx.bool_param("write_index_only", false)?;
     let now = ctx.now_ms;
     let warnings = ctx
@@ -958,6 +959,7 @@ pub async fn put_settings(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let reopen = ctx.bool_param("reopen", false)?;
     let exprs = index_expressions(ctx);
     let opts = ctx.indices_options(IndicesOptions::STRICT_EXPAND)?;
+    crate::xpack::security::check_index_change(ctx, &exprs, &opts)?;
     let now = ctx.now_ms;
     ctx.cluster
         .update(move |st| {

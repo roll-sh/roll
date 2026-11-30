@@ -455,7 +455,7 @@ func render(p params, a *answer, mode int32) ([]file, error) {
 	case "dotenv":
 		var b bytes.Buffer
 		for _, t := range targets {
-			b.WriteString(t.key + "=" + dotenvQuote(picked[t.key]) + "\n")
+			b.WriteString(t.key + "=" + dotenvValue(picked[t.key]) + "\n")
 		}
 		return []file{{Path: p.file, Mode: mode, Contents: b.Bytes()}}, nil
 	case "json":
@@ -477,22 +477,43 @@ func render(p params, a *answer, mode int32) ([]file, error) {
 	return files, nil
 }
 
-// dotenvQuote is a value as roll's own dotenv export writes it (roll-secrets' dotenv.rs `dq`):
-// as is when it's plain, else in double quotes with backslashes, quotes, dollars and line breaks
-// escaped.
-func dotenvQuote(v string) string {
+// dotenvValue is a value as a dotenv line's right-hand side: roll's one quoting for `.env` files,
+// roll_secrets_ref::dotenv_value (crates/roll-secrets-ref) ported rule for rule, and checked against
+// its table of cases (crates/roll-secrets/src/dotenv-cases.json). A pod that sources the mounted
+// file (`set -a; . /mnt/secrets/.env`) gets the value back and runs nothing in it:
+//   - as is when it's plain;
+//   - in single quotes, which every reader takes literally, line breaks included, when it holds no
+//     `'`, `\r` or `\\` and doesn't end with `\`;
+//   - else in double quotes with `\`, `"`, `$` and the backtick escaped, as a POSIX shell reads
+//     them, line breaks as they are, and `\r` written `\r`.
+func dotenvValue(v string) string {
 	plain := v != ""
-	for _, c := range v {
-		if !(c < 128 && (c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.ContainsRune("-_./:@+,=%", c))) {
-			plain = false
-			break
-		}
+	for i := 0; plain && i < len(v); i++ {
+		c := v[i]
+		plain = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.IndexByte("-_./:@+,=%", c) >= 0
 	}
 	if plain {
 		return v
 	}
-	r := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "$", `\$`, "\n", `\n`, "\r", `\r`)
-	return `"` + r.Replace(v) + `"`
+	if !strings.ContainsAny(v, "'\r") && !strings.Contains(v, `\\`) && !strings.HasSuffix(v, `\`) {
+		return "'" + v + "'"
+	}
+	var b strings.Builder
+	b.Grow(len(v) + 8)
+	b.WriteByte('"')
+	for i := 0; i < len(v); i++ {
+		switch c := v[i]; c {
+		case '\\', '"', '$', '`':
+			b.WriteByte('\\')
+			b.WriteByte(c)
+		case '\r':
+			b.WriteString(`\r`)
+		default:
+			b.WriteByte(c)
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
 }
 
 func contains(list []string, s string) bool {

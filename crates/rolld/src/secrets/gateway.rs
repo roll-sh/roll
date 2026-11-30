@@ -206,7 +206,7 @@ impl Link {
         let (grants, grant, s, id, caller) = (self.grants.clone(), self.grant.clone(), self.secrets.clone(), self.gateway.clone(), self.caller.clone());
         let checked = tokio::task::spawn_blocking(move || {
             let current = match grant {
-                Some(g) => match grants.grant(&g) {
+                Some(g) => match grants.try_grant(&g)? {
                     Some(now) => Some(now),
                     None => return Ok(Some("its token was revoked or has ended".to_string())),
                 },

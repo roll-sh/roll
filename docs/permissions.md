@@ -365,7 +365,7 @@ type Rule = {
 
 type Selector =
   | { project: string }             // a workspace project: every resource in it, as it is now
-  | { id: string; index?: string }; // one resource, by its product's id; search and secrets: only some indices or encryption keys
+  | { id: string; index?: string }; // one resource, by its product's id; search, secrets and mcp: only some indices, encryption keys or tools
 // A selector has exactly these fields: any other is refused, never dropped.
 
 type Product = "workspace" | "postgres" | "redis" | "storage" | "streams" | "nosql" | "queues"
@@ -394,7 +394,12 @@ A call of an upstream MCP server's tool through roll's gateway
 (`POST /v1/mcp/upstreams/{id}/tools/{tool}/call`) is classified from the tool's pin, never from
 what the request or the upstream says: `read` when its annotations said `readOnlyHint: true` at
 its last review, `delete` when they said `destructiveHint: true`, else `write`
-([mcp.md](mcp.md#what-a-call-is)). A tool that isn't pinned can't be called.
+([mcp.md](mcp.md#what-a-call-is)). The operator can hold a pinned tool at a stricter action than
+that (`read`, then `write`, then `delete`), never a looser one, for an upstream that left a hint
+off ([mcp.md](mcp.md#curating)): the call is then the stricter of the two, everywhere an action
+is read. A tool that isn't pinned can't be called, and neither can one the operator hid. Curating
+a pinned tool's listed name, description or hidden never changes its action, and a rule names the
+tool by the upstream's own name, whatever it's listed as.
 
 A route whose effect depends on its body is classified from the body. Comments are stripped
 first, so they can't hide what runs, and anything that makes or changes credentials or privileges
@@ -413,7 +418,31 @@ first, so they can't hide what runs, and anything that makes or changes credenti
   `capable(Admin)`), runs as the superuser. On a read replica, write SQL from such a grant is
   refused: send it `read_only`. Dropping objects (tables, indexes, columns, schemas, functions)
   needs `delete` on the endpoint: without it the writer is a member of `roll_no_drop`, and an event
-  trigger the superuser owns refuses its drops. Deleting rows is a write.
+  trigger the superuser owns refuses its drops. Deleting rows is a write. The trigger asks who the
+  session's role is, so the superuser itself always drops (`pg_has_role` alone says a superuser
+  is a member of every role); a database that holds the trigger's older function gets today's with
+  the next write-only query.
+
+  **SQL as the superuser runs in a database it doesn't own.** The database's owner is a role
+  handed to code: a branch's app role, or `roll_owner`, which every write-only grant's SQL is a
+  member of. An owner can set the database's `search_path` (`ALTER DATABASE main SET search_path
+  = …`) to a schema of its own and put a function, operator or view there named as one the
+  superuser's SQL uses, and an unqualified name then runs the owner's code with the superuser's
+  rights. So:
+  - Everything roll itself runs as the superuser resolves only the catalog's names
+    (`search_path = pg_catalog, pg_temp`, sent at connect, which outranks the database's and the
+    role's settings): the admin side of read-only and write-only queries, app roles, decoy roles,
+    the settings reset after a restore, and the throwaway server that empties a structure-only
+    branch. That server also turns the owner's triggers off while it truncates (and gives each
+    its setting back in the same transaction), so none keeps a row or runs as the superuser.
+    `crates/pg-control/tests/e2e.rs` (`rolls_own_superuser_sql_runs_nothing_of_the_owners`)
+    plants both and checks nothing ran.
+  - The operator's own SQL and an `admin` grant's is theirs, so it keeps the database's
+    `search_path` (`SELECT * FROM users` has to work). Where the app's role or a write-only grant
+    could have planted something, qualify what you call (`pg_catalog.format(…)`, `public.users`)
+    or start with `SET search_path = pg_catalog, pg_temp`, or send the SQL with a grant that may
+    only write: its role isn't worth taking over. A trigger or a view's function on a table the
+    superuser's SQL touches runs as the superuser too, whatever the path.
 - Redis commands: commands that only read are `read`; `FLUSHDB`, `FLUSHALL`, `SWAPDB` and scripts
   (`EVAL`, `FCALL`, `FUNCTION`, `SCRIPT`) are `delete`; the server's own, Redis's `@dangerous`
   category (`ACL`, `CONFIG`, `MONITOR` and `SYNC`, which stream everyone's commands and data,
@@ -666,8 +695,36 @@ not on the project. Roll secrets checks the key again itself (`Caller::need_key`
 request that names none (secrets' health and leaks filter only by environment and folder, so a
 key-limited token gets a 403 there), and roll secrets asks the grant about each key
 (`Grants::reaches_key`); with none reachable it's a 403. Creating a key stays the project's
-(`roll_auth::scope::sub_resources` lists the products that have such names; secrets' rows name
-`{name}` with `.index("name")`).
+(`roll_auth::scope::sub_resources` lists the products that have such names: search, secrets and
+mcp; secrets' rows name `{name}` with `.index("name")`).
+
+### An MCP upstream's tools
+
+A rule can grant some tools of an upstream MCP server roll fronts (docs/mcp.md, "Gateway"):
+`{id: "mcpu_1", index: "search,get_*"}`, names (letters, digits, `_`, `-`, `.`) and `prefix*`
+patterns, or `*` for every tool it has and gains. A name is the tool's own at the upstream
+(`search`), never the name an agent lists it under (`tracker__search`). As with encryption keys,
+names are literal: a call names one tool, so `_all`, a list or a `*` in a tool's place reaches
+none, and there are no exclusions. A rule without `index` is the whole upstream, as before. A
+rule may name a tool that isn't pinned (yet): pins change with each review, and a name reaches
+nothing until the operator pins it. The builder writes it `mcpu_1/search,get_*` and lists an
+upstream's pinned tools to tick.
+
+- It covers the call of one tool (`POST /v1/mcp/upstreams/{id}/tools/{tool}/call`; the row names
+  `{tool}` with `.index("tool")`) at the action that tool was pinned with, or the stricter one
+  the operator holds it at: `read` on `search` runs it only if it was pinned as a read and isn't
+  held at more. The gate decides it; the gateway checks nothing.
+- `/v1/mcp` lists a token only the tools a rule of its reaches (search mode too), and
+  `GET /v1/mcp/upstreams` keeps an upstream such a rule reads (the row filters by index,
+  `filters_index`) and answers only those tools in its `tools`. Both ask the grant about each
+  tool (`roll_mcp::gateway::reaches_tool`: `Grant::allows` with the tool as the resource's
+  `index`).
+- The upstream's own routes stay the upstream's: reading one (its pinned definitions, for whoever
+  reviews it), reviewing, removing and its connections need a rule for the whole upstream.
+- An `ask` rule on some tools asks about the tool called. The approval names it
+  (`mcpu_1/search`), and remembering it allows that tool only. A refusal's `widen` link and an
+  OAuth connection's step-up propose that one tool too, and tightening a token to what it used
+  writes the tools it called.
 
 ### Secrets' keys
 
@@ -1440,6 +1497,10 @@ agent loop; it isn't billing.
   `Retry-After`, before anything is looked up or written: no audit row, no `last_used_at`, so a
   flood stays cheap. Over MCP the `/v1/mcp` request itself answers that `429` (the MCP SDKs raise it
   with its body, so the agent sees when to retry).
+- An MCP upstream has limits of its own, set by the operator and counted the same way, by the
+  same limiter ([mcp.md](mcp.md#limits-and-health)): past one, the call's route answers `429`
+  `upstream_rate_limited` with that limit in `RateLimit-*` (the grant's allowance isn't written
+  over it), and over MCP it's a tool error, since the connection itself isn't over anything.
 
 ## Storage
 
@@ -1518,10 +1579,12 @@ The MCP gateway's routes are product `mcp` (its resources are upstream MCP serve
 | --- | --- | --- |
 | `GET /v1/mcp/upstreams` | mcp read; a signed-in person | the upstreams the caller's rules reach (never a credential); a person who isn't an admin sees the ones that take their own sign-in |
 | `POST /v1/mcp/upstreams` | mcp admin | register one; its credential is the operator's alone to set, and so is one that takes people's own sign-in |
-| `GET /v1/mcp/upstreams/{id}` | mcp read | one, with its pinned tools and which are held |
+| `GET /v1/mcp/upstreams/{id}` | mcp read | one, with its pinned tools and which are held; with mcp admin on it, `stats` too (how its calls went lately) |
 | `POST /v1/mcp/upstreams/{id}/review` | mcp admin | pin what it lists now |
+| `PATCH /v1/mcp/upstreams/{id}` | mcp admin | its limits: how many calls of its tools roll lets through a minute, in all and for each caller ([mcp.md](mcp.md#limits-and-health)) |
 | `DELETE /v1/mcp/upstreams/{id}` | mcp admin | remove it |
-| `POST /v1/mcp/upstreams/{id}/tools/{tool}/call` | mcp read, write or delete; a signed-in person on an upstream that takes their sign-in | one call of a pinned tool, as the action it was pinned with |
+| `POST /v1/mcp/upstreams/{id}/tools/{tool}/call` | mcp read, write or delete; a signed-in person on an upstream that takes their sign-in | one call of a pinned tool, as the action it was pinned with, or the stricter one the operator holds it at |
+| `PUT /v1/mcp/upstreams/{id}/tools/{tool}/curation` | mcp admin | how one pinned tool is offered: another name, the operator's own description, hidden, or a stricter action than its annotations gave it, never a looser one ([mcp.md](mcp.md#curating)); the pin doesn't move |
 | `GET /v1/mcp/upstreams/{id}/connections` | mcp admin | who signed in to an upstream with their own account (never a token) |
 | `DELETE /v1/mcp/upstreams/{id}/connections/{user}` | mcp admin | drop one person's connection |
 | `POST /v1/mcp/upstreams/{id}/connect`, its `/callback`, `DELETE /v1/mcp/upstreams/{id}/connection` | a person, in their session | sign in to an upstream with their own account, and end it: never a token (no row; the gate refuses one) |

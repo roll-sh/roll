@@ -76,6 +76,23 @@ impl Minute {
     }
 }
 
+/// A finished minute as the gauges a search drain's metrics data stream gets
+/// (docs/apps/README.md, "Log drains"): the scraper endpoint's names where they say the same
+/// thing, each with its unit in its name. Latency is left out of a minute without requests, and
+/// the cold start time out of one without cold starts: a 0 there would read as a measurement.
+pub fn gauges(r: &MinuteRow) -> Vec<(&'static str, f64)> {
+    let mut g = vec![("roll_apps_requests_per_minute", r.requests as f64), ("roll_apps_errors_per_minute", r.errors as f64)];
+    if r.requests > 0 {
+        g.extend([("roll_apps_latency_p50_ms", r.p50_ms), ("roll_apps_latency_p95_ms", r.p95_ms), ("roll_apps_latency_p99_ms", r.p99_ms)]);
+    }
+    g.extend([("roll_apps_cpu_cores", r.cpu), ("roll_apps_memory_bytes", r.memory_bytes as f64), ("roll_apps_instances", r.instances as f64), ("roll_apps_cold_starts_per_minute", r.cold_starts as f64)]);
+    if r.cold_starts > 0 {
+        g.push(("roll_apps_cold_start_ms", r.cold_start_ms));
+    }
+    g.extend([("roll_apps_egress_bytes_per_minute", r.egress_bytes as f64), ("roll_apps_over_capacity_per_minute", r.over_capacity as f64)]);
+    g
+}
+
 /// The current minute, and the minutes that ended and wait to be written.
 #[derive(Default)]
 pub struct Meter {

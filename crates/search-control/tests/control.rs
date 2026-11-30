@@ -4420,6 +4420,13 @@ async fn a_branch_acts_as_none_of_its_parents() {
         // The watch came inactive: the webhook gets one call per execution of the parent's.
         let (_, v) = e.es(&bu, &bp, Method::GET, "/_watcher/watch/ping", None).await;
         assert_eq!(v["status"]["state"]["active"], false, "{v}");
+        // The parent's watch runs every second: wait for its first call before stopping it, or a
+        // fast run deactivates it before it ever ran and there is nothing to count.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while hooks.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(std::time::Instant::now() < deadline, "the parent's watch never ran");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         let (s, v) = e.es(&u, &p, Method::PUT, "/_watcher/watch/ping/_deactivate", None).await;
         assert_eq!(s, 200, "{v}");
         // Once the last execution recorded itself: as many calls as the parent's executions (the
@@ -6842,9 +6849,10 @@ async fn health_alerts_fire_and_recover_once_each() {
     let secret = "a-receivers-secret-0123";
     let webhook = json!({"type": "webhook", "url": format!("http://127.0.0.1:{port}/hooks/roll"), "secret": secret});
     let rule = json!({"name": "traffic stopped", "metric": "request_rate", "op": "<", "threshold": 0.05, "window": "2m", "targets": [webhook, {"type": "slack", "install": "chi_mine", "channel": "C1"}]});
-    // Someone else's install, a copied URL as a chat target, a bad window: refused.
+    // Someone else's install, a copied URL as a chat target, a bad window, a reference as a
+    // webhook's secret: refused.
     let theirs = json!({"metric": "request_rate", "op": "<", "threshold": 1, "window": "2m", "targets": [{"type": "slack", "install": "chi_theirs", "channel": "C1"}]});
-    for bad in [theirs, json!({"metric": "p99_ms", "op": ">", "threshold": 1, "window": "5s", "targets": [webhook.clone()]}), json!({"metric": "p99_ms", "op": ">", "threshold": 1, "window": "5m", "targets": [{"type": "slack", "url": "https://hooks.slack.com/x"}]})] {
+    for bad in [theirs, json!({"metric": "p99_ms", "op": ">", "threshold": 1, "window": "5s", "targets": [webhook.clone()]}), json!({"metric": "p99_ms", "op": ">", "threshold": 1, "window": "5m", "targets": [{"type": "slack", "url": "https://hooks.slack.com/x"}]}), json!({"metric": "p99_ms", "op": ">", "threshold": 1, "window": "5m", "targets": [{"type": "webhook", "url": format!("http://127.0.0.1:{port}/hooks/roll"), "secret": "roll://production/ALERT_SECRET"}]})] {
         let (s, v) = e.call(Method::POST, &format!("/v1/search/clusters/{id}/alerts"), Some(bad)).await;
         assert_eq!(s, 400, "{v}");
     }

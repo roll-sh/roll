@@ -42,13 +42,19 @@ impl RollData {
 impl DataBranches for RollData {
     async fn postgres_branch(&self, project_id: &str, name: &str) -> anyhow::Result<DataBranch> {
         let pg = self.postgres()?;
-        let project = pg.store.project(project_id)?.ok_or_else(|| anyhow::anyhow!("Postgres project {project_id} not found"))?;
+        pg.store.project(project_id)?.ok_or_else(|| anyhow::anyhow!("Postgres project {project_id} not found"))?;
         let branch = match pg.store.branch_by_name(project_id, name)? {
             Some(b) => b,
             None => pg.create_branch(project_id, name, None, None).await.map_err(|e| anyhow::anyhow!("branching Postgres: {e}"))?,
         };
+        // The branch's own role, never the project's: a preview runs a change's code (a fork's
+        // too), and the project's role is the superuser, which can run programs on the compute
+        // (`COPY … TO PROGRAM`). The branch's role owns the app's database and its objects, so
+        // migrations work, and holds none of the file or program roles (pg-control `roles.rs`).
+        let branch = pg.ensure_app_role(project_id, &branch.id).await.map_err(|e| anyhow::anyhow!("giving Postgres branch {} a role of its own: {e}", branch.id))?;
         let ep = pg.store.endpoint_for_branch(&branch.id)?.ok_or_else(|| anyhow::anyhow!("Postgres branch {} has no endpoint", branch.id))?;
-        Ok(DataBranch { id: branch.id, url: pg.connection_uri(&project, &ep.id) })
+        let url = pg.app_connection_uri(&branch, &ep.id).ok_or_else(|| anyhow::anyhow!("Postgres branch {} has no role of its own", branch.id))?;
+        Ok(DataBranch { id: branch.id, url })
     }
 
     async fn delete_postgres(&self, project_id: &str, branch_id: &str) -> anyhow::Result<()> {

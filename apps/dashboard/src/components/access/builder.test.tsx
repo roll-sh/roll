@@ -14,13 +14,16 @@ vi.mock("@/lib/access-api", async (orig) => ({
   accessApi: { searchIndices: async () => [{ index: "logs-2025" }, { index: ".internal" }], encryptionKeys: async () => [{ name: "webhooks" }] },
 }));
 vi.mock("@/lib/workspace-store", () => ({ useWorkspace: () => ({ projects: [{ id: "prj_shop", name: "shop" }] }) }));
+vi.mock("@/lib/mcp-gateway-api", () => ({
+  gatewayApi: { upstreams: async () => [{ id: "mcpu_1", name: "tracker", tools: [{ name: "search", listed_as: "tracker__search", action: "read" }, { name: "create_issue", listed_as: "tracker__create_issue", action: "write" }] }] },
+}));
 
 /**
  * The permission builder: ticking a product's resources by name narrows that product's rule to
  * them, and the summary says what the token can do with their names.
  */
 
-const catalog: Catalog = { products: ["postgres", "redis", "search", "secrets"], actions: [], presets: [], routes: [], operator_only: [], api_url: "" };
+const catalog: Catalog = { products: ["postgres", "mcp", "redis", "search", "secrets"], actions: [], presets: [], routes: [], operator_only: [], api_url: "" };
 
 function Harness({ onRules, start = [{ product: "postgres", resources: "*", actions: { read: "allow" } }] }: { onRules: (r: Rule[]) => void; start?: Rule[] }) {
   const [rules, setRules] = useState<Rule[]>(start);
@@ -67,5 +70,16 @@ describe("the builder", () => {
     await userEvent.click(await screen.findByRole("button", { name: /Only some encryption keys of shop/ }));
     await userEvent.click(await screen.findByRole("checkbox", { name: "shop key webhooks" }));
     await waitFor(() => expect(seen.at(-1)).toEqual([{ product: "secrets", resources: [{ id: "prj_shop", index: "webhooks" }], actions: { write: "allow" } }]));
+  });
+
+  it("narrows an MCP server to some of its pinned tools", async () => {
+    const seen: Rule[][] = [];
+    render(<Harness onRules={(r) => seen.push(r)} start={[{ product: "mcp", resources: "*", actions: { read: "allow" } }]} />);
+    // The products in the catalogue's order: MCP servers second.
+    await userEvent.click(screen.getAllByRole("button", { name: "all" }).at(1)!);
+    await userEvent.click(await screen.findByRole("button", { name: /Only some tools of tracker/ }));
+    await userEvent.click(await screen.findByRole("checkbox", { name: "tracker tool search" }));
+    await waitFor(() => expect(seen.at(-1)).toEqual([{ product: "mcp", resources: [{ id: "mcpu_1", index: "search" }], actions: { read: "allow" } }]));
+    expect(screen.getByText(/MCP servers · read · tracker tools search/)).toBeTruthy();
   });
 });

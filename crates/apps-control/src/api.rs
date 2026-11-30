@@ -594,15 +594,14 @@ struct ProjectQuery {
     after: Option<String>,
 }
 
-async fn list_services(State(apps): S, Query(q): Query<ProjectQuery>) -> R {
+async fn list_services(State(apps): S, ext: Extensions, Query(q): Query<ProjectQuery>) -> R {
     if q.deleted == Some(true) {
         return ok(apps.deleted_services(q.project).await?);
     }
     if q.limit.is_some() || q.after.is_some() {
-        let (page, next) = apps.services_page(q.project, q.after, q.limit.unwrap_or(100)).await?;
+        // A grant's page is cut from the services it may read, so the id below is one of them.
+        let (page, next) = apps.services_page(q.project, q.after, q.limit.unwrap_or(100), roll_auth::Grant::on(&ext)).await?;
         let mut resp = Json(page).into_response();
-        // Where the next page starts, whatever the gate drops from this one (a token that reaches
-        // only some services sees a short page, or an empty one, with more behind it).
         if let Some(v) = next.and_then(|id| axum::http::HeaderValue::from_str(&id).ok()) {
             resp.headers_mut().insert(NEXT_AFTER, v);
         }

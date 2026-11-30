@@ -17,6 +17,7 @@ pub struct Note {
     pub note: String,
     /// Who left it (their handle).
     pub by: String,
+    /// When, in milliseconds (a reply's too).
     pub at: i64,
     /// The replies to it, oldest first (the latest [`MAX_REPLIES`]).
     pub replies: Vec<Reply>,
@@ -40,6 +41,60 @@ pub struct Note {
     /// The work item it was made on its change's repo (`POST …/notes/{note}/work`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub work: Option<NoteWork>,
+}
+
+impl Note {
+    /// Nobody but its author has said anything under it yet: it waits for an answer.
+    pub fn unanswered(&self) -> bool {
+        self.replies.iter().all(|r| r.by == self.by)
+    }
+}
+
+/// A preview's open notes as a list's row counts them (`GET /v1/previews`, `Preview.notes`):
+/// how many nobody has resolved, and how many of those nobody has answered.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct NoteCount {
+    pub open: u32,
+    pub unanswered: u32,
+}
+
+impl NoteCount {
+    pub fn of(notes: &[Note]) -> NoteCount {
+        NoteCount { open: notes.len() as u32, unanswered: notes.iter().filter(|n| n.unanswered()).count() as u32 }
+    }
+}
+
+/// An open note among a project's (`GET /v1/previews/projects/{project}/notes`): the note, and
+/// the preview and change it's on.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ProjectNote {
+    #[serde(flatten)]
+    pub note: Note,
+    pub unanswered: bool,
+    /// Its preview's id, title (a fork's is outside text, as the note then is), and what it
+    /// previews.
+    pub preview: String,
+    pub title: String,
+    pub change: String,
+    pub repo: String,
+    pub number: Option<i64>,
+    pub github_pr: Option<i64>,
+}
+
+/// The most notes one page of a project's holds.
+pub const PROJECT_NOTES_MAX: usize = 100;
+
+/// Where a page of a project's notes ended (`next`, given back as `after`): the last note's time
+/// and id, as `<at>.<id>`.
+pub fn cursor(at: i64, id: &str) -> String {
+    format!("{at}.{id}")
+}
+
+/// A cursor read back: `None` for anything [`cursor`] didn't write.
+pub fn parse_cursor(s: &str) -> Option<(i64, String)> {
+    let (at, id) = s.split_once('.')?;
+    (crate::store::note_id_ok(id)).then_some(())?;
+    Some((at.parse().ok()?, id.to_string()))
 }
 
 /// A note's work item: its number on the repo, and where the repo's work is shown.
@@ -186,6 +241,77 @@ pub struct GuestNote {
     /// Their own requests through roll before the note (`POST /__roll/requests`'s token).
     #[serde(default)]
     pub through: String,
+    /// Their session replay before the note (`POST /__roll/recording`'s token).
+    #[serde(default)]
+    pub recording: String,
+}
+
+/// The largest draft read from a page (`POST /__roll/draft`): a 4,000-character note is 12 KiB
+/// in UTF-8 at most, and what happened on the page about as much again.
+pub const DRAFT_MAX: usize = 64 << 10;
+/// A note's length at most, as the page's form and roll's count it (UTF-16 units).
+pub const NOTE_CHARS: usize = 4000;
+/// The most drafts waiting for roll's window, per preview: the oldest go.
+pub const DRAFTS_WAITING: usize = 20;
+
+/// A note's draft as a team reviewer's page sent it (`POST /__roll/draft`), kept sealed on roll
+/// until roll's window posts it: what the page's button used to put in that window's address.
+/// All of it is the page's words (a fork's preview's code can send any), so roll's window reads
+/// it as it read the address: text to show and to cut, never anything to follow.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Draft {
+    pub path: String,
+    #[serde(default)]
+    pub selector: String,
+    /// The element's place on the page (`left,top,width,height`).
+    #[serde(default, rename = "box")]
+    pub place: String,
+    #[serde(default)]
+    pub viewport: String,
+    pub note: String,
+    #[serde(default)]
+    pub errors: Vec<String>,
+    #[serde(default)]
+    pub steps: Vec<String>,
+    #[serde(default)]
+    pub requests: Vec<String>,
+    /// The browser's user agent.
+    #[serde(default)]
+    pub ua: String,
+}
+
+impl Draft {
+    /// A draft read from what a page sent, bounded: a note of 1 to [`NOTE_CHARS`] (one past it
+    /// is refused, never cut: it's the reviewer's own words), and the page's own names and
+    /// lines cut to what roll's window shows of them (5 errors and failed requests, 20 steps,
+    /// 200 characters each).
+    pub fn read(bytes: &[u8]) -> Result<Draft, String> {
+        let mut d: Draft = serde_json::from_slice(bytes).map_err(|_| "expected {path, selector?, box?, viewport?, note, errors?, steps?, requests?, ua?}".to_string())?;
+        d.note = d.note.trim().to_string();
+        if d.note.is_empty() || d.note.encode_utf16().count() > NOTE_CHARS {
+            return Err(format!("a note is 1 to {NOTE_CHARS} characters"));
+        }
+        let cut = |s: &mut String, n: usize| {
+            if let Some((at, _)) = s.char_indices().nth(n) {
+                s.truncate(at);
+            }
+        };
+        let last = |l: &mut Vec<String>, most: usize| {
+            let over = l.len().saturating_sub(most);
+            l.drain(..over);
+            l.iter_mut().for_each(|s| cut(s, 200));
+        };
+        cut(&mut d.path, 2000);
+        cut(&mut d.selector, 300);
+        cut(&mut d.place, 64);
+        cut(&mut d.viewport, 32);
+        cut(&mut d.ua, 300);
+        last(&mut d.errors, 5);
+        last(&mut d.requests, 5);
+        last(&mut d.steps, 20);
+        Ok(d)
+    }
 }
 
 /// The most of its reviewer's own requests through roll a note carries, newest first.

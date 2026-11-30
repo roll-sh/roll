@@ -822,8 +822,28 @@ impl FieldLookup for Lookup<'_> {
         };
         let f = self.table.get(&joiner.field)?;
         let join_field = f.subfield(&parent)?;
-        let term = |t: &str| -> QueryRef { Arc::new(search_index::query::TermQuery::new(f.number, t.as_bytes().to_vec())) };
+        // Both sides are the reader's documents only: the side replayed into the bucket is read
+        // whatever the query matched, so a relation never reaches a document hidden from it.
+        let visible = self.visible();
+        let term = |t: &str| -> QueryRef {
+            let of_type: QueryRef = Arc::new(search_index::query::TermQuery::new(f.number, t.as_bytes().to_vec()));
+            match &visible {
+                Some(v) => Arc::new(search_index::query::BooleanQuery::new().add(search_index::query::Occur::Filter, of_type).add(search_index::query::Occur::Filter, v.clone())),
+                None => of_type,
+            }
+        };
         Some(search_aggs::field::JoinRelation { join_field, parent_filter: term(&parent), child_filter: term(&child) })
+    }
+
+    fn filtered(&self) -> bool {
+        self.filter.alias.is_some() || self.filter.security.is_some()
+    }
+
+    fn visible(&self) -> Option<QueryRef> {
+        let q = self.filter.security.as_ref()?;
+        let ctx = QueryCtx::new(self.cluster, self.st, &self.idx, &self.table, &self.searcher, self.now, crate::search::query::Reader::of(self.security.clone())).in_remote(self.remote.clone());
+        // Document level security that doesn't build hides every document.
+        Some(ctx.for_security().and_then(|s| s.owner_filter(q)).unwrap_or_else(|_| crate::search::query::match_none("document level security")))
     }
 
     fn global_query(&self) -> QueryRef {

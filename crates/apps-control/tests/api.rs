@@ -195,6 +195,12 @@ impl apps_control::integrations::Resources for FakeResources {
         }
     }
 
+    /// `orders` can't be made ready (its compute is down, say): a line in the deploy's log.
+    async fn before_deploy(&self, kind: apps_control::model::LinkKind, r#ref: &str) -> anyhow::Result<()> {
+        anyhow::ensure!((kind.as_str(), r#ref) != ("postgres", "orders"), "its owner role couldn't take what was made as the superuser");
+        Ok(())
+    }
+
     async fn link(&self, kind: apps_control::model::LinkKind, r#ref: &str, service: &str, options: &apps_control::integrations::LinkOptions) -> anyhow::Result<Option<apps_control::integrations::Minted>> {
         LINK_OPTIONS.lock().push(serde_json::Value::Object(options.clone()));
         if (kind.as_str(), r#ref) != ("search", "logs") {
@@ -296,6 +302,7 @@ async fn world_full(setup: impl FnOnce(&mut AppsConfig), objects: bool, deps_set
     // Long: a change that forgets to drop a host's cached answer fails here, not by luck.
     cfg.host_ttl = Duration::from_secs(30);
     cfg.drain_linger = Duration::from_millis(50);
+    cfg.drain_key_grace = Duration::from_millis(50);
     cfg.otlp_base = Some("http://127.0.0.1:7070".into());
     cfg.allow_private = true;
     setup(&mut cfg);
@@ -2144,6 +2151,10 @@ async fn a_link_puts_its_variables_in_the_instances() {
     let (st, body) = visit_deployment(&w, &host(&svc["environments"][0]["url"]), r["id"].as_str().unwrap()).await;
     assert_eq!(st, StatusCode::OK, "{body}");
     assert_eq!(body["vars"], json!({"DATABASE_URL": "postgres://app:pw@db.roll.test:5432/main", "ORDERS_DATABASE_URL": "postgres://app:pw@db.roll.test:5432/orders", "ORDERS_PGHOST": "db.roll.test", "ORDERS_PGPASSWORD": "pw", "ORDERS_PGDATABASE": "orders", "LOGS_ELASTICSEARCH_API_KEY": "key0-secret"}));
+    // Each deploy has its linked resources made ready first (a database's owner role takes what
+    // was made as the superuser); one that couldn't be is said in the deploy's log, and it deploys.
+    let (_, dlog) = call(&w.api, "GET", &format!("{base}/deploys/{}/logs", r["id"].as_str().unwrap()), None).await;
+    assert!(dlog.to_string().contains("postgres orders: its owner role couldn't take what was made as the superuser") && !dlog.to_string().contains("postgres main:"), "{dlog}");
     // The service's own URL in place of the link's: the link's parts go with it (they'd name
     // another database); the other link's stay.
     call(&w.api, "PATCH", &format!("{base}/variables"), Some(json!({"set": {"DATABASE_URL": "postgres://u:p@elsewhere:5432/x"}}))).await;
@@ -3363,6 +3374,9 @@ async fn a_password_lets_visitors_in() {
     }
     assert_eq!(send("POST", "/__roll/password", None, Some("password=correct+horse".into()), "198.51.100.7").await.0, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(send("POST", "/__roll/password", None, Some("password=correct+horse".into()), "203.0.113.5").await.0, StatusCode::SEE_OTHER, "another client isn't held");
+    // The same password put again (Terraform and the dashboard send `access` whole): the session stays.
+    assert_eq!(call(&w.api, "PUT", &base, Some(json!({"access": {"password": "correct horse"}}))).await.0, StatusCode::OK);
+    assert_eq!(send("GET", "/docs", Some(session.clone()), None, "203.0.113.5").await.0, StatusCode::OK, "the same password ends no session");
     // A new password: the old session ends.
     call(&w.api, "PUT", &base, Some(json!({"access": {"password": "battery staple"}}))).await;
     assert_eq!(send("GET", "/docs", Some(session), None, "203.0.113.5").await.0, StatusCode::UNAUTHORIZED);
@@ -4696,6 +4710,10 @@ impl apps_control::integrations::Resources for FakeStores {
         self.seen.lock().push(format!("stream {cluster} {stream} {retention_days}d"));
         Ok(())
     }
+    async fn metric_stream(&self, cluster: &str, stream: &str, retention_days: u32) -> anyhow::Result<()> {
+        self.seen.lock().push(format!("metrics {cluster} {stream} {retention_days}d"));
+        Ok(())
+    }
     async fn unlink(&self, _kind: apps_control::model::LinkKind, _ref: &str, kept: &str) -> anyhow::Result<()> {
         self.seen.lock().push(format!("revoked {kept}"));
         Ok(())
@@ -4707,8 +4725,11 @@ impl apps_control::integrations::Resources for FakeStores {
 /// never sent as headers. Into the project's own roll storage bucket, no keys pasted in: one is
 /// minted for the drain (and revoked with it). Into the project's roll search cluster (Elastic's
 /// and OpenSearch's ingestion): its own data stream made with its retention, a key minted for it
-/// that only appends there, lines as ECS documents through `_bulk` (`create` actions). A bucket
-/// or a cluster that isn't on the project is refused.
+/// that only appends there, lines as ECS documents through `_bulk` (`create` actions), and beside
+/// it a metrics data stream the same key appends to: each environment's finished minutes and
+/// each instance's go to the cluster's OTLP intake, routed there, unless the drain says `metrics:
+/// false` (one made without gets its stream and a new key when it's turned on). A bucket or a
+/// cluster that isn't on the project is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_drain_into_the_projects_bucket_has_a_key_of_its_own() {
     let got: Arc<parking_lot::Mutex<Vec<(String, axum::http::HeaderMap, String)>>> = Default::default();
@@ -4764,13 +4785,16 @@ async fn a_drain_into_the_projects_bucket_has_a_key_of_its_own() {
     assert_eq!(call(&w.api, "POST", &base, Some(json!({"search": "logs", "namespace": "Web-1"}))).await.0, StatusCode::BAD_REQUEST);
     let (st, d) = call(&w.api, "POST", &base, Some(json!({"search": "logs", "namespace": "web", "retention_days": 7}))).await;
     assert_eq!((st, d["format"].as_str(), d["stream"].as_str()), (StatusCode::CREATED, Some("search"), Some("logs-roll.apps-web")), "{d}");
+    assert_eq!((&d["metrics"], &d["metrics_stream"]), (&json!(true), &json!("metrics-roll.apps.otel-web")), "metrics unless it says not: {d}");
     assert!(!d.to_string().contains("sk_append"), "its key isn't shown");
-    assert_eq!(fake.seen.lock()[..2], ["stream logs logs-roll.apps-web 7d".to_string(), format!("key drain:{} logs {}", w.project, json!({"names": ["logs-roll.apps-web"], "permission": "append"}))]);
+    let both = |ns: &str| format!("key drain:{} logs {}", w.project, json!({"names": [format!("logs-roll.apps-{ns}"), format!("metrics-roll.apps.otel-{ns}")], "permission": "append"}));
+    assert_eq!(std::mem::take(&mut *fake.seen.lock()), ["stream logs logs-roll.apps-web 7d".to_string(), "metrics logs metrics-roll.apps.otel-web 7d".to_string(), both("web")]);
     let id = d["id"].as_str().unwrap().to_string();
     assert_eq!(call(&w.api, "POST", &format!("{base}/{id}/test"), None).await.1["ok"], true);
     // A runtime line, as an ECS document appended to the stream with the drain's key.
-    let (svc, _) = image_service(&w, "api", json!({"port": 80})).await;
-    w.apps.logs.sink(format!("env:{}/production", svc["id"].as_str().unwrap()), apps_control::logs::Stream::Stdout).line("listening on :80");
+    let (svc, dep) = image_service(&w, "api", json!({"port": 80, "min_instances": 1})).await;
+    let sid = svc["id"].as_str().unwrap();
+    w.apps.logs.sink(format!("env:{sid}/production"), apps_control::logs::Stream::Stdout).line("listening on :80");
     let mut bulk = None;
     for _ in 0..200 {
         bulk = got.lock().iter().find(|(p, _, b)| p.ends_with("/_bulk") && b.contains("listening on")).cloned();
@@ -4785,8 +4809,64 @@ async fn a_drain_into_the_projects_bucket_has_a_key_of_its_own() {
     assert!(lines.chunks(2).all(|c| c[0] == r#"{"create":{}}"#), "create actions only: {bulk}");
     let doc: Value = serde_json::from_str(lines.iter().find(|l| l.contains("listening on")).unwrap()).unwrap();
     assert!(doc["@timestamp"].is_string() && doc["service"]["name"] == "api" && doc["service"]["environment"] == "production" && doc["event"]["dataset"] == "roll.apps", "{doc}");
+    // Its minute and its instance's (two of the reaper's ticks on a clock an hour ahead, so the
+    // instance is measured), as the meters write them: OTLP for the cluster's intake, with the
+    // drain's key, the scope routing every point to the drain's own metrics stream.
+    let live = w.apps.live(sid, "production");
+    let ahead = Instant::now() + Duration::from_secs(3600);
+    live.tick_at(ahead).await;
+    live.tick_at(ahead + Duration::from_secs(10)).await;
+    live.meter.lock().request(chrono::Utc::now().timestamp_millis(), 12.0, 200, 512);
+    w.apps.flush_meters(true).await;
+    let attrs = |v: &Value| -> BTreeMap<String, String> { v["attributes"].as_array().into_iter().flatten().map(|a| (a["key"].as_str().unwrap().to_string(), a["value"]["stringValue"].as_str().unwrap_or_default().to_string())).collect() };
+    let names = |r: &Value| -> Vec<String> { r["scopeMetrics"][0]["metrics"].as_array().into_iter().flatten().map(|m| m["name"].as_str().unwrap().to_string()).collect() };
+    let mut resources: Vec<Value> = Vec::new();
+    for _ in 0..200 {
+        let posts: Vec<_> = got.lock().iter().filter(|(p, ..)| p == "/_otlp/v1/metrics").cloned().collect();
+        assert!(posts.iter().all(|(_, h, _)| h["authorization"] == "ApiKey sk_append"), "the drain's key");
+        resources = posts.iter().flat_map(|(.., b)| serde_json::from_str::<Value>(b).unwrap()["resourceMetrics"].as_array().cloned().unwrap()).collect();
+        if resources.iter().any(|r| names(r).iter().any(|n| n == "roll_apps_latency_p50_ms")) && resources.iter().any(|r| attrs(&r["resource"]).contains_key("roll.instance")) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let of_env = resources.iter().find(|r| names(r).iter().any(|n| n == "roll_apps_latency_p50_ms")).unwrap_or_else(|| panic!("no minute: {resources:?}"));
+    let service: BTreeMap<String, String> = [("service.name", "api"), ("deployment.environment.name", "production"), ("roll.service.id", sid)].into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    assert_eq!(attrs(&of_env["resource"]), service, "the environment's minute names no instance");
+    let scope: BTreeMap<String, String> = [("data_stream.dataset", "roll.apps"), ("data_stream.namespace", "web")].into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    assert!(resources.iter().all(|r| attrs(&r["scopeMetrics"][0]["scope"]) == scope), "metrics-roll.apps.otel-web: {resources:?}");
+    for n in ["roll_apps_requests_per_minute", "roll_apps_errors_per_minute", "roll_apps_latency_p99_ms", "roll_apps_cpu_cores", "roll_apps_memory_bytes", "roll_apps_instances"] {
+        assert!(names(of_env).iter().any(|x| x == n), "{n} in {of_env}");
+    }
+    let of_instance = resources.iter().find(|r| attrs(&r["resource"]).contains_key("roll.instance")).unwrap_or_else(|| panic!("no instance: {resources:?}"));
+    let mut instance = service.clone();
+    instance.extend([("roll.deployment".to_string(), dep["id"].as_str().unwrap().to_string()), ("roll.instance".to_string(), w.fake.instances(sid)[0].0.clone())]);
+    assert_eq!(attrs(&of_instance["resource"]), instance);
+    let memory = of_instance["scopeMetrics"][0]["metrics"].as_array().unwrap().iter().find(|m| m["name"] == "roll_apps_instance_memory_bytes").unwrap_or_else(|| panic!("{of_instance}"));
+    assert_eq!(memory["gauge"]["dataPoints"][0]["asDouble"], json!((64u64 << 20) as f64), "{memory}");
+    // Off and on again changes no key; another drain's kind has no such setting.
+    assert_eq!(call(&w.api, "PATCH", &format!("{base}/{id}"), Some(json!({"metrics": false}))).await.1["metrics"], false);
+    assert_eq!(call(&w.api, "PATCH", &format!("{base}/{id}"), Some(json!({"metrics": true}))).await.1["metrics"], true);
+    assert_eq!(call(&w.api, "POST", &base, Some(json!({"url": "https://logs.example.com/in", "metrics": true}))).await.0, StatusCode::BAD_REQUEST);
+    assert!(fake.seen.lock().is_empty(), "{:?}", fake.seen.lock());
     assert!(call(&w.api, "DELETE", &format!("{base}/{id}"), None).await.0.is_success());
-    assert_eq!(fake.seen.lock().last().map(String::as_str), Some("revoked key_1"));
+    assert_eq!(std::mem::take(&mut *fake.seen.lock()), ["revoked key_1"]);
+    // A drain made without metrics (as every one before them was) appends to its logs' stream
+    // only; turned on, its stream is made and a key for both replaces its own.
+    let (st, d) = call(&w.api, "POST", &base, Some(json!({"search": "logs", "namespace": "old", "metrics": false}))).await;
+    assert_eq!((st, &d["metrics"], d.get("metrics_stream")), (StatusCode::CREATED, &json!(false), None), "{d}");
+    let logs_only = format!("key drain:{} logs {}", w.project, json!({"names": ["logs-roll.apps-old"], "permission": "append"}));
+    assert_eq!(std::mem::take(&mut *fake.seen.lock()), ["stream logs logs-roll.apps-old 30d".to_string(), logs_only]);
+    let (st, d) = call(&w.api, "PATCH", &format!("{base}/{}", d["id"].as_str().unwrap()), Some(json!({"metrics": true}))).await;
+    assert_eq!((st, &d["metrics"], &d["metrics_stream"]), (StatusCode::OK, &json!(true), &json!("metrics-roll.apps.otel-old")), "{d}");
+    // Its old key goes a moment later: batches on their way, and other nodes, still hold it.
+    for _ in 0..200 {
+        if fake.seen.lock().len() == 3 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(std::mem::take(&mut *fake.seen.lock()), ["metrics logs metrics-roll.apps.otel-old 30d".to_string(), both("old"), "revoked key_1".to_string()]);
 }
 
 /// A drain in another format: syslog (RFC 5424, octet-counted, as Papertrail takes it) and OTLP

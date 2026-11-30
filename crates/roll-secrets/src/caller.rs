@@ -99,7 +99,9 @@ impl Secrets {
             // reads as one: never past a freeze, whatever its rules.
             return Ok(match self.login_of(&g.id)? {
                 Some(identity) => Caller::acting(format!("identity:{identity}"), grants),
-                None => Caller::token(&g.id, grants).of_person(g.user.as_deref()),
+                // A connection its person signed in themselves (`rlo_…`) is them for personal
+                // values too; a token they made (`rlt_…`) is theirs, but never a person.
+                None => Caller::token(&g.id, grants).of_person(g.user.as_deref()).signed_in_by(g.user.as_deref().filter(|_| g.kind == roll_auth::GrantKind::Oauth)),
             });
         }
         // A signed-in person without a grant beside them (an in-process call on their behalf): their
@@ -122,23 +124,44 @@ impl Secrets {
         let grant = crate::access::GrantGrants(g.clone(), self.protected());
         Ok(match (&g.user, g.kind) {
             (_, roll_auth::GrantKind::Session) => Arc::new(grant),
-            (Some(user), _) if !self.person(user)?.is_some_and(|p| p.admin) => Arc::new(crate::access::Within(grant, self.session_grants(user))),
+            (Some(user), _) if !self.person(user)?.is_some_and(|p| p.admin) => Arc::new(crate::access::Within(grant, self.session_grants_now(user)?)),
             _ => Arc::new(grant),
         })
     }
 
     /// `user`'s session grant now: their memberships' roles (docs/members.md), as roll-access builds
-    /// it. Nothing when roll-access can't tell (no grants here, or they can't sign in).
+    /// it. Nothing when there's none to ask (no grants here, or they can't sign in), and nothing
+    /// when roll-access couldn't tell: for showing what someone reaches. Whatever decides
+    /// something that lasts asks [`Secrets::session_grants_now`].
     pub(crate) fn session_grants(&self, user: &str) -> crate::access::GrantGrants {
-        let g = self.grants.as_ref().and_then(|g| g.session(user)).unwrap_or_else(|| roll_auth::Grant {
-            id: format!("session:{user}").into(),
-            name: "session".into(),
-            kind: roll_auth::GrantKind::Session,
-            scope: Arc::new(roll_auth::scope::Scope(vec![])),
-            user: Some(user.into()),
-            ask_otherwise: false,
-        });
+        self.session_grants_now(user).unwrap_or_else(|_| self.no_session(user))
+    }
+
+    /// As [`Secrets::session_grants`], with a lookup that failed as an error (500, logged): a
+    /// roll-access read that didn't answer for a moment is never "they reach nothing", which
+    /// would end what they made (a secret request, a share) for good.
+    pub(crate) fn session_grants_now(&self, user: &str) -> Result<crate::access::GrantGrants> {
+        let found = match &self.grants {
+            Some(g) => g.try_session(user).map_err(|e| Error::Internal(format!("looking up a person's session grant: {e}")))?,
+            None => None,
+        };
+        Ok(found.map_or_else(|| self.no_session(user), |g| crate::access::GrantGrants(g, self.protected())))
+    }
+
+    /// The session grant of someone who reaches nothing.
+    fn no_session(&self, user: &str) -> crate::access::GrantGrants {
+        let g = roll_auth::Grant { id: format!("session:{user}").into(), name: "session".into(), kind: roll_auth::GrantKind::Session, scope: Arc::new(roll_auth::scope::Scope(vec![])), user: Some(user.into()), ask_otherwise: false };
         crate::access::GrantGrants(g, self.protected())
+    }
+
+    /// roll-access's grant `id` as it is now: `Ok(None)` once it's gone (revoked, expired, its
+    /// person unable to sign in) or there's no roll-access here, an error (500, logged) when it
+    /// couldn't be looked up, as [`Secrets::session_grants_now`].
+    pub(crate) fn grant_now(&self, id: &str) -> Result<Option<roll_auth::Grant>> {
+        match &self.grants {
+            Some(g) => g.try_grant(id).map_err(|e| Error::Internal(format!("looking up a token: {e}"))),
+            None => Ok(None),
+        }
     }
 
     /// Which environments are protected (a protection policy), for rules that leave them out.
@@ -171,7 +194,7 @@ impl Secrets {
         if admin {
             return Ok(Caller::admin(user));
         }
-        Ok(Caller::person(user, Arc::new(self.session_grants(user))))
+        Ok(Caller::person(user, Arc::new(self.session_grants_now(user)?)))
     }
 
     /// `user`'s account as it is now: `None` once it's gone or disabled (or nothing tells).
@@ -204,7 +227,7 @@ impl Secrets {
                 if p.admin {
                     return Ok(true);
                 }
-                let session = self.session_grants(&user);
+                let session = self.session_grants_now(&user)?;
                 Ok(!needs.is_empty() && needs.iter().all(|(a, at)| crate::access::Grants::allows(&session, *a, at)))
             }
         }
@@ -287,8 +310,8 @@ impl Secrets {
     /// `token:…`) may do now, named `name` in the audit log, not a runtime: the operator
     /// everything; a person while their account can sign in (an admin only while they still are
     /// one, else their memberships' roles now); a roll-access grant while it lives (a person's
-    /// within their session). Anything else, or a maker that's gone, is `Forbidden`. Looked up on
-    /// every use, never cached.
+    /// within their session). Anything else, or a maker that's gone, is `Forbidden`; a lookup that
+    /// failed is an error of its own (500), never "gone". Looked up on every use, never cached.
     pub(crate) fn maker_caller(&self, by: &str, name: &str) -> Result<Caller> {
         let gone = || Error::Forbidden(format!("{by} made this and can't reach secrets any more"));
         let mut c = if by == "operator" {
@@ -298,7 +321,7 @@ impl Secrets {
             self.person_caller(by, person.admin)?
         } else {
             let token = by.strip_prefix("token:").ok_or_else(gone)?;
-            let g = self.grants.as_ref().and_then(|g| g.grant(token)).ok_or_else(gone)?;
+            let g = self.grant_now(token)?.ok_or_else(gone)?;
             Caller::token(&g.id, self.grant_grants(&g)?)
         };
         // As something roll runs for them (`Caller::acting_as`): never past a freeze, whoever chose it.
@@ -319,7 +342,7 @@ impl Secrets {
             let parent: Option<String> = if let Some(id) = by.strip_prefix("token:") {
                 match &self.grants {
                     // roll-access as it answers now: a person's token continues with them.
-                    Some(grants) => match grants.grant(id) {
+                    Some(_) => match self.grant_now(id)? {
                         None => return Ok(Origin::Gone),
                         Some(g) => match &g.user {
                             Some(user) => Some(user.to_string()),
@@ -339,9 +362,12 @@ impl Secrets {
         Ok(Origin::Gone)
     }
 
-    /// Who the caller is, for `roll secrets` to find its project.
+    /// Who the caller is, for `roll secrets` to find its project, and whether it can own personal
+    /// values ([`Caller::owner`]), for the dashboard to offer them.
     pub fn whoami(&self, caller: &Caller) -> serde_json::Value {
-        serde_json::json!({ "principal": caller.principal, "project": caller.grants.project() })
+        let mut who = serde_json::json!({ "principal": caller.principal, "project": caller.grants.project() });
+        who["personal"] = caller.owner().is_some().into();
+        who
     }
 }
 

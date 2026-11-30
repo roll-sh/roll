@@ -40,6 +40,14 @@ CREATE TABLE IF NOT EXISTS previews (
     updated_at INTEGER NOT NULL
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS previews_project ON previews (project_id);
+-- A pass reads the previews that are due by this (`Store::due_rows`); a settled one's is the
+-- largest there is, past every read.
+CREATE INDEX IF NOT EXISTS previews_next_at ON previews (next_at);
+-- Projects a node that doesn't discover asked the one that does to look at (`Store::want_discovery`).
+CREATE TABLE IF NOT EXISTS discover_wanted (
+    project_id TEXT PRIMARY KEY,
+    at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS resources (
     preview_id TEXT NOT NULL,
     kind TEXT NOT NULL,
@@ -130,7 +138,8 @@ CREATE TABLE IF NOT EXISTS visit_tickets (
     user_id TEXT NOT NULL,
     roll_session TEXT NOT NULL,
     expires_at INTEGER NOT NULL,
-    handle TEXT NOT NULL DEFAULT ''
+    handle TEXT NOT NULL DEFAULT '',
+    session_until INTEGER
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS visit_sessions (
     hash TEXT PRIMARY KEY,
@@ -414,6 +423,32 @@ CREATE TABLE IF NOT EXISTS note_requests (
     token TEXT NOT NULL,
     owner TEXT NOT NULL,
     lines TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    note_id TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (preview_id, token)
+);
+-- A note's session replay (`POST /__roll/recording`): what its reviewer's page looked like and
+-- what they did on it before the note, cleaned (`recording::clean`), packed and sealed. Kept
+-- under a token until their note claims it (`note_id` empty; `owner`: `team`, or `share:<id>`
+-- for a share link's guest), then that note's, until the note is resolved or the preview goes.
+CREATE TABLE IF NOT EXISTS note_recordings (
+    preview_id TEXT NOT NULL,
+    token TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    service TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    sealed TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    note_id TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (preview_id, token)
+);
+-- A note's draft from a team reviewer's page (`POST /__roll/draft`): what they wrote and where,
+-- sealed, kept under a token for roll's window to read and post. The note it became claims it
+-- (`note_id`), which empties `sealed`: the row then only says it was posted, until it ends.
+CREATE TABLE IF NOT EXISTS note_drafts (
+    preview_id TEXT NOT NULL,
+    token TEXT NOT NULL,
+    sealed TEXT NOT NULL,
     at INTEGER NOT NULL,
     note_id TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (preview_id, token)
@@ -956,6 +991,15 @@ fn write_aad(preview: &str, id: &str) -> String {
     format!("preview-write:{preview}:{id}")
 }
 
+/// What a note's recording is sealed to: its preview and its row.
+fn recording_aad(preview: &str, token: &str) -> String {
+    format!("preview-note-recording:{preview}:{token}")
+}
+
+fn draft_aad(preview: &str, token: &str) -> String {
+    format!("preview-note-draft:{preview}:{token}")
+}
+
 fn vars_aad(id: &str) -> String {
     format!("preview-vars:{id}")
 }
@@ -966,6 +1010,9 @@ fn vars_aad(id: &str) -> String {
 fn kept_aad(id: &str, kind: Kind, parent: &str, of: &str) -> String {
     format!("preview-kept:{id}:{}:{parent}:{of}", kind.as_str())
 }
+
+/// In `discover_wanted`, in a project's place: every project (a node's feed lagged).
+pub const DISCOVER_ALL: &str = "*";
 
 fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Row> {
     let desired: String = r.get(11)?;
@@ -1192,6 +1239,10 @@ impl Store {
         if !db.has_column("visit_tickets", "handle")? {
             db.add_column("visit_tickets", "handle", "TEXT NOT NULL DEFAULT ''")?;
         }
+        // The end of the session a ticket was handed on from (none: a dashboard's ticket).
+        if !db.has_column("visit_tickets", "session_until")? {
+            db.add_column("visit_tickets", "session_until", "INTEGER")?;
+        }
         if !db.has_column("shares", "opened_day")? {
             db.add_column("shares", "opened_day", "INTEGER")?;
         }
@@ -1219,13 +1270,16 @@ impl Store {
     // ── settings ──
 
     pub fn settings(&self, project: &str) -> Result<Settings> {
-        let raw: Option<String> = self.db.read(|c| c.query_row("SELECT json FROM settings WHERE project_id = ?", [project], |r| r.get(0)).optional())?;
         // Only checked settings are stored; a row that doesn't parse (an older version's) is the
         // defaults with previews off, never a guess.
-        match raw.and_then(|s| serde_json::from_str::<Settings>(&s).ok()) {
-            Some(s) => self.open_rules(project, s),
-            None => Ok(Settings::default()),
-        }
+        Ok(self.stored_settings(project)?.unwrap_or_default())
+    }
+
+    /// A project's rules as stored: `None` when it has none, or they don't parse (a newer
+    /// version's, say), which is neither on nor off.
+    pub fn stored_settings(&self, project: &str) -> Result<Option<Settings>> {
+        let raw: Option<String> = self.db.read(|c| c.query_row("SELECT json FROM settings WHERE project_id = ?", [project], |r| r.get(0)).optional())?;
+        raw.and_then(|s| serde_json::from_str::<Settings>(&s).ok()).map(|s| self.open_rules(project, s)).transpose()
     }
 
     /// The rules' variables (`env`, `env_for`) with each pasted value sealed (`v1:…`, bound to
@@ -1603,6 +1657,7 @@ impl Store {
             c.execute("DELETE FROM masking_notices WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM visit_sessions WHERE project_id = ?", [project])?;
             c.execute("DELETE FROM visit_tickets WHERE project_id = ?", [project])?;
+            c.execute("DELETE FROM discover_wanted WHERE project_id = ?", [project])?;
             Ok::<_, Error>(())
         })
     }
@@ -1678,6 +1733,41 @@ impl Store {
             Some(p) => c.query(&format!("SELECT {COLUMNS} FROM previews WHERE project_id = ? ORDER BY created_at DESC, id"), [p], row),
             None => c.query(&format!("SELECT {COLUMNS} FROM previews ORDER BY created_at DESC, id"), (), row),
         })?)
+    }
+
+    /// The previews a pass converges: those whose `next_at` has come, newest first (read by
+    /// `previews_next_at`, so a pass with nothing due reads no row).
+    pub fn due_rows(&self, now: i64) -> Result<Vec<Row>> {
+        Ok(self.db.read(|c| c.query(&format!("SELECT {COLUMNS} FROM previews WHERE next_at <= ? ORDER BY created_at DESC, id"), params![now], row))?)
+    }
+
+    /// Ask the node that discovers to look at `projects` on its next pass (a node that heard of a
+    /// change to them and doesn't discover itself); [`DISCOVER_ALL`] asks for every project.
+    pub fn want_discovery(&self, projects: &[String]) -> Result<()> {
+        let now = self.now_ms()?;
+        self.db.write(|c| {
+            for p in projects {
+                c.execute("INSERT INTO discover_wanted (project_id, at) VALUES (?, ?) ON CONFLICT (project_id) DO NOTHING", params![p, now])?;
+            }
+            Ok::<_, Error>(())
+        })
+    }
+
+    /// The projects other nodes asked to be discovered, each handed out once: taken before they're
+    /// discovered, so one asked for again meanwhile is discovered again. One read when there are
+    /// none.
+    pub fn take_discovery_wanted(&self) -> Result<Vec<String>> {
+        let any: Vec<String> = self.db.read(|c| c.query("SELECT project_id FROM discover_wanted LIMIT 1", (), |r| r.get(0)))?;
+        if any.is_empty() {
+            return Ok(any);
+        }
+        self.db.write(|c| {
+            let wanted: Vec<String> = c.query("SELECT project_id FROM discover_wanted ORDER BY project_id", (), |r| r.get(0))?;
+            for p in &wanted {
+                c.execute("DELETE FROM discover_wanted WHERE project_id = ?", [p])?;
+            }
+            Ok::<_, Error>(wanted)
+        })
     }
 
     /// Change a preview's row in one write. `f` gets the row as stored and edits it; the edit is
@@ -1759,7 +1849,7 @@ impl Store {
             if let Some((project, change, head)) = gone {
                 emit(c, now, "deleted", &project, id, change.as_deref(), &serde_json::json!({ "head": head }))?;
             }
-            for t in ["resources", "services", "pinned", "pinned_data", "restore_points", "shares", "guest_notes", "note_tells", "visit_tickets", "visit_sessions", "visits", "activity", "replay_writes", "screenshots", "page_shots", "visual_page_accepts", "visual_page_refusals", "mail", "resolved_notes", "note_work", "base_history", "leases", "note_crops", "own_screens", "note_requests", "git_pulls", "git_reports", "runtime_facts", "gone_pushes", "run_usage", "service_spend", "previews"] {
+            for t in ["resources", "services", "pinned", "pinned_data", "restore_points", "shares", "guest_notes", "note_tells", "visit_tickets", "visit_sessions", "visits", "activity", "replay_writes", "screenshots", "page_shots", "visual_page_accepts", "visual_page_refusals", "mail", "resolved_notes", "note_work", "base_history", "leases", "note_crops", "own_screens", "note_requests", "note_recordings", "note_drafts", "git_pulls", "git_reports", "runtime_facts", "gone_pushes", "run_usage", "service_spend", "previews"] {
                 let col = if t == "previews" { "id" } else { "preview_id" };
                 c.execute(&format!("DELETE FROM {t} WHERE {col} = ?"), [id])?;
             }
@@ -2185,7 +2275,7 @@ impl Store {
         let mut out = Vec::new();
         for p in projects {
             if let Some(cols) = self.settings(&p)?.masking.get(&key).filter(|c| !c.is_empty()) {
-                out.push(crate::engine::mask_digest_of(Some(cols)));
+                out.push(crate::engine::mask_base_digest(&p, cols));
             }
         }
         Ok(out)
@@ -2286,13 +2376,13 @@ impl Store {
         if self.reported_by(id)?.as_deref() == by {
             return Ok(false);
         }
-        Ok(self.db.write(|c| Ok::<_, Error>(c.execute("UPDATE previews SET reported_by = ? WHERE id = ? AND reported_by IS NOT ?", params![by, id, by])?))? > 0)
+        Ok(self.db.write(|c| Ok::<_, Error>(c.execute("UPDATE previews SET reported_by = ? WHERE id = ? AND reported_by IS DISTINCT FROM ?", params![by, id, by])?))? > 0)
     }
 
     /// The active previews of `repo`'s `branch` in every project (a Git URL service's branch has
     /// one in each project whose canvas holds the service).
     pub fn branch_rows(&self, repo: &str, branch: Option<&str>) -> Result<Vec<Row>> {
-        Ok(self.db.read(|c| c.query(&format!("SELECT {COLUMNS} FROM previews WHERE repo = ? AND branch IS ? AND desired = 'active' ORDER BY id"), params![repo, branch], row))?)
+        Ok(self.db.read(|c| c.query(&format!("SELECT {COLUMNS} FROM previews WHERE repo = ? AND branch IS NOT DISTINCT FROM ? AND desired = 'active' ORDER BY id"), params![repo, branch], row))?)
     }
 
     pub fn set_goes_at(&self, id: &str, at: Option<i64>) -> Result<()> {
@@ -2478,10 +2568,7 @@ impl Store {
                  a11y = excluded.a11y, health = excluded.health, text = excluded.text, links = excluded.links, page_reports = excluded.page_reports, api = excluded.api",
                 params![id, head, shots.png, shots.phone, pages, now, shots.speed, shots.a11y, shots.health, shots.text, shots.links, page_reports, shots.api],
             )?;
-            let old: Vec<String> = c.query(&format!("SELECT head FROM base_history WHERE preview_id = ? ORDER BY at DESC LIMIT -1 OFFSET {BASE_HISTORY}"), [id], |r| r.get(0))?;
-            for h in &old {
-                c.execute("DELETE FROM base_history WHERE preview_id = ? AND head = ?", [id, h.as_str()])?;
-            }
+            c.execute(&format!("DELETE FROM base_history WHERE preview_id = ? AND head NOT IN (SELECT head FROM base_history WHERE preview_id = ? ORDER BY at DESC LIMIT {BASE_HISTORY})"), [id, id])?;
             Ok::<_, Error>(())
         })
     }
@@ -2997,6 +3084,18 @@ impl Store {
         Ok(hex::encode(&m.finalize().into_bytes()[..16]))
     }
 
+    /// A project's masking salt ([`crate::mask::Salt`]), derived from the store's key (kept sealed
+    /// with the deployment key) as a preview's SMTP password is: nothing more is kept, every node
+    /// derives the same one, and no project's says anything of another's. With no deployment key
+    /// the store's key is this process's own, so a restart changes it (local development).
+    pub fn mask_salt(&self, project: &str) -> Result<crate::mask::Salt> {
+        use hmac::Mac;
+        let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(&self.signing_key()?).map_err(|e| Error::Internal(e.to_string()))?;
+        m.update(b"mask:");
+        m.update(project.as_bytes());
+        Ok(crate::mask::Salt::new(hex::encode(m.finalize().into_bytes())))
+    }
+
     /// The token in a preview's OpenTelemetry intake's path (`…/otlp/{token}`), derived as its SMTP
     /// password is (nothing kept; a new signing key changes them all).
     pub fn trace_token(&self, id: &str) -> Result<String> {
@@ -3005,6 +3104,34 @@ impl Store {
         m.update(b"otlp:");
         m.update(id.as_bytes());
         Ok(hex::encode(&m.finalize().into_bytes()[..16]))
+    }
+
+    /// The key a preview's own services call each other with through its gate
+    /// (`ROLL_PREVIEW_KEY`, sent as `x-roll-preview-key`), derived as its SMTP password is from its
+    /// id, how often it was rebuilt and whether its code is the repo's own: nothing kept, another
+    /// preview's never opens this one, and a rebuild's services start with a new one while the
+    /// old one stops at once. None for a
+    /// preview being deleted, and for a fork's whose server reaches nothing outside roll
+    /// (`egress_forks`): whoever wrote that code could carry the key out in a page a reviewer's
+    /// browser leaves with, and then talk to their own code from outside, around the egress rule.
+    pub fn service_key(&self, id: &str) -> Result<Option<String>> {
+        use hmac::Mac;
+        let Ok(r) = self.row(id) else { return Ok(None) };
+        if r.desired == crate::Desired::Deleted {
+            return Ok(None);
+        }
+        if !r.trusted && self.settings(&r.project_id)?.egress_for(false) == crate::settings::EgressRule::Roll {
+            return Ok(None);
+        }
+        let mut m = hmac::Hmac::<sha2::Sha256>::new_from_slice(&self.signing_key()?).map_err(|e| Error::Internal(e.to_string()))?;
+        m.update(b"service:");
+        m.update(id.as_bytes());
+        m.update(b":");
+        m.update(self.rebuilds(id)?.to_string().as_bytes());
+        // Whose code holds it: one a fork's code had opens nothing once the preview is the
+        // repo's own (nor the other way round).
+        m.update(if r.trusted { b":repo" } else { b":fork" });
+        Ok(Some(format!("rpk_{}", hex::encode(&m.finalize().into_bytes()[..16]))))
     }
 
     /// A preview's service's address for roll's OIDC issuer (`ROLL_OIDC_URL`), derived from its id
@@ -3034,6 +3161,8 @@ impl Store {
         let now = self.now_ms()?;
         self.db.write(|c| {
             let n = c.execute("INSERT INTO resolved_notes (preview_id, review_id, by, at) VALUES (?, ?, ?, ?) ON CONFLICT (preview_id, review_id) DO NOTHING", params![preview, review, by, now])?;
+            // Its session replay goes with it: nothing shows it once the note is dealt with.
+            c.execute("DELETE FROM note_recordings WHERE preview_id = ? AND note_id = ?", params![preview, review])?;
             Ok::<_, Error>(n > 0)
         })
     }
@@ -3101,6 +3230,33 @@ impl Store {
             };
             Ok::<_, Error>(())
         })
+    }
+
+    /// [`Store::resolved_notes`] for many previews in one read (200 at a time): `(preview, note)`.
+    pub fn resolved_notes_of(&self, previews: &[String]) -> Result<std::collections::HashSet<(String, String)>> {
+        let mut out = std::collections::HashSet::new();
+        for chunk in previews.chunks(200) {
+            let marks = vec!["?"; chunk.len()].join(", ");
+            out.extend(self.db.read(|c| c.query(&format!("SELECT preview_id, review_id FROM resolved_notes WHERE preview_id IN ({marks})"), chunk, |r| Ok((r.get(0)?, r.get(1)?))))?);
+        }
+        Ok(out)
+    }
+
+    /// [`Store::note_work`] and [`Store::cropped_notes`] for many previews in two reads (200 at a
+    /// time), by `(preview, note)`: the item made of a note, and how its picture was taken.
+    #[allow(clippy::type_complexity)]
+    pub fn note_extras_of(&self, previews: &[String]) -> Result<(std::collections::HashMap<(String, String), (u64, String)>, std::collections::HashMap<(String, String), Cropped>)> {
+        let (mut work, mut crops) = (std::collections::HashMap::new(), std::collections::HashMap::new());
+        for chunk in previews.chunks(200) {
+            let marks = vec!["?"; chunk.len()].join(", ");
+            let made: Vec<(String, String, i64, String)> =
+                self.db.read(|c| c.query(&format!("SELECT preview_id, review_id, number, url FROM note_work WHERE number > 0 AND preview_id IN ({marks})"), chunk, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))))?;
+            work.extend(made.into_iter().map(|(p, n, number, url)| ((p, n), (number as u64, url))));
+            let taken: Vec<(String, String, Cropped)> =
+                self.db.read(|c| c.query(&format!("SELECT preview_id, note_id, seen, own FROM note_crops WHERE preview_id IN ({marks})"), chunk, |r| Ok((r.get(0)?, r.get(1)?, (r.get(2)?, r.get(3)?)))))?;
+            crops.extend(taken.into_iter().map(|(p, n, c)| ((p, n), c)));
+        }
+        Ok((work, crops))
     }
 
     pub fn resolved_notes(&self, preview: &str) -> Result<std::collections::HashSet<String>> {
@@ -3433,7 +3589,7 @@ impl Store {
     /// Records a firing at `now` unless the hook fired less than `every` ms ago: whether it
     /// counts (a CMS that saves often makes one rebuild a minute, not one a save).
     pub fn fire_hook(&self, id: &str, now: i64, every: i64) -> Result<bool> {
-        Ok(self.db.write(|c| Ok::<_, Error>(c.execute("UPDATE hooks SET fired_at = ?1 WHERE id = ?2 AND (fired_at IS NULL OR fired_at <= ?1 - ?3)", params![now, id, every])?))? > 0)
+        Ok(self.db.write(|c| Ok::<_, Error>(c.execute("UPDATE hooks SET fired_at = ?1 WHERE id = ?2 AND (fired_at IS NULL OR fired_at <= ?3)", params![now, id, now - every])?))? > 0)
     }
 
     /// One more rebuild asked of a preview (a deploy hook): its services are built again at their
@@ -3698,7 +3854,7 @@ impl Store {
     pub fn point_data(&self, id: &str, point: Option<&str>) -> Result<Vec<PointData>> {
         let rows = self.db.read(|c| {
             c.query(
-                "SELECT point, kind, parent, name, ref, kept, source, mask FROM restore_points WHERE preview_id = ? AND (? IS NULL OR point = ?) ORDER BY at",
+                "SELECT point, kind, parent, name, ref, kept, source, mask FROM restore_points WHERE preview_id = ? AND (CAST(? AS TEXT) IS NULL OR point = ?) ORDER BY at",
                 params![id, point, point],
                 |r| {
                     let kind: String = r.get(1)?;
@@ -3931,6 +4087,128 @@ impl Store {
         Ok(rows.into_iter().filter_map(|(note, lines)| serde_json::from_str(&lines).ok().map(|l| (note, l))).collect())
     }
 
+    // ── note_recordings: a note's session replay, waiting for its note, then its ──
+
+    /// Whether recordings are kept here: only sealed, so only with the deployment key.
+    pub fn keeps_recordings(&self) -> bool {
+        self.sealer.get().is_some()
+    }
+
+    /// Whether notes' drafts are kept here ([`Store::keep_draft`]): only sealed, as recordings.
+    pub fn keeps_drafts(&self) -> bool {
+        self.sealer.get().is_some()
+    }
+
+    /// Keep a recording (cleaned: [`crate::recording::clean`]) a visitor's page sent through
+    /// `service`, sealed with the deployment key and bound to its preview and row, until their
+    /// note claims it: as long as a picture waits ([`SCREEN_WAITS_MS`]), at most
+    /// [`crate::recording::WAITING`] waiting per owner. Its token, or `None` without the key
+    /// (nothing is kept in the clear).
+    pub fn keep_recording(&self, id: &str, owner: &str, service: &str, json: &str) -> Result<Option<String>> {
+        let Some(sealer) = self.sealer.get() else { return Ok(None) };
+        let now = self.now_ms()?;
+        let token = format!("rrc_{}", new_token());
+        let sealed = sealer.seal(&recording_aad(id, &token), &crate::recording::pack(json));
+        self.db.write(|c| {
+            c.execute("DELETE FROM note_recordings WHERE note_id = '' AND at <= ?", [now - SCREEN_WAITS_MS])?;
+            c.execute("INSERT INTO note_recordings (preview_id, token, owner, service, size, sealed, at) VALUES (?, ?, ?, ?, ?, ?, ?)", params![id, token, owner, service, json.len() as i64, sealed, now])?;
+            c.execute(
+                "DELETE FROM note_recordings WHERE preview_id = ? AND owner = ? AND note_id = '' AND token NOT IN (SELECT token FROM note_recordings WHERE preview_id = ? AND owner = ? AND note_id = '' ORDER BY at DESC, token LIMIT ?)",
+                params![id, owner, id, owner, crate::recording::WAITING as i64],
+            )?;
+            Ok::<_, Error>(())
+        })?;
+        Ok(Some(token))
+    }
+
+    /// `owner`'s waiting recording becomes `note`'s: a token once, a note once (its first), the
+    /// latest [`crate::recording::KEPT`] notes' kept per preview. Whether it did.
+    pub fn claim_recording(&self, id: &str, token: &str, owner: &str, note: &str) -> Result<bool> {
+        let now = self.now_ms()?;
+        self.db.write(|c| {
+            let claimed = c.execute(
+                "UPDATE note_recordings SET note_id = ?1 WHERE preview_id = ?2 AND token = ?3 AND owner = ?4 AND note_id = '' AND at > ?5 AND NOT EXISTS (SELECT 1 FROM note_recordings n WHERE n.preview_id = ?2 AND n.note_id = ?1)",
+                params![note, id, token, owner, now - SCREEN_WAITS_MS],
+            )? > 0;
+            if claimed {
+                c.execute(
+                    "DELETE FROM note_recordings WHERE preview_id = ?1 AND note_id <> '' AND token NOT IN (SELECT token FROM note_recordings WHERE preview_id = ?1 AND note_id <> '' ORDER BY at DESC, token LIMIT ?2)",
+                    params![id, crate::recording::KEPT as i64],
+                )?;
+            }
+            Ok::<_, Error>(claimed)
+        })
+    }
+
+    /// The notes of `id` that have a recording.
+    pub fn recorded_notes(&self, id: &str) -> Result<std::collections::HashSet<String>> {
+        let ids: Vec<String> = self.db.read(|c| c.query("SELECT note_id FROM note_recordings WHERE preview_id = ? AND note_id <> ''", [id], |r| r.get(0)))?;
+        Ok(ids.into_iter().collect())
+    }
+
+    /// A note's recording, opened: its JSON, the service whose page sent it, and whose it is
+    /// (`team`, or `share:<id>`). `None` when there's none, or it doesn't open with this key.
+    pub fn note_recording(&self, id: &str, note: &str) -> Result<Option<(String, String, String)>> {
+        let row: Option<(String, String, String, String)> = self.db.read(|c| c.query_row("SELECT token, sealed, service, owner FROM note_recordings WHERE preview_id = ? AND note_id = ? AND note_id <> ''", [id, note], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional())?;
+        let (Some((token, sealed, service, owner)), Some(sealer)) = (row, self.sealer.get()) else { return Ok(None) };
+        Ok(sealer.open(&recording_aad(id, &token), &sealed).and_then(|packed| crate::recording::unpack(&packed)).map(|json| (json, service, owner)))
+    }
+
+    /// A note's recording, gone (its note is: [`Store::resolve_note`] drops a resolved one's).
+    pub fn drop_recording(&self, id: &str, note: &str) -> Result<()> {
+        self.db.write(|c| c.execute("DELETE FROM note_recordings WHERE preview_id = ? AND note_id = ? AND note_id <> ''", params![id, note]).map(drop).map_err(Error::from))
+    }
+
+    // ── note_drafts: a note a reviewer wrote on the page, waiting for roll's window to post it ──
+
+    /// Keep a note's draft (bounded: [`crate::notes::Draft::read`]) a team reviewer's page sent,
+    /// sealed with the deployment key and bound to its preview and row, for roll's window to
+    /// read and post: as long as a picture waits ([`SCREEN_WAITS_MS`]), at most
+    /// [`crate::notes::DRAFTS_WAITING`] waiting per preview. Its token, or `None` without the
+    /// key (nothing is kept in the clear).
+    pub fn keep_draft(&self, id: &str, draft: &crate::notes::Draft) -> Result<Option<String>> {
+        let Some(sealer) = self.sealer.get() else { return Ok(None) };
+        let now = self.now_ms()?;
+        let token = format!("rdr_{}", new_token());
+        let json = serde_json::to_string(draft).map_err(|e| Error::Internal(e.to_string()))?;
+        let sealed = sealer.seal(&draft_aad(id, &token), &json);
+        self.db.write(|c| {
+            c.execute("DELETE FROM note_drafts WHERE at <= ?", [now - SCREEN_WAITS_MS])?;
+            c.execute("INSERT INTO note_drafts (preview_id, token, sealed, at) VALUES (?, ?, ?, ?)", params![id, token, sealed, now])?;
+            c.execute(
+                "DELETE FROM note_drafts WHERE preview_id = ? AND note_id = '' AND token NOT IN (SELECT token FROM note_drafts WHERE preview_id = ? AND note_id = '' ORDER BY at DESC, token LIMIT ?)",
+                params![id, id, crate::notes::DRAFTS_WAITING as i64],
+            )?;
+            Ok::<_, Error>(())
+        })?;
+        Ok(Some(token))
+    }
+
+    /// A waiting draft, opened: read as often as roll's window asks (a reload, a sign-in on the
+    /// way), until its note claims it or its half hour ends. `None` when there's none, or it
+    /// doesn't open with this key.
+    pub fn draft(&self, id: &str, token: &str) -> Result<Option<crate::notes::Draft>> {
+        let now = self.now_ms()?;
+        let sealed: Option<String> = self.db.read(|c| c.query_row("SELECT sealed FROM note_drafts WHERE preview_id = ? AND token = ? AND note_id = '' AND at > ?", params![id, token, now - SCREEN_WAITS_MS], |r| r.get(0)).optional())?;
+        let (Some(sealed), Some(sealer)) = (sealed, self.sealer.get()) else { return Ok(None) };
+        Ok(sealer.open(&draft_aad(id, token), &sealed).and_then(|json| serde_json::from_str(&json).ok()))
+    }
+
+    /// A waiting draft became `note`: a token once. Its words go (the note has them); what stays
+    /// until its half hour ends is that it was posted ([`Store::draft_posted`]). Whether it did.
+    pub fn claim_draft(&self, id: &str, token: &str, note: &str) -> Result<bool> {
+        let now = self.now_ms()?;
+        self.db.write(|c| Ok::<_, Error>(c.execute("UPDATE note_drafts SET note_id = ?1, sealed = '' WHERE preview_id = ?2 AND token = ?3 AND note_id = '' AND at > ?4", params![note, id, token, now - SCREEN_WAITS_MS])? > 0))
+    }
+
+    /// Whether a draft's note was posted, for the page that sent it: `None` once it's gone (its
+    /// half hour ended, or it never was).
+    pub fn draft_posted(&self, id: &str, token: &str) -> Result<Option<bool>> {
+        let now = self.now_ms()?;
+        let note: Option<String> = self.db.read(|c| c.query_row("SELECT note_id FROM note_drafts WHERE preview_id = ? AND token = ? AND at > ?", params![id, token, now - SCREEN_WAITS_MS], |r| r.get(0)).optional())?;
+        Ok(note.map(|n| !n.is_empty()))
+    }
+
     // ── git_pulls: the pull request a Git URL service's preview is of (roll apps' `GitPull`) ──
 
     /// The pull request a preview is of: its number, link and whether it's from a fork, as roll
@@ -3942,7 +4220,7 @@ impl Store {
                  ON CONFLICT (preview_id) DO UPDATE SET number = excluded.number, url = excluded.url, fork = excluded.fork",
                 params![id, number, url, fork],
             )?;
-            c.execute("UPDATE git_pulls SET approved_head = NULL, approved_by = NULL WHERE preview_id = ?1 AND approved_head IS NOT ?2", params![id, head])?;
+            c.execute("UPDATE git_pulls SET approved_head = NULL, approved_by = NULL WHERE preview_id = ?1 AND approved_head IS DISTINCT FROM ?2", params![id, head])?;
             Ok::<_, Error>(())
         })
     }
@@ -4318,15 +4596,17 @@ impl Store {
     /// A one-use ticket for `user` (`handle`, signed in as roll session `roll_session`) into
     /// preview `id`, kept by its SHA-256. `false`, and nothing kept, unless the project has team
     /// access: read in the same write, so a change of access (which deletes tickets) can't miss it.
+    /// `session_until`: when the session it was handed on from ends (another of the preview's
+    /// hosts'), which the session it opens never outlasts; none for a ticket roll's dashboard gave.
     #[allow(clippy::too_many_arguments)]
-    pub fn put_visit_ticket(&self, hash: &str, id: &str, project: &str, user: &str, handle: &str, roll_session: &str, expires_at: i64) -> Result<bool> {
+    pub fn put_visit_ticket(&self, hash: &str, id: &str, project: &str, user: &str, handle: &str, roll_session: &str, expires_at: i64, session_until: Option<i64>) -> Result<bool> {
         self.db.write(|c| {
             if !team_access(c, project)? {
                 return Ok(false);
             }
             c.execute(
-                "INSERT INTO visit_tickets (hash, preview_id, project_id, user_id, handle, roll_session, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                params![hash, id, project, user, handle, roll_session, expires_at],
+                "INSERT INTO visit_tickets (hash, preview_id, project_id, user_id, handle, roll_session, expires_at, session_until) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                params![hash, id, project, user, handle, roll_session, expires_at, session_until],
             )?;
             Ok::<_, Error>(true)
         })
@@ -4334,18 +4614,20 @@ impl Store {
 
     /// A ticket used: it goes either way (and every expired one with it), and if it was this
     /// preview's, still good, and its project still has team access, a session (`session`, by
-    /// its SHA-256, until `expires_at`) takes its place in the same write. The session's
+    /// its SHA-256, until `expires_at`, or the end of the session its ticket was handed on from
+    /// if that comes first) takes its place in the same write. The session's
     /// person, roll session and project. Who it is goes in the preview's activity (once per
     /// session: a session is opened once) and its visitors ([`Store::visitors`]).
     pub fn open_visit_session(&self, ticket: &str, session: &str, id: &str, expires_at: i64, now: i64) -> Result<Option<VisitSession>> {
         self.db.write(|c| {
-            let row: Option<(String, String, String, String, i64, String)> = c
-                .query_row("SELECT preview_id, project_id, user_id, roll_session, expires_at, handle FROM visit_tickets WHERE hash = ?", [ticket], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            let row = c
+                .query_row("SELECT preview_id, project_id, user_id, roll_session, expires_at, handle, session_until FROM visit_tickets WHERE hash = ?", [ticket], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, i64>(4)?, r.get::<_, String>(5)?, r.get::<_, Option<i64>>(6)?))
                 })
                 .optional()?;
             c.execute("DELETE FROM visit_tickets WHERE hash = ? OR expires_at < ?", params![ticket, now])?;
-            let Some((_, project, user, roll_session, _, handle)) = row.filter(|(p, _, _, _, exp, _)| p == id && *exp >= now) else { return Ok(None) };
+            let Some((_, project, user, roll_session, _, handle, session_until)) = row.filter(|(p, _, _, _, exp, _, _)| p == id && *exp >= now) else { return Ok(None) };
+            let expires_at = session_until.map_or(expires_at, |until| until.min(expires_at));
             if !team_access(c, &project)? {
                 return Ok(None);
             }
@@ -4696,13 +4978,14 @@ impl Store {
             regressions_accepted,
             regressions_compared,
             intercepted,
+            notes: None,
             timeline,
             page_speed,
             page_health,
             page_a11y,
             screenshot_link,
             diff_link,
-            notes: Vec::new(),
+            note_links: Vec::new(),
             last_reset_at: r.last_reset_at,
             last_active_at: r.last_active_at,
             expires_at: r.expires_at,
@@ -4839,6 +5122,27 @@ pub fn month_start(now_ms: i64) -> i64 {
 }
 
 #[cfg(test)]
+impl Store {
+    /// What the database keeps, for tests that look for a value at rest: SQLite's `file` and its
+    /// WAL (free pages too), or on Postgres (`ROLL_CODE_TEST_DATABASE`) every row of every table.
+    pub(crate) fn at_rest(&self, file: &std::path::Path) -> String {
+        if self.db.backend() == code_sql::Backend::Sqlite {
+            let wal = std::path::PathBuf::from(format!("{}-wal", file.display()));
+            return [file, &wal].iter().map(|f| String::from_utf8_lossy(&std::fs::read(f).unwrap_or_default()).into_owned()).collect();
+        }
+        self.db
+            .read(|c| {
+                let mut rows = Vec::new();
+                for table in c.query("SELECT tablename FROM pg_tables WHERE schemaname = current_schema()", (), |r| r.get::<_, String>(0))? {
+                    rows.extend(c.query(&format!("SELECT CAST(t AS TEXT) FROM \"{table}\" t"), (), |r| r.get::<_, String>(0))?);
+                }
+                Ok::<_, code_sql::Error>(rows.join("\n"))
+            })
+            .unwrap()
+    }
+}
+
+#[cfg(test)]
 mod tests {
 
     #[test]
@@ -4944,7 +5248,8 @@ mod tests {
             .unwrap();
         // Long since in the database file itself, not only its WAL.
         store.db.write_erasing(|_| Ok::<_, code_sql::Error>(())).unwrap();
-        assert!(std::fs::read(dir.path().join("p.db")).unwrap().windows(13).any(|w| w == b"sk_test_51Hx9"), "the premise: it's in the file");
+        let file = dir.path().join("p.db");
+        assert!(store.at_rest(&file).contains("sk_test_51Hx9"), "the premise: it's in the file");
         store.set_sealer(std::sync::Arc::new(Hex)).unwrap();
         // Read back as written, through the key.
         assert_eq!(store.vars(&a.id).unwrap()["STRIPE_KEY"], "sk_test_51Hx9");
@@ -4957,12 +5262,10 @@ mod tests {
         // And what a product hands out from now on.
         store.set_resource(&a.id, Kind::Stream, "st_1", |r| r.kept = Some("sasl_secret_43".into())).unwrap();
         assert_eq!(store.resources(&a.id).unwrap()[0].kept.as_deref(), Some("sasl_secret_43"));
-        // Nothing of it in the file, its free pages or its WAL.
-        for f in ["p.db", "p.db-wal"] {
-            let bytes = std::fs::read(dir.path().join(f)).unwrap_or_default();
-            for v in ["sk_test_51Hx9", "tok_rules_77", "pw_login_88", "5c4e7f00aa11bb22", "sasl_secret_42", "sasl_secret_43"] {
-                assert!(!bytes.windows(v.len()).any(|w| w == v.as_bytes()), "{v} in {f}");
-            }
+        // Nothing of it in the file, its free pages or its WAL (on Postgres: in no row).
+        let kept = store.at_rest(&file);
+        for v in ["sk_test_51Hx9", "tok_rules_77", "pw_login_88", "5c4e7f00aa11bb22", "sasl_secret_42", "sasl_secret_43"] {
+            assert!(!kept.contains(v), "{v} at rest");
         }
         // Bound to its row: copied onto another preview, it doesn't open.
         let sealed: String = store.db.read(|c| c.query_row("SELECT vars FROM previews WHERE id = ?", [a.id.as_str()], |r| r.get(0))).unwrap();

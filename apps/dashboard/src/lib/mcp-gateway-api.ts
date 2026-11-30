@@ -7,8 +7,19 @@
 import { call } from "./roll-api";
 
 export type UpstreamAuth = "shared" | "oauth";
-/** What a pinned tool is decided as: its pinned `readOnlyHint`, else `destructiveHint`, else a write. */
+/**
+ * What a pinned tool is decided as: its pinned `readOnlyHint`, else `destructiveHint`, else a
+ * write; or the stricter action the operator holds it at.
+ */
 export type ToolAction = "read" | "write" | "delete";
+
+/** The actions a tool can be, loosest first: a curation only ever moves one to the right. */
+const STRICTNESS: readonly ToolAction[] = ["read", "write", "delete"];
+
+/** The actions stricter than `pinned`: what the operator may hold a tool pinned as that at. */
+export function stricterThan(pinned: ToolAction): ToolAction[] {
+  return STRICTNESS.slice(STRICTNESS.indexOf(pinned) + 1);
+}
 
 /** A person's own connection to an `oauth` upstream, never a token. */
 export interface OwnConnection {
@@ -24,10 +35,70 @@ export interface OwnConnection {
 }
 
 export interface OfferedTool {
+  /** The tool's own name at the upstream: what a rule and a call name. */
   name: string;
-  /** `<upstream>__<tool>`: its name in an agent's list. */
+  /** `<upstream>__<tool>`: its name in an agent's list (the tool's alias, when it was given one). */
   listed_as: string;
   action: ToolAction;
+}
+
+/**
+ * How the operator curated a pinned tool: their own, kept beside the pin and never in the
+ * upstream's definition (so a rename or a description never moves a pin's hash).
+ */
+export interface Curation {
+  /** The name it's listed under instead of its own. */
+  alias: string | null;
+  /** What a model is told it does, instead of the upstream's description. */
+  description: string | null;
+  /** Pinned, and neither listed nor callable. */
+  hidden: boolean;
+  /** The action it's held at when its annotations say less. Absent from a rolld that didn't tighten yet. */
+  action?: ToolAction | null;
+}
+
+export const NO_CURATION: Curation = { alias: null, description: null, hidden: false, action: null };
+
+/** A pinned tool as a curation answers it. */
+export interface CuratedTool extends OfferedTool {
+  /** What its annotations said at its review; `action` is the stricter of this and the curation's. */
+  pinned_action?: ToolAction;
+  hash: string;
+  curation: Curation;
+}
+
+/** How many calls of an upstream's tools the operator lets through a minute; `null` is no limit. */
+export interface Limits {
+  /** Across every caller. */
+  calls_per_minute: number | null;
+  /** For each caller: a token, or the person on an `oauth` upstream. */
+  per_caller_per_minute: number | null;
+}
+
+export const NO_LIMITS: Limits = { calls_per_minute: null, per_caller_per_minute: null };
+
+/** Why a call last failed. The upstream's own words are `upstream_text` (text from outside roll); roll's are `text`. */
+export type LastError = { kind: "tool_error"; upstream_text: string; outside: true } | { kind: "unreachable" | "limited"; text: string };
+
+/**
+ * How an upstream's calls went lately on the node that answered (kept in memory there: another
+ * node has its own, and a restart starts from nothing).
+ */
+export interface UpstreamStats {
+  window_minutes: number;
+  /** Every call that got as far as the limits, however it went. */
+  calls: number;
+  /** The upstream's own errors. */
+  tool_errors: number;
+  /** It couldn't be reached, timed out, or didn't answer as an MCP server. */
+  unreachable: number;
+  /** Refused by a limit of the operator's, or because the upstream answered 429. */
+  limited: number;
+  /** Of the calls it answered; `null` when it answered none. */
+  p50_ms: number | null;
+  p95_ms: number | null;
+  last_error_at: number | null;
+  last_error: LastError | null;
 }
 
 export interface Upstream {
@@ -44,6 +115,8 @@ export interface Upstream {
   reviewed_by: string | null;
   created_at: number;
   created_by: string;
+  /** Absent from a rolld that didn't limit yet (a tab open across a deploy). */
+  limits?: Limits;
   /** An `oauth` upstream's, for the person the request acts for. Absent: it acts for no person (the operator's token). */
   connection?: OwnConnection | null;
   /** What was pinned for it, by name and action alone. */
@@ -54,9 +127,14 @@ export interface Upstream {
 export type Definition = Record<string, unknown>;
 
 export interface PinnedTool extends OfferedTool {
+  /** What its annotations said at its review; `action` is the stricter of this and the curation's. Absent from a rolld that didn't tighten yet. */
+  pinned_action?: ToolAction;
   hash: string;
+  /** The pin against what the upstream lists now. A hidden tool is offered to nobody, whatever this says. */
   state: "offered" | "held";
   held?: "changed" | "gone" | "unreachable";
+  /** Absent from a rolld that didn't curate yet (a tab open across a deploy). */
+  curation?: Curation;
   pinned: Definition;
   /** What it lists now, when that isn't what was pinned. */
   now?: Definition;
@@ -78,6 +156,8 @@ export interface UpstreamDetail extends Omit<Upstream, "tools" | "connection"> {
   error: string | null;
   tools: PinnedTool[];
   unpinned: UnpinnedTool[];
+  /** For whoever manages the upstream. */
+  stats?: UpstreamStats;
 }
 
 /** Who is connected to an `oauth` upstream (the operator's view), never a token. */
@@ -106,6 +186,10 @@ export const gatewayApi = {
   upstream: (id: string) => call<UpstreamDetail>("GET", at(id)),
   /** Pins exactly `tools` (each name with the hash it was read with); 409 `moved` if one changed since. */
   review: (id: string, tools: Record<string, string>) => call<UpstreamDetail>("POST", `${at(id)}/review`, { tools }),
+  /** Curates one pinned tool, by its own name: only the fields given change, and `null` clears one. Nothing is asked of the upstream. */
+  curate: (id: string, tool: string, change: Partial<Curation>) => call<CuratedTool>("PUT", `${at(id)}/tools/${encodeURIComponent(tool)}/curation`, change),
+  /** Sets an upstream's limits: only the ones given change, and `null` clears one. Nothing is asked of the upstream. */
+  limit: (id: string, limits: Partial<Limits>) => call<Upstream>("PATCH", at(id), { limits }),
   remove: (id: string) => call<null>("DELETE", at(id)),
   /** Where the person's browser goes to authorize roll at the upstream. */
   connect: (id: string, returnTo: string) => call<{ authorize_url: string; expires_in: number }>("POST", `${at(id)}/connect`, { return_to: returnTo }),
@@ -208,19 +292,65 @@ export interface ReviewRow {
   now?: Definition;
   /** Why it can't be pinned (`skipped`). */
   reason?: string;
+  /** A pinned tool's: how the operator curated it, and its name in an agent's list. */
+  curation?: Curation;
+  listedAs?: string;
+  /** A pinned tool's: what its annotations said at its review (`action` is what a call is decided as). */
+  pinnedAction?: ToolAction;
 }
 
 export function reviewRows(d: UpstreamDetail): ReviewRow[] {
   const pinned = d.tools.map((t): ReviewRow => {
-    if (t.state === "offered") return { name: t.name, action: t.action, state: "offered", hash: t.hash, pinned: t.pinned };
+    const curated = { curation: t.curation ?? NO_CURATION, listedAs: t.listed_as, pinnedAction: t.pinned_action ?? t.action };
+    if (t.state === "offered") return { name: t.name, action: t.action, state: "offered", hash: t.hash, pinned: t.pinned, ...curated };
     const state = t.held ?? "unreachable";
-    return { name: t.name, action: t.action, state, hash: state === "changed" ? t.now_hash : undefined, pinned: t.pinned, now: t.now };
+    return { name: t.name, action: t.action, state, hash: state === "changed" ? t.now_hash : undefined, pinned: t.pinned, now: t.now, ...curated };
   });
   const unpinned = d.unpinned.map((t): ReviewRow =>
     t.reason === "new" && t.now_hash ? { name: t.name, action: t.action ?? null, state: "new", hash: t.now_hash, now: t.now } : { name: t.name, action: null, state: "skipped", reason: t.reason },
   );
   return [...pinned, ...unpinned];
 }
+
+/**
+ * What a curation form changes, as the body the route takes: only the fields that moved, an
+ * empty alias or description, or no action of the operator's, as `null` (the upstream's own again). `null`: nothing moved.
+ */
+export function curationChange(was: Curation, form: { alias: string; description: string; hidden: boolean; action: ToolAction | null }): Partial<Curation> | null {
+  const change: Partial<Curation> = {};
+  const alias = form.alias.trim() || null;
+  const description = form.description.trim() || null;
+  if (alias !== was.alias) change.alias = alias;
+  if (description !== was.description) change.description = description;
+  if (form.hidden !== was.hidden) change.hidden = form.hidden;
+  if (form.action !== (was.action ?? null)) change.action = form.action;
+  return Object.keys(change).length ? change : null;
+}
+
+/** A limit as its field holds it: empty is none. `undefined`: not a whole number of calls from 1 to 100,000. */
+export function limitField(text: string): number | null | undefined {
+  const t = text.trim();
+  if (!t) return null;
+  const n = Number(t);
+  return /^\d+$/.test(t) && n >= 1 && n <= 100_000 ? n : undefined;
+}
+
+/**
+ * What a limits form changes, as the body the route takes: only the limits that moved, an empty
+ * field as `null` (no limit). `null`: nothing moved, or a field isn't a limit.
+ */
+export function limitsChange(was: Limits, form: { all: string; each: string }): Partial<Limits> | null {
+  const all = limitField(form.all);
+  const each = limitField(form.each);
+  if (all === undefined || each === undefined) return null;
+  const change: Partial<Limits> = {};
+  if (all !== was.calls_per_minute) change.calls_per_minute = all;
+  if (each !== was.per_caller_per_minute) change.per_caller_per_minute = each;
+  return Object.keys(change).length ? change : null;
+}
+
+/** Why a call last failed, as text: the upstream's own words with nothing unseen in them. */
+export const lastErrorText = (e: LastError): string => ("upstream_text" in e ? seen(e.upstream_text) : e.text);
 
 /** A review opens with what's offered now ticked: pinning it again changes nothing. */
 export const offeredNames = (rows: ReviewRow[]): string[] => rows.filter((r) => r.state === "offered").map((r) => r.name);

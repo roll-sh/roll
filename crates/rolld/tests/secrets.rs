@@ -313,7 +313,7 @@ async fn links_resolve_to_working_credentials_and_follow_rotations_in_every_prod
         return;
     }
     // Postgres (the branch's live URL, a managed role of its own): both connect; a rotated-out
-    // role can't once it's revoked.
+    // role can't once it's revoked, and what it made stays without becoming the superuser's.
     let pg = r.post("/v1/projects", json!({ "name": "shopdb" })).await;
     let pid = pg["id"].as_str().unwrap();
     p.link("postgres", pid, &[("DATABASE_URL", "url", "live"), ("APP_DATABASE_URL", "role_url", "managed")]).await;
@@ -324,11 +324,31 @@ async fn links_resolve_to_working_credentials_and_follow_rotations_in_every_prod
     assert!(pg_connects(&url, Duration::from_secs(90)).await, "the branch's URL connects");
     let old = p.value("APP_DATABASE_URL").await;
     assert!(pg_connects(&old, Duration::from_secs(30)).await, "the role's URL connects");
+    pg_rows(&old, "CREATE TABLE made (id int); CREATE FUNCTION run(q text) RETURNS void LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN EXECUTE q; END $$").await.unwrap();
     p.rotate("APP_DATABASE_URL").await;
     let new = p.value("APP_DATABASE_URL").await;
     assert_ne!(new, old);
     p.revoke_retired().await;
     assert!(pg_connects(&new, Duration::from_secs(30)).await && !pg_connects(&old, Duration::ZERO).await, "the new role connects and the dropped one doesn't");
+    // The dropped role's table and `SECURITY DEFINER` function are the database's owner role's,
+    // so the function (anyone may call it) runs as no superuser.
+    let owners = "SELECT r.rolname, r.rolsuper FROM pg_roles r WHERE r.oid IN ((SELECT relowner FROM pg_class WHERE relname = 'made'), (SELECT proowner FROM pg_proc WHERE proname = 'run'))";
+    assert_eq!(pg_rows(&url, owners).await.unwrap(), [["roll_owner", "f"]]);
+    assert!(pg_rows(&new, "SELECT run('COPY (SELECT 1) TO PROGRAM ''true''')").await.is_err(), "a program ran through the dropped role's function");
+}
+
+/// The rows `sql` returns over `url`, as text.
+async fn pg_rows(url: &str, sql: &str) -> Result<Vec<Vec<String>>, tokio_postgres::Error> {
+    let (client, conn) = tokio_postgres::connect(url, tokio_postgres::NoTls).await?;
+    tokio::spawn(conn);
+    let rows = client.simple_query(sql).await?;
+    Ok(rows
+        .iter()
+        .filter_map(|m| match m {
+            tokio_postgres::SimpleQueryMessage::Row(r) => Some((0..r.len()).map(|i| r.get(i).unwrap_or_default().to_string()).collect()),
+            _ => None,
+        })
+        .collect())
 }
 
 /// Whether `SELECT 1` runs over `url` within `patience` (a compute may still be starting).
@@ -628,8 +648,9 @@ async fn apps_shows_a_staging_reference_to_production_only_to_who_may_reveal_pro
 /// A roll apps log drain into roll search, end to end: rolld makes the drain's data stream (roll
 /// apps' template, the stream, its retention) through search's console as the operator, mints a
 /// key that may only append to that stream through the search link's provider, and the drain's
-/// batch lands there as an ECS document through `_bulk`; the key reads and deletes nothing. A
-/// service's narrowed search link reads only its indices.
+/// batch lands there as an ECS document through `_bulk`; the key reads and deletes nothing. Its
+/// metrics data stream is made beside it, and the same key appends there through the cluster's
+/// OTLP intake. A service's narrowed search link reads only its indices.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_apps_drain_appends_to_its_own_search_data_stream() {
     let r = Rolld::start("apps,search", false).await;
@@ -650,6 +671,17 @@ async fn an_apps_drain_appends_to_its_own_search_data_stream() {
     assert!(doc["@timestamp"].is_string() && doc["event"]["dataset"] == "roll.apps", "an ECS document: {found}");
     let life: Value = as_owner(reqwest::Method::GET, "/_data_stream/logs-roll.apps-web/_lifecycle").send().await.unwrap().json().await.unwrap();
     assert_eq!(life["data_streams"][0]["lifecycle"]["data_retention"], "7d", "{life}");
+    // Its metrics data stream beside it (unless the drain says not): the test's data point went
+    // through the cluster's OTLP intake with the same key, routed there by its scope, into a
+    // time series stream with the drain's retention and no ILM policy to outrank it.
+    assert_eq!((&d["metrics"], &d["metrics_stream"]), (&json!(true), &json!("metrics-roll.apps.otel-web")), "{d}");
+    as_owner(reqwest::Method::POST, "/metrics-roll.apps.otel-web/_refresh").send().await.unwrap();
+    let found: Value = as_owner(reqwest::Method::POST, "/metrics-roll.apps.otel-web/_search").json(&json!({})).send().await.unwrap().json().await.unwrap();
+    let doc = &found["hits"]["hits"][0]["_source"];
+    assert!(doc["metrics"]["roll_apps_drain_test"] == 1.0 && doc["data_stream"]["dataset"] == "roll.apps.otel", "an OTLP metrics document: {found}");
+    let stream: Value = as_owner(reqwest::Method::GET, "/_data_stream/metrics-roll.apps.otel-web").send().await.unwrap().json().await.unwrap();
+    let s = &stream["data_streams"][0];
+    assert_eq!((&s["template"], &s["lifecycle"]["data_retention"], &s["ilm_policy"]), (&json!("roll-apps-metrics"), &json!("7d"), &Value::Null), "{stream}");
     // Its key (never shown) is listed live, and revoked with the drain.
     let name = format!("roll apps drain:{}", p.id);
     let drain_keys = || {

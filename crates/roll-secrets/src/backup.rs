@@ -275,7 +275,7 @@ impl Secrets {
             archive.identities.len(),
             archive.syncs.len()
         );
-        self.audit_now(project, caller, "project.backup", None, None, &carried, &summary);
+        self.audit_taken(project, caller, "project.backup", &carried, &summary);
         Ok(Backup { sealed, warnings })
     }
 
@@ -920,7 +920,7 @@ impl Secrets {
             "checked a backup of {} against the project: {} keys missing, {} changed, {} registrations missing, {} changed (nothing written)",
             v.project, v.keys.counts.missing, v.keys.counts.changed, v.registrations.counts.missing, v.registrations.counts.changed
         );
-        self.audit_now(project, caller, "backup.verify", None, None, &[], &summary);
+        self.audit_taken(project, caller, "backup.verify", &[], &summary);
         Ok(v)
     }
 
@@ -947,7 +947,9 @@ impl Secrets {
 /// A backup someone took (or, asked for, a verify they ran), as its audit row says: who, when,
 /// and the registrations it carried with their keys (by name: `CA internal`).
 pub(crate) struct Taken {
-    /// Who took it: a person, `operator`, `token:…`; a scheduled one is its schedule's maker's.
+    /// Who took it: a person (an admin's session too: the row's `taken_by`, since its actor is
+    /// `operator`), `operator` (the deployment's token, or an admin's session before `taken_by`
+    /// was recorded: nothing tells whose), `token:…`; a scheduled one is its schedule's maker's.
     pub actor: String,
     pub at: i64,
     pub registrations: Vec<String>,
@@ -966,9 +968,10 @@ impl Secrets {
     /// The project's backups since `since` (ms), newest first; with `verifies`, its verifies too
     /// (they read every value to compare). For reach, health and offboarding: what left, with whom.
     pub(crate) fn backups_taken(&self, project: &str, since: i64, verifies: bool) -> Result<Vec<Taken>> {
-        let actions = if verifies { "'project.backup', 'backup.verify'" } else { "'project.backup'" };
+        // Backups alone name the one action, so the partial index `audit_backups` serves it.
+        let actions = if verifies { "IN ('project.backup', 'backup.verify')" } else { "= 'project.backup'" };
         let (rows, schedule): (Vec<(String, i64, String)>, Option<String>) = self.db.read(|c| {
-            let rows = c.query(&format!("SELECT actor, at, keys FROM audit WHERE project_id = ? AND at >= ? AND action IN ({actions}) ORDER BY id DESC LIMIT ?"), params![project, since, TAKEN_MAX], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            let rows = c.query(&format!("SELECT COALESCE(taken_by, actor), at, keys FROM audit WHERE project_id = ? AND at >= ? AND action {actions} ORDER BY id DESC LIMIT ?"), params![project, since, TAKEN_MAX], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             let schedule = c.query_row("SELECT created_by FROM backup_schedules WHERE project_id = ?", [project], |r| r.get(0)).optional()?;
             Ok::<_, Error>((rows, schedule))
         })?;

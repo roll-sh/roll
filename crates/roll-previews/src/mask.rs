@@ -6,59 +6,200 @@
 use std::collections::BTreeMap;
 
 /// The rules a column can have.
-pub const RULES: &str = "null, redact, hash, email or fixed:<value>";
+pub const RULES: &str = "null, redact, hash, email, fixed:<value>, name, first_name, last_name, phone, address, street, city, postcode or format";
+
+/// The rules that write something that reads like the data (`mask.sql`): a pick from a word list
+/// by a keyed hash of the value, or (`phone`, `postcode`, `format`) the value's own shape with
+/// every digit and letter replaced one-to-one.
+pub const REALISTIC: [&str; 9] = ["name", "first_name", "last_name", "phone", "address", "street", "city", "postcode", "format"];
+
+/// How many keys deep a rule's path inside a column's JSON goes at most.
+pub const MAX_JSON_PATH: usize = 8;
+
+/// What the word-list rules pick from: 128 first names, 128 last names, 128 towns, 64 street
+/// names and 8 kinds of street, one word each.
+const FIRST: &str = "Ada Adam Aiko Alba Alex Alma Amir Ana Andre Anna Anton Arjun Astrid Ben Bianca Boris Bruno Carla Carlos Chen Chloe Clara Daniel Dara David Diego Dina Elena Eli Elif Emil Emma Erik Eva Fatima Felix Finn Flora Gabriel Greta Hana Hans Hugo Ida Igor Ines Ingrid Irene Isaac Ivan Jana Jack Jamal Jane Jonas Jorge Julia Kai Karen Karl Kenji Kira Lara Lars Laura Lea Leo Lena Liam Lina Linus Lucas Lucia Luis Luna Maja Malik Mara Marco Maria Marta Max Maya Mei Mia Milan Mina Mira Nadia Naomi Nico Nina Noah Nora Olga Oliver Omar Oscar Otto Paula Pedro Petra Pia Rafael Rami Rania Rosa Ruth Sam Sara Sofia Stefan Sven Tara Theo Tomas Uma Vera Victor Viktor Wanda Yara Yuki Yusuf Zara Zoe Zoltan Nia";
+const LAST: &str = "Abbott Ahmed Alvarez Andersen Baker Barros Bauer Becker Bell Berg Bianchi Blanc Brandt Brooks Bruno Castro Chen Clark Cohen Costa Cruz Dahl Diaz Dubois Egger Ekman Evans Faber Farah Ferrari Fischer Flores Fontaine Frank Garcia Gomez Graf Gray Greco Haas Hahn Hansen Hart Hayes Horvat Huber Ito Ivanov Jansen Jensen Kader Kaya Keller Khan Kim Klein Koch Kovacs Kraus Kumar Lang Larsen Leroy Li Lind Lopez Lund Maier Marin Marsh Martin Meyer Miller Molina Moreau Moretti Morris Nagy Nakamura Nilsson Novak Nowak Okafor Olsen Ortiz Park Patel Perez Peters Popov Price Quinn Ramos Reyes Ricci Rios Roberts Romano Rossi Roth Ruiz Russo Sato Schmidt Silva Singh Smit Sokolov Stein Suzuki Tanaka Thomas Torres Turner Varga Vega Vogel Wagner Walker Weber Weiss West Wolf Wong Yilmaz Young Zhang Ziegler";
+const CITY: &str = "Ashford Avondale Bayview Belmont Bexley Birchwood Brookside Burnham Calder Camden Cedarville Chester Clayton Clifton Corbin Dalton Denby Dover Dunmore Eastbrook Edgewood Eldon Elmhurst Fairfield Fairview Farley Fenwick Fernhill Glenwood Granby Grantham Greenfield Hadley Halston Hartley Harwood Haven Hazelton Highgate Hillcrest Holden Hollis Kelby Kendal Kingsley Kirkwood Lakeside Langley Larkin Linden Linwood Lowell Lynton Madden Malvern Maplewood Marlow Mayfield Meadow Melrose Merton Milford Millbrook Milton Monroe Morley Newbury Newport Norwood Oakdale Oakfield Oakley Orchard Paxton Pembury Penrose Pinehurst Preston Quincy Radley Ramsey Redfield Ridgeway Riverton Rockford Rosedale Roxton Rydal Salem Sefton Selby Shelby Sherwood Somerset Stanton Stirling Stratton Sunbury Sutton Talbot Thornton Tilden Trenton Upton Vernon Walden Walton Warren Waverly Wellington Westbrook Weston Wexford Whitby Wilton Winfield Winslow Woodbury Woodside Yardley York Abbey Alton Barlow Bourne Carlton Darby Easton";
+const STREET: &str = "Maple Oak Cedar Pine Elm Birch Willow Ash Chestnut Walnut Spruce Poplar Hazel Linden Laurel Juniper Meadow River Lake Hill Park Garden Orchard Forest Mill Bridge Church School Station Market Harbor Spring Summit Valley Ridge Canal Quarry Abbey Castle Chapel Manor Grange Priory Kings Queens Victoria Albert George North South East West High Main Union Liberty Franklin Lincoln Sunset Highland Prospect Cherry Rose Vine";
+const WAY: &str = "Street Road Lane Avenue Way Drive Court Place";
+
+/// How many words a list holds.
+const fn words_in(list: &str) -> usize {
+    let (b, mut n, mut i) = (list.as_bytes(), 1, 0);
+    while i < b.len() {
+        if b[i] == b' ' {
+            n += 1;
+        }
+        i += 1;
+    }
+    n
+}
+
+// `mask.sql` picks by a byte of the hash, modulo these.
+const _: () = assert!(words_in(FIRST) == 128 && words_in(LAST) == 128 && words_in(CITY) == 128 && words_in(STREET) == 64 && words_in(WAY) == 8);
+
+/// A project's masking salt: what keys every rule that hashes, so the same value masks to the
+/// same output in every branch of the project and nothing is found again by hashing guesses. A
+/// secret: it goes into the masking statement and nowhere else (never a log, an answer, an
+/// error or a `Debug`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct Salt(String);
+
+impl Salt {
+    pub fn new(salt: impl Into<String>) -> Salt {
+        Salt(salt.into())
+    }
+
+    /// The salt itself, for the masking statement only.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Salt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Salt(***)")
+    }
+}
 
 /// What masking a branch runs: one statement that rewrites every masked column (one `UPDATE`
-/// per table, all in one transaction, with the tables' triggers off so none copies the old
-/// values elsewhere), then each table's `VACUUM FULL` (the rows as they were leave the branch's
+/// per table, and one more where a unique index covers a column that keeps its values' shape; all
+/// in one transaction, with the tables' triggers off so none copies the old values elsewhere),
+/// then each table's `VACUUM FULL` (the rows as they were leave the branch's
 /// files), every materialized view refreshed (none keeps the old values), and a checkpoint.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Plan {
     pub update: String,
     pub after: Vec<String>,
 }
 
-/// The plan for `columns` (`schema.table.column` → rule), or why a rule can't be one. `salt`
-/// (random per run) keys `hash` and `email`, so a value can't be found again by hashing guesses;
-/// within one run the same input still gives the same output, so joins on it match.
-pub fn postgres(columns: &BTreeMap<String, String>, salt: &str) -> Result<Plan, String> {
-    let salt = literal(salt);
-    let mut tables: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+/// Never the rewrite: it holds the salt.
+impl std::fmt::Debug for Plan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Plan").field("after", &self.after).finish_non_exhaustive()
+    }
+}
+
+/// What a table's column is rewritten with: one rule for the column, or rules for paths inside
+/// its JSON.
+#[derive(Default)]
+struct Rewrite {
+    whole: Option<String>,
+    paths: Vec<(Vec<String>, String)>,
+}
+
+/// A mask's column (`schema.table.column`) and, past it, the path inside the column's JSON
+/// (`schema.table.column.profile.email`: as a search mask names a nested field, arrays on the way
+/// walked).
+pub fn split_path(path: &str) -> Option<([&str; 3], Vec<&str>)> {
+    let parts: Vec<&str> = path.split('.').collect();
+    if parts.len() < 3 || parts.iter().any(|p| p.is_empty()) {
+        return None;
+    }
+    Some(([parts[0], parts[1], parts[2]], parts[3..].to_vec()))
+}
+
+/// Whether `rules` name `column` (`schema.table.column`): the column itself, or a path inside
+/// its JSON.
+pub fn names_column(rules: &BTreeMap<String, String>, column: &str) -> bool {
+    rules.contains_key(column) || rules.range::<str, _>((std::ops::Bound::Excluded(column), std::ops::Bound::Unbounded)).next().is_some_and(|(k, _)| k.strip_prefix(column).is_some_and(|rest| rest.starts_with('.')))
+}
+
+/// The plan for `columns` (`schema.table.column` → rule, or `schema.table.column.path.in.json`
+/// → rule), or why a rule can't be one. `salt` (the project's) keys every rule that hashes, so a
+/// value can't be found again by hashing guesses, and the same input gives the same output in
+/// every branch of the project, so joins on it match.
+pub fn postgres(columns: &BTreeMap<String, String>, salt: &Salt) -> Result<Plan, String> {
+    let mut tables: BTreeMap<(String, String), BTreeMap<String, Rewrite>> = BTreeMap::new();
     for (path, rule) in columns {
-        let parts: Vec<&str> = path.split('.').collect();
-        let [schema, table, column] = parts[..] else { return Err(format!("{path:?} isn't schema.table.column")) };
-        if [schema, table, column].iter().any(|p| p.is_empty()) {
-            return Err(format!("{path:?} isn't schema.table.column"));
+        let Some(([schema, table, column], inside)) = split_path(path) else { return Err(format!("{path:?} isn't schema.table.column")) };
+        let rule = rule.trim();
+        if !is_rule(rule) {
+            return Err(format!("{path}: {rule:?} isn't a rule ({RULES})"));
         }
-        let c = ident(column);
-        let value = match rule.trim() {
-            "null" => "NULL".to_string(),
-            "redact" => format!("CASE WHEN {c} IS NULL THEN NULL ELSE '***' END"),
-            "hash" => format!("md5({salt} || {c}::text)"),
-            "email" => format!("CASE WHEN {c} IS NULL THEN NULL ELSE 'user-' || left(md5({salt} || {c}::text), 12) || '@example.invalid' END"),
-            r => match r.strip_prefix("fixed:") {
-                Some(v) => literal(v),
-                None => return Err(format!("{path}: {rule:?} isn't a rule ({RULES})")),
-            },
-        };
-        tables.entry((schema.to_string(), table.to_string())).or_default().push(format!("{c} = {value}"));
+        let rewrite = tables.entry((schema.to_string(), table.to_string())).or_default().entry(column.to_string()).or_default();
+        match inside.is_empty() {
+            true => rewrite.whole = Some(rule.to_string()),
+            false => rewrite.paths.push((inside.iter().map(|p| p.to_string()).collect(), rule.to_string())),
+        }
+    }
+    // The salt, as each statement reads it: set once for the transaction (below), so it's in the
+    // statement's text once.
+    const SALT: &str = "(SELECT current_setting('roll.mask_salt'))";
+    // A table's rewrite, and its columns that a one-to-one rule may have written set aside
+    // (`roll_park`): each with whether a unique index covers it, read once a statement.
+    #[derive(Default)]
+    struct Sets {
+        rewrite: Vec<String>,
+        parked: Vec<(String, String)>,
+    }
+    let mut sets: BTreeMap<&(String, String), Sets> = BTreeMap::new();
+    for (at, rewrites) in &tables {
+        let rel = format!("{}::regclass", literal(&format!("{}.{}", ident(&at.0), ident(&at.1))));
+        let table = sets.entry(at).or_default();
+        for (column, rewrite) in rewrites {
+            let c = ident(column);
+            let unique = format!("(SELECT pg_temp.roll_unique({rel}, {}))", literal(column));
+            let value = match &rewrite.whole {
+                Some(rule) => match rule.as_str() {
+                    "null" => "NULL".to_string(),
+                    "redact" => format!("CASE WHEN {c} IS NULL THEN NULL ELSE '***' END"),
+                    "hash" => format!("md5({SALT} || {c}::text)"),
+                    "email" => format!("CASE WHEN {c} IS NULL THEN NULL ELSE 'user-' || left(md5({SALT} || {c}::text), 12) || '@example.invalid' END"),
+                    r if REALISTIC.contains(&r) => {
+                        table.parked.push((unique.clone(), c.clone()));
+                        format!("pg_temp.roll_mask({}, {SALT}, {c}::text, {unique}, {unique})", literal(r))
+                    }
+                    r => literal(r.strip_prefix("fixed:").unwrap_or(r)),
+                },
+                // The column's JSON with each path's rule applied in turn (a `json` column's goes
+                // through `jsonb` and back).
+                None => rewrite.paths.iter().fold(format!("pg_temp.roll_json({c}, {})", literal(&format!("{}.{}.{column}", at.0, at.1))), |json, (inside, rule)| {
+                    let parts: Vec<String> = inside.iter().map(|p| literal(p)).collect();
+                    format!("pg_temp.roll_mask_json({json}, ARRAY[{}], 1, {}, {SALT}, {unique})", parts.join(", "), literal(rule))
+                }),
+            };
+            table.rewrite.push(format!("{c} = {value}"));
+        }
     }
     // Only the catalog's own names resolve (nothing the branch's role made can stand in for a
     // function this runs as the superuser), literals read as written, and no trigger of the masked
     // tables runs for the rewrite (an audit log's copy of OLD, a notification): each table's user
     // triggers are switched off and then put back exactly as they were (`ALWAYS`, `REPLICA` and
     // disabled ones too; `session_replication_role` would let those fire).
-    let mut update = String::from("BEGIN;\nSET LOCAL search_path = pg_catalog, pg_temp;\nSET LOCAL standard_conforming_strings = on;\n");
+    //
+    // The statement holds the salt, so the server logs none of it: not if it fails (in the
+    // transaction), and not for how long it ran (which is written once the transaction is over,
+    // so for the session, which ends with the statement). Nothing here can stop a server set to
+    // log every statement as it arrives.
+    let mut update = String::from(
+        "BEGIN;\nSET LOCAL search_path = pg_catalog, pg_temp;\nSET LOCAL standard_conforming_strings = on;\n\
+         SET LOCAL log_min_error_statement = 'panic';\nSET log_min_duration_statement = -1;\n",
+    );
+    // The functions first, always: the salt then comes well past the start of a running
+    // statement that Postgres shows the roles that may read other sessions' (`pg_stat_activity`:
+    // `track_activity_query_size`, 1024 bytes unless the server was given more).
+    update.push_str(&functions_sql());
     let rels: Vec<String> = tables.keys().map(|(schema, table)| format!("{}::regclass", literal(&format!("{}.{}", ident(schema), ident(table))))).collect();
     update.push_str(&format!(
         "CREATE TEMP TABLE roll_triggers ON COMMIT DROP AS SELECT tgrelid::regclass::text AS rel, tgname, tgenabled FROM pg_catalog.pg_trigger WHERE NOT tgisinternal AND tgrelid IN ({});\n",
         rels.join(", ")
     ));
     update.push_str("DO $roll$ DECLARE r record; BEGIN FOR r IN SELECT DISTINCT rel FROM roll_triggers LOOP EXECUTE pg_catalog.format('ALTER TABLE %s DISABLE TRIGGER USER', r.rel); END LOOP; END $roll$;\n");
+    // For this transaction only, and answered as a boolean (a statement's rows go back to the caller).
+    update.push_str(&format!("SELECT set_config('roll.mask_salt', {}, true) IS NULL;\n", literal(salt.expose())));
     let mut after = Vec::new();
-    for ((schema, table), sets) in &tables {
+    for ((schema, table), sets) in &sets {
         let t = format!("{}.{}", ident(schema), ident(table));
-        update.push_str(&format!("UPDATE {t} SET {};\n", sets.join(", ")));
+        update.push_str(&format!("UPDATE {t} SET {};\n", sets.rewrite.join(", ")));
+        // The values set aside, taken back: only where a unique index covers one of the columns
+        // (a second pass over the table, so not where none does).
+        if !sets.parked.is_empty() {
+            let back: Vec<String> = sets.parked.iter().map(|(unique, c)| format!("{c} = CASE WHEN {unique} THEN pg_temp.roll_unpark({c}::text) ELSE {c} END")).collect();
+            let any: Vec<&str> = sets.parked.iter().map(|(unique, _)| unique.as_str()).collect();
+            update.push_str(&format!("UPDATE {t} SET {} WHERE {};\n", back.join(", "), any.join(" OR ")));
+        }
         // Maintenance runs as the table's owner, with a safe search_path (PostgreSQL 17+).
         after.push(format!("VACUUM (FULL, ANALYZE) {t}"));
     }
@@ -77,13 +218,24 @@ pub fn postgres(columns: &BTreeMap<String, String>, salt: &str) -> Result<Plan, 
     Ok(Plan { update, after })
 }
 
-/// Whether `rule` is one a Postgres column can have.
+/// The functions the realistic rules and the JSON paths call (`mask.sql`), with the word lists
+/// in place: made in the masking session's own `pg_temp`, whatever the rules (see [`postgres`]).
+fn functions_sql() -> String {
+    let mut sql = String::from(include_str!("mask.sql"));
+    for (name, list) in [(":first:", FIRST), (":last:", LAST), (":city:", CITY), (":street:", STREET), (":way:", WAY)] {
+        sql = sql.replace(name, &literal(list));
+    }
+    sql
+}
+
 /// A Postgres column's rule that leaves it as it is, where it would be masked by default (it looks
 /// like people's data, and its parent has rules): the project's word that it isn't.
 pub const KEEP: &str = "keep";
 
+/// Whether `rule` is one a Postgres column can have.
 pub fn is_rule(rule: &str) -> bool {
-    matches!(rule.trim(), "null" | "redact" | "hash" | "email") || rule.trim().starts_with("fixed:")
+    let rule = rule.trim();
+    matches!(rule, "null" | "redact" | "hash" | "email") || REALISTIC.contains(&rule) || rule.starts_with("fixed:")
 }
 
 /// A quoted identifier: any name, as itself.
@@ -452,14 +604,45 @@ const PG_RANGES: [&str; 12] = [
 ];
 
 /// The most characters a text rule writes (`email`: `user-` + 12 + `@example.invalid`; `hash`:
-/// an md5).
+/// an md5; a word-list rule: its longest picks, a street's number up to 998). `phone`, `postcode`
+/// and `format` write the value's own length, so they fit wherever the value did.
 fn width(rule: &str) -> usize {
+    let longest = |list: &str| list.split(' ').map(str::len).max().unwrap_or(0);
+    let street = 3 + 1 + longest(STREET) + 1 + longest(WAY);
     match rule {
         "email" => 33,
         "hash" => 32,
         "redact" => 3,
+        "first_name" => longest(FIRST),
+        "last_name" => longest(LAST),
+        "name" => longest(FIRST) + 1 + longest(LAST),
+        "city" => longest(CITY),
+        "street" => street,
+        "address" => street + 2 + longest(CITY),
         _ => 0,
     }
+}
+
+/// The realistic rule for a column named `name` that holds `what`, for a reviewer to read a
+/// list by: which part of a name or an address its words say it is. `None`: the kinds that
+/// stay `redact` (a date of birth, an IP address or a secret has no shape worth keeping).
+fn realistic(what: Personal, name: &str) -> Option<&'static str> {
+    let w = unglue(words(name));
+    let any = |of: &[&str]| w.iter().any(|x| of.contains(&x.as_str()));
+    Some(match what {
+        Personal::Name if any(&["first", "given", "middle", "forename", "firstname"]) => "first_name",
+        Personal::Name if any(&["last", "family", "surname", "maiden", "lastname"]) => "last_name",
+        Personal::Name => "name",
+        Personal::Phone => "phone",
+        Personal::Address if any(&["city"]) => "city",
+        Personal::Address if any(&["street"]) => "street",
+        Personal::Address if any(&["zip", "postcode", "postal"]) => "postcode",
+        // A house number: its own shape.
+        Personal::Address if any(&["house"]) => "format",
+        Personal::Address => "address",
+        Personal::NationalId | Personal::Financial => "format",
+        _ => return None,
+    })
 }
 
 /// Whether a column of `kind` with type `ty` holds text (`None`: the product didn't say).
@@ -477,9 +660,11 @@ fn is_text(kind: crate::Kind, ty: Option<&str>) -> bool {
 }
 
 /// The rule a Postgres column holding `what` takes: what its type and constraints can hold
-/// (`redact` and `hash` write text that must fit its length, `null` needs a nullable column),
-/// one value per row where a unique index covers it, nothing where only a null fits and it
-/// can't hold one.
+/// (a word-list rule, `redact` and `hash` write text that must fit its length, `null` needs a
+/// nullable column), one value per row where a unique index covers it, nothing where only a null
+/// fits and it can't hold one. A column no unique index covers gets the rule that reads like
+/// its data ([`realistic`]), then `format`, which always fits; one a unique index covers stays
+/// with `email` and `hash`, whose outputs differ under any collation.
 fn postgres_rule(what: Personal, c: &Column) -> Option<String> {
     let null = || (!c.not_null).then(|| "null".to_string());
     let (name, len, array) = pg_type(c.r#type.as_deref().unwrap_or("text"));
@@ -490,12 +675,13 @@ fn postgres_rule(what: Personal, c: &Column) -> Option<String> {
         Takes::Any => {}
     }
     if PG_TEXT.contains(&name.as_str()) {
-        let tried: &[&str] = match what {
-            Personal::Secret if !c.not_null => &["null"],
-            Personal::Email if c.unique => &["email", "hash"],
-            Personal::Email => &["email", "redact"],
+        let named = c.path.rsplit('.').next().unwrap_or_default();
+        let tried: &[&str] = match (what, realistic(what, named)) {
+            (Personal::Secret, _) if !c.not_null => &["null"],
+            (Personal::Email, _) if c.unique => &["email", "hash"],
+            (Personal::Email, _) => &["email", "redact"],
             _ if c.unique => &["hash"],
-            Personal::NationalId => &["hash", "redact"],
+            (_, Some(rule)) => &[rule, "format"],
             _ => &["redact"],
         };
         // The first that fits the column's length; else a null where it can hold one.
@@ -634,17 +820,20 @@ mod tests {
         .into_iter()
         .map(|(a, b)| (a.to_string(), b.to_string()))
         .collect();
-        let p = super::postgres(&cols, "s4lt").unwrap();
+        let p = super::postgres(&cols, &super::Salt::new("s4lt")).unwrap();
         assert!(p.update.starts_with("BEGIN;\n") && p.update.ends_with("COMMIT;"), "{}", p.update);
         assert!(p.update.contains("SET LOCAL search_path = pg_catalog, pg_temp"), "only the catalog's names: {}", p.update);
         assert!(p.update.contains("DISABLE TRIGGER USER") && p.update.contains("ENABLE ALWAYS"), "triggers off, then back as they were: {}", p.update);
         assert!(!p.update.contains("session_replication_role"), "REPLICA triggers would fire: {}", p.update);
-        assert!(p.update.contains("md5('s4lt' || \"email\"::text)"), "salted: {}", p.update);
+        assert!(p.update.contains("md5((SELECT current_setting('roll.mask_salt')) || \"email\"::text)"), "salted: {}", p.update);
+        assert!(p.update.matches("s4lt").count() == 1 && p.update.find("s4lt") > Some(1024), "the salt once, past what pg_stat_activity shows of a running statement: {}", p.update);
         assert!(p.update.contains(r#"UPDATE "public"."users" SET "email" = CASE WHEN "email" IS NULL"#), "{}", p.update);
         assert!(p.update.contains(r#""name" = 'it''s; DROP TABLE users; --'"#), "a value stays one literal: {}", p.update);
         assert!(p.update.contains(r#"UPDATE "app"."we""ird" SET "ip" = NULL"#), "a quote in a name stays a name: {}", p.update);
         assert_eq!(p.after.len(), 4, "two tables' vacuums, the views, a checkpoint");
-        assert!(super::postgres(&[("a.b.c".to_string(), "mask_default()".to_string())].into_iter().collect(), "s").is_err());
+        assert!(!format!("{p:?}").contains("s4lt"), "the salt is in no Debug: {p:?}");
+        assert!(p.update.contains("SET LOCAL log_min_error_statement = 'panic'") && p.update.contains("\nSET log_min_duration_statement = -1"), "nor in the server's log if the rewrite fails or runs long: {}", p.update);
+        assert!(super::postgres(&[("a.b.c".to_string(), "mask_default()".to_string())].into_iter().collect(), &super::Salt::new("s")).is_err());
     }
 
 }

@@ -259,6 +259,10 @@ Measured again 2026-11-29 after the error page, ⌘K's places and the error repo
 before content (+6 KiB). Kept as is. The biggest part, the palette (about 4 KiB compressed), could
 load on the first ⌘K, but that's about 1% of first load against a wait on the first press.
 
+Re-measured on a quiet machine (load average 6 on 36 cores, 2026-11-29 22:40, five runs): 4.1 s
+to content on the 1.6 Mbit/s, 150 ms link (4111–4143 ms), with the same 392 KiB of scripts. The
+7.0 s read earlier at load 60 was the machine, not the page.
+
 ## On a phone
 
 - **A project's canvas is one column of cards** below 640 px, in reading order (by row, then
@@ -384,10 +388,61 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Weight, measured where the machine is quiet.** The slow-link time to content can't be read
-   on this server while its load average is about 60 (7.0 s, against 4.2 s measured quieter, with
-   only 6 KiB more script: the browser's own work is what slowed). Measure it again when the load
-   is down, or on the laptop.
+1. **The rest of the 2026-11-30 review, interaction and consistency.** Tables (numbers in mono and right-aligned,
+   truncation with the full value in a tooltip; the test rolld needs rows seeded first: on it only
+   queues' Usage has numbers in a table, and those pass), and empty states' wording and first
+   action, compared side by side across products.
+
+Looked at and fixed in the 2026-11-30 review (the pages the earlier sweeps skipped: Deploy,
+Invites, Testers, agents' Connect and Shares, a token's page, queues' tabs, code's owner and repo
+pages, storage's sign-in, streams; dark and light):
+- Deploy and Invites drew with no sidebar or header; both are in the frame now, and the framed
+  pages leave their padding to it (#1463).
+- With roll apps or the edge on, a path rolld doesn't serve answered a bare 404 without CORS, which
+  the dashboard read as "Can't reach rolld" (with the offline line). rolld's API now has a 404
+  fallback of its own that later router merges keep (#1462).
+- Sixteen rows and cells that open, select or expand on a click took no keyboard: Postgres
+  databases, stream topics, queues' users, connections and exchanges, the tasks lists and
+  schedules, an app's deployments, the NoSQL, search cluster, Discover and index browser tables,
+  and Redis's long values. They take Tab now, Enter or Space does what the click does, and the
+  focus ring is drawn inside the row (`pressable` in components/ui.tsx). `scripts/click-only.mjs`
+  lists every element with an `onClick` and no role, tabIndex or key handler. What it still lists
+  is on purpose: the canvas's cards, the drawer's backdrop, the marketing pieces, wrappers that
+  stop a click reaching the row, and tasks' error line, which a click dismisses.
+
+- How long ago: seven functions said it seven ways ("12s ago" and "0s ago", "just now", "400d ago",
+  "1y ago", a date after 60 days). `lib/time.ts`'s `ago` is the one way now ("just now", then m, h,
+  d, mo, y), and the others call it (#1466). The agents surface keeps T3's "5 min ago".
+
+- The project's Add menu, a command menu (type to filter, Enter takes the first match), took no
+  arrows, and Escape dropped focus on the page. Arrows now walk the search and the options (down
+  into the list, up back to the search), and Escape gives focus back to Add.
+- The account menu and roll code's ref picker took no arrows either, and Escape inside them, or
+  inside secrets' Notify me, dropped focus on the page. Up or Down on their button opens them, the
+  arrows walk their items, and Escape gives focus back to the button. The pieces are shared in
+  components/ui.tsx: `useDismiss` (a press outside or Escape closes; Escape from inside hands focus
+  back) and `walkArrows`. Previews' Branch button opens a form, not a menu: Tab is right there.
+
+- Twenty-six "Are you sure?" questions (deleting a queue, a topic, a branch, a vhost; purging,
+  revoking, force-closing) were the browser's own `confirm()` box: grey, unstyled, the site's
+  address as its title, and in Chrome a "prevent this page from creating more dialogs" box. They're
+  roll's dialog now (`confirmAction` in components/confirm-dialog.tsx, drawn by `ConfirmHost` in
+  the frame): the question as the title, the rest as the lead, the button named by its verb and red
+  when it removes something, and focus on Cancel then, so Enter can't delete. Nothing in the
+  dashboard calls `confirm()` any more.
+- An app's per-minute metrics table had its figures left-aligned under left-aligned headings; they
+  line up by place on the right now, as the service's other tables do.
+
+Looked at and left: agents' Connect and Shares put an icon before the heading; that's the agents
+surface's own system (docs/code/agents-design.md). Testers, seen by someone who isn't an admin,
+puts its heading inside the empty panel, like Account signed out.
+
+Looked at and fixed: two pages reached from chat messages, Chat identities and an alert's
+Acknowledge link, drew with no sidebar or header. Both are in the frame now. The alert page reads
+with the skeleton, fails with `LoadFailed` and Try again, and keeps the alert on screen when an
+acknowledge fails (#1455).
+
+Looked at and settled: the slow-link weight, re-measured quiet (see "Weight"): 4.1 s.
 
 Looked at and fixed in a review of every page at 1440 px against Linear and Vercel (2026-11-29,
 contact sheets held and loaded): the header's crumb was lowercase on every product page ("redis",

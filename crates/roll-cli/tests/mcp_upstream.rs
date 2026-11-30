@@ -1,7 +1,7 @@
 //! `roll mcp upstream …`, the real binary against the MCP gateway's routes behind rolld's gate in
 //! process (docs/mcp.md, "From the CLI"), with a fake upstream MCP server on loopback: an operator
 //! registers an upstream (its credential from stdin, never the command line), reads what it lists,
-//! pins it with the hashes that were read, and removes it.
+//! pins it with the hashes that were read, limits its calls, and removes it.
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
@@ -152,14 +152,30 @@ async fn an_upstream_is_registered_reviewed_and_removed_from_the_cli() {
     let reviewed = out(&roll(&api, &["mcp", "upstream", "review", "tracker", "--tool", &format!("search={search}"), "--tool", "create_issue", "--yes"], None));
     assert!(reviewed.contains("pinned for tracker: tracker__create_issue (write), tracker__search (read)"), "{reviewed}");
 
+    // A pinned tool is curated without unpinning it: listed under an alias, in the operator's own
+    // words (read from stdin), held at a stricter action than its annotations gave it (never a
+    // looser one), and `show` says so beside what the upstream listed.
+    let curated = out(&roll(&api, &["mcp", "upstream", "curate", "tracker", "create_issue", "--alias", "open", "--description-stdin", "--action", "delete"], Some("Open one issue.\n")));
+    assert!(curated.contains("tracker's create_issue: listed as tracker__open, with your description, held at delete (its annotations say write)"), "{curated}");
+    let shown = out(&roll(&api, &["mcp", "upstream", "show", "tracker"], None));
+    assert!(shown.contains("    listed as: tracker__open") && shown.contains("      Open one issue.") && shown.contains("Open an issue"), "{shown}");
+    assert!(shown.contains("  create_issue  offered  delete  ") && shown.contains("    action: you hold it at delete (its annotations say write)"), "{shown}");
+
     // Its definition changes after the review: it's held, with what was pinned and what it is now.
     fake.lock().unwrap().changed = true;
     let held = out(&roll(&api, &["mcp", "upstream", "show", "tracker"], None));
-    assert!(held.contains("  create_issue  held (changed)  write  ") && held.contains("    pinned:") && held.contains("    now:") && held.contains("  search  offered  read  "), "{held}");
+    assert!(held.contains("  create_issue  held (changed)  delete  ") && held.contains("    pinned:") && held.contains("    now:") && held.contains("  search  offered  read  "), "{held}");
     // Pinning one tool leaves exactly that one offered.
     let again = out(&roll(&api, &["mcp", "upstream", "review", "tracker", "--tool", "search", "--yes"], None));
     assert!(again.contains("no longer offered: create_issue") && again.contains("pinned for tracker: tracker__search (read)"), "{again}");
     assert_eq!(pinned(), ["search"]);
+
+    // Its limits are set from the terminal, and `show` prints them beside how its calls went.
+    let limited = out(&roll(&api, &["mcp", "upstream", "limits", "tracker", "--per-minute", "120", "--per-caller", "20"], None));
+    assert!(limited.contains("tracker: 120 calls a minute in all, 20 calls a minute from each caller"), "{limited}");
+    let shown = out(&roll(&api, &["mcp", "upstream", "show", "tracker"], None));
+    assert!(shown.contains("limits: 120 calls a minute in all, 20 calls a minute from each caller") && shown.contains("calls (last 15 min, this node): 0, 0 tool errors"), "{shown}");
+    assert!(out(&roll(&api, &["mcp", "upstream", "limits", "tracker", "--none"], None)).contains("tracker: no limits"));
 
     // One that takes a sign-in: nobody is connected, and connecting is the dashboard's (a shared
     // one has nobody to sign in).

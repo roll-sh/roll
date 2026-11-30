@@ -21,6 +21,8 @@ import {
   useNow,
   usePoll,
 } from "./ui";
+import { pressable } from "@/components/ui";
+import { confirmAction } from "@/components/confirm-dialog";
 
 const PRESETS = ["*/5 * * * *", "0 * * * *", "0 9 * * *", "0 9 * * 1-5", "@every 30s"];
 
@@ -87,7 +89,7 @@ export function SchedulesTab() {
               <li key={s.id} className="border-b border-line last:border-0">
                 <div
                   className="flex cursor-pointer items-center gap-3 px-5 py-3 transition hover:bg-panel-2/60"
-                  onClick={() => setExpanded(open ? null : s.id)}
+                  {...pressable(() => setExpanded(open ? null : s.id))}
                 >
                   <StateDot state={s.paused ? "paused" : "pending"} title={s.paused ? "paused" : "armed"} />
                   <div className="w-44 shrink-0">
@@ -136,9 +138,9 @@ export function SchedulesTab() {
                     <button
                       title="Delete"
                       disabled={busy !== null}
-                      onClick={() => {
+                      onClick={async () => {
                         const warn = owned ? " It belongs to a function trigger and comes back on the next app sync." : "";
-                        if (confirm(`Delete schedule ${s.id}?${warn}`)) act(`del-${s.id}`, () => tasks.deleteSchedule(s.id));
+                        if ((await confirmAction(`Delete schedule ${s.id}?${warn}`))) act(`del-${s.id}`, () => tasks.deleteSchedule(s.id));
                       }}
                       className={`${iconBtn} hover:text-danger`}
                     >

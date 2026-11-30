@@ -1346,7 +1346,11 @@ pub enum AppsCmd {
     /// Heroku CLI's login): its process types, dyno sizes, add-ons and domains. `--from render
     /// --service NAME_OR_ID` (or `--project NAME --environment NAME`, for every service of a
     /// Render environment) reads running Render services the same way, with `RENDER_API_KEY`:
-    /// their instance types, instances, disks, databases and domains.
+    /// their instance types, instances, disks, databases and domains. `--from railway --project
+    /// NAME_OR_ID` reads a running Railway project's environment (`--environment`, production
+    /// when none is named) through Railway's API, with `RAILWAY_API_TOKEN` (an account's or a
+    /// workspace's token) or `RAILWAY_TOKEN` (a project token): its services, volumes,
+    /// databases, domains and the variables' references.
     #[command(alias = "import-compose")]
     Import {
         /// The file (default: the one of those here).
@@ -1363,18 +1367,20 @@ pub enum AppsCmd {
         /// (`srv-…`).
         #[arg(long, value_name = "NAME_OR_ID", conflicts_with_all = ["file", "app", "project"])]
         service: Option<String>,
-        /// With `--from render`: the Render project whose environment (`--environment`) is read,
-        /// every service of it.
-        #[arg(long, value_name = "NAME", requires = "environment", conflicts_with_all = ["file", "app"])]
+        /// With `--from render` or `--from railway`: the project whose environment
+        /// (`--environment`) is read, every service of it, by its name or its id.
+        #[arg(long, value_name = "NAME_OR_ID", conflicts_with_all = ["file", "app"])]
         project: Option<String>,
-        /// With `--project`: the Render environment to read (`production`).
+        /// With `--project`: the environment to read (`production`). Render needs it said;
+        /// Railway reads production without it, or a project token's own environment.
         #[arg(long, value_name = "NAME", requires = "project")]
         environment: Option<String>,
-        /// With `--app` or `--from render`: write the variables (Heroku's config vars; a Render
-        /// service's own and its env groups') to this `.env` file, which only you can read
-        /// (0600), for `roll apps vars --from-file`. Several Render services get a file each,
-        /// the service's name before the extension (`old.env`: `old.api.env`). The values are
-        /// never printed and never in roll.toml; a database's and the platform's own are left out.
+        /// With `--app`, `--from render` or `--from railway`: write the variables (Heroku's
+        /// config vars; a Render service's own and its env groups'; a Railway service's own and
+        /// the shared ones it references) to this `.env` file, which only you can read (0600),
+        /// for `roll apps vars --from-file`. Several services get a file each, the service's
+        /// name before the extension (`old.env`: `old.api.env`). The values are never printed
+        /// and never in roll.toml; a database's and the platform's own are left out.
         #[arg(long, value_name = "FILE")]
         vars_out: Option<PathBuf>,
         /// Replace `--vars-out`'s file if it exists.
@@ -1408,8 +1414,9 @@ pub enum AppsCmd {
     /// The project's log drains: list them, `--add <https url>` (prints its signing secret
     /// once; `--format otlp` for a collector's `/v1/logs`, `--format syslog` for
     /// `syslog+tls://host:port`, `--format s3` for `https://<endpoint>/<bucket>[/<prefix>]` with
-    /// `--header aws-access-key-id=… --header aws-secret-access-key=…`), `--edit <id>`, `--test
-    /// <id>`, or `--remove <id>`.
+    /// `--header aws-access-key-id=… --header aws-secret-access-key=…`), `--search <cluster>` (logs
+    /// and each minute's metrics into a roll search cluster), `--edit <id>`, `--test <id>`, or
+    /// `--remove <id>`.
     Drains {
         #[command(flatten)]
         target: Target,
@@ -1432,6 +1439,11 @@ pub enum AppsCmd {
         /// With `--search`: how long the stream keeps them (1–3650 days, default 30).
         #[arg(long, requires = "search")]
         retention_days: Option<u32>,
+        /// With `--search` or `--edit`: each environment's minutes (requests, latency, CPU, memory,
+        /// instances) into the cluster's metrics data stream too. On for a new search drain;
+        /// `--metrics false` leaves them out.
+        #[arg(long, num_args = 0..=1, default_missing_value = "true", value_name = "BOOL")]
+        metrics: Option<bool>,
         /// With `--add`: how its lines go: `ndjson` (the default, signed), `otlp` (OpenTelemetry
         /// logs over OTLP/HTTP JSON) or `syslog` (RFC 5424 over TLS).
         #[arg(long, requires = "add", value_parser = ["ndjson", "otlp", "syslog", "s3"])]
@@ -2558,6 +2570,51 @@ fn write_vars_out(file: &Path, force: bool, header: &str, vars: &[(String, Strin
         eprintln!("warning: git doesn't ignore {}: add it to .gitignore before a commit takes it", file.display());
     }
     Ok(())
+}
+
+/// What `roll apps import` does with running services read from `platform` (Render, Railway):
+/// the notes, roll.toml written or printed, and each service's variables in a file of its own
+/// (`--vars-out`'s when there's one service), whose header says what was `left_out`. `None` when
+/// it's all been printed; else the JSON to print.
+fn imported_services(platform: &str, left_out: &str, live: crate::render::Live, vars_out: Option<&Path>, force: bool, write: bool, json_out: bool) -> anyhow::Result<Option<Value>> {
+    let taken = |f: &Path| !force && f.symlink_metadata().is_ok();
+    // One service's variables go in the file named; several services get a file each.
+    let files: Vec<Option<PathBuf>> = live.services.iter().map(|s| vars_out.filter(|_| !s.vars.is_empty()).map(|f| if live.services.len() == 1 { f.to_path_buf() } else { vars_file_of(f, &s.name) })).collect();
+    if let Some(f) = files.iter().flatten().find(|f| taken(f)) {
+        bail!("{} is there already: name another file, or replace it with --force", f.display());
+    }
+    let mut notes = live.notes;
+    if vars_out.is_none() {
+        notes.push("the variables weren't written: `--vars-out FILE` writes them to a file only you can read".into());
+    }
+    for n in &notes {
+        eprintln!("# {n}");
+    }
+    if write {
+        write_imported(&live.toml)?;
+    }
+    // Last, so a refusal above leaves no file of values behind.
+    for (s, file) in live.services.iter().zip(&files) {
+        let Some(file) = file else {
+            if vars_out.is_some() {
+                eprintln!("{} has no variables to write", s.name);
+            }
+            continue;
+        };
+        let mut header = format!("{} on {platform} (roll apps import --from {}): set them with `roll apps vars --from-file {} -s {}`, then delete this file", s.name, platform.to_ascii_lowercase(), file.display(), s.name);
+        if !s.left_out.is_empty() {
+            header.push_str(&format!("\n# left out ({left_out}): {}", s.left_out.join(", ")));
+        }
+        write_vars_out(file, force, &header, &s.vars, &s.left_out, std::slice::from_ref(&s.name))?;
+    }
+    if !json_out {
+        if !write {
+            print!("{}", live.toml);
+        }
+        return Ok(None);
+    }
+    let services: Vec<Value> = live.services.iter().zip(&files).map(|(s, file)| json!({ "name": s.name, "vars_file": file, "written": if file.is_some() { s.vars.iter().map(|(k, _)| k.as_str()).collect::<Vec<&str>>() } else { Vec::new() }, "left_out": s.left_out })).collect();
+    Ok(Some(json!({ "toml": live.toml, "notes": notes, "services": services })))
 }
 
 /// The `.env` file of one of several imported services: `file` with the service's name before
@@ -5592,12 +5649,19 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             }
             json!({ "toml": live.toml, "notes": live.notes, "services": live.services, "vars_file": vars_out, "written": written, "left_out": live.left_out })
         }
+        AppsCmd::Import { from, write, project: Some(project), environment, vars_out, force, .. } if from.as_deref() == Some("railway") => {
+            let live = crate::railway::read(&crate::railway::Select { project, environment }).await?;
+            match imported_services("Railway", "a link's to set, Railway's own, or a reference roll has nothing for", live, vars_out.as_deref(), force, write, json_out)? {
+                Some(v) => v,
+                None => return Ok(()),
+            }
+        }
         AppsCmd::Import { from, write, service, project, environment, vars_out, force, .. } if service.is_some() || project.is_some() => {
-            anyhow::ensure!(from.as_deref() == Some("render"), "--service and --project read running Render services: say `--from render`");
+            anyhow::ensure!(from.as_deref() == Some("render"), "--service reads a running Render service, and --project a Render or a Railway project: say `--from render` or `--from railway`");
             let select = match (service, project, environment) {
                 (Some(s), ..) => crate::render::Select::Service(s),
                 (None, Some(project), Some(environment)) => crate::render::Select::Environment { project, environment },
-                _ => bail!("--project goes with --environment: the Render environment whose services are read"),
+                _ => bail!("--project goes with --environment: the Render environment whose services are read (`--environment production`)"),
             };
             let taken = |f: &Path| !force && f.symlink_metadata().is_ok();
             // Before Render is asked anything: one service's file is the one named, and it's kept.
@@ -5605,46 +5669,13 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 bail!("{} is there already: name another file, or replace it with --force", f.display());
             }
             let live = crate::render::read(&select).await?;
-            // One service's variables go in the file named; several services get a file each.
-            let files: Vec<Option<PathBuf>> = live.services.iter().map(|s| vars_out.as_deref().filter(|_| !s.vars.is_empty()).map(|f| if live.services.len() == 1 { f.to_path_buf() } else { vars_file_of(f, &s.name) })).collect();
-            if let Some(f) = files.iter().flatten().find(|f| taken(f)) {
-                bail!("{} is there already: name another file, or replace it with --force", f.display());
+            match imported_services("Render", "a Render database's, or Render's own", live, vars_out.as_deref(), force, write, json_out)? {
+                Some(v) => v,
+                None => return Ok(()),
             }
-            let mut notes = live.notes;
-            if vars_out.is_none() {
-                notes.push("the variables weren't written: `--vars-out FILE` writes them to a file only you can read".into());
-            }
-            for n in &notes {
-                eprintln!("# {n}");
-            }
-            if write {
-                write_imported(&live.toml)?;
-            }
-            // Last, so a refusal above leaves no file of values behind.
-            for (s, file) in live.services.iter().zip(&files) {
-                let Some(file) = file else {
-                    if vars_out.is_some() {
-                        eprintln!("{} has no variables to write", s.name);
-                    }
-                    continue;
-                };
-                let mut header = format!("{} on Render (roll apps import --from render): set them with `roll apps vars --from-file {} -s {}`, then delete this file", s.name, file.display(), s.name);
-                if !s.left_out.is_empty() {
-                    header.push_str(&format!("\n# left out (a Render database's, or Render's own): {}", s.left_out.join(", ")));
-                }
-                write_vars_out(file, force, &header, &s.vars, &s.left_out, std::slice::from_ref(&s.name))?;
-            }
-            if !json_out {
-                if !write {
-                    print!("{}", live.toml);
-                }
-                return Ok(());
-            }
-            let services: Vec<Value> = live.services.iter().zip(&files).map(|(s, file)| json!({ "name": s.name, "vars_file": file, "written": if file.is_some() { s.vars.iter().map(|(k, _)| k.as_str()).collect::<Vec<&str>>() } else { Vec::new() }, "left_out": s.left_out })).collect();
-            json!({ "toml": live.toml, "notes": notes, "services": services })
         }
         AppsCmd::Import { file, from, write, vars_out, .. } => {
-            anyhow::ensure!(vars_out.is_none(), "--vars-out goes with a running app: `--from heroku --app NAME`, or `--from render --service NAME`");
+            anyhow::ensure!(vars_out.is_none(), "--vars-out goes with a running app: `--from heroku --app NAME`, `--from render --service NAME`, or `--from railway --project NAME`");
             let path = match file {
                 Some(f) => f,
                 None => {
@@ -5814,10 +5845,13 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             }
             v
         }
-        AppsCmd::Drains { target, add, bucket, prefix, search, namespace, retention_days, format, source, only_env, only_service, previews, every_env, every_service, header, edit, test, remove } => {
+        AppsCmd::Drains { target, add, bucket, prefix, search, namespace, retention_days, metrics, format, source, only_env, only_service, previews, every_env, every_service, header, edit, test, remove } => {
             let given = source.is_some() || !only_env.is_empty() || !only_service.is_empty() || previews.is_some() || !header.is_empty();
             if given && add.is_none() && edit.is_none() && bucket.is_none() && search.is_none() {
                 bail!("--source, --only-env, --only-service, --previews and --header go with --add or --edit");
+            }
+            if metrics.is_some() && search.is_none() && edit.is_none() {
+                bail!("--metrics goes with --search or --edit (a search drain's)");
             }
             let svc = service(api, &target).await?;
             let path = format!("/v1/apps/projects/{}/drains", enc(&s(&svc["project"])));
@@ -5848,7 +5882,10 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 }
                 settings.insert("headers".into(), Value::Object(h));
             }
-            let row = |d: &Value| format!("{}  {}{}  {}{}", s(&d["id"]), s(&d["host"]), d["format"].as_str().filter(|f| *f != "ndjson").map(|f| format!("  {f}")).unwrap_or_default(), d["sources"].as_array().map(|a| a.iter().map(s).collect::<Vec<_>>().join(",")).unwrap_or_default(), d["headers"].as_array().filter(|a| !a.is_empty()).map(|a| format!("  headers {}", a.iter().map(s).collect::<Vec<_>>().join(", "))).unwrap_or_default());
+            if let Some(m) = metrics {
+                settings.insert("metrics".into(), json!(m));
+            }
+            let row = |d: &Value| format!("{}  {}{}  {}{}{}", s(&d["id"]), s(&d["host"]), d["format"].as_str().filter(|f| *f != "ndjson").map(|f| format!("  {f}")).unwrap_or_default(), d["sources"].as_array().map(|a| a.iter().map(s).collect::<Vec<_>>().join(",")).unwrap_or_default(), d["metrics_stream"].as_str().filter(|_| d["metrics"] == true).map(|m| format!("  metrics into {m}")).unwrap_or_default(), d["headers"].as_array().filter(|a| !a.is_empty()).map(|a| format!("  headers {}", a.iter().map(s).collect::<Vec<_>>().join(", "))).unwrap_or_default());
             if let Some(id) = test {
                 let r = api.post(&format!("{path}/{}/test", enc(&id)), json!({})).await?;
                 if !json_out {
@@ -5861,7 +5898,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 r
             } else if let Some(id) = edit {
                 if settings.is_empty() {
-                    bail!("nothing to change: --source, --only-env, --only-service, --previews or --header");
+                    bail!("nothing to change: --source, --only-env, --only-service, --previews, --header or --metrics");
                 }
                 let d = api.call(reqwest::Method::PATCH, &format!("{path}/{}", enc(&id)), Some(Value::Object(settings))).await?;
                 if !json_out {

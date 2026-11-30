@@ -439,6 +439,20 @@ struct RollResources {
 }
 
 impl RollResources {
+    /// A Postgres project's main (root) branch and its primary endpoint's id, from roll
+    /// postgres' own records: nothing here wakes the compute.
+    async fn postgres_main(&self, r#ref: &str) -> anyhow::Result<(Arc<pg_control::Control>, pg_control::store::Branch, String)> {
+        let c = self.postgres.clone().ok_or_else(|| anyhow::anyhow!("roll postgres isn't on this node"))?;
+        let r = r#ref.to_string();
+        blocking(move || {
+            let project = c.store.project(&r)?.ok_or_else(|| anyhow::anyhow!("no Postgres project {r}"))?;
+            let main = c.store.branches(&project.id)?.into_iter().find(|b| b.parent_id.is_none()).ok_or_else(|| anyhow::anyhow!("{r} has no main branch"))?;
+            let ep = c.store.endpoints(&project.id)?.into_iter().find(|e| e.branch_id == main.id && e.is_primary()).ok_or_else(|| anyhow::anyhow!("{r} has no endpoint"))?;
+            Ok((c, main, ep.id))
+        })
+        .await
+    }
+
     /// roll previews' branch adapter for a link's kind: its own role for a Postgres branch (never
     /// the project's superuser), a parent check before adopting or deleting a name, the product's
     /// owner reached through the API.
@@ -529,6 +543,28 @@ impl RollResources {
             let (st, v) = api.call_status(method, &path, body).map_err(|e| anyhow::anyhow!("{e}"))?;
             anyhow::ensure!(st.is_success(), "roll tasks answered {st}: {}", v["error"].as_str().or(v["message"].as_str()).unwrap_or_default());
             Ok(v)
+        })
+        .await
+    }
+
+    /// A drain's data stream on a roll search cluster, through search's console as the operator
+    /// (its owner node on a fleet): roll apps' index template `name` (put again each time, so
+    /// it follows roll's), the stream (there already is fine) and its retention.
+    async fn drain_stream(&self, cluster: &str, name: &'static str, template: serde_json::Value, stream: &str, retention_days: u32) -> anyhow::Result<()> {
+        let (api, path, stream) = (self.products.clone(), format!("/v1/search/clusters/{cluster}/request"), stream.to_string());
+        blocking(move || {
+            let console = |method: &str, at: &str, body: serde_json::Value| -> anyhow::Result<(u64, String)> {
+                let (st, v) = api.call_status(axum::http::Method::POST, &path, Some(serde_json::json!({ "method": method, "path": at, "body": body }))).map_err(|e| anyhow::anyhow!("{e}"))?;
+                anyhow::ensure!(st.is_success(), "roll search answered {st}: {}", v["error"].as_str().unwrap_or_default());
+                Ok((v["status"].as_u64().unwrap_or(0), v["body"].as_str().unwrap_or_default().chars().take(300).collect()))
+            };
+            let (s, b) = console("PUT", &format!("/_index_template/{name}"), template)?;
+            anyhow::ensure!(s == 200, "its index template: {s} {b}");
+            let (s, b) = console("PUT", &format!("/_data_stream/{stream}"), serde_json::Value::Null)?;
+            anyhow::ensure!(s == 200 || b.contains("resource_already_exists_exception"), "the data stream: {s} {b}");
+            let (s, b) = console("PUT", &format!("/_data_stream/{stream}/_lifecycle"), serde_json::json!({ "data_retention": format!("{retention_days}d") }))?;
+            anyhow::ensure!(s == 200, "its retention: {s} {b}");
+            Ok(())
         })
         .await
     }
@@ -657,22 +693,35 @@ impl Resources for RollResources {
         b.delete(r#ref, id, name).await
     }
 
+    /// A Postgres link's owner role takes what was made since as the superuser (the SQL editor,
+    /// a deployment from before the link handed out the owner role, a restore to before the role
+    /// was): pg-control's `ensure_app_role` again, object by object in the app's own schemas.
+    async fn before_deploy(&self, kind: LinkKind, r#ref: &str) -> anyhow::Result<()> {
+        if kind != LinkKind::Postgres {
+            return Ok(());
+        }
+        let (c, main, _) = self.postgres_main(r#ref).await?;
+        c.ensure_app_role(&main.project_id, &main.id).await.map(drop).map_err(|e| {
+            anyhow::anyhow!("its owner role couldn't take what was made as the superuser ({e}), so a migration that changes those objects fails; the next deploy tries again, and so does POST /v1/projects/{}/branches/{}/app-role", main.project_id, main.id)
+        })
+    }
+
     async fn link_vars(&self, kind: LinkKind, r#ref: &str) -> anyhow::Result<Vec<(String, String)>> {
         match kind {
             // A tasks tenant: where its API is (as roll previews' tenant branch names it). Its
             // signing keys only the link's own key reads ([`Resources::link_vars_as`]).
             LinkKind::Tasks => Ok(vec![("ROLL_TASKS_URL".into(), format!("{}{}", self.api.0.trim_end_matches('/'), tasks_prefix(r#ref)))]),
+            // The main branch's owner role, never the project's superuser: the service's code
+            // would run programs on the compute with that (`COPY … TO PROGRAM`). Made the first
+            // time it's read, which wakes the compute; after that this reads roll's own records.
             LinkKind::Postgres => {
-                let c = self.postgres.clone().ok_or_else(|| anyhow::anyhow!("roll postgres isn't on this node"))?;
-                let r = r#ref.to_string();
-                blocking(move || {
-                    let project = c.store.project(&r)?.ok_or_else(|| anyhow::anyhow!("no Postgres project {r}"))?;
-                    let main = c.store.branches(&project.id)?.into_iter().find(|b| b.parent_id.is_none()).ok_or_else(|| anyhow::anyhow!("{r} has no main branch"))?;
-                    let ep = c.store.endpoints(&project.id)?.into_iter().find(|e| e.branch_id == main.id && e.is_primary()).ok_or_else(|| anyhow::anyhow!("{r} has no endpoint"))?;
-                    let uri = c.connection_uri(&project, &ep.id);
-                    Ok(vec![("DATABASE_URL".into(), uri)])
-                })
-                .await
+                let (c, main, ep) = self.postgres_main(r#ref).await?;
+                let main = match main.app_password {
+                    Some(_) => main,
+                    None => c.ensure_app_role(&main.project_id, &main.id).await.map_err(|e| anyhow::anyhow!("giving Postgres project {ref} its owner role: {e}"))?,
+                };
+                let uri = c.app_connection_uri(&main, &ep).ok_or_else(|| anyhow::anyhow!("Postgres project {ref} has no owner role"))?;
+                Ok(vec![("DATABASE_URL".into(), uri)])
             }
             LinkKind::Redis => {
                 let c = self.redis.clone().ok_or_else(|| anyhow::anyhow!("roll redis isn't on this node"))?;
@@ -744,30 +793,35 @@ impl Resources for RollResources {
     /// mappings without Elastic's `logs@settings`, so no ILM policy keeps them forever), the
     /// stream (there already is fine) and its retention.
     async fn log_stream(&self, cluster: &str, stream: &str, retention_days: u32) -> anyhow::Result<()> {
-        let (api, path, stream) = (self.products.clone(), format!("/v1/search/clusters/{cluster}/request"), stream.to_string());
-        blocking(move || {
-            let console = |method: &str, at: &str, body: serde_json::Value| -> anyhow::Result<(u64, String)> {
-                let (st, v) = api.call_status(axum::http::Method::POST, &path, Some(serde_json::json!({ "method": method, "path": at, "body": body }))).map_err(|e| anyhow::anyhow!("{e}"))?;
-                anyhow::ensure!(st.is_success(), "roll search answered {st}: {}", v["error"].as_str().unwrap_or_default());
-                Ok((v["status"].as_u64().unwrap_or(0), v["body"].as_str().unwrap_or_default().chars().take(300).collect()))
-            };
-            let template = serde_json::json!({
-                "index_patterns": ["logs-roll.apps-*"],
-                "priority": 200,
-                "data_stream": {},
-                "composed_of": ["logs@mappings", "ecs@mappings"],
-                "template": { "settings": { "index.codec": "best_compression", "index.mapping.ignore_malformed": true }, "lifecycle": { "data_retention": "30d" } },
-                "_meta": { "managed_by": "roll apps" },
-            });
-            let (s, b) = console("PUT", "/_index_template/roll-apps-logs", template)?;
-            anyhow::ensure!(s == 200, "its index template: {s} {b}");
-            let (s, b) = console("PUT", &format!("/_data_stream/{stream}"), serde_json::Value::Null)?;
-            anyhow::ensure!(s == 200 || b.contains("resource_already_exists_exception"), "the data stream: {s} {b}");
-            let (s, b) = console("PUT", &format!("/_data_stream/{stream}/_lifecycle"), serde_json::json!({ "data_retention": format!("{retention_days}d") }))?;
-            anyhow::ensure!(s == 200, "its retention: {s} {b}");
-            Ok(())
-        })
-        .await
+        let template = serde_json::json!({
+            "index_patterns": ["logs-roll.apps-*"],
+            "priority": 200,
+            "data_stream": {},
+            "composed_of": ["logs@mappings", "ecs@mappings"],
+            "template": { "settings": { "index.codec": "best_compression", "index.mapping.ignore_malformed": true }, "lifecycle": { "data_retention": "30d" } },
+            "_meta": { "managed_by": "roll apps" },
+        });
+        self.drain_stream(cluster, "roll-apps-logs", template, stream, retention_days).await
+    }
+
+    /// A search drain's metrics data stream, the same way: roll apps' template for
+    /// `metrics-roll.apps.otel-*`, which is Elastic's `metrics-otel@template` (a time series
+    /// stream with the mappings the OTLP intake's documents name) without `metrics@tsdb-settings`,
+    /// whose ILM policy would keep the points forever and outrank the stream's own retention.
+    async fn metric_stream(&self, cluster: &str, stream: &str, retention_days: u32) -> anyhow::Result<()> {
+        let template = serde_json::json!({
+            "index_patterns": ["metrics-roll.apps.otel-*"],
+            "priority": 200,
+            "data_stream": {},
+            "composed_of": ["otel@mappings", "otel@settings", "metrics-otel@mappings", "semconv-resource-to-ecs@mappings", "ecs-tsdb@mappings"],
+            "template": {
+                "settings": { "index.mode": "time_series", "index.mapping.total_fields.ignore_dynamic_beyond_limit": true },
+                "mappings": { "properties": { "data_stream.type": { "type": "constant_keyword", "value": "metrics" } } },
+                "lifecycle": { "data_retention": "30d" },
+            },
+            "_meta": { "managed_by": "roll apps" },
+        });
+        self.drain_stream(cluster, "roll-apps-metrics", template, stream, retention_days).await
     }
 
     async fn unlink(&self, kind: LinkKind, r#ref: &str, kept: &str) -> anyhow::Result<()> {

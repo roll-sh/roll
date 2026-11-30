@@ -22,8 +22,8 @@ pub enum Upstream {
     /// Register an upstream MCP server (Streamable HTTP). None of its tools is offered until it's
     /// reviewed (`roll mcp upstream review`).
     Add(Add),
-    /// An upstream read again now: its pinned tools (offered or held), what it lists that isn't
-    /// pinned, and each definition as text.
+    /// An upstream read again now: its limits, how its calls went lately, its pinned tools
+    /// (offered or held), what it lists that isn't pinned, and each definition as text.
     Show {
         /// Its id (mcpu_…) or name.
         upstream: String,
@@ -43,6 +43,13 @@ pub enum Upstream {
         #[arg(long)]
         yes: bool,
     },
+    /// Curate one pinned tool without unpinning it: list it under another name, describe it in
+    /// your own words, hide it, or decide its calls as a stricter action than its annotations
+    /// gave it. Rules and calls still name the tool as the upstream does.
+    Curate(Curate),
+    /// How many calls of an upstream's tools roll lets through a minute. Without a flag, the
+    /// limits it has.
+    Limits(Limits),
     /// Remove an upstream, its pinned tools and every person's connection to it. Asks first;
     /// `--yes` doesn't.
     Remove {
@@ -114,6 +121,54 @@ pub struct Add {
     credential: Option<String>,
     #[arg(long, hide = true)]
     client_secret: Option<String>,
+}
+
+#[derive(Args)]
+pub struct Curate {
+    /// Its id (mcpu_…) or name.
+    upstream: String,
+    /// The tool's own name at the upstream (never an alias).
+    tool: String,
+    /// List it as `<upstream>__<alias>` instead of under its own name.
+    #[arg(long, value_name = "NAME", conflicts_with = "no_alias")]
+    alias: Option<String>,
+    /// List it under its own name again.
+    #[arg(long)]
+    no_alias: bool,
+    /// Read your description of it from stdin: what a model is told instead of the upstream's.
+    #[arg(long, conflicts_with = "no_description")]
+    description_stdin: bool,
+    /// Use the upstream's own description again.
+    #[arg(long)]
+    no_description: bool,
+    /// Keep it pinned, and neither listed nor callable.
+    #[arg(long, conflicts_with = "show")]
+    hide: bool,
+    /// Offer it again.
+    #[arg(long)]
+    show: bool,
+    /// Decide its calls as a stricter action than its annotations gave it (never a looser one).
+    #[arg(long, value_name = "ACTION", value_parser = ["write", "delete"], conflicts_with = "no_action")]
+    action: Option<String>,
+    /// Decide its calls by its pinned action again.
+    #[arg(long)]
+    no_action: bool,
+}
+
+#[derive(Args)]
+pub struct Limits {
+    /// Its id (mcpu_…) or name.
+    upstream: String,
+    /// Calls a minute across every caller (0: no such limit).
+    #[arg(long, value_name = "N")]
+    per_minute: Option<u32>,
+    /// Calls a minute for each caller, a token or a person on an upstream that takes a sign-in
+    /// (0: no such limit).
+    #[arg(long, value_name = "N")]
+    per_caller: Option<u32>,
+    /// No limits.
+    #[arg(long, conflicts_with_all = ["per_minute", "per_caller"])]
+    none: bool,
 }
 
 /// Whether a reader can't see `c`, or it changes what they see around it: controls (escape
@@ -209,13 +264,21 @@ fn definition(d: &Value, indent: &str) -> String {
 /// `reviewRows`.
 struct Row<'a> {
     name: String,
+    /// What a call of it is decided as: a pinned tool's stricter of its annotations' and the
+    /// operator's own.
     action: String,
+    /// What its annotations said at its review (a pinned tool's).
+    pinned_action: Option<String>,
     /// offered; held as changed, gone or unreachable; new; or why it can't be pinned.
     state: String,
     /// The hash pinning it now would send: what it lists now. None: it can't be pinned as it is.
     hash: Option<String>,
     pinned: Option<&'a Value>,
     now: Option<&'a Value>,
+    /// How the operator curated it (a pinned tool's): `{alias, description, hidden, action}`.
+    curation: Option<&'a Value>,
+    /// Its name in an agent's list (a pinned tool's).
+    listed_as: Option<String>,
 }
 
 fn rows(d: &Value) -> Vec<Row<'_>> {
@@ -226,24 +289,79 @@ fn rows(d: &Value) -> Vec<Row<'_>> {
             Some("offered") => ("offered".to_string(), text(&t["hash"])),
             _ => (format!("held ({})", line(held)), if held == "changed" { text(&t["now_hash"]) } else { None }),
         };
-        Row { name: s(&t["name"]), action: cell(&t["action"]), state, hash, pinned: Some(&t["pinned"]), now: t.get("now") }
+        Row { name: s(&t["name"]), action: cell(&t["action"]), pinned_action: text(&t["pinned_action"]), state, hash, pinned: Some(&t["pinned"]), now: t.get("now"), curation: t.get("curation"), listed_as: text(&t["listed_as"]) }
     });
     let unpinned = d["unpinned"].as_array().into_iter().flatten().map(|t| match (t["reason"].as_str(), text(&t["now_hash"])) {
-        (Some("new"), Some(hash)) => Row { name: s(&t["name"]), action: cell(&t["action"]), state: "new".into(), hash: Some(hash), pinned: None, now: t.get("now") },
-        _ => Row { name: s(&t["name"]), action: "-".into(), state: format!("can't be pinned: {}", cell(&t["reason"])), hash: None, pinned: None, now: None },
+        (Some("new"), Some(hash)) => Row { name: s(&t["name"]), action: cell(&t["action"]), pinned_action: None, state: "new".into(), hash: Some(hash), pinned: None, now: t.get("now"), curation: None, listed_as: None },
+        _ => Row { name: s(&t["name"]), action: "-".into(), pinned_action: None, state: format!("can't be pinned: {}", cell(&t["reason"])), hash: None, pinned: None, now: None, curation: None, listed_as: None },
     });
     pinned.chain(unpinned).collect()
 }
 
-/// A row as `show` and a review print it: its line, then what was pinned and what it lists now.
+/// How a pinned tool was curated, one line each: nothing for one that wasn't.
+fn curation_lines(r: &Row<'_>) -> Vec<String> {
+    let Some(c) = r.curation else { return Vec::new() };
+    let mut out = Vec::new();
+    if c["alias"].is_string() {
+        out.push(format!("    listed as: {}", r.listed_as.as_deref().map_or_else(|| cell(&c["alias"]), line)));
+    }
+    if c["hidden"] == true {
+        out.push("    hidden: pinned, and neither listed nor callable".to_string());
+    }
+    if let Some(yours) = c["action"].as_str() {
+        out.push(format!("    action: {}", held_at(yours, &r.action, r.pinned_action.as_deref())));
+    }
+    if let Some(d) = c["description"].as_str() {
+        out.push("    your description (a model reads it instead of the upstream's):".to_string());
+        out.extend(seen(d).split('\n').map(|l| format!("      {l}")));
+    }
+    out
+}
+
+/// The operator's own action for a pinned tool, beside what its annotations said: it decides only
+/// while it's the stricter of the two.
+fn held_at(yours: &str, decided: &str, pinned: Option<&str>) -> String {
+    let pinned = pinned.map_or_else(|| "-".to_string(), line);
+    if yours == decided && pinned != decided {
+        format!("you hold it at {} (its annotations say {pinned})", line(yours))
+    } else {
+        format!("you hold it at {}, which changes nothing (its annotations say {pinned})", line(yours))
+    }
+}
+
+/// A row as `show` and a review print it: its line, how it was curated, then what was pinned
+/// and what it lists now.
 fn print_row(r: &Row<'_>, say: &dyn Fn(String)) {
     say(format!("  {}  {}  {}  {}", line(&r.name), r.state, r.action, r.hash.as_deref().map_or_else(|| "-".to_string(), line)));
+    curation_lines(r).into_iter().for_each(say);
     match (r.pinned, r.now) {
         (Some(was), Some(now)) => {
             say(format!("    pinned:\n{}    now:\n{}", definition(was, "      "), definition(now, "      ")).trim_end().to_string());
         }
         (Some(d), None) | (None, Some(d)) => say(definition(d, "    ").trim_end().to_string()),
         (None, None) => {}
+    }
+}
+
+/// An upstream's limits in words.
+fn limits_text(l: &Value) -> String {
+    let said: Vec<String> = [("calls_per_minute", "in all"), ("per_caller_per_minute", "from each caller")].into_iter().filter_map(|(k, whose)| Some(format!("{} calls a minute {whose}", l[k].as_u64()?))).collect();
+    if said.is_empty() { "none".to_string() } else { said.join(", ") }
+}
+
+/// How an upstream's calls went lately, on the node that answered: counts, how long the answered
+/// ones took, and the last failure (its reason may be the upstream's own words).
+fn print_stats(st: &Value) {
+    let n = |k: &str| st[k].as_u64().unwrap_or(0);
+    let took = match (st["p50_ms"].as_u64(), st["p95_ms"].as_u64()) {
+        (Some(p50), Some(p95)) => format!("; p50 {p50} ms, p95 {p95} ms"),
+        _ => String::new(),
+    };
+    println!("calls (last {} min, this node): {}, {} tool errors, {} unreachable, {} limited{took}", n("window_minutes"), n("calls"), n("tool_errors"), n("unreachable"), n("limited"));
+    if let (Some(at), Some(e)) = (st["last_error_at"].as_i64(), st["last_error"].as_object()) {
+        let why = e.get("upstream_text").or_else(|| e.get("text")).map(cell).unwrap_or_default();
+        let whose = if e.get("outside") == Some(&Value::Bool(true)) { ", in its own words" } else { "" };
+        println!("last error: {} ({}{whose}): {why}", crate::ago(at / 1000), e.get("kind").map(cell).unwrap_or_default());
     }
 }
 
@@ -259,6 +377,12 @@ fn print_upstream(d: &Value) {
     }
     if let Some(o) = d["oauth"].as_object() {
         println!("sign-in: at {}, as client {}, scopes {}", cell(&o["issuer"]), cell(&o["client_id"]), cell(&o["scopes"]));
+    }
+    if d["limits"].is_object() {
+        println!("limits: {}", limits_text(&d["limits"]));
+    }
+    if d["stats"].is_object() {
+        print_stats(&d["stats"]);
     }
     if d["reachable"] == false {
         println!("unreachable: {}", cell(&d["error"]));
@@ -290,6 +414,39 @@ fn from_stdin(what: &str) -> anyhow::Result<String> {
         bail!("{what} is empty: pipe it in (`… < file`, or from your password manager's command)");
     }
     Ok(value.to_string())
+}
+
+/// A curation's body from its flags: only what was named (a field left out stays as it is).
+fn curation(c: &Curate) -> anyhow::Result<Value> {
+    use std::io::Read;
+    let mut body = serde_json::Map::new();
+    if let Some(alias) = &c.alias {
+        body.insert("alias".into(), json!(alias));
+    } else if c.no_alias {
+        body.insert("alias".into(), Value::Null);
+    }
+    if c.description_stdin {
+        let mut text = String::new();
+        std::io::stdin().lock().take(64 << 10).read_to_string(&mut text)?;
+        if text.trim().is_empty() {
+            bail!("the description is empty: pipe it in (`… --description-stdin < description.txt`), or pass --no-description for the upstream's own");
+        }
+        body.insert("description".into(), json!(text.trim()));
+    } else if c.no_description {
+        body.insert("description".into(), Value::Null);
+    }
+    if c.hide || c.show {
+        body.insert("hidden".into(), json!(c.hide));
+    }
+    if let Some(action) = &c.action {
+        body.insert("action".into(), json!(action));
+    } else if c.no_action {
+        body.insert("action".into(), Value::Null);
+    }
+    if body.is_empty() {
+        bail!("say what to change: --alias NAME or --no-alias, --description-stdin or --no-description, --hide or --show, --action write|delete or --no-action");
+    }
+    Ok(Value::Object(body))
 }
 
 fn new_upstream(a: Add) -> anyhow::Result<Value> {
@@ -469,6 +626,45 @@ pub async fn upstream(api: &Api, json_out: bool, cmd: Upstream) -> anyhow::Resul
             } else {
                 println!("pinned for {name}: {}", offered.join(", "));
             }
+        }
+        Upstream::Curate(c) => {
+            let body = curation(&c)?;
+            let path = format!("{}/tools/{}/curation", at(&c.upstream), urlencoding::encode(&c.tool));
+            let done = api.call(reqwest::Method::PUT, &path, Some(body)).await?;
+            if json_out {
+                println!("{}", json_text(&done));
+                return Ok(());
+            }
+            let now = &done["curation"];
+            let mut how = vec![format!("listed as {}", cell(&done["listed_as"]))];
+            how.push(if now["description"].is_string() { "with your description".into() } else { "with the upstream's description".to_string() });
+            if now["hidden"] == true {
+                how.push("hidden (neither listed nor callable)".into());
+            }
+            if let Some(yours) = now["action"].as_str() {
+                how.push(held_at(yours, &cell(&done["action"]), done["pinned_action"].as_str()).replacen("you hold it", "held", 1));
+            }
+            println!("{}'s {}: {}", line(&c.upstream), cell(&done["name"]), how.join(", "));
+        }
+        Upstream::Limits(l) => {
+            let limit = |n: u32| if n == 0 { Value::Null } else { json!(n) };
+            let up = if l.none {
+                api.call(reqwest::Method::PATCH, &at(&l.upstream), Some(json!({ "limits": null }))).await?
+            } else if l.per_minute.is_some() || l.per_caller.is_some() {
+                // Only what was named changes.
+                let named: serde_json::Map<String, Value> = [("calls_per_minute", l.per_minute), ("per_caller_per_minute", l.per_caller)].into_iter().filter_map(|(k, n)| Some((k.to_string(), limit(n?)))).collect();
+                api.call(reqwest::Method::PATCH, &at(&l.upstream), Some(json!({ "limits": named }))).await?
+            } else {
+                find(api, &l.upstream).await?
+            };
+            if json_out {
+                println!("{}", json_text(&json!({ "upstream": up["id"], "name": up["name"], "limits": up["limits"] })));
+                return Ok(());
+            }
+            println!("{}: {}", cell(&up["name"]), match limits_text(&up["limits"]).as_str() {
+                "none" => "no limits".to_string(),
+                said => said.to_string(),
+            });
         }
         Upstream::Remove { upstream, yes } => {
             let up = find(api, &upstream).await?;

@@ -36,7 +36,7 @@ pub async fn hash(password: &str) -> Result<String, String> {
     .map_err(|e| e.to_string())?
 }
 
-async fn verify(password: &str, hash: &str) -> bool {
+pub(crate) async fn verify(password: &str, hash: &str) -> bool {
     let pw = zeroize::Zeroizing::new(password.to_string());
     let hash = hash.to_string();
     tokio::task::spawn_blocking(move || PasswordHash::new(&hash).is_ok_and(|h| hasher().verify_password(pw.as_bytes(), &h).is_ok())).await.unwrap_or(false)

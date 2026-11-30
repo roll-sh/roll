@@ -32,6 +32,7 @@ mod secrets;
 mod apps;
 mod heroku;
 mod platform_api;
+mod railway;
 mod render;
 mod aws_login;
 mod login;

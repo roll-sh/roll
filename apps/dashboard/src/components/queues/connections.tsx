@@ -4,6 +4,8 @@ import { type Connection, formatBytes, formatDuration, qapi } from "@/lib/queues
 import { useAction, usePoll } from "./hooks";
 import { QueuesShell } from "./shell";
 import { Badge, Busy, dangerIconBtn, Empty, EmptyLoading, ErrorNote, ICON, input, num, Panel, td, th } from "./ui";
+import { pressable } from "@/components/ui";
+import { confirmAction } from "@/components/confirm-dialog";
 
 export function Connections() {
   const conns = usePoll("connections", qapi.connections);
@@ -24,8 +26,8 @@ export function Connections() {
   );
   const channels = (chans.data ?? []).filter((c) => focus === null || c.connection === focus);
 
-  const close = (c: Connection) => {
-    if (!confirm(`Force-close ${c.name || c.peer}? The client gets CONNECTION_FORCED and its unacked messages are requeued.`)) return;
+  const close = async (c: Connection) => {
+    if (!(await confirmAction(`Force-close ${c.name || c.peer}? The client gets CONNECTION_FORCED and its unacked messages are requeued.`))) return;
     const before = conns.data;
     conns.mutate((d) => d.filter((x) => x.id !== c.id));
     if (focus === c.id) setFocus(null);
@@ -71,7 +73,7 @@ export function Connections() {
                 {rows.map((c) => (
                   <tr
                     key={c.id}
-                    onClick={() => setFocus((f) => (f === c.id ? null : c.id))}
+                    {...pressable(() => setFocus((f) => (f === c.id ? null : c.id)))}
                     className={`cursor-pointer transition ${focus === c.id ? "bg-panel-2" : "hover:bg-panel-2/60"}`}
                   >
                     <td className={`${td} max-w-0 w-full`}>

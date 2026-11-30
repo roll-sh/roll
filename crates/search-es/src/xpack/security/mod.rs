@@ -1261,6 +1261,39 @@ pub fn checks_items(ctx: &Ctx) -> bool {
     ctx.principal.get().is_some_and(|p| !p.is_superuser())
 }
 
+/// The action a read of documents by id asks its restrictions for ([`dls`]'s action rule): the
+/// one the read was authorized as (a multi get's and multi term vectors' items as their shard
+/// requests; the get an update or a query's lookup makes). OpenSearch Security's document and
+/// field level security are read restrictions whatever the action, as [`update_restricted`]
+/// asks them.
+pub fn read_restricted_as(ctx: &Ctx) -> &'static str {
+    if ctx.principal.get().is_some_and(|p| p.os().is_some()) {
+        return dls::READ;
+    }
+    match ctx.api.name() {
+        "mget" => "indices:data/read/mget[shard]",
+        "termvectors" => "indices:data/read/tv",
+        "mtermvectors" => "indices:data/read/mtv[shard]",
+        "explain" => "indices:data/read/explain",
+        _ => "indices:data/read/get",
+    }
+}
+
+/// A change to an index itself (its mapping, its settings) isn't made by a caller that reaches
+/// the index only through filtered aliases ([`dls`]'s alias rule): the alias shows it some of
+/// the index's documents, and the index's mapping and settings are every document's (a
+/// runtime field or a default pipeline of its choosing would be the other tenants' too).
+/// `exprs` resolve as the request's do; what they don't resolve to is the handler's to report.
+pub fn check_index_change(ctx: &Ctx, exprs: &[String], opts: &crate::meta::resolve::IndicesOptions) -> EsResult<()> {
+    let Some(sec) = dls::ReadSecurity::of(ctx) else { return Ok(()) };
+    let action = privileges::action_of(ctx.api.name()).1;
+    let Ok(names) = crate::meta::resolve::resolve(&ctx.state(), exprs, opts, ctx.now_ms) else { return Ok(()) };
+    match names.iter().find(|n| sec.alias_bounds(&action, n)) {
+        Some(n) => Err(EsError::security(403, format!("action [{action}] changes index [{n}] itself, which this request reaches only through a filtered alias: it needs the action on the index by its name"))),
+        None => Ok(()),
+    }
+}
+
 /// Whether the caller's document or field level security (or OpenSearch's field masking)
 /// restricts `index` for `action`, where an update would read and rewrite what it can't see:
 /// the action itself on Elasticsearch (`IndicesAccessControl` of the update or shard request),
@@ -1735,7 +1768,8 @@ impl AliasAuth {
         if let Some(r) = &self.dls
             && indices.iter().any(|i| r.restricts("indices:data/read/search", i))
         {
-            return Err(EsError::security(403, "Alias requests are not allowed for users who have field or document level security enabled on one of the indices"));
+            // `IndicesAliasesRequestInterceptor`: a bad request (400), not a denial.
+            return Err(EsError::security(400, "Alias requests are not allowed for users who have field or document level security enabled on one of the indices"));
         }
         if indices.iter().any(|i| aliases.iter().any(|a| !eff.no_wider(a, i, st.metadata.data_streams.contains_key(i)))) {
             return Err(EsError::security(403, "Adding an alias is not allowed when the alias has more permissions than any of the indices"));
@@ -2082,20 +2116,21 @@ fn lookup_walk(v: &Value, parent: Option<&str>, out: &mut Vec<(&'static str, Str
     const SEARCH: &str = "indices:data/read/search";
     match v {
         Value::Obj(m) => {
-            let s = |k: &str| m.get(k).and_then(Value::as_str);
+            // A name as the readers take it: any scalar (`"index": 123` is the index `123`).
+            let s = |k: &str| m.get(k).filter(|v| !matches!(v, Value::Obj(_) | Value::Arr(_) | Value::Null)).map(Value::to_es_string);
             if parent == Some("indexed_shape") {
-                out.push((GET, s("index").unwrap_or("shapes").to_string()));
+                out.push((GET, s("index").unwrap_or_else(|| "shapes".to_string())));
             } else if let Some(i) = s("index") {
                 let lookup = m.contains_key("path") && (m.contains_key("id") || m.contains_key("query"));
                 if lookup || parent == Some("percolate") {
-                    out.push((GET, i.to_string()));
+                    out.push((GET, i));
                 }
             }
             if matches!(parent, Some("like" | "unlike")) && let Some(i) = s("_index") {
-                out.push((crate::search::LOOKUP_TERM_VECTORS, i.to_string()));
+                out.push((crate::search::LOOKUP_TERM_VECTORS, i));
             }
-            if s("type") == Some("lookup") && let Some(i) = s("target_index") {
-                out.push((SEARCH, i.to_string()));
+            if s("type").as_deref() == Some("lookup") && let Some(i) = s("target_index") {
+                out.push((SEARCH, i));
             }
             for (k, c) in m {
                 if !matches!(k.as_str(), "document" | "documents" | "params") {
