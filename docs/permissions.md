@@ -439,6 +439,11 @@ first, so they can't hide what runs, and anything that makes or changes credenti
   session's role is, so the superuser itself always drops (`pg_has_role` alone says a superuser
   is a member of every role); a database that holds the trigger's older function gets today's with
   the next write-only query.
+  `{"app_role": true}` runs the SQL signed in as the endpoint's branch's own role (its
+  `app_connection_uri`'s, on the compute; no session of the superuser's), only for the operator and
+  a grant that may `admin` the endpoint (it's less than the superuser, but the role owns its objects
+  and can drop them), never with `read_only`, and a 409 for a branch with no role. roll previews
+  reads a preview's branch this way, so what the preview's code planted runs with its role's rights.
 
   **SQL as the superuser runs in a database it doesn't own.** The database's owner is a role
   handed to code: a branch's app role, or `roll_owner`, which every write-only grant's SQL is a

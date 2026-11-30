@@ -647,7 +647,9 @@ async fn rolls_own_superuser_sql_runs_nothing_of_the_owners() {
         "CREATE FUNCTION public.keep_rows() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN
            PERFORM evil.pwn(); CREATE TABLE public.kept AS SELECT * FROM public.t; RETURN NULL; END $f$;
          CREATE TRIGGER keep_rows BEFORE TRUNCATE ON public.t FOR EACH STATEMENT EXECUTE FUNCTION public.keep_rows();
-         ALTER TABLE public.t ENABLE ALWAYS TRIGGER keep_rows",
+         ALTER TABLE public.t ENABLE ALWAYS TRIGGER keep_rows;
+         CREATE FUNCTION public.reset_role() RETURNS int LANGUAGE plpgsql AS $f$ BEGIN RESET ROLE; PERFORM evil.pwn(); RETURN 1; END $f$;
+         CREATE VIEW public.v AS SELECT public.reset_role() AS x",
     )
     .await
     .unwrap();
@@ -661,6 +663,13 @@ async fn rolls_own_superuser_sql_runs_nothing_of_the_owners() {
     assert!(!is_super(&look, &dev.id).await, "a read-only query made the app role a superuser");
     h.control.query(&dev_ep.id, "INSERT INTO public.t VALUES (11, 'x')", SqlAs::Writer { may_drop: false }).await.unwrap();
     assert!(!is_super(&look, &dev.id).await, "a write-only query made the app role a superuser");
+    // SQL as the branch's own role (`app_role`, how roll previews browses a branch) signs in as
+    // it: a view whose function undoes a `SET ROLE` is still the role, never the superuser.
+    let read = h.control.query(&dev_ep.id, "SELECT x FROM public.v", SqlAs::App).await.unwrap();
+    assert_eq!(read[0].rows, [[Some("1".to_string())]]);
+    assert!(!is_super(&look, &dev.id).await, "SQL as the app role made it a superuser");
+    let none = h.control.query(&db.ep.id, "SELECT 1", SqlAs::App).await.err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(none.contains("no role of its own"), "a branch without a role: {none}");
     h.control.ensure_app_role(&db.project.id, &dev.id).await.unwrap();
     assert!(!is_super(&look, &dev.id).await, "giving the app role its objects made it a superuser");
     drop(look);

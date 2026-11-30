@@ -1434,8 +1434,10 @@ thirty-fourth review found them in the clear.
       So nothing still connected reads the unmasked rows, and nothing the preview's code left in
       it (a trigger, a function) runs inside a superuser's rewrite.
     - Every statement roll runs as the superuser on a branch pins `search_path` to
-      `pg_catalog, pg_temp`, and the schema diff reads the branch as the branch's own role:
-      functions the preview's code planted (a `public.format`, a database-wide `search_path`)
+      `pg_catalog, pg_temp`, and the schema diff and the data browser read the branch signed in
+      as the branch's own role (pg-control's `/query` `app_role`; never `SET ROLE` in a
+      superuser's session, which a planted function's `RESET ROLE` undoes): functions the
+      preview's code planted (a `public.format`, a database-wide `search_path`, a view's function)
       never run with the superuser's rights. Measured: a planted `public.format` that would
       make the role a superuser leaves it as it was.
     - A mask that fails (a rule a column's type can't take) fails the preview and is retried;
@@ -2156,13 +2158,19 @@ and live in `scripts/preview-cost.sh` and, on roll apps, `scripts/preview-apps.s
 A data branch can be looked at from the sheet too (Neon's Tables, Supabase's table editor): a
 Postgres branch's "Tables" lists the tables its own role can read (with about how many rows), and
 one's first 50 rows, cells as text cut at 200 characters (`…/data/{kind:parent}?table=`). It's
-read as the branch's own role, in a read-only transaction of at most 5 s with only the catalog in
-its path, so it sees what the preview's code sees (masked as the preview's is), and a table is
-taken only from that list, its name quoted, never run. Only a branch that's ready and masked with
+read signed in as the branch's own role (pg-control's `/query` with `app_role`, which logs in as
+it on the compute), never as a superuser's session switched to the role: a view the preview's
+code made can call a function that does `RESET ROLE`, and in a superuser's session that's the
+superuser again, `COPY … TO PROGRAM` included (a read-only transaction doesn't stop a program).
+Signed in as the role, the function runs with the role's rights only. The read is a read-only
+transaction of at most 5 s with only the catalog in its path, so it sees what the preview's code
+sees (masked as the preview's is), and a table is taken only from that list, its name quoted,
+never run. The MCP tool `previews_tables` reads it the same way. Only a branch that's ready and masked with
 today's rules, as `connect` gives (409 otherwise); another kind's is a 409 until its product has
 a way to show it (connect to it with `roll preview connect`). It's `reveal` (copies of
 production's data). `a_previews_data_branch_is_looked_at_from_the_sheet`,
-`a_browsed_tables_name_is_quoted`.
+`a_browsed_tables_name_is_quoted`, `masks_on_real_postgres_run_nothing_a_branch_planted`
+(rolld, Docker), `rolls_own_superuser_sql_runs_nothing_of_the_owners` (pg-control).
 A page can be read through roll too (Vercel MCP's `web_fetch_vercel_url`; roll MCP's
 `previews_fetch`): `…/fetch?path=/checkout` (`roll preview fetch <preview> /checkout`) answers its
 status, the headers worth seeing (content type, location, cache control, length), and its text up

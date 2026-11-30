@@ -424,6 +424,11 @@ struct QueryBody {
     /// Run as a role that can only read (docs/permissions.md): Postgres refuses writes.
     #[serde(default)]
     read_only: bool,
+    /// Run as the endpoint's branch's own role (`app_connection_uri`'s), logged in as it: what
+    /// the branch's code runs as, never the superuser (roll previews reads a branch this way).
+    /// Only for a caller whose SQL may run as the superuser; not with `read_only`.
+    #[serde(default)]
+    app_role: bool,
 }
 
 async fn query(
@@ -438,7 +443,16 @@ async fn query(
     // endpoint; any other grant's SQL runs as the writer role (docs/mcp.md, decision 6).
     use roll_auth::scope::Action;
     let may = |a: Action| grant.is_none() || capable.as_ref().is_some_and(|axum::Extension(c)| c.has(a));
-    let as_ = if body.read_only {
+    let as_ = if body.app_role {
+        if body.read_only {
+            return Err(ControlError::Invalid("read_only runs as a role that can only read, app_role as the branch's own role: send one".into()));
+        }
+        // Less than the superuser, but more than a writer without `delete` (the role owns its objects).
+        if !may(Action::Admin) {
+            return Err(ControlError::Invalid("SQL as the branch's own role needs admin on the endpoint".into()));
+        }
+        crate::control::SqlAs::App
+    } else if body.read_only {
         crate::control::SqlAs::ReadOnly
     } else if may(Action::Admin) {
         crate::control::SqlAs::Owner
