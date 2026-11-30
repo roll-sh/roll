@@ -348,20 +348,28 @@ CREATE FUNCTION pg_temp.roll_unique_path(rel regclass, col text, path text[]) RE
   FROM rule LEFT JOIN pg_temp.roll_json_indexes(rel, col) AS i ON true
 $roll$;
 
--- A table's rewrite (`stmt`), run here so that a unique index or exclusion constraint refusing it
--- says why when it's one over `cols` (the table's columns with rules for paths) that wasn't
--- followed to paths, and so was rewritten in one pass. Any other refusal is Postgres's own.
+-- A table's rewrite (`stmt`), run here so that where a unique index or exclusion constraint
+-- refuses it, and the paths it rewrote in one pass were so because an index over their column
+-- (one of `cols`, the table's columns with rules for paths) isn't followed to paths, the error
+-- says so and names that index. The refusing one may be another over the same column (the first
+-- checked). Any other refusal is Postgres's own.
 CREATE FUNCTION pg_temp.roll_rewrite(stmt text, rel regclass, cols text[]) RETURNS void LANGUAGE plpgsql AS $roll$
 DECLARE
   refused text;
   col text;
+  cause text;
 BEGIN
   EXECUTE stmt;
 EXCEPTION WHEN unique_violation OR exclusion_violation THEN
   GET STACKED DIAGNOSTICS refused = CONSTRAINT_NAME;
-  col := (SELECT min(c) FROM unnest(cols) AS c, LATERAL pg_temp.roll_json_indexes(rel, c) AS i JOIN pg_class x ON x.oid = i.idx WHERE i.reads IS NULL AND x.relname = refused);
+  SELECT c, (SELECT string_agg(x.relname, ', ' ORDER BY x.relname) FROM pg_temp.roll_json_indexes(rel, c) AS i JOIN pg_class x ON x.oid = i.idx WHERE i.reads IS NULL)
+    INTO col, cause
+    FROM unnest(cols) AS c
+    WHERE EXISTS (SELECT 1 FROM pg_temp.roll_json_indexes(rel, c) AS i WHERE i.reads IS NULL)
+      AND EXISTS (SELECT 1 FROM pg_temp.roll_json_indexes(rel, c) AS i JOIN pg_class x ON x.oid = i.idx WHERE x.relname = refused)
+    ORDER BY c LIMIT 1;
   IF col IS NULL THEN RAISE; END IF;
-  RAISE EXCEPTION '%: % refused a masked value (%). It reads % by more than a path, so the paths under it were rewritten in one pass, which fails where a row''s new value is one another row still holds. A unique index or exclusion constraint is rewritten in two passes where it reads the path plainly: (%->>''email''), a longer path, or lower() or upper() of one',
-    rel, refused, SQLERRM, col, col USING ERRCODE = SQLSTATE;
+  RAISE EXCEPTION '%: % refused a masked value (%). % reads % by more than a path, so the paths masked inside % were rewritten in one pass, which fails where a row''s new value is one another row still holds. A unique index or exclusion constraint is rewritten in two passes where it reads the path plainly: (%->>''email''), a longer path, or lower() or upper() of one',
+    rel, refused, SQLERRM, cause, col, col, col USING ERRCODE = SQLSTATE;
 END
 $roll$;
