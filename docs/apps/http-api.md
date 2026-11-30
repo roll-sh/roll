@@ -276,9 +276,18 @@ of a finished deployment, a second volume instance; 413 an upload over 512 MiB; 
 type Overview = {
   services: Service[];
   runtime: "docker" | "fargate";
+  /** The node that answered, on Docker (null on Fargate): README, "Isolation". */
+  node: NodeStatus | null;
   /** Where generated URLs live: `up.roll.site`, `apps.localhost`. */
   domain: string;
   prices: Prices;
+};
+
+type NodeStatus = {
+  /** `ROLL_APPS_DOCKER_RUNTIME` (`runsc`): customer containers' OCI runtime; null: the daemon's default. */
+  oci_runtime: string | null;
+  /** Whether a container on an instances' network gets data from 169.254.169.254, probed at start. */
+  metadata_endpoint: "checking" | "blocked" | "reachable" | "unchecked";
 };
 
 type Prices = { cpu_second: number; gb_second: number; egress_gb: number; build_minute: number; stored_gb_month: number /* what roll stores: logs kept past the first week (an environment's 30 or 90 days) and build caches (shared by the services that build from one), metered hourly as stored_gb_hours */ };

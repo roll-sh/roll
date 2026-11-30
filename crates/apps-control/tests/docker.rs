@@ -151,6 +151,15 @@ async fn docker_world_with(netns: Option<bool>, setup: impl FnOnce(&mut AppsConf
 }
 
 async fn docker_world_secrets(netns: Option<bool>, setup: impl FnOnce(&mut AppsConfig), secrets: Arc<dyn apps_control::integrations::SecretSource>) -> Option<World> {
+    let docker = move |scratch: std::path::PathBuf| match netns {
+        Some(on) => Docker::new(scratch).with_netns(on),
+        None => Docker::new(scratch),
+    };
+    docker_world_on(docker, setup, secrets).await
+}
+
+/// roll apps on the Docker runtime `docker` makes (from its scratch directory).
+async fn docker_world_on(docker: impl FnOnce(std::path::PathBuf) -> Docker, setup: impl FnOnce(&mut AppsConfig), secrets: Arc<dyn apps_control::integrations::SecretSource>) -> Option<World> {
     if std::env::var("ROLL_APPS_DOCKER").ok().as_deref() != Some("1") || !apps_control::runtime::docker::available().await {
         eprintln!("skipped: set ROLL_APPS_DOCKER=1 with Docker running");
         return None;
@@ -170,10 +179,7 @@ async fn docker_world_secrets(netns: Option<bool>, setup: impl FnOnce(&mut AppsC
     setup(&mut cfg);
     let dns = Arc::new(StaticDns::default());
     let deps = Deps {
-        runtime: Arc::new(match netns {
-            Some(on) => Docker::new(dir.path().join("scratch")).with_netns(on),
-            None => Docker::new(dir.path().join("scratch")),
-        }),
+        runtime: Arc::new(docker(dir.path().join("scratch"))),
         builder: Arc::new(DockerBuilder::new(2)),
         sources: None,
         secrets,
@@ -638,6 +644,57 @@ async fn deploy_container(w: &World, name: &str) -> (String, String) {
     }
     let (_, env) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production"), None, "application/json", None).await;
     (id, env["url"].as_str().unwrap().trim_start_matches("http://").split(':').next().unwrap().to_string())
+}
+
+/// `ROLL_APPS_DOCKER_RUNTIME` and the node's checks at start. A runtime the daemon doesn't have
+/// refuses the start, naming the variable and what it has. One it has is an instance's runtime
+/// (`io.containerd.runc.v2`: runc by the name the daemon lists beside `runc`, so it shows in
+/// `HostConfig.Runtime` where the default wouldn't), and
+/// `GET /v1/apps` shows it with the metadata probe's answer: on this server nothing answers at
+/// 169.254.169.254. The probe's container and network are gone after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_configured_runtime_runs_customer_containers_and_the_metadata_probe_cleans_up() {
+    use apps_control::runtime::Runtime;
+    use apps_control::runtime::docker::docker;
+    const RUNTIME: &str = "io.containerd.runc.v2";
+    let Some(w) = docker_world_on(|scratch| Docker::new(scratch).with_oci_runtime(Some(RUNTIME.into())), |_| {}, Arc::new(NoSecrets)).await else { return };
+    let scratch = tempfile::tempdir().unwrap();
+    let missing = Docker::new(scratch.path().join("scratch")).with_oci_runtime(Some("roll-apps-no-such-runtime".into()));
+    let e = format!("{:#}", missing.check_node().await.unwrap_err());
+    assert!(e.contains("ROLL_APPS_DOCKER_RUNTIME=roll-apps-no-such-runtime") && e.contains("runc"), "{e}");
+
+    w.apps.deps.runtime.check_node().await.unwrap();
+    let mut node = Value::Null;
+    for _ in 0..600 {
+        node = call(&w.api, "GET", "/v1/apps", None, "application/json", None).await.1["node"].clone();
+        if node["metadata_endpoint"] != "checking" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(node, json!({ "oci_runtime": RUNTIME, "metadata_endpoint": "blocked" }));
+    let containers = docker(&["ps", "-a", "--filter", "label=sh.roll.apps=probe", "--format", "{{.Names}}"]).await.unwrap();
+    let networks = docker(&["network", "ls", "--filter", "label=sh.roll.apps=probe", "--format", "{{.Name}}"]).await.unwrap();
+    assert_eq!((containers.as_str(), networks.as_str()), ("", ""), "the probe's container and network went");
+
+    let run = json!({ "port": 8080, "start": "httpd -f -p 8080 -h /", "memory_mb": 256, "cpu": 0.25 });
+    let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "sandboxed", "source": {"kind": "image", "image": "busybox:1.37"}, "run": run })), "application/json", None).await;
+    assert_eq!(st, StatusCode::CREATED, "{svc}");
+    let id = svc["id"].as_str().unwrap().to_string();
+    let mut env = Value::Null;
+    for _ in 0..1200 {
+        env = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production"), None, "application/json", None).await.1;
+        if env["active"].is_object() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(env["active"].is_object(), "{env}");
+    let names = docker(&["ps", "-a", "--filter", &format!("label=sh.roll.apps={id}"), "--format", "{{.Names}}"]).await.unwrap();
+    let prefix = format!("roll-apps-{}-production-", id.trim_start_matches("svc_"));
+    let instance = names.lines().find(|n| n.starts_with(&prefix) && !n.ends_with("-net") && !n.ends_with("-wake")).unwrap_or_else(|| panic!("{names}")).to_string();
+    assert_eq!(docker(&["inspect", "-f", "{{.HostConfig.Runtime}}", &instance]).await.unwrap(), RUNTIME, "{instance}");
+    assert_eq!(delete_for_good(&w.api, &id).await.0, StatusCode::NO_CONTENT);
 }
 
 /// A private network on real Docker: a WireGuard server whose web server answers only inside

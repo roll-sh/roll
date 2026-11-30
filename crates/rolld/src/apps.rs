@@ -1037,6 +1037,9 @@ pub async fn start(
         ),
     };
     let on_docker = runtime.name() == "docker";
+    // A sandboxed runtime the daemon doesn't have refuses the start; the metadata endpoint is
+    // probed in the background (`ROLL_APPS_METADATA_CHECK=0` skips it).
+    runtime.check_node().await?;
     let deps = Deps {
         runtime,
         builder,
