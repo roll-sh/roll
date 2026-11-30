@@ -1328,6 +1328,145 @@ fn full_disk_at_every_point(name: &'static str, cols: bool) {
     eprintln!("{name}: {space} operations take space, {with_cols} table files of column blocks; of {} runs {hit} had a commit fail", 3 * space);
 }
 
+/// An L0 merge (`Store::merge_l0`: near the trigger, L0's files merged into one L0 file while
+/// the table's L1 files are big beside them) on a full disk, then a power cut: each operation of
+/// the merge that takes space (its file made, each write, the rename, the manifest's) fails with
+/// ENOSPC in turn (`ROLL_ENOSPC_AT`), that operation alone ("once": then the merge is run again,
+/// with space) or from it on with the process dead after the step ("die"). The merge fails with
+/// 53100 and nothing else; L0 is as it was (every key reads as written, deleted ones gone, no
+/// unfinished file and no table file the manifest doesn't name); the next merge succeeds; and
+/// after the power cut the store opens, reads the same and compacts.
+#[cfg(feature = "powerloss")]
+#[test]
+fn power_cut_after_a_full_disk_in_an_l0_merge() {
+    use pg_engine::storage::{Store, StoreOptions, powerloss};
+    const KEYS: u64 = 2000;
+    let opts = || StoreOptions { background: false, target_file_bytes: 64 << 10, ..Default::default() };
+    let key = |i: u64| format!("tabl0001{i:06}").into_bytes();
+    // (Values that don't compress away: the table's L1 files are big beside L0's.)
+    let val = |i: u64, g: u64| {
+        let x = (i + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(g as u32 * 7 + 1);
+        bytes::Bytes::from(format!("v{g}-{i}-{x:016x}{:016x}", x.rotate_left(29)))
+    };
+    // Round g (1..=3) writes a new version of every 13th key and, the second, deletes every
+    // 97th: what key i holds after them.
+    let wrote = |i: u64, g: u64| -> Option<Option<bytes::Bytes>> {
+        if g == 2 && i % 97 == 5 { Some(None) } else { (i % 13 == g).then(|| Some(val(i, g))) }
+    };
+    let want = |i: u64| (1..=3).fold(Some(val(i, 0)), |v, g| wrote(i, g).unwrap_or(v));
+    let check = |s: &Store, what: &str| {
+        let ts = s.visible_ts();
+        for i in 0..KEYS {
+            assert_eq!(s.get(&key(i), ts).unwrap(), want(i), "{what}: key {i}");
+        }
+    };
+    // The manifest's files (L0's, L1's ids), and the directory holding those alone.
+    let files = |db: &Path, what: &str| -> (usize, Vec<u64>) {
+        let m: serde_json::Value = serde_json::from_slice(&std::fs::read(db.join("MANIFEST")).unwrap()).unwrap();
+        let ids = |l: &str| m[l].as_array().unwrap().iter().map(|f| f["id"].as_u64().unwrap()).collect::<Vec<_>>();
+        let (l0, l1) = (ids("l0"), ids("l1"));
+        for e in std::fs::read_dir(db).unwrap() {
+            let p = e.unwrap().path();
+            let id = p.file_stem().and_then(|n| u64::from_str_radix(&n.to_string_lossy(), 16).ok());
+            match p.extension().and_then(|x| x.to_str()) {
+                Some("sst") => assert!(id.is_some_and(|id| l0.contains(&id) || l1.contains(&id)), "{what}: {} is left, a table file the manifest doesn't name", p.display()),
+                Some("tmp") => panic!("{what}: {} is left, an unfinished file", p.display()),
+                _ => {}
+            }
+        }
+        (l0.len(), l1)
+    };
+    if let Ok(dir) = std::env::var("L0_MERGE_CHILD") {
+        let mode = std::env::var("L0_MERGE_MODE").unwrap_or_default();
+        let db = Path::new(&dir).join("db");
+        let s = Store::open(&db, opts()).unwrap();
+        for c in 0..4 {
+            s.commit((c * KEYS / 4..(c + 1) * KEYS / 4).map(|i| (key(i), Some(val(i, 0)))).collect(), |_| Ok(())).unwrap();
+        }
+        s.flush_memtables().unwrap();
+        s.compact().unwrap();
+        for g in 1..=3 {
+            s.commit((0..KEYS).filter_map(|i| Some((key(i), wrote(i, g)?))).collect(), |_| Ok(())).unwrap();
+            s.flush_memtables().unwrap();
+        }
+        let (l0, l1) = files(&db, "before the merge");
+        assert_eq!(l0, 3, "L0 files before the merge");
+        println!("before {}", powerloss::space_ops().0);
+        let refused = powerloss::space_ops().1;
+        let r = s.maybe_compact();
+        println!("after {}", powerloss::space_ops().0);
+        match &r {
+            Ok(()) => {
+                assert_eq!(files(&db, "after the merge"), (1, l1.clone()), "L0 merged into one file, L1 as it was");
+                println!("merged");
+            }
+            Err(e) => {
+                assert_eq!(e.code, "53100", "the merge: {e:?}");
+                assert!(powerloss::space_ops().1 > refused, "the merge failed with the disk not full: {e:?}");
+                println!("refused");
+            }
+        }
+        check(&s, "after the merge's step");
+        if mode == "die" {
+            // (The power goes with the disk full.)
+            std::io::stdout().flush().unwrap();
+            unsafe { libc::_exit(0) }
+        }
+        if r.is_err() {
+            // (That operation alone failed: what it left is gone, and the merge runs.)
+            assert_eq!(files(&db, "after the merge failed"), (3, l1.clone()), "L0 and L1 as before the merge that failed");
+            s.maybe_compact().unwrap();
+            assert_eq!(files(&db, "after the second merge"), (1, l1), "L0 merged into one file, L1 as it was");
+            check(&s, "after the second merge");
+        }
+        s.close().unwrap();
+        return;
+    }
+    let run = |mode: &str, at: Option<u64>| -> String {
+        let tmp = if Path::new("/dev/shm").is_dir() { tempfile::tempdir_in("/dev/shm") } else { tempfile::tempdir() }.unwrap();
+        let (data, shadow) = (tmp.path().join("data"), tmp.path().join("shadow"));
+        let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+        c.args(["--exact", "power_cut_after_a_full_disk_in_an_l0_merge", "--nocapture"])
+            .env("L0_MERGE_CHILD", &data)
+            .env("L0_MERGE_MODE", mode)
+            .env("ROLL_POWERLOSS", format!("{}:{}", data.display(), shadow.display()));
+        if let Some(n) = at {
+            c.env("ROLL_ENOSPC_AT", n.to_string());
+        }
+        if mode == "once" {
+            c.env("ROLL_ENOSPC_ONCE", "1");
+        }
+        let out = c.output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let what = format!("the disk full from operation {at:?} ({mode})");
+        assert!(out.status.success(), "{what}: {}\n{stdout}\n{}", out.status, String::from_utf8_lossy(&out.stderr));
+        // (Everything not fsynced is lost, or for the run that closed a seeded part of it.)
+        powerloss::power_cut(&data, &shadow, (mode == "once").then_some(at.unwrap_or(0))).unwrap();
+        let db = data.join("db");
+        let s = Store::open(&db, opts()).unwrap_or_else(|e| panic!("{what}: the store doesn't open after the power cut: {e:?}"));
+        check(&s, &format!("{what}, after the power cut"));
+        s.flush_memtables().unwrap();
+        s.maybe_compact().unwrap();
+        s.compact().unwrap();
+        check(&s, &format!("{what}, compacted after the power cut"));
+        files(&db, &format!("{what}, compacted after the power cut"));
+        stdout
+    };
+    let out = run("none", None);
+    assert!(out.lines().any(|l| l == "merged"), "no L0 merge ran: {out}");
+    let num = |p: &str| out.lines().find_map(|l| l.strip_prefix(p)?.parse::<u64>().ok()).unwrap();
+    let (before, after) = (num("before "), num("after "));
+    assert!(after >= before + 4, "an L0 merge of {} operations that take space", after - before);
+    let mut refused = 0;
+    for at in before + 1..=after {
+        for mode in ["once", "die"] {
+            refused += run(mode, Some(at)).lines().any(|l| l == "refused") as u64;
+        }
+    }
+    assert_eq!(refused, 2 * (after - before), "runs whose merge the full disk refused, of {} operations", after - before);
+    eprintln!("power_cut_after_a_full_disk_in_an_l0_merge: the merge takes space in {} operations", after - before);
+}
+
 /// Group commit keeps a prefix through a power cut: 8 threads commit at once, each commit
 /// taking the next number of a sequence under the commit lock (so in commit order), with rotations
 /// and flushes on the way; the power goes at a seeded moment. The numbers that survive must be

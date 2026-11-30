@@ -17410,6 +17410,30 @@ found two faults of the first form, both where another source comes to a key too
 its entries are being put in (the rows were pushed before the limit moved): the rows past the last entry are
 now taken back (`undo_past`), and that entry's own row too when no version of it was taken yet.
 
+Rebased onto `6571fba84` (agent 355's full-disk rule in `storage/`: no conflict) as **cand/a352-2** (`6bb1f076f`,
+this section `92efa58e4`): the same quick-check with `disk_full` added, all green on `92efa58e4`: 29 test
+binaries, clippy 16 warnings, none new in a changed file, tests 452 passed in 25 binaries, crash seeds 1-3 x 2
+rounds, `power_cut_at_every_point` and `power_cut_after_a_full_disk_at_every_point`, checked 452 passed, regress
+51,148 / 51,150 (0 newly differing), isolation 1,647 / 1,648, pg_dump 14,609 passed. (cand/a352 is the same two
+commits on `23080970a`.)
+
+**The shipped build** (agent 347's rule, HANDOFF "Reproducible PGO training": each arm trained once,
+`tools/dist-pgo.sh --profile-only`, the base `23080970a` and the change `3a82ecf54`; both arms built from the two
+profiles merged; staleness 0.00% in both; BENCH has the table). `tools/pgo-layout.py diff`: 15 of the 300 hottest
+functions differ, 2.09% of the counts, every one storage's: the scan's (`Scan::fill_batch_rows` 32.2k -> 22.1k
+bytes, `Scan::position` 31.1k -> 27.0k, `Cursor::fill` 11.2k -> 11.5k, `Cursor::head`, `SstReader::find_block`
+the same 1,124 bytes: their symbols are renamed by the impl blocks' new order, so the diff lists each as gone and
+new) and the point reader's by 32-64 bytes (`first_raw`, `file_first`, `file_get`, `get_sorted_snap`). At the
+server (`l0probe.sh` with a point select cell, lane B at 6.4-6.6 foreign cores: instructions only; two pairs,
+both orders, base -> new): the 1,000-row read with none newer -0.62 / -0.66%, with 30 in an L0 file -1.62 /
+-1.61%, with as many again in the memtable -2.92 / -2.92%; the 100-row read -0.45 / -0.31%, -0.96 / -1.10%,
+-2.32 / -2.16%; the point select +0.23 / +0.06% and +0.24 / -0.96% (level: its cells move that much with the
+memtable's state). A newer version there: in an L0 file 1,950 / 1,917 -> 1,377 / 1,378 instructions, in the
+memtable 2,188 / 2,180 -> 1,403 / 1,384, where a row of the read is 1,603 all told. TPC-H SF 0.1's 22 (lane C,
+two alternating passes): 12.4918 / 12.4928 G -> 12.4814 / 12.4829 G (-0.08%), hashes equal. So the shipped build
+gains more than the plain one (why was not looked into). One pair more is not counted: in one arm the load ended
+a compaction short (three L0 files under the first reads), which the harness now loads again for.
+
 **Tried and dropped** (in the branch's history on `wip/a352`; `~/.cache/a352/patches/`): the stop's place from
 the restart words inside the stop instance (`stop-lim.patch`), the stop's entry index found before the run
 (`stop-index.patch`), both above.
@@ -17421,6 +17445,102 @@ values moved, the buffer read on at once. (3) A deletion among the newer sources
 merge (`undo`): a bulk DELETE's tombstones over L1 go the old way, a row each (agents 348 / 351 have that
 path). (4) What each further L0 file costs a read that finds nothing of its range in it: ~3.5k a file a read
 in process (its cursor, block and seek).
+
+### Round 23, second part: the L0 merge lands (on the read path's candidate)
+
+**What changed**: agent 305's L0 merge (`~/.cache/a305/patches/l0-merge-3f0f6d320.patch`, as agents 306 / 313 / 322
+gated it four times; the code unchanged). `Store::merge_l0`: one file before the L0 trigger, L0's files are merged
+into one L0 file instead of into L1 when they are all flushed memtables' (no ingested commit, no linked run), no range
+deletion is pending, L0 is under half a target file and the L1 files it would be merged with hold more than
+`L0_MERGE_RATIO` (2) times its bytes; a key's versions newest first, the first at or before the gc horizon kept (a
+deletion too: it hides what L1 holds), the older ones dropped. `StoreOptions::l0_merge` (on by default; tests of the
+compaction policy switch it off). `Store::l1_inputs` is `compact_within`'s choice of L1 inputs, shared.
+
+One change to the patch, for agent 355's full-disk contract ("The full disk at every write"): the merge changes a
+copy of the manifest and adopts it once the file's write succeeded, as 355's flush and compaction do (it changed
+the store's manifest first: a manifest write that failed would have left it naming the merged file and not the
+inputs the view still reads); a file that could not be opened, or whose manifest was for certain not written, goes
+again; a writer that fails takes its file along (355's `Unfinished`). Test
+`crash_random::power_cut_after_a_full_disk_in_an_l0_merge` (`--features powerloss`): each operation of a merge
+that takes space refused in turn, that one alone (the merge then run again) or from it on with the process dead
+after the step; the merge fails with 53100 alone, L0 and L1 are as before (every key read, no unfinished file, no
+table file the manifest doesn't name), the next merge succeeds, and after the power cut the store opens, reads the
+same and compacts.
+
+**Why it passes now.** Every earlier gate failed on the range reads across the TPC-B write cycle (+1.2 to +3.2% a
+100-row or 1,000-row read: the merged file keeps the big table's newer versions in L0 about three flushes longer).
+With cand/a352 a newer version costs a server read 1.2-1.5k instructions (2.0k before), and what a read pays per
+*source* in its range (each fetch's seek, its block, the positions handed back: by the profile about a third of
+the ~30k an L0 file adds to a 1,000-row read here, an estimate) weighs more beside it. The merge trades sources
+for versions: by the cycle's samples its one merged file with three flushes' versions adds 38-46k to the read, what
+1.3-1.5 separate files add (21-30k for one, 53-63k for two), where the compactions' way has the read over three
+files a quarter of the time (+88-97k).
+
+**The gate** (plain dist; one binary, **m7** = cand/a352 + the merge + a switch read from the environment,
+`A352_NO_MERGE`, which is not in the candidate; BENCH has the tables):
+
+- Reads across the write cycle (313's `cycle.sh`: 34 rounds of 7,040 TPC-B-like transactions at 32 clients, each
+  read for 2 s after each round, the whole cgroup's user instructions a read; lane A at 5.6-5.7 foreign cores; two
+  pairs, both orders; merge off -> on): the 100-row read 322,144 -> 321,831 (-0.10%) and 324,337 -> 320,947
+  (-1.05%); the 1,000-row read 2,152,725 -> 2,143,122 (-0.45%) and 2,149,951 -> 2,151,923 (+0.09%); select-only
+  39,170 -> 36,071 (-7.9%) and 38,773 -> 37,328 (-3.7%). Within +0.2% in both pairs (rounds 15-19: +1.5 / +1.6%,
+  +0.5..+1.5%, +2.6 / +3.2%, +2.9 / +4.3%). Select-only's totals hold one 2 s sample that a compaction ran in
+  (112-130k a read) in each merge-off run; without those samples it reads -2.6% and +2.1% (a memtable flush in a
+  sample moves it 5-8%): not resolved to 0.2% by this harness, never worse in the totals, as in every round before.
+  Events: 7 flushes and 3 compactions without the merge, 6-7 flushes, one merge and 2 compactions with it.
+- The write side (333's `split.sh`: 160,000 TPC-B-like transactions warmed, then the window counted under
+  `enable_seqscan=off`, 8 clients, by thread class; lane A at 2.2-3.3 foreign cores on the server's CPUs), merge
+  off -> on. **Over 480,000 transactions** (337's window): 343.1k -> 336.8k (-1.8%) and 351.9k -> 335.0k (-4.8%)
+  user instructions a transaction; the flush thread 44.7k -> 36.4k and 48.4k -> 35.9k (-18%, -26%: two compactions
+  of pgbench_accounts in the window -> one); the connection threads 286.6k -> 286.7k and 289.8k -> 287.8k (level);
+  bytes written 8,122 -> 8,084 and 8,362 -> 8,070 a transaction; peak anon+shmem 627 / 715 -> 607 / 715 MB. **By
+  333's 160,000-transaction window**: 350.4k -> 298.5k and 352.7k -> 319.5k (-14.8%, -9.4%), the flush thread
+  63.4k -> 14.2k and 62.4k -> 20.1k: the window holds one compaction without the merge and none with it, so it
+  overstates the gain, as 337 said of short windows; the 480,000 window is the one to quote.
+- TPC-H SF 0.1 (two alternating passes against cand/a352's build): the 22 13.7496 / 13.7499 G against 13.7496 /
+  13.7502 G, hashes equal; no L0 merge runs in it (the load's files are ingested commits: 0 "merged L0" lines, 16
+  compactions in both).
+
+The gain is smaller than round 18's -9.9% because the flush thread is: 100k a transaction then, 45-48k since the
+32 MB memtable (333) and the compact estimate records (337). What the merge takes now is every third compaction of
+the big table: 6 flushes to a compaction instead of 4 (3 flushes, the merge, 3 more).
+
+**Checks** (cand/a352-3: `8c382f39d` on cand/a352-2). `tools/quick-check.sh` with `QC_CHECKED=1` and
+`QC_TESTS="crash_bulk storage_linked_gc crash_ctids big_tables parallel_scan heap_order_scan pk_clustered
+stored_filters disk_full"` on `8c382f39d` (on `6571fba84`, after the last rebase): 30 test binaries, clippy 16
+warnings, none new in a changed file, tests 458 passed in 26 binaries (`l0_merges_read_as_compactions`,
+`disk_full`, `crash_random` among them), crash seeds 1-3 x 2 rounds, `power_cut_at_every_point` and
+`power_cut_after_a_full_disk_at_every_point`, checked 458 passed, regress 51,148 / 51,150 (0 newly differing),
+isolation 1,647 / 1,648, pg_dump 14,609 passed. `power_cut_after_a_full_disk_in_an_l0_merge` with quick-check's
+power cut binary: ok (a merge takes space in 6 operations: 12 runs with one refused, 1.1 s); quick-check doesn't
+name it, the train's powerloss stage runs the binary's tests. `tools/crash-binary.py` seeds 1-3 and `--power
+drop` seed 1 against m7 (the merge as 305 wrote it, before the manifest copy, with the measuring switch): ok.
+
+**Not done.** The shipped build's pair for the merge itself (it changes the flush thread's code alone: no function
+of a read path or a commit; the read path's pair is above). 32 clients (322's -9.9% was there): not measured
+again. The measured binary is the patch as 305 wrote it plus the measuring switch (a `OnceLock` read in
+`merge_l0`, once a merge); the candidate has no switch and the manifest copy, which changes what a failed
+manifest write leaves, nothing a run without one does. No plain dist build of the candidate's exact code was
+made, and the full-disk test was not run against the merge before the manifest copy (by reading, it fails there
+on the merged file left unnamed).
+
+**Agent 351's table rewrite** (`cand/a351-2`, HANDOFF "Bulk writes, round 31": a bulk DELETE's scan writes the
+rows it leaves; `Store::install_rewrites` puts them in the place of the base files and the commit's deletion runs
+when all of them are still the view's): read, no objection. The two meet in `maybe_compact` (351's install comes
+first there, then this merge, then the compaction) and in `StoreOptions` (a field each): whoever lands second has
+a textual merge to make, nothing else. A merge can't take a rewrite's files from under it: it leaves L0 alone while
+any linked run is in L0 (`commit_ts`: the rewrite's deletion runs are such), and the install checks its files by
+id and gives the rewrite up otherwise, as after a compaction. One thing for 351: `compaction_due` (what keeps a
+rewrite from starting when a compaction is about to take its base files) should count this merge's trigger too
+(L0 one file under `l0_compaction_trigger`, all of them flushed memtables' files, `merge_l0`'s conditions): a
+rewrite started then is written and then given up at its install.
+
+**Left.** (1) The merge's own knobs were never tuned for the 32 MB memtable: it merges once between compactions
+(the merged file is then over half a target file); a second merge, or a bigger bound, would take the big table to
+one compaction in nine or more flushes; the reads may allow it now (the merged file's 38-46k is ~0.7-0.85k a
+version if it holds the ~55 a 1,000-row range that three flushes bring, an estimate), to be gated the same way. (2) With the per-source cost the larger part of what an L0 file costs a range read (the per-fetch setting
+up, "Left" above), fewer and denser L0 files are the direction for reads too. (3) zstd -1 for L1 rewrites and the
+block cache's copy lost at each compaction (341's list) stand as they were.
 
 ## Short write transactions, round 22: the estimate's change records were never restored (agent 341)
 
@@ -24078,6 +24198,201 @@ Not done, found:
 - Subquery Scan widths (remove_unused_subquery_outputs' NULLs at their types' widths), memoize:8,
   subselect:19 rows, the catalog plans (bloat), as agent 288 left them.
 
+## Analytic CPU, round 20: joined rows probed before they are made (agent 357)
+
+Round 19 (354) left roll PGO behind the better of PostgreSQL 18.6 and pgrust on q05 1.35x, q16
+1.29x, q04 1.20x, q08 1.15x, q07 1.15x, q10 1.11x, with where each one's cost is. Base **b1** is
+origin's `d736cc1a8` (cand/a354-4 and cand/a352-2 landed). The candidates change format 4's
+paths only and are off in a store writing column blocks ("For storage format 5" below).
+
+### First candidate (cand/a357): a joined row the next hash join would drop is not made
+
+Round 19's items 2 and 3. A nested loop's fetched rows and an index-only scan's entries were made
+rows (decoded, allocated, joined to the outer row) before the hash join above dropped most of
+them: q05's lineitem rows 96% (the supplier join's two keys), q07's 92% (l_suppkey), q16's
+partsupp entries 85% (ps_partkey).
+
+**What changed** (`exec/lookup.rs`, `exec/parscan.rs`, `exec/pipe.rs`; `StoredCmps::exact` in
+`exec/kernel.rs`; `Decode::ahead` set in `exec/scan.rs`):
+- `Lookup::batch` is told the stage after it (`pipe::lookup_batch`). When that is a hash join's
+  probe a fetched row can be turned away by (`Lookup::ahead`: an inner join's lookups with no
+  join condition, their filter the stored comparisons alone; a probe of an inner, semi or right
+  join, each of its keys a column of the outer row or of the fetched row that the join keeps),
+  `Lookup::take_ahead` takes the batch's rows in place of `take`: `Lookup::unmatched` reads the
+  key's columns from the row's stored bytes (`cols::skip` to each, `row::decode_value`), the
+  outer row's from the row, normalises them as `Probe::matches` does and asks `Built::lookup`.
+  A row without a candidate is counted as fetched and not made; one with is made by
+  `decode_into` as before, and the probe stage then finds its candidates again.
+- The key is looked up before the scan's stored comparisons run where those can raise no error
+  (`StoredCmps::exact`: no integer operator in one): q07's l_suppkey is the third column,
+  l_shipdate the eleventh, and the comparisons' walk cost 620 instructions a fetched row. With
+  an integer operator among them they run first, as the scan's filter runs before the join: an
+  error of a row the probe would turn away stays (the test's overflow).
+- A worker gives it up for the statement when under a quarter of 1,024 rows were turned away
+  (`AHEAD_WINDOW`: a row not turned away has read its key twice).
+- `parscan::run_ios_ahead` (entered from `run_job` when `Decode::ahead` is set: `run_rows` is
+  the code it was): an index-only scan whose first stage is such a probe, its keys columns of
+  the entry (`IosAhead::of`: no row key, no computed values, no bounded sort, a filter that is a
+  kernel or none), reads each entry's columns into a buffer (`IosRow`), runs the filter over it
+  and looks the key up before the row is made. Where the filter cannot fail
+  (`parscan::never_fails`: NULL tests and integer lists of columns, q16's `ps_suppkey NOT IN`)
+  the key's columns are read and looked up first, and an entry turned away is read no further.
+  A chunk gives it up under a quarter of 512 entries (`IOS_AHEAD_WINDOW`). An inline scan's
+  slices go through `run_rows` as before.
+- Where nothing can tell: the rows that go on are the ones the probe would have passed, in the
+  same order; every fetched row and every entry is counted as before (`idx_tup_read`,
+  `idx_tup_fetch`, the scan's rows read: the test compares the index statistics of the serial
+  and the parallel run); a probe that returns unmatched outer rows (left, anti, full) is never
+  read ahead; a key column added after the rows were stored, a row with out-of-line values and
+  a comparison the stored bytes don't decide go the old way (`add`).
+- Test: `parallel_scan::parallel_lookups_match_serial` (`lookups_below_a_hash_join`): lookups
+  below hash joins on an integer key, on it and an outer column (numeric, NULL in some), on a
+  text key, under stored comparisons, a semi join's probe, a key every row has (given up), a
+  column added after the rows, comparisons with an integer operator, and ones that overflow at
+  rows the probe has no candidate for (the error in both runs); index-only scans without a
+  filter, under a filter that cannot fail, under one that can, a key most entries have, and a
+  filter failing at an entry the probe would turn away; `lookup::turned_away` and
+  `parscan::IOS_TURNED_AWAY` say which path ran.
+
+**Measured** (BENCH "Analytic CPU, round 20"; user instructions a run, two pairs in both orders,
+every result hash equal, peak anon+shmem 1,608-1,615 MB on every arm; b1 is origin's `d736cc1a8`,
+n2b the candidate on it; rebased since onto `8fca50205`: agent 352's L0 merge, compaction in
+`storage/mod.rs`, none of these files):
+- plain dist, b1 against n2b: **q16 2.771 -> 2.173 G (-21.6 / -21.6%), q05 2.606 -> 2.135 G
+  (-18.1 / -18.3%), q07 3.364 -> 2.859 G (-15.0 / -15.0%)**, q08 -1.1%, the 22 78.80 -> 77.26 G
+  (**-1.95%**). The rest: q10 +0.00 / -0.00%, q03 +0.08 / +0.06% and q09 +0.08 / +0.10% (their
+  lookup batches ask once a row whether a probe follows), q13 +0.66 / +0.25% and q14 +0.56% in
+  the spread round 19 recorded for them (b1's own q13 3.838-3.864 over six passes).
+- The shipped build by the rule of "Reproducible PGO training": the base's and the candidate's
+  trainings are made (`tools/dist-pgo.sh --profile-only`, every class); the arms were not built
+  when this was handed in (the coordinator's instruction of 2026-11-29: the hand-in on the
+  plain pairs, the merged-profile pair after it). The new functions are out of line
+  (`take_ahead` and `run_ios_ahead` are `#[inline(never)]`); of the old ones `nm` shows the same
+  sizes in b1 and n2b for `Lookup::add`, `decode_into`, `multi_get`, `Built::lookup`,
+  `Built::int_span`, `pipe::norm`, `truncate_row` and `partial_row`; `run_stages` is 67 bytes
+  and `partial_chunk` 64 bytes bigger (the worker's bigger lookup scratch made and its counts
+  taken, once a chunk), and `run_rows`, its source as it was, 532 bytes smaller (the closures
+  it shares with `run_ios_ahead` are one copy now; q10, which runs through it, +0.00%).
+- In process (lane A, 1 client, a fresh 100,000-row database a run; b1 against the build of this
+  candidate and the next together): point select 30,419.4 / 30,441.3 user instructions an op,
+  `range_scan_100` 378,228.5 / 378,123.1: level (neither reaches a lookup batch or a parallel
+  index-only scan).
+- `tools/crash-binary.py` seed 1 against n2b's plain binary: 7 rounds and the clean shutdown ok
+  (86 s).
+- Every lane hold read 2.4-7.2 foreign cores (no pair met the 1.0 rule): instructions decide.
+
+**For storage format 5** (agent 356): `Lookup::ahead` is None and `Decode::ahead` is not set when
+the store writes column blocks, so `batch_cols`, `take_found`, `add_found` and the column-block
+fills are untouched and share no helper with these paths (`take_ahead`, `unmatched` and
+`run_ios_ahead` have format 4's callers alone). Format 5 wants its own version: the probe's key
+read from the block's columns (`ColDir::cmp_into` of the key columns) before
+`decode_col_into`.
+
+**Dropped, and why**:
+- The dispatch to `run_ios_ahead` inside `run_rows` (the first build, n2): q10 +0.16 / +0.11%
+  and q03 +0.12 / +0.08% over two pairs, queries that go through `run_rows` and none of the
+  new code. Moved to `run_job`: q10 +0.00 / -0.00%.
+- The key looked up after the filter in every case (n2 too): q07 -10.3% where it is now -15.0%
+  (the comparisons' walk to l_shipdate ran for the 92% the probe then dropped), q16 -12.5%
+  where it is now -21.6% (ps_suppkey read and the NOT IN run for the 85%).
+
+**Verification** (`tools/quick-check.sh` with `QC_CHECKED=1` and `parallel_scan`, on `1356e25be`:
+this candidate on origin's `8fca50205`): clippy 16 warnings, none new in a changed file; 409
+tests in 10 binaries (big_tables, golden, heap_order_scan, the lib's, parallel_scan, pk_clustered,
+query_spill, stored_filters, wire, wire_waits), and again `--profile verify-checked`; regress
+51,148 / 51,150, 0 newly differing; isolation 1,647 / 1,648; pg_dump_tap 14,609 passed (no
+storage path changed: no crash step).
+
+**Left** (plain dist; the shipped build's standing follows with its pair): q05 2.135 G and q07
+2.859 G still read each lookup's index entries through a merging scan sought from key to key
+(the next candidate); q16 2.173 G reads its 800,000 index entries at 480 instructions each before
+any of this code sees them (`Block::read`, `RowBatch::push_copy`: an index entry's value is made
+from its key, so the run loop copies each: agent 352's loop); q08 1.214 G and q04 1.324 G are
+not this candidate's (the customer hash build, the dense bitmap's walk).
+
+## Analytic CPU, round 20: a dense bitmap's scan goes on to the next wanted key (agent 352)
+
+BENCH "Analytic CPU, round 20" has the tables. Agent 354's item 4 ("Analytic CPU, round 19": `KeyedFill` walks
+every row of a block to pass it, ~235 instructions a row; q04 reads 60,705 of orders' 1.5M rows).
+
+**What changed** (`storage/batch.rs`, `storage/mod.rs`, `txn/mod.rs`, `exec/parscan.rs`; cand/a352-4).
+
+- `batch::WantKeys` (the smallest wanted key at or past a row's) and `FillRows::fill_keyed`: a fill for a reader
+  that wants the rows of some keys alone. Every row of a wanted key comes, in order; rows of other keys may be
+  left out by a source that can pass them unread. The default is `fill`.
+- `Scan::fill_batch_keyed` (through `TxnScan` when the transaction has nothing of its own in the range, and
+  `BulkFill`): while one source alone has rows ahead and it is a file's block of rows (a table in L1: an analytic
+  scan's case), the scan asks for the next wanted key at each row `position` hands it, pushes the row when it is
+  that key, and otherwise seeks its source to the key's newest version the snapshot sees (`Cursor::seek`: a few
+  entries on, else by the block's restarts; in a later block by the file's index, the blocks between never read or
+  decompressed). Any other shape (several sources with rows ahead, column blocks, range deletions, a hot range's
+  rows, values put back) is `fill_batch`'s, every row. Visibility is `position`'s for every row it stops at; the
+  reader tests each row's key as before, so a row too many is dropped there and none can be missing.
+- **Where the wanted keys lie close together it reads stretches instead** (`KeyedState`): the scan measures how
+  many entries each seek passed (in its block, or on into the next one) and keeps their mean over the last ~8.
+  Under `KEYED_NEAR` (10) entries, or after `KEYED_RUN` (8) rows wanted one after another, the rows ahead go as
+  `fill_batch` reads them, the reader passing the others; after a stretch one seek, the probe, measures again, and
+  the stretch is twice as long each time the probe went no further (32 to 2,048 rows). The keys' reader keeps the
+  mean for its next scan (`WantKeys::reach` / `learn`, `KeySet::reach`: a parallel scan's chunks each begin a scan
+  of the same keys).
+- `KeyedFill::fill` asks its source that way (`Want` over its `KeySet`; `KEYED_SKIPS` counts the goes).
+  `fill_keyed_lazy` (format 5's rows left unmade) is as it was: agent 356's.
+
+**Why the stretches.** The first form sought at every row: q04 -16.7%, q15 -46.9%, q10 -4.0%, q06 -2.3%, but q05
+**+6.4%**: its bitmap wants 16% of orders, evenly spread, and by its numbers a seek costs about what nine rows
+read and dropped do (~2.1k instructions against 235 a row; not profiled: `position`, the set's search,
+`Block::seek_on`'s steps and then its restart search). With
+the measure q05 read +0.81%; the rest was a seek into the next block counted as far (one probe in ten, each
+sending the scan back to seeking for a few rows) and every chunk learning the keys' spacing again: with those two
+fixed, +0.23%, where the base's four passes spread 0.17%.
+
+**Measured** (plain dist, `tools/dist.sh`; **b8** = the read path and the L0 merge on `327d513a5` (`47e2adc88`:
+origin's `8fca50205` but for agent 354's third candidate, exec only), **n10** = this change on it (`369a92f5b`);
+TPC-H SF1 over the wire, 327's `tbench`: one loaded data directory, a copy a pass, a warm-up pass, then each query
+in its own window; lane C at 1.3-4.8 foreign cores: user instructions; four base passes, two new):
+
+- q04 1.3233 -> 1.1090 G (**-16.2%**), q15 2.3164 -> 1.1776 G (**-49.2%**: lineitem by l_shipdate, three months
+  of seven years), q10 5.1263 -> 4.9176 G (-4.1%), q06 3.3974 -> 3.3027 G (-2.8%), q05 2.6484 -> 2.6545 G (+0.23%).
+- The 22: 78.896 -> 77.226 G (**-2.12%**); the other 17 queries -0.18% to +0.21% (q13 +0.21%: its base passes
+  spread 0.26%); every hash equal in all passes; peak anon+shmem 1,604-1,619 MB (base), 1,618 MB (new).
+- Range reads and point select (`l0probe.sh`, lane B, one pair, the form before the last two fixes, which touch
+  the keyed path alone): 100-row -0.10 / +0.06 / -0.05%, 1,000-row +0.00 / -0.01 / +0.02%, point select +0.04 /
+  +0.05% (none newer / 30 in an L0 file / the memtable too). Their path doesn't call `fill_keyed`.
+
+**Checks.** `storage::tests::keyed_fills_hand_out_the_wanted_rows`: sparse, dense and clustered key sets, keys
+the table doesn't hold, none; at the load's snapshot and after updates and deletions compacted into L1 with that
+snapshot held; batches of 1, 7 and 256; every wanted row once, in order, as the snapshot sees it, and no row the
+snapshot doesn't see; over the table alone most rows never come (a sparse set reads under a quarter of them); with
+a memtable over it every row the usual way. It found the first form dropping the row at which a stretch began
+(`position` called twice on one head: the second call took the row for an older version of itself; `fill_rest`
+clears the key decided, as `fill_batch_in` does for a row it leaves at the head). `parallel_scan`'s
+`bitmap_quals_on_entries` (the bitmap's results against the sequential scan's, with and without the transaction's
+own deletes) counts rows passed by key or goes: the first form passed 12,684 rows and made 901 goes where the
+scan passed 100,000+ rows before.
+`tools/quick-check.sh` with `QC_CHECKED=1` and `QC_TESTS="parallel_scan crash_bulk storage_linked_gc crash_ctids
+big_tables heap_order_scan pk_clustered stored_filters disk_full"` on `1cb7f4828` (this change on `8fca50205`,
+after the last rebase): 29 test binaries, clippy 16 warnings, none new in a changed file, tests 455 passed in 25
+binaries, crash seeds 1-3 x 2 rounds, `power_cut_at_every_point` and `power_cut_after_a_full_disk_at_every_point`,
+checked 455 passed (verify-checked), regress 51,148 / 51,150 (0 newly differing), isolation 1,647 / 1,648, pg_dump
+14,609 passed. `tools/crash-binary.py` seeds 1-3 and `--power drop` seed 1 against n10: ok. (The measured builds
+are the change before its rebase onto `8fca50205`, which brought agent 354's third candidate under it and no
+conflict.)
+
+**Not done.** The shipped build's pair (347's rule): decided on the plain dist pair; the change adds functions
+(`fill_batch_keyed`, `fill_rest`, `Want`) and a call in `KeyedFill::fill`, and `Scan` grew by `KeyedState`,
+which every scan carries: the range reads above are the check that it costs them nothing.
+`fill_keyed_lazy` (format 5) and bitmaps over tables with rows in L0 or a memtable (the usual fill).
+
+**Left.** (1) A dense set (q05: every sixth row) gains nothing: its rows are still pushed for the reader to drop,
+235 instructions each. A run that walks a block's entry heads to the next wanted key without pushing (~40 an
+entry: `Block::seek_on`'s steps with the word compare `KeySet` has, no key made) would pass six rows for about
+one row's cost: by arithmetic on q05's orders scan (1.26M rows passed at 235 against ~40), about -0.2 G of its
+2.65 G; not built, not measured. (2) The same for q10's
+lineitem scan through a probe's keys (354's `keyed_fits` path: `Block::run_rows`, 19% of q10), which has its own
+reader of runs (`in_run`): `fill_keyed` there needs the probe's key set as `WantKeys`. (3) Bitmaps over a table
+with newer versions in L0 (after the L0 merge that is more of the time): `fill_batch_keyed` with `Scan::sides`
+taking the newer versions, not the usual fill.
+
 ## Analytic CPU, round 19: the second tier's plans side by side; a probe's keys read from an index (agent 354)
 
 The standing (BENCH "Standing, 2026-11-27") leaves roll PGO behind the better of PostgreSQL 18.6
@@ -24285,6 +24600,58 @@ in a changed file; 434 tests in 13 binaries, and again `--profile verify-checked
 test: golden's and regress's bitmap heap scans of small tables run through this branch (their
 rows and plans unchanged), and every TPC-H result hash is equal. Again on `c13fd8bca` after
 the rebase onto origin's `26bb79173` (above): green.
+
+### Round 19, third candidate: a btree bitmap's fetched rows kept for the heap scan (cand/a354-4)
+
+What the second candidate left of q08's and q05's customer hash builds (19% / 12% of the
+query, n4's profile): the bitmap index scan's fetch of each entry's row for its check (7.6% /
+4.8%) and the heap scan's fetch of the same keys again (8.7% / 4.4%), one multi-get each.
+
+**What changed** (`exec/scan.rs`): `KeptRows` (the rows a GIN, GiST, SP-GiST or BRIN bitmap
+read for its check, handed to the heap scan as fetched: `bitmap_rows`) also keeps the rows a
+btree or hash index's entries were fetched to check (`KeptRows::entries`, `bitmap_keys`),
+where they were read with their values as the heap scan reads them (`values` None: a table
+with no out-of-line reader) at the statement's snapshot. Not for a locked scan (`s.mark`: a
+lock reads the row again) or under EXPLAIN ANALYZE; past `KEPT_BYTES` (8 MB a bitmap) none is
+kept and the heap scan fetches as before; a bitmap of several indexes takes the rows only
+when each arm kept all of its (`KeptRows::take`). The heap scan's rows, order, filter and
+counts are the ones it made of its own fetch (the path a GIN bitmap already takes).
+- Test: golden `a354_bitmap_kept_rows` (recorded from PostgreSQL 18.6): bitmap heap scans of a
+  3,000-row table by a btree and a hash index, a filter past the index's conditions, a LIMIT,
+  a date index bounded by timestamps, BitmapAnd / BitmapOr, a nested loop's rescans, the
+  transaction's own updates, deletes and inserts, FOR UPDATE, and `idx_scan`, `idx_tup_read`,
+  `idx_tup_fetch` of one scan.
+
+**Measured** (BENCH "Analytic CPU, round 19", n4 against n5; user instructions a run, pairs in
+both orders, every result hash equal, peak anon+shmem 1,602-1,608 MB):
+- plain dist: **q08 1.263 -> 1.227 G (-2.80 / -2.90%), q05 2.648 -> 2.608 G (-1.50 / -1.28%)**,
+  the 22 -0.06 / -0.12%; the rest within +-0.14% but q14's spread (1.331-1.337 on every arm).
+- PGO by the rule: n5's own training, both arms (pn4c: n4's code; pn5) built from the base's,
+  n3's, n4's and n5's trainings merged (staleness 0 of 2,948 hot functions): **q08 1.104 ->
+  1.065 G (-3.49 / -3.58%), q05 2.324 -> 2.281 G (-1.84 / -1.64%)**, the 22 72.54 -> 72.45 /
+  72.56 -> 72.49 G (-0.12 / -0.09%); the rest within +-0.18% but pn5's q11 0.652 and q13 3.421
+  in pair 2 (0.634 and 3.377 in pair 1: the second pass's first runs, as pn3b's were in the
+  second candidate's pair). `tools/pgo-layout.py diff`: 0 of 300 functions differ.
+- Point select and the 100-row range read are index scans by the primary key and reach no
+  bitmap (`bitmap_rows` is a Bitmap Heap Scan's): not measured again.
+
+**Left** (pn5 PGO against the standing's others): q08 1.065 G is 1.15x PostgreSQL's 0.93 (from
+1.26x at the round's start), q05 2.28 G 1.35x pgrust's 1.69 (from 1.41x). The customer hash
+builds are ~15% of q08 still: the bitmap's one fetch of each row, the check through `eval` on
+a made row (`StoredCmps` on the stored bytes would take the row's making), the nested loop's
+joined rows; PostgreSQL's parallel plan has no such build.
+
+**Verification** (`tools/quick-check.sh` with `QC_CHECKED=1` and `parallel_scan`, on
+`565d041a4`: this commit on cand/a354-3, origin's `26bb79173`): clippy 16 warnings, none new
+in a changed file; 435 tests in 13 binaries (golden's three runs with the new case), and
+again `--profile verify-checked`; regress 51,148 / 51,150, 0 newly differing; isolation 1,647 /
+1,648; pg_dump_tap 14,609 passed. `tools/crash-binary.py` seed 1 against n5's plain binary: 7
+rounds and the clean shutdown ok (211 s). Again once cand/a354-3 had landed, rebased onto
+origin's `327d513a5` (`3379bde06`; the same tree a run on `aa33b764c` had passed with the
+whole stack's tests, 435 in 13 binaries): clippy 16 warnings, none new in a changed file; 148
+tests in 9 binaries (what the diff maps to: golden, wire, parallel_scan, big_tables and
+others), and again `--profile verify-checked`; regress 51,148 / 51,150, 0 newly differing;
+isolation 1,647 / 1,648; pg_dump_tap 14,609 passed.
 
 ## Analytic CPU, round 18: numeric sums of computed numbers exact, LIKE's literal patterns on stored bytes (agent 345)
 
@@ -24983,36 +25350,38 @@ blocks (format 4), one with `ROLL_COLBLOCKS=1` (format 5), each TPC-H SF1 loaded
 and closed cleanly; user instructions of the engine's cgroup, one run of each form on lane C (A
 and B for point and range reads), 3 runs a query after a warm-up of the 22 (`~/.cache/a311/
 ftable.sh`, `ftsum.py`). The switch is off by default and stays so until every row here is level
-or better. Now (step 2, fifth piece: binary `r30`, the candidate's first commit on `23080970a`, before its
-rebase onto `327d513a5` (354's keyed probe and 355's full-disk fixes in); the keyed
-fetch measured by `~/.cache/a311/keyed/keyed.sh`, q02's form; point and range reads in four pairs):
+or better. Now: the TPC-H rows, their total and their peak memory are `r2`'s (agent 356: `cand/a356`
+on `5c03b7d659`, with 354's keyed probes and 352's run loop in; one run of each form, 2.8 foreign
+cores); the load, the store, the bulk steps, the reads and the keyed fetch are still `r30`'s (311's
+first commit on `23080970a`; the keyed fetch by `~/.cache/a311/keyed/keyed.sh`, q02's form; point
+and range reads in four pairs), to be measured again with the shipped build's table:
 
 | | format 4 | format 5 | |
 |---|---|---|---|
-| TPC-H q01 (G) | 7.392 | 5.223 | -29.3% |
-| TPC-H q02 (G) | 2.187 | 2.152 | -1.6% |
-| TPC-H q03 (G) | 4.019 | 4.126 | +2.7% |
-| TPC-H q04 (G) | 1.323 | 1.413 | +6.8% |
-| TPC-H q05 (G) | 2.709 | 2.964 | +9.4% |
-| TPC-H q06 (G) | 3.400 | 3.464 | +1.9% |
-| TPC-H q07 (G) | 3.392 | 3.327 | -1.9% |
-| TPC-H q08 (G) | 1.369 | 1.316 | -3.9% |
-| TPC-H q09 (G) | 7.506 | 7.170 | -4.5% |
-| TPC-H q10 (G) | 5.500 | 5.546 | +0.8% |
-| TPC-H q11 (G) | 0.737 | 0.730 | -0.9% |
-| TPC-H q12 (G) | 5.924 | 3.923 | -33.8% |
-| TPC-H q13 (G) | 3.876 | 3.783 | -2.4% |
-| TPC-H q14 (G) | 1.333 | 1.466 | +10.0% |
-| TPC-H q15 (G) | 2.308 | 2.382 | +3.2% |
-| TPC-H q16 (G) | 2.769 | 2.769 | +0.0% |
-| TPC-H q17 (G) | 2.866 | 2.784 | -2.8% |
-| TPC-H q18 (G) | 15.332 | 15.847 | +3.4% |
+| TPC-H q01 (G) | 7.392 | 5.224 | -29.3% |
+| TPC-H q02 (G) | 2.187 | 2.154 | -1.5% |
+| TPC-H q03 (G) | 4.020 | 4.124 | +2.6% |
+| TPC-H q04 (G) | 1.324 | 1.413 | +6.7% |
+| TPC-H q05 (G) | 2.648 | 2.905 | +9.7% |
+| TPC-H q06 (G) | 3.399 | 3.466 | +1.9% |
+| TPC-H q07 (G) | 3.391 | 3.326 | -1.9% |
+| TPC-H q08 (G) | 1.309 | 1.255 | -4.1% |
+| TPC-H q09 (G) | 7.504 | 7.170 | -4.5% |
+| TPC-H q10 (G) | 5.136 | 5.730 | +11.6% |
+| TPC-H q11 (G) | 0.734 | 0.729 | -0.7% |
+| TPC-H q12 (G) | 5.920 | 3.923 | -33.7% |
+| TPC-H q13 (G) | 3.861 | 3.785 | -2.0% |
+| TPC-H q14 (G) | 1.335 | 1.464 | +9.7% |
+| TPC-H q15 (G) | 2.308 | 2.383 | +3.3% |
+| TPC-H q16 (G) | 2.770 | 2.770 | +0.0% |
+| TPC-H q17 (G) | 1.635 | 2.281 | +39.6% |
+| TPC-H q18 (G) | 15.046 | 15.717 | +4.5% |
 | TPC-H q19 (G) | 0.468 | 0.417 | -10.9% |
-| TPC-H q20 (G) | 0.837 | 0.856 | +2.2% |
-| TPC-H q21 (G) | 5.181 | 5.037 | -2.8% |
-| TPC-H q22 (G) | 0.618 | 0.602 | -2.6% |
-| TPC-H, the 22 (G) | 81.04 | 77.30 | -4.6% |
-| VmHWM over the 22 (MB) | 1,640 | 1,417 | -13.6% |
+| TPC-H q20 (G) | 0.837 | 0.855 | +2.2% |
+| TPC-H q21 (G) | 5.187 | 5.038 | -2.9% |
+| TPC-H q22 (G) | 0.618 | 0.602 | -2.7% |
+| TPC-H, the 22 (G) | 79.03 | 76.73 | -2.9% |
+| VmHWM over the 22 (MB) | 1,645 | 1,419 | -13.7% |
 | TPC-H SF1 load (user G) | 681.7 | 738.4 | +8.3% |
 | load VmHWM (MB) | 1,361 | 1,360 | -0.1% |
 | store on disk (MB) | 583.0 | 551.8 | -5.4% |
@@ -25035,20 +25404,26 @@ fetch measured by `~/.cache/a311/keyed/keyed.sh`, q02's form; point and range re
 | keyed fetch, q02's form (instructions / key) | 2,413 | 2,179 | -9.7% |
 
 **Against the coordinator's rule** (step 3 once the 22 are at or under format 4's total and no
-query is more than ~10% worse): the 22 are **4.6% under** format 4's total (81.04 -> 77.30 G), peak
-memory -13.6%, the store -5.4%, no query more than 10% worse (q14 +10.0%, q05 +9.4%, q04 +6.8%, q18
-+3.4%, q15 +3.2%, q03 +2.7%), and now **range reads -14.8% and point selects -3.4%** (+11.1% and
-+2.0% after the fourth piece; point selects' four format 5 runs 53,641 / 53,309 / 53,067 and one of
-44,789, left out). Not yet level: the load +8.3%, DELETE +17.9%, VACUUM +9.5%, ANALYZE +45.7%, and
-q14 / q05 / q04 / q18. A keyed fetch is 10% cheaper than format 4's. The flip rule stands: nothing
-measured may be worse than format 4 first.
+query is more than ~10% worse): the 22 are **2.9% under** format 4's total (79.03 -> 76.73 G; 4.6%
+under before 354's keyed probes made format 4's q17, q10 and q18 cheaper), peak memory -13.7%, the
+store -5.4%, range reads -14.8% and point selects -3.4% (`r30`). But **two queries are more than
+10% worse again: q17 +39.6% and q10 +11.6%** (the rows a probe's key set drops); then q05 +9.7%, q14
++9.7%, q04 +6.7%, q18 +4.5%, q15 +3.3%, q03 +2.6%, q20 +2.2%, q06 +1.9%. Not yet level besides:
+the load +8.3%, DELETE +17.9%, VACUUM +9.5%, ANALYZE +45.7% (`r30`). A keyed fetch is 10% cheaper
+than format 4's. The flip rule stands: nothing measured may be worse than format 4 first.
 
-What is left, by cause (profiles of format 5 on `r17`, `r20` and `r23`):
+What is left, by cause (profiles of format 5 on `r17`, `r20`, `r23` and `r2`):
+- **q17 +39.6%, q10 +11.6%** (agent 356, `r2`): a scan whose probe's keys were read from an index
+  (354's `Decode::keyed`) drops nearly every row by its key. Format 4 never looks at such a row
+  again; format 5 walks each once more to leave it unmade (`LazyRows::make_cols`, its `keep` called
+  through a pointer a row; `Pre::fates`), and q17's build side (`part`, a serial scan) makes every
+  column of every row (`rows_into`). q10 also reads more keys than pay for format 5
+  (`PROBE_KEYS_SHARE`: +3.2% of the query). `cand/a356-2`.
 - **q14 +10.0%, q05 +9.4%**: q05's parallel keyed fill of lineitem copies a run's columns into the
   batch (`gather_runs`, `fill_keyed_lazy`: about 7% of format 4's query more than format 4's
   `decode_split`; runs of about four rows each); q14's parallel index chunks' keyed lineitem fetches
   make each row of the columns read (`get_sorted_keyed`, `rows_into`: +1.8k of 17.3k samples on
-  `r23`), where the dense ranges' are left unmade. `cand/a311-11`.
+  `r23`), where the dense ranges' are left unmade. `cand/a356-2`.
 - **q18 +3.4%** (+3.1% after the third piece): its parallel index chunks' lazy fill
   (`IndexChunk::fill_index_lazy`, `LazyRows::row_of` per row and `push`).
 - **Maintenance and the load** (`r23`'s profiles, the engine's own samples): ANALYZE +44% and
@@ -25056,7 +25431,110 @@ What is left, by cause (profiles of format 5 on `r17`, `r20` and `r23`):
   reads every row and keeps a sample; VACUUM sizes a sample and decodes the indexed columns);
   DELETE +18% and the load +9% are the writer: the encoder (`encode_lens`) and its checks (each
   row made back one at a time, each key found by a binary search: `ColDir::value`, `key_seek`).
-  `cand/a311-11`.
+  `cand/a356-2`.
+
+## Storage format 5: taken over from agent 311; its candidate on `5c03b7d659` (`cand/a356`, agent 356)
+
+Agent 356 took storage format 5 over from agent 311 (2026-11-29). This candidate is 311's
+`cand/a311-10` (the fifth piece below and the probe keys over column blocks) rebased onto origin's
+`5c03b7d659` (352's `Scan::sides` in), with the gates 311 left open run on that head. No code
+changed in the rebase: the three commits applied cleanly, `storage/sst.rs` merged by git with 352's
+run loop. The switch stays off by default. BENCH "Storage format 5, cand/a356" has every cell.
+
+Builds, plain dist (`tools/dist.sh`), on `7ffaa01242`, the batch train's commit of `cand/a352-2`
+whose tree is `5c03b7d659`'s (`a729d345`): **h1** that head, **r1** the candidate's first commit on
+it, **r2** both code commits (the candidate; sha256 differ: `b6278370` / `d4891556` / `1b259f3a`);
+**h1u**, **r2u** the same two without `-x86-branches-within-32B-boundaries`. Harness
+`~/.cache/a356` (311's `tpch/pair.sh`, `bench/bulkx.sh`, `pt/pt.sh`; `gate.sh`, `gsum.py`).
+Every lane carried foreign load all morning (0.4-4.0 cores on the server CPUs by the harness's
+reading, most pairs over 1.0; `lane.sh`'s 4-7 over the lane's eight), so no pair here is a quiet
+one: instruction counts decide and nothing here is a time.
+
+**Switch off** (h1 -> r2 on format 4 data, two alternating pairs, then two more of the cells that
+moved): the 22 +0.05 / -0.00% (79.019 -> 79.058, 79.036 -> 79.035 G), every result hash equal;
+every query within +-0.10% in both pairs but q09 +0.17 / -0.01% (two more pairs -0.01 / -0.00%),
+q14 +0.02 / +0.12% (-0.18 / +0.07%), q05 0.00 / -0.25% and q11 -0.04 / -0.47% (level or under), and
+**q13 +0.49 / +0.16%, then +0.13 / +0.97%**. The bulk steps within +-0.10% but UPDATE -0.07 /
+-0.30%. At 8 clients the 100-row read -0.00 / -0.06% (539,790 -> 539,767), the 1,000-row read
+-0.14 / -0.05% (4,273,121 -> 4,267,007), the point select +0.02 / +0.28% (42,776 -> 42,786; 43,459
+-> 43,581 under 2.9 foreign cores). At one client the reads follow the load, not the build: one
+binary read 458,682 and 542,122 a range read and 47,425 and 56,396 a point select in two holds
+(the server's read spin, "Reproducible PGO training" item 3): read them at 8 clients.
+
+**q13 is its own spread, not the candidate.** One binary's 3-run windows of q13 differ by up to
+0.9% (h1's four: 3.8566 / 3.8621 / 3.8422 / 3.8441 G; r2's 3.8755 / 3.8683 / 3.8470 / 3.8814;
+311's last three gates read it +0.56 / +0.16, +0.64 / -0.24 and +0.40 / -0.84%). **No-padding
+control** (h1u -> r2u, two pairs of 3-run windows, then two of 6-run windows): q13 -0.47 / -1.13%,
+then +0.13 / +0.12% (means 3.7489 -> 3.7361 G, -0.34%); q09 +0.04 / +0.01%, q14 -0.11 / +0.04%,
+q16 +0.04 / +0.05%, q05 -0.37 / +0.04%, q11 -0.21 / +0.79% (its 0.72 G windows move as q13's do).
+Per function (`asmdiff.py` h1 -> r2 over storage, exec and txn): of format 4's paths
+`each_picked` differs (732 -> 764 instructions: its two dispatches, as 311 measured),
+`Reader::next_row_with` (412 -> 400, 190 lines moved: `Pre::mark`'s lazy arm takes the batch now),
+`partial_chunk` (1,958 -> 1,960), `probe_keys` (726 -> 723: the column-block test gone) and
+`lookup::row_found` (349 -> 60: more of it out of line); `fill_batch_rows`, `run_rows` and 30
+others differ by one to four lines (offsets); every other function that differs is format 5's.
+
+**The second commit kept** (the probe keys over column blocks, 311's "measured by tests only"):
+r1 -> r2 on format 5 data, two alternating pairs: the 22 **-0.55 / -0.60%** (77.195 -> 76.769 G),
+**q17 -18.1%** (2.786 -> 2.281 G), q18 -0.8%, **q10 +3.2%** (5.547 -> 5.725 G, both pairs), every
+other query within +-0.4%, hashes equal; switch off it is in r2 above. q10's loss is the keys
+themselves: its 61,368 orders' 245,000 lineitem index entries cost 0.38 G to read (354's note), and
+a row dropped by its key saves format 5 about 33 instructions where it saves format 4 110-200 (a
+probe's column is copied from its block, never walked to), so 354's share (`PROBE_KEYS_SHARE`, a
+twentieth of the table's rows) is past format 5's break-even. A share of format 5's own is in
+`cand/a356-2`.
+
+**Format 5 against format 4 now** (r2, one binary, the two data sets; the table above has the
+rows): the 22 **-2.9%** (79.03 -> 76.73 G; -4.6% before 354's keyed probes, which made format 4's
+q17 2.866 -> 1.635 G, q10 5.500 -> 5.136 and q18 15.33 -> 15.05), peak memory -13.7%. More than 10%
+worse now: **q17 +39.6%** (1.635 -> 2.281 G) and **q10 +11.6%**; then q05 +9.7%, q14 +9.7%, q04
++6.7%, q18 +4.5%, q15 +3.3%, q03 +2.6%, q20 +2.2%, q06 +1.9%. q17 by profile (`instructions:upp`,
+r2 on both): the scan of lineitem reads 12.6k samples in both; format 5's extra 9.1k are the rows
+its key set drops, each still walked once to be left unmade (`LazyRows::make_cols` 2.0k and its
+`keep` closure 2.7k, called per row through a pointer; `Pre::fates`), and the build side's `part`
+rows made (`rows_into` 3.2k, a serial scan's every column). Both are `cand/a356-2`.
+
+**Quick-check** (`QC_CHECKED=1`) on `50d45deef9`, the candidate's three commits on `7ffaa01242`
+(the trees of `cand/a356`'s commits, on `5c03b7d659`, are the same), switch off: tests 470 passed
+in 26 binaries, the checked build's 470, crash seeds 1-3 x 2, `power_cut_at_every_point` and
+`power_cut_after_a_full_disk_at_every_point`, regress 51,148 / 51,150 0 newly differing, isolation
+1,647 / 1,648, pg_dump 14,609; clippy no new warning. With `ROLL_COLBLOCKS=1 ROLL_MEMTABLE_BYTES=1048576` on the diagnostic commit on top (`225f62d6b7`): the same counts
+(tests 470 in 26 binaries, the checked build's 470, crash seeds 1-3 x 2 and both power cuts,
+regress 51,148 / 51,150 0 newly differing, isolation 1,647 / 1,648, pg_dump 14,609); regress's
+engine wrote 2,737 column blocks of 7,428 (10 compactions), isolation's 32 of 332. That is its
+second run: the first stopped at `big_tables::insert_select_from_stored_rows` (below).
+
+**With column blocks on** (`ROLL_COLBLOCKS=1`): `tools/crash-binary.py` on r2, seeds 1-5 (7 rounds
+of kills each) and `--power drop` seeds 1-5 (10 rounds of power cuts each): all ten ok; the data
+directories they left hold 3-4 files of column blocks of 14-17 after the kills and 6-10 of 38-44
+after the power cuts (`"cols":true` in their manifests). `disk_full` passes and its engines wrote
+7,940 column blocks of 10,932 blocks their column-block writers wrote (7,905 of 10,754 in an
+earlier run) (the diagnostic commit's
+counter, `~/.cache/a356/patches/diagnostic-a356.patch`: 311's, plus a line a block appended to
+`ROLL_COLBLOCKS_COUNT`). `crash_random::power_cut_after_a_full_disk_at_every_point` passes with it on as well, but writes
+**no** column block: 0 of the 17,397 blocks its 630 processes' column-block writers wrote. Its
+keys and values are a store's bytes, not table rows, and the encoder takes only rows, so that
+test does not cover column blocks whatever the switch says. A full disk with column blocks is
+`disk_full`'s; a power cut with them `crash-binary.py --power drop`'s; a power cut after a full
+disk with them is covered by nothing yet (left, with what else a flip needs).
+
+**A test that fails by the clock, in the base too**: `big_tables::insert_select_from_stored_rows`
+failed once in the first switch-on run, and run alone 4 times of 92 with the switch off (0 of 12
+with it on): its last assertion compares `n_tup_ins` of two tables in
+`pg_stat_user_tables` right after two failing statements, and a backend flushes its counts at most
+once a second (`pgstat::MIN_INTERVAL`, PostgreSQL's PGSTAT_MIN_INTERVAL), so when the second falls
+between them one table's count is there and the other's is not. Nothing here is on that path
+(`exec/pgstat.rs`, `exec/dml.rs` untouched); the test wants `pg_stat_force_next_flush()` before it
+reads. Not changed here (351's candidate edits that file).
+
+**Not done: the shipped build's pair.** The merged-profile PGO pair (base and candidate each
+trained once, both built from the two profiles merged) was not built for this candidate: about
+five hours of builds. It is started on this head after the hand-in, with one more training of the
+candidate with column blocks on, for the flip table on the shipped build.
+
+What is left for a flip is in the table's section above; the order of work: `cand/a356-2` (q17 and
+q10's rows dropped by key, 311's ANALYZE / VACUUM / encoder work in progress finished, the load,
+q14, q05), then the flip table on one shipped build, then what a flip needs besides speed.
 
 ## Storage format 5: column blocks, step 2, fifth piece: an index scan's picked columns from the block (agent 311)
 

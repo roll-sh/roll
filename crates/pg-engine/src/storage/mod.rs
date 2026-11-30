@@ -85,6 +85,10 @@ const PART_MIN: u64 = 256 << 10;
 /// by every snapshot (`Store::wait_unpinned`).
 const PIN_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// L0 is merged into one L0 file rather than into L1 while the L1 files it would be merged
+/// with hold more than this many times its bytes (`Store::merge_l0`).
+const L0_MERGE_RATIO: u64 = 2;
+
 /// Deletions in L0 that make a compaction due before the file count does (`deletions_due`).
 const DELETIONS_MIN: u64 = 1 << 16;
 
@@ -454,6 +458,9 @@ pub struct StoreOptions {
     /// the manifest when the directory is made: an existing directory keeps what it was made
     /// with, and one made without it stays format 4, readable by builds before format 5.
     pub colblocks: bool,
+    /// Near the L0 trigger, L0's files are merged into one L0 file while the L1 files they
+    /// would be merged with are big beside them (`Store::merge_l0`; off: always into L1).
+    pub l0_merge: bool,
 }
 
 /// `StoreOptions::colblocks`' default: `ROLL_COLBLOCKS=1`.
@@ -538,6 +545,7 @@ impl Default for StoreOptions {
             reclaim: Reclaim::default(),
             copy_blocks: true,
             colblocks: colblocks_default(),
+            l0_merge: true,
         }
     }
 }
@@ -2698,7 +2706,16 @@ impl Store {
             let before = v.l0.iter().map(|s| s.meta.max_ts).filter(|&t| t < newest).max().unwrap_or(0);
             (v.l0.len(), v.l0.iter().map(|s| s.meta.size).sum::<u64>(), newest, before)
         });
-        if n >= self.opts.l0_compaction_trigger || self.view.with(|v| deletions_due(&v.l0, &v.l1)) {
+        let due = self.view.with(|v| deletions_due(&v.l0, &v.l1));
+        // (L0 merged one file before the trigger: a read then meets no more L0 files on
+        // average than between compactions into L1, the merged file among them.)
+        if !due && n >= 2 && n + 1 >= self.opts.l0_compaction_trigger {
+            self.wait_unpinned(newest, before);
+            if self.merge_l0()? {
+                return Ok(());
+            }
+        }
+        if n >= self.opts.l0_compaction_trigger || due {
             self.wait_unpinned(newest, before);
             return self.compact();
         }
@@ -2739,6 +2756,144 @@ impl Store {
         }
     }
 
+    /// The L1 files a compaction of `l0` merges (`compact_within`): those whose range holds a
+    /// user key of an L0 file's, with where they are in `l1` (from, to) and the files of that
+    /// range it leaves in place.
+    #[allow(clippy::type_complexity)]
+    fn l1_inputs(l0: &[Arc<SstReader>], l1: &[Arc<SstReader>]) -> Result<(usize, usize, Vec<Arc<SstReader>>, Vec<Arc<SstReader>>)> {
+        // (By user key: a user key's versions are all in one L1 file.)
+        let lo = l0.iter().map(|s| user_key(&s.meta.first_key)).min().unwrap_or_default();
+        let hi = l0.iter().map(|s| user_key(&s.meta.last_key)).max().unwrap_or_default();
+        let first = l1.partition_point(|s| user_key(&s.meta.last_key) < lo);
+        let last = l1.partition_point(|s| user_key(&s.meta.first_key) <= hi).max(first);
+        // (An L0 file whose range spans many tables' files, a few catalog writes or size
+        // estimates, has keys in few of them: only those it has keys in are merged.)
+        let mut inputs = Vec::new();
+        let mut kept = Vec::new();
+        for s in &l1[first..last] {
+            let (a, b) = (user_key(&s.meta.first_key), user_key(&s.meta.last_key));
+            let mut has = false;
+            for l in l0 {
+                if l.has_user_key_in(a, b)? {
+                    has = true;
+                    break;
+                }
+            }
+            if has { inputs.push(s.clone()) } else { kept.push(s.clone()) }
+        }
+        Ok((first, last, inputs, kept))
+    }
+
+    /// One file before the L0 trigger, L0's files merged into one L0 file instead of into L1,
+    /// when the L1 files they would be merged with are big beside them (`L0_MERGE_RATIO`): a big table's
+    /// random UPDATEs meet a share of its file's blocks that grows slower than their number
+    /// (an UPDATE meets a block of ~70 rows), so every block written again in an L1
+    /// compaction serves more of them when L1 compactions come less often, while merging L0
+    /// costs its own bytes only (and drops the versions no snapshot reads of the rows updated
+    /// again: a small hot table's). Merged one file early, reads meet no more L0 files on
+    /// average than between compactions (a scan positions each). Only of flushed memtables (no ingested commit, no linked run: one range of
+    /// commit timestamps, all flushed, which the output holds as one), without range
+    /// deletions pending (they are applied by compaction). Returns whether it merged.
+    fn merge_l0(&self) -> Result<bool> {
+        let _g = self.bg.lock();
+        if self.closed.load(Ordering::Acquire) || !self.opts.l0_merge {
+            return Ok(false);
+        }
+        let view = self.view();
+        let inputs = view.l0.clone();
+        if inputs.len() < 2 || !view.rdels.is_empty() {
+            return Ok(false);
+        }
+        let flushed = self.manifest.lock().flushed_ts;
+        if inputs.iter().any(|s| s.meta.commit_ts.is_some() || s.meta.max_ts > flushed) {
+            return Ok(false);
+        }
+        let l0_bytes: u64 = inputs.iter().map(|s| s.meta.size).sum();
+        let target = self.opts.target_file_bytes;
+        if l0_bytes >= target / 2 {
+            return Ok(false);
+        }
+        let (_, _, l1, _) = Self::l1_inputs(&inputs, &view.l1)?;
+        let l1_bytes: u64 = l1.iter().map(|s| s.meta.size).sum();
+        if l1_bytes < target / 8 || l0_bytes.saturating_mul(L0_MERGE_RATIO) >= l1_bytes {
+            return Ok(false);
+        }
+        let horizon = self.gc_horizon();
+        let mut discarded = self.discard.filter();
+        let sources: Vec<Cursor> = inputs.iter().map(|s| Cursor::level_uncached(vec![s.clone()])).collect();
+        let mut merge = Merge::new(sources, Vec::new());
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        // (A writer that goes without `finish`, on any error below, takes its file along.)
+        let mut w = self.l0_writer(id, true)?;
+        let (mut cur, mut started, mut kept_old) = (Vec::new(), false, false);
+        while let Some(i) = merge.min()? {
+            let (k, v) = merge.sources[i].head().expect("a head entry");
+            let (uk, ts) = (user_key(k), key_ts(k));
+            if !started || !sst::short_eq(&cur, uk) {
+                started = true;
+                cur.clear();
+                cur.extend_from_slice(uk);
+                kept_old = false;
+            }
+            // (A key's versions newest first: the first at or before the horizon is kept, a
+            // deletion too, as it deletes what L1 holds; the older ones no snapshot reads.)
+            let old = ts <= horizon && std::mem::replace(&mut kept_old, true);
+            if !old && !discarded.drops(uk) {
+                w.add(k, v)?;
+            }
+            merge.sources[i].advance();
+        }
+        // (A failure from here on, a full disk's, leaves L0 as it was: the file made goes
+        // again while no manifest names it, and the inputs stay, as a flush's and a
+        // compaction's do.)
+        let reader = if w.entries() > 0 {
+            let meta = w.finish()?;
+            match SstReader::open(&self.dir, meta, self.opts.cache.clone()) {
+                Ok(r) => Some(Arc::new(r)),
+                Err(e) => {
+                    let _ = durable::remove_file(&sst::sst_path(&self.dir, id));
+                    return Err(e);
+                }
+            }
+        } else {
+            w.abandon();
+            None
+        };
+        let ids: std::collections::HashSet<u64> = inputs.iter().map(|s| s.meta.id).collect();
+        {
+            let mut m = self.manifest.lock();
+            // (The store's manifest changes once the file's has, as a flush's: `flush_all`.)
+            let mut next = m.clone();
+            next.l0.retain(|s| !ids.contains(&s.id));
+            if let Some(r) = &reader {
+                let at = l0_place(&next.l0, &r.meta);
+                next.l0.insert(at, r.meta.clone());
+            }
+            next.next_id = self.next_id.load(Ordering::Relaxed);
+            if let Err(u) = write_manifest(&self.dir, &next) {
+                // (The old manifest for certain: the merged file goes. Else it may be the
+                // new one a power cut leaves: its file stays, and the inputs do.)
+                if let (Some(r), true) = (&reader, u.old) {
+                    r.mark_obsolete();
+                }
+                return Err(u.error);
+            }
+            *m = next;
+            let mut v = self.view.write();
+            let mut l0: Vec<_> = v.l0.iter().filter(|s| !ids.contains(&s.meta.id)).cloned().collect();
+            if let Some(r) = &reader {
+                let at = l0.partition_point(|x| x.meta.max_ts > r.meta.max_ts);
+                l0.insert(at, r.clone());
+            }
+            *v = Arc::new(View { mem: v.mem.clone(), imm: v.imm.clone(), l0, l1: v.l1.clone(), rdels: v.rdels.clone() });
+        }
+        for s in &inputs {
+            s.mark_obsolete();
+        }
+        info!(dir = %self.dir.display(), files = inputs.len(), l0_bytes, l1_bytes, "merged L0");
+        Ok(true)
+    }
+
     /// Merge L0 into L1: every L0 file with the L1 files whose range holds a user key of one
     /// of theirs (the others stay as they are, also within an L0 file's range: a new index's
     /// entries and a catalog change don't rewrite the table loaded between them, nor drop its
@@ -2760,39 +2915,7 @@ impl Store {
             return Ok(());
         }
         let inputs_l0 = view.l0.clone();
-        // (By user key: a user key's versions are all in one L1 file.)
-        let lo = inputs_l0
-            .iter()
-            .map(|s| user_key(&s.meta.first_key))
-            .min()
-            .unwrap_or_default();
-        let hi = inputs_l0
-            .iter()
-            .map(|s| user_key(&s.meta.last_key))
-            .max()
-            .unwrap_or_default();
-        let first = view
-            .l1
-            .partition_point(|s| user_key(&s.meta.last_key) < lo);
-        let last = view
-            .l1
-            .partition_point(|s| user_key(&s.meta.first_key) <= hi)
-            .max(first);
-        // (An L0 file whose range spans many tables' files, a few catalog writes or size
-        // estimates, has keys in few of them: only those it has keys in are merged.)
-        let mut inputs_l1: Vec<Arc<SstReader>> = Vec::new();
-        let mut kept: Vec<Arc<SstReader>> = Vec::new();
-        for s in &view.l1[first..last] {
-            let (a, b) = (user_key(&s.meta.first_key), user_key(&s.meta.last_key));
-            let mut has = false;
-            for l in &inputs_l0 {
-                if l.has_user_key_in(a, b)? {
-                    has = true;
-                    break;
-                }
-            }
-            if has { inputs_l1.push(s.clone()) } else { kept.push(s.clone()) }
-        }
+        let (first, last, mut inputs_l1, mut kept) = Self::l1_inputs(&inputs_l0, &view.l1)?;
         if max_l1.is_some_and(|m| inputs_l1.iter().map(|s| s.meta.size).sum::<u64>() > m) {
             return Ok(());
         }
@@ -3700,6 +3823,16 @@ impl Cursor {
         }
     }
 
+    /// Where a level's cursor is: (file, block, entry, the block's entries) (None: a
+    /// memtable's, or between blocks).
+    #[inline(always)]
+    fn place(&self) -> Option<(usize, usize, usize, usize)> {
+        match self {
+            Cursor::Level { file, block: Some(b), block_idx, pos, .. } => Some((*file, *block_idx, pos.index(), b.len())),
+            _ => None,
+        }
+    }
+
     /// Whether a level's cursor is past the last entry of the block it holds.
     fn block_done(&self) -> bool {
         matches!(self, Cursor::Level { block: Some(b), pos, .. } if pos.index() >= b.len())
@@ -4309,6 +4442,8 @@ pub struct Scan {
     /// undo`): the next row goes the merge's other ways, which read that entry, before `sides`
     /// is tried again (it would meet the same entry at the same row).
     sides_off: bool,
+    /// `fill_batch_keyed`'s measure of its seeks.
+    keyed: KeyedState,
     /// Its store's data directory has column blocks switched on (`StoreOptions::colblocks`):
     /// its files may have them (`Merge::scan`).
     colstore: bool,
@@ -4337,6 +4472,42 @@ thread_local! {
 
 /// `Scan::zip` is tried while the rows go fewer than this many at a time from one source.
 const ZIP_RUN: usize = 8;
+
+/// `Scan::fill_batch_keyed`: after `KEYED_RUN` rows wanted one after another (more than an
+/// order's lines: a cluster of a few wanted rows is no dense stretch), the next `KEYED_STRETCH`
+/// rows are read as `fill_batch` reads them; so are the rows ahead while its seeks pass fewer
+/// than `KEYED_NEAR` entries each on average (a seek counted as `KEYED_FAR` at most, and as that
+/// when it left its block), a stretch twice as long each time up to `KEYED_STRETCH_MAX`.
+/// Measured on TPC-H SF1's dense bitmaps: orders by o_orderdate with 4% of its rows wanted
+/// (q04, a seek passes ~25 entries) costs less sought; with 16% wanted (q05, ~6 entries) a seek
+/// a row cost 6% of the query more than reading every row did.
+const KEYED_RUN: usize = 8;
+const KEYED_STRETCH: u32 = 32;
+const KEYED_STRETCH_MAX: u32 = 2048;
+const KEYED_NEAR: u32 = 10;
+const KEYED_FAR: usize = 64;
+
+/// What `Scan::fill_batch_keyed` knows of its seeks, from one call to the next.
+#[derive(Clone, Copy)]
+struct KeyedState {
+    /// The mean entries a seek passed, times 16 (of the last ~8 seeks).
+    gap16: u32,
+    /// Rows the next stretch reads.
+    stretch: u32,
+    /// The stretch before ended: one seek measures again before the next.
+    probe: bool,
+    /// Where the source was (file, block, entry, the block's entries) at the seek not yet
+    /// measured.
+    sought: Option<(usize, usize, usize, usize)>,
+    /// A call was made: `gap16` started from what the keys' reader knew (`WantKeys::reach`).
+    started: bool,
+}
+
+impl Default for KeyedState {
+    fn default() -> KeyedState {
+        KeyedState { gap16: KEYED_FAR as u32 * 16, stretch: KEYED_STRETCH, probe: false, sought: None, started: false }
+    }
+}
 
 /// A marked file is written again (`Store::reclaim_dead`) once its dead entries are at least
 /// 1 / `RECLAIM_DEAD` of its entries.
@@ -4455,6 +4626,7 @@ impl Scan {
             zip_ok: false,
             ov: None,
             sides_off: false,
+            keyed: KeyedState::default(),
             colstore: false,
             read_mask: None,
         }
@@ -4480,6 +4652,7 @@ impl Scan {
             zip_ok: false,
             ov: None,
             sides_off: false,
+            keyed: KeyedState::default(),
             colstore,
             read_mask: None,
         }
@@ -4563,6 +4736,7 @@ impl Scan {
         self.dead_run = 0;
         self.zip_ok = false;
         self.sides_off = false;
+        self.keyed = KeyedState::default();
         true
     }
 
@@ -4686,6 +4860,114 @@ impl Scan {
     /// back, and a hot range's rows, are pushed owned.
     pub fn fill_batch(&mut self, batch: &mut batch::RowBatch, max: usize) -> Result<()> {
         self.fill_batch_with(batch, max, None)
+    }
+
+    /// `fill_batch` for a reader that wants the rows of `want`'s keys alone (`batch::FillRows::
+    /// fill_keyed`: a dense bitmap's scan, a few rows of every block). While one source alone
+    /// has rows ahead and it is a file's block of rows (a table in L1 after its load: an
+    /// analytic scan's case), the rows before the next wanted key are passed without being
+    /// read: the source seeks to that key's newest version the snapshot sees (`Cursor::seek`: a
+    /// few entries on, else by the block's restarts; in a later block by the file's index, the
+    /// blocks between never read). Each row it does stop at goes through `position`, as any
+    /// row a scan hands out. Where the wanted keys lie close together (one after another, or a
+    /// few rows apart: its seeks' measured reach, `KeyedState`) the rows go as `fill_batch` reads
+    /// them, a stretch at a time, the reader passing the others. Any other shape (several sources with
+    /// rows ahead, column blocks, range deletions, a hot range's rows, values put back) is
+    /// `fill_batch`'s: every row, the reader's own test left to drop them.
+    pub fn fill_batch_keyed(&mut self, batch: &mut batch::RowBatch, max: usize, want: &mut dyn batch::WantKeys) -> Result<()> {
+        if self.rows.is_some() || self.merge.cols || self.resolve || !self.rdels.is_empty() {
+            return self.fill_batch(batch, max);
+        }
+        let target = batch.len() + max;
+        let mut key = Vec::with_capacity(40);
+        // (Rows wanted one after another so far.)
+        let mut run = 0;
+        while batch.len() < target {
+            let Some(i) = self.position::<false>()? else { break };
+            let m = &self.merge;
+            let simple = m.rank.len() == 1 && self.dead.is_none() && matches!(&m.sources[i], Cursor::Level { block: Some(b), .. } if !b.derived());
+            if !simple {
+                self.keyed.sought = None;
+                return self.fill_rest(batch, target);
+            }
+            // (How far the seek before this row went: the entries it passed, in its block or
+            // on into the next one; their mean over the last few seeks says whether seeking
+            // pays. The keys' reader keeps it for its next scan.)
+            let place = m.sources[i].place();
+            if !self.keyed.started {
+                self.keyed.started = true;
+                if let Some(r) = want.reach() {
+                    self.keyed.gap16 = r;
+                }
+            }
+            if let Some(from) = self.keyed.sought.take() {
+                let d = match (from, place) {
+                    ((f, b, x, _), Some((f2, b2, y, _))) if f == f2 && b == b2 => y.saturating_sub(x).min(KEYED_FAR),
+                    ((f, b, x, n), Some((f2, b2, y, _))) if f == f2 && b + 1 == b2 => (n.saturating_sub(x) + y).min(KEYED_FAR),
+                    _ => KEYED_FAR,
+                };
+                self.keyed.gap16 = (self.keyed.gap16 * 7 + d as u32 * 16) / 8;
+                if self.keyed.gap16 >= KEYED_NEAR * 16 {
+                    self.keyed.stretch = KEYED_STRETCH;
+                }
+                want.learn(self.keyed.gap16);
+            }
+            // (Wanted keys a few rows apart, or one after another: the rows from here on read
+            // as `fill_batch` reads them, the reader passing the others: a seek for each
+            // costs more than the rows between. A longer stretch each time the seek after
+            // one, the probe, went no further.)
+            let near = !self.keyed.probe && self.keyed.gap16 < KEYED_NEAR * 16;
+            if near || run >= KEYED_RUN {
+                let n = if near { self.keyed.stretch as usize } else { KEYED_STRETCH as usize };
+                let to = target.min(batch.len() + n);
+                if near {
+                    self.keyed.stretch = (self.keyed.stretch * 2).min(KEYED_STRETCH_MAX);
+                    self.keyed.probe = true;
+                }
+                self.fill_rest(batch, to)?;
+                run = 0;
+                continue;
+            }
+            let (k, _) = m.sources[i].head().expect("a head entry");
+            let ulen = k.len().saturating_sub(8);
+            match want.next(&k[..ulen], &mut key) {
+                None => return self.fill_rest(batch, target),
+                // (No row from here on is wanted: the scan is done, as one whose rows were
+                // all read.)
+                Some(false) => {
+                    self.rows = Some(Box::new(Vec::new().into_iter()));
+                    break;
+                }
+                Some(true) if key.as_slice() == &k[..ulen] => {
+                    let c = &mut self.merge.sources[i];
+                    c.push_head::<false>(ulen, batch, None);
+                    c.advance();
+                    run += 1;
+                }
+                // (A key before the row asked from is no answer: no seek goes back.)
+                Some(true) if key.as_slice() < &k[..ulen] => return self.fill_rest(batch, target),
+                Some(true) => {
+                    // (The key's newest version at or before the snapshot, or what follows it.)
+                    key.extend_from_slice(&(!self.ts).to_be_bytes());
+                    self.merge.sources[i].seek(&key);
+                    self.keyed.sought = place;
+                    self.keyed.probe = false;
+                    run = 0;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `fill_batch` up to `target` rows in all, from the head `position` just handed out and
+    /// `fill_batch_keyed` didn't take: left at the head for `fill_batch`'s own `position`,
+    /// which finds it again, not as a key decided already (its row would be passed as an
+    /// older version of itself).
+    fn fill_rest(&mut self, batch: &mut batch::RowBatch, target: usize) -> Result<()> {
+        if let Some(d) = &mut self.decided {
+            d.clear();
+        }
+        self.fill_batch(batch, target - batch.len())
     }
 
     /// `fill_batch` of a raw scan whose reader puts rows' out-of-line values back itself
@@ -6952,6 +7234,97 @@ mod tests {
         assert!(OV_TAKEN.load(Ordering::Relaxed) > before.0, "no run took an overlay entry");
     }
 
+    /// `fill_batch_keyed`: a reader that wants some keys gets every row of them, in order, each
+    /// as the snapshot sees it, and no row twice, at a snapshot before and after updates and
+    /// deletions: over a table in L1 alone the rows between are passed unread (the reader is
+    /// asked for the next key and most rows never come), with a memtable's rows over it the
+    /// usual way. Sparse and dense sets, a stretch of keys one after another, keys the table
+    /// doesn't hold, and none.
+    #[test]
+    fn keyed_fills_hand_out_the_wanted_rows() {
+        struct Set(Vec<Vec<u8>>, usize);
+        impl batch::WantKeys for Set {
+            fn next(&mut self, from: &[u8], out: &mut Vec<u8>) -> Option<bool> {
+                let a = self.0.partition_point(|k| k.as_slice() < from);
+                let Some(k) = self.0.get(a) else { return Some(false) };
+                self.1 += (k.as_slice() != from) as usize;
+                out.clear();
+                out.extend_from_slice(k);
+                Some(true)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path(), StoreOptions { background: false, ..opts() }).unwrap();
+        let mut model = Model::new();
+        let key = |i: u32| format!("tabl0001{i:06}").into_bytes();
+        let write = |s: &Arc<Store>, model: &mut Model, w: Vec<(Vec<u8>, Option<Bytes>)>| {
+            let ts = s.commit(w.clone(), |_| Ok(())).unwrap();
+            for (k, v) in w {
+                model.entry(k).or_default().push((ts, v));
+            }
+        };
+        let n = 6000u32;
+        for c in 0..3 {
+            write(&s, &mut model, (c * n / 3..(c + 1) * n / 3).map(|i| (key(i), Some(Bytes::from(format!("v0-{i}-{}", "x".repeat(i as usize % 40)))))).collect());
+        }
+        s.flush_memtables().unwrap();
+        s.compact().unwrap();
+        let t0 = s.visible_ts();
+        // (Held: the compaction below keeps the versions it reads.)
+        let _pin = s.pin(t0);
+        write(&s, &mut model, (0..n).filter(|i| i % 7 == 3 || i % 11 == 5).map(|i| (key(i), (i % 11 != 5).then(|| Bytes::from(format!("v1-{i}"))))).collect());
+        s.flush_memtables().unwrap();
+        s.compact().unwrap();
+        assert!(s.view().l0.is_empty());
+        let t1 = s.visible_ts();
+        let sets: Vec<(&str, Vec<Vec<u8>>)> = vec![
+            ("every 40th", (0..n).step_by(40).map(key).collect()),
+            ("every other", (0..n).step_by(2).map(key).collect()),
+            ("every fifth", (0..n).step_by(5).map(key).collect()),
+            ("a stretch and a few", (1000..1100).chain([5, 3000, 3003, 5999]).map(key).collect::<std::collections::BTreeSet<_>>().into_iter().collect()),
+            ("keys it doesn't hold", (0..n).step_by(97).flat_map(|i| [key(i), [key(i).as_slice(), b"a"].concat()]).chain([b"tabl0000zz".to_vec(), b"tabl0001zzzzzz".to_vec()]).collect::<std::collections::BTreeSet<_>>().into_iter().collect()),
+            ("none", Vec::new()),
+        ];
+        let (start, end) = (key(0), b"tabl0001999999z".to_vec());
+        let check = |model: &Model, ts: u64, what: &str, passes: bool| {
+            let all = model_at(model, ts);
+            for (name, set) in &sets {
+                let expect: Vec<_> = all.iter().filter(|(k, _)| set.binary_search(k).is_ok()).cloned().collect();
+                for max in [1, 7, 256] {
+                    let mut want = Set(set.clone(), 0);
+                    let mut sc = s.scan_raw(&start, &end, ts);
+                    let (mut b, mut got) = (batch::RowBatch::default(), Vec::new());
+                    loop {
+                        b.clear();
+                        sc.fill_batch_keyed(&mut b, max, &mut want).unwrap();
+                        if b.is_empty() {
+                            break;
+                        }
+                        got.extend((0..b.len()).map(|i| (b.get(i).0.to_vec(), b.value_bytes(i))));
+                    }
+                    assert!(got.is_sorted_by(|a, b| a.0 < b.0), "{what}, {name}, batches of {max}: rows out of order or twice");
+                    assert!(got.iter().all(|r| all.binary_search(r).is_ok()), "{what}, {name}, batches of {max}: a row the snapshot doesn't see");
+                    let kept: Vec<_> = got.iter().filter(|(k, _)| set.binary_search(k).is_ok()).cloned().collect();
+                    assert_eq!(kept, expect, "{what}, {name}, batches of {max}");
+                    // (A sparse set over the table alone: most rows never come. No key wanted:
+                    // none does, the scan done at its first row.)
+                    if passes && set.is_empty() {
+                        assert!(got.is_empty(), "{what}, {name}, batches of {max}: {} rows read", got.len());
+                    } else if passes && set.len() <= n as usize / 40 + 200 {
+                        assert!(want.1 > 0 && got.len() < all.len() / 4, "{what}, {name}, batches of {max}: {} of {} rows read, {} goes to a later key", got.len(), all.len(), want.1);
+                    }
+                }
+            }
+        };
+        check(&model, t0, "the load's snapshot", true);
+        check(&model, t1, "after updates and deletions", true);
+        // (Another source with rows ahead: every row the usual way, the wanted ones among them.)
+        write(&s, &mut model, (0..n).filter(|i| i % 13 == 1).map(|i| (key(i), (i % 5 != 0).then(|| Bytes::from(format!("v2-{i}"))))).collect());
+        let t2 = s.visible_ts();
+        check(&model, t1, "a memtable over it, the snapshot before", false);
+        check(&model, t2, "a memtable over it", false);
+    }
+
     /// Every version written: key -> [(ts, value)].
     type Model = BTreeMap<Vec<u8>, Vec<(u64, Option<Bytes>)>>;
 
@@ -7392,6 +7765,79 @@ mod tests {
             assert_eq!(dicts(&stores[0]), dicts(&stores[1]), "outputs keep a dictionary as a rewrite's have one");
         }
         check_at(&stores[0], &model, stores[0].visible_ts(), "copied");
+    }
+
+    /// L0 merged into one L0 file while its L1 files are big beside it (`merge_l0`): reads
+    /// at the newest timestamp and at a snapshot held across merges stay the model's, a
+    /// deletion keeps hiding what L1 holds, a hot key's old versions go, a big batch of
+    /// writes goes to L1, and a reopened store (WAL replayed past the merged file) reads the
+    /// same.
+    #[test]
+    fn l0_merges_read_as_compactions() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = |l0_merge: bool| {
+            Store::open(dir.path(), StoreOptions { sync: false, background: false, target_file_bytes: 256 << 10, l0_merge, ..StoreOptions::default() }).unwrap()
+        };
+        let s = open(true);
+        let key = |i: u32| format!("tabl0001{i:06}").into_bytes();
+        let mut model: Model = BTreeMap::new();
+        let write = |s: &Arc<Store>, writes: Vec<(Vec<u8>, Option<Bytes>)>, model: &mut Model| {
+            let ts = s.commit(writes.clone(), |_| Ok(())).unwrap();
+            for (k, v) in writes {
+                model.entry(k).or_default().push((ts, v));
+            }
+        };
+        let noise = |i: u32| (u64::from(i) + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        write(&s, (0..6000).map(|i| (key(i), Some(Bytes::from(format!("v0-{i}-{:016x}{:016x}", noise(i), noise(i).rotate_left(29)))))).collect(), &mut model);
+        s.flush_memtables().unwrap();
+        s.compact().unwrap();
+        let (mut merges, mut compactions) = (0, 0);
+        let mut pin = None;
+        for round in 1..=14u32 {
+            if round == 5 {
+                pin = Some((s.visible_ts(), s.pin_visible()));
+            }
+            if round == 8 {
+                pin = None;
+            }
+            for c in 0..3u32 {
+                let mut writes: Vec<(Vec<u8>, Option<Bytes>)> = (0..6000u32)
+                    .filter(|i| round == 11 || (i.wrapping_mul(2_654_435_761) >> 5) % 97 == (round * 3 + c) % 97)
+                    .map(|i| (key(i), (i % 5 != 0).then(|| Bytes::from(format!("v{round}.{c}-{i}-{:016x}{:016x}", noise(i ^ (round << 20) ^ (c << 28)), noise(i).rotate_left(round))))))
+                    .collect();
+                writes.push((b"tabl0001hot".to_vec(), Some(Bytes::from(format!("hot{round}.{c}")))));
+                writes.sort();
+                write(&s, writes, &mut model);
+            }
+            s.flush_memtables().unwrap();
+            let (l0, l1) = (s.view().l0.len(), s.view().l1.iter().map(|f| f.meta.id).collect::<Vec<_>>());
+            s.maybe_compact().unwrap();
+            let v = s.view();
+            if v.l1.iter().map(|f| f.meta.id).collect::<Vec<_>>() != l1 {
+                assert!(l0 >= s.opts.l0_compaction_trigger && v.l0.is_empty(), "round {round}: {l0} L0 files compacted");
+                compactions += 1;
+            } else if v.l0.len() < l0 {
+                assert!(l0 + 1 >= s.opts.l0_compaction_trigger && v.l0.len() == 1, "round {round}: {l0} L0 files merged into {}", v.l0.len());
+                merges += 1;
+            }
+            assert!(v.l0.len() < s.opts.l0_compaction_trigger, "round {round}: {} L0 files", v.l0.len());
+            drop(v);
+            check_at(&s, &model, s.visible_ts(), &format!("round {round}"));
+            if let Some((ts, _)) = &pin {
+                check_at(&s, &model, *ts, &format!("round {round}, the snapshot"));
+            }
+        }
+        assert!(merges >= 3 && compactions >= 1, "{merges} merges, {compactions} compactions");
+        // Reopened without a close (the last commits replayed from the WAL), then compacted
+        // by a store that doesn't merge L0.
+        write(&s, vec![(key(7), None), (b"tabl0001hot".to_vec(), Some(Bytes::from_static(b"last")))], &mut model);
+        drop(s);
+        let s = open(false);
+        check_at(&s, &model, s.visible_ts(), "reopened");
+        s.flush_memtables().unwrap();
+        s.compact().unwrap();
+        assert!(s.view().l0.is_empty());
+        check_at(&s, &model, s.visible_ts(), "compacted");
     }
 
     #[test]

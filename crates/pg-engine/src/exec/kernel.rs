@@ -583,6 +583,12 @@ impl StoredCmps {
         Some((StoredCmps { cmps, upto, pairs, exact }, used))
     }
 
+    /// Whether none of its comparisons can raise an error (no integer operator in one): a
+    /// row something else turns away needn't be compared.
+    pub fn exact(&self) -> bool {
+        self.exact
+    }
+
     /// The stored row's columns it reads, marked in `cols` (false: one past its end).
     pub fn mark_cols(&self, cols: &mut [bool]) -> bool {
         let mut ok = true;

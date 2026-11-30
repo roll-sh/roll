@@ -5561,7 +5561,7 @@ impl TxnScan {
     /// a call (they are read only for the rows a reader takes); else rows as `next` gives
     /// them, only one when it puts values back.
     pub fn fill_batch(&mut self, batch: &mut crate::storage::batch::RowBatch, max: usize) -> Result<()> {
-        self.fill_batch_in::<false>(batch, max, None)
+        self.fill_batch_in::<false>(batch, max, None, None)
     }
 
     /// Whether the store's scan has column blocks among its sources (storage format 5).
@@ -5580,11 +5580,17 @@ impl TxnScan {
     /// `fill_batch`, the store's rows of column blocks (storage format 5) left unmade into
     /// `lazy` (`FillRows::fill_lazy`).
     pub fn fill_batch_lazy(&mut self, batch: &mut crate::storage::batch::RowBatch, lazy: &mut crate::storage::batch::LazyRows, max: usize) -> Result<()> {
-        self.fill_batch_in::<true>(batch, max, Some(lazy))
+        self.fill_batch_in::<true>(batch, max, Some(lazy), None)
     }
 
     #[inline(always)]
-    fn fill_batch_in<const L: bool>(&mut self, batch: &mut crate::storage::batch::RowBatch, max: usize, lazy: Option<&mut crate::storage::batch::LazyRows>) -> Result<()> {
+    fn fill_batch_in<const L: bool>(
+        &mut self,
+        batch: &mut crate::storage::batch::RowBatch,
+        max: usize,
+        lazy: Option<&mut crate::storage::batch::LazyRows>,
+        want: Option<&mut dyn crate::storage::batch::WantKeys>,
+    ) -> Result<()> {
         let resolving = self.resolve && self.src.is_some();
         let o = &mut self.inner;
         if o.upper_head.is_none() && !o.upper_done {
@@ -5615,9 +5621,12 @@ impl TxnScan {
                             false => s.fill_batch_with(batch, target - batch.len(), Some(put_back))?,
                         }
                     }
-                    _ => match L {
-                        true => s.fill_batch_lazy(batch, target - batch.len(), None, lazy.expect("lazy rows"))?,
-                        false => s.fill_batch(batch, target - batch.len())?,
+                    _ => match (L, want) {
+                        (true, _) => s.fill_batch_lazy(batch, target - batch.len(), None, lazy.expect("lazy rows"))?,
+                        // (The store's rows alone, as stored: it passes the rows of keys
+                        // the reader doesn't want.)
+                        (false, Some(w)) => s.fill_batch_keyed(batch, target - batch.len(), w)?,
+                        (false, None) => s.fill_batch(batch, target - batch.len())?,
                     },
                 }
             }
@@ -5635,6 +5644,10 @@ impl TxnScan {
 impl crate::storage::batch::FillRows for TxnScan {
     fn fill(&mut self, b: &mut crate::storage::batch::RowBatch, max: usize) -> Result<()> {
         self.fill_batch(b, max)
+    }
+
+    fn fill_keyed(&mut self, b: &mut crate::storage::batch::RowBatch, max: usize, want: &mut dyn crate::storage::batch::WantKeys) -> Result<()> {
+        self.fill_batch_in::<false>(b, max, None, Some(want))
     }
 
     fn lazy(&self) -> bool {

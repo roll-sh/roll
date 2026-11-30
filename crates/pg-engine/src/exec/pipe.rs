@@ -383,6 +383,16 @@ pub fn truncate_row(r: &mut Vec<Value>, at: usize) {
     }
 }
 
+/// `vals` emptied, as `truncate_row` empties a row (an index entry's columns: `parscan`).
+pub(super) fn truncate_vals(vals: &mut Vec<(usize, Value)>) {
+    for (_, v) in vals.drain(..) {
+        match v {
+            Value::Null | Value::Bool(_) | Value::Int2(_) | Value::Int4(_) | Value::Int8(_) | Value::Date(_) | Value::Oid(_) => std::mem::forget(v),
+            v => drop(v),
+        }
+    }
+}
+
 /// `drop_row` of each of `rows`, emptied.
 pub fn clear_rows(rows: &mut Vec<Row>) {
     rows.drain(..).for_each(drop_row);
@@ -940,7 +950,7 @@ fn lookup_batch(stages: &[Arc<Stage>], cp: &[Option<Copies>], from: usize, s: &m
     let mut ls = std::mem::take(&mut s.held[from]);
     let mut got = std::mem::take(&mut s.got[from]);
     let mut rows = std::mem::take(&mut s.rows[from]);
-    lk.batch(&ls, &mut got, &mut rows, &mut s.lookups[from]);
+    lk.batch(&ls, &mut got, &mut rows, &mut s.lookups[from], stages.get(from + 1).map(|s| &**s));
     for (l, g) in ls.drain(..).zip(got.iter()) {
         match *g {
             super::lookup::Got::Left => {

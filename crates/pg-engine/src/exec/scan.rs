@@ -1916,7 +1916,9 @@ fn bitmap_keys(t: &Arc<Table>, q: &BitmapQual, kept: &mut Option<KeptRows>, note
                         }
                     }
                     if ok {
-                        if !secondary && let Some(kr) = kept.as_mut() {
+                        if let Some(kr) = kept.as_mut()
+                            && (!secondary || (kr.entries && values.is_none()))
+                        {
                             kr.keep(&dkey, bytes);
                         }
                         out.push(dkey);
@@ -2434,12 +2436,18 @@ fn qual_row(t: &Table, key: &[u8], bytes: &[u8], need: Option<&[bool]>, values: 
 }
 
 /// The rows a bitmap index scan read to check its conditions on (a GIN, GiST, SP-GiST or
-/// BRIN index's candidates: `bitmap_keys`), by data key, for the heap scan to take rather
-/// than fetch them again. Up to `KEPT_BYTES` of them; past that none are kept.
+/// BRIN index's candidates, and a btree or hash index's entries' rows: `bitmap_keys`), by data
+/// key, for the heap scan to take rather than fetch them again. Up to `KEPT_BYTES` of them; past that none are kept.
 struct KeptRows {
     rows: std::collections::HashMap<Vec<u8>, bytes::Bytes>,
     bytes: usize,
     over: bool,
+    /// The rows a btree or hash index's entries were fetched to check are kept too, where they
+    /// were read with their values (`bitmap_keys`): the heap scan fetched each a second time
+    /// (TPC-H q08's and q05's customers of a nation under their hash builds: half of the
+    /// builds' instructions). Not a locked scan's (a lock reads the row again) or under
+    /// EXPLAIN ANALYZE.
+    entries: bool,
 }
 
 const KEPT_BYTES: usize = 8 << 20;
@@ -2507,7 +2515,12 @@ fn bitmap_checked<'a>(q: &'a BitmapQual, unchecked: &[usize], out: &mut Vec<&'a 
 /// index scans read each of them (`KeptRows`; only under a snapshot, which the rows read
 /// later would be read at too).
 fn bitmap_rows(s: &ScanPlan, q: &BitmapQual, notes: &mut BitmapNotes, ctx: &ExecCtx) -> Result<(Vec<Vec<u8>>, Option<Vec<bytes::Bytes>>)> {
-    let mut kept = ctx.snapshot().is_some().then(|| KeptRows { rows: Default::default(), bytes: 0, over: false });
+    let mut kept = ctx.snapshot().is_some().then(|| KeptRows {
+        rows: Default::default(),
+        bytes: 0,
+        over: false,
+        entries: s.mark.is_none() && !ctx.instrumented(),
+    });
     let mut keys = bitmap_keys(&s.table, q, &mut kept, notes, ctx)?;
     // (Rows stored in heap order are in it by key already, as the bitmap's keys come:
     // looking each one's TID up is for EXPLAIN ANALYZE's pages.)
@@ -4942,6 +4955,7 @@ impl ScanNode {
                     toast: None,
                     vplan: Default::default(),
                     keyed: None,
+                    ahead: None,
                 };
                 let buf = super::parscan::LazyBuf::new(&d);
                 let cmps = d.filter.as_ref().and_then(super::kernel::StoredCmps::of);
@@ -5886,6 +5900,7 @@ impl ScanNode {
             toast,
             vplan: Default::default(),
             keyed: None,
+            ahead: None,
         };
         // (A table too big to model, its chunks read as stored, under a probe of few keys:
         // the rows that have one of them are known from an index on the probed column.)
@@ -6012,7 +6027,12 @@ impl ScanNode {
             toast: None,
             vplan: Default::default(),
             keyed: None,
+            ahead: None,
         };
+        // (An index-only scan below a probe: its entries probed before they are made rows. In a
+        // store writing column blocks too: an index's entries are never column blocks.)
+        let ahead = super::parscan::IosAhead::of(&d);
+        let d = Decode { ahead, ..d };
         Ok(ParScan::start(scans, workers, pool, d))
     }
 }
@@ -6086,6 +6106,7 @@ impl ScanNode {
             toast: None,
             vplan: Default::default(),
             keyed: None,
+            ahead: None,
         };
         let par = ParScan::start(scans, workers, pool, d);
         // (No worker started: the keys are read here after all.)
