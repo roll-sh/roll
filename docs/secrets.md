@@ -7219,7 +7219,11 @@ admin's backups, an SSH certificate's key id names them for sshd's log, and the 
 audit sinks and exports say who did it; `actor=usr_…` finds what one admin did. `operator` is the
 deployment's own token (`ROLL_ADMIN_TOKEN`, no session) alone. Rows written before this say
 `operator` for every admin and stay so (the chain covers them): their readers take them as they
-are, so an old row counts toward the operator's alerts, not an admin's. A backup's row from the
+are, so an old row counts toward the operator's alerts, not an admin's. The other columns that say
+who did something name the person the same way: a change's `by` (the history, `GET …/changes`), a
+value's `updated_by` and a version's `by`, and a revalidation is looked up by its person, so it's
+one row a day for an admin's session too. `roll secrets audit` marks such a row `usr_… (as
+operator)`. A backup's row from the
 last of them may keep its person beside it (`taken_by`, outside the chain), which offboarding,
 health and reach still read.
 
@@ -7408,9 +7412,11 @@ with signed digests, so such a change shows:
   Postgres or an export. There are two forms, told apart by a label hashed first, so neither's bytes
   pass as the other's: v1, and v2 (v1's fields, then `as_operator`) for an admin account's rows
   alone. Rows written before v2, and every row since that isn't an admin's, hash as they always
-  did; dropping the flag from a row or adding it changes its hash. An export with v2 rows verifies
-  offline with a `roll` from this release on (an older one reads such a row as v1 and calls it
-  `edited`). The project's head (`audit_heads`) is updated in that transaction too:
+  did; dropping the flag from a row or adding it changes its hash. An export with v2 rows (any
+  admin account's row) verifies offline only with a `roll` built from #1511 (2026-11-30) on, every
+  `cli-v*` release among them: one built before reads such a row as v1 and calls it `edited`. Since
+  then `roll` refuses a row with a field it doesn't know ("the export is from a newer roll") rather
+  than hash it without that field, so the next form says so instead of `edited`. The project's head (`audit_heads`) is updated in that transaction too:
   writers queue on the head's row lock (or SQLite's one writer), and a unique index on
   `(project_id, seq)` refuses a second row at one number anyway, so racing writers, on one node or
   several, never fork the chain.
@@ -7543,8 +7549,10 @@ with signed digests, so such a change shows:
   apart from roll, since keys fetched from the server being checked would vouch for themselves.
   Save it once, and again after each rotation of the digest key (an emergency's names the pulled
   key). It carries the legacy issuer keys too; an issuer JWKS saved before the upgrade can be given
-  as a second `--jwks` (its keys count only where the digest JWKS names them). A file whose digests name another project than `-p`, or more than one, is refused (a A file whose digests name another project than `-p`, or more than one, is refused (a
-  `prj_…` id needs no server; a name is looked up). An export of the newest 10,000 rows starts
+  as a second `--jwks` (its keys count only where the digest JWKS names them). A file whose digests
+  name another project than `-p`, or more than one, is refused (a `prj_…` id needs no server; a
+  name is looked up), and so is a row with a field this `roll` doesn't know: a newer roll's export,
+  which an older one can't hash ("The chain" above). An export of the newest 10,000 rows starts
   checking at its first digest, and a row without a `seq` after the chain began is `unchained`.
   Staleness isn't checked offline: an export is a copy from some time.
 - **Retention** cuts the chain only at a digest at least 400 days old, which is then where the log
@@ -7594,7 +7602,7 @@ isn't in the workspace is 404.
 | `DELETE /environments/{env}/folder-policies?path=` | | 204; 404 when the folder has none (`admin`) |
 | `GET /environments/{env}/folders?path=` | | `{path, folders: Folder[]}` |
 | `POST /environments/{env}/folders` | `{path}` | 201 `Folder` |
-| `DELETE /environments/{env}/folders?path=` | | `{change: Change \| null}` |
+| `DELETE /environments/{env}/folders?path=` | | `{change: Change \| null}` (other people's personal values under it go too, but `keys` counts only shared keys and the caller's own, and `change` is `null` when it deleted only others', as the change view shows it) |
 | `GET /environments/{env}/imports?path=` | | `Import[]` |
 | `PUT /environments/{env}/imports?path=` | `Import[]` | `Import[]` |
 | `GET /environments/{env}/exports?path=` | | `Export[]` |
