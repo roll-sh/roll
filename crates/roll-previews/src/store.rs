@@ -757,6 +757,9 @@ pub struct Row {
     /// The change's earlier head its own repo's services keep running, because every push since
     /// touched only paths the path filters ignore (`None`: they run `head`).
     pub runs: Option<String>,
+    /// When its project is discovered next whatever is heard of it (ms): the start of its warning,
+    /// then its TTL's end ([`Store::discover_due`]). `None`: only what's heard, and the sweep.
+    pub discover_at: Option<i64>,
 }
 
 impl Row {
@@ -981,7 +984,7 @@ pub struct Store {
 }
 
 const COLUMNS: &str = "id, project_id, slug, repo, change_id, branch, number, title, github_pr, head, trusted, desired, state, error, attempts, \
-     next_at, asleep, reset_requested, last_reset_at, last_active_at, expires_at, created_by, created_at, updated_at, generation, runs";
+     next_at, asleep, reset_requested, last_reset_at, last_active_at, expires_at, created_by, created_at, updated_at, generation, runs, discover_at";
 
 /// What a preview's sealed variables are bound to.
 /// What the screenshot links' key is sealed to.
@@ -1045,6 +1048,7 @@ fn row(r: &code_sql::Row<'_>) -> code_sql::Result<Row> {
         updated_at: r.get(23)?,
         generation: r.get(24)?,
         runs: r.get(25)?,
+        discover_at: r.get(26)?,
     })
 }
 
@@ -1090,6 +1094,13 @@ fn service_row(r: &code_sql::Row<'_>) -> code_sql::Result<(Service, i64)> {
 }
 
 const SERVICE_COLUMNS: &str = "name, repo, host, url, revision, deployed, state, error, memory_mb, active_ms, active_month";
+
+/// Whether `s` holds any preview's egress to listed hosts, so its proxies' refusals are worth
+/// asking for (`settings.egress_watch`): a rule of `roll` for the project's own previews or its
+/// forks', with hosts listed. Which previews of the project it is, [`Settings::egress_for`] says.
+pub(crate) fn egress_watch_of(s: &Settings) -> bool {
+    !s.egress_hosts.is_empty() && (s.egress_for(true) == crate::settings::EgressRule::Roll || s.egress_for(false) == crate::settings::EgressRule::Roll)
+}
 
 fn json_list(v: &Option<Vec<String>>) -> Option<String> {
     v.as_ref().map(|l| serde_json::to_string(l).expect("JSON"))
@@ -1223,6 +1234,19 @@ impl Store {
                 db.add_column("previews", col, "INTEGER")?;
             }
         }
+        // What only time makes due for the discovering node, read by index on every pass of its
+        // (`Store::discover_due`); a row from before has none until its project is next discovered.
+        if !db.has_column("previews", "discover_at")? {
+            db.add_column("previews", "discover_at", "INTEGER")?;
+        }
+        db.ensure_schema("CREATE INDEX IF NOT EXISTS previews_discover_at ON previews (discover_at);")?;
+        // Whether the project's rules hold any of its previews to listed hosts (`egress_watch_of`):
+        // a node's timer pass reads the previews of those projects only (`Store::egress_watched`).
+        let derive = !db.has_column("settings", "egress_watch")?;
+        if derive {
+            db.add_column("settings", "egress_watch", "INTEGER NOT NULL DEFAULT 0")?;
+        }
+        db.ensure_schema("CREATE INDEX IF NOT EXISTS settings_egress_watch ON settings (egress_watch);")?;
         if !db.has_column("previews", "rebuilds")? {
             db.add_column("previews", "rebuilds", "INTEGER NOT NULL DEFAULT 0")?;
         }
@@ -1260,7 +1284,12 @@ impl Store {
         if !db.has_column("shares", "last_at")? {
             db.add_column("shares", "last_at", "INTEGER")?;
         }
-        Ok(Store { db, rates: Rates::default(), signing: std::sync::OnceLock::new(), sealer: std::sync::OnceLock::new(), events_tick: tokio::sync::watch::channel(0).0 })
+        let store = Store { db, rates: Rates::default(), signing: std::sync::OnceLock::new(), sealer: std::sync::OnceLock::new(), events_tick: tokio::sync::watch::channel(0).0 };
+        // Rules stored before the column: derived once, here.
+        if derive {
+            store.rederive_egress_watch()?;
+        }
+        Ok(store)
     }
 
     pub fn now_ms(&self) -> Result<i64> {
@@ -1417,6 +1446,35 @@ impl Store {
     pub fn disabled_projects(&self) -> Result<Vec<String>> {
         let rows: Vec<(String, String)> = self.db.read(|c| c.query("SELECT project_id, json FROM settings ORDER BY project_id", (), |r| Ok((r.get(0)?, r.get(1)?))))?;
         Ok(rows.into_iter().filter(|(_, j)| serde_json::from_str::<Settings>(j).is_ok_and(|s| !s.enabled)).map(|(p, _)| p).collect())
+    }
+
+    /// `egress_watch` derived again from every project's stored rules, written where it differs:
+    /// how many did. [`Store::put_settings`] keeps it in the rules' own write; this is for rules
+    /// stored before the column, or by a node still running a version without it (the sweep's
+    /// safety net). Rules that don't parse keep what they have.
+    pub fn rederive_egress_watch(&self) -> Result<usize> {
+        let rows: Vec<(String, String, i64)> = self.db.read(|c| c.query("SELECT project_id, json, egress_watch FROM settings ORDER BY project_id", (), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))))?;
+        let stale: Vec<(String, String, i64)> = rows.into_iter().filter_map(|(p, j, had)| serde_json::from_str::<Settings>(&j).ok().map(|s| egress_watch_of(&s) as i64).filter(|w| *w != had).map(|w| (p, j, w))).collect();
+        for (project, json, watch) in &stale {
+            // Only the rules that were read: ones saved meanwhile derived their own.
+            self.db.write(|c| c.execute("UPDATE settings SET egress_watch = ? WHERE project_id = ? AND json = ?", params![watch, project, json]).map(drop))?;
+        }
+        Ok(stale.len())
+    }
+
+    /// The active previews of the projects whose rules hold any preview to listed hosts
+    /// (`egress_watch`, by its index, then `previews_project`): what a node's timer pass asks the
+    /// egress proxies about. None of any other project is read.
+    pub fn egress_watched(&self) -> Result<Vec<Row>> {
+        Ok(self.db.read(|c| {
+            c.query(&format!("SELECT {COLUMNS} FROM previews WHERE desired = 'active' AND project_id IN (SELECT project_id FROM settings WHERE egress_watch = 1) ORDER BY created_at DESC, id"), (), row)
+        })?)
+    }
+
+    /// The projects with a preview whose `discover_at` has come (read by `previews_discover_at`,
+    /// so a pass with none due reads no row): a TTL's warning or its end, on time.
+    pub fn discover_due(&self, now: i64) -> Result<Vec<String>> {
+        Ok(self.db.read(|c| c.query("SELECT DISTINCT project_id FROM previews WHERE discover_at <= ? AND desired = 'active' ORDER BY project_id", params![now], |r| r.get(0)))?)
     }
 
     /// What deleted previews of `project` cost this month (live ones count their own).
@@ -1626,8 +1684,9 @@ impl Store {
             let before: Option<String> = c.query_row("SELECT json FROM settings WHERE project_id = ?", [project], |r| r.get(0)).optional()?;
             let before = before.and_then(|j| serde_json::from_str::<Settings>(&j).ok()).unwrap_or_default();
             c.execute(
-                "INSERT INTO settings (project_id, json, updated_at) VALUES (?, ?, ?) ON CONFLICT (project_id) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at",
-                params![project, json, now],
+                "INSERT INTO settings (project_id, json, updated_at, egress_watch) VALUES (?, ?, ?, ?) \
+                 ON CONFLICT (project_id) DO UPDATE SET json = excluded.json, updated_at = excluded.updated_at, egress_watch = excluded.egress_watch",
+                params![project, json, now, egress_watch_of(s) as i64],
             )?;
             // A change of who may open its previews ends every signed-in visitor's session.
             if before.access != s.access {
@@ -1686,7 +1745,7 @@ impl Store {
                 }
             }
             c.execute(
-                &format!("INSERT INTO previews ({COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, NULL, 0, 0, 0, NULL, NULL, ?, ?, ?, ?, ?, 0, NULL)"),
+                &format!("INSERT INTO previews ({COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, NULL, 0, 0, 0, NULL, NULL, ?, ?, ?, ?, ?, 0, NULL, NULL)"),
                 params![
                     id,
                     n.project_id,
@@ -1788,9 +1847,13 @@ impl Store {
             if new.next_at == 0 {
                 new.generation = old.generation + 1;
             }
+            // One that's going has no TTL left to end.
+            if new.desired == Desired::Deleted {
+                new.discover_at = None;
+            }
             c.execute(
                 "UPDATE previews SET title = ?, head = ?, trusted = ?, github_pr = ?, desired = ?, state = ?, error = ?, attempts = ?, next_at = ?, \
-                 asleep = ?, reset_requested = ?, last_reset_at = ?, last_active_at = ?, expires_at = ?, updated_at = ?, generation = ?, runs = ? WHERE id = ?",
+                 asleep = ?, reset_requested = ?, last_reset_at = ?, last_active_at = ?, expires_at = ?, updated_at = ?, generation = ?, runs = ?, discover_at = ? WHERE id = ?",
                 params![
                     new.title,
                     new.head,
@@ -1809,6 +1872,7 @@ impl Store {
                     new.updated_at,
                     new.generation,
                     new.runs,
+                    new.discover_at,
                     id
                 ],
             )?;

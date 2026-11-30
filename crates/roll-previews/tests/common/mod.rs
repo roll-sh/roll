@@ -746,6 +746,9 @@ impl Apps for FakeApps {
     fn status(&self, p: &str, s: &str) -> Option<ServiceState> {
         self.running.lock().contains(&(p.to_string(), s.to_string())).then_some(ServiceState::Running)
     }
+    fn running(&self) -> Vec<(String, String)> {
+        self.running.lock().iter().cloned().collect()
+    }
     fn warm(&self, _: &str, _: &str) -> bool {
         false
     }

@@ -380,6 +380,13 @@ impl Engine {
                 }
                 self.store.update(&r.id, |row| row.next_at = 0)?;
             }
+            // When this is next due whatever is heard of the project: its warning's start, then
+            // its end, read by the pass at that time (`Store::discover_due`), not at the sweep.
+            // One a baseline's changes hold has none: their going is heard.
+            let due = (!held).then(|| discover_at(r.last_active_at, r.expires_at, kept_until, s.ttl_hours, now));
+            if due != r.discover_at {
+                self.store.update(&r.id, |row| row.discover_at = due)?;
+            }
             // Unused for a while, nothing running: let the branches drop what they keep warm.
             if r.last_active_at + IDLE_AFTER_MS <= now && matches!(r.state, State::Ready | State::Sleeping) && !self.store.idled(&r.id)? {
                 let running = self.store.services(&r.id)?.iter().any(|x| x.state == ServiceState::Running);
