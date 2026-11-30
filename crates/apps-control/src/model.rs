@@ -537,6 +537,13 @@ pub struct Build {
     pub builder: Builder,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dockerfile: Option<String>,
+    /// `buildpacks`' builder image (default `apps_build::buildpacks::BUILDER`, Heroku's, pinned).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub builder_image: Option<String>,
+    /// The image a `buildpacks` build runs on (default: the default builder's run image, or
+    /// another builder's own image).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_image: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub install: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -636,6 +643,8 @@ pub enum Builder {
     Dockerfile,
     /// A static site's functions, as a Node service (`apps_build::functions`).
     Functions,
+    /// Cloud Native Buildpacks (`apps_build::buildpacks`).
+    Buildpacks,
 }
 
 impl Build {
@@ -645,6 +654,11 @@ impl Build {
         }
         if let Some(d) = &self.output {
             check_rel_path("build.output", d.trim_start_matches("./").trim_end_matches('/'))?;
+        }
+        for (k, v) in [("build.builder_image", &self.builder_image), ("build.run_image", &self.run_image)] {
+            if let Some(i) = v {
+                apps_build::buildpacks::check_image(k, i.trim()).map_err(Error::BadRequest)?;
+            }
         }
         for (k, v) in [("install", &self.install), ("build", &self.build), ("start", &self.start)] {
             if v.as_ref().is_some_and(|c| c.len() > 2000 || c.contains('\0')) {
@@ -682,8 +696,11 @@ impl Build {
                 Builder::Auto => apps_build::Builder::Auto,
                 Builder::Dockerfile => apps_build::Builder::Dockerfile,
                 Builder::Functions => apps_build::Builder::Functions,
+                Builder::Buildpacks => apps_build::Builder::Buildpacks,
             },
             dockerfile: self.dockerfile.clone(),
+            builder_image: self.builder_image.clone(),
+            run_image: self.run_image.clone(),
             install: self.install.clone(),
             build: self.build.clone(),
             start: self.start.clone(),
@@ -4126,7 +4143,7 @@ pub fn fix_for(error: &str, detail: Option<&str>) -> Option<String> {
     } else if has("no start command") || has("nothing says how to start") || has("doesn't know how to start") {
         "Nothing says how to start it: set a start command (Settings → Run, `roll apps set --start \"…\"`) or a Procfile's `web:`."
     } else if has("couldn't tell how to build this") {
-        "roll couldn't tell how to build it: add a Dockerfile, set the root directory to the app's, or set the build and start commands (Settings → Build)."
+        "roll couldn't tell how to build it: add a Dockerfile, set the root directory to the app's, set the build and start commands, or build it with Cloud Native Buildpacks (Settings → Build, `roll apps set --builder buildpacks`)."
     } else {
         return None;
     };

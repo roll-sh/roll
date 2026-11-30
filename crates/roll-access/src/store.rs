@@ -597,6 +597,11 @@ pub struct AuditEvent {
     /// at most 120 characters; what the client says, so a hint, never a proof).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client: Option<String>,
+    /// The person who did it (`usr_…`), when a person did: their session's request, their own
+    /// token's, a product's event for either, a change they made to tokens or accounts. What
+    /// `?user=` finds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
 }
 
 /// The window [`Store::failure_jumps`] looks at, and how many server errors in it count.
@@ -611,6 +616,8 @@ pub struct AuditQuery {
     pub product: Option<String>,
     pub decision: Option<String>,
     pub source: Option<String>,
+    /// The person who did it (`usr_…`): their sessions' requests and their own tokens'.
+    pub user: Option<String>,
     /// What it was about: this resource, or anything under it (`cl_1` finds `cl_1/logs-a`).
     pub resource: Option<String>,
     pub action: Option<String>,
@@ -619,6 +626,9 @@ pub struct AuditQuery {
     /// Only these grants' rows (a user's own tokens); set by the route, never from the query.
     #[serde(skip)]
     pub grants: Option<Vec<String>>,
+    /// With `grants`: this person's own rows too (what they did signed in). Set by the route.
+    #[serde(skip)]
+    pub mine: Option<String>,
 }
 
 /// An approval's states: waiting for a person, decided either way, past its time, or spent on the
@@ -691,7 +701,7 @@ fn audit_writer(db: Db, rx: std::sync::mpsc::Receiver<AuditEvent>, pending: Arc<
     }
 }
 
-const AUDIT_FIELDS: &str = "id, at, grant_id, grant_name, source, tool, method, route, product, action, resource, decision, approval, status, args, ip, duration_ms, client";
+const AUDIT_FIELDS: &str = "id, at, grant_id, grant_name, source, tool, method, route, product, action, resource, decision, approval, status, args, ip, duration_ms, client, user_id";
 
 /// Text as a row may hold it: Postgres refuses a NUL (a path can carry `%00`).
 fn text(s: &str) -> code_sql::Value {
@@ -702,7 +712,7 @@ fn opt(s: &Option<String>) -> code_sql::Value {
     s.as_deref().map_or(code_sql::Value::Null, text)
 }
 
-fn audit_values(e: &AuditEvent) -> [code_sql::Value; 18] {
+fn audit_values(e: &AuditEvent) -> [code_sql::Value; 19] {
     use code_sql::Value::{Int, Null};
     [
         text(&e.id),
@@ -723,6 +733,7 @@ fn audit_values(e: &AuditEvent) -> [code_sql::Value; 18] {
         opt(&e.ip),
         Int(e.duration_ms),
         opt(&e.client),
+        opt(&e.user),
     ]
 }
 
@@ -730,7 +741,7 @@ fn audit_values(e: &AuditEvent) -> [code_sql::Value; 18] {
 /// settling time). A batch that fails is written row by row, so one bad row loses only itself.
 fn write_audit(db: &Db, events: &[AuditEvent]) {
     let insert = |rows: &[AuditEvent]| -> std::result::Result<(), code_sql::Error> {
-        let marks = format!("({})", vec!["?"; 18].join(", "));
+        let marks = format!("({})", vec!["?"; 19].join(", "));
         let sql = format!("INSERT INTO audit ({AUDIT_FIELDS}) VALUES {}", vec![marks.as_str(); rows.len()].join(", "));
         let args: Vec<code_sql::Value> = rows.iter().flat_map(audit_values).collect();
         db.write_unsynced(|c| {
@@ -820,7 +831,7 @@ fn grant_row(r: &code_sql::Row<'_>) -> code_sql::Result<Grant> {
     })
 }
 
-pub(crate) const AUDIT_COLUMNS: &str = "id, at, grant_id, grant_name, source, tool, method, route, product, action, resource, decision, approval, status, args, ip, duration_ms, client";
+pub(crate) const AUDIT_COLUMNS: &str = "id, at, grant_id, grant_name, source, tool, method, route, product, action, resource, decision, approval, status, args, ip, duration_ms, client, user_id";
 
 pub(crate) fn audit_row(r: &code_sql::Row<'_>) -> code_sql::Result<AuditEvent> {
     let a: Option<String> = r.get(14)?;
@@ -843,6 +854,7 @@ pub(crate) fn audit_row(r: &code_sql::Row<'_>) -> code_sql::Result<AuditEvent> {
         ip: r.get(15)?,
         duration_ms: r.get(16)?,
         client: r.get(17)?,
+        user: r.get(18)?,
     })
 }
 
@@ -1021,6 +1033,11 @@ impl Store {
         if !db.has_column("audit", "client")? {
             db.add_column("audit", "client", "TEXT")?;
         }
+        // The person who did it (`?user=`): only rows a person made pay for the index.
+        if !db.has_column("audit", "user_id")? {
+            db.add_column("audit", "user_id", "TEXT")?;
+        }
+        db.ensure_schema("CREATE INDEX IF NOT EXISTS audit_user ON audit (user_id, at) WHERE user_id IS NOT NULL;")?;
         // What environment and path a request was about (a remembered approval keeps to them), and
         // who approved it so far (a policy can ask for several people).
         // ...and the route's own rule a lend's approval covers too (`also`).
@@ -1995,18 +2012,27 @@ impl Store {
         let limit = q.limit.unwrap_or(100).clamp(1, 1000) as i64;
         let mut sql = format!("SELECT {AUDIT_COLUMNS} FROM audit WHERE at < ?");
         let mut args: Vec<code_sql::Value> = vec![code_sql::Value::Int(q.before.unwrap_or(i64::MAX))];
-        for (col, v) in [("grant_id", &q.grant), ("product", &q.product), ("decision", &q.decision), ("source", &q.source), ("action", &q.action)] {
+        for (col, v) in [("grant_id", &q.grant), ("product", &q.product), ("decision", &q.decision), ("source", &q.source), ("action", &q.action), ("user_id", &q.user)] {
             if let Some(v) = v.as_deref().filter(|v| !v.is_empty()) {
                 sql.push_str(&format!(" AND {col} = ?"));
                 args.push(code_sql::Value::Text(v.to_string()));
             }
         }
         if let Some(ids) = &q.grants {
-            if ids.is_empty() {
+            // A person's own: their tokens' rows, and what they did themselves.
+            let mut own: Vec<String> = Vec::new();
+            if !ids.is_empty() {
+                own.push(format!("grant_id IN ({})", vec!["?"; ids.len()].join(", ")));
+                args.extend(ids.iter().map(|i| code_sql::Value::Text(i.clone())));
+            }
+            if let Some(me) = &q.mine {
+                own.push("user_id = ?".into());
+                args.push(code_sql::Value::Text(me.clone()));
+            }
+            if own.is_empty() {
                 return Ok(Vec::new());
             }
-            sql.push_str(&format!(" AND grant_id IN ({})", vec!["?"; ids.len()].join(", ")));
-            args.extend(ids.iter().map(|i| code_sql::Value::Text(i.clone())));
+            sql.push_str(&format!(" AND ({})", own.join(" OR ")));
         }
         // "Who touched this?": the resource, or what's under it (its indices, its objects).
         // As a range (`x/` up to `x0`, the character after `/`): exact in both databases (SQLite's
@@ -2661,6 +2687,7 @@ impl Store {
                     ip: None,
                     duration_ms: 0,
                     client: None,
+                    user: None,
                 });
                 Err(Error::OAuth("invalid_grant", "this refresh token was just used: use the tokens that answer gave".into()))
             }
@@ -2687,6 +2714,7 @@ impl Store {
                     ip: None,
                     duration_ms: 0,
                     client: None,
+                    user: None,
                 });
                 Err(Error::OAuth("invalid_grant", "this refresh token was already used, so the connection was revoked: connect again".into()))
             }

@@ -83,10 +83,16 @@ impl Df {
     /// `RUN cmd` with a BuildKit cache mount on each of `caches`. A command over several lines
     /// (an override) goes in the exec form, so its newlines stay the shell's.
     pub(crate) fn run(&mut self, caches: &[&str], cmd: &str) {
-        let mut mounts: String = caches
+        self.run_mounted("", caches, cmd);
+    }
+
+    /// [`Df::run`] with `mounts` (`--mount=…` flags, each followed by a space) before its own.
+    pub(crate) fn run_mounted(&mut self, mounts: &str, caches: &[&str], cmd: &str) {
+        let mut mounts: String = mounts.to_string();
+        mounts += &caches
             .iter()
             .map(|c| format!("--mount=type=cache,target={c} "))
-            .collect();
+            .collect::<String>();
         for k in &self.env {
             // A file variable at its path; one whose path a mount can't name, in the environment.
             match self.files.iter().find(|(n, _)| n == k) {
@@ -148,7 +154,7 @@ pub(crate) fn json(s: &str) -> String {
 
 /// `start` with `exec` in front when it's one simple command, so the app replaces the shell and
 /// gets the stop signal itself.
-fn exec(start: &str) -> String {
+pub(crate) fn exec(start: &str) -> String {
     let simple = !start.contains(['\n', ';', '&', '|', '<', '>', '(', ')', '`'])
         && start
             .split_whitespace()

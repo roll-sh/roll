@@ -296,9 +296,16 @@ type Source =
   | { kind: "git"; url: string /* a public repository: https://, no credentials, a public address (400 otherwise) */; root?: string } /* each deploy fetches its branch's head shallowly; a new commit deploys within five minutes */;
 
 type Build = {
-  /** auto: detect (a Dockerfile wins); dockerfile: use `dockerfile`. */
-  builder: "auto" | "dockerfile" | "functions"; // functions: a static site's netlify/functions and api/ as a Node service ("Functions in a static site")
+  /** auto: detect (a Dockerfile wins); dockerfile: use `dockerfile`; buildpacks: Cloud Native
+   *  Buildpacks (the builder image's buildpacks detect and build it, README "Buildpacks"). */
+  builder: "auto" | "dockerfile" | "functions" | "buildpacks"; // functions: a static site's netlify/functions and api/ as a Node service ("Functions in a static site")
   dockerfile?: string; // path in the tree, default "Dockerfile"
+  /** builder "buildpacks": the builder image (default Heroku's heroku/builder:24, pinned by digest)
+   *  and the image the app runs on (default: that builder's run image, pinned; with another
+   *  builder, the builder image itself). Image references: name[:tag][@sha256:…], letters,
+   *  digits and . _ - / : @, at most 255 (400 otherwise). */
+  builder_image?: string;
+  run_image?: string;
   install?: string;    // overrides the detected commands
   build?: string;
   start?: string;
@@ -821,7 +828,7 @@ type ProjectImport = {
     source: { kind: "repo"; repo: string; root: string | null } | { kind: "git"; url: string; root: string | null } | { kind: "image"; image: string } | { kind: "upload"; root: string };
     branch: string | null;    // a repo's production branch
     run: Patch<Run>;          // the run settings the entry names
-    build: Partial<Build>;    // its [apps.<name>.build]: dockerfile, target (a stage), install, build, start (a Compose build's dockerfile and target too)
+    build: Partial<Build>;    // its [apps.<name>.build]: builder, builder_image, run_image, dockerfile, target (a stage), install, build, start, output (a Compose build's dockerfile and target too; an import's builder = "buildpacks" where the source chose buildpacks)
     links: { kind: "postgres" | "redis" | "bucket" | "stream" | "nosql" | "service"; name: string }[]; // databases below by name, or another app of the file (`service`)
     environments: { [env: string]: { branch: string | null; run: object /* an environment's own run settings */; variables: { [name: string]: string } /* set when it's made */ } }; // besides production
     variables: { [name: string]: string }; // set when the service is made, never over what it has
@@ -834,7 +841,7 @@ type ProjectImport = {
 type PlanRequest = { repo: string; revision?: string; root?: string } | { git: string /* a Git URL, fetched at its branch's head as its deploy would be */; branch?: string; root?: string; git_login?: { username: string; password: string } /* a private repository's */ } | { files: Record<string, string> };
 
 type Plan = {
-  provider: "dockerfile" | "deno" | "node" | "python" | "go" | "rust" | "ruby" | "php" | "java" | "dotnet" | "elixir" | "scala" | "clojure" | "gleam" | "swift" | "dart" | "shell" | "static" | "functions";
+  provider: "dockerfile" | "deno" | "node" | "python" | "go" | "rust" | "ruby" | "php" | "java" | "dotnet" | "elixir" | "scala" | "clojure" | "gleam" | "swift" | "dart" | "shell" | "static" | "functions" | "buildpacks";
   framework: string | null;  // next, django, rails, spring…
   language_version: string | null;
   install: string | null;

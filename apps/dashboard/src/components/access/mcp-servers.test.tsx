@@ -78,7 +78,7 @@ describe("the MCP servers panel", () => {
       reachable: true,
       error: null,
       tools: [
-        { name: "search", listed_as: "github__search", action: "read", hash: "h-search", state: "offered", pinned: tool("Search issues") },
+        { name: "search", listed_as: "github__search", action: "read", hash: "h-search", state: "offered", pinned: tool("Search issues"), resource_args: ["q"] },
         { name: "create_issue", listed_as: "github__create_issue", action: "write", hash: "h-old", state: "held", held: "changed", pinned: tool("Open an issue"), now: tool(changedTo), now_hash: `h-${changedTo.length}` },
       ],
       unpinned: [{ name: "close_issue", reason: "new", now: tool("Close an issue"), now_hash: "h-close", action: "delete" }],
@@ -95,14 +95,16 @@ describe("the MCP servers panel", () => {
 
     // A pinned tool is curated beside the server's own words, by its own name: only what moved is
     // sent. Its action is only ever made stricter than it was pinned.
-    fake.curate.mockResolvedValue({ name: "search", listed_as: "github__find", action: "write", pinned_action: "read", hash: "h-search", curation: { alias: "find", description: null, hidden: false, action: "write" } });
+    fake.curate.mockResolvedValue({ name: "search", listed_as: "github__find", action: "write", pinned_action: "read", hash: "h-search", curation: { alias: "find", description: null, hidden: false, action: "write", resource_arg: "q" } });
     await userEvent.click(screen.getByRole("button", { name: "github__search" }));
     expect(screen.getByLabelText("The server's description of search")).toHaveTextContent("Search issues");
     await userEvent.type(screen.getByLabelText("Alias for search"), "find");
     expect(within(screen.getByLabelText("Action for search")).getAllByRole("option").map((o) => o.textContent)).toEqual(["read (as pinned)", "write", "delete"]);
     await userEvent.selectOptions(screen.getByLabelText("Action for search"), "write");
+    // One of its string arguments is marked as what a call is about.
+    await userEvent.selectOptions(screen.getByLabelText("Resource argument for search"), "q");
     await userEvent.click(screen.getByRole("button", { name: "Save how it's offered" }));
-    await waitFor(() => expect(fake.curate).toHaveBeenCalledWith("mcpu_github", "search", { alias: "find", action: "write" }));
+    await waitFor(() => expect(fake.curate).toHaveBeenCalledWith("mcpu_github", "search", { alias: "find", action: "write", resource_arg: "q" }));
     expect(await screen.findByRole("checkbox", { name: "Offer github__find" })).toBeChecked();
 
     // Its health is beside its limits (a failure's reason is the server's words: text, nothing

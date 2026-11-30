@@ -1463,6 +1463,25 @@ async fn a_repo_service_builds_its_plan_deploys_on_push_and_rolls_back_without_a
 /// Each environment keeps its newest built deployments to roll back to; older ones are pruned
 /// (history only, their images gone unless another deployment runs the same one), a rollback to
 /// one is refused with why, and the list pages back through all of them.
+/// `builder = "buildpacks"`: the builder is asked for the lifecycle's build (the pinned
+/// builder's phases as a step, the app on its run image) and the image deploys as any other; an
+/// image setting that isn't one `FROM` word is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_buildpacks_service_builds_with_the_lifecycle() {
+    let w = world().await;
+    let bad = json!({ "project": w.project, "name": "bp", "source": {"kind": "repo", "repo": "acme/site"}, "build": {"builder": "buildpacks", "builder_image": "x\nRUN id"} });
+    assert_eq!(call(&w.api, "POST", "/v1/apps/services", Some(bad)).await.0, StatusCode::BAD_REQUEST);
+    let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "bp", "source": {"kind": "repo", "repo": "acme/site"}, "build": {"builder": "buildpacks"} }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{svc}");
+    let id = svc["id"].as_str().unwrap().to_string();
+    let d = settled(&w, &id, "production", svc["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    assert_eq!((d["status"].as_str(), d["plan"]["provider"].as_str()), (Some("active"), Some("buildpacks")), "{d}");
+    let (_, df) = w.fake.built.lock().last().cloned().unwrap();
+    for line in [format!("FROM {} AS build", apps_build::buildpacks::BUILDER), "/cnb/lifecycle/builder -platform".into(), format!("FROM {}\n", apps_build::buildpacks::RUN_IMAGE), "ENTRYPOINT [\"/cnb/roll/start\"]".into()] {
+        assert!(df.contains(&line), "no {line:?} in {df}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn old_deployments_are_pruned_past_what_an_environment_keeps() {
     let w = world_with(|c| {

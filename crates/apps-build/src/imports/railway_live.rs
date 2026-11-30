@@ -5,7 +5,7 @@
 //! given the variables' names and the names their references read, never a value, so no value
 //! can reach roll.toml or a note.
 
-use super::{Out, domain_arg, env_name, err, link, name_of, plain, run_of};
+use super::{Out, domain_arg, env_name, err, link, name_of, plain, railway_buildpacks, run_of, with_buildpacks};
 use crate::project::ProjectError;
 use std::collections::{BTreeMap, BTreeSet};
 use toml::{Table, Value};
@@ -358,6 +358,10 @@ pub fn railway_project_to_toml(r: &RailwayLive<'_>) -> Result<RailwayImport, Pro
                     build.insert("dockerfile".into(), Value::String(path.into()));
                     t.insert("build".into(), Value::Table(build));
                 }
+            }
+            if let Some(whose) = v["builder"].as_str().and_then(railway_buildpacks) {
+                with_buildpacks(t);
+                notes.push(format!("{name}: Railway built it with {whose}: build.builder = \"buildpacks\""));
             }
             if let Some(b) = v["buildCommand"].as_str().and_then(command) {
                 notes.push(format!("{name}: its build command ({}) isn't carried over: roll detects the build (roll.toml [app] build in its root sets one)", plain(&b)));

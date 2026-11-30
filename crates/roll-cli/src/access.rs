@@ -100,6 +100,17 @@ pub enum Token {
     /// Which tokens need attention and why (admin over everything, never expiring, unused,
     /// narrower than their rules, roaming), each with its fix.
     Checkup,
+    /// Run a file of assertions about what tokens may do (YAML): each test names a token (`self`,
+    /// a `tok_…` id, or rules under `tokens:` nobody made yet), a request and the decision
+    /// expected (allow, ask or deny). roll decides each without running it; any that differs
+    /// exits 1, so a change that grants too much fails in CI.
+    ///
+    /// Example:
+    ///   roll token test access-tests.yaml
+    Test {
+        /// The file of tests (docs/permissions.md, "Testing access as code").
+        file: std::path::PathBuf,
+    },
     /// Which credential this CLI uses and where it came from (`ROLL_TOKEN`, `ROLL_ADMIN_TOKEN`,
     /// `roll login`), what it may do, and any other credential set that loses to it.
     Whoami,
@@ -1251,6 +1262,7 @@ pub async fn token(api: &Api, json_out: bool, cmd: Token, credential: &Credentia
             }
             eprintln!("roll token tighten {id} --apply to keep only that");
         }
+        Token::Test { file } => crate::token_test::run(api, json_out, &file).await?,
         Token::Checkup => {
             let list = api.get("/v1/access/checkup").await?;
             if json_out {
