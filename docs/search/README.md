@@ -28,8 +28,8 @@ pnpm dev                                # dashboard: /dashboard/search
 
 | flag (env)                                         | default           | |
 | -------------------------------------------------- | ----------------- | - |
-| `--search-http` (`ROLL_SEARCH_HTTP`)               | `127.0.0.1:59200` | Elasticsearch REST listener |
-| `--search-tls-cert`, `--search-tls-key`            |                   | serve HTTPS (PEM) |
+| `--search-http` (`ROLL_SEARCH_HTTP`)               | `127.0.0.1:59200` | Elasticsearch REST listener (HTTP/1.1), and OTLP over gRPC on the same port (HTTP/2) |
+| `--search-tls-cert`, `--search-tls-key`            |                   | serve HTTPS (PEM; ALPN `http/1.1`, then `h2` for gRPC clients) |
 | `--search-domain` (`ROLL_SEARCH_DOMAIN`)           |                   | clusters at `<name>.<domain>` (SNI / `Host` routing) |
 | `--search-idle-unload` (`ROLL_SEARCH_IDLE_UNLOAD`) | `300`             | seconds without requests before a cluster sleeps (default for new clusters) |
 | `--search-cache-bytes`                             | 10 GiB            | local disk cache for segments |
