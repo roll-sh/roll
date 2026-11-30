@@ -401,8 +401,8 @@ async fn a_running_heroku_app_is_imported_through_its_api() {
     assert_eq!((web["run"]["min_instances"].as_integer(), web["run"]["memory_mb"].as_integer(), web["run"]["cpu"].as_float()), (Some(2), Some(1024), Some(1.0)), "{text}");
     assert_eq!((worker["type"].as_str(), worker["start"].as_str(), worker["run"]["memory_mb"].as_integer(), worker["run"].get("pre_deploy")), (Some("worker"), Some("bundle exec sidekiq"), Some(2560), None), "{text}");
     assert_eq!((toml["databases"]["db"]["kind"].as_str(), web["links"][0].as_str(), worker["links"][0].as_str()), (Some("postgres"), Some("db"), Some("db")), "{text}");
-    // Built with buildpacks on Heroku: with roll's buildpacks builder, the note naming Heroku's.
-    assert_eq!((web["build"]["builder"].as_str(), worker["build"]["builder"].as_str()), (Some("buildpacks"), Some("buildpacks")), "{text}");
+    // Built with buildpacks on Heroku: roll detects the build, the note naming Heroku's and the builder.
+    assert_eq!((web["build"]["builder"].as_str(), worker["build"]["builder"].as_str()), (None, None), "{text}");
     assert!(!text.contains("variables"), "no variable is in roll.toml: {text}");
     // The notes: the add-ons, the domain with its command, Heroku's own variables, what runs.
     let note = |has: &[&str]| err.lines().any(|l| l.starts_with("# ") && has.iter().all(|h| l.contains(h)));

@@ -431,7 +431,9 @@ pub fn heroku_to_toml(app_json: &str, procfile: Option<&str>) -> Result<(String,
     }
     let base = v["name"].as_str().map(name_of).filter(|n| !n.is_empty());
     let single = procs.len() == 1;
-    // Its buildpacks (`[{"url": "heroku/nodejs"}]`): built with buildpacks here too.
+    // Its buildpacks (`[{"url": "heroku/nodejs"}]`): named in a note. Heroku builds every app with
+    // buildpacks, so they aren't a choice to carry over: roll's detection builds faster and smaller,
+    // and its error offers `builder = "buildpacks"` when it can't.
     let buildpacks: Option<Vec<String>> = v["buildpacks"].as_array().map(|a| a.iter().filter_map(|b| b["url"].as_str().or(b.as_str())).map(plain).take(10).collect());
     for (kind, cmd) in &procs {
         let name = heroku_service(base.as_deref(), kind, single);
@@ -440,9 +442,6 @@ pub fn heroku_to_toml(app_json: &str, procfile: Option<&str>) -> Result<(String,
         t.insert("type".into(), Value::String(if kind == "web" { "web" } else { "worker" }.into()));
         if !cmd.is_empty() {
             t.insert("start".into(), Value::String(cmd.clone()));
-        }
-        if buildpacks.is_some() {
-            with_buildpacks(t);
         }
         if kind == "web" && let Some(r) = &release {
             run_of(t).insert("pre_deploy".into(), Value::String(r.clone()));
@@ -477,7 +476,7 @@ pub fn heroku_to_toml(app_json: &str, procfile: Option<&str>) -> Result<(String,
     }
     if let Some(names) = buildpacks {
         let named = if names.is_empty() { String::new() } else { format!(" ({})", names.join(", ")) };
-        out.notes.push(format!("app.json's buildpacks{named}: built with Cloud Native Buildpacks here (build.builder = \"buildpacks\", Heroku's builder, whose own buildpacks detect the app; a classic buildpack it doesn't hold isn't run)"));
+        out.notes.push(format!("app.json's buildpacks{named}: roll detects the build; when it can't, build.builder = \"buildpacks\" builds it with Heroku's Cloud Native Buildpacks builder (a classic buildpack it doesn't hold isn't run)"));
     }
     out.finish()
 }
@@ -651,8 +650,6 @@ pub fn heroku_app_to_toml(h: &HerokuApp<'_>) -> Result<HerokuImport, ProjectErro
     }
     let single = procs.len() == 1;
     let mut services = Vec::new();
-    // The stack it was built with buildpacks on: any but `container` (heroku.yml's Dockerfile).
-    let buildpacks = h.app["stack"]["name"].as_str().filter(|s| *s != "container");
     for (kind, cmd, quantity, size) in &procs {
         let name = heroku_service(app.as_deref(), kind, single);
         let mut notes = Vec::new();
@@ -661,9 +658,6 @@ pub fn heroku_app_to_toml(h: &HerokuApp<'_>) -> Result<HerokuImport, ProjectErro
         t.insert("type".into(), Value::String(if kind == "web" { "web" } else { "worker" }.into()));
         if !cmd.is_empty() {
             t.insert("start".into(), Value::String(cmd.clone()));
-        }
-        if buildpacks.is_some() {
-            with_buildpacks(t);
         }
         if kind == "web" && let Some(r) = &release {
             run_of(t).insert("pre_deploy".into(), Value::String(r.clone()));
@@ -718,7 +712,7 @@ pub fn heroku_app_to_toml(h: &HerokuApp<'_>) -> Result<HerokuImport, ProjectErro
             _ => {
                 let names: Vec<String> = h.buildpacks.and_then(|b| b.as_array()).into_iter().flatten().filter_map(|b| b["buildpack"]["name"].as_str().or(b["buildpack"]["url"].as_str())).map(plain).take(10).collect();
                 let named = if names.is_empty() { String::new() } else { format!(" ({})", names.join(", ")) };
-                format!("{shown}: built with buildpacks{named} on the {} stack: build.builder = \"buildpacks\" builds it with Heroku's Cloud Native Buildpacks builder, whose own buildpacks detect it", plain(stack))
+                format!("{shown}: built with buildpacks{named} on the {} stack: roll detects the build; when it can't, build.builder = \"buildpacks\" builds it with Heroku's Cloud Native Buildpacks builder", plain(stack))
             }
         });
         if let Some(r) = region {
