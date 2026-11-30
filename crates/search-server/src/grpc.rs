@@ -98,6 +98,8 @@ pub fn is_call<B>(req: &Request<B>) -> bool {
     req.version() == Version::HTTP_2 && subtype(req.headers()).is_some()
 }
 
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
 /// Why a call's message stream was refused.
 #[derive(Debug)]
 struct Violation(&'static str);
@@ -124,7 +126,7 @@ pub struct Message<B> {
 }
 
 impl<B> Message<B> {
-    fn fail(&mut self, why: &'static str) -> Poll<Option<Result<Frame<Bytes>, Box<dyn std::error::Error + Send + Sync>>>> {
+    fn fail(&mut self, why: &'static str) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
         self.body = None;
         self.held = None;
         *self.seen.lock() = Some(why);
@@ -137,7 +139,7 @@ const TRAILING: &str = "a unary call carries one message: the stream holds more 
 
 impl<B: RequestBody> Body for Message<B> {
     type Data = Bytes;
-    type Error = Box<dyn std::error::Error + Send + Sync>;
+    type Error = BoxError;
 
     fn poll_frame(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
         let this = self.get_mut();
@@ -306,7 +308,7 @@ fn reason(status: StatusCode, body: &[u8]) -> String {
 
 /// The message's five-byte prefix (`None`: the stream ended first), and what else of the
 /// stream came with it.
-async fn prefix<B: RequestBody>(body: &mut B) -> Result<Option<([u8; 5], Bytes)>, Box<dyn std::error::Error + Send + Sync>> {
+async fn prefix<B: RequestBody>(body: &mut B) -> Result<Option<([u8; 5], Bytes)>, BoxError> {
     let mut head = [0u8; 5];
     let mut n = 0;
     loop {
@@ -328,7 +330,7 @@ pub async fn call<B, R, F, Fut>(req: Request<B>, idle: Duration, inner: F) -> Re
 where
     B: RequestBody,
     R: Body<Data = Bytes>,
-    R::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    R::Error: Into<BoxError>,
     F: FnOnce(Request<Message<B>>) -> Fut,
     Fut: Future<Output = Option<Response<R>>>,
 {
