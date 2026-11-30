@@ -465,15 +465,48 @@ previews there are:
   - the project of a request (a preview made, refreshed, reset or deleted, its rules saved, a
     deploy hook, a Git URL service's push);
   - the project of a preview that was just converged (a slot it freed, its head's browser
-    checks, a notice that's due).
+    checks, a notice that's due);
+  - a project the workspace says changed (`Engine::hear_workspace`): a resource put on its
+    canvas, taken off it or moved to another project (`Workspace::on_canvas`), the project
+    deleted, a member added, removed or given another role, a group's role, a resource given
+    a home in it. A repo taken off a canvas, or one the project no longer stands for after a
+    member left, has its previews go on the next pass;
+  - a project with a preview whose time has come (`Store::discover_due`). A preview's row keeps
+    when its project is next due whatever is heard of it (`discover_at`): when its warning
+    starts, then when it goes (its TTL, its keep or a fixed expiry). The discovering node reads
+    the projects that are due by that column's index on every pass, so **a preview goes when
+    its TTL ends**, and says it's going when its warning starts, on the pass at that time
+    (15 s at most). One used meanwhile is due early: its project is discovered, nothing is
+    found to do, and its due time moves on. A `keep` asks for its project at once.
 - **Every project is discovered on the sweep**, every 60 s (`Config::discover_every`), and at
-  once when roll code's feed lagged. Only the sweep finds what nothing says: a TTL running out,
-  a repo put on or taken off a canvas, a settled preview's usage. The broadcast is only a nudge,
-  so a dropped event costs one sweep at most. A sweep that's wanted stays wanted until it has
-  read the projects: a read that fails leaves it for the next pass.
-- **The housekeeping that reads every preview** (dynamic credentials' leases, log drains,
-  refused egress) runs on the timer pass only, however many passes events wake in between. A
-  burst of events is one pass.
+  once when roll code's feed lagged. The sweep is the safety net under all of the above, and the
+  only thing that finds what nothing says:
+  - a branch a GitHub mirror moved with no change on it (`update_ref` publishes no landing and
+    no `push` event; one with a change is a `change` event);
+  - a repo whose owner changed in roll code, or a resource's home moved to another project
+    (the workspace tells the project that gained it, not the one that lost it);
+  - a settled preview's usage, and the reset and idle schedules.
+
+  The broadcast is only a nudge, so a dropped event costs one sweep at most. A sweep that's
+  wanted stays wanted until it has read the projects: a read that fails leaves it for the next
+  pass.
+- **The timer pass's housekeeping reads only what's due or runs here**, never every preview,
+  however many passes events wake in between (a burst of events is one pass):
+  - dynamic credentials by their own rows (`leases`), bypass makers by when they're next
+    checked;
+  - log drains by what the node's runtime runs (`Apps::running`: the services `status` would
+    say are running, from the runtime's own table). A preview's project is read once when a
+    service of it is first seen running, and its row again only when a follower is about to
+    start (never for one that's going);
+  - refused egress by the active previews of the projects whose rules hold any preview to
+    listed hosts (`Store::egress_watched`). `settings.egress_watch` says which projects those
+    are; it's derived in the rules' own write (`put_settings`) and again on the sweep, for
+    rules a node on an older version stored.
+
+  Each still asks the cluster whether this node holds the preview before it acts on it.
+  With 40 projects and 400 settled previews an idle timer pass makes 5 store calls and reads
+  no preview (it was 45 calls and all 400 rows); with ten services running on the node it's
+  the same, and a project whose rules list egress hosts adds its own previews' rows.
 
 In a cluster, discovering previews is one node's job (`singleton("previews")`). roll code's
 events are heard on their repo's owner, and a preview is converged on its lease's holder: either
@@ -2690,11 +2723,19 @@ request is converged next, never lost. A deploy a backend accepted but hasn't fi
 sent: what it carried is recorded, so a change back to how it was before is sent again.
 
 `previews` has an index on `next_at` (`previews_next_at`): a pass reads the previews that are due
-by it, and a settled one's `next_at` is the largest there is. `discover_wanted` holds the projects
-a node that doesn't discover asked the one that does to look at, until that node takes them.
+by it, and a settled one's `next_at` is the largest there is. `next_at` is the converge's due
+time, on the preview's holder (a retry's backoff, a converge's lease, a deploy's poll).
+`discover_at` is the discovering node's (`previews_discover_at`): when the preview's project is
+next discovered whatever is heard of it, which is when its warning starts and then when it goes;
+`NULL` for one that's going, or a baseline its changes hold. Discovery writes it, and never in
+the past for a preview it leaves standing. `discover_wanted` holds the projects a node that
+doesn't discover asked the one that does to look at, until that node takes them.
+`settings.egress_watch` (`settings_egress_watch`) is 1 for a project whose rules hold any of its
+previews to listed hosts (`egress` or `egress_forks` is `roll`, with `egress_hosts`).
 
 ```sql
-settings(project_id TEXT PRIMARY KEY, json TEXT NOT NULL, updated_at INTEGER NOT NULL)
+settings(project_id TEXT PRIMARY KEY, json TEXT NOT NULL, updated_at INTEGER NOT NULL,
+         egress_watch INTEGER NOT NULL DEFAULT 0)
 discover_wanted(project_id TEXT PRIMARY KEY, at INTEGER NOT NULL)   -- `*`: every project
 previews(id TEXT PRIMARY KEY, project_id TEXT NOT NULL, slug TEXT NOT NULL UNIQUE,
          repo TEXT NOT NULL, change_id TEXT UNIQUE, branch TEXT, number INTEGER, title TEXT NOT NULL,
@@ -2704,7 +2745,8 @@ previews(id TEXT PRIMARY KEY, project_id TEXT NOT NULL, slug TEXT NOT NULL UNIQU
          error TEXT, attempts INTEGER NOT NULL, next_at INTEGER NOT NULL,
          asleep INTEGER NOT NULL, reset_requested TEXT, last_reset_at INTEGER,
          last_active_at INTEGER NOT NULL, expires_at INTEGER,
-         created_by TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)
+         created_by TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+         discover_at INTEGER)              -- its project's next discovery by time alone
 resources(preview_id TEXT NOT NULL, kind TEXT NOT NULL, parent TEXT NOT NULL, mode TEXT NOT NULL,
           ref TEXT, state TEXT NOT NULL, error TEXT, bytes INTEGER NOT NULL, updated_at INTEGER NOT NULL,
           PRIMARY KEY (preview_id, kind, parent))
