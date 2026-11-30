@@ -551,10 +551,10 @@ fn check_overrides(settings: &crate::meta::settings::Settings) -> EsResult<()> {
     Err(EsError::illegal_argument(format!("can not put follower index that could override leader settings {}", Value::Obj(bad).to_json())))
 }
 
-/// The index named `name` (or with uuid `uuid`) in a stored cluster state document.
+/// The index with uuid `uuid` in a stored cluster state document (`ClusterState::to_json`).
 pub fn index_in_state(json: &[u8], uuid: &str, dialect: crate::cluster::Dialect) -> EsResult<Option<IndexMeta>> {
     let v = crate::json::parse(json).ok().flatten().ok_or_else(|| EsError::illegal_state("the leader's cluster state can't be read"))?;
-    let Some(Value::Obj(indices)) = v.pointer(&["metadata", "indices"]) else { return Ok(None) };
+    let Some(Value::Obj(indices)) = v.get("indices") else { return Ok(None) };
     for (name, i) in indices {
         if i.get("uuid").and_then(Value::as_str) == Some(uuid) {
             return IndexMeta::from_json_in(name, i, dialect).map(Some);

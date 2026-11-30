@@ -145,7 +145,8 @@ async fn call(n: &Arc<Node>, cluster: &str, method: &str, uri: &str, body: Value
     if std::env::var_os("FOLLOW_TEST_TRACE").is_some() {
         eprintln!("-> {cluster} {method} {uri}");
     }
-    let resp = n.handle(r).await;
+    // (Boxed: the node's request future is large, and every caller would hold one inline.)
+    let resp = Box::pin(n.handle(r)).await;
     (resp.status, serde_json::from_slice(&resp.body).unwrap_or(Value::Null))
 }
 
@@ -189,8 +190,10 @@ async fn follower_uuid(n: &Arc<Node>) -> String {
     v["logs-copy"]["settings"]["index"]["uuid"].as_str().unwrap().to_string()
 }
 
-/// One node, both clusters: follow, read-only, a mapping change, a leader flush (a rebase),
-/// pause, an unload and a load of the paused follower, unfollow.
+/// One node, both clusters: follow, read-only, a mapping change, a leader flush (a rebase), a
+/// close and reopen, pause, an unload and a load of the paused follower, unfollow. (In stages,
+/// each a function of its own: a debug build gives every temporary of one long test body its
+/// own stack slot.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_follower_serves_its_leaders_documents_and_keeps_them_when_paused() {
     let objects = search_store::test_objects("server-follow");
@@ -202,114 +205,132 @@ async fn a_follower_serves_its_leaders_documents_and_keeps_them_when_paused() {
         index(&n, &format!("d{i}"), json!({ "n": i })).await;
     }
     link(&world, &n, &n).await;
+    Box::pin(refused_follows(&n)).await;
+    Box::pin(follows_read_only(&n)).await;
+    Box::pin(follows_changes_and_flushes(&n, &store)).await;
+    let before_pause = Box::pin(closes_and_reopens(&n, &store)).await;
+    Box::pin(pauses_and_reloads(&n, &store, &before_pause)).await;
+    Box::pin(unfollows(&n, &before_pause)).await;
+    n.shutdown(Duration::from_secs(30)).await.unwrap();
+}
 
-    // A key that doesn't replicate the index, an unknown alias, a missing leader, a taken name.
-    let (status, v) = call(&n, "foll", "PUT", "/x/_ccr/follow", json!({ "remote_cluster": "nope", "leader_index": "logs" })).await;
+/// An unknown alias, a missing leader, an index the key doesn't replicate.
+async fn refused_follows(n: &Arc<Node>) {
+    let (status, v) = call(n, "foll", "PUT", "/x/_ccr/follow", json!({ "remote_cluster": "nope", "leader_index": "logs" })).await;
     assert_eq!((status, v["error"]["type"].as_str()), (404, Some("no_such_remote_cluster_exception")), "{v}");
-    let (status, v) = call(&n, "foll", "PUT", "/x/_ccr/follow", json!({ "remote_cluster": "leader", "leader_index": "missing" })).await;
+    let (status, v) = call(n, "foll", "PUT", "/x/_ccr/follow", json!({ "remote_cluster": "leader", "leader_index": "missing" })).await;
     assert_eq!((status, v["error"]["type"].as_str()), (404, Some("index_not_found_exception")), "{v}");
-    ok(&n, "lead", "PUT", "/other", Value::Null).await;
-    let (status, v) = call(&n, "foll", "PUT", "/x/_ccr/follow", json!({ "remote_cluster": "leader", "leader_index": "other" })).await;
+    ok(n, "lead", "PUT", "/other", Value::Null).await;
+    let (status, v) = call(n, "foll", "PUT", "/x/_ccr/follow", json!({ "remote_cluster": "leader", "leader_index": "other" })).await;
     assert_eq!((status, v["error"]["type"].as_str()), (403, Some("security_exception")), "the key's replication access doesn't name it: {v}");
+}
 
-    let v = ok(&n, "foll", "PUT", "/logs-copy/_ccr/follow?wait_for_active_shards=1", json!({ "remote_cluster": "leader", "leader_index": "logs", "max_retry_delay": "1s" })).await;
+async fn follows_read_only(n: &Arc<Node>) {
+    let v = ok(n, "foll", "PUT", "/logs-copy/_ccr/follow?wait_for_active_shards=1", json!({ "remote_cluster": "leader", "leader_index": "logs", "max_retry_delay": "1s" })).await;
     assert_eq!(v, json!({ "follow_index_created": true, "follow_index_shards_acked": true, "index_following_started": true }));
-    let (status, v) = call(&n, "foll", "PUT", "/logs-copy/_ccr/follow", json!({ "remote_cluster": "leader", "leader_index": "logs" })).await;
+    let (status, v) = call(n, "foll", "PUT", "/logs-copy/_ccr/follow", json!({ "remote_cluster": "leader", "leader_index": "logs" })).await;
     assert_eq!((status, v["error"]["type"].as_str()), (500, Some("snapshot_restore_exception")), "{v}");
-    assert_eq!(docs(&n, "foll", "logs-copy").await, docs(&n, "lead", "logs").await);
-    assert_eq!(docs(&n, "foll", "logs-copy").await.len(), 6);
-    let info = ok(&n, "foll", "GET", "/logs-copy/_ccr/info", Value::Null).await;
+    assert_eq!(docs(n, "foll", "logs-copy").await, docs(n, "lead", "logs").await);
+    assert_eq!(docs(n, "foll", "logs-copy").await.len(), 6);
+    let info = ok(n, "foll", "GET", "/logs-copy/_ccr/info", Value::Null).await;
     assert_eq!(info["follower_indices"][0]["status"], "active");
     assert_eq!(info["follower_indices"][0]["parameters"]["max_retry_delay"], "1s", "tuning fields are echoed");
     assert_eq!(info["follower_indices"][0]["parameters"]["max_read_request_operation_count"], 5120);
-    let settings = ok(&n, "foll", "GET", "/logs-copy/_settings?flat_settings=true", Value::Null).await;
+    let settings = ok(n, "foll", "GET", "/logs-copy/_settings?flat_settings=true", Value::Null).await;
     assert_eq!(settings["logs-copy"]["settings"]["index.xpack.ccr.following_index"], "true");
-
     // Read-only, by the record (not a block a tenant could clear).
-    let (status, v) = call(&n, "foll", "PUT", "/logs-copy/_doc/x", json!({ "n": 1 })).await;
+    let (status, v) = call(n, "foll", "PUT", "/logs-copy/_doc/x", json!({ "n": 1 })).await;
     assert_eq!((status, v["error"]["reason"].as_str()), (403, Some("a following engine does not accept operations without an assigned sequence number")));
-    let (status, _) = call(&n, "foll", "PUT", "/logs-copy/_mapping", json!({ "properties": { "extra": { "type": "keyword" } } })).await;
+    let (status, _) = call(n, "foll", "PUT", "/logs-copy/_mapping", json!({ "properties": { "extra": { "type": "keyword" } } })).await;
     assert_eq!(status, 403);
-    let (status, _) = call(&n, "foll", "POST", "/_aliases", json!({ "actions": [{ "add": { "index": "logs-copy", "alias": "a" } }] })).await;
+    let (status, _) = call(n, "foll", "POST", "/_aliases", json!({ "actions": [{ "add": { "index": "logs-copy", "alias": "a" } }] })).await;
     assert_eq!(status, 403);
+}
 
-    // The leader goes on: an update, a delete, and a field its mapping didn't have.
-    index(&n, "d1", json!({ "n": 100 })).await;
-    ok(&n, "lead", "DELETE", "/logs/_doc/d2?refresh=true", Value::Null).await;
-    index(&n, "d7", json!({ "n": 7, "note": "a new field" })).await;
-    settle(&n).await;
-    assert_eq!(docs(&n, "foll", "logs-copy").await, docs(&n, "lead", "logs").await);
-    let mapping = ok(&n, "foll", "GET", "/logs-copy/_mapping", Value::Null).await;
+/// The leader goes on (an update, a delete, a field its mapping didn't have), then flushes: a
+/// new commit point, which the follower rebases on.
+async fn follows_changes_and_flushes(n: &Arc<Node>, store: &Store) {
+    index(n, "d1", json!({ "n": 100 })).await;
+    ok(n, "lead", "DELETE", "/logs/_doc/d2?refresh=true", Value::Null).await;
+    index(n, "d7", json!({ "n": 7, "note": "a new field" })).await;
+    settle(n).await;
+    assert_eq!(docs(n, "foll", "logs-copy").await, docs(n, "lead", "logs").await);
+    let mapping = ok(n, "foll", "GET", "/logs-copy/_mapping", Value::Null).await;
     assert_eq!(mapping["logs-copy"]["mappings"]["properties"]["note"]["type"], "text", "the leader's mapping came before its operation: {mapping}");
-
-    // A leader flush writes a new commit point: the follower rebases on it and replays the rest.
-    ok(&n, "lead", "POST", "/logs/_flush", Value::Null).await;
-    index(&n, "d8", json!({ "n": 8 })).await;
-    settle(&n).await;
-    let before_pause = docs(&n, "lead", "logs").await;
-    assert_eq!(docs(&n, "foll", "logs-copy").await, before_pause);
+    ok(n, "lead", "POST", "/logs/_flush", Value::Null).await;
+    index(n, "d8", json!({ "n": 8 })).await;
+    settle(n).await;
+    assert_eq!(docs(n, "foll", "logs-copy").await, docs(n, "lead", "logs").await);
     // A `_flush` on the follower commits nothing of its own (its segments are the leader's).
-    ok(&n, "foll", "POST", "/logs-copy/_flush", Value::Null).await;
-    let uuid = follower_uuid(&n).await;
+    ok(n, "foll", "POST", "/logs-copy/_flush", Value::Null).await;
+    let uuid = follower_uuid(n).await;
     for shard in 0..2 {
         let m = store.read_manifest("foll", &ShardId::new(uuid.clone(), shard)).await.unwrap().unwrap();
         let f = m.follow.as_ref().unwrap();
         assert_eq!((f.state, f.leader.as_str()), (FollowState::Following, "lead"));
         assert!(m.wal.iter().all(|w| w.cluster == "lead"), "the follower names only its leader's ranges while it follows: {:?}", m.wal);
     }
+}
 
-    // Closed while it follows: a close is a stop (what it applied goes into its own segments),
-    // and it stays `active`, as on Elasticsearch. Reopened, it rebases and follows again.
-    ok(&n, "foll", "POST", "/logs-copy/_close", Value::Null).await;
-    assert_eq!(ok(&n, "foll", "GET", "/logs-copy/_ccr/info", Value::Null).await["follower_indices"][0]["status"], "active");
+/// Closed while it follows: a close is a stop (what it applied goes into its own segments), and
+/// it stays `active`, as on Elasticsearch. Reopened, it rebases and follows again. Returns the
+/// leader's documents then.
+async fn closes_and_reopens(n: &Arc<Node>, store: &Store) -> BTreeMap<String, (i64, i64, String)> {
+    let uuid = follower_uuid(n).await;
+    ok(n, "foll", "POST", "/logs-copy/_close", Value::Null).await;
+    assert_eq!(ok(n, "foll", "GET", "/logs-copy/_ccr/info", Value::Null).await["follower_indices"][0]["status"], "active");
     for shard in 0..2 {
         let m = store.read_manifest("foll", &ShardId::new(uuid.clone(), shard)).await.unwrap().unwrap();
         assert!(m.wal.is_empty(), "a closed follower holds none of its leader's WAL: {:?}", m.wal);
     }
-    index(&n, "d8b", json!({ "n": 80 })).await;
-    ok(&n, "foll", "POST", "/logs-copy/_open", Value::Null).await;
-    settle(&n).await;
-    let before_pause = docs(&n, "lead", "logs").await;
-    assert_eq!(docs(&n, "foll", "logs-copy").await, before_pause);
+    index(n, "d8b", json!({ "n": 80 })).await;
+    ok(n, "foll", "POST", "/logs-copy/_open", Value::Null).await;
+    settle(n).await;
+    let leader = docs(n, "lead", "logs").await;
+    assert_eq!(docs(n, "foll", "logs-copy").await, leader);
+    leader
+}
 
-    // Pause: what it applied goes into segments of its own, and it lets go of the leader's WAL.
-    assert_eq!(ok(&n, "foll", "POST", "/logs-copy/_ccr/pause_follow", Value::Null).await, json!({ "acknowledged": true }));
-    let (status, v) = call(&n, "foll", "POST", "/logs-copy/_ccr/pause_follow", Value::Null).await;
+/// Pause: what it applied goes into segments of its own, and it lets go of the leader's WAL.
+/// Unloaded and loaded again, it answers as before the pause.
+async fn pauses_and_reloads(n: &Arc<Node>, store: &Store, before_pause: &BTreeMap<String, (i64, i64, String)>) {
+    let uuid = follower_uuid(n).await;
+    assert_eq!(ok(n, "foll", "POST", "/logs-copy/_ccr/pause_follow", Value::Null).await, json!({ "acknowledged": true }));
+    let (status, v) = call(n, "foll", "POST", "/logs-copy/_ccr/pause_follow", Value::Null).await;
     assert_eq!((status, v["error"]["reason"].as_str()), (400, Some("no shard follow tasks for [logs-copy]")));
-    let info = ok(&n, "foll", "GET", "/logs-copy/_ccr/info", Value::Null).await;
+    let info = ok(n, "foll", "GET", "/logs-copy/_ccr/info", Value::Null).await;
     assert_eq!(info["follower_indices"][0], json!({ "follower_index": "logs-copy", "remote_cluster": "leader", "leader_index": "logs", "status": "paused" }));
-    index(&n, "d9", json!({ "n": 9 })).await;
-    settle(&n).await;
-    assert_eq!(docs(&n, "foll", "logs-copy").await, before_pause, "a paused follower reads nothing new");
+    index(n, "d9", json!({ "n": 9 })).await;
+    settle(n).await;
+    assert_eq!(&docs(n, "foll", "logs-copy").await, before_pause, "a paused follower reads nothing new");
     for shard in 0..2 {
         let m = store.read_manifest("foll", &ShardId::new(uuid.clone(), shard)).await.unwrap().unwrap();
         assert!(m.wal.is_empty(), "no leader range in a paused follower's commit point: {:?}", m.wal);
         assert_eq!(m.follow.as_ref().unwrap().state, FollowState::Stopped);
     }
-    // Unloaded and loaded again, it answers as before the pause.
     assert!(n.unload("foll").await);
-    assert_eq!(docs(&n, "foll", "logs-copy").await, before_pause);
-    let (status, _) = call(&n, "foll", "PUT", "/logs-copy/_doc/x", json!({ "n": 1 })).await;
+    assert_eq!(&docs(n, "foll", "logs-copy").await, before_pause);
+    let (status, _) = call(n, "foll", "PUT", "/logs-copy/_doc/x", json!({ "n": 1 })).await;
     assert_eq!(status, 403, "still a follower index");
+}
 
-    // Unfollow: paused, then closed. Reopened, it takes writes.
-    let (status, v) = call(&n, "foll", "POST", "/logs-copy/_ccr/unfollow", Value::Null).await;
+/// Unfollow: paused, then closed. Reopened, it takes writes, and is an ordinary index.
+async fn unfollows(n: &Arc<Node>, before_pause: &BTreeMap<String, (i64, i64, String)>) {
+    let (status, v) = call(n, "foll", "POST", "/logs-copy/_ccr/unfollow", Value::Null).await;
     assert_eq!((status, v["error"]["reason"].as_str()), (400, Some("cannot convert the follower index [logs-copy] to a non-follower, because it has not been closed")));
-    ok(&n, "foll", "POST", "/logs-copy/_close", Value::Null).await;
-    assert_eq!(ok(&n, "foll", "POST", "/logs-copy/_ccr/unfollow", Value::Null).await, json!({ "acknowledged": true }));
-    let (status, v) = call(&n, "foll", "POST", "/logs-copy/_ccr/unfollow", Value::Null).await;
+    ok(n, "foll", "POST", "/logs-copy/_close", Value::Null).await;
+    assert_eq!(ok(n, "foll", "POST", "/logs-copy/_ccr/unfollow", Value::Null).await, json!({ "acknowledged": true }));
+    let (status, v) = call(n, "foll", "POST", "/logs-copy/_ccr/unfollow", Value::Null).await;
     assert_eq!((status, v["error"]["reason"].as_str()), (400, Some("index [logs-copy] is not a follower index")));
-    ok(&n, "foll", "POST", "/logs-copy/_open", Value::Null).await;
-    ok(&n, "foll", "PUT", "/logs-copy/_doc/own?refresh=true", json!({ "n": -1 })).await;
+    ok(n, "foll", "POST", "/logs-copy/_open", Value::Null).await;
+    ok(n, "foll", "PUT", "/logs-copy/_doc/own?refresh=true", json!({ "n": -1 })).await;
     let mut expected = before_pause.clone();
-    let own = docs(&n, "foll", "logs-copy").await;
+    let own = docs(n, "foll", "logs-copy").await;
     expected.insert("own".into(), own["own"].clone());
     assert_eq!(own, expected, "everything it served, and its own write");
-    assert_eq!(ok(&n, "foll", "GET", "/logs-copy/_ccr/info", Value::Null).await, json!({ "follower_indices": [] }));
-    // Its own write survives an unload: an ordinary index now.
+    assert_eq!(ok(n, "foll", "GET", "/logs-copy/_ccr/info", Value::Null).await, json!({ "follower_indices": [] }));
     assert!(n.unload("foll").await);
-    assert_eq!(docs(&n, "foll", "logs-copy").await, expected);
-    n.shutdown(Duration::from_secs(30)).await.unwrap();
+    assert_eq!(docs(n, "foll", "logs-copy").await, expected);
 }
 
 /// The leader moves to another node with operations nobody flushed, then the follower does:

@@ -763,3 +763,76 @@ async fn a_branch_resets_on_its_owner() {
         assert_eq!((s, &v["_source"]["v"]), (200, &json!("A")), "{v}");
     }
 }
+
+/// Cross-cluster replication on the fleet (docs/search/cross-cluster-replication.md): a follower
+/// whose cluster lives on another node than its leader is authorized on the leader's owner
+/// through the signed forward, reads its leader from object storage where it runs, and when its
+/// node drains the next owner continues from the follower's commit point, with every document
+/// its leader has and none twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_follows_a_leader_on_another_node_and_moves_with_its_cluster() {
+    let (a, b) = two_nodes("fleet-ccr", |c| c.follow.poll = Duration::from_millis(100)).await;
+    let http = reqwest::Client::new();
+    let owner_of = |name: &str| if a.cluster.owns(&search_control::cluster::key(name)) { "a" } else { "b" };
+    let (s, c) = call(&http, reqwest::Method::POST, format!("{}/v1/search/clusters", a.api), None, Some(json!({"name": "lead"}))).await;
+    assert_eq!(s, 200, "{c}");
+    let lead_pw = c["password"].as_str().unwrap().to_string();
+    for i in 0..3 {
+        let (s, v) = call(&http, reqwest::Method::PUT, format!("{}/logs/_doc/{i}?refresh=true", a.rest), Some(("lead", &lead_pw)), Some(json!({"n": i}))).await;
+        assert_eq!(s, 201, "{v}");
+    }
+    // A follower cluster that lands on the other node.
+    let mut copy = None;
+    for i in 0..16 {
+        let name = format!("copy-{i}");
+        let (s, c) = call(&http, reqwest::Method::POST, format!("{}/v1/search/clusters", a.api), None, Some(json!({"name": name}))).await;
+        assert_eq!(s, 200, "{c}");
+        let pw = c["password"].as_str().unwrap().to_string();
+        assert_eq!(call(&http, reqwest::Method::GET, format!("{}/", a.rest), Some((&name, &pw)), None).await.0, 200);
+        if owner_of(&name) != owner_of("lead") {
+            copy = Some((name, pw));
+            break;
+        }
+    }
+    let (copy, copy_pw) = copy.expect("some cluster lands on the other node");
+    let auth = Some((copy.as_str(), copy_pw.as_str()));
+    let (s, v) = call(&http, reqwest::Method::PUT, format!("{}/v1/search/clusters/{copy}/remotes/leader", b.api), None, Some(json!({"cluster": "lead", "access": {"replication": [{"names": ["logs"]}]}}))).await;
+    assert_eq!(s, 200, "{v}");
+    let (s, v) = call(&http, reqwest::Method::PUT, format!("{}/logs-copy/_ccr/follow?wait_for_active_shards=1", a.rest), auth, Some(json!({"remote_cluster": "leader", "leader_index": "logs"}))).await;
+    assert_eq!((s, v["index_following_started"].as_bool()), (200, Some(true)), "{v}");
+    let count = |front: &Node| {
+        let (http, url) = (http.clone(), format!("{}/logs-copy/_count", front.rest));
+        let auth = (copy.clone(), copy_pw.clone());
+        async move { call(&http, reqwest::Method::GET, url, Some((&auth.0, &auth.1)), None).await.1["count"].as_i64() }
+    };
+    assert_eq!(count(&a).await, Some(3));
+    // The grant is the catalog's: every node sees it, and the leader stays where it was.
+    assert_eq!(b.control.follow_grants("lead").await.unwrap().len(), 1);
+    let (lead_node, copy_node) = if owner_of("lead") == "a" { (&a, &b) } else { (&b, &a) };
+    assert!(!copy_node.control.node.loaded().iter().any(|n| &**n == "lead"), "the follower reads objects: its leader isn't loaded on its node");
+
+    // The leader goes on; the follower's own task reads it.
+    let (s, v) = call(&http, reqwest::Method::PUT, format!("{}/logs/_doc/3?refresh=true", a.rest), Some(("lead", &lead_pw)), Some(json!({"n": 3}))).await;
+    assert_eq!(s, 201, "{v}");
+    eventually(30, async || {
+        let n = count(&a).await;
+        (n == Some(4), n)
+    })
+    .await
+    .expect("the follower catches up on its own");
+
+    // The follower's node drains: the leader's node takes the follower's cluster at its next
+    // request and continues from its commit point.
+    copy_node.cluster.drain(Duration::from_secs(20)).await;
+    let (s, v) = call(&http, reqwest::Method::PUT, format!("{}/logs/_doc/4?refresh=true", lead_node.rest), Some(("lead", &lead_pw)), Some(json!({"n": 4}))).await;
+    assert_eq!(s, 201, "{v}");
+    eventually(30, async || {
+        let n = count(lead_node).await;
+        (n == Some(5), n)
+    })
+    .await
+    .expect("the next owner continues following");
+    assert!(lead_node.cluster.owns(&search_control::cluster::key(&copy)), "the follower's cluster moved");
+    let (s, v) = call(&http, reqwest::Method::GET, format!("{}/logs-copy/_ccr/info", lead_node.rest), auth, None).await;
+    assert_eq!((s, v["follower_indices"][0]["status"].as_str()), (200, Some("active")), "{v}");
+}
