@@ -1891,7 +1891,7 @@ mod tests {
         let branch = post("/v1/search/clusters/shop/branches".into(), json!({ "name": "pv-mask" })).await["id"].as_str().unwrap().to_string();
         let fields: std::collections::BTreeMap<String, String> =
             [("people.name", "redact"), ("people.contacts.address", "redact"), ("people.meta.email", "email"), ("logs.2024.user", "redact")].map(|(k, v)| (k.to_string(), v.to_string())).into();
-        super::Search(super::super::Api::new(addr)).mask("shop", &branch, None, &fields).await.unwrap();
+        super::Search(super::super::Api::new(addr)).mask("shop", &branch, None, &fields, &roll_previews::mask::Salt::new("salt")).await.unwrap();
 
         // Everything the branch can show of those fields, as one text.
         let shown = |cluster: String| async move {
