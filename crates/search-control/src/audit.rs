@@ -23,9 +23,10 @@
 //!   purge), and every entry is also a line of the operator's log (`search audit`), which is
 //!   what outlives the cluster's data.
 //!
-//! Each entry maps one to one onto roll-access's product events (product `search`, the action,
-//! the cluster's id as the resource, the route, the outcome, the detail), for the day its audit
-//! sinks take them.
+//! - **roll's own audit log** (roll-access, `source: "product"`, and its SIEM sinks) gets the
+//!   same entry as a [`roll_auth::ProductEvent`]: product `search`, the action, the cluster's id
+//!   as the resource, the route's pattern, the outcome and the detail. Who did it is the gate's
+//!   to say ([`roll_auth::Audit`]), never search's; where no gate is wired it's a no-op.
 
 use crate::store::SearchCluster;
 use axum::http::{Extensions, Method};
@@ -57,6 +58,8 @@ pub struct Via {
     /// The address rolld's gate decided the request came from. `None`: roll's own call in
     /// process, which no allowlist filters.
     pub address: Option<IpAddr>,
+    /// The request's way into roll's own audit log (roll-access): who it is is the gate's.
+    audit: roll_auth::Audit,
     /// Whether its calls to the cluster are the caller's own ([`relayed`]).
     relayed: bool,
     /// What the handler said it did, when the route alone doesn't say ([`note`]).
@@ -82,7 +85,7 @@ impl Via {
             (None, None) if roll_auth::Operator::on(ext) || address.is_some() => (OPERATOR.to_string(), None, None),
             (None, None) => (SYSTEM.to_string(), None, None),
         };
-        Via { actor, actor_name, token, address, relayed, noted: Mutex::new(Vec::new()), elsewhere: AtomicBool::new(false) }
+        Via { actor, actor_name, token, address, audit: roll_auth::Audit::on(ext), relayed, noted: Mutex::new(Vec::new()), elsewhere: AtomicBool::new(false) }
     }
 
     /// Whether the cluster's IP allowlist lets this request through to the cluster's API: as it
@@ -360,6 +363,16 @@ pub async fn record(control: &crate::Control, via: &Via, kept: Kept<'_>, f: Fini
         if let Some(under) = under {
             control.node.audit_control(under, &c.name, dialect, Some(&c.id), &ev);
         }
+        // The same entry in roll's own audit log and its sinks, a deleted cluster's included.
+        let mut e = roll_auth::ProductEvent::new("search", action).resource(&c.id).route(f.route);
+        if let Some(d) = detail {
+            e = e.detail(d);
+        }
+        via.audit.record(match f.outcome {
+            Outcome::Success => e,
+            Outcome::Failure => e.failed(),
+            Outcome::Refused => e.refused(),
+        });
     }
     // Nothing flushes a cluster that isn't loaded here for long (a deleted one never loads
     // again, a sleeping one may wake on another node): written now.

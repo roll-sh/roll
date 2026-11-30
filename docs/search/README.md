@@ -1260,9 +1260,12 @@ through roll.
     deleted clusters). Every entry is also a line of rolld's own log (`search audit`: cluster id
     and name, action, actor, address, route pattern, outcome, status; never the detail), which is
     what outlives a cluster's data.
-  - *Each maps one to one onto a roll-access product event* (product `search`, the action, the
-    cluster's id as the resource, the route's pattern, the outcome, the detail). roll-access has
-    no hook for a product's events yet, so they don't reach its audit sinks: Next.
+  - *roll's own audit log has each one too*: a `source: "product"` row of roll-access
+    (`GET /v1/access/audit?source=product&product=search`, and its SIEM sinks), through the gate's
+    `roll_auth::Audit`: product `search`, the same action, the cluster's id as the resource, the
+    route's pattern, the outcome (a `failure` is status 500, a `refused` is `deny`) and the
+    detail. Who did it is the gate's to say there, never search's. `rolld/tests/auth.rs`
+    `every_control_plane_route_needs_the_operator_token` reads two back.
 - **Requests roll makes for somebody** (the console, the per-index routes, a key made or revoked)
   authenticate as the cluster's owner, and the cluster's own entries of them (a denial, a
   security change, granted access when the cluster records it) name who they were for:
@@ -2623,14 +2626,10 @@ deterministic (#396).
    expressions it was opened by, so a search could be authorized on those and take the alias
    bound (`xpack/security/dls.rs`). Then roll's scoped tokens on an alias can page with
    `search_after` on a point in time.
-36. **Audit entries on roll-access's sinks** (the 2026-11-30 product review's gap 2, the part
-   left). What people do to a cluster through roll is in the cluster's own audit log ("Audit
-   log", "What people do through roll") and in rolld's log, not yet in roll-access's audit log
-   or its SIEM sinks: roll-access has no hook for a product's events. Each entry is already
-   shaped as one (product `search`, its action, the cluster's id, the route's pattern, the
-   outcome, the detail), so wiring it is one call in `search-control` `audit::record` once the
-   hook lands. Also left: the cluster's log keeps 7 days and 32 MiB by operator flags with no
-   export of its own; `POST /v1/search/clusters/{id}/inference/secrets` (rolld's secrets glue,
+36. **The rest of who-did-what** (the 2026-11-30 product review's gap 2, the part left). The
+   cluster's own log keeps 7 days and 32 MiB by operator flags with no export of its own (roll's
+   audit log and its sinks have the control-plane entries, not the cluster's own: failed logins
+   and denials at the endpoint); `POST /v1/search/clusters/{id}/inference/secrets` (rolld's secrets glue,
    outside search's router) writes no entry of its own, only those of the search routes it
    calls; and a migration's copies run later as roll's own work (its start is the person's
    entry).
