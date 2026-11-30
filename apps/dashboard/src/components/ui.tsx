@@ -131,6 +131,23 @@ export function useDismiss(open: boolean, close: () => void, root: RefObject<HTM
 }
 
 /**
+ * Enter in one of a container's text fields does what its primary button does, once `ready` (the
+ * button's own condition): for forms whose fields have no `<form>` around them because the
+ * container holds other buttons (pickers, tabs) that mustn't submit. A field that handles Enter
+ * itself (`preventDefault`), checkboxes, radios and an IME's composition are left alone. Spread on
+ * the container: `<div onKeyDown={enterSubmits(ready, submit)}>`.
+ */
+export function enterSubmits(ready: boolean, submit: () => void) {
+  return (e: KeyboardEvent<HTMLElement>) => {
+    const t = e.target;
+    if (e.key !== "Enter" || e.defaultPrevented || e.nativeEvent.isComposing || !(t instanceof HTMLInputElement) || t.type === "checkbox" || t.type === "radio") return;
+    if (!ready) return;
+    e.preventDefault();
+    submit();
+  };
+}
+
+/**
  * Arrow keys walk the controls inside the element the handler is on (a menu with its trigger, a
  * command menu's search and options): down to the next, up to the previous, holding at the ends.
  * Anything in a closed (inert) panel is skipped.
