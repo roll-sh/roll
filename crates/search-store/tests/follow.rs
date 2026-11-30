@@ -203,6 +203,10 @@ async fn the_tail_is_a_prefix_and_shares_a_node_with_its_leader() {
     assert_eq!(seqs(&batch), [0], "nothing past the gap");
     assert_eq!(batch.after.cursor, [Some(from)]);
     objects.put(&key, held).await.unwrap();
+    // One look lists a node once: the file that arrived is seen by the next look.
+    let again = store.read_follow_tail(Some(&view), &s, &m.wal, m.local_checkpoint, &batch.after, None, 1 << 20).await.unwrap();
+    assert!(seqs(&again).is_empty());
+    let (view, _, _) = trusted(&store, "leadIDX").await.unwrap();
     let batch = store.read_follow_tail(Some(&view), &s, &m.wal, m.local_checkpoint, &batch.after, None, 1 << 20).await.unwrap();
     assert_eq!(seqs(&batch), [1, 2]);
     assert_eq!(batch.files[0].2[0].mapping_version, 8, "the mapping version the operation needs travels with it");
@@ -341,11 +345,23 @@ async fn garbage_collection_keeps_what_a_follower_names_and_lets_go_of_a_stale_h
     let (_, v_new, lm_new) = trusted(&keeper, "leadIDX").await.unwrap();
     keeper.write_follow_manifest("foll2", &fs2, &following(&lm_new, v_new, &s, now_ms())).await.unwrap();
     assert_eq!(keeper.read_manifests("foll2", &fs2).await.unwrap().len(), 2, "both generations are retained");
+    // The leader moves past the fresh generation's file too: only the follower names it now.
+    let fresh_file = lm_new.wal[0].from;
+    for seq in 15..20 {
+        let lsn = w.append(seq, &payload("lead", seq)).unwrap();
+        leader.wal().durable_remote(lsn).await.unwrap();
+        leader.wal().sync_remote().await.unwrap();
+        next = leader.write_manifest("lead", &s, &ShardManifest { max_seq_no: seq, local_checkpoint: seq, ..next }).await.unwrap();
+    }
+    assert!(next.wal[0].from > fresh_file);
+    for file in [held_file, fresh_file] {
+        assert!(objects.exists(&keys::wal_key("nl", file)).await.unwrap(), "both files are there before the collector runs");
+    }
     let gc = collector.collect_garbage(Duration::ZERO).await.unwrap();
     assert!(gc.follow_holds_lapsed >= 1, "{gc:?}");
     collector.collect_garbage(Duration::ZERO).await.unwrap();
     assert!(!objects.exists(&keys::wal_key("nl", held_file)).await.unwrap(), "an older generation's lapsed hold kept no WAL, though its successor is inside the window");
-    assert!(objects.exists(&keys::wal_key("nl", lm_new.wal[0].from)).await.unwrap(), "the fresh generation's range is kept");
+    assert!(objects.exists(&keys::wal_key("nl", fresh_file)).await.unwrap(), "the fresh generation's range is kept");
     keeper.close().await.unwrap();
     collector.close().await.unwrap();
     drop(w);
