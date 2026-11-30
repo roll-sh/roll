@@ -3195,10 +3195,14 @@ repository's `git_username` and sensitive `git_token`, never read back; importab
 visitors' password and access token as write-only attributes; `svc_…/<name>`), `roll_app_link` (a resource's connection variables; the prefix changes in place
 and keeps the credential; `svc_…/<kind>/<ref>`), `roll_app_notification` (a webhook, Slack,
 Discord or email target and its filters; the URL is never read back, a webhook's secret is kept from
-when it's made; `prj_…/<id>`), `roll_app_log_drain` (below), and the data source
-`roll_app_service` (by id, or by name in a project: its URLs). `TestAppsAsCode` drives Terraform
-against a fake API: create, change in place, import, destroy, with what's write-only checked to
-be in no resource's state.
+when it's made; `prj_…/<id>`), `roll_app_log_drain` (below), `roll_app_status_page` (the project's
+page: its title and items, not its incidents; `prj_…`), `roll_app_registry_login` (an image
+service's private registry login, basic or ECR, its password write-only; `svc_…`),
+`roll_app_deploy_hook` (an environment's deploy hook: its URL, roll's only answer with it, kept
+sensitive in the state, `rotation` for a new one; `svc_…/<environment>`), and the data source
+`roll_app_service` (by id, or by name in a project: its URLs). `TestAppsAsCode` and
+`TestAppsProjectAsCode` drive Terraform against a fake API: create, change in place, import,
+destroy, with what's write-only checked to be in no resource's state or plan.
 
 A whole service fits in one file. `roll_app_service` takes every other run and build setting as
 JSON, under the API's own names (`Run` and `Build` in http-api.md), the way `roll apps set --set

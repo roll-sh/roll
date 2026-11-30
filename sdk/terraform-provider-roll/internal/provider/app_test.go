@@ -39,6 +39,13 @@ type fakeApps struct {
 	logins   map[string]string         // svc → "user:token"
 	drains   map[string]map[string]any // id → LogDrain
 	sealed   map[string]map[string]any // drain id → {url, headers}: what's never answered
+	page     map[string]any            // the project's status page, or nil
+	pulls    map[string]string         // svc → its registry login's password
+	hooks    map[string]string         // svc/env → its deploy hook's token
+}
+
+func newFakeApps() *fakeApps {
+	return &fakeApps{services: map[string]map[string]any{}, vars: map[string]map[string]any{}, domains: map[string]map[string]any{}, envs: map[string]map[string]any{}, puts: map[string]map[string]any{}, links: map[string]map[string]any{}, notify: map[string]map[string]any{}, logins: map[string]string{}, drains: map[string]map[string]any{}, sealed: map[string]map[string]any{}, pulls: map[string]string{}, hooks: map[string]string{}}
 }
 
 // merge is the API's Patch: a key replaced, or back to its default (gone) when null.
@@ -132,6 +139,27 @@ func (f *fakeApps) project(parts []string, method string, body map[string]any) (
 	}
 	if parts[1] == "drains" {
 		return f.drain(parts[2:], method, body)
+	}
+	if parts[1] == "status-page" {
+		switch {
+		case method == http.MethodPut:
+			if f.page == nil {
+				f.page = map[string]any{"url": "https://status-k3x9.up.roll.site"}
+			}
+			f.page["title"], f.page["items"] = body["title"], body["items"]
+			// The environment is answered whether or not it was sent.
+			for _, it := range f.page["items"].([]any) {
+				if it := it.(map[string]any); it["environment"] == nil || it["environment"] == "" {
+					it["environment"] = "production"
+				}
+			}
+		case f.page == nil:
+			return 404, map[string]string{"error": "prj_a has no status page"}
+		case method == http.MethodDelete:
+			f.page = nil
+			return 204, nil
+		}
+		return 200, f.page
 	}
 	if parts[1] == "services" {
 		list := []any{}
@@ -251,6 +279,12 @@ func (f *fakeApps) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case http.MethodDelete:
 			delete(f.services, parts[0])
 			delete(f.logins, parts[0])
+			delete(f.pulls, parts[0])
+			for id := range f.hooks {
+				if strings.HasPrefix(id, parts[0]+"/") {
+					delete(f.hooks, id)
+				}
+			}
 			// Production goes with its service.
 			delete(f.envs, parts[0]+"/production")
 			delete(f.puts, parts[0]+"/production")
@@ -258,6 +292,33 @@ func (f *fakeApps) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		write(200, s)
+		return
+	}
+	if parts[1] == "registry" {
+		if r.Method == http.MethodDelete {
+			delete(f.pulls, parts[0])
+			s["registry"] = nil
+		} else {
+			f.pulls[parts[0]] = fmt.Sprint(body["password"])
+			s["registry"] = map[string]any{"server": "ghcr.io", "username": body["username"]}
+			if body["server"] != nil {
+				s["registry"].(map[string]any)["server"] = body["server"]
+			}
+		}
+		write(200, s)
+		return
+	}
+	// …/environments/{env}/hook: the token's in the answer once.
+	if len(parts) == 4 && parts[1] == "environments" && parts[3] == "hook" {
+		id := parts[0] + "/" + parts[2]
+		if r.Method == http.MethodDelete {
+			delete(f.hooks, id)
+			write(204, nil)
+			return
+		}
+		f.next++
+		f.hooks[id] = fmt.Sprintf("rlk_hook%d", f.next)
+		write(201, map[string]any{"path": "/v1/apps/hooks/" + id + "/" + f.hooks[id]})
 		return
 	}
 	if parts[1] == "git-login" {
@@ -321,11 +382,19 @@ func (f *fakeApps) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			write(204, nil)
 			return
 		}
-		if f.envs[id] == nil {
+		e := f.envs[id]
+		if e == nil && parts[2] == "production" {
+			e = map[string]any{"name": "production", "url": fmt.Sprintf("https://%s.up.roll.site", s["name"])}
+		}
+		if e == nil {
 			write(404, map[string]string{"error": "no environment"})
 			return
 		}
-		write(200, f.envs[id])
+		out := map[string]any{"hook": f.hooks[id] != ""}
+		for k, v := range e {
+			out[k] = v
+		}
+		write(200, out)
 		return
 	}
 	// …/environments/{env}/variables | /domains[/host]
@@ -475,7 +544,7 @@ func notInState(secrets ...string) resource.TestCheckFunc {
 
 func TestAppsAsCode(t *testing.T) {
 	t.Parallel()
-	f := &fakeApps{services: map[string]map[string]any{}, vars: map[string]map[string]any{}, domains: map[string]map[string]any{}, envs: map[string]map[string]any{}, puts: map[string]map[string]any{}, links: map[string]map[string]any{}, notify: map[string]map[string]any{}, logins: map[string]string{}, drains: map[string]map[string]any{}, sealed: map[string]map[string]any{}}
+	f := newFakeApps()
 	srv := httptest.NewServer(f)
 	defer srv.Close()
 	// web's run and build settings, as jsonencode writes them, and the same run settings by hand:
