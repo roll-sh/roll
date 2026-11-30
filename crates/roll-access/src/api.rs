@@ -310,6 +310,14 @@ struct Check {
     /// Whose decision (the operator only; a grant checks itself).
     #[serde(default)]
     token: Option<String>,
+    /// Rules nobody holds yet, decided as a token made with them would be: the operator's, a
+    /// person's (held within their session, as their token is), or a grant's that covers them.
+    /// Never stored.
+    #[serde(default)]
+    rules: Option<Scope>,
+    /// With `rules`: what they don't allow asks instead of being refused, as the token would.
+    #[serde(default)]
+    ask_otherwise: bool,
 }
 
 /// What the evaluator would decide for a request, without running it: the builder's "test this
@@ -317,15 +325,41 @@ struct Check {
 /// a nested or catch-all route is matched by its path, as the gate matches it.
 async fn check(State(a): S, ext: Extensions, Json(c): Json<Check>) -> crate::Result<Json<Value>> {
     let who = who(&a, &ext)?;
-    let (scope, ask_otherwise, user) = match (&who, &c.token) {
-        (Who::Grant(g), None) => (g.scope.as_ref().clone(), g.ask_otherwise, g.user.as_deref().map(str::to_string)),
-        (Who::Grant(_), Some(_)) => return Err(Error::Forbidden("a token checks only itself".into())),
-        (Who::Operator | Who::User(_), Some(id)) => {
+    if c.rules.is_none() && c.ask_otherwise {
+        return Err(Error::BadRequest("ask_otherwise goes with rules: a token's own is the token's".into()));
+    }
+    let (scope, ask_otherwise, user) = match (&who, &c.token, c.rules.clone()) {
+        (_, Some(_), Some(_)) => return Err(Error::BadRequest("token or rules, not both: rules are checked as a token nobody made yet".into())),
+        (_, None, Some(rules)) => {
+            crate::store::check_rules(&rules)?;
+            let user = match &who {
+                Who::Operator => None,
+                // A person's token is theirs: decided within their session below.
+                Who::User(u) => Some(u.user.clone()),
+                // What a grant could make: rules within its own, asking for the rest only if it
+                // does (`check_within`'s rules), so a check answers nothing its own doesn't.
+                Who::Grant(g) => {
+                    let id = g.id.to_string();
+                    let maker = blocking(a.clone(), move |a| a.store.get(&id)).await?;
+                    if !maker.rules.covers(&rules) {
+                        return Err(Error::Forbidden("a token can only check rules it covers: every rule must be within one of its own".into()));
+                    }
+                    if c.ask_otherwise && !maker.ask_otherwise {
+                        return Err(Error::Forbidden("only a token that asks for anything else can check rules that do".into()));
+                    }
+                    g.user.as_deref().map(str::to_string)
+                }
+            };
+            (rules, c.ask_otherwise, user)
+        }
+        (Who::Grant(g), None, None) => (g.scope.as_ref().clone(), g.ask_otherwise, g.user.as_deref().map(str::to_string)),
+        (Who::Grant(_), Some(_), None) => return Err(Error::Forbidden("a token checks only itself".into())),
+        (Who::Operator | Who::User(_), Some(id), None) => {
             let g = visible_grant(&a, &who, id).await?;
             (g.effective_rules(code_sql::now_ms(), |r| a.policy_now().asks_again(r)), g.ask_otherwise, g.user.clone())
         }
-        (Who::Operator, None) => return Ok(Json(json!({ "decision": "allow", "why": "the operator may do everything" }))),
-        (Who::User(_), None) => return Err(Error::BadRequest("name the token to check (token)".into())),
+        (Who::Operator, None, None) => return Ok(Json(json!({ "decision": "allow", "why": "the operator may do everything" }))),
+        (Who::User(_), None, None) => return Err(Error::BadRequest("name the token to check (token), or the rules one would have (rules)".into())),
     };
     // A person's token is decided as the gate decides it: as a person's grant (a canvas counts
     // only where it trusts) unless they're an admin, whose token is the operator's, narrowed.

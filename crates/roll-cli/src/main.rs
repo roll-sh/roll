@@ -1,4 +1,5 @@
 mod access;
+mod token_test;
 mod mcp_install;
 mod mcp_upstream;
 mod agent;
