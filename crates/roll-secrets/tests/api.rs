@@ -63,9 +63,9 @@ impl LinkProvider for Fake {
         self.live_keys.lock().unwrap().retain(|k| Some(k.as_str()) != handle["id"].as_str());
         Ok(())
     }
-    fn rotate_source(&self, _: &str) -> roll_secrets::Result<bool> {
+    fn rotate_source(&self, _: &str, _: &Link, _: &roll_secrets::Caller) -> roll_secrets::Result<Option<Vec<String>>> {
         *self.password.lock().unwrap() += 1;
-        Ok(true)
+        Ok(Some(vec![]))
     }
 }
 

@@ -48,13 +48,62 @@ fn keep_guard_header(mut req: Request<Body>) -> Request<Body> {
     req
 }
 
-/// The router of every product's routes (no gate), set once rolld has built it.
+/// The router of every product's routes (no gate), set once rolld has built it; and the same
+/// routes behind rolld's gate, for a call made as someone ([`Api::call_acting`]).
 #[derive(Clone, Default)]
-pub struct Api(Arc<OnceLock<axum::Router>>);
+pub struct Api(Arc<OnceLock<axum::Router>>, Arc<OnceLock<axum::Router>>);
+
+/// Who a call to another product's route is made as, for a roll secrets caller.
+enum Acting {
+    /// The operator: the deployment's own token, or roll's own work (a leak's rotation).
+    Operator,
+    /// A person (`usr_…`, an admin's session as its person), as their session is now.
+    Person(String),
+    /// A roll-access grant (a token), as its rules are now.
+    Grant(String),
+}
+
+impl Acting {
+    /// `None`: someone roll can't act as through the gate (a workload identity's login, a sync).
+    fn of(c: &roll_secrets::Caller) -> Option<Acting> {
+        if c.bare_operator() || (c.runtime && c.principal.starts_with("roll:")) {
+            return Some(Acting::Operator);
+        }
+        let did = c.did();
+        if did.starts_with("usr_") {
+            return Some(Acting::Person(did.to_string()));
+        }
+        did.strip_prefix("token:").map(|id| Acting::Grant(id.to_string()))
+    }
+}
 
 impl Api {
     pub fn set(&self, router: axum::Router) {
         let _ = self.0.set(router);
+    }
+
+    /// The same routes behind rolld's gate, set once rolld has built it.
+    pub fn set_gated(&self, router: axum::Router) {
+        let _ = self.1.set(router);
+    }
+
+    /// Call a product's route as `who`, whatever the status. The operator goes as
+    /// [`Api::call_status`]; a person or a grant through rolld's gate, as roll's own work for them
+    /// (`roll_auth::ActAsPerson`, `roll_auth::ActAs`): roll-access decides it as it would their
+    /// own request, the product audits it as them, and on a fleet the hop to the resource's owner
+    /// carries them.
+    fn call_acting(&self, method: Method, path: &str, body: Option<Json>, who: &Acting) -> roll_secrets::Result<(axum::http::StatusCode, Json)> {
+        match who {
+            Acting::Operator => self.call_status(method, path, body),
+            Acting::Person(user) => self.call_on(&self.1, method, path, body, |e| {
+                let person = roll_auth::ActAsPerson(user.as_str().into());
+                e.insert(roll_cluster::Acting(person.hop()));
+                e.insert(person);
+            }),
+            Acting::Grant(id) => self.call_on(&self.1, method, path, body, |e| {
+                e.insert(roll_auth::ActAs(id.as_str().into()));
+            }),
+        }
     }
 
     /// Call a product's route as the operator: its status and JSON answer, whatever the status.
@@ -68,7 +117,11 @@ impl Api {
     /// [`Api::call_status`] as whoever `who` puts on the request (`Operator`, `SignedIn`), so the
     /// product scopes the answer to them (roll search: a person's own clusters).
     fn call_status_as(&self, method: Method, path: &str, body: Option<Json>, who: impl FnOnce(&mut axum::http::Extensions)) -> roll_secrets::Result<(axum::http::StatusCode, Json)> {
-        let router = self.0.get().ok_or_else(|| Error::Link("the product APIs aren't up yet".into()))?.clone();
+        self.call_on(&self.0, method, path, body, who)
+    }
+
+    fn call_on(&self, router: &OnceLock<axum::Router>, method: Method, path: &str, body: Option<Json>, who: impl FnOnce(&mut axum::http::Extensions)) -> roll_secrets::Result<(axum::http::StatusCode, Json)> {
+        let router = router.get().ok_or_else(|| Error::Link("the product APIs aren't up yet".into()))?.clone();
         let mut req = Request::builder().method(method).uri(path).header("content-type", "application/json");
         req.extensions_mut().map(who);
         let req = req.body(body.map_or(Body::empty(), |b| Body::from(b.to_string()))).map_err(|e| Error::Internal(e.to_string()))?;
@@ -426,7 +479,7 @@ pub fn store(args: &crate::Args, home: &Path) -> anyhow::Result<(code_sql::Targe
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Workspace>, open: bool, api: Api, access: Arc<roll_access::Access>, people: People, gateways: Arc<gateway::Gateways>) -> anyhow::Result<Arc<Secrets>> {
+pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Workspace>, open: bool, api: Api, access: Arc<roll_access::Access>, people: People, gateways: Arc<gateway::Gateways>, apps: Option<Arc<apps_control::Apps>>) -> anyhow::Result<Arc<Secrets>> {
     let (target, pg) = store(args, home)?;
     let (keyring, key_source) = keyring(args, home, matches!(target, code_sql::Target::Postgres { .. }));
     if let Err(why) = &keyring {
@@ -437,7 +490,7 @@ pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Work
     // Syncs' webhooks go to private addresses only where roll code's may (local development).
     let allow_private = args.code_webhook_allow_private.unwrap_or(open);
     let guard = people.search.clone().map(|search| Arc::new(SearchGuard { workspace: workspace.clone(), search }));
-    let opts = roll_secrets::Options { keyring, key_source, links: links(api.clone(), guard), syncs: syncs::kinds(api.clone(), allow_private), open, trust_forwarded_for: args.code_trust_forwarded_for, web_url, deliver: Some(Arc::new(syncs::AuditDeliver::new(allow_private, api))),
+    let opts = roll_secrets::Options { keyring, key_source, links: links(api.clone(), guard, apps), syncs: syncs::kinds(api.clone(), allow_private), open, trust_forwarded_for: args.code_trust_forwarded_for, web_url, deliver: Some(Arc::new(syncs::AuditDeliver::new(allow_private, api))),
         // Grants are looked up when a sync made by one pushes; identities' logins mint workload tokens.
         grants: Some(access.clone() as Arc<dyn roll_auth::Grants>),
         workloads: Some(Arc::new(Workloads(access.clone()))),
@@ -657,10 +710,11 @@ pub fn link_provider(api: &Api, kind: &str, search: Option<Arc<SearchGuard>>) ->
     }
 }
 
-/// The link providers of every product rolld serves.
-fn links(api: Api, search: Option<Arc<SearchGuard>>) -> Links {
+/// The link providers of every product rolld serves. `apps`: roll apps on this node, whose
+/// services may hold a Postgres link's credential ([`Postgres`]'s rotation).
+fn links(api: Api, search: Option<Arc<SearchGuard>>, apps: Option<Arc<apps_control::Apps>>) -> Links {
     let mut l = Links::default();
-    l.register(Arc::new(Postgres(api.clone())));
+    l.register(Arc::new(Postgres(api.clone(), apps)));
     l.register(Arc::new(Redis(api.clone())));
     l.register(Arc::new(Stream(api.clone())));
     l.register(Arc::new(Bucket(api.clone())));
@@ -716,7 +770,9 @@ const fn issued(field: &'static str, label: &'static str, secret: bool, suggest:
 /// `COPY … PROGRAM` is a shell in the compute. Every credential is the branch's own role's
 /// (pg-control's app role: it owns the app's database and objects, isn't a superuser and holds
 /// none of the roles that run programs or read the server's files) or a role made for the link.
-struct Postgres(Api);
+/// Rotating a live link re-passwords the branch's role ([`LinkProvider::rotate_source`]), through
+/// roll apps when one of its services holds it. `.1`: roll apps on this node.
+struct Postgres(Api, Option<Arc<apps_control::Apps>>);
 
 impl Postgres {
     fn branch(&self, project: &str, link: &Link) -> roll_secrets::Result<Json> {
@@ -883,7 +939,58 @@ impl LinkProvider for Postgres {
         );
         self.0.call(Method::POST, &format!("/v1/endpoints/{}/query", enc(endpoint)), Some(json!({ "sql": sql }))).map(|_| ())
     }
+    /// A new password for the link's branch's own role, which `url`, `user` and `password` then
+    /// read. The root branch's role is also every roll apps service's that links the database
+    /// (one role, one password, which stops working for new logins at once): with one, the
+    /// rotation is roll apps' own (`…/links/postgres/{ref}/rotate`), asked as the caller, so it
+    /// redeploys the service with the new password before it ends the old one's sessions, and
+    /// the person needs deploy on the service as well. With none, pg-control's
+    /// `app-role {"rotate": true}`, which ends no session.
+    fn rotate_source(&self, r#ref: &str, link: &Link, caller: &roll_secrets::Caller) -> roll_secrets::Result<Option<Vec<String>>> {
+        let b = self.branch(r#ref, link)?;
+        let name = b["name"].as_str().unwrap_or_default().to_string();
+        let services = match (&self.1, b["parent_id"].is_null()) {
+            (Some(apps), true) => tokio::runtime::Handle::current().block_on(apps.services_linking("postgres", r#ref)).map_err(|e| Error::Link(format!("asking roll apps which services link postgres {ref}: {e}")))?,
+            _ => vec![],
+        };
+        let Some(service) = services.first() else {
+            // A branch that has no role of its own yet gets one first (nobody holds its password).
+            self.app_uri(r#ref, &b, false)?;
+            let id = b["id"].as_str().ok_or_else(|| Error::Link(format!("postgres {ref}'s branch has no id")))?;
+            self.0.call(Method::POST, &format!("/v1/projects/{}/branches/{}/app-role", enc(r#ref), enc(id)), Some(json!({ "rotate": true })))?;
+            return Ok(Some(vec![format!("postgres {ref}'s branch {name} has a new password for its own role, and no roll apps service links it: anything else {RECONNECT}; sessions open with the old one stay until they disconnect")]));
+        };
+        let who = Acting::of(caller).ok_or_else(|| Error::Forbidden(format!("roll apps' service {service} holds postgres {ref}'s credential, so rotating it redeploys the service, which {} can't ask for: a person or their token does", caller.did())))?;
+        let (status, v) = self.0.call_acting(Method::POST, &format!("/v1/apps/services/{}/links/postgres/{}/rotate", enc(service), enc(r#ref)), Some(json!({})), &who)?;
+        // roll apps' errors name services, environments and deployments, never a credential.
+        let why = v["error"].as_str().unwrap_or(status.as_str());
+        let through = format!("rotating postgres {ref}'s credential through roll apps' service {service}");
+        match status.as_u16() {
+            200 | 202 => Ok(Some(rotated_through_apps(service, &v))),
+            400 => Err(Error::BadRequest(format!("{through}: {why}"))),
+            403 => Err(Error::Forbidden(format!("{through}: {why}"))),
+            404 => Err(Error::NotFound(format!("{through}: {why}"))),
+            409 => Err(Error::Conflict("conflict", format!("{through}: {why}"))),
+            s => Err(Error::Link(format!("{through}: {s} {why}"))),
+        }
+    }
 }
+
+/// What a Postgres link's caller is told after roll apps rotated the credential its service holds
+/// (`v`: apps' answer, `{deployments: [{environment, id, status}], live}`; it refuses a database's
+/// credential while an environment it doesn't redeploy runs with it, so nothing is `waiting`).
+fn rotated_through_apps(service: &str, v: &Json) -> Vec<String> {
+    let deployments: Vec<String> = v["deployments"].as_array().into_iter().flatten().map(|d| format!("{} ({}, {})", d["environment"].as_str().unwrap_or_default(), d["id"].as_str().unwrap_or_default(), d["status"].as_str().unwrap_or_default())).collect();
+    let first = match (deployments.is_empty(), v["live"].as_bool().unwrap_or(false)) {
+        (true, _) => format!("roll apps' service {service} has no deployment running: its next deploy takes the new password"),
+        (false, true) => format!("roll apps redeployed service {service} with the new password: {}; the old one's sessions end once nothing runs with it", deployments.join(", ")),
+        (false, false) => format!("roll apps is redeploying service {service} with the new password: {} (still going, or waiting for an approval); the old one's sessions end once those are live", deployments.join(", ")),
+    };
+    vec![first, format!("Anything else {RECONNECT}")]
+}
+
+/// Who else a rotated Postgres password reaches only by being told.
+const RECONNECT: &str = "that holds the old URL (a `roll run`, a script, a value someone exported) connects again with the new one";
 
 /// What every statement the provider sends through the console's query route starts with: only
 /// the catalog's names resolve, and no trigger fires ([`pg_control::roles::NO_TRIGGERS`]). The
@@ -964,8 +1071,8 @@ impl LinkProvider for Redis {
             f => Err(Error::BadRequest(format!("redis has no field {f}"))),
         }
     }
-    fn rotate_source(&self, r#ref: &str) -> roll_secrets::Result<bool> {
-        self.0.call(Method::POST, &format!("/v1/redis/databases/{}/password", enc(r#ref)), Some(json!({}))).map(|_| true)
+    fn rotate_source(&self, r#ref: &str, _: &Link, _: &roll_secrets::Caller) -> roll_secrets::Result<Option<Vec<String>>> {
+        self.0.call(Method::POST, &format!("/v1/redis/databases/{}/password", enc(r#ref)), Some(json!({}))).map(|_| Some(vec![]))
     }
 }
 
@@ -1089,8 +1196,8 @@ impl LinkProvider for Nosql {
         };
         text(&d, pointer)
     }
-    fn rotate_source(&self, r#ref: &str) -> roll_secrets::Result<bool> {
-        self.0.call(Method::POST, &format!("/v1/nosql/databases/{}/password", enc(r#ref)), Some(json!({}))).map(|_| true)
+    fn rotate_source(&self, r#ref: &str, _: &Link, _: &roll_secrets::Caller) -> roll_secrets::Result<Option<Vec<String>>> {
+        self.0.call(Method::POST, &format!("/v1/nosql/databases/{}/password", enc(r#ref)), Some(json!({}))).map(|_| Some(vec![]))
     }
 }
 
@@ -2918,7 +3025,7 @@ mod tests {
         let opts = roll_secrets::Options {
             keyring: Ok(roll_secrets::Keyring::new(&"k".repeat(32), None).unwrap()),
             key_source: roll_secrets::KeySource::Env,
-            links: super::links(super::Api::default(), None),
+            links: super::links(super::Api::default(), None, None),
             syncs: Default::default(),
             open: true,
             trust_forwarded_for: false,
@@ -3065,7 +3172,7 @@ mod tests {
             let opts = roll_secrets::Options {
                 keyring: Ok(roll_secrets::Keyring::new(&"k".repeat(32), None).unwrap()),
                 key_source: roll_secrets::KeySource::Env,
-                links: super::links(api, None),
+                links: super::links(api, None, None),
                 syncs: Default::default(),
                 open: true,
                 trust_forwarded_for: false,

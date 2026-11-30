@@ -403,9 +403,9 @@ impl Secrets {
             Mode::Live => {
                 // Resetting the resource's own credential affects every environment that links it.
                 caller.need(Action::Admin, &Scope::at(project, slug, &path))?;
-                if !provider.rotate_source(&link.r#ref)? {
+                let Some(notes) = provider.rotate_source(&link.r#ref, &link, caller)? else {
                     return Err(Error::BadRequest(format!("{} {} has no credential to rotate", link.kind, link.r#ref)));
-                }
+                };
                 // Every folder that links it live reads a new value now: their digests move.
                 self.source_changed(&link.kind, &link.r#ref)?;
                 let mut data = serde_json::json!({ "mode": "live", "scheduled": caller.principal == ROTATION });
@@ -414,7 +414,7 @@ impl Secrets {
                 }
                 let event = crate::events::Event::new(crate::events::Kind::RotationSucceeded, data);
                 self.audit_now_event(project, caller, "secrets.rotate", Some(slug), Some(&path), &[key.to_string()], &format!("rotated {} {}'s credential", link.kind, link.r#ref), Some(event));
-                Ok(Applied { change: None, items: vec![], warnings: vec![], request: None })
+                Ok(Applied { change: None, items: vec![], warnings: notes, request: None })
             }
             Mode::Dynamic => Err(Error::BadRequest(format!("{key} is dynamic: every resolve issues a fresh credential"))),
             Mode::Managed if link.kind == crate::public_certs::KIND && !stored => {

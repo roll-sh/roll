@@ -216,11 +216,15 @@ pub trait LinkProvider: Send + Sync {
         let _ = (r#ref, handle, until);
         Ok(())
     }
-    /// Rotate the resource's own credential (a database password), which `live` fields then
-    /// read. `Ok(false)`: this kind has nothing to rotate.
-    fn rotate_source(&self, r#ref: &str) -> Result<bool> {
-        let _ = r#ref;
-        Ok(false)
+    /// Rotate the resource's own credential (a database password), which `link`'s `live` fields
+    /// then read. `caller` asked for it, and roll secrets checked that they're an admin of the
+    /// folder: a product that rotates it through someone else's route (roll apps redeploying the
+    /// services that hold it) asks that route as them. `Ok(None)`: this kind has nothing to
+    /// rotate. `Ok(Some(notes))`: rotated, with what the caller should know (who still holds the
+    /// old one, what was redeployed), names only, never a value.
+    fn rotate_source(&self, r#ref: &str, link: &Link, caller: &crate::Caller) -> Result<Option<Vec<String>>> {
+        let _ = (r#ref, link, caller);
+        Ok(None)
     }
     /// One managed credential per resource in the whole project (the resource's own state, such
     /// as which of two roles is in use, can't be shared between environments).

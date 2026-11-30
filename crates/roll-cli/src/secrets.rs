@@ -3409,6 +3409,11 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 return print(&v);
             }
             println!("Rotated {key}");
+            // What the rotation reached (a Postgres link: the services roll apps redeployed, and
+            // who else holds the old URL), or what's still to come (a certificate's order).
+            for note in v["warnings"].as_array().into_iter().flatten() {
+                println!("  {}", s(note));
+            }
         }
         Secrets::Bind { key, hosts, header, query, untrusted } => {
             let (place, at) = match query {
