@@ -2346,7 +2346,12 @@ code's tools through `/v1/mcp?toolsets=code`, where their session decides throug
    the database's owner (a branch's app role, any write-only grant through `roll_owner`) can
    set, so an unqualified name there can run the owner's code as the superuser: qualify names,
    or send it with a write-only grant; roll's own superuser SQL resolves only the catalog's
-   names, and the drop guard lets the superuser itself drop: docs/permissions.md, "SQL as the
+   names, and the drop guard lets the superuser itself drop; an event trigger's function is a
+   superuser's, so before any SQL runs as the superuser, the operator's included, roll takes
+   one back from a role that isn't (an older roll handed app roles and `roll_owner` every
+   routine), disables its trigger until the operator has read the function, since the role
+   could have replaced its body, and says so in the query's `notices` and on the trigger's
+   comment: docs/permissions.md, "SQL as the
    superuser runs in a database it doesn't own"); `what_needs_me` (#597); query
    parameters and body fields held to their routes by tests (#589, #594), apps' S3 and bucket
    drains and `apps_import` (#584, #592), a PagerDuty key redacted outside queues (#586);

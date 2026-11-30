@@ -440,8 +440,14 @@ async fn query(
         Some(g) => format!("roll {}", g.id),
         None => "roll-console".into(),
     };
-    let results = c.query_tagged(&id, &body.sql, as_, &app).await?;
-    Ok(Json(json!({ "results": results, "took_ms": started.elapsed().as_millis() as u64 })))
+    let out = c.query_tagged(&id, &body.sql, as_, &app).await?;
+    let mut answer = json!({ "results": out.results, "took_ms": started.elapsed().as_millis() as u64 });
+    // What roll did to the database before the SQL ran (an event trigger it disabled): rare, so
+    // the field is only there when there's something to say.
+    if !out.notices.is_empty() {
+        answer["notices"] = json!(out.notices);
+    }
+    Ok(Json(answer))
 }
 
 #[derive(Deserialize)]

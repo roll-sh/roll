@@ -453,8 +453,44 @@ first, so they can't hide what runs, and anything that makes or changes credenti
     its setting back in the same transaction), so none keeps a row or runs as the superuser.
     `crates/pg-control/tests/e2e.rs` (`rolls_own_superuser_sql_runs_nothing_of_the_owners`)
     plants both and checks nothing ran.
+  - An event trigger is a superuser's, and its function runs as the superuser whose statement
+    fires it, so its function is a superuser's too. roll hands no owner role such a function
+    (nor a trigger's function on a table that stays a superuser's), and its own superuser
+    sessions fire no event trigger (`event_triggers = off` from Postgres 17; before it they run
+    as a replica's). An older roll gave a branch's app role, and the database's `roll_owner`
+    (so every write-only grant), every routine in the app's schemas, though, and a role that
+    owns an event trigger's function can replace its body: the next DDL as the superuser would
+    run it. So before anything runs as the superuser through roll (the
+    admin side of every query, the app role's own SQL at a deploy, and a session of roll's own
+    ahead of the operator's SQL and an `admin` grant's), for every event trigger whose
+    function's owner isn't a superuser, roll:
+    - **disables the trigger** (`ALTER EVENT TRIGGER … DISABLE`). Taking the function back
+      doesn't undo a body the role already replaced, and roll can't tell that body from the
+      operator's own, so a trigger that code could have rewritten doesn't keep running as the
+      superuser unread. Before 17 it's also the only way to change the owner without firing a
+      trigger set `ENABLE ALWAYS` or `ENABLE REPLICA`;
+    - **takes the function back** (`ALTER FUNCTION … OWNER TO` the project's superuser). A role
+      that holds its function's row in an open transaction delays this by 5 s at most: the
+      trigger stays disabled, and the next SQL through roll takes the function;
+    - **says so**: on the trigger's comment (`\dy+`), in rolld's log, and as `notices` in the
+      answer of the query that did it (`POST /v1/endpoints/{id}/query`: the SQL editor shows
+      them, `roll db sql` prints them; if the SQL fails they follow its error).
+
+    Read the function, then enable the trigger as the notice says (`ALTER EVENT TRIGGER …
+    ENABLE`, or `ENABLE ALWAYS` or `ENABLE REPLICA` as it was). A function that's a superuser's
+    is left alone, so the trigger stays enabled from then on. roll doesn't turn event triggers
+    off for the operator's SQL instead: that would silently stop the operator's own triggers,
+    and the setting only exists from 17. A read replica can't change anything, and the one
+    event that fires there is `login`: while an enabled `login` trigger's function isn't a
+    superuser's, SQL as the superuser on a replica is refused, until any SQL through roll on
+    the branch's primary has disabled the trigger. The superuser's own connections (`psql` with
+    the project's connection string) don't pass through roll, so nothing runs ahead of them: a
+    database from before this is put right by its next deploy or its next query through roll.
+    `an_event_triggers_function_is_taken_back_from_an_owner_role` replays the attack, from a
+    branch's app role and from a writer through `roll_owner`.
   - The operator's own SQL and an `admin` grant's is theirs, so it keeps the database's
-    `search_path` (`SELECT * FROM users` has to work). Where the app's role or a write-only grant
+    `search_path` (`SELECT * FROM users` has to work) and its triggers. Where the app's role or
+    a write-only grant
     could have planted something, qualify what you call (`pg_catalog.format(…)`, `public.users`)
     or start with `SET search_path = pg_catalog, pg_temp`, or send the SQL with a grant that may
     only write: its role isn't worth taking over. A trigger or a view's function on a table the
