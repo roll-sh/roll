@@ -2793,8 +2793,9 @@ mod tests {
         // tests hold each to one roll code fronts).
         let names: Vec<String> = all().iter().map(|t| t.name.to_string()).chain([crate::search::FIND, crate::search::RUN_READ, crate::search::RUN].map(String::from)).chain(crate::prompts::FRONTED.iter().map(|n| n.to_string())).collect();
         let products = ["access", "workspace", "postgres", "redis", "storage", "streams", "tasks", "queues", "nosql", "search", "secrets", "apps", "previews", "roll", "code", "agents"];
-        // Words that look like a tool and aren't one: Elasticsearch's audit event names.
-        let not_tools = ["access_denied"];
+        // Words that look like a tool and aren't one: audit event names (Elasticsearch's, and the
+        // one roll's control-plane entries go under).
+        let not_tools = ["access_denied", "roll_control"];
         let mut texts: Vec<(String, String)> = all().iter().map(|t| (t.name.to_string(), std::iter::once(t.title).chain([t.description]).chain(t.params.iter().map(|p| p.desc)).collect::<Vec<_>>().join(" "))).collect();
         texts.extend(crate::prompts::workflows(&names).into_iter().map(|w| (format!("prompt {}", w.name), w.text)));
         let mut dangling = Vec::new();
