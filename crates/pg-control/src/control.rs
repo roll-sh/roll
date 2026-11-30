@@ -167,22 +167,24 @@ impl Control {
     }
 
     /// Give a branch a role of its own (idempotent: the same password once it has one), made on
-    /// the branch's compute; again after anything that replaces its data (a reset).
+    /// the branch's compute; again after anything that replaces its data (a reset, a restore), and
+    /// whenever it should take what was made since as the superuser. The root branch's is what
+    /// roll apps' link hands out. The password is kept only once the role has it, so a branch
+    /// with one has had its role made; two calls at once make it one after the other.
     pub async fn ensure_app_role(self: &Arc<Self>, project_id: &str, branch_id: &str) -> Result<Branch> {
-        let branch = self.branch_in(project_id, branch_id)?;
-        if branch.parent_id.is_none() {
-            return Err(ControlError::Invalid("the root branch keeps the project's role; give a branch one".into()));
-        }
-        let password = match &branch.app_password {
-            Some(p) => p.clone(),
-            None => {
-                let p = crate::ids::new_password();
-                self.store.set_app_password(&branch.id, &p)?;
-                p
-            }
-        };
+        let id = self.branch_in(project_id, branch_id)?.id;
+        let lock = self.lock(&format!("app-role:{id}"));
+        let _held = lock.lock().await;
+        let branch = self.branch_in(project_id, &id)?;
+        let password = branch.app_password.clone().unwrap_or_else(crate::ids::new_password);
         let ep = self.store.endpoint_for_branch(&branch.id)?.ok_or_else(|| ControlError::NotFound("primary endpoint".into()))?;
-        self.query(&ep.id, &crate::roles::role_sql(&branch.id, &password), SqlAs::Internal).await?;
+        // An ancestor's role came with the branch's copy and owns the tables there: this one takes
+        // them. Only a branch's role that is in this data is found; none is a superuser.
+        let others: Vec<String> = self.store.branches(&branch.project_id)?.into_iter().filter(|b| b.id != branch.id && b.app_password.is_some()).map(|b| b.id).collect();
+        self.query(&ep.id, &crate::roles::role_sql(&branch.id, &password, &others), SqlAs::Internal).await?;
+        if branch.app_password.is_none() {
+            self.store.set_app_password(&branch.id, &password)?;
+        }
         self.branch_in(project_id, &branch.id)
     }
 
