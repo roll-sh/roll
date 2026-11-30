@@ -12,6 +12,7 @@
 use axum::body::Body;
 use axum::http::{Method, Request};
 use http_body_util::BodyExt;
+use pg_control::roles::NO_TRIGGERS;
 use roll_secrets::links::{Field, Issued, Link, LinkProvider, Links, Mode, Planted};
 use roll_secrets::{Error, KeySource, Keyring, Secrets, Value};
 use serde_json::{Value as Json, json};
@@ -771,7 +772,8 @@ impl LinkProvider for Postgres {
         }
         .replace("{r}", &role);
         // The SCRAM verifier, not the password: a statement that fails is logged by the compute.
-        let sql = format!("CREATE ROLE {role} LOGIN PASSWORD '{}' {until}; {grants}", scram_verifier(&password));
+        // The `/query` route runs this as the operator's SQL: it fires no trigger (the `GRANT` is DDL).
+        let sql = format!("{NO_TRIGGERS}CREATE ROLE {role} LOGIN PASSWORD '{}' {until}; {grants}", scram_verifier(&password));
         self.0.call(Method::POST, &format!("/v1/endpoints/{}/query", enc(&endpoint)), Some(json!({ "sql": sql })))?;
         let mut url = url::Url::parse(&uri).map_err(|_| Error::Link("the branch's URL doesn't parse".into()))?;
         let _ = url.set_username(&role);
@@ -820,10 +822,11 @@ impl LinkProvider for Postgres {
         if !role.starts_with("roll_") || !role[5..].bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
             return Err(Error::Internal("a lease names a role roll didn't make".into()));
         }
-        // Only the catalog's names resolve: the database's owner (never a superuser) may set its
-        // `search_path`, and this session is the superuser's.
+        // Only the catalog's names resolve, and no trigger fires: the database's owner (never a
+        // superuser) may set its `search_path` or own an event trigger's function, and this
+        // session is the superuser's.
         let sql = format!(
-            "SET search_path = pg_catalog, pg_temp; \
+            "{NO_TRIGGERS}\
              SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '{role}'; \
              DO $$ BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') THEN {OWNER_ROLE} EXECUTE 'REASSIGN OWNED BY {role} TO roll_owner'; EXECUTE 'DROP OWNED BY {role}'; EXECUTE 'DROP ROLE {role}'; END IF; END $$;"
         );
