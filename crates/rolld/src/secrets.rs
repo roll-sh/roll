@@ -1845,6 +1845,8 @@ impl roll_workspace::Owners for People {
     fn canonical(&self, kind: roll_workspace::Kind, r#ref: &str) -> Option<String> {
         match kind {
             roll_workspace::Kind::Search => self.search.as_ref()?.store.id_of(r#ref).ok().flatten(),
+            // By its id only: an upstream's name can be registered again by someone else.
+            roll_workspace::Kind::McpUpstream => r#ref.starts_with("mcpu_").then(|| r#ref.to_string()),
             _ => Some(r#ref.to_string()),
         }
     }

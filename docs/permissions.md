@@ -649,7 +649,12 @@ and **environment** where the product says (a secrets environment, an app enviro
   functions are `queue:<name>`, `topic:<name>`, `schedule:<id>` and `function:<id>`, so a rule for
   a queue never matches a topic of the same name. An upstream MCP server (product `mcp`) named by
   its name is checked under its id (`mcpu_…`): removed and registered again under the same name,
-  it's a new resource that no old rule reaches.
+  it's a new resource that no old rule reaches. One registered in a workspace project is in the
+  project it's at home in (never one whose canvas it was only dropped on), so a rule on that
+  project reaches it: a member's role (`mcp` is a member product: viewer `read`, developer also
+  `write`, admin and owner everything), or a token confined to the project. A registration
+  naming `project` in its body is decided by that project (`admin` there); one naming none needs
+  a rule on every upstream, as before (docs/mcp.md, "In a project").
 
 Moving a resource into or out of a workspace project changes which tokens reach it, so the
 workspace's membership routes (`PUT`/`DELETE …/projects/{id}/resources/{kind}/{ref}`) need

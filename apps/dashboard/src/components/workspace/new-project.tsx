@@ -171,7 +171,7 @@ function Form({ onDone }: { onDone: () => void }) {
       {error && <p className="rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[12px] text-danger">{error}</p>}
 
       <div className="flex justify-end gap-2 border-t border-line pt-3">
-        <button type="button" onClick={onDone} className="h-8 rounded-lg px-3 text-[12.5px] text-muted hover:bg-white/[0.05] hover:text-fg">
+        <button type="button" onClick={onDone} className="h-8 rounded-lg px-3 text-[12.5px] text-muted hover:bg-fg/[0.05] hover:text-fg">
           Cancel
         </button>
         <button
