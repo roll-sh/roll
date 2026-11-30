@@ -390,8 +390,8 @@ export interface AuditEvent {
   /** A request's grant (`null`: the operator's); for a change (`source: "access"`), the token it's about. */
   grant_id: string | null;
   grant_name: string | null;
-  /** A request (`api`, `mcp`), a change to tokens and access (`access`: who in `args.by`), roll's own act (`leak`, `workload`), or a person's sign-in to an upstream MCP server (`gateway`: whose in `args.user`, who did it in `args.by`). */
-  source: "api" | "mcp" | "access" | "leak" | "workload" | "accounts" | "gateway";
+  /** A request (`api`, `mcp`), a signed-in person's request that changed something (`session`: who in `user`), a product's own event (`product`: its word in `action`), a change to tokens and access (`access`: who in `args.by`), roll's own act (`leak`, `workload`), or a person's sign-in to an upstream MCP server (`gateway`: whose in `args.user`, who did it in `args.by`). */
+  source: "api" | "mcp" | "session" | "product" | "access" | "leak" | "workload" | "accounts" | "gateway";
   tool: string | null;
   method: string;
   /** The route pattern, never the path. */
@@ -408,6 +408,8 @@ export interface AuditEvent {
   duration_ms: number;
   /** What made it: an MCP client's name and version, else its User-Agent (what it says it is). */
   client?: string;
+  /** The person who did it (`usr_…`), when a person did. */
+  user?: string;
   /** The handle of the person who acted / the person it's about, when they're people (`usr_` ids). */
   actor_handle?: string;
   resource_handle?: string;
@@ -578,6 +580,8 @@ export interface AuditFilter {
   action?: string;
   decision?: string;
   source?: string;
+  /** The person who did it (`usr_…`): their sessions' requests and their own tokens'. */
+  user?: string;
   before?: number;
   limit?: number;
 }
@@ -958,6 +962,8 @@ export function auditWho(e: AuditEvent): string {
 /** What an audit row did: a tool, a request's route, or a change and the token it's about. */
 export function auditWhat(e: AuditEvent): string {
   if (e.tool) return e.tool;
+  // A product's own event: what it did, in its words (`cluster.delete`).
+  if (e.source === "product" && e.action) return e.action;
   // An account event: its action (`sign_in`, `scim.update`) or its request.
   if (e.source === "accounts" || e.source === "gateway") return e.method === "-" ? e.route : `${e.method} ${e.route.replace(/^[A-Z]+ /, "")}`;
   return e.source === "access" && e.grant_name ? `${e.method} ${e.route} · ${e.grant_name}` : `${e.method} ${e.route}`;
