@@ -1909,8 +1909,8 @@ previews are listed once those products are on.
 | `search_create_inference_endpoint` | An inference endpoint (embeddings, sparse, rerank, completion) whose API key a roll secret holds: read as the caller (reveal), followed on rotation, never in the call or the answer (roll search #1076). | `POST /v1/search/clusters/{cluster}/inference/secrets` |
 | `search_list_inference_secrets` | Inference endpoints keyed by a roll secret, and what each follows (never the value). | `GET /v1/search/clusters/{id}/inference/secrets` |
 | `search_branch_cluster` | A copy-on-write branch of a cluster. | `POST /v1/search/clusters/{cluster}/branches` |
-| `search_reset_branch` | A branch's indices back to a copy of it, in place (destructive; the answer's `reset` says applied, dropped or pending). | `POST /v1/search/clusters/{cluster}/reset` |
-| `search_update_cluster` | A cluster's idle timeout, request limits, flavor, IP allowlist (admin). | `PATCH /v1/search/clusters/{id}` |
+| `search_reset_branch` | A cluster's indices back, in place, to a moment inside its history window (`at`: an undo copy kept) or to a copy of it (`from`) (destructive; the answer's `reset` says applied, dropped or pending). | `POST /v1/search/clusters/{cluster}/reset` |
+| `search_update_cluster` | A cluster's idle timeout, request limits, flavor, IP allowlist (admin), history window, keeping an undo copy. | `PATCH /v1/search/clusters/{id}` |
 | `search_delete_cluster` | Delete a cluster (its branches keep working); kept for the restore window. | `DELETE /v1/search/clusters/{id}` |
 | `search_restore_cluster` | A deleted cluster back as it was, within its restore window (write). | `POST /v1/search/clusters/{id}/restore` |
 | `search_cluster_metrics` | A cluster's request rate, latency percentiles and answers by kind (`range` 1h, 24h, 14d). | `GET /v1/search/clusters/{id}/metrics` |

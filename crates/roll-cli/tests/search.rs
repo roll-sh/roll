@@ -229,6 +229,17 @@ async fn clusters_and_requests() {
     let out = e.roll(&["search", "request", "app-dev", "GET", "/_cat/indices?h=index"]).await;
     assert_eq!(out.trim(), "books");
 
+    // reset in place: to a moment (now), keeping an undo copy, then back from that copy; the
+    // cluster's own history window.
+    let out = e.roll(&["search", "reset", "app", "--at", "0s"]).await;
+    assert!(out.starts_with("reset app (srch_") && out.contains("kept as app-undo-"), "{out}");
+    let undo = out.split("kept as ").nth(1).and_then(|r| r.split_whitespace().next()).unwrap().to_string();
+    let out = e.roll(&["search", "reset", "app", "--from", &undo]).await;
+    assert!(out.starts_with("reset app (srch_"), "{out}");
+    let out = e.roll(&["search", "clusters", "update", "app", "--history", "2d"]).await;
+    assert!(out.starts_with("app "), "{out}");
+    assert!(e.roll(&["search", "clusters", "show", "app"]).await.contains("history   2d;"));
+
     // password
     let out = e.roll(&["search", "clusters", "password", "app"]).await;
     let pw2 = field(&out, "password");
@@ -269,7 +280,7 @@ async fn clusters_and_requests() {
     assert!(out.starts_with("deleted app-past"), "{out}");
     assert!(e.control.get("app-past").await.is_err());
     let names: Vec<String> = e.roll_json(&["search", "clusters", "list"]).await.as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap().to_string()).collect();
-    assert_eq!(names.len(), 2, "{names:?}");
+    assert_eq!(names.len(), 3, "app, app-dev and the reset's undo copy: {names:?}");
     // Kept for restoring: listed with --deleted, and back with restore.
     let gone = e.roll_json(&["search", "clusters", "list", "--deleted"]).await;
     assert_eq!(gone[0]["name"], "app-past", "{gone}");
