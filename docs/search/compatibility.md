@@ -2576,7 +2576,13 @@ the rest are skipped by the tests' own prerequisites.
     link's cross-cluster key must have `replication` access to the leader index, and the caller
     must hold `cross_cluster_replication` on it in its `remote_indices` for the remote (a 403
     on the follow otherwise, the same whether or not the index exists; the text is roll's until
-    the secured reference runs).
+    the secured reference runs). A `remote_indices` entry with a `query`, or with a
+    `field_security` that hides a field, authorizes no follow (the same 403): a follower is a
+    copy of every document and field.
+  - The caller's privilege is checked when the follow is made. Afterwards the follower reads
+    for as long as the link's key replicates the leader index: removing the caller's
+    `remote_indices` privilege later doesn't stop it (pause or unfollow the index, or revoke
+    the key).
   - Answers that aren't Elasticsearch's: 503 `has no state a follower can trust yet` on a
     follow whose leader is changing owner; 503 `hasn't finished pausing yet` on an unfollow
     whose pause is still being finished; 400 when the cluster has its most follower indices

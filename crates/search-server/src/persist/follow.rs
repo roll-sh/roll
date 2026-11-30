@@ -1148,6 +1148,10 @@ impl FollowStorage for ClusterData {
         .unwrap_or_else(|e| Err(EsError::internal(format!("settling follower indices failed: {e}"))))
     }
 
+    async fn still_owner(&self, _cluster: &Cluster) -> EsResult<()> {
+        self.store.check_owner(&self.cluster).await.map_err(|e| self.classify(e).to_es(&self.cluster))
+    }
+
     fn max_followers(&self) -> usize {
         self.follow_config().max_indices
     }

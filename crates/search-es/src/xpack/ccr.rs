@@ -277,6 +277,10 @@ pub trait FollowStorage: Send + Sync {
     /// durable.
     async fn settle(&self, cluster: &Cluster, index_uuid: Option<&str>) -> EsResult<()>;
 
+    /// The leader's side: fails when this node no longer owns the cluster (another node claimed
+    /// it), asked of the storage now, not of what this node remembers.
+    async fn still_owner(&self, cluster: &Cluster) -> EsResult<()>;
+
     /// The most follower indices the cluster may have (each one costs object-store requests
     /// for as long as it follows).
     fn max_followers(&self) -> usize;
@@ -423,7 +427,9 @@ async fn authorize(ctx: &Ctx<'_>, raw: &str) -> EsResult<Reply> {
     // Who asks, first: the link's key, limited by the follower cluster's user (its
     // `remote_indices` for this cluster, sent with the request). Both must carry replication
     // of the name, and the answer for a name they don't is the same whether or not an index
-    // has it.
+    // has it. Replication of the whole index: a follower is every document and every field,
+    // so an entry under document or field level security authorizes no follow (a search
+    // through the link honours those limits; a copy can't).
     let p = crate::xpack::security::principal(ctx);
     let key_id = match &p.kind {
         crate::xpack::security::AuthKind::ApiKey(a) if a.cross_cluster => a.id.clone(),
@@ -435,7 +441,7 @@ async fn authorize(ctx: &Ctx<'_>, raw: &str) -> EsResult<Reply> {
             format!("action [indices:admin/xpack/ccr/put_follow] towards remote cluster is unauthorized for API key id [{key_id}] of {}: it has no [cross_cluster_replication] privilege on index [{name}]", who(p)),
         )
     };
-    let may = |st: &ClusterState| key_replicates(st, &key_id, name, ctx.now_ms) && crate::xpack::security::effective(&crate::xpack::security::file_roles(ctx.cluster), st, p).allows_index(FOLLOW_ACTION, name);
+    let may = |st: &ClusterState| key_replicates(st, &key_id, name, ctx.now_ms) && crate::xpack::security::effective(&crate::xpack::security::file_roles(ctx.cluster), st, p).allows_whole_index(FOLLOW_ACTION, name);
     if !may(&st) {
         return Err(unauthorized());
     }
@@ -470,7 +476,18 @@ async fn authorize(ctx: &Ctx<'_>, raw: &str) -> EsResult<Reply> {
             return Err(EsError::index_not_found_bare(name));
         }
         let expires_ms = now.metadata.xpack.get(crate::xpack::security::api_keys::KEYS, &key_id).and_then(|k| k.get("expiration")).and_then(Value::as_i64);
-        grants.grant(links::local_ref(ctx.cluster), Grant { follower: follower.to_string(), index_uuid: idx.uuid.clone(), key_id: key_id.clone(), expires_ms }).await?;
+        let grant = Grant { follower: follower.to_string(), index_uuid: idx.uuid.clone(), key_id: key_id.clone(), expires_ms };
+        let leader = links::local_ref(ctx.cluster);
+        grants.grant(leader, grant.clone()).await?;
+        // Written, then this node asks whether it still owns the cluster. A new owner claims
+        // the cluster before it reads the grants: if this node is still the owner now, whoever
+        // comes next reads this grant and revokes it when its key goes. If it isn't, the new
+        // owner may have read the grants without it and would never revoke it: it is given
+        // back (with any grant of the same follower and index: that follower asks again).
+        if let Err(e) = storage.still_owner(ctx.cluster).await {
+            grants.revoke(leader, &[grant]).await?;
+            return Err(e);
+        }
     }
     Reply::ok(obj! {
         "cluster" => ctx.cluster.name.clone(),

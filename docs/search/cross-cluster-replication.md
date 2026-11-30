@@ -869,6 +869,25 @@ the grant, look, read, list the states again, confirm, apply.
   `remote_indices`, as Elastic's API key model documents it; the leader checks it with the
   key's access and answers 403 for a name they don't carry, whether or not an index has it.
   What Elasticsearch answers there wasn't observed (the secured runs).
+- **Remote privileges under document or field level security authorize no follow**
+  (`Effective::allows_whole_index`). A follower is every document and every field of its
+  leader, readable under the follower cluster's own privileges, so a `remote_indices` entry
+  with a `query` or a `field_security` that hides a field would be bypassed by a copy. The
+  follow is refused with the same 403, unless another entry of the same user grants
+  replication of the index without them (as a read's limits are lifted). `field_security`
+  that grants `*` with no `except` hides nothing and doesn't count.
+- **The user's privilege is checked when the follow is made, not afterwards.** What keeps a
+  follower reading is the grant, which is the link key's: it ends with the key, the key's
+  `replication` access to the index, the link, or the leader index. Taking
+  `cross_cluster_replication` away from the user who made a follower index doesn't stop that
+  index. Who reads the follower index is the follower cluster's own privileges; to stop the
+  copy, pause or unfollow it, or revoke the key. (Elasticsearch runs a follow with its
+  maker's stored credentials; roll keeps no credentials of a person for background work.)
+- **A grant written by an owner that was deposed meanwhile is given back.** The leader's owner
+  records the grant, then asks object storage whether it still owns the cluster
+  (`FollowStorage::still_owner`). A new owner claims the cluster before it reads the grants,
+  so either the writer is still the owner and its successor reads the grant, or it isn't and
+  it deletes the grant and fails the follow.
 
 **Section 9's points.**
 

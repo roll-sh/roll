@@ -18,6 +18,12 @@ heartbeat publishes its pin), `--search-domain`, `--search-idle-unload` (300 s),
 `--search-client-ip-header` with `--search-trusted-proxies` (a trusted proxy's client address, for
 IP allowlists),
 `--search-history` (point-in-time window, 86400 s), `--search-gc-interval` (3600 s),
+`--search-follow-poll-ms` (1000), `--search-follow-idle-poll` (30 s) and
+`--search-follow-max-indices` (64) for cross-cluster replication's follower indices (how often
+one looks at its leader while it finds something, the most it waits when it doesn't, and how
+many a cluster may have; set them the same on every node of a fleet: they are read by a
+cluster's owner, so a cluster would otherwise change pace and cap when it moves, and follower
+indices above a lower cap keep following),
 `--search-test-features`, `--no-search`;
 `rolld --search-only` runs only search and its API (over TLS with the REST certificate when the
 REST listener serves TLS; the record then sets `Beat.api_tls`). On SIGTERM its whole stop takes at

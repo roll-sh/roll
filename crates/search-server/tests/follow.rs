@@ -40,6 +40,8 @@ struct World {
     /// What happens in the store when a follower asks its leader's owner for its adoption
     /// record: in the middle of a look, after its first listings and before its reads.
     on_poke: Mutex<Option<Poke>>,
+    /// What happens in the store just before a leader's grant is recorded.
+    on_grant: Mutex<Option<Poke>>,
 }
 
 type Poke = Box<dyn FnOnce() -> futures::future::BoxFuture<'static, ()> + Send>;
@@ -103,6 +105,10 @@ impl Links for World {
 #[async_trait]
 impl FollowGrants for World {
     async fn grant(&self, leader: &str, grant: Grant) -> EsResult<()> {
+        let hook = self.on_grant.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook().await;
+        }
         let mut g = self.grants.lock().unwrap();
         let of = g.entry(leader.to_string()).or_default();
         of.retain(|x| !(x.follower == grant.follower && x.index_uuid == grant.index_uuid));
@@ -278,6 +284,30 @@ async fn refused_follows(n: &Arc<Node>) {
     ok(n, "foll", "PUT", "/_security/role/copier", json!({ "indices": [{ "names": ["copy-*"], "privileges": ["manage_follow_index", "read"] }], "remote_indices": [{ "clusters": ["leader"], "names": ["logs"], "privileges": ["cross_cluster_replication"] }] })).await;
     let (status, v) = call_as(n, "bob@foll", "bobpw123", "PUT", "/copy-logs/_ccr/follow", json!({ "remote_cluster": "leader", "leader_index": "missing" })).await;
     assert_eq!((status, v["error"]["type"].as_str()), (403, Some("security_exception")), "its remote privileges name [logs] only: {v}");
+    // A follower is every document and every field of its leader: remote privileges under
+    // document or field level security (which a search through the link honours) authorize no
+    // follow. The leader's yes shows as the 404 of a missing index its privileges cover.
+    let copier = |extra: Value| {
+        let mut remote = json!({ "clusters": ["leader"], "names": ["logs*"], "privileges": ["cross_cluster_replication", "read"] });
+        remote.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        json!({ "indices": [{ "names": ["copy-*"], "privileges": ["manage_follow_index", "read"] }], "remote_indices": [remote] })
+    };
+    for (extra, allowed) in [
+        (json!({}), true),
+        (json!({ "query": { "term": { "n": 1 } } }), false),
+        (json!({ "field_security": { "grant": ["n"] } }), false),
+        (json!({ "field_security": { "grant": ["*"] } }), true),
+    ] {
+        ok(n, "foll", "PUT", "/_security/role/copier", copier(extra.clone())).await;
+        let (status, v) = call_as(n, "bob@foll", "bobpw123", "PUT", "/copy-logs/_ccr/follow", json!({ "remote_cluster": "leader", "leader_index": "logs-missing" })).await;
+        let want = if allowed { (404, Some("index_not_found_exception")) } else { (403, Some("security_exception")) };
+        assert_eq!((status, v["error"]["type"].as_str()), want, "{extra}: {v}");
+        if !allowed {
+            let (status, v) = call_as(n, "bob@foll", "bobpw123", "PUT", "/copy-logs/_ccr/follow", json!({ "remote_cluster": "leader", "leader_index": "logs" })).await;
+            assert_eq!((status, v["error"]["type"].as_str()), (403, Some("security_exception")), "{extra}: {v}");
+        }
+    }
+    assert_eq!(call(n, "foll", "GET", "/copy-logs", Value::Null).await.0, 404, "nothing was made");
 }
 
 async fn follows_read_only(n: &Arc<Node>) {
@@ -660,6 +690,34 @@ async fn a_takeover_during_a_look_applies_nothing_of_it() {
     let _ = l.data.as_ref().unwrap().follow_settle(&l.cluster, None).await;
     assert!(world.on_poke.lock().unwrap().is_none(), "the look asked the leader's owner");
     assert_eq!(docs(&n, "foll", "logs-copy").await, before, "an operation read under a marker that moved is never applied");
+    other.close().await.unwrap();
+    // (The leader on this node was deposed by the claim: its unload is refused its writes.)
+    let _ = n.shutdown(Duration::from_secs(30)).await;
+}
+
+/// The leader's owner is deposed while it authorizes a follow (another node claims the leader
+/// just before the grant is recorded, so it read the leader's grants without this one and would
+/// never revoke it): the grant is given back and nothing follows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deposed_leader_owner_gives_its_grant_back() {
+    let objects = search_store::test_objects("server-follow-grant-deposed");
+    let world = Arc::new(World::default());
+    let leases = MemoryLeases::new();
+    let (n, _store) = node(&objects, "n1", &world, &leases).await;
+    ok(&n, "lead", "PUT", "/logs", json!({ "settings": { "number_of_shards": 1, "number_of_replicas": 0 } })).await;
+    link(&world, &n, &n).await;
+    let other = Store::open(objects.clone(), cache_dir("claimer"), search_store::StoreConfig { node: "n9".into(), ..Default::default() }).await.unwrap();
+    let claimer = other.clone();
+    *world.on_grant.lock().unwrap() = Some(Box::new(move || {
+        Box::pin(async move {
+            claimer.claim_next("lead").await.unwrap();
+        })
+    }));
+    let (status, v) = call(&n, "foll", "PUT", "/logs-copy/_ccr/follow", json!({ "remote_cluster": "leader", "leader_index": "logs" })).await;
+    assert!(world.on_grant.lock().unwrap().is_none(), "the leader got as far as its grant");
+    assert_ne!(status, 200, "{v}");
+    assert!(world.grants.lock().unwrap().values().all(Vec::is_empty), "no grant outlives the owner that couldn't stand behind it");
+    assert_eq!(call(&n, "foll", "GET", "/logs-copy", Value::Null).await.0, 404);
     other.close().await.unwrap();
     // (The leader on this node was deposed by the claim: its unload is refused its writes.)
     let _ = n.shutdown(Duration::from_secs(30)).await;

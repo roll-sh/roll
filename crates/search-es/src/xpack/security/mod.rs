@@ -624,6 +624,30 @@ impl Effective {
         self.allows(|p| p.allows_index(action, index, restricted) || parent.is_some_and(|ds| p.allows_index(action, ds, self.restricted(ds))))
     }
 
+    /// Whether `action` is allowed on the whole of `index`: [`Effective::allows_index`], and in
+    /// every set that must allow it (the principal's own, each one it is limited by) the entries
+    /// granting it put no document or field level security on it (one entry without a `query`
+    /// lifts the others' queries, one without `field_security` their field lists, as for a
+    /// read: [`dls::ReadSecurity`]; masked fields never lift). What copies an index whole asks
+    /// this (cross-cluster replication's follow): a copy is every document and every field.
+    pub fn allows_whole_index(&self, action: &str, index: &str) -> bool {
+        if !self.allows_index(action, index) {
+            return false;
+        }
+        let restricted = self.restricted(index);
+        // Field security that grants every field hides nothing (what Kibana writes by default).
+        let hides_fields = |fs: &Value| {
+            let list = |k: &str| fs.get(k).and_then(Value::as_array).map(|a| a.iter().map(Value::to_es_string).collect::<Vec<_>>()).unwrap_or_default();
+            !(list("grant").iter().any(|g| g == "*") && list("except").is_empty())
+        };
+        let whole = |set: &[Permission]| {
+            let granting: Vec<&privileges::IndexGrant> =
+                set.iter().flat_map(|p| p.indices.iter()).filter(|g| (!restricted || g.allow_restricted) && privileges::grant_names(g, index) && g.privileges.iter().any(|p| privileges::index_grants(p, action))).collect();
+            granting.iter().any(|g| g.query.is_none()) && granting.iter().any(|g| g.field_security.as_ref().is_none_or(|fs| !hides_fields(fs))) && granting.iter().all(|g| g.masked.is_empty())
+        };
+        whole(&self.own) && self.limited_by.as_deref().is_none_or(whole) && self.also.iter().all(|set| whole(set))
+    }
+
     /// Whether some role grants `action` on some index (`IndicesPermission.check(action)`):
     /// how Elasticsearch authorizes the request of a composite action, whose items are then
     /// authorized one by one.
