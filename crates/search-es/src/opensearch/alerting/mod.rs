@@ -353,13 +353,18 @@ fn trigger(t: &Value) -> EsResult<Value> {
         obj! { "script" => script(cond.and_then(|c| c.get("script")), "painless") }
     };
     m.insert("condition".into(), condition);
+    if body.get("actions").and_then(Value::as_array).is_some_and(|a| a.len() > MAX_ACTIONS) {
+        return Err(iae(format!("A trigger can have at most {MAX_ACTIONS} actions.")));
+    }
     let actions = body.get("actions").and_then(Value::as_array).map(|a| a.iter().map(action).collect::<EsResult<Vec<_>>>()).transpose()?.unwrap_or_default();
     m.insert("actions".into(), Value::Arr(actions));
     Ok(obj! { kind.clone() => Value::Obj(m) })
 }
 
-/// The most triggers a monitor takes (roll's bound; OpenSearch 3.9 takes any number).
+/// The most triggers a monitor takes (`plugins.alerting.monitor.max_triggers`' default).
 pub(crate) const MAX_TRIGGERS: usize = 10;
+/// The most actions a trigger takes (roll's bound: OpenSearch 3.9 takes any number).
+pub(crate) const MAX_ACTIONS: usize = 10;
 
 /// The keys `SearchSourceBuilder.toXContent` prints, in its order.
 const SOURCE_ORDER: [&str; 22] = [
@@ -507,13 +512,14 @@ pub(crate) fn parse_monitor(body: &Map, previous: Option<&Map>, now: i64) -> EsR
         (true, Some(t)) if previous.and_then(|p| p.get("enabled")).and_then(Value::as_bool) == Some(true) => Value::from(t),
         (true, _) => Value::from(now),
     };
-    // `Monitor`'s own rule: one input. Triggers have no limit in the plugin; roll takes
-    // [`MAX_TRIGGERS`], so a run's work is bounded by its monitor's size.
+    // `Monitor`'s own rule: one input; and `plugins.alerting.monitor.max_triggers` (10, not read:
+    // roll holds every monitor to the default, an inline `_execute` too, where the plugin runs
+    // more). Actions per trigger are roll's own bound ([`MAX_ACTIONS`]; the plugin takes any).
     if body.get("inputs").and_then(Value::as_array).is_some_and(|a| a.len() > 1) {
         return Err(iae("Monitors can only have 1 search input."));
     }
     if body.get("triggers").and_then(Value::as_array).is_some_and(|a| a.len() > MAX_TRIGGERS) {
-        return Err(iae(format!("Monitors can only support up to {MAX_TRIGGERS} triggers.")));
+        return Err(iae(format!("The current cluster settings only allow up to {MAX_TRIGGERS} triggers per monitor.")));
     }
     let inputs = body.get("inputs").and_then(Value::as_array).map(|a| a.iter().map(input).collect::<EsResult<Vec<_>>>()).transpose()?.unwrap_or_default();
     let triggers = body.get("triggers").and_then(Value::as_array).map(|a| a.iter().map(trigger).collect::<EsResult<Vec<_>>>()).transpose()?.unwrap_or_default();
@@ -600,9 +606,8 @@ async fn put(ctx: &Ctx<'_>, update: Option<String>) -> EsResult<Reply> {
     let seq_no = r.get("_seq_no").and_then(Value::as_i64).unwrap_or(-1);
     let term = r.get("_primary_term").and_then(Value::as_i64).unwrap_or(0);
     let doc_level = monitor.get("monitor_type").and_then(Value::as_str) == Some("doc_level_monitor");
-    // A document-level monitor reads the documents written after it was stored (an update keeps
-    // its position on the indices it already read).
-    let context = if doc_level { Some(run::initial_context(ctx.cluster, &monitor, &id, now).await) } else { None };
+    // A document-level monitor reads the documents written after it was stored (or put again).
+    let context = if doc_level { Some(run::initial_context(ctx.cluster, &monitor, now).await) } else { None };
     let job_id = id.clone();
     let schedule = monitor.get("schedule").cloned().unwrap_or(Value::Null);
     let enabled_time = monitor.get("enabled_time").and_then(Value::as_i64);

@@ -131,6 +131,10 @@ fn validate(config: &Map) -> EsResult<Map> {
             if headers.keys().any(|k| k.trim().eq_ignore_ascii_case("host")) {
                 return Err(EsError::illegal_argument("a channel can't set the [Host] header: the URL names the host"));
             }
+            // A name that can never be sent would only fail every message later.
+            if let Some(bad) = headers.keys().find(|k| reqwest::header::HeaderName::from_bytes(k.as_bytes()).is_err()) {
+                return Err(EsError::illegal_argument(format!("[{bad}] isn't a valid HTTP header name")));
+            }
             d.insert("header_params".into(), Value::Obj(headers));
             let method = data.get("method").map(Value::to_es_string).unwrap_or_else(|| "POST".into()).to_ascii_uppercase();
             if !matches!(method.as_str(), "POST" | "PUT" | "PATCH") {
@@ -251,9 +255,9 @@ fn shown(cluster: &Cluster, rec: &Value) -> Value {
 }
 
 /// An update's redacted values ([`shown`]) given back: the stored ones. A redacted URL keeps the
-/// stored one while it names the same scheme, host and port; a redacted header only while the
-/// request goes exactly where it went (the URL kept, redacted or unchanged, the same method, and
-/// exactly the stored header names).
+/// stored one while it names the same scheme, host and port, with the same method and exactly
+/// the stored header names; a redacted header only while the request goes exactly where it went
+/// (the URL kept, redacted or unchanged, the same method, and exactly the stored header names).
 /// Elsewhere a redacted value is refused: it would send the stored secret to another place.
 fn keep_redacted(cluster: &Cluster, given: &mut Map, stored: &Map) -> EsResult<()> {
     let ty = given.get("config_type").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -272,9 +276,12 @@ fn keep_redacted(cluster: &Cluster, given: &mut Map, stored: &Map) -> EsResult<(
     // request the kept credential rides with (`X-HTTP-Method-Override`, `X-Original-URL`).
     let names = |h: Option<&Value>| h.and_then(Value::as_object).map(|m| m.keys().cloned().collect::<std::collections::BTreeSet<_>>()).unwrap_or_default();
     let same_headers = names(d.get("header_params")) == names(old.get("header_params"));
-    let same_request = same_headers && method(d.get("method")) == method(old.get("method")) && (given_url.contains(REDACTED) || old_url.as_deref() == Some(given_url.as_str()));
+    let same_method = method(d.get("method")) == method(old.get("method"));
+    let same_request = same_headers && same_method && (given_url.contains(REDACTED) || old_url.as_deref() == Some(given_url.as_str()));
     if given_url.contains(REDACTED) {
-        match (&old_url, same_place) {
+        // The URL's own secret (a token in its path or query) goes only where it went: the same
+        // method and exactly the stored header names, as a kept header needs.
+        match (&old_url, same_place && same_headers && same_method) {
             (Some(o), true) => {
                 d.insert("url".into(), Value::from(o.clone()));
             }

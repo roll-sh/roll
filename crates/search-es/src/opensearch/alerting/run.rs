@@ -46,6 +46,18 @@ const SEND_AT_ONCE: usize = 4;
 /// Active alerts one monitor keeps at most: past it a trigger makes no new ones (its result
 /// says so).
 pub(crate) const MAX_ACTIVE: usize = if cfg!(test) { 3 } else { 10_000 };
+/// What one run's rendered subjects and messages may add up to (a few kB in tests): they're held
+/// in its answer until it ends, so they're charged to the request breaker too. Past it, an
+/// action answers an error and doesn't send.
+const RENDER_BUDGET: u64 = if cfg!(test) { 8 * 1024 } else { 8 * 1024 * 1024 };
+
+/// A run's rendered bytes so far and their charge on the request breaker (given back when the
+/// run ends).
+struct Rendered {
+    used: u64,
+    held: crate::breaker::Reservation,
+}
+
 /// Documents a document-level monitor reads per shard per run.
 const DOC_WINDOW: i64 = 1_000;
 
@@ -68,6 +80,7 @@ pub(super) struct Run<'a> {
     /// Who the run's searches are authorized as, resolved once when the run starts (refused:
     /// the monitor is refused, [`super::owner`], or its creator can't act).
     run_as: RunAs,
+    rendered: parking_lot::Mutex<Rendered>,
     /// Alerts are kept and actions sent.
     live: bool,
     now: i64,
@@ -207,8 +220,15 @@ impl Run<'_> {
         let name = action.get("name").cloned().unwrap_or(Value::Null);
         let mut output = Map::new();
         let mut error = Value::Null;
-        match (render("subject_template"), render("message_template")) {
+        let rendered = match (render("subject_template"), render("message_template")) {
             (Ok(subject), Ok(message)) => {
+                let bytes = (subject.as_ref().map_or(0, String::len) + message.as_ref().map_or(0, String::len)) as u64;
+                self.charge(bytes).map(|()| (subject, message))
+            }
+            (Err(e), _) | (_, Err(e)) => Err(str_of(&e)),
+        };
+        match rendered {
+            Ok((subject, message)) => {
                 if let Some(s) = &subject {
                     output.insert("subject".into(), s.clone().into());
                 }
@@ -225,9 +245,20 @@ impl Run<'_> {
                     }
                 }
             }
-            (Err(e), _) | (_, Err(e)) => error = Value::from(str_of(&e)),
+            Err(why) => error = Value::from(why),
         }
         obj! { "id" => id, "name" => name, "output" => Value::Obj(output), "throttled" => false, "executionTime" => self.now, "error" => error }
+    }
+
+    /// Charges `bytes` of rendered text to the run's budget and the request breaker.
+    fn charge(&self, bytes: u64) -> Result<(), String> {
+        let mut r = self.rendered.lock();
+        if r.used.saturating_add(bytes) > RENDER_BUDGET {
+            return Err(format!("this run rendered its budget of {RENDER_BUDGET} bytes of subjects and messages: the action isn't sent"));
+        }
+        r.held.add(bytes, "<alerting_actions>").map_err(|e| str_of(&e))?;
+        r.used += bytes;
+        Ok(())
     }
 
     /// Decides a trigger's actions for one alert (throttled or to send), recording them in the
@@ -799,10 +830,10 @@ fn context_of(windows: &[Window], now: i64) -> Value {
 }
 
 /// A document-level monitor's position when it's stored: what's searchable now on every index it
-/// names (an update keeps its position on the indices it read already).
-pub(crate) async fn initial_context(cluster: &Cluster, monitor: &Map, id: &str, now: i64) -> Value {
-    let prev = cluster.state().metadata.xpack.get(JOBS, id).and_then(|j| j.get("run_context")).cloned();
-    match windows(cluster, monitor, prev.as_ref(), false).await {
+/// names. Putting a monitor again starts it over from there (a window it was stuck on, past the
+/// cap, is skipped).
+pub(crate) async fn initial_context(cluster: &Cluster, monitor: &Map, now: i64) -> Value {
+    match windows(cluster, monitor, None, false).await {
         Ok(w) => context_of(&w, now),
         Err(_) => obj! { "at" => now, "indices" => obj! {} },
     }
@@ -1011,7 +1042,8 @@ pub(super) fn new_run<'a>(cluster: &'a Cluster, id: Option<String>, version: i64
         Some(d) => RunAs::Refused(d),
         None => RunAs::resolve(cluster, owner).unwrap_or_else(RunAs::Refused),
     };
-    Run { cluster, id, version, period_start: now.saturating_sub(super::period_ms(&schedule, now)), monitor, run_as, live, now, execution_id }
+    let rendered = parking_lot::Mutex::new(Rendered { used: 0, held: crate::breaker::Reservation::new(cluster.breakers.request(cluster, &cluster.state())) });
+    Run { cluster, id, version, period_start: now.saturating_sub(super::period_ms(&schedule, now)), monitor, run_as, rendered, live, now, execution_id }
 }
 
 /// One run of `monitor`.

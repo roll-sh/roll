@@ -319,6 +319,13 @@ async fn doc_level_alerts_are_capped_and_retired_in_pages() {
         assert_eq!(run_at(&c, next_run_of(&c, &id2)).await, 1);
         assert_eq!(alerts_of(&c, &id2).await.len(), 0);
     }
+    // A window that alone passes the cap: putting the monitor again starts it over past it.
+    ok(&c, "PUT", &format!("/_plugins/_alerting/monitors/{id2}"), two).await;
+    ok(&c, "PUT", "/two/_doc/w2?refresh=true", r#"{"level":"warn"}"#).await;
+    assert_eq!(run_at(&c, next_run_of(&c, &id2)).await, 1);
+    let docs: Vec<String> = alerts_of(&c, &id2).await.iter().map(|a| a.get("related_doc_ids").map(Value::to_json).unwrap_or_default()).collect();
+    assert_eq!(docs, [r#"["w2|two"]"#]);
+    assert!(c.state().metadata.xpack.get(JOBS, &id2).and_then(|j| j.get("last_error")).is_none());
 }
 
 /// A redacted channel header is kept only while the request goes exactly where it went.
@@ -339,6 +346,18 @@ async fn a_redacted_header_stays_with_its_request() {
     let host = hook("https://hooks.example.com/victim", "POST", "x").replace(r#""Authorization""#, r#""Host""#);
     assert_eq!(call(&c, "POST", "/_plugins/_notifications/configs", &host).await.0, 400);
     assert_eq!(call(&c, "PUT", "/_plugins/_notifications/configs/c", &hook(&url, "POST", redacted)).await.0, 200, "kept where it went");
+    // A channel whose secret is its URL: given back redacted, it's kept only with the same
+    // method and exactly the stored header names.
+    let bare = |method: &str, headers: &str| format!(r#"{{"config":{{"name":"u","config_type":"webhook","webhook":{{"url":"{url}","method":"{method}","header_params":{{{headers}}}}}}}}}"#);
+    ok(&c, "POST", "/_plugins/_notifications/configs", r#"{"config_id":"u","config":{"name":"u","config_type":"webhook","webhook":{"url":"https://hooks.example.com/hooks/T1/s3cr3t-token","method":"POST"}}}"#).await;
+    for (method, headers) in [("POST", r#""X-HTTP-Method-Override":"DELETE""#), ("PATCH", "")] {
+        let (s, v) = call(&c, "PUT", "/_plugins/_notifications/configs/u", &bare(method, headers)).await;
+        assert_eq!(s, 400, "{method} {headers}: {}", v.to_json());
+    }
+    assert_eq!(call(&c, "PUT", "/_plugins/_notifications/configs/u", &bare("POST", "")).await.0, 200);
+    // A header name that can never be sent isn't stored.
+    let odd = hook("https://hooks.example.com/victim", "POST", "x").replace(r#""Authorization""#, r#""Ho st""#);
+    assert_eq!(call(&c, "POST", "/_plugins/_notifications/configs", &odd).await.0, 400);
 }
 
 /// A monitor takes one input (the plugin's rule) and at most `MAX_TRIGGERS` triggers, so a run's
@@ -356,8 +375,23 @@ async fn monitor_inputs_and_triggers_are_capped() {
     let (s, v) = call(&c, "POST", "/_plugins/_alerting/monitors", &monitor(2, 1)).await;
     assert_eq!(s, 400);
     assert!(v.to_json().contains("Monitors can only have 1 search input."), "{}", v.to_json());
-    assert_eq!(call(&c, "POST", "/_plugins/_alerting/monitors", &monitor(1, MAX_TRIGGERS + 1)).await.0, 400);
+    let (s, v) = call(&c, "POST", "/_plugins/_alerting/monitors", &monitor(1, MAX_TRIGGERS + 1)).await;
+    assert_eq!(s, 400);
+    assert!(v.to_json().contains("The current cluster settings only allow up to 10 triggers per monitor."), "{}", v.to_json());
     assert_eq!(call(&c, "POST", "/_plugins/_alerting/monitors", &monitor(1, MAX_TRIGGERS)).await.0, 201);
+    // Actions per trigger are bounded, and so is what one run renders: past its budget an
+    // action answers an error and renders nothing more.
+    let action = r#"{"name":"a","destination_id":"none","message_template":{"source":"MSG"}}"#.replace("MSG", &"x".repeat(3_000));
+    let with_actions = |n: usize| {
+        let a = vec![action.as_str(); n].join(",");
+        format!(r#"{{"name":"m","enabled":false,"schedule":{{"period":{{"interval":1,"unit":"MINUTES"}}}},"inputs":[],"triggers":[{{"query_level_trigger":{{"id":"t","name":"t","severity":"1","condition":{{"script":{{"source":"true"}}}},"actions":[{a}]}}}}]}}"#)
+    };
+    assert_eq!(call(&c, "POST", "/_plugins/_alerting/monitors", &with_actions(MAX_ACTIONS + 1)).await.0, 400);
+    let r = ok(&c, "POST", "/_plugins/_alerting/monitors/_execute?dryrun=true", &with_actions(4)).await;
+    let results = r.pointer(&["trigger_results", "t", "action_results"]).and_then(Value::as_object).cloned().unwrap_or_default();
+    let messages = results.values().filter(|a| a.pointer(&["output", "message"]).is_some()).count();
+    let refused = results.values().filter(|a| a.get("error").map(Value::to_es_string).unwrap_or_default().contains("budget")).count();
+    assert_eq!((messages, refused), (2, 2), "{}", Value::Obj(results).to_json());
 }
 
 /// A period past what a time can hold never comes (it never wraps into the past), and an
