@@ -1944,36 +1944,13 @@ mod tests {
     /// them at once ("Add all") succeeds, whatever holds the columns (generated and identity
     /// columns, a `varchar(11)` ssn, foreign keys both ways, arrays, a range, a CHECK, a domain,
     /// a unique expression, `NULLS NOT DISTINCT`, partition keys). Starts `postgres:18-alpine` in
-    /// Docker and removes it: `cargo test -p rolld --bin rolld suggested_mask -- --ignored`.
+    /// Docker and removes it: `cargo test -p rolld --bin rolld masks_on_real_postgres -- --ignored`
+    /// runs it and the two below.
     #[tokio::test]
     #[ignore = "needs Docker"]
-    async fn every_suggested_mask_applies_on_real_postgres() {
-        use std::process::Command;
-        struct Container(String);
-        impl Drop for Container {
-            fn drop(&mut self) {
-                let _ = Command::new("docker").args(["rm", "-f", &self.0]).output();
-            }
-        }
-        let name = format!("roll-previews-masks-test-{}", std::process::id());
-        let run = Command::new("docker").args(["run", "-d", "--rm", "--name", &name, "-e", "POSTGRES_PASSWORD=pw", "-p", "127.0.0.1::5432", "postgres:18-alpine"]).output().unwrap();
-        assert!(run.status.success(), "docker run: {}", String::from_utf8_lossy(&run.stderr));
-        let _container = Container(name.clone());
-        let port = String::from_utf8(Command::new("docker").args(["port", &name, "5432"]).output().unwrap().stdout).unwrap();
-        let port = port.lines().next().and_then(|l| l.rsplit(':').next()).unwrap().trim().to_string();
-        let info = format!("host=127.0.0.1 port={port} user=postgres password=pw dbname=postgres");
-        let mut client = None;
-        for _ in 0..120 {
-            if let Ok((c, conn)) = tokio_postgres::connect(&info, tokio_postgres::NoTls).await {
-                tokio::spawn(conn);
-                if c.simple_query("SELECT 1").await.is_ok() {
-                    client = Some(c);
-                    break;
-                }
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        }
-        let pg = client.expect("postgres:18-alpine answers");
+    async fn masks_on_real_postgres_every_suggested_one_applies() {
+        let server = Postgres18::start("suggested").await;
+        let pg = server.connect("postgres").await;
         pg.batch_execute(
             "CREATE TABLE taxes (id bigint PRIMARY KEY, tax_id text UNIQUE);
              CREATE DOMAIN us_zip AS text CHECK (VALUE ~ '^[0-9]{5}$');
@@ -2015,7 +1992,8 @@ mod tests {
         let rule = |path: &str| suggested.get(path).map(String::as_str);
         // What it found and offered (so masking below isn't trivially all nulls).
         assert_eq!(rule("public.users.email"), Some("email"));
-        assert_eq!(rule("public.users.ssn"), Some("redact"), "hash doesn't fit varchar(11)");
+        assert_eq!(rule("public.users.ssn"), Some("format"), "its own shape, which fits varchar(11) as the value did");
+        assert_eq!(rule("public.users.phone"), Some("phone"));
         assert_eq!(rule("public.users.phones"), Some("null"));
         assert_eq!(rule("public.contacts.mobile"), Some("hash"), "unique NULLS NOT DISTINCT: no null");
         assert_eq!(rule("public.visits.client_ip"), Some("fixed:0.0.0.0"));
@@ -2031,5 +2009,188 @@ mod tests {
         }
         let email: String = pg.query_one("SELECT email FROM public.users LIMIT 1", &[]).await.unwrap().get(0);
         assert!(email.starts_with("user-") && email.ends_with("@example.invalid"), "{email}");
+    }
+
+    /// `postgres:18-alpine` in Docker, removed when dropped.
+    struct Postgres18 {
+        container: String,
+        port: String,
+    }
+
+    impl Drop for Postgres18 {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("docker").args(["rm", "-f", &self.container]).output();
+        }
+    }
+
+    impl Postgres18 {
+        async fn start(test: &str) -> Postgres18 {
+            use std::process::Command;
+            let container = format!("roll-previews-masks-test-{test}-{}", std::process::id());
+            let run = Command::new("docker").args(["run", "-d", "--rm", "--name", &container, "-e", "POSTGRES_PASSWORD=pw", "-p", "127.0.0.1::5432", "postgres:18-alpine"]).output().unwrap();
+            assert!(run.status.success(), "docker run: {}", String::from_utf8_lossy(&run.stderr));
+            let mut server = Postgres18 { container, port: String::new() };
+            let port = String::from_utf8(Command::new("docker").args(["port", &server.container, "5432"]).output().unwrap().stdout).unwrap();
+            server.port = port.lines().next().and_then(|l| l.rsplit(':').next()).unwrap().trim().to_string();
+            for _ in 0..120 {
+                if server.try_connect("postgres").await.is_some() {
+                    return server;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+            panic!("postgres:18-alpine doesn't answer");
+        }
+
+        async fn try_connect(&self, database: &str) -> Option<tokio_postgres::Client> {
+            let info = format!("host=127.0.0.1 port={} user=postgres password=pw dbname={database}", self.port);
+            let (client, connection) = tokio_postgres::connect(&info, tokio_postgres::NoTls).await.ok()?;
+            tokio::spawn(connection);
+            client.simple_query("SELECT 1").await.is_ok().then_some(client)
+        }
+
+        async fn connect(&self, database: &str) -> tokio_postgres::Client {
+            self.try_connect(database).await.unwrap_or_else(|| panic!("no connection to {database}"))
+        }
+
+        /// The database `parent` holding what `setup` makes, with nobody connected: what
+        /// [`Self::branch`] copies.
+        async fn parent(&self, setup: &str) {
+            self.connect("postgres").await.batch_execute("CREATE DATABASE parent").await.unwrap();
+            self.connect("parent").await.batch_execute(setup).await.unwrap();
+        }
+
+        /// A copy of `parent` as it is now (a branch's stand-in: its own files), masked by `rules`
+        /// with `salt` as a preview's branch is.
+        async fn branch(&self, name: &str, rules: &[(&str, &str)], salt: &str) -> tokio_postgres::Client {
+            let admin = self.connect("postgres").await;
+            // The setup's session may still be closing.
+            for _ in 0..50 {
+                if admin.batch_execute(&format!("CREATE DATABASE {name} TEMPLATE parent")).await.is_ok() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            let branch = self.connect(name).await;
+            let rules = rules.iter().map(|(column, rule)| (column.to_string(), rule.to_string())).collect();
+            let plan = roll_previews::mask::postgres(&rules, &roll_previews::mask::Salt::new(salt)).unwrap();
+            branch.batch_execute(&plan.update).await.unwrap_or_else(|e| panic!("masking {name}: {e:?}"));
+            for after in &plan.after {
+                branch.batch_execute(after).await.unwrap();
+            }
+            branch
+        }
+    }
+
+    /// A query's rows, each column as text.
+    async fn rows(pg: &tokio_postgres::Client, sql: &str) -> Vec<Vec<String>> {
+        let rows = pg.simple_query(sql).await.unwrap();
+        rows.iter().filter_map(|m| if let tokio_postgres::SimpleQueryMessage::Row(r) = m { Some((0..r.len()).map(|i| r.get(i).unwrap_or_default().to_string()).collect()) } else { None }).collect()
+    }
+
+    /// A value with every digit, lowercase and uppercase letter replaced by its class.
+    fn shape(value: &str) -> String {
+        value.chars().map(|c| if c.is_ascii_digit() { '9' } else if c.is_ascii_lowercase() { 'a' } else if c.is_ascii_uppercase() { 'A' } else { c }).collect()
+    }
+
+    /// The rules that read like the data, on a real Postgres 18: the same value masks to the same
+    /// output under one salt (in another table too, so a join on it still matches) and to another
+    /// under another salt; names, addresses and their parts come from the word lists; a phone, a
+    /// postcode and `format` keep the value's length, separators and character classes (a phone
+    /// its country code); and a unique column whose every possible value is taken is rewritten
+    /// one-to-one, which a single pass would fail on.
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn masks_on_real_postgres_read_like_the_data_and_are_the_same_per_salt() {
+        let server = Postgres18::start("realistic").await;
+        server
+            .parent(
+                "CREATE TABLE people (id int PRIMARY KEY, name text, first text, last text, phone text, address text, street text, city text, zip varchar(8), code char(2) NOT NULL UNIQUE, note text);
+                 INSERT INTO people SELECT i, 'Grace Hopper ' || i, 'Grace' || i, 'Hopper' || i, '+1 (415) 555-' || lpad(i::text, 4, '0'), i || ' Amphitheatre Pkwy, Mountain View', i || ' Baker Street', 'Arlington ' || i,
+                   'SW' || (i % 10) || 'A ' || (i % 10) || 'AA', lpad(i::text, 2, '0'), 'Ref AB-' || (10 + i) || '/x' FROM generate_series(0, 99) i;
+                 CREATE TABLE calls (id int PRIMARY KEY, phone text);
+                 INSERT INTO calls SELECT id, phone FROM people;",
+            )
+            .await;
+        let rules = [
+            ("public.people.name", "name"),
+            ("public.people.first", "first_name"),
+            ("public.people.last", "last_name"),
+            ("public.people.phone", "phone"),
+            ("public.people.address", "address"),
+            ("public.people.street", "street"),
+            ("public.people.city", "city"),
+            ("public.people.zip", "postcode"),
+            ("public.people.code", "format"),
+            ("public.people.note", "format"),
+            ("public.calls.phone", "phone"),
+        ];
+        let people = "SELECT name, first, last, phone, address, street, city, zip, code, note FROM people ORDER BY id";
+        let parent = rows(&server.connect("parent").await, people).await;
+        let one = server.branch("one", &rules, "salt-a").await;
+        let (masked, again, other) = (rows(&one, people).await, rows(&server.branch("again", &rules, "salt-a").await, people).await, rows(&server.branch("other", &rules, "salt-b").await, people).await);
+
+        assert_eq!(masked, again, "one salt: the same output");
+        let same = |a: &[Vec<String>], b: &[Vec<String>], column: usize| a.iter().zip(b).filter(|(x, y)| x[column] == y[column]).count();
+        for column in 0..10 {
+            assert!(same(&masked, &other, column) < 20, "column {column}: another salt, another output: {masked:?}\n{other:?}");
+            assert!(same(&masked, &parent, column) < 20, "column {column} is masked: {masked:?}");
+        }
+        assert_eq!(rows(&one, "SELECT count(*) FROM people p JOIN calls c USING (id) WHERE p.phone = c.phone").await[0][0], "100", "a join on a masked value still matches");
+
+        let capitalized = |word: &str| word.starts_with(|c: char| c.is_ascii_uppercase()) && word.chars().skip(1).all(|c| c.is_ascii_lowercase());
+        for (was, row) in parent.iter().zip(&masked) {
+            let [name, first, last, phone, address, street, city, zip, code, note] = &row[..] else { panic!("{row:?}") };
+            assert!(name.split(' ').count() == 2 && name.split(' ').all(capitalized) && capitalized(first) && capitalized(last) && capitalized(city), "names from the lists: {row:?}");
+            let (number, way) = street.split_once(' ').unwrap();
+            assert!(number.parse::<u16>().is_ok() && way.split(' ').all(capitalized), "a street: {street}");
+            assert!(address.split_once(", ").is_some_and(|(street, city)| street.starts_with(|c: char| c.is_ascii_digit()) && capitalized(city)), "a street and a city: {address}");
+            assert!(phone.starts_with("+1 (") && shape(phone) == shape(&was[3]), "a phone keeps its country code and its shape: {phone}");
+            assert!(shape(zip) == shape(&was[7]) && shape(code) == shape(&was[8]) && shape(note) == shape(&was[9]), "length, separators and classes kept: {row:?}");
+        }
+        let codes = |of: &[Vec<String>]| of.iter().map(|r| r[8].clone()).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(codes(&masked), codes(&parent), "a unique column with every value taken: rewritten one-to-one");
+    }
+
+    /// A rule for a path inside a column's JSON (`public.users.profile.contacts.phone`) masks that
+    /// leaf on the branch, in every element of an array on the way and in a `json` column too,
+    /// leaves the rest of the document as it was, and the parent keeps its values.
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn masks_on_real_postgres_reach_a_path_inside_jsonb_on_the_branch_only() {
+        use serde_json::Value;
+        let server = Postgres18::start("json").await;
+        server
+            .parent(
+                r#"CREATE TABLE users (id int PRIMARY KEY, profile jsonb, legacy json);
+                   INSERT INTO users VALUES (1, '{"email": "ann@corp.example", "plan": "pro", "address": {"city": "Springfield"},
+                     "contacts": [{"phone": "+1 415 555 0134", "kind": "home"}, {"phone": "+1 415 555 0199", "kind": "work"}]}', '{"name": "Ann Lee", "seats": 3}'), (2, NULL, NULL);"#,
+            )
+            .await;
+        let rules = [
+            ("public.users.profile.email", "email"),
+            ("public.users.profile.contacts.phone", "phone"),
+            ("public.users.profile.address.city", "city"),
+            ("public.users.legacy.name", "name"),
+        ];
+        let read = "SELECT profile, legacy FROM users ORDER BY id";
+        let branch = rows(&server.branch("branch", &rules, "salt-a").await, read).await;
+        let parent = rows(&server.connect("parent").await, read).await;
+        let json = |text: &str| serde_json::from_str::<Value>(text).unwrap();
+        let (was, now) = (json(&parent[0][0]), json(&branch[0][0]));
+
+        assert_eq!(was["email"], "ann@corp.example", "the parent keeps its values");
+        assert_eq!(was["contacts"][1]["phone"], "+1 415 555 0199");
+        assert_eq!(json(&parent[0][1])["name"], "Ann Lee");
+
+        assert!(now["email"].as_str().is_some_and(|e| e.starts_with("user-") && e.ends_with("@example.invalid")), "{now}");
+        for i in 0..2 {
+            let (phone, real) = (now["contacts"][i]["phone"].as_str().unwrap(), was["contacts"][i]["phone"].as_str().unwrap());
+            assert!(phone != real && phone.starts_with("+1 ") && shape(phone) == shape(real), "every element of the array: {now}");
+        }
+        assert!(now["address"]["city"] != "Springfield" && now["address"]["city"].is_string(), "{now}");
+        assert_eq!((&now["plan"], &now["contacts"][0]["kind"], &now["contacts"][1]["kind"]), (&was["plan"], &was["contacts"][0]["kind"], &was["contacts"][1]["kind"]), "what no rule names stays");
+        let legacy = json(&branch[0][1]);
+        assert!(legacy["name"] != "Ann Lee" && legacy["seats"] == 3, "a json column too: {legacy}");
+        assert_eq!(branch[1], ["", ""], "a null stays a null");
     }
 }

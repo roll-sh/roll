@@ -6,12 +6,15 @@
 use std::collections::BTreeMap;
 
 /// The rules a column can have.
-pub const RULES: &str = "null, redact, hash, email, fixed:<value>, name, first_name, last_name, phone, address, street, city or format";
+pub const RULES: &str = "null, redact, hash, email, fixed:<value>, name, first_name, last_name, phone, address, street, city, postcode or format";
 
 /// The rules that write something that reads like the data (`mask.sql`): a pick from a word list
-/// by a keyed hash of the value, or (`phone`, `format`) the value's own shape with every digit
-/// and letter replaced one-to-one.
-pub const REALISTIC: [&str; 8] = ["name", "first_name", "last_name", "phone", "address", "street", "city", "format"];
+/// by a keyed hash of the value, or (`phone`, `postcode`, `format`) the value's own shape with
+/// every digit and letter replaced one-to-one.
+pub const REALISTIC: [&str; 9] = ["name", "first_name", "last_name", "phone", "address", "street", "city", "postcode", "format"];
+
+/// How many keys deep a rule's path inside a column's JSON goes at most.
+pub const MAX_JSON_PATH: usize = 8;
 
 /// What the word-list rules pick from: 128 first names, 128 last names, 128 towns, 64 street
 /// names and 8 kinds of street, one word each.
@@ -61,8 +64,9 @@ impl std::fmt::Debug for Salt {
 }
 
 /// What masking a branch runs: one statement that rewrites every masked column (one `UPDATE`
-/// per table, all in one transaction, with the tables' triggers off so none copies the old
-/// values elsewhere), then each table's `VACUUM FULL` (the rows as they were leave the branch's
+/// per table, and one more where a unique index covers a column that keeps its values' shape; all
+/// in one transaction, with the tables' triggers off so none copies the old values elsewhere),
+/// then each table's `VACUUM FULL` (the rows as they were leave the branch's
 /// files), every materialized view refreshed (none keeps the old values), and a checkpoint.
 #[derive(Clone, PartialEq)]
 pub struct Plan {
@@ -107,7 +111,6 @@ pub fn names_column(rules: &BTreeMap<String, String>, column: &str) -> bool {
 /// value can't be found again by hashing guesses, and the same input gives the same output in
 /// every branch of the project, so joins on it match.
 pub fn postgres(columns: &BTreeMap<String, String>, salt: &Salt) -> Result<Plan, String> {
-    let salt = literal(salt.expose());
     let mut tables: BTreeMap<(String, String), BTreeMap<String, Rewrite>> = BTreeMap::new();
     for (path, rule) in columns {
         let Some(([schema, table, column], inside)) = split_path(path) else { return Err(format!("{path:?} isn't schema.table.column")) };
@@ -121,37 +124,43 @@ pub fn postgres(columns: &BTreeMap<String, String>, salt: &Salt) -> Result<Plan,
             false => rewrite.paths.push((inside.iter().map(|p| p.to_string()).collect(), rule.to_string())),
         }
     }
-    let mut functions = false;
-    let mut sets: BTreeMap<&(String, String), Vec<String>> = BTreeMap::new();
+    // The salt, as each statement reads it: set once for the transaction (below), so it's in the
+    // statement's text once.
+    const SALT: &str = "(SELECT current_setting('roll.mask_salt'))";
+    // A table's rewrite, and its columns that a one-to-one rule may have written set aside
+    // (`roll_park`): each with whether a unique index covers it, read once a statement.
+    #[derive(Default)]
+    struct Sets {
+        rewrite: Vec<String>,
+        parked: Vec<(String, String)>,
+    }
+    let mut sets: BTreeMap<&(String, String), Sets> = BTreeMap::new();
     for (at, rewrites) in &tables {
         let rel = format!("{}::regclass", literal(&format!("{}.{}", ident(&at.0), ident(&at.1))));
+        let table = sets.entry(at).or_default();
         for (column, rewrite) in rewrites {
             let c = ident(column);
-            // Whether a unique index covers the column, read once a statement.
             let unique = format!("(SELECT pg_temp.roll_unique({rel}, {}))", literal(column));
             let value = match &rewrite.whole {
                 Some(rule) => match rule.as_str() {
                     "null" => "NULL".to_string(),
                     "redact" => format!("CASE WHEN {c} IS NULL THEN NULL ELSE '***' END"),
-                    "hash" => format!("md5({salt} || {c}::text)"),
-                    "email" => format!("CASE WHEN {c} IS NULL THEN NULL ELSE 'user-' || left(md5({salt} || {c}::text), 12) || '@example.invalid' END"),
+                    "hash" => format!("md5({SALT} || {c}::text)"),
+                    "email" => format!("CASE WHEN {c} IS NULL THEN NULL ELSE 'user-' || left(md5({SALT} || {c}::text), 12) || '@example.invalid' END"),
                     r if REALISTIC.contains(&r) => {
-                        functions = true;
-                        format!("pg_temp.roll_mask({}, {salt}, {c}::text, {unique})", literal(r))
+                        table.parked.push((unique.clone(), c.clone()));
+                        format!("pg_temp.roll_mask({}, {SALT}, {c}::text, {unique}, {unique})", literal(r))
                     }
                     r => literal(r.strip_prefix("fixed:").unwrap_or(r)),
                 },
-                // The column's JSON with each path's rule applied in turn, as the column's type.
-                None => {
-                    functions = true;
-                    let json = rewrite.paths.iter().fold(format!("{c}::jsonb"), |json, (inside, rule)| {
-                        let parts: Vec<String> = inside.iter().map(|p| literal(p)).collect();
-                        format!("pg_temp.roll_mask_json({json}, ARRAY[{}], 1, {}, {salt}, {unique})", parts.join(", "), literal(rule))
-                    });
-                    format!("pg_temp.roll_as({c}, {json})")
-                }
+                // The column's JSON with each path's rule applied in turn (a `json` column's goes
+                // through `jsonb` and back).
+                None => rewrite.paths.iter().fold(format!("pg_temp.roll_json({c}, {})", literal(&format!("{}.{}.{column}", at.0, at.1))), |json, (inside, rule)| {
+                    let parts: Vec<String> = inside.iter().map(|p| literal(p)).collect();
+                    format!("pg_temp.roll_mask_json({json}, ARRAY[{}], 1, {}, {SALT}, {unique})", parts.join(", "), literal(rule))
+                }),
             };
-            sets.entry(at).or_default().push(format!("{c} = {value}"));
+            table.rewrite.push(format!("{c} = {value}"));
         }
     }
     // Only the catalog's own names resolve (nothing the branch's role made can stand in for a
@@ -160,24 +169,37 @@ pub fn postgres(columns: &BTreeMap<String, String>, salt: &Salt) -> Result<Plan,
     // triggers are switched off and then put back exactly as they were (`ALWAYS`, `REPLICA` and
     // disabled ones too; `session_replication_role` would let those fire).
     //
-    // The statement holds the salt, so nothing of it is logged if it fails or runs long.
+    // The statement holds the salt, so the server logs none of it: not if it fails (in the
+    // transaction), and not for how long it ran (which is written once the transaction is over,
+    // so for the session, which ends with the statement). Nothing here can stop a server set to
+    // log every statement as it arrives.
     let mut update = String::from(
         "BEGIN;\nSET LOCAL search_path = pg_catalog, pg_temp;\nSET LOCAL standard_conforming_strings = on;\n\
-         SET LOCAL log_min_error_statement = 'panic';\nSET LOCAL log_min_duration_statement = -1;\nSET LOCAL log_statement = 'none';\n",
+         SET LOCAL log_min_error_statement = 'panic';\nSET log_min_duration_statement = -1;\n",
     );
-    if functions {
-        update.push_str(&functions_sql());
-    }
+    // The functions first, always: the salt then comes well past the start of a running
+    // statement that Postgres shows the roles that may read other sessions' (`pg_stat_activity`:
+    // `track_activity_query_size`, 1024 bytes unless the server was given more).
+    update.push_str(&functions_sql());
     let rels: Vec<String> = tables.keys().map(|(schema, table)| format!("{}::regclass", literal(&format!("{}.{}", ident(schema), ident(table))))).collect();
     update.push_str(&format!(
         "CREATE TEMP TABLE roll_triggers ON COMMIT DROP AS SELECT tgrelid::regclass::text AS rel, tgname, tgenabled FROM pg_catalog.pg_trigger WHERE NOT tgisinternal AND tgrelid IN ({});\n",
         rels.join(", ")
     ));
     update.push_str("DO $roll$ DECLARE r record; BEGIN FOR r IN SELECT DISTINCT rel FROM roll_triggers LOOP EXECUTE pg_catalog.format('ALTER TABLE %s DISABLE TRIGGER USER', r.rel); END LOOP; END $roll$;\n");
+    // For this transaction only, and answered as a boolean (a statement's rows go back to the caller).
+    update.push_str(&format!("SELECT set_config('roll.mask_salt', {}, true) IS NULL;\n", literal(salt.expose())));
     let mut after = Vec::new();
     for ((schema, table), sets) in &sets {
         let t = format!("{}.{}", ident(schema), ident(table));
-        update.push_str(&format!("UPDATE {t} SET {};\n", sets.join(", ")));
+        update.push_str(&format!("UPDATE {t} SET {};\n", sets.rewrite.join(", ")));
+        // The values set aside, taken back: only where a unique index covers one of the columns
+        // (a second pass over the table, so not where none does).
+        if !sets.parked.is_empty() {
+            let back: Vec<String> = sets.parked.iter().map(|(unique, c)| format!("{c} = CASE WHEN {unique} THEN pg_temp.roll_unpark({c}::text) ELSE {c} END")).collect();
+            let any: Vec<&str> = sets.parked.iter().map(|(unique, _)| unique.as_str()).collect();
+            update.push_str(&format!("UPDATE {t} SET {} WHERE {};\n", back.join(", "), any.join(" OR ")));
+        }
         // Maintenance runs as the table's owner, with a safe search_path (PostgreSQL 17+).
         after.push(format!("VACUUM (FULL, ANALYZE) {t}"));
     }
@@ -197,7 +219,7 @@ pub fn postgres(columns: &BTreeMap<String, String>, salt: &Salt) -> Result<Plan,
 }
 
 /// The functions the realistic rules and the JSON paths call (`mask.sql`), with the word lists
-/// in place: made in the masking session's own `pg_temp`.
+/// in place: made in the masking session's own `pg_temp`, whatever the rules (see [`postgres`]).
 fn functions_sql() -> String {
     let mut sql = String::from(include_str!("mask.sql"));
     for (name, list) in [(":first:", FIRST), (":last:", LAST), (":city:", CITY), (":street:", STREET), (":way:", WAY)] {
@@ -582,8 +604,8 @@ const PG_RANGES: [&str; 12] = [
 ];
 
 /// The most characters a text rule writes (`email`: `user-` + 12 + `@example.invalid`; `hash`:
-/// an md5; a word-list rule: its longest picks, a street's number up to 998). `phone` and
-/// `format` write the value's own length, so they fit wherever the value did.
+/// an md5; a word-list rule: its longest picks, a street's number up to 998). `phone`, `postcode`
+/// and `format` write the value's own length, so they fit wherever the value did.
 fn width(rule: &str) -> usize {
     let longest = |list: &str| list.split(' ').map(str::len).max().unwrap_or(0);
     let street = 3 + 1 + longest(STREET) + 1 + longest(WAY);
@@ -614,8 +636,9 @@ fn realistic(what: Personal, name: &str) -> Option<&'static str> {
         Personal::Phone => "phone",
         Personal::Address if any(&["city"]) => "city",
         Personal::Address if any(&["street"]) => "street",
-        // A postcode or a house number: its own shape.
-        Personal::Address if any(&["zip", "postcode", "postal", "house"]) => "format",
+        Personal::Address if any(&["zip", "postcode", "postal"]) => "postcode",
+        // A house number: its own shape.
+        Personal::Address if any(&["house"]) => "format",
         Personal::Address => "address",
         Personal::NationalId | Personal::Financial => "format",
         _ => return None,
@@ -802,13 +825,14 @@ mod tests {
         assert!(p.update.contains("SET LOCAL search_path = pg_catalog, pg_temp"), "only the catalog's names: {}", p.update);
         assert!(p.update.contains("DISABLE TRIGGER USER") && p.update.contains("ENABLE ALWAYS"), "triggers off, then back as they were: {}", p.update);
         assert!(!p.update.contains("session_replication_role"), "REPLICA triggers would fire: {}", p.update);
-        assert!(p.update.contains("md5('s4lt' || \"email\"::text)"), "salted: {}", p.update);
+        assert!(p.update.contains("md5((SELECT current_setting('roll.mask_salt')) || \"email\"::text)"), "salted: {}", p.update);
+        assert!(p.update.matches("s4lt").count() == 1 && p.update.find("s4lt") > Some(1024), "the salt once, past what pg_stat_activity shows of a running statement: {}", p.update);
         assert!(p.update.contains(r#"UPDATE "public"."users" SET "email" = CASE WHEN "email" IS NULL"#), "{}", p.update);
         assert!(p.update.contains(r#""name" = 'it''s; DROP TABLE users; --'"#), "a value stays one literal: {}", p.update);
         assert!(p.update.contains(r#"UPDATE "app"."we""ird" SET "ip" = NULL"#), "a quote in a name stays a name: {}", p.update);
         assert_eq!(p.after.len(), 4, "two tables' vacuums, the views, a checkpoint");
         assert!(!format!("{p:?}").contains("s4lt"), "the salt is in no Debug: {p:?}");
-        assert!(p.update.contains("log_min_error_statement = 'panic'"), "nor in the server's log if the rewrite fails: {}", p.update);
+        assert!(p.update.contains("SET LOCAL log_min_error_statement = 'panic'") && p.update.contains("\nSET log_min_duration_statement = -1"), "nor in the server's log if the rewrite fails or runs long: {}", p.update);
         assert!(super::postgres(&[("a.b.c".to_string(), "mask_default()".to_string())].into_iter().collect(), &super::Salt::new("s")).is_err());
     }
 
