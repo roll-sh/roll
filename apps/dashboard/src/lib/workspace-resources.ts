@@ -5,6 +5,7 @@
  * the same rate carried to its end.
  */
 
+import { gatewayApi, type Upstream } from "./mcp-gateway-api";
 import { appsApi, deployStatus, hostOf, instanceStateLabel, instanceTone, mainEnvironment, PRODUCTION, sourceLabel, type Service } from "./apps-api";
 import { codeApi, type Repo } from "./code-api";
 import { DIALECT_LABEL, nosqlApi, type NosqlDb } from "./nosql-api";
@@ -54,9 +55,11 @@ export const KIND_LABEL: Record<ResourceKind, string> = {
   tasks: "Tasks",
   repo: "Repository",
   service: "Service",
+  mcp_upstream: "MCP server",
 };
 
-const KIND_PRODUCT: Record<ResourceKind, Product> = {
+/** The product whose routes a kind's resources are: `mcp` (the MCP gateway) is on wherever roll's access is. */
+const KIND_PRODUCT: Record<ResourceKind, Product | "mcp"> = {
   postgres: "postgres",
   redis: "redis",
   stream: "streams",
@@ -67,6 +70,7 @@ const KIND_PRODUCT: Record<ResourceKind, Product> = {
   tasks: "tasks",
   repo: "code",
   service: "apps",
+  mcp_upstream: "mcp",
 };
 
 const key = (kind: ResourceKind, ref: string) => `${kind}:${ref}`;
@@ -288,6 +292,27 @@ export function service(s: Service): ResourceView {
   };
 }
 
+/** An upstream MCP server roll's gateway fronts, at home in a project: whose credential its calls carry and what's pinned. */
+export function mcpUpstream(u: Upstream): ResourceView {
+  const reviewed = u.reviewed_at !== null;
+  const auth = u.auth === "oauth" ? "each person's sign-in" : "the project's credential";
+  return {
+    kind: "mcp_upstream",
+    ref: u.id,
+    name: u.name,
+    sub: u.origin.replace(/^https?:\/\//, ""),
+    state: reviewed ? "online" : "idle",
+    stateLabel: reviewed ? "Reviewed" : "Not reviewed",
+    meta: `${u.tools.length} ${u.tools.length === 1 ? "tool" : "tools"}`,
+    href: "/dashboard/access",
+    facts: [
+      ["origin", u.origin],
+      ["calls carry", auth],
+      ["tools", String(u.tools.length)],
+    ],
+  };
+}
+
 function tenant(id: string): ResourceView {
   return {
     kind: "tasks",
@@ -330,8 +355,10 @@ export async function loadInventory(): Promise<Inventory> {
     (i) => new Set(i.products),
     () => null,
   );
-  const on = (k: ResourceKind) => !products || products.has(KIND_PRODUCT[k]);
-  const kinds = new Set(RESOURCE_KINDS.filter(on));
+  const on = (k: ResourceKind) => !products || KIND_PRODUCT[k] === "mcp" || products.has(KIND_PRODUCT[k] as Product);
+  // An MCP server is registered from MCP & access, never made on a canvas: it counts as a kind
+  // only where a project has one.
+  const kinds = new Set(RESOURCE_KINDS.filter((k) => on(k) && k !== "mcp_upstream"));
   const lists = await Promise.all([
     on("postgres") ? api.projects().then((l) => l.map(pg), () => []) : [],
     on("redis") ? redisApi.list().then((l) => l.map(redis), () => []) : [],
@@ -343,6 +370,8 @@ export async function loadInventory(): Promise<Inventory> {
     on("tasks") ? call<{ tenants: string[] }>("GET", "/_roll/tenants").then((t) => t.tenants.map(tenant), () => []) : [],
     on("repo") ? codeApi.repos().then((l) => l.map(repo), () => []) : [],
     on("service") ? appsApi.services().then((l) => l.map(service), () => []) : [],
+    // Only a project's upstreams are its resources: the deployment's stay the operator's registry.
+    gatewayApi.upstreams().then((l) => l.filter((u) => u.project).map(mcpUpstream), () => []),
   ]);
   return { views: new Map(lists.flat().map((v) => [resourceKey(v), v])), kinds };
 }
@@ -372,11 +401,12 @@ export const KIND_BLURB: Record<ResourceKind, string> = {
   tasks: "Messages, schedules, workflows",
   repo: "Source for this project",
   service: "Your code, scales to zero",
+  mcp_upstream: "An MCP server roll fronts",
 };
 
 /** What a new resource of `kind` would be called in `project` (unique among `taken`). */
 export function suggestName(kind: ResourceKind, project: string, taken: Set<string>) {
-  const base = `${project}-${{ postgres: "db", redis: "cache", nosql: "nosql", search: "search", stream: "events", bucket: "files", queue: "jobs", tasks: "tasks", repo: "repo", service: "web" }[kind]}`;
+  const base = `${project}-${{ postgres: "db", redis: "cache", nosql: "nosql", search: "search", stream: "events", bucket: "files", queue: "jobs", tasks: "tasks", repo: "repo", service: "web", mcp_upstream: "mcp" }[kind]}`;
   let name = base;
   for (let i = 2; taken.has(name); i++) name = `${base}-${i}`;
   return name;
@@ -408,6 +438,8 @@ export async function createResource(kind: ResourceKind, name: string, projectId
       throw new Error("Repositories are connected, not created, from a project.");
     case "service":
       throw new Error("A service needs a source: make it with New service.");
+    case "mcp_upstream":
+      throw new Error("An MCP server is registered from MCP & access, in this project.");
   }
 }
 
@@ -455,6 +487,7 @@ export async function spentThisMonth(kind: ResourceKind, ref: string, m: Month):
     case "queue":
     case "tasks":
     case "repo":
+    case "mcp_upstream":
       return 0;
     case "service":
       return (await appsApi.usage(ref, PRODUCTION, days)).total_usd;

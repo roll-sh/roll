@@ -712,7 +712,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // their projects: their session reaches it, and their token within it.
     if as_user
         && let Some(p) = &person
-        && access.resolvers.owned.contains_key(row.product)
+        && access.has_own(row.product)
     {
         let (a, product, user) = (access.clone(), row.product, p.user.clone());
         if let Ok(Some(own)) = tokio::task::spawn_blocking(move || a.own_rule(product, &user)).await {

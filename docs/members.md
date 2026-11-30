@@ -87,6 +87,16 @@ Concretely, for roll secrets:
 | protection, approvals, syncs, links, tokens, identities, sinks, purge | no | no | yes |
 | review a change request | no | no | yes, or when named as an approver |
 
+For the MCP gateway's upstreams at home in the project (product `mcp`, docs/mcp.md "In a
+project"), a call of a tool is the action it was pinned with, and an upstream has no environments
+and no values a role reveals:
+
+| | viewer | developer | admin and owner |
+| --- | --- | --- | --- |
+| list them, read one, call its read-only tools | yes | yes | yes |
+| call its tools that write | no | yes | yes |
+| call its tools that delete; register, review, curate, limit, remove; who is connected | no | no | yes |
+
 A membership has one role, so nothing adds up inside a project. The operator and roll's admin
 accounts (docs/accounts.md, `admin`) stay the operator everywhere, whatever their membership says
 ([D9](#open-decisions)).
@@ -200,6 +210,7 @@ Each product does only what's listed. None of them reads a role.
 | **previews** | Member routes (v1.1, built): `/v1/previews` is a person's route, roll-access knows a preview's project (`Resolvers::project_fn`) and that its environment, `preview`, is never protected (`protected_fn`, asked for a row's fixed environment too), so the catalogue's actions decide by role (viewer reads, developer reveals and writes, admin opens shells and manages rules). Previews drops a session's grant before its handlers, which see the person. Previews get project secrets through `counts_for_repo` → `trusts`, which changes only as code's does. |
 | **apps** | Apps' routes become member routes (v1.1). Apps already puts a new service on its project's canvas (`Tgt::Create` with `place: service`); that placement now also sets the service's home. Its resolver says `production` is protected. Production deploys are `deploy` (admin and owner only). Apps still adds no token or scope checks of its own. |
 | **search** | Member routes (v1.1, built): `/v1/search` goes through the evaluator for a person's session and their tokens, so the catalogue's actions decide by role in the cluster's project (viewer reads; developer also writes and makes `read` and `append` keys on a cluster that isn't protected, and only reads one that is (`Resolvers::protected_whole`); admin and owner manage: settings, the console, `data` and `admin` keys, the admin password, remotes, deletes, creates in the project). A cluster counts for a project only through `Workspace::trusts` (`Access::resource_as` drops canvas projects that don't trust it, for every person's grant on a member product), so a stranger's cluster dropped on the canvas is a 404 to every member. A cluster's `owner` stays a source of trust: a person's grant reaches their own clusters with every action (`Resolvers::owned_fn`), and a create naming no project is still their own (`catalog::PERSON_OWN_UNPLACED`). A create with `X-Roll-Project` gets that project as its home and no owner (it's the project's; `made_by` only counts it toward its maker's caps), and a branch takes its parent's home (only that: a create naming another project is a 400, and a branch that can't be homed there isn't made, 503). A developer's keys are `read` and `append` (a `data` key deletes indices: `delete`). search narrows lists with the gate's decision (`roll_auth::Reach`). Linking two clusters takes administering both, and a link works only while its maker still may administer the target (`Access::person_reaches`). A person's token is held within their session on every create but their own (previews' creates as well), and on what a request lends (a branch's parent). A home hands a person's cluster to the project (`Workspace::on_homed`, a restored home too), canvases and homes keep a cluster by its id (`Owners::canonical`), and a project home to live clusters can't be deleted. A search link names a cluster by its id. |
+| **mcp** | Member routes: `/v1/mcp/upstreams` goes through the evaluator for a person's session and their tokens. An upstream registered with `project` is at home in it (kind `mcp_upstream`, set by the gateway, never by a canvas: `Access::resource_as` puts an upstream only in its home), so the catalogue's actions decide by role there (the table above). A registration naming `project` needs `admin` there; one naming none is the operator's. The deployment's upstreams are as they were: a person's session gets its own rule for every deployment-wide `oauth` upstream (`read`, `write`, `delete`; `Access::own_rule`), and a deployment-wide `shared` one is a 404 to a person. One registered in a project never becomes the deployment's while its project is deleted. |
 | **storage** | None in v1. Storage's people are IAM users with console sessions (its own evaluator). A bucket on a project's canvas counts for the project's secrets only through its home. Mapping project roles onto IAM is later. |
 | **Postgres, Redis, streams, NoSQL, queues, tasks** | Later, one product at a time. Each needs its creates placed in a project (a `Create` row with `place`) and its resolver to find the project, and then it joins the member products. This replaces accounts' "Phase 2: per-user separation": a resource belongs to the project it was made in, not to a person. |
 
@@ -442,7 +453,8 @@ Accepting an invite isn't a tool, because it's a person's.
 - the dashboard's Members tab and Invites page, the CLI, the MCP tools.
 
 **v1.1: the products that already know their project.** Apps, previews and search become member
-products. Previews is built (#524), and so is search (#808).
+products. Previews is built (#524), and so is search (#808). The MCP gateway's upstreams joined
+too: one registered in a project is its members' (docs/mcp.md, "In a project").
 
 **v1.1: groups, SCIM groups and time-boxed elevation** (design: [members-v1-1.md](members-v1-1.md)).
 Groups hold roles on projects, and roles add up. A company's provider keeps a group's members over
