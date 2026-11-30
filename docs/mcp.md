@@ -2190,7 +2190,13 @@ code's tools through `/v1/mcp?toolsets=code`, where their session decides throug
    rows stays a write, since `DELETE FROM t` empties a table as `TRUNCATE` does); a write-only
    grant's SQL never runs as the superuser (#606, decision 6's option (b): a member of the
    database's `roll_owner`, `WITH INHERIT TRUE, SET FALSE`, never `roll`; option (a), a role with
-   no ownership, would have broken every write token's migrations); `what_needs_me` (#597); query
+   no ownership, would have broken every write token's migrations; what stays the superuser's,
+   the operator's SQL and an `admin` grant's, runs under the database's own `search_path`, which
+   the database's owner (a branch's app role, any write-only grant through `roll_owner`) can
+   set, so an unqualified name there can run the owner's code as the superuser: qualify names,
+   or send it with a write-only grant; roll's own superuser SQL resolves only the catalog's
+   names, and the drop guard lets the superuser itself drop: docs/permissions.md, "SQL as the
+   superuser runs in a database it doesn't own"); `what_needs_me` (#597); query
    parameters and body fields held to their routes by tests (#589, #594), apps' S3 and bucket
    drains and `apps_import` (#584, #592), a PagerDuty key redacted outside queues (#586);
    `previews_wait` (#555), 2026-07-28's resource-not-found code (#556), workflows for previews,
