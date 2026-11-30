@@ -1511,7 +1511,7 @@ thirty-fourth review found them in the clear.
   API keys (`SENDGRID_API_KEY`, `POSTMARK_SERVER_TOKEN`, `RESEND_API_KEY`, …) are removed. With
   no catcher listening (its port taken) they point nowhere: mail fails rather than reaching
   anyone. The sheet and `roll preview mail` list what was caught (`GET …/mail`; each opened as
-  text, `…/mail/{id}` or `--read <id>`, never rendered). `mail: "deliver"` hands the project's own settings through. A deploy on roll
+  text, `…/mail/{id}` or `--read <id>`, never rendered). Anything `roll preview` prints of a preview's own words (mail, notes and their replies, a fork's page's drafts, paths, requests) reaches the terminal printable only: a control character or a bidirectional override is shown as U+FFFD, so none of it can set the terminal's title, write its clipboard (OSC 52), move its cursor or reorder a line; `roll preview logs` keeps a line's colours (`ESC [ … m`) and drops every other escape (`roll-cli/src/preview.rs::a_previews_words_reach_the_terminal_without_their_escapes`). `mail: "deliver"` hands the project's own settings through. A deploy on roll
   apps gets the same overrides in its variables (and the `pv-` secrets environment's), with each
   provider key set to `roll-previews-mail-caught` over what roll secrets gives, since previews
   can't remove those there (`engine.rs::a_preview_s_mail_is_caught_never_sent`;
