@@ -1,5 +1,5 @@
 import { ChevronRight, Plug, ShieldCheck } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useState, type KeyboardEvent } from "react";
 import {
   accessApi,
   CLIENT_NAMES,
@@ -45,7 +45,7 @@ import {
 } from "@/lib/access-api";
 import { useWorkspace } from "@/lib/workspace-store";
 import { Link } from "../link";
-import { btn, Connecting, CopyButton, danger, EmptyPanel, ErrorNote, input, Panel, primary, useCopy } from "../ui";
+import { btn, Connecting, CopyButton, danger, EmptyPanel, enterSubmits, ErrorNote, input, Panel, primary, useCopy } from "../ui";
 import { Builder } from "./builder";
 import { EnterprisePanel } from "./enterprise";
 import { MachineClients } from "./machine-clients";
@@ -753,7 +753,8 @@ function EditGrant({ g, onDone }: { g: Grant; onDone: () => Promise<void> }) {
   };
   return (
     <div className="rise mt-3 ml-6 space-y-4 rounded-lg border border-line bg-bg p-4">
-      <label className="block max-w-sm space-y-1.5">
+      {/* Enter in the name saves, as the button does; the rules builder's own fields don't. */}
+      <label className="block max-w-sm space-y-1.5" onKeyDown={enterSubmits(!busy && !!name.trim() && rules.length > 0, () => void save())}>
         <span className="block text-[12px] text-subtle">Name</span>
         <input value={name} onChange={(e) => setName(e.target.value)} maxLength={64} className={`${input} w-full`} />
       </label>
@@ -808,6 +809,11 @@ function TryIt({ grant }: { grant: string }) {
 }
 
 /** The rules every token follows: how long it may live, and whether it must expire. */
+/** Enter in a field that saves when it's left: leave it, so it saves. */
+const commitOnEnter = (e: KeyboardEvent<HTMLInputElement>) => {
+  if (e.key === "Enter") e.currentTarget.blur();
+};
+
 function PolicyPanel() {
   const [p, setP] = useState<Policy | null>(null);
   const [days, setDays] = useState("");
@@ -848,6 +854,7 @@ function PolicyPanel() {
             inputMode="numeric"
             className={`${input} w-16 text-center font-mono text-[12px]`}
             aria-label="Longest lifetime in days"
+            onKeyDown={commitOnEnter}
           />
           days
         </label>
@@ -882,6 +889,7 @@ function PolicyPanel() {
             inputMode="numeric"
             className={`${input} w-16 text-center font-mono text-[12px]`}
             aria-label="Days unused before a token stops"
+            onKeyDown={commitOnEnter}
           />
           days unused
         </label>
@@ -895,6 +903,7 @@ function PolicyPanel() {
             inputMode="numeric"
             className={`${input} w-16 text-center font-mono text-[12px]`}
             aria-label="Minutes a request waits for a person"
+            onKeyDown={commitOnEnter}
           />
           minutes to decide
         </label>
@@ -957,7 +966,7 @@ function AgentAsks({ rules, save }: { rules: AskRule[]; save: (next: AskRule[]) 
         </span>
       ))}
       {adding ? (
-        <span className="flex flex-wrap items-center gap-1.5">
+        <span className="flex flex-wrap items-center gap-1.5" onKeyDown={enterSubmits(true, () => void add())}>
           <select value={product} onChange={(e) => setProduct(e.target.value)} className={input} aria-label="Product">
             {PRODUCTS.map((p) => (
               <option key={p} value={p}>
@@ -1064,7 +1073,7 @@ function ApprovalRules({ rules, save }: { rules: ApprovalRule[]; save: (next: Ap
         </span>
       ))}
       {adding ? (
-        <span className="flex flex-wrap items-center gap-1.5">
+        <span className="flex flex-wrap items-center gap-1.5" onKeyDown={enterSubmits(true, () => void add())}>
           <select value={product} onChange={(e) => setProduct(e.target.value)} className={input} aria-label="Product">
             {PRODUCTS.map((p) => (
               <option key={p} value={p}>

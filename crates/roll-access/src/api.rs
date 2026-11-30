@@ -140,6 +140,7 @@ async fn audit_changes(State(a): S, req: axum::extract::Request, next: axum::mid
             resource,
             approval: None,
             status,
+            user: Some(by.clone()).filter(|b| b.starts_with("usr_")),
             args: Some(json!({ "by": by })),
             ip,
             duration_ms: 0,
@@ -405,6 +406,22 @@ async fn check(State(a): S, ext: Extensions, Json(c): Json<Check>) -> crate::Res
         return Ok(Json(json!({ "decision": "deny", "why": why })));
     }
     let mut action = row.action_with(&method, &params, c.body.as_ref(), &headers);
+    // A call of an upstream's pinned tool, as the gate decides it: at the pin's action, about the
+    // value of its resource argument when it has one. One that isn't pinned stays the strongest.
+    if let catalog::Act::Pinned(tool_param) = row.act
+        && let Target::One(r) = &mut target
+    {
+        let tool = params.iter().find(|(k, _)| k == tool_param).map(|(_, v)| v.clone()).unwrap_or_default();
+        let (upstream, t) = (r.id.clone().unwrap_or_default(), tool.clone());
+        if let Some(pin) = blocking(a.clone(), move |a| a.pinned_tool(&upstream, &t)).await? {
+            action = pin.action();
+            match pin.resource_value(c.body.as_ref().map_or(&Value::Null, |b| &b["arguments"])) {
+                Ok(Some(value)) => r.index = Some(roll_auth::scope::valued_part(&tool, &value)),
+                Ok(None) => {}
+                Err(why) => return Ok(Json(json!({ "decision": "deny", "why": why }))),
+            }
+        }
+    }
     let asked = action;
     let mut outcome = if matches!(row.target, catalog::Tgt::AnyGrant) { Outcome::Allow } else { scope.outcome(&target, action) };
     // What else its body needs, as the gate asks it: the weakest decides.
@@ -957,6 +974,7 @@ impl Access {
                 ip: None,
                 duration_ms: 0,
                 client: None,
+                user: None,
             });
         }
         Ok(revoked)
@@ -1215,7 +1233,7 @@ async fn remembered(a: &Arc<Access>, id: &str, remember: Option<&str>) -> crate:
     if found.scope_index.as_deref().is_some_and(|ix| !roll_auth::scope::rememberable_part(&found.product, ix)) {
         let why = match found.product.as_str() {
             "secrets" => "this request names no single encryption key",
-            "mcp" => "this request names no single tool",
+            "mcp" => "this request names no single tool, or a value of its resource argument a rule can't name exactly (it holds a comma, ends in *, or is long)",
             _ => "this request excludes indices, which a rule can't",
         };
         return Err(Error::BadRequest(format!("{why}: approve it once")));
@@ -1647,6 +1665,8 @@ async fn audit(State(a): S, ext: Extensions, Query(mut q): Query<AuditQuery>) ->
     let me = who(&a, &ext)?.mine().map(str::to_string);
     if let Some(user) = &me {
         q.grants = Some(grants_of(&a, user).await?.into_iter().collect());
+        // And what they did themselves, signed in.
+        q.mine = Some(user.clone());
     }
     let mut events = blocking(a.clone(), move |a| a.store.audit_log(&q)).await?;
     if let Some(user) = &me {
@@ -1680,12 +1700,15 @@ async fn audit(State(a): S, ext: Extensions, Query(mut q): Query<AuditQuery>) ->
     Ok(Json(Value::Array(rows.collect())).into_response())
 }
 
-/// Who acted in a row, when it's a person: an account event's actor, or the person behind a change
-/// to tokens and access.
+/// Who acted in a row, when it's a person: an account event's actor, the person behind a change
+/// to tokens and access, or the person whose session a request or a product's event was (a
+/// token's row, a person's own too, is shown by the token's name).
 fn actor_of(e: &crate::store::AuditEvent) -> Option<&str> {
     let key = match e.source.as_str() {
         "accounts" => "actor",
         "access" => "by",
+        "session" => return e.user.as_deref(),
+        "product" if e.grant_id.is_none() => return e.user.as_deref(),
         _ => return None,
     };
     e.args.as_ref().and_then(|v| v[key].as_str())
@@ -1715,8 +1738,9 @@ async fn people_named(a: &Arc<Access>, events: &[crate::store::AuditEvent]) -> s
 /// names and resources are anyone's text, so a cell that would start a formula (`=`, `+`, `-`, `@`,
 /// a tab or a carriage return) is prefixed with `'`, as OWASP's CSV injection advice says.
 ///
-/// The last two columns name the people a row is about by handle (`names`: who acted, and the
-/// resource when it's a person), after every older column so a spreadsheet's positions hold.
+/// The last columns name the people a row is about by handle (`names`: who acted, and the
+/// resource when it's a person), then the person who did it by id (`user`), each after every older
+/// column so a spreadsheet's positions hold.
 pub fn audit_csv(events: &[crate::store::AuditEvent], names: &std::collections::HashMap<String, String>) -> String {
     // Every cell quoted; a formula character is defused at the start and after anything a
     // spreadsheet may split a cell on (`;` in many locales, a tab, `|`), past any spaces.
@@ -1736,7 +1760,7 @@ pub fn audit_csv(events: &[crate::store::AuditEvent], names: &std::collections::
         }
         format!("\"{}\"", out.replace('"', "\"\""))
     }
-    let mut out = String::from("at,token,token_name,source,tool,method,route,product,action,resource,decision,approval,status,ip,duration_ms,client,actor_handle,resource_handle\n");
+    let mut out = String::from("at,token,token_name,source,tool,method,route,product,action,resource,decision,approval,status,ip,duration_ms,client,actor_handle,resource_handle,user\n");
     let name = |id: Option<&str>| id.and_then(|id| names.get(id)).cloned().unwrap_or_default();
     for e in events {
         let at = chrono::DateTime::from_timestamp_millis(e.at).map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)).unwrap_or_default();
@@ -1759,6 +1783,7 @@ pub fn audit_csv(events: &[crate::store::AuditEvent], names: &std::collections::
             e.client.clone().unwrap_or_default(),
             name(actor_of(e)),
             name(e.resource.as_deref()),
+            e.user.clone().unwrap_or_default(),
         ];
         out.push_str(&row.iter().map(|c| cell(c)).collect::<Vec<_>>().join(","));
         out.push('\n');
@@ -1824,11 +1849,12 @@ mod csv_tests {
             ip: None,
             duration_ms: 3,
             client: Some("@evil".into()),
+            user: None,
         };
         let csv = super::audit_csv(std::slice::from_ref(&e), &Default::default());
         let row = csv.lines().nth(1).unwrap();
         assert!(row.starts_with("\"1970-01-01T00:00:00Z\",\"tok_1\",\"'=HYPERLINK(\"\"https://x.example\"\",\"\"click\"\")\""), "{row}");
-        assert!(row.contains(",\"a,b\",") && row.ends_with(",\"'@evil\",\"\",\"\""), "{row}");
+        assert!(row.contains(",\"a,b\",") && row.ends_with(",\"'@evil\",\"\",\"\",\"\""), "{row}");
         // A separator inside a cell starts another cell in some spreadsheets: defused there too.
         let e2 = crate::store::AuditEvent { grant_name: Some("x; =HYPERLINK(1)|@a".into()), ..e };
         let row2 = super::audit_csv(&[e2], &Default::default());
