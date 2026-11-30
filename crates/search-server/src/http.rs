@@ -40,6 +40,10 @@
 //! the `h2` ALPN, which only a client that offers nothing else gets) carries OTLP over gRPC
 //! ([`crate::grpc`]) and nothing else: each call is turned into the OTLP/HTTP request it stands
 //! for and answered through the same path as that request. The REST API stays HTTP/1.1.
+//!
+//! Every connection sends its first request head within [`IDLE_TIMEOUT`] of being accepted
+//! (a graceful stop closes one that hasn't yet), an HTTP/1.1 one each next head within as long
+//! of the last answer, and an HTTP/2 one is closed once no call has been open for as long.
 
 use crate::allow::{ClientAddresses, Origin};
 use crate::net::read_proxy_header;
@@ -83,7 +87,15 @@ pub struct ListenOptions {
     pub body_timeouts: Option<(Duration, Duration)>,
     /// Overrides [`DRAIN_TIMEOUT`] (tests).
     pub drain_timeout: Option<Duration>,
+    /// Overrides [`IDLE_TIMEOUT`] (tests).
+    pub idle_timeout: Option<Duration>,
 }
+
+/// How long a connection may go without a request: to send its first request head (counted
+/// from when it's accepted, whatever it is), between HTTP/1.1 requests, and with no gRPC call
+/// open on HTTP/2. Past it the connection closes, so holding one costs a request that
+/// [`Node::enter`] sees.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long a graceful stop lets requests in flight finish before cancelling the node's tasks
 /// (searches, by-query runs); they then get as long again to answer.
@@ -172,7 +184,7 @@ pub async fn serve_until(listener: TcpListener, node: Arc<Node>, opts: ListenOpt
         tokio::spawn(async move {
             let _guard = guard;
             let Some(peer) = connection_peer(&mut sock, peer.ip(), opts.proxy_protocol).await else { return };
-            let conn = Conn { peer, client: opts.client.clone(), body_timeouts: opts.body_timeouts };
+            let conn = Conn { peer, client: opts.client.clone(), body_timeouts: opts.body_timeouts, idle: opts.idle_timeout.unwrap_or(IDLE_TIMEOUT) };
             match opts.tls {
                 Some(acceptor) => {
                     let Ok(Ok(tls)) = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(sock)).await else { return };
@@ -216,6 +228,8 @@ struct Conn {
     peer: IpAddr,
     client: ClientAddresses,
     body_timeouts: Option<(Duration, Duration)>,
+    /// [`IDLE_TIMEOUT`], or the listener's override.
+    idle: Duration,
 }
 
 /// Waits until every connection has closed, at most `timeout`; whether they all did.
@@ -314,18 +328,60 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Rewound<S> {
 /// The most calls one HTTP/2 connection runs at once (a Collector sends a few batches at a time).
 const H2_MAX_STREAMS: u32 = 64;
 
+/// One open call on an HTTP/2 connection, counted for as long as hyper holds its future (until
+/// it answers, or the client resets the stream).
+struct Busy(Arc<tokio::sync::watch::Sender<usize>>);
+
+impl Busy {
+    fn new(calls: &Arc<tokio::sync::watch::Sender<usize>>) -> Busy {
+        calls.send_modify(|n| *n += 1);
+        Busy(calls.clone())
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n -= 1);
+    }
+}
+
+/// Resolves once the connection has had no call open for `idle`. Answering pings doesn't
+/// count: every HTTP/2 stack does that by itself.
+async fn idle_for(mut calls: tokio::sync::watch::Receiver<usize>, idle: Duration) {
+    loop {
+        let open = *calls.borrow_and_update();
+        let changed = if open == 0 {
+            match tokio::time::timeout(idle, calls.changed()).await {
+                Err(_) => return,
+                Ok(r) => r,
+            }
+        } else {
+            calls.changed().await
+        };
+        if changed.is_err() {
+            // The service is gone, and with it the connection.
+            return std::future::pending().await;
+        }
+    }
+}
+
 /// Serves an HTTP/2 connection: OTLP over gRPC ([`crate::grpc`]), each call through the same
 /// path as an HTTP/1.1 request, and nothing else.
 async fn serve_h2<S>(io: S, node: Arc<Node>, sni: Option<Arc<str>>, conn: Conn, mut stop: tokio::sync::watch::Receiver<bool>)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let idle = conn.idle;
+    let calls = Arc::new(tokio::sync::watch::Sender::new(0usize));
+    let open = calls.subscribe();
     let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
+        let busy = Busy::new(&calls);
         let node = node.clone();
         let sni = sni.clone();
         let timeouts = conn.body_timeouts.unwrap_or((BODY_IDLE_TIMEOUT, BODY_TIMEOUT));
         let origin = Origin::Client(conn.client.client(conn.peer, req.headers()));
         async move {
+            let _busy = busy;
             if !crate::grpc::is_call(&req) {
                 return Ok::<_, DropConnection>(crate::grpc::not_a_call());
             }
@@ -355,6 +411,12 @@ where
                 conn.as_mut().graceful_shutdown();
                 conn.await
             }
+            _ = idle_for(open, idle) => {
+                // No call for as long as an HTTP/1.1 connection may sit idle: GOAWAY, and gone
+                // within as long again even if the client never acknowledges it.
+                conn.as_mut().graceful_shutdown();
+                tokio::time::timeout(idle, conn.as_mut()).await.unwrap_or(Ok(()))
+            }
         }
     };
     if let Err(e) = r {
@@ -367,12 +429,24 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let sni = sni.map(Arc::<str>::from);
-    // As long as a client gets for a request's headers.
-    let Ok(Ok((head, h2))) = tokio::time::timeout(Duration::from_secs(30), sniff_h2(&mut io)).await else { return };
+    // The first request head, whichever protocol, comes within the idle bound of the accept;
+    // a stop closes a connection that hasn't sent it yet.
+    let first_head = tokio::time::Instant::now() + conn.idle;
+    if *stop.borrow() {
+        return;
+    }
+    let (head, h2) = tokio::select! {
+        r = tokio::time::timeout_at(first_head, sniff_h2(&mut io)) => match r {
+            Ok(Ok(sniffed)) => sniffed,
+            _ => return,
+        },
+        _ = stop.changed() => return,
+    };
     let io = Rewound { head, at: 0, io };
     if h2 {
         return serve_h2(io, node, sni, conn, stop).await;
     }
+    let idle = conn.idle;
     let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
         let node = node.clone();
         let sni = sni.clone();
@@ -381,7 +455,8 @@ where
         async move { respond(node, req, sni.as_deref(), origin, timeouts).await }
     });
     let mut builder = hyper::server::conn::http1::Builder::new();
-    // A client gets 30 s to send each request's headers (slowloris protection).
+    // A client gets the idle bound to send each request's headers (slowloris protection), the
+    // first one counted from the accept (`FirstHead`).
     builder
         .keep_alive(true)
         .pipeline_flush(true)
@@ -390,8 +465,8 @@ where
         // to every response, so clients and differential checks would see an extra header.
         .auto_date_header(false)
         .timer(hyper_util::rt::TokioTimer::new())
-        .header_read_timeout(Duration::from_secs(30));
-    let conn = builder.serve_connection(TokioIo::new(crate::http_head::FirstHead::new(io)), svc);
+        .header_read_timeout(idle);
+    let conn = builder.serve_connection(TokioIo::new(crate::http_head::FirstHead::new(io, first_head)), svc);
     tokio::pin!(conn);
     let stopped = *stop.borrow();
     let r = if stopped {

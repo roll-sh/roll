@@ -97,8 +97,13 @@ rather than `prost`, one record at a time, off the reactor.
     order decides, so a client that offers both (curl, a browser) keeps HTTP/1.1 and only one
     that offers `h2` alone, as gRPC clients do, gets it. On a node alone HTTP/2 carries gRPC
     and nothing else (another request gets gRPC's 415): the REST API stays HTTP/1.1, with its
-    Netty-exact edges. One connection runs at most 64 calls at once, takes 16 KiB of headers a
-    call, and is pinged every 30 s so a peer that vanished doesn't hold it.
+    Netty-exact edges. On a node alone, one connection runs at most 64 calls at once, takes
+    16 KiB of headers a call, is pinged every 30 s so a peer that vanished doesn't hold it, and
+    is closed (GOAWAY) once it has had no call open for 30 s, the bound an idle HTTP/1.1
+    connection has, since answering pings costs a client nothing. Every connection sends its
+    first request head within 30 s of being accepted, whichever protocol it speaks, and a
+    graceful stop closes one that hasn't yet. On a fleet the REST port is the front's axum
+    server, with hyper's defaults; giving it the node listener's limits is a follow-up.
   - **Auth** is the HTTP intake's `Authorization` header (`ApiKey …`, `Bearer …`, Basic), which
     gRPC sends as metadata, checked by the same `Node::enter` before any of the message is
     read on a node alone. The key names its cluster (`<key id>@<cluster>`), so the call's
@@ -110,7 +115,8 @@ rather than `prost`, one record at a time, off the reactor.
     carries no trailers.
   - **Framing.** Before the request is handed on, only the call's headers and the message's
     five-byte prefix are read (within the body's idle timeout): the compressed flag and the
-    length. Nothing is allocated from the length. It becomes `Content-Length`, so a message
+    length, with whatever else of the message came in the same DATA frame (at most 16 KiB),
+    which isn't looked at. Nothing is allocated from the length. It becomes `Content-Length`, so a message
     over the cluster's `max_body_mb` is refused before any of it is read, and the body is the
     stream's own chunks, checked against it: the newest chunk is held back until the next
     arrives or the client half-closes, so a stream that ends early or holds more than its one
