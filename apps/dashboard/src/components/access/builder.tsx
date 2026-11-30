@@ -89,7 +89,7 @@ export function Builder({
               onClick={() => apply(p)}
               aria-pressed={preset === p.id}
               className={`rounded-lg border p-3 text-left transition-colors duration-150 ${
-                preset === p.id ? "border-fg bg-white/[0.03]" : "border-line hover:border-line-2"
+                preset === p.id ? "border-fg bg-fg/[0.03]" : "border-line hover:border-line-2"
               }`}
             >
               <span className="block text-[13px] font-medium">{p.name}</span>
@@ -204,7 +204,7 @@ function Matrix({
         <tbody>
           {products.map((p) => (
             <Fragment key={p}>
-            <tr className={`border-b border-line last:border-0 ${p === "*" ? "bg-white/[0.02]" : ""}`}>
+            <tr className={`border-b border-line last:border-0 ${p === "*" ? "bg-fg/[0.02]" : ""}`}>
               <td className="px-3 py-1.5 text-muted">{productName(p)}</td>
               <td className="px-2 py-1">
                 {p === "*" ? (
@@ -214,7 +214,7 @@ function Matrix({
                     type="button"
                     onClick={() => setOpen(open === p ? null : p)}
                     aria-expanded={open === p}
-                    className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-muted hover:bg-white/[0.04] hover:text-fg"
+                    className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-muted hover:bg-fg/[0.04] hover:text-fg"
                   >
                     <ChevronRight className={`size-3.5 transition-transform duration-150 ${open === p ? "rotate-90" : ""}`} />
                     {draft.ids[p]?.length ? `${draft.ids[p].length} chosen` : draft.project ? "the project" : "all"}
@@ -245,7 +245,7 @@ function Matrix({
               })}
             </tr>
             {open === p && (
-              <tr className="border-b border-line bg-white/[0.015]">
+              <tr className="border-b border-line bg-fg/[0.015]">
                 <td colSpan={ACTIONS.length + 2} className="px-3 py-2.5">
                   <Pick product={p} chosen={draft.ids[p] ?? []} known={inventory[p] ?? []} onChange={(ids) => setIds(p, ids)} />
                   {p === "secrets" && <Keys keys={draft.keys ?? []} onChange={(keys) => onChange({ ...draft, keys: keys.length ? keys : undefined })} />}

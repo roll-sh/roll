@@ -417,17 +417,17 @@ function Form({
                     title={`Keep it in roll secrets (${s.secrets.base}), and use roll://${s.secrets.base}/${k} here`}
                     disabled={keeping === i}
                     onClick={() => void keepInSecrets(i, k.trim(), v)}
-                    className="grid size-8 shrink-0 place-items-center rounded-md text-accent hover:bg-white/[0.05] disabled:opacity-50"
+                    className="grid size-8 shrink-0 place-items-center rounded-md text-accent hover:bg-fg/[0.05] disabled:opacity-50"
                   >
                     <KeyRound className="size-3.5" strokeWidth={1.5} />
                   </button>
                 )}
-                <button type="button" aria-label="Remove" onClick={() => setEnv(env.filter((_, j) => j !== i))} className="grid size-8 shrink-0 place-items-center rounded-md text-muted hover:bg-white/[0.05] hover:text-fg">
+                <button type="button" aria-label="Remove" onClick={() => setEnv(env.filter((_, j) => j !== i))} className="grid size-8 shrink-0 place-items-center rounded-md text-muted hover:bg-fg/[0.05] hover:text-fg">
                   <X className="size-3.5" />
                 </button>
               </div>
             ))}
-            <button type="button" onClick={() => setEnv([...env, ["", ""]])} className="flex h-7 items-center gap-1 rounded-md px-1.5 text-[12px] text-muted hover:bg-white/[0.05] hover:text-fg">
+            <button type="button" onClick={() => setEnv([...env, ["", ""]])} className="flex h-7 items-center gap-1 rounded-md px-1.5 text-[12px] text-muted hover:bg-fg/[0.05] hover:text-fg">
               <Plus className="size-3.5" /> Add a variable
             </button>
             {kept && <p className="text-[11.5px] text-muted">{kept}</p>}
@@ -461,12 +461,12 @@ function Form({
                   className={`${field} h-8 min-w-0 flex-1 font-mono text-[12px]`}
                   spellCheck={false}
                 />
-                <button type="button" aria-label="Remove" onClick={() => setPerBranch(perBranch.filter((_, j) => j !== i))} className="grid size-8 shrink-0 place-items-center rounded-md text-muted hover:bg-white/[0.05] hover:text-fg">
+                <button type="button" aria-label="Remove" onClick={() => setPerBranch(perBranch.filter((_, j) => j !== i))} className="grid size-8 shrink-0 place-items-center rounded-md text-muted hover:bg-fg/[0.05] hover:text-fg">
                   <X className="size-3.5" />
                 </button>
               </div>
             ))}
-            <button type="button" onClick={() => setPerBranch([...perBranch, ["", "", ""]])} className="flex h-7 items-center gap-1 rounded-md px-1.5 text-[12px] text-muted hover:bg-white/[0.05] hover:text-fg">
+            <button type="button" onClick={() => setPerBranch([...perBranch, ["", "", ""]])} className="flex h-7 items-center gap-1 rounded-md px-1.5 text-[12px] text-muted hover:bg-fg/[0.05] hover:text-fg">
               <Plus className="size-3.5" /> Add one for a branch
             </button>
           </div>
@@ -687,7 +687,7 @@ function Form({
 
       {error && <p className="rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[12px] text-danger">{error}</p>}
       <div className="flex justify-end gap-2">
-        <button type="button" onClick={onDone} className="h-8 rounded-lg px-3 text-[12.5px] text-muted hover:bg-white/[0.05] hover:text-fg">
+        <button type="button" onClick={onDone} className="h-8 rounded-lg px-3 text-[12.5px] text-muted hover:bg-fg/[0.05] hover:text-fg">
           Cancel
         </button>
         <button type="submit" disabled={!changed || busy} className="h-8 rounded-lg bg-fg px-3.5 text-[12.5px] font-medium text-bg transition-opacity hover:opacity-90 disabled:opacity-40">
@@ -702,7 +702,7 @@ function Form({
 function MaskHints({ items, onAdd }: { items: MaskSuggestion[]; onAdd: (add: MaskSuggestion[]) => void }) {
   const [all, setAll] = useState(false);
   const shown = all ? items : items.slice(0, 5);
-  const add = "flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 text-[11px] text-accent hover:bg-white/[0.05]";
+  const add = "flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 text-[11px] text-accent hover:bg-fg/[0.05]";
   return (
     <div className="mt-2 rounded-md border border-line px-2 py-1.5">
       <div className="flex items-center gap-2">

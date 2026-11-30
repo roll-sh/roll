@@ -127,7 +127,7 @@ function Row({ e, onResource }: { e: AuditEvent; onResource: (resource: string) 
   const what = auditWhat(e);
   return (
     <li>
-      <button onClick={() => setOpen((o) => !o)} aria-expanded={open} className="flex w-full items-center gap-3 px-4 py-2 text-left text-[12px] hover:bg-white/[0.02]">
+      <button onClick={() => setOpen((o) => !o)} aria-expanded={open} className="flex w-full items-center gap-3 px-4 py-2 text-left text-[12px] hover:bg-fg/[0.02]">
         <ChevronRight className={`size-3.5 shrink-0 text-subtle transition-transform duration-150 ${open ? "rotate-90" : ""}`} />
         <span className="w-16 shrink-0 text-subtle">{relative(e.at)}</span>
         <span className={`w-24 shrink-0 truncate ${DECISION[e.decision] ?? "text-subtle"}`} title={e.decision}>{e.decision}</span>

@@ -68,7 +68,7 @@ export function AgentRow({ thread, compact = false }: { thread: Thread; compact?
   return (
     <button
       onClick={() => showAgents({ kind: "thread", thread: thread.id })}
-      className="group flex w-full items-start gap-2 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-white/[0.04]"
+      className="group flex w-full items-start gap-2 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-fg/[0.04]"
       title={thread.title}
     >
       <span className="mt-[5px]">
@@ -97,7 +97,7 @@ export function SidebarAgents() {
           onClick={() => showAgents({ kind: "new" })}
           aria-label="New agent"
           title="New agent"
-          className="grid size-5 place-items-center rounded-md text-muted transition-colors hover:bg-white/[0.06] hover:text-fg"
+          className="grid size-5 place-items-center rounded-md text-muted transition-colors hover:bg-fg/[0.06] hover:text-fg"
         >
           <Plus className="size-3.5" />
         </button>
@@ -148,7 +148,7 @@ export function ProjectAgents({ open, repos, onClose }: { open: boolean; repos: 
         >
           <Plus className="size-3.5" /> New
         </button>
-        <button onClick={onClose} aria-label="Close agents" className="grid size-6 place-items-center rounded-md text-muted hover:bg-white/[0.06] hover:text-fg">
+        <button onClick={onClose} aria-label="Close agents" className="grid size-6 place-items-center rounded-md text-muted hover:bg-fg/[0.06] hover:text-fg">
           <X className="size-3.5" />
         </button>
       </div>

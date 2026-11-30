@@ -41,7 +41,7 @@ export function Sidebar({ onSearch }: { onSearch: () => void }) {
 
       <button
         onClick={onSearch}
-        className="mb-4 flex h-7 items-center gap-2 rounded-lg border border-line bg-white/[0.015] px-2 text-[12px] text-subtle transition-colors hover:border-line-2 hover:text-muted"
+        className="mb-4 flex h-7 items-center gap-2 rounded-lg border border-line bg-fg/[0.015] px-2 text-[12px] text-subtle transition-colors hover:border-line-2 hover:text-muted"
       >
         <Search className="size-3.5" />
         Search or ask…
@@ -106,7 +106,7 @@ function SideLink({ href, icon, active, children }: { href: string; icon: ReactN
       href={href}
       onClick={() => hideAgents()}
       className={`flex h-7 items-center gap-2 rounded-md px-2 text-[12.5px] transition-colors ${
-        active ? "bg-white/[0.05] text-fg" : "text-muted hover:bg-white/[0.03] hover:text-fg"
+        active ? "bg-fg/[0.05] text-fg" : "text-muted hover:bg-fg/[0.03] hover:text-fg"
       }`}
     >
       {icon}
@@ -127,7 +127,7 @@ function Projects({ pathname }: { pathname: string }) {
           onClick={openNewProject}
           aria-label="New project"
           title="New project"
-          className="grid size-5 place-items-center rounded-md text-muted transition-colors hover:bg-white/[0.06] hover:text-fg"
+          className="grid size-5 place-items-center rounded-md text-muted transition-colors hover:bg-fg/[0.06] hover:text-fg"
         >
           <Plus className="size-3.5" />
         </button>
@@ -163,7 +163,7 @@ function Projects({ pathname }: { pathname: string }) {
             <Link
               href={base}
               onClick={() => hideAgents()}
-              className={`${row} ${active ? "border-line-2 bg-raised inset-shadow-highlight" : inside ? "border-transparent bg-white/[0.03]" : "border-transparent hover:bg-white/[0.03]"}`}
+              className={`${row} ${active ? "border-line-2 bg-raised inset-shadow-highlight" : inside ? "border-transparent bg-fg/[0.03]" : "border-transparent hover:bg-fg/[0.03]"}`}
             >
               <ProjectIcon project={p} className="size-6" />
               <span className="min-w-0 flex-1 leading-tight">

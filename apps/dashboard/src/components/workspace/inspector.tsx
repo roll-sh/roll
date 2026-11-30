@@ -34,7 +34,7 @@ export function Head({ tile, title, sub, actions, onClose }: { tile: ReactNode; 
         <div className="mt-0.5 flex items-center gap-1.5 truncate text-[11px] text-muted">{sub}</div>
       </div>
       {actions}
-      <button onClick={onClose} aria-label="Close" className="grid size-6 place-items-center rounded-md text-muted hover:bg-white/[0.06] hover:text-fg">
+      <button onClick={onClose} aria-label="Close" className="grid size-6 place-items-center rounded-md text-muted hover:bg-fg/[0.06] hover:text-fg">
         <X className="size-3.5" />
       </button>
     </div>
@@ -90,7 +90,7 @@ export function CopyField({ shown, value }: { shown: string; value: string }) {
           })
         }
         aria-label="Copy"
-        className="grid size-6 shrink-0 place-items-center rounded-md text-muted hover:bg-white/[0.06] hover:text-fg"
+        className="grid size-6 shrink-0 place-items-center rounded-md text-muted hover:bg-fg/[0.06] hover:text-fg"
       >
         {done ? <Check className="size-3.5 text-ok" /> : <Copy className="size-3.5" />}
       </button>
@@ -168,7 +168,7 @@ export function ResourceSheet({
       </div>
       <div className="flex items-center justify-between border-t border-line px-3 py-2">
         <span className="text-[11px] text-subtle">Removing keeps the resource.</span>
-        <button onClick={onRemove} className="rounded-md px-2 py-1 whitespace-nowrap text-[11.5px] text-muted hover:bg-white/[0.05] hover:text-fg">
+        <button onClick={onRemove} className="rounded-md px-2 py-1 whitespace-nowrap text-[11.5px] text-muted hover:bg-fg/[0.05] hover:text-fg">
           Remove from project
         </button>
       </div>
@@ -232,7 +232,7 @@ export function StagedSheet({
       </div>
       <div className="flex items-center gap-2 border-t border-line px-3 py-2">
         <span className="mr-auto text-[11px] text-subtle">Nothing is made until you deploy.</span>
-        <button onClick={onRemove} className="rounded-md px-2 py-1 text-[11.5px] text-muted hover:bg-white/[0.05] hover:text-fg">
+        <button onClick={onRemove} className="rounded-md px-2 py-1 text-[11.5px] text-muted hover:bg-fg/[0.05] hover:text-fg">
           Remove
         </button>
         <button

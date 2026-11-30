@@ -148,12 +148,12 @@ function Surface({ project, search }: { project: WorkspaceProject; search: Searc
         bleed
         crumb={
           <>
-            <Link href={`/dashboard/projects/${project.id}`} className="flex min-w-0 items-center gap-2 rounded-md py-0.5 pr-1.5 pl-0.5 transition-colors hover:bg-white/[0.05]" title="The project's canvas">
+            <Link href={`/dashboard/projects/${project.id}`} className="flex min-w-0 items-center gap-2 rounded-md py-0.5 pr-1.5 pl-0.5 transition-colors hover:bg-fg/[0.05]" title="The project's canvas">
               <ProjectIcon project={project} className="size-5" />
               <span title={project.name} className="truncate">{project.name}</span>
             </Link>
             <ChevronRight className="size-3.5 shrink-0 text-faint" />
-            <Link href={secretsHref(project.id)} className="flex items-center gap-1.5 rounded-md px-1 py-0.5 transition-colors hover:bg-white/[0.05]">
+            <Link href={secretsHref(project.id)} className="flex items-center gap-1.5 rounded-md px-1 py-0.5 transition-colors hover:bg-fg/[0.05]">
               <KeyRound className="size-3.5 text-muted" />
               Secrets
             </Link>

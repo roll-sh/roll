@@ -46,7 +46,7 @@ function RefuseButton({ disabled, busy, onRefuse }: { disabled: boolean; busy: b
         aria-label="Why it's refused"
         className="h-6 w-48 rounded-md border border-line-2 bg-transparent px-2 text-[11.5px] text-fg placeholder:text-subtle"
       />
-      <button type="submit" disabled={disabled} className="h-6 rounded-md border border-line-2 px-2 text-[11.5px] text-danger hover:bg-white/[0.05] disabled:opacity-40">
+      <button type="submit" disabled={disabled} className="h-6 rounded-md border border-line-2 px-2 text-[11.5px] text-danger hover:bg-fg/[0.05] disabled:opacity-40">
         {busy ? "Refusing…" : "Refuse"}
       </button>
     </form>
@@ -428,7 +428,7 @@ export function PreviewSheet({
                         {r.error && <p className="mt-0.5 text-[11px] break-words whitespace-pre-line text-danger">{r.error}</p>}
                       </div>
                       {!gone && r.ref && r.kind === "postgres" && r.state === "ready" && (
-                        <button onClick={() => setBrowsing(browsing === id ? null : id)} aria-expanded={browsing === id} className="shrink-0 rounded px-1.5 py-0.5 text-[11px] text-muted hover:bg-white/[0.06] hover:text-fg">
+                        <button onClick={() => setBrowsing(browsing === id ? null : id)} aria-expanded={browsing === id} className="shrink-0 rounded px-1.5 py-0.5 text-[11px] text-muted hover:bg-fg/[0.06] hover:text-fg">
                           Tables
                         </button>
                       )}
@@ -439,7 +439,7 @@ export function PreviewSheet({
                           onClick={() => run(`reset:${id}`, () => previewsApi.reset(p.id, [id]))}
                           aria-label={`Reset ${names.get(id) ?? r.parent}`}
                           title="Branch it again from its parent"
-                          className="grid size-6 shrink-0 place-items-center rounded-md text-muted hover:bg-white/[0.06] hover:text-fg disabled:opacity-40"
+                          className="grid size-6 shrink-0 place-items-center rounded-md text-muted hover:bg-fg/[0.06] hover:text-fg disabled:opacity-40"
                         >
                           <RotateCcw className={`size-3.5 ${busy === `reset:${id}` ? "animate-spin [animation-direction:reverse] motion-reduce:animate-none" : ""}`} />
                         </button>
@@ -543,7 +543,7 @@ export function PreviewSheet({
                       type="button"
                       disabled={busy !== null || gone}
                       onClick={() => run("accept", () => previewsApi.acceptVisual(p.id, p.visual_review?.head))}
-                      className="ml-auto h-6 shrink-0 rounded-md border border-line-2 px-2 text-[11.5px] text-fg hover:bg-white/[0.05] disabled:opacity-40"
+                      className="ml-auto h-6 shrink-0 rounded-md border border-line-2 px-2 text-[11.5px] text-fg hover:bg-fg/[0.05] disabled:opacity-40"
                     >
                       {busy === "accept" ? "Accepting…" : "Accept anyway"}
                     </button>
@@ -560,7 +560,7 @@ export function PreviewSheet({
                       type="button"
                       disabled={busy !== null || gone}
                       onClick={() => run("accept", () => previewsApi.acceptVisual(p.id, p.visual_review?.head))}
-                      className="ml-auto h-6 shrink-0 rounded-md border border-line-2 px-2 text-[11.5px] text-fg hover:bg-white/[0.05] disabled:opacity-40"
+                      className="ml-auto h-6 shrink-0 rounded-md border border-line-2 px-2 text-[11.5px] text-fg hover:bg-fg/[0.05] disabled:opacity-40"
                     >
                       {busy === "accept" ? "Accepting…" : p.visual_review.pages.length > 1 ? "Accept all" : "Accept"}
                     </button>
@@ -594,7 +594,7 @@ export function PreviewSheet({
                         type="button"
                         disabled={busy !== null || gone}
                         onClick={() => run(`accept:${pg.path}`, () => previewsApi.acceptVisual(p.id, p.visual_review?.head, pg.path))}
-                        className="ml-auto h-6 shrink-0 rounded-md border border-line-2 px-2 text-[11.5px] text-fg hover:bg-white/[0.05] disabled:opacity-40"
+                        className="ml-auto h-6 shrink-0 rounded-md border border-line-2 px-2 text-[11.5px] text-fg hover:bg-fg/[0.05] disabled:opacity-40"
                       >
                         {busy === `accept:${pg.path}` ? "Accepting…" : pg.path === UNTAKEN_STORIES ? "Accept as not taken" : "Accept"}
                       </button>
@@ -1437,7 +1437,7 @@ function RegressionsAccept({ p }: { p: Preview }) {
   return (
     <div className="mb-3 flex flex-wrap items-center gap-2 text-[11.5px]">
       <span className="text-muted">{p.regressions === "required" ? "They keep it from landing until they're fixed or accepted." : "They fail roll/regressions until they're fixed or accepted."}</span>
-      <button type="button" disabled={busy} onClick={() => void accept()} className="h-6 rounded-md border border-line-2 px-2 hover:bg-white/[0.05] disabled:opacity-50">
+      <button type="button" disabled={busy} onClick={() => void accept()} className="h-6 rounded-md border border-line-2 px-2 hover:bg-fg/[0.05] disabled:opacity-50">
         Accept them
       </button>
       {error && <span className="text-danger">{error}</span>}
@@ -1487,7 +1487,7 @@ function VerdictStrip({ p, onTab }: { p: Preview; onTab: (tab: "Requests" | "Err
   return (
     <div className="mb-3 flex flex-wrap gap-1.5" role="list" aria-label="What changed">
       {items.map((v, i) => (
-        <button key={i} role="listitem" type="button" onClick={() => jump(v.target)} className={`h-6 rounded-md border px-2 text-[11.5px] hover:bg-white/[0.05] ${tone[v.tone]}`}>
+        <button key={i} role="listitem" type="button" onClick={() => jump(v.target)} className={`h-6 rounded-md border px-2 text-[11.5px] hover:bg-fg/[0.05] ${tone[v.tone]}`}>
           {v.text}
         </button>
       ))}
@@ -1535,7 +1535,7 @@ function Promote({ preview: p }: { preview: Preview }) {
             key={s.id}
             type="button"
             onClick={() => setAsking(s)}
-            className="h-6 rounded-md border border-line-2 px-2 text-[11.5px] text-fg hover:bg-white/[0.05]"
+            className="h-6 rounded-md border border-line-2 px-2 text-[11.5px] text-fg hover:bg-fg/[0.05]"
             title="Deploy this preview's build of it to production as is, with production's variables"
           >
             Promote {s.name} to production
@@ -1619,7 +1619,7 @@ function NoteRequests({ previewId, requests }: { previewId: string; requests: Re
           return (
             <div key={`${r.at}-${i}`} className="border-b border-line last:border-b-0">
               {r.trace ? (
-                <button type="button" aria-expanded={open === i} aria-label={`${r.method} ${r.path}: its trace`} onClick={() => setOpen(open === i ? null : i)} className={`${line} hover:bg-white/[0.04]`}>
+                <button type="button" aria-expanded={open === i} aria-label={`${r.method} ${r.path}: its trace`} onClick={() => setOpen(open === i ? null : i)} className={`${line} hover:bg-fg/[0.04]`}>
                   {row}
                   <span className="text-accent">trace</span>
                 </button>
@@ -1699,7 +1699,7 @@ function NoteThread({ previewId, change, review, where, onDone }: { previewId: s
   }, [change, review]);
   if (error) return <p className="text-[11.5px] text-danger">{error}</p>;
   if (state === "done") return <p className="text-[11.5px] text-subtle">This note is resolved: the page no longer lists it.</p>;
-  const button = "h-6 rounded-md border border-line-2 px-2 text-[11.5px] text-fg hover:bg-white/[0.05] disabled:opacity-40";
+  const button = "h-6 rounded-md border border-line-2 px-2 text-[11.5px] text-fg hover:bg-fg/[0.05] disabled:opacity-40";
   return (
     <div className="rounded-lg border border-line-2 bg-raised px-2.5 py-2 text-[11.5px] inset-shadow-highlight">
       <p className="text-muted">A note on the preview's page</p>
@@ -1865,7 +1865,7 @@ function CopyConnection({ previewId, kind, parent, name }: { previewId: string; 
       }}
       aria-label={`Copy ${name}'s connection`}
       title={state === "copied" ? "Copied" : state === "none" ? "No connection to copy" : "Copy its connection (the branch's own credentials)"}
-      className="grid size-6 shrink-0 place-items-center rounded-md text-muted hover:bg-white/[0.06] hover:text-fg disabled:opacity-40"
+      className="grid size-6 shrink-0 place-items-center rounded-md text-muted hover:bg-fg/[0.06] hover:text-fg disabled:opacity-40"
     >
       {state === "copied" ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
     </button>
@@ -1896,7 +1896,7 @@ export function PhoneCode({ id, service }: { id: string; service: string }) {
   if (error) return <p className="mt-1 text-[11px] text-danger">{error}</p>;
   return (
     <div className="mt-1.5 flex items-center gap-2.5">
-      {src ? <img src={src} alt={`A QR code that opens ${service} on a phone`} className="size-28 rounded-md bg-white p-1" /> : <div className="size-28 rounded-md bg-white/[0.04]" />}
+      {src ? <img src={src} alt={`A QR code that opens ${service} on a phone`} className="size-28 rounded-md bg-white p-1" /> : <div className="size-28 rounded-md bg-fg/[0.04]" />}
       <p className="text-[11px] text-subtle">Scan it with a phone's camera: it opens with the preview's access, so share it only with people who may see it.</p>
     </div>
   );
@@ -1968,7 +1968,7 @@ function Replay({ preview: p }: { preview: Preview }) {
               setBusy(false);
             }
           }}
-          className="h-6 rounded-md border border-line-2 px-2 text-[11.5px] text-fg hover:bg-white/[0.05] disabled:opacity-40"
+          className="h-6 rounded-md border border-line-2 px-2 text-[11.5px] text-fg hover:bg-fg/[0.05] disabled:opacity-40"
         >
           {r ? "Replay again" : "Replay"}
         </button>
@@ -2012,7 +2012,7 @@ function Requests({ preview: p }: { preview: Preview }) {
           <input type="checkbox" checked={errorsOnly} onChange={(e) => setErrorsOnly(e.target.checked)} className="accent-accent" />
           Errors only (4xx, 5xx)
         </label>
-        <button onClick={() => setN((x) => x + 1)} aria-label="Read the requests again" className="grid size-7 place-items-center rounded-md text-muted hover:bg-white/[0.06] hover:text-fg">
+        <button onClick={() => setN((x) => x + 1)} aria-label="Read the requests again" className="grid size-7 place-items-center rounded-md text-muted hover:bg-fg/[0.06] hover:text-fg">
           <RefreshCw className="size-3.5" />
         </button>
       </div>
@@ -2107,7 +2107,7 @@ function Traces({ preview: p, n }: { preview: Preview; n: number }) {
       <div className="max-h-[50vh] overflow-auto rounded-lg border border-line-2 bg-canvas [scrollbar-width:thin]">
         {list.map((t) => (
           <div key={t.trace} className="border-b border-line last:border-b-0">
-            <button onClick={() => void show(t.trace)} className="flex w-full items-baseline gap-2 px-2.5 py-1 text-left font-mono text-[10.5px] hover:bg-white/[0.04]">
+            <button onClick={() => void show(t.trace)} className="flex w-full items-baseline gap-2 px-2.5 py-1 text-left font-mono text-[10.5px] hover:bg-fg/[0.04]">
               <span className="text-subtle">{new Date(t.start_ms).toLocaleTimeString()}</span>
               <span className={`min-w-0 flex-1 truncate ${t.error ? "text-danger" : "text-soft"}`} title={t.name}>
                 {t.name}
@@ -2226,7 +2226,7 @@ function Errors({ preview: p }: { preview: Preview }) {
             </option>
           ))}
         </select>
-        <button onClick={() => setN((x) => x + 1)} aria-label="Read the errors again" className="grid size-7 place-items-center rounded-md text-muted hover:bg-white/[0.06] hover:text-fg">
+        <button onClick={() => setN((x) => x + 1)} aria-label="Read the errors again" className="grid size-7 place-items-center rounded-md text-muted hover:bg-fg/[0.06] hover:text-fg">
           <RefreshCw className="size-3.5" />
         </button>
       </div>
@@ -2320,7 +2320,7 @@ function RestorePoints({ previewId, busy, run }: { previewId: string; busy: stri
               disabled={busy !== null || working !== null}
               onClick={() => run(`restore:${pt.id}`, () => previewsApi.restorePoint(previewId, pt.id))}
               title="Put the data back as this point left it: its services sleep meanwhile, and the seed doesn't run again"
-              className="shrink-0 rounded px-1.5 py-0.5 text-[11px] text-muted hover:bg-white/[0.06] hover:text-fg disabled:opacity-40"
+              className="shrink-0 rounded px-1.5 py-0.5 text-[11px] text-muted hover:bg-fg/[0.06] hover:text-fg disabled:opacity-40"
             >
               {busy === `restore:${pt.id}` ? <span className="shimmer">Putting back…</span> : "Restore"}
             </button>
@@ -2328,7 +2328,7 @@ function RestorePoints({ previewId, busy, run }: { previewId: string; busy: stri
               disabled={working !== null}
               onClick={() => act(`delete:${pt.id}`, () => previewsApi.deletePoint(previewId, pt.id))}
               aria-label={`Delete ${pt.label || pt.id}`}
-              className="grid size-6 shrink-0 place-items-center rounded-md text-muted hover:bg-white/[0.06] hover:text-fg disabled:opacity-40"
+              className="grid size-6 shrink-0 place-items-center rounded-md text-muted hover:bg-fg/[0.06] hover:text-fg disabled:opacity-40"
             >
               <Trash2 className="size-3.5" strokeWidth={1.5} />
             </button>
@@ -2353,7 +2353,7 @@ function RestorePoints({ previewId, busy, run }: { previewId: string; busy: stri
             aria-label="Restore point label"
             className="h-6 min-w-0 flex-1 bg-transparent text-[11.5px] outline-none placeholder:text-subtle"
           />
-          <button type="submit" disabled={full || working !== null || !points} className="shrink-0 rounded px-1.5 py-0.5 text-[11px] text-muted hover:bg-white/[0.06] hover:text-fg disabled:opacity-40">
+          <button type="submit" disabled={full || working !== null || !points} className="shrink-0 rounded px-1.5 py-0.5 text-[11px] text-muted hover:bg-fg/[0.06] hover:text-fg disabled:opacity-40">
             {working === "save" ? <span className="shimmer">Saving…</span> : "Save now"}
           </button>
         </form>
@@ -2468,7 +2468,7 @@ function ErrorWork({ preview: p, group }: { preview: Preview; group: ErrorGroup 
             setState({ error: errorText(e) });
           }
         }}
-        className="h-6 rounded-md border border-line-2 px-2 text-fg hover:bg-white/[0.05] disabled:opacity-40"
+        className="h-6 rounded-md border border-line-2 px-2 text-fg hover:bg-fg/[0.05] disabled:opacity-40"
       >
         {state === "busy" ? "Making…" : "Make a work item"}
       </button>
@@ -2536,7 +2536,7 @@ function Shell({ preview: p }: { preview: Preview }) {
           ))}
         </select>
         {session ? (
-          <button onClick={() => setSession(null)} aria-label="Close the shell" className="flex h-7 items-center gap-1.5 rounded-md border border-line-2 px-2.5 text-[11.5px] text-soft hover:bg-white/[0.06] hover:text-fg">
+          <button onClick={() => setSession(null)} aria-label="Close the shell" className="flex h-7 items-center gap-1.5 rounded-md border border-line-2 px-2.5 text-[11.5px] text-soft hover:bg-fg/[0.06] hover:text-fg">
             <X className="size-3.5" /> Close
           </button>
         ) : (
@@ -2620,7 +2620,7 @@ function FilesAndPorts({ preview: p, service, apps, env }: { preview: Preview; s
             placeholder="/app/report.csv"
             className="h-7 min-w-0 flex-1 rounded-md border border-line-2 bg-canvas px-2 font-mono text-[11.5px] outline-none focus:border-accent/60"
           />
-          <button onClick={() => void download()} disabled={busy || !path.trim().startsWith("/")} className="flex h-7 shrink-0 items-center rounded-md border border-line-2 px-2.5 text-[11.5px] text-soft hover:bg-white/[0.06] hover:text-fg disabled:opacity-50">
+          <button onClick={() => void download()} disabled={busy || !path.trim().startsWith("/")} className="flex h-7 shrink-0 items-center rounded-md border border-line-2 px-2.5 text-[11.5px] text-soft hover:bg-fg/[0.06] hover:text-fg disabled:opacity-50">
             {busy ? "Reading…" : "Download"}
           </button>
         </div>
@@ -2708,7 +2708,7 @@ function Logs({ preview: p }: { preview: Preview }) {
             </option>
           ))}
         </select>
-        <button onClick={() => setN((x) => x + 1)} aria-label="Read the logs again" className="grid size-7 place-items-center rounded-md text-muted hover:bg-white/[0.06] hover:text-fg">
+        <button onClick={() => setN((x) => x + 1)} aria-label="Read the logs again" className="grid size-7 place-items-center rounded-md text-muted hover:bg-fg/[0.06] hover:text-fg">
           <RefreshCw className="size-3.5" />
         </button>
       </div>
@@ -2866,7 +2866,7 @@ function PageFromReview({ p, page, busy, gone, run }: { p: Preview; page: string
           type="button"
           disabled={busy !== null || gone}
           onClick={() => run(`accept:${pg.path}`, () => previewsApi.acceptVisual(p.id, review.head, pg.path))}
-          className="h-6 shrink-0 rounded-md border border-line-2 px-2 text-[11.5px] text-fg hover:bg-white/[0.05] disabled:opacity-40"
+          className="h-6 shrink-0 rounded-md border border-line-2 px-2 text-[11.5px] text-fg hover:bg-fg/[0.05] disabled:opacity-40"
         >
           {busy === `accept:${pg.path}` ? "Accepting…" : "Accept this page"}
         </button>
