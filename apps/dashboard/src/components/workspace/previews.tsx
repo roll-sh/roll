@@ -126,7 +126,8 @@ export function ProjectPreviews({
       <div className={`absolute inset-0 overflow-y-auto [scrollbar-width:thin] transition-[padding] duration-300 ease-drawer motion-reduce:transition-none ${opened ? "lg:pr-[356px]" : ""}`}>
         <div className="mx-auto w-full max-w-[960px] px-4 pt-5 pb-10">
           <header className="flex flex-wrap items-end gap-x-4 gap-y-3">
-            <div className="min-w-0 flex-1">
+            {/* Room for the summary line: on a narrow screen the buttons go under it, not beside. */}
+            <div className="min-w-0 flex-1 basis-[220px]">
               <h1 className="text-[18px] font-semibold tracking-[-0.045em]">Previews</h1>
               <p className="mt-0.5 font-mono text-[11px] text-subtle tabular-nums">
                 {usage ? (
