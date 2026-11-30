@@ -16,6 +16,10 @@ pub enum Preview {
         /// Only previews in this state (ready, sleeping, failed, …).
         #[arg(long)]
         state: Option<String>,
+        /// Only previews with open notes on their pages (`--notes unanswered`: with notes nobody
+        /// has answered).
+        #[arg(long, num_args = 0..=1, default_missing_value = "open", value_parser = ["open", "unanswered"])]
+        notes: Option<String>,
     },
     /// Show a preview: services and their URLs, data branches, cost.
     Show { preview: String },
@@ -219,9 +223,17 @@ pub enum Preview {
         read: Option<String>,
     },
     /// The notes left on its pages that nobody has resolved, or --resolve <note> one of them
-    /// (the page's button stops listing it).
+    /// (the page's button stops listing it). --project <project> instead of a preview: the open
+    /// notes across the project's previews, newest first, each with its preview.
     Notes {
-        preview: String,
+        #[arg(required_unless_present = "project")]
+        preview: Option<String>,
+        /// A workspace project (id or name): its previews' open notes.
+        #[arg(long, short, conflicts_with_all = ["preview", "resolve", "work"])]
+        project: Option<String>,
+        /// With --project: only the notes nobody has answered.
+        #[arg(long, requires = "project")]
+        unanswered: bool,
         #[arg(long, conflicts_with = "work")]
         resolve: Option<String>,
         /// Make the note a work item on the change's repo (once; prints its number).
@@ -803,8 +815,14 @@ fn print_row(p: &Value) {
         (None, None, Some(b)) => b.to_string(),
         _ => "-".into(),
     };
+    // Its open notes, when a list counted any (`3 notes, 1 unanswered`).
+    let notes = match (p["notes"]["open"].as_u64().unwrap_or(0), p["notes"]["unanswered"].as_u64().unwrap_or(0)) {
+        (0, _) => String::new(),
+        (open, 0) => format!("  {open} {}", if open == 1 { "note" } else { "notes" }),
+        (open, waits) => format!("  {open} {}, {waits} unanswered", if open == 1 { "note" } else { "notes" }),
+    };
     println!(
-        "{:<17} {:<18} {:<10} {:<20} {:>9}/mo asleep  {}",
+        "{:<17} {:<18} {:<10} {:<20} {:>9}/mo asleep  {}{notes}",
         s(&p["id"]),
         s(&p["state"]),
         what,
@@ -1039,13 +1057,16 @@ fn patch(sets: &[String]) -> anyhow::Result<Value> {
 
 pub async fn run(api: &Api, as_json: bool, cmd: Preview) -> anyhow::Result<()> {
     let out = match cmd {
-        Preview::List { project, state } => {
+        Preview::List { project, state, notes } => {
             let mut q = Vec::new();
             if let Some(p) = project {
                 q.push(format!("project={}", project_id(api, &p).await?));
             }
             if let Some(st) = state {
                 q.push(format!("state={st}"));
+            }
+            if let Some(n) = notes {
+                q.push(format!("notes={n}"));
             }
             let path = if q.is_empty() { "/v1/previews".to_string() } else { format!("/v1/previews?{}", q.join("&")) };
             let v = api.get(&path).await?;
@@ -1285,7 +1306,39 @@ pub async fn run(api: &Api, as_json: bool, cmd: Preview) -> anyhow::Result<()> {
             }
             v
         }
-        Preview::Notes { preview, resolve, work } => {
+        Preview::Notes { project: Some(project), unanswered, .. } => {
+            // Every page of the project's notes (100 a page), newest first.
+            let project = project_id(api, &project).await?;
+            let state = if unanswered { "unanswered" } else { "open" };
+            let (mut all, mut after) = (Vec::new(), None::<String>);
+            loop {
+                let page = api.get(&format!("/v1/previews/projects/{project}/notes?state={state}&limit=100{}", after.map(|a| format!("&after={a}")).unwrap_or_default())).await?;
+                all.extend(page["notes"].as_array().cloned().unwrap_or_default());
+                after = page["next"].as_str().map(str::to_string);
+                if after.is_none() {
+                    break;
+                }
+            }
+            if !as_json {
+                if all.is_empty() {
+                    println!("no {state} notes");
+                }
+                for n in &all {
+                    let what = match (n["github_pr"].as_i64(), n["number"].as_i64()) {
+                        (Some(pr), _) => format!("PR #{pr}"),
+                        (None, Some(number)) => format!("#{number}"),
+                        _ => "-".into(),
+                    };
+                    let waits = if n["unanswered"] == true { "  unanswered" } else { "" };
+                    let outside = if n["outside"] == true { "  (outside the team)" } else { "" };
+                    println!("{}  {}  {}  {}  {}  by {}{waits}{outside}: {}", s(&n["preview"]), what, s(&n["id"]), until_utc(n["at"].as_i64().unwrap_or(0)), s(&n["path"]), s(&n["by"]), s(&n["note"]).lines().next().unwrap_or(""));
+                }
+                return Ok(());
+            }
+            json!({ "notes": all })
+        }
+        Preview::Notes { preview, resolve, work, .. } => {
+            let preview = preview.unwrap_or_default();
             let v = match (&resolve, &work) {
                 (Some(note), _) => api.post(&format!("/v1/previews/{preview}/notes/{note}/resolve"), json!({})).await?,
                 (None, Some(note)) => api.post(&format!("/v1/previews/{preview}/notes/{note}/work"), json!({})).await?,

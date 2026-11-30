@@ -2169,9 +2169,9 @@ land on the change.
   `script-src 'self'` policy allows it.
 - The script (no dependencies, in a shadow root) shows a small button; it picks an element,
   takes a note, and opens a small window of roll's (480 × 640, Vercel's comments posting in
-  place) with the page's path (never its query, which can hold a token):
-  `/dashboard/previews/note?preview={id}&fb_path=…&fb_selector=…&fb_note=…`, the note's form
-  alone. Posted, it closes, and the page reads its list of notes again when it has the focus
+  place): `/dashboard/previews/note?preview={id}&fb_draft=rdr_…`, the note's form alone. The
+  address carries the note's token and nothing of the note ("A note is kept until roll has it",
+  below). Posted, it closes, and the page reads its list of notes again when it has the focus
   back. The Reply and Resolve of a note it lists open the same window with that note's thread
   alone (`fb_reply`/`fb_resolve`; Vercel's threads answer in place), which closes once the note
   is resolved. On a phone's width it opens the preview's sheet in roll's dashboard in a tab instead
@@ -2182,6 +2182,54 @@ land on the change.
 - roll posts it as a `comment` review on the change ("**Feedback on the preview** · `/checkout`
   linked to the preview · `button.pay`", then the note), which reaches the pull request like any
   review. The page's own names are kept to one inert line each.
+- A note is kept until roll has it. The page used to put the whole note in the address of
+  roll's window and clear its form at once. A note of 4,000 characters with what happened on
+  the page is about 13 KB there in an accented script and past 16 KB in Chinese or Japanese
+  from about 1,800 characters, which is the dashboard's server's whole header limit: the window
+  showed an error, and the reviewer's text was already gone. The note was also in the browser's
+  history and in any proxy's log of addresses.
+  - **Kept on the preview's host.** On Send the page posts the draft to its own host (`POST
+    /__roll/draft`, JSON, from the page's own origin, the visitor's cookie the credential, as
+    `/__roll/screen`; a team visitor's only, since a guest posts from the page): the page's
+    path (never its query), the element's selector and place, the viewport, the note, the
+    errors, failed requests and steps, and the user agent. roll answers a token (`rdr_…`), and
+    roll's window opens with `fb_draft=<token>` (beside `fb_screen`, `fb_through` and
+    `fb_recording`, tokens too).
+  - **Bounded.** The body is read no further than 64 KiB (413 past it). A note is 1 to 4,000
+    characters as the form counts them (UTF-16 units), and one past that is a 400, never cut.
+    The page's own names and lines are cut to what roll's window shows of them: a path of 2,000
+    characters, a selector of 300, 5 errors and 5 failed requests, 20 steps, 200 characters
+    each. Anything that isn't that shape is a 400.
+  - **Sealed, and for half an hour.** With the deployment key, bound to its preview and its
+    row. At most 20 wait per preview (the oldest go), each for half an hour. With no key
+    nothing is kept, the page's script is told so, and the note rides in the address as it did
+    (`fb_path`, `fb_selector`, `fb_note`…).
+  - **Read in roll.** roll's window reads the draft by its token (`GET …/drafts/{draft}`), as a
+    person signed in who may open the preview, as often as it asks: a reload or a sign-in on
+    the way loses nothing. The preview's own host never answers a draft's words.
+  - **Claimed once, by its note.** The person reads the note in roll's window and posts it
+    with their own click and their own session, as before. The window then says which note the
+    draft became (`POST …/notes/{note}/draft`, the note's own author only). A token is taken
+    once: the draft's words are deleted (the note has them), and what stays until its half hour
+    ends is that it was posted.
+  - **The form clears only then.** With `noopener` the page has no handle on roll's window, so
+    it asks its own host (`GET /__roll/draft?draft=`, `{posted}`; every 2 s while the form is
+    open, and when the page has the focus back). Until roll says the note was posted, the form
+    keeps the text and says "Post it in roll's window. Your note stays here until roll has it."
+    A window the browser blocked, a sign-in that failed and a window closed too soon lose
+    nothing: Send becomes "Open roll again", which opens the same draft on that click (an
+    edited note is kept as a new draft). A draft roll didn't post in half an hour says so, and
+    the text is still there to send again.
+  - **A fork's preview** keeps drafts too. A draft is what the page's code says (it shares the
+    button's realm), so roll's window reads it as it read the address: text to show and cut to
+    one inert line each, marked outside (`outside`, `X-Roll-Outside`), never anything to
+    follow. The page's code still posts nothing as the reviewer: a draft is only words waiting,
+    and the note is posted from roll's window by the person's click, with a credential the
+    preview's origin never holds.
+  - **Not on roll apps' hosts.** Their proxy keeps no drafts, so a note from a page it serves
+    still rides in the address.
+  - No MCP tool: a draft is a person's unposted words for roll's own window.
+  `a_note_waits_on_the_previews_host_until_roll_has_it`, `preview-note.test.tsx`.
 - A note carries what went wrong on the page (Netlify's drawer, Jam): the script sends the page's
   uncaught errors and rejected promises since it loaded, and the requests answered 400 or more,
   as the browser's own resource timings tell them (earlier ones too, before it loaded; roll's own
@@ -2515,6 +2563,44 @@ land on the change.
   anything), and a public preview's signed link to its crop (`screenshot.png?note=<id>`, a
   signature of its own per note, as the screenshot's). Resolved ones drop out on the comment's
   next update. `the_pages_notes_are_listed_as_plain_words`.
+- Open notes across a project (Vercel's comments inbox, and its count on each deployment): a
+  team with ten open previews sees which ones hold feedback nobody has answered, without opening
+  each.
+  - **The count.** Each row of `GET /v1/previews` says `notes: {open, unanswered}` when its
+    preview has any: the notes nobody has resolved, and how many of those nobody but their author
+    has said anything under. `?notes=open` keeps the previews with any, `?notes=unanswered` those
+    with one that waits. A preview being deleted counts none (its pages are going).
+  - **One read, not one per preview.** The list reads its rows' notes together: one query of roll
+    code's reviews for all their changes (`Db::preview_note_reviews`: comment reviews that start
+    as a note or a reply, not dismissed; 200 changes a query) and one of what previews keeps as
+    resolved (`Engine::open_notes_in`). A preview's own `GET …/notes` reads through the same two.
+  - **The project's notes.** `GET /v1/previews/projects/{project}/notes` lists them across the
+    project's previews, newest first, a page at a time (50, at most 100; `next` is the `after` of
+    the page that follows). Each note names its preview, that preview's title, its change, repo
+    and number, and says `unanswered`. `?state=unanswered` keeps those. A preview being deleted
+    has none, and neither has a branch's (no change to hold them).
+  - **Who reads what.** A note is its preview's. A signed-in person gets the notes of the
+    projects they're a member of (another's project is a 404, as every project route is), and
+    within one only the previews their role reads. A token gets the notes of the previews its
+    grant reads: one that names two of a project's previews sees those two's notes and no
+    others. The handler narrows by the gate's own decision before it pages (`roll_auth::Reach`
+    for a person, the token's `Grant` otherwise), and the catalogue filters the answer by each
+    note's `preview` too.
+  - **Outside words.** A guest's note is `outside`, as in `GET …/notes`. So is every note on a
+    fork's preview, replies too, whoever left it: its page's code chose the path and the
+    element's selector, and its title is its author's. roll MCP's lockdown withholds them
+    (`previews_project_notes`), and the dashboard shows them as text with an "outside the team"
+    tag.
+  - **Where.** The Previews tab's rows say `2 notes`, in the accent only while one has no answer
+    yet; "Has notes" filters the list, and a note nobody answered counts for "Needs you". The
+    tab's **Notes** button (with the project's count) shows the project's open notes in the
+    list's place (`?view=notes`), All open or Unanswered. Pressing one opens its preview's sheet
+    with that note's thread, to reply or resolve; a resolve there reads the notes and the counts
+    again. `roll preview ls --notes [unanswered]` and `roll preview notes --project <project>
+    [--unanswered]` from a terminal; `previews_list` (`notes`) and `previews_project_notes` in
+    roll MCP.
+
+  `a_projects_open_notes_across_its_previews`.
 - A note is a thread (Vercel Comments' replies): its Reply opens roll (`?fb_reply=<review id>`)
   on the same view, the note with its replies, a reply box and Resolve. A reply is a `comment`
   review on the change starting "**Reply on the preview** · `<the note's id>`"
@@ -2615,7 +2701,7 @@ previews in it), the operator and admins see every project.
 
 | Route | Body | Answer |
 | --- | --- | --- |
-| `GET /v1/previews?project=&state=` | | `Preview[]`, newest first, light (`Preview::light`): every count and state a row reads, without each page's accessibility issues, links and comparison, the first page's issues' markup and axe-core's words, or the words against main (by the bounds, about 130 KB a preview whose pages have the most violations, down to a few KB); `GET …/{id}` has all of it |
+| `GET /v1/previews?project=&state=&notes=` | | `Preview[]`, newest first, light (`Preview::light`): each with `notes: {open, unanswered}` when it has open notes (counted for all rows in one read; `notes=open`: only those with any, `notes=unanswered`: only those with one nobody answered; 400 for another word), and every count and state a row reads, without each page's accessibility issues, links and comparison, the first page's issues' markup and axe-core's words, or the words against main (by the bounds, about 130 KB a preview whose pages have the most violations, down to a few KB); `GET …/{id}` has all of it |
 | `POST /v1/previews` | `{project, repo, branch? , change?}` | 201 `Preview` (or 200 with the project's existing one). 404 unless the repo is on the project's canvas and the project stands for it (`Workspace::trusts`, as for the previews it makes itself: a preview builds and runs the repo). 409 when the change's preview is another project's (a change has one; it's never handed to another project); 400 when `X-Roll-Project` (the project roll-access decided the create on) names another project than the body |
 | `GET /v1/previews/events?after=&limit=&latest=&wait=` | | `{events: Event[], next}`: what happened to previews after the seq `after` (0 by default), oldest first, at most `limit` (1–500, 100 by default); `wait` (1–25 seconds, not with `latest`): with none the caller sees yet, the answer waits that long for one (a long poll: woken by an event this node records, another node's read within 5 s), then answers empty. Only an event of a project the caller sees ends the wait: another project's is read past while it waits, so a follower isn't told when others' previews change and doesn't ask again at once on a busy node; `next` is where to ask from again (the newest seq read, past events the caller doesn't see too: a signed-in person sees their projects'). `latest=1`: `{events: [], next}` with the newest seq, to follow from now on (400 with `after`). `type Event = {seq, at, kind: "created" \| "ready" \| "failed" \| "visual_change" \| "browser_checks_passed" \| "browser_checks_failed" \| "deleted", project, preview, change: string \| null, data: {head}}`: `ready` is up after a push or the first deploy (asleep once up counts), never a sleeping preview waking; `visual_change` is a visual change waiting for review, once a head; `browser_checks_passed` and `browser_checks_failed` say production's browser checks have all run on the head, once a head. Each event's `seq` is taken in the write that made it so, so commit order is seq order and a follower past one never misses an earlier one; kept 7 days. roll MCP's event feeds follow it |
 | `GET /v1/previews/{id}` | | `Preview` |
@@ -2640,12 +2726,14 @@ previews in it), the operator and admins see every project.
 | `POST /v1/previews/{id}/approve` | `{head}` (the head looked at) | `Preview`: that head of a fork's pull request on a Git URL service runs (`pull.approved_head`); the next push waits again. 409 when the preview moved on to another head or isn't a fork's pull request. Admin in the permissions catalogue, and no MCP tool: letting outside code run with the project's data is a person's call |
 | `POST /v1/previews/{id}/visit` | `{to}` (a URL at one of the preview's service hosts, under roll's preview domain or its project's own) | `{url}`: a one-use way into a team-access preview (`access: "team"`) at `to`'s host, good for a minute, for a person signed in to roll (a session; a token is a 403). 400 when the project's previews aren't `team` or `to` isn't the preview's; 403 for a person who may not open the project. Operator-only in the permissions catalogue: no grant ever gives one |
 | `POST /v1/previews/{id}/keep` | `{hours}` (0–720; 0 releases) | `Preview`: kept past its TTL until then (`kept_until`); a landed or closed change still ends it |
-| `GET /v1/previews/{id}/notes` | | `{notes: [{id, path, selector, note, by, at, replies: [{id, note, by, at}], crop, crop_as?, crop_own?, work?: {number, url}, requests?: [{at, service, method, path, status, ms, trace?, outside?}], recording?}]}`: the notes left on its pages that nobody has resolved, every page's (the latest 500); `crop`: a picture of it is kept, `crop_own` when its reviewer took it of their own tab; `requests`: its reviewer's own requests through roll in the 2 minutes before its form opened (at most 50, newest first, paths masked; `trace` only one the preview still keeps; `outside` on a guest's note's and on a fork's preview's); `recording`: it keeps a session replay |
+| `GET /v1/previews/{id}/notes` | | `{notes: [{id, path, selector, note, by, at, replies: [{id, note, by, at}], crop, crop_as?, crop_own?, work?: {number, url}, requests?: [{at, service, method, path, status, ms, trace?, outside?}], recording?}]}`: the notes left on its pages that nobody has resolved, every page's (the latest 500); `at`: when it was left, in milliseconds (a reply's too); `crop`: a picture of it is kept, `crop_own` when its reviewer took it of their own tab; `requests`: its reviewer's own requests through roll in the 2 minutes before its form opened (at most 50, newest first, paths masked; `trace` only one the preview still keeps; `outside` on a guest's note's and on a fork's preview's); `recording`: it keeps a session replay |
 | `GET /v1/previews/{id}/notes/{note}/crop` | | `image/png`: the note's element as a screenshot run cropped it from its page (`X-Roll-Crop-As`: how, when as its reviewer saw it), or the picture its reviewer took of their own tab (`X-Roll-Crop-Own: true`; `image/png`, `image/jpeg` or `image/webp`; a guest's marked outside); 404 until there's one |
 | `POST /v1/previews/{id}/notes/{note}/screen` | `{screen}` (the `rsc_…` token `POST /__roll/screen` answered the page) | `{note, crop_own: true}`: the picture the note's reviewer took of their own tab kept as its picture. 403 for anyone but the note's author (the operator excepted), and for a fork's preview (it takes no picture of a reviewer's own screen); 404 for a note that isn't the change's or a token that's used, gone (half an hour) or a guest's. No MCP tool: a person's own step from roll's window |
 | `POST /v1/previews/{id}/notes/{note}/requests` | `{through}` (the `rrq_…` token `POST /__roll/requests` answered the page) | `{note, requests}` (how many lines): the note's reviewer's own requests through roll kept as the note's. 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the change's, one that has its requests already, or a token that's used, gone (half an hour) or a guest's. No MCP tool: a person's own step from roll's window |
 | `GET /v1/previews/{id}/notes/{note}/recording` | | `{note, origin, outside?, recording: {v: 1, path, at, events}}`: the note's session replay, for the dashboard's player. `origin`: the service its page was served from, the one origin the player loads from; `outside` (and `X-Roll-Outside`) on a fork's preview's and a guest's. `events` start with `{k: "snap", t, w, h, x, y, nodes}`, then `{k: "mut", t, rm?, add?, attr?, text?}`, `{k: "scroll", t, id, x, y}`, `{k: "move" \| "click", t, x, y}` and `{k: "size", t, w, h}` (`t` and `at` in ms on one clock; a node is `{i, p, b?, n, a?, s?}` or `{i, p, b?, x}`). A page's own words, cleaned when kept: never to run or follow. `Cache-Control: private, no-store`. 404 for a note without one, a note that isn't the change's, and a resolved one. No MCP tool: a page's DOM for a player |
 | `POST /v1/previews/{id}/notes/{note}/recording` | `{recording}` (the `rrc_…` token `POST /__roll/recording` answered the page) | `{note, recording: true}`: the note's reviewer's session replay kept as the note's. 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the change's, one that has a recording already, or a token that's used, gone (half an hour) or a guest's. No MCP tool: a person's own step from roll's window |
+| `GET /v1/previews/{id}/drafts/{draft}` | | `{draft, outside?, path, selector, box, viewport, note, errors, steps, requests, ua}`: a note waiting for roll's window, as its reviewer's page sent it to `POST /__roll/draft` (`draft`: its `rdr_…` token, all that window's address carries). The page's own words (`outside` and `X-Roll-Outside` on a fork's preview's): text to show and cut, never to follow. Read as often as asked while it waits. `Cache-Control: private, no-store`. 404 for a token that isn't this preview's, one whose note was posted, and one past its half hour. No MCP tool: a person's unposted words for roll's window |
+| `POST /v1/previews/{id}/notes/{note}/draft` | `{draft}` (the `rdr_…` token `POST /__roll/draft` answered the page) | `{note, draft: true}`: the draft became this note, so its words are deleted and the page that kept the reviewer's text lets go of it (`GET /__roll/draft?draft=` on the preview's host then answers `{posted: true}`). 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the change's, or a token that's used or gone (half an hour). No MCP tool: a person's own step from roll's window |
 | `POST /v1/previews/{id}/notes/{note}/resolve` | | `{resolved}`: a note on the preview's page (its review's id) resolved, so the page stops listing it, and its session replay is deleted; 404 for a note that isn't the change's |
 | `POST /v1/previews/{id}/notes/{note}/work` | | `{number, url}`: the note made a work item on its change's repo by roll (a GitHub issue on a repo mirrored there, a guest's note excepted; labelled `preview-feedback`, a guest's words marked as outside the team's), said on the change; once a note (asked again, the same one; two callers at once make one, the second a 409 while it's made); 403 when the caller's grant (or a person's token's session) doesn't write the change's repo's code; 404 for a note that isn't the change's |
 | `GET /v1/previews/{id}/mail` | | `{mail: [{id, at, from, to, subject, size}]}`: what its services sent, caught (newest first, the last 50) |
@@ -2683,6 +2771,7 @@ previews in it), the operator and admins see every project.
 | `GET /v1/previews/projects/{project}/settings` | | `Settings`; `replay_login.body` with every value that isn't a `$NAME` or a `roll://` reference as `"***"`, and `github.login.steps` with every typed text that isn't a `$NAME` as `"***"`, for every caller |
 | `PUT /v1/previews/projects/{project}/settings` | `Settings` (partial) | `Settings`, `replay_login.body` and `github.login.steps` masked as the GET's. A `"***"` typed by a step of `github.login.steps` keeps what that selector's step typed before. 400 for a value that only looks like a reference (` roll://…`, `ROLL://…`) in `env`, `env_for` or `replay_login.body`, for a `"***"` in `replay_login.body`, for a `"***"` in `github.login.steps` on a selector that typed no value before, and for a pasted value with no `ROLL_SECRET_KEY`; 403 for a new or changed reference to an environment without the caller's reveal on its folder (`replay_login.body`'s: the base's too) |
 | `GET /v1/previews/projects/{project}/mask-suggestions` | | `{suggestions: [{resource, path, rule, why}], unread: [{resource, why}]}`: columns of the project's Postgres, NoSQL and search resources (whatever their rule) that look like people's data and have no mask yet, with a rule their type and constraints take ("Masked columns", Suggestions); `resource` is `masking`'s key (`postgres:<ref>`). At most 2,000 columns read per resource, each for at most 10 s; one asleep (not woken), not read in time, unreadable or with more columns is in `unread`. As the settings are: the operator and whoever sees the project; a scoped token only sees resources its grant lets it read |
+| `GET /v1/previews/projects/{project}/notes?state=&limit=&after=` | | `{notes: ProjectNote[], next}`: the open notes across the project's previews, newest first: `state` `open` (the default) or `unanswered` (nobody but its author has said anything under it); `limit` 1–100 (50); `after` a page's `next` (`null`: that was the last; 400 for anything else). `type ProjectNote = {id, path, selector, note, by, at, replies: [{id, note, by, at, outside?}], crop, crop_as?, crop_own?, work?: {number, url}, outside?, unanswered, preview, title, change, repo, number, github_pr}`: a note as `GET …/{id}/notes` lists it (without `requests` and `recording`; `at` in milliseconds), with its preview's id and title and what it previews. `outside` on a guest's note, and on every note and reply of a fork's preview. Only the previews the caller reads: a member's projects' (404 for another's), a token's grant's (a list in the permissions catalogue, each note its `preview`'s). A preview being deleted has none |
 | `GET /v1/previews/projects/{project}/usage` | | `{previews, sleeping_usd_month, active_usd_hour, month_to_date_usd, bytes, spent_usd_month, max_usd_month}` |
 | `GET /v1/previews/projects/{project}/bypass` | | `{enabled, created_at, made_by, header}` (never the secret); `made_by`: its maker's handle, `"operator"` for the operator's and for one made before makers were kept, null with none |
 | `POST /v1/previews/projects/{project}/bypass` | | 201 `{enabled, created_at, made_by, header, secret}`: a new secret, shown only here; the old one stops working. It's the caller's (the person signed in, or behind the token): it opens previews only while they still may |
@@ -2754,6 +2843,7 @@ type Preview = {
   regressions_compared?: boolean;     // compared with main's preview at its head (errors; routes too with traces)
   timeline?: { head: string; started_at: number; steps: { step: "data" | "copies" | "setup" | "deploy" | "checks" | "ready"; at: number }[] };
                                       // how its head came up: each step once, when it first finished
+  notes?: { open: number; unanswered: number }; // its open notes, counted: only on a list's rows (GET /v1/previews), and only with any; unanswered: nobody but the note's author has said anything under it
   intercepted?: { keys: { key: string; hosts: string[] }[]; swapped: number; refused: number;
                   on_apps?: { requests: number; swapped: number; refused?: string[] } };
                                       // keys it holds as placeholders, and what egress proxies swapped or refused
@@ -3476,10 +3566,12 @@ type Settings = {
     so a project that turns private takes its old comments' images down at once.
     It wakes the service once per push, so it's off by default.
 - **Dashboard**: a Previews tab on each project, with the list (a filter once there are four or
-  more: every word against title, branch, slug, repo or `#number`, and All, Needs you, Failed,
-  Awake, Asleep with their counts; `lib/preview-filter.ts`), status, cost, how many errors
-  its services wrote in the last hour, logs, and open, sleep, wake, reset and delete
-  actions. A preview's sheet has its Overview, Activity, Logs (live while a service runs; a filter
+  more: every word against title, branch, slug, repo or `#number`, and All, Needs you, Has notes,
+  Failed, Awake, Asleep with their counts; `lib/preview-filter.ts`), status, cost, how many errors
+  its services wrote in the last hour, how many notes are open on its pages (in the accent while
+  one has no answer), logs, and open, sleep, wake, reset and delete actions. Its Notes button
+  shows the project's open notes in the list's place (`components/workspace/preview-notes.tsx`),
+  each opening its preview's sheet at that note's thread. A preview's sheet has its Overview, Activity, Logs (live while a service runs; a filter
   box, text or `/regex/`, and "Problems only", warnings and worse read as roll apps reads a line's
   level, `lib/preview-logs.ts`; "stderr" while it follows, the lines the service wrote there; errors
   in red; all in the browser on the masked lines), Shell
