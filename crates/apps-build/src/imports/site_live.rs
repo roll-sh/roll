@@ -223,9 +223,10 @@ fn text_of(tree: &dyn Tree, path: &str) -> Option<String> {
     tree.read(path).and_then(|b| String::from_utf8(b).ok())
 }
 
-/// What one platform's variables say, as notes: the platform's own and `PORT` (left out), and
-/// each one whose value wasn't read. `own` is [`VERCEL_OWN`] or [`NETLIFY_OWN`].
-fn var_notes(platform: &str, service: &str, target: &str, vars: &[SiteVar<'_>], own: &[(&str, &str)], hidden: &str, out: &mut Out, left_out: &mut Vec<String>) {
+/// What one platform's variables say, as notes: the platform's own and `PORT` (left out, and
+/// answered), and each one whose value wasn't read. `own` is [`VERCEL_OWN`] or [`NETLIFY_OWN`].
+fn var_notes(platform: &str, service: &str, target: &str, vars: &[SiteVar<'_>], own: &[(&str, &str)], hidden: &str, out: &mut Out) -> Vec<String> {
+    let mut left_out = Vec::new();
     let mut unreadable = 0;
     let mut by_hand = Vec::new();
     for v in vars {
@@ -265,11 +266,13 @@ fn var_notes(platform: &str, service: &str, target: &str, vars: &[SiteVar<'_>], 
         }
     }
     if !by_hand.is_empty() {
-        out.notes.push(format!("{service}: {platform} doesn't answer the value of {}: they aren't in the file; add each to it by hand before `roll apps vars --from-file`", by_hand.join(", ")));
+        let (they, each) = if by_hand.len() == 1 { ("it isn't", "add it") } else { ("they aren't", "add each") };
+        out.notes.push(format!("{service}: {platform} doesn't answer the value of {}: {they} in the file; {each} to it by hand before `roll apps vars --from-file`", by_hand.join(", ")));
     }
     if unreadable > 0 {
         out.notes.push(format!("{service}: {unreadable} variable(s) with names a .env file can't hold (not A-Z, a-z, 0-9 and _) are left out of the variables"));
     }
+    left_out
 }
 
 /// The app's entry: its root, build settings and output directory as `shape` says.
@@ -459,8 +462,7 @@ pub fn vercel_project_to_toml(v: &VercelLive<'_>) -> Result<SiteImport, ProjectE
     }
     notes.extend(domain_notes(&name, &hosts));
     out.notes.extend(notes);
-    let mut left_out = Vec::new();
-    var_notes("Vercel", &name, v.target, v.vars, &VERCEL_OWN, "sensitive on Vercel", &mut out, &mut left_out);
+    let left_out = var_notes("Vercel", &name, v.target, v.vars, &VERCEL_OWN, "sensitive on Vercel", &mut out);
     out.notes.push("what Vercel sets when it builds and runs isn't among the project's variables: code that reads VERCEL_URL, VERCEL_ENV or VERCEL_GIT_COMMIT_SHA reads ROLL_PUBLIC_URL, ROLL_ENVIRONMENT or ROLL_GIT_COMMIT instead".into());
     let (toml, notes) = out.finish()?;
     Ok(SiteImport { toml, notes, name, left_out })
@@ -612,8 +614,7 @@ pub fn netlify_site_to_toml(v: &NetlifyLive<'_>) -> Result<SiteImport, ProjectEr
     }
     notes.extend(domain_notes(&name, &hosts));
     out.notes.extend(notes);
-    let mut left_out = Vec::new();
-    var_notes("Netlify", &name, v.target, v.vars, &NETLIFY_OWN, "secret on Netlify", &mut out, &mut left_out);
+    let left_out = var_notes("Netlify", &name, v.target, v.vars, &NETLIFY_OWN, "secret on Netlify", &mut out);
     out.notes.push("what Netlify sets when it builds and runs isn't among the site's variables: code that reads URL, DEPLOY_URL or CONTEXT reads ROLL_PUBLIC_URL or ROLL_ENVIRONMENT instead".into());
     let (toml, notes) = out.finish()?;
     Ok(SiteImport { toml, notes, name, left_out })
