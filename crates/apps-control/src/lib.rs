@@ -3701,6 +3701,24 @@ impl Apps {
             }
             vars.insert("ROLL_GIT_URL".into(), (url.clone(), "roll"));
         }
+        // An upload from a Git checkout (`roll up`; Vercel's `VERCEL_GIT_COMMIT_SHA` on a CLI
+        // deploy): its commit and branch as a Git source's, and `ROLL_GIT_DIRTY=1` when its tree
+        // had local changes. Never a remote URL: one can carry a credential.
+        if matches!(svc.source, Source::Upload) && !deployment.is_empty() {
+            let d = deployment.to_string();
+            if let Ok((dep, git)) = self.db(move |s| Ok((s.deployment(&d)?, s.upload_git(&d)?))).await {
+                if let Some(sha) = dep.revision {
+                    vars.insert("ROLL_GIT_COMMIT".into(), (sha, "roll"));
+                }
+                let git = git.unwrap_or_default();
+                if let Some(b) = git.branch {
+                    vars.insert("ROLL_GIT_BRANCH".into(), (b, "roll"));
+                }
+                if git.dirty {
+                    vars.insert("ROLL_GIT_DIRTY".into(), ("1".into(), "roll"));
+                }
+            }
+        }
         // Traces turned on: the OpenTelemetry SDK's own variables, to this environment's address.
         let mut trace_endpoint = false;
         if let Some(base) = &self.cfg.otlp_base {
@@ -5659,7 +5677,7 @@ impl ResolvedVars {
             .iter()
             // `ROLL_AWAKE_URL` is roll's own on every web service: its arrival isn't a change of
             // the service's to deploy (each deployment gets it).
-            .filter(|(k, _)| !matches!(k.as_str(), "ROLL_DEPLOYMENT" | "ROLL_GIT_COMMIT" | "ROLL_GIT_BRANCH" | "ROLL_GIT_TAG" | "ROLL_AWAKE_URL"))
+            .filter(|(k, _)| !matches!(k.as_str(), "ROLL_DEPLOYMENT" | "ROLL_GIT_COMMIT" | "ROLL_GIT_BRANCH" | "ROLL_GIT_TAG" | "ROLL_GIT_DIRTY" | "ROLL_AWAKE_URL"))
             // roll's `WEB_CONCURRENCY` follows `cpu` and `memory_mb`, settings a deploy already says;
             // the service's own value is a change like any.
             .filter(|(k, _)| !(k == "WEB_CONCURRENCY" && self.sources.get(k.as_str()).copied() == Some("roll")))

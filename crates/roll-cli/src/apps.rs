@@ -2490,14 +2490,45 @@ fn ago_ms(d: &str) -> anyhow::Result<i64> {
     })
 }
 
-/// The git commit `dir` is checked out at: its sha, its subject, and whether the tree has local
-/// changes. None outside a git checkout (or without git).
-fn git_head(dir: &Path) -> Option<(String, String, bool)> {
+/// The git commit a directory is checked out at.
+struct GitHead {
+    sha: String,
+    subject: String,
+    /// None on a detached HEAD.
+    branch: Option<String>,
+    /// The tree has local changes (an untracked file counts).
+    dirty: bool,
+}
+
+/// The git commit `dir` is checked out at. None outside a git checkout (or without git). Never
+/// its remote: a URL can carry a credential.
+fn git_head(dir: &Path) -> Option<GitHead> {
     let git = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(dir).args(args).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
     let head = git(&["log", "-1", "--format=%H%x00%s"])?;
     let (sha, subject) = head.split_once('\0')?;
+    let branch = git(&["symbolic-ref", "-q", "--short", "HEAD"]).filter(|b| !b.is_empty());
     let dirty = git(&["status", "--porcelain"]).is_some_and(|s| !s.is_empty());
-    Some((sha.to_string(), subject.chars().take(500).collect(), dirty))
+    Some(GitHead { sha: sha.to_string(), subject: subject.chars().take(500).collect(), branch, dirty })
+}
+
+/// An upload's message (the one given, else the checkout's last commit, said to have local
+/// changes when the tree isn't clean) and its commit, branch and local changes: the instances'
+/// `ROLL_GIT_*`, as a Git source's. Text is percent-encoded: a subject or a branch needn't be ASCII.
+fn with_git(mut req: reqwest::RequestBuilder, message: Option<&String>, git: Option<&GitHead>) -> reqwest::RequestBuilder {
+    let message = message.cloned().or_else(|| git.map(|g| if g.dirty { format!("{} (with local changes)", g.subject) } else { g.subject.clone() }));
+    if let Some(m) = &message {
+        req = req.header("x-roll-message", urlencoding::encode(m).into_owned());
+    }
+    if let Some(g) = git {
+        req = req.header("x-roll-revision", &g.sha);
+        if let Some(b) = &g.branch {
+            req = req.header("x-roll-branch", urlencoding::encode(b).into_owned());
+        }
+        if g.dirty {
+            req = req.header("x-roll-dirty", "1");
+        }
+    }
+    req
 }
 
 /// Arguments as one `sh -c` command, each quoted when the shell would split or expand it.
@@ -3066,16 +3097,7 @@ pub async fn up(api: &Api, json_out: bool, u: Up) -> anyhow::Result<()> {
     if u.override_freeze {
         req = req.header("x-roll-override", "1");
     }
-    // The message: the one given, else the checkout's last commit (said to have local changes
-    // when the tree isn't clean), percent-encoded since a subject needn't be ASCII.
-    let message = u.message.clone().or_else(|| git.as_ref().map(|(_, subject, dirty)| if *dirty { format!("{subject} (with local changes)") } else { subject.clone() }));
-    if let Some(m) = &message {
-        req = req.header("x-roll-message", urlencoding::encode(m).into_owned());
-    }
-    if let Some((sha, _, _)) = &git {
-        req = req.header("x-roll-revision", sha);
-    }
-    let res = req.send().await.with_context(|| format!("can't reach {}", api.base))?;
+    let res = with_git(req, u.message.as_ref(), git.as_ref()).send().await.with_context(|| format!("can't reach {}", api.base))?;
     let status = res.status();
     let dep: Value = res.json().await.unwrap_or(Value::Null);
     if !status.is_success() {
@@ -3417,10 +3439,8 @@ async fn up_all(api: &Api, json_out: bool, dir: &Path, u: &Up) -> anyhow::Result
                 if u.override_freeze {
                     req = req.header("x-roll-override", "1");
                 }
-                if let Some(m) = &u.message {
-                    req = req.header("x-roll-message", urlencoding::encode(m).into_owned());
-                }
-                let res = req.send().await.with_context(|| format!("can't reach {}", api.base))?;
+                let git = git_head(&dir.join(root));
+                let res = with_git(req, u.message.as_ref(), git.as_ref()).send().await.with_context(|| format!("can't reach {}", api.base))?;
                 let (ok, v) = (res.status().is_success(), res.json::<Value>().await.unwrap_or(Value::Null));
                 anyhow::ensure!(ok, "{n}: {}", v["error"].as_str().unwrap_or("the upload failed"));
                 Some(v)
@@ -7227,10 +7247,10 @@ mod tests {
         std::fs::write(d.path().join("a"), "1").unwrap();
         git(&["add", "a"]);
         git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "Café ✓ ready"]);
-        let (sha, subject, dirty) = git_head(d.path()).unwrap();
-        assert_eq!((sha.len(), subject.as_str(), dirty), (40, "Café ✓ ready", false));
+        let g = git_head(d.path()).unwrap();
+        assert_eq!((g.sha.len(), g.subject.as_str(), g.dirty), (40, "Café ✓ ready", false));
         std::fs::write(d.path().join("b"), "2").unwrap();
-        assert!(git_head(d.path()).unwrap().2, "an untracked file is a local change");
+        assert!(git_head(d.path()).unwrap().dirty, "an untracked file is a local change");
         assert!(git_head(tempfile::tempdir().unwrap().path()).is_none());
     }
 

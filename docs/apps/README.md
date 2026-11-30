@@ -1565,7 +1565,10 @@ copy would read them, and that can take less than deploying where they are). A s
 - What a deploy injects, lowest to highest precedence: roll's own (`PORT`,
   `ROLL_SERVICE`, `ROLL_ENVIRONMENT`, `ROLL_DEPLOYMENT`, `ROLL_PUBLIC_URL`,
   `ROLL_PRIVATE_HOST`; for a repo or Git URL service `ROLL_GIT_COMMIT`, the deployment's commit, and
-  `ROLL_GIT_BRANCH`, the branch the environment follows, with `ROLL_GIT_URL` for a Git URL; and in each container
+  `ROLL_GIT_BRANCH`, the branch the environment follows, with `ROLL_GIT_URL` for a Git URL; for a
+  `roll up` from a Git checkout (Vercel's `VERCEL_GIT_COMMIT_SHA` on a CLI deploy) the checkout's
+  commit and branch as `ROLL_GIT_COMMIT` and `ROLL_GIT_BRANCH`, and `ROLL_GIT_DIRTY=1` when its
+  tree had local changes (never its remote, which can carry a credential); and in each container
   `ROLL_INSTANCE`, its name as roll's log lines give it: Railway's `RAILWAY_GIT_COMMIT_SHA` and
   `RAILWAY_REPLICA_ID`, Heroku's `DYNO`, for an error tracker's release and a log's source),
   links, the environment's project secrets, the service's variables. The commit and branch never
