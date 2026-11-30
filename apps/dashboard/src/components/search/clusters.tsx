@@ -255,7 +255,7 @@ function RecentlyDeleted({ deleted, onRestored }: { deleted: DeletedSearchCluste
             <li key={d.id} className="rise border-b border-line px-5 py-3.5 last:border-0">
               <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
                 <div className="min-w-0 flex-1">
-                  <p className="truncate text-[13px] text-muted">{d.name}</p>
+                  <p title={d.name} className="truncate text-[13px] text-muted">{d.name}</p>
                   <p className="truncate font-mono text-[11px] text-subtle">
                     {d.id} · {formatBytes(d.stored_bytes)} kept · deleted {ago(d.deleted_at)} · purged{" "}
                     {new Date(d.purge_at * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}

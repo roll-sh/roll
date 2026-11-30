@@ -258,7 +258,7 @@ export const RequestEditor = forwardRef<
                 <span className="w-3 shrink-0 text-center text-[10px] text-subtle">
                   {KIND_MARK[s.kind]}
                 </span>
-                <span className="min-w-0 flex-1 truncate">{s.label}</span>
+                <span title={s.label} className="min-w-0 flex-1 truncate">{s.label}</span>
                 {s.detail && <span className="shrink-0 font-sans text-[11px] text-subtle">{s.detail}</span>}
               </button>
             </li>

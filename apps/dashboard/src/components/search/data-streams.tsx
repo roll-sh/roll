@@ -143,7 +143,7 @@ export function DataStreams({ cluster, indices, onSelect }: { cluster: SearchClu
               return (
                 <tr key={d.name} className="border-b border-line last:border-0">
                   <td className="max-w-80 px-5 py-2.5">
-                    <div className="truncate font-mono text-[12px]">{d.name}</div>
+                    <div title={d.name} className="truncate font-mono text-[12px]">{d.name}</div>
                     {d.template && <div className="truncate font-mono text-[11px] text-subtle">template {d.template}</div>}
                   </td>
                   <td className="whitespace-nowrap px-3 py-2.5 text-right font-mono text-[12px] tabular-nums">

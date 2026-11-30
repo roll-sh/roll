@@ -376,7 +376,7 @@ function Changes({ title, rows }: { title: string; rows: EvalChange[] }) {
           <tbody>
             {rows.slice(0, 10).map((r) => (
               <tr key={r.query} className="border-b border-line last:border-0">
-                <td className="truncate py-1.5 pr-2">{r.query}</td>
+                <td title={r.query} className="truncate py-1.5 pr-2">{r.query}</td>
                 <td className="w-16 py-1.5 text-right font-mono tabular-nums text-subtle">{scoreText(r.baseline)}</td>
                 <td className="w-16 py-1.5 text-right font-mono tabular-nums text-subtle">{scoreText(r.candidate)}</td>
                 <td className="w-20 py-1.5 text-right font-mono tabular-nums">{changeText(r.difference)}</td>

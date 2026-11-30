@@ -93,7 +93,7 @@ function Apps() {
             <li key={a.id} className="flex items-center gap-3 border-b border-line px-5 py-3 last:border-0">
               <Boxes className="size-4 shrink-0 text-subtle" strokeWidth={1.5} />
               <div className="min-w-0 flex-1">
-                <p className="truncate font-mono text-[13px]">{a.id}</p>
+                <p title={a.id} className="truncate font-mono text-[13px]">{a.id}</p>
                 <p className="truncate font-mono text-[11px] text-subtle" title={a.url}>
                   {a.url}
                 </p>
@@ -197,7 +197,7 @@ function Functions({ onRuns }: { onRuns: (id: string) => void }) {
                 <div className="min-w-0 flex-1">
                   <p className="flex items-center gap-2 text-[13px]">
                     <span className="font-mono">{f.id}</span>
-                    {f.name && f.name !== f.id && <span className="truncate text-muted">{f.name}</span>}
+                    {f.name && f.name !== f.id && <span title={f.name} className="truncate text-muted">{f.name}</span>}
                     {f.paused && <Chip>paused</Chip>}
                   </p>
                   <FunctionChips f={f} />
@@ -293,7 +293,7 @@ function Runs({ fn, setFn }: { fn: string; setFn: (f: string) => void }) {
                   <span className="font-mono">{r.function_id}</span>
                   <span className="ml-2 text-[11px] text-subtle">{r.events[0]?.name}</span>
                 </p>
-                <p className="truncate font-mono text-[11px] text-subtle">{r.id}</p>
+                <p title={r.id} className="truncate font-mono text-[11px] text-subtle">{r.id}</p>
               </div>
               <RunStatusLabel r={r} now={now} />
               <span className="w-16 text-right font-mono text-[11px] text-subtle tabular-nums">{runDuration(r, now)}</span>

@@ -1,5 +1,5 @@
 import { ChevronRight, FileText, GitBranch, Image, LoaderCircle, Plus, Terminal } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type KeyboardEvent } from "react";
 import { appsApi, parseEnv, SERVICE_NAME, type Plan, type Quote, type RootCandidate, type Service, type ServiceType, type Source } from "@/lib/apps-api";
 import { ApiError, codeApi, type GithubInstallation, type Owner, type Repo } from "@/lib/code-api";
 import { STARTERS, starterFiles } from "@/lib/starters";
@@ -320,8 +320,18 @@ export function NewServiceSheet({
     }
   };
 
+  // Enter in one of its fields deploys, as the button does once everything is filled in. A field
+  // that handles Enter itself (a picker) keeps it.
+  const enter = (e: KeyboardEvent<HTMLDivElement>) => {
+    const t = e.target as HTMLElement;
+    if (e.key !== "Enter" || e.defaultPrevented || e.nativeEvent.isComposing || !(t instanceof HTMLInputElement) || t.type === "checkbox" || t.type === "radio") return;
+    if (from === "upload" || from === "file" || !ready) return;
+    e.preventDefault();
+    void create();
+  };
+
   return (
-    <>
+    <div className="contents" onKeyDown={enter}>
       <Head tile={<KindTile kind="service" size={30} />} title="New service" sub="Your code, scales to zero" onClose={onClose} />
       <div className="flex gap-1 border-b border-line px-3 pb-2" role="radiogroup" aria-label="Source">
         {FROM.map(({ value, label, Icon }) => (
@@ -643,7 +653,7 @@ export function NewServiceSheet({
           </button>
         )}
       </div>
-    </>
+    </div>
   );
 }
 

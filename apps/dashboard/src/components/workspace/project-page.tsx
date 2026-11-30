@@ -134,8 +134,8 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
       crumb={
         <button onClick={() => setSettings(true)} className="flex min-w-0 items-center gap-2 rounded-md py-0.5 pr-1.5 pl-0.5 transition-colors hover:bg-white/[0.05]" title="Project settings">
           <ProjectIcon project={project} className="size-5" />
-          <span className="truncate">{project.name}</span>
-          {project.description && <span className="truncate font-normal text-subtle max-lg:hidden">{project.description}</span>}
+          <span title={project.name} className="truncate">{project.name}</span>
+          {project.description && <span title={project.description} className="truncate font-normal text-subtle max-lg:hidden">{project.description}</span>}
         </button>
       }
       actions={

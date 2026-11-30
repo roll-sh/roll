@@ -49,7 +49,7 @@ export function Sinks() {
             {sinks.map((s) => (
               <li key={s.id} className="flex flex-wrap items-center gap-3 px-3 py-2">
                 <span className={`w-12 shrink-0 ${s.status === "error" ? "text-danger" : s.status === "ok" ? "text-ok" : "text-subtle"}`}>{s.status}</span>
-                <span className="min-w-0 flex-1 truncate font-mono">{s.url}</span>
+                <span title={s.url} className="min-w-0 flex-1 truncate font-mono">{s.url}</span>
                 <span className="shrink-0 text-subtle">{s.delivered_at ? `sent ${relative(s.delivered_at)}` : "nothing sent yet"}</span>
                 {s.status === "error" && (
                   <button onClick={() => void act(() => accessApi.retrySink(s.id))} className={btn}>

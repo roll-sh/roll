@@ -213,7 +213,7 @@ function Row({ label, value }: { label: string; value: string }) {
   return (
     <div className="flex items-center justify-between gap-3 px-5 py-2.5">
       <dt className="text-subtle">{label}</dt>
-      <dd className="truncate font-mono">{value}</dd>
+      <dd title={value} className="truncate font-mono">{value}</dd>
     </div>
   );
 }

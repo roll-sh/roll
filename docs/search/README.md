@@ -1572,35 +1572,67 @@ filtered listing; and the auth matrix's probe of storage's nested route (also br
 
 Ranked; the top item is in progress. Updated as work lands (the watchdog reads this list).
 
-Working order (2026-11-29). Work in review or fixing first:
-- item 29's read security (#1354, fifth round): a role query on a field the same role's
-  `field_security` hides fails open in searches, on main today, because the security filter is
-  built on the reader's field table; the fix builds it on the index's (filtered aliases bounding
-  suggest and get, and runtime-only fields failing closed, are reviewed and hold);
-- item 18's `_plugins/_alerting` on OpenSearch-flavor clusters (#1299, third round: the creator
-  resolved once per run and refused when gone, the alerting indices made without templates and
-  bound to a digest of each monitor, document-level alert caps, a redacted header kept only with
-  its URL and method, checked intervals);
-- item 15's follow-up: Elasticsearch's private `index.store.snapshot.*` settings refused outside
-  `_mount`'s own restore, plus the Workbench's last LOWs (stored bytes measured before parsing,
-  `index.roll.*` dropped from a foreign bucket's metadata, evaluate borrowing its list).
+Working order (2026-11-30, after the product review against Elastic Cloud, OpenSearch Service,
+Algolia, Typesense and Meilisearch: ~/.local/share/roll-review/search/product-review-2026-11-30.md
+on the watchdog's machine; its gaps are folded in below). Work in review or fixing first:
+- item 34's slice 1a (#1475, first round: a stop that applies every trusted operation before it
+  flushes and covers what the follower served, the drain guarded by the look that found the
+  leader gone, the mapping never older than the operations, `held_at` only on progress; by-query
+  deletes refused on a follower, the follower user's `remote_indices` enforced, the grant written
+  under the leader's lock, a follow checked as index creation is, and idle polling backed off and
+  capped).
+
+In progress:
+- **who did what** (the review's gap 2): every state-changing control-plane action on a cluster
+  (delete, allowlist, credentials, keys, branch, reset) in that cluster's audit log with the
+  person, their address and the route; console requests through the control plane carry their
+  origin and obey the cluster's IP allowlist. roll-access's half (a session's writes as audit rows,
+  sinks for products' events) is the access thread's;
+- item 18's OTLP over gRPC (stock Collectors export over gRPC on 4317 by default; the same
+  decoders, keys and bounds as the HTTP intake).
 
 Then:
-- item 34's slice 1a (the design landed in #1402 after three reviews: the follower trusts only the
-  leader's tenure and what its adoption record names, keeps what it applied when it pauses,
-  fails or stops, and holds leader WAL for at most an hour of progress; section 9 lists what the
-  slice's PR settles);
-- item 18's OTLP over gRPC;
+- **an undo in place and backups by default** (gap 3): restore a cluster to an earlier moment under
+  its own name (item 32's manifest swap, `reset` taking `at`), a history window per cluster
+  rather than one node flag, and a daily snapshot policy on `found-snapshots` for every new
+  cluster;
+- **cost that follows use** (gap 1): CPU time metered per request (as `embed.rs` measures jobs)
+  rather than a flat price per million, usage across a person's clusters, a hard spend cap, and
+  the comparison bars brought up to date (OpenSearch Serverless's NextGen collections scale to
+  zero; Elastic Serverless is missing). The price itself is the user's call;
+- **the tools teams already have** (gap 4, replacing item 18's "Visualizations"): Kibana 9.5.5,
+  OpenSearch Dashboards 3.9 and Grafana's Elasticsearch data source against roll, and Filebeat,
+  Fluent Bit, Vector and Logstash shipping to it, as a Docker matrix beside the client matrix, and
+  fixing what it finds;
+- item 34's slice 1b (resume, stats, metadata sync, and notification in place of slice 1a's
+  polling);
+- **the size ceiling, measured** (gap 5's measuring half, above item 6): one cluster's largest
+  index, ingest rate and query load on one node, published in docs/benchmarks/search.md;
 - item 15: judgment-list routes classified by the list's index (`_from_clicks` then needs read on
   its body index);
-- item 16 (cold start at size): download scheduling alone doesn't keep the win (first write
-  505 → 797 ms at load 120); the lazy-sections build on `feature/search-cold-start-at-size` is
+- item 16 (cold start at size): the lazy-sections build on `feature/search-cold-start-at-size` is
   rerun under one load before deciding;
 - item 11: `roll search chat` on a TTY prints a visible break instead of the joiner, if a terminal
-  (iTerm2, by its source) deletes U+2060 (rag.md, "Left to the renderer", has the one-line check);
-- `review_limits::a_failing_sort_script_stops_at_its_first_failure` asserts on a counter every test
-  in its binary bumps, so it fails now and then: give it a counter of its own.
+  (iTerm2, by its source) deletes U+2060;
+- the review's other gaps, in its order: single sign-on on the data plane (SAML, OIDC, JWT realms;
+  gap 6); email, Slack and PagerDuty actions for watches and alerts (7); app search without a
+  designed mapping (8); a live tail and export in Discover, and an app's logs one click from the
+  app (9); dashboard component tests and a search coverage map (10); a path from roll streams
+  into search (11); region, uptime and a status page (12); a version policy, with Elasticsearch
+  9.6 out (13); a cluster's metrics, slow logs and audit to the outside (14); the cluster page's
+  sixteen tabs (15);
+- the review LOWs left open: #1299's L-3 and L-8, #1354's H2, and a pattern in
+  `ignore_index_settings` dropping the shard count on a snapshot Elasticsearch wrote.
 
+Landed 2026-11-29 (night) and 30: read security on main closed (#1354: a role query on a field
+its own `field_security` hides, runtime-only fields and composite sub-fields fail closed;
+`_cat/count` counts a query, #1481); OpenSearch Alerting (#1299, item 18, after six reviews:
+query-, bucket- and document-level monitors run as their creator at their rights now, the
+alerting indices made without templates and bound to a digest of each monitor, sends public
+only and bounded, redacted URLs and headers kept only with their request); restore and `_mount`
+settings as Elasticsearch takes them, unmodifiable ones never touched, and the Workbench's last
+LOWs (#1470); a webhook secret that's a `roll://` reference refused (#1469); two tests that
+timing broke (#1492, and the parked-errors bound).
 Landed 2026-11-28 (afternoon) and 29: read-only ES|QL for agents (#1111, item 30, after five
 reviews: every index a query reads authorized as it plans, views a wildcard reaches skipped when
 the caller can't use them); OTLP metrics (#1265, item 18: data points as Elasticsearch 9.5.5's own
