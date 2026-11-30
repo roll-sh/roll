@@ -59,7 +59,7 @@ const COPY_OWNER: &str = "copied_owner";
 fn copied_sql(sql: &str) -> anyhow::Result<String> {
     let server = COPIED_SERVER.lock().unwrap().clone().ok_or_else(|| anyhow::anyhow!("no postgres copied"))?;
     let o = std::process::Command::new("docker").args(["exec", &server, "psql", "-U", "postgres", "-X", "-At", "-v", "ON_ERROR_STOP=1", "-c", sql]).output()?;
-    anyhow::ensure!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr).trim().to_string());
+    anyhow::ensure!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr).trim());
     Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 

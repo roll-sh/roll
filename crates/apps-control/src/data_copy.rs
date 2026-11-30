@@ -175,7 +175,7 @@ fn plain(name: &str, dash: bool) -> bool {
 fn extensions(lines: &[String], nonce: &str) -> std::result::Result<Vec<Extension>, String> {
     let unhex = |h: &str| -> Option<String> {
         let b = h.as_bytes();
-        (b.len() % 2 == 0 && b.len() <= 512).then_some(())?;
+        (b.len().is_multiple_of(2) && b.len() <= 512).then_some(())?;
         String::from_utf8(b.chunks(2).map(|p| u8::from_str_radix(std::str::from_utf8(p).ok()?, 16).ok()).collect::<Option<Vec<u8>>>()?).ok()
     };
     if !lines.iter().any(|l| l.strip_prefix(MARK).is_some_and(|r| r.trim() == format!("looked {nonce}"))) {
