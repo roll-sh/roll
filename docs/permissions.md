@@ -489,13 +489,44 @@ first, so they can't hide what runs, and anything that makes or changes credenti
     database from before this is put right by its next deploy or its next query through roll.
     `an_event_triggers_function_is_taken_back_from_the_roles_handed_to_code` replays the attack,
     from a branch's app role and from a writer through `roll_owner`.
+  - The same goes for a trigger or a rule on a table a superuser owns: its functions (the
+    trigger's own, one in its `WHEN` clause, one in a rule's action) run as whoever's statement
+    fires it, so once a role that owns one has replaced its body, the operator's `INSERT` runs
+    it as the superuser. roll's own sessions fire neither (they run as a replica's), but the
+    operator's SQL keeps them. So in the same places, for every trigger (not an internal one)
+    and rule on a superuser's table (partitioned and foreign ones too) that calls a function
+    whose owner isn't a superuser, roll disables it (`ALTER TABLE … DISABLE TRIGGER` or
+    `DISABLE RULE`), takes the function back, and says so the same way: the trigger's or rule's
+    comment, rolld's log and the query's `notices`, with how to enable it as it was (`ALTER TABLE
+    … ENABLE TRIGGER …`, or `ENABLE REPLICA`/`ENABLE ALWAYS`). Disabling waits 5 s at most for
+    writes in progress on the table; a transaction writing to it for longer fails the SQL, which
+    can be sent again. A `SECURITY DEFINER` function is taken back too, and made `SECURITY
+    INVOKER`: its owner can drop `SECURITY DEFINER` whenever it likes (`ALTER FUNCTION …
+    SECURITY INVOKER`), between roll's look and the operator's statement too, and a superuser's
+    `SECURITY DEFINER` function would run the body the role wrote as the superuser for anyone,
+    the role included, through a trigger on a table of its own. Triggers and rules on the app's
+    own tables are left alone: its role can put any there, and writing to its tables as the
+    superuser runs them as any trigger would. A trigger the operator puts on their own table
+    that calls the app's function (`EXECUTE FUNCTION set_updated_at()`) is disabled too, since
+    the app can rewrite that function: the next deploy gives the table to the app's role, and the
+    function with it, and the trigger can be enabled again then.
+    `a_triggers_function_on_a_superusers_table_is_taken_back_from_the_roles_handed_to_code`
+    replays it, with a rule and a `SECURITY DEFINER` function.
+  - Not covered: what can't be disabled. A view's query, `INSTEAD OF` triggers and rules (Postgres
+    disables neither on a view), a column's default, a check constraint, an index's expression,
+    an operator or an aggregate that calls a role's function all run it as the superuser whose
+    statement uses them; taking the function back would stop the next rewrite, not one already
+    made. roll no longer hands an owner role a function a trigger or rule (a view's too) calls on a
+    relation that stays a superuser's, and a relation the project's superuser made is the app
+    role's after the next deploy.
   - The operator's own SQL and an `admin` grant's is theirs, so it keeps the database's
     `search_path` (`SELECT * FROM users` has to work) and its triggers. Where the app's role or
     a write-only grant
     could have planted something, qualify what you call (`pg_catalog.format(…)`, `public.users`)
     or start with `SET search_path = pg_catalog, pg_temp`, or send the SQL with a grant that may
-    only write: its role isn't worth taking over. A trigger or a view's function on a table the
-    superuser's SQL touches runs as the superuser too, whatever the path.
+    only write: its role isn't worth taking over. A function on a table the app's role owns (a
+    trigger's, a default's), or one a view the superuser's SQL reads calls, runs as the superuser
+    too, whatever the path.
 - Redis commands: commands that only read are `read`; `FLUSHDB`, `FLUSHALL`, `SWAPDB` and scripts
   (`EVAL`, `FCALL`, `FUNCTION`, `SCRIPT`) are `delete`; the server's own, Redis's `@dangerous`
   category (`ACL`, `CONFIG`, `MONITOR` and `SYNC`, which stream everyone's commands and data,

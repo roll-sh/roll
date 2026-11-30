@@ -2467,7 +2467,10 @@ code's tools through `/v1/mcp?toolsets=code`, where their session decides throug
    one back from a role that isn't (an older roll handed app roles and `roll_owner` every
    routine), disables its trigger until the operator has read the function, since the role
    could have replaced its body, and says so in the query's `notices` and on the trigger's
-   comment: docs/permissions.md, "SQL as the superuser runs in a database it doesn't own");
+   comment; the same for a trigger's or rule's function on a superuser's table, which runs as
+   the operator whose `INSERT` fires it (a `SECURITY DEFINER` one made `SECURITY INVOKER`, since
+   its owner could drop that at any time): docs/permissions.md, "SQL as the superuser runs in a
+   database it doesn't own");
    `what_needs_me` (#597); query parameters and body fields held to their routes by tests
    (#589, #594), apps' S3 and bucket drains and `apps_import` (#584, #592), a PagerDuty key
    redacted outside queues (#586); `previews_wait` (#555), 2026-07-28's resource-not-found
