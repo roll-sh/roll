@@ -44,6 +44,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/previews/{id}/notes/{note}/crop", get(note_crop))
         .route("/v1/previews/{id}/notes/{note}/screen", post(attach_screen))
         .route("/v1/previews/{id}/notes/{note}/requests", post(attach_requests))
+        .route("/v1/previews/{id}/notes/{note}/recording", get(note_recording).post(attach_recording))
         .route("/v1/previews/{id}/mail", get(mails))
         .route("/v1/previews/{id}/mail/{mail}", get(mail_raw))
         .route("/v1/previews/{id}/screenshot.png", get(screenshot_link))
@@ -626,8 +627,15 @@ async fn notes(AxState(e): S, Path(id): Path<String>) -> crate::Result<Json<serd
     let untrusted = !e.store.row(&id)?.trusted;
     let notes = e.open_notes(&id).await.map_err(|err| Error::Internal(format!("{err:#}")))?;
     let mut requests = e.note_requests(&id).await?;
+    let recorded = e.store.recorded_notes(&id)?;
     let mut v = serde_json::json!({ "notes": notes });
     mark_guests(&mut v);
+    // Which notes keep a session replay (`GET …/notes/{note}/recording`).
+    for n in v["notes"].as_array_mut().into_iter().flatten() {
+        if n["id"].as_str().is_some_and(|id| recorded.contains(id)) {
+            n["recording"] = serde_json::json!(true);
+        }
+    }
     // Each note's reviewer's own requests through roll. A guest's are outside like the rest of
     // their note, and a fork's preview's whoever left the note: their paths are its code's words.
     for n in v["notes"].as_array_mut().into_iter().flatten() {
@@ -710,6 +718,48 @@ async fn attach_requests(AxState(e): S, Path((id, note)): Path<(String, String)>
     };
     let requests = e.attach_requests(&id, &note, &body.through, by.as_deref()).await?;
     Ok(Json(serde_json::json!({ "note": note, "requests": requests })))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AttachRecording {
+    recording: String,
+}
+
+/// A note's reviewer's session replay (their `recording` token, which the page's button gave
+/// roll's window), kept as the note's: its author's only, once.
+async fn attach_recording(AxState(e): S, Path((id, note)): Path<(String, String)>, who: Option<axum::Extension<roll_auth::SignedIn>>, grant: Option<axum::Extension<roll_auth::Grant>>, Json(body): Json<AttachRecording>) -> crate::Result<Json<serde_json::Value>> {
+    check_id(&id)?;
+    if !crate::store::note_id_ok(&note) || !body.recording.starts_with("rrc_") || body.recording.len() > 64 {
+        return Err(Error::BadRequest("expected a note id and {recording: \"rrc_…\"}".into()));
+    }
+    let by = match (who, grant) {
+        (Some(axum::Extension(u)), None) => Some(aliases_of(&e, Some(&u)).await?),
+        (_, Some(axum::Extension(g))) => Some(vec![format!("token:{}", g.name)]),
+        (None, None) => None,
+    };
+    e.attach_recording(&id, &note, &body.recording, by.as_deref()).await?;
+    Ok(Json(serde_json::json!({ "note": note, "recording": true })))
+}
+
+/// A note's session replay: `{note, origin, outside?, recording}`, for the dashboard's player.
+/// What a page's recorder sent, cleaned when it was kept: the page's own words all the same (a
+/// fork's preview's, and a guest's, marked outside), so never anything to run or to follow.
+/// Never cached: it's gone with its note.
+async fn note_recording(AxState(e): S, Path((id, note)): Path<(String, String)>) -> crate::Result<Response> {
+    check_id(&id)?;
+    if !crate::store::note_id_ok(&note) {
+        return Err(Error::NotFound("that note has no session replay".into()));
+    }
+    let rec = e.note_recording(&id, &note).await?;
+    let outside = rec.guest || !e.store.row(&id)?.trusted;
+    // The recording is JSON already (`recording::clean` wrote it): put in whole, never read again.
+    let body = format!("{{\"note\":{},\"origin\":{},{}\"recording\":{}}}", serde_json::json!(note), serde_json::json!(rec.origin), if outside { "\"outside\":true," } else { "" }, rec.json);
+    let mut resp = ([(axum::http::header::CONTENT_TYPE, "application/json"), (axum::http::header::CACHE_CONTROL, "private, no-store"), (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff")], body).into_response();
+    if outside {
+        resp.headers_mut().insert(roll_auth::lockdown::OUTSIDE_HEADER, axum::http::HeaderValue::from_static("true"));
+    }
+    Ok(resp)
 }
 
 /// Resolve a note left on the preview's page (its review's id): the page stops listing it.

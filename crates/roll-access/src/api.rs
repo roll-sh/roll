@@ -1172,14 +1172,18 @@ async fn remembered(a: &Arc<Access>, id: &str, remember: Option<&str>) -> crate:
     }
     // A route whose product reads only the indices the grant reaches names no index of its own:
     // a rule from it would reach every index of the resource (search's ES|QL).
-    if catalog::find(&found.method, &found.route, &found.path).is_some_and(|f| f.row.filters_index) {
+    if catalog::find(&found.method, &found.route, &found.path).is_some_and(|f| f.row.filters_index && !matches!(f.row.target, catalog::Tgt::List { .. })) {
         return Err(Error::BadRequest("this route reads whatever indices its request names: approve it once".into()));
     }
     // The indices it was about stay part of it (`cl_1/logs-a` is cluster `cl_1`, index `logs-a`);
     // a secrets request names one key, and a name that isn't one would remember as a pattern; a
     // search request that excluded indices would remember as a rule reaching them.
     if found.scope_index.as_deref().is_some_and(|ix| !roll_auth::scope::rememberable_part(&found.product, ix)) {
-        let why = if found.product == "secrets" { "this request names no single encryption key" } else { "this request excludes indices, which a rule can't" };
+        let why = match found.product.as_str() {
+            "secrets" => "this request names no single encryption key",
+            "mcp" => "this request names no single tool",
+            _ => "this request excludes indices, which a rule can't",
+        };
         return Err(Error::BadRequest(format!("{why}: approve it once")));
     }
     // A secret lent to another product's route (apps' DNS token, search's rotated password) at an

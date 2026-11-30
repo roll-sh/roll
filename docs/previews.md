@@ -2231,6 +2231,66 @@ land on the change.
   `screen` names. Nor on a roll apps service's pages, where `/__roll/screen` isn't roll's to
   answer: the button is offered only where roll previews' own proxy serves the script.
   `a_reviewers_own_screen_is_kept_with_their_note`.
+- A note keeps a session replay (Jam's and Marker.io's recordings, Vercel's comments): what its
+  reviewer's page looked like and what they did on it in about the minute before the note, to
+  watch in roll.
+  - **Recorded on the page**, by roll's own recorder (`recorder.js`, no library, put into the
+    button's script): one full snapshot of the DOM, then its mutations, scrolls, pointer moves
+    (one each 80 ms at most), clicks and viewport changes. It keeps two segments in memory, each
+    starting with a snapshot: a new one starts after 30 s of activity or 1 MiB, and the one
+    before the last goes, so a recording is about the last minute and 2 MiB at most. A page
+    whose snapshot alone is past 900 KiB isn't recorded.
+  - **Never what a person typed.** An input's, a textarea's and an editable region's value is as
+    many dots (64 at most); a select's options and anything under `[data-roll-mask]` too, with
+    what such a region says of itself (`alt`, `title`, `aria-label`) and no picture of its own.
+    A password field's value is never read at all, not for its length, and a field that was
+    ever one stays one (a "show password" switch). A button's label stays.
+  - **Nothing that runs, nothing of roll's.** No `<script>` or `<noscript>`, no `on…` handler,
+    no `javascript:` URL, no `srcdoc`, and none of roll's toolbar. A stylesheet the page can
+    read is kept as its rules (the player can't ask a private preview for it), its URLs made
+    whole.
+  - **Sent only with the note.** The recording is taken when the note's form opens (time spent
+    writing isn't in it) and stays in the page. On Send it goes to the preview's own host
+    (`POST /__roll/recording`, from the page's own origin, the visitor's cookie the credential,
+    as `/__roll/screen`), unless the reviewer unticks "Attach a replay of my last 48 s here".
+    roll answers a one-use token (`rrc_…`), which waits half an hour for its note (5 at most
+    per preview for the team, 5 per share link). A guest's note carries it (`recording`); for
+    the team the page hands it to roll's window (`fb_recording`), which posts the note and then
+    attaches it (`POST …/notes/{note}/recording`, the note's own author only, once a note). A
+    note goes without it when the upload takes over 2 s (roll's window opens on the click; a
+    guest's, sent from the page itself, waits 10 s).
+  - **Read as untrusted on roll.** The body is read no further than 2 MiB (413 past it), by its
+    shape (anything else a 400; 20,000 events and 100,000 nodes at most), and cleaned before
+    it's kept (`recording::clean`): masked again by the recorder's own rules, and everything
+    active left out again, whatever the recorder did. A page's code shares the recorder's
+    realm, and a fork's preview's is a stranger's.
+  - **Kept sealed**, with the deployment key, bound to its preview and its row (gzip first: a
+    DOM packs well), the latest 20 notes' per preview. With no key nothing is kept and the
+    page's script doesn't record. It goes with the note: resolving the note deletes it (by
+    whoever or whatever resolved it), a note no longer among the change's is refused and
+    dropped when asked for, and the preview's teardown deletes the rest.
+  - **Read by whoever reads the note**, in roll only: `GET …/notes/{note}/recording` answers
+    `{note, origin, recording}` for an open note of the preview's change, and the notes list
+    says `recording`. The preview's own host never answers one (`GET /__roll/recording` is a
+    404 from roll, never the app's), so a page's code can't read it back. A fork's preview's,
+    and a guest's, are marked outside (`outside`, `X-Roll-Outside`). No MCP tool: it's a page's
+    DOM for a player, up to megabytes of a page's own words, and nothing an agent acts on.
+  - **Played where nothing runs.** The note's thread on the sheet has "What they did on the
+    page before it": the DOM rebuilt in a frame with `sandbox` and no `allow-scripts`, whose
+    policy allows no script and nothing loaded but images, styles and fonts from the preview's
+    own origin (`origin` is roll's word for the service, never the recording's), so the
+    viewer's address reaches no other host. The player trusts neither the recorder nor roll's
+    cleaning: it makes each node through the DOM (never from markup), never makes a script, a
+    `meta`, a `base` or a frame (a frame, a video and a canvas are boxes of their size), drops
+    every handler, form target and URL that isn't the preview's own origin's, and takes no
+    pointer and no focus. Play and pause, a scrubber, and the pointer and clicks drawn over it;
+    it opens on the note's moment. With reduced motion there's no Play: the note's moment, and
+    the scrubber to step through. A private preview answers the frame nothing (its cookie is
+    the visitor's, not roll's), so pictures there are boxes of their size.
+  - **Not recorded:** shadow roots, canvases' pixels, frames' documents, and rules added through
+    the CSSOM between two snapshots. Not on roll apps' hosts (their proxy keeps no recordings).
+  `a_notes_session_replay_is_kept_sealed_and_masked_for_its_readers`,
+  `preview-replay.test.tsx`.
 - The open notes reach the pull request (Vercel's comments): the preview's own comment, updated
   in place, lists them (newest first, at most 10), each with its page, who and what as plain
   words (one line, markdown escaped: a note can't link, embed an image, mention or close
@@ -2362,11 +2422,13 @@ previews in it), the operator and admins see every project.
 | `POST /v1/previews/{id}/approve` | `{head}` (the head looked at) | `Preview`: that head of a fork's pull request on a Git URL service runs (`pull.approved_head`); the next push waits again. 409 when the preview moved on to another head or isn't a fork's pull request. Admin in the permissions catalogue, and no MCP tool: letting outside code run with the project's data is a person's call |
 | `POST /v1/previews/{id}/visit` | `{to}` (a URL at one of the preview's service hosts, under roll's preview domain or its project's own) | `{url}`: a one-use way into a team-access preview (`access: "team"`) at `to`'s host, good for a minute, for a person signed in to roll (a session; a token is a 403). 400 when the project's previews aren't `team` or `to` isn't the preview's; 403 for a person who may not open the project. Operator-only in the permissions catalogue: no grant ever gives one |
 | `POST /v1/previews/{id}/keep` | `{hours}` (0–720; 0 releases) | `Preview`: kept past its TTL until then (`kept_until`); a landed or closed change still ends it |
-| `GET /v1/previews/{id}/notes` | | `{notes: [{id, path, selector, note, by, at, replies: [{id, note, by, at}], crop, crop_as?, crop_own?, work?: {number, url}, requests?: [{at, service, method, path, status, ms, trace?, outside?}]}]}`: the notes left on its pages that nobody has resolved, every page's (the latest 500); `crop`: a picture of it is kept, `crop_own` when its reviewer took it of their own tab; `requests`: its reviewer's own requests through roll in the 2 minutes before its form opened (at most 50, newest first, paths masked; `trace` only one the preview still keeps; `outside` on a guest's note's and on a fork's preview's) |
+| `GET /v1/previews/{id}/notes` | | `{notes: [{id, path, selector, note, by, at, replies: [{id, note, by, at}], crop, crop_as?, crop_own?, work?: {number, url}, requests?: [{at, service, method, path, status, ms, trace?, outside?}], recording?}]}`: the notes left on its pages that nobody has resolved, every page's (the latest 500); `crop`: a picture of it is kept, `crop_own` when its reviewer took it of their own tab; `requests`: its reviewer's own requests through roll in the 2 minutes before its form opened (at most 50, newest first, paths masked; `trace` only one the preview still keeps; `outside` on a guest's note's and on a fork's preview's); `recording`: it keeps a session replay |
 | `GET /v1/previews/{id}/notes/{note}/crop` | | `image/png`: the note's element as a screenshot run cropped it from its page (`X-Roll-Crop-As`: how, when as its reviewer saw it), or the picture its reviewer took of their own tab (`X-Roll-Crop-Own: true`; `image/png`, `image/jpeg` or `image/webp`; a guest's marked outside); 404 until there's one |
 | `POST /v1/previews/{id}/notes/{note}/screen` | `{screen}` (the `rsc_…` token `POST /__roll/screen` answered the page) | `{note, crop_own: true}`: the picture the note's reviewer took of their own tab kept as its picture. 403 for anyone but the note's author (the operator excepted), and for a fork's preview (it takes no picture of a reviewer's own screen); 404 for a note that isn't the change's or a token that's used, gone (half an hour) or a guest's. No MCP tool: a person's own step from roll's window |
 | `POST /v1/previews/{id}/notes/{note}/requests` | `{through}` (the `rrq_…` token `POST /__roll/requests` answered the page) | `{note, requests}` (how many lines): the note's reviewer's own requests through roll kept as the note's. 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the change's, one that has its requests already, or a token that's used, gone (half an hour) or a guest's. No MCP tool: a person's own step from roll's window |
-| `POST /v1/previews/{id}/notes/{note}/resolve` | | `{resolved}`: a note on the preview's page (its review's id) resolved, so the page stops listing it; 404 for a note that isn't the change's |
+| `GET /v1/previews/{id}/notes/{note}/recording` | | `{note, origin, outside?, recording: {v: 1, path, at, events}}`: the note's session replay, for the dashboard's player. `origin`: the service its page was served from, the one origin the player loads from; `outside` (and `X-Roll-Outside`) on a fork's preview's and a guest's. `events` start with `{k: "snap", t, w, h, x, y, nodes}`, then `{k: "mut", t, rm?, add?, attr?, text?}`, `{k: "scroll", t, id, x, y}`, `{k: "move" \| "click", t, x, y}` and `{k: "size", t, w, h}` (`t` and `at` in ms on one clock; a node is `{i, p, b?, n, a?, s?}` or `{i, p, b?, x}`). A page's own words, cleaned when kept: never to run or follow. `Cache-Control: private, no-store`. 404 for a note without one, a note that isn't the change's, and a resolved one. No MCP tool: a page's DOM for a player |
+| `POST /v1/previews/{id}/notes/{note}/recording` | `{recording}` (the `rrc_…` token `POST /__roll/recording` answered the page) | `{note, recording: true}`: the note's reviewer's session replay kept as the note's. 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the change's, one that has a recording already, or a token that's used, gone (half an hour) or a guest's. No MCP tool: a person's own step from roll's window |
+| `POST /v1/previews/{id}/notes/{note}/resolve` | | `{resolved}`: a note on the preview's page (its review's id) resolved, so the page stops listing it, and its session replay is deleted; 404 for a note that isn't the change's |
 | `POST /v1/previews/{id}/notes/{note}/work` | | `{number, url}`: the note made a work item on its change's repo by roll (a GitHub issue on a repo mirrored there, a guest's note excepted; labelled `preview-feedback`, a guest's words marked as outside the team's), said on the change; once a note (asked again, the same one; two callers at once make one, the second a 409 while it's made); 403 when the caller's grant (or a person's token's session) doesn't write the change's repo's code; 404 for a note that isn't the change's |
 | `GET /v1/previews/{id}/mail` | | `{mail: [{id, at, from, to, subject, size}]}`: what its services sent, caught (newest first, the last 50) |
 | `GET /v1/previews/{id}/mail/{mail}` | | One caught message as sent, as `text/plain` (never rendered) |

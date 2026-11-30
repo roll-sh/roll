@@ -17,6 +17,7 @@ bytes.workspace = true
 code-control.workspace = true
 code-preview.workspace = true
 code-sql.workspace = true
+flate2.workspace = true
 futures.workspace = true
 getrandom.workspace = true
 hex.workspace = true
