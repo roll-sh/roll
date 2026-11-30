@@ -367,6 +367,7 @@ async fn a_running_heroku_app_is_imported_through_its_api() {
             }),
             "/apps/shop/releases" if header("range") == "version ..; order=desc, max=1" => return (StatusCode::PARTIAL_CONTENT, axum::Json(serde_json::json!([{ "version": 42, "slug": { "id": "slug-1" } }]))),
             "/apps/shop/slugs/slug-1" => serde_json::json!({ "commit": "0123456789abcdef0123456789abcdef01234567" }),
+            "/apps/shop/buildpack-installations" => serde_json::json!([{ "ordinal": 0, "buildpack": { "name": "heroku/ruby", "url": "https://buildpack-registry.s3.amazonaws.com/buildpacks/heroku/ruby.tgz" } }]),
             _ => return (StatusCode::NOT_FOUND, axum::Json(serde_json::json!({ "id": "not_found" }))),
         };
         (StatusCode::OK, axum::Json(body))
@@ -400,12 +401,15 @@ async fn a_running_heroku_app_is_imported_through_its_api() {
     assert_eq!((web["run"]["min_instances"].as_integer(), web["run"]["memory_mb"].as_integer(), web["run"]["cpu"].as_float()), (Some(2), Some(1024), Some(1.0)), "{text}");
     assert_eq!((worker["type"].as_str(), worker["start"].as_str(), worker["run"]["memory_mb"].as_integer(), worker["run"].get("pre_deploy")), (Some("worker"), Some("bundle exec sidekiq"), Some(2560), None), "{text}");
     assert_eq!((toml["databases"]["db"]["kind"].as_str(), web["links"][0].as_str(), worker["links"][0].as_str()), (Some("postgres"), Some("db"), Some("db")), "{text}");
+    // Built with buildpacks on Heroku: with roll's buildpacks builder, the note naming Heroku's.
+    assert_eq!((web["build"]["builder"].as_str(), worker["build"]["builder"].as_str()), (Some("buildpacks"), Some("buildpacks")), "{text}");
     assert!(!text.contains("variables"), "no variable is in roll.toml: {text}");
     // The notes: the add-ons, the domain with its command, Heroku's own variables, what runs.
     let note = |has: &[&str]| err.lines().any(|l| l.starts_with("# ") && has.iter().all(|h| l.contains(h)));
     assert!(note(&["heroku-postgresql", "a roll Postgres database, db"]) && note(&["DATABASE_URL", "left out of the variables", "the link to db"]), "{err}");
     assert!(note(&["papertrail:choklad", "an add-on roll doesn't have"]) && note(&["PAPERTRAIL_API_TOKEN", "left out of the variables"]), "{err}");
     assert!(note(&["HEROKU_APP_NAME", "read ROLL_SERVICE instead"]) && note(&["DYNO", "ROLL_INSTANCE"]), "{err}");
+    assert!(note(&["built with buildpacks (heroku/ruby) on the heroku-24 stack", "build.builder = \"buildpacks\""]), "{err}");
     assert!(note(&["roll domains add www.shop.example -s shop-web"]) && !err.contains("herokuapp.com") && note(&["v42", "0123456789abcdef0123456789abcdef01234567"]), "{err}");
     // The variables: in a file only this user can read, without the add-ons' and Heroku's own,
     // and read back by `--from-file`'s rules (quotes, a line break).

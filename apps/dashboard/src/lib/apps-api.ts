@@ -81,8 +81,11 @@ export type Source =
   | { kind: "git"; url: string; root?: string };
 
 export interface Build {
-  builder: "auto" | "dockerfile" | "functions";
+  builder: "auto" | "dockerfile" | "functions" | "buildpacks";
   dockerfile?: string;
+  /** builder "buildpacks": its builder image (default Heroku's, pinned) and the image the app runs on. */
+  builder_image?: string;
+  run_image?: string;
   install?: string;
   build?: string;
   start?: string;
@@ -1008,7 +1011,7 @@ export interface NewDeploy {
 export type DeployTrigger = "push" | "manual" | "rollback" | "upload" | "api" | "settings" | "promote";
 
 export interface Plan {
-  provider: "dockerfile" | "deno" | "node" | "python" | "go" | "rust" | "ruby" | "php" | "java" | "dotnet" | "elixir" | "scala" | "clojure" | "gleam" | "swift" | "dart" | "shell" | "static" | "functions";
+  provider: "dockerfile" | "deno" | "node" | "python" | "go" | "rust" | "ruby" | "php" | "java" | "dotnet" | "elixir" | "scala" | "clojure" | "gleam" | "swift" | "dart" | "shell" | "static" | "functions" | "buildpacks";
   framework: string | null;
   language_version: string | null;
   install: string | null;
