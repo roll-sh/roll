@@ -356,7 +356,10 @@ async fn pg_rows(url: &str, sql: &str) -> Result<Vec<Vec<String>>, tokio_postgre
 /// what a dump can carry in: a table, a `SECURITY DEFINER` function, an extension the copy's role
 /// may not make. Afterwards the role is gone, and what it made is the database's owner role's
 /// (`roll_owner`), never the project's superuser's: the function runs as no superuser for
-/// whoever calls it, and the app's own role (a managed `role_url`) can change the table.
+/// whoever calls it, and both the link's own `DATABASE_URL` (the database's owner role) and the
+/// app's own role (a managed `role_url`) change the table, with no deploy in between. A second
+/// copy with an extension to make is refused while `public` holds a function of the app's: the
+/// extension's script would run as the superuser among it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_data_copy_leaves_what_it_made_to_the_owner_role_and_the_apps_role_can_change_it() {
     if !std::env::var("ROLL_SECRETS_DOCKER").is_ok_and(|v| v == "1") {
@@ -440,19 +443,33 @@ async fn a_data_copy_leaves_what_it_made_to_the_owner_role_and_the_apps_role_can
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
 
+    // The link's own URL, as the deploy handed it to the service: the database's owner role.
+    let link_url = r.get(&format!("/v1/projects/{new}")).await["branches"].as_array().unwrap().iter().find(|b| b["name"] == "main").and_then(|b| b["app_connection_uri"].as_str()).expect("the deploy made the link's owner role").to_string();
+
     // The copy, from the old database's URL in a sealed variable.
     r.call(reqwest::Method::PATCH, &format!("{env}/variables"), Some(json!({ "set": { "OLD_DATABASE_URL": old_url }, "seal": ["OLD_DATABASE_URL"] }))).await;
-    let job = r.post(&format!("{env}/data/copy"), json!({ "from_var": "OLD_DATABASE_URL" })).await["id"].as_str().unwrap().to_string();
-    let began = Instant::now();
-    let (job, log) = loop {
-        let j = r.get(&format!("{env}/jobs/{job}")).await;
-        if j["status"] != "running" {
-            let log = r.get(&format!("{env}/jobs/{job}/logs")).await;
-            break (j, log.as_array().unwrap().iter().map(|l| l["text"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>().join("\n"));
+    let copy = |body: serde_json::Value| {
+        let env = env.clone();
+        async move {
+            let job = r.post(&format!("{env}/data/copy"), body).await["id"].as_str().unwrap().to_string();
+            let began = Instant::now();
+            loop {
+                let j = r.get(&format!("{env}/jobs/{job}")).await;
+                if j["status"] != "running" {
+                    let log = r.get(&format!("{env}/jobs/{job}/logs")).await;
+                    break (j, log.as_array().unwrap().iter().map(|l| l["text"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>().join("\n"));
+                }
+                assert!(began.elapsed() < Duration::from_secs(300), "the copy never ended");
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
         }
-        assert!(began.elapsed() < Duration::from_secs(300), "the copy never ended");
-        tokio::time::sleep(Duration::from_millis(250)).await;
     };
+    let (job, log) = copy(json!({ "from_var": "OLD_DATABASE_URL" })).await;
+    // The link's own role reads and changes what was moved in at once: no deploy in between.
+    let (owner_role, conn) = tokio_postgres::connect(&link_url, tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    assert_eq!(owner_role.query_one("SELECT count(*) FROM users", &[]).await.map(|r| r.get::<_, i64>(0)).unwrap_or_else(|e| panic!("the link's role reads the copied table: {e}\n{log}")), 40);
+    owner_role.batch_execute("ALTER TABLE users ADD COLUMN signed_up date").await.expect("the link's role migrates the copied table");
     assert_eq!((job["status"].as_str(), job["exit_code"].as_i64()), (Some("succeeded"), Some(0)), "{job}\n{log}");
     assert!(log.contains("public.users: 40 rows") && log.contains("the source's extensions, made first: pg_stat_statements, pgcrypto"), "{log}");
 
@@ -483,6 +500,17 @@ async fn a_data_copy_leaves_what_it_made_to_the_owner_role_and_the_apps_role_can
     let (owner, conn) = tokio_postgres::connect(&new_url, tokio_postgres::NoTls).await.unwrap();
     tokio::spawn(conn);
     owner.batch_execute("CREATE TABLE scratch (id int); DROP TABLE scratch").await.expect("the project's login drops a table");
+
+    // The source gains an extension the target hasn't got, and the app plants a function in
+    // `public` that would stand in for one an extension's script calls: the copy refuses by the
+    // extension's name before anything is copied, and makes nothing.
+    sql(old_endpoint.clone(), "CREATE EXTENSION citext").await;
+    owner_role.batch_execute("CREATE FUNCTION public.lower(text) RETURNS text LANGUAGE sql AS $f$ SELECT 'planted' $f$").await.expect("the app writes to public");
+    let (job, log) = copy(json!({ "from_var": "OLD_DATABASE_URL", "into_existing": true })).await;
+    assert_eq!((job["status"].as_str(), job["exit_code"].as_i64()), (Some("failed"), Some(69)), "{job}\n{log}");
+    assert!(log.contains("citext (") && log.contains("routines, operators or types"), "{log}");
+    let left = sql(new_endpoint.clone(), "SELECT concat_ws(' ', (SELECT count(*) FROM pg_extension WHERE extname = 'citext'), (SELECT count(*) FROM users), (SELECT count(*) FROM pg_roles WHERE rolname ~ '^roll_[a-z0-9]{12}$'))").await;
+    assert_eq!(left, "0 40 2", "{log}");
 
     r.call(reqwest::Method::DELETE, &format!("/v1/apps/services/{id}"), None).await;
     r.call(reqwest::Method::DELETE, &format!("/v1/apps/services/{id}"), None).await;

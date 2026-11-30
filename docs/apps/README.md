@@ -3127,13 +3127,20 @@ copies a Postgres database somewhere else into the database the service is linke
     changes what the owner of the copied tables may, as it did for its owner on the source.
     Only the role is made for this: the database's own owner and a writer's drop guard are left
     as they were.
-  - **Who can change it afterwards.** The link's own `DATABASE_URL` signs in as the project's
-    `roll`, which changes anything. An app that signs in as a role of its own instead (roll
-    secrets' managed `role_url`, in a variable of the environment that points at this database)
-    is made a member of `roll_owner` when the copy ends, if that role already writes all the
-    database's data and is nothing more (no superuser, no `CREATEROLE`…): its migrations then
-    `ALTER TABLE` and `CREATE INDEX` on what was moved in. A role that only reads is never made
-    one. A managed role made later (a rotation's) isn't a member until roll secrets grants it.
+  - **Who can change it afterwards.** The link's own `DATABASE_URL` signs in as the database's
+    owner role (the main branch's, no superuser), and the copy's end makes it a member of
+    `roll_owner`, as a writer's query does: right after the copy, with no deploy in between, its
+    migrations `ALTER TABLE` and `CREATE INDEX` on what was moved in. An app that signs in as a
+    role of its own instead (roll secrets' managed `role_url`, in a variable of the environment
+    that points at this database) is made a member too, if that role already writes all the
+    database's data and is nothing more (no superuser, no `CREATEROLE`…). A role that only reads
+    is never made one. A managed role made later (a rotation's) isn't a member until roll
+    secrets grants it.
+  - **roll's own SQL.** Making the role, the extensions and the end run as the project's
+    superuser through pg-control's internal path (`SqlAs::Internal`), never the SQL console's
+    route: the session resolves only the catalog's names from the moment it connects (the
+    database's owner may set its `search_path`), and fires no trigger of the owner's
+    (`session_replication_role = replica`).
   - **A copy that doesn't end normally.** The role is named and recorded (`copy_logins`: the
     database and the role's name, never its password) before it's made, and forgotten once it's
     dropped; dropping one that was never made, or whose database is gone, counts as done.
@@ -3155,6 +3162,16 @@ copies a Postgres database somewhere else into the database the service is linke
   fails.
   - One the compute doesn't have (PostGIS or pgvector on the stock image) refuses the copy by
     its name before anything is copied, exit code 69: drop it on the source, or copy without it.
+  - An extension's script runs as the superuser with only its schema (and `pg_temp`) on the
+    `search_path`, and `public`, or a schema that's there already, is the app's to write: a
+    function or an operator of the app's there could stand in for one the script calls. So one
+    is made only while its schema holds no routine, operator or type (an enum, a domain, a
+    table's row type and an array don't count) that is neither a superuser's nor an
+    extension's, checked under a lock that keeps new ones out until it's made. Otherwise the
+    copy is refused by the extension's name, exit code 69: make the extension yourself first
+    (the SQL editor, `roll db sql`), or move those objects to another schema. One that's there
+    already is left as it is. Making it in a schema of roll's own and moving it after would need no check,
+    but PostGIS and TimescaleDB can't be moved.
   - One in a schema of its own (Supabase's `extensions`, Heroku's `heroku_ext`) is made with
     that schema, and the dump leaves the schema out (`--exclude-schema`). One in a schema it
     shares with the source's own tables or functions (other than `public`) refuses the copy:

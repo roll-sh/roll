@@ -234,6 +234,18 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> anyhow::Result<T> + Sen
     tokio::task::spawn_blocking(f).await?
 }
 
+/// [`crate::secrets::Internal`] on this node's roll Postgres: a data copy's SQL as the project's
+/// superuser, through pg-control's `SqlAs::Internal`, never the console's query route. Made on
+/// the runtime, called from [`blocking`]'s thread.
+fn copy_sql(c: Arc<pg_control::Control>) -> impl Fn(&str, &str) -> roll_secrets::Result<Option<crate::secrets::Rows>> + Send + 'static {
+    let rt = tokio::runtime::Handle::current();
+    move |endpoint, sql| match rt.block_on(c.query(endpoint, sql, pg_control::SqlAs::Internal)) {
+        Ok(results) => Ok(Some(results.into_iter().flat_map(|r| r.rows).collect())),
+        Err(pg_control::control::ControlError::NotFound(_)) => Ok(None),
+        Err(e) => Err(roll_secrets::Error::Link(e.to_string())),
+    }
+}
+
 #[async_trait]
 impl Sources for CodeSources {
     async fn resolve(&self, repo: &str, branch: Option<&str>) -> anyhow::Result<Revision> {
@@ -709,10 +721,11 @@ impl Resources for RollResources {
     async fn copy_login(&self, kind: LinkKind, r#ref: &str, kept: &str, ttl_minutes: u64) -> anyhow::Result<apps_control::integrations::CopyLogin> {
         let (LinkKind::Postgres, Some(c)) = (kind, self.postgres.clone()) else { anyhow::bail!("{} issues no login for a copy", kind.as_str()) };
         let (api, r, handle, kept) = (self.products.clone(), r#ref.to_string(), serde_json::from_str::<serde_json::Value>(kept)?, kept.to_string());
+        let internal = copy_sql(c.clone());
         blocking(move || {
             let project = c.store.project(&r)?.ok_or_else(|| anyhow::anyhow!("no Postgres project {r}"))?;
             let image = pg_control::config::IMAGES.iter().find(|(v, _)| *v == project.pg_version).map(|(_, i)| i.to_string());
-            let url = crate::secrets::postgres_copy_role(&api, &r, &handle, ttl_minutes).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let url = crate::secrets::postgres_copy_role(&api, &internal, &r, &handle, ttl_minutes).map_err(|e| anyhow::anyhow!("{e}"))?;
             Ok(apps_control::integrations::CopyLogin { url: url.expose().to_string(), kept, image })
         })
         .await
@@ -724,8 +737,9 @@ impl Resources for RollResources {
         if kind != LinkKind::Postgres {
             return Ok(None);
         }
-        let (api, handle, extensions) = (self.products.clone(), serde_json::from_str::<serde_json::Value>(kept)?, extensions.to_vec());
-        blocking(move || crate::secrets::postgres_copy_extensions(&api, &handle, &extensions).map(Some).map_err(|e| anyhow::anyhow!("{e}"))).await
+        let c = self.postgres.clone().ok_or_else(|| anyhow::anyhow!("roll postgres isn't on this node"))?;
+        let (internal, handle, extensions) = (copy_sql(c), serde_json::from_str::<serde_json::Value>(kept)?, extensions.to_vec());
+        blocking(move || crate::secrets::postgres_copy_extensions(&internal, &handle, &extensions).map(Some).map_err(|e| anyhow::anyhow!("{e}"))).await
     }
 
     /// The copy's role dropped, what it made given to the database's owner role (never the
@@ -734,8 +748,9 @@ impl Resources for RollResources {
         if kind != LinkKind::Postgres {
             return Ok(());
         }
-        let (api, handle) = (self.products.clone(), serde_json::from_str::<serde_json::Value>(kept)?);
-        blocking(move || crate::secrets::postgres_end_copy_role(&api, &handle).map_err(|e| anyhow::anyhow!("{e}"))).await
+        let c = self.postgres.clone().ok_or_else(|| anyhow::anyhow!("roll postgres isn't on this node"))?;
+        let (internal, handle) = (copy_sql(c), serde_json::from_str::<serde_json::Value>(kept)?);
+        blocking(move || crate::secrets::postgres_end_copy_role(&internal, &handle).map_err(|e| anyhow::anyhow!("{e}"))).await
     }
 
     /// A URL that connects to one of this deployment's own endpoints, as `connection_uri` writes

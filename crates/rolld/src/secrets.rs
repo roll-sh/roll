@@ -720,11 +720,12 @@ impl Postgres {
         p["branches"].as_array().into_iter().flatten().find(|b| b["name"] == want || b["id"] == want).cloned().ok_or_else(|| Error::Link(format!("postgres {project} has no branch {want}")))
     }
 
-    /// A role of its own on the link's branch: `issue`'s. `copy`: a data copy's role, by the
-    /// name it was given before it exists ([`postgres_copy_handle`]); it may create in the
-    /// database too (schemas, trusted extensions), as loading a dump needs. Never a link's own
-    /// option, only what [`postgres_copy_role`] asks for.
-    fn issue_role(&self, r#ref: &str, link: &Link, ttl: Option<u64>, copy: Option<&str>) -> roll_secrets::Result<Issued> {
+    /// A role of its own on the link's branch, not made yet: the SQL that makes it (run on the
+    /// endpoint its handle names) and what's handed out once it has run. `issue`'s. `copy`: a
+    /// data copy's role, by the name it was given before it exists ([`postgres_copy_handle`]);
+    /// it may create in the database too (schemas, trusted extensions), as loading a dump needs.
+    /// Never a link's own option, only what [`postgres_copy_role`] asks for.
+    fn role_to_issue(&self, r#ref: &str, link: &Link, ttl: Option<u64>, copy: Option<&str>) -> roll_secrets::Result<(String, Issued)> {
         let b = self.branch(r#ref, link)?;
         let uri = b["connection_uri"].as_str().ok_or_else(|| Error::Link(format!("postgres {ref}'s branch has no endpoint")))?.to_string();
         let endpoint = b["endpoint"]["id"].as_str().ok_or_else(|| Error::Link(format!("postgres {ref}'s branch has no endpoint")))?.to_string();
@@ -747,7 +748,6 @@ impl Postgres {
         }
         // The SCRAM verifier, not the password: a statement that fails is logged by the compute.
         let sql = format!("CREATE ROLE {role} LOGIN PASSWORD '{}' {until}; {grants}", scram_verifier(&password));
-        self.0.call(Method::POST, &format!("/v1/endpoints/{}/query", enc(&endpoint)), Some(json!({ "sql": sql })))?;
         let mut url = url::Url::parse(&uri).map_err(|_| Error::Link("the branch's URL doesn't parse".into()))?;
         let _ = url.set_username(&role);
         let _ = url.set_password(Some(&password));
@@ -756,9 +756,24 @@ impl Postgres {
             ("role_user".to_string(), Value::new(role.clone())),
             ("role_password".to_string(), Value::new(password)),
         ]);
-        Ok(Issued { expires_at: None, parts, handle: json!({ "role": role, "endpoint": endpoint }) })
+        Ok((sql, Issued { expires_at: None, parts, handle: json!({ "role": role, "endpoint": endpoint }) }))
     }
 }
+
+/// roll's own SQL on one endpoint as the project's superuser, for a data copy: pg-control's
+/// `SqlAs::Internal` (rolld's `apps` runs it in process), whose session resolves only the
+/// catalog's names from its first statement on (`pg_control::roles::CATALOG_ONLY`, set at
+/// connect). Never the console's query route: its superuser SQL is the operator's
+/// (`SqlAs::Owner`) and keeps the `search_path` the database's owner, a role the app has, may
+/// set. Every row of every statement's result; `None` when the endpoint is gone.
+pub type Internal<'a> = &'a dyn Fn(&str, &str) -> roll_secrets::Result<Option<Rows>>;
+
+/// Every row of every statement's result, as text.
+pub type Rows = Vec<Vec<Option<String>>>;
+
+/// What starts every statement a copy runs as the superuser ([`Internal`]): the catalog's names
+/// only (as the connection already has it), and no trigger the database's owner made fires.
+const COPY_SESSION: &str = "SET search_path = pg_catalog, pg_temp; SET session_replication_role = replica;";
 
 /// What ends a data copy's role on a Postgres project's main branch (roll apps' `data copy`),
 /// named before the role exists, so whoever records it can end the role whatever happens to
@@ -771,18 +786,18 @@ pub fn postgres_copy_handle(api: &Api, r#ref: &str, app_roles: &[String]) -> rol
     Ok(json!({ "role": format!("roll_{}", random(12)), "endpoint": endpoint, "app_roles": app_roles.iter().filter(|r| plain_role(r)).take(8).collect::<Vec<_>>() }))
 }
 
-/// The role [`postgres_copy_handle`] named, made: as a managed link's role with `write`, and it
-/// may create in the database, good for `ttl_minutes` (the role's `VALID UNTIL`, should nothing
-/// end it: that stops its logins, the role stays until [`postgres_end_copy_role`]). Its
-/// connection string.
-pub fn postgres_copy_role(api: &Api, r#ref: &str, handle: &Json, ttl_minutes: u64) -> roll_secrets::Result<Value> {
+/// The role [`postgres_copy_handle`] named, made ([`Internal`]): as a managed link's role with
+/// `write`, and it may create in the database, good for `ttl_minutes` (the role's `VALID UNTIL`,
+/// should nothing end it: that stops its logins, the role stays until
+/// [`postgres_end_copy_role`]). Its connection string.
+pub fn postgres_copy_role(api: &Api, internal: Internal, r#ref: &str, handle: &Json, ttl_minutes: u64) -> roll_secrets::Result<Value> {
     let (role, endpoint) = copy_handle(handle)?;
-    let mut issued = Postgres(api.clone()).issue_role(r#ref, &copy_link(r#ref), Some(ttl_minutes), Some(role))?;
-    // Made where the handle says, or its end would look for it somewhere else.
+    let (sql, mut issued) = Postgres(api.clone()).role_to_issue(r#ref, &copy_link(r#ref), Some(ttl_minutes), Some(role))?;
+    // Made only where the handle says, or its end would look for it somewhere else.
     if issued.handle["endpoint"].as_str() != Some(endpoint) {
-        let _ = postgres_end_copy_role(api, &json!({ "role": role, "endpoint": issued.handle["endpoint"] }));
-        return Err(Error::Link(format!("postgres {ref}'s endpoint changed while the copy's role was made")));
+        return Err(Error::Link(format!("postgres {ref}'s endpoint changed before the copy's role was made")));
     }
+    internal(endpoint, &format!("{COPY_SESSION} {sql}"))?.ok_or_else(|| Error::Link(format!("postgres {ref}'s endpoint is gone")))?;
     issued.parts.remove("role_url").ok_or_else(|| Error::Link("postgres issued no role".into()))
 }
 
@@ -809,20 +824,20 @@ fn copy_handle(handle: &Json) -> roll_secrets::Result<(&str, &str)> {
 }
 
 /// The extensions a copy's source uses (`name`, the schema it's in there), made on the copy's
-/// endpoint before the restore, as the project's owner: the copy's own role may only make
-/// trusted ones, and a dump's `CREATE EXTENSION` fails on one that's there already (its
-/// `COMMENT ON EXTENSION` is the owner's). Only extensions the compute has
+/// endpoint before the restore, as the project's owner ([`Internal`]): the copy's own role may
+/// only make trusted ones, and a dump's `CREATE EXTENSION` fails on one that's there already
+/// (its `COMMENT ON EXTENSION` is the owner's). Only extensions the compute has
 /// (`pg_available_extensions`), each in its source's schema, made when it isn't `public`. An
 /// extension's own objects stay the project's `roll`'s, as any extension's are. The
 /// names come from the source's server: they're only ever compared with the compute's own list
 /// or written as quoted identifiers of plain characters. What couldn't be made, each with why;
 /// when any is missing nothing is made.
-pub fn postgres_copy_extensions(api: &Api, handle: &Json, extensions: &[(String, String)]) -> roll_secrets::Result<Vec<(String, String)>> {
+pub fn postgres_copy_extensions(internal: Internal, handle: &Json, extensions: &[(String, String)]) -> roll_secrets::Result<Vec<(String, String)>> {
     let (_, endpoint) = copy_handle(handle)?;
-    let query = |sql: String| api.call(Method::POST, &format!("/v1/endpoints/{}/query", enc(endpoint)), Some(json!({ "sql": sql })));
+    let query = |sql: &str| internal(endpoint, sql)?.ok_or_else(|| Error::Link("the copy's database is gone".into()));
     let plain = |s: &str, more: &[u8]| !s.is_empty() && s.len() <= 63 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || more.contains(&b));
-    let has = query("SELECT name FROM pg_catalog.pg_available_extensions".into())?;
-    let has: Vec<&str> = has["results"].as_array().into_iter().flatten().flat_map(|r| r["rows"].as_array().into_iter().flatten()).filter_map(|row| row[0].as_str()).collect();
+    let has = query("SELECT name FROM pg_catalog.pg_available_extensions")?;
+    let has: Vec<&str> = has.iter().filter_map(|row| row.first()?.as_deref()).collect();
     let mut unmade: Vec<(String, String)> = Vec::new();
     for (name, schema) in extensions {
         if !plain(name, b"-") || !plain(schema, b"") || (schema.starts_with("pg_") && schema != "pg_catalog") {
@@ -835,47 +850,95 @@ pub fn postgres_copy_extensions(api: &Api, handle: &Json, extensions: &[(String,
         return Ok(unmade);
     }
     for (name, schema) in extensions {
-        // Only the catalog's names resolve (this session is the superuser's). An extension in
-        // `pg_catalog` there sets its own schema, or was put there: no other is named here. A
-        // schema made for one is the owner role's, as what the copy makes will be.
-        let sql = match schema.as_str() {
-            "pg_catalog" => format!("CREATE EXTENSION IF NOT EXISTS \"{name}\" CASCADE"),
-            "public" => format!("CREATE EXTENSION IF NOT EXISTS \"{name}\" WITH SCHEMA public CASCADE"),
-            s => format!("DO $roll$ BEGIN {OWNER_ROLE} END $roll$; CREATE SCHEMA IF NOT EXISTS \"{s}\" AUTHORIZATION roll_owner; CREATE EXTENSION IF NOT EXISTS \"{name}\" WITH SCHEMA \"{s}\" CASCADE"),
-        };
-        if let Err(e) = query(format!("SET search_path = pg_catalog, pg_temp; {sql}")) {
+        if let Err(e) = query(&copy_extension_sql(name, schema)) {
             unmade.push((name.clone(), e.to_string()));
         }
     }
     Ok(unmade)
 }
 
-/// End a role [`postgres_copy_role`] made, in one transaction: its sessions ended, what it made
-/// (a dump's tables, functions, schemas) given to the database's owner role, then dropped. A
-/// role that was never made, or is gone already, is ended too: it runs any number of times.
+/// One of a copy's extensions made as the superuser (`name` and `schema` are plain, checked by
+/// [`postgres_copy_extensions`]). An extension in `pg_catalog` on the source sets its own
+/// schema, or was put there: no other is named. A schema made for one is the owner role's, as
+/// what the copy makes will be.
+///
+/// An extension's script runs as the superuser with `search_path` set to its schema (then
+/// `pg_temp`), and `public`, or a schema that's there already, is the app's to write: a function
+/// or an operator of its own there that fits an unqualified call better than `pg_catalog`'s
+/// would run as the superuser. So one is made only while its schema holds no routine, operator
+/// or type that's neither a superuser's nor an extension's (an enum, a domain, a table's own row
+/// type and an array bring no code, and can't stand in for a name the script means), checked
+/// under a lock on the catalogs that hold them (`SHARE`: nobody adds one, or moves one in, until
+/// the extension is made, and one being added now is waited for), and refused otherwise. Making
+/// it in a schema of roll's own and moving it after was the other way, but PostGIS and
+/// TimescaleDB, the extensions people most often bring, can't be moved. One that's there
+/// already is left as it is.
+fn copy_extension_sql(name: &str, schema: &str) -> String {
+    if schema == "pg_catalog" {
+        return format!("{COPY_SESSION} CREATE EXTENSION IF NOT EXISTS \"{name}\" CASCADE");
+    }
+    let make_schema = if schema == "public" { String::new() } else { format!("{OWNER_ROLE} EXECUTE 'CREATE SCHEMA IF NOT EXISTS \"{schema}\" AUTHORIZATION roll_owner';") };
+    let foreign = |catalog: &str, oid: &str, namespace: &str, owner: &str, more: &str| {
+        format!(
+            "SELECT x.{oid} FROM pg_catalog.{catalog} x JOIN pg_catalog.pg_namespace n ON n.oid = x.{namespace} JOIN pg_catalog.pg_roles o ON o.oid = x.{owner} \
+             WHERE n.nspname = '{schema}' AND NOT o.rolsuper {more} \
+             AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid = 'pg_catalog.{catalog}'::pg_catalog.regclass AND d.objid = x.{oid} AND d.deptype = 'e')"
+        )
+    };
+    let types = "AND x.typtype NOT IN ('e', 'd') AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_type el WHERE el.typarray = x.oid) \
+                 AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_class c WHERE c.oid = x.typrelid AND c.relkind <> 'c')";
+    format!(
+        "{COPY_SESSION} SET lock_timeout = '10s'; \
+         DO $roll$ DECLARE n bigint; BEGIN \
+           IF EXISTS (SELECT 1 FROM pg_catalog.pg_extension WHERE extname = '{name}') THEN RETURN; END IF; \
+           {make_schema} \
+           LOCK TABLE pg_catalog.pg_proc, pg_catalog.pg_operator, pg_catalog.pg_type IN SHARE MODE; \
+           SELECT count(*) INTO n FROM ({} UNION ALL {} UNION ALL {}) f; \
+           IF n > 0 THEN \
+             RAISE EXCEPTION '{schema} holds % routines, operators or types of the app''s own, which a superuser''s CREATE EXTENSION would see: move them out, or make it yourself', n; \
+           END IF; \
+           EXECUTE 'CREATE EXTENSION \"{name}\" WITH SCHEMA \"{schema}\" CASCADE'; \
+         END $roll$;",
+        foreign("pg_proc", "oid", "pronamespace", "proowner", ""),
+        foreign("pg_operator", "oid", "oprnamespace", "oprowner", ""),
+        foreign("pg_type", "oid", "typnamespace", "typowner", types),
+    )
+}
+
+/// End a role [`postgres_copy_role`] made, in one transaction ([`Internal`]): its sessions
+/// ended, what it made (a dump's tables, functions, schemas) given to the database's owner role,
+/// then dropped. A role that was never made, or is gone already, is ended too: it runs any
+/// number of times.
 ///
 /// Never to the project's superuser this runs as: a dump holds whatever its source's server
 /// said, and a `SECURITY DEFINER` function owned by a superuser is the superuser's rights for
 /// whoever may call it. `roll_owner` is no superuser and has no login; SQL that may write runs
-/// as a member of it. Only the role is made here ([`OWNER_ROLE`], as a lease's `revoke` makes it), never all of
-/// `pg_control::roles::OWNER_SQL`: that takes the database and the superuser's own objects and
-/// sets the drop guard, which is a writer's query's to ask for, not a copy's. Only the
-/// catalog's names resolve (the database's owner may set its `search_path`, and this session is
-/// the superuser's). The handle's `app_roles` join `roll_owner` too, those that are logins of
-/// the database with write on all its data already and no attribute above that, so the app can
-/// change the tables it moved in (a link's own URL is the project's `roll`, which needs no
-/// membership).
-pub fn postgres_end_copy_role(api: &Api, handle: &Json) -> roll_secrets::Result<()> {
+/// as a member of it. Only the role is made here ([`OWNER_ROLE`], as a lease's `revoke` makes
+/// it), never all of `pg_control::roles::OWNER_SQL`: that takes the database and the
+/// superuser's own objects and sets the drop guard, which is a writer's query's to ask for, not
+/// a copy's.
+///
+/// Who changes what was moved in afterwards joins `roll_owner`: the database's owner (`datdba`:
+/// the link's own `DATABASE_URL`, the main branch's role) when it's no superuser, as
+/// `OWNER_SQL` grants it, whether or not `roll_owner` was there when that role was made; and
+/// the handle's `app_roles`, those that are logins of the database with write on all its data
+/// already and no attribute above that.
+pub fn postgres_end_copy_role(internal: Internal, handle: &Json) -> roll_secrets::Result<()> {
     let (role, endpoint) = copy_handle(handle)?;
     let apps: Vec<&str> = handle["app_roles"].as_array().into_iter().flatten().filter_map(Json::as_str).filter(|r| plain_role(r) && *r != role).collect();
     let sql = format!(
-        "SET search_path = pg_catalog, pg_temp; \
+        "{COPY_SESSION} \
          DO $roll$ DECLARE r record; BEGIN \
            {OWNER_ROLE} \
            IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') THEN \
              PERFORM pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE usename = '{role}'; \
              EXECUTE 'REASSIGN OWNED BY {role} TO roll_owner'; EXECUTE 'DROP OWNED BY {role}'; EXECUTE 'DROP ROLE {role}'; \
            END IF; \
+           FOR r IN SELECT o.rolname FROM pg_database d JOIN pg_roles o ON o.oid = d.datdba \
+               WHERE d.datname = current_database() AND o.rolname <> 'roll_owner' AND NOT o.rolsuper \
+               AND NOT pg_has_role(o.oid, 'roll_owner', 'MEMBER') AND NOT pg_has_role('roll_owner', o.oid, 'MEMBER') LOOP \
+             EXECUTE format('GRANT roll_owner TO %I', r.rolname); \
+           END LOOP; \
            FOR r IN SELECT rolname FROM pg_roles WHERE rolname = ANY ('{{{apps}}}'::text[]) AND rolcanlogin \
                AND NOT (rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication OR rolbypassrls) \
                AND pg_has_role(oid, 'pg_write_all_data', 'MEMBER') AND NOT pg_has_role(oid, 'roll_owner', 'MEMBER') LOOP \
@@ -884,12 +947,8 @@ pub fn postgres_end_copy_role(api: &Api, handle: &Json) -> roll_secrets::Result<
          END $roll$;",
         apps = apps.join(","),
     );
-    let path = format!("/v1/endpoints/{}/query", enc(endpoint));
-    match api.call_status(Method::POST, &path, Some(json!({ "sql": sql })))? {
-        // An endpoint that's gone took its roles with it: nothing is left to end.
-        (s, _) if s.is_success() || s == axum::http::StatusCode::NOT_FOUND => Ok(()),
-        (s, v) => Err(Error::Link(format!("POST /v1/endpoints/…/query: {} {}", s.as_u16(), v.get("error").and_then(Json::as_str).unwrap_or(s.as_str())))),
-    }
+    // An endpoint that's gone took its roles with it: nothing is left to end.
+    internal(endpoint, &sql).map(drop)
 }
 
 impl LinkProvider for Postgres {
@@ -926,7 +985,10 @@ impl LinkProvider for Postgres {
         }
     }
     fn issue(&self, r#ref: &str, _: &str, link: &Link, _: &str, ttl: Option<u64>) -> roll_secrets::Result<Issued> {
-        self.issue_role(r#ref, link, ttl, None)
+        let (sql, issued) = self.role_to_issue(r#ref, link, ttl, None)?;
+        let endpoint = issued.handle["endpoint"].as_str().unwrap_or_default();
+        self.0.call(Method::POST, &format!("/v1/endpoints/{}/query", enc(endpoint)), Some(json!({ "sql": sql })))?;
+        Ok(issued)
     }
     /// A decoy role (docs/secrets.md, "Decoys"): named and passworded as `issue`'s roles are, in
     /// the root branch's connection string. roll Postgres keeps no password for it: the proxy
