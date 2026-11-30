@@ -97,9 +97,10 @@ pub enum Selector {
     Id {
         id: String,
         /// Only some named parts of it ([`sub_resources`]: search's indices, `logs-*,a`; secrets'
-        /// encryption keys), named as Elasticsearch names indices: each name or pattern a
-        /// request's `{index}` lists must be one of these, or start with what's before one's
-        /// trailing `*`. A request about the resource as a whole never matches.
+        /// encryption keys; an upstream MCP server's tools, `search,get_*`), named as
+        /// Elasticsearch names indices: each name or pattern a request's `{index}` lists must be
+        /// one of these, or start with what's before one's trailing `*`. A request about the
+        /// resource as a whole never matches.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         index: Option<String>,
     },
@@ -126,11 +127,24 @@ impl<'de> Deserialize<'de> for Selector {
 
 /// What a product's selectors can narrow to by name (`{id, index}`), and the catalogue rows that
 /// name it: search's indices (`…/indices/{index}/…`), secrets' encryption keys
-/// (`…/transit/{name}/…`, so signing with one key needn't be write on the whole project).
+/// (`…/transit/{name}/…`, so signing with one key needn't be write on the whole project), and the
+/// tools of an upstream MCP server roll fronts (`…/tools/{tool}/call`, so a token can be given
+/// some of a server's tools, never all it has or gains).
 pub fn sub_resources(product: &str) -> Option<&'static str> {
     match product {
         "search" => Some("indices"),
         "secrets" => Some("encryption keys"),
+        "mcp" => Some("tools"),
+        _ => None,
+    }
+}
+
+/// A product whose parts are literal names, one to a request (secrets' encryption keys, an
+/// upstream's tools): what one name is. `None`: its requests name an index expression (search).
+fn literal_part(product: &str) -> Option<fn(&str) -> bool> {
+    match product {
+        "secrets" => Some(key_name),
+        "mcp" => Some(tool_name),
         _ => None,
     }
 }
@@ -146,10 +160,10 @@ impl Selector {
                 r.id.as_deref() == Some(id.as_str())
                     && match (index, r.index.as_deref()) {
                         (None, _) => true,
-                        (Some(mine), Some(asked)) => match r.product.as_str() {
-                            // A request names one key, literally: a `*` or `,` in a key's name names none.
-                            "secrets" => key_name(asked) && keys_cover(mine, asked),
-                            _ => index_covers(mine, asked),
+                        (Some(mine), Some(asked)) => match literal_part(&r.product) {
+                            // A request names one key or tool, literally: a `*` or `,` in its name names none.
+                            Some(name) => name(asked) && names_cover(name, mine, asked),
+                            None => index_covers(mine, asked),
                         },
                         // A list that answers only what the grant reaches, index by index (it asks
                         // `Grant::allows` with each one's index): a rule limited to some indices
@@ -167,7 +181,11 @@ impl Selector {
             (Selector::Project { project: a }, Selector::Project { project: b }) => a == b,
             (Selector::Id { id: a, index: None }, Selector::Id { id: b, .. }) => a == b,
             (Selector::Id { id: a, index: Some(mine) }, Selector::Id { id: b, index: Some(theirs) }) => {
-                a == b && if product == "secrets" { keys_cover(mine, theirs) } else { index_covers(mine, theirs) }
+                a == b
+                    && match literal_part(product) {
+                        Some(name) => names_cover(name, mine, theirs),
+                        None => index_covers(mine, theirs),
+                    }
             }
             _ => false,
         }
@@ -206,10 +224,10 @@ fn excludes(expr: &str) -> bool {
 }
 
 /// An index expression a request used, as a rule can hold it: the names and patterns it lists
-/// (`logs-*,-logs-old` is `logs-*`, what a rule needs to cover that request); secrets' keys as
-/// they are.
+/// (`logs-*,-logs-old` is `logs-*`, what a rule needs to cover that request); secrets' keys and
+/// an upstream's tools as they are.
 pub fn rule_index(product: &str, expr: &str) -> String {
-    if product == "secrets" { expr.to_string() } else { index_names(expr).collect::<Vec<_>>().join(",") }
+    if literal_part(product).is_some() { expr.to_string() } else { index_names(expr).collect::<Vec<_>>().join(",") }
 }
 
 /// One encryption key's name as secrets names them: letters, digits, `-` and `_` (no pattern).
@@ -217,17 +235,25 @@ fn key_name(n: &str) -> bool {
     !n.is_empty() && n.len() <= 200 && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// Secrets' encryption keys in a rule: names, `prefix*` patterns or `*`, comma separated. Names
-/// are literal: none of an index expression's meanings (`_all`, `-` exclusions, date math).
-fn key_entries(expr: &str) -> Option<Vec<&str>> {
-    let v: Vec<&str> = expr.split(',').map(str::trim).collect();
-    v.iter().all(|e| *e == "*" || key_name(e.strip_suffix('*').unwrap_or(e))).then_some(v)
+/// One tool's name as an upstream MCP server lists it: MCP's own characters for one (letters,
+/// digits, `_`, `-` and `.`; no pattern). What roll pins is one of these (roll-access's
+/// `upstreams::tool_name_ok`, which asks this), so a rule can name every tool there is.
+pub fn tool_name(n: &str) -> bool {
+    !n.is_empty() && n.len() <= 200 && n.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
-/// Whether the keys `mine` lists cover every name or pattern `asked` lists: the same name, or a
+/// Literal names in a rule (secrets' encryption keys, an upstream's tools; `name` says what one
+/// is): names, `prefix*` patterns or `*`, comma separated. Names are literal: none of an index
+/// expression's meanings (`_all`, `-` exclusions, date math).
+fn name_entries(name: fn(&str) -> bool, expr: &str) -> Option<Vec<&str>> {
+    let v: Vec<&str> = expr.split(',').map(str::trim).collect();
+    v.iter().all(|e| *e == "*" || name(e.strip_suffix('*').unwrap_or(e))).then_some(v)
+}
+
+/// Whether the names `mine` lists cover every name or pattern `asked` lists: the same name, or a
 /// name or pattern starting with what's before one of `mine`'s trailing `*`.
-fn keys_cover(mine: &str, asked: &str) -> bool {
-    let (Some(mine), Some(asked)) = (key_entries(mine), key_entries(asked)) else { return false };
+fn names_cover(name: fn(&str) -> bool, mine: &str, asked: &str) -> bool {
+    let (Some(mine), Some(asked)) = (name_entries(name, mine), name_entries(name, asked)) else { return false };
     asked.iter().all(|n| {
         mine.iter().any(|m| *m == "*" || m == n || m.strip_suffix('*').is_some_and(|prefix| n.strip_suffix('*').unwrap_or(n).starts_with(prefix) && *n != "*"))
     })
@@ -235,10 +261,14 @@ fn keys_cover(mine: &str, asked: &str) -> bool {
 
 /// Whether an approval's `{index}` can be remembered as a rule as it stands: search's index
 /// expression is what the approved request read; a secrets request names one key, and anything
-/// else in its place (a `pay*` or `a,b` secrets answers 404 to) would remember as a pattern.
+/// else in its place (a `pay*` or `a,b` secrets answers 404 to) would remember as a pattern; a
+/// call of an upstream's tool names that one tool, the same way.
 pub fn rememberable_part(product: &str, index: &str) -> bool {
-    // A search request that excluded indices would remember as a rule reaching them.
-    if product == "secrets" { key_name(index) } else { !excludes(index) }
+    match literal_part(product) {
+        Some(name) => name(index),
+        // A search request that excluded indices would remember as a rule reaching them.
+        None => !excludes(index),
+    }
 }
 
 /// `"*"` (every resource, including ones made later) or a list of selectors.
@@ -619,14 +649,18 @@ impl Scope {
                         }
                         if let Selector::Id { index: Some(ix), .. } = s {
                             if let Some(kind) = sub_resources(&r.product) {
-                                let ok = if r.product == "secrets" { key_entries(ix).is_some() } else { index_names(ix).next().is_some() };
+                                let literal = literal_part(&r.product);
+                                let ok = match literal {
+                                    Some(name) => name_entries(name, ix).is_some(),
+                                    None => index_names(ix).next().is_some(),
+                                };
                                 if !ok || ix.len() > 200 || !plain(ix) {
                                     out.push(format!("{at}: `index` is 1-200 characters naming at least one of its {kind} or a pattern"));
-                                } else if r.product != "secrets" && excludes(ix) {
+                                } else if literal.is_none() && excludes(ix) {
                                     out.push(format!("{at}: `index` names {kind} and patterns, never an exclusion (`-logs-old`): name only what it reaches"));
                                 }
                             } else {
-                                out.push(format!("{at}: only search's indices and secrets' encryption keys narrow a resource by name"));
+                                out.push(format!("{at}: only search's indices, secrets' encryption keys and an MCP upstream's tools narrow a resource by name"));
                             }
                         }
                     }
@@ -692,6 +726,32 @@ mod tests {
             assert!(r.covers(&one) && !one.covers(&r));
             assert!(!Scope(vec![rule(serde_json::json!({ "product": "secrets", "resources": [{ "id": "prj_1", "index": "logs-{now}" }], "actions": { "write": "allow" } }))]).problems().is_empty());
             assert!(super::rememberable_part("secrets", "payments") && !super::rememberable_part("secrets", "pay*") && !super::rememberable_part("secrets", "a,b"));
+        }
+        {
+            // An upstream MCP server's tools are literal names too (a call names one): the tool's
+            // own name there, never `<upstream>__<tool>`; a rule with none is the whole upstream.
+            let r = rule(serde_json::json!({ "product": "mcp", "resources": [{ "id": "mcpu_1", "index": "search,get_*" }], "actions": { "read": "allow" } }));
+            let at = |tool: Option<&str>| Target::One(Resource { index: tool.map(str::to_string), ..Resource::new("mcp", "mcpu_1") });
+            for ok in ["search", "get_issue", "get_"] {
+                assert!(r.matches(&at(Some(ok))), "{ok}");
+            }
+            for no in ["get", "create_issue", "search,get_issue", "get_*", "*", "_all", "tracker__search", ""] {
+                assert!(!r.matches(&at(Some(no))), "{no}");
+            }
+            assert!(!r.matches(&at(None)), "the upstream itself");
+            assert!(r.matches(&Target::One(Resource { filters_index: true, ..Resource::new("mcp", "mcpu_1") })), "a list that answers tool by tool");
+            assert!(!r.matches(&Target::One(Resource { index: Some("search".into()), ..Resource::new("mcp", "mcpu_2") })));
+            let whole = rule(serde_json::json!({ "product": "mcp", "resources": [{ "id": "mcpu_1" }], "actions": { "read": "allow" } }));
+            let one = rule(serde_json::json!({ "product": "mcp", "resources": [{ "id": "mcpu_1", "index": "get_issue" }], "actions": { "read": "allow" } }));
+            let every = rule(serde_json::json!({ "product": "mcp", "resources": [{ "id": "mcpu_1", "index": "*" }], "actions": { "read": "allow" } }));
+            assert!(whole.matches(&at(Some("anything"))) && whole.covers(&r) && r.covers(&one) && !one.covers(&r) && !r.covers(&whole));
+            assert!(every.matches(&at(Some("v1.issues-list"))) && !every.matches(&at(None)), "every tool, now and later, still not the upstream's own routes");
+            let problems = |index: &str| Scope(vec![rule(serde_json::json!({ "product": "mcp", "resources": [{ "id": "mcpu_1", "index": index }], "actions": { "read": "allow" } }))]).problems();
+            // A tool that isn't pinned (yet) is a name like any other: pins change.
+            assert!(problems("search,get_*").is_empty() && problems("not_pinned_yet").is_empty() && problems("v1.issues-list").is_empty());
+            assert!(!problems("").is_empty() && !problems("a b").is_empty() && !problems("get_*_issue").is_empty() && !problems("logs-{now}").is_empty());
+            assert!(super::rememberable_part("mcp", "search") && !super::rememberable_part("mcp", "get_*") && !super::rememberable_part("mcp", "a,b"));
+            assert_eq!(super::sub_resources("mcp"), Some("tools"));
         }
         {
             // A selector's indices cover an index expression name by name and pattern by pattern, as

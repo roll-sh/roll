@@ -419,6 +419,21 @@ CREATE TABLE IF NOT EXISTS note_requests (
     note_id TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (preview_id, token)
 );
+-- A note's session replay (`POST /__roll/recording`): what its reviewer's page looked like and
+-- what they did on it before the note, cleaned (`recording::clean`), packed and sealed. Kept
+-- under a token until their note claims it (`note_id` empty; `owner`: `team`, or `share:<id>`
+-- for a share link's guest), then that note's, until the note is resolved or the preview goes.
+CREATE TABLE IF NOT EXISTS note_recordings (
+    preview_id TEXT NOT NULL,
+    token TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    service TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    sealed TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    note_id TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (preview_id, token)
+);
 CREATE TABLE IF NOT EXISTS leases (
     preview_id TEXT NOT NULL,
     service TEXT NOT NULL,
@@ -955,6 +970,11 @@ const SIGNING_AAD: &str = "preview-screenshot-links";
 
 fn write_aad(preview: &str, id: &str) -> String {
     format!("preview-write:{preview}:{id}")
+}
+
+/// What a note's recording is sealed to: its preview and its row.
+fn recording_aad(preview: &str, token: &str) -> String {
+    format!("preview-note-recording:{preview}:{token}")
 }
 
 fn vars_aad(id: &str) -> String {
@@ -1764,7 +1784,7 @@ impl Store {
             if let Some((project, change, head)) = gone {
                 emit(c, now, "deleted", &project, id, change.as_deref(), &serde_json::json!({ "head": head }))?;
             }
-            for t in ["resources", "services", "pinned", "pinned_data", "restore_points", "shares", "guest_notes", "note_tells", "visit_tickets", "visit_sessions", "visits", "activity", "replay_writes", "screenshots", "page_shots", "visual_page_accepts", "visual_page_refusals", "mail", "resolved_notes", "note_work", "base_history", "leases", "note_crops", "own_screens", "note_requests", "git_pulls", "git_reports", "runtime_facts", "gone_pushes", "run_usage", "service_spend", "previews"] {
+            for t in ["resources", "services", "pinned", "pinned_data", "restore_points", "shares", "guest_notes", "note_tells", "visit_tickets", "visit_sessions", "visits", "activity", "replay_writes", "screenshots", "page_shots", "visual_page_accepts", "visual_page_refusals", "mail", "resolved_notes", "note_work", "base_history", "leases", "note_crops", "own_screens", "note_requests", "note_recordings", "git_pulls", "git_reports", "runtime_facts", "gone_pushes", "run_usage", "service_spend", "previews"] {
                 let col = if t == "previews" { "id" } else { "preview_id" };
                 c.execute(&format!("DELETE FROM {t} WHERE {col} = ?"), [id])?;
             }
@@ -3067,6 +3087,8 @@ impl Store {
         let now = self.now_ms()?;
         self.db.write(|c| {
             let n = c.execute("INSERT INTO resolved_notes (preview_id, review_id, by, at) VALUES (?, ?, ?, ?) ON CONFLICT (preview_id, review_id) DO NOTHING", params![preview, review, by, now])?;
+            // Its session replay goes with it: nothing shows it once the note is dealt with.
+            c.execute("DELETE FROM note_recordings WHERE preview_id = ? AND note_id = ?", params![preview, review])?;
             Ok::<_, Error>(n > 0)
         })
     }
@@ -3962,6 +3984,73 @@ impl Store {
     pub fn note_requests(&self, id: &str) -> Result<std::collections::HashMap<String, Vec<crate::RequestLine>>> {
         let rows: Vec<(String, String)> = self.db.read(|c| c.query("SELECT note_id, lines FROM note_requests WHERE preview_id = ? AND note_id <> ''", [id], |r| Ok((r.get(0)?, r.get(1)?))))?;
         Ok(rows.into_iter().filter_map(|(note, lines)| serde_json::from_str(&lines).ok().map(|l| (note, l))).collect())
+    }
+
+    // ── note_recordings: a note's session replay, waiting for its note, then its ──
+
+    /// Whether recordings are kept here: only sealed, so only with the deployment key.
+    pub fn keeps_recordings(&self) -> bool {
+        self.sealer.get().is_some()
+    }
+
+    /// Keep a recording (cleaned: [`crate::recording::clean`]) a visitor's page sent through
+    /// `service`, sealed with the deployment key and bound to its preview and row, until their
+    /// note claims it: as long as a picture waits ([`SCREEN_WAITS_MS`]), at most
+    /// [`crate::recording::WAITING`] waiting per owner. Its token, or `None` without the key
+    /// (nothing is kept in the clear).
+    pub fn keep_recording(&self, id: &str, owner: &str, service: &str, json: &str) -> Result<Option<String>> {
+        let Some(sealer) = self.sealer.get() else { return Ok(None) };
+        let now = self.now_ms()?;
+        let token = format!("rrc_{}", new_token());
+        let sealed = sealer.seal(&recording_aad(id, &token), &crate::recording::pack(json));
+        self.db.write(|c| {
+            c.execute("DELETE FROM note_recordings WHERE note_id = '' AND at <= ?", [now - SCREEN_WAITS_MS])?;
+            c.execute("INSERT INTO note_recordings (preview_id, token, owner, service, size, sealed, at) VALUES (?, ?, ?, ?, ?, ?, ?)", params![id, token, owner, service, json.len() as i64, sealed, now])?;
+            c.execute(
+                "DELETE FROM note_recordings WHERE preview_id = ? AND owner = ? AND note_id = '' AND token NOT IN (SELECT token FROM note_recordings WHERE preview_id = ? AND owner = ? AND note_id = '' ORDER BY at DESC, token LIMIT ?)",
+                params![id, owner, id, owner, crate::recording::WAITING as i64],
+            )?;
+            Ok::<_, Error>(())
+        })?;
+        Ok(Some(token))
+    }
+
+    /// `owner`'s waiting recording becomes `note`'s: a token once, a note once (its first), the
+    /// latest [`crate::recording::KEPT`] notes' kept per preview. Whether it did.
+    pub fn claim_recording(&self, id: &str, token: &str, owner: &str, note: &str) -> Result<bool> {
+        let now = self.now_ms()?;
+        self.db.write(|c| {
+            let claimed = c.execute(
+                "UPDATE note_recordings SET note_id = ?1 WHERE preview_id = ?2 AND token = ?3 AND owner = ?4 AND note_id = '' AND at > ?5 AND NOT EXISTS (SELECT 1 FROM note_recordings n WHERE n.preview_id = ?2 AND n.note_id = ?1)",
+                params![note, id, token, owner, now - SCREEN_WAITS_MS],
+            )? > 0;
+            if claimed {
+                c.execute(
+                    "DELETE FROM note_recordings WHERE preview_id = ?1 AND note_id <> '' AND token NOT IN (SELECT token FROM note_recordings WHERE preview_id = ?1 AND note_id <> '' ORDER BY at DESC, token LIMIT ?2)",
+                    params![id, crate::recording::KEPT as i64],
+                )?;
+            }
+            Ok::<_, Error>(claimed)
+        })
+    }
+
+    /// The notes of `id` that have a recording.
+    pub fn recorded_notes(&self, id: &str) -> Result<std::collections::HashSet<String>> {
+        let ids: Vec<String> = self.db.read(|c| c.query("SELECT note_id FROM note_recordings WHERE preview_id = ? AND note_id <> ''", [id], |r| r.get(0)))?;
+        Ok(ids.into_iter().collect())
+    }
+
+    /// A note's recording, opened: its JSON, the service whose page sent it, and whose it is
+    /// (`team`, or `share:<id>`). `None` when there's none, or it doesn't open with this key.
+    pub fn note_recording(&self, id: &str, note: &str) -> Result<Option<(String, String, String)>> {
+        let row: Option<(String, String, String, String)> = self.db.read(|c| c.query_row("SELECT token, sealed, service, owner FROM note_recordings WHERE preview_id = ? AND note_id = ? AND note_id <> ''", [id, note], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional())?;
+        let (Some((token, sealed, service, owner)), Some(sealer)) = (row, self.sealer.get()) else { return Ok(None) };
+        Ok(sealer.open(&recording_aad(id, &token), &sealed).and_then(|packed| crate::recording::unpack(&packed)).map(|json| (json, service, owner)))
+    }
+
+    /// A note's recording, gone (its note is: [`Store::resolve_note`] drops a resolved one's).
+    pub fn drop_recording(&self, id: &str, note: &str) -> Result<()> {
+        self.db.write(|c| c.execute("DELETE FROM note_recordings WHERE preview_id = ? AND note_id = ? AND note_id <> ''", params![id, note]).map(drop).map_err(Error::from))
     }
 
     // ── git_pulls: the pull request a Git URL service's preview is of (roll apps' `GitPull`) ──
