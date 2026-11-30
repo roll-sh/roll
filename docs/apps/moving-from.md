@@ -1,6 +1,6 @@
 # Moving to roll apps from another platform
 
-This guide moves an app to roll apps from Heroku, Railway, Render, Fly.io or Vercel. For each
+This guide moves an app to roll apps from Heroku, Railway, Render, Fly.io, Vercel or Netlify. For each
 platform it says what `roll apps import` reads from the platform's files, how the variables and
 the domains move, which of the platform's own variables to replace, and what has no equivalent
 yet.
@@ -15,11 +15,13 @@ file"](README.md#a-project-in-one-file) for `roll.toml` and
    you start".
 2. Open a checkout of the app's repository. Every command below runs there.
 3. Sign in to the old platform's own CLI the way you already do. rolld never reads the old
-   platform: you export from it on your machine. For Heroku, Railway and Render, the `roll` CLI
-   can also read what runs there with your token for that platform, which stays on your machine.
-   See ["From the running app"](#from-the-running-app) for Heroku, ["From the running
-   project"](#from-the-running-project) for Railway and ["From the running
-   service"](#from-the-running-service) for Render.
+   platform: you export from it on your machine. For Heroku, Railway, Render, Vercel and Netlify,
+   the `roll` CLI can also read what runs there with your token for that platform, which stays on
+   your machine. See ["From the running app"](#from-the-running-app) for Heroku, ["From the
+   running project"](#from-the-running-project) for Railway, ["From the running
+   service"](#from-the-running-service) for Render, ["From the running
+   project"](#from-the-running-project-1) for Vercel and ["From the running
+   site"](#from-the-running-site) for Netlify.
 
 Every move has the same four parts:
 
@@ -32,7 +34,7 @@ Every move has the same four parts:
 4. **The platform's own variables.** Code that reads `HEROKU_APP_NAME` or `VERCEL_URL` reads a
    `ROLL_*` variable instead. Each platform's section has the table.
 
-Only Heroku's and Render's imports can read what runs; the others read files. `roll apps import` moves no data. A database that the import declares is a new, empty roll
+Fly.io's import reads a file only; the others can also read what runs. `roll apps import` moves no data. A database that the import declares is a new, empty roll
 database. Move its rows with the database's own tools (for Postgres, `pg_dump` and `pg_restore`)
 before you change the DNS records.
 
@@ -74,7 +76,7 @@ rm old.env
 ```
 
 - Take out the old platform's own variables first (`HEROKU_*`, `RAILWAY_*`, `RENDER_*`, `FLY_*`,
-  `VERCEL_*`). They describe the old platform.
+  `VERCEL_*`, and Netlify's `URL`, `DEPLOY_URL`, `CONTEXT`). They describe the old platform.
 - Take out `PORT`. roll sets it, and your app must listen on `0.0.0.0` at `$PORT`.
 - Take out `DATABASE_URL` and `REDIS_URL` if the service links a roll database: the link sets
   them.
@@ -883,8 +885,9 @@ No equivalent yet: regions. A service runs in one region, so nothing replaces
 
 ## Vercel
 
-`roll apps import` reads no Vercel file: a Vercel project keeps its settings in Vercel, not in
-the repository. Deploy the project's folder instead:
+A Vercel project keeps its settings in Vercel, not in the repository, so `roll apps import` reads
+no Vercel file. Read the running project instead (["From the running
+project"](#from-the-running-project-1)), or deploy the project's folder as it is:
 
 ```sh
 roll up
@@ -913,7 +916,91 @@ roll reads no other key of `vercel.json`.
 | a preview deployment | `roll up --no-traffic`: it answers on its own URL and isn't live |
 | Instant Rollback | `roll apps rollback` |
 
-Export the variables of one environment:
+### From the running project
+
+`roll apps import --from vercel` reads a project's settings from Vercel: the framework, the build
+and install commands, the output and root directories, the crons, the domains and the variables.
+It reads `vercel.json`, the middleware and `api/` from the checkout that it runs in.
+
+The `roll` CLI calls Vercel's API from your machine. Your Vercel token is sent to
+`api.vercel.com` only. It never reaches rolld, and it is never printed.
+
+1. Make a token in Vercel's dashboard, under **Account Settings**, then **Tokens**. Scope it to
+   the team that owns the project. Give it to the CLI in `VERCEL_TOKEN`:
+
+   ```sh
+   export VERCEL_TOKEN=<token>
+   ```
+
+   Revoke the token on the same page when the move is done.
+
+2. In the project's checkout, print what the import makes of it. Nothing is written. Name the
+   project by its name or its id (`prj_…`). A team's project needs the team's slug (as in its
+   dashboard's URLs) or its id (`team_…`):
+
+   ```sh
+   roll apps import --from vercel --project <name> --team <team slug or id>
+   ```
+
+3. Write the entry to `./roll.toml` and the variables to a file:
+
+   ```sh
+   roll apps import --from vercel --project <name> --team <team slug or id> --write --vars-out old.env
+   ```
+
+   The file holds production's variables. `--target preview` or `--target development` writes
+   another target's instead. `old.env` is a new file that only you can read (mode 0600). If the
+   file exists, the command stops. `--force` replaces the file.
+
+4. Set the variables on the service, as the command's last lines show, then delete the file:
+
+   ```sh
+   roll apps vars --from-file old.env -s <name>
+   rm old.env
+   ```
+
+| On Vercel | In roll.toml |
+| --- | --- |
+| the project | a web service with the project's name |
+| the root directory | `root` |
+| the install command | `build.install` |
+| the build command | `build.build` |
+| the output directory | `build.output`, for a static site only |
+| a cron that the checkout's `vercel.json` doesn't declare | a `run.schedules` entry that calls the same path |
+
+A framework that roll runs as a server (Next.js, Remix, Nuxt, SvelteKit and the other server
+frameworks) is a web service that runs its server, and its output directory is not carried over.
+A framework whose build only writes files is a static site that serves the output directory. For
+Astro, Angular and a framework that roll doesn't know by name, the build detects which one it is.
+
+Not carried over, and said in a note:
+
+- Each custom domain, with the `roll domains add` command that adds it. A domain and its `www`
+  pair, one redirecting to the other, is one command with `--www`. A `vercel.app` name doesn't
+  move. A domain that serves one Git branch is not carried over.
+- The crons that `vercel.json` declares. Each build reads them from the file.
+- `vercel.json`'s redirects, rewrites and headers. Each build of a static site applies them, and
+  the note names each rule that roll can't express. A server framework keeps its own rules.
+- The middleware. A Next.js app's middleware runs in Next's server. Other middleware is an edge
+  function, which `roll apps functions` runs.
+- Functions in `api/` beside a static site. `roll apps functions -s <name>` runs them after the
+  first deploy.
+- The Node version, the development command, the functions' region, the ignored build step,
+  deployment protection, and `vercel.json`'s `functions`, `regions` and `images`.
+
+The import reads the variables of one target. They go only to the `--vars-out` file, never to
+`roll.toml` or the output:
+
+- Vercel doesn't return the value of a sensitive variable or of a legacy secret (`@name`). A
+  note names each one: add its value to the file by hand.
+- A variable that is set for one Git branch only is not in the file. A note names it.
+- Vercel's own variables (`VERCEL_URL`, `VERCEL_ENV` and the others in the table below) and
+  `PORT` stay out of the file, and a note names each one.
+
+The import doesn't read Vercel's storage (Postgres, KV, Blob, Edge Config). A variable that
+connects to it keeps its value, and the store stays on Vercel.
+
+Without the import, export the variables of one environment:
 
 ```sh
 vercel env pull old.env --environment=production
@@ -931,7 +1018,8 @@ Replace Vercel's own variables:
 | `VERCEL_DEPLOYMENT_ID` | `ROLL_DEPLOYMENT` |
 | `VERCEL_GIT_COMMIT_SHA` | `ROLL_GIT_COMMIT` |
 | `VERCEL_GIT_COMMIT_REF` | `ROLL_GIT_BRANCH` |
-| `VERCEL_GIT_COMMIT_MESSAGE`, `VERCEL_GIT_COMMIT_AUTHOR_LOGIN`, `VERCEL_GIT_PULL_REQUEST_ID` | none |
+| `VERCEL_BRANCH_URL` | `ROLL_PUBLIC_URL` |
+| `VERCEL_GIT_COMMIT_MESSAGE`, `VERCEL_GIT_COMMIT_AUTHOR_LOGIN`, `VERCEL_GIT_PULL_REQUEST_ID`, `VERCEL_GIT_PROVIDER`, `VERCEL_GIT_REPO_SLUG` | none |
 | `VERCEL_REGION` | none: roll runs in one region |
 | `VERCEL` | none. `ROLL_SERVICE` is set in every roll instance |
 | `NEXT_PUBLIC_VERCEL_URL` and the other `NEXT_PUBLIC_VERCEL_*` | none. Set a `NEXT_PUBLIC_…` variable of your own |
@@ -949,3 +1037,130 @@ Then switch over:
 
 No equivalent yet: functions that run in several regions, and the per-function settings in
 `vercel.json` (`functions`, `regions`).
+
+## Netlify
+
+A Netlify site keeps its settings in Netlify and in `netlify.toml`. `roll apps import` reads no
+Netlify file on its own. Read the running site instead (["From the running
+site"](#from-the-running-site)), or deploy the site's folder as it is:
+
+```sh
+roll up
+```
+
+Each build reads these parts of the checkout:
+
+| In the checkout | In roll |
+| --- | --- |
+| `netlify.toml`'s `[[redirects]]` and `[[headers]]` | a static site's redirect and header rules. A rule that roll can't express is left out and named in the plan |
+| `netlify.toml`'s `[build] publish` | the folder that a static site serves |
+| `_redirects` and `_headers` in the built site | the site's redirect and header rules, as Netlify reads them |
+| functions in `netlify/functions/` | a service of their own: `roll apps functions` makes it and routes `/.netlify/functions/*` to it |
+| edge functions in `netlify/edge-functions/` | edge functions, which the functions service runs |
+
+### From the running site
+
+`roll apps import --from netlify` reads a site's settings from Netlify: the build command, the
+publish, base and functions directories, the domains and the variables. It reads `netlify.toml`,
+`_redirects`, `_headers`, the functions and the edge functions from the checkout that it runs in.
+
+The `roll` CLI calls Netlify's API from your machine. Your Netlify token is sent to
+`api.netlify.com` only. It never reaches rolld, and it is never printed.
+
+1. Make a personal access token in Netlify's dashboard, under **User settings**, then
+   **Applications**, then **Personal access tokens**. Give it to the CLI in
+   `NETLIFY_AUTH_TOKEN`:
+
+   ```sh
+   export NETLIFY_AUTH_TOKEN=<token>
+   ```
+
+   Revoke the token on the same page when the move is done.
+
+2. In the site's checkout, print what the import makes of it. Nothing is written. Name the site
+   by its name, as `netlify sites:list` lists it, or by its id:
+
+   ```sh
+   roll apps import --from netlify --site <name>
+   ```
+
+   If two sites have the name, the command lists both with their ids and stops: name the id
+   instead.
+
+3. Write the entry to `./roll.toml` and the variables to a file:
+
+   ```sh
+   roll apps import --from netlify --site <name> --write --vars-out old.env
+   ```
+
+   The file holds the production context's values. `--target preview` writes the Deploy Previews
+   context's, and `--target development` the Local development context's. A value for all
+   contexts is used when the context has none of its own. `old.env` is a new file that only you
+   can read (mode 0600). If the file exists, the command stops. `--force` replaces the file.
+
+4. Set the variables on the service, as the command's last lines show, then delete the file:
+
+   ```sh
+   roll apps vars --from-file old.env -s <name>
+   rm old.env
+   ```
+
+| On Netlify | In roll.toml |
+| --- | --- |
+| the site | a web service with the site's name |
+| the base directory | `root` |
+| the build command | `build.build` |
+| the publish directory | `build.output`, for a static site only |
+
+`netlify.toml`'s `[build]` settings win over the site's, as they do on Netlify. A Next.js site
+(`@netlify/plugin-nextjs`, or `.next` as its publish directory) and a site whose package uses
+Nuxt, Remix or SvelteKit is a web service that runs its server. Any other site is a static site
+that serves the publish directory.
+
+Not carried over, and said in a note:
+
+- Each custom domain and alias, with the `roll domains add` command that adds it. A domain and its
+  `www` pair is one command with `--www`. The `netlify.app` name doesn't move.
+- `netlify.toml`'s redirects and headers, and `_redirects` and `_headers`. Each build of a static
+  site applies them, and the note names each rule that roll can't express.
+- Functions. `roll apps functions -s <name>` runs the ones in `netlify/functions/` after the first
+  deploy. Functions in another directory must move there first.
+- Edge functions, which the functions service runs, and scheduled functions, with the
+  `roll apps jobs --schedule` command that calls each one.
+- Build plugins, `netlify.toml`'s `[context]` settings, the functions' region, and stopped builds.
+- Netlify Forms, Identity, Blobs and split tests. Their data stays on Netlify.
+
+The import reads the variables of one target. They go only to the `--vars-out` file, never to
+`roll.toml` or the output:
+
+- Netlify doesn't return the value of a secret variable. A note names each one: add its value to
+  the file by hand.
+- A variable that is set for one branch only is not in the file. A note names it.
+- Netlify's own variables and its build settings (`NODE_VERSION`, `NPM_FLAGS`, `YARN_FLAGS`,
+  `PNPM_FLAGS`, `NETLIFY_USE_YARN`, `NETLIFY_USE_PNPM`) stay out of the file, and a note names
+  each one. roll's build reads the Node version from `engines.node` in `package.json` or from
+  `.nvmrc`, and the package manager from the lockfile.
+
+Replace Netlify's own variables:
+
+| Netlify | roll |
+| --- | --- |
+| `URL`, `DEPLOY_PRIME_URL`, `DEPLOY_URL` | `ROLL_PUBLIC_URL`. It is the environment's roll URL, never a custom domain |
+| `CONTEXT` | `ROLL_ENVIRONMENT` |
+| `SITE_NAME`, `SITE_ID` | `ROLL_SERVICE`, `ROLL_SERVICE_ID` |
+| `DEPLOY_ID`, `BUILD_ID` | `ROLL_DEPLOYMENT` |
+| `BRANCH`, `HEAD` | `ROLL_GIT_BRANCH` |
+| `COMMIT_REF` | `ROLL_GIT_COMMIT` |
+| `REPOSITORY_URL` | `ROLL_GIT_URL`, for a Git URL service |
+| `NETLIFY` | none. `ROLL_SERVICE` is set in every roll instance |
+| `CACHED_COMMIT_REF`, `PULL_REQUEST`, `REVIEW_ID`, `NETLIFY_IMAGES_CDN_DOMAIN` | none |
+
+Then switch over:
+
+| Netlify | roll |
+| --- | --- |
+| `netlify deploy --prod` | `roll up` |
+| `netlify deploy` | `roll up --no-traffic` |
+| `netlify env:list` | `roll apps vars` |
+| `netlify dev` | `roll apps dev -- <command>` |
+| `netlify logs` | `roll logs -f` |
