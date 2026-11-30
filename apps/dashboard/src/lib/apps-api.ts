@@ -68,9 +68,18 @@ export interface Quote {
 export interface Overview {
   services: Service[];
   runtime: "docker" | "fargate";
+  /** The node that answered, on Docker (null on Fargate). */
+  node: NodeStatus | null;
   /** Where generated URLs live: `up.roll.site`, `apps.localhost`. */
   domain: string;
   prices: Prices;
+}
+
+export interface NodeStatus {
+  /** `ROLL_APPS_DOCKER_RUNTIME` (`runsc`): customer containers' OCI runtime; null: the daemon's default. */
+  oci_runtime: string | null;
+  /** Whether a container on an instances' network gets data from 169.254.169.254, probed at start. */
+  metadata_endpoint: "checking" | "blocked" | "reachable" | "unchecked";
 }
 
 export type Source =
