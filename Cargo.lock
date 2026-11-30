@@ -7382,6 +7382,7 @@ dependencies = [
  "anyhow",
  "apps-build",
  "apps-control",
+ "async-trait",
  "aws-sdk-s3",
  "axum",
  "base64 0.22.1",
