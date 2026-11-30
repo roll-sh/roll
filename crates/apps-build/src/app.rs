@@ -6,8 +6,10 @@
 //!
 //! ```toml
 //! [app]
-//! builder = "dockerfile"          # or "auto"
+//! builder = "dockerfile"          # or "auto", "functions", "buildpacks"
 //! dockerfile = "docker/Dockerfile"
+//! # builder_image = "heroku/builder:24"   # builder = "buildpacks": another builder
+//! # run_image = "heroku/heroku:24"        # and the image its apps run on
 //! install = "pnpm install --frozen-lockfile"
 //! build = "pnpm build"
 //! start = "node dist/server.js"
@@ -58,6 +60,9 @@ pub const RUN_KEYS: [&str; 50] = [
 pub struct AppConfig {
     pub builder: Option<Builder>,
     pub dockerfile: Option<String>,
+    /// `builder = "buildpacks"`'s builder image, and the image the app runs on.
+    pub builder_image: Option<String>,
+    pub run_image: Option<String>,
     pub install: Option<String>,
     pub build: Option<String>,
     pub start: Option<String>,
@@ -215,9 +220,9 @@ impl AppConfig {
         let mut said = Vec::new();
         let mut set = |what: &str, value: &str| said.push(format!("roll.toml sets {what}: {value}{scope}"));
         if let Some(b) = self.builder {
-            set("builder", if b == Builder::Dockerfile { "dockerfile" } else { "auto" });
+            set("builder", b.name());
         }
-        for (what, v) in [("dockerfile", &self.dockerfile), ("install", &self.install), ("build", &self.build), ("start", &self.start), ("pre_deploy", &self.pre_deploy), ("health_path", &self.health_path)] {
+        for (what, v) in [("dockerfile", &self.dockerfile), ("builder_image", &self.builder_image), ("run_image", &self.run_image), ("install", &self.install), ("build", &self.build), ("start", &self.start), ("pre_deploy", &self.pre_deploy), ("health_path", &self.health_path)] {
             if let Some(v) = v {
                 set(what, v);
             }
@@ -258,7 +263,7 @@ impl AppConfig {
             if let Some(b) = c.builder {
                 o.builder = b;
             }
-            for (from, to) in [(&c.dockerfile, &mut o.dockerfile), (&c.install, &mut o.install), (&c.build, &mut o.build), (&c.start, &mut o.start)] {
+            for (from, to) in [(&c.dockerfile, &mut o.dockerfile), (&c.builder_image, &mut o.builder_image), (&c.run_image, &mut o.run_image), (&c.install, &mut o.install), (&c.build, &mut o.build), (&c.start, &mut o.start)] {
                 if from.is_some() {
                     to.clone_from(from);
                 }
@@ -313,6 +318,8 @@ mod tests {
         let all = AppConfig {
             builder: Some(Builder::Auto),
             dockerfile: s.clone(),
+            builder_image: s.clone(),
+            run_image: s.clone(),
             install: s.clone(),
             build: s.clone(),
             start: s.clone(),

@@ -151,6 +151,8 @@ pub async fn read(app: &str, with_vars: bool, procfile: Option<&str>) -> anyhow:
     let (addons, more_addons) = h.get("/addons", "add-ons", None).await?;
     let (domains, more_domains) = h.get("/domains", "domains", None).await?;
     let release = h.release().await;
+    // Only named in a note: the import doesn't need them.
+    let buildpacks = h.get("/buildpack-installations", "buildpacks", None).await.ok().map(|(b, _)| b);
     let config = match with_vars {
         true => {
             let (v, _) = h.get("/config-vars", "config vars", None).await?;
@@ -167,6 +169,7 @@ pub async fn read(app: &str, with_vars: bool, procfile: Option<&str>) -> anyhow:
         config_vars: names.as_deref(),
         procfile,
         release: release.as_ref().map(|(v, c)| (*v, c.as_deref())),
+        buildpacks: buildpacks.as_ref(),
     })?;
     let mut notes = made.notes;
     for (more, what) in [(more_formation, "process types"), (more_addons, "add-ons"), (more_domains, "domains")] {

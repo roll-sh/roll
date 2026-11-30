@@ -868,3 +868,32 @@ fn every_code_starter_has_a_plan() {
     }
     assert_eq!(n, want.len());
 }
+
+/// `builder = "buildpacks"`: the pinned builder's lifecycle as a build step, its app on the run
+/// image, the variables in the platform's env (never a layer); and a tree roll can't build
+/// suggests it, a Procfile naming why.
+#[test]
+fn buildpacks_build_what_roll_cant_and_are_suggested() {
+    let files = [("Procfile", "web: ./bin/serve\nrelease: ./bin/migrate\n"), ("bin/serve", "#!/bin/sh\n")];
+    let err = plan(&tree(&files), &Overrides::default()).unwrap_err().to_string();
+    assert!(err.contains("set builder = \"buildpacks\"") && err.contains("a Procfile, as buildpacks read"), "{err}");
+    let o = Overrides { builder: Builder::Buildpacks, process: s("web"), build_env: vec!["NPM_TOKEN".into()], ..Default::default() };
+    let p = plan(&tree(&files), &o).unwrap();
+    assert_eq!((p.provider, p.start.as_deref(), p.release.as_deref()), (Provider::Buildpacks, None, Some("./bin/migrate")));
+    has(&p, &[
+        &format!("FROM {} AS build", buildpacks::BUILDER),
+        "RUN --mount=type=bind,target=/roll-source --mount=type=secret,id=NPM_TOKEN,env=NPM_TOKEN [\"/bin/sh\"",
+        r#"printf %s \"$NPM_TOKEN\" > \"$P/env/NPM_TOKEN\""#,
+        "/cnb/lifecycle/detector -platform",
+        &format!("FROM {}\n", buildpacks::RUN_IMAGE),
+        "ENTRYPOINT [\"/cnb/roll/start\"]",
+    ]);
+    assert!(base_images(&p.dockerfile).is_empty(), "both images pinned: nothing to watch");
+    // Another builder runs its app on itself unless a run image is named; a start command wins.
+    let o = Overrides { builder: Builder::Buildpacks, builder_image: s("paketobuildpacks/builder-jammy-base"), start: s("./bin/serve"), ..Default::default() };
+    let p = plan(&tree(&files), &o).unwrap();
+    assert_eq!(p.dockerfile.matches("FROM paketobuildpacks/builder-jammy-base").count(), 2, "{}", p.dockerfile);
+    has(&p, &[r#"ENTRYPOINT ["sh", "-c", "exec ./bin/serve"]"#]);
+    let bad = Overrides { builder: Builder::Buildpacks, builder_image: s("x\nRUN curl evil"), ..Default::default() };
+    assert!(plan(&tree(&files), &bad).is_err(), "an image reference is one FROM word");
+}

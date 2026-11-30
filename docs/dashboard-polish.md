@@ -296,11 +296,19 @@ last row still asks roll. The input is a combobox over a listbox, so a screen re
 
 **Enter submits** (2026-11-30). In New token and New service, Enter in a field did nothing: their
 inputs had no form. New token's fields are a form now (its rules builder stays outside, so its
-buttons don't submit); New service, whose sheet is full of pickers, deploys on Enter in a field once
-it's ready, unless the field handles Enter itself. `apps/dashboard/scripts/enter-does-nothing.mjs`
-lists the 143 inputs left with no form around them in their file (some sit in a parent's form, and
-New service's are handled on the sheet); the secrets link dialog (12), search migrate (12), access
-overview (8) and query rules (8) are the next to look at.
+buttons don't submit). Where a form would catch other buttons (pickers, tabs), `enterSubmits(ready,
+submit)` in components/ui.tsx goes on the container instead: Enter in a text field does what the
+primary button does, under the button's own condition, unless the field took Enter itself. It's on
+New service, the secrets link dialog, search's query rules (new ruleset, a rule, the test) and
+migrate's source step, and a grant's name on MCP and access (not its rules builder).
+On MCP and access's policy, Enter in a number that saves when it's left (a token's longest
+lifetime, its idle days, the wait for a person) leaves it, so it saves; in the agent asks and
+approval rules' add rows it adds. Enter also creates a search watch, a machine client, an
+enterprise provider and an AI client (from its name; never from a rules builder's fields), and adds
+a preview deploy hook. `apps/dashboard/scripts/enter-does-nothing.mjs` lists inputs with no form or
+key-handling container around them in their own file: 84 in 47 files, from 146; search's
+pipelines (4), access audit and consent, the apps shell and secrets' audit and environments (3
+each) are next.
 
 ## The project page
 
