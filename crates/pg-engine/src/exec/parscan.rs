@@ -165,7 +165,75 @@ pub struct Decode {
     /// index on the probed column (`scan::probe_keys`; None: not read): a row of another key
     /// is dropped before any of its columns is read (`Pre::keyed_whole`).
     pub keyed: Option<Arc<KeySet>>,
+    /// An index-only scan below a hash join's probe: what the probe reads of an entry, to
+    /// turn it away before it is made a row (`IosAhead::of`; None: not such a scan).
+    pub ahead: Option<IosAhead>,
 }
+
+/// What an index-only scan whose first stage is a hash join's probe reads of an entry the
+/// filter passed, before the entry is made a row (`run_ios_ahead`): the probe's keys, each
+/// one of the entry's columns, and how it is normalised.
+pub struct IosAhead {
+    keys: Box<[(usize, super::pipe::Norm)]>,
+    /// Where the scan's filter raises no error for any entry (`never_fails`; none is one):
+    /// how many of the entry's columns, from its first, the keys are read from. The key is
+    /// then looked up before the columns after them are read and the filter runs: an entry
+    /// the probe turns away is neither (TPC-H q16's 85%).
+    first: Option<usize>,
+}
+
+/// Whether filter `k` gives an answer for every row without an error: tests of columns for
+/// NULL and against a list of integer constants, and their combinations.
+fn never_fails(k: &K) -> bool {
+    match k {
+        K::Col(_) | K::Const(_) => true,
+        K::IsNull(x, _) | K::Not(x) => never_fails(x),
+        K::IntIn(x, ..) => matches!(**x, K::Col(_)),
+        K::And(xs) | K::Or(xs) => xs.iter().all(never_fails),
+        _ => false,
+    }
+}
+
+impl IosAhead {
+    /// For `d` (its `ahead` not set yet): an index-only scan whose rows are its entries'
+    /// columns and nothing else (no key, no computed value, no bounded sort), whose filter,
+    /// if it has one, is a kernel, below a probe that gives nothing for a row without
+    /// candidates (an inner, semi or right join) and whose keys are columns the entry has.
+    pub fn of(d: &Decode) -> Option<IosAhead> {
+        use crate::sql::plan::JoinKind;
+        let cols = d.ios.as_deref()?;
+        if d.with_key || !d.extra.is_empty() || d.topk.is_some() || d.need_raw.is_some() || !d.raw.is_empty() || d.spec.is_some() || (d.filtered && d.filter.is_none()) {
+            return None;
+        }
+        let super::pipe::Stage::Hash(p) = &**d.stages.first()? else { return None };
+        if !matches!(p.kind, JoinKind::Inner | JoinKind::Semi | JoinKind::Right) {
+            return None;
+        }
+        let read = &cols[..ios_read(cols, d.need.as_ref())];
+        let keys = p
+            .keys
+            .iter()
+            .map(|(k, nm)| match k {
+                K::Col(c) if read.iter().any(|x| x.0 == *c) => Some((*c, *nm)),
+                _ => None,
+            })
+            .collect::<Option<Box<[_]>>>()?;
+        let first = d
+            .filter
+            .as_ref()
+            .is_none_or(never_fails)
+            .then(|| keys.iter().filter_map(|k| read.iter().position(|x| x.0 == k.0)).max().map_or(0, |i| i + 1));
+        (!keys.is_empty()).then_some(IosAhead { keys, first })
+    }
+}
+
+/// Entries an index-only scan's chunk reads ahead of its probe before it counts: under a
+/// quarter of them turned away, the chunk's other entries are made rows as they come.
+const IOS_AHEAD_WINDOW: u32 = 512;
+
+/// Index-only scans' entries not made rows because the hash join above had no candidate for
+/// them (`run_ios_ahead`; tests check it ran).
+pub static IOS_TURNED_AWAY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Whether a scan's chunks would use the keys of its probe's candidates (`Decode::keyed`):
 /// its first stage probes an integer column, its filter has a batch kernel that raises no
@@ -528,6 +596,9 @@ pub struct KeySet {
     prefix: u64,
     len: usize,
     words: Vec<u128>,
+    /// How far a scan's seeks to these keys went (`WantKeys::learn`; 0: none made yet): the
+    /// chunks of a parallel scan each start from what the ones before found.
+    reach: std::sync::atomic::AtomicU32,
 }
 
 impl KeySet {
@@ -556,7 +627,7 @@ impl KeySet {
 
     /// An empty set for keys of `first`'s form (None: a key too long for a word).
     pub fn new(first: &[u8]) -> Option<KeySet> {
-        (first.len() > 8 && first.len() <= 24).then(|| KeySet { prefix: u64::from_ne_bytes(first[..8].try_into().unwrap()), len: first.len(), words: Vec::new() })
+        (first.len() > 8 && first.len() <= 24).then(|| KeySet { prefix: u64::from_ne_bytes(first[..8].try_into().unwrap()), len: first.len(), words: Vec::new(), reach: std::sync::atomic::AtomicU32::new(0) })
     }
 
     /// `key` added (false: not of the set's form, or past `MAX`: the set can't be used).
@@ -669,6 +740,61 @@ impl KeySet {
 
 /// Rows `KeyedFill` passed over by their keys (tests distinguish this path).
 pub static KEYED_PASSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Times a `KeyedFill`'s source went on to the next wanted key past the row it was at, the rows
+/// between not read (`FillRows::fill_keyed`): each passes a row or more that `KEYED_PASSED`
+/// doesn't count.
+pub static KEYED_SKIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A `KeySet` as the keys a `KeyedFill` wants of its source (`FillRows::fill_keyed`). `a`: the
+/// first of the set's words not below the last key asked from (the source asks in ascending
+/// order).
+struct Want<'a> {
+    set: &'a KeySet,
+    a: usize,
+    skips: u64,
+}
+
+impl crate::storage::batch::WantKeys for Want<'_> {
+    fn next(&mut self, from: &[u8], out: &mut Vec<u8>) -> Option<bool> {
+        let s = self.set;
+        let w = KeySet::word(s.prefix, s.len, from)?;
+        let ws = &s.words[..];
+        let mut a = self.a.min(ws.len());
+        if a > 0 && ws[a - 1] >= w {
+            a = ws.partition_point(|x| *x < w);
+        } else {
+            let mut steps = 0;
+            while a < ws.len() && ws[a] < w {
+                a += 1;
+                steps += 1;
+                if steps == 8 {
+                    a += ws[a..].partition_point(|x| *x < w);
+                    break;
+                }
+            }
+        }
+        self.a = a;
+        let Some(&x) = ws.get(a) else { return Some(false) };
+        self.skips += (x != w) as u64;
+        // (The key of word `x`: the prefix, then the word's first `len - 8` bytes, `word`'s
+        // inverse.)
+        out.clear();
+        out.extend_from_slice(&s.prefix.to_ne_bytes());
+        out.extend_from_slice(&x.to_be_bytes()[..s.len - 8]);
+        Some(true)
+    }
+
+    fn reach(&self) -> Option<u32> {
+        match self.set.reach.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => None,
+            r => Some(r),
+        }
+    }
+
+    fn learn(&mut self, reach16: u32) {
+        self.set.reach.store(reach16.max(1), std::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 /// A chunk's rows whose keys are in a `KeySet`, in the chunk's order: a dense bitmap heap
 /// scan's, read as a sequential scan, whose rows the bitmap doesn't select are passed over
@@ -678,6 +804,8 @@ pub struct KeyedFill<F> {
     set: Arc<KeySet>,
     /// The first of the set's words not below the last key read (None: no key read yet).
     at: Option<usize>,
+    /// `Want::a`, from one fill of `batch` to the next.
+    want_at: usize,
     batch: RowBatch,
     done: bool,
     /// `batch`'s rows of column blocks left unmade (storage format 5: `fill_lazy`).
@@ -686,7 +814,7 @@ pub struct KeyedFill<F> {
 
 impl<F> KeyedFill<F> {
     pub fn new(inner: F, set: Arc<KeySet>) -> Self {
-        KeyedFill { inner, set, at: None, batch: RowBatch::default(), done: false, lz: LazyRows::default() }
+        KeyedFill { inner, set, at: None, want_at: 0, batch: RowBatch::default(), done: false, lz: LazyRows::default() }
     }
 }
 
@@ -697,7 +825,7 @@ impl<F: FillRows> KeyedFill<F> {
     #[cold]
     #[inline(never)]
     fn fill_keyed_lazy(&mut self, b: &mut RowBatch, lazy: &mut LazyRows, max: usize) -> Result<()> {
-        let KeyedFill { inner, set, at, batch, done, lz } = self;
+        let KeyedFill { inner, set, at, batch, done, lz, .. } = self;
         let set = &**set;
         let target = b.len() + max;
         let mut passed = 0u64;
@@ -793,7 +921,7 @@ impl<F: FillRows> FillRows for KeyedFill<F> {
     }
 
     fn fill(&mut self, b: &mut RowBatch, max: usize) -> Result<()> {
-        let KeyedFill { inner, set, at, batch, done, .. } = self;
+        let KeyedFill { inner, set, at, want_at, batch, done, .. } = self;
         let set = &**set;
         let target = b.len() + max;
         let mut passed = 0u64;
@@ -803,7 +931,12 @@ impl<F: FillRows> FillRows for KeyedFill<F> {
                     break;
                 }
                 batch.clear();
-                inner.fill(batch, FILL)?;
+                // (The source passes what it can of the rows the set doesn't name without
+                // reading them; the loop below passes the rest.)
+                let mut want = Want { set, a: *want_at, skips: 0 };
+                inner.fill_keyed(batch, FILL, &mut want)?;
+                *want_at = want.a;
+                KEYED_SKIPS.fetch_add(want.skips, std::sync::atomic::Ordering::Relaxed);
                 if batch.is_empty() {
                     *done = true;
                     break;
@@ -2411,6 +2544,12 @@ fn run_job<'d>(
     held: Option<&mut Option<super::partial::Partials<'d>>>,
 ) -> bool {
     batch.clear();
+    // (An index-only scan below a hash join's probe, in a loop of its own: `run_rows` is the
+    // same code with it and without. An inline scan's slices go through `run_rows`.)
+    if let Some(a) = &d.ahead {
+        scratch.forget();
+        return run_ios_ahead(&mut Reader::new(&mut scan, batch, usize::MAX).for_decode(d), out, d, a, stopped, scratch, lazy);
+    }
     run_rows(&mut Reader::new(&mut scan, batch, usize::MAX).for_decode(d), out, d, stopped, scratch, lazy, held)
 }
 
@@ -2621,6 +2760,129 @@ fn run_rows<'d>(
         });
         true
     }
+}
+
+/// `run_rows` of an index-only scan below a hash join's probe (`Decode::ahead`): each entry's
+/// columns are read into a buffer, the filter runs over them as it runs over the row, and
+/// an entry it passes is made a row only when the probe's table has a candidate for its key
+/// (as `Probe::matches` makes the key of the row): the probe would drop the row. Every entry
+/// is counted as read, the rows that go on are the ones `run_rows` sends, in its order.
+#[inline(never)]
+fn run_ios_ahead(scan: &mut Reader<'_>, out: Sender<Msg>, d: &Decode, a: &IosAhead, stopped: &dyn Fn() -> bool, scratch: &mut super::pipe::Scratch, lazy: &LazyBuf) -> bool {
+    use super::kernel::Cols;
+    let Some(super::pipe::Stage::Hash(p)) = d.stages.first().map(|s| &**s) else { return false };
+    let cols = d.ios.as_deref().unwrap_or(&[]);
+    let cols = &cols[..ios_read(cols, d.need.as_ref())];
+    let mut batch = Vec::with_capacity(BATCH);
+    let (mut read, mut n) = (0u32, 0u32);
+    let mut err = None;
+    let mut ios = IosRow { width: d.missing.len(), vals: Vec::with_capacity(cols.len()) };
+    let mut key: Vec<Value> = Vec::with_capacity(a.keys.len());
+    // (Entries whose key was looked up, those turned away, and whether the chunk goes on
+    // looking: `IOS_AHEAD_WINDOW`.)
+    let (mut tried, mut won, mut on) = (0u32, 0u32, true);
+    let mut turned = 0u64;
+    while let Some(r) = scan.next_row() {
+        n = n.wrapping_add(1);
+        if n % 1024 == 1023 && stopped() {
+            return false;
+        }
+        read += 1;
+        let (k, bytes) = match r {
+            Ok(kv) => kv,
+            Err(e) => {
+                err = Some(e);
+                break;
+            }
+        };
+        // (An entry `run_rows` would read through its out-of-line values: as it does.)
+        let made = if crate::storage::toast::has_external(bytes) {
+            lazy.splice(k, bytes, d.need.as_deref()).and_then(|b| d.row_with(k, &b, d.need.as_ref())).map(|row| {
+                let pass = filter_pass(d, &row);
+                (pass != Some(false)).then_some((row, pass == Some(true)))
+            })
+        } else {
+            (|| {
+                super::pipe::truncate_vals(&mut ios.vals);
+                let mut pos = 8;
+                // (The key's columns alone first, where the filter can wait: `IosAhead::first`.)
+                let looks = on;
+                let early = a.first.filter(|_| looks);
+                let mut read = |ios: &mut IosRow, cols: &[(usize, crate::types::DataType, bool)]| {
+                    for (col, ty, desc) in cols {
+                        match crate::storage::keys::decode_index_value(bytes, &mut pos, ty, *desc) {
+                            Some(v) => ios.vals.push((*col, v)),
+                            None => return Err(internal("an index entry that doesn't decode")),
+                        }
+                    }
+                    Ok(())
+                };
+                // (Whether the probe's table has no candidate for the entry's key.)
+                let mut unmatched = |ios: &IosRow| {
+                    super::pipe::truncate_row(&mut key, 0);
+                    for &(c, nm) in a.keys.iter() {
+                        key.push(super::pipe::norm(ios.col(c).cloned().unwrap_or(Value::Null), nm));
+                    }
+                    let none = p.built.lookup(&key).1 == 0;
+                    tried += 1;
+                    won += none as u32;
+                    if tried == IOS_AHEAD_WINDOW {
+                        on = won * 4 >= tried;
+                    }
+                    turned += none as u64;
+                    none
+                };
+                let split = early.unwrap_or(cols.len());
+                read(&mut ios, &cols[..split])?;
+                if early.is_some() && unmatched(&ios) {
+                    return Ok(None);
+                }
+                read(&mut ios, &cols[split..])?;
+                let pass = filter_pass(d, &ios);
+                if pass == Some(false) {
+                    return Ok(None);
+                }
+                if pass == Some(true) && early.is_none() && looks && unmatched(&ios) {
+                    return Ok(None);
+                }
+                let mut row = vec![Value::Null; ios.width];
+                for (i, v) in ios.vals.drain(..) {
+                    row[i] = v;
+                }
+                Ok(Some((row, pass == Some(true))))
+            })()
+        };
+        let (row, done) = match made {
+            Ok(Some(r)) => r,
+            Ok(None) => continue,
+            Err(e) => {
+                err = Some(e);
+                break;
+            }
+        };
+        let to_batch: &mut dyn FnMut(super::pipe::Joined, u8) = &mut |r, lvl| batch.push((r.into_row(), lvl, true, std::mem::take(&mut read)));
+        if !done {
+            // (After the rows the stages hold, which came before it.)
+            super::pipe::drain(&d.stages, scratch, to_batch);
+            batch.push((row, 0, done, std::mem::take(&mut read)));
+        } else {
+            super::pipe::run_stages(&d.stages, 0, row, scratch, to_batch);
+        }
+        if batch.len() >= BATCH && out.send(Msg::Rows(std::mem::replace(&mut batch, Vec::with_capacity(BATCH)))).is_err() {
+            return false;
+        }
+    }
+    IOS_TURNED_AWAY.fetch_add(turned, std::sync::atomic::Ordering::Relaxed);
+    super::pipe::drain(&d.stages, scratch, &mut |r, lvl| batch.push((r.into_row(), lvl, true, std::mem::take(&mut read))));
+    if !batch.is_empty() && out.send(Msg::Rows(batch)).is_err() {
+        return false;
+    }
+    scratch.flush(&d.stages);
+    let _ = out.send(match err {
+        Some(e) => Msg::Err(e),
+        None => Msg::Done(read, 0),
+    });
+    true
 }
 
 impl ParScan {

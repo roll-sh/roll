@@ -4403,11 +4403,6 @@ impl SstReader {
         self.rels.get_or_init(|| super::rels::Rels::of(self))
     }
 
-    /// Block `b`'s last key, as the block index has it.
-    pub(super) fn block_last_key(&self, b: usize) -> &[u8] {
-        self.index.key(b)
-    }
-
     /// Index of the first block whose last key is >= `key`.
     pub fn find_block(&self, key: &[u8]) -> usize {
         self.index.find(key)

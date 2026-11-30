@@ -24198,6 +24198,201 @@ Not done, found:
 - Subquery Scan widths (remove_unused_subquery_outputs' NULLs at their types' widths), memoize:8,
   subselect:19 rows, the catalog plans (bloat), as agent 288 left them.
 
+## Analytic CPU, round 20: joined rows probed before they are made (agent 357)
+
+Round 19 (354) left roll PGO behind the better of PostgreSQL 18.6 and pgrust on q05 1.35x, q16
+1.29x, q04 1.20x, q08 1.15x, q07 1.15x, q10 1.11x, with where each one's cost is. Base **b1** is
+origin's `d736cc1a8` (cand/a354-4 and cand/a352-2 landed). The candidates change format 4's
+paths only and are off in a store writing column blocks ("For storage format 5" below).
+
+### First candidate (cand/a357): a joined row the next hash join would drop is not made
+
+Round 19's items 2 and 3. A nested loop's fetched rows and an index-only scan's entries were made
+rows (decoded, allocated, joined to the outer row) before the hash join above dropped most of
+them: q05's lineitem rows 96% (the supplier join's two keys), q07's 92% (l_suppkey), q16's
+partsupp entries 85% (ps_partkey).
+
+**What changed** (`exec/lookup.rs`, `exec/parscan.rs`, `exec/pipe.rs`; `StoredCmps::exact` in
+`exec/kernel.rs`; `Decode::ahead` set in `exec/scan.rs`):
+- `Lookup::batch` is told the stage after it (`pipe::lookup_batch`). When that is a hash join's
+  probe a fetched row can be turned away by (`Lookup::ahead`: an inner join's lookups with no
+  join condition, their filter the stored comparisons alone; a probe of an inner, semi or right
+  join, each of its keys a column of the outer row or of the fetched row that the join keeps),
+  `Lookup::take_ahead` takes the batch's rows in place of `take`: `Lookup::unmatched` reads the
+  key's columns from the row's stored bytes (`cols::skip` to each, `row::decode_value`), the
+  outer row's from the row, normalises them as `Probe::matches` does and asks `Built::lookup`.
+  A row without a candidate is counted as fetched and not made; one with is made by
+  `decode_into` as before, and the probe stage then finds its candidates again.
+- The key is looked up before the scan's stored comparisons run where those can raise no error
+  (`StoredCmps::exact`: no integer operator in one): q07's l_suppkey is the third column,
+  l_shipdate the eleventh, and the comparisons' walk cost 620 instructions a fetched row. With
+  an integer operator among them they run first, as the scan's filter runs before the join: an
+  error of a row the probe would turn away stays (the test's overflow).
+- A worker gives it up for the statement when under a quarter of 1,024 rows were turned away
+  (`AHEAD_WINDOW`: a row not turned away has read its key twice).
+- `parscan::run_ios_ahead` (entered from `run_job` when `Decode::ahead` is set: `run_rows` is
+  the code it was): an index-only scan whose first stage is such a probe, its keys columns of
+  the entry (`IosAhead::of`: no row key, no computed values, no bounded sort, a filter that is a
+  kernel or none), reads each entry's columns into a buffer (`IosRow`), runs the filter over it
+  and looks the key up before the row is made. Where the filter cannot fail
+  (`parscan::never_fails`: NULL tests and integer lists of columns, q16's `ps_suppkey NOT IN`)
+  the key's columns are read and looked up first, and an entry turned away is read no further.
+  A chunk gives it up under a quarter of 512 entries (`IOS_AHEAD_WINDOW`). An inline scan's
+  slices go through `run_rows` as before.
+- Where nothing can tell: the rows that go on are the ones the probe would have passed, in the
+  same order; every fetched row and every entry is counted as before (`idx_tup_read`,
+  `idx_tup_fetch`, the scan's rows read: the test compares the index statistics of the serial
+  and the parallel run); a probe that returns unmatched outer rows (left, anti, full) is never
+  read ahead; a key column added after the rows were stored, a row with out-of-line values and
+  a comparison the stored bytes don't decide go the old way (`add`).
+- Test: `parallel_scan::parallel_lookups_match_serial` (`lookups_below_a_hash_join`): lookups
+  below hash joins on an integer key, on it and an outer column (numeric, NULL in some), on a
+  text key, under stored comparisons, a semi join's probe, a key every row has (given up), a
+  column added after the rows, comparisons with an integer operator, and ones that overflow at
+  rows the probe has no candidate for (the error in both runs); index-only scans without a
+  filter, under a filter that cannot fail, under one that can, a key most entries have, and a
+  filter failing at an entry the probe would turn away; `lookup::turned_away` and
+  `parscan::IOS_TURNED_AWAY` say which path ran.
+
+**Measured** (BENCH "Analytic CPU, round 20"; user instructions a run, two pairs in both orders,
+every result hash equal, peak anon+shmem 1,608-1,615 MB on every arm; b1 is origin's `d736cc1a8`,
+n2b the candidate on it; rebased since onto `8fca50205`: agent 352's L0 merge, compaction in
+`storage/mod.rs`, none of these files):
+- plain dist, b1 against n2b: **q16 2.771 -> 2.173 G (-21.6 / -21.6%), q05 2.606 -> 2.135 G
+  (-18.1 / -18.3%), q07 3.364 -> 2.859 G (-15.0 / -15.0%)**, q08 -1.1%, the 22 78.80 -> 77.26 G
+  (**-1.95%**). The rest: q10 +0.00 / -0.00%, q03 +0.08 / +0.06% and q09 +0.08 / +0.10% (their
+  lookup batches ask once a row whether a probe follows), q13 +0.66 / +0.25% and q14 +0.56% in
+  the spread round 19 recorded for them (b1's own q13 3.838-3.864 over six passes).
+- The shipped build by the rule of "Reproducible PGO training": the base's and the candidate's
+  trainings are made (`tools/dist-pgo.sh --profile-only`, every class); the arms were not built
+  when this was handed in (the coordinator's instruction of 2026-11-29: the hand-in on the
+  plain pairs, the merged-profile pair after it). The new functions are out of line
+  (`take_ahead` and `run_ios_ahead` are `#[inline(never)]`); of the old ones `nm` shows the same
+  sizes in b1 and n2b for `Lookup::add`, `decode_into`, `multi_get`, `Built::lookup`,
+  `Built::int_span`, `pipe::norm`, `truncate_row` and `partial_row`; `run_stages` is 67 bytes
+  and `partial_chunk` 64 bytes bigger (the worker's bigger lookup scratch made and its counts
+  taken, once a chunk), and `run_rows`, its source as it was, 532 bytes smaller (the closures
+  it shares with `run_ios_ahead` are one copy now; q10, which runs through it, +0.00%).
+- In process (lane A, 1 client, a fresh 100,000-row database a run; b1 against the build of this
+  candidate and the next together): point select 30,419.4 / 30,441.3 user instructions an op,
+  `range_scan_100` 378,228.5 / 378,123.1: level (neither reaches a lookup batch or a parallel
+  index-only scan).
+- `tools/crash-binary.py` seed 1 against n2b's plain binary: 7 rounds and the clean shutdown ok
+  (86 s).
+- Every lane hold read 2.4-7.2 foreign cores (no pair met the 1.0 rule): instructions decide.
+
+**For storage format 5** (agent 356): `Lookup::ahead` is None and `Decode::ahead` is not set when
+the store writes column blocks, so `batch_cols`, `take_found`, `add_found` and the column-block
+fills are untouched and share no helper with these paths (`take_ahead`, `unmatched` and
+`run_ios_ahead` have format 4's callers alone). Format 5 wants its own version: the probe's key
+read from the block's columns (`ColDir::cmp_into` of the key columns) before
+`decode_col_into`.
+
+**Dropped, and why**:
+- The dispatch to `run_ios_ahead` inside `run_rows` (the first build, n2): q10 +0.16 / +0.11%
+  and q03 +0.12 / +0.08% over two pairs, queries that go through `run_rows` and none of the
+  new code. Moved to `run_job`: q10 +0.00 / -0.00%.
+- The key looked up after the filter in every case (n2 too): q07 -10.3% where it is now -15.0%
+  (the comparisons' walk to l_shipdate ran for the 92% the probe then dropped), q16 -12.5%
+  where it is now -21.6% (ps_suppkey read and the NOT IN run for the 85%).
+
+**Verification** (`tools/quick-check.sh` with `QC_CHECKED=1` and `parallel_scan`, on `1356e25be`:
+this candidate on origin's `8fca50205`): clippy 16 warnings, none new in a changed file; 409
+tests in 10 binaries (big_tables, golden, heap_order_scan, the lib's, parallel_scan, pk_clustered,
+query_spill, stored_filters, wire, wire_waits), and again `--profile verify-checked`; regress
+51,148 / 51,150, 0 newly differing; isolation 1,647 / 1,648; pg_dump_tap 14,609 passed (no
+storage path changed: no crash step).
+
+**Left** (plain dist; the shipped build's standing follows with its pair): q05 2.135 G and q07
+2.859 G still read each lookup's index entries through a merging scan sought from key to key
+(the next candidate); q16 2.173 G reads its 800,000 index entries at 480 instructions each before
+any of this code sees them (`Block::read`, `RowBatch::push_copy`: an index entry's value is made
+from its key, so the run loop copies each: agent 352's loop); q08 1.214 G and q04 1.324 G are
+not this candidate's (the customer hash build, the dense bitmap's walk).
+
+## Analytic CPU, round 20: a dense bitmap's scan goes on to the next wanted key (agent 352)
+
+BENCH "Analytic CPU, round 20" has the tables. Agent 354's item 4 ("Analytic CPU, round 19": `KeyedFill` walks
+every row of a block to pass it, ~235 instructions a row; q04 reads 60,705 of orders' 1.5M rows).
+
+**What changed** (`storage/batch.rs`, `storage/mod.rs`, `txn/mod.rs`, `exec/parscan.rs`; cand/a352-4).
+
+- `batch::WantKeys` (the smallest wanted key at or past a row's) and `FillRows::fill_keyed`: a fill for a reader
+  that wants the rows of some keys alone. Every row of a wanted key comes, in order; rows of other keys may be
+  left out by a source that can pass them unread. The default is `fill`.
+- `Scan::fill_batch_keyed` (through `TxnScan` when the transaction has nothing of its own in the range, and
+  `BulkFill`): while one source alone has rows ahead and it is a file's block of rows (a table in L1: an analytic
+  scan's case), the scan asks for the next wanted key at each row `position` hands it, pushes the row when it is
+  that key, and otherwise seeks its source to the key's newest version the snapshot sees (`Cursor::seek`: a few
+  entries on, else by the block's restarts; in a later block by the file's index, the blocks between never read or
+  decompressed). Any other shape (several sources with rows ahead, column blocks, range deletions, a hot range's
+  rows, values put back) is `fill_batch`'s, every row. Visibility is `position`'s for every row it stops at; the
+  reader tests each row's key as before, so a row too many is dropped there and none can be missing.
+- **Where the wanted keys lie close together it reads stretches instead** (`KeyedState`): the scan measures how
+  many entries each seek passed (in its block, or on into the next one) and keeps their mean over the last ~8.
+  Under `KEYED_NEAR` (10) entries, or after `KEYED_RUN` (8) rows wanted one after another, the rows ahead go as
+  `fill_batch` reads them, the reader passing the others; after a stretch one seek, the probe, measures again, and
+  the stretch is twice as long each time the probe went no further (32 to 2,048 rows). The keys' reader keeps the
+  mean for its next scan (`WantKeys::reach` / `learn`, `KeySet::reach`: a parallel scan's chunks each begin a scan
+  of the same keys).
+- `KeyedFill::fill` asks its source that way (`Want` over its `KeySet`; `KEYED_SKIPS` counts the goes).
+  `fill_keyed_lazy` (format 5's rows left unmade) is as it was: agent 356's.
+
+**Why the stretches.** The first form sought at every row: q04 -16.7%, q15 -46.9%, q10 -4.0%, q06 -2.3%, but q05
+**+6.4%**: its bitmap wants 16% of orders, evenly spread, and by its numbers a seek costs about what nine rows
+read and dropped do (~2.1k instructions against 235 a row; not profiled: `position`, the set's search,
+`Block::seek_on`'s steps and then its restart search). With
+the measure q05 read +0.81%; the rest was a seek into the next block counted as far (one probe in ten, each
+sending the scan back to seeking for a few rows) and every chunk learning the keys' spacing again: with those two
+fixed, +0.23%, where the base's four passes spread 0.17%.
+
+**Measured** (plain dist, `tools/dist.sh`; **b8** = the read path and the L0 merge on `327d513a5` (`47e2adc88`:
+origin's `8fca50205` but for agent 354's third candidate, exec only), **n10** = this change on it (`369a92f5b`);
+TPC-H SF1 over the wire, 327's `tbench`: one loaded data directory, a copy a pass, a warm-up pass, then each query
+in its own window; lane C at 1.3-4.8 foreign cores: user instructions; four base passes, two new):
+
+- q04 1.3233 -> 1.1090 G (**-16.2%**), q15 2.3164 -> 1.1776 G (**-49.2%**: lineitem by l_shipdate, three months
+  of seven years), q10 5.1263 -> 4.9176 G (-4.1%), q06 3.3974 -> 3.3027 G (-2.8%), q05 2.6484 -> 2.6545 G (+0.23%).
+- The 22: 78.896 -> 77.226 G (**-2.12%**); the other 17 queries -0.18% to +0.21% (q13 +0.21%: its base passes
+  spread 0.26%); every hash equal in all passes; peak anon+shmem 1,604-1,619 MB (base), 1,618 MB (new).
+- Range reads and point select (`l0probe.sh`, lane B, one pair, the form before the last two fixes, which touch
+  the keyed path alone): 100-row -0.10 / +0.06 / -0.05%, 1,000-row +0.00 / -0.01 / +0.02%, point select +0.04 /
+  +0.05% (none newer / 30 in an L0 file / the memtable too). Their path doesn't call `fill_keyed`.
+
+**Checks.** `storage::tests::keyed_fills_hand_out_the_wanted_rows`: sparse, dense and clustered key sets, keys
+the table doesn't hold, none; at the load's snapshot and after updates and deletions compacted into L1 with that
+snapshot held; batches of 1, 7 and 256; every wanted row once, in order, as the snapshot sees it, and no row the
+snapshot doesn't see; over the table alone most rows never come (a sparse set reads under a quarter of them); with
+a memtable over it every row the usual way. It found the first form dropping the row at which a stretch began
+(`position` called twice on one head: the second call took the row for an older version of itself; `fill_rest`
+clears the key decided, as `fill_batch_in` does for a row it leaves at the head). `parallel_scan`'s
+`bitmap_quals_on_entries` (the bitmap's results against the sequential scan's, with and without the transaction's
+own deletes) counts rows passed by key or goes: the first form passed 12,684 rows and made 901 goes where the
+scan passed 100,000+ rows before.
+`tools/quick-check.sh` with `QC_CHECKED=1` and `QC_TESTS="parallel_scan crash_bulk storage_linked_gc crash_ctids
+big_tables heap_order_scan pk_clustered stored_filters disk_full"` on `1cb7f4828` (this change on `8fca50205`,
+after the last rebase): 29 test binaries, clippy 16 warnings, none new in a changed file, tests 455 passed in 25
+binaries, crash seeds 1-3 x 2 rounds, `power_cut_at_every_point` and `power_cut_after_a_full_disk_at_every_point`,
+checked 455 passed (verify-checked), regress 51,148 / 51,150 (0 newly differing), isolation 1,647 / 1,648, pg_dump
+14,609 passed. `tools/crash-binary.py` seeds 1-3 and `--power drop` seed 1 against n10: ok. (The measured builds
+are the change before its rebase onto `8fca50205`, which brought agent 354's third candidate under it and no
+conflict.)
+
+**Not done.** The shipped build's pair (347's rule): decided on the plain dist pair; the change adds functions
+(`fill_batch_keyed`, `fill_rest`, `Want`) and a call in `KeyedFill::fill`, and `Scan` grew by `KeyedState`,
+which every scan carries: the range reads above are the check that it costs them nothing.
+`fill_keyed_lazy` (format 5) and bitmaps over tables with rows in L0 or a memtable (the usual fill).
+
+**Left.** (1) A dense set (q05: every sixth row) gains nothing: its rows are still pushed for the reader to drop,
+235 instructions each. A run that walks a block's entry heads to the next wanted key without pushing (~40 an
+entry: `Block::seek_on`'s steps with the word compare `KeySet` has, no key made) would pass six rows for about
+one row's cost: by arithmetic on q05's orders scan (1.26M rows passed at 235 against ~40), about -0.2 G of its
+2.65 G; not built, not measured. (2) The same for q10's
+lineitem scan through a probe's keys (354's `keyed_fits` path: `Block::run_rows`, 19% of q10), which has its own
+reader of runs (`in_run`): `fill_keyed` there needs the probe's key set as `WantKeys`. (3) Bitmaps over a table
+with newer versions in L0 (after the L0 merge that is more of the time): `fill_batch_keyed` with `Scan::sides`
+taking the newer versions, not the usual fill.
+
 ## Analytic CPU, round 19: the second tier's plans side by side; a probe's keys read from an index (agent 354)
 
 The standing (BENCH "Standing, 2026-11-27") leaves roll PGO behind the better of PostgreSQL 18.6

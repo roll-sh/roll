@@ -6,10 +6,39 @@
 use bytes::Bytes;
 use std::sync::Arc;
 
+/// The user keys a reader wants of a scan's rows, a sorted set (`FillRows::fill_keyed`: the row
+/// keys of a dense bitmap).
+pub trait WantKeys {
+    /// The smallest wanted key at or past user key `from`, into `out`: Some(true). Some(false):
+    /// none, no row from `from` on is wanted. None: it can't say (`from` isn't a key of its
+    /// keys' form): the scan reads on row by row.
+    fn next(&mut self, from: &[u8], out: &mut Vec<u8>) -> Option<bool>;
+
+    /// How far a scan's seeks over these keys went, as earlier scans of them learned it
+    /// (`learn`: the entries a seek passed, their mean times 16); None: not known. A scan
+    /// starts from it (a parallel scan's chunks each begin a scan of the same keys).
+    fn reach(&self) -> Option<u32> {
+        None
+    }
+
+    fn learn(&mut self, reach16: u32) {
+        let _ = reach16;
+    }
+}
+
 /// A source of rows a batch at a time (`TxnScan`, a store `Scan`): up to `max` more rows
 /// appended to `b` per call; none appended means it is done.
 pub trait FillRows: Send {
     fn fill(&mut self, b: &mut RowBatch, max: usize) -> crate::error::Result<()>;
+
+    /// `fill` for a reader that wants the rows of `want`'s keys alone: every row of a wanted
+    /// key is appended, in order; rows of other keys may be left out, by a source that can
+    /// pass them without reading them (a store `Scan` over one file's blocks: `Scan::
+    /// fill_batch_keyed`). The reader still tests each row's key.
+    fn fill_keyed(&mut self, b: &mut RowBatch, max: usize, want: &mut dyn WantKeys) -> crate::error::Result<()> {
+        let _ = want;
+        self.fill(b, max)
+    }
 
     /// Whether `fill_lazy` may leave rows unmade: a store scan with column blocks (storage
     /// format 5) among its sources.
@@ -36,6 +65,10 @@ impl FillRows for super::Scan {
         self.fill_batch(b, max)
     }
 
+    fn fill_keyed(&mut self, b: &mut RowBatch, max: usize, want: &mut dyn WantKeys) -> crate::error::Result<()> {
+        self.fill_batch_keyed(b, max, want)
+    }
+
     fn lazy(&self) -> bool {
         self.has_cols()
     }
@@ -52,6 +85,10 @@ pub struct BulkFill<F>(pub F);
 impl<F: FillRows> FillRows for BulkFill<F> {
     fn fill(&mut self, b: &mut RowBatch, max: usize) -> crate::error::Result<()> {
         super::bulk_read(|| self.0.fill(b, max))
+    }
+
+    fn fill_keyed(&mut self, b: &mut RowBatch, max: usize, want: &mut dyn WantKeys) -> crate::error::Result<()> {
+        super::bulk_read(|| self.0.fill_keyed(b, max, want))
     }
 
     fn lazy(&self) -> bool {
