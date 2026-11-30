@@ -726,6 +726,40 @@ rule may name a tool that isn't pinned (yet): pins change with each review, and 
 nothing until the operator pins it. The builder writes it `mcpu_1/search,get_*` and lists an
 upstream's pinned tools to tick.
 
+A tool the operator gave a resource argument (docs/mcp.md, "A tool's resource") is narrowed once
+more, to values of that argument: `{id: "mcpu_1", index: "create_issue:acme/site"}`.
+
+- **Why `index`, as `tool:value`.** The resource of such a call is upstream, tool, value, and
+  `index` is the selector that already names a part under a resource by a literal name. The
+  value goes after the tool in the same entry, so it can't be read apart from its tool, and
+  everything that reads `index` (covering, `ask`, remembered approvals, `widen`, step-up,
+  tightening, the list filter) carries it with no second field to forget. `paths` was the other
+  candidate and was turned down: it's rule-wide, so one rule couldn't hold `create_issue` for one
+  repository and `search` for all; its match is "under a folder" (`/acme` covers `/acme/site`),
+  not a name's; and it needs a canonical `/a/b` spelling, where a tool's value must be matched
+  exactly as sent.
+- **Entries.** `tool` (every value), `tool:value` (that value), `tool:prefix*` (values starting
+  so) and `tool:*`. A tool's name has no `:` (`VALUE_SEPARATOR`), so the first one ends it. The
+  literal-name rules hold: no `_all`, no exclusions, a `*` only at the end, a comma ends an
+  entry, and a value is under one tool's name (`create_*:x` is refused).
+- **A rule naming only the tool reaches every value; one naming a value reaches only that
+  value.** `create_issue` covers `create_issue:acme/site`, never the reverse. A value rule
+  reaches nothing on a tool that has no resource argument now.
+- **Exactly as sent.** A request names one tool and one value, whatever the value holds: a `,`,
+  a `*` or another `:` in it is part of that value, never a second name or a pattern. A value no
+  rule can name exactly (a comma, a trailing `*`, a space at either end, over the 200 characters
+  of `index`) is reached by a pattern or by the tool; its approval isn't remembered, `widen`
+  and tightening propose the tool alone for it (`rule_index`), and an OAuth connection's step-up
+  proposes nothing for it (what a client sends never shapes the rule its person is shown).
+- **Where the value comes from.** The gate reads it from the call's JSON body, parsed once
+  (`Act::Pinned` rows read the body; `upstreams::Pinned::resource_value`), and hands the route
+  that parse (`DecidedPin`). A missing or non-string argument is a 400 to a grant that reaches
+  the tool for some value, never "every value". `POST /v1/access/check` decides the same way,
+  from the `body` it's given.
+- **Listing.** A tool is listed to a grant that reaches any value of it: `reaches_tool` asks
+  with the tool as `index` and `filters_index`, which on a tool's name means "value by value".
+  `Scope::values_reaching` is what the grant is then told.
+
 - It covers the call of one tool (`POST /v1/mcp/upstreams/{id}/tools/{tool}/call`; the row names
   `{tool}` with `.index("tool")`) at the action that tool was pinned with, or the stricter one
   the operator holds it at: `read` on `search` runs it only if it was pinned as a read and isn't

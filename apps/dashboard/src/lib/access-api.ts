@@ -27,6 +27,19 @@ export function selectorOf(product: string, text: string): { id: string; index?:
   return at > 0 && at < text.length - 1 ? { id: text.slice(0, at), index: text.slice(at + 1) } : { id: text };
 }
 
+/**
+ * Why `value` can't be a value of a tool's resource argument in a rule (`create_issue:acme/site`,
+ * `create_issue:acme/*`), as roll-auth's `rule_value`: a comma ends an entry, a `*` is a pattern
+ * only at its end, and it's one line with no backtick or space around it. `null`: it can.
+ */
+export function toolValueProblem(value: string): string | null {
+  if (!value || value !== value.trim()) return "Type a value, with no space around it.";
+  if (value.includes(",")) return "A value with a comma can't be named: name what's before it with a trailing *.";
+  if (value.slice(0, -1).includes("*")) return "A * only at the end (every value starting with what's before it).";
+  if ([...value].some((c) => c === "`" || c < " " || c === "\u007f")) return "One line, with no backtick.";
+  return value.length > 150 ? "At most 150 characters." : null;
+}
+
 export interface Rule {
   /** A product name, or "*" for every product. */
   product: string;

@@ -371,6 +371,22 @@ async fn check(State(a): S, ext: Extensions, Json(c): Json<Check>) -> crate::Res
         return Ok(Json(json!({ "decision": "deny", "why": why })));
     }
     let mut action = row.action_with(&method, &params, c.body.as_ref(), &headers);
+    // A call of an upstream's pinned tool, as the gate decides it: at the pin's action, about the
+    // value of its resource argument when it has one. One that isn't pinned stays the strongest.
+    if let catalog::Act::Pinned(tool_param) = row.act
+        && let Target::One(r) = &mut target
+    {
+        let tool = params.iter().find(|(k, _)| k == tool_param).map(|(_, v)| v.clone()).unwrap_or_default();
+        let (upstream, t) = (r.id.clone().unwrap_or_default(), tool.clone());
+        if let Some(pin) = blocking(a.clone(), move |a| a.pinned_tool(&upstream, &t)).await? {
+            action = pin.action();
+            match pin.resource_value(c.body.as_ref().map_or(&Value::Null, |b| &b["arguments"])) {
+                Ok(Some(value)) => r.index = Some(roll_auth::scope::valued_part(&tool, &value)),
+                Ok(None) => {}
+                Err(why) => return Ok(Json(json!({ "decision": "deny", "why": why }))),
+            }
+        }
+    }
     let asked = action;
     let mut outcome = if matches!(row.target, catalog::Tgt::AnyGrant) { Outcome::Allow } else { scope.outcome(&target, action) };
     // What else its body needs, as the gate asks it: the weakest decides.
@@ -1181,7 +1197,7 @@ async fn remembered(a: &Arc<Access>, id: &str, remember: Option<&str>) -> crate:
     if found.scope_index.as_deref().is_some_and(|ix| !roll_auth::scope::rememberable_part(&found.product, ix)) {
         let why = match found.product.as_str() {
             "secrets" => "this request names no single encryption key",
-            "mcp" => "this request names no single tool",
+            "mcp" => "this request names no single tool, or a value of its resource argument a rule can't name exactly (it holds a comma, ends in *, or is long)",
             _ => "this request excludes indices, which a rule can't",
         };
         return Err(Error::BadRequest(format!("{why}: approve it once")));

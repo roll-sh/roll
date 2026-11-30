@@ -2729,9 +2729,19 @@ async fn the_checkup_names_what_needs_attention() {
     for t in [&wide, &fit] {
         assert_eq!(d.call(t, Method::GET, "/v1/projects", None).await.0, StatusCode::OK);
     }
-    // The audit writer records the calls after they're answered: wait for both, not a fixed time.
+    // The audit writer records the calls after they're answered, and when each token was last
+    // used is written by another task (the checkup reads both): wait for all of it, not a fixed
+    // time.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while ![&wide_id, &fit_id].iter().all(|id| d.access.store.activity().unwrap().contains_key(id.as_str())) {
+    loop {
+        let audited = [&wide_id, &fit_id].iter().all(|id| d.access.store.activity().unwrap().contains_key(id.as_str()));
+        let mut used = true;
+        for id in [&wide_id, &fit_id] {
+            used &= d.call(OPERATOR, Method::GET, &format!("/v1/access/tokens/{id}"), None).await.1["last_used_at"].is_i64();
+        }
+        if audited && used {
+            break;
+        }
         assert!(std::time::Instant::now() < deadline, "the calls were never audited");
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
