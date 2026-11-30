@@ -4170,10 +4170,32 @@ or runs on the node (#1516; a mirrored branch that moved with no change on it st
 sweep); and, found by roll secrets' 53rd review, masking that fires no event trigger as the
 superuser (#1521).
 
-1. **A unique index over a `jsonb` path's expression**, in review in its own pull request:
-   masking rewrites a plain unique column in two passes, an expression index over a path in one,
-   so a dense one can refuse the rewrite.
-2. **A mirrored branch that moved with no change on it** waking its preview, not the sweep: roll
+Landed from it: masking a `jsonb` path under a unique expression index in two passes (#1534).
+
+Ranked again on 2026-12-01, after an eighteenth product review (against Vercel, Netlify, Render and
+Railway, Neon, Tonic and Neosync, Chromatic, Jam, Signadot). Its first two are security bugs of the
+class #1521 began: roll's superuser SQL running the owner's code.
+
+1. **A data branch browsed as its own role** (security, critical), in review in its own pull
+   request: the sheet's Data view and `previews_tables` read as the superuser with `SET LOCAL
+   ROLE`, which a planted view's function undoes (`RESET ROLE`, then `COPY … TO PROGRAM`).
+2. **Masking that runs none of the owner's code** (security), in review in its own pull request:
+   the owner's rules (a `DO INSTEAD NOTHING` leaves rows unmasked), a partition's triggers and a
+   CHECK's function still run as the superuser during the rewrite; disabled or refused, and the
+   rewrite checked to have left no real value.
+3. **One end-to-end test that plants for previews' superuser SQL**, as pg-control's `planted()`
+   does for its own: a `RESET ROLE` view, rules, a partition trigger, a CHECK (with 1 and 2).
+4. **The trace intake bounded** (security): an 8 MiB OTLP/JSON body becomes ~190 MiB of
+   `serde_json::Value` before its span limit applies (roll apps' `otlp.rs`, told), with no cap on
+   requests at once; previews caps its own calls.
+5. **Notes, drafts and replays on every preview**, not a change's only: a Git URL service's branch
+   previews, main's and hand-made ones show no toolbar button (Vercel's comments work on branch
+   deploys).
+6. **Previews' settings as code**: the Terraform provider manages none of a project's preview
+   rules (masks, access, egress, TTL, budget), its bypass secret or its deploy hooks.
+7. **Subsetting**: a referentially intact percentage or `WHERE` per table (Tonic, Neosync), so a
+   large database is previewable on ext4 and masks proportionally faster.
+8. **A mirrored branch that moved with no change on it** waking its preview, not the sweep: roll
    code publishes no event for it (a `push` event from the mirror is a change to its contract).
 
 Blocked on other threads or unowned:
