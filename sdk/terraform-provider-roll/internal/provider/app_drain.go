@@ -13,6 +13,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/boolplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
@@ -42,6 +43,7 @@ type appLogDrainModel struct {
 	Search           types.String `tfsdk:"search"`
 	Namespace        types.String `tfsdk:"namespace"`
 	RetentionDays    types.Int64  `tfsdk:"retention_days"`
+	Metrics          types.Bool   `tfsdk:"metrics"`
 	Sources          types.List   `tfsdk:"sources"`
 	Environments     types.List   `tfsdk:"environments"`
 	Services         types.List   `tfsdk:"services"`
@@ -61,6 +63,7 @@ type appLogDrain struct {
 	Environments []string `json:"environments"`
 	Services     []string `json:"services"`
 	Previews     bool     `json:"previews"`
+	Metrics      bool     `json:"metrics"`
 	Stream       string   `json:"stream"`
 	Secret       string   `json:"secret"`
 }
@@ -147,7 +150,7 @@ func (r *appLogDrainResource) Schema(_ context.Context, _ resource.SchemaRequest
 			"url": schema.StringAttribute{Optional: true, Sensitive: true, Description: "Where it sends, when the URL carries no credential: `https://…` (a public host), `syslog+tls://host:port` for syslog, `https://<endpoint>/<bucket>[/<prefix>]` for s3. It's kept in the state as written (sensitive), and never read back; a new one is a new drain. " +
 				"A URL with a login (`https://user:password@…`) is refused here, and one with a token in its path or query belongs in url_wo too. One of url, url_wo, bucket and search."},
 			"url_wo":         writeOnly("url_wo", "Where it sends, when the URL carries a credential: write-only, so it's sent to roll (sealed there, only its host shown) and never in the plan or the state. A new URL is a new drain: change url_wo_version to make it again with this one."),
-			"url_wo_version": schema.Int64Attribute{Optional: true, Description: "Bump it to make the drain again with a new url_wo (its id and its signing secret are new too). Set for the first time on a drain that's there already (an imported one, or one moved from url), it makes nothing again: the URL is taken as roll has it, checked only by its host."},
+			"url_wo_version": schema.Int64Attribute{Optional: true, Description: "Bump it to make the drain again with a new url_wo (its id and its signing secret are new too). Set for the first time on an imported drain, it makes nothing again: the URL is taken as roll has it, checked only by its host. On one moved from url, the drain is made again unless url_wo is the URL that url had."},
 			"format":         schema.StringAttribute{Optional: true, Computed: true, PlanModifiers: append([]planmodifier.String{stringplanmodifier.RequiresReplace()}, keep...), Description: "With url or url_wo: ndjson (signed batches of lines, the default), otlp, syslog or s3. A new one is a new drain."},
 			"headers_wo": schema.MapAttribute{Optional: true, Sensitive: true, WriteOnly: true, ElementType: types.StringType,
 				Description: "Headers it's sent with (a vendor's API key; an s3 drain's `aws-access-key-id`, `aws-secret-access-key` and `aws-region`): at most 10. Write-only: sealed by roll, never read back, never in the plan or the state. Change headers_wo_version to send them again: they replace every header the drain has, in place.",
@@ -158,13 +161,15 @@ func (r *appLogDrainResource) Schema(_ context.Context, _ resource.SchemaRequest
 			"search":             schema.StringAttribute{Optional: true, PlanModifiers: target, Description: "Instead of a URL: a roll search cluster on the project's canvas, appended to with a key roll makes for the drain. Not read back."},
 			"namespace":          schema.StringAttribute{Optional: true, PlanModifiers: target, Description: "With search: the data stream is `logs-roll.apps-<namespace>` (random when left out; `stream` says). Not read back."},
 			"retention_days":     schema.Int64Attribute{Optional: true, PlanModifiers: []planmodifier.Int64{newTarget{}}, Description: "With search: how long the stream keeps its lines, 1–3650 (30 when left out). Not read back."},
-			"sources":            schema.ListAttribute{Optional: true, Computed: true, ElementType: types.StringType, Default: listdefault.StaticValue(list("runtime")), Description: "What it's sent: some of runtime (the default), http, build, audit, traces and metrics."},
-			"environments":       schema.ListAttribute{Optional: true, Computed: true, ElementType: types.StringType, Default: listdefault.StaticValue(list()), Description: "Only these environments' (every one's when left out)."},
-			"services":           schema.ListAttribute{Optional: true, Computed: true, ElementType: types.StringType, Default: listdefault.StaticValue(list()), Validators: serviceIDs(), Description: "Only these services', by id (`roll_app_service.web.id`, not a name); every one's when left out."},
-			"previews":           schema.BoolAttribute{Optional: true, Computed: true, Default: booldefault.StaticBool(false), Description: "Preview environments' too."},
-			"host":               schema.StringAttribute{Computed: true, PlanModifiers: keep, Description: "Where it sends, by host."},
-			"stream":             schema.StringAttribute{Computed: true, PlanModifiers: keep, Description: "A search drain's data stream (given when it's made)."},
-			"secret":             schema.StringAttribute{Computed: true, Sensitive: true, PlanModifiers: keep, Description: "What an ndjson or otlp drain's batches are signed with (`X-Roll-Signature-256`): whoever receives them needs it, and roll gives it once, when the drain is made, so it's kept in the state (sensitive) from that answer. Not imported."},
+			"metrics": schema.BoolAttribute{Optional: true, Computed: true, PlanModifiers: []planmodifier.Bool{boolplanmodifier.UseStateForUnknown()},
+				Description: "With search: each environment's finished minutes (requests, latency, CPU, memory, instances) and each instance's go to the cluster's metrics data stream `metrics-roll.apps.otel-<namespace>` too. On when left out of a new drain; changed in place. Turning it on for a drain made without it makes that stream (30 days) and a new key for the drain."},
+			"sources":      schema.ListAttribute{Optional: true, Computed: true, ElementType: types.StringType, Default: listdefault.StaticValue(list("runtime")), Description: "What it's sent: some of runtime (the default), http, build, audit, traces and metrics."},
+			"environments": schema.ListAttribute{Optional: true, Computed: true, ElementType: types.StringType, Default: listdefault.StaticValue(list()), Description: "Only these environments' (every one's when left out)."},
+			"services":     schema.ListAttribute{Optional: true, Computed: true, ElementType: types.StringType, Default: listdefault.StaticValue(list()), Validators: serviceIDs(), Description: "Only these services', by id (`roll_app_service.web.id`, not a name); every one's when left out."},
+			"previews":     schema.BoolAttribute{Optional: true, Computed: true, Default: booldefault.StaticBool(false), Description: "Preview environments' too."},
+			"host":         schema.StringAttribute{Computed: true, PlanModifiers: keep, Description: "Where it sends, by host."},
+			"stream":       schema.StringAttribute{Computed: true, PlanModifiers: keep, Description: "A search drain's data stream (given when it's made)."},
+			"secret":       schema.StringAttribute{Computed: true, Sensitive: true, PlanModifiers: keep, Description: "What an ndjson or otlp drain's batches are signed with (`X-Roll-Signature-256`): whoever receives them needs it, and roll gives it once, when the drain is made, so it's kept in the state (sensitive) from that answer. Not imported."},
 		},
 	}
 }
@@ -192,6 +197,9 @@ func (r *appLogDrainResource) ValidateConfig(ctx context.Context, req resource.V
 	if u, err := url.Parse(strings.TrimSpace(m.URL.ValueString())); given(m.URL) && err == nil && u.User != nil {
 		resp.Diagnostics.AddAttributeError(path.Root("url"), "a URL with a login in it", "url is kept in the state: a URL that carries a credential goes in url_wo (and url_wo_version), which isn't.")
 	}
+	if !m.Metrics.IsNull() && m.Search.IsNull() {
+		resp.Diagnostics.AddAttributeError(path.Root("metrics"), "metrics without a search cluster", "metrics is a search drain's; any other drain takes \"metrics\" in sources")
+	}
 	if !m.HeadersWO.IsNull() && m.URL.IsNull() && m.URLWO.IsNull() {
 		resp.Diagnostics.AddAttributeError(path.Root("headers_wo"), "headers without a URL", "a bucket's or a search cluster's drain is sent with a key roll makes for it")
 	}
@@ -200,9 +208,10 @@ func (r *appLogDrainResource) ValidateConfig(ctx context.Context, req resource.V
 }
 
 // ModifyPlan decides when a URL is a new drain. One the state knows (url as written,
-// url_wo by its version) that changes is. One stated for the first time on a drain that's
-// there (an imported one, or one moving between url and url_wo) isn't: roll never answers a
-// URL, so the file's is taken as it is, unless its host isn't the one roll answers.
+// url_wo by its version) that changes is, and so is a url_wo that isn't the url the state had (a
+// write-only value is readable here). One stated for the first time on a drain that's there (an
+// imported one, or one moving from url_wo to url) isn't: roll never answers a URL, so the file's
+// is taken as it is, unless its host isn't the one roll answers.
 func (r *appLogDrainResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
 	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
 		return
@@ -219,6 +228,16 @@ func (r *appLogDrainResource) ModifyPlan(ctx context.Context, req resource.Modif
 		resp.RequiresReplace = append(resp.RequiresReplace, path.Root("url"))
 	case !state.URLWOVersion.IsNull() && !plan.URLWOVersion.IsNull() && !plan.URLWOVersion.Equal(state.URLWOVersion):
 		resp.RequiresReplace = append(resp.RequiresReplace, path.Root("url_wo_version"))
+	// Moved from url to url_wo: the state has the old URL, so another one (a token added to it,
+	// on the same host) is seen, and the drain made again with it. `url` leaves the state, which
+	// is the change Terraform replaces for.
+	case !state.URL.IsNull() && plan.URL.IsNull() && cfg.URLWO.IsUnknown():
+		resp.Diagnostics.AddAttributeWarning(path.Root("url_wo"), "url_wo isn't known yet", "The drain moves from url to url_wo, whose value isn't known while planning, so it can't be compared with the URL the drain has: the drain keeps that one. If url_wo is another URL, make the drain again (terraform apply -replace=…).")
+	case !state.URL.IsNull() && plan.URL.IsNull() && given(cfg.URLWO) && strings.TrimSpace(cfg.URLWO.ValueString()) != strings.TrimSpace(state.URL.ValueString()):
+		resp.RequiresReplace = append(resp.RequiresReplace, path.Root("url"))
+	// Moved from url_wo to url: the old URL is in no state, so only its host is checked (below).
+	case !state.URLWOVersion.IsNull() && state.URL.IsNull() && !plan.URL.IsNull():
+		resp.Diagnostics.AddAttributeWarning(path.Root("url"), "the drain keeps the URL it has", "The drain moves from url_wo to url. roll never answers a drain's URL and the state never had url_wo, so the two can't be compared (only their hosts are): the drain keeps the URL it has. If url is another one, make the drain again (terraform apply -replace=…).")
 	}
 	stated := cfg.URL
 	if stated.IsNull() {
@@ -240,6 +259,7 @@ func (m *appLogDrainModel) base() string {
 // stays out.
 func (m *appLogDrainModel) fill(d *appLogDrain) {
 	m.ID, m.Project, m.Host, m.Format, m.Previews = types.StringValue(d.ID), types.StringValue(d.Project), types.StringValue(d.Host), types.StringValue(d.Format), types.BoolValue(d.Previews)
+	m.Metrics = types.BoolValue(d.Metrics)
 	m.Sources, m.Environments, m.Services = strings2list(d.Sources), strings2list(d.Environments), strings2list(d.Services)
 	m.URLWO, m.HeadersWO = types.StringNull(), types.MapNull(types.StringType)
 	for v, got := range map[*types.String]string{&m.Secret: d.Secret, &m.Stream: d.Stream} {
@@ -291,6 +311,9 @@ func (r *appLogDrainResource) Create(ctx context.Context, req resource.CreateReq
 	}
 	if givenInt(m.RetentionDays) {
 		body["retention_days"] = m.RetentionDays.ValueInt64()
+	}
+	if !m.Metrics.IsNull() && !m.Metrics.IsUnknown() {
+		body["metrics"] = m.Metrics.ValueBool()
 	}
 	if h := headers(cfg.HeadersWO); len(h) > 0 {
 		body["headers"] = h
@@ -346,6 +369,9 @@ func (r *appLogDrainResource) Update(ctx context.Context, req resource.UpdateReq
 	}
 	if !m.HeadersWOVersion.Equal(state.HeadersWOVersion) {
 		body["headers"] = headers(cfg.HeadersWO)
+	}
+	if !m.Metrics.IsUnknown() && !m.Metrics.Equal(state.Metrics) {
+		body["metrics"] = m.Metrics.ValueBool()
 	}
 	var d appLogDrain
 	if err := r.c.call(ctx, http.MethodPatch, m.base()+"/"+url.PathEscape(m.ID.ValueString()), body, &d); err != nil {

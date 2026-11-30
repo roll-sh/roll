@@ -958,6 +958,27 @@ impl Runtime {
         }
     }
 
+    /// A reviewer's session replay (`POST /__roll/recording`), sent with their note: from this
+    /// page (its own origin), read only as far as [`crate::recording::MAX`], cleaned and kept
+    /// sealed for their note ([`crate::Engine::keep_recording`]). The token it answers, or `{}`
+    /// where nothing is kept.
+    async fn own_recording(&self, preview: &str, service: &str, guest: Option<&crate::store::LiveShare>, req: Request) -> Response {
+        let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("").to_string();
+        let origin = req.headers().get(header::ORIGIN).and_then(|h| h.to_str().ok()).unwrap_or("");
+        if origin.split_once("://").map(|(_, h)| h) != Some(host.as_str()) {
+            return (StatusCode::FORBIDDEN, "recordings come from the preview's own pages").into_response();
+        }
+        let Ok(bytes) = axum::body::to_bytes(req.into_body(), crate::recording::MAX).await else { return (StatusCode::PAYLOAD_TOO_LARGE, "a recording is 2 MiB at most").into_response() };
+        let Ok(engine) = self.engine() else { return StatusCode::SERVICE_UNAVAILABLE.into_response() };
+        let headers = [(header::CACHE_CONTROL, "no-store")];
+        match engine.keep_recording(preview, guest, service, bytes.to_vec()).await {
+            Ok(Some(token)) => (StatusCode::CREATED, headers, axum::Json(serde_json::json!({ "recording": token }))).into_response(),
+            Ok(None) => (headers, axum::Json(serde_json::json!({}))).into_response(),
+            Err(crate::Error::Conflict(m)) => (StatusCode::TOO_MANY_REQUESTS, m).into_response(),
+            Err(e) => e.into_response(),
+        }
+    }
+
     /// `POST /__roll/snapshot?name=` with the project's bypass secret and a PNG (at most
     /// [`SCREENSHOT_MAX`]): the team's tests' picture, kept as page `snap:<name>`. 401 without
     /// the secret (a fork's preview never has one), 400 for anything but a PNG.
@@ -1541,6 +1562,10 @@ pub const OWN_REQUESTS_PATH: &str = "/__roll/requests";
 /// Where the button sends the picture a reviewer took of their own tab (`POST`, the image): kept
 /// for their note, its token answered.
 pub const SCREEN_PATH: &str = "/__roll/screen";
+/// Where the button sends a reviewer's session replay with their note (`POST`, the recording's
+/// JSON): kept for the note, its token answered. Nothing is ever read back from here: a page's
+/// code would be the one reading it.
+pub const RECORDING_PATH: &str = "/__roll/recording";
 /// The toolbar's Main: the page on main's preview (`?path=`), as `{url}` (a team visitor's only).
 pub const MAIN_PAGE_PATH: &str = "/__roll/main";
 /// The toolbar's Review: the page's own review against main's (`?path=`), as JSON, and each
@@ -1629,8 +1654,11 @@ const FLAGS_COOKIE: &str = "roll_flags";
 /// The header the services get them in (`name=value,…`).
 const FLAGS_HEADER: HeaderName = HeaderName::from_static("x-roll-flags");
 
-fn feedback_script(target: &str, guest: bool, own_screen: bool, flags: &[crate::settings::FlagRule]) -> Response {
+fn feedback_script(target: &str, guest: bool, own_screen: bool, record: bool, flags: &[crate::settings::FlagRule]) -> Response {
+    // The recorder (a function, `recorder.js`) only where a recording can be kept sealed.
+    let recorder = if record { format!("({}\n)", include_str!("recorder.js")) } else { "null".to_string() };
     let js = include_str!("feedback.js")
+        .replace("__ROLL_RECORDER__", &recorder)
         .replace("__ROLL_TARGET__", &serde_json::to_string(target).unwrap_or_else(|_| "\"\"".into()))
         .replace("__ROLL_GUEST__", if guest { "true" } else { "false" })
         .replace("__ROLL_SCREEN__", if own_screen { "true" } else { "false" })
@@ -3233,7 +3261,7 @@ fn fork_policy(rt: &Runtime, preview: &str) -> Option<HeaderValue> {
 }
 
 /// A URL's scheme and host (and port), when it's a plain one.
-fn origin_of(url: &str) -> Option<String> {
+pub(crate) fn origin_of(url: &str) -> Option<String> {
     let (scheme, rest) = url.split_once("://")?;
     let host = rest.split(['/', '?', '#']).next()?;
     let plain = matches!(scheme, "http" | "https") && !host.is_empty() && host.bytes().all(|b| b.is_ascii_alphanumeric() || b"-.:".contains(&b));
@@ -3277,10 +3305,21 @@ async fn serve(rt: Arc<Runtime>, preview: String, service: String, mut req: Requ
         // "Attach my screen" on a trusted preview's pages only: the capture runs in the page, so
         // a fork's code would be the one taking it (the upload refuses it too).
         let own_screen = rt.store.row(&preview).is_ok_and(|r| r.trusted);
+        let record = rt.store.keeps_recordings();
         return match t {
-            Feedback::Team(url) => feedback_script(url, false, own_screen, &rt.flags_of(&preview)),
-            Feedback::Guest(_) => feedback_script("", true, own_screen, &rt.flags_of(&preview)),
+            Feedback::Team(url) => feedback_script(url, false, own_screen, record, &rt.flags_of(&preview)),
+            Feedback::Guest(_) => feedback_script("", true, own_screen, record, &rt.flags_of(&preview)),
         };
+    }
+    // A note's session replay comes in here with the note, and nothing of one goes out: it's
+    // read in roll, by whoever reads the note. Never the service's to answer either.
+    if req.uri().path() == RECORDING_PATH {
+        let guest = match &target {
+            Some(Feedback::Guest(share)) if req.method() == axum::http::Method::POST => Some(share.clone()),
+            Some(Feedback::Team(_)) if req.method() == axum::http::Method::POST => None,
+            _ => return (StatusCode::NOT_FOUND, "a note's session replay is read in roll").into_response(),
+        };
+        return rt.own_recording(&preview, &service, guest.as_ref(), req).await;
     }
     if req.uri().path() == FEEDBACK_NOTES_PATH
         && let Some(t) = &target
