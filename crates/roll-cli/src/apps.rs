@@ -1384,7 +1384,7 @@ pub enum AppsCmd {
         /// vercel`: the Vercel project, by its name or its id (`prj_…`).
         #[arg(long, value_name = "NAME_OR_ID", conflicts_with_all = ["file", "app"])]
         project: Option<String>,
-        /// With `--from vercel`: the team that owns the project, by its id (`team_…`).
+        /// With `--from vercel`: the team that owns the project, by its id (`team_…`) or its slug.
         #[arg(long, value_name = "ID", requires = "project")]
         team: Option<String>,
         /// With `--from netlify`: the running Netlify site to read, by its name or its id.
@@ -5674,7 +5674,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             json!({ "toml": live.toml, "notes": live.notes, "services": live.services, "vars_file": vars_out, "written": written, "left_out": live.left_out })
         }
         AppsCmd::Import { from, team, target, .. } if (team.is_some() && from.as_deref() != Some("vercel")) || (target.is_some() && !matches!(from.as_deref(), Some("vercel" | "netlify"))) => {
-            bail!("--team is Vercel's (`--from vercel --project NAME --team ID`), and --target Vercel's and Netlify's (`--from vercel` or `--from netlify`)")
+            bail!("--team is Vercel's (`--from vercel --project NAME --team ID-OR-SLUG`), and --target Vercel's and Netlify's (`--from vercel` or `--from netlify`)")
         }
         AppsCmd::Import { from, write, project: Some(project), environment, team, target, vars_out, force, .. } if from.as_deref() == Some("vercel") => {
             anyhow::ensure!(environment.is_none(), "--environment is Render's and Railway's: Vercel's variables are a target's (`--target preview`)");

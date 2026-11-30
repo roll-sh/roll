@@ -51,8 +51,9 @@ impl Vercel {
     /// `GET <path>` with the team: its JSON. `what` names what's read, for the error.
     async fn get(&self, path: &str, query: &[(&str, &str)], what: &str) -> anyhow::Result<Value> {
         let mut q = query.to_vec();
+        // A team's id (`team_…`) or its slug, as its dashboard's URLs show it.
         if let Some(t) = &self.team {
-            q.push(("teamId", t));
+            q.push((if t.starts_with("team_") { "teamId" } else { "slug" }, t));
         }
         let team = self.team.is_some();
         let refusal = |status: StatusCode| {

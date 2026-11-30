@@ -935,17 +935,17 @@ The `roll` CLI calls Vercel's API from your machine. Your Vercel token is sent t
    Revoke the token on the same page when the move is done.
 
 2. In the project's checkout, print what the import makes of it. Nothing is written. Name the
-   project by its name or its id (`prj_…`). A team's project needs the team's id (`team_…`,
-   `vercel teams ls` lists it):
+   project by its name or its id (`prj_…`). A team's project needs the team's slug (as in its
+   dashboard's URLs) or its id (`team_…`):
 
    ```sh
-   roll apps import --from vercel --project <name> --team <team id>
+   roll apps import --from vercel --project <name> --team <team slug or id>
    ```
 
 3. Write the entry to `./roll.toml` and the variables to a file:
 
    ```sh
-   roll apps import --from vercel --project <name> --team <team id> --write --vars-out old.env
+   roll apps import --from vercel --project <name> --team <team slug or id> --write --vars-out old.env
    ```
 
    The file holds production's variables. `--target preview` or `--target development` writes
