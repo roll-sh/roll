@@ -1116,6 +1116,13 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
     `/__roll/pass` sends only to the preview's own hosts and sets nothing for a grant that doesn't
     hold: a link's or share link's token goes on to the next host, a ticket back. A visitor's link
     and share tokens come off the URL before the app sees it.
+    A grant in a URL (`/__roll/pass`, `/__roll/visit`, `?roll_access=`, `?roll_share=`) becomes a
+    cookie only on a top-level navigation (`Sec-Fetch-Mode: navigate`, `Sec-Fetch-Dest:
+    document`): any other page can put such a URL in an `<img>` and plant its owner's link in a
+    reviewer's browser. Anything else is a 403 (`no-store`, `no-referrer`) that sets nothing and
+    leaves a ticket unused. Browsers send Fetch Metadata over HTTPS, so there a request without it
+    is refused too; on plain HTTP (local development) one without any goes on. roll previews'
+    gate takes the same rule.
     A ticket is bound to no browser, as on roll previews' runtime (#1451): a member who reads their
     own ticket off the redirect can plant their identity in another browser within its minute (login
     CSRF).
@@ -1674,7 +1681,8 @@ sign-in, `?roll_share=<token>` is asked of previews, and a live link sets a host
 `roll_share_<env>` cookie that lasts as long as the link, then sends the visitor on without the
 token. Every later request asks previews again, so a revoked link stops at once; the cookie is
 taken out before the app sees it, and the guest is no visitor session (`…/visitors` and its
-sign-out stay about people). A link that takes notes gets its guest the button, posting from the
+sign-out stay about people). A person signed in to the environment stays themselves: their session
+is read before a share link's cookie, which then goes nowhere. A link that takes notes gets its guest the button, posting from the
 page (`POST /__roll/notes`: JSON from the environment's own origin, 64 KiB at most) and listing
 only that link's notes; the guest's script isn't told where roll is.
 
