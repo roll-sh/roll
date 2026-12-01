@@ -18,6 +18,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"sort"
@@ -113,6 +115,12 @@ func (v Values) String() string {
 // GoString is String, for %#v.
 func (v Values) GoString() string { return v.String() }
 
+// Format is String under every verb (%d, %x… too).
+func (v Values) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, v.String()) }
+
+// LogValue is String, for log/slog's handlers (a JSON handler would print every value).
+func (v Values) LogValue() slog.Value { return slog.StringValue(v.String()) }
+
 // String never shows the token: a Client printed or logged with %v or %+v.
 func (c *Client) String() string {
 	return fmt.Sprintf("Client{API: %q, Project: %q}", c.API, c.Project)
@@ -120,6 +128,9 @@ func (c *Client) String() string {
 
 // GoString is String, for %#v.
 func (c *Client) GoString() string { return c.String() }
+
+// Format is String under every verb.
+func (c *Client) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, c.String()) }
 
 // Followed is a key left out because it links a resource the environment's preview branched.
 type Followed struct {
@@ -155,6 +166,8 @@ type Error struct {
 	Status  int
 	Code    string
 	Message string
+	// RetryAfter is a 429's Retry-After, when it gave one in seconds.
+	RetryAfter time.Duration
 }
 
 func (e *Error) Error() string { return e.Message }
@@ -245,7 +258,13 @@ func failure(res *http.Response, data []byte) *Error {
 	if e.Error == "" {
 		e.Error = res.Status
 	}
-	return &Error{Status: res.StatusCode, Code: e.Code, Message: e.Error}
+	out := &Error{Status: res.StatusCode, Code: e.Code, Message: e.Error}
+	if res.StatusCode == http.StatusTooManyRequests {
+		if n, err := strconv.ParseUint(strings.TrimSpace(res.Header.Get("Retry-After")), 10, 32); err == nil {
+			out.RetryAfter = time.Duration(n) * time.Second
+		}
+	}
+	return out
 }
 
 // ProjectID is the project: as given, or the token's own (GET /v1/secrets/whoami).
@@ -841,7 +860,8 @@ func (c *Client) Resolve(ctx context.Context, env, path, consumer string) (*Valu
 }
 
 // ResolveSealed is Resolve with the values sealed to key on the server and opened here: they are
-// never in the clear between the two.
+// never in the clear between the two. They open only as the project, env and consumer asked for
+// (an *Error with the code sealed_context for a box sealed for anything else).
 func (c *Client) ResolveSealed(ctx context.Context, env, path, consumer string, key *ecdh.PrivateKey) (*Values, error) {
 	e, err := c.env(ctx, env)
 	if err != nil {
@@ -859,13 +879,22 @@ func (c *Client) ResolveSealed(ctx context.Context, env, path, consumer string, 
 	if err := c.call(ctx, http.MethodPost, e+"/resolve", map[string]any{"consumer": consumer, "path": orRoot(path), "seal_to": PublicKey(key)}, &s); err != nil {
 		return nil, err
 	}
-	plain, err := Open(s.Sealed, key, s.Context)
+	// Opened only as what was asked: the context the answer carries isn't trusted.
+	p, err := c.ProjectID(ctx)
 	if err != nil {
 		return nil, err
 	}
+	want := sealContext(p, env, consumer)
+	if s.Context != want {
+		return nil, &Error{Status: http.StatusBadGateway, Code: "sealed_context", Message: fmt.Sprintf("the sealed values are for %s, not %s", s.Context, want)}
+	}
+	plain, err := Open(s.Sealed, key, want)
+	if err != nil {
+		return nil, &Error{Status: http.StatusBadGateway, Code: "sealed_context", Message: "the sealed values don't open as " + want}
+	}
 	v := Values{Problems: s.Problems, Leases: s.Leases, Dynamic: s.Dynamic, Linked: s.Linked, Followed: s.Followed}
 	if err := json.Unmarshal(plain, &v.Values); err != nil {
-		return nil, errors.New("the sealed values aren't a map")
+		return nil, &Error{Status: http.StatusBadGateway, Message: "the sealed values aren't a map"}
 	}
 	return &v, nil
 }
@@ -931,8 +960,30 @@ type Watch struct {
 	OnError func(error)
 }
 
+// watchBackoff is how long a watch waits after a round that failed (failures in a row), as
+// @roll/secrets does: 1 s doubling with each failure, with jitter, never past every; at least a
+// 429's Retry-After (at most an hour); and a refused token (401, 403) all of every, since asking
+// again soon won't change it.
+func watchBackoff(err error, failures int, every time.Duration) time.Duration {
+	d := min(every, time.Second<<min(failures-1, 20))
+	backoff := d/2 + rand.N(d/2+1)
+	var e *Error
+	if !errors.As(err, &e) {
+		return backoff
+	}
+	if e.Status == http.StatusUnauthorized || e.Status == http.StatusForbidden {
+		return every
+	}
+	if e.Status == http.StatusTooManyRequests && e.RetryAfter > 0 {
+		return max(min(e.RetryAfter, time.Hour), backoff)
+	}
+	return backoff
+}
+
 // Watch calls w.OnChange with env's values now, then again whenever its digest moves, renewing
 // the dynamic leases of the latest values meanwhile (as `roll run --watch` does), until ctx ends.
+// A read that fails goes to w.OnError and is tried again after a wait (watchBackoff); the watch
+// never stops by itself.
 func (c *Client) Watch(ctx context.Context, env string, w Watch) error {
 	every, renewEvery := w.Every, w.RenewEvery
 	if every <= 0 {
@@ -948,20 +999,30 @@ func (c *Client) Watch(ctx context.Context, env string, w Watch) error {
 	var last string
 	var leases []string
 	var h held
-	// tick reads the digest, and the values when it moved; again: ask at once (the long poll was
-	// held a while, or the values changed), else after every (a server that answers at once).
-	tick := func() (again bool) {
+	// Rounds that failed in a row: the wait after one grows with them (watchBackoff).
+	failures := 0
+	failed := func(err error) time.Duration {
+		failures++
+		fail(err)
+		return watchBackoff(err, failures, every)
+	}
+	// tick reads the digest, and the values when it moved, and says when to ask again: at once
+	// after a held long poll or a change, after every when the server answered at once (no long
+	// polls), and after a backoff when a read failed (the digest still differs, so asking at once
+	// would loop).
+	tick := func() time.Duration {
 		// A long poll: a change arrives within a second or two.
 		asked := time.Now()
 		now, err := c.DigestSince(ctx, env, w.Path, last, 25*time.Second)
 		if err != nil {
-			fail(err)
-			return false
+			return failed(err)
 		}
+		again := every
 		if last != "" && (now != last || time.Since(asked) >= time.Second) {
-			again = true
+			again = 0
 		}
 		if now == last {
+			failures = 0
 			return again
 		}
 		var v *Values
@@ -971,9 +1032,9 @@ func (c *Client) Watch(ctx context.Context, env string, w Watch) error {
 			v, err = c.deltaValues(ctx, env, w.Path, &h)
 		}
 		if err != nil {
-			fail(err) // the next tick tries again
-			return again
+			return failed(err) // the next tick tries again
 		}
+		failures = 0
 		before := last
 		last = now
 		if len(v.Problems) > 0 {
@@ -1002,11 +1063,7 @@ func (c *Client) Watch(ctx context.Context, env string, w Watch) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-next.C:
-			if tick() {
-				next.Reset(0)
-			} else {
-				next.Reset(every)
-			}
+			next.Reset(tick())
 		case <-renew.C:
 			for _, l := range leases {
 				if _, err := c.Renew(ctx, l, 0); err != nil {

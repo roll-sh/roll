@@ -237,7 +237,11 @@ export const gatewayApi = {
    *  A rolld from before `tools` was answered (a tab open across a deploy) lists none. */
   upstreams: async (project?: string) =>
     (await call<Upstream[]>("GET", project ? `/v1/mcp/upstreams?project=${encodeURIComponent(project)}` : "/v1/mcp/upstreams")).map((u): Upstream => ({ ...u, tools: u.tools ?? [] })),
-  register: (u: NewUpstream) => call<Upstream>("POST", "/v1/mcp/upstreams", u),
+  /** rolld's answer to a registration has no `tools` (nothing is pinned yet): it's `[]` here. */
+  register: async (u: NewUpstream): Promise<Upstream> => {
+    const made = await call<Upstream>("POST", "/v1/mcp/upstreams", u);
+    return { ...made, tools: made.tools ?? [] };
+  },
   /** Asks the upstream what it lists now: on opening a review, never on a timer. */
   upstream: (id: string) => call<UpstreamDetail>("GET", at(id)),
   /** Pins exactly what's in the body (each name with the hash it was read with; a kind left out pins none of it); 409 `moved` if one changed since. */

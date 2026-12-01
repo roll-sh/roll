@@ -53,12 +53,22 @@ function Field({ label, hint, children }: { label: string; hint?: string; childr
   );
 }
 
+/** Where an upstream is registered: a workspace project (`prj_…`), or the whole deployment (`null`). */
+export interface UpstreamHome {
+  id: string | null;
+  name: string;
+}
+
+const DEPLOYMENT: UpstreamHome = { id: null, name: "The whole deployment" };
+
 /**
- * Registering an upstream (the operator's): its name, its URL, and whose credential a call
- * carries. A shared credential's value is write-only: it's sent once, kept sealed, and never
- * answered again, so the form forgets it as soon as it's sent.
+ * Registering an upstream (the operator's, or a project admin's in their project): its name, its
+ * URL, where it's at home, and whose credential a call carries. A shared credential's value is
+ * write-only: it's sent once, kept sealed, and never answered again, so the form forgets it as
+ * soon as it's sent. `homes` are where the caller may register one, the first picked to start.
  */
-export function RegisterUpstream({ onMade, onCancel }: { onMade: (u: Upstream) => Promise<void>; onCancel: () => void }) {
+export function RegisterUpstream({ homes = [DEPLOYMENT], onMade, onCancel }: { homes?: UpstreamHome[]; onMade: (u: Upstream) => Promise<void>; onCancel: () => void }) {
+  const [home, setHome] = useState<string | null>(homes[0]?.id ?? null);
   const [name, setName] = useState("");
   const [url, setUrl] = useState("");
   const [auth, setAuth] = useState<UpstreamAuth>("shared");
@@ -77,7 +87,7 @@ export function RegisterUpstream({ onMade, onCancel }: { onMade: (u: Upstream) =
     setBusy(true);
     setError(null);
     try {
-      const made = await gatewayApi.register(newUpstream({ name, url, auth, header, scheme, value, issuer, clientId, clientSecret, scopes }));
+      const made = await gatewayApi.register({ ...newUpstream({ name, url, auth, header, scheme, value, issuer, clientId, clientSecret, scopes }), ...(home ? { project: home } : {}) });
       setValue("");
       setClientSecret("");
       await onMade(made);
@@ -90,13 +100,28 @@ export function RegisterUpstream({ onMade, onCancel }: { onMade: (u: Upstream) =
   const mono = `${input} w-full font-mono text-[12px]`;
   return (
     <form
-      className="rise space-y-4 border-b border-line bg-panel-2 px-5 py-4 text-[12px]"
+      className="rise @container space-y-4 border-b border-line bg-panel-2 px-5 py-4 text-[12px]"
       onSubmit={(e) => {
         e.preventDefault();
         void submit();
       }}
     >
-      <div className="grid gap-3 sm:grid-cols-[minmax(0,14rem)_minmax(0,1fr)]">
+      {(homes.length > 1 || home) && (
+        <Field label="Project" hint="Its members reach it as their roles there allow, and its admins review it.">
+          {homes.length > 1 ? (
+            <select value={home ?? ""} onChange={(e) => setHome(e.target.value || null)} className={`${input} w-full text-[12px]`}>
+              {homes.map((h) => (
+                <option key={h.id ?? ""} value={h.id ?? ""}>
+                  {h.name}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <span className="block text-[13px] text-fg">{homes[0]!.name}</span>
+          )}
+        </Field>
+      )}
+      <div className="grid gap-3 @xl:grid-cols-[minmax(0,14rem)_minmax(0,1fr)]">
         <Field label="Name" hint="Its tools are listed as name__tool. Lowercase letters, digits and -.">
           <input value={name} onChange={(e) => setName(e.target.value)} placeholder="github" className={mono} spellCheck={false} autoComplete="off" autoFocus />
         </Field>
@@ -109,7 +134,7 @@ export function RegisterUpstream({ onMade, onCancel }: { onMade: (u: Upstream) =
         <div className="flex flex-wrap gap-2">
           {(
             [
-              ["shared", "One shared credential", "Yours, the same for every caller. Its tools are for the operator's tokens."],
+              ["shared", "One shared credential", home ? "The project's, the same for every member who reaches it." : "Yours, the same for every caller. Its tools are for the operator's tokens."],
               ["oauth", "Each person's own sign-in", "Everyone connects their own account there. roll holds no credential of its own."],
             ] as const
           ).map(([id, label, what]) => (
@@ -124,7 +149,7 @@ export function RegisterUpstream({ onMade, onCancel }: { onMade: (u: Upstream) =
         </div>
       </fieldset>
       {auth === "shared" ? (
-        <div className="grid gap-3 sm:grid-cols-[minmax(0,12rem)_minmax(0,8rem)_minmax(0,1fr)]">
+        <div className="grid gap-3 @xl:grid-cols-[minmax(0,12rem)_minmax(0,8rem)_minmax(0,1fr)]">
           <Field label="Header">
             <input value={header} onChange={(e) => setHeader(e.target.value)} className={mono} spellCheck={false} autoComplete="off" />
           </Field>
@@ -142,7 +167,7 @@ export function RegisterUpstream({ onMade, onCancel }: { onMade: (u: Upstream) =
             roll&apos;s client there (only when its authorization server needs one registered by hand)
           </button>
           {own && (
-            <div className="grid gap-3 sm:grid-cols-2">
+            <div className="grid gap-3 @xl:grid-cols-2">
               <Field label="Issuer" hint="Holds the server to this authorization server.">
                 <input value={issuer} onChange={(e) => setIssuer(e.target.value)} placeholder="https://auth.example.com" className={mono} spellCheck={false} autoComplete="off" />
               </Field>
@@ -200,7 +225,7 @@ function pinning(rows: ReviewRow[], picked: ReadonlySet<string>): string {
 }
 
 /**
- * One upstream's review (the operator's): what it lists now against what was pinned. What's
+ * One upstream's review (the operator's, or its project's admins'): what it lists now against what was pinned. What's
  * ticked is what agents are offered once it's pinned, each with the hash it was read with here,
  * so a tool that changes while it's being read is refused (409) and read again.
  */
@@ -407,7 +432,7 @@ const FAILED: Record<NonNullable<UpstreamStats["last_error"]>["kind"], string> =
 };
 
 /**
- * One upstream's limits and how its calls went lately (the operator's). The limits are how many
+ * One upstream's limits and how its calls went lately (the operator's, or its project's admins'). The limits are how many
  * calls roll lets through a minute, in all and for each caller; the counts are the node's that
  * answered, since each node keeps its own. A last error may be the server's own words: text.
  */
@@ -547,7 +572,7 @@ function ToolRow({
 }
 
 /**
- * How a pinned tool, prompt or resource is offered (the operator's): under another name, or
+ * How a pinned tool, prompt or resource is offered (the operator's, or its project's admins'): under another name, or
  * hidden. A tool also takes a description in their own words beside the server's, a stricter
  * action than its annotations gave it (never a looser one: only stricter ones are offered), or
  * one of its string arguments marked as what a call is about, so a token's rule can name the

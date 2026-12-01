@@ -339,6 +339,7 @@ resource "roll_mcp_upstream" "docs" {
   credential_wo         = var.docs_mcp_key
   credential_wo_version = 1
   calls_per_minute      = 600
+  # project             = "prj_…"   # at home in a workspace project: its members reach it by role
 }
 
 # roll search (docs/search/README.md, "Terraform"): a cluster, a key for a client, a snapshot
@@ -449,8 +450,13 @@ provider "elasticstack" {
   `approval_rules` and `agents_ask` are JSON, as `PUT /v1/access/policy` takes them.
 - `roll_mcp_upstream` registers an MCP server behind roll's gateway. roll changes only its
   limits in place (`calls_per_minute`, `per_caller_per_minute`); a new `name`, `url`, `auth`,
-  header or `credential_wo_version` registers it again, and the old one's pinned tools go with
-  it. `credential_wo` is write-only (Terraform 1.11+): sealed by roll, never read back, never in
+  `project`, header or `credential_wo_version` registers it again, and the old one's pinned tools
+  go with it. `project` (optional, `prj_…`) registers it at home in a workspace project
+  (docs/mcp.md, "In a project"): the project's members reach it as their roles there allow, and a
+  token of one of its admins may register it there (without a credential: only the operator's
+  token sets one). Left out, it's the whole deployment's. roll has no route that moves an
+  upstream between projects, so a new `project` registers it again there; while its project is
+  deleted (and restorable) roll answers no project, and the state keeps the one it had. `credential_wo` is write-only (Terraform 1.11+): sealed by roll, never read back, never in
   the plan or the state, and the operator's token alone may set one. `url` is in the state though
   roll answers only its origin: a hosted server's URL with a key in its path makes the state as
   private as that key. Import it by its id (`mcpu_…`): the URL in the file is taken as roll's

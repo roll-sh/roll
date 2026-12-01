@@ -439,6 +439,11 @@ first, so they can't hide what runs, and anything that makes or changes credenti
   session's role is, so the superuser itself always drops (`pg_has_role` alone says a superuser
   is a member of every role); a database that holds the trigger's older function gets today's with
   the next write-only query.
+  `{"app_role": true}` runs the SQL signed in as the endpoint's branch's own role (its
+  `app_connection_uri`'s, on the compute; no session of the superuser's), only for the operator and
+  a grant that may `admin` the endpoint (it's less than the superuser, but the role owns its objects
+  and can drop them), never with `read_only`, and a 409 for a branch with no role. roll previews
+  reads a preview's branch this way, so what the preview's code planted runs with its role's rights.
 
   **SQL as the superuser runs in a database it doesn't own.** The database's owner is a role
   handed to code: a branch's app role, or `roll_owner`, which every write-only grant's SQL is a
@@ -622,7 +627,10 @@ first, so they can't hide what runs, and anything that makes or changes credenti
   `POST /v1/search/clusters/{id}/branches` does there, so a token whose rules name one project
   can't branch a cluster outside it.
 - The search console (`POST /v1/search/clusters/{id}/request`, any method and path as the
-  cluster's owner) is `admin` at the gate. A console request that answers or sets a credential
+  cluster's owner) is `admin` at the gate. The gate decides who may; the cluster's IP allowlist
+  then decides from where, as for a request to its endpoint (search asks it itself, for the
+  console and every other route that goes on to the cluster's API: no token or permission is
+  checked there). A console request that answers or sets a credential
   also needs `reveal` on the cluster, as `POST …/keys` does: search decides it on the API the
   cluster's own router picks for the request (`search_es::routes::handles_credentials`:
   `Api::answers_credentials`, new API keys, service, OAuth2, SAML, OIDC and PKI tokens,
@@ -1010,7 +1018,10 @@ token's: the row, the resource, the rules. Making a project is the person's own
   and on what the request lends.
 - A session's request that changes something (anything but a GET, HEAD or OPTIONS) is an audit
   row, allowed or refused (`source: "session"`, "Audit" below): who, the route, what it was
-  about and how it ended. Its reads aren't rows. Membership changes have rows of their own too
+  about and how it ended. Its reads aren't rows. search also records what anyone changes on a
+  cluster through `/v1/search`, a session's requests included, as `source: "product"` rows
+  (`product=search`, `cluster.delete`, `cluster.allowlist.set`, …; resource the cluster's id) and
+  in that cluster's own audit log (docs/search/README.md, "Audit log"). Membership changes have rows of their own too
   (`product=workspace`: `member.invite`, `member.accept`, `member.role`, `member.remove`,
   `member.leave`, `home.set`, …).
 - A person (their session, or a token of theirs) puts a resource on a canvas, or makes a project

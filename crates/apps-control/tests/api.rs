@@ -306,11 +306,12 @@ impl apps_control::integrations::Resources for FakeResources {
             return Ok(None);
         }
         BRANCHED.lock().push(format!("branch {ref} {name}"));
-        Ok(Some(apps_control::integrations::Minted { vars: vec![("DATABASE_URL".into(), format!("postgres://branch:own@db.roll.test:5432/{ref}?branch={name}"))], kept: name.to_string() }))
+        Ok(Some(apps_control::integrations::Minted { vars: vec![("DATABASE_URL".into(), format!("postgres://branch:own@db.roll.test:5432/{ref}?branch={name}"))], kept: json!({"id": format!("br_{name}"), "name": name, "kept": "pw"}).to_string() }))
     }
 
     async fn unbranch(&self, _kind: apps_control::model::LinkKind, _ref: &str, kept: &str) -> anyhow::Result<()> {
-        BRANCHED.lock().push(format!("unbranch {kept}"));
+        let kept: Value = serde_json::from_str(kept)?;
+        BRANCHED.lock().push(format!("unbranch {}", kept["name"].as_str().unwrap_or_default()));
         Ok(())
     }
 
@@ -2506,6 +2507,13 @@ async fn an_environment_with_its_own_data_gets_a_branch_of_each_database() {
     let (_, v) = call(&w.api, "GET", &format!("/v1/apps/services/{oid}/environments/staging/variables/values"), None).await;
     assert_eq!(v["DATABASE_URL"].as_str(), Some(url.as_str()), "shared");
     let name = url.rsplit_once("branch=").unwrap().1.to_string();
+    // What roll secrets asks before rotating a branch's role.
+    let mut holding = w.apps.environments_holding("postgres", &format!("br_{name}")).await.unwrap();
+    holding.sort();
+    let mut both = vec![(id.clone(), "staging".to_string()), (oid.clone(), "staging".to_string())];
+    both.sort();
+    assert_eq!(holding, both);
+    assert!(w.apps.environments_holding("postgres", "br_unknown").await.unwrap().is_empty());
     // Deleted only once neither environment uses it.
     // (Other tests branch too: only this branch's lines.)
     let ours = || BRANCHED.lock().iter().filter(|l| l.ends_with(&name)).cloned().collect::<Vec<_>>();
@@ -6758,9 +6766,18 @@ async fn a_worker_follows_its_queues_depth() {
     assert_eq!(settled(&w, &id, "production", r["id"].as_str().unwrap()).await["status"], "active");
     DEPTH_READ.lock().clear();
     DEPTH.store(25, Ordering::SeqCst);
-    w.apps.scale_workers().await;
+    // A background pass that began before the PATCH may still write the old queue's reading
+    // once; the next pass clears it, so wait for that (bounded) rather than racing it.
+    let mut env = Value::Null;
+    for _ in 0..300 {
+        w.apps.scale_workers().await;
+        env = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production"), None).await.1;
+        if env["scaling"]["backlog"].is_null() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert!(!DEPTH_READ.lock().contains(&"billing".to_string()), "another project's queue isn't read");
-    let (_, env) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production"), None).await;
     assert_eq!(env["scaling"]["backlog"], Value::Null, "{env}");
     let (_, logs) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production/logs"), None).await;
     assert!(logs.to_string().contains("queue billing isn't on this service's project"), "{logs}");
