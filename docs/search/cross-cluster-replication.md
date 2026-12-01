@@ -951,3 +951,100 @@ the grant, look, read, list the states again, confirm, apply.
 - **The fleet tests in `search-control` `tests/cluster.rs`**: the takeovers are tested on two
   nodes in one process in `search-server` `tests/follow.rs`.
 
+## 11. Slice 1b as built
+
+`POST /<index>/_ccr/resume_follow`, `GET /<index>/_ccr/stats` and `GET /_ccr/stats`, the
+leader's metadata reaching its followers, and the leader's owner telling followers when it
+ships what they read. Elasticsearch's flavor, same object store, as slice 1a.
+
+**Resume** (`ccr.rs` `resume_follow`). The body takes only the ten tuning fields; without one
+they go back to their defaults, which `_ccr/info` shows. Answers, as observed (§1):
+- an unknown field: 400 `x_content_parse_exception`, before the index is looked at;
+- a missing index: 404 `index_not_found_exception`; a plain one: 400 `follow index [x] does not
+  have ccr metadata`;
+- a follower that follows: 400 `resource_already_exists_exception` `task with id {<uuid>-0}
+  already exist`, one suppressed per other shard;
+- its leader index deleted: 404; created again under its name: 400 `follow index [f] should
+  reference [<new uuid>] as leader index but instead reference [<old uuid>] as leader index`.
+
+Resume asks the leader's trusted state through the link (the grant must still stand), sets the
+record to following and waits for the first look, which rebases the follower on the leader's
+newest trusted commit points and carries its cursor (§10, "A rebase keeps what the follower
+served"), as a reopened follower does. A failed follower (its leader index was deleted)
+answers the 404: an index uuid never comes back.
+
+**Stats** (`ccr.rs` `follow_stats`, `stats`; the counters are `persist/follow.rs`'s `Tally`).
+Elasticsearch's shape, per shard:
+- `leader_global_checkpoint` and `leader_max_seq_no`: the highest `seq_no` the follower knows
+  its leader has (the leader commit point's checkpoint, or the last operation read past it).
+  roll reads objects, so there is no read response carrying the leader's own checkpoint; a
+  leader write not shipped yet isn't counted.
+- `follower_global_checkpoint` and `follower_max_seq_no`: what the shard applied; while the
+  index is closed, what it had when last seen. `last_requested_seq_no` is the follower's max.
+- reads: `successful_read_requests` (tail reads), `failed_read_requests`, `operations_read`,
+  `bytes_read` (WAL payload bytes), `total_read_time_millis` (also given as
+  `total_read_remote_exec_time_millis`); writes: `successful_write_requests` (batches applied),
+  `operations_written`, `total_write_time_millis`; `failed_write_requests` is 0 (an operation
+  that can't be applied holds, it doesn't fail).
+- `read_exceptions`: the read that last failed and is tried again (`from_seq_no`, `retries`,
+  `exception`), cleared by the next read that succeeds.
+- `fatal_exception`: what holds the follower (an operation it can't apply, as `_ccr/info` shows
+  it), or for a failed follower the reason it stopped (`index_not_found_exception` when its
+  leader index was deleted).
+- `outstanding_read_requests` is 1 and the write buffer fields 0: roll has no read pipeline.
+- `time_since_last_read_millis` counts from the last tail read, or from when this instance began
+  following.
+
+The counters are in memory and start again at a load (a takeover, an unload), as an Elasticsearch
+shard follow task's do when it restarts. A paused follower has no stats, as observed: `GET
+<index>/_ccr/stats` answers 404 `No shard follow tasks for follower indices [x]` for it, a plain
+index, a missing one and a pattern. A closed follower that wasn't paused keeps its task and its
+stats. `GET /_ccr/stats` adds `auto_follow_stats`, all zero until auto-follow (slice 4).
+
+**Metadata sync** (`ccr.rs` `sync_metadata`, from every look that reads a newer leader state, and
+the drain's). As observed on Elasticsearch:
+- the mapping, whole;
+- the aliases, each with `is_write_index: false`, filters and routing kept. An alias whose name
+  is an index of the follower cluster is left out (Elasticsearch would fail the follow task);
+- the settings read when a document is parsed and mapped, and only those: the `index.mapping.*`
+  limits (`total_fields`, `depth`, `nested_fields`, `nested_objects`, `field_name_length`, and
+  any other `index.mapping.*.limit`), `index.max_ngram_diff` and `index.max_shingle_diff`. They
+  are set to the leader's or removed with it. `max_result_window`, `refresh_interval` and the
+  rest stay the follower's, as observed.
+
+The follower's own `mapping_version`, `settings_version` and `aliases_version` move only when
+what it copied changed, and `_ccr/stats` shows them. The record keeps the leader's versions it
+copied from. Elasticsearch takes them with the next operations each shard reads; roll takes
+them at the look that sees the leader's newer state, which is no later. OpenSearch's flavor,
+which copies every setting, comes with its own routes (slice 3).
+
+**Notification** (`persist/follow.rs` `notify_followers`, `follow_notified`;
+`search-control` `follows.rs` `notify_follower`, `cluster.rs` `FOLLOW_NOTIFY`).
+- **The registry is the grants.** A leader's owner knows which of its indices have followers,
+  and which follower clusters, from the grants it holds (read at every load, kept current by
+  every grant and revocation). Nothing else is registered.
+- **When.** A write to a followed index notes its LSN. After each request a task of the
+  cluster's waits until those writes are in object storage, at the WAL's own pace
+  (`Wal::shipped`: no upload is added for it), then tells each follower cluster once per batch
+  and index.
+- **How.** The catalog says where the follower cluster lives: on this node, in process
+  (`Node::follow_notified`); on another, a signed internal call to its owner
+  (`/internal/search/ccr-notify`), whose node does the same. A node that doesn't own the
+  follower cluster drops the message.
+- **What the follower does.** Its follower indices of that leader index are due at once, and
+  the follow task wakes. A look that moved something no longer looks again a poll later while
+  notifications arrive: it backs off as an idle look does, and the next notification wakes it.
+  The 1 s to 30 s backoff stays as the fallback for a lost message (a node restarting, a call
+  that failed).
+- **Cost** (`probe_follow_looks`, scaled ten times: a 100 ms poll and a 3 s idle poll for 1 s
+  and 30 s, each 30 s window for five minutes): MEASURED
+
+**Section 7's other 1b points, deferred.**
+- **`forget_follower` and the retention view** (the leader's `_stats` showing each follower's
+  lease). roll keeps no retention lease: a follower's hold on its leader's WAL is its own commit
+  point, bounded by the collector's hour (§2, "Retention"). The leader would have to read every
+  follower cluster's commit points to show `retaining_seq_no`, and `forget_follower` would have
+  to reach into another cluster's commit points to drop a hold that lapses by itself. Both wait
+  for the `/v1/search` followers routes (slice 5), which read followers from the catalog.
+- **The WAL writer of the mapping version** (`WalConfig.mapping_versions`) stays off: it ships
+  a release after its reader (§10).

@@ -1674,8 +1674,6 @@ Then:
   OpenSearch Dashboards 3.9 and Grafana's Elasticsearch data source against roll, and Filebeat,
   Fluent Bit, Vector and Logstash shipping to it, as a Docker matrix beside the client matrix, and
   fixing what it finds;
-- item 34's slice 1b (resume, stats, metadata sync, and notification in place of slice 1a's
-  polling);
 - **the size ceiling, measured** (gap 5's measuring half, above item 6): one cluster's largest
   index, ingest rate and query load on one node, published in docs/benchmarks/search.md;
 - item 15: judgment-list routes classified by the list's index (`_from_clicks` then needs read on
@@ -2638,9 +2636,11 @@ deterministic (#396).
    (no copy); it trusts only what the leader's current owner wrote or adopted; a paused or failed
    follower keeps what it applied in segments of its own; garbage collection lets go of a
    follower's hold on its leader's WAL after an hour without progress. The design doc's "Slice 1a
-   as built" says what was settled and what waits. Next: slice 1b (resume, `_ccr/stats`, the
-   settings and alias sync, the leader's notification instead of polling, the retention view,
-   `forget_follower`).
+   as built" says what was settled and what waits. Slice 1b (#PR1B) adds `_ccr/resume_follow`,
+   `_ccr/stats`, the leader's mapping, aliases and parse-time settings reaching the follower, and
+   the leader's owner telling followers when it ships what they read (polling stays the
+   fallback); its "Slice 1b as built" defers `forget_follower` and the retention view to the
+   followers routes. Next: OpenSearch's flavor (slice 3).
 35. **A point in time for a caller that holds only an alias** (found reviewing #1354). The
    open is authorized on the alias; each search on it is authorized on the concrete indices the
    point in time holds, so a grant on the alias alone gets 403. The context keeps the
