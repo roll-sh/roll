@@ -6758,9 +6758,18 @@ async fn a_worker_follows_its_queues_depth() {
     assert_eq!(settled(&w, &id, "production", r["id"].as_str().unwrap()).await["status"], "active");
     DEPTH_READ.lock().clear();
     DEPTH.store(25, Ordering::SeqCst);
-    w.apps.scale_workers().await;
+    // A background pass that began before the PATCH may still write the old queue's reading
+    // once; the next pass clears it, so wait for that (bounded) rather than racing it.
+    let mut env = Value::Null;
+    for _ in 0..300 {
+        w.apps.scale_workers().await;
+        env = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production"), None).await.1;
+        if env["scaling"]["backlog"].is_null() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert!(!DEPTH_READ.lock().contains(&"billing".to_string()), "another project's queue isn't read");
-    let (_, env) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production"), None).await;
     assert_eq!(env["scaling"]["backlog"], Value::Null, "{env}");
     let (_, logs) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production/logs"), None).await;
     assert!(logs.to_string().contains("queue billing isn't on this service's project"), "{logs}");
