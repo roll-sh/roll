@@ -26275,6 +26275,17 @@ another table above the last level (agent 358's state b), the point select over 
   358's state b needs a clean restart before its write (`lsm-states.sh`'s load does one; the
   standing's read cells did not, and the harness's state b does now).
 
+- The three largest rows nobody owns, q02, q11 and q20, are profiled in BENCH "The three largest rows
+  nobody owns": in all three roll runs PostgreSQL's plan and pays 5.5-7.8 k instructions for a row
+  fetched through an index on the executor's thread (the sorted multi-get 20-23% of each query, the
+  index entries 10-23%, rows made, the nested loop's joined rows); q02's 158,720 fetches cost 1.2 G
+  where the same rows read in the table's order cost 0.40; part's scan costs 860 instructions a row
+  (the heap model's path). The plan for them went to the coordinator as a message; nothing was built.
+- Profiles: `kernel.perf_event_max_sample_rate` is 1,750 on this machine, so `perf record` at a period
+  under about 2,000,003 instructions drops a busy thread's samples without counting them lost and
+  the shares come out wrong (q02: 13% of the samples at `-c 200003`, 38% at `-c 1000003`, where the
+  scan workers read 21% and are 9%). Check the report's event count against the perf stat count.
+
 Left: the rows above; a same-day three-server run for the † rows. Harness `~/.cache/a359/bench`
 (`cells.sh`, `chainc.sh`, `table3.py`; `STATE=b` on `tpch.sh` / `oltp.sh`). The shipped recipe took 87
 minutes on a machine at load 15-40 (client 28 min, instrumented 26, training 13, optimised 20).

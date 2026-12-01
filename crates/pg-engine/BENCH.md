@@ -4953,6 +4953,84 @@ Raw lines: `~/.cache/a359/runs/{tpch,tpch-b,bulk,oltp,oltp-b,split}.txt`, the ta
 `~/.cache/a359/bench/table3.py` (roll's 11-27 column from `~/.cache/a344/runs/`, PostgreSQL's and
 pgrust's from `~/.cache/a314/runs/` and `~/.cache/a333/runs/split.txt`).
 
+### The three largest rows nobody owns: q02, q11, q20 on the shipped build
+
+Profiles of the PGO build above (`perf record -e instructions:upp -c 4000003 --call-graph lbr` of the
+server's cgroup, 50 runs a query after a warm-up, one lane C hold; `~/.cache/a359/bench/tprof.sh`,
+`cls.py`: a sample's plan part from its stack). The event counts are the perf stat counts (q02 94.1 G
+/ 50 = 1.882 G a run against 1.886; q11 0.631 against 0.633; q20 0.727 against 0.728).
+
+**A profile at a short period is wrong on this machine.** `kernel.perf_event_max_sample_rate` reads
+1,750 here (the kernel lowers it itself), so a busy thread gets at most 7 samples a 4 ms tick and
+the rest are dropped without a "lost" count: at `-c 200003` q02's profile held 13% of its samples
+(event count 1.2 G for 9.4 G run), at `-c 1000003` 38%, and the shares were wrong with them (at
+`-c 1000003` q02's connection thread 78.6% where it is 91.4%; at `-c 200003` `Pre::decode` 24.8% self
+where it is 3.7%). A period of
+2,000,003 is at the limit for one thread; check `Event count (approx.)` against the perf stat count
+before reading a profile.
+
+The plans (`EXPLAIN (ANALYZE, COSTS OFF)` of the 22 on the three servers, the same data:
+`~/.cache/a359/runs/ea22-{pgo,pg,pgrust}.txt`): roll runs PostgreSQL's plan node for node in all three
+queries; pgrust runs the same plan for q11 and q20 and another for q02 (the correlated `min()`
+SubPlan as one HashAggregate over EUROPE's 158,720 partsupp rows joined to part, then the 500
+matches' suppliers by key).
+
+Where roll's instructions go, G a run (share of the query):
+
+| part | q02 1.886 G | q11 0.633 G | q20 0.728 G |
+|---|---:|---:|---:|
+| rows fetched by key under an index scan (`fetch_rows`, the sorted multi-get) | 0.378 (20%) | 0.131 (21%) | 0.170 (23%) |
+| their index entries (`rescan_index`, `fetch_entries`, `fill_batch_rows`) | 0.206 (11%) | 0.060 (10%) | 0.167 (23%) |
+| rows made (`ScanNode::emit`, `decode_value`) | 0.225 (12%) | 0.084 (13%) | 0.038 (5%) |
+| the nested loop's joined rows and the scan node's calls | 0.230 (12%) | 0.091 (14%) | 0.032 (4%) |
+| projection and expressions (`project_moving`, `eval`) | 0.036 (2%) | 0.120 (19%) | 0.020 (3%) |
+| hash join: insert, the spilled batches' rows encoded and read back | 0.417 (22%) | | |
+| the sequential scan of part (200,000 rows) | 0.234 (12%) | | 0.164 (23%) |
+| filter on the fetched stored row (`filter_kernel`) | | | 0.051 (7%) |
+| aggregate | | 0.078 (12%) | 0.041 (6%) |
+| libc without a caller in the stack, planning, the rest | 0.160 (8%) | 0.069 (11%) | 0.045 (6%) |
+
+q02's SubPlan (1,309 runs) is 0.185 G of the rows above; q20's (8,332 runs, 7.2 lineitem rows
+fetched a run, 1.2 kept) 0.465 G, 56 k instructions a run. Rows fetched through an index, a row, all
+parts of the scan and join together: q02 5.5 k (158,720 partsupp rows of 1,984 suppliers), q11 5.6 k
+(64,800: the InitPlan and the query read the same 32,400 twice, in all three servers), q20 7.8 k
+(60,000 lineitem rows).
+
+Parts measured on their own (one statement after a warm run, perf stat, the same hold;
+`~/.cache/a359/bench/exp1.sql`, `runs/exp1.txt`):
+
+| statement | G |
+|---|---:|
+| q02's build side as a query (region, nation, supplier, partsupp by `ps_suppkey`: a nested loop) | 1.196 |
+| the same with `enable_nestloop = off` (hash join over a scan of partsupp) | 0.729 |
+| 158,720 partsupp rows of 1,984 suppliers (`ps_suppkey < 1985`), `count(*), sum(ps_supplycost)`: bitmap heap scan | 0.399 |
+| the same rows, sequential scan with the filter | 0.403 |
+| the same rows, plain index scan over the range | 1.961 |
+| q11's InitPlan alone | 0.243 |
+| the same join, `sum(ps_supplycost)` (no multiplication) | 0.232 |
+| the same join, `count(*)` (index-only inner scan: no row fetched) | 0.174 |
+| the same join with `enable_nestloop = off` | 0.367 |
+| q11's grouped aggregate alone | 0.386 |
+| q20 without its supplier join | 0.716 |
+| the same, `l_shipdate < date '1995-01-01'` (no timestamp comparison) | 0.715 |
+| part joined to partsupp without the SubPlan | 0.212 |
+| `count(*)` of part, `p_name LIKE 'forest%'` | 0.172 |
+| `count(*)` of part, no filter | 0.431 |
+
+What these say: (1) the rows q02's build side fetches cost 1.2 G through 1,984 index scans of 80
+scattered rows and 0.40 G read in the table's order (each fetch of the nested loop goes to a block of
+its own; a pass in key order comes to each block once, for five of its rows); (2) q11's `count(*)` variant pays 5.4 k
+instructions an index entry without fetching a row: `project_moving` is 22% of it, `NestLoopNode::step`
+11%, malloc and free 12%: the joined row with the outer side's columns made and dropped for every
+inner row, though nothing above reads them; the multiplication is 0.011 G of q11; (3) q20's SubPlan pays 16.6 k
+instructions a run for its index entries before any row is fetched and 850 a fetched row for two
+comparisons of `l_shipdate`, the stored row's eleventh column; the date-against-timestamp comparison
+costs nothing; (4) part's scan costs 860 instructions a row where lineitem's cost about 450 (q06):
+it is under the heap model's size and goes through `DisplacedFill`, `sizing::displaced_inserts` and
+`Heap::inserted_in_heap_order` (7% of q20 in those three). Two more, outside the three rows: a plain
+index scan over a range of a secondary index costs 12.4 k a row (1.96 G against the bitmap scan's
+0.40), and `count(*)` of part without a filter costs 2.5 times the count with one.
+
 ## Standing, 2026-11-27: roll PGO of today's head against PostgreSQL 18.6 and pgrust as measured (agent 344)
 
 roll's column only, re-measured on origin's `19c7a8758` (cand/a341-2 landed: the estimate records
