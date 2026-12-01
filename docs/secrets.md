@@ -5559,6 +5559,7 @@ Agent's templates do).
   "Upstreams"). They're bound on `gateway.configure`, read as the host machine
   (`agent:<machine>`), and sent the same way. A refusal leaves the upstream with no key and bars
   its provider, so no other key of it is tried.
+  roll's MCP gateway takes one as a project upstream's credential (docs/mcp.md, "The credential").
 - **Who reads it.** The product asks rolld in process (`resolve_as` or `resolve_for`), naming the workspace resource that needs the value: a replication target
   resolves for the source bucket that replicates through it. The project is the one whose canvas
   holds that resource *and* that stands for it (`Workspace::trusts`): a person's canvas only

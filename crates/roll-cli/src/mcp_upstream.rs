@@ -100,14 +100,19 @@ pub struct Add {
     #[arg(long, value_enum, default_value = "shared")]
     auth: Auth,
     /// The header the shared credential goes in (default: Authorization).
-    #[arg(long, requires = "credential_stdin")]
+    #[arg(long)]
     header: Option<String>,
     /// The word before the credential (default for Authorization: Bearer; "" sends it alone).
-    #[arg(long, requires = "credential_stdin")]
+    #[arg(long)]
     scheme: Option<String>,
     /// Read the shared credential from stdin (never the command line).
-    #[arg(long, conflicts_with_all = ["issuer", "client_id", "client_secret_stdin", "scopes"])]
+    #[arg(long, conflicts_with_all = ["issuer", "client_id", "client_secret_stdin", "scopes", "credential_ref"])]
     credential_stdin: bool,
+    /// The shared credential is this roll secret of the upstream's project (`roll://ENV/KEY`),
+    /// read at each request as you may read it then (with --project). A reference isn't a
+    /// secret, so it may go on the command line.
+    #[arg(long, value_name = "roll://…", requires = "project", conflicts_with_all = ["issuer", "client_id", "client_secret_stdin", "scopes"])]
+    credential_ref: Option<String>,
     /// An oauth upstream's authorization server, when it isn't the one its metadata names.
     #[arg(long)]
     issuer: Option<String>,
@@ -402,7 +407,8 @@ fn print_upstream(d: &Value) {
         println!("project: {}", line(p));
     }
     if let Some(c) = d["credential"].as_object() {
-        println!("credential: in {}{}", cell(&c["header"]), c["scheme"].as_str().map(|w| format!(" ({})", line(w))).unwrap_or_default());
+        let from = c["ref"].as_str().map(|r| format!(", read from {}", line(r))).unwrap_or_default();
+        println!("credential: in {}{}{from}", cell(&c["header"]), c["scheme"].as_str().map(|w| format!(" ({})", line(w))).unwrap_or_default());
     }
     if let Some(o) = d["oauth"].as_object() {
         println!("sign-in: at {}, as client {}, scopes {}", cell(&o["issuer"]), cell(&o["client_id"]), cell(&o["scopes"]));
@@ -497,8 +503,15 @@ fn new_upstream(a: Add) -> anyhow::Result<Value> {
             if a.issuer.is_some() || a.client_id.is_some() || a.scopes.is_some() {
                 bail!("--issuer, --client-id, --client-secret-stdin and --scopes go with --auth oauth");
             }
-            if a.credential_stdin {
-                let mut credential = json!({ "value": from_stdin("the upstream's credential")? });
+            if (a.header.is_some() || a.scheme.is_some()) && !a.credential_stdin && a.credential_ref.is_none() {
+                bail!("--header and --scheme go with --credential-stdin or --credential-ref");
+            }
+            let value = match (a.credential_stdin, a.credential_ref) {
+                (true, _) => Some(from_stdin("the upstream's credential")?),
+                (false, r) => r,
+            };
+            if let Some(value) = value {
+                let mut credential = json!({ "value": value });
                 if let Some(h) = a.header {
                     credential["header"] = json!(h);
                 }
@@ -509,7 +522,7 @@ fn new_upstream(a: Add) -> anyhow::Result<Value> {
             }
         }
         Auth::Oauth => {
-            if a.credential_stdin {
+            if a.credential_stdin || a.credential_ref.is_some() {
                 bail!("an oauth upstream takes each person's own authorization: it has no credential of the operator's");
             }
             body["auth"] = json!("oauth");
