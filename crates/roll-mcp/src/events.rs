@@ -526,20 +526,20 @@ pub(crate) async fn subscribe(ctx: &Arc<Ctx>, params: &Value) -> Result<Value, R
     if !blocking(&access, move |a| a.event_receiver_verified(&g, &u)).await?
         && let Err(reason) = access.verify_event_receiver(&grant, url, &secret, &id).await
     {
-        let (a, g, u) = (access.clone(), grant.clone(), url.to_string());
-        let _ = tokio::task::spawn_blocking(move || a.audit_event_sub(&g, "verify", n, &u, "deny")).await;
+        let (a, g, u, c) = (access.clone(), grant.clone(), url.to_string(), ctx.connection.clone());
+        let _ = tokio::task::spawn_blocking(move || a.audit_event_sub(&g, "verify", n, &u, "deny", c.as_deref())).await;
         if reason == "rate" {
             return Err((-32025, "ResourceExhausted".into(), json!({ "limit": "verifications" })));
         }
         return Err((-32027, "CallbackEndpointError".into(), json!({ "reason": reason })));
     }
     let lockdown = ctx.lockdown;
-    let (g, u, a2, sec, cur) = (grant.clone(), url.to_string(), args.clone(), secret.clone(), cursor.clone());
+    let (g, u, a2, sec, cur, conn) = (grant.clone(), url.to_string(), args.clone(), secret.clone(), cursor.clone(), ctx.connection.clone());
     let refreshed = existing.is_some();
     let sub = blocking(&access, move |a| {
         let new = roll_access::event_subs::NewEventSub { grant_id: &g, name: n, arguments: &a2, url: &u, secret: &sec, cursor: &cur, lockdown, ttl_ms: ttl };
         let sub = a.put_event_sub(&new)?;
-        a.audit_event_sub(&g, "subscribe", n, &u, if refreshed { "refresh" } else { "allow" });
+        a.audit_event_sub(&g, "subscribe", n, &u, if refreshed { "refresh" } else { "allow" }, conn.as_deref());
         Ok(sub)
     })
     .await?;
@@ -563,10 +563,11 @@ pub(crate) async fn unsubscribe(ctx: &Arc<Ctx>, params: &Value) -> Result<Value,
     let args = if params["arguments"].is_null() { json!({}) } else { params["arguments"].clone() };
     let url = params["delivery"]["url"].as_str().ok_or_else(|| invalid("delivery.url names the subscription"))?.to_string();
     let n = f.name;
+    let conn = ctx.connection.clone();
     let ended = blocking(&access, move |a| {
         let ended = a.delete_event_sub(&grant, &url, n, &args)?;
         if ended {
-            a.audit_event_sub(&grant, "unsubscribe", n, &url, "allow");
+            a.audit_event_sub(&grant, "unsubscribe", n, &url, "allow", conn.as_deref());
         }
         Ok(ended)
     })
@@ -645,7 +646,7 @@ async fn one(api: axum::Router, access: Arc<roll_access::Access>, c: roll_access
     let mut req = axum::http::Request::builder().method("GET").uri(format!("{}{after}", opened.after)).body(axum::body::Body::empty()).expect("a feed route is a URI");
     req.extensions_mut().insert(roll_auth::ActAs(sub.grant_id.as_str().into()));
     let label: Arc<str> = format!("events/deliver:{}", f.name).into();
-    req.extensions_mut().insert(roll_access::evaluate::McpCall { tool: label, args: Arc::new(json!({ "name": f.name, "arguments": sub.arguments })), ip: None, elicits: false, client: None, quiet: true, unattended: true });
+    req.extensions_mut().insert(roll_access::evaluate::McpCall { tool: label, args: Arc::new(json!({ "name": f.name, "arguments": sub.arguments })), ip: None, elicits: false, client: None, connection: None, quiet: true, unattended: true });
     let resp = match tower::ServiceExt::oneshot(api, req).await {
         Ok(r) => r,
         Err(e) => match e {},

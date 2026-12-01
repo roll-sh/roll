@@ -202,7 +202,7 @@ export function SearchConsole({ cluster, prefill }: { cluster: SearchCluster; pr
           {history.length > 0 && (
             <div className="border-t border-line px-5 py-3">
               <p className="mb-1.5 flex items-center gap-1.5 text-[11px] text-subtle">
-                <RotateCcw className="size-3" /> Recent
+                <RotateCcw className="size-3.5" /> Recent
               </p>
               <ul className="space-y-0.5">
                 {history.slice(0, 6).map((h) => (

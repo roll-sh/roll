@@ -575,6 +575,12 @@ pub trait Mailbox: Send + Sync {
     fn on(&self) -> bool;
     /// Mail `user` (`usr_…`) at their own account's address.
     async fn send(&self, user: &str, subject: &str, text: &str) -> anyhow::Result<()>;
+    /// The account (`usr_…`) that linked GitHub user `github_id` (GitHub's numeric id, which a
+    /// rename doesn't change) to sign in, when it can sign in: an `author` email's person.
+    async fn github_account(&self, github_id: u64) -> Option<String> {
+        let _ = github_id;
+        None
+    }
 }
 
 /// A closed environment's secrets ([`SecretSource::resolve_closed`]), and why some were withheld.
@@ -774,6 +780,11 @@ pub trait Resources: Send + Sync {
     /// `run.scale` follows.
     async fn backlog(&self, _stream: &str, _group: &str) -> anyhow::Result<u64> {
         anyhow::bail!("roll streams isn't on this node")
+    }
+    /// How many messages `queue` in `vhost` holds (ready and unacknowledged, as KEDA's RabbitMQ
+    /// scaler counts a queue's length): what a worker with `run.scale`'s queue follows.
+    async fn depth(&self, _vhost: &str, _queue: &str) -> anyhow::Result<u64> {
+        anyhow::bail!("roll queues isn't on this node")
     }
     /// The next records of `topic` for `group`'s `consumer` (a server-managed group, offsets
     /// committed by [`Resources::commit`] only), waiting up to `wait_ms` for one: what

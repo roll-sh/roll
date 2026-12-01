@@ -2,8 +2,10 @@
 //! imports): Render's `render.yaml` (Blueprint), Fly's `fly.toml`, Railway's `railway.json` or
 //! `railway.toml`, and Heroku's `app.json` with its `Procfile`, or a `Procfile` alone; and a running
 //! Heroku app as its Platform API answers it ([`heroku_app_to_toml`]), running Render services
-//! as Render's API does ([`render_services_to_toml`]), or a running Railway project as Railway's
-//! does ([`railway_project_to_toml`]). What maps onto roll.toml does
+//! as Render's API does ([`render_services_to_toml`]), a running Railway project as Railway's
+//! does ([`railway_project_to_toml`]), a running Fly app as Fly's Machines API does
+//! ([`fly_app_to_toml`]), or a running Cloud Run service as its Admin API does
+//! ([`cloudrun_service_to_toml`]). What maps onto roll.toml does
 //! (services, their kind, start and pre-deploy commands, ports, health paths, instances, memory,
 //! variables, Postgres and Redis as roll's own databases linked from what uses them); the rest is
 //! a note saying what wasn't carried over. Reads text only, as [`crate::project::compose_to_toml`].
@@ -11,9 +13,13 @@
 use crate::project::ProjectError;
 use toml::{Table, Value};
 
+mod cloudrun_live;
+mod fly_live;
 mod railway_live;
 mod render_live;
 mod site_live;
+pub use cloudrun_live::{CloudRunImport, CloudRunLive, CloudRunVar, cloudrun_ingress, cloudrun_service_to_toml};
+pub use fly_live::{FLY_OWN, FlyImport, FlyImported, FlyLive, FlyMachine, fly_app_to_toml};
 pub use railway_live::{RAILWAY_OWN, RailwayDatabase, RailwayImport, RailwayImported, RailwayLive, RailwayRef, RailwayService, RailwayVar, RailwayVolume, railway_database, railway_project_to_toml};
 pub use render_live::{RENDER_OWN, RenderDatabase, RenderImport, RenderImported, RenderLive, RenderPart, RenderService, RenderVar, render_services_to_toml};
 pub use site_live::{NETLIFY_OWN, NetlifyLive, SiteImport, SiteVar, VERCEL_OWN, VarState, VercelLive, netlify_site_to_toml, vercel_project_to_toml};
@@ -122,6 +128,26 @@ fn text(v: &serde_json::Value) -> Option<String> {
     }
 }
 
+/// A platform's disk at `mount`, `size` GB, as the service's `run.volume` (500 GB at most), and
+/// the note that says so: the volume is new and empty, and how the files move. `what` is the disk
+/// as its platform says it (`its disk`, `its volume`), `old` where the files stay (`Render's
+/// disk`). One that isn't a volume roll can make is the note that says how to give it one.
+fn volume(t: &mut Table, service: &str, what: &str, old: &str, mount: &str, size: i64) -> String {
+    let mount = mount.trim();
+    if !mount.starts_with('/') || mount == "/" || mount.len() > 200 || mount.contains("..") || size < 1 {
+        return format!("{service}: {what} isn't carried over (a volume has a mount path other than / and a size in GB): `roll apps set --volume <mount>:<GB> -s {service}`");
+    }
+    let mut v = Table::new();
+    v.insert("mount".into(), Value::String(mount.into()));
+    v.insert("size_gb".into(), Value::Integer(size.min(500)));
+    run_of(t).insert("volume".into(), Value::Table(v));
+    let mount = plain(mount);
+    format!(
+        "{service}: {what} ({size} GB at {mount}) is a roll volume{}, new and empty: the files on {old} don't move. Copy them over before the DNS changes: a tar of them with `roll apps cp <file>.tar :{mount}/ -s {service}` (100 MiB at a time), unpacked there in `roll apps ssh -s {service}` (`tar -xf {mount}/<file>.tar -C {mount}`); one instance writes a volume",
+        if size > 500 { " of 500 GB, a volume's most" } else { "" }
+    )
+}
+
 /// Render's `render.yaml` (a Blueprint): its services and databases.
 pub fn render_to_toml(yaml: &str) -> Result<(String, Vec<String>), ProjectError> {
     crate::project::count_nodes(yaml)?;
@@ -202,7 +228,17 @@ pub fn render_to_toml(yaml: &str) -> Result<(String, Vec<String>), ProjectError>
                 vars_of(t).insert(k.into(), Value::String(val));
             }
         }
-        for f in ["disk", "domains", "scaling", "autoDeploy", "buildFilter"] {
+        // Its disk: a volume of the same size (Render's default 10 GB) at the same path. One
+        // instance writes it, and a service with a disk is always on Render.
+        if let Some(d) = s.get("disk").filter(|d| d.is_object()) {
+            let mount = d["mountPath"].as_str().unwrap_or("");
+            let size = d["sizeGB"].as_i64().unwrap_or(10);
+            notes.push(volume(t, name, "its disk", "Render's disk", mount, size));
+            if run_of(t).contains_key("volume") && s["plan"] != "free" {
+                run_of(t).insert("min_instances".into(), Value::Integer(1));
+            }
+        }
+        for f in ["domains", "scaling", "autoDeploy", "buildFilter"] {
             if s.get(f).is_some() {
                 notes.push(format!("{name}: {f} isn't carried over (set it in the service's settings)"));
             }
@@ -228,6 +264,27 @@ fn megabytes(v: &Value) -> Option<i64> {
     }
 }
 
+/// A volume's size as Fly writes it (`10gb`, `500mb`, `1tb`, `3`): whole gigabytes, rounded up. A
+/// bare number is gigabytes.
+fn fly_gb(v: &Value) -> Option<i64> {
+    let gb = match v {
+        Value::Integer(n) => *n as f64,
+        Value::String(s) => {
+            let s = s.trim().to_ascii_lowercase();
+            let s = s.strip_suffix('b').unwrap_or(&s);
+            let (n, per_gb) = match s.char_indices().last() {
+                Some((at, 't')) => (&s[..at], 1024.0),
+                Some((at, 'g')) => (&s[..at], 1.0),
+                Some((at, 'm')) => (&s[..at], 1.0 / 1024.0),
+                _ => (s, 1.0),
+            };
+            n.trim().parse::<f64>().ok()? * per_gb
+        }
+        _ => return None,
+    };
+    (gb.is_finite() && gb > 0.0).then(|| gb.ceil().min(1e6) as i64)
+}
+
 /// Fly's `fly.toml`: its app (each of its processes a service), build, env, port and machines.
 pub fn fly_to_toml(text: &str) -> Result<(String, Vec<String>), ProjectError> {
     let f: Table = text.parse().map_err(|e| err(format!("fly.toml isn't TOML: {e}")))?;
@@ -244,6 +301,7 @@ pub fn fly_to_toml(text: &str) -> Result<(String, Vec<String>), ProjectError> {
     for (proc_name, cmd) in &processes {
         let name = if single { app.clone() } else { format!("{app}-{}", name_of(proc_name)) };
         let web = web_procs.contains(proc_name);
+        let mut notes = Vec::new();
         let t = out.app(&name)?;
         t.insert("type".into(), Value::String(if web { "web" } else { "worker" }.into()));
         match f.get("build").and_then(|b| b.get("image")).and_then(Value::as_str) {
@@ -289,6 +347,23 @@ pub fn fly_to_toml(text: &str) -> Result<(String, Vec<String>), ProjectError> {
         if web && let Some(n) = http.and_then(|h| h.get("min_machines_running")).and_then(Value::as_integer) {
             run_of(t).insert("min_instances".into(), Value::Integer(n));
         }
+        // Its `[mounts]` (one, or one per process): a volume of the same size at the same path.
+        let mounts: Vec<&Table> = match f.get("mounts") {
+            Some(Value::Array(a)) => a.iter().filter_map(Value::as_table).collect(),
+            Some(Value::Table(m)) => vec![m],
+            _ => Vec::new(),
+        };
+        let mine: Vec<&&Table> = mounts.iter().filter(|m| m.get("processes").and_then(Value::as_array).is_none_or(|p| p.iter().any(|x| x.as_str() == Some(proc_name)))).collect();
+        if let Some(m) = mine.first() {
+            let mount = m.get("destination").and_then(Value::as_str).unwrap_or("");
+            // Fly's default is 1 GB.
+            let size = m.get("initial_size").map_or(Some(1), fly_gb);
+            let what = format!("its mount {}", plain(m.get("source").and_then(Value::as_str).unwrap_or("")));
+            notes.push(volume(t, &name, what.trim_end(), "Fly's volume", mount, size.unwrap_or(0)));
+            if mine.len() > 1 {
+                notes.push(format!("{name}: {} mounts in fly.toml: a roll service has one volume, so only the first is carried over", mine.len()));
+            }
+        }
         if let Some(vm) = f.get("vm").and_then(Value::as_array).and_then(|v| v.first()).or_else(|| f.get("vm")) {
             if let Some(mb) = vm.get("memory").and_then(megabytes).or_else(|| vm.get("memory_mb").and_then(Value::as_integer)) {
                 run_of(t).insert("memory_mb".into(), Value::Integer(mb));
@@ -297,6 +372,7 @@ pub fn fly_to_toml(text: &str) -> Result<(String, Vec<String>), ProjectError> {
                 run_of(t).insert("cpu".into(), Value::Float(c as f64));
             }
         }
+        out.notes.extend(notes);
     }
     if let Some(b) = f.get("build").filter(|b| b.get("image").is_none() && (b.get("builder").is_some() || b.get("buildpacks").is_some())) {
         let named: Vec<String> = b.get("builder").into_iter().chain(b.get("buildpacks").and_then(Value::as_array).into_iter().flatten()).filter_map(Value::as_str).map(plain).take(10).collect();
@@ -305,7 +381,7 @@ pub fn fly_to_toml(text: &str) -> Result<(String, Vec<String>), ProjectError> {
     if f.get("build").and_then(|b| b.get("dockerfile")).is_some() {
         out.notes.push(format!("{app}: its Dockerfile is used as roll finds it (build.dockerfile in its root's roll.toml names another)"));
     }
-    for (k, what) in [("mounts", "a volume: give the service one in its settings"), ("statics", "static files: a static site is its own service"), ("checks", "health checks: run.health_path")] {
+    for (k, what) in [("statics", "static files: a static site is its own service"), ("checks", "health checks: run.health_path")] {
         if f.get(k).is_some() {
             out.notes.push(format!("{app}: {k} isn't carried over ({what})"));
         }
@@ -776,7 +852,7 @@ mod tests {
     #[test]
     fn render_fly_railway_and_heroku_files_read_as_roll_toml() {
         let (t, notes) = render_to_toml(
-            "services:\n  - type: web\n    name: api\n    runtime: node\n    rootDir: ./server\n    buildCommand: npm ci\n    startCommand: node index.js\n    healthCheckPath: /health\n    envVars:\n      - key: DATABASE_URL\n        fromDatabase: { name: main, property: connectionString }\n      - key: SECRET\n        generateValue: true\n      - key: STRIPE_KEY\n        sync: false\n      - key: MODE\n        value: prod\n  - type: worker\n    name: jobs\n    image: { url: ghcr.io/acme/jobs:1 }\n  - type: keyvalue\n    name: cache\ndatabases:\n  - name: main\n",
+            "services:\n  - type: web\n    name: api\n    runtime: node\n    rootDir: ./server\n    buildCommand: npm ci\n    startCommand: node index.js\n    healthCheckPath: /health\n    disk:\n      name: data\n      mountPath: /var/data\n      sizeGB: 5\n    envVars:\n      - key: DATABASE_URL\n        fromDatabase: { name: main, property: connectionString }\n      - key: SECRET\n        generateValue: true\n      - key: STRIPE_KEY\n        sync: false\n      - key: MODE\n        value: prod\n  - type: worker\n    name: jobs\n    image: { url: ghcr.io/acme/jobs:1 }\n  - type: keyvalue\n    name: cache\ndatabases:\n  - name: main\n",
         )
         .unwrap();
         let f = crate::project::parse_project(&t).unwrap();
@@ -785,10 +861,18 @@ mod tests {
         assert!(t.contains("generate = \"secret\"") && t.contains("MODE = \"prod\"") && !t.contains("DATABASE_URL"), "{t}");
         assert_eq!(f.apps["jobs"].image.as_deref(), Some("ghcr.io/acme/jobs:1"));
         assert!(t.contains("[databases.cache]") && notes.iter().any(|n| n.contains("build command")), "{t} {notes:?}");
-        let (t, _) = fly_to_toml("app = \"Shop\"\n[env]\nLOG = \"info\"\n[http_service]\ninternal_port = 3000\nmin_machines_running = 1\n[processes]\napp = \"node server.js\"\nworker = \"node worker.js\"\n[[vm]]\nmemory = \"1gb\"\n[mounts]\nsource = \"data\"\n[metrics]\nport = 9091\npath = \"/metrics\"\n").unwrap();
+        // A disk is a volume of its size at its path, kept running; how its files move is a note.
+        let run = api.run.as_ref().unwrap();
+        assert_eq!((run["volume"]["mount"].as_str(), run["volume"]["size_gb"].as_integer(), run["min_instances"].as_integer()), (Some("/var/data"), Some(5), Some(1)), "{t}");
+        assert!(notes.iter().any(|n| n.contains("api: its disk (5 GB at /var/data)") && n.contains("roll apps cp")), "{notes:?}");
+        let (t, notes) = fly_to_toml("app = \"Shop\"\n[env]\nLOG = \"info\"\n[http_service]\ninternal_port = 3000\nmin_machines_running = 1\n[processes]\napp = \"node server.js\"\nworker = \"node worker.js\"\n[[vm]]\nmemory = \"1gb\"\n[mounts]\nsource = \"data\"\ndestination = \"/data\"\ninitial_size = \"10gb\"\nprocesses = [\"app\"]\n[metrics]\nport = 9091\npath = \"/metrics\"\n").unwrap();
         let f = crate::project::parse_project(&t).unwrap();
         assert_eq!((f.apps["shop-app"].port, f.apps["shop-worker"].kind.as_deref()), (Some(3000), Some("worker")), "{t}");
         assert!(t.contains("memory_mb = 1024") && t.contains("port = 9091"), "its [metrics] is scraped: {t}");
+        // Its mount is the process's volume, of its initial size; the other process has none.
+        let run = f.apps["shop-app"].run.as_ref().unwrap();
+        assert_eq!((run["volume"]["mount"].as_str(), run["volume"]["size_gb"].as_integer(), f.apps["shop-worker"].run.as_ref().and_then(|r| r.get("volume"))), (Some("/data"), Some(10), None), "{t}");
+        assert!(notes.iter().any(|n| n.contains("shop-app: its mount data (10 GB at /data)") && n.contains("Fly's volume don't move")), "{notes:?}");
         let (t, _) = railway_to_toml(r#"{"deploy": {"startCommand": "npm start", "healthcheckPath": "/up", "numReplicas": 2, "preDeployCommand": ["npm run migrate"]}}"#).unwrap();
         assert!(t.contains("pre_deploy = \"npm run migrate\"") && t.contains("min_instances = 2") && t.contains("health_path = \"/up\""), "{t}");
         let (t, notes) = heroku_to_toml(r#"{"name": "blog", "env": {"SECRET_KEY_BASE": {"generator": "secret"}, "SMTP_HOST": {"description": "your mail server", "required": true}, "RACK_ENV": "production"}, "addons": ["heroku-postgresql:essential-0", "papertrail"]}"#, Some("web: bundle exec puma\nworker: bundle exec sidekiq\nrelease: rails db:migrate\n")).unwrap();

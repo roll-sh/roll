@@ -280,7 +280,9 @@ impl Engine {
             // Made (or reset) but not finished: masks again, then Ready. No base is kept here: a
             // branch masked again in place (changed rules, not Postgres) holds what the change's
             // seed and release wrote, and one made just before a crash has none (compared with
-            // its parent alone).
+            // its parent alone). A masked Postgres one here is only ever `Pending`, just branched
+            // (no code of the preview's has run in it): one left `Resetting` was branched again
+            // before this.
             Some(branch) if res.state != ResourceState::Ready => {
                 self.mask(&r.id, &b, &key, branch, s).await?;
                 self.store.set_resource(&r.id, res.kind, &res.parent, |x| {
@@ -418,6 +420,9 @@ impl Engine {
         // (a new endpoint, masked before any service is pointed at it), never rewritten in place:
         // anything still connected would read the unmasked rows until the mask commits, and the
         // preview's code may have left triggers or functions in it that a superuser's rewrite runs.
+        // So is one a put-back left `Resetting` (a restore point that didn't finish going back):
+        // its data is the preview's own, from now or a push before, and masking it again in place
+        // would be that rewrite.
         let mut remask = false;
         for res in self.store.resources(&r.id)? {
             let masked = mask_digest(&s, &res) != mask_digest(&Settings::default(), &res);
@@ -427,7 +432,8 @@ impl Engine {
                 // rules say.
                 self.drop_points(&r.id, |d| d.kind == res.kind && d.parent == res.parent).await?;
             }
-            if res.kind == Kind::Postgres && ((masked && reset_of(&res)) || rules_moved) {
+            let put_back_cut = res.r#ref.is_some() && res.state == ResourceState::Resetting;
+            if res.kind == Kind::Postgres && ((masked && (reset_of(&res) || put_back_cut)) || rules_moved) {
                 // Earlier pushes' copies were masked by the old rules: they go too, never served
                 // with less masked than the rules say.
                 self.drop_pinned_data(&r.id, |d| d.kind == res.kind && d.parent == res.parent).await?;
@@ -582,6 +588,10 @@ impl Engine {
             Some(a) if crate::visit::bypass_visit(&self.store, Some(self), &r.project_id, a.bypass_maker.as_deref(), a.bypass_checked, recheck).await => a.bypass,
             _ => None,
         };
+        // The key its services call each other with (`x-roll-preview-key`), for a backend whose own
+        // gate serves them (roll apps): its hash, the same key the runtime's services get, so one
+        // on each backend reach each other. None for a fork's under `egress_forks: "roll"`.
+        let key_sha256 = self.store.service_key(&r.id)?.map(|k| crate::store::bypass_hash(&k));
         // Its webhook URLs, for a backend whose own gate serves the service (roll apps).
         let webhooks = if access_token.is_some() || signed_in { self.store.webhook_hashes(&r.id)? } else { Vec::new() };
         // Every converge (at least every few minutes, for usage) pushes its expiry out: only a
@@ -882,6 +892,8 @@ impl Engine {
                     access_token: access_token.clone(),
                     signed_in,
                     bypass_sha256: bypass.clone(),
+                    key_sha256: key_sha256.clone(),
+                    untrusted: !r.trusted,
                     webhooks: if on_apps { hooks.clone() } else { Vec::new() },
                     feedback,
                     egress: s.egress_for(r.trusted),
@@ -1582,6 +1594,14 @@ impl Engine {
         }
         for (k, v) in urls {
             set(&mut vars, &k, v);
+        }
+        // The key its services call each other with (`x-roll-preview-key`), as the runtime's
+        // services get it (`engine/env.rs`): roll apps' too, over any of that name the repo
+        // or the rules chose, and out of what the preview shows.
+        vars.retain(|(k, _)| k != "ROLL_PREVIEW_KEY");
+        if let Some(key) = self.store.service_key(&r.id)? {
+            self.add_masks(&r.id, vec![key.clone()]);
+            set(&mut vars, "ROLL_PREVIEW_KEY", key);
         }
         Ok(vars)
     }

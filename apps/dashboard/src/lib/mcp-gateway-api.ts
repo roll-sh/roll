@@ -114,8 +114,9 @@ export interface Upstream {
   /** Scheme, host and port: a path can hold a key, so it's never answered. */
   origin: string;
   auth: UpstreamAuth;
-  /** Where a `shared` upstream's credential goes; never its value. */
-  credential: { header: string; scheme: string | null } | null;
+  /** Where a `shared` upstream's credential goes, and the `roll://` reference it reads when it's
+   * one (an upstream in a project); never its value. */
+  credential: { header: string; scheme: string | null; ref?: string } | null;
   oauth: { issuer: string | null; client_id: string | null; client: string | null; scopes: string | null } | null;
   protocol: string | null;
   reviewed_at: number | null;
@@ -196,7 +197,11 @@ export const gatewayApi = {
    *  A rolld from before `tools` was answered (a tab open across a deploy) lists none. */
   upstreams: async (project?: string) =>
     (await call<Upstream[]>("GET", project ? `/v1/mcp/upstreams?project=${encodeURIComponent(project)}` : "/v1/mcp/upstreams")).map((u): Upstream => ({ ...u, tools: u.tools ?? [] })),
-  register: (u: NewUpstream) => call<Upstream>("POST", "/v1/mcp/upstreams", u),
+  /** rolld's answer to a registration has no `tools` (nothing is pinned yet): it's `[]` here. */
+  register: async (u: NewUpstream): Promise<Upstream> => {
+    const made = await call<Upstream>("POST", "/v1/mcp/upstreams", u);
+    return { ...made, tools: made.tools ?? [] };
+  },
   /** Asks the upstream what it lists now: on opening a review, never on a timer. */
   upstream: (id: string) => call<UpstreamDetail>("GET", at(id)),
   /** Pins exactly `tools` (each name with the hash it was read with); 409 `moved` if one changed since. */

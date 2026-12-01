@@ -122,7 +122,7 @@ export function StorageIdentity({ switcher = true }: { switcher?: boolean }) {
         {session.account_alias && <span className={`${mono} text-subtle`}>{session.account_id}</span>}
         {session.mfa && (
           <span className="inline-flex items-center gap-1 rounded-md border border-line px-1.5 py-px text-[10px] text-muted" title="Signed in with MFA">
-            <ShieldCheck className="size-3" /> MFA
+            <ShieldCheck className="size-3.5" /> MFA
           </span>
         )}
         <span className="text-subtle" title={new Date(session.expires_at).toLocaleString()}>

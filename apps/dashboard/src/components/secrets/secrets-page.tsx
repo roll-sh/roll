@@ -259,7 +259,7 @@ function ViewsBar({ env, view, loading }: { env: string | null; view: View | nul
       )}
       {standard.map((e) => (
         <Link key={e.slug} href={secretsHref(project.id, { env: e.slug, path })} className={tab(env === e.slug)} title={`${e.name} (${e.slug})`}>
-          {e.protected && <Lock className="size-3 text-muted" aria-label="protected" />}
+          {e.protected && <Lock className="size-3.5 text-muted" aria-label="protected" />}
           {e.name}
           <span className="grid h-4 min-w-4 place-items-center rounded-full bg-fg/[0.06] px-1 font-mono text-[10px] text-muted tabular-nums">{e.secrets}</span>
         </Link>

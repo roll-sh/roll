@@ -1015,7 +1015,7 @@ fn superseded_by(c: &Conn<'_>, env: &EnvRow, id: &str, path: &str, key: &str) ->
     let Some(leaked) = leaked_credential(c, id)? else { return Ok(None) };
     let row: Option<(Option<String>, Option<String>, i64)> = c.query_row("SELECT link, link_state, version FROM secrets WHERE env_id = ? AND path = ? AND key = ? AND owner = ''", [&env.id, path, key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
     let Some((link, state, version)) = row else { return Ok(None) };
-    let now = crate::leaks::credential_of("", link.as_deref(), state.as_deref(), path, key);
+    let now = crate::leaks::credential_of("", link.as_deref(), state.as_deref(), path, key, |l| crate::read::generation(c, l))?;
     Ok((now.as_deref() != Some(leaked.as_str())).then_some(version))
 }
 

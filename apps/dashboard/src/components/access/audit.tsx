@@ -1,4 +1,4 @@
-import { ChevronRight } from "lucide-react";
+import { ChevronRight, X } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { accessApi, ACTIONS, auditWhat, auditWho, productName, type AuditEvent, type AuditFilter } from "@/lib/access-api";
 import { btn, Connecting, EmptyPanel, ErrorNote, input } from "../ui";
@@ -84,6 +84,16 @@ export function Audit({ grant, product, resource }: { grant?: string; product?: 
             <option value="accounts">Sign-ins and accounts</option>
             <option value="gateway">Sign-ins to MCP servers</option>
           </select>
+          {filter.connection && (
+            <button
+              onClick={() => setFilter((f) => ({ ...f, connection: undefined }))}
+              className={`${input} flex items-center gap-1.5 font-mono text-[12px]`}
+              title="Showing one MCP connection's calls: clear"
+            >
+              {filter.connection}
+              <X className="size-3.5 text-subtle" strokeWidth={1.5} />
+            </button>
+          )}
           <button onClick={() => void download("csv")} className={`${btn} ml-auto`} title="The newest 1,000 matching events, a row each, for a spreadsheet">
             Export CSV
           </button>
@@ -103,7 +113,14 @@ export function Audit({ grant, product, resource }: { grant?: string; product?: 
           <div className="overflow-hidden rounded-xl border border-line bg-panel">
             <ul className="divide-y divide-line">
               {events.map((e) => (
-                <Row key={e.id} e={e} onResource={(resource) => setFilter((f) => ({ ...f, resource, grant: undefined }))} />
+                <Row
+                  key={e.id}
+                  e={e}
+                  onResource={(resource) => setFilter((f) => ({ ...f, resource, grant: undefined }))}
+                  // The client sends its connection id back, so another token could send this one:
+                  // one session is this connection by this token.
+                  onConnection={(connection) => setFilter({ connection, grant: e.grant_id ?? undefined })}
+                />
               ))}
             </ul>
             {more && (
@@ -122,13 +139,13 @@ export function Audit({ grant, product, resource }: { grant?: string; product?: 
 
 const DECISION: Record<string, string> = { allow: "text-muted", sign_in: "text-muted", ask: "text-accent", deny: "text-danger", revoke: "text-danger", revoke_client: "text-danger" };
 
-function Row({ e, onResource }: { e: AuditEvent; onResource: (resource: string) => void }) {
+function Row({ e, onResource, onConnection }: { e: AuditEvent; onResource: (resource: string) => void; onConnection: (connection: string) => void }) {
   const [open, setOpen] = useState(false);
   const what = auditWhat(e);
   return (
     <li>
       <button onClick={() => setOpen((o) => !o)} aria-expanded={open} className="flex w-full items-center gap-3 px-4 py-2 text-left text-[12px] hover:bg-fg/[0.02]">
-        <ChevronRight className={`size-3 shrink-0 text-subtle transition-transform duration-150 ${open ? "rotate-90" : ""}`} />
+        <ChevronRight className={`size-3.5 shrink-0 text-subtle transition-transform duration-150 ${open ? "rotate-90" : ""}`} />
         <span className="w-16 shrink-0 text-subtle">{relative(e.at)}</span>
         <span className={`w-24 shrink-0 truncate ${DECISION[e.decision] ?? "text-subtle"}`} title={e.decision}>{e.decision}</span>
         <span className="w-28 shrink-0 truncate">{auditWho(e)}</span>
@@ -154,6 +171,14 @@ function Row({ e, onResource }: { e: AuditEvent; onResource: (resource: string) 
                 {" · "}
                 <button onClick={() => onResource(e.resource!)} className="text-accent hover:underline">
                   who else touched {e.resource}
+                </button>
+              </>
+            )}
+            {e.connection && (
+              <>
+                {" · "}
+                <button onClick={() => onConnection(e.connection!)} className="text-accent hover:underline" title={e.connection}>
+                  this session's actions
                 </button>
               </>
             )}
