@@ -3423,7 +3423,10 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
             if dry_run && json_out {
                 return print(&plan);
             }
-            print_promotion(&from, &to, &take, &leave);
+            // With --json, stdout is the answer alone: the list goes to stderr.
+            for line in promotion_lines(&from, &to, &take, &leave) {
+                if json_out { eprintln!("{line}") } else { println!("{line}") }
+            }
             if dry_run {
                 return Ok(());
             }
@@ -5040,26 +5043,25 @@ fn ago(ms: i64) -> String {
 
 /// What a promote adds and overwrites (`+`, `~`, with fingerprints where the caller may reveal
 /// them), and the keys it leaves out because they differ by design.
-fn print_promotion(from: &str, to: &str, take: &[&Value], leave: &[&Value]) {
+fn promotion_lines(from: &str, to: &str, take: &[&Value], leave: &[&Value]) -> Vec<String> {
     let fp = |v: &Value| v.as_str().map(|f| f.chars().take(6).collect::<String>()).unwrap_or_else(|| "—".into());
     if take.is_empty() && leave.is_empty() {
-        println!("{to} already has what {from} has here");
-        return;
+        return vec![format!("{to} already has what {from} has here")];
     }
+    let mut out = vec![];
     for r in take {
         let added = r["what"].as_array().is_some_and(|w| w.iter().any(|x| x == "added"));
         let what: Vec<&str> = r["what"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-        println!("{} {:<32} {:<22} {} → {}", if added { "+" } else { "~" }, s(&r["key"]), what.join(", "), fp(&r["from_fp"]), fp(&r["to_fp"]));
+        out.push(format!("{} {:<32} {:<22} {} → {}", if added { "+" } else { "~" }, s(&r["key"]), what.join(", "), fp(&r["from_fp"]), fp(&r["to_fp"])));
         if let Some(why) = r["per_environment"].as_str() {
-            println!("    probably meant to differ: {why}");
+            out.push(format!("    probably meant to differ: {why}"));
         }
     }
     if !leave.is_empty() {
-        println!("Left out (they differ by design; name them, or pass --all, to promote them):");
-        for r in leave {
-            println!("  {:<32} {}", s(&r["key"]), s(&r["per_environment"]));
-        }
+        out.push("Left out (they differ by design; name them, or pass --all, to promote them):".into());
+        out.extend(leave.iter().map(|r| format!("  {:<32} {}", s(&r["key"]), s(&r["per_environment"]))));
     }
+    out
 }
 
 fn summary(v: &Value) {
