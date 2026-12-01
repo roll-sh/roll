@@ -44,9 +44,10 @@ The guides show the steps and link here for the rules.
 ## Clients
 
 A service reads its environment from code with `@roll/secrets` (`packages/secrets`) and the same
-token `roll run` uses (a roll token, or a workload identity's login). `resolve` with `sealTo`
-returns the values sealed to a key only that process holds, and `watch` follows the digest and
-renews dynamic credentials' leases, as `roll run --watch` does:
+token `roll run` uses (a roll token, or a workload identity's login). `resolveSealed` has the
+values sealed to a key only that process holds (`resolve` with `sealTo`, then `open`, for an answer
+carried elsewhere), and `watch` follows the digest and renews dynamic credentials' leases, as `roll
+run --watch` does:
 
 ```ts
 import { createClient, generateKeyPair, loginWithIdentity } from "@roll/secrets";
@@ -54,7 +55,7 @@ import { createClient, generateKeyPair, loginWithIdentity } from "@roll/secrets"
 const secrets = createClient({ api: process.env.ROLL_API_URL!, token: process.env.ROLL_TOKEN! });
 const { values } = await secrets.values("staging");
 const keys = generateKeyPair();
-const env = secrets.open(await secrets.resolve("staging", { consumer: "app:web", sealTo: keys.publicKey }), keys.secretKey);
+const { values: env } = await secrets.resolveSealed("staging", { consumer: "app:web", secretKey: keys.secretKey });
 const stop = secrets.watch("staging", { onChange: (v) => reconfigure(v.values) });
 
 // A process that reads values per request keeps them a while: within the TTL from memory,
@@ -90,7 +91,26 @@ const ct = await cards.encrypt(cardNumber, `order:${id}`);
 const index = await cards.hmac(email); // a lookup column over encrypted emails
 ```
 
-All six runtime clients (TypeScript, Go, Python, Java, .NET and Ruby) have this surface:
+All six runtime clients (TypeScript, Go, Python, Java, .NET and Ruby) have this surface, and
+behave alike in two places:
+
+- **A sealed resolve opens only as what was asked.** The client builds the box's associated data
+  (`roll-secrets:<project>:<env>:<consumer>`, below in "Over HTTP") from the project, environment
+  and consumer it asked for, never from the `context` the answer carries, and refuses an answer
+  sealed for anything else with the code `sealed_context`. Something between the two that holds a
+  box sealed to the same key for staging, or for another consumer, can't pass it off as production.
+  The folder isn't in the associated data, so a box for another folder of the same environment
+  would still open.
+- **A watch waits after a read that fails.** The digest still differs from what the watch holds,
+  so asking at once would loop as fast as the round trip allows (a token that lost `reveal`, or a
+  429, from every running app). It waits 1 s, doubling with each failure in a row, with jitter,
+  never more than its interval; at least a 429's `Retry-After` (at most an hour); and the whole
+  interval after a 401 or 403, since asking again soon won't change it. It never stops by itself:
+  each failure goes to its error callback (each client's error carries a 429's `retryAfter`), and a
+  token given `reveal` back recovers without a restart. Closing Java's watch (and so a Spring
+  context with `roll.secrets.refresh`) starts no request once it has begun, cancels the one in
+  flight, and waits (5 s at most) for the watch's thread to end.
+
 
 - **Go:** `Values(…, secrets.WithoutDynamic(), secrets.Unresolved())`, `Export`, `Set`, `Delete`,
   `Secret` (a `*SecretInfo`, nil when missing), `StoredValue` and

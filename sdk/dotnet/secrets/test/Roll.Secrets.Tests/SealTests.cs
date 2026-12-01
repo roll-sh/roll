@@ -35,6 +35,9 @@ public class SealTests
         // The public key seal_to sends, as Node's own X25519 derives it from the vector's key.
         Assert.Equal("B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9_AsrhtHHw", k.PublicKey);
         Assert.DoesNotContain(VectorKey, k.ToString());
+        // A disposed key is zeros, which would open a box anyone could make: it refuses instead.
+        k.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => k.Open(VectorBox, VectorContext));
     }
 
     // RFC 7748, section 5.2: two single multiplications, and the iterated vector's first step (its

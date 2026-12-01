@@ -11,6 +11,8 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -27,6 +29,21 @@ type TOTP struct {
 	// Period is how many seconds each code is valid for.
 	Period int `json:"period"`
 }
+
+// String never shows the code: a TOTP printed or logged with %v, %+v, %#v or any other verb, or
+// with log/slog, shows when it ends and not what it is.
+func (t TOTP) String() string {
+	return fmt.Sprintf("TOTP{Code: [redacted], ExpiresAt: %d, Period: %d}", t.ExpiresAt, t.Period)
+}
+
+// GoString is String, for %#v.
+func (t TOTP) GoString() string { return t.String() }
+
+// Format is String under every verb.
+func (t TOTP) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, t.String()) }
+
+// LogValue is String, for log/slog's handlers.
+func (t TOTP) LogValue() slog.Value { return slog.StringValue(t.String()) }
 
 // TOTP is the current code of env's TOTP key under path ("" for the root). It needs reveal, as
 // reading the seed does, and is audited without the code.

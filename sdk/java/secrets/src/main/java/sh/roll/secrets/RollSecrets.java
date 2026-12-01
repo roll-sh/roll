@@ -16,7 +16,10 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -252,13 +255,23 @@ public final class RollSecrets {
         } else {
             r.method(method, HttpRequest.BodyPublishers.noBody());
         }
+        HttpRequest req = r.build();
+        // On a watch's thread the request starts only while the watch runs, and its close cancels it.
+        CompletableFuture<HttpResponse<InputStream>> sent = Watch.start(() -> http.sendAsync(req, HttpResponse.BodyHandlers.ofInputStream()));
         HttpResponse<InputStream> res;
         try {
-            res = http.send(r.build(), HttpResponse.BodyHandlers.ofInputStream());
-        } catch (IOException e) {
-            throw new RollSecretsException(0, "io", "roll secrets didn't answer: " + e.getClass().getSimpleName(), e);
+            res = sent.get();
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause() != null ? e.getCause() : e;
+            if (cause instanceof RuntimeException re) {
+                throw re;
+            }
+            throw new RollSecretsException(0, "io", "roll secrets didn't answer: " + cause.getClass().getSimpleName(), cause);
         } catch (InterruptedException e) {
+            sent.cancel(true);
             Thread.currentThread().interrupt();
+            throw new RollSecretsException(0, "interrupted", "interrupted");
+        } catch (CancellationException e) {
             throw new RollSecretsException(0, "interrupted", "interrupted");
         }
         String text;
@@ -286,7 +299,12 @@ public final class RollSecrets {
             } catch (IllegalArgumentException notJson) {
                 // the status says it
             }
-            throw new RollSecretsException(status, code, message != null ? message : "HTTP " + status);
+            Duration after = null;
+            String retry = status == 429 ? res.headers().firstValue("Retry-After").orElse("").trim() : "";
+            if (retry.matches("[0-9]{1,9}")) {
+                after = Duration.ofSeconds(Long.parseLong(retry));
+            }
+            throw new RollSecretsException(status, code, message != null ? message : "HTTP " + status, after);
         }
         return new Answer(status, text, etag);
     }
@@ -377,6 +395,11 @@ public final class RollSecrets {
 
     private String env(String env) {
         return "/v1/secrets/projects/" + seg(projectId()) + "/environments/" + seg(env);
+    }
+
+    /** The associated data rolld seals a resolve's values with (crates/roll-secrets/src/api.rs, {@code resolve}). */
+    static String sealContext(String project, String env, String consumer) {
+        return "roll-secrets:" + project + ":" + env + ":" + consumer.strip();
     }
 
     // Reading.
@@ -732,7 +755,8 @@ public final class RollSecrets {
 
     /**
      * {@link #resolve} with the values sealed to {@code key} on the server and opened here: they
-     * are never in the clear between the two.
+     * are never in the clear between the two. They open only as the project, {@code env} and
+     * {@code consumer} asked for (code {@code sealed_context} for a box sealed for anything else).
      */
     public Values resolveSealed(String env, String path, String consumer, SealKey key) {
         Map<String, Object> body = new LinkedHashMap<>();
@@ -740,8 +764,18 @@ public final class RollSecrets {
         body.put("path", orRoot(path));
         body.put("seal_to", key.publicKey());
         Map<String, Object> a = call("POST", env(env) + "/resolve", body);
+        // Opened only as what was asked: the context the answer carries isn't trusted.
+        String want = sealContext(projectId(), env, consumer);
         String context = Json.str(a, "context");
-        byte[] plain = key.open(Sealed.of(Json.obj(a, "sealed")), context == null ? "" : context);
+        if (!want.equals(context)) {
+            throw new RollSecretsException(502, "sealed_context", "the sealed values are for " + context + ", not " + want);
+        }
+        byte[] plain;
+        try {
+            plain = key.open(Sealed.of(Json.obj(a, "sealed")), want);
+        } catch (IllegalArgumentException e) {
+            throw new RollSecretsException(502, "sealed_context", "the sealed values don't open as " + want);
+        }
         Map<String, Object> values;
         try {
             values = Json.object(new String(plain, StandardCharsets.UTF_8));
