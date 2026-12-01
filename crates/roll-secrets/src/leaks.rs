@@ -110,6 +110,9 @@ struct Match {
     /// it), or a shared live link's resource's: roll can rotate it. Never a personal value, a
     /// plain value or a dynamic link.
     credential: Option<String>,
+    /// A shared value's mark, which its leak alert keeps (leak_alerts.rs): its fingerprint, or a
+    /// live link's credential. None for a personal value: only its owner sees it.
+    mark: Option<String>,
 }
 
 /// The most candidates one scan takes (`POST …/leaks`, `POST …/scan`).
@@ -886,6 +889,13 @@ impl Secrets {
             }
         };
         let leaks = Caller::consumer(LEAKS);
+        // Per folder: each shared value's alert on Health (leak_alerts.rs), its mark and whether roll can rotate it.
+        let mut alerts: HashMap<(&str, &str, &str), BTreeSet<(&str, &str, bool)>> = HashMap::new();
+        for m in found {
+            if let Some(mark) = &m.mark {
+                alerts.entry((m.project.as_str(), m.env.as_str(), m.leak.path.as_str())).or_default().insert((m.leak.key.as_str(), mark.as_str(), m.credential.is_some()));
+            }
+        }
         // (project, environment, its id, folder, key, credential), each claimed.
         let mut rotate: Vec<(String, String, String, String, String, String)> = vec![];
         for ((holder, env, path), (keys, creds)) in at {
@@ -989,6 +999,12 @@ impl Secrets {
                     }
                     summary = format!("{summary}; {ALREADY_ROTATED}: {}", held.join("; "));
                 }
+                if let Some(these) = alerts.get(&(holder, env, path)) {
+                    let env_id = envs::by_slug(c, holder, env)?.id;
+                    for (key, mark, rotatable) in these {
+                        crate::leak_alerts::record(c, holder, &env_id, path, key, mark, &place, *rotatable, now)?;
+                    }
+                }
                 // The event once a day; a claim (above) whenever there's a credential to rotate,
                 // and a held one each time (whoever keeps reporting it hears why).
                 if crate::events::fresh(c, holder, &mark, now)? || !now_rotating.is_empty() || !requested.is_empty() || !capped.is_empty() || !held.is_empty() {
@@ -1059,7 +1075,12 @@ impl Secrets {
             )?;
             let mut out: Vec<Row> = vec![];
             for (l, fp, p, tags, owner, link, state) in rows {
-                if !sensitive && crate::names::sensitive(&crate::from_json::<Vec<String>>(&tags)) {
+                let tags = crate::from_json::<Vec<String>>(&tags);
+                if !sensitive && crate::names::sensitive(&tags) {
+                    continue;
+                }
+                // Configuration, not a secret (`PORT`, an app's name): it's meant to be in code.
+                if crate::names::plain(&tags) {
                     continue;
                 }
                 // A dynamic link stores no value either, and each read issues another.
@@ -1108,12 +1129,13 @@ impl Secrets {
                 continue;
             }
             let credential = credential_of(&owner, link.as_deref(), state.as_deref(), &l.path, &l.key, |_| Ok(generation))?;
+            let mark = owner.is_empty().then(|| if fp.is_empty() { credential.clone() } else { Some(fp.clone()) }).flatten();
             let env = l.environment.clone();
             if p != project {
                 let name = self.workspace.get(roll_workspace::Scope::All, &p).map(|x| x.name).unwrap_or_else(|_| p.clone());
                 l.environment = format!("{name}/{}", l.environment);
             }
-            out.extend(hits.iter().map(|i| Match { index: *i, leak: l.clone(), project: p.clone(), env: env.clone(), credential: credential.clone() }));
+            out.extend(hits.iter().map(|i| Match { index: *i, leak: l.clone(), project: p.clone(), env: env.clone(), credential: credential.clone(), mark: mark.clone() }));
         }
         out.sort();
         out.dedup();

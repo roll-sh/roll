@@ -1766,6 +1766,11 @@ static ROWS: &[Row] = &[
     // `filters_itself`: secrets asks the caller's `Grant` for each finding, so a token limited to
     // some environments or folders gets theirs and nothing else.
     row("GET", "/v1/secrets/projects/{project}/health", "secrets", R, one(&["project"], "project")).filters_itself(),
+    // A finding isn't to fix, with a reason, and taking that back: write where the finding is (the
+    // project's admin for one with no environment), which secrets checks against the body's
+    // environment and folder (`filters_itself`).
+    row("POST", "/v1/secrets/projects/{project}/health/dismiss", "secrets", W, one(&["project"], "project")).filters_itself(),
+    row("POST", "/v1/secrets/projects/{project}/health/reopen", "secrets", W, one(&["project"], "project")).filters_itself(),
     // Which candidates are this project's stored values (`roll secrets scan`): read on the
     // project. Secrets keeps only matches in folders the caller may reveal, so it's no oracle.
     row("POST", "/v1/secrets/projects/{project}/leaks", "secrets", R, one(&["project"], "project")).filters_itself(),

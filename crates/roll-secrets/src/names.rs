@@ -16,6 +16,16 @@ pub(crate) fn sensitive<S: AsRef<str>>(tags: &[S]) -> bool {
     tags.iter().any(|t| t.as_ref() == SENSITIVE)
 }
 
+/// The tag that makes a key plain (docs/secrets.md, "Plain keys"): configuration, not a secret
+/// (`PORT`, `NODE_ENV`), as Doppler's unmasked secrets and Vercel's config variables. Health never
+/// calls it exposed, weak or in the browser, a leak scan never matches it, and reads name it in
+/// `plain` so a consumer may show it. Never together with [`SENSITIVE`].
+pub const PLAIN: &str = "plain";
+
+pub(crate) fn plain<S: AsRef<str>>(tags: &[S]) -> bool {
+    tags.iter().any(|t| t.as_ref() == PLAIN)
+}
+
 /// Where the tags start that opt a key in for one of roll's own uses of it (docs/secrets.md,
 /// "Sensitive keys"): `use-apps-dns` lets roll apps write a domain's records with it once
 /// ([`crate::Secrets::use_once`] with `apps.dns`), even when it's sensitive. Only an admin of the
@@ -47,6 +57,9 @@ pub fn carried_tags(carried: &[String], current: &[String]) -> Vec<String> {
         if !out.contains(t) {
             out.push(t.clone());
         }
+    }
+    if sensitive(&out) {
+        out.retain(|t| t != PLAIN);
     }
     while out.len() > TAGS_MAX {
         let Some(i) = out.iter().rposition(|t| !t.starts_with(USE_PREFIX) && t != SENSITIVE) else { break };
@@ -108,6 +121,9 @@ pub fn tags(t: &[String]) -> Result<()> {
         if !ok {
             return Err(bad(format!("a tag is 1–32 characters of a-z, 0-9 and - (got {:?})", truncate(tag, 40))));
         }
+    }
+    if sensitive(t) && plain(t) {
+        return Err(bad(format!("a key is {SENSITIVE} or {PLAIN}, never both")));
     }
     Ok(())
 }

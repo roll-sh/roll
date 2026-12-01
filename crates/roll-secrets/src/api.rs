@@ -123,6 +123,8 @@ pub fn router(s: Arc<Secrets>) -> Router {
         .route(&format!("{P}/validity"), post(check_validity))
         .route(&format!("{P}/unstored/{{fingerprint}}"), get(unstored))
         .route(&format!("{P}/health"), get(project_health))
+        .route(&format!("{P}/health/dismiss"), post(dismiss_finding))
+        .route(&format!("{P}/health/reopen"), post(reopen_finding))
         .route("/v1/secrets/findings", get(all_health))
         .route(&format!("{P}/rotations"), get(rotations))
         .route(&format!("{P}/kms"), get(kms_key).put(set_kms_key).delete(unset_kms_key))
@@ -1609,6 +1611,18 @@ async fn all_health(State(s): S, Who(c): Who) -> crate::Result<Response> {
 async fn project_health(State(s): S, Who(c): Who, Path(project): Path<String>, Query(q): Q) -> crate::Result<Response> {
     let code = flag(&q, "code", false);
     Ok(ok(blocking(s, move |s| s.project_health(&project, &c, code)).await?))
+}
+
+/// A finding isn't to fix, and why (docs/secrets.md, "Dismissing a finding").
+async fn dismiss_finding(State(s): S, Who(c): Who, Path(project): Path<String>, b: Bytes) -> crate::Result<Response> {
+    let d: crate::dismissals::Dismiss = body(&b)?;
+    Ok(ok(blocking(s, move |s| s.dismiss_finding(&project, &d, &c)).await?))
+}
+
+async fn reopen_finding(State(s): S, Who(c): Who, Path(project): Path<String>, b: Bytes) -> crate::Result<StatusCode> {
+    let f: crate::dismissals::FindingRef = body(&b)?;
+    blocking(s, move |s| s.reopen_finding(&project, &f, &c)).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(serde::Deserialize)]
