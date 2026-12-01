@@ -2701,13 +2701,15 @@ as documented.
 migration, Railway's and Koyeb's imports; `apps-build/src/imports.rs`), and the dashboard's "From
 a file" takes it by its name: Render's `render.yaml` (web, private, worker and cron services,
 `keyvalue`/`redis` and `databases` as roll's own, `fromDatabase` as a link, `generateValue` and
-`sync: false` as variables generated or asked for), `fly.toml` (each of its processes a
-service, its build image, env, internal port, `min_machines_running`, release command, VM
-memory), `railway.json` or `railway.toml` (start, pre-deploy, health path, replicas, cron,
+`sync: false` as variables generated or asked for, a `disk` as `run.volume`), `fly.toml` (each
+of its processes a service, its build image, env, internal port, `min_machines_running`, release
+command, VM memory, its `[mounts]` as `run.volume` with the destination and `initial_size`, 1 GB
+when unset), `railway.json` or `railway.toml` (start, pre-deploy, health path, replicas, cron,
 restart policy) and Heroku's `app.json` with its Procfile (a service per process, `release` the
 web one's pre-deploy, Heroku Postgres and Redis as roll's databases linked from every service,
 `generator: secret` and required variables). What doesn't map is a note (build commands, roll
-detects builds; disks and mounts, set in Settings; env groups, roll secrets hold shared values),
+detects builds; env groups, roll secrets hold shared values; a second mount, a service has one
+volume),
 and the file is checked as `roll up --all` checks it before it's answered. The converters' unit
 test reads one of each; `api.rs::a_compose_file_is_read_as_a_project_without_making_anything`
 reads a Render Blueprint over the API. `roll apps import` also reads a Procfile with no

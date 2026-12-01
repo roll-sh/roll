@@ -36,10 +36,11 @@ Every move has the same five parts:
 5. **The platform's own variables.** Code that reads `HEROKU_APP_NAME` or `VERCEL_URL` reads a
    `ROLL_*` variable instead. Each platform's section has the table.
 
-Fly.io's import reads a file only; the others can also read what runs. `roll apps import` moves no data. A database that the import declares is a new, empty roll
-database. Move a Postgres database's rows with `roll apps data copy` before you change the DNS
-records. See ["Move the data"](#move-the-data). Move a Redis database or a volume with its own
-tools: roll copies neither yet.
+Fly.io's import reads a file only; the others can also read what runs. `roll apps import` moves no data. A database or a volume
+that the import declares is new and empty. Move a Postgres database's rows with
+`roll apps data copy`, and a volume's files with `roll apps cp`, before you change the DNS records.
+See ["Move the data"](#move-the-data). Move a Redis database with its own tools: roll does not
+copy it yet.
 
 ## Move the services
 
@@ -136,6 +137,34 @@ database's data in"](README.md#moving-a-databases-data-in).
 - The roll database must be empty. `--into-existing` copies into one that has tables. If the dump
   makes a name that is already there, the copy fails and changes nothing.
 - Add `-e staging` to copy into another environment's database.
+
+### A volume's files
+
+A volume that the import declares (`run.volume`) is new and empty, and roll has no command that
+takes a volume's files in whole. Copy them as a tar through an instance of the service:
+
+1. Deploy the service (`roll up --all`), so an instance mounts the volume.
+2. Stop writes on the old platform, and make a tar of the files there. On Fly.io, for a volume
+   at `/data`:
+
+   ```sh
+   fly ssh console -C "tar -cf /tmp/data.tar -C /data ."
+   fly ssh sftp get /tmp/data.tar
+   ```
+
+3. Put the tar on the volume. `roll apps cp` copies up to 100 MiB at a time: split a bigger tar
+   (`split -b 100M data.tar data.tar.`) and copy each part.
+
+   ```sh
+   roll apps cp data.tar :/data/ -s web
+   ```
+
+4. Open a shell in the instance, unpack the tar, and remove it:
+
+   ```sh
+   roll apps ssh -s web
+   tar -xf /data/data.tar -C /data && rm /data/data.tar
+   ```
 
 ## Move a domain
 
@@ -686,14 +715,14 @@ database's page. The internal one only answers inside Render.
 | `generateValue: true` | a value that roll generates |
 | `sync: false` | a value that roll asks for when the service is made |
 | `fromDatabase`, or `fromService` that names a Redis service | a link to that database, which sets its URL |
+| `disk` | `run.volume`, with its `mountPath` and its `sizeGB` (10 when it is not set), and `run.min_instances = 1`. The volume is new and empty: see ["A volume's files"](#a-volumes-files) |
 
 Not carried over, and said in a note:
 
 - `buildCommand`. roll detects the build, and `build` in `roll.toml` `[app]` sets one.
 - An environment group (`fromGroup`). Put shared values in the project's roll secrets.
 - `fromService` that names another app. Link the service, and its URL is set.
-- `disk`, `domains`, `scaling`, `autoDeploy` and `buildFilter`. Set each in the service's
-  settings.
+- `domains`, `scaling`, `autoDeploy` and `buildFilter`. Set each in the service's settings.
 
 ### From the running service
 
@@ -900,9 +929,12 @@ address.
 | `[deploy] release_command` | `run.pre_deploy` |
 | `[[vm]] memory`, `cpus` | `run.memory_mb`, `run.cpu` |
 | `[metrics]` | `run.metrics`: roll scrapes that port and path |
+| `[mounts]` | `run.volume` of each process that the mount names (every process when it names none), with the `destination` as its mount path and `initial_size` in GB, rounded up (1 when it is not set). The volume is new and empty: see ["A volume's files"](#a-volumes-files) |
 
-Not carried over, and said in a note: `[mounts]` (give the service a volume in its settings),
+Not carried over, and said in a note: a second mount of a process (a service has one volume),
 `[[statics]]` (a static site is a service of its own) and `[checks]` (set `run.health_path`).
+
+### The variables by hand
 
 Fly never shows a secret's value again. Take the values from where you keep them, or read them
 from a running machine:
