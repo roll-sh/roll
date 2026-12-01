@@ -412,6 +412,13 @@ Ranked by what a person notices first. The top item is in progress.
 1. **A fresh review against Linear and Vercel.** The 2026-11-30 evening review's list is done
    (below); the next pass refreshes this list.
 
+Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
+`~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):
+- Settings saved three ways: Redis and storage end each section with a bar (whether anything's
+  unsaved, Reset, Save on the right), a repo's settings had a bare Save under its fields. The bar
+  is one component now, `SaveBar` in components/ui.tsx (it was storage's), and a repo's General and
+  Landing sections use it.
+
 Looked at and fixed in the 2026-11-30 evening review (a fresh reviewer; shots in
 `~/.cache/roll-polish/review-1130b/`):
 - Light mode: the sidebar's current page and every hover were white on white (`bg-white/[…]`, 70
