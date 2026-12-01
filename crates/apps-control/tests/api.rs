@@ -9483,7 +9483,7 @@ async fn a_forks_tree_cant_read_a_private_previews_grants() {
     assert_eq!(settled(&w, &id, "pv-1", d["id"].as_str().unwrap()).await["status"], "active");
     let h = host(&e["url"]);
     let get = |path: String, cookie: Option<String>| {
-        let mut r = Request::builder().uri(path).header("host", &h).header("accept", "text/html").header("sec-fetch-dest", "document");
+        let mut r = Request::builder().uri(path).header("host", &h).header("accept", "text/html").header("sec-fetch-mode", "navigate").header("sec-fetch-dest", "document");
         if let Some(c) = cookie {
             r = r.header("cookie", c);
         }

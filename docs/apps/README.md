@@ -1120,8 +1120,9 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
     cookie only on a top-level navigation (`Sec-Fetch-Mode: navigate`, `Sec-Fetch-Dest:
     document`): any other page can put such a URL in an `<img>` and plant its owner's link in a
     reviewer's browser. Anything else is a 403 (`no-store`, `no-referrer`) that sets nothing and
-    leaves a ticket unused; a request with no Fetch Metadata (an old browser, plain HTTP off
-    localhost) goes on.
+    leaves a ticket unused. Browsers send Fetch Metadata over HTTPS, so there a request without it
+    is refused too; on plain HTTP (local development) one without any goes on. roll previews'
+    gate takes the same rule.
     A ticket is bound to no browser, as on roll previews' runtime (#1451): a member who reads their
     own ticket off the redirect can plant their identity in another browser within its minute (login
     CSRF).

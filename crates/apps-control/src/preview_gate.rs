@@ -468,7 +468,7 @@ async fn next_stop<'a>(apps: &Arc<Apps>, hosts: &PreviewHosts, round: &'a [(&'a 
 /// host renews nothing.
 pub(crate) async fn pass(apps: &Arc<Apps>, service: &str, env: &str, access: &crate::model::Access, uri: &Uri, headers: &HeaderMap) -> Response {
     // Its grant becomes a cookie: only on a navigation ([`crate::public::not_navigated`]).
-    if let Some(r) = crate::public::not_navigated(headers) {
+    if let Some(r) = crate::public::not_navigated(apps, headers) {
         return r;
     }
     let nowhere = || crate::public::page(StatusCode::UNAUTHORIZED, "This preview is private", "Open it from its link in roll (the change, the pull request or the dashboard).");

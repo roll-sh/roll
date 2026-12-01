@@ -1095,7 +1095,7 @@ async fn gate_access(apps: &Arc<Apps>, service: &str, env: &str, req: &mut Reque
             return None;
         }
         if let Some(t) = query_value(req, "roll_share")
-            && let Some(s) = match not_navigated(req.headers()) {
+            && let Some(s) = match not_navigated(apps, req.headers()) {
                 Some(r) => return Some(r),
                 None => shares.live(service, env, &t, true).await,
             }
@@ -1111,7 +1111,7 @@ async fn gate_access(apps: &Arc<Apps>, service: &str, env: &str, req: &mut Reque
         // A ticket from roll's dashboard (or a provider's sign-in), coming back: the session it
         // opens, on a navigation only (the ticket stays unused for it otherwise).
         if req.uri().path() == crate::visit::PATH {
-            if let Some(r) = not_navigated(req.headers()) {
+            if let Some(r) = not_navigated(apps, req.headers()) {
                 return Some(r);
             }
             let query = req.uri().query().unwrap_or("").to_string();
@@ -1175,7 +1175,7 @@ async fn gate_access(apps: &Arc<Apps>, service: &str, env: &str, req: &mut Reque
     };
     let name = host_only(apps, format!("roll_access_{env}"));
     if let Some(t) = query_value(req, "roll_access") {
-        if let Some(r) = not_navigated(req.headers()) {
+        if let Some(r) = not_navigated(apps, req.headers()) {
             return Some(r);
         }
         if !same(&token_hash(&t), &hash) {
@@ -1329,12 +1329,16 @@ fn query_value(req: &Request, param: &str) -> Option<String> {
 /// can put such a URL in an `<img>`, a `fetch` or a frame, and the cookie it planted would sign
 /// the browser's person in as the URL's owner (an attacker's own share link). Those get a 403
 /// that sets nothing (a ticket stays unused for the real navigation), that nothing keeps, and
-/// that tells nobody its URL. Each of the two a request carries must say so; a browser that
-/// sends neither (one from before Fetch Metadata, or any on plain HTTP off localhost) goes on:
-/// one that sends them sends them on every request, and a page can neither set nor take them off.
-pub(crate) fn not_navigated(headers: &axum::http::HeaderMap) -> Option<Response> {
-    let said = |name: &str| headers.get(name).map(|v| v.to_str().unwrap_or("").trim().to_ascii_lowercase());
-    if said("sec-fetch-mode").is_none_or(|m| m == "navigate") && said("sec-fetch-dest").is_none_or(|d| d == "document") {
+/// that tells nobody its URL. A browser sends Fetch Metadata over HTTPS (and to localhost), and
+/// a page can neither set nor take it off; on plain HTTP (local development) a request without
+/// any is taken as a navigation. The same rule as roll previews' gate (`Runtime::top_navigation`).
+pub(crate) fn not_navigated(apps: &Apps, headers: &axum::http::HeaderMap) -> Option<Response> {
+    let said = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(str::to_ascii_lowercase);
+    let navigation = match (said("sec-fetch-mode"), said("sec-fetch-dest")) {
+        (None, None) => apps.cfg.scheme != "https",
+        (mode, dest) => mode.as_deref() == Some("navigate") && dest.as_deref() == Some("document"),
+    };
+    if navigation {
         return None;
     }
     let mut r = (StatusCode::FORBIDDEN, [(header::CONTENT_TYPE, "text/plain; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], "roll lets a browser in from a link only when it opens the link as a page").into_response();
