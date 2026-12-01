@@ -1,0 +1,772 @@
+{
+  "description": "the jwt realm (roll: PUT _roll/security/realm; Elasticsearch: realm jwt1 in elasticsearch.yml with the same JWKS as a file, client_authentication shared_secret rsso-shared): _authenticate as a JWT user, role mappings by realm, groups and metadata, role templates, refusals (no or wrong shared secret, wrong aud, expired, unknown kid, alg none), rule validation",
+  "steps": [
+    {
+      "req": "PUT /_roll/security/realm/jwt1",
+      "skip": "roll's own realm API: Elasticsearch read this realm from elasticsearch.yml (pkc_jwkset_path: the same JWKS as a file)",
+      "body": {
+        "type": "jwt",
+        "order": 1,
+        "allowed_issuer": "https://idp.test",
+        "allowed_audiences": [
+          "es-test"
+        ],
+        "allowed_signature_algorithms": [
+          "RS256"
+        ],
+        "pkc_jwkset": "{\"keys\": [{\"kty\": \"RSA\", \"kid\": \"k1\", \"use\": \"sig\", \"alg\": \"RS256\", \"n\": \"whD2LU_KmxGefqfQ_dQo3p1ywJBBscplJ5TWOZHN3u_mkGaOZPEluuryn6Hts9chjWDQxWIbq2jcQRUqIe3b-uenN-tmnU1Yf5HwJEBya_LWburWGHb1iq0Izd1-1jsGGa8WwFgn9QGCCF08U2y0WBflgFzt7r7Q-7qgBdUWDyw_KCaI1N_OZ3ohUF8xB8hzOWj8Jm6jXPQCYQQ1zKWRnGDZgMSvYHRTAQonDtkeJlw5Ir7_QUQXPtkwzXkWxVtE0aPGmcaRTL4fumFVE2inmJ7x1bDE9bF8bDd0rfXmcyav71Mdo-IaN2TeE1u7u87MEaXmkVr2RzU_lGx8pFno2Q\", \"e\": \"AQAB\"}]}",
+        "claims.principal": "sub",
+        "claims.groups": "groups",
+        "client_authentication.type": "shared_secret",
+        "client_authentication.shared_secret": "rsso-shared"
+      },
+      "status": 400,
+      "response": {
+        "error": "no handler found for uri [/_roll/security/realm/jwt1] and method [PUT]"
+      }
+    },
+    {
+      "req": "PUT /_security/role/compat-xpack-jwt-reader",
+      "body": {
+        "indices": [
+          {
+            "names": [
+              "compat-xpack-jwt-*"
+            ],
+            "privileges": [
+              "read"
+            ]
+          }
+        ]
+      },
+      "status": 200,
+      "response": {
+        "role": {
+          "created": true
+        }
+      }
+    },
+    {
+      "req": "PUT /_security/role_mapping/compat-xpack-jwt-map",
+      "body": {
+        "roles": [
+          "compat-xpack-jwt-reader"
+        ],
+        "rules": {
+          "all": [
+            {
+              "field": {
+                "realm.name": "jwt1"
+              }
+            },
+            {
+              "field": {
+                "groups": "read*"
+              }
+            }
+          ]
+        },
+        "metadata": {
+          "team": "search"
+        },
+        "enabled": true
+      },
+      "status": 200,
+      "response": {
+        "role_mapping": {
+          "created": true
+        }
+      }
+    },
+    {
+      "req": "GET /_security/role_mapping/compat-xpack-jwt-map",
+      "status": 200,
+      "response": {
+        "compat-xpack-jwt-map": {
+          "enabled": true,
+          "roles": [
+            "compat-xpack-jwt-reader"
+          ],
+          "rules": {
+            "all": [
+              {
+                "field": {
+                  "realm.name": "jwt1"
+                }
+              },
+              {
+                "field": {
+                  "groups": "read*"
+                }
+              }
+            ]
+          },
+          "metadata": {
+            "team": "search"
+          }
+        }
+      }
+    },
+    {
+      "req": "PUT /compat-xpack-jwt-docs/_doc/1?refresh=true",
+      "body": {
+        "title": "hello"
+      },
+      "status": 201,
+      "response": {
+        "_index": "compat-xpack-jwt-docs",
+        "_id": "1",
+        "_version": 1,
+        "result": "created",
+        "forced_refresh": true,
+        "_shards": {
+          "total": 2,
+          "successful": 1,
+          "failed": 0
+        },
+        "_seq_no": 0,
+        "_primary_term": 1
+      }
+    },
+    {
+      "req": "GET /_security/_authenticate",
+      "headers": {
+        "Authorization": "Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImsxIn0.eyJpc3MiOiJodHRwczovL2lkcC50ZXN0IiwiYXVkIjoiZXMtdGVzdCIsInN1YiI6InN2Yy1yZWFkZXIiLCJncm91cHMiOlsicmVhZGVycyIsIm9wcyJdLCJuYW1lIjoiU2VydmljZSBSZWFkZXIiLCJlbWFpbCI6InJlYWRlckBpZHAudGVzdCIsImlhdCI6MTc2NDU0NzIwMCwiZXhwIjo0MTAyNDQ0ODAwfQ.nxLg152ITgfGVRYRE91k60voQxCw-A8pZH0LCuB33bEdYIPMpC9pScCfbTI83iwAXGEWdykTAiCcqlSuueepBicYAEMdKvVXz_N9ACwSRkJZ6fUwsnNifphf0tSJpGK3PLdnAhEJnolU9RCHBEHDlChXu0A7S0I5S4bagfeopz6pSTbWGFRiz2a_wXlcR0wOystmSqS-PNHRLnGRNPnbtnkPtFBZFYF2aGTFUfS4B4_wtAXuHxNj0GVxfC2el9r24ajpp0IbDmIcOmEMj10RDijxu2XmPzM5iYYXaxdKQxZFdt9rgRbt6iFd3CZwzq1dZrQodc_COcbQDL0MZ-L4pw",
+        "ES-Client-Authentication": "SharedSecret rsso-shared"
+      },
+      "unordered": true,
+      "status": 200,
+      "response": {
+        "username": "svc-reader",
+        "roles": [
+          "compat-xpack-jwt-reader"
+        ],
+        "full_name": null,
+        "email": null,
+        "metadata": {
+          "jwt_claim_name": "Service Reader",
+          "jwt_claim_aud": [
+            "es-test"
+          ],
+          "jwt_claim_email": "reader@idp.test",
+          "jwt_token_type": "id_token",
+          "jwt_claim_sub": "svc-reader",
+          "jwt_claim_groups": [
+            "readers",
+            "ops"
+          ],
+          "jwt_claim_iss": "https://idp.test"
+        },
+        "enabled": true,
+        "authentication_realm": {
+          "name": "jwt1",
+          "type": "jwt"
+        },
+        "lookup_realm": {
+          "name": "jwt1",
+          "type": "jwt"
+        },
+        "authentication_type": "realm"
+      }
+    },
+    {
+      "req": "GET /compat-xpack-jwt-docs/_count",
+      "headers": {
+        "Authorization": "Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImsxIn0.eyJpc3MiOiJodHRwczovL2lkcC50ZXN0IiwiYXVkIjoiZXMtdGVzdCIsInN1YiI6InN2Yy1yZWFkZXIiLCJncm91cHMiOlsicmVhZGVycyIsIm9wcyJdLCJuYW1lIjoiU2VydmljZSBSZWFkZXIiLCJlbWFpbCI6InJlYWRlckBpZHAudGVzdCIsImlhdCI6MTc2NDU0NzIwMCwiZXhwIjo0MTAyNDQ0ODAwfQ.nxLg152ITgfGVRYRE91k60voQxCw-A8pZH0LCuB33bEdYIPMpC9pScCfbTI83iwAXGEWdykTAiCcqlSuueepBicYAEMdKvVXz_N9ACwSRkJZ6fUwsnNifphf0tSJpGK3PLdnAhEJnolU9RCHBEHDlChXu0A7S0I5S4bagfeopz6pSTbWGFRiz2a_wXlcR0wOystmSqS-PNHRLnGRNPnbtnkPtFBZFYF2aGTFUfS4B4_wtAXuHxNj0GVxfC2el9r24ajpp0IbDmIcOmEMj10RDijxu2XmPzM5iYYXaxdKQxZFdt9rgRbt6iFd3CZwzq1dZrQodc_COcbQDL0MZ-L4pw",
+        "ES-Client-Authentication": "SharedSecret rsso-shared"
+      },
+      "mask": [
+        "_shards"
+      ],
+      "status": 200,
+      "response": {
+        "count": 1,
+        "_shards": {
+          "total": 1,
+          "successful": 1,
+          "skipped": 0,
+          "failed": 0
+        }
+      }
+    },
+    {
+      "req": "PUT /compat-xpack-jwt-docs/_doc/2",
+      "headers": {
+        "Authorization": "Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImsxIn0.eyJpc3MiOiJodHRwczovL2lkcC50ZXN0IiwiYXVkIjoiZXMtdGVzdCIsInN1YiI6InN2Yy1yZWFkZXIiLCJncm91cHMiOlsicmVhZGVycyIsIm9wcyJdLCJuYW1lIjoiU2VydmljZSBSZWFkZXIiLCJlbWFpbCI6InJlYWRlckBpZHAudGVzdCIsImlhdCI6MTc2NDU0NzIwMCwiZXhwIjo0MTAyNDQ0ODAwfQ.nxLg152ITgfGVRYRE91k60voQxCw-A8pZH0LCuB33bEdYIPMpC9pScCfbTI83iwAXGEWdykTAiCcqlSuueepBicYAEMdKvVXz_N9ACwSRkJZ6fUwsnNifphf0tSJpGK3PLdnAhEJnolU9RCHBEHDlChXu0A7S0I5S4bagfeopz6pSTbWGFRiz2a_wXlcR0wOystmSqS-PNHRLnGRNPnbtnkPtFBZFYF2aGTFUfS4B4_wtAXuHxNj0GVxfC2el9r24ajpp0IbDmIcOmEMj10RDijxu2XmPzM5iYYXaxdKQxZFdt9rgRbt6iFd3CZwzq1dZrQodc_COcbQDL0MZ-L4pw",
+        "ES-Client-Authentication": "SharedSecret rsso-shared"
+      },
+      "body": {
+        "title": "nope"
+      },
+      "status": 403,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "security_exception",
+              "reason": "action [indices:data/write/index] is unauthorized for user [svc-reader] with effective roles [compat-xpack-jwt-reader] on indices [compat-xpack-jwt-docs], this action is granted by the index privileges [create_doc,create,index,write,all]"
+            }
+          ],
+          "type": "security_exception",
+          "reason": "action [indices:data/write/index] is unauthorized for user [svc-reader] with effective roles [compat-xpack-jwt-reader] on indices [compat-xpack-jwt-docs], this action is granted by the index privileges [create_doc,create,index,write,all]"
+        },
+        "status": 403
+      }
+    },
+    {
+      "req": "GET /_security/_authenticate",
+      "headers": {
+        "Authorization": "Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImsxIn0.eyJpc3MiOiJodHRwczovL2lkcC50ZXN0IiwiYXVkIjoiZXMtdGVzdCIsInN1YiI6InN2Yy1yZWFkZXIiLCJncm91cHMiOlsicmVhZGVycyIsIm9wcyJdLCJuYW1lIjoiU2VydmljZSBSZWFkZXIiLCJlbWFpbCI6InJlYWRlckBpZHAudGVzdCIsImlhdCI6MTc2NDU0NzIwMCwiZXhwIjo0MTAyNDQ0ODAwfQ.nxLg152ITgfGVRYRE91k60voQxCw-A8pZH0LCuB33bEdYIPMpC9pScCfbTI83iwAXGEWdykTAiCcqlSuueepBicYAEMdKvVXz_N9ACwSRkJZ6fUwsnNifphf0tSJpGK3PLdnAhEJnolU9RCHBEHDlChXu0A7S0I5S4bagfeopz6pSTbWGFRiz2a_wXlcR0wOystmSqS-PNHRLnGRNPnbtnkPtFBZFYF2aGTFUfS4B4_wtAXuHxNj0GVxfC2el9r24ajpp0IbDmIcOmEMj10RDijxu2XmPzM5iYYXaxdKQxZFdt9rgRbt6iFd3CZwzq1dZrQodc_COcbQDL0MZ-L4pw"
+      },
+      "mask": [
+        "header"
+      ],
+      "status": 401,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "security_exception",
+              "reason": "unable to authenticate user ['aud:es-test' 'email:reader@idp.test' 'groups:readers,ops' 'iss:https://idp.test' 'name:Service Reader' 'sub:svc-reader'] for REST request [/_security/_authenticate]",
+              "additional_unsuccessful_credentials": "oauth2 token: invalid token",
+              "header": {
+                "WWW-Authenticate": [
+                  "Basic realm=\"security\", charset=\"UTF-8\"",
+                  "ApiKey"
+                ]
+              }
+            }
+          ],
+          "type": "security_exception",
+          "reason": "unable to authenticate user ['aud:es-test' 'email:reader@idp.test' 'groups:readers,ops' 'iss:https://idp.test' 'name:Service Reader' 'sub:svc-reader'] for REST request [/_security/_authenticate]",
+          "additional_unsuccessful_credentials": "oauth2 token: invalid token",
+          "header": {
+            "WWW-Authenticate": [
+              "Basic realm=\"security\", charset=\"UTF-8\"",
+              "ApiKey"
+            ]
+          }
+        },
+        "status": 401
+      }
+    },
+    {
+      "req": "GET /_security/_authenticate",
+      "headers": {
+        "Authorization": "Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImsxIn0.eyJpc3MiOiJodHRwczovL2lkcC50ZXN0IiwiYXVkIjoiZXMtdGVzdCIsInN1YiI6InN2Yy1yZWFkZXIiLCJncm91cHMiOlsicmVhZGVycyIsIm9wcyJdLCJuYW1lIjoiU2VydmljZSBSZWFkZXIiLCJlbWFpbCI6InJlYWRlckBpZHAudGVzdCIsImlhdCI6MTc2NDU0NzIwMCwiZXhwIjo0MTAyNDQ0ODAwfQ.nxLg152ITgfGVRYRE91k60voQxCw-A8pZH0LCuB33bEdYIPMpC9pScCfbTI83iwAXGEWdykTAiCcqlSuueepBicYAEMdKvVXz_N9ACwSRkJZ6fUwsnNifphf0tSJpGK3PLdnAhEJnolU9RCHBEHDlChXu0A7S0I5S4bagfeopz6pSTbWGFRiz2a_wXlcR0wOystmSqS-PNHRLnGRNPnbtnkPtFBZFYF2aGTFUfS4B4_wtAXuHxNj0GVxfC2el9r24ajpp0IbDmIcOmEMj10RDijxu2XmPzM5iYYXaxdKQxZFdt9rgRbt6iFd3CZwzq1dZrQodc_COcbQDL0MZ-L4pw",
+        "ES-Client-Authentication": "SharedSecret wrong"
+      },
+      "mask": [
+        "header"
+      ],
+      "status": 401,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "security_exception",
+              "reason": "unable to authenticate user ['aud:es-test' 'email:reader@idp.test' 'groups:readers,ops' 'iss:https://idp.test' 'name:Service Reader' 'sub:svc-reader'] for REST request [/_security/_authenticate]",
+              "additional_unsuccessful_credentials": "oauth2 token: invalid token",
+              "header": {
+                "WWW-Authenticate": [
+                  "Basic realm=\"security\", charset=\"UTF-8\"",
+                  "ApiKey"
+                ]
+              }
+            }
+          ],
+          "type": "security_exception",
+          "reason": "unable to authenticate user ['aud:es-test' 'email:reader@idp.test' 'groups:readers,ops' 'iss:https://idp.test' 'name:Service Reader' 'sub:svc-reader'] for REST request [/_security/_authenticate]",
+          "additional_unsuccessful_credentials": "oauth2 token: invalid token",
+          "header": {
+            "WWW-Authenticate": [
+              "Basic realm=\"security\", charset=\"UTF-8\"",
+              "ApiKey"
+            ]
+          }
+        },
+        "status": 401
+      }
+    },
+    {
+      "req": "GET /_security/_authenticate",
+      "headers": {
+        "Authorization": "Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImsxIn0.eyJpc3MiOiJodHRwczovL2lkcC50ZXN0IiwiYXVkIjoib3RoZXIiLCJzdWIiOiJzdmMtcmVhZGVyIiwiZ3JvdXBzIjpbInJlYWRlcnMiXSwiaWF0IjoxNzY0NTQ3MjAwLCJleHAiOjQxMDI0NDQ4MDB9.ex1pG-vxDaTRjBaPcINP0ZJAX-v07X-q7XIe3Vu8L45I8o0Y_diQzquJHKFzZIWB6chKfogoCEb9veCborbwCDH1fPwDNCAorrLglkj-Mer8HnmZ_RGF2tWbrbZo6MajkzND0kMVT0mPhEEkjMbkzVOYOFEy-S1T6I5EYTYW5e7OAe26TRvgV0mAmGJ1Dbw__BFFgZH1-wj1y0Ws4WXiLRAeT0eH9V7UwF_JNL_3vn-hVMbD0VlWllWawXWbwvzKqisrIBp285Yop6iWZKi81PMJgEI1qgq6PuwsJr1hCsSUsO05pmAqScKzEw2LsLcN7NMnOtHGsEqvrnaOkKp1FA",
+        "ES-Client-Authentication": "SharedSecret rsso-shared"
+      },
+      "mask": [
+        "header"
+      ],
+      "status": 401,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "security_exception",
+              "reason": "unable to authenticate user ['aud:other' 'groups:readers' 'iss:https://idp.test' 'sub:svc-reader'] for REST request [/_security/_authenticate]",
+              "additional_unsuccessful_credentials": "oauth2 token: invalid token",
+              "header": {
+                "WWW-Authenticate": [
+                  "Basic realm=\"security\", charset=\"UTF-8\"",
+                  "ApiKey"
+                ]
+              }
+            }
+          ],
+          "type": "security_exception",
+          "reason": "unable to authenticate user ['aud:other' 'groups:readers' 'iss:https://idp.test' 'sub:svc-reader'] for REST request [/_security/_authenticate]",
+          "additional_unsuccessful_credentials": "oauth2 token: invalid token",
+          "header": {
+            "WWW-Authenticate": [
+              "Basic realm=\"security\", charset=\"UTF-8\"",
+              "ApiKey"
+            ]
+          }
+        },
+        "status": 401
+      }
+    },
+    {
+      "req": "GET /_security/_authenticate",
+      "headers": {
+        "Authorization": "Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImsxIn0.eyJpc3MiOiJodHRwczovL2lkcC50ZXN0IiwiYXVkIjoiZXMtdGVzdCIsInN1YiI6InN2Yy1yZWFkZXIiLCJncm91cHMiOlsicmVhZGVycyJdLCJpYXQiOjE3MDAwMDAwMDAsImV4cCI6MTcwMDAwMzYwMH0.dQfOov58VhNx080xbbHsTnyY8p5qV620x5hj3sfGuTQqnfIxS_knKS7KZ_cssQoFs9gYyY4H_6c5oPDIKPHJi4bB7K8KtzfUAuNeoAbjinakI4IdHhdu0Z6zVeHwHblVqqG2jn52KDOGIv9TL47JtWgaXvHhN7vhE7p5uY9PudPhQKYYkrieIGOetF6kY7LthCxE088LBgy000sClp47cSrOzr-xbhF8xHn1L9Qtan8nHnZRXfk0CoVoyPhwnP9V5r0EvHv23tSctFqD71WlPYBlXIKbwJv_8_bFbf-WzWiyCnjBZvQ8yroO87WeVzqw7zg34RTwbCjnoI-H7lBZZg",
+        "ES-Client-Authentication": "SharedSecret rsso-shared"
+      },
+      "mask": [
+        "header"
+      ],
+      "status": 401,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "security_exception",
+              "reason": "unable to authenticate user ['aud:es-test' 'groups:readers' 'iss:https://idp.test' 'sub:svc-reader'] for REST request [/_security/_authenticate]",
+              "additional_unsuccessful_credentials": "oauth2 token: invalid token",
+              "header": {
+                "WWW-Authenticate": [
+                  "Basic realm=\"security\", charset=\"UTF-8\"",
+                  "ApiKey"
+                ]
+              }
+            }
+          ],
+          "type": "security_exception",
+          "reason": "unable to authenticate user ['aud:es-test' 'groups:readers' 'iss:https://idp.test' 'sub:svc-reader'] for REST request [/_security/_authenticate]",
+          "additional_unsuccessful_credentials": "oauth2 token: invalid token",
+          "header": {
+            "WWW-Authenticate": [
+              "Basic realm=\"security\", charset=\"UTF-8\"",
+              "ApiKey"
+            ]
+          }
+        },
+        "status": 401
+      }
+    },
+    {
+      "req": "GET /_security/_authenticate",
+      "headers": {
+        "Authorization": "Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImsyIn0.eyJpc3MiOiJodHRwczovL2lkcC50ZXN0IiwiYXVkIjoiZXMtdGVzdCIsInN1YiI6InN2Yy1yZWFkZXIiLCJncm91cHMiOlsicmVhZGVycyJdLCJpYXQiOjE3NjQ1NDcyMDAsImV4cCI6NDEwMjQ0NDgwMH0.zkevS3qW-5IOBLaeOGgSvLeyz3q7i5rs60HL00ku5rZtEgCgXZk8v1hHqnBHEGZxk4Cfi_TWurog_nrOvF0SjqKAx2w5ajXZ1TGOQcT3uK53R_Xs6lB5lYX8FlITqVPTHne71tG_jqqHAxhpIdx_osLgi8tcTUWSjkqA5ncHQ3l2kpdJuPzfwyAXbN01js5B5GlWPCsTNAj-MXJSKc3ZegA9N5Hpehz4w9qiNchTDHt0ULdtRx7tw_N5iZ9mK2WTNkxCdke8Fm2Hfyrwj6tfNxZRc_gF_jx8mXZVxXSecLLEhE_BdIahzWNZ52yyRatyTrw9QcDa7vHwI63vl6GDGg",
+        "ES-Client-Authentication": "SharedSecret rsso-shared"
+      },
+      "mask": [
+        "header"
+      ],
+      "status": 401,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "security_exception",
+              "reason": "unable to authenticate user ['aud:es-test' 'groups:readers' 'iss:https://idp.test' 'sub:svc-reader'] for REST request [/_security/_authenticate]",
+              "additional_unsuccessful_credentials": "oauth2 token: invalid token",
+              "header": {
+                "WWW-Authenticate": [
+                  "Basic realm=\"security\", charset=\"UTF-8\"",
+                  "ApiKey"
+                ]
+              }
+            }
+          ],
+          "type": "security_exception",
+          "reason": "unable to authenticate user ['aud:es-test' 'groups:readers' 'iss:https://idp.test' 'sub:svc-reader'] for REST request [/_security/_authenticate]",
+          "additional_unsuccessful_credentials": "oauth2 token: invalid token",
+          "header": {
+            "WWW-Authenticate": [
+              "Basic realm=\"security\", charset=\"UTF-8\"",
+              "ApiKey"
+            ]
+          }
+        },
+        "status": 401
+      }
+    },
+    {
+      "req": "GET /_security/_authenticate",
+      "headers": {
+        "Authorization": "Bearer eyJhbGciOiJub25lIiwidHlwIjoiSldUIiwia2lkIjoiazEifQ.eyJpc3MiOiJodHRwczovL2lkcC50ZXN0IiwiYXVkIjoiZXMtdGVzdCIsInN1YiI6InN2Yy1yZWFkZXIiLCJncm91cHMiOlsicmVhZGVycyJdLCJpYXQiOjE3NjQ1NDcyMDAsImV4cCI6NDEwMjQ0NDgwMH0.",
+        "ES-Client-Authentication": "SharedSecret rsso-shared"
+      },
+      "mask": [
+        "header"
+      ],
+      "status": 401,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "security_exception",
+              "reason": "unable to authenticate with provided credentials and anonymous access is not allowed for this request",
+              "additional_unsuccessful_credentials": "oauth2 token: invalid token",
+              "header": {
+                "WWW-Authenticate": [
+                  "Basic realm=\"security\", charset=\"UTF-8\"",
+                  "ApiKey"
+                ]
+              }
+            }
+          ],
+          "type": "security_exception",
+          "reason": "unable to authenticate with provided credentials and anonymous access is not allowed for this request",
+          "additional_unsuccessful_credentials": "oauth2 token: invalid token",
+          "header": {
+            "WWW-Authenticate": [
+              "Basic realm=\"security\", charset=\"UTF-8\"",
+              "ApiKey"
+            ]
+          }
+        },
+        "status": 401
+      }
+    },
+    {
+      "req": "PUT /_security/role_mapping/compat-xpack-jwt-map",
+      "body": {
+        "roles": [
+          "compat-xpack-jwt-reader"
+        ],
+        "rules": {
+          "all": [
+            {
+              "field": {
+                "realm.name": "jwt1"
+              }
+            },
+            {
+              "field": {
+                "groups": "writers"
+              }
+            }
+          ]
+        },
+        "enabled": true
+      },
+      "status": 200,
+      "response": {
+        "role_mapping": {
+          "created": false
+        }
+      }
+    },
+    {
+      "req": "GET /compat-xpack-jwt-docs/_count",
+      "headers": {
+        "Authorization": "Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImsxIn0.eyJpc3MiOiJodHRwczovL2lkcC50ZXN0IiwiYXVkIjoiZXMtdGVzdCIsInN1YiI6InN2Yy1yZWFkZXIiLCJncm91cHMiOlsicmVhZGVycyIsIm9wcyJdLCJuYW1lIjoiU2VydmljZSBSZWFkZXIiLCJlbWFpbCI6InJlYWRlckBpZHAudGVzdCIsImlhdCI6MTc2NDU0NzIwMCwiZXhwIjo0MTAyNDQ0ODAwfQ.nxLg152ITgfGVRYRE91k60voQxCw-A8pZH0LCuB33bEdYIPMpC9pScCfbTI83iwAXGEWdykTAiCcqlSuueepBicYAEMdKvVXz_N9ACwSRkJZ6fUwsnNifphf0tSJpGK3PLdnAhEJnolU9RCHBEHDlChXu0A7S0I5S4bagfeopz6pSTbWGFRiz2a_wXlcR0wOystmSqS-PNHRLnGRNPnbtnkPtFBZFYF2aGTFUfS4B4_wtAXuHxNj0GVxfC2el9r24ajpp0IbDmIcOmEMj10RDijxu2XmPzM5iYYXaxdKQxZFdt9rgRbt6iFd3CZwzq1dZrQodc_COcbQDL0MZ-L4pw",
+        "ES-Client-Authentication": "SharedSecret rsso-shared"
+      },
+      "status": 403,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "security_exception",
+              "reason": "action [indices:data/read/search] is unauthorized for user [svc-reader] with effective roles [] on indices [compat-xpack-jwt-docs], this action is granted by the index privileges [read,all]"
+            }
+          ],
+          "type": "security_exception",
+          "reason": "action [indices:data/read/search] is unauthorized for user [svc-reader] with effective roles [] on indices [compat-xpack-jwt-docs], this action is granted by the index privileges [read,all]"
+        },
+        "status": 403
+      }
+    },
+    {
+      "req": "PUT /_security/role_mapping/compat-xpack-jwt-off",
+      "body": {
+        "enabled": false,
+        "roles": [
+          "superuser"
+        ],
+        "rules": {
+          "field": {
+            "username": "*"
+          }
+        }
+      },
+      "status": 200,
+      "response": {
+        "role_mapping": {
+          "created": true
+        }
+      }
+    },
+    {
+      "req": "GET /_security/_authenticate",
+      "headers": {
+        "Authorization": "Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImsxIn0.eyJpc3MiOiJodHRwczovL2lkcC50ZXN0IiwiYXVkIjoiZXMtdGVzdCIsInN1YiI6InN2Yy1yZWFkZXIiLCJncm91cHMiOlsicmVhZGVycyIsIm9wcyJdLCJuYW1lIjoiU2VydmljZSBSZWFkZXIiLCJlbWFpbCI6InJlYWRlckBpZHAudGVzdCIsImlhdCI6MTc2NDU0NzIwMCwiZXhwIjo0MTAyNDQ0ODAwfQ.nxLg152ITgfGVRYRE91k60voQxCw-A8pZH0LCuB33bEdYIPMpC9pScCfbTI83iwAXGEWdykTAiCcqlSuueepBicYAEMdKvVXz_N9ACwSRkJZ6fUwsnNifphf0tSJpGK3PLdnAhEJnolU9RCHBEHDlChXu0A7S0I5S4bagfeopz6pSTbWGFRiz2a_wXlcR0wOystmSqS-PNHRLnGRNPnbtnkPtFBZFYF2aGTFUfS4B4_wtAXuHxNj0GVxfC2el9r24ajpp0IbDmIcOmEMj10RDijxu2XmPzM5iYYXaxdKQxZFdt9rgRbt6iFd3CZwzq1dZrQodc_COcbQDL0MZ-L4pw",
+        "ES-Client-Authentication": "SharedSecret rsso-shared"
+      },
+      "unordered": true,
+      "status": 200,
+      "response": {
+        "username": "svc-reader",
+        "roles": [],
+        "full_name": null,
+        "email": null,
+        "metadata": {
+          "jwt_claim_name": "Service Reader",
+          "jwt_claim_aud": [
+            "es-test"
+          ],
+          "jwt_claim_email": "reader@idp.test",
+          "jwt_token_type": "id_token",
+          "jwt_claim_sub": "svc-reader",
+          "jwt_claim_groups": [
+            "readers",
+            "ops"
+          ],
+          "jwt_claim_iss": "https://idp.test"
+        },
+        "enabled": true,
+        "authentication_realm": {
+          "name": "jwt1",
+          "type": "jwt"
+        },
+        "lookup_realm": {
+          "name": "jwt1",
+          "type": "jwt"
+        },
+        "authentication_type": "realm"
+      }
+    },
+    {
+      "req": "PUT /_security/role_mapping/compat-xpack-jwt-map",
+      "body": {
+        "role_templates": [
+          {
+            "template": {
+              "source": "compat-xpack-jwt-{{#tojson}}groups{{/tojson}}"
+            },
+            "format": "json"
+          },
+          {
+            "template": {
+              "source": "{\"source\":\"compat-xpack-jwt-user-{{username}}\"}"
+            }
+          }
+        ],
+        "rules": {
+          "any": [
+            {
+              "field": {
+                "username": "/svc-.*/"
+              }
+            },
+            {
+              "except": {
+                "field": {
+                  "realm.name": "jwt1"
+                }
+              }
+            }
+          ]
+        },
+        "enabled": true
+      },
+      "status": 400,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "parsing_exception",
+              "reason": "[1:238] [role-mapping] failed to parse field [rules]",
+              "line": 1,
+              "col": 238
+            }
+          ],
+          "type": "parsing_exception",
+          "reason": "[1:238] [role-mapping] failed to parse field [rules]",
+          "line": 1,
+          "col": 238,
+          "caused_by": {
+            "type": "x_content_parse_exception",
+            "reason": "[1:238] [role-mapping] failed to parse field [rules]",
+            "caused_by": {
+              "type": "parse_exception",
+              "reason": "failed to parse rules expression. field [except] is not allowed within [any]"
+            }
+          }
+        },
+        "status": 400
+      }
+    },
+    {
+      "req": "PUT /_security/role_mapping/compat-xpack-jwt-map",
+      "body": {
+        "enabled": true,
+        "role_templates": [
+          {
+            "template": {
+              "source": "{{#toJson}}groups{{/toJson}}"
+            },
+            "format": "json"
+          },
+          {
+            "template": {
+              "source": "compat-xpack-jwt-user-{{username}}"
+            }
+          }
+        ],
+        "rules": {
+          "all": [
+            {
+              "field": {
+                "username": "/svc-.*/"
+              }
+            },
+            {
+              "except": {
+                "field": {
+                  "groups": "banned"
+                }
+              }
+            },
+            {
+              "field": {
+                "metadata.jwt_claim_iss": "https://idp.test"
+              }
+            }
+          ]
+        }
+      },
+      "status": 200,
+      "response": {
+        "role_mapping": {
+          "created": false
+        }
+      }
+    },
+    {
+      "req": "GET /_security/role_mapping/compat-xpack-jwt-map",
+      "status": 200,
+      "response": {
+        "compat-xpack-jwt-map": {
+          "enabled": true,
+          "role_templates": [
+            {
+              "template": "{\"source\":\"{{#toJson}}groups{{/toJson}}\"}",
+              "format": "json"
+            },
+            {
+              "template": "{\"source\":\"compat-xpack-jwt-user-{{username}}\"}",
+              "format": "string"
+            }
+          ],
+          "rules": {
+            "all": [
+              {
+                "field": {
+                  "username": "/svc-.*/"
+                }
+              },
+              {
+                "except": {
+                  "field": {
+                    "groups": "banned"
+                  }
+                }
+              },
+              {
+                "field": {
+                  "metadata.jwt_claim_iss": "https://idp.test"
+                }
+              }
+            ]
+          },
+          "metadata": {}
+        }
+      }
+    },
+    {
+      "req": "GET /_security/_authenticate",
+      "headers": {
+        "Authorization": "Bearer eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6ImsxIn0.eyJpc3MiOiJodHRwczovL2lkcC50ZXN0IiwiYXVkIjoiZXMtdGVzdCIsInN1YiI6InN2Yy1yZWFkZXIiLCJncm91cHMiOlsicmVhZGVycyIsIm9wcyJdLCJuYW1lIjoiU2VydmljZSBSZWFkZXIiLCJlbWFpbCI6InJlYWRlckBpZHAudGVzdCIsImlhdCI6MTc2NDU0NzIwMCwiZXhwIjo0MTAyNDQ0ODAwfQ.nxLg152ITgfGVRYRE91k60voQxCw-A8pZH0LCuB33bEdYIPMpC9pScCfbTI83iwAXGEWdykTAiCcqlSuueepBicYAEMdKvVXz_N9ACwSRkJZ6fUwsnNifphf0tSJpGK3PLdnAhEJnolU9RCHBEHDlChXu0A7S0I5S4bagfeopz6pSTbWGFRiz2a_wXlcR0wOystmSqS-PNHRLnGRNPnbtnkPtFBZFYF2aGTFUfS4B4_wtAXuHxNj0GVxfC2el9r24ajpp0IbDmIcOmEMj10RDijxu2XmPzM5iYYXaxdKQxZFdt9rgRbt6iFd3CZwzq1dZrQodc_COcbQDL0MZ-L4pw",
+        "ES-Client-Authentication": "SharedSecret rsso-shared"
+      },
+      "unordered": true,
+      "status": 200,
+      "response": {
+        "username": "svc-reader",
+        "roles": [
+          "compat-xpack-jwt-user-svc-reader",
+          "ops",
+          "readers"
+        ],
+        "full_name": null,
+        "email": null,
+        "metadata": {
+          "jwt_claim_name": "Service Reader",
+          "jwt_claim_aud": [
+            "es-test"
+          ],
+          "jwt_claim_email": "reader@idp.test",
+          "jwt_token_type": "id_token",
+          "jwt_claim_sub": "svc-reader",
+          "jwt_claim_groups": [
+            "readers",
+            "ops"
+          ],
+          "jwt_claim_iss": "https://idp.test"
+        },
+        "enabled": true,
+        "authentication_realm": {
+          "name": "jwt1",
+          "type": "jwt"
+        },
+        "lookup_realm": {
+          "name": "jwt1",
+          "type": "jwt"
+        },
+        "authentication_type": "realm"
+      }
+    },
+    {
+      "req": "DELETE /_security/role_mapping/compat-xpack-jwt-off",
+      "status": 200,
+      "response": {
+        "found": true
+      }
+    },
+    {
+      "req": "DELETE /_security/role_mapping/compat-xpack-jwt-map",
+      "status": 200,
+      "response": {
+        "found": true
+      }
+    },
+    {
+      "req": "DELETE /_security/role/compat-xpack-jwt-reader",
+      "status": 200,
+      "response": {
+        "found": true
+      }
+    },
+    {
+      "req": "DELETE /compat-xpack-jwt-docs",
+      "status": 200,
+      "response": {
+        "acknowledged": true
+      }
+    }
+  ]
+}

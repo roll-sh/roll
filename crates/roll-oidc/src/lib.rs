@@ -114,7 +114,7 @@ pub fn open_to_others(issuer: &str, subject: &str) -> Option<&'static str> {
 
 /// The longest token taken.
 pub const MAX_JWT_BYTES: usize = 16 * 1024;
-const MAX_JWKS_BYTES: usize = 256 * 1024;
+pub const MAX_JWKS_BYTES: usize = 256 * 1024;
 /// The largest pinned JWKS (stored with the identity).
 pub const MAX_PINNED_BYTES: usize = 64 * 1024;
 const MAX_DISCOVERY_BYTES: usize = 64 * 1024;
@@ -126,35 +126,113 @@ const LEEWAY_S: i64 = 60;
 const LIFETIME_MAX_S: i64 = 86_400;
 const MAX_CACHED: usize = 1000;
 
-/// A public key from a JWKS.
+/// A public key from a JWKS, with the one algorithm its `alg` names, if it names one.
 #[derive(Clone, Debug)]
 enum Key {
-    Rsa { kid: Option<String>, n: Vec<u8>, e: Vec<u8> },
-    /// An uncompressed SEC1 point.
-    P256 { kid: Option<String>, point: Vec<u8> },
+    Rsa { kid: Option<String>, alg: Option<Alg>, n: Vec<u8>, e: Vec<u8> },
+    /// An uncompressed SEC1 point on P-256 (`p384`: false) or P-384.
+    Ec { kid: Option<String>, alg: Option<Alg>, p384: bool, point: Vec<u8> },
 }
 
 impl Key {
     fn kid(&self) -> Option<&str> {
         match self {
-            Key::Rsa { kid, .. } | Key::P256 { kid, .. } => kid.as_deref(),
+            Key::Rsa { kid, .. } | Key::Ec { kid, .. } => kid.as_deref(),
+        }
+    }
+
+    /// Whether the key may sign with `alg`: its type fits, and its own `alg`, if any, is it.
+    fn fits(&self, alg: Alg) -> bool {
+        match self {
+            Key::Rsa { alg: own, .. } => alg.is_rsa() && own.is_none_or(|a| a == alg),
+            Key::Ec { alg: own, p384, .. } => alg == if *p384 { Alg::Es384 } else { Alg::Es256 } && own.is_none_or(|a| a == alg),
         }
     }
 
     fn verify(&self, alg: Alg, msg: &[u8], sig: &[u8]) -> bool {
         use ring::signature;
-        match (self, alg) {
-            (Key::Rsa { n, e, .. }, Alg::Rs256) => signature::RsaPublicKeyComponents { n: n.as_slice(), e: e.as_slice() }.verify(&signature::RSA_PKCS1_2048_8192_SHA256, msg, sig).is_ok(),
-            (Key::P256 { point, .. }, Alg::Es256) => signature::UnparsedPublicKey::new(&signature::ECDSA_P256_SHA256_FIXED, point).verify(msg, sig).is_ok(),
-            _ => false,
+        if !self.fits(alg) {
+            return false;
+        }
+        match self {
+            Key::Rsa { n, e, .. } => {
+                let params: &signature::RsaParameters = match alg {
+                    Alg::Rs256 => &signature::RSA_PKCS1_2048_8192_SHA256,
+                    Alg::Rs384 => &signature::RSA_PKCS1_2048_8192_SHA384,
+                    Alg::Rs512 => &signature::RSA_PKCS1_2048_8192_SHA512,
+                    Alg::Ps256 => &signature::RSA_PSS_2048_8192_SHA256,
+                    Alg::Ps384 => &signature::RSA_PSS_2048_8192_SHA384,
+                    Alg::Ps512 => &signature::RSA_PSS_2048_8192_SHA512,
+                    _ => return false,
+                };
+                signature::RsaPublicKeyComponents { n: n.as_slice(), e: e.as_slice() }.verify(params, msg, sig).is_ok()
+            }
+            Key::Ec { point, p384, .. } => {
+                let params = if *p384 { &signature::ECDSA_P384_SHA384_FIXED } else { &signature::ECDSA_P256_SHA256_FIXED };
+                signature::UnparsedPublicKey::new(params, point).verify(msg, sig).is_ok()
+            }
         }
     }
 }
 
+/// A JWS signature algorithm roll verifies. Never `none`; the HMAC ones only with a shared key a
+/// caller holds ([`Keyring::Hmac`]), never with a public key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Alg {
+pub enum Alg {
     Rs256,
+    Rs384,
+    Rs512,
+    Ps256,
+    Ps384,
+    Ps512,
     Es256,
+    Es384,
+    Hs256,
+    Hs384,
+    Hs512,
+}
+
+impl Alg {
+    pub const ALL: [Alg; 11] = [Alg::Rs256, Alg::Rs384, Alg::Rs512, Alg::Ps256, Alg::Ps384, Alg::Ps512, Alg::Es256, Alg::Es384, Alg::Hs256, Alg::Hs384, Alg::Hs512];
+
+    /// The algorithm a JWS header's `alg` names (exactly, as RFC 7518 spells it).
+    pub fn parse(name: &str) -> Option<Alg> {
+        Alg::ALL.into_iter().find(|a| a.name() == name)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Alg::Rs256 => "RS256",
+            Alg::Rs384 => "RS384",
+            Alg::Rs512 => "RS512",
+            Alg::Ps256 => "PS256",
+            Alg::Ps384 => "PS384",
+            Alg::Ps512 => "PS512",
+            Alg::Es256 => "ES256",
+            Alg::Es384 => "ES384",
+            Alg::Hs256 => "HS256",
+            Alg::Hs384 => "HS384",
+            Alg::Hs512 => "HS512",
+        }
+    }
+
+    fn is_rsa(self) -> bool {
+        matches!(self, Alg::Rs256 | Alg::Rs384 | Alg::Rs512 | Alg::Ps256 | Alg::Ps384 | Alg::Ps512)
+    }
+
+    /// An HMAC algorithm: verified with a shared secret, never a public key.
+    pub fn is_hmac(self) -> bool {
+        matches!(self, Alg::Hs256 | Alg::Hs384 | Alg::Hs512)
+    }
+
+    /// The fewest bytes an HMAC key of this algorithm has (its hash's size, RFC 7518 3.2).
+    pub fn min_hmac_key(self) -> usize {
+        match self {
+            Alg::Hs384 => 48,
+            Alg::Hs512 => 64,
+            _ => 32,
+        }
+    }
 }
 
 fn b64(s: &str) -> Option<Vec<u8>> {
@@ -173,25 +251,167 @@ fn parse_jwks(doc: &[u8]) -> std::result::Result<Vec<Key>, String> {
             continue;
         }
         let kid = s("kid").map(str::to_string);
-        match (s("kty"), s("alg")) {
-            (Some("RSA"), None | Some("RS256")) => {
+        // A key naming an algorithm roll doesn't verify is skipped, never used for another one.
+        let alg = match s("alg") {
+            None => None,
+            Some(a) => match Alg::parse(a).filter(|a| !a.is_hmac()) {
+                Some(a) => Some(a),
+                None => continue,
+            },
+        };
+        match s("kty") {
+            Some("RSA") if alg.is_none_or(Alg::is_rsa) => {
                 let (Some(n), Some(e)) = (s("n").and_then(b64), s("e").and_then(b64)) else { continue };
-                out.push(Key::Rsa { kid, n, e });
+                out.push(Key::Rsa { kid, alg, n, e });
             }
-            (Some("EC"), None | Some("ES256")) if s("crv") == Some("P-256") => {
+            Some("EC") => {
+                let (p384, size) = match s("crv") {
+                    Some("P-256") => (false, 32),
+                    Some("P-384") => (true, 48),
+                    _ => continue,
+                };
                 let (Some(x), Some(y)) = (s("x").and_then(b64), s("y").and_then(b64)) else { continue };
-                if x.len() != 32 || y.len() != 32 {
+                if x.len() != size || y.len() != size || alg.is_some_and(|a| a != if p384 { Alg::Es384 } else { Alg::Es256 }) {
                     continue;
                 }
                 let mut point = vec![4u8];
                 point.extend_from_slice(&x);
                 point.extend_from_slice(&y);
-                out.push(Key::P256 { kid, point });
+                out.push(Key::Ec { kid, alg, p384, point });
             }
             _ => {}
         }
     }
     Ok(out)
+}
+
+/// The usable public signing keys of a JWKS document, parsed once: what a caller that fetches
+/// and caches an issuer's keys itself hands [`check`] ([`Keyring::Jwks`]).
+#[derive(Clone, Debug)]
+pub struct KeySet(Vec<Key>);
+
+impl KeySet {
+    /// At most [`MAX_JWKS_BYTES`] of JSON; keys of other types, curves or algorithms are skipped.
+    pub fn parse(doc: &[u8]) -> std::result::Result<KeySet, String> {
+        if doc.len() > MAX_JWKS_BYTES {
+            return Err(format!("the JWKS is over {} KiB", MAX_JWKS_BYTES / 1024));
+        }
+        parse_jwks(doc).map(KeySet)
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether a key has id `kid`.
+    pub fn has_kid(&self, kid: &str) -> bool {
+        self.0.iter().any(|k| k.kid() == Some(kid))
+    }
+
+    /// Whether a key may sign with `alg`.
+    pub fn signs(&self, alg: Alg) -> bool {
+        self.0.iter().any(|k| k.fits(alg))
+    }
+}
+
+/// What a token's signature is checked with.
+pub enum Keyring<'a> {
+    /// Public keys: a key whose id is the token's `kid` (any key when either has none).
+    Jwks(&'a KeySet),
+    /// A shared HMAC secret (the HS algorithms only).
+    Hmac(&'a [u8]),
+}
+
+/// What [`check`] holds a token to besides its signature. The workload rules
+/// ([`Keys::verify`]) are one policy; a search cluster's JWT realm is another.
+pub struct Policy<'a> {
+    /// `iss`, exactly (a trailing `/` aside).
+    pub issuer: &'a str,
+    /// The token's `aud` (a string or a list) must hold one of these, exactly.
+    pub audiences: &'a [&'a str],
+    /// The algorithms taken; anything else is refused before any key is tried.
+    pub algs: &'a [Alg],
+    /// Clock skew allowed on `exp`, `nbf` and `iat`, in seconds.
+    pub leeway_s: i64,
+    /// The longest a token may still have to live (`exp` from now), if bounded.
+    pub max_lifetime_s: Option<i64>,
+    /// `iat` must be there, a number, and not in the future.
+    pub require_iat: bool,
+}
+
+/// Checks `jwt` against `keys` and `policy` at `now_s` (Unix seconds): its algorithm first, then
+/// the issuer, the signature, `exp` (always required), `nbf`, `iat` and the audience. Reads
+/// nothing but its arguments: callers fetch and cache keys as they must.
+pub fn check(jwt: &Jwt<'_>, keys: Keyring<'_>, policy: &Policy<'_>, now_s: i64) -> Result<()> {
+    if !policy.algs.contains(&jwt.alg) {
+        let taken: Vec<&str> = policy.algs.iter().map(|a| a.name()).collect();
+        return Err(invalid(format!("the identity token is signed with {}: {} are taken", jwt.alg.name(), taken.join(" and "))));
+    }
+    if jwt.str("iss").map(|i| i.trim_end_matches('/')) != Some(policy.issuer.trim_end_matches('/')) {
+        return Err(invalid("the identity token is from another issuer"));
+    }
+    let signed = jwt.signed.as_bytes();
+    let verified = match keys {
+        // An HMAC token never verifies against a public key, nor an RSA or EC one against a
+        // shared secret: the algorithm picks the keyring, never the other way round.
+        Keyring::Hmac(secret) => jwt.alg.is_hmac() && hmac_ok(jwt.alg, secret, signed, &jwt.signature),
+        Keyring::Jwks(set) => {
+            !jwt.alg.is_hmac()
+                && set
+                    .0
+                    .iter()
+                    .filter(|k| match (&jwt.kid, k.kid()) {
+                        (Some(want), Some(have)) => want == have,
+                        _ => true,
+                    })
+                    .any(|k| k.verify(jwt.alg, signed, &jwt.signature))
+        }
+    };
+    if !verified {
+        return Err(invalid("the identity token's signature doesn't verify"));
+    }
+    check_claims(jwt, policy, now_s)
+}
+
+fn hmac_ok(alg: Alg, secret: &[u8], msg: &[u8], sig: &[u8]) -> bool {
+    use ring::hmac;
+    let algorithm = match alg {
+        Alg::Hs256 => hmac::HMAC_SHA256,
+        Alg::Hs384 => hmac::HMAC_SHA384,
+        Alg::Hs512 => hmac::HMAC_SHA512,
+        _ => return false,
+    };
+    // A short secret is guessable offline from one token: never verify with one.
+    secret.len() >= alg.min_hmac_key() && hmac::verify(&hmac::Key::new(algorithm, secret), msg, sig).is_ok()
+}
+
+fn check_claims(jwt: &Jwt<'_>, policy: &Policy<'_>, now_s: i64) -> Result<()> {
+    let leeway = policy.leeway_s;
+    let exp = jwt.time("exp")?.ok_or_else(|| invalid("the identity token has no exp"))?;
+    if now_s >= exp.saturating_add(leeway) {
+        return Err(invalid("the identity token has expired"));
+    }
+    if policy.max_lifetime_s.is_some_and(|max| exp.saturating_sub(now_s) > max) {
+        return Err(invalid("the identity token lives longer than a day"));
+    }
+    if jwt.time("nbf")?.is_some_and(|nbf| now_s.saturating_add(leeway) < nbf) {
+        return Err(invalid("the identity token isn't valid yet"));
+    }
+    if policy.require_iat {
+        let iat = jwt.time("iat")?.ok_or_else(|| invalid("the identity token has no iat"))?;
+        if now_s.saturating_add(leeway) < iat {
+            return Err(invalid("the identity token was issued in the future"));
+        }
+    }
+    let have = jwt.audiences();
+    if !policy.audiences.iter().any(|a| have.contains(a)) {
+        return Err(invalid(format!("the identity token isn't for audience {}", policy.audiences.join(" or "))));
+    }
+    Ok(())
 }
 
 fn invalid(m: impl Into<String>) -> Error {
@@ -221,9 +441,7 @@ impl<'a> Jwt<'a> {
         };
         let header: Json = b64(h).and_then(|b| serde_json::from_slice(&b).ok()).ok_or_else(|| invalid("the identity token's header isn't valid"))?;
         let alg = match header.get("alg").and_then(Json::as_str) {
-            Some("RS256") => Alg::Rs256,
-            Some("ES256") => Alg::Es256,
-            Some(a) => return Err(invalid(format!("the identity token is signed with {a}: RS256 and ES256 are taken"))),
+            Some(a) => Alg::parse(a).ok_or_else(|| invalid(format!("the identity token is signed with {a}: RS256 and ES256 are taken")))?,
             None => return Err(invalid("the identity token's header has no alg")),
         };
         if header.get("crit").is_some() {
@@ -242,6 +460,16 @@ impl<'a> Jwt<'a> {
 
     pub fn str(&self, name: &str) -> Option<&str> {
         self.claims.get(name).and_then(Json::as_str)
+    }
+
+    /// The header's `alg`.
+    pub fn alg(&self) -> Alg {
+        self.alg
+    }
+
+    /// The header's `kid`, if any.
+    pub fn kid(&self) -> Option<&str> {
+        self.kid.as_deref()
     }
 
     /// The first of an identity's `claims` (name or pointer → pattern) the token doesn't match,
@@ -281,7 +509,8 @@ impl<'a> Jwt<'a> {
         }
     }
 
-    fn audiences(&self) -> Vec<&str> {
+    /// `aud` as a list (a string is one).
+    pub fn audiences(&self) -> Vec<&str> {
         match self.claims.get("aud") {
             Some(Json::String(s)) => vec![s.as_str()],
             Some(Json::Array(a)) => a.iter().filter_map(Json::as_str).collect(),
@@ -291,7 +520,7 @@ impl<'a> Jwt<'a> {
 }
 
 struct Cached {
-    keys: Arc<Vec<Key>>,
+    keys: Arc<KeySet>,
     fetched: Instant,
 }
 
@@ -307,16 +536,16 @@ pub struct Keys {
 }
 
 impl Keys {
-    fn download(&self, get: &dyn Fetch, issuer: &str) -> Result<Vec<Key>> {
+    fn download(&self, get: &dyn Fetch, issuer: &str) -> Result<KeySet> {
         let url = format!("{}/.well-known/openid-configuration", issuer.trim_end_matches('/'));
         let doc: Json = serde_json::from_slice(&get.get(&url, MAX_DISCOVERY_BYTES).map_err(Error::Fetch)?).map_err(|_| Error::Unavailable(format!("{url} isn't JSON")))?;
         let jwks = doc.get("jwks_uri").and_then(Json::as_str).ok_or_else(|| Error::Unavailable(format!("{url} has no jwks_uri")))?;
-        parse_jwks(&get.get(jwks, MAX_JWKS_BYTES).map_err(Error::Fetch)?).map_err(Error::Unavailable)
+        parse_jwks(&get.get(jwks, MAX_JWKS_BYTES).map_err(Error::Fetch)?).map(KeySet).map_err(Error::Unavailable)
     }
 
     /// An issuer's keys: cached, or fetched when they're old (or `refresh` and not fetched in the
     /// last 30 s).
-    fn keys(&self, get: &dyn Fetch, issuer: &str, refresh: bool) -> Result<Arc<Vec<Key>>> {
+    fn keys(&self, get: &dyn Fetch, issuer: &str, refresh: bool) -> Result<Arc<KeySet>> {
         let fresh = |c: &Cached| {
             let age = c.fetched.elapsed();
             age < TTL && !(refresh && age >= REFETCH_MIN)
@@ -364,48 +593,32 @@ impl Keys {
     }
 
     /// Verify `jwt`'s signature, issuer, audience and times at `now_s` (Unix seconds), with the
-    /// issuer's published keys, or with `pinned` (a JWKS) when the identity carries its own.
+    /// issuer's published keys, or with `pinned` (a JWKS) when the identity carries its own: the
+    /// workload policy (RS256 or ES256, one audience, 60 s of leeway, a day's lifetime at most).
     pub fn verify(&self, get: Option<&dyn Fetch>, pinned: Option<&str>, jwt: &Jwt<'_>, issuer: &str, audience: &str, now_s: i64) -> Result<()> {
+        let policy = Policy { issuer, audiences: &[audience], algs: &[Alg::Rs256, Alg::Es256], leeway_s: LEEWAY_S, max_lifetime_s: Some(LIFETIME_MAX_S), require_iat: false };
         // Identities keep their issuer without a trailing `/`; Entra's v1 tokens (an Azure VM's
-        // managed identity, `https://sts.windows.net/<tenant>/`) carry one.
-        if jwt.str("iss").map(|i| i.trim_end_matches('/')) != Some(issuer.trim_end_matches('/')) {
-            return Err(invalid("the identity token is from another issuer"));
+        // managed identity, `https://sts.windows.net/<tenant>/`) carry one. Checked before any
+        // fetch, so a token from elsewhere never makes roll reach an issuer.
+        if !policy.algs.contains(&jwt.alg) || jwt.str("iss").map(|i| i.trim_end_matches('/')) != Some(issuer.trim_end_matches('/')) {
+            return check(jwt, Keyring::Jwks(&KeySet(Vec::new())), &policy, now_s);
         }
-        let matching = |keys: &[Key]| {
-            keys.iter()
-                .filter(|k| match (&jwt.kid, k.kid()) {
-                    (Some(want), Some(have)) => want == have,
-                    _ => true,
-                })
-                .any(|k| k.verify(jwt.alg, jwt.signed.as_bytes(), &jwt.signature))
-        };
-        let verified = match (pinned, get) {
-            (Some(doc), _) => matching(&parse_jwks(doc.as_bytes()).map_err(|_| invalid("the identity's keys don't parse"))?),
+        match (pinned, get) {
+            (Some(doc), _) => {
+                let set = parse_jwks(doc.as_bytes()).map(KeySet).map_err(|_| invalid("the identity's keys don't parse"))?;
+                check(jwt, Keyring::Jwks(&set), &policy, now_s)
+            }
             (None, Some(get)) => {
                 let keys = self.keys(get, issuer, false)?;
-                let known_kid = jwt.kid.as_ref().is_none_or(|want| keys.iter().any(|k| k.kid() == Some(want)));
-                matching(&keys) || (!known_kid && matching(&self.keys(get, issuer, true)?))
+                let first = check(jwt, Keyring::Jwks(&keys), &policy, now_s);
+                let known_kid = jwt.kid.as_ref().is_none_or(|want| keys.has_kid(want));
+                match first {
+                    Err(Error::Invalid(m)) if !known_kid && m.contains("signature") => check(jwt, Keyring::Jwks(&self.keys(get, issuer, true)?), &policy, now_s),
+                    other => other,
+                }
             }
-            (None, None) => return Err(Error::Off),
-        };
-        if !verified {
-            return Err(invalid("the identity token's signature doesn't verify"));
+            (None, None) => Err(Error::Off),
         }
-        let exp = jwt.time("exp")?.ok_or_else(|| invalid("the identity token has no exp"))?;
-        if now_s >= exp + LEEWAY_S {
-            return Err(invalid("the identity token has expired"));
-        }
-        // A workload's token is short-lived; one good for days is a credential in its own right.
-        if exp - now_s > LIFETIME_MAX_S {
-            return Err(invalid("the identity token lives longer than a day"));
-        }
-        if jwt.time("nbf")?.is_some_and(|nbf| now_s + LEEWAY_S < nbf) {
-            return Err(invalid("the identity token isn't valid yet"));
-        }
-        if !jwt.audiences().contains(&audience) {
-            return Err(invalid(format!("the identity token isn't for audience {audience}")));
-        }
-        Ok(())
     }
 }
 
@@ -414,7 +627,7 @@ pub fn pinned_keys(doc: &str) -> std::result::Result<usize, String> {
     if doc.len() > MAX_PINNED_BYTES {
         return Err(format!("jwks is at most {} KiB", MAX_PINNED_BYTES / 1024));
     }
-    let n = parse_jwks(doc.as_bytes())?.len();
+    let n = parse_jwks(doc.as_bytes())?.iter().filter(|k| k.fits(Alg::Rs256) || k.fits(Alg::Es256)).count();
     if n == 0 {
         return Err("jwks has no RS256 or ES256 (P-256) signing key".into());
     }
@@ -571,6 +784,58 @@ mod tests {
 
     fn rules(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    /// `header.claims.signature` with `sign` over the first two parts.
+    fn signed(header: Json, claims: Json, sign: impl Fn(&[u8]) -> Vec<u8>) -> String {
+        use base64::Engine;
+        let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+        let si = format!("{}.{}", b64(header.to_string().as_bytes()), b64(claims.to_string().as_bytes()));
+        format!("{si}.{}", b64(&sign(si.as_bytes())))
+    }
+
+    /// One policy, the rules every caller relies on: the algorithm picks the keyring (an HMAC
+    /// token never verifies against public keys, whatever bytes it was signed with), short HMAC
+    /// secrets never verify, a key's own `alg` binds it, and exp, iat and aud are checked.
+    #[test]
+    fn a_policy_holds_algorithms_keys_and_times() {
+        use super::{Alg, KeySet, Keyring, Policy, check};
+        use base64::Engine;
+        use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+        let point = pair.public_key().as_ref();
+        let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+        let jwks = json!({ "keys": [{ "kty": "EC", "crv": "P-256", "kid": "k1", "x": b64(&point[1..33]), "y": b64(&point[33..]) }] }).to_string();
+        let set = KeySet::parse(jwks.as_bytes()).unwrap();
+        let now = 1_800_000_000;
+        let claims = json!({ "iss": "https://idp.example", "aud": ["a", "b"], "exp": now + 600, "iat": now - 5, "sub": "s" });
+        let es = |c: &Json, kid: &str| signed(json!({ "alg": "ES256", "kid": kid }), c.clone(), |m| pair.sign(&rng, m).unwrap().as_ref().to_vec());
+        let hs = |c: &Json, key: &[u8]| signed(json!({ "alg": "HS256" }), c.clone(), |m| ring::hmac::sign(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key), m).as_ref().to_vec());
+        let policy = Policy { issuer: "https://idp.example/", audiences: &["b"], algs: &[Alg::Es256, Alg::Hs256], leeway_s: 60, max_lifetime_s: None, require_iat: true };
+        let ok = |t: &str, keys: Keyring| check(&Jwt::parse(t).unwrap(), keys, &policy, now);
+        let secret = [7u8; 32];
+        assert!(ok(&es(&claims, "k1"), Keyring::Jwks(&set)).is_ok());
+        assert!(ok(&hs(&claims, &secret), Keyring::Hmac(&secret)).is_ok());
+        // Alg confusion: an HS256 token "signed" with the public key's bytes, against the JWKS.
+        assert!(ok(&hs(&claims, jwks.as_bytes()), Keyring::Jwks(&set)).is_err());
+        assert!(ok(&es(&claims, "k1"), Keyring::Hmac(&secret)).is_err(), "an ES256 token never checks against a secret");
+        assert!(ok(&hs(&claims, &secret[..16]), Keyring::Hmac(&secret[..16])).is_err(), "a 128-bit HMAC secret never verifies");
+        assert!(ok(&es(&claims, "k2"), Keyring::Jwks(&set)).is_err(), "another kid");
+        let es384 = KeySet::parse(jwks.replace("\"kid\"", "\"alg\":\"ES384\",\"kid\"").as_bytes()).unwrap();
+        assert!(es384.is_empty(), "a P-256 key naming ES384 is no key");
+        for bad in [json!({ "exp": now - 61 }), json!({ "iat": now + 120 }), json!({ "aud": "c" }), json!({ "iss": "https://other" })] {
+            let mut c = claims.clone();
+            c.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
+            assert!(ok(&es(&c, "k1"), Keyring::Jwks(&set)).is_err(), "{bad}");
+        }
+        let mut no_iat = claims.clone();
+        no_iat.as_object_mut().unwrap().remove("iat");
+        assert!(ok(&es(&no_iat, "k1"), Keyring::Jwks(&set)).is_err());
+        let rs_only = Policy { algs: &[Alg::Rs256], ..policy };
+        assert!(check(&Jwt::parse(&es(&claims, "k1")).unwrap(), Keyring::Jwks(&set), &rs_only, now).is_err(), "an algorithm the policy doesn't take");
+        assert!(Jwt::parse(&format!("{}.e30.", b64(br#"{"alg":"none"}"#))).is_err());
     }
 
     #[test]
