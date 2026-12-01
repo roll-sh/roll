@@ -5211,6 +5211,9 @@ own API; on a fleet a queue another node runs is counted from its owner's stats.
 "Or follow a queue" picks the vhost from the project's own, with the queue's name (`roll apps
 set --scale-queue <vhost>:<queue>[:<per instance>]`). `api.rs::a_worker_follows_its_queues_depth`,
 rolld's `a_queues_depth_is_read_from_roll_queues`.
+A `roll.toml` never names the stream, group, vhost or queue (`scale.stream` and the rest are
+refused there, as `push` is): only the API's gate checks read on them. Its own gauge (`metric`) it
+may. `app.rs::its_shape_is_checked_and_its_build_settings_planned_with`.
 
 
 A deployment that crash-loops soon after it went live can undo itself (`run.rollback_on_crash`,
