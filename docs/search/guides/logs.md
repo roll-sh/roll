@@ -13,12 +13,19 @@ while it's written to and searched.
 So you know before you start:
 
 - **OTLP over gRPC isn't on roll cloud's hostnames.** OpenTelemetry logs, traces and metrics
-  go straight in over OTLP/HTTP everywhere, and over gRPC on a rolld you run (below). Other
-  shippers use `_bulk`, or the Elasticsearch API (Filebeat, Fluent Bit, Vector, Logstash).
+  go straight in over OTLP/HTTP everywhere, and over gRPC on a rolld you run (below).
+- **Only these shippers are tested.** Filebeat 9.5.5, Logstash 9.5.5, Fluent Bit 5.2 and Vector
+  0.63 ship into roll with their defaults, as they do into Elasticsearch: Filebeat sets up its
+  template, ILM policy and data stream, Logstash writes to `logs-generic-default`. Fluent Bit
+  needs `Suppress_Type_Name On`, as it does for Elasticsearch 8 and later. Other versions and
+  other shippers aren't tested. See [the tools matrix](../compatibility.md#tools).
 - **No alerting UI.** Watcher's API is served but has no screen, OpenSearch's Alerting plugin isn't
-  served, and Discover-style browsing has no saved searches or visualizations.
+  served, and Discover-style browsing has no saved searches or visualizations. Kibana 9.5.5,
+  OpenSearch Dashboards 3.9 and Grafana's Elasticsearch data source connect to a cluster for
+  those (the same matrix; Kibana's alerting v2 preview and OpenSearch Dashboards' tenants don't
+  work).
 
-Both are `## Next` item 18 in [../README.md](../README.md).
+The first and the last are `## Next` item 18 in [../README.md](../README.md).
 
 ## Before you start
 
