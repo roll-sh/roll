@@ -4352,12 +4352,21 @@ webhook design do.
   public repo, an outside scanner's report; it matches only values the caller may reveal). A plain
   scan (`roll secrets scan`, a pre-commit or pre-receive hook, roll MCP's guard) is text that hasn't left yet, so
   it reports values and never rotates. GitHub's secret scanning reports only roll's own token
-  formats, which roll-access revokes. A live link stores no value, so its value can't be matched in
-  text. Its resource's credential is rotated through the same route (`…/rotate`), by hand.
+  formats, which roll-access revokes.
+- **Live links.** A live link stores no value, so what's matched is its value's fingerprint as a
+  digest last read it from the product (`live_fingerprints`: written when a digest's read finds it
+  changed, at most every 10 seconds per link and node, and taken only at the resource's current
+  generation, so a value roll rotated away stops matching at once). A scan never asks a product.
+  A live link whose folder no digest has read (no `roll run --watch`, deploy, sync or `…/digest`
+  since it was linked or since its product changed it outside roll) isn't found until one does,
+  and a credential changed outside roll without telling it (`source_changed`) matches its old
+  value until the next digest reads the new one. Its resource's credential is one for every
+  environment that links it: a leak rotates it once (`…/rotate`'s live rotation, which needs
+  `admin` from a person).
 - **The event.** Each folder that leaked gets `secret.leaked` in the project that holds the value.
   It goes out once a day for the same keys and place, and also whenever a rotation starts. It
-  carries `rotatable: true` when roll can rotate one of the keys, meaning a shared managed link.
-  A person's personal value, a plain value, and a live or dynamic link are never rotatable.
+  carries `rotatable: true` when roll can rotate one of the keys, meaning a shared managed or live
+  link. A person's personal value, a plain value, and a dynamic link are never rotatable.
 - **`leaks.rotate`, a project setting** (`PATCH /v1/secrets/projects/{project}
   {leaks: {rotate}}`, an admin's, audited as `leaks.rotate`; Settings, "Leaked keys";
   `roll secrets leaks managed|off`; Terraform's `roll_secrets_project` `leak_rotate`; held at
@@ -4366,8 +4375,8 @@ webhook design do.
     `secret_leak` blocker lists where the key can be rotated (`rotate: [{environment, folder}]`),
     and the dashboard gives it a Rotate button. The button calls `…/secrets/{key}/rotate` as the
     person who clicks it, with their own rights (`write` there).
-  - **`managed`:** each leaked managed credential rotates at once, through the same rotate path as
-    `…/rotate` and the schedule, with **no grace**. The leaked value is the old one, so the old
+  - **`managed`:** each leaked managed credential, and each leaked live link's resource, rotates at
+    once, through the same rotate path as `…/rotate` and the schedule, with **no grace**. The leaked value is the old one, so the old
     credential is retired now and revoked as soon as the new one is stored. A failed revoke goes to
     the sweeper and is retried a minute later. Whatever still holds the old value stops working
     until it reads again.
@@ -4399,7 +4408,8 @@ webhook design do.
 - **Once.** A credential is claimed in `leak_rotations` (by environment and credential id, with the
   folder and key it was found by) in the same write as the event, before anything is issued. So one leak rotates it once, on one node,
   however often the change is read again. After the rotation the stored value differs, so the old
-  one no longer matches. A rotation that failed, or whose node stopped, is claimed again when the
+  one no longer matches. A live link's resource is claimed as `live:<kind>:<ref>:<generation>`:
+  its rotation moves the generation, so a request for the one before finds it already rotated. A rotation that failed, or whose node stopped, is claimed again when the
   same value is found an hour later or more. A rotation waiting in a change request isn't: its
   reviewers decide.
 - **Audit and events.** The rotation is `secrets.rotation_succeeded` by `roll:leaks`, with
