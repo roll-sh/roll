@@ -52,6 +52,12 @@ module RollSecrets
     Seal.b64(Seal.public_bytes(key))
   end
 
+  # The associated data rolld seals a resolve's values with (crates/roll-secrets/src/api.rs,
+  # +resolve+).
+  def seal_context(project, env, consumer)
+    "roll-secrets:#{project}:#{env}:#{consumer.to_s.strip}"
+  end
+
   # Opens a box (+v+, +epk+, +nonce+, +ct+) sealed to +key+ for +context+; raises ArgumentError when
   # it doesn't open.
   def open_sealed(box, key, context)

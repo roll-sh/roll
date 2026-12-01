@@ -291,7 +291,7 @@ export function LogView({
           onClick={() => setStuck(true)}
           className="rise absolute right-3 bottom-3 inline-flex items-center gap-1 rounded-md border border-line-2 bg-panel px-2 py-1 text-[11px] text-muted hover:text-fg"
         >
-          <ArrowDown className="size-3" /> Follow
+          <ArrowDown className="size-3.5" /> Follow
         </button>
       )}
     </div>

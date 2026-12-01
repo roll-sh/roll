@@ -170,7 +170,7 @@ function WorkCard({
       )}
       {item.changes.length > 0 && (
         <p className="mt-2 flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
-          <GitPullRequest className="size-3 text-subtle" />
+          <GitPullRequest className="size-3.5 text-subtle" />
           {item.changes.map((c) => (
             <Link key={c} href={`/dashboard/code/${repo.full_name}/changes/${c}`} className="text-muted hover:text-fg">
               {c}

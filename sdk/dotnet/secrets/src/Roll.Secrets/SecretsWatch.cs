@@ -19,8 +19,9 @@ public sealed class WatchOptions
     public string? Consumer { get; init; }
 
     /// <summary>
-    /// How soon to ask again when the server answered at once (one without long polls), and after
-    /// a failure: the default is 5 s. A long poll is asked again as soon as it answers.
+    /// How soon to ask again when the server answered at once (one without long polls), and the
+    /// longest wait after a failed read (1 s doubling, with jitter, up to this; at least a 429's
+    /// <c>Retry-After</c>): the default is 5 s. A long poll is asked again as soon as it answers.
     /// </summary>
     public TimeSpan Every { get; init; } = TimeSpan.FromSeconds(5);
 
@@ -80,19 +81,63 @@ public sealed class SecretsWatch : IDisposable, IAsyncDisposable
         }
     }
 
+    /// <summary>
+    /// How long a watch waits after a round that failed (<paramref name="failures"/> in a row), as
+    /// <c>@roll/secrets</c> does: 1 s doubling with each failure, with jitter, never past
+    /// <paramref name="every"/>; at least a 429's <c>Retry-After</c> (at most an hour); and a
+    /// refused token (401, 403) all of <paramref name="every"/>, since asking again soon won't
+    /// change it. The watch never stops by itself.
+    /// </summary>
+    internal static TimeSpan Backoff(Exception e, int failures, TimeSpan every)
+    {
+        var d = TimeSpan.FromSeconds(Math.Min(every.TotalSeconds, Math.Pow(2, Math.Min(failures - 1, 20))));
+        var backoff = d / 2 + d / 2 * Random.Shared.NextDouble();
+        if (e is RollSecretsException r)
+        {
+            if (r.Status is 401 or 403)
+            {
+                return every;
+            }
+            if (r.Status == 429 && r.RetryAfter is { } after)
+            {
+                var capped = after < TimeSpan.FromHours(1) ? after : TimeSpan.FromHours(1);
+                return capped > backoff ? capped : backoff;
+            }
+        }
+        return backoff;
+    }
+
     private async Task RunAsync()
     {
         var ct = _stop.Token;
         string? last = null;
         IReadOnlyList<string> leases = Array.Empty<string>();
         long renewAt = Stopwatch.GetTimestamp() + Ticks(_o.RenewEvery);
+        // Rounds that failed in a row: the wait after one grows with them.
+        int failures = 0;
         while (!_stopped)
         {
             TimeSpan next = _o.Every;
             try
             {
                 long asked = Stopwatch.GetTimestamp();
-                string now = await _client.DigestSinceAsync(_env, _o.Path, last, Wait, ct).ConfigureAwait(false);
+                string now;
+                SecretValues? v = null;
+                try
+                {
+                    now = await _client.DigestSinceAsync(_env, _o.Path, last, Wait, ct).ConfigureAwait(false);
+                    if (now != last)
+                    {
+                        v = await _client.LoadAsync(_env, _o, _held, ct).ConfigureAwait(false);
+                    }
+                }
+                catch (Exception e) when (e is not OperationCanceledException || !_stopped)
+                {
+                    // Never at once after a failed read: the digest still differs, so that would loop.
+                    next = Backoff(e, ++failures, _o.Every);
+                    throw;
+                }
+                failures = 0;
                 bool changed = now != last;
                 // At once after a changed or held answer; `Every` after an unchanged one that came
                 // straight back (a server without long polls).
@@ -100,9 +145,8 @@ public sealed class SecretsWatch : IDisposable, IAsyncDisposable
                 {
                     next = TimeSpan.Zero;
                 }
-                if (changed)
+                if (v is not null)
                 {
-                    var v = await _client.LoadAsync(_env, _o, _held, ct).ConfigureAwait(false); // a failure is retried on the next round
                     string? before = last;
                     last = now;
                     if (v.Problems.Count > 0)
@@ -140,7 +184,10 @@ public sealed class SecretsWatch : IDisposable, IAsyncDisposable
             }
             catch (Exception e)
             {
-                next = _o.Every; // never at once after a failure: that would spin
+                if (next == TimeSpan.Zero)
+                {
+                    next = _o.Every; // values that don't resolve, or OnChange threw: not at once
+                }
                 Fail(e);
             }
             if (Stopwatch.GetTimestamp() - renewAt >= 0)

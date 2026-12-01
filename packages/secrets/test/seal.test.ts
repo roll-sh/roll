@@ -20,10 +20,13 @@ const fromRust: SealedValues = {
   },
 };
 
-test("a box the server sealed opens here, only for its context", () => {
+test("a box the server sealed opens here, only for its context", async () => {
   assert.equal(publicKey(secretKey), "B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9_AsrhtHHw");
-  const client = createClient({ api: "http://unused", token: "t", project: "p" });
-  assert.deepEqual(client.open(fromRust, secretKey), { DATABASE_URL: "postgres://app:hunter2@db/main" });
+  const client = createClient({ api: "http://unused", token: "t", project: "prj_fzuo337olof3" });
+  assert.deepEqual(await client.open(fromRust, secretKey, { environment: "sdk-vector", consumer: "app:web" }), { DATABASE_URL: "postgres://app:hunter2@db/main" });
+  // Opened as what was asked, never as what the answer says it is.
+  await assert.rejects(client.open(fromRust, secretKey, { environment: "production", consumer: "app:web" }), { code: "sealed_context" });
+  await assert.rejects(client.open({ ...fromRust, context: "roll-secrets:prj_fzuo337olof3:production:app:web" }, secretKey, { environment: "production", consumer: "app:web" }), { code: "sealed_context" });
   assert.throws(() => openSealed(fromRust.sealed, secretKey, "roll-secrets:prj_fzuo337olof3:sdk-vector:app:api"), /doesn't open/);
   assert.throws(() => openSealed(fromRust.sealed, generateKeyPair().secretKey, fromRust.context), /doesn't open/);
 

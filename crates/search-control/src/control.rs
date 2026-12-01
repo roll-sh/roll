@@ -319,7 +319,7 @@ pub struct IpRuleFields {
 const DESCRIPTION_CHARS: usize = 200;
 
 /// An allowlist as given, checked and made canonical.
-fn ip_rules(given: Vec<IpRuleInput>) -> Result<Vec<IpRule>> {
+pub(crate) fn ip_rules(given: Vec<IpRuleInput>) -> Result<Vec<IpRule>> {
     if given.len() > search_server::allow::MAX_ENTRIES {
         return Err(ControlError::Invalid(format!("ip_allowlist: at most {} entries", search_server::allow::MAX_ENTRIES)));
     }
@@ -604,7 +604,7 @@ pub fn spec_for(c: &SearchCluster) -> ClusterSpec {
 
 /// The node's allowlist for the catalog's rules. They were checked when written; one that no
 /// longer parses (a hand-edited catalog) is logged and closes the list rather than opening it.
-fn allowlist_of(rules: &[IpRule]) -> search_server::IpAllowlist {
+pub(crate) fn allowlist_of(rules: &[IpRule]) -> search_server::IpAllowlist {
     let mut nets = Vec::with_capacity(rules.len());
     for r in rules {
         match search_server::allow::parse_cidr(&r.cidr) {
@@ -2479,6 +2479,9 @@ impl Control {
         req.headers.retain(|(k, _)| {
             !k.eq_ignore_ascii_case("authorization") && !k.eq_ignore_ascii_case("host") && !k.eq_ignore_ascii_case(search_es::remote::links::REMOTE_ACCESS_HEADER)
         });
+        // Who it is made for, in the cluster's audit entries: the request's caller and address,
+        // or roll itself (a job, a call nobody's request made).
+        crate::audit::attach(&mut req);
         let token = base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", c.name, c.password));
         req.headers.push(("Authorization".into(), format!("Basic {token}")));
         self.on_owner(&c.name, req).await

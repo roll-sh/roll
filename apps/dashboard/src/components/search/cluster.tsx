@@ -183,7 +183,7 @@ export function SearchClusterPage({ id }: { id: string }) {
               <>
                 <span className="text-subtle">·</span>
                 <span className="flex items-center gap-1 text-[12px] text-subtle">
-                  <GitBranch className="size-3" /> branch of{" "}
+                  <GitBranch className="size-3.5" /> branch of{" "}
                   {cluster.parent_name ? (
                     <Link href={`/dashboard/search/${cluster.parent_id}`} className="text-accent hover:underline">
                       {cluster.parent_name}

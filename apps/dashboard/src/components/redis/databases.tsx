@@ -181,7 +181,7 @@ function DatabaseList({
                     {d.name}
                     {parent && (
                       <span className="flex items-center gap-1 truncate text-[11px] text-subtle">
-                        <GitBranch className="size-3" /> {parent}
+                        <GitBranch className="size-3.5" /> {parent}
                       </span>
                     )}
                   </p>
