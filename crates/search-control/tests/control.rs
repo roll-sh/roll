@@ -101,6 +101,11 @@ async fn as_person(mut req: axum::extract::Request, next: axum::middleware::Next
             req.extensions_mut().insert(roll_auth::IndexScope(reach));
         }
     }
+    // `x-test-from`: the client address the gate decided (`roll_auth::ClientIp`). Without it the
+    // request is one roll makes in process, which has nobody's address.
+    if let Some(ip) = req.headers().get("x-test-from").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()) {
+        req.extensions_mut().insert(roll_auth::ClientIp(ip));
+    }
     let who = req.headers().get("x-test-as").and_then(|v| v.to_str().ok()).map(str::to_string);
     if let Some(who) = who {
         let admin = who == "admin";
@@ -139,6 +144,18 @@ impl Env {
     /// [`Env::call`] as a signed-in person (see [`as_person`]).
     async fn call_as(&self, who: &str, method: reqwest::Method, path: &str, body: Option<Value>) -> (u16, Value) {
         let mut req = self.http.request(method, format!("{}{path}", self.api)).header("x-test-as", who);
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        let r = req.send().await.unwrap();
+        let status = r.status().as_u16();
+        let text = r.text().await.unwrap();
+        (status, serde_json::from_str(&text).unwrap_or(Value::String(text)))
+    }
+
+    /// [`Env::call_as`], from the address `from` (see [`as_person`]).
+    async fn call_from(&self, who: &str, from: &str, method: reqwest::Method, path: &str, body: Option<Value>) -> (u16, Value) {
+        let mut req = self.http.request(method, format!("{}{path}", self.api)).header("x-test-as", who).header("x-test-from", from);
         if let Some(b) = body {
             req = req.json(&b);
         }
@@ -1042,7 +1059,9 @@ async fn ip_allowlists_turn_addresses_away_before_credentials() {
         assert_eq!(r.text().await.unwrap(), REFUSED);
     }
     assert!(e.control.node.loaded().is_empty(), "a refused request doesn't wake the cluster");
-    // The console is roll's own request: it reaches the cluster from anywhere (and loads it).
+    // A request roll makes itself (in process, with nobody's address) reaches the cluster
+    // whatever the list says, and loads it; a person's console request doesn't
+    // (`the_audit_log_names_who_did_what_through_roll`).
     let r = e.post(&format!("{path}/request"), json!({"method": "GET", "path": "/"})).await;
     assert_eq!(r["status"], 200, "{r}");
     let (s, _) = e.es(&user, "wrong", reqwest::Method::GET, "/", None).await;
@@ -3119,16 +3138,20 @@ async fn the_audit_log_records_what_matters_for_security() {
         assert_eq!(e.es("carol@aud-os", "still-not-carols", Method::GET, "/", None).await.0, 401);
         assert_eq!(audit_entries(&e, "aud-os", "?event=FAILED_LOGIN").await.len(), before, "REST categories off");
 
-        // A deleted cluster's entries go with it (a new cluster of the same name starts empty) and
-        // come back when it is restored.
+        // A deleted cluster's entries go with it (a new cluster of the same name starts with its
+        // own making and nothing else) and come back when it is restored, the delete's own and
+        // the restore's among them.
         let id = c["id"].as_str().unwrap();
         assert_eq!(e.call(Method::DELETE, "/v1/search/clusters/aud", None).await.0, 200);
         e.post("/v1/search/clusters", json!({"name": "aud"})).await;
-        assert_eq!(audit_entries(&e, "aud", "").await, Vec::<Value>::new());
+        let did = |entries: &[Value]| entries.iter().map(|x| x["entry"]["event.action"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>();
+        assert_eq!(did(&audit_entries(&e, "aud", "").await), ["cluster.create"]);
         let (s, v) = e.call(Method::POST, &format!("/v1/search/clusters/{id}/restore"), Some(json!({"name": "aud-back"}))).await;
         assert_eq!(s, 200, "{v}");
         let back = audit_entries(&e, "aud-back", "?event=security_config_change").await;
         assert!(audited(&back, "security_config_change", |x| x["event.action"] == "put_user").is_some(), "{back:?}");
+        let through_roll = did(&audit_entries(&e, "aud-back", "?event=cluster.delete,cluster.restore").await);
+        assert_eq!(through_roll, ["cluster.restore", "cluster.delete"], "kept with its storage, and back with it");
     }
 
     // No audit entry holds a credential, a query string or a request body: every secret the
@@ -3182,6 +3205,103 @@ async fn the_audit_log_records_what_matters_for_security() {
                 assert!(!text.contains(secret), "{what} audit entries hold {secret:?}: {text}");
             }
         }
+    }
+}
+
+/// Who did what through roll (docs/search/README.md, "Audit log"): a person's control-plane
+/// actions and console requests are in the cluster's audit log with them and their address, a
+/// request that goes on to the cluster is decided by its IP allowlist as one to its endpoint is
+/// (and its refusal recorded), and roll's own requests are exempt and named as roll's.
+#[tokio::test]
+async fn the_audit_log_names_who_did_what_through_roll() {
+    use reqwest::Method;
+    let e = env().await;
+    const OFFICE: &str = "203.0.113.7";
+    const ELSEWHERE: &str = "198.51.100.9";
+    let (s, c) = e.call_from("ana", OFFICE, Method::POST, "/v1/search/clusters", Some(json!({"name": "who"}))).await;
+    assert_eq!(s, 200, "{c}");
+    let path = format!("/v1/search/clusters/{}", c["id"].as_str().unwrap());
+
+    // She makes a key and revokes it, lets only her office in, and creates an index in the console.
+    let (s, k) = e.call_from("ana", OFFICE, Method::POST, &format!("{path}/keys"), Some(json!({"name": "ci"}))).await;
+    assert_eq!(s, 200, "{k}");
+    let key_id = k["id"].as_str().unwrap();
+    assert_eq!(e.call_from("ana", OFFICE, Method::DELETE, &format!("{path}/keys/{key_id}"), None).await.0, 204);
+    let (s, v) = e.call_from("ana", OFFICE, Method::PATCH, &path, Some(json!({"ip_allowlist": ["203.0.113.0/24"], "max_in_flight": 8}))).await;
+    assert_eq!(s, 200, "{v}");
+    let console = json!({"method": "put", "path": "/orders?wait_for_active_shards=1", "body": {"settings": {"number_of_replicas": 0}}});
+    let (s, r) = e.call_from("ana", OFFICE, Method::POST, &format!("{path}/request"), Some(console.clone())).await;
+    assert_eq!((s, &r["status"]), (200, &json!(200)), "{r}");
+
+    // The same request from outside the list is turned away as one to the endpoint is, and so
+    // is a read; the cluster's settings (the list among them) and its audit log stay reachable.
+    let (s, refused) = e.call_from("ana", ELSEWHERE, Method::POST, &format!("{path}/request"), Some(console)).await;
+    assert_eq!(s, 403, "{refused}");
+    assert!(refused["error"].as_str().unwrap().starts_with("Forbidden due to traffic filtering: 198.51.100.9"), "{refused}");
+    assert_eq!(e.call_from("ana", ELSEWHERE, Method::GET, &format!("{path}/indices"), None).await.0, 403);
+    assert_eq!(e.call_from("ana", ELSEWHERE, Method::GET, &path, None).await.0, 200);
+    // roll's own request (a job: nobody's address) isn't asked.
+    let own = e.post(&format!("{path}/request"), json!({"method": "GET", "path": "/orders"})).await;
+    assert_eq!(own["status"], 200, "{own}");
+    // A branch is a copy of the data: a developer (write, not admin) can't make one from outside
+    // the list, by either route, nor one from inside with a list of its own (an open one).
+    let dev = json!([{ "product": "search", "resources": [{ "id": c["id"] }], "actions": { "read": "allow", "write": "allow" } }]).to_string();
+    let as_dev = |from: &str, url: String, body: Value| e.http.post(url).header("x-test-grant", dev.as_str()).header("x-test-from", from).json(&body).send();
+    for (url, body) in [(format!("{}{path}/branches", e.api), json!({"name": "who-dev"})), (format!("{}/v1/search/clusters", e.api), json!({"name": "who-dev", "parent": "who"}))] {
+        let r = as_dev(ELSEWHERE, url, body).await.unwrap();
+        assert_eq!(r.status(), 403);
+        assert!(r.text().await.unwrap().contains("Forbidden due to traffic filtering"));
+    }
+    let r = as_dev(OFFICE, format!("{}{path}/branches", e.api), json!({"name": "who-dev", "ip_allowlist": []})).await.unwrap();
+    assert_eq!(r.status(), 403);
+    assert!(r.text().await.unwrap().contains("needs admin on who"));
+
+    let (s, page) = e.call_from("ana", ELSEWHERE, Method::GET, &format!("{path}/audit?size=1000"), None).await;
+    assert_eq!(s, 200, "{page}");
+    let all = page["entries"].as_array().unwrap().clone();
+    let did = |action: &str, outcome: &str| {
+        let found = all.iter().find(|x| x["event"] == "roll_control" && x["actor"] == "usr_ana" && x["entry"]["event.action"] == action && x["entry"]["event.outcome"] == outcome);
+        found.unwrap_or_else(|| panic!("no {outcome} {action} in {all:?}")).clone()
+    };
+    // Each thing she did, as hers, from her address, by its route's pattern.
+    for (action, method, route) in [
+        ("cluster.create", "POST", "/v1/search/clusters"),
+        ("cluster.key.create", "POST", "/v1/search/clusters/{id}/keys"),
+        ("cluster.key.delete", "DELETE", "/v1/search/clusters/{id}/keys/{key}"),
+        ("cluster.allowlist.set", "PATCH", "/v1/search/clusters/{id}"),
+        ("cluster.settings.set", "PATCH", "/v1/search/clusters/{id}"),
+        ("cluster.console.request", "POST", "/v1/search/clusters/{id}/request"),
+    ] {
+        let x = did(action, "success");
+        assert_eq!(x["actor"], "usr_ana", "{x}");
+        let en = &x["entry"];
+        assert_eq!((&en["user.name"], &en["user.full_name"], &en["user.realm"], &en["origin.address"]), (&json!("usr_ana"), &json!("ana"), &json!("roll"), &json!(OFFICE)), "{en}");
+        assert_eq!((&en["request.method"], &en["url.path"]), (&json!(method), &json!(route)), "{en}");
+    }
+    assert_eq!(did("cluster.key.delete", "success")["entry"]["roll.detail"], json!({"key": key_id}));
+    assert_eq!(did("cluster.allowlist.set", "success")["entry"]["roll.detail"], json!({"ip_allowlist": ["203.0.113.0/24"]}));
+    assert_eq!(did("cluster.settings.set", "success")["entry"]["roll.detail"], json!({"settings": ["max_in_flight"]}));
+    assert_eq!(did("cluster.console.request", "success")["entry"]["roll.detail"], json!({"method": "PUT", "path": "/orders", "answered": 200}));
+    // The cluster's own entry of the revoked key names her too: the owner ran for her.
+    let revoked = audited(&all, "security_config_change", |x| x["event.action"] == "invalidate_apikeys").expect("the cluster's own entry");
+    assert_eq!((&revoked["user.run_by.name"], &revoked["user.run_by.realm"], &revoked["origin.address"]), (&json!("usr_ana"), &json!("roll"), &json!(OFFICE)), "{revoked}");
+    // The refusals: hers, from the address that was turned away.
+    for action in ["cluster.console.request", "cluster.read"] {
+        let en = did(action, "refused")["entry"].clone();
+        assert_eq!((&en["user.name"], &en["origin.address"], &en["http.response.status_code"]), (&json!("usr_ana"), &json!(ELSEWHERE), &json!(403)), "{en}");
+    }
+    // roll's own: named so, with no address, and found (or left out) by who did it.
+    let by = |actor: &str| all.iter().filter(|x| x["actor"] == actor).count();
+    let hers = audit_entries(&e, "who", "?actor=usr_ana&size=1000").await;
+    assert_eq!(hers.len(), by("usr_ana"));
+    let rolls = audit_entries(&e, "who", "?actor=roll").await;
+    assert_eq!((rolls.len(), by("roll")), (1, 1), "{rolls:?}");
+    assert_eq!((&rolls[0]["entry"]["event.action"], &rolls[0]["entry"]["user.name"]), (&json!("cluster.console.request"), &json!("roll")));
+    assert!(rolls[0]["entry"].get("origin.address").is_none(), "{rolls:?}");
+    // Never a query string, a body or a credential.
+    let text = page.to_string();
+    for secret in ["wait_for_active_shards", "number_of_replicas", k["api_key"].as_str().unwrap()] {
+        assert!(!text.contains(secret), "audit entries hold {secret:?}: {text}");
     }
 }
 
@@ -9340,4 +9460,111 @@ async fn opensearch_flavor_clusters_link_with_the_remotes_own_mappings() {
     // Unlinked: the user is gone on the remote.
     assert_eq!(e.call(Method::DELETE, "/v1/search/clusters/os-near/remotes/r", None).await.0, 204);
     assert_eq!(es_as(&e, &far, Method::GET, &format!("{api}/internalusers/{user}"), None).await.0, 404);
+}
+
+/// Cross-cluster replication between a person's clusters (docs/search/cross-cluster-replication.md,
+/// sections 2 and 5): a follow is decided on the leader, in its own security state, and written
+/// down as a grant; the follower reads only while the grant stands and the link holds. A key
+/// that stops naming the index, a key invalidated, a link whose maker lost the leader and a
+/// link removed each end the follower's reads, and it keeps what it applied. No clock is waited
+/// on: the follow task's poll is an hour, and the test asks the follower to look at its leader.
+#[tokio::test]
+async fn following_is_decided_on_the_leader_and_ends_with_its_grant() {
+    use reqwest::Method;
+    use search_server::persist::FollowConfig;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let e = env_with(|c| {
+        c.follow = FollowConfig { poll: Duration::from_secs(3600), checkpoint: Duration::ZERO, check_ttl: Duration::ZERO, ..FollowConfig::default() };
+        // A follower reads what is in object storage: with acknowledgements that wait for it (a
+        // fleet's setting) the test needn't wait for the WAL's ship interval.
+        c.sync_objects = true;
+    })
+    .await;
+    let holds = Arc::new(AtomicBool::new(true));
+    let h = holds.clone();
+    e.control.set_link_makers(Arc::new(move |maker: &str, _target: &str| maker == "usr_ann" && h.load(Ordering::SeqCst)));
+    let mut made = Vec::new();
+    for name in ["ann-lead", "ann-copy"] {
+        let (s, c) = e.call_as("ann", Method::POST, "/v1/search/clusters", Some(json!({ "name": name }))).await;
+        assert_eq!(s, 200, "{c}");
+        made.push(creds(&c));
+    }
+    let ((lead, lead_pw), (copy, copy_pw)) = (made[0].clone(), made[1].clone());
+    for index in ["logs-a", "logs-b", "logs-c", "private"] {
+        let (s, v) = e.es(&lead, &lead_pw, Method::PUT, &format!("/{index}/_doc/1?refresh=true"), Some(json!({ "m": index }))).await;
+        assert_eq!(s, 201, "{v}");
+    }
+    // Linked with a key that replicates `logs-*` only.
+    let (s, link) = e.call_as("ann", Method::PUT, "/v1/search/clusters/ann-copy/remotes/leader", Some(json!({ "cluster": "ann-lead", "access": { "replication": [{ "names": ["logs-*"] }] } }))).await;
+    assert_eq!(s, 200, "{link}");
+    let key_id = link["key_id"].as_str().unwrap().to_string();
+    let follow = |index: &'static str, leader: &'static str, alias: &'static str| {
+        let (e, copy, copy_pw) = (&e, copy.clone(), copy_pw.clone());
+        async move { e.es(&copy, &copy_pw, Method::PUT, &format!("/{index}/_ccr/follow?wait_for_active_shards=1"), Some(json!({ "remote_cluster": alias, "leader_index": leader }))).await }
+    };
+    let status_of = |index: &'static str| {
+        let (e, copy, copy_pw) = (&e, copy.clone(), copy_pw.clone());
+        async move { e.es(&copy, &copy_pw, Method::GET, &format!("/{index}/_ccr/info"), None).await.1["follower_indices"][0]["status"].as_str().unwrap_or_default().to_string() }
+    };
+    let hits = |index: &'static str| {
+        let (e, copy, copy_pw) = (&e, copy.clone(), copy_pw.clone());
+        async move { e.es(&copy, &copy_pw, Method::GET, &format!("/{index}/_search"), None).await.1["hits"]["total"]["value"].as_i64() }
+    };
+    // The follower looks at its leaders now.
+    let settle = || async {
+        let l = e.control.node.get_loaded("ann-copy").expect("the follower is loaded");
+        let _ = l.data.as_ref().unwrap().follow_settle(&l.cluster, None).await;
+    };
+
+    // What the key doesn't replicate can't be followed: the leader says no.
+    let (s, v) = follow("copy-p", "private", "leader").await;
+    assert_eq!((s, v["error"]["type"].as_str()), (403, Some("security_exception")), "{v}");
+    for (f, l) in [("copy-a", "logs-a"), ("copy-b", "logs-b")] {
+        let (s, v) = follow(f, l, "leader").await;
+        assert_eq!((s, v["index_following_started"].as_bool()), (200, Some(true)), "{v}");
+    }
+    assert_eq!((hits("copy-a").await, hits("copy-b").await), (Some(1), Some(1)));
+    let grants = e.control.follow_grants("ann-lead").await.unwrap();
+    assert_eq!(grants.len(), 2, "{grants:?}");
+    assert!(grants.iter().all(|g| g.key_id == key_id), "the grant names the key that replicates the index: {grants:?}");
+
+    // The key's access changes on the leader and no longer names `logs-a`: that grant is gone
+    // when the change is acknowledged, and the follower stops reading it.
+    let (s, v) = e.es(&lead, &lead_pw, Method::PUT, &format!("/_security/cross_cluster/api_key/{key_id}"), Some(json!({ "access": { "replication": [{ "names": ["logs-b", "logs-c"] }] } }))).await;
+    assert_eq!(s, 200, "{v}");
+    let grants = e.control.follow_grants("ann-lead").await.unwrap();
+    assert_eq!(grants.len(), 1, "{grants:?}");
+    for index in ["logs-a", "logs-b"] {
+        assert_eq!(e.es(&lead, &lead_pw, Method::PUT, &format!("/{index}/_doc/2?refresh=true"), Some(json!({ "m": 2 }))).await.0, 201);
+    }
+    settle().await;
+    assert_eq!((status_of("copy-a").await.as_str(), hits("copy-a").await), ("paused", Some(1)), "cut off: it keeps what it had and reads nothing new");
+    assert_eq!((status_of("copy-b").await.as_str(), hits("copy-b").await), ("active", Some(2)));
+
+    // A link whose maker may no longer administer the leader doesn't hold: no new follow.
+    holds.store(false, Ordering::SeqCst);
+    let (s, v) = follow("copy-c", "logs-c", "leader").await;
+    assert!(s >= 400, "{v}");
+    assert_eq!(e.es(&copy, &copy_pw, Method::GET, "/copy-c", None).await.0, 404, "nothing was made");
+    holds.store(true, Ordering::SeqCst);
+
+    // The key is invalidated on the leader: every grant it carried goes with it.
+    let (s, v) = e.es(&lead, &lead_pw, Method::DELETE, "/_security/api_key", Some(json!({ "ids": [key_id] }))).await;
+    assert_eq!(s, 200, "{v}");
+    assert!(e.control.follow_grants("ann-lead").await.unwrap().is_empty());
+    assert_eq!(e.es(&lead, &lead_pw, Method::PUT, "/logs-b/_doc/3?refresh=true", Some(json!({ "m": 3 }))).await.0, 201);
+    settle().await;
+    assert_eq!((status_of("copy-b").await.as_str(), hits("copy-b").await), ("paused", Some(2)));
+
+    // A second link, then removed: whoever removes a link deletes its grants.
+    let (s, v) = e.call_as("ann", Method::PUT, "/v1/search/clusters/ann-copy/remotes/again", Some(json!({ "cluster": "ann-lead", "access": { "replication": [{ "names": ["logs-c"] }] } }))).await;
+    assert_eq!(s, 200, "{v}");
+    let (s, v) = follow("copy-c", "logs-c", "again").await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(e.control.follow_grants("ann-lead").await.unwrap().len(), 1);
+    assert_eq!(e.call_as("ann", Method::DELETE, "/v1/search/clusters/ann-copy/remotes/again", None).await.0, 204);
+    assert!(e.control.follow_grants("ann-lead").await.unwrap().is_empty());
+    settle().await;
+    assert_eq!((status_of("copy-c").await.as_str(), hits("copy-c").await), ("paused", Some(1)));
+    e.control.shutdown().await.unwrap();
 }

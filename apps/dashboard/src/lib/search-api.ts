@@ -494,8 +494,8 @@ export const searchApi = {
   /** An endpoint keyed by a roll secret: `config` is the `_inference` body without `api_key`. */
   createInferenceFromSecret: (id: string, e: NewInferenceFromSecret) =>
     call<{ endpoint: unknown; binding: InferenceBinding }>("POST", `${cl(id)}/inference/secrets`, e),
-  /** The cluster's security audit log, newest first (never wakes it). `from`/`to`: Unix ms. */
-  audit: (id: string, q: { from?: number; to?: number; event?: string; size?: number } = {}) => {
+  /** The cluster's security audit log, newest first (never wakes it). `from`/`to`: Unix ms; `actor`: only what they did through roll. */
+  audit: (id: string, q: { from?: number; to?: number; event?: string; actor?: string; size?: number } = {}) => {
     const params = new URLSearchParams();
     for (const [k, v] of Object.entries(q)) if (v !== undefined && v !== "") params.set(k, String(v));
     const qs = params.toString();

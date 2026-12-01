@@ -25,6 +25,15 @@
 //! object its node ever writes afterwards until the shard is opened again. Markers no open range
 //! needs any more (and never the newest of a node) are deleted.
 //!
+//! A follower shard's commit point names its leader's WAL ranges (`crate::Follow`), on the
+//! leader's node, where an open range keeps every later file of every tenant. Such ranges count
+//! only while the commit point's `held_at` (when the follower last made progress) is younger
+//! than `FOLLOW_HOLD_MS`, in every retained generation: a follower whose owner is gone, or one
+//! that is wedged, holds a node's WAL for an hour at most, with no wake and no owner needed to
+//! let go. It rebases on its leader's newest commit point when it runs again. (A follower that
+//! is stopping names its ranges closed at its cursor, a fixed set of files: those count like
+//! any commit point's, until its flush lets go of them.)
+//!
 //! Deleted shards: inside the point-in-time window `Store::delete_shard` writes a tombstone
 //! generation instead of deleting the shard's commit points, so a branch to a moment before the
 //! deletion still finds them. Once the tombstone is older than the window, the collector
@@ -39,7 +48,7 @@
 //! Run it from one place per bucket.
 
 use crate::keys::{self, ClusterObject, LiveGen, SegObject, SegmentId};
-use crate::manifest::{ShardManifest, WalHead, successor_cap};
+use crate::manifest::{FOLLOW_HOLD_MS, ShardManifest, WalHead, successor_cap};
 use crate::wal::WalSource;
 use crate::{Store, now_ms};
 use bytes::Bytes;
@@ -78,6 +87,13 @@ pub struct GcStats {
     /// Copies a reset left without its intent (it failed before recording it), removed once
     /// they stayed so for the grace period.
     pub reset_copies_deleted: usize,
+    /// Followers' commit points whose hold on their leader's WAL lapsed (no progress for
+    /// `FOLLOW_HOLD_MS`): their ranges kept nothing.
+    pub follow_holds_lapsed: usize,
+    /// Follower shards whose newest commit point has been stopping for over an hour: their
+    /// cluster hasn't been loaded since to finish the stop, and the leader's WAL files the
+    /// stop point names are kept until it is.
+    pub follow_stops_pending: usize,
 }
 
 /// The collector's memory between passes (one per [`Store`]).
@@ -111,16 +127,29 @@ pub(crate) struct Marks {
     wal: Box<[WalSource]>,
     head: Option<WalHead>,
     written_ms: u64,
+    /// A follower's commit point naming its leader's ranges: when it last made progress.
+    held_at: Option<u64>,
+    /// A follower's commit point that is stopping (its ranges are closed at its cursor and
+    /// kept until its flush): since when.
+    stopping_since: Option<u64>,
 }
 
 impl Marks {
     fn of(m: ShardManifest) -> Self {
         Marks {
             segments: m.segments.iter().map(|s| (s.id, s.live)).collect(),
+            held_at: m.follow.as_ref().filter(|f| f.hold_lapses()).map(|f| f.held_at),
+            stopping_since: m.follow.as_ref().filter(|f| f.holds_wal() && !f.hold_lapses()).map(|f| f.held_at),
             wal: m.wal.into_boxed_slice(),
             head: m.wal_head,
             written_ms: m.written_ms,
         }
+    }
+
+    /// Whether its WAL ranges count at `now`: always, unless they are a follower's hold on its
+    /// leader that lapsed.
+    fn holds_wal(&self, now: u64) -> bool {
+        self.held_at.is_none_or(|h| h.saturating_add(FOLLOW_HOLD_MS) > now)
     }
 }
 
@@ -303,6 +332,17 @@ impl Store {
                     // (`<=`: with no window, never; the branch side refuses the same moments.)
                     if next.is_some_and(|n| n.written_ms.saturating_add(window) <= now) {
                         continue;
+                    }
+                    // A follower's hold on its leader's WAL, lapsed: tested on every generation,
+                    // since an older one's open range would count for the whole window.
+                    if !m.holds_wal(now) {
+                        st.follow_holds_lapsed += 1;
+                        continue;
+                    }
+                    // A stop nobody finished: its files are kept (what the follower applied
+                    // lives only there), and it is counted so it is seen.
+                    if next.is_none() && m.stopping_since.is_some_and(|t| t.saturating_add(FOLLOW_HOLD_MS) <= now) {
+                        st.follow_stops_pending += 1;
                     }
                     for s in m.wal.iter() {
                         let to = match s.to {

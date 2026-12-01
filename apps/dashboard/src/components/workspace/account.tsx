@@ -1,4 +1,4 @@
-import { Check, ChevronsUpDown, FlaskConical, LogOut, Settings, UserRound, Users } from "lucide-react";
+import { Check, ChevronsUpDown, FlaskConical, KeyRound, LogOut, Settings, UserRound, Users } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { codeApi, type Owner } from "@/lib/code-api";
@@ -27,7 +27,8 @@ function Avatar({ name, size = 22 }: { name: string; size?: number }) {
 
 /**
  * Who's signed in, at the foot of the sidebar (Linear's account row): a menu that opens upward
- * with the owner to work as (admins can be any), the agents' settings and signing out.
+ * with the owner to work as (admins can be any), MCP and access (tokens, approvals, the audit log;
+ * Home's "Connect an agent" makes a new one), the agents' settings and signing out.
  */
 export function AccountMenu() {
   const shown = useShownOwner();
@@ -92,7 +93,7 @@ export function AccountMenu() {
         {admin && (
           <>
             <div className="flex items-center gap-1.5 px-2 pt-1.5 pb-1 text-[10.5px] font-medium text-subtle">
-              <Users className="size-3" /> Work as
+              <Users className="size-3.5" /> Work as
             </div>
             {owners && owners.length > 6 && (
               <input
@@ -127,6 +128,9 @@ export function AccountMenu() {
             <UserRound className="size-3.5" /> Account
           </Link>
         )}
+        <Link href="/dashboard/access" onClick={() => setOpen(false)} className={`${item} text-muted hover:text-fg`}>
+          <KeyRound className="size-3.5" /> MCP &amp; access
+        </Link>
         {user?.admin && (
           <Link href="/dashboard/testers" onClick={() => setOpen(false)} className={`${item} text-muted hover:text-fg`}>
             <FlaskConical className="size-3.5" /> Testers

@@ -11,7 +11,8 @@ import { KindTile } from "./kind";
 /**
  * Everything a project can take, as one searchable list (Railway's "What can we help with?", Linear's
  * command menu): deploy your code (a service, a template), a database or storage, the project's
- * secrets and variables, or (in the menu) something already made that's in no project yet. The empty
+ * secrets and variables, an MCP server for its agents (its admins), or (in the menu) something
+ * already made that's in no project yet. The empty
  * project shows it inline; "Add" opens it as a menu.
  */
 export function AddList({
@@ -21,6 +22,7 @@ export function AddList({
   inline = false,
   onNew,
   onAttach,
+  onMcp,
 }: {
   ws: WorkspaceState;
   project: WorkspaceProject;
@@ -30,6 +32,8 @@ export function AddList({
   inline?: boolean;
   onNew: (k: ResourceKind) => void;
   onAttach: (v: ResourceView) => void;
+  /** Registers an MCP server in the project: only for its admins (absent otherwise). */
+  onMcp?: () => void;
 }) {
   const [q, setQ] = useState("");
   const input = useRef<HTMLInputElement>(null);
@@ -46,9 +50,10 @@ export function AddList({
   const data = kinds.filter((k) => k !== "service");
   const templates = inline && ws.kinds.has("service") ? TEMPLATES.filter((t) => match(`${t.name} ${t.blurb} template`)) : [];
   const secrets = match("secrets environment variables env config keys");
+  const mcp = !!onMcp && match(`${KIND_LABEL.mcp_upstream} agents tools gateway`);
   // Something already made in no project: the menu's (an empty canvas starts from what's new).
   const loose = inline ? [] : [...ws.inventory.values()].filter((v) => !placed.has(resourceKey(v)) && match(v.name + KIND_LABEL[v.kind]));
-  const nothing = !kinds.length && !templates.length && !secrets && !loose.length;
+  const nothing = !kinds.length && !templates.length && !secrets && !mcp && !loose.length;
 
   // Arrows walk the search and the options (Linear's command menu): down from the search into the
   // list, up from the first option back to the search. Enter or Space on an option picks it.
@@ -63,6 +68,7 @@ export function AddList({
           onKeyDown={(e) => {
             if (e.key !== "Enter") return;
             if (kinds[0]) onNew(kinds[0]);
+            else if (mcp) onMcp!();
             else if (loose[0]) onAttach(loose[0]);
           }}
           placeholder={`Add to ${project.name}…`}
@@ -109,6 +115,12 @@ export function AddList({
               sub="Per environment: development, staging, production"
               href={`/dashboard/projects/${project.id}/secrets`}
             />
+          </>
+        )}
+        {mcp && (
+          <>
+            <Group>For your agents</Group>
+            <Option icon={<KindTile kind="mcp_upstream" />} title={KIND_LABEL.mcp_upstream} sub="Another MCP server's tools, through roll's gateway" onClick={onMcp} />
           </>
         )}
         {loose.length > 0 && <Group>Not in a project</Group>}

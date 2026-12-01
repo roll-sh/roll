@@ -81,15 +81,10 @@ impl Apps {
         } else {
             body
         };
-        let v: Option<Value> = if json { Some(serde_json::from_slice(body).map_err(|e| Error::BadRequest(format!("its JSON: {e}")))?) } else { None };
         let bad = |e: anyhow::Error| Error::BadRequest(e.to_string());
         match signal {
             Signal::Traces => {
-                let spans = match &v {
-                    Some(v) => crate::otlp::from_json(v),
-                    None => crate::otlp::from_protobuf(body),
-                }
-                .map_err(bad)?;
+                let spans = if json { crate::otlp::from_json(body) } else { crate::otlp::from_protobuf(body) }.map_err(bad)?;
                 let sink = self.logs.sink(key(service, env), crate::logs::Stream::System);
                 for s in &spans {
                     sink.line(serde_json::to_string(s).expect("a span serializes"));
@@ -97,11 +92,7 @@ impl Apps {
                 Ok(spans.len())
             }
             Signal::Logs => {
-                let records = match &v {
-                    Some(v) => crate::otlp::logs_from_json(v),
-                    None => crate::otlp::logs_from_protobuf(body),
-                }
-                .map_err(bad)?;
+                let records = if json { crate::otlp::logs_from_json(body) } else { crate::otlp::logs_from_protobuf(body) }.map_err(bad)?;
                 let sink = self.logs.sink(format!("env:{service}/{env}"), crate::logs::Stream::Stdout);
                 for r in &records {
                     let mut line = serde_json::Map::new();
@@ -125,11 +116,7 @@ impl Apps {
                 Ok(records.len())
             }
             Signal::Metrics => {
-                let points = match &v {
-                    Some(v) => crate::otlp::metrics_from_json(v),
-                    None => crate::otlp::metrics_from_protobuf(body),
-                }
-                .map_err(bad)?;
+                let points = if json { crate::otlp::metrics_from_json(body) } else { crate::otlp::metrics_from_protobuf(body) }.map_err(bad)?;
                 let sink = self.logs.sink(metric_key(service, env), crate::logs::Stream::System);
                 for p in &points {
                     sink.line(serde_json::to_string(p).expect("a point serializes"));

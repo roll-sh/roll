@@ -179,7 +179,7 @@ export function DataBrowser({
                     return (
                       <th key={c.name} className="px-3 py-2 align-bottom font-normal whitespace-nowrap first:pl-5 last:pr-5">
                         <span className="flex items-center gap-1 text-fg">
-                          {key && <KeyRound className="size-3 text-subtle" aria-label={key} />}
+                          {key && <KeyRound className="size-3.5 text-subtle" aria-label={key} />}
                           {c.name}
                         </span>
                         <span className="block text-[10px] text-subtle">{c.type}</span>

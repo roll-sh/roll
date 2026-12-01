@@ -174,6 +174,12 @@ pub struct NodeConfig {
     /// Reaches other roll search clusters as remote clusters (`search_es::remote::links`; the
     /// control plane's); `None`: remotes reach only the node itself.
     pub links: Option<Arc<dyn search_es::remote::links::Links>>,
+    /// Where clusters' cross-cluster replication grants are kept, as leaders
+    /// (`search_es::xpack::ccr::FollowGrants`: roll search's control plane); `None`: no cluster
+    /// of the node can be followed.
+    pub follow_grants: Option<Arc<dyn search_es::xpack::ccr::FollowGrants>>,
+    /// How follower indices are driven ([`persist::FollowConfig`]).
+    pub follow: persist::FollowConfig,
     /// Owners' verified sites and crawls of unverified ones, for the web crawler
     /// (`search_es` `crawler::verify::Sites`; the control plane's catalogue); `None`: every site
     /// is unverified and crawls are counted on the node.
@@ -230,6 +236,8 @@ impl Default for NodeConfig {
             unsealed_secrets: false,
             default_repository: None,
             links: None,
+            follow_grants: None,
+            follow: persist::FollowConfig::default(),
             sites: None,
             audit: crate::audit::AuditConfig::default(),
             embedder: None,
@@ -339,7 +347,13 @@ impl Loaded {
     /// Running OpenSearch jobs (ISM steps) and connector syncs write through the cluster like
     /// requests do.
     fn pinned(&self) -> bool {
-        !self.cluster.tasks.is_empty() || self.cluster.jobs.busy() || self.cluster.xpack.connector_syncs.busy() || self.cluster.xpack.alerting_runs.busy()
+        !self.cluster.tasks.is_empty()
+            || self.cluster.jobs.busy()
+            || self.cluster.xpack.connector_syncs.busy()
+            || self.cluster.xpack.alerting_runs.busy()
+            // A following cluster stays loaded (a sleeping follower would lag without bound),
+            // and so does one whose follower hasn't finished stopping.
+            || self.data.as_ref().is_some_and(|d| d.follow_busy(&self.cluster))
     }
 
     /// Whether open scrolls or points in time keep the cluster loaded at `now_ms`: until the
@@ -1532,6 +1546,8 @@ impl Node {
         cfg.sealer = self.cfg.sealer.clone();
         cfg.unsealed_secrets = self.cfg.unsealed_secrets;
         cfg.links = self.cfg.links.clone();
+        // Only durable clusters follow or are followed.
+        cfg.follow_grants = self.cfg.follow_grants.clone().filter(|_| data_store.is_some());
         cfg.sites = self.cfg.sites.clone();
         cfg.embedder = self.cfg.embedder.clone().map(|p| p as Arc<dyn search_es::xpack::inference::local::Embedder>);
         cfg.catalog_id = spec.catalog_id.clone();
@@ -1588,8 +1604,18 @@ impl Node {
                 data.set_lease_check(self.leases.get().and_then(|l| l.validity(&spec.name)));
                 data.set_verify_owner(verify_owner);
                 data.set_analysis_budget(self.analysis.clone());
+                data.set_follow_config(self.cfg.follow);
                 cluster.engine = search_es::engine::Engine::with_storage(data.clone());
                 stats = data.recover(&cluster).await?;
+                // A leader's grants are evaluated again against the security state it loaded
+                // (whatever changed it while nobody watched), and a cluster that still has
+                // followers says what this tenure adopted before it serves anything.
+                Box::pin(search_es::xpack::ccr::reevaluate_grants(&cluster)).await.map_err(|e| anyhow::anyhow!("evaluating the cluster's replication grants: {}", e.reason()))?;
+                let followed = cluster.config.follow_grants.as_ref().is_some_and(|g| !g.held(search_es::remote::links::local_ref(&cluster)).is_empty());
+                if followed {
+                    use search_es::xpack::ccr::FollowStorage;
+                    Box::pin(data.make_followable(&cluster)).await.map_err(|e| anyhow::anyhow!("saying what this tenure adopted: {}", e.reason()))?;
+                }
                 // Async results an earlier instance stored; their changes are stored from now on.
                 if let Err(e) = cluster.restore_async_results() {
                     tracing::warn!(cluster = spec.name, error = %e.reason(), "reading stored async results failed");
@@ -1603,6 +1629,11 @@ impl Node {
         let cluster = Arc::new(cluster);
         // `wait_for_completion=false` by-query tasks run on after their response.
         cluster.enable_background_tasks();
+        if let Some(d) = &data {
+            // Follower indices keep reading their leaders.
+            d.bind(&cluster);
+            d.ensure_follow_task(&cluster);
+        }
         if data.is_some() {
             // Snapshot copies a crash left unrecorded; off the wake path (it lists the pins).
             let (c, grace) = (Arc::downgrade(&cluster), self.cfg.snapshot_leftover_grace);
@@ -2543,6 +2574,25 @@ impl Node {
             None => self.audit.remembered(name, spec.catalog_id.as_deref()).unwrap_or_else(|| Arc::new(audit::Snapshot::defaults(spec.dialect, name, &stable_node_id(name), &self.cfg.node_name))),
         };
         audit::failed_login(&audit::AuditLog(self.audit.clone()), &snap, req, user.as_deref());
+    }
+
+    /// Cluster `name` as loaded here, if it is the one with catalog id `catalog_id` (a deleted
+    /// cluster's name may be another's by now).
+    pub fn loaded_as(&self, name: &str, catalog_id: Option<&str>) -> Option<Arc<Loaded>> {
+        self.get_loaded(name).filter(|l| catalog_id.is_none() || l.spec().catalog_id.as_deref() == catalog_id)
+    }
+
+    /// Records one of roll's control-plane actions on cluster `name` (catalog id `catalog_id`) in
+    /// its audit log, kept under `under` (the name, or the one a deleted cluster's storage has):
+    /// with the loaded cluster's ids, or a sleeping one's as it last had them here, never those of
+    /// another cluster that took the name since. Never wakes the cluster.
+    pub fn audit_control(&self, under: &str, name: &str, dialect: Dialect, catalog_id: Option<&str>, ev: &search_es::xpack::security::audit::ControlEvent) {
+        use search_es::xpack::security::audit;
+        let snap = match self.loaded_as(name, catalog_id) {
+            Some(l) => audit::snapshot(&l.cluster),
+            None => self.audit.remembered(name, catalog_id).unwrap_or_else(|| Arc::new(audit::Snapshot::defaults(dialect, name, &stable_node_id(name), &self.cfg.node_name))),
+        };
+        audit::control(&audit::AuditLog(self.audit.clone()), under, &snap.origin, ev);
     }
 
     /// Counts a request in flight on `loaded`, unless it is being unloaded (the residency

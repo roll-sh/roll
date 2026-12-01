@@ -196,7 +196,7 @@ export function ConnectAgent({ prominent }: { prominent: boolean }) {
             {made ? (
               <>
                 <div className="flex items-center gap-2 text-[12.5px] font-medium">
-                  <span className={`grid size-5 place-items-center rounded-full ${copied ? "bg-ok/15 text-ok" : "bg-fg/[0.08] text-muted"}`}>{copied ? <Check className="size-3" strokeWidth={2.5} /> : <Copy className="size-3" />}</span>
+                  <span className={`grid size-5 place-items-center rounded-full ${copied ? "bg-ok/15 text-ok" : "bg-fg/[0.08] text-muted"}`}>{copied ? <Check className="size-3.5" strokeWidth={2.5} /> : <Copy className="size-3.5" />}</span>
                   {copied ? "Copied. Paste it into your agent." : "The prompt is ready."}
                   <button type="button" onClick={() => copy(made.prompt)} className="ml-auto rounded-md border border-line-2 px-2 py-0.5 text-[11.5px] font-normal text-muted transition-colors duration-150 hover:border-line-3 hover:text-fg">
                     {copied ? "Copy again" : "Copy"}
@@ -230,6 +230,15 @@ export function ConnectAgent({ prominent }: { prominent: boolean }) {
             )}
             {error && <p className="rise mt-2.5 text-[11.5px] text-danger">{error}</p>}
           </div>
+          <Link
+            href="/dashboard/access"
+            onClick={() => toggle(false)}
+            className="flex items-center gap-2 border-t border-line px-4 py-2.5 text-[11.5px] text-muted transition-colors duration-150 hover:text-fg"
+          >
+            <KeyRound className="size-3.5 text-subtle" />
+            Tokens, approvals and the audit log
+            <ArrowUpRight className="ml-auto size-3.5 text-subtle" />
+          </Link>
         </PopoverPopup>
       </Popover>
     </AgentsLayer>

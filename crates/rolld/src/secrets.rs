@@ -2363,6 +2363,51 @@ impl s3_server::TargetCredentials for ForStorage {
     }
 }
 
+/// roll secrets for roll's MCP gateway (`roll_mcp::gateway::SecretRefs`): a project upstream's
+/// `roll://` credential is bound by whoever registers it (`Secrets::bind_ref`, the caller as a
+/// request to secrets would be) and read as that maker at every request (`resolve_as`, their
+/// rights looked up again), for the upstream (`mcp:mcp_upstream:<id>` in the audit log). A
+/// reference reads only into the project the upstream is at home in.
+pub struct ForMcp(pub Arc<Secrets>);
+
+impl ForMcp {
+    fn resource(upstream: &str) -> roll_secrets::ResourceRef {
+        roll_secrets::ResourceRef::new(roll_workspace::Kind::McpUpstream, upstream)
+    }
+
+    /// Whether `reference` reads into `project` for the upstream: the one project that holds it
+    /// and stands for it (`Secrets::project_for`) must be its home, never another canvas's.
+    fn in_home(&self, resource: &roll_secrets::ResourceRef, reference: &str, project: &str) -> Result<(), roll_secrets::Refusal> {
+        let named = roll_secrets::Reference::parse(reference)?.ok_or_else(|| roll_secrets::Refusal::BadReference("it doesn't start with roll://".into()))?;
+        match self.0.project_for(resource, named.project.as_deref())? {
+            p if p == project => Ok(()),
+            p => Err(roll_secrets::Refusal::NotTrusted(format!("{reference} reads from project {p}, and the upstream is at home in {project}"))),
+        }
+    }
+}
+
+impl roll_mcp::gateway::SecretRefs for ForMcp {
+    fn bind(&self, upstream: &str, project: &str, reference: &str, who: &roll_mcp::gateway::Who) -> Result<String, roll_access::Error> {
+        use roll_access::Error as A;
+        let resource = Self::resource(upstream);
+        let caller = self.0.caller_of(who.operator, who.user.as_ref(), who.grant.as_ref()).map_err(|e| A::Forbidden(e.to_string()))?;
+        let maker = self.in_home(&resource, reference, project).and_then(|()| self.0.bind_ref(&resource, reference, &caller)).map_err(|e| match e {
+            roll_secrets::Refusal::NotAllowed(_) | roll_secrets::Refusal::MakerUnreachable(_) | roll_secrets::Refusal::Protected(_) => A::Forbidden(e.to_string()),
+            roll_secrets::Refusal::Failed(e) => A::Internal(e.to_string()),
+            e => A::BadRequest(e.to_string()),
+        })?;
+        serde_json::to_value(&maker).ok().and_then(|v| v.as_str().map(str::to_string)).ok_or_else(|| A::Internal("a maker that isn't a string".into()))
+    }
+
+    fn resolve(&self, upstream: &str, project: &str, reference: &str, maker: &str) -> Result<roll_mcp::gateway::Secret, String> {
+        let resource = Self::resource(upstream);
+        let maker: roll_secrets::Maker = serde_json::from_value(serde_json::Value::String(maker.to_string())).map_err(|_| "nobody roll knows chose it".to_string())?;
+        self.in_home(&resource, reference, project).map_err(|e| e.to_string())?;
+        let v = self.0.resolve_as(&resource, reference, &maker).map_err(|e| e.to_string())?;
+        Ok(roll_mcp::gateway::Secret::new(v.value.expose()))
+    }
+}
+
 /// roll secrets for roll search's snapshot repositories (`search_control::secret_refs`): a
 /// repository's `roll://` credentials are bound by the caller who writes them
 /// (`Secrets::bind_ref`, the caller as a request to secrets would be), and read as that maker
@@ -3095,7 +3140,7 @@ mod tests {
     fn only_roll_mcps_guard_keeps_the_guard_header() {
         let req = || super::Request::builder().uri("/v1/secrets/projects/p/leaks").header("x-roll-guard", "1").body(super::Body::empty()).unwrap();
         assert!(super::keep_guard_header(req()).headers().get("x-roll-guard").is_none(), "a caller's own header is dropped");
-        let call = |tool: &str| roll_access::evaluate::McpCall { tool: tool.into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, quiet: false, unattended: false };
+        let call = |tool: &str| roll_access::evaluate::McpCall { tool: tool.into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false };
         let mut other = req();
         other.extensions_mut().insert(call("secrets_scan"));
         assert!(super::keep_guard_header(other).headers().get("x-roll-guard").is_none(), "another tool's isn't the guard");

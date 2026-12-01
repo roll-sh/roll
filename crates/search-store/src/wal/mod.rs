@@ -103,6 +103,11 @@ pub struct WalConfig {
     /// Local bytes not yet in object storage past which appends fail with [`WalFull`] (0: no
     /// limit). Also the most local disk shipped files may keep for fast replay.
     pub max_local_bytes: u64,
+    /// Write the mapping version an operation needs into its record
+    /// ([`WalShard::append_parts_versioned`]). Off by default: a node from before the field
+    /// existed can't read such a record, so it goes on only once every node that may replay
+    /// this node's WAL understands it (see [`record`]'s module docs).
+    pub mapping_versions: bool,
 }
 
 impl Default for WalConfig {
@@ -120,6 +125,7 @@ impl Default for WalConfig {
             zstd_level: 1,
             replay_cache_bytes: 256 << 20,
             max_local_bytes: 8 << 30,
+            mapping_versions: false,
         }
     }
 }
@@ -167,12 +173,17 @@ pub struct WalSource {
     /// and wherever they land). `None`: no leases, every record counts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epoch: Option<u64>,
+    /// Closed by the node that wrote it, after everything it held was in object storage: a
+    /// file of the range that isn't there never will be. (A reader that can't wait for the
+    /// writer's local files, a follower of the shard, then knows a gap is final.)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shipped: bool,
 }
 
 impl WalSource {
     /// A range of `node`'s files from `from` on, open-ended.
     pub(crate) fn open(node: &str, cluster: &str, from: u64) -> Self {
-        Self { node: node.into(), cluster: cluster.into(), from, to: None, until_ms: None, since_ms: None, max_seq_no: None, skip: Vec::new(), exact: false, epoch: None }
+        Self { node: node.into(), cluster: cluster.into(), from, to: None, until_ms: None, since_ms: None, max_seq_no: None, skip: Vec::new(), exact: false, epoch: None, shipped: false }
     }
 
     pub(crate) fn skips(&self, seq: u64) -> bool {
@@ -969,6 +980,13 @@ impl WalShard {
     /// Append one operation whose payload is the concatenation of `parts` (framing plus a
     /// document, say) without first copying them into one buffer.
     pub fn append_parts(&self, seq_no: i64, parts: &[&[u8]]) -> anyhow::Result<Lsn> {
+        self.append_parts_versioned(seq_no, 0, parts)
+    }
+
+    /// [`WalShard::append_parts`] for an operation parsed with version `mapping_version` of its
+    /// index's mapping (0: unknown). The record carries it when [`WalConfig::mapping_versions`]
+    /// is on, for followers of the index (docs/search/cross-cluster-replication.md).
+    pub fn append_parts_versioned(&self, seq_no: i64, mapping_version: u64, parts: &[&[u8]]) -> anyhow::Result<Lsn> {
         let sh = &*self.sh;
         let cap = sh.cfg.max_local_bytes;
         if cap > 0 {
@@ -980,7 +998,8 @@ impl WalShard {
         }
         let (cluster, uuid, shard, epoch) = (&*self.cluster, self.shard.index_uuid.as_str(), self.shard.shard, self.epoch);
         record::check_payload_len(cluster, uuid, parts.iter().map(|p| p.len()).sum())?;
-        let encode = |buf: &mut Vec<u8>, at: u64| record::encode_parts(buf, at, seq_no, epoch, cluster, uuid, shard, parts);
+        let mapping_version = if sh.cfg.mapping_versions { mapping_version } else { 0 };
+        let encode = |buf: &mut Vec<u8>, at: u64| record::encode_versioned(buf, at, seq_no, epoch, mapping_version, cluster, uuid, shard, parts);
         self.encode_and_push(now_ms(), 1, seq_no, &encode)
     }
 

@@ -318,6 +318,12 @@ impl apps_control::integrations::Resources for FakeResources {
         anyhow::ensure!(stream == "st_ag2345678abc", "no stream {stream}");
         Ok(BACKLOG.load(Ordering::SeqCst))
     }
+
+    async fn depth(&self, vhost: &str, queue: &str) -> anyhow::Result<u64> {
+        DEPTH_READ.lock().push(vhost.to_string());
+        anyhow::ensure!(queue == "jobs", "no queue {queue}");
+        Ok(DEPTH.load(Ordering::SeqCst))
+    }
 }
 
 fn orders_pw() -> String {
@@ -326,6 +332,9 @@ fn orders_pw() -> String {
 
 /// The fake stream's consumer group lag (a scaling worker's test sets it).
 static BACKLOG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DEPTH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The vhosts whose depth was read.
+static DEPTH_READ: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 struct World {
     apps: Arc<Apps>,
@@ -3746,6 +3755,196 @@ async fn a_previews_snapshot_goes_to_roll_previews_with_the_bypass() {
     assert_eq!(send("home&head=0dd", Some(bypass), png()).await.0, StatusCode::CONFLICT, "a picture of an older head: roll previews' head check");
 }
 
+/// A private preview's services on roll apps reach each other as on roll's own runtime (roll
+/// previews' #1451 and #1502): the preview's key, its own pages' preflights, a visitor handed on
+/// from one service's host to the others' (a link past a sibling it doesn't open, a person's
+/// ticket only where their login is taken), and a visitor's cookie refused on a request another
+/// site's page made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_private_previews_services_reach_each_other() {
+    let w = world_with(|c| c.web_url = Some("https://roll.test".into())).await;
+    struct Start;
+    impl apps_control::integrations::VisitorSignIn for Start {
+        fn start_url(&self, provider: &str, request: &str, _orgs: bool) -> Option<String> {
+            Some(format!("https://api.roll.test/v1/accounts/oauth/{provider}/visit?r={request}"))
+        }
+    }
+    w.apps.set_visitor_sign_in(Arc::new(Start));
+    let sha = |v: &str| { use sha2::Digest; sha2::Sha256::digest(v.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>() };
+    let (token, key) = ("visitor-token-0123456789abc", "rpk_0123456789abcdef0123");
+    let as_operator = |path: String, body: Value, person: bool| {
+        let mut r = Request::builder().method("PUT").uri(path).header("content-type", "application/json").body(Body::from(body.to_string())).unwrap();
+        if person {
+            r.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, session: "ses_1".into() });
+        } else {
+            r.extensions_mut().insert(roll_auth::Operator);
+        }
+        let api = w.api.clone();
+        async move {
+            let resp = api.oneshot(r).await.unwrap();
+            let st = resp.status();
+            (st, serde_json::from_slice::<Value>(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap_or(Value::Null))
+        }
+    };
+    let mut svcs = Vec::new();
+    for name in ["web", "api"] {
+        let (svc, _) = image_service(&w, name, json!({"port": 80})).await;
+        let id = svc["id"].as_str().unwrap().to_string();
+        let pv = format!("/v1/apps/services/{id}/environments/pv-1");
+        let (st, e) = as_operator(pv.clone(), json!({"ephemeral": true, "access": {"token": token, "key_sha256": sha(key)}}), false).await;
+        assert_eq!(st, StatusCode::OK, "{e}");
+        assert!(!e.to_string().contains(&sha(key)), "never its hash");
+        let (_, d) = call(&w.api, "POST", &format!("{pv}/deploys"), Some(json!({}))).await;
+        settled(&w, &id, "pv-1", d["id"].as_str().unwrap()).await;
+        svcs.push((id, e["url"].as_str().unwrap().to_string()));
+    }
+    let [(web, web_o), (api, api_o)] = <[(String, String); 2]>::try_from(svcs).unwrap();
+    // The key is roll previews' to set, on its pv- environments only.
+    let key_on = |id: &str, env: &str| (format!("/v1/apps/services/{id}/environments/{env}"), json!({"access": {"token": token, "key_sha256": sha("another")}}));
+    let (path, body) = key_on(&api, "pv-1");
+    assert_eq!(as_operator(path, body, true).await.0, StatusCode::FORBIDDEN, "a person's");
+    let (path, body) = key_on(&api, "production");
+    assert_eq!(as_operator(path, body, false).await.0, StatusCode::BAD_REQUEST, "not a preview's");
+    let (web_h, api_h) = (host(&json!(web_o)), host(&json!(api_o)));
+    let ask = |method: &str, at: &str, path: &str, headers: &[(&str, &str)]| {
+        let mut r = Request::builder().method(method).uri(path).header("host", at);
+        for (k, v) in headers {
+            r = r.header(*k, *v);
+        }
+        let (public, req) = (w.public.clone(), r.body(Body::empty()).unwrap());
+        async move {
+            let resp = public.oneshot(req).await.unwrap();
+            let (st, hd) = (resp.status(), resp.headers().clone());
+            let b = resp.into_body().collect().await.unwrap().to_bytes();
+            (st, hd, serde_json::from_slice::<Value>(&b).unwrap_or(Value::Null))
+        }
+    };
+    // 1. One service calling the other with the preview's key: in, no cookie, no redirect.
+    let (st, _, body) = ask("GET", &api_h, "/me", &[("x-roll-preview-key", key)]).await;
+    assert_eq!((st, body["path"].as_str()), (StatusCode::OK, Some("/me")), "{body}");
+    assert_eq!(ask("GET", &api_h, "/me", &[("x-roll-preview-key", "rpk_not-the-key")]).await.0, StatusCode::UNAUTHORIZED);
+    // 2. A preflight from the preview's own page: roll's 204, never the app's; another site's
+    // falls to the gate.
+    let preflight = |origin: &str| ask("OPTIONS", &api_h, "/cart", &[("origin", origin), ("access-control-request-method", "POST"), ("access-control-request-headers", "content-type")]);
+    let (st, hd, body) = preflight(&web_o).await;
+    assert_eq!((st, &hd["access-control-allow-origin"], &hd["access-control-allow-credentials"], &hd["access-control-allow-headers"]), (StatusCode::NO_CONTENT, &web_o.parse::<axum::http::HeaderValue>().unwrap(), &"true".parse::<axum::http::HeaderValue>().unwrap(), &"content-type".parse::<axum::http::HeaderValue>().unwrap()));
+    assert_eq!(body, Value::Null, "the app never answered");
+    let (st, hd, _) = preflight("http://evil.example").await;
+    assert!(st == StatusCode::UNAUTHORIZED && !hd.contains_key("access-control-allow-origin"), "{st} {hd:?}");
+    // 3. A visitor let in at web is handed on to api and back, once: the token in each hop's URL
+    // only, nothing of the URL told to the next host.
+    let cookie = format!("roll_access_pv-1={token}");
+    let navigate = |cookie: &str| ask("GET", &web_h, "/cart?x=1", &[("cookie", cookie), ("sec-fetch-dest", "document"), ("accept", "text/html")]);
+    let (st, hd, _) = navigate(&cookie).await;
+    let q = |v: &str| percent_encoding::utf8_percent_encode(v, percent_encoding::NON_ALPHANUMERIC).to_string();
+    assert_eq!((st, hd["location"].to_str().unwrap()), (StatusCode::FOUND, format!("{api_o}/__roll/pass?roll_access={}&from={}&to=%2Fcart%3Fx%3D1", q(token), q(&web)).as_str()));
+    assert_eq!(hd["referrer-policy"], "no-referrer");
+    let mark = hd["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
+    assert!(mark.starts_with("roll_pass_pv-1=") && !hd["set-cookie"].to_str().unwrap().contains("Max-Age"), "a link's round lasts as its cookie, the browser's session: {mark}");
+    let pass = hd["location"].to_str().unwrap().trim_start_matches(&api_o).to_string();
+    let (st, hd, _) = ask("GET", &api_h, &pass, &[]).await;
+    assert_eq!((st, hd["location"].to_str().unwrap(), &hd["referrer-policy"]), (StatusCode::FOUND, format!("{web_o}/cart?x=1").as_str(), &"no-referrer".parse::<axum::http::HeaderValue>().unwrap()));
+    let set: Vec<&str> = hd.get_all("set-cookie").iter().map(|v| v.to_str().unwrap()).collect();
+    assert!(set.iter().any(|c| c.starts_with(&format!("{cookie};"))) && set.iter().any(|c| c.starts_with("roll_pass_pv-1=")), "{set:?}");
+    let (st, _, body) = navigate(&format!("{cookie}; {mark}")).await;
+    assert_eq!((st, body["cookie"].as_str()), (StatusCode::OK, Some("")), "once, and the app sees none of roll's cookies: {body}");
+    let (st, hd, _) = ask("GET", &api_h, &format!("/__roll/pass?roll_access=wrong-token-0123456789&from={}&to=%2F", q(&web)), &[]).await;
+    assert!(st == StatusCode::FOUND && hd.get("set-cookie").is_none() && hd["location"] == format!("{web_o}/").as_str(), "a grant that doesn't hold sets nothing: {hd:?}");
+    let (st, hd, _) = ask("GET", &api_h, &format!("/__roll/pass?roll_access={token}&from=svc_elsewhere&to=%2F"), &[]).await;
+    assert!(st == StatusCode::UNAUTHORIZED && hd.get("set-cookie").is_none(), "only from one of the preview's hosts");
+    // A link followed again by someone already in: its token off the URL the app sees.
+    let (_, _, body) = ask("GET", &api_h, "/cart?roll_share=x&y=1", &[("cookie", &cookie)]).await;
+    assert_eq!(body["query"], "y=1", "{body}");
+    // 4. A cookie's request another site's page made (its Origin): 403, never the app's; the
+    // preview's own page's goes on, and one without the cookie reads why.
+    let (st, hd, _) = ask("POST", &api_h, "/cart", &[("cookie", &cookie), ("origin", "http://shop-pv-2.apps.localhost:7080")]).await;
+    assert!(st == StatusCode::FORBIDDEN && !hd.contains_key("access-control-allow-origin"), "{st}");
+    assert_eq!(ask("POST", &api_h, "/cart", &[("cookie", &cookie), ("origin", &web_o)]).await.0, StatusCode::OK);
+    let (st, hd, _) = ask("GET", &api_h, "/me", &[("origin", &web_o), ("sec-fetch-dest", "empty")]).await;
+    assert_eq!((st, hd.get("access-control-allow-origin").and_then(|v| v.to_str().ok())), (StatusCode::UNAUTHORIZED, Some(web_o.as_str())));
+    // 5. No Origin (a `<script src>`): another host's page by its Referer, or a script naming no
+    // page, is refused; the preview's own page's script, and an image naming none, go on.
+    let subresource = |dest: &str, referer: Option<&str>| {
+        let mut h = vec![("cookie", cookie.as_str()), ("sec-fetch-site", "same-site"), ("sec-fetch-mode", "no-cors"), ("sec-fetch-dest", dest)];
+        h.extend(referer.map(|r| ("referer", r)));
+        let asked = ask("GET", &api_h, "/app.js", &h);
+        async move { asked.await.0 }
+    };
+    assert_eq!(subresource("script", Some("http://shop-pv-2.apps.localhost:7080/")).await, StatusCode::FORBIDDEN);
+    assert_eq!(subresource("image", Some("http://shop-pv-2.apps.localhost:7080/")).await, StatusCode::FORBIDDEN, "whatever it asks for");
+    assert_eq!(subresource("script", None).await, StatusCode::FORBIDDEN);
+    assert_eq!(subresource("script", Some(&format!("{web_o}/cart"))).await, StatusCode::OK);
+    assert_eq!(subresource("image", None).await, StatusCode::OK);
+    // A fork's preview (as roll previews says) registers no service worker.
+    let (st, _) = as_operator(format!("/v1/apps/services/{api}/environments/pv-1"), json!({"access": {"token": token, "untrusted": true}}), false).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ask("GET", &api_h, "/sw.js", &[("cookie", &cookie), ("service-worker", "script")]).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(ask("GET", &api_h, "/me", &[("x-roll-preview-key", key)]).await.0, StatusCode::OK, "the key it had stays");
+    // A person can't drop them with the rest of the access, nor lose them putting it again.
+    let pv_api = format!("/v1/apps/services/{api}/environments/pv-1");
+    assert_eq!(as_operator(pv_api.clone(), json!({"access": null}), true).await.0, StatusCode::FORBIDDEN);
+    let (st, e) = as_operator(pv_api, json!({"access": {"token": token}}), true).await;
+    assert_eq!(st, StatusCode::OK, "{e}");
+    assert_eq!(ask("GET", &api_h, "/sw.js", &[("cookie", &cookie), ("service-worker", "script")]).await.0, StatusCode::FORBIDDEN, "still a fork's");
+    assert_eq!(ask("GET", &api_h, "/me", &[("x-roll-preview-key", key)]).await.0, StatusCode::OK, "its key too");
+    // 6. pv-2: web and cart open to one link and to roll's people, api to another link and only
+    // acme.com's GitHub people. The link's round passes api by and still reaches cart; a roll
+    // person's ticket goes only to cart.
+    let (cart, _) = image_service(&w, "cart", json!({"port": 80})).await;
+    let cart = cart["id"].as_str().unwrap().to_string();
+    let sso = json!({"provider": "github", "allow": ["@acme.com"]});
+    let mut origins = Vec::new();
+    for (id, access) in [(&web, json!({"token": token, "signed_in": true})), (&api, json!({"token": "another-token-0123456789ab", "sso": sso.clone()})), (&cart, json!({"token": token, "signed_in": true}))] {
+        let pv = format!("/v1/apps/services/{id}/environments/pv-2");
+        let (st, e) = as_operator(pv.clone(), json!({"ephemeral": true, "access": access}), false).await;
+        assert_eq!(st, StatusCode::OK, "{e}");
+        let (_, d) = call(&w.api, "POST", &format!("{pv}/deploys"), Some(json!({}))).await;
+        settled(&w, id, "pv-2", d["id"].as_str().unwrap()).await;
+        origins.push(e["url"].as_str().unwrap().to_string());
+    }
+    let [web2, api2, cart2] = <[String; 3]>::try_from(origins).unwrap();
+    let (web2_h, api2_h, cart2_h) = (host(&json!(web2)), host(&json!(api2)), host(&json!(cart2)));
+    let path_of = |location: &str, origin: &str| location.strip_prefix(origin).unwrap_or_else(|| panic!("{location} isn't at {origin}")).to_string();
+    let link2 = format!("roll_access_pv-2={token}");
+    let (st, hd, _) = ask("GET", &web2_h, "/x", &[("cookie", &link2), ("sec-fetch-dest", "document")]).await;
+    assert_eq!((st, hd["location"].to_str().unwrap()), (StatusCode::FOUND, format!("{api2}/__roll/pass?roll_access={}&from={}&to=%2Fx", q(token), q(&web)).as_str()));
+    let (st, hd, _) = ask("GET", &api2_h, &path_of(hd["location"].to_str().unwrap(), &api2), &[]).await;
+    assert_eq!((st, hd.get("set-cookie"), hd["location"].to_str().unwrap()), (StatusCode::FOUND, None, format!("{cart2}/__roll/pass?roll_access={}&from={}&to=%2Fx", q(token), q(&web)).as_str()), "not api's link: on to cart");
+    let (st, hd, _) = ask("GET", &cart2_h, &path_of(hd["location"].to_str().unwrap(), &cart2), &[]).await;
+    let set: Vec<&str> = hd.get_all("set-cookie").iter().map(|v| v.to_str().unwrap()).collect();
+    assert_eq!((st, hd["location"].to_str().unwrap()), (StatusCode::FOUND, format!("{web2}/x").as_str()));
+    assert!(set.iter().any(|c| c.starts_with(&format!("{link2};"))) && set.iter().any(|c| c.starts_with("roll_pass_pv-2=")) && set.iter().all(|c| !c.contains("Max-Age")), "{set:?}");
+    // Ada, signed in to roll at web: handed on past api (a roll login isn't one it takes) to cart,
+    // the round remembered for as long as her session lasts.
+    let state = "state-0123456789abcdef0123456789abcdef";
+    let mut r = Request::builder().method("POST").uri(format!("/v1/apps/services/{web}/environments/pv-2/visit")).header("content-type", "application/json").body(Body::from(json!({"to": format!("{web2}/x"), "state": sha(state)}).to_string())).unwrap();
+    r.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, session: "ses_1".into() });
+    let t: Value = serde_json::from_slice(&w.api.clone().oneshot(r).await.unwrap().into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let url = t["url"].as_str().unwrap_or_else(|| panic!("{t}"));
+    let (st, hd, _) = ask("GET", &web2_h, &path_of(url, &web2), &[("cookie", &format!("roll_visit_state_pv-2={state}"))]).await;
+    assert_eq!(st, StatusCode::FOUND, "{hd:?}");
+    let session = hd["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
+    let signed_in = || ask("GET", &web2_h, "/x", &[("cookie", session.as_str()), ("sec-fetch-dest", "document")]);
+    let (st, hd, _) = signed_in().await;
+    let first = hd["location"].to_str().unwrap().to_string();
+    assert!(st == StatusCode::FOUND && first.starts_with(&format!("{cart2}/__roll/pass?ticket=rlv_")), "{first}");
+    let age: i64 = hd["set-cookie"].to_str().unwrap().split("Max-Age=").nth(1).and_then(|a| a.split(';').next()).and_then(|a| a.parse().ok()).unwrap_or(0);
+    assert!(age > 43_000, "{:?}", hd["set-cookie"]);
+    let (st, hd, _) = ask("GET", &cart2_h, &path_of(&first, &cart2), &[]).await;
+    assert_eq!((st, hd["location"].to_str().unwrap()), (StatusCode::FOUND, format!("{web2}/x").as_str()));
+    let cart_session = hd.get_all("set-cookie").iter().map(|v| v.to_str().unwrap()).find(|c| c.starts_with("roll_visit_pv-2=")).unwrap().split(';').next().unwrap().to_string();
+    assert_eq!(ask("GET", &cart2_h, "/me", &[("cookie", &cart_session)]).await.0, StatusCode::OK);
+    // A ticket to cart, then cart taking only acme.com's GitHub people: the ticket opens nothing,
+    // and the roll session cart had ends.
+    let (_, hd, _) = signed_in().await;
+    let second = hd["location"].to_str().unwrap().to_string();
+    let (st, e) = as_operator(format!("/v1/apps/services/{cart}/environments/pv-2"), json!({"access": {"token": token, "sso": sso}}), false).await;
+    assert_eq!(st, StatusCode::OK, "{e}");
+    let (st, hd, _) = ask("GET", &cart2_h, &path_of(&second, &cart2), &[]).await;
+    assert!(st == StatusCode::FOUND && hd.get("set-cookie").is_none() && hd["location"] == format!("{web2}/x").as_str(), "{hd:?}");
+    assert_ne!(ask("GET", &cart2_h, "/me", &[("cookie", &cart_session)]).await.0, StatusCode::OK, "a roll login where none is taken");
+}
+
 /// A hostname another environment holds is taken by whoever proves its DNS (Vercel's "linked to
 /// another team"): a TXT record of the claimant's own at its challenge name, then one write moves
 /// it, and the holder is told. Where every tenant's CNAME points at one target (Cloudflare for
@@ -6503,6 +6702,70 @@ async fn a_worker_follows_its_streams_backlog() {
     assert_eq!((s["backlog"].as_u64(), s["wanted"].as_u64()), (Some(35), Some(4)), "two series of it: the largest, 35, wants 4: {s}");
 }
 
+/// A worker follows a roll queue's depth as it follows a stream's lag: out while it fills, in
+/// and down to zero once it's drained, and only for a queue on its own project's canvas (another
+/// tenant's is never read).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_follows_its_queues_depth() {
+    let w = world_with(|c| c.live.scale_down_after = Duration::ZERO).await;
+    let ws = w.apps.deps.workspace.clone().unwrap();
+    ws.place(roll_workspace::Scope::All, &w.project, roll_workspace::Kind::Queue, "orders", 0.0, 0.0).unwrap();
+    let run = json!({"type": "worker", "min_instances": 0, "max_instances": 4, "scale": {"vhost": "orders", "queue": "jobs", "per_instance": 10}});
+    let (svc, d) = image_service(&w, "mailer", run).await;
+    assert_eq!(d["status"], "active", "{d}");
+    let id = svc["id"].as_str().unwrap().to_string();
+    let live = w.apps.live(&id, "production");
+    let up = |w: &World| w.fake.instances(&id).iter().filter(|(_, _, st)| *st == FakeState::Running).count();
+    let settle = |depth: u64, want: usize| {
+        let (w, live) = (&w, live.clone());
+        async move {
+            DEPTH.store(depth, Ordering::SeqCst);
+            for _ in 0..300 {
+                w.apps.scale_workers().await;
+                live.tick().await;
+                if up(w) == want {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(up(w), want, "{depth} queued at 10 each");
+        }
+    };
+    settle(25, 3).await;
+    let (_, env) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production"), None).await;
+    assert_eq!(env["scaling"], json!({"backlog": 25, "wanted": 3}), "{env}");
+    // Drained: one at a time, down to none (a floor of 0).
+    settle(0, 0).await;
+    // Each run of steps one way is one event, the reason its backlog.
+    let mut ev = Value::Null;
+    for _ in 0..500 {
+        ev = call(&w.api, "GET", "/v1/apps/events?after=0", None).await.1;
+        let ours: Vec<&Value> = ev["events"].as_array().unwrap().iter().filter(|e| e["service"] == id.as_str() && e["kind"].as_str().is_some_and(|k| k.starts_with("scale."))).collect();
+        if ours.len() == 2 {
+            assert_eq!((&ours[0]["kind"], &ours[0]["data"]["to"], &ours[1]["kind"], &ours[1]["data"]["to"]), (&json!("scale.out"), &json!(3), &json!("scale.in"), &json!(0)), "{ev}");
+            ev = Value::Null;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(ev.is_null(), "a scale.out and a scale.in: {ev}");
+    // A queue on another project's canvas only: refused, never read.
+    let other = ws.create("", "elsewhere", "", None).unwrap().id;
+    ws.place(roll_workspace::Scope::All, &other, roll_workspace::Kind::Queue, "billing", 0.0, 0.0).unwrap();
+    let (st, s) = call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(json!({"run": {"scale": {"vhost": "billing", "queue": "jobs"}}}))).await;
+    assert_eq!(st, StatusCode::OK, "{s}");
+    let (_, r) = call(&w.api, "POST", &format!("/v1/apps/services/{id}/environments/production/redeploy"), Some(json!({}))).await;
+    assert_eq!(settled(&w, &id, "production", r["id"].as_str().unwrap()).await["status"], "active");
+    DEPTH_READ.lock().clear();
+    DEPTH.store(25, Ordering::SeqCst);
+    w.apps.scale_workers().await;
+    assert!(!DEPTH_READ.lock().contains(&"billing".to_string()), "another project's queue isn't read");
+    let (_, env) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production"), None).await;
+    assert_eq!(env["scaling"]["backlog"], Value::Null, "{env}");
+    let (_, logs) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production/logs"), None).await;
+    assert!(logs.to_string().contains("queue billing isn't on this service's project"), "{logs}");
+    assert_eq!(call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(json!({"run": {"scale": {"vhost": "orders", "queue": "jobs", "stream": "st_ag2345678abc"}}}))).await.0, StatusCode::BAD_REQUEST, "a queue or a stream, not both");
+}
 
 /// A rollback brings back the variables of the deployment it returns to (in the activity), or
 /// keeps today's when asked.
@@ -8846,6 +9109,7 @@ async fn a_projects_owner_is_emailed_by_default() {
     let w = world().await;
     let mail = Arc::new(FakeMail::default());
     w.apps.set_mailbox(mail.clone());
+    w.ws.set_people(Arc::new(Accounts));
     let project = w.apps.deps.workspace.as_ref().unwrap().create("usr_ada", "shop", "", None).unwrap().id;
     let new = |name: &str| json!({ "project": project, "name": name, "source": {"kind": "image", "image": "nginx:1.27"}, "run": {"port": 80} });
     assert_eq!(call(&w.api, "POST", "/v1/apps/services", Some(new("web"))).await.0, StatusCode::CREATED);
@@ -8868,6 +9132,73 @@ async fn a_projects_owner_is_emailed_by_default() {
     // An operator's project has no owner to email.
     let (st, _) = call(&w.api, "POST", &format!("/v1/apps/projects/{}/notifications", w.project), Some(json!({"kind": "email"}))).await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
+/// Accounts as roll accounts has them: every `usr_…` one can sign in, at its own address.
+struct Accounts;
+
+impl roll_workspace::People for Accounts {
+    fn person(&self, user: &str) -> Option<roll_workspace::Person> {
+        user.strip_prefix("usr_").map(|h| roll_workspace::Person { handle: h.into(), email: Some(format!("{user}@example.com")), admin: false })
+    }
+}
+
+/// Email to the team (Render's, Railway's, Heroku's; Vercel's to who pushed): a target's `to` is
+/// resolved from the project's memberships at each send, so a failed deploy mails its members as
+/// they are then (not one removed since), `admins` its admins and owners, and `author` the person
+/// who started it; the target shows its rule, never an address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_deploy_emails_the_projects_people_as_they_are_now() {
+    let w = world().await;
+    let mail = Arc::new(FakeMail::default());
+    w.apps.set_mailbox(mail.clone());
+    w.ws.set_people(Arc::new(Accounts));
+    let project = w.ws.create("usr_ada", "team", "", None).unwrap().id;
+    for (user, role) in [("usr_bob", "admin"), ("usr_cy", "viewer"), ("usr_dee", "developer")] {
+        let (_, link) = w.ws.invite(&roll_workspace::Actor::operator(), &project, &format!("{user}@example.com"), role, None).unwrap();
+        w.ws.accept(user, link.split("token=").nth(1).unwrap(), None).unwrap();
+    }
+    let base = format!("/v1/apps/projects/{project}/notifications");
+    let mut targets = Vec::new();
+    for to in ["members", "admins", "author"] {
+        let (st, t) = call(&w.api, "POST", &base, Some(json!({"kind": "email", "to": to, "events": ["deploy.failed"]}))).await;
+        assert_eq!((st, &t["to"]), (StatusCode::CREATED, &json!(to)), "{t}");
+        targets.push(t["id"].as_str().unwrap().to_string());
+    }
+    assert!(!call(&w.api, "GET", &base, None).await.1.to_string().contains('@'), "rules, never addresses");
+    assert_eq!(call(&w.api, "POST", &base, Some(json!({"kind": "email", "to": "ops@example.com"}))).await.0, StatusCode::BAD_REQUEST);
+    // An event with no deploy has no author: said in the answer (and a delivery's log), mailed to no one.
+    let (_, test) = call(&w.api, "POST", &format!("{base}/{}/test", targets[2]), None).await;
+    assert!(test["ok"] == false && test["error"].as_str().is_some_and(|e| e.contains("no one to mail")), "{test}");
+    // dee leaves before anything fails; bob's own deploy fails its health check.
+    w.ws.remove_member(&roll_workspace::Actor::operator(), &project, "usr_dee").unwrap();
+    let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": project, "name": "web", "source": {"kind": "image", "image": "nginx:1.27"}, "run": {"port": 80, "health_path": "/healthz", "health_timeout_s": 1} }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{svc}");
+    let id = svc["id"].as_str().unwrap();
+    settled(&w, id, "production", svc["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    call(&w.api, "PATCH", &format!("/v1/apps/services/{id}/environments/production/variables"), Some(json!({"set": {"FAKE_UNHEALTHY": "1"}}))).await;
+    let mut req = Request::builder().method("POST").uri(format!("/v1/apps/services/{id}/environments/production/deploys")).header("content-type", "application/json").body(Body::from("{}")).unwrap();
+    req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_bob".into(), handle: "bob".into(), admin: false, code_owner: None, session: "ses_1".into() });
+    let resp = w.api.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let d: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(settled(&w, id, "production", d["id"].as_str().unwrap()).await["status"], "failed");
+    let to = |why: &str| -> Vec<String> {
+        let mut v: Vec<String> = mail.0.lock().iter().filter(|(_, subject, text)| subject.contains("deploy failed") && text.contains(why)).map(|(u, ..)| u.clone()).collect();
+        v.sort();
+        v.dedup();
+        v
+    };
+    for _ in 0..1000 {
+        if to("member of the project").len() >= 3 && to("admins and owners").len() >= 2 && !to("you started this deploy").is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(to("member of the project"), ["usr_ada", "usr_bob", "usr_cy"]);
+    assert_eq!(to("admins and owners"), ["usr_ada", "usr_bob"]);
+    assert_eq!(to("you started this deploy"), ["usr_bob"]);
+    assert!(!mail.0.lock().iter().any(|(u, ..)| u == "usr_dee"), "a member removed since gets nothing");
 }
 
 /// Any service runs a command on a schedule (Heroku Scheduler, Vercel crons): a job of its live

@@ -469,7 +469,7 @@ async fn query(
     };
     let out = c.query_tagged(&id, &body.sql, as_, &app).await?;
     let mut answer = json!({ "results": out.results, "took_ms": started.elapsed().as_millis() as u64 });
-    // What roll did to the database before the SQL ran (an event trigger it disabled): rare, so
+    // What roll did to the database before the SQL ran (a trigger it disabled): rare, so
     // the field is only there when there's something to say.
     if !out.notices.is_empty() {
         answer["notices"] = json!(out.notices);

@@ -98,6 +98,9 @@ pub struct SearchConfig {
     pub domain: Option<String>,
     /// Default idle time before a cluster unloads (a cluster's own `idle_timeout_s` wins).
     pub idle_unload: Duration,
+    /// How follower indices are driven (cross-cluster replication: how often they look at
+    /// their leaders, how often they write their cursor).
+    pub follow: search_server::persist::FollowConfig,
     /// Local disk cache budget for segments.
     pub cache_bytes: u64,
     /// Acknowledge writes once the WAL is in object storage (ephemeral disks; always on in a
@@ -192,6 +195,7 @@ impl SearchConfig {
             public_url: None,
             domain: None,
             idle_unload: Duration::from_secs(300),
+            follow: search_server::persist::FollowConfig::default(),
             cache_bytes: 10 << 30,
             sync_objects: false,
             history_retention: Duration::from_secs(86_400),
@@ -315,7 +319,7 @@ pub struct IpRuleFields {
 const DESCRIPTION_CHARS: usize = 200;
 
 /// An allowlist as given, checked and made canonical.
-fn ip_rules(given: Vec<IpRuleInput>) -> Result<Vec<IpRule>> {
+pub(crate) fn ip_rules(given: Vec<IpRuleInput>) -> Result<Vec<IpRule>> {
     if given.len() > search_server::allow::MAX_ENTRIES {
         return Err(ControlError::Invalid(format!("ip_allowlist: at most {} entries", search_server::allow::MAX_ENTRIES)));
     }
@@ -600,7 +604,7 @@ pub fn spec_for(c: &SearchCluster) -> ClusterSpec {
 
 /// The node's allowlist for the catalog's rules. They were checked when written; one that no
 /// longer parses (a hand-edited catalog) is logged and closes the list rather than opening it.
-fn allowlist_of(rules: &[IpRule]) -> search_server::IpAllowlist {
+pub(crate) fn allowlist_of(rules: &[IpRule]) -> search_server::IpAllowlist {
     let mut nets = Vec::with_capacity(rules.len());
     for r in rules {
         match search_server::allow::parse_cidr(&r.cidr) {
@@ -1055,6 +1059,7 @@ impl Control {
         let hooks = Arc::new(ControlHooks { meter: MeterHooks(meter.clone()), wakes: wakes.clone(), control: OnceLock::new() });
         let secret_refs = Arc::new(crate::secret_refs::CatalogRefs { store: store.clone(), secrets: OnceLock::new() });
         let links = Arc::new(crate::remotes::ControlLinks::new(cfg.domain.clone()));
+        let grants = Arc::new(crate::follows::ControlGrants::default());
         let node = Node::with_hooks(
             Arc::new(SqlCatalog { store: store.clone(), wakes: wakes.clone() }),
             Arc::new(GuardedStores { inner: ObjectStores::new(data.clone()), store: store.clone(), wakes: wakes.clone() }),
@@ -1071,6 +1076,8 @@ impl Control {
                 max_analysis_bytes: cfg.max_analysis_bytes,
                 default_repository: cfg.default_repository.clone(),
                 links: Some(links.clone()),
+                follow_grants: Some(grants.clone()),
+                follow: cfg.follow,
                 sites: Some(Arc::new(crate::sites::CatalogSites { store: store.clone() })),
                 audit: cfg.audit.clone(),
                 embedder: cfg.embed.clone().map(search_server::embed::EmbedPool::new),
@@ -1108,6 +1115,7 @@ impl Control {
         // Nothing can load before the node is handed out, so the hook always finds the control.
         let _ = hooks.control.set(Arc::downgrade(&control));
         links.set(Arc::downgrade(&control));
+        grants.set(Arc::downgrade(&control));
         let _ = control.me.set(Arc::downgrade(&control));
         control.start_metering();
         control.start_gc();
@@ -2267,7 +2275,9 @@ impl Control {
             return Err(ControlError::Conflict(format!("object storage already holds data of a cluster named {target}")));
         }
         let had_data = self.data.cluster_exists(&d.stored_as).await?;
-        if had_data && let Err(e) = self.data.branch(&d.stored_as, target, None).await {
+        // Another history than the cluster had: what followed it must not take the restored
+        // one for a newer write of the same history (its epochs start over).
+        if had_data && let Err(e) = self.data.branch_with(&d.stored_as, target, None, true).await {
             let _ = self.data.delete_cluster(target).await;
             return Err(ControlError::Internal(e));
         }
@@ -2469,6 +2479,9 @@ impl Control {
         req.headers.retain(|(k, _)| {
             !k.eq_ignore_ascii_case("authorization") && !k.eq_ignore_ascii_case("host") && !k.eq_ignore_ascii_case(search_es::remote::links::REMOTE_ACCESS_HEADER)
         });
+        // Who it is made for, in the cluster's audit entries: the request's caller and address,
+        // or roll itself (a job, a call nobody's request made).
+        crate::audit::attach(&mut req);
         let token = base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", c.name, c.password));
         req.headers.push(("Authorization".into(), format!("Basic {token}")));
         self.on_owner(&c.name, req).await

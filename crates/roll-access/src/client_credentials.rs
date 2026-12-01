@@ -176,6 +176,7 @@ pub(crate) fn audit_sign_in(a: &Access, grant: &crate::store::Grant, client_id: 
         duration_ms: 0,
         client: None,
         user: None,
+        connection: None,
     };
     if let Some(e) = a.store.queue_audit(e) {
         a.store.audit(&e);

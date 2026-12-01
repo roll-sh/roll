@@ -494,13 +494,44 @@ first, so they can't hide what runs, and anything that makes or changes credenti
     database from before this is put right by its next deploy or its next query through roll.
     `an_event_triggers_function_is_taken_back_from_the_roles_handed_to_code` replays the attack,
     from a branch's app role and from a writer through `roll_owner`.
+  - The same goes for a trigger or a rule on a table a superuser owns: its functions (the
+    trigger's own, one in its `WHEN` clause, one in a rule's action) run as whoever's statement
+    fires it, so once a role that owns one has replaced its body, the operator's `INSERT` runs
+    it as the superuser. roll's own sessions fire neither (they run as a replica's), but the
+    operator's SQL keeps them. So in the same places, for every trigger (not an internal one)
+    and rule on a superuser's table (partitioned and foreign ones too) that calls a function
+    whose owner isn't a superuser, roll disables it (`ALTER TABLE … DISABLE TRIGGER` or
+    `DISABLE RULE`), takes the function back, and says so the same way: the trigger's or rule's
+    comment, rolld's log and the query's `notices`, with how to enable it as it was (`ALTER TABLE
+    … ENABLE TRIGGER …`, or `ENABLE REPLICA`/`ENABLE ALWAYS`). Disabling waits 5 s at most for
+    writes in progress on the table; a transaction writing to it for longer fails the SQL, which
+    can be sent again. A `SECURITY DEFINER` function is taken back too, and made `SECURITY
+    INVOKER`: its owner can drop `SECURITY DEFINER` whenever it likes (`ALTER FUNCTION …
+    SECURITY INVOKER`), between roll's look and the operator's statement too, and a superuser's
+    `SECURITY DEFINER` function would run the body the role wrote as the superuser for anyone,
+    the role included, through a trigger on a table of its own. Triggers and rules on the app's
+    own tables are left alone: its role can put any there, and writing to its tables as the
+    superuser runs them as any trigger would. A trigger the operator puts on their own table
+    that calls the app's function (`EXECUTE FUNCTION set_updated_at()`) is disabled too, since
+    the app can rewrite that function: the next deploy gives the table to the app's role, and the
+    function with it, and the trigger can be enabled again then.
+    `a_triggers_function_on_a_superusers_table_is_taken_back_from_the_roles_handed_to_code`
+    replays it, with a rule and a `SECURITY DEFINER` function.
+  - Not covered: what can't be disabled. A view's query, `INSTEAD OF` triggers and rules (Postgres
+    disables neither on a view), a column's default, a check constraint, an index's expression,
+    an operator or an aggregate that calls a role's function all run it as the superuser whose
+    statement uses them; taking the function back would stop the next rewrite, not one already
+    made. roll no longer hands an owner role a function a trigger or rule (a view's too) calls on a
+    relation that stays a superuser's, and a relation the project's superuser made is the app
+    role's after the next deploy.
   - The operator's own SQL and an `admin` grant's is theirs, so it keeps the database's
     `search_path` (`SELECT * FROM users` has to work) and its triggers. Where the app's role or
     a write-only grant
     could have planted something, qualify what you call (`pg_catalog.format(…)`, `public.users`)
     or start with `SET search_path = pg_catalog, pg_temp`, or send the SQL with a grant that may
-    only write: its role isn't worth taking over. A trigger or a view's function on a table the
-    superuser's SQL touches runs as the superuser too, whatever the path.
+    only write: its role isn't worth taking over. A function on a table the app's role owns (a
+    trigger's, a default's), or one a view the superuser's SQL reads calls, runs as the superuser
+    too, whatever the path.
 - Redis commands: commands that only read are `read`; `FLUSHDB`, `FLUSHALL`, `SWAPDB` and scripts
   (`EVAL`, `FCALL`, `FUNCTION`, `SCRIPT`) are `delete`; the server's own, Redis's `@dangerous`
   category (`ACL`, `CONFIG`, `MONITOR` and `SYNC`, which stream everyone's commands and data,
@@ -596,7 +627,10 @@ first, so they can't hide what runs, and anything that makes or changes credenti
   `POST /v1/search/clusters/{id}/branches` does there, so a token whose rules name one project
   can't branch a cluster outside it.
 - The search console (`POST /v1/search/clusters/{id}/request`, any method and path as the
-  cluster's owner) is `admin` at the gate. A console request that answers or sets a credential
+  cluster's owner) is `admin` at the gate. The gate decides who may; the cluster's IP allowlist
+  then decides from where, as for a request to its endpoint (search asks it itself, for the
+  console and every other route that goes on to the cluster's API: no token or permission is
+  checked there). A console request that answers or sets a credential
   also needs `reveal` on the cluster, as `POST …/keys` does: search decides it on the API the
   cluster's own router picks for the request (`search_es::routes::handles_credentials`:
   `Api::answers_credentials`, new API keys, service, OAuth2, SAML, OIDC and PKI tokens,
@@ -978,7 +1012,10 @@ token's: the row, the resource, the rules. Making a project is the person's own
   and on what the request lends.
 - A session's request that changes something (anything but a GET, HEAD or OPTIONS) is an audit
   row, allowed or refused (`source: "session"`, "Audit" below): who, the route, what it was
-  about and how it ended. Its reads aren't rows. Membership changes have rows of their own too
+  about and how it ended. Its reads aren't rows. search also records what anyone changes on a
+  cluster through `/v1/search`, a session's requests included, as `source: "product"` rows
+  (`product=search`, `cluster.delete`, `cluster.allowlist.set`, …; resource the cluster's id) and
+  in that cluster's own audit log (docs/search/README.md, "Audit log"). Membership changes have rows of their own too
   (`product=workspace`: `member.invite`, `member.accept`, `member.role`, `member.remove`,
   `member.leave`, `home.set`, …).
 - A person (their session, or a token of theirs) puts a resource on a canvas, or makes a project
@@ -1205,8 +1242,28 @@ type AuditEvent = {
                                        // (from initialize, carried in the session id), else its
                                        // User-Agent; one line, at most 120 characters
   user?: string;                       // the person who did it (usr_…), when a person did
+  connection?: string;                 // the MCP connection that made it (conn_…), on MCP calls
 };
 ```
+
+- **One agent session's rows** (`connection`, as Cloudflare's MCP portal logs and Kong's MCP
+  traces group calls per client session): every row an MCP connection's calls write carries
+  its id, so "what did this agent do in that session" is `?connection=conn_…` (the audit page:
+  a row's "this session's actions"; `access_audit_log`'s `connection`; `roll mcp audit
+  --connection`). That covers the gate's row for each tool call (an upstream server's tool's
+  through the gateway too), the operator's calls, a refused credential, products' own events
+  for those calls (`roll_auth::Actor::connection`) and MCP Events subscriptions. Two sessions of
+  one token have two ids, and a person's dashboard changes (`session` rows) have none, so their
+  agent's calls stand apart from them.
+  - **Where it comes from:** `initialize` mints it into the `Mcp-Session-Id` it answers
+    (docs/mcp.md, "Sessions"), and each later request on that session carries it back. A
+    request on no session (a 2026-07-28 request, which the protocol gives none, or a client that
+    keeps none) gets one of its own: its rows are one group.
+  - **What it is:** a random label (`conn_` and 16 base-32 characters), not a secret and never a
+    token: knowing it lets nobody do anything. The client sends it back, so, like `client`, it's
+    what the client says: an agent could send another connection's id. A row still names its
+    token, and the audit page's link filters by both.
+  - Rows from before it existed have none (the column is added empty, as `user` was).
 
 - **A person's requests** (`source: "session"`): "who changed this?" has an answer for people as
   it has for tokens. Every request a signed-in person makes with a method other than GET, HEAD or
@@ -1298,7 +1355,7 @@ type AuditEvent = {
   (PagerDuty's integration key on an apps notification) and is redacted.
 - The log is kept for 90 days (`ROLL_ACCESS_AUDIT_DAYS`; older rows are deleted 5,000 at a time,
   so a large prune never holds the database's write lock) and read through `/v1/access/audit`,
-  filtered by grant, person, product, decision, source and time. A person reading it sees their
+  filtered by grant, person, connection, product, decision, source and time. A person reading it sees their
   own tokens' rows and what they did themselves.
 - An OAuth connection (each `roll login`, each MCP client's) that ended as long ago as the log
   keeps is forgotten with its secrets, networks and approvals, and so is a kept client no grant
@@ -1799,7 +1856,7 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | `GET /v1/access/approvals/decided` | any grant (its own), a person (their tokens'), the operator (all) | `{events, next}`: approvals decided after `?after=` (each decision's `seq`, given in the deciding write, so none is missed), oldest first, `?limit=` (at most 500); `?latest=1` answers only the newest place (not with `after`). Each says its `id`, `state`, `product`, `action`, `resource`, `tool`, `summary`, `decided_by` and `reason`, never the request's arguments. MCP Events' `access.approval` reads it |
 | `POST /v1/access/approvals/{id}/approve` | operator | `{remember?: "1h" \| "8h" \| "1d" \| "7d" \| "30d" \| "always"}`: also allow the same action on the same resource ("Remembered approvals") |
 | `POST /v1/access/approvals/{id}/deny` | operator | `{reason?}` |
-| `GET /v1/access/audit` | access read | `?grant=&user=&product=&action=&decision=&source=&resource=&before=&limit=`; `user` is who did it (a person's `usr_…`: their sessions' requests and their own tokens'); `resource` is who touched it: that resource or anything under it (`cl_1` finds `cl_1/logs-a`); `&format=jsonl` answers one event per line and `&format=csv` a row each (UTC times, every cell quoted; a formula character is defused with `'` at a cell's start and after a `;`, tab or `|` inside it, which some spreadsheets split on), as a download (the audit page and `roll mcp audit --format csv` or `jsonl`). Rows that name people (`usr_` ids: an account event's actor, a change's `by`, a resource) carry `actor_handle` and `resource_handle`, disabled and deleted people too, looked up for each answer; the CSV has them, then `user`, as its last columns |
+| `GET /v1/access/audit` | access read | `?grant=&user=&connection=&product=&action=&decision=&source=&resource=&before=&limit=`; `user` is who did it (a person's `usr_…`: their sessions' requests and their own tokens'); `connection` is one MCP connection's rows (`conn_…`, "Audit"); `resource` is who touched it: that resource or anything under it (`cl_1` finds `cl_1/logs-a`); `&format=jsonl` answers one event per line and `&format=csv` a row each (UTC times, every cell quoted; a formula character is defused with `'` at a cell's start and after a `;`, tab or `|` inside it, which some spreadsheets split on), as a download (the audit page and `roll mcp audit --format csv` or `jsonl`). Rows that name people (`usr_` ids: an account event's actor, a change's `by`, a resource) carry `actor_handle` and `resource_handle`, disabled and deleted people too, looked up for each answer; the CSV has them, then `user`, then `connection`, as its last columns |
 | `POST /v1/access/leaks/github` | public (GitHub's signature) | GitHub secret scanning reports: `[{token, type, url, source}]` → `[{token_hash, token_type, label}]`; live tokens are revoked |
 | `GET /v1/access/audit/sinks` | operator | where the log streams: `Sink[]` (`{id, url, status, error, cursor_at, delivered_at, created_at, created_by}`) |
 | `POST /v1/access/audit/sinks` | operator | `{url, from_start?}` → 201 `{sink, secret}`; the secret is shown this once |

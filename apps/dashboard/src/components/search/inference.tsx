@@ -382,7 +382,7 @@ export function InferenceTab({ cluster, onOpenConsole }: { cluster: SearchCluste
                           )}
                           {b && (
                             <div className="flex items-center gap-1 truncate text-[11px] text-subtle" title="The key follows this roll secret: a new value is pushed to the endpoint">
-                              <KeyRound className="size-3 shrink-0" strokeWidth={1.5} />
+                              <KeyRound className="size-3.5 shrink-0" strokeWidth={1.5} />
                               <span className="truncate font-mono">
                                 {b.environment}
                                 {b.path === "/" ? "" : b.path}/{b.key}

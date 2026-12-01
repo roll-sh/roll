@@ -90,7 +90,7 @@ impl Apps {
         }
         let host = format!("{}: {}", found.platform, found.team);
         let place = serde_json::to_string(&Place { install, channel }).expect("JSON");
-        self.db(move |s| s.add_target(&p, "chat", &host, &place, None, &events, &filters)).await
+        self.db(move |s| s.add_target(&p, "chat", &host, &place, None, &events, &filters, None)).await
     }
 
     /// The buttons an event's card gets: what a person can do about it from chat.
