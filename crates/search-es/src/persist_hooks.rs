@@ -119,12 +119,55 @@ impl Engine {
                 last_search: AtomicI64::new(epoch_ms()),
                 request_cache: crate::engine::request_cache::ShardCache::new(cluster.request_cache.clone()),
                 log: self.storage.log(&idx.uuid, i),
+                follower: std::sync::atomic::AtomicBool::new(crate::xpack::ccr::is_follower(st, idx)),
             }));
         }
         crate::engine::apply_shard_settings(idx, &shards);
         let ie = Arc::new(IndexEngine::assemble(idx.uuid.clone(), idx.name.clone(), shards, numbers, table));
         g.insert(idx.uuid.clone(), ie.clone());
         Ok(ie)
+    }
+
+    /// Builds an engine of `idx` from what the storage now holds for its shards, beside the one
+    /// that is open: a follower index whose leader wrote a new commit point (its shards are that
+    /// commit point's segments, numbered as `numbers`). Nothing serves it until
+    /// [`Engine::install`]: the caller first brings it to where the open one is
+    /// ([`Engine::replay_on`]), so a search never sees less than the one before it did.
+    pub fn build_seeded(&self, cluster: &crate::Cluster, st: &ClusterState, idx: &IndexMeta, numbers: &[(String, u32)]) -> EsResult<Arc<IndexEngine>> {
+        let analysis = Arc::new(cluster.index_analysis(st, idx)?);
+        let numbers = Numbers::seeded(numbers);
+        let ctx = idx.mapping_ctx();
+        let mut table = FieldTable::build(idx.mapping.clone(), analysis, &ctx, &numbers, &similarities(idx))?;
+        table.key = crate::engine::table_key(st, idx);
+        table.schema = table.schema.clone().with_index_sort(crate::engine::index_sort(idx, &table));
+        table.stripped_vectors = crate::engine::source_vectors::stripped(idx, &table);
+        let mut shards = Vec::new();
+        for i in 0..idx.number_of_shards() {
+            let shard = self.storage.open(&idx.uuid, i, table.schema.clone())?;
+            shards.push(Arc::new(ShardEngine {
+                id: i,
+                // A new instance, as a reload's is: it opens on another commit point.
+                instance: rand::random(),
+                opened_seq: shard.max_seq_no(),
+                shard,
+                counters: ShardCounters::default(),
+                slow: Default::default(),
+                slowlog: self.slowlog.clone(),
+                dirty_since: AtomicI64::new(0),
+                last_search: AtomicI64::new(epoch_ms()),
+                request_cache: crate::engine::request_cache::ShardCache::new(cluster.request_cache.clone()),
+                log: self.storage.log(&idx.uuid, i),
+                follower: std::sync::atomic::AtomicBool::new(crate::xpack::ccr::is_follower(st, idx)),
+            }));
+        }
+        crate::engine::apply_shard_settings(idx, &shards);
+        Ok(Arc::new(IndexEngine::assemble(idx.uuid.clone(), idx.name.clone(), shards, numbers, table)))
+    }
+
+    /// Puts `ie` ([`Engine::build_seeded`]) in the place of its index's open engine: requests
+    /// from here on get it; those that hold the old one finish on it.
+    pub fn install(&self, ie: Arc<IndexEngine>) {
+        self.indices.write().insert(ie.uuid.clone(), ie);
     }
 
     /// Read-only searchers over a durable snapshot's copy of an index ([`SnapshotStorage::load`]),
@@ -166,6 +209,11 @@ impl Engine {
         let Some(ie) = self.loaded(&idx.uuid) else {
             return Err(EsError::illegal_state(format!("replaying into index [{}] that isn't open", idx.name)));
         };
+        Engine::replay_on(&ie, scripts, st, idx, shard, op)
+    }
+
+    /// [`Engine::replay`] into engine `ie` of `idx`, installed or not ([`Engine::build_seeded`]).
+    pub fn replay_on(ie: &IndexEngine, scripts: &crate::scripting::ScriptService, st: &crate::meta::ClusterState, idx: &IndexMeta, shard: u32, op: &LoggedOp<'_>) -> EsResult<()> {
         if shard as usize >= ie.shards.len() {
             return Err(EsError::illegal_state(format!("replaying into shard [{}][{shard}] of an index with {} shards", idx.name, ie.shards.len())));
         }
@@ -184,7 +232,8 @@ impl Engine {
                     return Err(EsError::illegal_state(format!(
                         "replaying [{id}] (seq_no {seq_no}) into [{}][{shard}]: the mapping lacks fields the operation added",
                         idx.name
-                    )));
+                    ))
+                    .with_hidden(crate::engine::MAPPING_BEHIND, crate::json::Value::Bool(true)));
                 }
                 crate::search::index_time::apply(scripts, st, &idx.mapping, &value, &mut parsed)?;
                 let stored = crate::write::stored_doc(idx, &table, &src, &value, crate::xcontent::XContentType::Json);

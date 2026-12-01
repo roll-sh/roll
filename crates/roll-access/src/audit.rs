@@ -116,6 +116,7 @@ impl SessionRow<'_> {
             duration_ms: self.started.elapsed().as_millis() as i64,
             client: self.client.map(str::to_string),
             user: Some(self.by.user.clone()),
+            connection: None,
         }
     }
 }
@@ -230,6 +231,7 @@ impl roll_auth::AuditLog for Products {
             duration_ms: 0,
             client: None,
             user: by.user.clone(),
+            connection: by.connection.as_deref().map(str::to_string),
         };
         write(&self.0, row);
     }

@@ -35,7 +35,9 @@ Reproduce the YAML numbers with `scripts/search-yaml-suites.sh roll` (set `ROLL_
   Elasticsearch passes. What's left, largest first: x-pack
   `platinum` (1,080 of 1,412; machine learning is most of it), plugins roll doesn't ship
   (`mapper-annotated-text`, `-murmur3` and `-size`, `ingest-attachment`, `ingest-otel`, `prometheus`), `apm-data`'s templates and
-  pipelines (1 of 26), cross-cluster replication (none),
+  pipelines (1 of 26), cross-cluster replication (follow, pause, info and unfollow between
+  linked roll clusters in one object store; resume, stats, auto-follow and `forget_follower` not
+  yet; its YAML suite needs a remote to the cluster itself, which roll's links don't make),
   `mapper-unsigned-long` (33 of 34: a `terms` aggregation across `long` and `unsigned_long`
   indices), `logsdb` (233 of 234: the `@timestamp` doc values skipper, measured and declined; see
   [`logsdb` and runtime fields](#logsdb-and-runtime-fields)). In `platinum` besides machine learning:
@@ -2585,6 +2587,41 @@ the rest are skipped by the tests' own prerequisites.
   series end time) at its due time, and wakes a sleeping cluster for it. It polls at those
   intervals only while a write could meet a size or document condition, or a failure is
   retried, and that poll never wakes a cluster.
+- Cross-cluster replication (`xpack/ccr.rs`; [cross-cluster-replication.md](cross-cluster-replication.md)):
+  `PUT /<index>/_ccr/follow`, `POST …/_ccr/pause_follow`, `GET …/_ccr/info` and
+  `POST …/_ccr/unfollow`, with Elasticsearch's answers and errors as observed on a 9.5.5 pair
+  (security off). A follower index is read-only by its follow record, with Elasticsearch's
+  refusals for writes, `PUT _mapping` and alias actions, and shows
+  `index.xpack.ccr.following_index`. Differences:
+  - `remote_cluster` must be a link to another roll search cluster in the same object store. The
+    link's cross-cluster key must have `replication` access to the leader index, and the caller
+    must hold `cross_cluster_replication` on it in its `remote_indices` for the remote (a 403
+    on the follow otherwise, the same whether or not the index exists; the text is roll's until
+    the secured reference runs). A `remote_indices` entry with a `query`, or with a
+    `field_security` that hides a field, authorizes no follow (the same 403): a follower is a
+    copy of every document and field.
+  - The caller's privilege is checked when the follow is made. Afterwards the follower reads
+    for as long as the link's key replicates the leader index: removing the caller's
+    `remote_indices` privilege later doesn't stop it (pause or unfollow the index, or revoke
+    the key).
+  - Answers that aren't Elasticsearch's: 503 `has no state a follower can trust yet` on a
+    follow whose leader is changing owner; 503 `hasn't finished pausing yet` on an unfollow
+    whose pause is still being finished; 400 when the cluster has its most follower indices
+    (64). `data_stream_name` is accepted and does nothing.
+  - The follower shares its leader's segments and replays its write-ahead log from object
+    storage: nothing is copied, and the leader does no work for it. The ten tuning fields are
+    validated and echoed by `_ccr/info`, and change nothing.
+  - The follower copies the leader's mapping before the operations that need it. Aliases and the
+    parse-time settings don't follow yet, and neither do `resume_follow`, `_ccr/stats`,
+    `forget_follower` and auto-follow (they answer as not implemented).
+  - A paused follower can't be resumed yet: unfollow it, or delete it and follow again.
+  - A follower held by an operation it can't apply shows `paused` in `_ccr/info`, with the
+    reason as `fatal_exception` (Elasticsearch's field of `_ccr/stats`), until it applies it.
+  - A follower index looks at its leader every second while it finds something and backs off
+    to every 30 s when it doesn't: the first operation after an idle period is up to 30 s late.
+  - `index.xpack.ccr.following_index` is a private setting: it can't be set or changed.
+  - A `_flush` or force merge on a following index answers 200; while it follows, the index
+    commits nothing of its own (its commit points are its leader's segments and its cursor).
 - Snapshot lifecycle management (`xpack/slm.rs`) runs on the same scheduler. A policy takes its
   snapshot (its `config`, `metadata.policy` added, named from its date-math `name` plus a random
   suffix) on its Quartz cron schedule in UTC or its interval, as the user who last put it, and

@@ -1,4 +1,4 @@
-import { DotField, HorizonMark, RollMark, useReducedMotion } from "@roll/brand";
+import { HorizonMark, useReducedMotion } from "@roll/brand";
 import { AnimatePresence, motion, useIsPresent } from "motion/react";
 import { Archive, ArrowLeft, ChevronDown, ChevronUp, MoreHorizontal, PanelRightClose, Pin, PinOff, Plus, RotateCw, Search, Server, Settings, Share2, X, Zap } from "lucide-react";
 import { memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
@@ -23,7 +23,7 @@ import { useMarkState, useMarkStateValue } from "../mark-state";
 import { SignIn, TokenButton } from "../code/sign-in";
 import { btn } from "../ui";
 import { CenterNote, Trouble } from "./center-note";
-import { AddMachineDialog, AddMachinePaths } from "./add-machine";
+import { AddMachineDialog } from "./add-machine";
 import { AgentsCanvas, type CanvasHandle } from "./agents-canvas";
 import { AutomationsSheet } from "./automations/sheet";
 import { Notices, useUnseenNotices } from "./automations/notices";
@@ -177,8 +177,8 @@ export { CenterNote, Trouble } from "./center-note";
 
 /**
  * The owner's agents until their first state is in: "Loading…", then, if it fails or hasn't come in
- * STUCK_MS, what it's waiting on and what to do (not an empty canvas, or the first-run screen as if
- * there were no machines).
+ * STUCK_MS, what it's waiting on and what to do (not an empty canvas with its "Add a machine" tile, as
+ * if there were no machines).
  */
 function FirstLoad({ client, error, status, failed }: { client: AgentsClient; error: string | null; status?: number; failed: boolean }) {
   const [attempt, setAttempt] = useState(0);
@@ -733,12 +733,8 @@ export function AgentsSurface({
               aria-hidden={wide || undefined}
               className={`relative min-h-0 min-w-0 flex-1 overflow-hidden bg-canvas ${phone ? "" : `mb-2 rounded-xl border-line transition-[margin,border-width,opacity] duration-[260ms] ease-(--ease-drawer) motion-reduce:transition-none ${wide ? "mx-0 border-0 opacity-0" : "mx-2 border"}`}`}
             >
-              {snap.loaded !== false && data.machines.size === 0 && snap.conn !== "connecting" ? (
-                <Empty demo={demo} onCreated={onSandbox} />
-              ) : (
-                <>
-                  {/* Live beside the automations sheet; hidden (still mounted) under a maximized builder. */}
-                  <div className="contents">
+              {/* Live beside the automations sheet; hidden (still mounted) under a maximized builder. */}
+              <div className="contents">
                     <CanvasView
                       canvasRef={canvas}
                       data={data}
@@ -756,10 +752,9 @@ export function AgentsSurface({
                       onLaunch={onLaunch}
                       keepClear={dock}
                       bulk={bulk}
+                      onAddMachine={snap.loaded !== false && data.machines.size === 0 && snap.conn !== "connecting" ? openAddMachine : undefined}
                     />
-                  </div>
-                </>
-              )}
+              </div>
               {snap.loaded === false && (
                 <div className="absolute inset-0 z-10 bg-canvas">
                   <FirstLoad client={client} error={snap.error} status={snap.errorStatus} failed={snap.conn === "error"} />
@@ -1058,6 +1053,7 @@ function CanvasViewBody({
   onLaunch,
   keepClear,
   bulk,
+  onAddMachine,
 }: {
   canvasRef: React.RefObject<CanvasHandle | null>;
   data: AgentsClient["data"];
@@ -1077,6 +1073,8 @@ function CanvasViewBody({
   onLaunch?: (source: string, at: { x: number; y: number }) => void;
   keepClear?: React.RefObject<HTMLElement | null>;
   bulk: Bulk;
+  /** No machines yet: the canvas shows its one way to add the first. */
+  onAddMachine?: () => void;
 }) {
   const { client, owner, readOnly } = useAgents();
   const view = views.current;
@@ -1348,6 +1346,7 @@ function CanvasViewBody({
             <ThreadCollection layout={layout} collection={collection} />
           </div>
         )}
+        {onAddMachine && !readOnly && <AddFirstMachine onAdd={onAddMachine} />}
         {canvasShown && (
         <CanvasProjectsProvider value={projects}>
           <CanvasFoldsProvider value={foldsCtx}>
@@ -1508,29 +1507,24 @@ function PhoneWaiting({ client }: { client: AgentsClient }) {
 }
 
 /**
- * No machines yet: the globe, big and alive, and the two ways in. The page scrolls on a short
- * screen; the globe follows the pointer and ripples on a click.
+ * No machines yet: the canvas as it is, with one tile where the first machine's card will be. It
+ * opens "Add a machine" (your computer, or a sandbox roll hosts). No page of its own, no demo.
  */
-function Empty({ demo, onCreated }: { demo: boolean; onCreated: (m: { id: string }) => void }) {
-  const phone = usePhone();
+function AddFirstMachine({ onAdd }: { onAdd: () => void }) {
   return (
-    <section className="relative isolate h-full overflow-y-auto" aria-label="Get started">
-      <DotField className="pointer-events-none absolute inset-0 -z-10 text-fg" />
-      <div className="mx-auto flex min-h-full w-[min(760px,calc(100%-1.5rem))] flex-col items-center justify-center gap-5 py-10 text-center">
-        <RollMark size={phone ? 140 : 200} state="idle" interactive />
-        <div className="space-y-2">
-          <h1 className="text-[28px] leading-tight font-semibold tracking-[-0.05em] sm:text-[32px]">Your agents, on one canvas</h1>
-          <p className="mx-auto max-w-md text-[13.5px] leading-relaxed text-muted">
-            Run Claude Code, Codex and other agents on your computer or on a sandbox roll hosts, and drive every one of them from here, on any screen.
-          </p>
-        </div>
-        <AddMachinePaths onCreated={onCreated} />
-        {!demo && (
-          <Link href="/dashboard?demo#agents" className="text-[12.5px] text-subtle hover:text-fg">
-            Try the demo first
-          </Link>
-        )}
-      </div>
-    </section>
+    <div className="fade-in pointer-events-none absolute inset-0 z-[1] grid place-items-center px-6">
+      <button
+        onClick={onAdd}
+        className="group pointer-events-auto flex w-[296px] max-w-full items-center gap-3 rounded-xl border border-dashed border-line-3 bg-panel/60 p-3 text-left transition-colors duration-150 hover:border-accent/50 hover:bg-panel focus-visible:border-accent/60 focus-visible:outline-none"
+      >
+        <span className="grid size-8 shrink-0 place-items-center rounded-lg border border-line-2 bg-panel-2 text-muted inset-shadow-highlight transition-colors duration-150 group-hover:text-fg">
+          <Plus className="size-4" strokeWidth={1.75} />
+        </span>
+        <span className="min-w-0 leading-tight">
+          <span className="block text-[13.5px] font-[590] tracking-[-0.015em]">Add a machine</span>
+          <span className="mt-0.5 block text-[12px] text-subtle">Your computer, or a sandbox</span>
+        </span>
+      </button>
+    </div>
   );
 }

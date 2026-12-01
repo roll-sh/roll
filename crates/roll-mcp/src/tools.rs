@@ -802,7 +802,23 @@ static TOOLS: &[Tool] = &[
         ],
     ),
     t("access_list_approvals", "List approvals", "Approvals, newest first: pending ones wait for the operator.", "access", "GET", "/v1/access/approvals", &[q("state", Ty::Choice(&["pending", "approved", "denied", "expired", "used"]), "Only approvals in this state"), q("grant", Ty::Str, "Only this token's or connection's approvals (its id)"), q("limit", Ty::Int, "At most this many, newest first (default 100, up to 500)")]),
-    t("access_audit_log", "Audit log", "Every request made with a token and every MCP tool call, newest first.", "access", "GET", "/v1/access/audit", &[q("grant", Ty::Str, "Only this token (tok_…)"), q("product", Ty::Str, "Only this product"), q("decision", Ty::Str, "allow, deny or ask"), q("limit", Ty::Int, "At most (default 100)")]),
+    t(
+        "access_audit_log",
+        "Audit log",
+        "Every request made with a token, every MCP tool call and every change a person made signed in, newest first. Each MCP call's row names its connection (conn_…): pass it as connection for one agent session's actions end to end.",
+        "access",
+        "GET",
+        "/v1/access/audit",
+        &[
+            q("grant", Ty::Str, "Only this token (tok_…)"),
+            q("connection", Ty::Str, "Only this MCP connection (conn_…, a row's connection): one agent session's calls"),
+            q("user", Ty::Str, "Only what this person did (usr_…): their sessions' changes and their own tokens' requests"),
+            q("source", Ty::Str, "Only rows of this kind: mcp (tool calls), api (token requests), session (people's changes), product (products' events), access (changes to tokens), accounts (sign-ins), gateway (sign-ins to MCP servers)"),
+            q("product", Ty::Str, "Only this product"),
+            q("decision", Ty::Str, "allow, deny or ask"),
+            q("limit", Ty::Int, "At most (default 100)"),
+        ],
+    ),
     t("access_activity", "Agent activity: tools, connections, days", "How agents used roll's MCP server lately (default 7 days, up to 30): per tool its calls, refused and failed calls, average, median, 95th percentile and longest duration and last call; per connection; per day. Answers \"which tools fail\" and \"which agent is busiest\". A person's are their own connections'.", "access", "GET", "/v1/access/activity", &[q("days", Ty::Int, "Days back, 1-30 (default 7)")]),
     t(
         "access_send_feedback",
@@ -819,7 +835,7 @@ static TOOLS: &[Tool] = &[
     t("access_tighten_token", "Propose narrower rules for a token", "A token's rules narrowed to what its requests used in the last days (never wider): the proposal, what it went by and the rules it's from. Proposing changes nothing; applying it is the operator's (the token's page, or roll token tighten --apply).", "access", "GET", "/v1/access/tokens/{id}/tighten", &[req("id", "Token id (tok_…)"), q("days", Ty::Int, "Days of activity to go by (1-90; default 30)")]),
     t("access_token_networks", "Where a token was used from", "The networks (an IPv4 /24 or IPv6 /48) a token was used from, with the first and last time: a leaked token shows up somewhere new.", "access", "GET", "/v1/access/tokens/{id}/networks", &[req("id", "Token id (tok_…)")]),
     // ── the gateway (gateway.rs): its upstreams' own tools are listed from their pins ──
-    t("mcp_list_upstreams", "List the MCP servers roll fronts", "The other MCP servers behind this one (roll's gateway) that this connection reaches: each one's id, name, origin (scheme, host and port: never a path, which can hold a key), whose credential a call carries (auth: shared is one of the operator's, in the header named, never its value; oauth is each person's own sign-in there), the protocol it spoke, when the operator last reviewed its tools, how many calls a minute the operator lets through to it (limits: calls_per_minute in all, per_caller_per_minute for each caller, null for none; past one a call is a tool error that says when to try again), and the tools pinned for it that this connection's rules reach (tools: each one's name here, listed_as, action, and resource_arg when a call of it is about that argument's value, which a rule can name). For an oauth server, connection is yours: connected, reconnect (it stopped working), or null (not signed in); signing in is the person's, in roll's dashboard (MCP & access), never a tool's. Their tools are listed beside roll's, named after the server: an oauth server's only once you're connected, and one that changed since its review not until the operator reviews it again.", "mcp", "GET", "/v1/mcp/upstreams", &[]),
+    t("mcp_list_upstreams", "List the MCP servers roll fronts", "The other MCP servers behind this one (roll's gateway) that this connection reaches: each one's id, name, origin (scheme, host and port: never a path, which can hold a key), whose credential a call carries (auth: shared is one of the operator's, in the header named, never its value; oauth is each person's own sign-in there), the protocol it spoke, when the operator last reviewed its tools, how many calls a minute the operator lets through to it (limits: calls_per_minute in all, per_caller_per_minute for each caller, null for none; past one a call is a tool error that says when to try again), and the tools pinned for it that this connection's rules reach (tools: each one's name here, listed_as, action, and resource_arg when a call of it is about that argument's value, which a rule can name). For an oauth server, connection is yours: connected, reconnect (it stopped working), or null (not signed in); signing in is the person's, in roll's dashboard (MCP & access), never a tool's. Their tools are listed beside roll's, named after the server: an oauth server's only once you're connected, and one that changed since its review not until the operator reviews it again. A server registered in a workspace project names it (project): that project's members reach it as their role there allows (a viewer calls its read-only tools, a developer also the ones that write, an admin every one).", "mcp", "GET", "/v1/mcp/upstreams", &[q("project", Ty::Str, "Only the servers at home in this workspace project (prj_…)")]),
     // ── workspace ──
     t("workspace_list_projects", "List projects", "Workspace projects, each with the resources on its canvas (kind, ref, position).", "workspace", "GET", "/v1/workspace/projects", &[]),
     t("workspace_get_project", "Get a project", "A workspace project and its resources.", "workspace", "GET", "/v1/workspace/projects/{id}", &[WS]),
@@ -834,9 +850,9 @@ static TOOLS: &[Tool] = &[
         "workspace",
         "PUT",
         "/v1/workspace/projects/{id}/resources/{kind}/{ref}",
-        &[WS, req_choice("kind", &["postgres", "redis", "stream", "bucket", "nosql", "search", "queue", "tasks", "repo", "service"], "Resource kind"), req("ref", "The resource's id (owner/name for a repo)"), breq("x", Ty::Num, "Canvas x"), breq("y", Ty::Num, "Canvas y")],
+        &[WS, req_choice("kind", &["postgres", "redis", "stream", "bucket", "nosql", "search", "queue", "tasks", "repo", "service", "mcp_upstream"], "Resource kind"), req("ref", "The resource's id (owner/name for a repo)"), breq("x", Ty::Num, "Canvas x"), breq("y", Ty::Num, "Canvas y")],
     ),
-    t("workspace_remove_resource", "Remove a resource from a project", "Take a resource off a project's canvas (the resource itself stays).", "workspace", "DELETE", "/v1/workspace/projects/{id}/resources/{kind}/{ref}", &[WS, req_choice("kind", &["postgres", "redis", "stream", "bucket", "nosql", "search", "queue", "tasks", "repo", "service"], "Resource kind"), req("ref", "The resource's id")]).undoable(),
+    t("workspace_remove_resource", "Remove a resource from a project", "Take a resource off a project's canvas (the resource itself stays).", "workspace", "DELETE", "/v1/workspace/projects/{id}/resources/{kind}/{ref}", &[WS, req_choice("kind", &["postgres", "redis", "stream", "bucket", "nosql", "search", "queue", "tasks", "repo", "service", "mcp_upstream"], "Resource kind"), req("ref", "The resource's id")]).undoable(),
     // Members (docs/members.md): accepting an invite is a person's own, so it's no tool.
     t("workspace_list_members", "List a project's members", "Who is in a workspace project: handle, role (viewer, developer, admin, owner), a developer's environments, who added them and when. Emails only for the project's admins.", "workspace", "GET", "/v1/workspace/projects/{id}/members", &[WS]),
     t(

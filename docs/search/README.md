@@ -32,6 +32,9 @@ pnpm dev                                # dashboard: /dashboard/search
 | `--search-tls-cert`, `--search-tls-key`            |                   | serve HTTPS (PEM; ALPN `http/1.1`, then `h2` for gRPC clients) |
 | `--search-domain` (`ROLL_SEARCH_DOMAIN`)           |                   | clusters at `<name>.<domain>` (SNI / `Host` routing) |
 | `--search-idle-unload` (`ROLL_SEARCH_IDLE_UNLOAD`) | `300`             | seconds without requests before a cluster sleeps (default for new clusters) |
+| `--search-follow-poll-ms` (`ROLL_SEARCH_FOLLOW_POLL_MS`) | `1000`      | cross-cluster replication: how often a follower index looks at its leader while its looks find something |
+| `--search-follow-idle-poll` (`ROLL_SEARCH_FOLLOW_IDLE_POLL`) | `30`    | seconds an idle follower index waits between looks at most (the wait doubles after each look that finds nothing) |
+| `--search-follow-max-indices` (`ROLL_SEARCH_FOLLOW_MAX_INDICES`) | `64` | the most follower indices one cluster may have |
 | `--search-cache-bytes`                             | 10 GiB            | local disk cache for segments |
 | `--search-sync-objects`                            | off               | acknowledge writes once the WAL is in object storage (ephemeral disks) |
 | `--search-proxy-protocol`                          | off               | PROXY protocol headers (behind an NLB or HAProxy) |
@@ -2560,7 +2563,17 @@ deterministic (#396).
    [cross-cluster-replication.md](cross-cluster-replication.md): the surface to match (both
    references, observed), the follower in the same store, another region's store, promotion,
    security, metering, and the slices to build, starting with a same-store, same-owner follower
-   on Elasticsearch's flavor. The design landed in #1402 after three reviews; slice 1a is next.
+   on Elasticsearch's flavor. The design landed in #1402 after three reviews.
+
+   **Slice 1a is built**: `PUT /<index>/_ccr/follow`, `POST …/_ccr/pause_follow`,
+   `GET …/_ccr/info` and `POST …/_ccr/unfollow` on Elasticsearch's flavor, between linked
+   clusters in one object store. A follower names its leader's segments and replays its WAL tail
+   (no copy); it trusts only what the leader's current owner wrote or adopted; a paused or failed
+   follower keeps what it applied in segments of its own; garbage collection lets go of a
+   follower's hold on its leader's WAL after an hour without progress. The design doc's "Slice 1a
+   as built" says what was settled and what waits. Next: slice 1b (resume, `_ccr/stats`, the
+   settings and alias sync, the leader's notification instead of polling, the retention view,
+   `forget_follower`).
 35. **A point in time for a caller that holds only an alias** (found reviewing #1354). The
    open is authorized on the alias; each search on it is authorized on the concrete indices the
    point in time holds, so a grant on the alias alone gets 403. The context keeps the

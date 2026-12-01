@@ -771,6 +771,26 @@ fn authorize(auth: &AliasAuth, st: &ClusterState, actions: &mut [Action], now: i
     Ok(())
 }
 
+/// A follower index's aliases are its leader's: adding or removing one on it is refused
+/// (deleting the index itself is not).
+fn refuse_followers(st: &ClusterState, actions: &[Action], now: i64) -> EsResult<()> {
+    if st.metadata.xpack.len(crate::xpack::ccr::FOLLOWS) == 0 {
+        return Ok(());
+    }
+    let opts = IndicesOptions { expand_closed: true, ignore_unavailable: true, ..IndicesOptions::STRICT_EXPAND_OPEN };
+    let mut named = Vec::new();
+    for a in actions {
+        let indices = match a {
+            Action::Add { indices, .. } | Action::Remove { indices, .. } => indices,
+            Action::RemoveIndex { .. } => continue,
+        };
+        for n in resolve::resolve(st, indices, &opts, now).unwrap_or_default() {
+            named.extend(st.metadata.indices.get(&n).cloned());
+        }
+    }
+    crate::xpack::ccr::refuse_aliases(st, named.iter().map(|i| i.as_ref()))
+}
+
 async fn run_actions(ctx: &Ctx<'_>, mut actions: Vec<Action>) -> EsResult<Reply> {
     let auth = AliasAuth::of(ctx);
     let now = ctx.now_ms;
@@ -778,6 +798,7 @@ async fn run_actions(ctx: &Ctx<'_>, mut actions: Vec<Action>) -> EsResult<Reply>
         .cluster
         .update(move |st| {
             authorize(&auth, st, &mut actions, now)?;
+            refuse_followers(st, &actions, now)?;
             let outcomes = apply(st, &actions, now)?;
             // Everything failed: nothing to acknowledge. Missing aliases are reported together.
             if outcomes.iter().all(|(e, _)| e.is_some()) {

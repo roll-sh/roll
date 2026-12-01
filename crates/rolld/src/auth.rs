@@ -33,12 +33,16 @@ pub const RULES: &[Rule] = &[
     // evaluator before it, and each tool call goes through the gate again.
     Rule { route: "/v1/mcp", access: Access::Product("MCP: 401 with OAuth discovery without a token") },
     // The MCP gateway (docs/mcp.md, "Gateway"). Its registry is the operator's, or a scoped
-    // token's as the catalogue decides. People reach what is their own: the list (the upstreams
-    // that take their own sign-in), signing in to one and out of it, and a call of its tools as
+    // token's as the catalogue decides, and a project's upstreams are also its members', as their
+    // roles allow. People reach what is their own: the list (the upstreams that take their own
+    // sign-in, and their projects'), signing in to one and out of it, and a call of its tools as
     // themselves (a call is the action its tool was pinned with; the route refuses a person the
-    // operator's shared credential).
+    // operator's shared credential, never a project's).
     Rule { route: "/v1/mcp/upstreams", access: Access::User("the MCP gateway: the upstreams that take a person's own sign-in") },
-    Rule { route: "/v1/mcp/upstreams/{id}", access: Access::Operator },
+    // One upstream: the operator's for the deployment's, and its project's members' for one at
+    // home in a project (the catalogue's actions decide by their role there; docs/mcp.md, "In a
+    // project"). The gateway refuses a person the deployment's.
+    Rule { route: "/v1/mcp/upstreams/{id}", access: Access::User("the MCP gateway: an upstream at home in a project, as the person's role there allows") },
     Rule { route: "/v1/mcp/upstreams/{id}/connect", access: Access::User("the MCP gateway: a person signs in to an upstream with their own account") },
     Rule { route: "/v1/mcp/upstreams/{id}/connect/client", access: Access::Public("the MCP gateway's client metadata document, which an upstream's authorization server fetches: who roll is and where a code may be sent") },
     Rule { route: "/v1/mcp/upstreams/{id}/connection", access: Access::User("the MCP gateway: a person ends their own connection to an upstream") },
