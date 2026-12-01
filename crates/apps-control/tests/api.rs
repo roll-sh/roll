@@ -9461,7 +9461,7 @@ async fn a_forks_tree_cant_read_a_private_previews_grants() {
         async move { public.oneshot(req).await.unwrap() }
     };
     let planted = |hd: &axum::http::HeaderMap| ["refresh", "nel", "report-to", "reporting-endpoints"].iter().any(|n| hd.contains_key(*n)) || hd.get_all("content-security-policy").iter().any(|v| v.to_str().unwrap().contains("evil"));
-    for path in [format!("/?roll_access={token}"), format!("/__roll/pass?roll_access={token}&from=svc_x&to=%2F"), format!("/__roll/pass?ticket=rlv_0123&from=svc_x&to=%2F"), "/".to_string()] {
+    for path in [format!("/?roll_access={token}"), format!("/__roll/pass?roll_access={token}&from=svc_x&to=%2F"), "/__roll/pass?ticket=rlv_0123&from=svc_x&to=%2F".to_string(), "/".to_string()] {
         let r = get(path.clone(), None).await;
         assert!(r.status() != StatusCode::FORBIDDEN && !planted(r.headers()), "{path}: {} {:?}", r.status(), r.headers());
         assert_eq!(r.headers()["referrer-policy"], "no-referrer", "{path}");
