@@ -1073,6 +1073,7 @@ impl Access {
             client: Some("Claude".into()),
             user: None,
             connection: None,
+            rule: None,
         };
         if let Some(ev) = self.store.queue_audit(ev) {
             self.store.audit(&ev);
