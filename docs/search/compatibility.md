@@ -2798,8 +2798,9 @@ the rest are skipped by the tests' own prerequisites.
   `max_snapshot_bytes_per_sec`/`max_restore_bytes_per_sec` couldn't move the data within
   `timeout`; it doesn't exercise a blob store: roll's own repositories keep snapshot contents
   in the cluster's storage, and an `s3` repository's bucket isn't touched by it (`_verify` is).
-- x-pack (`crates/search-es/src/xpack/`): security (native realm, API keys, tokens, role
-  mappings, privileges, request authorization), ES|QL, SQL, EQL, enrich, transforms, async
+- x-pack (`crates/search-es/src/xpack/`): security (native realm, API keys, tokens, the `jwt`
+  realm configured per cluster through `_roll/security/realm` (sso.md), role mappings with
+  Elasticsearch's rules and templates, privileges, request authorization), ES|QL, SQL, EQL, enrich, transforms, async
   search, ILM, search applications, query rules, connectors, graph, terms enum, text structure
   and watcher run for real (roll runs the syncs of Elastic-managed `postgresql` and `s3`
   connectors, on demand and on their schedules, as Elastic Cloud runs native connectors:

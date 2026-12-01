@@ -608,3 +608,111 @@ async fn idle_connections_close_at_the_idle_bound() {
     assert_eq!((closed(silent).await, closed(trickle).await), (0, 0));
     tokio::time::timeout(Duration::from_secs(5), conn).await.expect("the HTTP/2 connection closed within the bound").unwrap().unwrap();
 }
+
+/// A cluster's `jwt` realm, end to end through its own address: an IdP's signed token with a
+/// group claim signs a service in, and the role its mapping gives reads an index and nothing
+/// more; tokens for another audience, expired, unsigned or from a key the IdP doesn't publish
+/// are refused, and a `kid` the keys lack never makes the node fetch them per request; a mapping's
+/// change applies to the next request; another cluster and the shared address take no JWT.
+#[tokio::test]
+async fn a_jwt_realm_signs_services_in_by_their_identity_providers_tokens() {
+    use base64::Engine;
+    use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+    let rng = ring::rand::SystemRandom::new();
+    let pair = |rng| {
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, rng).unwrap();
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), rng).unwrap()
+    };
+    let (k1, k2) = (pair(&rng), pair(&rng));
+    let point = k1.public_key().as_ref();
+    let jwks = serde_json::json!({ "keys": [{ "kty": "EC", "crv": "P-256", "kid": "k1", "use": "sig", "alg": "ES256", "x": b64(&point[1..33]), "y": b64(&point[33..]) }] }).to_string();
+    // The IdP's keys on loopback (the node may reach private addresses only by its operator's
+    // setting), counting fetches.
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let idp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let idp_addr = idp.local_addr().unwrap();
+    let (served, f) = (jwks.clone(), fetches.clone());
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = idp.accept().await {
+            f.fetch_add(1, Ordering::SeqCst);
+            let body = served.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = tokio::io::AsyncReadExt::read(&mut s, &mut buf).await;
+                let resp = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+    let sign = |key: &EcdsaKeyPair, kid: &str, claims: serde_json::Value| {
+        let si = format!("{}.{}", b64(serde_json::json!({ "alg": "ES256", "typ": "JWT", "kid": kid }).to_string().as_bytes()), b64(claims.to_string().as_bytes()));
+        let sig = key.sign(&ring::rand::SystemRandom::new(), si.as_bytes()).unwrap();
+        format!("{si}.{}", b64(sig.as_ref()))
+    };
+    let claims = |aud: &str, exp: i64| serde_json::json!({ "iss": "https://idp.test", "aud": aud, "sub": "svc-indexer", "groups": ["readers"], "iat": now - 10, "exp": exp });
+    let good = sign(&k1, "k1", claims("search", now + 600));
+
+    let node_settings = vec![(search_es::xpack::security::jwt::ALLOW_PRIVATE.to_string(), "true".to_string())];
+    let t = start(NodeConfig { domain: Some("search.test".into()), node_settings, unsealed_secrets: true, ..NodeConfig::default() }, ListenOptions::default()).await;
+    let addr = t.addr;
+    let call = |cluster: &str, method: &str, path: &str, auth: String, body: &str| {
+        let raw = format!("{method} {path} HTTP/1.1\r\nHost: {cluster}.search.test\r\nAuthorization: {auth}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+        async move {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(raw.as_bytes()).await.unwrap();
+            read_response(&mut s, &mut Vec::new(), false).await
+        }
+    };
+    let owner = || basic("c1", "pw1");
+    let realm = serde_json::json!({
+        "type": "jwt", "order": 1, "allowed_issuer": "https://idp.test", "allowed_audiences": ["search"],
+        "allowed_signature_algorithms": ["ES256"], "pkc_jwkset_path": format!("http://{idp_addr}/jwks"),
+        "claims": { "principal": "sub", "groups": "groups" }, "client_authentication.type": "none",
+    });
+    for (method, path, body) in [
+        ("PUT", "/_roll/security/realm/idp", realm.to_string()),
+        ("PUT", "/_security/role/logs_reader", r#"{"indices":[{"names":["logs-*"],"privileges":["read"]}]}"#.to_string()),
+        ("PUT", "/_security/role_mapping/idp_readers", r#"{"enabled":true,"roles":["logs_reader"],"rules":{"all":[{"field":{"realm.name":"idp"}},{"field":{"groups":"readers"}}]}}"#.to_string()),
+        ("PUT", "/logs-1/_doc/1?refresh=true", r#"{"m":"hello"}"#.to_string()),
+    ] {
+        let r = call("c1", method, path, owner(), &body).await;
+        assert!(r.status < 300, "{method} {path}: {} {}", r.status, r.text());
+    }
+    let r = call("c1", "GET", "/_security/realm/idp".replace("/_security", "/_roll/security").as_str(), owner(), "").await;
+    assert!(r.text().contains("\"pkc_jwkset_path\""), "{}", r.text());
+
+    let bearer = |t: &str| format!("Bearer {t}");
+    let r = call("c1", "GET", "/logs-1/_count", bearer(&good), "").await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert!(r.text().contains("\"count\":1"), "{}", r.text());
+    let r = call("c1", "GET", "/_security/_authenticate", bearer(&good), "").await;
+    assert!(r.text().contains("\"username\":\"svc-indexer\"") && r.text().contains("\"roles\":[\"logs_reader\"]") && r.text().contains("{\"name\":\"idp\",\"type\":\"jwt\"}"), "{}", r.text());
+    assert_eq!(call("c1", "PUT", "/logs-1/_doc/2", bearer(&good), r#"{"m":"x"}"#).await.status, 403, "the mapped role only reads");
+    assert_eq!(fetches.load(Ordering::SeqCst), 1, "the keys were fetched once");
+
+    let unsigned = format!("{}.{}.", b64(br#"{"alg":"none","typ":"JWT"}"#), b64(claims("search", now + 600).to_string().as_bytes()));
+    for (why, token) in [
+        ("another audience", sign(&k1, "k1", claims("other", now + 600))),
+        ("expired", sign(&k1, "k1", claims("search", now - 120))),
+        ("alg none", unsigned),
+        ("a key the IdP doesn't publish", sign(&k2, "k2", claims("search", now + 600))),
+        ("a published kid, another key", sign(&k2, "k1", claims("search", now + 600))),
+    ] {
+        assert_eq!(call("c1", "GET", "/logs-1/_count", bearer(&token), "").await.status, 401, "{why}");
+    }
+    for _ in 0..5 {
+        call("c1", "GET", "/logs-1/_count", bearer(&sign(&k2, "k9", claims("search", now + 600))), "").await;
+    }
+    assert_eq!(fetches.load(Ordering::SeqCst), 1, "unknown kids fetch at most once per {:?}", search_es::xpack::security::jwt::REFETCH_MIN);
+
+    // The mapping changes: the same token's next request has no role.
+    let r = call("c1", "PUT", "/_security/role_mapping/idp_readers", owner(), r#"{"enabled":true,"roles":["logs_reader"],"rules":{"field":{"groups":"writers"}}}"#).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(call("c1", "GET", "/logs-1/_count", bearer(&good), "").await.status, 403);
+    // Another tenant has no such realm; the shared address can't tell whose token it is.
+    assert_eq!(call("c2", "GET", "/_security/_authenticate", bearer(&good), "").await.status, 401);
+    assert_eq!(send(t.addr, "GET", "/_security/_authenticate", &[("Authorization", &bearer(&good))], b"").await.status, 401);
+}

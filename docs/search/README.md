@@ -1684,8 +1684,11 @@ Then:
   rerun under one load before deciding;
 - item 11: `roll search chat` on a TTY prints a visible break instead of the joiner, if a terminal
   (iTerm2, by its source) deletes U+2060;
-- the review's other gaps, in its order: single sign-on on the data plane (SAML, OIDC, JWT realms;
-  gap 6); email, Slack and PagerDuty actions for watches and alerts (7); app search without a
+- single sign-on on the data plane (gap 6, [sso.md](sso.md)): slice 1 is built (the `jwt` realm
+  through `_roll/security/realm`, role mappings' rules and templates as Elasticsearch checks
+  them, keys fetched under egress rules, roll-oidc's one verifier); next the `oidc` realm for
+  Kibana, then the realm panel and its control-plane route, `saml`, and OpenSearch's authc domains;
+- the review's other gaps, in its order: email, Slack and PagerDuty actions for watches and alerts (7); app search without a
   designed mapping (8); a live tail and export in Discover, and an app's logs one click from the
   app (9); dashboard component tests and a search coverage map (10); a path from roll streams
   into search (11); region, uptime and a status page (12); a version policy, with Elasticsearch
