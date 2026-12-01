@@ -1083,10 +1083,14 @@ What the matrix found, fixed (each with a differential fixture from the real ser
   registering them, and logged an error on every start.
 - `POST _monitoring/bulk` (Kibana, Logstash and Beats send their stats there) was a 501; it's
   now checked and answered `ignored`, as Elasticsearch does with collection off, its default.
-- ES|QL refused a source starting with a dot (`FROM .alert-actions`, Kibana's alerting).
-- ES|QL views were authorized against every index instead of the view's own name, so
-  Kibana's `kibana_system` user couldn't make alerting's `$.alert-*` views; `create_view`, `delete_view`,
-  `read_view_metadata` and `manage_view` now grant the view actions.
+- ES|QL refused a source starting with a dot (`FROM .alert-actions`, Kibana's alerting), also as
+  an exclusion (`-.ds-x`), a remote's (`c1:.alerts-*`) and in `LOOKUP JOIN .lookup-x`.
+- ES|QL views were authorized against every index instead of by their own names, so Kibana's
+  `kibana_system` user couldn't make alerting's `$.alert-*` views. Now, as Elasticsearch
+  resolves them: each concrete name in a list is checked as given (`_all` in a list is a name),
+  wildcards and `_all` or no name alone are narrowed to the views the caller may use (an empty
+  list when none), `-name` excludes, and a role granting the action on no view is refused;
+  `create_view`, `delete_view`, `read_view_metadata` and `manage_view` grant the view actions.
 - OpenSearch Dashboards' security plugin reads `_plugins/_security/dashboardsinfo` and
   `tenantinfo` (404 before). roll has no multitenancy (one `.kibana` per cluster, the
   `securitytenant` header isn't read), so `dashboardsinfo` says it's off and Dashboards shows no
