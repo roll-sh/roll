@@ -161,6 +161,7 @@ impl Apps {
                     said.push(format!("a push of {}: no environment deploys it", tags.join(", ")));
                 }
                 let mut deployed = deployed;
+                self.note_pusher(w, &deployed).await;
                 deployed.sort_by_key(|d| Some(d.environment.as_str()) != env);
                 match (deployed.into_iter().next(), failed.into_iter().next()) {
                     (Some(d), _) => Ok(HookOutcome::Deployed(Box::new(d))),
@@ -262,6 +263,7 @@ impl Apps {
                     deployed.extend(d2);
                     failed.extend(f2);
                 }
+                self.note_pusher(w, &deployed).await;
                 // The answer is this environment's deploy when it made one, else another's; a
                 // deploy that failed with none made is the answer's error (the platform shows
                 // a failed delivery), never a quiet `ignored`.
@@ -277,6 +279,15 @@ impl Apps {
 }
 
 impl Apps {
+    /// Who pushed what `deployed` builds, when roll's GitHub App said (an `author` email's person).
+    async fn note_pusher(self: &Arc<Self>, w: &Webhook, deployed: &[Deployment]) {
+        let Some(id) = w.sender else { return };
+        for d in deployed {
+            let dep = d.id.clone();
+            let _ = self.db(move |s| s.set_deploy_pusher(&dep, id)).await;
+        }
+    }
+
     /// The tags a push made or moved, each deployed to the environments whose `deploy_tags`
     /// matches it: once, where the repository's own refs say it points (never the body), through
     /// a hold, `wait_for_ci` and everything a deploy does, `ROLL_GIT_TAG` its name. A tag is marked
@@ -381,6 +392,9 @@ pub enum HookOutcome {
 pub struct Webhook {
     pub body: Value,
     pub event: Option<String>,
+    /// Who pushed, by GitHub's numeric user id: only from roll's GitHub App's deliveries, whose
+    /// signature roll code checked (a service's own hook's body is anyone's to write).
+    pub sender: Option<u64>,
 }
 
 /// A webhook's call as a push: GitHub's (`ref`, `after`, `head_commit.message`; `zen` on its

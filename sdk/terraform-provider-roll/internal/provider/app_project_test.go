@@ -16,8 +16,10 @@ import (
 )
 
 // A project's status page, an image service's registry login and its deploy hook, as code:
-// made, changed in place, imported, destroyed. The registry's password is write-only (in no plan
-// and no state); the hook's URL is kept from the one answer that has it.
+// made, changed in place, imported, destroyed. The service carries its login when it's made, so
+// its first deploy pulls the private image; roll_app_registry_login rotates it after. The
+// registry's password is write-only (in no plan and no state); the hook's URL is kept from the
+// one answer that has it.
 func TestAppsProjectAsCode(t *testing.T) {
 	t.Parallel()
 	f := newFakeApps()
@@ -40,6 +42,7 @@ variable "registry_password" {
 resource "roll_app_service" "web" {
   name  = "web"
   image = "ghcr.io/acme/web:1"
+  registry_wo = { username = "deploy", password = var.registry_password }
 }
 resource "roll_app_status_page" "page" {
   title = %q
@@ -106,6 +109,11 @@ resource "roll_app_deploy_hook" "ci" {
 						if f.page["title"] != "Acme" || len(f.page["items"].([]any)) != 2 || len(f.pulls) != 1 {
 							return fmt.Errorf("page %v, logins %d", f.page, len(f.pulls))
 						}
+						for _, pw := range f.first {
+							if pw != pw1 {
+								return fmt.Errorf("the first deploy pulled without the login")
+							}
+						}
 						for _, pw := range f.pulls {
 							if pw != pw1 {
 								return fmt.Errorf("the registry wasn't sent the password")
@@ -127,6 +135,7 @@ resource "roll_app_deploy_hook" "ci" {
 				Config:          hcl("Acme status", "api", "robot", 2, 1),
 				ConfigVariables: vars(pw2),
 				ConfigPlanChecks: resource.ConfigPlanChecks{PreApply: []plancheck.PlanCheck{noneOf{pw2},
+					plancheck.ExpectResourceAction("roll_app_service.web", plancheck.ResourceActionNoop),
 					plancheck.ExpectResourceAction("roll_app_status_page.page", plancheck.ResourceActionUpdate),
 					plancheck.ExpectResourceAction("roll_app_registry_login.ghcr", plancheck.ResourceActionUpdate),
 					plancheck.ExpectResourceAction("roll_app_deploy_hook.ci", plancheck.ResourceActionUpdate)}},

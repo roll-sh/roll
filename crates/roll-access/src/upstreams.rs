@@ -6,7 +6,9 @@
 //!
 //! A tool is offered and callable only while what the upstream lists for it hashes to what was
 //! pinned ([`definition_hash`]): a description or schema changed after review holds the tool
-//! until the operator reviews again. The credential is only ever kept sealed.
+//! until the operator reviews again. A literal credential is only ever kept sealed; one that's a
+//! `roll://` reference (an upstream in a project) is kept as the reference and who chose it (its
+//! maker, roll secrets' `Maker`), which only roll's control plane writes.
 //!
 //! The operator may curate a pinned tool ([`Curation`]): list it under another name, say what it
 //! does in their own words, hide it, make its action stricter than its annotations said, or mark
@@ -137,7 +139,10 @@ pub(crate) fn migrate(db: &code_sql::Db) -> code_sql::Result<()> {
     db.add_column("mcp_upstreams", "calls_per_minute", "INTEGER")?;
     db.add_column("mcp_upstreams", "per_caller_per_minute", "INTEGER")?;
     // Registered in a workspace project ([`Upstream::deployment_wide`]): set once, never cleared.
-    db.add_column("mcp_upstreams", "in_project", "INTEGER NOT NULL DEFAULT 0")
+    db.add_column("mcp_upstreams", "in_project", "INTEGER NOT NULL DEFAULT 0")?;
+    // A credential that's a `roll://` reference ([`Kept::Ref`]): the reference, and who chose it.
+    db.add_column("mcp_upstreams", "cred_ref", "TEXT")?;
+    db.add_column("mcp_upstreams", "cred_maker", "TEXT")
 }
 
 /// How an upstream takes its callers.
@@ -353,23 +358,55 @@ fn origin<S: serde::Serializer>(url: &str, s: S) -> std::result::Result<S::Ok, S
     s.serialize_str(&url::Url::parse(url).map(|u| u.origin().ascii_serialization()).unwrap_or_default())
 }
 
-/// A credential as an answer shows it: the header and scheme, never the value.
+/// A credential as an answer shows it: the header and scheme, and the `roll://` reference it reads
+/// when it's one (a reference isn't a secret), never a value.
 #[derive(Clone, Debug, Serialize)]
 pub struct CredentialView {
     pub header: String,
     pub scheme: Option<String>,
+    #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
 }
 
-/// A credential as stored: [`CredentialView`] and the value sealed by rolld's key.
+/// A credential as stored: where it goes, and what's kept of its value ([`Kept`]).
 #[derive(Clone)]
-pub struct SealedCredential {
+pub struct StoredCredential {
     pub header: String,
     pub scheme: Option<String>,
-    pub sealed: String,
+    pub kept: Kept,
+}
+
+/// What's kept of a credential's value. No `Debug`: neither is ever printed.
+#[derive(Clone)]
+pub enum Kept {
+    /// The value, sealed by rolld's key to the upstream's id.
+    Sealed(String),
+    /// A `roll://` reference into the upstream's project, read as `maker` (who chose it) at every
+    /// request. `None` while it's being bound at registration: nothing is sent with it then.
+    Ref { reference: String, maker: Option<String> },
+}
+
+/// A new upstream's credential: where it goes ([`CredentialView`], whose `reference` says which
+/// kind it is) and how its value is kept.
+pub struct NewCredential<'a> {
+    pub view: CredentialView,
+    pub keep: Keep<'a>,
+}
+
+/// How a new credential's value is kept.
+pub enum Keep<'a> {
+    /// Seal it to the new upstream's id.
+    Seal(SealFn<'a>),
+    /// Bind the reference (`view.reference`) for the new upstream in its project (`(id, project)`),
+    /// once it's at home there: who to keep as its maker, or why it can't be bound (nothing is
+    /// left registered then).
+    Bind(BindFn<'a>),
 }
 
 /// Seals a new upstream's credential to the id it's given (rolld's key, bound to the upstream).
 pub type SealFn<'a> = &'a dyn Fn(&str) -> std::result::Result<String, String>;
+/// Binds a new upstream's `roll://` credential, given its id and its project: the maker to keep.
+pub type BindFn<'a> = &'a dyn Fn(&str, &str) -> Result<String>;
 
 /// One tool as the operator reviewed it.
 #[derive(Clone, Debug, Serialize)]
@@ -498,11 +535,12 @@ fn curation_at(r: &code_sql::Row<'_>, from: usize) -> code_sql::Result<Curation>
     })
 }
 
-const COLUMNS: &str = "id, name, url, cred_header, cred_scheme, protocol, reviewed_at, reviewed_by, created_at, created_by, auth, oauth_issuer, oauth_client_id, oauth_client_how, oauth_scopes, calls_per_minute, per_caller_per_minute, in_project";
+const COLUMNS: &str = "id, name, url, cred_header, cred_scheme, protocol, reviewed_at, reviewed_by, created_at, created_by, auth, oauth_issuer, oauth_client_id, oauth_client_how, oauth_scopes, calls_per_minute, per_caller_per_minute, in_project, cred_ref";
 
 fn upstream_row(r: &code_sql::Row<'_>) -> code_sql::Result<Upstream> {
     let header: Option<String> = r.get(3)?;
     let scheme: Option<String> = r.get(4)?;
+    let reference: Option<String> = r.get(18)?;
     let auth: String = r.get(10)?;
     // A row whose mode doesn't read is the one that sends nobody's credential anywhere.
     let auth = Auth::parse(&auth).unwrap_or(Auth::Oauth);
@@ -514,7 +552,7 @@ fn upstream_row(r: &code_sql::Row<'_>) -> code_sql::Result<Upstream> {
         id: r.get(0)?,
         name: r.get(1)?,
         url: r.get(2)?,
-        credential: header.map(|header| CredentialView { header, scheme }),
+        credential: header.map(|header| CredentialView { header, scheme, reference }),
         auth,
         oauth,
         protocol: r.get(5)?,
@@ -662,14 +700,17 @@ impl Access {
         Ok(self.store.db.read(|c| c.query_row("SELECT id FROM mcp_upstreams WHERE id = ? OR name = ?", params![id_or_name, id_or_name], |r| r.get(0)).optional())?)
     }
 
-    /// A new upstream. `seal` seals its credential to the new id (rolld's key); what's stored is
-    /// only what it answers. With `oauth` it takes each person's own authorization, and no
+    /// A new upstream. A literal credential is sealed to the new id (rolld's key); what's stored
+    /// is only what it answers. With `oauth` it takes each person's own authorization, and no
     /// credential of the operator's.
     ///
     /// With `project` it's that workspace project's (docs/mcp.md, "In a project"): at home there
     /// and on its canvas, and never deployment-wide. A project that isn't there is a 404, and one
-    /// that can't be made its home leaves nothing registered.
-    pub fn create_upstream(&self, name: &str, url: &str, credential: Option<(CredentialView, SealFn<'_>)>, oauth: Option<NewOauth<'_>>, limits: Limits, at: Registration<'_>) -> Result<Upstream> {
+    /// that can't be made its home leaves nothing registered. Only such an upstream's credential
+    /// may be a `roll://` reference: it's bound once the upstream is at home in its project (roll
+    /// secrets reads a reference for the project holding the resource), and a refusal leaves
+    /// nothing registered either.
+    pub fn create_upstream(&self, name: &str, url: &str, credential: Option<NewCredential<'_>>, oauth: Option<NewOauth<'_>>, limits: Limits, at: Registration<'_>) -> Result<Upstream> {
         let Registration { project, by: created_by } = at;
         if let Some(why) = name_problem(name).or_else(|| limits.problem()) {
             return Err(Error::BadRequest(why));
@@ -685,6 +726,11 @@ impl Access {
         if oauth.is_some() && credential.is_some() {
             return Err(Error::BadRequest("an oauth upstream takes each person's own authorization: it has no credential of the operator's".into()));
         }
+        let bind = match credential.as_ref().map(|c| &c.keep) {
+            Some(Keep::Bind(_)) if ws.is_none() => return Err(Error::BadRequest("a roll:// credential is read from the upstream's project: register it in one (project), or send the value".into())),
+            Some(Keep::Bind(f)) => Some(*f),
+            _ => None,
+        };
         let id = new_id(ID_PREFIX);
         let auth = if oauth.is_some() { Auth::Oauth } else { Auth::Shared };
         let (issuer, client_id, scopes) = oauth.as_ref().map(|o| (o.issuer.clone(), o.client_id.clone(), o.scopes.clone())).unwrap_or_default();
@@ -693,10 +739,14 @@ impl Access {
             None => None,
         };
         let how = client_id.as_ref().map(|_| "operator");
-        let sealed = match &credential {
-            Some((view, seal)) => Some(SealedCredential { header: view.header.clone(), scheme: view.scheme.clone(), sealed: seal(&id).map_err(Error::Internal)? }),
-            None => None,
+        let (header, scheme) = credential.as_ref().map(|c| (c.view.header.clone(), c.view.scheme.clone())).unzip();
+        let scheme = scheme.flatten();
+        let sealed = match credential.as_ref().map(|c| &c.keep) {
+            Some(Keep::Seal(seal)) => Some(seal(&id).map_err(Error::Internal)?),
+            _ => None,
         };
+        // Its maker is set once it's bound, below: until then nothing is sent with it.
+        let reference = credential.as_ref().filter(|_| bind.is_some()).and_then(|c| c.view.reference.clone());
         let now = code_sql::now_ms();
         let up = self.store.db.write(|c| {
             if c.query_row("SELECT 1 FROM mcp_upstreams WHERE name = ?", [name], |_| Ok(())).optional()?.is_some() {
@@ -707,8 +757,8 @@ impl Access {
                 return Err(Error::Conflict(format!("at most {UPSTREAMS_MAX} upstreams")));
             }
             c.execute(
-                "INSERT INTO mcp_upstreams (id, name, url, cred_header, cred_scheme, cred_sealed, protocol, reviewed_at, reviewed_by, created_at, created_by, auth, oauth_issuer, oauth_client_id, oauth_client_how, oauth_client_sealed, oauth_scopes, calls_per_minute, per_caller_per_minute, in_project) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                params![id, name, url, sealed.as_ref().map(|s| s.header.clone()), sealed.as_ref().and_then(|s| s.scheme.clone()), sealed.as_ref().map(|s| s.sealed.clone()), now, created_by, auth.as_str(), issuer, client_id, how, client_sealed, scopes, limits.calls_per_minute.map(i64::from), limits.per_caller_per_minute.map(i64::from), i64::from(ws.is_some())],
+                "INSERT INTO mcp_upstreams (id, name, url, cred_header, cred_scheme, cred_sealed, cred_ref, protocol, reviewed_at, reviewed_by, created_at, created_by, auth, oauth_issuer, oauth_client_id, oauth_client_how, oauth_client_sealed, oauth_scopes, calls_per_minute, per_caller_per_minute, in_project) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![id, name, url, header, scheme, sealed, reference, now, created_by, auth.as_str(), issuer, client_id, how, client_sealed, scopes, limits.calls_per_minute.map(i64::from), limits.per_caller_per_minute.map(i64::from), i64::from(ws.is_some())],
             )?;
             Ok::<_, Error>(c.query_row(&format!("SELECT {COLUMNS} FROM mcp_upstreams WHERE id = ?"), [&id], upstream_row)?)
         })?;
@@ -723,6 +773,15 @@ impl Access {
             // operator's to remove.
             let _ = self.delete_upstream(&id);
             return Err(workspace_error(e));
+        }
+        // Its reference, bound now that it's at home: who chose it is kept here, where no tenant
+        // writes. A refusal leaves nothing registered.
+        if let Some(bind) = bind {
+            let kept = bind(&id, p).and_then(|maker| Ok(self.store.db.write(|c| c.execute("UPDATE mcp_upstreams SET cred_maker = ? WHERE id = ?", params![maker, id]))?));
+            if let Err(e) = kept {
+                let _ = self.delete_upstream(&id);
+                return Err(e);
+            }
         }
         Ok(Upstream { project: Some(p.to_string()), ..up })
     }
@@ -957,17 +1016,49 @@ impl Access {
             duration_ms: 0,
             client: None,
             user: Some(by.to_string()).filter(|b| b.starts_with("usr_")),
+            connection: None,
         });
     }
 
-    /// An upstream's credential as stored (sealed), by id.
-    pub fn upstream_credential(&self, id: &str) -> Result<Option<SealedCredential>> {
-        let row: Option<(Option<String>, Option<String>, Option<String>)> =
-            self.store.db.read(|c| c.query_row("SELECT cred_header, cred_scheme, cred_sealed FROM mcp_upstreams WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional())?;
+    /// An upstream's credential as stored (sealed, or a reference and its maker), by id.
+    pub fn upstream_credential(&self, id: &str) -> Result<Option<StoredCredential>> {
+        type Row = (Option<String>, Option<String>, Option<String>, Option<String>, Option<String>);
+        let row: Option<Row> = self.store.db.read(|c| {
+            c.query_row("SELECT cred_header, cred_scheme, cred_sealed, cred_ref, cred_maker FROM mcp_upstreams WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).optional()
+        })?;
         Ok(match row {
-            Some((Some(header), scheme, Some(sealed))) => Some(SealedCredential { header, scheme, sealed }),
+            Some((Some(header), scheme, _, Some(reference), maker)) => Some(StoredCredential { header, scheme, kept: Kept::Ref { reference, maker } }),
+            Some((Some(header), scheme, Some(sealed), None, _)) => Some(StoredCredential { header, scheme, kept: Kept::Sealed(sealed) }),
             _ => None,
         })
+    }
+
+    /// One row of the audit log for a request to `upstream` roll didn't send because its
+    /// `roll://` credential didn't read as its maker (source `gateway`, route
+    /// `mcp.credential.unavailable`): who chose it and roll secrets' reason. Never a value.
+    pub fn credential_unavailable(&self, upstream: &str, maker: Option<&str>, why: &str) {
+        self.store.audit(&crate::store::AuditEvent {
+            id: new_id("aud"),
+            at: code_sql::now_ms(),
+            grant_id: None,
+            grant_name: None,
+            source: "gateway".into(),
+            tool: None,
+            method: "-".into(),
+            route: "mcp.credential.unavailable".into(),
+            product: Some("mcp".into()),
+            action: None,
+            resource: Some(upstream.to_string()),
+            decision: "refused".into(),
+            approval: None,
+            status: 409,
+            args: Some(serde_json::json!({ "maker": maker, "why": why })),
+            ip: None,
+            duration_ms: 0,
+            client: None,
+            connection: None,
+            user: maker.filter(|m| m.starts_with("usr_")).map(str::to_string),
+        });
     }
 
     /// The tools pinned for an upstream, by id.

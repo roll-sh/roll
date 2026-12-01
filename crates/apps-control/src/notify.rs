@@ -1,9 +1,11 @@
 //! Notifications (docs/apps/README.md, "Notifications"): a project's events go to its targets, a
 //! webhook (JSON, signed with HMAC-SHA256), a Slack or a Discord incoming webhook, a card through
-//! one of roll code's chat installs ([`crate::chat`]), or email to the
-//! project's owner (on by default: a project's first service adds it, once; Render's and Vercel's).
-//! Email only ever goes to the owner's own account address ([`crate::integrations::Mailbox`]),
-//! never to one a caller names, so no tenant can make roll mail a stranger.
+//! one of roll code's chat installs ([`crate::chat`]), or email to the project's people (`to`: its
+//! owners, admins, members, or who started the deploy; the owners' is on by default: a project's
+//! first service adds it, once; Render's and Vercel's). Who that is comes from the project's
+//! memberships at each send, and email only ever goes to their own account addresses
+//! ([`crate::integrations::Mailbox`]), never to one a caller names, so no tenant can make roll
+//! mail a stranger; no address is ever in an event, a log or an answer.
 //!
 //! One node (the singleton `apps:notify`) follows the event log after a cursor kept in `state`;
 //! the deliveries of a page of events and the cursor's move are one transaction, so an event is
@@ -12,7 +14,7 @@
 //! the tenant's choice: they're sealed, fetched through `net::client` (public addresses, no
 //! redirects, a timeout), HTTPS only, and what an answer says is read bounded.
 
-use crate::model::{Alert, Delivery, Escalation, Event, NotifyTarget};
+use crate::model::{Alert, Delivery, EmailTo, Escalation, Event, NotifyTarget};
 use crate::{Apps, Code, Error, Result};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -101,18 +103,44 @@ pub(crate) const MAX_TARGETS: usize = 20;
 pub(crate) const SINGLETON: &str = "apps:notify";
 /// After the first try: the waits before the next ones.
 const RETRY_S: [i64; 5] = [30, 120, 600, 1800, 3600];
+/// People one event's email goes to at most (the highest roles first).
+const MAX_RECIPIENTS: usize = 50;
+
+/// One try: the status code, why it didn't work, and whether another try could.
+struct Tried {
+    code: Option<u16>,
+    error: Option<String>,
+    again: bool,
+}
+
+impl From<(Option<u16>, Option<String>)> for Tried {
+    fn from((code, error): (Option<u16>, Option<String>)) -> Tried {
+        Tried { again: error.is_some(), code, error }
+    }
+}
+
+impl Tried {
+    /// Nothing to send, and another try wouldn't change that (an email with no one to go to).
+    fn nothing(why: String) -> Tried {
+        Tried { code: None, error: Some(why), again: false }
+    }
+}
 
 impl Apps {
     /// `POST …/projects/{project}/notifications`: a target. A webhook's signing secret is in the
     /// answer this once.
     pub async fn add_target(self: &Arc<Self>, project: &str, body: Value) -> Result<Value> {
         let o = body.as_object().cloned().unwrap_or_default();
-        crate::only_fields(&o, &["kind", "url", "events", "environments", "services", "previews", "routing_key", "api_key", "region", "escalate"])?;
+        crate::only_fields(&o, &["kind", "url", "events", "environments", "services", "previews", "routing_key", "api_key", "region", "escalate", "to"])?;
         let kind = o.get("kind").and_then(Value::as_str).unwrap_or("webhook").to_string();
         // Who administers the install decides that: its own route asks them.
         if kind == "chat" {
             return Err(Error::BadRequest("a chat target is made with POST …/projects/{project}/chat (an install and a channel)".into()));
         }
+        if kind != "email" && o.contains_key("to") {
+            return Err(Error::BadRequest("to is an email target's: who of the project it mails".into()));
+        }
+        let to = (kind == "email").then(|| email_to(o.get("to"))).transpose()?.flatten();
         // An on-call service's key: the target's secret, sealed, never shown again.
         let mut key = None;
         let (url, host) = if kind == "pagerduty" || kind == "opsgenie" {
@@ -139,15 +167,20 @@ impl Apps {
             return Err(Error::BadRequest("routing_key, api_key and region are a pagerduty or opsgenie target's".into()));
         } else if kind == "email" {
             if o.contains_key("url") {
-                return Err(Error::BadRequest("an email target goes to the project's owner, not to an address".into()));
+                return Err(Error::BadRequest("an email target goes to the project's people (to: owner, admins, members or author), not to an address".into()));
             }
             if self.mailbox().is_none() {
                 return Err(Error::BadRequest("email isn't set up on this deployment (ROLL_MAIL)".into()));
             }
-            if self.project_owner(project).await.is_none() {
-                return Err(Error::BadRequest("this project has no owner with an account to email".into()));
+            let to = to.unwrap_or(EmailTo::Owner);
+            // An operator's project has no owner of its own; its members may be anyone's to mail.
+            if to == EmailTo::Owner && self.project_owner(project).await.is_none() {
+                return Err(Error::BadRequest("this project has no owner with an account to email (to: admins or members mails its members)".into()));
             }
-            ("owner".to_string(), "the project's owner".to_string())
+            if self.deps.workspace.is_none() {
+                return Err(Error::BadRequest("this deployment keeps no project members to email".into()));
+            }
+            (to.as_str().to_string(), to.describe().to_string())
         } else {
             let url = o.get("url").and_then(Value::as_str).ok_or_else(|| Error::BadRequest("url is required".into()))?.trim().to_string();
             let host = self.check_target(&kind, &url)?;
@@ -166,7 +199,8 @@ impl Apps {
         }
         let secret = (kind == "webhook").then(|| format!("whsec_{}", crate::model::random(32)));
         let (k, u, s2, ev) = (kind.clone(), url.clone(), secret.clone().or(key), events.clone());
-        let t = self.db(move |s| s.add_target(&p, &k, &host, &u, s2.as_deref(), &ev, &filters)).await?;
+        let to = (kind == "email").then(|| to.unwrap_or(EmailTo::Owner));
+        let t = self.db(move |s| s.add_target(&p, &k, &host, &u, s2.as_deref(), &ev, &filters, to)).await?;
         let mut v = serde_json::to_value(&t).expect("JSON");
         // A webhook's signing secret, this once; an on-call key was the caller's to begin with.
         if let Some(s) = secret {
@@ -257,16 +291,24 @@ impl Apps {
     }
 
     /// `PATCH …/notifications/{nid}`: its events, environments, services, previews and escalation
-    /// (what's absent stays). Its URL and secret don't change: a new URL is a new target.
+    /// (what's absent stays), and an email target's `to`. Its URL and secret don't change: a new
+    /// URL is a new target.
     pub async fn update_target(self: &Arc<Self>, project: &str, id: &str, body: Value) -> Result<NotifyTarget> {
         let o = body.as_object().cloned().unwrap_or_default();
-        if let Some(k) = o.keys().find(|k| !["events", "environments", "services", "previews", "escalate"].contains(&k.as_str())) {
+        if let Some(k) = o.keys().find(|k| !["events", "environments", "services", "previews", "escalate", "to"].contains(&k.as_str())) {
             return Err(Error::BadRequest(format!("{k} can't be changed (a new URL is a new target)")));
         }
         let current = self.targets(project).await?.into_iter().find(|t| t.id == id).ok_or_else(|| Error::NotFound(format!("no notification target {id}")))?;
+        if current.kind != "email" && o.contains_key("to") {
+            return Err(Error::BadRequest("to is an email target's: who of the project it mails".into()));
+        }
+        let to = email_to(o.get("to"))?;
+        if to == Some(EmailTo::Owner) && current.to != Some(EmailTo::Owner) && self.project_owner(project).await.is_none() {
+            return Err(Error::BadRequest("this project has no owner with an account to email".into()));
+        }
         let (events, filters) = self.target_fields(project, &o, Some(&current)).await?;
         let (p, i) = (project.to_string(), id.to_string());
-        self.db(move |s| s.update_target(&p, &i, &events, &filters)).await
+        self.db(move |s| s.update_target(&p, &i, &events, &filters, to)).await
     }
 
     /// A target's URL: HTTPS, a public host, and for Slack and Discord their webhook hosts.
@@ -328,7 +370,7 @@ impl Apps {
         };
         let e = Event { seq: 0, at: code_sql::now_ms(), kind: "test".into(), service: String::new(), environment: String::new(), deployment: None, data: json!({}) };
         let delivery = format!("test_{}", crate::model::random(12));
-        let (code, error) = self.send(&t, &url, secret.as_deref(), &delivery, &e, "test", "this is a test from roll apps", false).await;
+        let Tried { code, error, .. } = self.send(&t, &url, secret.as_deref(), &delivery, &e, "test", "this is a test from roll apps", false).await;
         Ok(json!({ "ok": error.is_none(), "code": code, "error": error }))
     }
 
@@ -597,8 +639,8 @@ impl Apps {
                 title = format!("Escalated: {title}");
                 text = format!("{text} No one acknowledged it in time.");
             }
-            let (code, error) = self.send(&t, &url, secret.as_deref(), &id, &e, &title, &text, escalated).await;
-            let next = retry(error.as_deref());
+            let Tried { code, error, again } = self.send(&t, &url, secret.as_deref(), &id, &e, &title, &text, escalated).await;
+            let next = if again { retry(error.as_deref()) } else { None };
             let _ = self.db(move |s| s.finish_delivery(&id, code, error.as_deref(), next)).await;
         })
         .await;
@@ -835,7 +877,7 @@ impl Apps {
     /// A webhook is signed as roll code's are (`code_control::review::apps::signature`): the
     /// send time in seconds, so a retry passes a receiver's replay window, and the delivery's id.
     #[allow(clippy::too_many_arguments)]
-    async fn send(self: &Arc<Self>, t: &NotifyTarget, url: &str, secret: Option<&str>, delivery: &str, e: &Event, title: &str, text: &str, escalated: bool) -> (Option<u16>, Option<String>) {
+    async fn send(self: &Arc<Self>, t: &NotifyTarget, url: &str, secret: Option<&str>, delivery: &str, e: &Event, title: &str, text: &str, escalated: bool) -> Tried {
         let link = self.cfg.web_url.as_ref().filter(|_| !e.service.is_empty()).map(|w| format!("{w}/dashboard/apps/{}?env={}", e.service, e.environment));
         // An open alert's acknowledge page (signing in required), for people's channels.
         let (alert, ack) = match self.ack_link(&t.project, e).await {
@@ -843,24 +885,17 @@ impl Apps {
             None => (None, None),
         };
         if t.kind == "email" {
-            // The owner as they are now (a project handed over mails its new owner).
-            let Some(mail) = self.mailbox() else { return (None, Some("email isn't set up on this node".into())) };
-            let Some(owner) = self.project_owner(&t.project).await else { return (None, Some("the project has no owner with an account".into())) };
             let open = link.map(|l| format!("\n\nOpen it in roll: {l}")).unwrap_or_default();
             let ack = ack.map(|l| format!("\nAcknowledge it (stops its escalation): {l}")).unwrap_or_default();
-            let text = format!("{text}{open}{ack}\n\nYou get this because you own the project. Its notification settings in roll say what's sent, or remove this email.");
-            return match mail.send(&owner, &format!("[roll] {title}"), &text).await {
-                Ok(()) => (None, None),
-                Err(err) => (None, Some(err.to_string())),
-            };
+            return self.send_email(t, e, &format!("[roll] {title}"), &format!("{text}{open}{ack}")).await;
         }
         if t.kind == "pagerduty" || t.kind == "opsgenie" {
-            return self.send_oncall(t, url, secret.unwrap_or(""), e, title, text, link.as_deref()).await;
+            return self.send_oncall(t, url, secret.unwrap_or(""), e, title, text, link.as_deref()).await.into();
         }
         // A card through one of roll code's chat installs, with buttons where a person can act.
         if t.kind == "chat" {
             let links: Vec<(&str, &str)> = [("Open in roll", link.as_deref()), ("Acknowledge", ack.as_deref())].into_iter().filter_map(|(l, u)| u.map(|u| (l, u))).collect();
-            return self.send_chat(t, url, e, title, text, &links).await;
+            return self.send_chat(t, url, e, title, text, &links).await.into();
         }
         let body = match t.kind.as_str() {
             // Slack reads `<…>` as links and mentions (`<!channel>`) and `&` as an entity start:
@@ -896,7 +931,7 @@ impl Apps {
             let sig = mac.finalize().into_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>();
             req = req.header("x-roll-event", &e.kind).header("x-roll-delivery", delivery).header("x-roll-timestamp", ts).header("x-roll-signature-256", format!("sha256={sig}"));
         }
-        match req.body(bytes).send().await {
+        let tried = match req.body(bytes).send().await {
             Ok(res) if res.status().is_success() => (Some(res.status().as_u16()), None),
             Ok(res) => {
                 let code = res.status().as_u16();
@@ -904,8 +939,114 @@ impl Apps {
                 (Some(code), Some(if said.is_empty() { format!("answered {code}") } else { format!("answered {code}: {said}") }))
             }
             Err(err) => (None, Some(err.without_url().to_string())),
+        };
+        tried.into()
+    }
+
+    /// An email target's try: each of its people now, at their own account's address, once.
+    /// Delivered when one of them got it (a retry would mail the rest again); no one to mail is
+    /// said in the delivery log and not tried again.
+    async fn send_email(self: &Arc<Self>, t: &NotifyTarget, e: &Event, subject: &str, text: &str) -> Tried {
+        use futures::StreamExt;
+        let Some(mail) = self.mailbox() else { return (None, Some("email isn't set up on this node".to_string())).into() };
+        let to = t.to.unwrap_or(EmailTo::Owner);
+        let people = match self.recipients(to, &t.project, e).await {
+            Ok(p) => p,
+            Err(tried) => return tried,
+        };
+        let why = match to {
+            EmailTo::Owner => "you own the project",
+            EmailTo::Admins => "the project's admins and owners get it",
+            EmailTo::Members => "you're a member of the project",
+            EmailTo::Author => "you started this deploy",
+        };
+        let text = format!("{text}\n\nYou get this because {why}. Its notification settings in roll say what's sent, or remove this email.");
+        let (mail, text) = (&mail, &text);
+        let failed: Vec<String> = futures::stream::iter(people.iter().cloned())
+            .map(|user: String| async move { mail.send(&user, subject, text).await.err().map(|e| without_addresses(&e.to_string())) })
+            .buffer_unordered(8)
+            .filter_map(|e| async move { e })
+            .collect()
+            .await;
+        match failed.first() {
+            None => (None, None).into(),
+            Some(why) if failed.len() == people.len() => (None, Some(format!("mail failed: {why}"))).into(),
+            Some(why) => {
+                tracing::warn!(target_id = %t.id, failed = failed.len(), of = people.len(), error = %why, "apps: an email notification reached some of its people");
+                (None, None).into()
+            }
         }
     }
+
+    /// Who an email target's event goes to now: roll accounts (`usr_…`) with a role on the
+    /// project that can sign in, each once, the highest roles first, at most
+    /// [`MAX_RECIPIENTS`]. A member removed since the target was made isn't one. `Err`: why
+    /// there's no one, or a read to try again.
+    async fn recipients(self: &Arc<Self>, to: EmailTo, project: &str, e: &Event) -> std::result::Result<Vec<String>, Tried> {
+        use roll_auth::roles::Role;
+        let Some(ws) = self.deps.workspace.clone() else { return Err(Tried::nothing("this deployment keeps no project members".into())) };
+        let p = project.to_string();
+        let people = match tokio::task::spawn_blocking(move || ws.roles_in(&p)).await {
+            Ok(Ok(p)) => p,
+            Ok(Err(err)) => return Err((None, Some(format!("reading the project's members: {err}"))).into()),
+            Err(err) => return Err((None, Some(err.to_string())).into()),
+        };
+        let mut people: Vec<(String, Role)> = match to {
+            EmailTo::Owner => people.into_iter().filter(|(_, r)| *r == Role::Owner).collect(),
+            EmailTo::Admins => people.into_iter().filter(|(_, r)| *r >= Role::Admin).collect(),
+            EmailTo::Members => people,
+            EmailTo::Author => {
+                let author = self.author(e).await?;
+                people.into_iter().filter(|(u, _)| *u == author).collect()
+            }
+        };
+        if people.is_empty() {
+            return Err(Tried::nothing(match to {
+                EmailTo::Author => "no one to mail: who started this deploy isn't a member of the project now".into(),
+                _ => format!("no one to mail: {} has no one who can sign in", to.describe()),
+            }));
+        }
+        // `roles_in` has each person once; the owners first, so a cap leaves out the least involved.
+        people.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        if people.len() > MAX_RECIPIENTS {
+            tracing::info!(project, people = people.len(), max = MAX_RECIPIENTS, "apps: an email notification goes to its first people only");
+            people.truncate(MAX_RECIPIENTS);
+        }
+        Ok(people.into_iter().map(|(u, _)| u).collect())
+    }
+
+    /// The roll account that started the deploy an event is about: the person who asked through
+    /// roll (their session or their own token), or the GitHub user whose push roll's GitHub App
+    /// delivered, when an account linked them. Never a commit's author or a hook body's sender
+    /// (anyone can write those).
+    async fn author(self: &Arc<Self>, e: &Event) -> std::result::Result<String, Tried> {
+        let Some(dep) = e.deployment.clone() else { return Err(Tried::nothing("no one to mail: the event isn't about a deploy".into())) };
+        let read = self.db(move |s| Ok((s.deploy_person(&dep)?, s.deploy_pusher(&dep)?, s.deployment(&dep).ok().and_then(|d| d.actor)))).await;
+        let (person, pusher, actor) = read.map_err(|err| Tried::from((None, Some(format!("reading the deploy: {err}")))))?;
+        if let Some(user) = person.or(actor).filter(|p| p.starts_with("usr_")) {
+            return Ok(user);
+        }
+        if let (Some(id), Some(mail)) = (pusher, self.mailbox())
+            && let Some(user) = mail.github_account(id).await
+        {
+            return Ok(user);
+        }
+        Err(Tried::nothing("no one to mail: roll knows no account for who started this deploy".into()))
+    }
+}
+
+/// An `email_to` from a body's `to` (absent or null: none given).
+fn email_to(v: Option<&Value>) -> Result<Option<EmailTo>> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_str().and_then(EmailTo::parse).map(Some).ok_or_else(|| Error::BadRequest("to is owner, admins, members or author".into())),
+    }
+}
+
+/// A mailer's error with any address in it taken out: a delivery log is read by the project's
+/// members, and one person's address isn't theirs to see.
+fn without_addresses(s: &str) -> String {
+    s.split(' ').map(|w| if w.contains('@') { "<address>" } else { w }).collect::<Vec<_>>().join(" ")
 }
 
 /// What an event is to an on-call service: an incident to open (with its severity) or to close,
@@ -1055,7 +1196,7 @@ mod tests {
     /// An escalation goes to another of the project's targets, in 5–1440 minutes, never round.
     #[test]
     fn an_escalation_names_another_target_and_never_loops() {
-        let t = |id: &str, to: Option<&str>| crate::model::NotifyTarget { id: id.into(), project: "prj_a".into(), kind: "slack".into(), host: String::new(), events: Vec::new(), environments: Vec::new(), services: Vec::new(), previews: false, escalate: to.map(|to| super::Escalation { after_min: 10, to: to.into() }), created_at: 0 };
+        let t = |id: &str, to: Option<&str>| crate::model::NotifyTarget { id: id.into(), project: "prj_a".into(), kind: "slack".into(), host: String::new(), events: Vec::new(), environments: Vec::new(), services: Vec::new(), previews: false, escalate: to.map(|to| super::Escalation { after_min: 10, to: to.into() }), to: None, created_at: 0 };
         let e = |to: &str, after_min| super::Escalation { after_min, to: to.into() };
         let all = [t("ntf_a", None), t("ntf_b", Some("ntf_c")), t("ntf_c", Some("ntf_a"))];
         assert!(super::check_escalation(&all, None, &e("ntf_b", 10)).is_ok(), "a new target can't be in a loop yet");

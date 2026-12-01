@@ -1,17 +1,17 @@
 import { RollLogo } from "@roll/brand";
-import { GitBranch, House, KeyRound, Plus, Search } from "lucide-react";
+import { Bot, GitBranch, House, KeyRound, Plus, Search } from "lucide-react";
 import { useLocation } from "@tanstack/react-router";
 import { useEffect, useState, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { requestSignIn } from "@/lib/code-token";
 import { cachedHealth } from "@/lib/secrets-health-cache";
-import { hideAgents } from "@/lib/agents-surface";
+import { hideAgents, showAgents, useAgentsSurface } from "@/lib/agents-surface";
 import { monthOf, projectMonth, usd } from "@/lib/workspace-resources";
 import { loadWorkspace, spendOf, useWorkspace } from "@/lib/workspace-store";
 import { Skeleton } from "../loading";
 import { useMarkState } from "../mark-state";
 import { AccountMenu } from "./account";
-import { SidebarAgents, threadsOf, useAgents } from "./agents";
+import { liveThreads, SidebarAgents, threadsOf, useAgents } from "./agents";
 import { openNewProject } from "./new-project";
 import { ProjectIcon } from "./project-icon";
 
@@ -19,14 +19,16 @@ const row =
   "flex items-center gap-2.5 rounded-lg border px-2 py-1.5 transition-colors duration-150 motion-reduce:transition-none";
 
 /**
- * The dashboard's sidebar: the projects (their icons, what their agents are doing, this month's
- * spend), the agents working or waiting right now, and the month's spend across everything.
- * Agents open over the page beside it, so the sidebar stays in reach.
+ * The dashboard's sidebar: the nav (Agents is a row in it), the projects (their icons, what their
+ * agents are doing, this month's spend), the agents live right now, and the month's spend across
+ * everything. Agents open over the page beside it, so the sidebar stays in reach; while they're
+ * open theirs is the nav's current row, not the page's under them.
  */
 export function Sidebar({ onSearch }: { onSearch: () => void }) {
   const ws = useWorkspace();
   const { state } = useMarkState();
   const pathname = useLocation({ select: (l) => l.pathname });
+  const { open: agentsOpen } = useAgentsSurface();
   const month = monthOf(new Date());
   const all = ws.projects.flatMap((p) => p.resources);
   const total = spendOf(ws, all);
@@ -48,17 +50,15 @@ export function Sidebar({ onSearch }: { onSearch: () => void }) {
         <kbd className="ml-auto font-mono text-[10px]">⌘K</kbd>
       </button>
 
-      <SideLink href="/dashboard" icon={<House className="size-3.5" />} active={pathname === "/dashboard"}>
+      <SideLink href="/dashboard" icon={<House className="size-3.5" />} active={!agentsOpen && pathname === "/dashboard"}>
         Home
       </SideLink>
-      <SideLink href="/dashboard/code" icon={<GitBranch className="size-3.5" />} active={pathname.startsWith("/dashboard/code")}>
+      <SideLink href="/dashboard/code" icon={<GitBranch className="size-3.5" />} active={!agentsOpen && pathname.startsWith("/dashboard/code")}>
         Code
       </SideLink>
-      <SideLink href="/dashboard/access" icon={<KeyRound className="size-3.5" />} active={pathname.startsWith("/dashboard/access")}>
-        MCP &amp; access
-      </SideLink>
+      <AgentsLink open={agentsOpen} />
 
-      <Projects pathname={pathname} />
+      <Projects pathname={pathname} covered={agentsOpen} />
       <SidebarAgents />
 
       <Link
@@ -100,22 +100,52 @@ function MonthMeter({ elapsed, days }: { elapsed: number; days: number }) {
   );
 }
 
+const navRow = (active: boolean) =>
+  `flex h-7 items-center gap-2 rounded-md px-2 text-[12.5px] transition-colors ${active ? "bg-fg/[0.05] text-fg" : "text-muted hover:bg-fg/[0.03] hover:text-fg"}`;
+
 function SideLink({ href, icon, active, children }: { href: string; icon: ReactNode; active: boolean; children: ReactNode }) {
   return (
-    <Link
-      href={href}
-      onClick={() => hideAgents()}
-      className={`flex h-7 items-center gap-2 rounded-md px-2 text-[12.5px] transition-colors ${
-        active ? "bg-fg/[0.05] text-fg" : "text-muted hover:bg-fg/[0.03] hover:text-fg"
-      }`}
-    >
+    <Link href={href} onClick={() => hideAgents()} className={navRow(active)}>
       {icon}
       {children}
     </Link>
   );
 }
 
-function Projects({ pathname }: { pathname: string }) {
+/**
+ * The agents' row in the nav: all of them, over the page (⌘J does the same), how many are live
+ * (accent when one waits on you), and a new one. Current while the agents are open.
+ */
+function AgentsLink({ open }: { open: boolean }) {
+  const data = useAgents();
+  const live = data ? liveThreads(data) : [];
+  const waiting = live.filter((t) => t.status === "waiting").length;
+  return (
+    <div className={`${navRow(open)} pr-1`}>
+      <button
+        onClick={() => showAgents({ kind: "canvas" })}
+        aria-current={open ? "page" : undefined}
+        title={waiting ? `${waiting} waiting for you (⌘J)` : live.length ? `${live.length} live (⌘J)` : "All agents (⌘J)"}
+        className="flex h-full min-w-0 flex-1 items-center gap-2 text-left"
+      >
+        <Bot className="size-3.5" />
+        Agents
+        {live.length > 0 && <span className={`ml-auto font-mono text-[10.5px] tabular-nums ${waiting ? "text-accent" : "text-subtle"}`}>{live.length}</span>}
+      </button>
+      <button
+        onClick={() => showAgents({ kind: "new" })}
+        aria-label="New agent"
+        title="New agent"
+        className="grid size-5 shrink-0 place-items-center rounded-md text-subtle transition-colors hover:bg-fg/[0.06] hover:text-fg"
+      >
+        <Plus className="size-3.5" />
+      </button>
+    </div>
+  );
+}
+
+/** `covered`: the agents are open over the page, so no project's row is the current one. */
+function Projects({ pathname, covered }: { pathname: string; covered: boolean }) {
   const ws = useWorkspace();
   const agents = useAgents();
 
@@ -152,7 +182,7 @@ function Projects({ pathname }: { pathname: string }) {
         {ws.projects.map((p) => {
           const base = `/dashboard/projects/${p.id}`;
           const inside = pathname === base || pathname.startsWith(`${base}/`);
-          const active = pathname === base;
+          const active = !covered && pathname === base;
           const secrets = pathname === `${base}/secrets`;
           const spend = spendOf(ws, p.resources);
           const staged = ws.staged[p.id] ?? [];

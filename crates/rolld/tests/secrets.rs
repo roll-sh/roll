@@ -827,6 +827,46 @@ async fn a_search_link_by_name_is_never_rekeyed_to_a_cluster_that_took_the_name_
     assert!(link_ref().contains("\"ref\":\"logs\""), "not rekeyed to a cluster restored after the link: {}", link_ref());
 }
 
+/// roll's MCP gateway reads a project upstream's `roll://` credential through roll secrets
+/// (`ForMcp`): bound as whoever registers it, resolved as them at each request, rotations included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_mcp_upstreams_roll_credential_resolves_through_roll_secrets() {
+    // A 2025-11-25 MCP server listing no tools, keeping every Authorization it was sent.
+    let sent: Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let kept = sent.clone();
+    let upstream = axum::Router::new().route(
+        "/mcp",
+        axum::routing::post(move |headers: axum::http::HeaderMap, axum::Json(msg): axum::Json<Value>| {
+            let kept = kept.clone();
+            async move {
+                use axum::response::IntoResponse;
+                kept.lock().unwrap().push(headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string());
+                let result = match msg["method"].as_str() {
+                    Some("initialize") => json!({ "protocolVersion": "2025-11-25", "capabilities": { "tools": {} }, "serverInfo": { "name": "tracker", "version": "1" } }),
+                    Some("tools/list") => json!({ "tools": [] }),
+                    _ => return axum::http::StatusCode::ACCEPTED.into_response(),
+                };
+                axum::Json(json!({ "jsonrpc": "2.0", "id": msg["id"], "result": result })).into_response()
+            }
+        }),
+    );
+    tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let r = Rolld::start_in(Arc::new(tempfile::tempdir().unwrap()), "search", false, &[("ROLL_MCP_GATEWAY_ALLOW_PRIVATE", "1")], "/v1/info").await;
+    let project = Project::new(&r).await.id;
+    let key = format!("/v1/secrets/projects/{project}/environments/production/secrets/TRACKER_KEY");
+    r.call(reqwest::Method::PUT, &key, Some(json!({ "value": "fake-tracker-key-one" }))).await;
+    let made = r.post("/v1/mcp/upstreams", json!({ "name": "tracker", "url": url, "project": project, "credential": { "value": "roll://production/TRACKER_KEY" } })).await;
+    assert_eq!(made["credential"]["ref"], "roll://production/TRACKER_KEY", "{made}");
+    let review = format!("/v1/mcp/upstreams/{}/review", made["id"].as_str().unwrap());
+    r.call(reqwest::Method::POST, &review, None).await;
+    assert!(sent.lock().unwrap().iter().all(|a| a == "Bearer fake-tracker-key-one"), "{:?}", sent.lock().unwrap());
+    r.call(reqwest::Method::PUT, &key, Some(json!({ "value": "fake-tracker-key-two" }))).await;
+    r.call(reqwest::Method::POST, &review, None).await;
+    assert_eq!(sent.lock().unwrap().last().map(String::as_str), Some("Bearer fake-tracker-key-two"), "a rotation counts at the next request");
+}
+
 /// roll apps shows a service's values from roll secrets only as roll secrets would show them to
 /// the asker: a token that may reveal staging, but not production, gets a 403 for staging's
 /// values and shell once a staging key references production (the service reads it), and can't
