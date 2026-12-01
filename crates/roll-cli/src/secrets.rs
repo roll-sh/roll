@@ -603,10 +603,15 @@ pub enum Secrets {
     },
     /// Compare two environments' folder (values never shown).
     Diff {
+        /// The environment to compare from (`--from staging --to production`).
         #[arg(long, requires = "to", conflicts_with = "file")]
         from: Option<String>,
+        /// The environment to compare with.
         #[arg(long, requires = "from")]
         to: Option<String>,
+        /// Also list the keys that match.
+        #[arg(long, requires = "from")]
+        all: bool,
         /// A local copy (`.env` or JSON) against this environment: the keys it adds, changes and
         /// lacks, by name (values compared on the server by fingerprint, never printed).
         #[arg(long, required_unless_present = "from")]
@@ -643,12 +648,17 @@ pub enum Secrets {
     },
     /// Take a key's host binding off: every placeholder of it stops working.
     Unbind { key: String },
-    /// Change requests: list, approve, reject, apply, close.
-    #[command(subcommand)]
-    Requests(Requests),
-    /// Tokens for CI and services on this project (roll-access's `rlt_…`): list, create, revoke.
-    #[command(subcommand)]
-    Tokens(Tokens),
+    /// Change requests: list (the default), approve, reject, apply, close.
+    Requests {
+        #[command(subcommand)]
+        cmd: Option<Requests>,
+    },
+    /// Tokens for CI and services on this project (roll-access's `rlt_…`): list (the default),
+    /// create, revoke.
+    Tokens {
+        #[command(subcommand)]
+        cmd: Option<Tokens>,
+    },
     /// Where a key is set, in every project you can read (`STRIPE_*` for a prefix). Never values.
     Find { key: String },
     /// Deleted projects whose secrets are still recoverable, or bring one back with its
@@ -2387,6 +2397,35 @@ fn masked(v: &str) -> String {
     }
 }
 
+/// An event's data as one line (`actor=usr_… reason=…`): its scalar fields, without the
+/// environment and key, which have their own columns. `--json` prints it whole.
+fn event_detail(data: &Value) -> String {
+    let Some(o) = data.as_object() else { return String::new() };
+    o.iter()
+        .filter(|(k, _)| !["environment", "key"].contains(&k.as_str()))
+        .filter_map(|(k, v)| match v {
+            Value::String(t) => Some(format!("{k}={t}")),
+            Value::Number(_) | Value::Bool(_) => Some(format!("{k}={v}")),
+            Value::Array(a) if a.iter().all(Value::is_string) && !a.is_empty() => Some(format!("{k}={}", a.iter().map(s).collect::<Vec<_>>().join(","))),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// How `roll secrets diff` marks a compare row's status, and says it.
+fn diff_mark(status: &str, from: &str, to: &str) -> (&'static str, String) {
+    match status {
+        "same" => ("=", "same".into()),
+        "different" => ("~", "differs".into()),
+        "only_from" => ("+", format!("only in {from}")),
+        "only_to" => ("-", format!("only in {to}")),
+        // Sensitive in either: fingerprints aren't compared, so nobody can test a guess.
+        "hidden" => ("?", "(sensitive) in both, not compared".into()),
+        other => ("?", other.into()),
+    }
+}
+
 fn split_pair(p: &str) -> anyhow::Result<(String, Option<String>)> {
     match p.split_once('=') {
         Some((k, v)) => Ok((k.to_string(), Some(v.to_string()))),
@@ -2688,14 +2727,22 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 return print(&json!({ "secrets": list, "values": values }));
             }
             let rows = list.as_array().cloned().unwrap_or_default();
-            if rows.is_empty() {
+            // Subfolders first, as `ls` lists directories (`api/  4`).
+            let folders = c.call(Method::GET, &format!("{env}/folders?{}", c.q()), None).await.map(|mut v| v["folders"].take()).unwrap_or_default();
+            let folders = folders.as_array().cloned().unwrap_or_default();
+            if rows.is_empty() && folders.is_empty() {
                 println!("No secrets in {}:{} yet. Add one: roll secrets set KEY=value -e {}", c.at.env, c.at.path, c.at.env);
                 return Ok(());
             }
-            let width = rows.iter().map(|r| r["key"].as_str().unwrap_or_default().len()).max().unwrap_or(0);
+            let name = |f: &Value| format!("{}/", s(&f["path"]).rsplit('/').next().unwrap_or_default());
+            let width = rows.iter().map(|r| s(&r["key"]).len()).chain(folders.iter().map(|f| name(f).len())).max().unwrap_or(0);
+            for f in &folders {
+                println!("{:width$}  {} secrets, {} folders", name(f), f["secrets"], f["folders"]);
+            }
             for r in rows {
                 let key = r["key"].as_str().unwrap_or_default();
-                let value = match values.get(key).and_then(Value::as_str) {
+                // The shared row an override replaces: its value isn't what this caller reads.
+                let value = match values.get(key).and_then(Value::as_str).filter(|_| r["overridden"] != true) {
                     Some(v) => v.replace('\n', "⏎"),
                     None if r["link"].is_object() => format!("→ {} {} {} ({})", r["link"]["kind"].as_str().unwrap_or(""), r["link"]["ref"].as_str().unwrap_or(""), r["link"]["field"].as_str().unwrap_or(""), r["link"]["mode"].as_str().unwrap_or("")),
                     None => masked("x"),
@@ -2707,7 +2754,15 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                     _ => {}
                 }
                 if r["type"] == "personal" {
-                    notes.push("personal".into());
+                    notes.push("your override".into());
+                } else if r["overridden"] == true {
+                    notes.push("shared; your override replaces it for you".into());
+                }
+                if let Some(tags) = r["tags"].as_array().filter(|a| !a.is_empty()) {
+                    notes.push(tags.iter().map(|t| format!("#{}", s(t))).collect::<Vec<_>>().join(" "));
+                }
+                if !s(&r["comment"]).is_empty() {
+                    notes.push(s(&r["comment"]));
                 }
                 if let Some(refs) = r["references"].as_array().filter(|a| !a.is_empty()) {
                     notes.push(format!("refs {}", refs.iter().map(s).collect::<Vec<_>>().join(", ")));
@@ -3379,20 +3434,23 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 bail!("{file} differs from {}:{} in {differs} key(s)", c.at.env, c.at.path);
             }
         }
-        Secrets::Diff { from, to, .. } => {
+        Secrets::Diff { from, to, all, .. } => {
             let (from, to) = (from.unwrap_or_default(), to.unwrap_or_default());
             let v = c.call(Method::GET, &format!("{}/compare?from={}&to={}&{}", c.base(), enc(&from), enc(&to), c.q()), None).await?;
             if json_out {
                 return print(&v);
             }
-            for r in v["rows"].as_array().into_iter().flatten() {
-                let mark = match r["status"].as_str() {
-                    Some("same") => " ",
-                    Some("different") => "~",
-                    Some("only_from") => "+",
-                    _ => "-",
-                };
-                println!("{mark} {}", s(&r["key"]));
+            let rows: Vec<&Value> = v["rows"].as_array().into_iter().flatten().filter(|r| all || r["status"] != "same").collect();
+            let width = rows.iter().map(|r| s(&r["key"]).len()).max().unwrap_or(0);
+            for r in &rows {
+                let (mark, what) = diff_mark(r["status"].as_str().unwrap_or_default(), &from, &to);
+                println!("{mark} {:width$}  {what}", s(&r["key"]));
+            }
+            let same = v["rows"].as_array().into_iter().flatten().filter(|r| r["status"] == "same").count();
+            if rows.is_empty() {
+                eprintln!("{from} and {to} match in {} ({same} keys)", c.at.path);
+            } else if !all && same > 0 {
+                eprintln!("{same} matching keys not shown (--all shows them)");
             }
         }
         Secrets::Promote { from, to, keys } => {
@@ -3437,7 +3495,8 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
             c.call(Method::DELETE, &format!("{env}/secrets/{}/hosts?{}", enc(&key), c.q()), None).await?;
             println!("Unbound {key}: its placeholders stop working");
         }
-        Secrets::Requests(r) => {
+        Secrets::Requests { cmd } => {
+            let r = cmd.unwrap_or(Requests::Ls { state: None });
             let (path, body) = match &r {
                 Requests::Ls { state } => {
                     let v = c.call(Method::GET, &format!("{env}/requests{}", state.as_ref().map(|s| format!("?state={}", enc(s))).unwrap_or_default()), None).await?;
@@ -4156,7 +4215,7 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
         },
         // A project's tokens are roll-access's (docs/permissions.md): one rule on this project's
         // secrets, listed by what they're for, revoked one at a time.
-        Secrets::Tokens(t) => match t {
+        Secrets::Tokens { cmd } => match cmd.unwrap_or(Tokens::Ls) {
             Tokens::Ls => {
                 let v = c.call(Method::GET, &format!("/v1/access/tokens?product=secrets&resource={}", enc(&c.project)), None).await?;
                 if json_out {
@@ -4804,7 +4863,7 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                         println!("{e}");
                     } else {
                         let at = [&e["environment"], &e["key"]].iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" ");
-                        println!("{:<8} {:<8} {:<28} {:<24} {}", e["seq"], ago(e["at"].as_i64().unwrap_or(0)), s(&e["kind"]), at, e["data"]);
+                        println!("{:<8} {:<8} {:<28} {:<24} {}", e["seq"], ago(e["at"].as_i64().unwrap_or(0)), s(&e["kind"]), at, event_detail(&e["data"]));
                     }
                 }
                 after = v["next"].as_i64().unwrap_or(after);

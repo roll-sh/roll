@@ -1103,7 +1103,21 @@ impl Secrets {
         let path = names::path(path)?;
         caller.need(Action::Read, &Scope::at(project, slug, &path).by_key())?;
         let dek = self.project(project)?;
-        let entries = self.view(project, slug, &path, caller, false, Action::Read)?;
+        let mut entries = self.view(project, slug, &path, caller, false, Action::Read)?;
+        // The caller's own overrides come with the shared rows they replace (`overridden`), just
+        // before them: its comment, tags and version stay in sight and editable (Infisical's
+        // personal-override view).
+        if entries.iter().any(|e| !e.row.owner.is_empty()) {
+            let mut shared: HashMap<String, Entry> = self.view(project, slug, &path, caller, true, Action::Read)?.into_iter().map(|e| (e.row.key.clone(), e)).collect();
+            entries = entries
+                .into_iter()
+                .flat_map(|mut e| {
+                    let under = if e.row.owner.is_empty() { None } else { shared.remove(&e.row.key) };
+                    e.overridden = false;
+                    under.map(|s| Entry { overridden: true, ..s }).into_iter().chain([e])
+                })
+                .collect();
+        }
         let mut list: Vec<Secret> = entries.into_iter().map(|e| self.secret_of(&dek, project, e, caller)).collect();
         self.mark_decoys(project, &mut list, caller)?;
         Ok(list)

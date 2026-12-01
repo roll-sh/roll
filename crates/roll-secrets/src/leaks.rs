@@ -512,7 +512,7 @@ impl Secrets {
             .collect();
         let found: Vec<Found> = matched.iter().map(|m| Found { index: m.index, leak: m.leak.clone() }).collect();
         let action = if guard { "secrets.guard" } else { "secrets.scan" };
-        let summary = format!("scanned {} candidates: {} matched", candidates.len(), found.len());
+        let summary = format!("scanned {} {}: {} matched", candidates.len(), if candidates.len() == 1 { "candidate" } else { "candidates" }, found.len());
         if found.is_empty() {
             self.audit_now(project, caller, action, None, None, &[], &summary);
             return Ok(found);
