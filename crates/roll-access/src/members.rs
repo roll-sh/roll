@@ -62,6 +62,7 @@ impl Access {
             client: None,
             user: Some(e.actor.clone()).filter(|a| a.starts_with("usr_")),
             connection: None,
+            rule: None,
         });
         let Some(user) = e.removal() else { return Ok(()) };
         // Still in through a group: their tokens confined to it keep working, narrowed by the grant.
@@ -110,6 +111,7 @@ impl Access {
                     client: None,
                     user: None,
                     connection: None,
+                    rule: None,
                 });
             }
         }

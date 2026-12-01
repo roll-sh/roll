@@ -82,9 +82,12 @@ pub fn shell() -> String {
 pub fn spawn(spec: &Spawn<'_>) -> std::io::Result<Spawned> {
     let (mut master, mut slave) = (0, 0);
     let mut ws = winsize(spec.cols, spec.rows);
-    // SAFETY: out-pointers to two ints; no name buffer; default termios; a valid winsize. A raw
-    // `*mut` coerces to Linux's `*const` parameters and is what macOS's libc declares.
-    cvt(unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), &raw mut ws) })?;
+    // SAFETY: out-pointers to two ints; no name buffer; default termios; a valid winsize. `*mut`
+    // coerces to Linux's `*const` parameters and is what macOS's libc declares.
+    // macOS's libc takes `*mut winsize`; Linux's `*const` makes clippy call the `&mut` needless.
+    #[allow(clippy::unnecessary_mut_passed)]
+    let opened = unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), &mut ws) };
+    cvt(opened)?;
     // SAFETY: openpty returned two fresh descriptors that nothing else owns.
     let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
     for fd in [&master, &slave] {
