@@ -1773,8 +1773,13 @@ thirty-fourth review found them in the clear.
       in with no cookie and no redirect, as on the runtime. The key is in the variables' config
       fingerprint, so a rebuild's new key (or a fork's turning into the repo's own) deploys the
       environment again; the fingerprint keeps a hash of the variables, never the key.
-      roll apps' gate for its `pv-` environments takes these fields from `roll-apps/pv-gate`;
-      a roll apps without it refuses the deploy (`400 access.key_sha256 isn't a field`).
+      roll apps' gate for its `pv-` environments takes these fields since #1547 (an older roll
+      apps refuses the deploy: `400 access.key_sha256 isn't a field`). Its gate does the rest as
+      roll's runtime does: own-origin preflights, the hand-off between `pv-` hosts, a foreign
+      `Origin`'s 403, no service worker for a fork's code and #1502's Fetch Metadata rule. Two
+      rules of its own: only the operator can clear a `pv-` environment's `access` once it holds
+      the key or `untrusted` (anyone else gets a 403), and a roll person's session ends on any of
+      its hosts where `signed_in` is off.
       `engine.rs::a_webhook_url_reaches_roll_apps_gate`.
     - *A page's preflight.* A browser sends a CORS preflight without credentials, so no cookie
       could let one in. An `OPTIONS` with `Access-Control-Request-Method` whose `Origin` is one
