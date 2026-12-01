@@ -1503,7 +1503,8 @@ impl Apps {
         }
         let pr = &p["pull_request"];
         let kept = match event {
-            "push" => json!({ "ref": p["ref"], "after": p["after"], "head_commit": { "message": p["head_commit"]["message"] } }),
+            // `sender.id`: who pushed, by GitHub's id (an `author` email's person).
+            "push" => json!({ "ref": p["ref"], "after": p["after"], "head_commit": { "message": p["head_commit"]["message"] }, "sender": { "id": p["sender"]["id"] } }),
             "pull_request" => json!({ "action": p["action"], "number": p["number"], "pull_request": {
                 "number": pr["number"], "title": pr["title"],
                 "head": { "ref": pr["head"]["ref"], "sha": pr["head"]["sha"], "repo": { "id": pr["head"]["repo"]["id"] } },
@@ -1541,7 +1542,8 @@ impl Apps {
             let sid = service.clone();
             let Ok(svc) = self.db(move |s| s.service(&sid)).await else { continue };
             let Ok(body) = serde_json::from_str::<Value>(&body) else { continue };
-            let w = hooks::Webhook { body, event: Some(event) };
+            let sender = body["sender"]["id"].as_u64();
+            let w = hooks::Webhook { body, event: Some(event), sender };
             match self.git_event(&service, &svc, &w, None, "github app").await {
                 Ok(hooks::HookOutcome::Ignored(why)) => self.logs.sink(format!("env:{service}/production"), crate::logs::Stream::System).line(format!("GitHub: {why}")),
                 Ok(_) => {}
