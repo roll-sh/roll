@@ -43,8 +43,16 @@
   crashed node's last lines).
 - **Later:** roll apps on the fleet needs stack resources of its own (docs/apps/README.md, "On the
   fleet").
+- **Builds OOM-killed** (2026-12-01, 84c3d7624 and d84eac2af, issue #1561): rustc compiling
+  rolld itself as one codegen unit (release's `codegen-units = 1`, thin LTO) outgrew the 16 GB
+  arm64 runner and was SIGKILLed about 10 minutes into that crate (`ResourceExhausted`, exit 102);
+  6c11aec8b squeezed through, 17.5 minutes on that one crate. The image now builds with the
+  `fleet` profile (release with 16 codegen units, Cargo.toml), the build job adds 12 GB of swap,
+  and the build prints its peak memory (`peak memory: … MiB`) so the headroom is visible (#1572).
 - **When a deploy fails,** the workflow opens the issue "Production deploys are failing" (label
-  `deploy-failure`) with why, and the next green deploy closes it.
+  `deploy-failure`) with why. A green deploy closes it only if it contains every commit that
+  failed there: builds and deploys are separate jobs, and #1561 was closed by an older commit's
+  deploy finishing after newer builds had failed (#1572).
 
 How to stand up, deploy, scale and tear down roll cloud: every product on one fleet of `rolld`
 nodes in us-east-1, behind Cloudflare. The design is [docs/cloud/README.md](../../docs/cloud/README.md).
