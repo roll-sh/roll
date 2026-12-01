@@ -74,7 +74,7 @@ export function SchemaTab({
             className="mt-2 flex w-full items-center gap-1.5 px-4 py-1.5 text-left text-[11px] text-subtle hover:text-fg"
             aria-expanded={showSystem}
           >
-            {showSystem ? <ChevronDown className="size-3" /> : <ChevronRight className="size-3" />}
+            {showSystem ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
             System keyspaces <span className="font-mono">{system.length}</span>
           </button>
           {showSystem && system.map((k) => <KeyspaceNode key={k.name} ks={k} sel={current} onSelect={setSel} defaultOpen={false} />)}
@@ -137,7 +137,7 @@ function KeyspaceNode({ ks, sel, onSelect, defaultOpen }: { ks: SchemaKeyspace; 
           aria-label={open ? `Collapse ${ks.name}` : `Expand ${ks.name}`}
           aria-expanded={open}
         >
-          {open ? <ChevronDown className="size-3" /> : <ChevronRight className="size-3" />}
+          {open ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
         </button>
         <div className="min-w-0 flex-1">
           <TreeItem

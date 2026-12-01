@@ -1102,7 +1102,8 @@ not the API) takes an environment's traces, log records and metrics from its ins
 `ExportTraceServiceRequest`, `ExportLogsServiceRequest` or `ExportMetricsServiceRequest`, protobuf
 (`application/x-protobuf`) or JSON (`application/json`), gzip or not, at most 8 MiB; 200 with an
 empty export response. The token in the path is the credential (`traces: true` sets a sealed
-`OTEL_EXPORTER_OTLP_ENDPOINT` to it); any other is a 404.
+`OTEL_EXPORTER_OTLP_ENDPOINT` to it); any other is a 404. A node reads twice its CPUs' exports at
+once, at most 16; past them, 503 with `Retry-After: 1` (OTLP's SDKs send it again).
 
 `POST /_roll/profiles/{id}/{env}/{token}?deployment=&instance=` on the apps listener (any host; not
 the API) takes one pprof profile (gzip or not, at most 1 MiB) from an environment's instances, and

@@ -760,13 +760,15 @@ async fn answer<B: RequestBody>(
     let mut es = head_of(&req);
     // The client's address for audit entries is the one the allowlist checks: only the node
     // says it, never a client.
-    use search_es::xpack::security::audit::CLIENT_ADDRESS_HEADER;
-    es.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(CLIENT_ADDRESS_HEADER));
     // Who wrote a repository's roll secrets references: only roll's control plane says it (its
     // own requests, forwarded signed from another node), never a client.
-    // Nor roll's revocation of a key from before a switch of flavor.
+    // Nor roll's revocation of a key from before a switch of flavor, nor who the control plane
+    // acts for and from where (its request for a person carries both).
+    use search_es::xpack::security::audit::{ACTOR_HEADER, CLIENT_ADDRESS_HEADER};
     if !matches!(origin, Origin::Internal) {
-        es.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(search_es::secret_refs::MAKER_HEADER) && !k.eq_ignore_ascii_case(search_es::xpack::security::DORMANT_KEY_HEADER));
+        es.headers.retain(|(k, _)| {
+            ![CLIENT_ADDRESS_HEADER, ACTOR_HEADER, search_es::secret_refs::MAKER_HEADER, search_es::xpack::security::DORMANT_KEY_HEADER].iter().any(|h| k.eq_ignore_ascii_case(h))
+        });
     }
     if let Origin::Client(ip) = origin {
         es.headers.push((CLIENT_ADDRESS_HEADER.to_string(), crate::allow::canonical(ip).to_string()));

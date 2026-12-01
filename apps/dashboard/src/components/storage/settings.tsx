@@ -248,7 +248,7 @@ function LimitsPanel({ bucket, busy, run }: { bucket: Bucket; busy: string | nul
                     className="rounded p-0.5 text-subtle transition hover:text-fg"
                     aria-label={`Remove ${t}`}
                   >
-                    <X className="size-3" strokeWidth={1.5} />
+                    <X className="size-3.5" strokeWidth={1.5} />
                   </button>
                 </span>
               ))}
@@ -282,7 +282,7 @@ function LimitsPanel({ bucket, busy, run }: { bucket: Bucket; busy: string | nul
                   onClick={() => setTypes((x) => [...x, t])}
                   className="inline-flex items-center gap-1 rounded-md border border-line px-1.5 py-0.5 font-mono text-[11px] text-subtle transition hover:text-fg"
                 >
-                  <Plus className="size-3" strokeWidth={1.5} /> {t}
+                  <Plus className="size-3.5" strokeWidth={1.5} /> {t}
                 </button>
               ))}
             </span>

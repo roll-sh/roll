@@ -119,7 +119,7 @@ export function PublicBadge() {
       className="inline-flex items-center gap-1 rounded-md border border-line px-1.5 py-px text-[10px] text-muted"
       title="Objects can be read without credentials"
     >
-      <Globe className="size-3" /> public
+      <Globe className="size-3.5" /> public
     </span>
   );
 }

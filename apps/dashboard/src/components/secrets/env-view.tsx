@@ -162,7 +162,7 @@ export function EnvView({ env }: { env: Environment }) {
                 </span>
               ) : env.protected ? (
                 <span className="flex items-center gap-1">
-                  <Lock className="size-3" /> Protected: writes open a change request ({Math.max(1, env.approvals)} {env.approvals === 1 ? "approval" : "approvals"})
+                  <Lock className="size-3.5" /> Protected: writes open a change request ({Math.max(1, env.approvals)} {env.approvals === 1 ? "approval" : "approvals"})
                 </span>
               ) : (
                 <span>Writes apply at once, each one a change you can roll back.</span>
@@ -233,7 +233,7 @@ export function EnvView({ env }: { env: Environment }) {
               <FolderPolicyChip env={env} path={path} />
               {childFolders.map((f) => (
                 <button key={f.path} onClick={() => go({ env: env.slug, path: f.path })} className="inline-flex h-6 items-center gap-1 rounded-md border border-line-2 px-1.5 text-[11.5px] text-muted transition-colors hover:border-line-3 hover:text-fg" title={`${f.secrets} secrets, ${f.folders} folders`}>
-                  <Folder className="size-3" /> {f.name || folderName(f.path)}
+                  <Folder className="size-3.5" /> {f.name || folderName(f.path)}
                   <span className="font-mono text-[10px] text-subtle">{f.secrets}</span>
                 </button>
               ))}
@@ -243,7 +243,7 @@ export function EnvView({ env }: { env: Environment }) {
                 className={`inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11.5px] transition-colors hover:bg-fg/[0.05] hover:text-fg ${importsOpen ? "bg-fg/[0.05] text-fg" : "text-muted"}`}
                 title="Folders whose keys show up here"
               >
-                <ImportIcon className="size-3" /> Imports
+                <ImportIcon className="size-3.5" /> Imports
                 {!!imports.data?.length && <span className="font-mono text-[10px] text-subtle">{imports.data.length}</span>}
               </button>
               <button
@@ -251,7 +251,7 @@ export function EnvView({ env }: { env: Environment }) {
                 className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11.5px] text-muted transition-colors hover:bg-fg/[0.05] hover:text-fg"
                 title="Ask someone outside roll to send this folder's values in"
               >
-                <Inbox className="size-3" /> Request a value…
+                <Inbox className="size-3.5" /> Request a value…
               </button>
               <NewFolder path={path} onCreate={(np) => api.createFolder(env.slug, np).then(() => go({ env: env.slug, path: np }), (e) => setError(errorText(e)))} />
               <span className="ml-auto" />
@@ -632,7 +632,7 @@ function SecretRow({
           )}
           {insight?.stale && own && (
             <span className="inline-flex shrink-0 text-danger" title={`Unchanged since ${ago(insight.updated_at)}: longer than this environment's ${maxAge ?? "?"}-day limit`} aria-label="Stale">
-              <Clock className="size-3" />
+              <Clock className="size-3.5" />
             </span>
           )}
           {s.references.length > 0 && <RefMark refs={s.references} />}
@@ -649,7 +649,7 @@ function SecretRow({
             </span>
           ) : s.tags.includes("sensitive") ? (
             <span className="flex items-center gap-1 text-[11px] text-subtle" title="Sensitive: only roll's runtimes and syncs read it, never a person or a token">
-              <Lock className="size-3" /> sensitive, never shown
+              <Lock className="size-3.5" /> sensitive, never shown
             </span>
           ) : (
             <>
@@ -851,7 +851,7 @@ function Editor({
         <p className="mb-2 text-[11.5px] text-muted">
           {mode === "personal" ? (
             <>
-              <User className="mr-1 inline size-3" />A personal value for <b className="font-mono font-medium text-fg">{s.key}</b>: only you see it, and it replaces the shared value when you read this environment.
+              <User className="mr-1 inline size-3.5" />A personal value for <b className="font-mono font-medium text-fg">{s.key}</b>: only you see it, and it replaces the shared value when you read this environment.
             </>
           ) : (
             <>This folder's own value for {s.key}, in place of the one it gets from elsewhere.</>
@@ -924,7 +924,7 @@ function ValueHead({ onGenerate }: { onGenerate?: () => void }) {
       Value
       {onGenerate && (
         <button type="button" onClick={onGenerate} className="flex items-center gap-1 text-[11px] font-normal text-muted transition-colors hover:text-accent" title="A random value made here in the browser: 48 letters and digits, or what the key's password policy asks">
-          <Dices className="size-3" /> Generate
+          <Dices className="size-3.5" /> Generate
         </button>
       )}
     </span>

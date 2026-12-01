@@ -12,9 +12,9 @@
 /// The loops that hand the objects `me` owns in the app's schemas to `role`: shared by a
 /// branch's app role and the database's owner role. A routine that a superuser's code runs stays
 /// where it is: an event trigger's (every one is a superuser's, and runs as whoever's DDL fires
-/// it), or a trigger's on a superuser's table that stays the superuser's (an extension's, another
-/// superuser's). Its owner could rewrite its body, and the next DDL roll or the operator runs as
-/// the superuser would run it.
+/// it), or one a trigger or a rule calls (a view's too) on a relation that stays a superuser's
+/// (an extension's, another superuser's). Its owner could rewrite its body, and the next
+/// statement roll or the operator runs as the superuser would run it ([`take_back!`]).
 macro_rules! move_owned {
     () => {
         r#"  FOR r IN SELECT n.nspname FROM pg_namespace n WHERE n.nspname NOT LIKE 'pg\_%' AND n.nspname NOT IN ('information_schema', 'roll_guard') AND n.nspowner = me
@@ -30,8 +30,12 @@ macro_rules! move_owned {
            WHERE n.nspname NOT LIKE 'pg\_%' AND n.nspname NOT IN ('information_schema', 'roll_guard') AND p.proowner = me
              AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')
              AND NOT EXISTS (SELECT 1 FROM pg_event_trigger e WHERE e.evtfoid = p.oid)
-             AND NOT EXISTS (SELECT 1 FROM pg_trigger g JOIN pg_class c ON c.oid = g.tgrelid JOIN pg_roles o ON o.oid = c.relowner
-                             WHERE g.tgfoid = p.oid AND o.rolsuper AND (c.relowner <> me
+             AND NOT EXISTS (SELECT 1 FROM (SELECT g.tgrelid AS rel FROM pg_depend d JOIN pg_trigger g ON g.oid = d.objid
+                                             WHERE d.classid = 'pg_trigger'::regclass AND d.refclassid = 'pg_proc'::regclass AND d.refobjid = p.oid
+                                           UNION ALL SELECT w.ev_class FROM pg_depend d JOIN pg_rewrite w ON w.oid = d.objid
+                                             WHERE d.classid = 'pg_rewrite'::regclass AND d.refclassid = 'pg_proc'::regclass AND d.refobjid = p.oid) x
+                               JOIN pg_class c ON c.oid = x.rel JOIN pg_roles o ON o.oid = c.relowner
+                             WHERE o.rolsuper AND (c.relowner <> me
                                OR EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e'))) LOOP
     EXECUTE format('ALTER ROUTINE %s OWNER TO %I', r.name, role);
   END LOOP;
@@ -86,6 +90,22 @@ pub const NO_TRIGGERS: &str = no_triggers!();
 /// A read replica can't change either, and only a `login` trigger fires there (it has no DDL):
 /// with such a trigger enabled this fails, so the operator's SQL doesn't open a session that
 /// would run it; any SQL through roll on the primary clears it.
+///
+/// Then the same for every trigger (not an internal one) and rule on a table a superuser owns
+/// (partitioned and foreign ones too) that calls a function whose owner isn't a superuser, as
+/// its function or in its `WHEN` clause or action (`pg_depend`): an older [`move_owned!`] handed
+/// those over too, and a trigger's or rule's functions run as whoever's statement fires it, so
+/// the operator's `INSERT` would run the role's body as the superuser. Each is disabled (`ALTER
+/// TABLE … DISABLE TRIGGER`/`RULE`, under the same 5 s lock timeout: a write to the table in
+/// progress holds it up, a longer one fails this, and the operator's SQL with it) before its
+/// functions are taken back, and its comment and the warning say how to enable it as it was. A
+/// `SECURITY DEFINER` function is taken back too, and made `SECURITY INVOKER`: it ran as its
+/// owner, but the owner can drop `SECURITY DEFINER` whenever it likes (skipping those would
+/// leave a race), and a superuser's would run as the superuser for anyone who fires it (a
+/// trigger the role puts on a table of its own). Triggers and rules on the app's own tables are
+/// left alone: the role could put any there. A view's (an `INSTEAD OF` trigger, a rule, its
+/// query) can't be disabled, so it's left as it is (docs/permissions.md says why), but
+/// [`move_owned!`] hands none of those functions over.
 macro_rules! take_back {
     () => {
         r#"DO $roll_tb$
@@ -133,7 +153,71 @@ BEGIN
   END LOOP;
   PERFORM set_config('lock_timeout', wait, true);
 END
-$roll_tb$; "#
+$roll_tb$;
+DO $roll_tt$
+DECLARE
+  r record;
+  f record;
+  found jsonb;
+  wait text;
+  said text;
+  kept boolean;
+BEGIN
+  SELECT jsonb_agg(x ORDER BY x.rel, x.kind, x.name) INTO found FROM (
+    SELECT y.kind, y.name, c.oid::regclass::text AS rel, y.enabled, y.note,
+           jsonb_agg(DISTINCT jsonb_build_object('fn', p.oid::regprocedure::text, 'owner', o.rolname, 'definer', p.prosecdef)) AS fns
+      FROM (SELECT 'TRIGGER' AS kind, g.tgname::text AS name, g.tgrelid AS rel, g.tgenabled::text AS enabled, obj_description(g.oid, 'pg_trigger') AS note, d.refobjid AS fn
+              FROM pg_trigger g JOIN pg_depend d ON d.classid = 'pg_trigger'::regclass AND d.objid = g.oid AND d.refclassid = 'pg_proc'::regclass
+             WHERE NOT g.tgisinternal
+            UNION ALL SELECT 'RULE', w.rulename::text, w.ev_class, w.ev_enabled::text, obj_description(w.oid, 'pg_rewrite'), d.refobjid
+              FROM pg_rewrite w JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = w.oid AND d.refclassid = 'pg_proc'::regclass) y
+      JOIN pg_class c ON c.oid = y.rel JOIN pg_roles co ON co.oid = c.relowner
+      JOIN pg_proc p ON p.oid = y.fn JOIN pg_roles o ON o.oid = p.proowner
+     WHERE co.rolsuper AND NOT o.rolsuper AND c.relkind IN ('r', 'p', 'f')
+     GROUP BY y.kind, y.name, c.oid, y.enabled, y.note) x;
+  -- A read replica runs no statement that fires one.
+  IF found IS NULL OR pg_is_in_recovery() THEN
+    RETURN;
+  END IF;
+  wait := current_setting('lock_timeout');
+  PERFORM set_config('lock_timeout', '5s', true);
+  PERFORM set_config('client_min_messages', 'warning', true);
+  FOR r IN SELECT * FROM jsonb_to_recordset(found) AS x(kind text, name text, rel text, enabled text) WHERE x.enabled <> 'D' LOOP
+    EXECUTE format('ALTER TABLE %s DISABLE %s %I', r.rel, r.kind, r.name);
+  END LOOP;
+  FOR r IN SELECT * FROM jsonb_to_recordset(found) AS x(kind text, name text, rel text, enabled text, note text, fns jsonb) LOOP
+    SELECT format('%s %I on %s %s: it calls %s, %s, and a %s runs what it calls as whoever''s statement fires it, the superuser''s too.',
+                  lower(r.kind), r.name, r.rel, CASE r.enabled WHEN 'D' THEN 'was disabled already' ELSE 'is disabled' END,
+                  string_agg(format('%s, owned by %I', x.fn, x.owner), ', and ' ORDER BY x.fn),
+                  CASE count(*) WHEN 1 THEN 'which isn''t a superuser and could have replaced its body'
+                                       ELSE 'which aren''t superusers and could have replaced their bodies' END, lower(r.kind))
+      INTO said FROM jsonb_to_recordset(r.fns) AS x(fn text, owner text);
+    kept := true;
+    FOR f IN SELECT * FROM jsonb_to_recordset(r.fns) AS x(fn text, owner text, definer boolean) ORDER BY x.fn LOOP
+      BEGIN
+        -- A superuser's SECURITY DEFINER function runs as the superuser for whoever fires it: a
+        -- trigger of the role's own on a table of its own would run the body it wrote.
+        IF f.definer THEN
+          EXECUTE format('ALTER FUNCTION %s SECURITY INVOKER', f.fn);
+        END IF;
+        EXECUTE format('ALTER FUNCTION %s OWNER TO %I', f.fn, current_user);
+        said := said || format(' %s is %I''s now', f.fn, current_user)
+          || CASE WHEN f.definer THEN ', and SECURITY INVOKER: it ran as its owner, and a superuser''s would run as the superuser for anyone who fires it.' ELSE '.' END;
+      EXCEPTION WHEN OTHERS THEN
+        kept := false;
+        said := said || format(' %s is still %I''s (%s): roll takes it back with the next SQL it runs here.', f.fn, f.owner, SQLERRM);
+      END;
+    END LOOP;
+    said := said || CASE WHEN NOT kept THEN format(' Leave the %s disabled until then.', lower(r.kind))
+                         WHEN r.enabled = 'D' THEN format(' Read what it calls before the %s is enabled again.', lower(r.kind))
+                         ELSE format(' Read what it calls, then: ALTER TABLE %s %s %s %I', r.rel,
+                                     CASE r.enabled WHEN 'R' THEN 'ENABLE REPLICA' WHEN 'A' THEN 'ENABLE ALWAYS' ELSE 'ENABLE' END, r.kind, r.name) END;
+    EXECUTE format('COMMENT ON %s %I ON %s IS %L', r.kind, r.name, r.rel, concat_ws(E'\n', r.note, 'roll, ' || current_date || ': ' || said));
+    RAISE WARNING USING MESSAGE = said, ERRCODE = '01R0L';
+  END LOOP;
+  PERFORM set_config('lock_timeout', wait, true);
+END
+$roll_tt$; "#
     };
 }
 
@@ -142,7 +226,7 @@ $roll_tb$; "#
 pub const TAKE_BACK: &str = concat!(no_triggers!(), take_back!());
 
 /// The SQLSTATE of [`take_back!`]'s warnings (class 01, a warning; no code of Postgres's): each
-/// says what was done to one event trigger.
+/// says what was done to one event trigger, trigger or rule.
 pub const TOOK_BACK: &str = "01R0L";
 
 /// Makes (or re-passwords) the role and gives it the app's objects: what the superuser owns,
@@ -152,8 +236,8 @@ pub const TOOK_BACK: &str = "01R0L";
 /// table) are left as they are. Only the catalog's names resolve, and no trigger fires. Changing an owner locks the
 /// object: on a database in use (the root branch's, an app connected) it waits 10 s at most for
 /// each, then fails with nothing changed, never queueing the app's queries behind a long
-/// transaction. It starts by taking back what an older one handed over: event triggers'
-/// functions ([`take_back!`]).
+/// transaction. It starts by taking back what an older one handed over: event triggers',
+/// and superusers' tables' triggers' and rules' functions ([`take_back!`]).
 pub const ROLE_SQL: &str = concat!(
     no_triggers!(),
     take_back!(),
@@ -188,7 +272,8 @@ BEGIN
 /// decision 6). Idempotent and cheap after the first run; run before each such query, it also
 /// takes what was made since through the superuser's own connection string, and replaces the
 /// drop guard's function when its body isn't today's. Two at once are fine. It starts with
-/// [`take_back!`]: an event trigger's function is never an owner role's.
+/// [`take_back!`]: an event trigger's function, and one a superuser's table's trigger or rule
+/// calls, is never an owner role's.
 pub const OWNER_SQL: &str = concat!(
     no_triggers!(),
     take_back!(),

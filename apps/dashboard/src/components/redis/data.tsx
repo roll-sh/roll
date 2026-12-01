@@ -732,7 +732,7 @@ function Console({ api, name, prefill }: { api: Api; name: string; prefill: { li
               </>
             ) : (
               <>
-                <Play className="size-3" /> Run
+                <Play className="size-3.5" /> Run
               </>
             )}
           </button>
