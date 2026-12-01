@@ -4374,6 +4374,8 @@ mod tests {
         // of the preview domain signs nobody in; and every cookie of roll's is `__Host-`, so one a
         // sibling host set on the parent domain under the old name lets nobody in.
         rt.store.put_settings("prj_1", &crate::Settings::default()).unwrap();
+        // Back to the link: a new token (leaving `link` gave the preview one).
+        let token = rt.store.access(&row.id).unwrap().unwrap().token;
         let secure = Runtime::new(RuntimeConfig { domain: "preview.test".into(), scheme: "https".into(), ..RuntimeConfig::default() }, Arc::new(code_preview::docker::Docker), Arc::new(NoTrees), rt.store.clone());
         for name in ["web", "api"] {
             secure.pretend_running(&row.id, name, up);
