@@ -845,12 +845,14 @@ async fn a_branch_resets_on_its_owner() {
 /// whose cluster lives on another node than its leader is authorized on the leader's owner
 /// through the signed forward, reads its leader from object storage where it runs, and when its
 /// node drains the next owner continues from the follower's commit point, with every document
-/// its leader has and none twice.
+/// its leader has and none twice. Its poll is an hour away throughout: what moves it is the
+/// leader's owner telling it, through the signed internal call to another node and in process
+/// once the follower's cluster has moved to the leader's node.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_follower_follows_a_leader_on_another_node_and_moves_with_its_cluster() {
     let (a, b) = two_nodes("fleet-ccr", |c| {
-        c.follow.poll = Duration::from_millis(100);
-        c.follow.idle_poll = Duration::from_millis(100);
+        c.follow.poll = Duration::from_secs(3600);
+        c.follow.idle_poll = Duration::from_secs(3600);
     })
     .await;
     let http = reqwest::Client::new();
@@ -892,7 +894,7 @@ async fn a_follower_follows_a_leader_on_another_node_and_moves_with_its_cluster(
     let (lead_node, copy_node) = if owner_of("lead") == "a" { (&a, &b) } else { (&b, &a) };
     assert!(!copy_node.control.node.loaded().iter().any(|n| &**n == "lead"), "the follower reads objects: its leader isn't loaded on its node");
 
-    // The leader goes on; the follower's own task reads it.
+    // The leader goes on; its owner tells the follower's, on the other node.
     let (s, v) = call(&http, reqwest::Method::PUT, format!("{}/logs/_doc/3?refresh=true", a.rest), Some(("lead", &lead_pw)), Some(json!({"n": 3}))).await;
     assert_eq!(s, 201, "{v}");
     eventually(30, async || {
@@ -900,7 +902,7 @@ async fn a_follower_follows_a_leader_on_another_node_and_moves_with_its_cluster(
         (n == Some(4), n)
     })
     .await
-    .expect("the follower catches up on its own");
+    .expect("the leader's owner told the follower's owner");
 
     // The follower's node drains: the leader's node takes the follower's cluster at its next
     // request and continues from its commit point.
@@ -916,4 +918,13 @@ async fn a_follower_follows_a_leader_on_another_node_and_moves_with_its_cluster(
     assert!(lead_node.cluster.owns(&search_control::cluster::key(&copy)), "the follower's cluster moved");
     let (s, v) = call(&http, reqwest::Method::GET, format!("{}/logs-copy/_ccr/info", lead_node.rest), auth, None).await;
     assert_eq!((s, v["follower_indices"][0]["status"].as_str()), (200, Some("active")), "{v}");
+    // Told where it runs now.
+    let (s, v) = call(&http, reqwest::Method::PUT, format!("{}/logs/_doc/5?refresh=true", copy_node.rest), Some(("lead", &lead_pw)), Some(json!({"n": 5}))).await;
+    assert_eq!(s, 201, "{v}");
+    eventually(30, async || {
+        let n = count(copy_node).await;
+        (n == Some(6), n)
+    })
+    .await
+    .expect("the notification follows the follower's cluster to its new owner");
 }
