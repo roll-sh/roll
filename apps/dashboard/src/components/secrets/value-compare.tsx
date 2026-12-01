@@ -102,7 +102,7 @@ export function MaskedCompare({ load, labels }: { load: () => Promise<Revealed>;
       className="ml-auto inline-flex items-center gap-1 rounded px-1 text-[10.5px] text-muted transition-colors hover:bg-fg/[0.05] hover:text-fg disabled:opacity-50"
     >
       {shown ? <EyeOff className="size-3" /> : <Eye className="size-3" />}
-      {busy ? "revealing…" : shown ? "hide" : "reveal"}
+      <span className={shown ? "" : "hidden sm:inline"}>{busy ? "revealing…" : shown ? "hide" : "reveal"}</span>
     </button>
   );
   return (
@@ -120,11 +120,11 @@ export function MaskedCompare({ load, labels }: { load: () => Promise<Revealed>;
       ) : (
         <div className="overflow-hidden rounded-lg border border-line-2 font-mono text-[11.5px]">
           <div className="grid grid-cols-2 text-[10.5px] text-subtle">
-            <span className="px-2 py-1">
-              {labels[0]} <span className="ml-1 text-faint select-none">••••••••</span>
+            <span className="truncate px-2 py-1">
+              {labels[0]} <span className="ml-1 hidden text-faint select-none sm:inline">••••••••</span>
             </span>
-            <span className="flex items-center border-l border-line-2 px-2 py-1">
-              {labels[1]} <span className="ml-1 text-faint select-none">••••••••</span>
+            <span className="flex min-w-0 items-center border-l border-line-2 px-2 py-1">
+              <span className="truncate">{labels[1]}</span> <span className="ml-1 hidden text-faint select-none sm:inline">••••••••</span>
               {eye}
             </span>
           </div>
