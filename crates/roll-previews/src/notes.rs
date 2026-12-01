@@ -1,5 +1,6 @@
 //! Feedback left on a preview's pages (docs/previews.md, "Feedback on the preview page"), read
-//! back from the change's reviews: the dashboard posts each note as a `comment` review whose body
+//! back from the change's reviews (or, on a preview of no change, from the preview's own notes,
+//! kept in the same shape): the dashboard posts each note as a `comment` review whose body
 //! starts "**Feedback on the preview** · `/path` · `selector`", then the note; a reply to one is a
 //! `comment` review starting "**Reply on the preview** · `<the note's id>`", then the reply (Vercel
 //! Comments' threads). This reads those shapes and nothing else, so ordinary reviews never show on
@@ -75,7 +76,10 @@ pub struct ProjectNote {
     /// previews.
     pub preview: String,
     pub title: String,
-    pub change: String,
+    /// Its change, or `None` on a preview of no change (a branch's, main's, a Git URL
+    /// service's), which keeps its notes itself; then its branch.
+    pub change: Option<String>,
+    pub branch: Option<String>,
     pub repo: String,
     pub number: Option<i64>,
     pub github_pr: Option<i64>,
