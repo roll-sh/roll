@@ -483,7 +483,8 @@ def main():
     for s, secs in results:
         for what, ok, detail, _ in s.checks:
             failed += not ok
-            print(f"| {s.tool} | `{s.image.split('/')[-1]}` | {what} | {'pass' if ok else 'FAIL: ' + detail} |")
+            cell = lambda t: t.replace("|", "\\|")  # noqa: E731
+            print(f"| {s.tool} | `{s.image.split('/')[-1]}` | {cell(what)} | {'pass' if ok else 'FAIL: ' + cell(detail)} |")
     print()
     print(f"tools: {sum(len(s.checks) for s, _ in results) - failed} checks passed, {failed} failed ({', '.join(f'{s.tool} {secs:.0f}s' for s, secs in results)})")
     sys.exit(1 if failed else 0)
