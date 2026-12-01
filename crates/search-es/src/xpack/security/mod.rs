@@ -2019,6 +2019,9 @@ fn request_indices(ctx: &Ctx) -> Vec<String> {
     let st = ctx.state();
     let mut exprs: Vec<String> = target_expressions(ctx);
     let api = ctx.api.name();
+    if matches!(api, "esql.put_view" | "esql.delete_view" | "esql.get_view") {
+        return exprs;
+    }
     // A search application is authorized as an index of its name.
     if api == "search_application.search" {
         exprs.extend(ctx.path_param("name").map(str::to_string));
@@ -2076,6 +2079,8 @@ fn target_expressions(ctx: &Ctx) -> Vec<String> {
     match ctx.api.name() {
         api if DATA_STREAM_APIS.contains(&api) => ctx.param("name").map(crate::meta::resolve::split_expressions).unwrap_or_default(),
         "indices.rollover" => ctx.path_param("alias").map(|a| vec![a.to_string()]).unwrap_or_default(),
+        // An ES|QL view is named by itself (`*`: every view), never resolved as an index.
+        "esql.put_view" | "esql.delete_view" | "esql.get_view" => vec![ctx.path_param("name").unwrap_or("*").to_string()],
         "indices.resolve_index" => ctx.param("name").map(crate::meta::resolve::split_expressions).unwrap_or_default(),
         _ => crate::api::index_expressions(ctx),
     }

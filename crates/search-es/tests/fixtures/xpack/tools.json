@@ -1,0 +1,338 @@
+{
+  "description": "what Kibana, Logstash and Beats send on start (tests/search/tools): an application's privileges when it has none, `_monitoring/bulk` with collection off, ES|QL sources that start with a dot, and ES|QL views authorized by their own names (Kibana's alerting makes `$.alert-*` views as kibana_system)",
+  "steps": [
+    {
+      "req": "GET /_security/privilege/compat-xpack-app",
+      "status": 200,
+      "response": {}
+    },
+    {
+      "req": "GET /_security/privilege/compat-xpack-app/read",
+      "status": 404,
+      "response": {}
+    },
+    {
+      "req": "POST /_monitoring/bulk?system_id=kibana&system_api_version=7&interval=10000ms",
+      "raw": "{\"index\":{\"_type\":\"kibana_stats\"}}\n{\"kibana\":{\"name\":\"compat-xpack-kibana\",\"status\":\"green\"}}\n",
+      "status": 200,
+      "response": {
+        "took": 0,
+        "ignored": true,
+        "errors": false
+      }
+    },
+    {
+      "req": "POST /_monitoring/bulk?system_id=logstash&system_api_version=6&interval=10s",
+      "raw": "{\"index\":{\"_type\":\"kibana_stats\"}}\n{\"kibana\":{\"name\":\"compat-xpack-kibana\",\"status\":\"green\"}}\n",
+      "status": 200,
+      "response": {
+        "took": 0,
+        "ignored": true,
+        "errors": false
+      }
+    },
+    {
+      "req": "POST /_monitoring/bulk?system_api_version=7&interval=10s",
+      "raw": "{\"index\":{\"_type\":\"kibana_stats\"}}\n{\"kibana\":{\"name\":\"compat-xpack-kibana\",\"status\":\"green\"}}\n",
+      "status": 400,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "illegal_argument_exception",
+              "reason": "no [system_id] for monitoring bulk request"
+            }
+          ],
+          "type": "illegal_argument_exception",
+          "reason": "no [system_id] for monitoring bulk request"
+        },
+        "status": 400
+      }
+    },
+    {
+      "req": "POST /_monitoring/bulk?system_id=kibana&interval=10s",
+      "raw": "{\"index\":{\"_type\":\"kibana_stats\"}}\n{\"kibana\":{\"name\":\"compat-xpack-kibana\",\"status\":\"green\"}}\n",
+      "status": 400,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "illegal_argument_exception",
+              "reason": "no [system_api_version] for monitoring bulk request"
+            }
+          ],
+          "type": "illegal_argument_exception",
+          "reason": "no [system_api_version] for monitoring bulk request"
+        },
+        "status": 400
+      }
+    },
+    {
+      "req": "POST /_monitoring/bulk?system_id=kibana&system_api_version=7",
+      "raw": "{\"index\":{\"_type\":\"kibana_stats\"}}\n{\"kibana\":{\"name\":\"compat-xpack-kibana\",\"status\":\"green\"}}\n",
+      "status": 400,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "illegal_argument_exception",
+              "reason": "no [interval] for monitoring bulk request"
+            }
+          ],
+          "type": "illegal_argument_exception",
+          "reason": "no [interval] for monitoring bulk request"
+        },
+        "status": 400
+      }
+    },
+    {
+      "req": "POST /_monitoring/bulk?system_id=es&system_api_version=7&interval=10s",
+      "raw": "{\"index\":{\"_type\":\"kibana_stats\"}}\n{\"kibana\":{\"name\":\"compat-xpack-kibana\",\"status\":\"green\"}}\n",
+      "status": 400,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "illegal_argument_exception",
+              "reason": "system_api_version [7] is not supported by system_id [es]"
+            }
+          ],
+          "type": "illegal_argument_exception",
+          "reason": "system_api_version [7] is not supported by system_id [es]"
+        },
+        "status": 400
+      }
+    },
+    {
+      "req": "POST /_monitoring/bulk?system_id=kibana&system_api_version=7&interval=zz",
+      "raw": "{\"index\":{\"_type\":\"kibana_stats\"}}\n{\"kibana\":{\"name\":\"compat-xpack-kibana\",\"status\":\"green\"}}\n",
+      "status": 400,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "illegal_argument_exception",
+              "reason": "failed to parse setting [interval] with value [zz] as a time value: unit is missing or unrecognized"
+            }
+          ],
+          "type": "illegal_argument_exception",
+          "reason": "failed to parse setting [interval] with value [zz] as a time value: unit is missing or unrecognized"
+        },
+        "status": 400
+      }
+    },
+    {
+      "req": "POST /_monitoring/bulk?system_id=kibana&system_api_version=7&interval=10000ms",
+      "raw": "",
+      "status": 400,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "parse_exception",
+              "reason": "no body content for monitoring bulk request"
+            }
+          ],
+          "type": "parse_exception",
+          "reason": "no body content for monitoring bulk request"
+        },
+        "status": 400
+      }
+    },
+    {
+      "req": "POST /_query",
+      "body": {
+        "query": "FROM .compat-xpack-none, compat-xpack-none2 | LIMIT 0"
+      },
+      "status": 400,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "verification_exception",
+              "reason": "Unknown index [.compat-xpack-none,compat-xpack-none2]"
+            }
+          ],
+          "type": "verification_exception",
+          "reason": "Unknown index [.compat-xpack-none,compat-xpack-none2]"
+        },
+        "status": 400
+      }
+    },
+    {
+      "req": "PUT /compat-xpack-v1",
+      "status": 200,
+      "response": {
+        "acknowledged": true,
+        "shards_acknowledged": true,
+        "index": "compat-xpack-v1"
+      }
+    },
+    {
+      "req": "PUT /_security/role/compat-xpack-view-role",
+      "body": {
+        "indices": [
+          {
+            "names": [
+              "compat-xpack-view*"
+            ],
+            "privileges": [
+              "create_view"
+            ]
+          },
+          {
+            "names": [
+              "compat-xpack-v1"
+            ],
+            "privileges": [
+              "read"
+            ]
+          }
+        ]
+      },
+      "status": 200,
+      "response": {
+        "role": {
+          "created": true
+        }
+      }
+    },
+    {
+      "req": "PUT /_security/user/compat-xpack-view-user",
+      "body": {
+        "password": "compat-pass-1",
+        "roles": [
+          "compat-xpack-view-role"
+        ]
+      },
+      "status": 200,
+      "response": {
+        "created": true
+      }
+    },
+    {
+      "req": "PUT /_query/view/compat-xpack-view1",
+      "headers": {
+        "Authorization": "Basic Y29tcGF0LXhwYWNrLXZpZXctdXNlcjpjb21wYXQtcGFzcy0x"
+      },
+      "body": {
+        "query": "FROM compat-xpack-v1"
+      },
+      "status": 200,
+      "response": {
+        "acknowledged": true
+      }
+    },
+    {
+      "req": "PUT /_query/view/compat-xpack-other1",
+      "headers": {
+        "Authorization": "Basic Y29tcGF0LXhwYWNrLXZpZXctdXNlcjpjb21wYXQtcGFzcy0x"
+      },
+      "body": {
+        "query": "FROM compat-xpack-v1"
+      },
+      "status": 403,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "security_exception",
+              "reason": "action [indices:admin/esql/view/put] is unauthorized for user [compat-xpack-view-user] with effective roles [compat-xpack-view-role] on indices [compat-xpack-other1], this action is granted by the index privileges [create_view,manage_view,manage,all]"
+            }
+          ],
+          "type": "security_exception",
+          "reason": "action [indices:admin/esql/view/put] is unauthorized for user [compat-xpack-view-user] with effective roles [compat-xpack-view-role] on indices [compat-xpack-other1], this action is granted by the index privileges [create_view,manage_view,manage,all]"
+        },
+        "status": 403
+      }
+    },
+    {
+      "req": "GET /_query/view/compat-xpack-view1",
+      "headers": {
+        "Authorization": "Basic Y29tcGF0LXhwYWNrLXZpZXctdXNlcjpjb21wYXQtcGFzcy0x"
+      },
+      "status": 403,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "security_exception",
+              "reason": "action [indices:admin/esql/view/get] is unauthorized for user [compat-xpack-view-user] with effective roles [compat-xpack-view-role] on indices [compat-xpack-view1], this action is granted by the index privileges [read_view_metadata,manage_view,manage,all]"
+            }
+          ],
+          "type": "security_exception",
+          "reason": "action [indices:admin/esql/view/get] is unauthorized for user [compat-xpack-view-user] with effective roles [compat-xpack-view-role] on indices [compat-xpack-view1], this action is granted by the index privileges [read_view_metadata,manage_view,manage,all]"
+        },
+        "status": 403
+      }
+    },
+    {
+      "req": "GET /_query/view",
+      "headers": {
+        "Authorization": "Basic Y29tcGF0LXhwYWNrLXZpZXctdXNlcjpjb21wYXQtcGFzcy0x"
+      },
+      "status": 403,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "security_exception",
+              "reason": "action [indices:admin/esql/view/get] is unauthorized for user [compat-xpack-view-user] with effective roles [compat-xpack-view-role] on indices [*], this action is granted by the index privileges [read_view_metadata,manage_view,manage,all]"
+            }
+          ],
+          "type": "security_exception",
+          "reason": "action [indices:admin/esql/view/get] is unauthorized for user [compat-xpack-view-user] with effective roles [compat-xpack-view-role] on indices [*], this action is granted by the index privileges [read_view_metadata,manage_view,manage,all]"
+        },
+        "status": 403
+      }
+    },
+    {
+      "req": "DELETE /_query/view/compat-xpack-view1",
+      "headers": {
+        "Authorization": "Basic Y29tcGF0LXhwYWNrLXZpZXctdXNlcjpjb21wYXQtcGFzcy0x"
+      },
+      "status": 403,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "security_exception",
+              "reason": "action [indices:admin/esql/view/delete] is unauthorized for user [compat-xpack-view-user] with effective roles [compat-xpack-view-role] on indices [compat-xpack-view1], this action is granted by the index privileges [delete_view,manage_view,manage,all]"
+            }
+          ],
+          "type": "security_exception",
+          "reason": "action [indices:admin/esql/view/delete] is unauthorized for user [compat-xpack-view-user] with effective roles [compat-xpack-view-role] on indices [compat-xpack-view1], this action is granted by the index privileges [delete_view,manage_view,manage,all]"
+        },
+        "status": 403
+      }
+    },
+    {
+      "req": "DELETE /_query/view/compat-xpack-view1",
+      "status": 200,
+      "response": {
+        "acknowledged": true
+      }
+    },
+    {
+      "req": "DELETE /_security/user/compat-xpack-view-user",
+      "status": 200,
+      "response": {
+        "found": true
+      }
+    },
+    {
+      "req": "DELETE /_security/role/compat-xpack-view-role",
+      "status": 200,
+      "response": {
+        "found": true
+      }
+    },
+    {
+      "req": "DELETE /compat-xpack-v1",
+      "status": 200,
+      "response": {
+        "acknowledged": true
+      }
+    }
+  ]
+}

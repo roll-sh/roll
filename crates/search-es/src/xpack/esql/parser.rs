@@ -47,6 +47,8 @@ pub fn lex(src: &str) -> EsResult<Vec<Token>> {
     // `*` belongs to identifiers only in the commands taking name patterns (Elasticsearch's
     // lexer modes for KEEP / DROP / FROM / RENAME).
     let mut patterns = false;
+    // In a `FROM` or `TS` command's sources.
+    let mut sources = false;
     while i < b.len() {
         let c = b[i];
         if c.is_ascii_whitespace() {
@@ -131,6 +133,24 @@ pub fn lex(src: &str) -> EsResult<Vec<Token>> {
             out.push(Token { tok: Tok::Quoted(s), start, end: i });
             continue;
         }
+        // A source that starts with `.`, a hidden or system index (`FROM .alerts-*`).
+        if c == b'.'
+            && sources
+            && match out.last().map(|t| &t.tok) {
+                Some(Tok::Op(",")) => true,
+                Some(Tok::Ident(k)) => k.eq_ignore_ascii_case("FROM") || k.eq_ignore_ascii_case("TS"),
+                _ => false,
+            }
+            && b.get(i + 1).is_some_and(|n| n.is_ascii_alphanumeric() || *n == b'_' || *n == b'*')
+        {
+            let mut j = i + 1;
+            while j < b.len() && (b[j].is_ascii_alphanumeric() || matches!(b[j], b'_' | b'.' | b'*' | b'@') || b[j] >= 0x80) {
+                j += 1;
+            }
+            out.push(Token { tok: Tok::Ident(src[i..j].to_string()), start, end: j });
+            i = j;
+            continue;
+        }
         if c.is_ascii_digit() || (c == b'.' && b.get(i + 1).is_some_and(u8::is_ascii_digit) && !prev_is_ident(&out)) {
             let mut j = i;
             while j < b.len() && b[j].is_ascii_digit() {
@@ -185,6 +205,7 @@ pub fn lex(src: &str) -> EsResult<Vec<Token>> {
             let word = &src[i..j];
             if matches!(out.last().map(|t: &Token| &t.tok), None | Some(Tok::Pipe)) {
                 patterns = ["KEEP", "DROP", "FROM", "RENAME"].iter().any(|k| word.eq_ignore_ascii_case(k));
+                sources = word.eq_ignore_ascii_case("FROM") || word.eq_ignore_ascii_case("TS");
             }
             out.push(Token { tok: Tok::Ident(word.to_string()), start, end: j });
             i = j;
@@ -1759,6 +1780,18 @@ mod tests {
         assert_eq!(by[0].name, "message");
         let Cmd::Sort(keys) = &q.cmds[3] else { panic!() };
         assert!(!keys[0].asc && !keys[0].nulls_first);
+    }
+
+    #[test]
+    fn sources_may_start_with_a_dot() {
+        // Kibana's alerting reads its own hidden indices so (`FROM .alert-actions`).
+        let q = parse("FROM .alert-actions, logs.v2-x, .ds-logs-* METADATA _source | KEEP a", &[], &[]).unwrap();
+        let Cmd::From { sources, metadata, .. } = &q.cmds[0] else { panic!() };
+        assert_eq!(sources, &[".alert-actions", "logs.v2-x", ".ds-logs-*"]);
+        assert_eq!(metadata, &["_source"]);
+        let q = parse("TS .metrics-a | EVAL x = .5", &[], &[]).unwrap();
+        let Cmd::Ts { sources, .. } = &q.cmds[0] else { panic!() };
+        assert_eq!(sources, &[".metrics-a"]);
     }
 
     #[test]

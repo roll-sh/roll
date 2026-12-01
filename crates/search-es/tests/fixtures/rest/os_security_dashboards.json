@@ -1,0 +1,143 @@
+{
+  "dialect": "opensearch",
+  "description": "OpenSearch Security: what OpenSearch Dashboards' security plugin reads (dashboardsinfo, tenantinfo; OpenSearch 3.9.0). roll has no multitenancy (one .kibana per cluster), so its three tenancy flags are false where the reference's demo configuration has them true: masked",
+  "steps": [
+    {
+      "req": "PUT /_plugins/_security/api/internalusers/esm-kbn1",
+      "body": {
+        "password": "Esm-pass-1234!",
+        "opendistro_security_roles": [
+          "readall"
+        ]
+      },
+      "status": 201,
+      "response": {
+        "status": "CREATED",
+        "message": "'esm-kbn1' created."
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req": "GET /_plugins/_security/dashboardsinfo",
+      "mask": [
+        "opensearch_dashboards_mt_enabled",
+        "multitenancy_enabled",
+        "private_tenant_enabled"
+      ],
+      "status": 200,
+      "response": {
+        "user_name": "admin",
+        "not_fail_on_forbidden_enabled": false,
+        "opensearch_dashboards_mt_enabled": true,
+        "opensearch_dashboards_index": ".kibana",
+        "opensearch_dashboards_server_user": "kibanaserver",
+        "multitenancy_enabled": true,
+        "preferred_tenants": [],
+        "private_tenant_enabled": true,
+        "default_tenant": "",
+        "sign_in_options": [],
+        "password_validation_error_message": "Password should be at least 8 characters long and contain at least one uppercase letter, one lowercase letter, one digit, and one special character.",
+        "password_validation_regex": "(?=.*[A-Z])(?=.*[^a-zA-Z\\d])(?=.*[0-9])(?=.*[a-z]).{8,}",
+        "resource_sharing_enabled": false,
+        "api_tokens_enabled": false,
+        "max_duration_seconds": 7776000
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req": "POST /_opendistro/_security/kibanainfo",
+      "mask": [
+        "opensearch_dashboards_mt_enabled",
+        "multitenancy_enabled",
+        "private_tenant_enabled"
+      ],
+      "status": 200,
+      "response": {
+        "user_name": "admin",
+        "not_fail_on_forbidden_enabled": false,
+        "opensearch_dashboards_mt_enabled": true,
+        "opensearch_dashboards_index": ".kibana",
+        "opensearch_dashboards_server_user": "kibanaserver",
+        "multitenancy_enabled": true,
+        "preferred_tenants": [],
+        "private_tenant_enabled": true,
+        "default_tenant": "",
+        "sign_in_options": [],
+        "password_validation_error_message": "Password should be at least 8 characters long and contain at least one uppercase letter, one lowercase letter, one digit, and one special character.",
+        "password_validation_regex": "(?=.*[A-Z])(?=.*[^a-zA-Z\\d])(?=.*[0-9])(?=.*[a-z]).{8,}",
+        "resource_sharing_enabled": false,
+        "api_tokens_enabled": false,
+        "max_duration_seconds": 7776000
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req": "GET /_plugins/_security/dashboardsinfo",
+      "headers": {
+        "Authorization": "Basic ZXNtLWtibjE6RXNtLXBhc3MtMTIzNCE="
+      },
+      "mask": [
+        "opensearch_dashboards_mt_enabled",
+        "multitenancy_enabled",
+        "private_tenant_enabled"
+      ],
+      "status": 200,
+      "response": {
+        "user_name": "esm-kbn1",
+        "not_fail_on_forbidden_enabled": false,
+        "opensearch_dashboards_mt_enabled": true,
+        "opensearch_dashboards_index": ".kibana",
+        "opensearch_dashboards_server_user": "kibanaserver",
+        "multitenancy_enabled": true,
+        "preferred_tenants": [],
+        "private_tenant_enabled": true,
+        "default_tenant": "",
+        "sign_in_options": [],
+        "password_validation_error_message": "Password should be at least 8 characters long and contain at least one uppercase letter, one lowercase letter, one digit, and one special character.",
+        "password_validation_regex": "(?=.*[A-Z])(?=.*[^a-zA-Z\\d])(?=.*[0-9])(?=.*[a-z]).{8,}",
+        "resource_sharing_enabled": false,
+        "api_tokens_enabled": false,
+        "max_duration_seconds": 7776000
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req": "GET /_plugins/_security/tenantinfo",
+      "status": 403,
+      "text": "",
+      "response_headers": {
+        "content-type": "text/plain; charset=UTF-8"
+      }
+    },
+    {
+      "req": "GET /_opendistro/_security/tenantinfo",
+      "headers": {
+        "Authorization": "Basic ZXNtLWtibjE6RXNtLXBhc3MtMTIzNCE="
+      },
+      "status": 403,
+      "text": "",
+      "response_headers": {
+        "content-type": "text/plain; charset=UTF-8"
+      }
+    },
+    {
+      "req": "DELETE /_plugins/_security/api/internalusers/esm-kbn1",
+      "status": 200,
+      "response": {
+        "status": "OK",
+        "message": "'esm-kbn1' deleted."
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
+    }
+  ]
+}
