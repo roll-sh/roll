@@ -5078,15 +5078,18 @@ the binding, issues placeholders, decides each swap and audits it, and ships the
 - **The response scrub (`roll_secrets::proxy::Scrub`).** No I/O. A bound host that echoes what it's
   sent (a request id, a debug endpoint) would hand the value back to the code that never held it.
   - It holds the forms of each value swapped into the request: as is, base64 (standard and URL-safe,
-    padded or not) and percent-encoded (upper and lower case hex). A value under 8 bytes isn't
-    looked for: it would match ordinary bytes, and every match ends the placeholder.
+    padded or not), percent-encoded (upper and lower case hex), and inside a JSON string: serde's
+    escapes (`"`, `\`, control characters), that with `/` as `\/` (PHP's `json_encode` default), and
+    that with `<`, `>`, `&`, U+2028 and U+2029 as `\u003c`… (Go's `encoding/json`), each only where it
+    differs from the others. A value under 8 bytes isn't looked for: it would match ordinary bytes,
+    and every match ends the placeholder.
   - `headers(&HeaderMap)` looks at each response header's name and value; `chunk(&[u8])` at the body
     as it arrives, carrying the last (longest form − 1) bytes over, so a value split between two
     reads is still found. Each answers `Err(Echoed { key, host, placeholder })`, the key, the host
     and the placeholder's record, never the value or the placeholder, and keeps answering it.
   - The forms live in memory only: `Debug` shows none, and they're wiped on drop. It's bounded by the
-    filter's limits (16 placeholders, 16 KiB per value), and a response costs one pass per form
-    over its bytes.
+    filter's limits (16 placeholders, 16 KiB per value; ten forms per value at most, none over six
+    times its length), and a response costs one pass per form over its bytes.
   - `Secrets::echoed(placeholder, host)` (in process only; no HTTP route) ends the placeholder (a
     host that echoes once will again) and records a `secrets.alert` row ("api.example.com echoed
     STRIPE_KEY back…") with a notice to the environment's notify URL (`placeholder_echo`). As any
