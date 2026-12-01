@@ -912,7 +912,7 @@ mod tests {
         assert!(replica < ddl("CREATE TEMP TABLE roll_triggers") && origin > ddl("DISABLE RULE") && origin > ddl("SELECT pg_temp.roll_refuse_owner_code(") && origin < rewrite, "{}", p.update);
         assert!(p.update.rfind(DDL_BEGINS).unwrap() > p.update.rfind("UPDATE ").unwrap() && p.update.rfind(DDL_BEGINS).unwrap() < ddl("ENABLE ALWAYS"), "{}", p.update);
         assert!(p.after.iter().any(|a| a.contains("REFRESH MATERIALIZED VIEW") && a.contains("session_replication_role = replica") && a.contains("'event_triggers', 'off'")), "{:?}", p.after);
-        assert!(p.update.contains("md5((SELECT current_setting('roll.mask_salt')) || \"email\"::text)"), "salted: {}", p.update);
+        assert!(p.update.contains("md5((SELECT current_setting(''roll.mask_salt'')) || \"email\"::text)"), "salted: {}", p.update);
         assert!(p.update.matches("s4lt").count() == 1 && p.update.find("s4lt") > Some(1024), "the salt once, past what pg_stat_activity shows of a running statement: {}", p.update);
         assert!(p.update.contains(r#"UPDATE "public"."users" SET "email" = CASE WHEN "email" IS NULL"#), "{}", p.update);
         assert!(p.update.contains(r#""name" = ''it''''s; DROP TABLE users; --''"#), "a value stays one literal: {}", p.update);
