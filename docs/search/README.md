@@ -2636,7 +2636,7 @@ deterministic (#396).
    (no copy); it trusts only what the leader's current owner wrote or adopted; a paused or failed
    follower keeps what it applied in segments of its own; garbage collection lets go of a
    follower's hold on its leader's WAL after an hour without progress. The design doc's "Slice 1a
-   as built" says what was settled and what waits. Slice 1b (#PR1B) adds `_ccr/resume_follow`,
+   as built" says what was settled and what waits. Slice 1b (#1607) adds `_ccr/resume_follow`,
    `_ccr/stats`, the leader's mapping, aliases and parse-time settings reaching the follower, and
    the leader's owner telling followers when it ships what they read (polling stays the
    fallback); its "Slice 1b as built" defers `forget_follower` and the retention view to the
