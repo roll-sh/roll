@@ -358,8 +358,18 @@ DECLARE
   refused text;
   col text;
   cause text;
+  reached bigint;
+  total bigint;
 BEGIN
   EXECUTE stmt;
+  -- Every row of the table (its partitions and children too) took the rule: one the rewrite didn't
+  -- reach would keep its real value (a rule or trigger that skipped it, if one were still on).
+  GET DIAGNOSTICS reached = ROW_COUNT;
+  EXECUTE pg_catalog.format('SELECT pg_catalog.count(*) FROM %s', rel) INTO total;
+  IF reached <> total THEN
+    RAISE EXCEPTION 'masking %: the rewrite reached % of its % rows, so the rest would keep their real values: nothing is masked, and the preview isn''t served', rel, reached, total
+      USING ERRCODE = 'data_exception';
+  END IF;
 EXCEPTION WHEN unique_violation OR exclusion_violation THEN
   GET STACKED DIAGNOSTICS refused = CONSTRAINT_NAME;
   SELECT c, (SELECT string_agg(x.relname, ', ' ORDER BY x.relname) FROM pg_temp.roll_json_indexes(rel, c) AS i JOIN pg_class x ON x.oid = i.idx WHERE i.reads IS NULL)
@@ -371,5 +381,42 @@ EXCEPTION WHEN unique_violation OR exclusion_violation THEN
   IF col IS NULL THEN RAISE; END IF;
   RAISE EXCEPTION '%: % refused a masked value (%). % reads % by more than a path, so the paths masked inside % were rewritten in one pass, which fails where a row''s new value is one another row still holds. A unique index or exclusion constraint is rewritten in two passes where it reads the path plainly: (%->>''email''), a longer path, or lower() or upper() of one',
     rel, refused, SQLERRM, cause, col, col, col USING ERRCODE = SQLSTATE;
+END
+$roll$;
+
+-- Masking runs as the superuser, so nothing it makes Postgres evaluate may be code a role that
+-- isn't one wrote (main's own role, which every masked base and rehearsal is a branch of, can
+-- write functions): refused, naming the object and its function, for any table in `roll_tree` (a
+-- masked table, its partitions and children, which its rewrite reaches). That's a CHECK, an
+-- exclusion constraint or foreign key's operators, an index's expression or predicate, a default
+-- or generated column (all evaluated when a row is written), and for a masked column's type (and
+-- the types it's made of) a domain's CHECK or a cast to or from it (the rewrite reads the column
+-- as text and writes a value back). Read from the catalog's dependencies (`pg_depend`), so a
+-- function reached through an operator is found by the operator's.
+CREATE FUNCTION pg_temp.roll_refuse_owner_code(rels regclass[], cols text[]) RETURNS void LANGUAGE plpgsql AS $roll$
+DECLARE
+  bad record;
+BEGIN
+  WITH RECURSIVE types(typ) AS (
+    SELECT a.atttypid FROM unnest(rels, cols) AS m(rel, col) JOIN pg_attribute a ON a.attrelid = m.rel AND a.attname = m.col
+    UNION
+    SELECT v.x FROM types JOIN pg_type t ON t.oid = types.typ CROSS JOIN LATERAL (VALUES (t.typbasetype), (t.typelem)) AS v(x) WHERE v.x <> 0
+  ), objs(classid, objid) AS (
+    SELECT 'pg_constraint'::regclass, k.oid FROM pg_constraint k WHERE k.conrelid IN (SELECT rel FROM roll_tree) OR k.contypid IN (SELECT typ FROM types)
+    UNION ALL SELECT 'pg_class'::regclass, i.indexrelid FROM pg_index i WHERE i.indrelid IN (SELECT rel FROM roll_tree)
+    UNION ALL SELECT 'pg_attrdef'::regclass, d.oid FROM pg_attrdef d WHERE d.adrelid IN (SELECT rel FROM roll_tree)
+    UNION ALL SELECT 'pg_cast'::regclass, c.oid FROM pg_cast c WHERE c.castsource IN (SELECT typ FROM types) OR c.casttarget IN (SELECT typ FROM types)
+  ), calls(classid, objid, fn) AS (
+    SELECT o.classid, o.objid, d.refobjid FROM objs o JOIN pg_depend d ON d.classid = o.classid AND d.objid = o.objid WHERE d.refclassid = 'pg_proc'::regclass
+    UNION ALL
+    SELECT o.classid, o.objid, p.oprcode::oid FROM objs o JOIN pg_depend d ON d.classid = o.classid AND d.objid = o.objid JOIN pg_operator p ON p.oid = d.refobjid WHERE d.refclassid = 'pg_operator'::regclass
+  )
+  SELECT pg_describe_object(c.classid, c.objid, 0) AS what, c.fn::regprocedure::text AS fn, r.rolname AS owner INTO bad
+    FROM calls c JOIN pg_proc p ON p.oid = c.fn JOIN pg_roles r ON r.oid = p.proowner
+    WHERE NOT r.rolsuper ORDER BY 1, 2 LIMIT 1;
+  IF FOUND THEN
+    RAISE EXCEPTION 'masking refuses to run the database''s own code: % calls %, which % owns, and no superuser does. Masking runs as the superuser, so it would run that function with the superuser''s rights: make the function a superuser''s, or don''t mask what it guards',
+      bad.what, bad.fn, bad.owner USING ERRCODE = 'insufficient_privilege';
+  END IF;
 END
 $roll$;

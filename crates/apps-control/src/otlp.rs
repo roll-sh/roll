@@ -4,7 +4,8 @@
 //! (no generated code): it walks the fields it needs and skips the rest, every length bounded by
 //! the bytes actually present.
 
-use serde_json::Value;
+use serde::Deserialize;
+use serde::de::{DeserializeOwned, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
 /// A span, as roll keeps it.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -270,8 +271,7 @@ pub fn spans_of_request(body: &[u8], json: bool, gzip: bool) -> anyhow::Result<V
         body
     };
     if json {
-        let v: Value = serde_json::from_slice(body).map_err(|e| anyhow::anyhow!("its JSON: {e}"))?;
-        from_json(&v)
+        from_json(body)
     } else {
         from_protobuf(body)
     }
@@ -412,117 +412,597 @@ pub fn metrics_from_protobuf(b: &[u8]) -> anyhow::Result<Vec<Point>> {
 }
 
 // ── JSON (OTLP/HTTP's JSON encoding: ids in hex, nanoseconds as strings or numbers) ──
+//
+// Read straight into the few fields roll keeps, never into a `serde_json::Value` (an 8 MiB body of
+// `[0,0,…]` is 4 million of them). Everything else is skipped as it's read (`IgnoredAny`), each
+// list is turned into what roll keeps as it's read, attributes past the ones kept are skipped, and
+// the spans, log records and data points kept count against `MAX_SPANS` for the whole request. A
+// value of the wrong kind reads as `serde_json::Value`'s indexing would read it: as nothing.
 
-fn json_u64(v: &Value) -> u64 {
-    v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())).unwrap_or(0)
+thread_local! {
+    /// Spans, log records or data points kept so far in the request being read on this thread.
+    static KEPT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn json_any(v: &Value) -> Option<String> {
-    if let Some(s) = v["stringValue"].as_str() {
-        return Some(clip(s, 256));
+/// Room for one more span, log record or data point in this request.
+fn room(what: &str) -> Result<(), String> {
+    match KEPT.get() {
+        n if n >= MAX_SPANS => Err(format!("over {MAX_SPANS} {what} in one request")),
+        _ => Ok(()),
     }
-    if let Some(b) = v["boolValue"].as_bool() {
-        return Some(b.to_string());
+}
+
+fn keep() {
+    KEPT.set(KEPT.get() + 1);
+}
+
+/// Arrays and objects in one another, at most: serde_json's own limit (`Value` read no deeper).
+/// Checked before reading, since what's skipped is skipped without recursing (serde_json holds a
+/// byte a level then, and reads to the end before it fails).
+const MAX_DEPTH: usize = 127;
+
+/// Whether `body` nests no deeper than [`MAX_DEPTH`] (as far as it reads as JSON).
+fn shallow(body: &[u8]) -> bool {
+    let (mut depth, mut text, mut escaped) = (0usize, false, false);
+    for &c in body {
+        match c {
+            _ if escaped => escaped = false,
+            b'\\' if text => escaped = true,
+            b'"' => text = !text,
+            _ if text => {}
+            b'[' | b'{' => {
+                depth += 1;
+                if depth > MAX_DEPTH {
+                    return false;
+                }
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
     }
-    if !v["intValue"].is_null() {
-        return Some(json_u64(&v["intValue"]).to_string());
+    true
+}
+
+/// A JSON request read as `T` (an object; anything else reads as an empty request).
+fn read_json<T: Default + DeserializeOwned>(body: &[u8]) -> anyhow::Result<T> {
+    anyhow::ensure!(shallow(body), "its JSON: nested deeper than {MAX_DEPTH} levels");
+    KEPT.set(0);
+    let read = serde_json::from_slice::<Obj<T>>(body).map_err(|e| anyhow::anyhow!("its JSON: {e}"));
+    KEPT.set(0);
+    Ok(read?.0)
+}
+
+/// A JSON value as one of the shapes below reads it: an object (`map`), an array (`seq`), or
+/// anything else as nothing. What isn't kept is skipped as it's read.
+trait Shape: Default {
+    fn map<'de, A: MapAccess<'de>>(mut map: A) -> Result<Self, A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(Self::default())
     }
-    v["doubleValue"].as_f64().map(|d| d.to_string())
+
+    fn seq<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<Self, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(Self::default())
+    }
+}
+
+struct ShapeOf<T>(std::marker::PhantomData<T>);
+
+impl<'de, T: Shape> Visitor<'de> for ShapeOf<T> {
+    type Value = T;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<T, E> {
+        Ok(T::default())
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<T, E> {
+        Ok(T::default())
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<T, E> {
+        Ok(T::default())
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<T, E> {
+        Ok(T::default())
+    }
+
+    fn visit_str<E>(self, _: &str) -> Result<T, E> {
+        Ok(T::default())
+    }
+
+    fn visit_unit<E>(self) -> Result<T, E> {
+        Ok(T::default())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+        T::map(map)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<T, A::Error> {
+        T::seq(seq)
+    }
+}
+
+/// An object read as `T` (its own fields, the rest skipped).
+#[derive(Default)]
+struct Obj<T>(T);
+
+impl<T: Default + DeserializeOwned> Shape for Obj<T> {
+    fn map<'de, A: MapAccess<'de>>(map: A) -> Result<Self, A::Error> {
+        T::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Obj)
+    }
+}
+
+impl<'de, T: Default + DeserializeOwned> Deserialize<'de> for Obj<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(ShapeOf(std::marker::PhantomData))
+    }
+}
+
+/// An item of a list, turned into what roll keeps of it as soon as it's read.
+trait Item: Default + DeserializeOwned {
+    type Out;
+    fn take(self, out: &mut Vec<Self::Out>) -> Result<(), String>;
+}
+
+/// A list, as what roll keeps of its items.
+struct List<T: Item>(Vec<T::Out>);
+
+impl<T: Item> Default for List<T> {
+    fn default() -> Self {
+        List(Vec::new())
+    }
+}
+
+impl<T: Item> Shape for List<T> {
+    fn seq<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<Self, A::Error> {
+        let mut out = Vec::new();
+        while let Some(Obj(item)) = seq.next_element::<Obj<T>>()? {
+            item.take(&mut out).map_err(serde::de::Error::custom)?;
+        }
+        Ok(List(out))
+    }
+}
+
+impl<'de, T: Item> Deserialize<'de> for List<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(ShapeOf(std::marker::PhantomData))
+    }
+}
+
+/// A string, number or boolean (an object or array: `Other`, skipped).
+#[derive(Default)]
+enum Scalar {
+    #[default]
+    Null,
+    Str(String),
+    U64(u64),
+    I64(i64),
+    F64(f64),
+    Bool(bool),
+    Other,
+}
+
+impl Scalar {
+    fn str(&self) -> Option<&str> {
+        match self {
+            Scalar::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    fn u64(&self) -> Option<u64> {
+        match *self {
+            Scalar::U64(n) => Some(n),
+            Scalar::I64(n) => u64::try_from(n).ok(),
+            _ => None,
+        }
+    }
+
+    fn f64(&self) -> Option<f64> {
+        match *self {
+            Scalar::U64(n) => Some(n as f64),
+            Scalar::I64(n) => Some(n as f64),
+            Scalar::F64(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    /// An integer equal to `n` (as `Value == n`: never a float).
+    fn is_int(&self, n: i64) -> bool {
+        match *self {
+            Scalar::U64(v) => i64::try_from(v) == Ok(n),
+            Scalar::I64(v) => v == n,
+            _ => false,
+        }
+    }
+
+    /// An int64 as a string or a number (nanoseconds, a severity), read as unsigned; 0 if neither.
+    fn nanos(&self) -> u64 {
+        self.u64().or_else(|| self.str().and_then(|s| s.parse().ok())).unwrap_or(0)
+    }
+
+    /// A number, or a string of one.
+    fn number(&self) -> Option<f64> {
+        self.f64().or_else(|| self.str().and_then(|s| s.parse().ok()))
+    }
+}
+
+struct ScalarVisitor;
+
+impl<'de> Visitor<'de> for ScalarVisitor {
+    type Value = Scalar;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Scalar, E> {
+        Ok(Scalar::Bool(v))
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<Scalar, E> {
+        Ok(Scalar::I64(v))
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Scalar, E> {
+        Ok(Scalar::U64(v))
+    }
+
+    fn visit_f64<E>(self, v: f64) -> Result<Scalar, E> {
+        Ok(Scalar::F64(v))
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Scalar, E> {
+        Ok(Scalar::Str(v.to_string()))
+    }
+
+    fn visit_string<E>(self, v: String) -> Result<Scalar, E> {
+        Ok(Scalar::Str(v))
+    }
+
+    fn visit_unit<E>(self) -> Result<Scalar, E> {
+        Ok(Scalar::Null)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Scalar, A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(Scalar::Other)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Scalar, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(Scalar::Other)
+    }
+}
+
+impl<'de> Deserialize<'de> for Scalar {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(ScalarVisitor)
+    }
+}
+
+/// `AnyValue`.
+#[derive(Default, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct AnyValue {
+    string_value: Scalar,
+    bool_value: Scalar,
+    int_value: Scalar,
+    double_value: Scalar,
+}
+
+impl AnyValue {
+    /// As text: a string (at most `max` characters), a bool, an int or a double.
+    fn text(&self, max: usize) -> Option<String> {
+        if let Some(s) = self.string_value.str() {
+            return Some(clip(s, max));
+        }
+        if let Scalar::Bool(b) = self.bool_value {
+            return Some(b.to_string());
+        }
+        if !matches!(self.int_value, Scalar::Null) {
+            return Some(self.int_value.nanos().to_string());
+        }
+        self.double_value.f64().map(|d| d.to_string())
+    }
+}
+
+/// `KeyValue`.
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct KeyValue {
+    key: Scalar,
+    value: Obj<AnyValue>,
+}
+
+impl KeyValue {
+    fn pair(&self) -> Option<(String, String)> {
+        Some((clip(self.key.str()?, 128), self.value.0.text(256)?))
+    }
+}
+
+/// An attribute list: the first `N` items, those that are a key and a value kept; the rest skipped.
+#[derive(Default)]
+struct Attrs<const N: usize>(Vec<(String, String)>);
+
+impl<const N: usize> Shape for Attrs<N> {
+    fn seq<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<Self, A::Error> {
+        let mut out = Vec::new();
+        for _ in 0..N {
+            let Some(Obj(kv)) = seq.next_element::<Obj<KeyValue>>()? else { return Ok(Attrs(out)) };
+            out.extend(kv.pair());
+        }
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(Attrs(out))
+    }
+}
+
+impl<'de, const N: usize> Deserialize<'de> for Attrs<N> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(ShapeOf(std::marker::PhantomData))
+    }
+}
+
+/// A resource's attributes, as its `service.name` (the first one so named; the rest skipped).
+#[derive(Default)]
+struct ServiceName(String);
+
+impl Shape for ServiceName {
+    fn seq<'de, A: SeqAccess<'de>>(mut seq: A) -> Result<Self, A::Error> {
+        let mut service = String::new();
+        while let Some(Obj(kv)) = seq.next_element::<Obj<KeyValue>>()? {
+            if kv.key.str() == Some("service.name") {
+                service = kv.value.0.text(256).unwrap_or_default();
+                break;
+            }
+        }
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(ServiceName(service))
+    }
+}
+
+impl<'de> Deserialize<'de> for ServiceName {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(ShapeOf(std::marker::PhantomData))
+    }
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct Resource {
+    attributes: ServiceName,
+}
+
+/// A list of groups (resources, scopes, metrics), as their items.
+macro_rules! group {
+    ($name:ident { $($field:ident: $ty:ty),* } -> $out:ty, |$this:ident| $finish:expr) => {
+        #[derive(Default, serde::Deserialize)]
+        #[serde(default, rename_all = "camelCase")]
+        struct $name {
+            $($field: $ty),*
+        }
+
+        impl Item for $name {
+            type Out = $out;
+            fn take(self, out: &mut Vec<$out>) -> Result<(), String> {
+                let $this = self;
+                out.extend($finish);
+                Ok(())
+            }
+        }
+    };
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct Status {
+    code: Scalar,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct JsonSpan {
+    trace_id: Scalar,
+    span_id: Scalar,
+    parent_span_id: Scalar,
+    name: Scalar,
+    start_time_unix_nano: Scalar,
+    end_time_unix_nano: Scalar,
+    status: Obj<Status>,
+    attributes: Attrs<MAX_ATTRS>,
+}
+
+impl Item for JsonSpan {
+    type Out = Span;
+
+    fn take(self, out: &mut Vec<Span>) -> Result<(), String> {
+        room("spans")?;
+        let id = |v: &Scalar| v.str().unwrap_or("").to_ascii_lowercase();
+        let code = &self.status.0.code;
+        let s = Span {
+            trace: id(&self.trace_id),
+            span: id(&self.span_id),
+            parent: id(&self.parent_span_id),
+            name: clip(self.name.str().unwrap_or(""), 256),
+            service: String::new(),
+            start: self.start_time_unix_nano.nanos(),
+            end: self.end_time_unix_nano.nanos(),
+            error: code.is_int(2) || code.str() == Some("STATUS_CODE_ERROR"),
+            attrs: self.attributes.0,
+        };
+        let hexish = |x: &str, n: usize| x.len() == n && x.bytes().all(|b| b.is_ascii_hexdigit());
+        if !(hexish(&s.trace, 32) && hexish(&s.span, 16) && (s.parent.is_empty() || hexish(&s.parent, 16))) {
+            return Err("a span without its trace or span id, or with a malformed parent".into());
+        }
+        keep();
+        out.push(s);
+        Ok(())
+    }
+}
+
+group!(ScopeSpans { spans: List<JsonSpan> } -> Span, |s| s.spans.0);
+group!(ResourceSpans { resource: Obj<Resource>, scope_spans: List<ScopeSpans> } -> Span, |r| {
+    let service = r.resource.0.attributes.0;
+    r.scope_spans.0.into_iter().map(|s| Span { service: service.clone(), ..s }).collect::<Vec<_>>()
+});
+#[derive(Default, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct TracesRequest {
+    resource_spans: List<ResourceSpans>,
 }
 
 /// The spans of a JSON `ExportTraceServiceRequest`.
-pub fn from_json(v: &Value) -> anyhow::Result<Vec<Span>> {
-    let mut out = Vec::new();
-    for rs in v["resourceSpans"].as_array().into_iter().flatten() {
-        let service = rs["resource"]["attributes"].as_array().into_iter().flatten().find(|a| a["key"] == "service.name").and_then(|a| json_any(&a["value"])).unwrap_or_default();
-        for ss in rs["scopeSpans"].as_array().into_iter().flatten() {
-            for sp in ss["spans"].as_array().into_iter().flatten() {
-                anyhow::ensure!(out.len() < MAX_SPANS, "over {MAX_SPANS} spans in one request");
-                let id = |k: &str| sp[k].as_str().unwrap_or("").to_ascii_lowercase();
-                let s = Span {
-                    trace: id("traceId"),
-                    span: id("spanId"),
-                    parent: id("parentSpanId"),
-                    name: clip(sp["name"].as_str().unwrap_or(""), 256),
-                    service: service.clone(),
-                    start: json_u64(&sp["startTimeUnixNano"]),
-                    end: json_u64(&sp["endTimeUnixNano"]),
-                    error: sp["status"]["code"] == 2 || sp["status"]["code"] == "STATUS_CODE_ERROR",
-                    attrs: sp["attributes"].as_array().into_iter().flatten().take(MAX_ATTRS).filter_map(|a| Some((clip(a["key"].as_str()?, 128), json_any(&a["value"])?))).collect(),
-                };
-                let hexish = |x: &str, n: usize| x.len() == n && x.bytes().all(|b| b.is_ascii_hexdigit());
-                anyhow::ensure!(hexish(&s.trace, 32) && hexish(&s.span, 16) && (s.parent.is_empty() || hexish(&s.parent, 16)), "a span without its trace or span id, or with a malformed parent");
-                out.push(s);
-            }
-        }
+pub fn from_json(body: &[u8]) -> anyhow::Result<Vec<Span>> {
+    Ok(read_json::<TracesRequest>(body)?.resource_spans.0)
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct JsonLog {
+    time_unix_nano: Scalar,
+    observed_time_unix_nano: Scalar,
+    severity_number: Scalar,
+    severity_text: Scalar,
+    body: Obj<AnyValue>,
+    attributes: Attrs<MAX_ATTRS>,
+    trace_id: Scalar,
+    span_id: Scalar,
+}
+
+impl Item for JsonLog {
+    type Out = LogRecord;
+
+    fn take(self, out: &mut Vec<LogRecord>) -> Result<(), String> {
+        room("log records")?;
+        let id = |v: &Scalar, n: usize| v.str().map(str::to_ascii_lowercase).filter(|x| x.len() == n && x.bytes().all(|b| b.is_ascii_hexdigit())).unwrap_or_default();
+        let level = match level_of(self.severity_number.nanos()) {
+            "" => normal_level(self.severity_text.str().unwrap_or("")),
+            l => l.to_string(),
+        };
+        let time = match self.time_unix_nano.nanos() {
+            0 => self.observed_time_unix_nano.nanos(),
+            t => t,
+        };
+        let body = self.body.0.text(MAX_BODY).unwrap_or_default();
+        keep();
+        out.push(LogRecord { time, level, body, trace: id(&self.trace_id, 32), span: id(&self.span_id, 16), service: String::new(), attrs: self.attributes.0 });
+        Ok(())
     }
-    Ok(out)
 }
 
-fn json_attrs(v: &Value, max: usize) -> Vec<(String, String)> {
-    v.as_array().into_iter().flatten().take(max).filter_map(|a| Some((clip(a["key"].as_str()?, 128), json_any(&a["value"])?))).collect()
-}
-
-fn json_service(rs: &Value) -> String {
-    rs["resource"]["attributes"].as_array().into_iter().flatten().find(|a| a["key"] == "service.name").and_then(|a| json_any(&a["value"])).unwrap_or_default()
+group!(ScopeLogs { log_records: List<JsonLog> } -> LogRecord, |s| s.log_records.0);
+group!(ResourceLogs { resource: Obj<Resource>, scope_logs: List<ScopeLogs> } -> LogRecord, |r| {
+    let service = r.resource.0.attributes.0;
+    r.scope_logs.0.into_iter().map(|l| LogRecord { service: service.clone(), ..l }).collect::<Vec<_>>()
+});
+#[derive(Default, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct LogsRequest {
+    resource_logs: List<ResourceLogs>,
 }
 
 /// The log records of a JSON `ExportLogsServiceRequest`.
-pub fn logs_from_json(v: &Value) -> anyhow::Result<Vec<LogRecord>> {
-    let mut out = Vec::new();
-    for rl in v["resourceLogs"].as_array().into_iter().flatten() {
-        let service = json_service(rl);
-        for sl in rl["scopeLogs"].as_array().into_iter().flatten() {
-            for r in sl["logRecords"].as_array().into_iter().flatten() {
-                anyhow::ensure!(out.len() < MAX_SPANS, "over {MAX_SPANS} log records in one request");
-                let id = |k: &str, n: usize| r[k].as_str().map(str::to_ascii_lowercase).filter(|x| x.len() == n && x.bytes().all(|b| b.is_ascii_hexdigit())).unwrap_or_default();
-                let sev = r["severityNumber"].as_u64().or_else(|| r["severityNumber"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0);
-                let level = match level_of(sev) {
-                    "" => normal_level(r["severityText"].as_str().unwrap_or("")),
-                    l => l.to_string(),
-                };
-                let time = match json_u64(&r["timeUnixNano"]) {
-                    0 => json_u64(&r["observedTimeUnixNano"]),
-                    t => t,
-                };
-                let body = match r["body"]["stringValue"].as_str() {
-                    Some(s) => clip(s, MAX_BODY),
-                    None => json_any(&r["body"]).unwrap_or_default(),
-                };
-                out.push(LogRecord { time, level, body, trace: id("traceId", 32), span: id("spanId", 16), service: service.clone(), attrs: json_attrs(&r["attributes"], MAX_ATTRS) });
-            }
-        }
+pub fn logs_from_json(body: &[u8]) -> anyhow::Result<Vec<LogRecord>> {
+    Ok(read_json::<LogsRequest>(body)?.resource_logs.0)
+}
+
+/// A data point: a gauge's or sum's (`Number`) or a histogram's (`Histogram`).
+#[derive(Default, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct JsonPoint {
+    time_unix_nano: Scalar,
+    as_double: Scalar,
+    as_int: Scalar,
+    sum: Scalar,
+    count: Scalar,
+    attributes: Attrs<MAX_POINT_ATTRS>,
+}
+
+impl JsonPoint {
+    /// Its time, value, count and attributes (its metric's name, kind and unit come after); none
+    /// if its value isn't a finite number.
+    fn take(self, histogram: bool, out: &mut Vec<Point>) -> Result<(), String> {
+        room("data points")?;
+        let (value, count) = if histogram { (self.sum.number(), self.count.number().map(|c| c as u64)) } else { (self.as_double.number().or_else(|| self.as_int.number()), None) };
+        let Some(value) = value.filter(|v| v.is_finite()) else { return Ok(()) };
+        keep();
+        out.push(Point { name: String::new(), kind: String::new(), unit: String::new(), time: self.time_unix_nano.nanos(), value, count, counter: false, attrs: self.attributes.0 });
+        Ok(())
     }
-    Ok(out)
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(transparent)]
+struct Number(JsonPoint);
+
+impl Item for Number {
+    type Out = Point;
+
+    fn take(self, out: &mut Vec<Point>) -> Result<(), String> {
+        self.0.take(false, out)
+    }
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(transparent)]
+struct Histogram(JsonPoint);
+
+impl Item for Histogram {
+    type Out = Point;
+
+    fn take(self, out: &mut Vec<Point>) -> Result<(), String> {
+        self.0.take(true, out)
+    }
+}
+
+/// A gauge, sum or histogram.
+#[derive(serde::Deserialize)]
+#[serde(default, rename_all = "camelCase", bound = "P: Item")]
+struct Kind<P: Item> {
+    data_points: List<P>,
+    aggregation_temporality: Scalar,
+    is_monotonic: Scalar,
+}
+
+impl<P: Item> Default for Kind<P> {
+    fn default() -> Self {
+        Kind { data_points: List::default(), aggregation_temporality: Scalar::Null, is_monotonic: Scalar::Null }
+    }
+}
+
+impl<P: Item> Kind<P> {
+    fn cumulative(&self) -> bool {
+        self.aggregation_temporality.is_int(2) || self.aggregation_temporality.str() == Some("AGGREGATION_TEMPORALITY_CUMULATIVE")
+    }
+}
+
+group!(Metric { name: Scalar, unit: Scalar, gauge: Obj<Kind<Number>>, sum: Obj<Kind<Number>>, histogram: Obj<Kind<Histogram>> } -> Point, |m| {
+    let (name, unit) = (clip(m.name.str().unwrap_or(""), 128), clip(m.unit.str().unwrap_or(""), 32));
+    let counter = m.sum.0.cumulative() && matches!(m.sum.0.is_monotonic, Scalar::Bool(true));
+    let kinds = [("gauge", m.gauge.0.data_points.0, false), ("sum", m.sum.0.data_points.0, counter), ("histogram", m.histogram.0.data_points.0, false)];
+    kinds
+        .into_iter()
+        .flat_map(|(kind, points, counter)| points.into_iter().map(move |p| (kind, p, counter)))
+        .map(|(kind, p, counter)| Point { name: name.clone(), kind: kind.into(), unit: unit.clone(), counter, ..p })
+        .collect::<Vec<_>>()
+});
+group!(ScopeMetrics { metrics: List<Metric> } -> Point, |s| s.metrics.0);
+group!(ResourceMetrics { scope_metrics: List<ScopeMetrics> } -> Point, |r| r.scope_metrics.0);
+#[derive(Default, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct MetricsRequest {
+    resource_metrics: List<ResourceMetrics>,
 }
 
 /// The data points of a JSON `ExportMetricsServiceRequest`.
-pub fn metrics_from_json(v: &Value) -> anyhow::Result<Vec<Point>> {
-    let mut out = Vec::new();
-    for rm in v["resourceMetrics"].as_array().into_iter().flatten() {
-        for sm in rm["scopeMetrics"].as_array().into_iter().flatten() {
-            for m in sm["metrics"].as_array().into_iter().flatten() {
-                let (name, unit) = (clip(m["name"].as_str().unwrap_or(""), 128), clip(m["unit"].as_str().unwrap_or(""), 32));
-                for kind in ["gauge", "sum", "histogram"] {
-                    let body = &m[kind];
-                    if body.is_null() {
-                        continue;
-                    }
-                    let temporality = &body["aggregationTemporality"];
-                    let cumulative = temporality == 2 || temporality == "AGGREGATION_TEMPORALITY_CUMULATIVE";
-                    let counter = kind == "sum" && cumulative && body["isMonotonic"] == true;
-                    for p in body["dataPoints"].as_array().into_iter().flatten() {
-                        anyhow::ensure!(out.len() < MAX_SPANS, "over {MAX_SPANS} data points in one request");
-                        let num = |k: &str| p[k].as_f64().or_else(|| p[k].as_str().and_then(|s| s.parse().ok()));
-                        let (value, count) = if kind == "histogram" { (num("sum"), num("count").map(|c| c as u64)) } else { (num("asDouble").or_else(|| num("asInt")), None) };
-                        let Some(value) = value.filter(|v| v.is_finite()) else { continue };
-                        out.push(Point { name: name.clone(), kind: kind.into(), unit: unit.clone(), time: json_u64(&p["timeUnixNano"]), value, count, counter, attrs: json_attrs(&p["attributes"], MAX_POINT_ATTRS) });
-                    }
-                }
-            }
-        }
-    }
-    Ok(out)
+pub fn metrics_from_json(body: &[u8]) -> anyhow::Result<Vec<Point>> {
+    Ok(read_json::<MetricsRequest>(body)?.resource_metrics.0)
 }
 
 #[cfg(test)]
@@ -596,7 +1076,107 @@ mod tests {
         // JSON, too.
         let v = serde_json::json!({ "resourceSpans": [{ "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": "web" } }] },
             "scopeSpans": [{ "spans": [{ "traceId": "AB".repeat(16), "spanId": "cd".repeat(8), "parentSpanId": "", "name": "render", "startTimeUnixNano": "10", "endTimeUnixNano": 30, "attributes": [{ "key": "n", "value": { "intValue": "3" } }] }] }] }] });
-        let spans = from_json(&v).unwrap();
+        let spans = from_json(v.to_string().as_bytes()).unwrap();
         assert_eq!((spans[0].trace.as_str(), spans[0].service.as_str(), spans[0].end - spans[0].start, spans[0].attrs.clone()), ("ab".repeat(16).as_str(), "web", 20, vec![("n".to_string(), "3".to_string())]));
     }
+
+    /// Bytes this thread's allocations hold, and the most they held since `PEAK` was reset.
+    struct Counting;
+
+    thread_local! {
+        static NOW: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+        static PEAK: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn held(by: isize) {
+        let _ = NOW.try_with(|n| {
+            n.set(n.get() + by);
+            let _ = PEAK.try_with(|p| p.set(p.get().max(n.get())));
+        });
+    }
+
+    unsafe impl std::alloc::GlobalAlloc for Counting {
+        unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+            held(l.size() as isize);
+            unsafe { std::alloc::System.alloc(l) }
+        }
+
+        unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
+            held(-(l.size() as isize));
+            unsafe { std::alloc::System.dealloc(p, l) }
+        }
+
+        unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, size: usize) -> *mut u8 {
+            held(size as isize - l.size() as isize);
+            unsafe { std::alloc::System.realloc(p, l, size) }
+        }
+    }
+
+    #[global_allocator]
+    static COUNTING: Counting = Counting;
+
+    /// What `f` returns, the most it held at once (bytes, on this thread) and how long it took.
+    fn measured<T>(f: impl FnOnce() -> T) -> (T, usize, std::time::Duration) {
+        let base = NOW.get();
+        PEAK.set(base);
+        let at = std::time::Instant::now();
+        let out = f();
+        (out, (PEAK.get() - base) as usize, at.elapsed())
+    }
+
+    /// An 8 MiB body: `head`, `item` repeated, `tail`.
+    fn filled(head: &str, item: &str, tail: &str) -> Vec<u8> {
+        let mut b = head.as_bytes().to_vec();
+        while b.len() + item.len() + tail.len() <= 8 << 20 {
+            b.extend_from_slice(item.as_bytes());
+        }
+        b.extend_from_slice(tail.as_bytes());
+        b
+    }
+
+    /// 8 MiB of JSON is read without being held as `serde_json::Value`s (`[0,0,…]` was 192 MiB
+    /// of them): what isn't kept is skipped as it's read.
+    #[test]
+    fn an_8_mib_json_export_holds_what_it_keeps() {
+        const MIB: usize = 1 << 20;
+        let zeros = filled("[0", ",0", "]");
+        let (read, peak, took) = measured(|| (from_json(&zeros).map(|s| s.len()).ok(), logs_from_json(&zeros).map(|l| l.len()).ok(), metrics_from_json(&zeros).map(|p| p.len()).ok()));
+        eprintln!("[0,0,…]: {peak} bytes at most, {took:?}");
+        assert_eq!(read, (Some(0), Some(0), Some(0)), "not an export: nothing in it");
+        assert!(peak < MIB, "{peak} bytes");
+        let spans = filled(r#"{"resourceSpans":[0"#, ",0", "]}");
+        let (read, peak, took) = measured(|| from_json(&spans).map(|s| s.len()).ok());
+        eprintln!(r#"{{"resourceSpans":[0,0,…]}}: {peak} bytes at most, {took:?}"#);
+        assert_eq!(read, Some(0));
+        assert!(peak < MIB, "{peak} bytes");
+        // Attributes past the 32 kept are skipped, not held.
+        let attrs = filled(&format!(r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{{"traceId":"{}","spanId":"{}","attributes":[{{}}"#, "ab".repeat(16), "cd".repeat(8)), ",{}", "]}]}]}]}");
+        let (read, peak, took) = measured(|| from_json(&attrs).map(|s| (s.len(), s[0].attrs.len())).ok());
+        eprintln!("a span's 2.8M attributes: {peak} bytes at most, {took:?}");
+        assert_eq!(read, Some((1, 0)));
+        assert!(peak < MIB, "{peak} bytes");
+        // Nesting past serde_json's limit is refused before anything is read, wherever it is.
+        let deep = filled(r#"{"resourceSpans":[{"x":"[{\"\\","y":"#, "[", "");
+        let (read, peak, took) = measured(|| from_json(&deep).map_err(|e| e.to_string()));
+        eprintln!("[[[[…: {peak} bytes at most, {took:?}");
+        assert!(read.as_ref().is_err_and(|e| e.contains("nested deeper than 127")), "{read:?}");
+        assert!(peak < MIB, "{peak} bytes");
+        let fine = format!(r#"{{"x":"[[[[","y":{}{}}}"#, "[".repeat(126), "]".repeat(126));
+        assert_eq!(from_json(fine.as_bytes()).map(|s| s.len()).ok(), Some(0), "127 levels, brackets in a string don't count");
+    }
+
+    /// 10,000 spans a request, counted across its resources and scopes; one more is refused.
+    #[test]
+    fn a_json_export_keeps_at_most_10000_spans() {
+        let span = format!(r#"{{"traceId":"{}","spanId":"{}","name":"q","attributes":[{}]}}"#, "ab".repeat(16), "cd".repeat(8), vec![r#"{"key":"k","value":{"intValue":1}}"#; 40].join(","));
+        let request = |first: usize, second: usize| {
+            let scope = |n: usize| format!(r#"{{"spans":[{}]}}"#, vec![span.as_str(); n].join(","));
+            format!(r#"{{"resourceSpans":[{{"scopeSpans":[{}]}},{{"scopeSpans":[{}]}}]}}"#, scope(first), scope(second))
+        };
+        let spans = from_json(request(5_000, 5_000).as_bytes()).unwrap();
+        assert_eq!((spans.len(), spans[9_999].attrs.len()), (10_000, MAX_ATTRS));
+        let over = from_json(request(5_000, 5_001).as_bytes()).unwrap_err().to_string();
+        assert!(over.contains("over 10000 spans in one request"), "{over}");
+    }
 }
+

@@ -43,7 +43,24 @@ case "${1:-}" in
     ;;
   deployed)
     n=$(open_issue)
-    [ -z "$n" ] || gh issue close "$n" --repo "$GITHUB_REPOSITORY" --comment "Deployed \`$commit\`: $run"
+    [ -n "$n" ] || exit 0
+    # Builds and deploys are separate jobs, so an older commit's deploy can finish after a newer
+    # one failed. Close only when what went out contains every commit the issue says failed.
+    # shellcheck disable=SC2016 # a jq program, backticks included
+    failed=$(gh issue view "$n" --repo "$GITHUB_REPOSITORY" --json body,comments \
+      --jq '[.body, .comments[].body] | .[] | capture("The deploy of `(?<c>[0-9a-f]{40})` failed"; "g") | .c' | sort -u)
+    missing=()
+    for c in $failed; do
+      status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$c...$commit" --jq .status 2>/dev/null || echo unknown)
+      case "$status" in ahead | identical) ;; *) missing+=("$c") ;; esac
+    done
+    if (( ${#missing[@]} > 0 )); then
+      list=""
+      for c in "${missing[@]}"; do list+="\`$c\` "; done
+      gh issue comment "$n" --repo "$GITHUB_REPOSITORY" --body "Deployed \`$commit\` ($run), but it doesn't contain ${list}which failed: this issue stays open until a deploy that does."
+    else
+      gh issue close "$n" --repo "$GITHUB_REPOSITORY" --comment "Deployed \`$commit\`, which contains every commit that failed here: $run"
+    fi
     ;;
   *)
     sed -n '2,8p' "$0" >&2

@@ -1246,7 +1246,7 @@ impl AppsNode {
     }
 }
 
-/// roll apps' email to a project's owner: roll-accounts' mailer, to the account's own address.
+/// roll apps' email to a project's people: roll-accounts' mailer, to each account's own address.
 pub struct AccountsMail(pub Arc<roll_accounts::Accounts>);
 
 #[async_trait::async_trait]
@@ -1257,6 +1257,11 @@ impl apps_control::integrations::Mailbox for AccountsMail {
 
     async fn send(&self, user: &str, subject: &str, text: &str) -> anyhow::Result<()> {
         self.0.mail_user(user, subject, text).await
+    }
+
+    async fn github_account(&self, github_id: u64) -> Option<String> {
+        let accounts = self.0.clone();
+        tokio::task::spawn_blocking(move || accounts.user_by_github(github_id).ok().flatten()).await.ok().flatten()
     }
 }
 

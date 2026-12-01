@@ -599,7 +599,7 @@ export function TagsSection({ target }: { target: Exclude<PolicyTarget, { kind: 
                     aria-label={`Remove tag ${t.Key}`}
                     title="Remove"
                   >
-                    <X className="size-3" />
+                    <X className="size-3.5" />
                   </button>
                 </li>
               ))}

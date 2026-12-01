@@ -30,7 +30,7 @@ export function PreviewEnvironmentView({ env, compact = false }: { env: PreviewE
                 <span className="shrink-0 text-muted">{s.name}</span>
                 <a href={s.url} target="_blank" rel="noreferrer" className="flex min-w-0 items-center gap-1 font-mono text-[12px] text-accent hover:underline">
                   <span className="truncate">{host(s.url)}</span>
-                  <ExternalLink className="size-3 shrink-0" />
+                  <ExternalLink className="size-3.5 shrink-0" />
                 </a>
                 {env.id && (
                   <button

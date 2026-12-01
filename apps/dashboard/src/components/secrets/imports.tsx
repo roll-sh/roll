@@ -211,7 +211,7 @@ function SharedWith({ env, path, others }: { env: Environment; path: string; oth
             <li key={p} className="flex items-center gap-1 rounded-md border border-line-2 px-1.5 py-0.5 text-[12px]">
               {name(p)}
               <button className={iconButton} onClick={() => save(list.filter((x) => x !== p))} aria-label={`Stop sharing with ${name(p)}`}>
-                <X className="size-3" />
+                <X className="size-3.5" />
               </button>
             </li>
           ))}

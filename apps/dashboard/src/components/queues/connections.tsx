@@ -78,7 +78,7 @@ export function Connections() {
                   >
                     <td className={`${td} max-w-0 w-full`}>
                       <p className="flex min-w-0 items-center gap-1.5">
-                        {c.tls && <Lock {...ICON} className="size-3 shrink-0 text-subtle" aria-label="TLS" />}
+                        {c.tls && <Lock {...ICON} className="size-3.5 shrink-0 text-subtle" aria-label="TLS" />}
                         <span className="truncate font-mono text-[12px]">{c.peer}</span>
                         {c.name && c.name !== c.peer && <span title={c.name} className="truncate text-[12px] text-subtle">{c.name}</span>}
                       </p>

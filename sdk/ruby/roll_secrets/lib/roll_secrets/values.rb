@@ -7,13 +7,16 @@ module RollSecrets
   # placeholders or chose a reference can no longer reveal there or sign in), +gone+ (410),
   # +approval_required+ (409: a protected environment's write), +unresolved+ (409: a key that
   # doesn't read).
+  #
+  # +retry_after+ is a 429's +Retry-After+ in seconds, when it gave one.
   class SecretsError < StandardError
-    attr_reader :status, :code
+    attr_reader :status, :code, :retry_after
 
-    def initialize(message, status, code = nil)
+    def initialize(message, status, code = nil, retry_after = nil)
       super(message)
       @status = status
       @code = code
+      @retry_after = retry_after
     end
   end
 
@@ -127,12 +130,17 @@ module RollSecrets
   Deleted = Struct.new(:deleted, :change)
 
   # A TOTP key's code and when it stops being valid (+expires_at+ in ms since the epoch: the end of
-  # its step). The code is a credential: +inspect+ leaves it out.
+  # its step). The code is a credential: +inspect+, +to_s+ and +pp+ (IRB's echo) leave it out.
   Totp = Struct.new(:code, :expires_at, :period) do
     def inspect
       "#<struct #{self.class.name} expires_at=#{expires_at.inspect} period=#{period.inspect}>"
     end
     alias_method :to_s, :inspect
+
+    # Struct's own prints every member.
+    def pretty_print(q)
+      q.text(inspect)
+    end
   end
 
   # A folder's last answer with every key's stamp, so a read after a change asks only for what

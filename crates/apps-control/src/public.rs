@@ -354,9 +354,16 @@ impl Drop for Waiting {
     }
 }
 
+/// OTLP exports a node unpacks and reads at once: twice its CPUs, at most 16. Each holds up to
+/// 8 MiB as sent, 8 MiB unpacked and what's kept of it.
+pub(crate) fn otlp_reads() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_mul(2).min(16)
+}
+
 /// OTLP/HTTP from an environment's instances, on the service's owner: the token in the path is
 /// the credential (anything else is the same 404). Answered as OTLP expects: an empty export
-/// response.
+/// response; 503 with `Retry-After` while the node reads as many as it reads at once (an SDK
+/// sends it again).
 async fn otlp(apps: Arc<Apps>, req: Request) -> Response {
     let parts: Vec<String> = req.uri().path()[OTLP.len()..].split('/').map(|s| percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned()).collect();
     let [id, env, token, v1, signal] = parts.as_slice() else { return (StatusCode::NOT_FOUND, "").into_response() };
@@ -377,6 +384,11 @@ async fn otlp(apps: Arc<Apps>, req: Request) -> Response {
             let body = match axum::body::to_bytes(req.into_body(), 8 << 20).await {
                 Ok(b) => b,
                 Err(_) => return (StatusCode::PAYLOAD_TOO_LARGE, "an export is at most 8 MiB").into_response(),
+            };
+            // Taken once the body is here: unpacking and reading it is what costs (a slow sender
+            // holds no place).
+            let Ok(_reading) = apps.otlp_reads.try_acquire() else {
+                return (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "1")], "too many exports at once; send it again").into_response();
             };
             match apps.ingest_otlp(&id, &env, &token, signal, json, gzip, &body).await {
                 Ok(_) if json => (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], "{}").into_response(),

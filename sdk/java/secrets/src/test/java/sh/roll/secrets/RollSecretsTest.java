@@ -112,6 +112,11 @@ class RollSecretsTest {
                             "context", VECTOR_CONTEXT, "problems", List.of(), "leases", List.of(), "dynamic", List.of(), "linked", List.of("DB_URL")));
                     return;
                 }
+                case "/v1/secrets/projects/prj_a/environments/staging/resolve":
+                    // Something in between answers staging's resolve with production's box.
+                    r.answer(200, Map.of("sealed", Map.of("v", 1, "epk", VECTOR_BOX.epk(), "nonce", VECTOR_BOX.nonce(), "ct", VECTOR_BOX.ct()),
+                            "context", VECTOR_CONTEXT, "problems", List.of(), "leases", List.of(), "dynamic", List.of(), "linked", List.of()));
+                    return;
                 default:
                     r.answer(404, Map.of("error", "not found"));
             }
@@ -127,6 +132,8 @@ class RollSecretsTest {
             Values sealed = c.resolveSealed("production", "", "app:web", vectorKey());
             assertEquals("postgres://db/shop", sealed.get("DB_URL"));
             assertEquals(List.of("DB_URL"), sealed.linked());
+            RollSecretsException other = assertThrows(RollSecretsException.class, () -> c.resolveSealed("staging", "", "app:web", vectorKey()));
+            assertEquals("sealed_context", other.code(), "production's box opened as staging");
 
             BlockingQueue<String> seen = new LinkedBlockingQueue<>();
             List<RuntimeException> errors = new ArrayList<>();
@@ -203,6 +210,55 @@ class RollSecretsTest {
                 assertTrue(w.running());
             }
             assertTrue(rolld.seen.stream().anyMatch(s -> s.contains("since=d1&wait=25")), "it asked for a long poll");
+        }
+    }
+
+    /**
+     * A watch whose values read fails after the digest moved waits before asking again (here a
+     * 429's Retry-After), rather than going digest, values, failure as fast as the round trip allows.
+     */
+    @Test
+    void aWatchWaitsAfterAFailedRead() throws Exception {
+        AtomicInteger digest = new AtomicInteger(1);
+        AtomicLong refused = new AtomicLong(); // when the first 429 went out
+        AtomicLong lastRead = new AtomicLong();
+        List<Long> digests = java.util.Collections.synchronizedList(new ArrayList<>());
+        java.util.concurrent.atomic.AtomicBoolean limited = new java.util.concurrent.atomic.AtomicBoolean();
+        try (FakeRolld rolld = new FakeRolld(r -> {
+            if (r.path.equals(ENV + "/digest")) {
+                digests.add(System.nanoTime());
+                r.answer(200, Map.of("digest", "d" + digest.get()));
+            } else if (r.path.startsWith(ENV + "/values")) {
+                lastRead.set(System.nanoTime());
+                if (limited.get()) {
+                    refused.compareAndSet(0, System.nanoTime());
+                    r.header("Retry-After", "1");
+                    r.answer(429, Map.of("error", "too many reads", "code", "rate_limited"));
+                } else {
+                    r.answer(200, FakeRolld.values(Map.of("A", "v" + digest.get()), List.of()));
+                }
+            } else {
+                r.answer(404, Map.of("error", "not found"));
+            }
+        })) {
+            RollSecrets c = RollSecrets.builder(k -> null).api(rolld.url()).token("rlt_fake").project("prj_a").build();
+            BlockingQueue<String> seen = new LinkedBlockingQueue<>();
+            BlockingQueue<RuntimeException> errors = new LinkedBlockingQueue<>();
+            try (Watch w = c.watch("production", WatchOptions.of(v -> seen.add(v.get("A"))).every(Duration.ofMillis(5)).onError(errors::add))) {
+                assertEquals("v1", seen.poll(5, TimeUnit.SECONDS));
+                limited.set(true);
+                digest.set(2);
+                RollSecretsException e = (RollSecretsException) errors.poll(5, TimeUnit.SECONDS);
+                assertEquals(429, e.status());
+                assertEquals(Duration.ofSeconds(1), e.retryAfter());
+                Thread.sleep(600);
+                // The digest still differs from what the watch holds, but nothing was asked meanwhile.
+                assertTrue(digests.stream().noneMatch(t -> t - refused.get() > 0), "asked again before Retry-After");
+                limited.set(false);
+                assertEquals("v2", seen.poll(5, TimeUnit.SECONDS));
+                assertTrue(lastRead.get() - refused.get() >= 950_000_000L, "waited out Retry-After");
+                assertTrue(w.running());
+            }
         }
     }
 

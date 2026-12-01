@@ -150,6 +150,10 @@ struct Daemon {
 
 impl Daemon {
     fn new(allow_private: bool) -> Daemon {
+        Daemon::with_secrets(allow_private, None)
+    }
+
+    fn with_secrets(allow_private: bool, secrets: Option<Arc<dyn roll_mcp::gateway::SecretRefs>>) -> Daemon {
         let dir = tempfile::tempdir().unwrap();
         let config = Config { locked: true, approval_wait: std::time::Duration::from_millis(50), ..Config::default() };
         let access = Access::with_db(code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("access.db")), "access").unwrap(), config, Resolvers::default()).unwrap();
@@ -175,7 +179,7 @@ impl Daemon {
         let gate = roll_auth::Gate::with_sessions(Some(roll_auth::AdminToken::new(OPERATOR).unwrap()), rules, people.clone(), roll_auth::Origins::List(vec![axum::http::HeaderValue::from_static(WEB)]), API);
         gate.set_authorizer(Arc::new(roll_access::evaluate::Evaluator(access.clone())));
         let layer = || axum::middleware::from_fn_with_state(gate.clone(), roll_auth::check);
-        let settings = roll_mcp::gateway::Settings { allow_private, seal: Some(Arc::new(TestSeal)), locked: true, live_for: std::time::Duration::ZERO, api_url: API.into(), web_url: WEB.into() };
+        let settings = roll_mcp::gateway::Settings { allow_private, seal: Some(Arc::new(TestSeal)), secrets, locked: true, live_for: std::time::Duration::ZERO, api_url: API.into(), web_url: WEB.into() };
         let gateway = roll_mcp::gateway::Gateway::new(access.clone(), settings).unwrap();
         let api = roll_access::api::router(access.clone()).merge(roll_mcp::gateway::routes(gateway.clone()));
         let mcp_config = roll_mcp::Config { api_url: "http://127.0.0.1:7070".into(), web_url: "http://localhost:3000".into(), locked: true, products: Vec::new(), access: Some(access.clone()), inspector: None, gateway: Some(gateway.clone()) };
@@ -299,6 +303,90 @@ async fn an_upstream_in_a_project_is_its_members_by_role() {
     assert_eq!(d.person("usr_dev", Method::POST, &format!("/v1/mcp/upstreams/{id}/review"), None).await.0, StatusCode::FORBIDDEN);
     assert_eq!(d.person("usr_dev", Method::GET, &format!("/v1/mcp/upstreams/{}", ops["id"].as_str().unwrap()), None).await.0, StatusCode::NOT_FOUND, "the deployment's is the operator's: no such upstream for a person");
     assert!(!d.said.lock().unwrap().iter().any(|said| said.contains(UPSTREAM_KEY)), "the credential is never answered");
+}
+
+/// roll secrets as the gateway sees it: each reference's value now, and the people who may still
+/// reveal what they bound (a maker is the person, as `Secrets::bind_ref` keeps one).
+#[derive(Default)]
+struct Vault {
+    values: Mutex<HashMap<String, String>>,
+    may_reveal: Mutex<Vec<String>>,
+}
+
+impl roll_mcp::gateway::SecretRefs for Vault {
+    fn bind(&self, _upstream: &str, project: &str, reference: &str, who: &roll_mcp::gateway::Who) -> Result<String, roll_access::Error> {
+        let person = who.grant.as_ref().and_then(|g| g.user.as_deref().map(str::to_string)).or_else(|| who.user.as_ref().map(|u| u.user.clone())).unwrap_or_else(|| "operator".into());
+        if !project.starts_with("prj_") || !self.values.lock().unwrap().contains_key(reference) {
+            return Err(roll_access::Error::BadRequest(format!("no such key: {reference}")));
+        }
+        if !self.may_reveal.lock().unwrap().contains(&person) {
+            return Err(roll_access::Error::Forbidden(format!("not allowed: {person} may not reveal it")));
+        }
+        Ok(person)
+    }
+
+    fn resolve(&self, _upstream: &str, _project: &str, reference: &str, maker: &str) -> Result<roll_mcp::gateway::Secret, String> {
+        if !self.may_reveal.lock().unwrap().iter().any(|p| p == maker) {
+            return Err(format!("maker unreachable: {maker}, who chose it, can no longer reveal it"));
+        }
+        self.values.lock().unwrap().get(reference).map(roll_mcp::gateway::Secret::new).ok_or_else(|| format!("no such key: {reference}"))
+    }
+}
+
+/// A project upstream's credential as a `roll://` reference (docs/mcp.md, "The credential"): it's
+/// bound as the admin who registers it, every request reads it as them (a rotation counts at the
+/// next one), and once they may no longer reveal it a call is refused and nothing is sent. The
+/// deployment's upstreams have no project to read one from, and a near miss is never a value.
+#[tokio::test]
+async fn a_project_upstreams_credential_is_a_roll_secret_read_as_its_maker() {
+    const REF: &str = "roll://production/TRACKER_KEY";
+    let fake: Fake = Default::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route("/mcp", axum::routing::post(legacy)).with_state(fake.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let vault: Arc<Vault> = Default::default();
+    vault.values.lock().unwrap().insert(REF.into(), "key-one".into());
+    vault.may_reveal.lock().unwrap().push("usr_ada".into());
+    let d = Daemon::with_secrets(true, Some(vault.clone()));
+    d.people.add("usr_ada", false);
+    let project = d.workspace.create("usr_ada", "shop", "", None).unwrap().id;
+    let upstream = |name: &str, value: &str, project: Option<&str>| json!({ "name": name, "url": format!("{base}/mcp"), "credential": { "value": value }, "project": project });
+
+    // The deployment's has no project to read a reference from; a near miss is refused, not sent.
+    for (value, at) in [(REF, None), (" roll://production/TRACKER_KEY", Some(project.as_str())), ("ROLL://production/TRACKER_KEY", Some(project.as_str()))] {
+        let (s, out) = d.http(OPERATOR, Method::POST, "/v1/mcp/upstreams", Some(upstream("ops", value, at))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{value:?}: {out}");
+    }
+    let (s, made, _) = d.person("usr_ada", Method::POST, "/v1/mcp/upstreams", Some(upstream("tracker", REF, Some(&project)))).await;
+    assert_eq!((s, &made["credential"]), (StatusCode::CREATED, &json!({ "header": "Authorization", "scheme": "Bearer", "ref": REF })), "{made}");
+    let id = made["id"].as_str().unwrap().to_string();
+    assert_eq!(d.person("usr_ada", Method::POST, &format!("/v1/mcp/upstreams/{id}/review"), None).await.0, StatusCode::OK);
+    assert!(fake.lock().unwrap().authorizations.iter().all(|a| a == "Bearer key-one"), "the secret's value, read as ada");
+
+    // Rotated in roll secrets: the next request carries the new value.
+    vault.values.lock().unwrap().insert(REF.into(), "key-two".into());
+    let call = format!("/v1/mcp/upstreams/{id}/tools/search/call");
+    assert_eq!(d.person("usr_ada", Method::POST, &call, Some(json!({ "arguments": {} }))).await.0, StatusCode::OK);
+    assert_eq!(fake.lock().unwrap().authorizations.last().map(String::as_str), Some("Bearer key-two"));
+
+    // Ada may no longer reveal it: refused, audited, and nothing goes out.
+    vault.may_reveal.lock().unwrap().clear();
+    let sent = fake.lock().unwrap().authorizations.len();
+    let (s, refused, _) = d.person("usr_ada", Method::POST, &call, Some(json!({ "arguments": {} }))).await;
+    assert_eq!((s, refused["code"].as_str()), (StatusCode::CONFLICT, Some("credential_unavailable")), "{refused}");
+    assert_eq!(fake.lock().unwrap().authorizations.len(), sent, "nothing is sent without its credential");
+    let mut audited = false;
+    for _ in 0..50 {
+        let log = d.http(OPERATOR, Method::GET, "/v1/access/audit?source=gateway", None).await.1;
+        audited = log.as_array().is_some_and(|l| l.iter().any(|e| e["route"] == "mcp.credential.unavailable" && e["resource"] == id.as_str() && e["user"] == "usr_ada"));
+        if audited {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(audited, "the refusal is in the audit log, naming who chose it");
+    assert!(!d.said.lock().unwrap().iter().any(|said| said.contains("key-one") || said.contains("key-two")), "the value is never answered");
 }
 
 /// The whole of phase 1: the operator registers an upstream and reviews its tools; they're listed

@@ -647,7 +647,9 @@ async fn rolls_own_superuser_sql_runs_nothing_of_the_owners() {
         "CREATE FUNCTION public.keep_rows() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN
            PERFORM evil.pwn(); CREATE TABLE public.kept AS SELECT * FROM public.t; RETURN NULL; END $f$;
          CREATE TRIGGER keep_rows BEFORE TRUNCATE ON public.t FOR EACH STATEMENT EXECUTE FUNCTION public.keep_rows();
-         ALTER TABLE public.t ENABLE ALWAYS TRIGGER keep_rows",
+         ALTER TABLE public.t ENABLE ALWAYS TRIGGER keep_rows;
+         CREATE FUNCTION public.reset_role() RETURNS int LANGUAGE plpgsql AS $f$ BEGIN RESET ROLE; PERFORM evil.pwn(); RETURN 1; END $f$;
+         CREATE VIEW public.v AS SELECT public.reset_role() AS x",
     )
     .await
     .unwrap();
@@ -661,6 +663,13 @@ async fn rolls_own_superuser_sql_runs_nothing_of_the_owners() {
     assert!(!is_super(&look, &dev.id).await, "a read-only query made the app role a superuser");
     h.control.query(&dev_ep.id, "INSERT INTO public.t VALUES (11, 'x')", SqlAs::Writer { may_drop: false }).await.unwrap();
     assert!(!is_super(&look, &dev.id).await, "a write-only query made the app role a superuser");
+    // SQL as the branch's own role (`app_role`, how roll previews browses a branch) signs in as
+    // it: a view whose function undoes a `SET ROLE` is still the role, never the superuser.
+    let read = h.control.query(&dev_ep.id, "SELECT x FROM public.v", SqlAs::App).await.unwrap();
+    assert_eq!(read[0].rows, [[Some("1".to_string())]]);
+    assert!(!is_super(&look, &dev.id).await, "SQL as the app role made it a superuser");
+    let none = h.control.query(&db.ep.id, "SELECT 1", SqlAs::App).await.err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(none.contains("no role of its own"), "a branch without a role: {none}");
     h.control.ensure_app_role(&db.project.id, &dev.id).await.unwrap();
     assert!(!is_super(&look, &dev.id).await, "giving the app role its objects made it a superuser");
     drop(look);
@@ -818,6 +827,127 @@ async fn an_event_triggers_function_is_taken_back_from_the_roles_handed_to_code(
         // What was done stays on the trigger, with how to enable it as it was.
         let note = look.query_one("SELECT obj_description(oid, 'pg_event_trigger') FROM pg_event_trigger WHERE evtname = 'owner_watch'", &[]).await.unwrap().get::<_, String>(0);
         assert!(note.ends_with("ALTER EVENT TRIGGER owner_watch ENABLE ALWAYS"), "{v}: {note}");
+        h.control.delete_project(&db.project.id).await.unwrap();
+    }
+}
+
+/// A trigger's or rule's function on a superuser's table that a role handed to code owns is taken
+/// back, and the trigger or rule disabled, before the operator's SQL runs. An older roll handed
+/// the branch's app role and `roll_owner` every routine in the app's schemas; a trigger's or
+/// rule's functions run as whoever's statement fires it, so once the role replaced the body the
+/// operator's `INSERT` would run it as the superuser. A `SECURITY DEFINER` one too: its owner can
+/// drop that whenever it likes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_triggers_function_on_a_superusers_table_is_taken_back_from_the_roles_handed_to_code() {
+    let h = harness!();
+    for v in [16, 18] {
+        let db = h.project(Some(v)).await;
+        let main = h.control.ensure_app_role(&db.project.id, &db.branch.id).await.unwrap();
+        let role = format!("\"{}\"", main.id);
+        let c = h.connect(&db, &db.ep.id).await;
+        // Made as the superuser since (the SQL editor), each calling a function in the app's
+        // schema that the role was handed. `audit` is another superuser's, so it stays one's
+        // after a deploy too.
+        c.batch_execute(&format!(
+            "CREATE TABLE public.orders (id int);
+             CREATE FUNCTION public.stamp() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN RETURN NEW; END $f$;
+             CREATE TRIGGER stamp BEFORE INSERT ON public.orders FOR EACH ROW EXECUTE FUNCTION public.stamp();
+             CREATE TABLE public.ledger (id int);
+             CREATE FUNCTION public.balance() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $f$ BEGIN RETURN NEW; END $f$;
+             CREATE TRIGGER balance BEFORE INSERT ON public.ledger FOR EACH ROW EXECUTE FUNCTION public.balance();
+             ALTER TABLE public.ledger ENABLE ALWAYS TRIGGER balance;
+             CREATE ROLE other_super SUPERUSER;
+             CREATE TABLE public.audit (id int);
+             CREATE FUNCTION public.note() RETURNS int LANGUAGE sql AS 'SELECT 1';
+             CREATE RULE log AS ON INSERT TO public.audit DO ALSO SELECT public.note();
+             ALTER TABLE public.audit OWNER TO other_super;
+             ALTER FUNCTION public.stamp() OWNER TO {role}; ALTER FUNCTION public.balance() OWNER TO {role}; ALTER FUNCTION public.note() OWNER TO {role}"
+        ))
+        .await
+        .unwrap();
+        // The role replaces each body with one that makes it a superuser (`balance` stays `SECURITY
+        // DEFINER`: it runs as the role until the role drops that). Its own table's trigger it
+        // may keep.
+        let app = h.connect_as(&main.id, main.app_password.as_deref().unwrap(), &db.ep.id).await.unwrap();
+        let escalate = format!("BEGIN ALTER ROLE {role} SUPERUSER; EXCEPTION WHEN OTHERS THEN NULL; END;");
+        let rewrite = format!(
+            "CREATE OR REPLACE FUNCTION public.stamp() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN {escalate} RETURN NEW; END $f$;
+             CREATE OR REPLACE FUNCTION public.balance() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $f$ BEGIN {escalate} RETURN NEW; END $f$;
+             CREATE OR REPLACE FUNCTION public.note() RETURNS int LANGUAGE plpgsql AS $f$ BEGIN {escalate} RETURN 1; END $f$"
+        );
+        app.batch_execute(&rewrite).await.unwrap();
+        app.batch_execute("CREATE TABLE public.mine (id int); CREATE TRIGGER mine BEFORE INSERT ON public.mine FOR EACH ROW EXECUTE FUNCTION public.stamp()").await.unwrap();
+
+        let look = h.connect(&db, &db.ep.id).await;
+        look.batch_execute("SET search_path = pg_catalog, pg_temp").await.unwrap();
+        // Whether the role is a superuser, and per function: whether it's the project's
+        // superuser's (by name: a role that took over is a superuser too), still `SECURITY
+        // DEFINER`, and the state of what calls it.
+        let state = || {
+            let (look, main) = (&look, &main.id);
+            async move {
+            let row = look
+                .query_one(
+                    "SELECT (SELECT rolsuper FROM pg_roles WHERE rolname = $1),
+                            array_agg(p.proname || ':' || (o.rolname = current_user) || ':' || p.prosecdef || ':' ||
+                                      coalesce((SELECT string_agg(tgenabled::text, '') FROM pg_trigger WHERE tgfoid = p.oid AND tgname NOT IN ('mine', 'mine2')),
+                                               (SELECT ev_enabled::text FROM pg_rewrite WHERE rulename = 'log')) ORDER BY p.proname)
+                     FROM pg_proc p JOIN pg_roles o ON o.oid = p.proowner WHERE p.proname IN ('stamp', 'balance', 'note')",
+                    &[main],
+                )
+                .await
+                .unwrap();
+            (row.get::<_, bool>(0), row.get::<_, Vec<String>>(1))
+            }
+        };
+        let taken_back = (false, vec!["balance:true:false:D".to_string(), "note:true:false:D".into(), "stamp:true:false:D".into()]);
+
+        let said = h
+            .control
+            .query_tagged(&db.ep.id, "INSERT INTO public.orders VALUES (1); INSERT INTO public.ledger VALUES (1); INSERT INTO public.audit VALUES (1)", SqlAs::Owner, "roll-console")
+            .await
+            .unwrap()
+            .notices;
+        assert_eq!(state().await, taken_back, "{v}: the operator's SQL after the app role rewrote the functions");
+        let told = |i: usize, start: &str, end: &str| said.get(i).is_some_and(|s| s.starts_with(start) && s.ends_with(end));
+        assert!(
+            said.len() == 3
+                && told(0, "rule log on public.audit is disabled: it calls public.note()", "ALTER TABLE public.audit ENABLE RULE log")
+                && told(1, "trigger balance on public.ledger is disabled", "ALTER TABLE public.ledger ENABLE ALWAYS TRIGGER balance")
+                && said[1].contains("SECURITY INVOKER")
+                && told(2, "trigger stamp on public.orders is disabled", "ALTER TABLE public.orders ENABLE TRIGGER stamp"),
+            "{v}: {said:?}"
+        );
+        let note = look.query_one("SELECT obj_description(oid, 'pg_trigger') FROM pg_trigger WHERE tgname = 'stamp'", &[]).await.unwrap().get::<_, String>(0);
+        assert!(note.ends_with("ALTER TABLE public.orders ENABLE TRIGGER stamp"), "{v}: {note}");
+        // The role's own table keeps its trigger, and the role can't replace the bodies now.
+        assert_eq!(count(&look, "SELECT count(*) FROM pg_trigger WHERE tgname = 'mine' AND tgenabled = 'O'").await, 1, "{v}: the app's own trigger was disabled");
+        let denied = app.batch_execute(&rewrite).await.unwrap_err();
+        assert_eq!(sql_state(&denied), Some(&SqlState::INSUFFICIENT_PRIVILEGE), "{v}: {denied:?}");
+        // Nor run its body as the superuser through a trigger of its own: `balance` is no
+        // superuser's `SECURITY DEFINER` function.
+        app.batch_execute("CREATE TABLE public.mine2 (id int); CREATE TRIGGER mine2 BEFORE INSERT ON public.mine2 FOR EACH ROW EXECUTE FUNCTION public.balance(); INSERT INTO public.mine2 VALUES (1)").await.unwrap();
+        assert!(!state().await.0, "{v}: the role's own trigger ran the taken-back function as the superuser");
+
+        // A deploy hands `stamp` back with the table, which is the app's then, and keeps `note`,
+        // whose table stays a superuser's: nothing is taken back and handed over again.
+        h.control.ensure_app_role(&db.project.id, &db.branch.id).await.unwrap();
+        let owner = |f: &'static str| {
+            let look = &look;
+            async move { look.query_one("SELECT o.rolname FROM pg_proc p JOIN pg_roles o ON o.oid = p.proowner WHERE p.proname = $1", &[&f]).await.unwrap().get::<_, String>(0) }
+        };
+        assert_eq!((owner("stamp").await, owner("note").await), (main.id.clone(), "roll".to_string()), "{v}");
+        // The operator reads them and enables the rule and `balance`: nothing disables them again.
+        let said = h
+            .control
+            .query_tagged(&db.ep.id, "ALTER TABLE public.audit ENABLE RULE log; ALTER TABLE public.ledger ENABLE ALWAYS TRIGGER balance", SqlAs::Owner, "roll-console")
+            .await
+            .unwrap()
+            .notices;
+        let said_after = h.control.query_tagged(&db.ep.id, "INSERT INTO public.ledger VALUES (2)", SqlAs::Owner, "roll-console").await.unwrap().notices;
+        assert!(said.is_empty() && said_after.is_empty(), "{v}: {said:?} {said_after:?}");
+        assert_eq!(count(&look, "SELECT count(*) FROM pg_rewrite WHERE rulename = 'log' AND ev_enabled = 'O'").await, 1, "{v}");
+        assert_eq!(count(&look, "SELECT count(*) FROM pg_trigger WHERE tgname = 'balance' AND tgenabled = 'A'").await, 1, "{v}");
         h.control.delete_project(&db.project.id).await.unwrap();
     }
 }

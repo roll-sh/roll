@@ -324,17 +324,17 @@ export function VariablesTab({
                   <span className={`rounded border px-1.5 font-mono text-[10.5px] ${SOURCE_TONE[v.source]}`}>{SOURCE_LABEL[v.source]}</span>
                   {v.sealed && (
                     <span className="inline-flex items-center gap-1 text-[11px] text-subtle" title="Sealed: the app runs with it, nothing shows it again">
-                      <Lock className="size-3" strokeWidth={1.5} /> sealed
+                      <Lock className="size-3.5" strokeWidth={1.5} /> sealed
                     </span>
                   )}
                   {v.runtime_only && (
                     <span className="inline-flex items-center gap-1 text-[11px] text-subtle" title="Only its instances get it: no build step can read it">
-                      <Server className="size-3" strokeWidth={1.5} /> runtime only
+                      <Server className="size-3.5" strokeWidth={1.5} /> runtime only
                     </span>
                   )}
                   {v.file && (
                     <span className="inline-flex max-w-full items-center gap-1 truncate font-mono text-[11px] text-subtle" title="Kept as a file in its instances, not in their environment">
-                      <FileText className="size-3 shrink-0" strokeWidth={1.5} /> {v.file}
+                      <FileText className="size-3.5 shrink-0" strokeWidth={1.5} /> {v.file}
                     </span>
                   )}
                   {editing ? (

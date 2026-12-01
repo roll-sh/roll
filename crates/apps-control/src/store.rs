@@ -532,6 +532,12 @@ CREATE TABLE IF NOT EXISTS deploy_people (
     deployment TEXT PRIMARY KEY,
     person TEXT NOT NULL
 ) WITHOUT ROWID;
+-- Who pushed a deployment's commit, as roll's GitHub App's verified delivery said (`sender.id`):
+-- an `author` email target's account, when one linked that GitHub user.
+CREATE TABLE IF NOT EXISTS deploy_pushers (
+    deployment TEXT PRIMARY KEY,
+    github_id INTEGER NOT NULL
+) WITHOUT ROWID;
 -- Who approved putting a deployment live (an environment's `approvals`), one row a person.
 CREATE TABLE IF NOT EXISTS deploy_approvals (
     deployment TEXT NOT NULL,
@@ -1568,6 +1574,9 @@ impl Store {
         db.add_column("notify_targets", "services", "TEXT NOT NULL DEFAULT '[]'")?;
         db.add_column("notify_targets", "previews", "INTEGER NOT NULL DEFAULT 1")?;
         db.add_column("notify_targets", "escalate", "TEXT")?;
+        // An email target's recipients (`owner`, `admins`, `members`, `author`); one made before
+        // is the owner's, as it was.
+        db.add_column("notify_targets", "email_to", "TEXT")?;
         db.add_column("notify_deliveries", "escalated", "INTEGER NOT NULL DEFAULT 0")?;
         // A card's step and the press that holds it (a database made before cards were claimed).
         db.add_column("chat_cards", "share", "INTEGER")?;
@@ -2500,14 +2509,15 @@ impl Store {
     // ── notifications ──
 
     #[allow(clippy::too_many_arguments)]
-    pub fn add_target(&self, project: &str, kind: &str, host: &str, url: &str, secret: Option<&str>, events: &[String], filters: &TargetFilters) -> Result<NotifyTarget> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_target(&self, project: &str, kind: &str, host: &str, url: &str, secret: Option<&str>, events: &[String], filters: &TargetFilters, to: Option<EmailTo>) -> Result<NotifyTarget> {
         let id = new_id("ntf");
         let now = self.now()?;
         let url_sealed = self.sealer.seal(&format!("notify:{id}:url"), url);
         let secret_sealed = secret.map(|s| self.sealer.seal(&format!("notify:{id}:secret"), s));
         self.db.execute(
-            "INSERT INTO notify_targets (id, project, kind, host, url_sealed, secret_sealed, events, created_at, environments, services, previews, escalate) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            params![id, project, kind, host, url_sealed, secret_sealed, serde_json::to_string(events).expect("JSON"), now, to_json(&filters.environments), to_json(&filters.services), filters.previews, filters.escalate.as_ref().map(to_json)],
+            "INSERT INTO notify_targets (id, project, kind, host, url_sealed, secret_sealed, events, created_at, environments, services, previews, escalate, email_to) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![id, project, kind, host, url_sealed, secret_sealed, serde_json::to_string(events).expect("JSON"), now, to_json(&filters.environments), to_json(&filters.services), filters.previews, filters.escalate.as_ref().map(to_json), to.map(EmailTo::as_str)],
         )?;
         Ok(NotifyTarget {
             id,
@@ -2519,14 +2529,17 @@ impl Store {
             services: filters.services.clone(),
             previews: filters.previews,
             escalate: filters.escalate.clone(),
+            to,
             created_at: now,
         })
     }
 
-    pub fn update_target(&self, project: &str, id: &str, events: &[String], filters: &TargetFilters) -> Result<NotifyTarget> {
+    /// Its events and filters, and an email target's `to` (and the `host` saying it) when given
+    /// (`None`: as it was).
+    pub fn update_target(&self, project: &str, id: &str, events: &[String], filters: &TargetFilters, to: Option<EmailTo>) -> Result<NotifyTarget> {
         let n = self.db.execute(
-            "UPDATE notify_targets SET events = ?, environments = ?, services = ?, previews = ?, escalate = ? WHERE id = ? AND project = ?",
-            params![serde_json::to_string(events).expect("JSON"), to_json(&filters.environments), to_json(&filters.services), filters.previews, filters.escalate.as_ref().map(to_json), id, project],
+            "UPDATE notify_targets SET events = ?, environments = ?, services = ?, previews = ?, escalate = ?, email_to = COALESCE(?, email_to), host = COALESCE(?, host) WHERE id = ? AND project = ?",
+            params![serde_json::to_string(events).expect("JSON"), to_json(&filters.environments), to_json(&filters.services), filters.previews, filters.escalate.as_ref().map(to_json), to.map(EmailTo::as_str), to.map(EmailTo::describe), id, project],
         )?;
         if n == 0 {
             return Err(Error::NotFound(format!("no notification target {id}")));
@@ -2585,7 +2598,7 @@ impl Store {
     pub fn target_secrets(&self, id: &str) -> Result<Option<(NotifyTarget, String, Option<String>)>> {
         let row: Option<(NotifyTarget, String, Option<String>)> = self
             .db
-            .query_row(&format!("SELECT {TARGET_COLS}, url_sealed, secret_sealed FROM notify_targets WHERE id = ?"), [id], |r| Ok((target_row(r)?, r.get(10)?, r.get(11)?)))
+            .query_row(&format!("SELECT {TARGET_COLS}, url_sealed, secret_sealed FROM notify_targets WHERE id = ?"), [id], |r| Ok((target_row(r)?, r.get(11)?, r.get(12)?)))
             .optional()?;
         row.map(|(t, u, s)| {
             let url = self.sealer.open(&format!("notify:{}:url", t.id), &u)?;
@@ -5998,6 +6011,16 @@ impl Store {
             .collect()
     }
 
+    /// Every environment with data of its own holding a branch of a `kind` resource: (service,
+    /// environment, the branch's `kept`).
+    pub fn env_branches_of(&self, kind: LinkKind) -> Result<Vec<(String, String, String)>> {
+        Ok(self.db.query(
+            "SELECT b.service, b.env, b.kept FROM env_branches b JOIN env_data d ON d.service = b.service AND d.env = b.env WHERE b.kind = ? ORDER BY b.service, b.env",
+            [kind.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?)
+    }
+
     /// A branch made for the environment, kept sealed; one already there (two deploys at once)
     /// stays.
     pub fn put_env_branch(&self, service: &str, env: &str, kind: LinkKind, r#ref: &str, m: &crate::integrations::Minted) -> Result<()> {
@@ -6065,6 +6088,16 @@ impl Store {
 
     pub fn deploy_person(&self, deployment: &str) -> Result<Option<String>> {
         Ok(self.db.query_row("SELECT person FROM deploy_people WHERE deployment = ?", [deployment], |r| r.get(0)).optional()?)
+    }
+
+    /// The GitHub user (numeric id) whose push roll's GitHub App delivered for `deployment`.
+    pub fn set_deploy_pusher(&self, deployment: &str, github_id: u64) -> Result<()> {
+        self.db.execute("INSERT INTO deploy_pushers (deployment, github_id) VALUES (?, ?) ON CONFLICT (deployment) DO NOTHING", params![deployment, github_id as i64])?;
+        Ok(())
+    }
+
+    pub fn deploy_pusher(&self, deployment: &str) -> Result<Option<u64>> {
+        Ok(self.db.query_row("SELECT github_id FROM deploy_pushers WHERE deployment = ?", [deployment], |r| r.get::<_, i64>(0)).optional()?.map(|i| i as u64))
     }
 
     pub fn approvals_of(&self, deployment: &str) -> Result<Vec<String>> {
@@ -6647,7 +6680,7 @@ impl Store {
     }
 }
 
-const TARGET_COLS: &str = "id, project, kind, host, events, created_at, environments, services, previews, escalate";
+const TARGET_COLS: &str = "id, project, kind, host, events, created_at, environments, services, previews, escalate, email_to";
 
 /// A drain's sources, filters and headers, checked. No `Debug`: its headers' values are a
 /// vendor's keys.
@@ -6800,10 +6833,13 @@ fn queue_delivery(c: &code_sql::Conn<'_>, now: i64, target: &str, event: i64, ki
 
 fn target_row(r: &code_sql::Row<'_>) -> code_sql::Result<NotifyTarget> {
     let list = |i: usize| -> code_sql::Result<Vec<String>> { Ok(serde_json::from_str(&r.get::<_, String>(i)?).unwrap_or_default()) };
+    let kind: String = r.get(2)?;
+    // An email target made before `to` was is its owner's.
+    let to = (kind == "email").then(|| r.get::<_, Option<String>>(10).ok().flatten().and_then(|t| EmailTo::parse(&t)).unwrap_or(EmailTo::Owner));
     Ok(NotifyTarget {
         id: r.get(0)?,
         project: r.get(1)?,
-        kind: r.get(2)?,
+        kind,
         host: r.get(3)?,
         events: list(4)?,
         created_at: r.get(5)?,
@@ -6811,6 +6847,7 @@ fn target_row(r: &code_sql::Row<'_>) -> code_sql::Result<NotifyTarget> {
         services: list(7)?,
         previews: r.get(8)?,
         escalate: r.get::<_, Option<String>>(9)?.and_then(|e| serde_json::from_str(&e).ok()),
+        to,
     })
 }
 
