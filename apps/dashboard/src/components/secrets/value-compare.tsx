@@ -1,8 +1,9 @@
-import { Fragment } from "react";
+import { Eye, EyeOff } from "lucide-react";
+import { Fragment, useState } from "react";
 import { diffLines, splitRows, type Side } from "@/lib/diff";
 import type { Link } from "@/lib/secrets-api";
 import { useSecrets } from "./secrets-page";
-import { LinkChip } from "./ui";
+import { errorText, LinkChip, useMaskAgain } from "./ui";
 
 /** One side: a value, or a link (no stored value), or neither (`empty` says why). */
 export type Shown = { value: string | null; link: Link | null; empty: string };
@@ -62,6 +63,74 @@ function Whole({ shown, tone, border = false }: { shown: Shown; tone: "del" | "a
       ) : (
         <span className="text-subtle italic">{shown.empty}</span>
       )}
+    </div>
+  );
+}
+
+/** Both sides of a `MaskedCompare` once revealed, and something to say about them (a weak value). */
+export type Revealed = { before: Shown; after: Shown; note?: string };
+
+/**
+ * A value diff that starts masked: `load` reveals both sides (each read audited) when asked, and
+ * they mask again like Reveal. For one row of a list a reviewer goes through.
+ */
+export function MaskedCompare({ load, labels }: { load: () => Promise<Revealed>; labels: [string, string] }) {
+  const [shown, setShown] = useState<Revealed | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  useMaskAgain(shown, () => setShown(null));
+  const toggle = async () => {
+    if (shown) return setShown(null);
+    setBusy(true);
+    setError(null);
+    try {
+      setShown(await load());
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const eye = (
+    <button
+      type="button"
+      onClick={toggle}
+      disabled={busy}
+      aria-expanded={!!shown}
+      aria-label={shown ? "Hide the values" : "Reveal the values"}
+      title={shown ? "Hide the values" : "Reveal both values (audited)"}
+      className="ml-auto inline-flex items-center gap-1 rounded px-1 text-[10.5px] text-muted transition-colors hover:bg-fg/[0.05] hover:text-fg disabled:opacity-50"
+    >
+      {shown ? <EyeOff className="size-3" /> : <Eye className="size-3" />}
+      {busy ? "revealing…" : shown ? "hide" : "reveal"}
+    </button>
+  );
+  return (
+    <div className="mt-1">
+      {shown ? (
+        <div className="relative">
+          <ValueCompare before={shown.before} after={shown.after} labels={labels} />
+          <span className="absolute top-1.5 right-1.5 flex">{eye}</span>
+          {shown.note && (
+            <p className="mt-1 text-[11px] text-danger" role="note">
+              {shown.note}
+            </p>
+          )}
+        </div>
+      ) : (
+        <div className="overflow-hidden rounded-lg border border-line-2 font-mono text-[11.5px]">
+          <div className="grid grid-cols-2 text-[10.5px] text-subtle">
+            <span className="px-2 py-1">
+              {labels[0]} <span className="ml-1 text-faint select-none">••••••••</span>
+            </span>
+            <span className="flex items-center border-l border-line-2 px-2 py-1">
+              {labels[1]} <span className="ml-1 text-faint select-none">••••••••</span>
+              {eye}
+            </span>
+          </div>
+        </div>
+      )}
+      {error && <p className="mt-1 text-[11px] text-danger">{error}</p>}
     </div>
   );
 }

@@ -2466,9 +2466,22 @@ async fn the_grid_flags_differences_and_promote_copies_them() {
     let cmp = api.ok(Method::GET, "/compare?from=development&to=staging", None).await;
     let rows: Vec<(&str, &str)> = cmp["rows"].as_array().unwrap().iter().map(|r| (r["key"].as_str().unwrap(), r["status"].as_str().unwrap())).collect();
     assert_eq!(rows, [("NEW", "only_from"), ("OTHER", "only_from"), ("SAME_OR_NOT", "same")]);
+    // A dry run says what it would add and change, and which keys differ by design (a credential's
+    // or an address's name, where the target has its own), writing nothing.
+    for (key, dev, staging) in [("SESSION_SECRET", "dev-secret", "staging-secret"), ("API_URL", "http://localhost", "https://staging.example"), ("LOG_LEVEL", "debug", "info")] {
+        api.set("development", key, dev).await;
+        api.set("staging", key, staging).await;
+    }
+    let plan = api.ok(Method::POST, "/environments/staging/promote?from=development", Some(json!({ "dry_run": true }))).await;
+    let rows: BTreeMap<&str, (&str, bool)> = plan["rows"].as_array().unwrap().iter().map(|r| (r["key"].as_str().unwrap(), (r["what"][0].as_str().unwrap(), r["per_environment"].is_string()))).collect();
+    let by_design = BTreeMap::from([("API_URL", ("changed", true)), ("LOG_LEVEL", ("changed", false)), ("NEW", ("added", false)), ("OTHER", ("added", false)), ("SESSION_SECRET", ("changed", true))]);
+    assert_eq!(rows, by_design, "{plan}");
+    let secret = plan["rows"].as_array().unwrap().iter().find(|r| r["key"] == "SESSION_SECRET").unwrap();
+    assert!(secret["from_fp"].is_string() && secret["to_fp"].is_string() && plan["request"] == false && !plan.to_string().contains("dev-secret"), "{plan}");
+    assert!(api.values("staging", "/").await["values"].get("NEW").is_none(), "a dry run writes nothing");
     let p = api.ok(Method::POST, "/environments/staging/promote?from=development", Some(json!({ "keys": ["NEW"] }))).await;
     assert_eq!(p["change"]["kind"], "promote");
-    assert_eq!(api.values("staging", "/").await["values"], json!({ "NEW": "n", "SAME_OR_NOT": "a" }));
+    assert_eq!(api.values("staging", "/").await["values"]["NEW"], "n");
 
     // Typed keys: a value that doesn't fit is refused by key (never echoed); one that only fits
     // once resolved is checked then, so roll run won't start with it.
@@ -2514,7 +2527,7 @@ async fn protected_environments_take_change_requests_that_another_principal_appr
     api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 1, "notify_url": "https://hooks.example/T0/B0/secret-path" }))).await;
     let r = api.ok(Method::POST, "/environments/production/requests", Some(json!({ "message": "rotate", "ops": [{ "op": "set", "key": "KEY", "value": "new" }] }))).await;
     let id = r["id"].as_str().unwrap();
-    assert_eq!((r["state"].as_str(), r["items"][0]["what"].clone()), (Some("open"), json!(["changed"])));
+    assert_eq!((r["state"].as_str(), r["items"][0]["what"].clone(), r["yours"].as_bool()), (Some("open"), json!(["changed"]), Some(true)));
     assert!(!r.to_string().contains("\"new\""), "a request never shows its values");
     let (s, _) = api.call(Method::POST, &format!("/environments/production/requests/{id}/apply"), None).await;
     assert_eq!(s, StatusCode::CONFLICT);
@@ -2540,11 +2553,16 @@ async fn protected_environments_take_change_requests_that_another_principal_appr
     assert_eq!(r["state"], "applied");
     assert_eq!(api.values("production", "/").await["values"]["KEY"], "new");
 
-    // An admin can bypass, and the bypass is in the audit log.
+    // An admin can bypass, saying why, and the bypass is in the audit log with the reason.
     let r = api.ok(Method::POST, "/environments/production/requests", Some(json!({ "ops": [{ "op": "set", "key": "KEY", "value": "newer" }] }))).await;
-    api.ok(Method::POST, &format!("/environments/production/requests/{}/apply", r["id"].as_str().unwrap()), Some(json!({ "bypass": true }))).await;
+    let apply = format!("/environments/production/requests/{}/apply", r["id"].as_str().unwrap());
+    for no_reason in [json!({ "bypass": true }), json!({ "bypass": true, "reason": "  " })] {
+        let (s, e) = api.call(Method::POST, &apply, Some(no_reason)).await;
+        assert!(s == StatusCode::BAD_REQUEST && e["error"].as_str().unwrap().contains("needs a reason"), "{e}");
+    }
+    api.ok(Method::POST, &apply, Some(json!({ "bypass": true, "reason": "the upstream key was revoked" }))).await;
     let audit = api.ok(Method::GET, "/audit?action=approval", None).await;
-    assert_eq!(audit[0]["action"], "approval.bypass");
+    assert_eq!((audit[0]["action"].as_str(), audit[0]["summary"].as_str().map(|s| s.ends_with("without approval: the upstream key was revoked"))), (Some("approval.bypass"), Some(true)), "{audit}");
 
     // One person is one approver: an admin's session and their own token don't make two approvals,
     // and their own token doesn't approve a request they opened.
@@ -2559,6 +2577,9 @@ async fn protected_environments_take_change_requests_that_another_principal_appr
     assert_eq!((s, r["approvals"].as_i64(), r["state"].as_str()), (StatusCode::OK, Some(1), Some("open")), "{r}");
     let (_, r) = as_root(Method::POST, "/requests".into(), Some(json!({ "ops": [{ "op": "set", "key": "KEY", "value": "mine" }] }))).await;
     let mine = r["id"].as_str().unwrap().to_string();
+    // It names the admin's person, not `operator`, and tells them it's theirs (no Approve).
+    assert_eq!((r["by"].as_str(), r["author"].as_str(), r["yours"].as_bool()), (Some("usr_root"), Some("usr_root"), Some(true)), "{r}");
+    assert_eq!(api.ok(Method::GET, &format!("/environments/production/requests/{mine}"), None).await["yours"], false);
     let (s, r) = api.req(Method::POST, &format!("/environments/production/requests/{mine}/review"), Some(approve.clone()), Some(&own)).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{r}");
     // Nor does their session approve what a secret request their token made opens: it's theirs.
@@ -2578,7 +2599,7 @@ async fn protected_environments_take_change_requests_that_another_principal_appr
     api.set("staging", "KEY", "from-staging").await;
     let p = api.ok(Method::POST, "/environments/production/promote?from=staging", Some(json!({ "keys": ["KEY"] }))).await;
     assert_eq!((p["change"].clone(), p["request"]["state"].as_str()), (Value::Null, Some("open")));
-    api.ok(Method::POST, &format!("/environments/production/requests/{}/apply", p["request"]["id"].as_str().unwrap()), Some(json!({ "bypass": true }))).await;
+    api.ok(Method::POST, &format!("/environments/production/requests/{}/apply", p["request"]["id"].as_str().unwrap()), Some(json!({ "bypass": true, "reason": "a test" }))).await;
     assert_eq!(api.values("production", "/").await["values"]["KEY"], "from-staging");
     // A folder's own change policy, in an environment that isn't protected: its keys change only
     // through approved requests; the rest of the environment as before.
