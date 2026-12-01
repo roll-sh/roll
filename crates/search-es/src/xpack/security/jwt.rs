@@ -68,13 +68,13 @@ pub enum TokenType {
 }
 
 /// Where a realm's public keys come from.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum Jwks {
     None,
     /// `pkc_jwkset_path` as a URL: fetched by [`prepare`].
     Url(String),
-    /// `pkc_jwkset`: the document itself.
-    Inline(String),
+    /// `pkc_jwkset`: the document itself, parsed once.
+    Inline(Arc<KeySet>),
 }
 
 /// A `jwt` realm's settings, checked ([`Config::parse`]); secrets stay sealed until used.
@@ -196,13 +196,13 @@ impl Config {
                 if set.is_empty() {
                     return Err(bad(format!("realm [{name}]: [pkc_jwkset] has no key roll can verify with")));
                 }
-                Jwks::Inline(doc)
+                Jwks::Inline(Arc::new(set))
             }
             (None, None) => Jwks::None,
         };
         let hmac_key = secrets.get("hmac_key").and_then(Value::as_str).map(str::to_string);
         let public = algs.iter().any(|a| !a.is_hmac());
-        if public && jwks == Jwks::None {
+        if public && matches!(jwks, Jwks::None) {
             return Err(bad(format!("realm [{name}]: [pkc_jwkset_path] or [pkc_jwkset] is required for the RS, PS and ES algorithms")));
         }
         if algs.iter().any(|a| a.is_hmac()) && hmac_key.is_none() {
@@ -219,6 +219,9 @@ impl Config {
         }
         let subjects = get("allowed_subjects").map(list).unwrap_or_default();
         let subject_patterns = get("allowed_subject_patterns").map(list).unwrap_or_default();
+        if let Some((p, why)) = subject_patterns.iter().find_map(|p| super::mapping::pattern_ok(p).err().map(|e| (p, e))) {
+            return Err(bad(format!("realm [{name}]: [allowed_subject_patterns] holds [{p}], which isn't a pattern: {why}")));
+        }
         if token_type == TokenType::AccessToken && subjects.is_empty() && subject_patterns.is_empty() {
             return Err(bad(format!("realm [{name}]: token_type [access_token] needs [allowed_subjects] or [allowed_subject_patterns]")));
         }
@@ -300,10 +303,25 @@ pub fn bearer_jwt(header: Option<&str>) -> Option<&str> {
     (scheme.eq_ignore_ascii_case("bearer") && looks_like_jwt(value)).then_some(value)
 }
 
-/// The cluster's enabled `jwt` realms, in order. A realm whose stored settings no longer parse
-/// (it can't happen through the API) is left out.
-pub fn realms(cluster: &Cluster) -> Vec<Config> {
-    super::realms::configured(cluster).into_iter().filter_map(|(name, rec)| super::realms::config(&name, &rec).ok()).filter(|c| c.enabled).collect()
+/// The cluster's enabled `jwt` realms, in order (none on an OpenSearch-flavor cluster, which may
+/// keep an Elasticsearch flavor's realms in its state). Parsed once per cluster state, so a
+/// token, whoever sends it, never costs a parse of the realms' settings or keys. A realm whose
+/// stored settings no longer parse (it can't happen through the API) is left out.
+pub fn realms(cluster: &Cluster) -> Arc<Vec<Config>> {
+    if cluster.dialect != crate::cluster::Dialect::Elasticsearch {
+        return Arc::default();
+    }
+    let st = cluster.state();
+    if st.metadata.xpack.iter(super::realms::REALMS).next().is_none() {
+        return Arc::default();
+    }
+    let cached = cluster.xpack.jwks.configs.lock().as_ref().filter(|(uuid, _)| *uuid == st.state_uuid).map(|(_, c)| c.clone());
+    if let Some(c) = cached {
+        return c;
+    }
+    let parsed: Arc<Vec<Config>> = Arc::new(super::realms::configured(cluster).into_iter().filter_map(|(name, rec)| super::realms::config(&name, &rec).ok()).filter(|c| c.enabled).collect());
+    *cluster.xpack.jwks.configs.lock() = Some((st.state_uuid.clone(), parsed.clone()));
+    parsed
 }
 
 // --- keys --------------------------------------------------------------------------------------
@@ -312,6 +330,8 @@ pub fn realms(cluster: &Cluster) -> Vec<Config> {
 #[derive(Default)]
 pub struct KeyCache {
     entries: parking_lot::Mutex<HashMap<String, Entry>>,
+    /// The realms as last parsed, with the state (`state_uuid`) they were read from.
+    configs: parking_lot::Mutex<Option<(String, Arc<Vec<Config>>)>>,
     /// One fetch per realm at a time: requests that need it wait for its answer.
     fetching: parking_lot::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
@@ -372,17 +392,18 @@ impl KeyCache {
 /// fails a request: a token whose keys couldn't be had fails authentication.
 pub async fn prepare(cluster: &Cluster, authorization: Option<&str>) {
     let Some(token) = bearer_jwt(authorization) else { return };
-    if cluster.state().metadata.xpack.iter(super::realms::REALMS).next().is_none() {
+    let realms = realms(cluster);
+    if realms.is_empty() {
         return;
     }
     let Ok(jwt) = Jwt::parse(token) else { return };
     let iss = jwt.str("iss").map(|i| i.trim_end_matches('/').to_string());
     let kid = jwt.kid().map(str::to_string);
     let cache = &cluster.xpack.jwks;
-    let due: Vec<(String, String)> = realms(cluster)
-        .into_iter()
-        .filter_map(|realm| match realm.jwks {
-            Jwks::Url(url) if iss.as_deref() == Some(realm.issuer.trim_end_matches('/')) && realm.algs.contains(&jwt.alg()) && !jwt.alg().is_hmac() => Some((realm.name, url)),
+    let due: Vec<(String, String)> = realms
+        .iter()
+        .filter_map(|realm| match &realm.jwks {
+            Jwks::Url(url) if iss.as_deref() == Some(realm.issuer.trim_end_matches('/')) && realm.algs.contains(&jwt.alg()) && !jwt.alg().is_hmac() => Some((realm.name.clone(), url.clone())),
             _ => None,
         })
         .filter(|(name, url)| cache.due(name, url, kid.as_deref()))
@@ -458,7 +479,7 @@ pub fn authenticate(cluster: &Cluster, token: &str, client_auth: Option<&str>, u
     }
     let jwt = Jwt::parse(token).ok()?;
     let now = crate::time::now_millis() / 1000;
-    for realm in &realms {
+    for realm in realms.iter() {
         if let Ok(p) = verify(cluster, realm, &jwt, client_auth, now) {
             return Some(Ok(p));
         }
@@ -536,7 +557,7 @@ fn verify(cluster: &Cluster, realm: &Config, jwt: &Jwt<'_>, client_auth: Option<
         Keyring::Hmac(secret.as_bytes())
     } else {
         keys = match &realm.jwks {
-            Jwks::Inline(doc) => Arc::new(KeySet::parse(doc.as_bytes()).map_err(refused)?),
+            Jwks::Inline(set) => set.clone(),
             Jwks::Url(url) => cluster.xpack.jwks.get(&realm.name, url).ok_or_else(|| refused("the realm's keys haven't been fetched"))?,
             Jwks::None => return Err(refused("the realm has no public keys")),
         };
@@ -550,7 +571,7 @@ fn verify(cluster: &Cluster, realm: &Config, jwt: &Jwt<'_>, client_auth: Option<
     };
     if !realm.subjects.is_empty() || !realm.subject_patterns.is_empty() {
         let Some(sub) = sub else { return Err(refused("the token has no subject")) };
-        if !realm.subjects.iter().any(|s| s == sub) && !realm.subject_patterns.iter().any(|p| roll_oidc::wildcard(p, sub)) {
+        if !realm.subjects.iter().any(|s| s == sub) && !realm.subject_patterns.iter().any(|p| super::mapping::pattern_matches(p, sub)) {
             return Err(refused("the token's subject isn't allowed"));
         }
     }
@@ -564,7 +585,9 @@ fn verify(cluster: &Cluster, realm: &Config, jwt: &Jwt<'_>, client_auth: Option<
             return Err(refused(format!("the token's [{claim}] isn't a required value")));
         }
     }
-    let username = claim_str(&realm.principal_claim).ok_or_else(|| refused(format!("the token has no [{}] to name its user", realm.principal_claim)))?.to_string();
+    // `sub` is the access token's fallback claim when it has none (`fallback_claims.sub`).
+    let principal = if realm.principal_claim == "sub" { sub } else { claim_str(&realm.principal_claim) };
+    let username = principal.ok_or_else(|| refused(format!("the token has no [{}] to name its user", realm.principal_claim)))?.to_string();
     let groups: Vec<String> = match realm.groups_claim.as_deref().and_then(|g| jwt.claims.get(g)) {
         Some(serde_json::Value::String(s)) => vec![s.clone()],
         Some(serde_json::Value::Array(a)) => a.iter().take(roll_oidc::MAX_CLAIM_ELEMENTS).filter_map(serde_json::Value::as_str).map(str::to_string).collect(),
@@ -582,7 +605,7 @@ fn verify(cluster: &Cluster, realm: &Config, jwt: &Jwt<'_>, client_auth: Option<
             let v = match (k.as_str(), v) {
                 // `aud` is a list once parsed, as Elasticsearch's claims set has it.
                 ("aud", serde_json::Value::String(s)) => serde_json::Value::Array(vec![serde_json::Value::String(s.clone())]),
-                (_, serde_json::Value::Array(a)) if a.iter().all(scalar) => v.clone(),
+                (_, serde_json::Value::Array(a)) if a.iter().all(scalar) => serde_json::Value::Array(a.iter().take(roll_oidc::MAX_CLAIM_ELEMENTS).cloned().collect()),
                 (_, v) if scalar(v) => v.clone(),
                 _ => continue,
             };

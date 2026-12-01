@@ -145,6 +145,16 @@ roll search inference list app | test app emb "some text" | delete app emb
 
 Answers generated from search hits (chat with citations, RAG) are designed in [rag.md](rag.md).
 
+A team's identity provider can sign services in to a cluster with its own JWTs: a `jwt` realm
+(`PUT _roll/security/realm/{name}`, Elasticsearch's realm settings) and role mappings, at the
+cluster's own address ([sso.md](sso.md); OIDC for Kibana and SAML are its next slices):
+
+```
+roll search request app PUT /_roll/security/realm/idp '{"type":"jwt","order":1,"allowed_issuer":"https://idp.example.com","allowed_audiences":["search"],"pkc_jwkset_path":"https://idp.example.com/jwks.json","claims.groups":"groups","client_authentication.type":"none"}'
+roll search request app PUT /_security/role_mapping/readers '{"enabled":true,"roles":["viewer"],"rules":{"all":[{"field":{"realm.name":"idp"}},{"field":{"groups":"search-readers"}}]}}'
+curl -H "Authorization: Bearer $IDP_TOKEN" https://app.search.example.com/logs-*/_search
+```
+
 A cluster's name is its identity: the Basic auth user, the host label under `--search-domain`,
 `cluster_name` in `GET /`. Names are DNS labels (lowercase letters, digits, `-`) and can't
 change, except by restoring a deleted cluster under another name when its own was taken. Clients authenticate with Basic auth (`<name>:<password>`, or any user at the cluster's

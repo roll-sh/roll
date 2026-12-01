@@ -112,11 +112,18 @@ request. Keys up to a day old keep working while the URL fails.
    5 min).
 6. `aud` against `allowed_audiences`. An `access_token` realm reads `fallback_claims.aud` instead
    when `aud` is missing.
-7. `allowed_subjects`, `allowed_subject_patterns` and `required_claims.<claim>`.
-8. The principal claim (`claims.principal`, `sub` by default).
+7. `allowed_subjects`, `allowed_subject_patterns` (wildcards `*` and `?`, or `/regex/`) and
+   `required_claims.<claim>`.
+8. The principal claim (`claims.principal`, `sub` by default; `fallback_claims.sub` stands in
+   for a missing `sub`).
 
-Tokens over 16 KiB are never parsed. Nothing is cached but public keys: every request verifies
-its token and maps its roles again, so a role mapping's change applies to the next request.
+Tokens over 16 KiB are never parsed. A realm's settings and inline keys are parsed once per
+cluster state, so a token costs no parse of them. Nothing is cached but public keys and those
+settings: every request verifies its token and maps its roles again, so a role mapping's change
+applies to the next request.
+
+A JWT user's access tokens, API keys and background jobs (watches, transforms) keep the realm's
+name and type. They never turn into the native user of the same name.
 
 ## Realm order and fallback
 
@@ -147,13 +154,18 @@ realm as for any other user (`authentication_success` when asked for; refusals a
 
 ## Role mappings
 
-`PUT _security/role_mapping` now checks what Elasticsearch checks: `enabled` is required, and
-`rules` must parse (`except` only directly inside `all`; one field per `field`). Role templates
+`PUT _security/role_mapping` now checks what Elasticsearch checks:
+
+- `enabled` is required;
+- `rules` must parse: `except` only directly inside `all`, and one field per `field`;
+- every pattern must compile. A pattern that doesn't is refused when the mapping is stored. It is
+  never left to match nothing, because inside `except` that would grant. Role templates
 are kept as Elasticsearch keeps them: the template as a JSON string, plus its `format`.
 
 Rules match `username`, `dn`, `groups`, `realm.name` and `metadata.<key>`. A value matches
 exactly, by `*`/`?` wildcards, or as a Lucene regular expression written `/…/`; a list matches
-when one of its values does. Templates are mustache over the same user (`{{username}}`,
+when one of its values does. A field the user doesn't have is `null`, so `{"field": {"dn": null}}`
+matches a user without a DN. Templates are mustache over the same user (`{{username}}`,
 `{{#toJson}}groups{{/toJson}}`), rendered to one role (`string`) or a JSON string or list
 (`json`). A template that doesn't render to role names fails the authentication, as on
 Elasticsearch. A user that no mapping matches signs in with no roles.

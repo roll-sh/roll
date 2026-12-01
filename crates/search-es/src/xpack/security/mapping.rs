@@ -61,11 +61,23 @@ fn check(rule: &Value, within: Option<&str>, depth: usize) -> Result<(), (String
             let Some(f) = v.as_object().filter(|f| f.len() == 1) else { return fail("field [field] must be an object with one field".into(), Some(k)) };
             let (_, values) = f.iter().next().unwrap();
             let one = |v: &Value| matches!(v, Value::Str(_) | Value::Num(_) | Value::Bool(_) | Value::Null);
-            let ok = match values {
-                Value::Arr(a) => a.iter().all(one),
-                other => one(other),
+            let list: Vec<&Value> = match values {
+                Value::Arr(a) => a.iter().collect(),
+                other => vec![other],
             };
-            if ok { Ok(()) } else { fail("a field's value is a string, number, boolean, null or a list of them".into(), Some(k)) }
+            if !list.iter().all(|v| one(v)) {
+                return fail("a field's value is a string, number, boolean, null or a list of them".into(), Some(k));
+            }
+            // A pattern that doesn't compile is refused now, never left to match nothing (inside
+            // `except` that would grant).
+            for v in list {
+                if let Value::Str(p) = v
+                    && let Err(why) = pattern_ok(p)
+                {
+                    return fail(format!("[{p}] isn't a valid pattern: {why}"), Some(k));
+                }
+            }
+            Ok(())
         }
         other => fail(format!("unexpected field [{other}]"), Some(k)),
     }
@@ -86,32 +98,68 @@ fn values(user: &User<'_>, name: &str) -> Vec<Value> {
     }
 }
 
-/// Whether the user's value `have` matches the rule's `want`.
-fn matches(want: &Value, have: &Value) -> bool {
-    match (want, have) {
-        (Value::Str(w), Value::Str(h)) => {
-            if w.len() >= 2 && w.starts_with('/') && w.ends_with('/') {
-                let flags = crate::query::term_level::regexp_flags::to_codec(crate::query::term_level::regexp_flags::ALL);
-                return MultiTermQuery::regexp(0, &w[1..w.len() - 1], flags, false, MAX_STATES).is_ok_and(|q| q.matches_term(h.as_bytes()));
+/// A string value as a pattern (Elasticsearch's `Automatons.predicate`): `/…/` a Lucene regular
+/// expression, with `*` or `?` a wildcard, else `None` (compared exactly).
+fn compile(pattern: &str) -> Option<Result<MultiTermQuery, String>> {
+    if pattern.len() >= 2 && pattern.starts_with('/') && pattern.ends_with('/') {
+        let flags = crate::query::term_level::regexp_flags::to_codec(crate::query::term_level::regexp_flags::ALL);
+        return Some(MultiTermQuery::regexp(0, &pattern[1..pattern.len() - 1], flags, false, MAX_STATES).map_err(|e| e.to_string()));
+    }
+    pattern.contains(['*', '?']).then(|| MultiTermQuery::wildcard(0, pattern, false).map_err(|e| e.to_string()))
+}
+
+/// Why `pattern` doesn't compile, if it doesn't.
+pub fn pattern_ok(pattern: &str) -> Result<(), String> {
+    match compile(pattern) {
+        Some(Err(e)) => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Whether `text` matches `pattern` ([`compile`]'s forms; a pattern that doesn't compile matches
+/// nothing).
+pub fn pattern_matches(pattern: &str, text: &str) -> bool {
+    match compile(pattern) {
+        Some(q) => q.is_ok_and(|q| q.matches_term(text.as_bytes())),
+        None => pattern == text,
+    }
+}
+
+/// Matches values against a mapping's patterns, compiling each pattern once per evaluation.
+#[derive(Default)]
+struct Matcher {
+    compiled: std::cell::RefCell<std::collections::HashMap<String, Option<std::rc::Rc<MultiTermQuery>>>>,
+}
+
+impl Matcher {
+    /// Whether the user's value `have` matches the rule's `want`.
+    fn matches(&self, want: &Value, have: &Value) -> bool {
+        match (want, have) {
+            (Value::Str(w), Value::Str(h)) => {
+                if !(w.contains(['*', '?']) || (w.len() >= 2 && w.starts_with('/') && w.ends_with('/'))) {
+                    return w == h;
+                }
+                let q = self.compiled.borrow_mut().entry(w.clone()).or_insert_with(|| compile(w).and_then(Result::ok).map(std::rc::Rc::new)).clone();
+                q.is_some_and(|q| q.matches_term(h.as_bytes()))
             }
-            if w.contains(['*', '?']) {
-                return MultiTermQuery::wildcard(0, w, false).is_ok_and(|q| q.matches_term(h.as_bytes()));
-            }
-            w == h
+            (Value::Num(_), Value::Num(_)) => want.as_f64() == have.as_f64(),
+            (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::Null, Value::Null) => true,
+            _ => false,
         }
-        (Value::Num(_), Value::Num(_)) => want.as_f64() == have.as_f64(),
-        (Value::Bool(a), Value::Bool(b)) => a == b,
-        (Value::Null, Value::Null) => true,
-        _ => false,
     }
 }
 
 fn eval(rule: &Value, user: &User<'_>) -> bool {
+    eval_with(rule, user, &Matcher::default())
+}
+
+fn eval_with(rule: &Value, user: &User<'_>, m: &Matcher) -> bool {
     let Some((k, v)) = rule.as_object().and_then(|m| m.iter().next()) else { return false };
     match k.as_str() {
-        "any" => v.as_array().is_some_and(|a| a.iter().any(|r| eval(r, user))),
-        "all" => v.as_array().is_some_and(|a| a.iter().all(|r| eval(r, user))),
-        "except" => !eval(v, user),
+        "any" => v.as_array().is_some_and(|a| a.iter().any(|r| eval_with(r, user, m))),
+        "all" => v.as_array().is_some_and(|a| a.iter().all(|r| eval_with(r, user, m))),
+        "except" => !eval_with(v, user, m),
         "field" => {
             let Some((name, want)) = v.as_object().and_then(|f| f.iter().next()) else { return false };
             let wanted: Vec<&Value> = match want {
@@ -119,7 +167,11 @@ fn eval(rule: &Value, user: &User<'_>) -> bool {
                 other => vec![other],
             };
             let have = values(user, name);
-            have.iter().any(|h| wanted.iter().any(|w| matches(w, h)))
+            // A field the user doesn't have is null, as Elasticsearch's model reads it.
+            if have.is_empty() {
+                return wanted.iter().any(|w| matches!(w, Value::Null));
+            }
+            have.iter().any(|h| wanted.iter().any(|w| m.matches(w, h)))
         }
         _ => false,
     }
@@ -148,8 +200,9 @@ pub fn roles(cluster: &Cluster, user: &User<'_>) -> EsResult<Vec<String>> {
     let st = cluster.state();
     let mut out = std::collections::BTreeSet::new();
     let mut model = None;
+    let matcher = Matcher::default();
     for (_, m) in st.metadata.xpack.iter(super::users::MAPPINGS) {
-        if m.get("enabled").and_then(Value::as_bool) == Some(false) || !m.get("rules").is_some_and(|r| eval(r, user)) {
+        if m.get("enabled").and_then(Value::as_bool) == Some(false) || !m.get("rules").is_some_and(|r| eval_with(r, user, &matcher)) {
             continue;
         }
         if let Some(Value::Arr(roles)) = m.get("roles") {
@@ -232,5 +285,11 @@ mod tests {
         assert_eq!(validate(&p(r#"{"any":[{"except":{"field":{"username":"x"}}}]}"#)).unwrap_err().0, "failed to parse rules expression. field [except] is not allowed within [any]");
         assert!(validate(&p(r#"{"field":{"username":{"x":1}}}"#)).is_err());
         assert!(validate(&p(r#"{"nope":[]}"#)).is_err());
+        // A pattern that doesn't compile is refused when stored; inside `except` it would grant.
+        assert!(validate(&p(r#"{"all":[{"except":{"field":{"username":"/[/"}}}]}"#)).is_err());
+        // A field the user doesn't have is null.
+        assert!(eval(&p(r#"{"field":{"dn":null}}"#), &u));
+        assert!(!eval(&p(r#"{"all":[{"field":{"realm.name":"jwt1"}},{"except":{"field":{"dn":null}}}]}"#), &u));
+        assert!(pattern_matches("svc-?eader", "svc-reader") && !pattern_matches("/[/", "["));
     }
 }

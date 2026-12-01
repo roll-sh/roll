@@ -58,24 +58,29 @@ pub fn authenticate_bearer(cluster: &Cluster, value: &str) -> EsResult<Principal
     Ok(p)
 }
 
-fn realm_of(name: &str) -> (&'static str, &'static str) {
+/// A stored user's realm: a configured realm (`jwt`) keeps its own name, never becoming the
+/// native user of the same name.
+fn realm_of(name: &str, ty: Option<&str>) -> (std::borrow::Cow<'static, str>, &'static str) {
+    if ty == Some(super::jwt::TYPE) && !name.is_empty() {
+        return (name.to_string().into(), super::jwt::TYPE);
+    }
     match name {
-        "reserved" => ("reserved", "reserved"),
-        "default_file" => ("default_file", "file"),
-        "_es_api_key" => ("_es_api_key", "_es_api_key"),
-        _ => ("default_native", "native"),
+        "reserved" => ("reserved".into(), "reserved"),
+        "default_file" => ("default_file".into(), "file"),
+        "_es_api_key" => ("_es_api_key".into(), "_es_api_key"),
+        _ => ("default_native".into(), "native"),
     }
 }
 
 fn principal_from_user(u: &Value) -> Principal {
-    let (realm_name, realm_type) = realm_of(u.get("realm").and_then(Value::as_str).unwrap_or("default_native"));
+    let (realm_name, realm_type) = realm_of(u.get("realm").and_then(Value::as_str).unwrap_or("default_native"), u.get("realm_type").and_then(Value::as_str));
     Principal {
         username: u.get("username").map(Value::to_es_string).unwrap_or_default(),
         roles: u.get("roles").and_then(Value::as_array).map(|a| a.iter().map(Value::to_es_string).collect()).unwrap_or_default(),
         full_name: u.get("full_name").cloned().unwrap_or(Value::Null),
         email: u.get("email").cloned().unwrap_or(Value::Null),
         metadata: u.get("metadata").cloned().unwrap_or_else(Value::object),
-        realm_name: realm_name.into(),
+        realm_name,
         realm_type,
         authenticating: None,
         kind: AuthKind::Realm,
@@ -90,6 +95,7 @@ fn stored_user(p: &Principal) -> Value {
         "email" => p.email.clone(),
         "metadata" => p.metadata.clone(),
         "realm" => &*p.realm_name,
+        "realm_type" => p.realm_type,
     }
 }
 

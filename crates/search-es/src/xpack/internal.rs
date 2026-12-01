@@ -121,8 +121,17 @@ pub fn principal_of(u: &Value) -> Option<crate::xpack::security::Principal> {
     p.full_name = Value::Null;
     p.email = Value::Null;
     p.metadata = Value::object();
-    p.realm_name = known(u.get("realm_name").and_then(Value::as_str), "default_native").into();
-    p.realm_type = known(u.get("realm_type").and_then(Value::as_str), "native");
+    // A configured realm (`jwt`) keeps its own name, never becoming the native user's.
+    match (u.get("realm_name").and_then(Value::as_str), u.get("realm_type").and_then(Value::as_str)) {
+        (Some(name), Some(crate::xpack::security::jwt::TYPE)) if !name.is_empty() => {
+            p.realm_name = name.to_string().into();
+            p.realm_type = crate::xpack::security::jwt::TYPE;
+        }
+        (name, ty) => {
+            p.realm_name = known(name, "default_native").into();
+            p.realm_type = known(ty, "native");
+        }
+    }
     p.kind = kind;
     Some(p)
 }
@@ -431,6 +440,11 @@ mod tests {
         p.realm_type = "file";
         let back = principal_of(&stored_user(&p).unwrap()).unwrap();
         assert_eq!((back.username.as_str(), back.roles.clone(), &*back.realm_name, back.kind), ("watcher_manager", p.roles.clone(), "default_file", AuthKind::Realm));
+        // A jwt realm's user stays its realm's, never the native user of the same name.
+        p.realm_name = "idp".into();
+        p.realm_type = "jwt";
+        let back = principal_of(&stored_user(&p).unwrap()).unwrap();
+        assert_eq!((&*back.realm_name, back.realm_type), ("idp", "jwt"));
         // A superuser's job runs with the cluster's authority.
         assert!(stored_user(&Principal::owner()).is_none());
     }
