@@ -72,7 +72,6 @@ export function StorageDevApi() {
         </div>
         <div className="flex flex-col items-start gap-1 sm:items-end">
           <StorageIdentity />
-          {view && <p className="font-mono text-[11px] text-subtle">account {view.account_id}</p>}
         </div>
       </div>
 
