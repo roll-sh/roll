@@ -540,6 +540,10 @@ pub enum AppsCmd {
         /// A worker follows a stream group's lag: `<stream>:<group>[:<per instance>]`, or `none`.
         #[arg(long, value_name = "STREAM:GROUP[:PER]")]
         scale: Option<String>,
+        /// A worker follows a roll queue's depth: `<vhost>:<queue>[:<per instance>]` (the vhost a
+        /// queue on the service's project), or `none`.
+        #[arg(long, value_name = "VHOST:QUEUE[:PER]", conflicts_with = "scale")]
+        scale_queue: Option<String>,
         /// Public URLs (`true`), or only the project's private network (`false`).
         #[arg(long)]
         public: Option<bool>,
@@ -4225,7 +4229,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             }
             v
         }
-        AppsCmd::Set { target, name, repo, root, image, upload, builder, dockerfile, builder_image, run_image, stage, install, build_command, output, build_start, health_timeout, health_every, health_failures, health_command, alert_memory, alert_errors, alert_p95, alert_log, alert_log_count, alert_cpu, alert_metric, alert_anomaly, min, max, cpu, memory, port, start, pre_deploy, teardown, health, schedule, timezone, kind, concurrency, suspend_after, sleep_after, timeout, retries, volume, watch, packages, build_timeout, build_size, submodules, submodule_repos, lfs, otel, rollout, rollout_step, rollout_errors, rollout_manual, rollout_checks, overlap, h2c, health_grpc, scale, public, drain, cpu_target, busy_cpu, memory_target, latency_target, oidc_audience, push, restart, restart_tries, affinity, tcp, udp, rollback_on_crash, rebuild_on_base, block_on, queue, alert_capacity, alert_route, skew_protection, rollout_slo_burn, rollout_p95, floor, floor_timezone, set } => {
+        AppsCmd::Set { target, name, repo, root, image, upload, builder, dockerfile, builder_image, run_image, stage, install, build_command, output, build_start, health_timeout, health_every, health_failures, health_command, alert_memory, alert_errors, alert_p95, alert_log, alert_log_count, alert_cpu, alert_metric, alert_anomaly, min, max, cpu, memory, port, start, pre_deploy, teardown, health, schedule, timezone, kind, concurrency, suspend_after, sleep_after, timeout, retries, volume, watch, packages, build_timeout, build_size, submodules, submodule_repos, lfs, otel, rollout, rollout_step, rollout_errors, rollout_manual, rollout_checks, overlap, h2c, health_grpc, scale, scale_queue, public, drain, cpu_target, busy_cpu, memory_target, latency_target, oidc_audience, push, restart, restart_tries, affinity, tcp, udp, rollback_on_crash, rebuild_on_base, block_on, queue, alert_capacity, alert_route, skew_protection, rollout_slo_burn, rollout_p95, floor, floor_timezone, set } => {
             let svc = service(api, &target).await?;
             // The service's rollout with what was given replaced (the API takes it whole).
             let rollout = if rollout.is_some() || rollout_step.is_some() || rollout_errors.is_some() || rollout_manual.is_some() || rollout_checks.is_some() || overlap.is_some() || rollout_slo_burn.is_some() || rollout_p95.is_some() {
@@ -4460,6 +4464,11 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                         }
                         Some(sc)
                     }
+                }),
+                ("scale", match scale_queue.as_deref() {
+                    None => None,
+                    Some("none") => Some(Value::Null),
+                    Some(v) => Some(queue_scale(v)?),
                 }),
             ] {
                 if let Some(v) = v {
@@ -7066,6 +7075,21 @@ fn route_alert(rule: &str) -> anyhow::Result<Value> {
         return Err(bad());
     }
     Ok(out)
+}
+
+/// `--scale-queue`'s `<vhost>:<queue>[:<per instance>]` as `run.scale`: the vhost up to the first
+/// `:`, a number after the last one the messages per instance.
+fn queue_scale(v: &str) -> anyhow::Result<Value> {
+    let (vhost, rest) = v.split_once(':').filter(|(h, q)| !h.is_empty() && !q.is_empty()).ok_or_else(|| anyhow::anyhow!("--scale-queue is <vhost>:<queue>[:<per instance>]"))?;
+    let (queue, per) = match rest.rsplit_once(':') {
+        Some((q, p)) if !q.is_empty() && p.parse::<u64>().is_ok() => (q, p.parse::<u64>().ok()),
+        _ => (rest, None),
+    };
+    let mut sc = json!({ "vhost": vhost, "queue": queue });
+    if let Some(p) = per {
+        sc["per_instance"] = json!(p);
+    }
+    Ok(sc)
 }
 
 /// `--floor`'s `FROM..TO=N` as one of `schedule_scale`.
