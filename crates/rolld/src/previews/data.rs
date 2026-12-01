@@ -2334,7 +2334,7 @@ mod tests {
         .await
         .unwrap();
         drop(app);
-        let ran = async |file: &str| rows(&su, &format!("SELECT (pg_catalog.pg_stat_file('/tmp/{file}', true) IS NOT NULL)::text")).await == [["true"]];
+        let ran = async |file: &str| rows(&su, &format!("SELECT ((pg_catalog.pg_stat_file('/tmp/{file}', true)).size IS NOT NULL)::text")).await == [["true"]];
         let pg = super::Postgres(super::super::Api::new(fake_pg_control(server.port.clone(), "pv_planted", "br_planted", "app").await));
 
         let Some(roll_previews::Browse::Tables { tables }) = pg.browse("proj", "br_planted", None).await.unwrap() else { panic!("no table list") };
