@@ -822,7 +822,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     products_api.set(router.clone());
     // A product's own credential changes (a password reset, a restore) move live links' digests
     // at once. Layered after the copy above: roll secrets' own rotations say so themselves.
-    router = router.layer(axum::middleware::from_fn_with_state(secrets, secrets::source_changes));
+    router = router.layer(axum::middleware::from_fn_with_state(secrets.clone(), secrets::source_changes));
     // apps' deploy hooks found leaked (`rlk_`) stop working, like tokens.
     if let Some(a) = &apps {
         let apps = a.apps.clone();
@@ -861,7 +861,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     };
     // The MCP gateway (docs/mcp.md, "Gateway"): its routes are the API's, so the calls `/v1/mcp`
     // makes for an upstream's tools pass the gate like any other tool's.
-    let gateway = access::mcp_gateway(&access, args.secret_key().as_deref().map(String::as_str), auth.enforcing(), access::api_url(&args), args.web_url.clone());
+    // A project upstream's roll:// credential is read through roll secrets, as whoever chose it.
+    let gateway_secrets = std::sync::Arc::new(secrets::ForMcp(secrets.clone())) as std::sync::Arc<dyn roll_mcp::gateway::SecretRefs>;
+    let gateway = access::mcp_gateway(&access, args.secret_key().as_deref().map(String::as_str), Some(gateway_secrets), auth.enforcing(), access::api_url(&args), args.web_url.clone());
     if let Some(g) = &gateway {
         router = router.merge(roll_mcp::gateway::routes(g.clone()));
         logs::GatewayMetrics::start(g);

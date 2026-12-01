@@ -25,7 +25,10 @@
 //!   to a fixed size, never one the upstream names.
 //! - **The credential.** A `shared` upstream has one header value, set by the operator, sealed
 //!   with rolld's key and bound to the upstream's id. It's opened for each request and never
-//!   answered, logged or shown. An `oauth` upstream has none: each signed-in person authorizes
+//!   answered, logged or shown. One in a project may instead name a `roll://` reference into that
+//!   project: bound by roll secrets as whoever registers it ([`SecretRefs`]), and read as them at
+//!   every request, nothing cached, so a rotation counts at the next request and a maker who lost
+//!   access stops it (`credential_unavailable`, audited; nothing is sent). An `oauth` upstream has none: each signed-in person authorizes
 //!   roll there themselves ([`connect`], [`oauth`]), and a call goes out with the token of the
 //!   person it acts for, in a session with the upstream that is theirs alone ([`Lane`]).
 //! - **Limits and health.** The operator may cap an upstream's calls a minute, across callers and
@@ -47,7 +50,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use health::Outcome;
 use axum::{Json, Router};
-use roll_access::upstreams::{self, Auth, CredentialView, Pinned, Upstream};
+use roll_access::upstreams::{self, Auth, CredentialView, Kept, Pinned, Upstream};
 use roll_access::{Access, Error};
 use roll_auth::lockdown;
 use roll_auth::mcp::{CAPABILITIES, CLIENT_INFO, MODERN, VERSION};
@@ -98,12 +101,36 @@ pub trait Seal: Send + Sync + 'static {
     fn open(&self, bound: &str, sealed: &str) -> Result<String, String>;
 }
 
+/// roll secrets for a project upstream's `roll://` credential (rolld: `ForMcp`, over
+/// `Secrets::bind_ref` and `resolve_as`). The upstream is the resource asking
+/// (`roll_workspace::Kind::McpUpstream`), and a reference reads only into `project`, the one it's
+/// at home in. Called on blocking threads.
+pub trait SecretRefs: Send + Sync + 'static {
+    /// Check that `who` (the request registering it) may choose `reference` for upstream
+    /// `upstream`, and return who to keep as its maker. A 400 for what isn't a reference into
+    /// `project`, a 403 for what `who` may not reveal there.
+    fn bind(&self, upstream: &str, project: &str, reference: &str, who: &Who) -> Result<String, Error>;
+    /// Its value for one request, as `maker` may read it now: roll secrets' reason, never a
+    /// value, when they no longer may (or it doesn't read).
+    fn resolve(&self, upstream: &str, project: &str, reference: &str, maker: &str) -> Result<Secret, String>;
+}
+
+/// Who a request is, as roll secrets reads a caller (`Secrets::caller_of`).
+#[derive(Clone)]
+pub struct Who {
+    pub operator: bool,
+    pub user: Option<roll_auth::SignedIn>,
+    pub grant: Option<roll_auth::Grant>,
+}
+
 pub struct Settings {
     /// Upstreams on private addresses and over plain http (local development and tests only;
     /// rolld: `ROLL_MCP_GATEWAY_ALLOW_PRIVATE`).
     pub allow_private: bool,
     /// Without one, upstreams take no credential.
     pub seal: Option<Arc<dyn Seal>>,
+    /// Without it, an upstream's credential is never a `roll://` reference.
+    pub secrets: Option<Arc<dyn SecretRefs>>,
     /// The operator's token is required (an open daemon's callers are the operator).
     pub locked: bool,
     /// How long what an upstream lists is believed before it's asked again ([`LIVE_FOR`]; tests
@@ -179,6 +206,8 @@ enum Failure {
     Person { code: &'static str, message: String },
     /// It answered 429, or roll is leaving it alone since it did: for how long, when that's known.
     Busy(Option<Duration>),
+    /// Its `roll://` credential doesn't read as whoever chose it: roll's words, and nothing was sent.
+    Credential(String),
 }
 
 impl Failure {
@@ -187,15 +216,17 @@ impl Failure {
             Failure::Unreachable(w) => w.clone(),
             Failure::Rpc { code, message } => format!("the upstream answered JSON-RPC error {code}: {message}"),
             Failure::Refused => "it refused roll's credential (HTTP 401)".to_string(),
-            Failure::Person { message, .. } => message.clone(),
+            Failure::Person { message, .. } | Failure::Credential(message) => message.clone(),
             Failure::Busy(Some(wait)) => format!("it asked roll to wait (HTTP 429): nothing more is sent to it for {} s", seconds(*wait)),
             Failure::Busy(None) => "it asked roll to wait (HTTP 429), without saying how long".to_string(),
         }
     }
 
-    /// The refusal a caller with no authorization of their own gets, if that's what this is.
-    fn person_refusal(&self) -> Option<Response> {
+    /// The refusal a caller gets when nothing was sent for want of a credential (no authorization
+    /// of their own, or a `roll://` one that doesn't read), if that's what this is.
+    fn refusal(&self) -> Option<Response> {
         match self {
+            Failure::Credential(message) => Some(refuse(StatusCode::CONFLICT, "credential_unavailable", message.clone())),
             Failure::Person { code: code @ "no_person", message } => Some(refuse(StatusCode::FORBIDDEN, code, message.clone())),
             Failure::Person { code, message } => Some(refuse(StatusCode::CONFLICT, code, message.clone())),
             _ => None,
@@ -445,16 +476,29 @@ async fn create(State(g): G, ext: Extensions, body: axum::body::Bytes) -> Result
         (Auth::Shared, Some(_)) => return Err(Error::BadRequest("oauth goes with \"auth\": \"oauth\"".into())),
     };
     let (a, who) = (g.access.clone(), by(&ext));
-    let seal = g.settings.seal.clone();
+    let (seal, secrets, binder) = (g.settings.seal.clone(), g.settings.secrets.clone(), g.who(&ext));
     let up = blocking(move || {
         let sealer = |bound: fn(&str) -> String, value: String| {
             let seal = seal.clone();
             move |id: &str| seal.as_ref().ok_or_else(|| "no key to seal with".to_string())?.seal(&bound(id), &value)
         };
-        let sealing = credential.map(|(view, value)| (view, sealer(str::to_string, value.0)));
+        let (view, value) = credential.map(|c| (c.view, c.value)).unzip();
+        let sealing = value.flatten().map(|v| sealer(str::to_string, v.0));
+        let reference = view.as_ref().and_then(|v| v.reference.clone());
+        let binding = move |id: &str, project: &str| match (&secrets, &reference) {
+            (Some(s), Some(r)) => s.bind(id, project, r, &binder),
+            _ => Err(Error::Internal("no roll secrets to bind with".into())),
+        };
+        let credential = view.map(|view| upstreams::NewCredential {
+            keep: match &sealing {
+                Some(f) => upstreams::Keep::Seal(f),
+                None => upstreams::Keep::Bind(&binding),
+            },
+            view,
+        });
         let secret = oauth.as_ref().and_then(|o| o.secret.as_ref()).map(|s| sealer(connect::client_bound, s.0.clone()));
         let oauth = oauth.as_ref().map(|o| upstreams::NewOauth { issuer: o.issuer.clone(), client_id: o.client_id.clone(), secret: secret.as_ref().map(|f| f as upstreams::SealFn<'_>), scopes: o.scopes.clone() });
-        a.create_upstream(&name, &url, sealing.as_ref().map(|(v, f)| (v.clone(), f as upstreams::SealFn<'_>)), oauth, limits, upstreams::Registration { project: project.as_deref(), by: &who })
+        a.create_upstream(&name, &url, credential, oauth, limits, upstreams::Registration { project: project.as_deref(), by: &who })
     })
     .await?;
     tracing::info!(upstream = %up.id, name = %up.name, host = %host(&up.url), auth = ?up.auth, project = up.project.as_deref().unwrap_or("-"), "an upstream MCP server was registered");
@@ -470,7 +514,20 @@ struct NewOauth {
 }
 
 /// A header value that never prints.
-struct Secret(String);
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(value: impl Into<String>) -> Secret {
+        Secret(value.into())
+    }
+}
+
+/// A new upstream's credential as its body gave it: where it goes, and its value or the
+/// `roll://` reference it reads (`view.reference`).
+struct NewCredential {
+    view: CredentialView,
+    value: Option<Secret>,
+}
 
 impl std::fmt::Debug for Secret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -584,14 +641,14 @@ async fn review(State(g): G, Path(id): Path<String>, ext: Extensions, body: axum
     // them is what's pinned for everyone.
     let lane = match g.lane(&up, &ext).await {
         Ok(l) => l,
-        Err(f) => return Ok(f.person_refusal().unwrap_or_else(|| refuse(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{} couldn't be reviewed: {}", up.name, f.words())))),
+        Err(f) => return Ok(f.refusal().unwrap_or_else(|| refuse(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{} couldn't be reviewed: {}", up.name, f.words())))),
     };
     // Its protocol is read again too: a review starts from nothing.
     g.forget(&up.id);
     let fresh = Upstream { protocol: None, ..up.clone() };
     let listed = match g.list_live(&fresh, &lane).await {
         Ok(l) => l,
-        Err(f) => return Ok(f.person_refusal().unwrap_or_else(|| refuse(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{} couldn't be reviewed: {}", up.name, f.words())))),
+        Err(f) => return Ok(f.refusal().unwrap_or_else(|| refuse(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{} couldn't be reviewed: {}", up.name, f.words())))),
     };
     let chosen: Vec<Value> = match wanted.as_ref().map(|w| &w["tools"]) {
         None => listed.tools.clone(),
@@ -663,7 +720,7 @@ async fn call(State(g): G, Path((id, tool)): Path<(String, String)>, ext: Extens
     // with their own token, or not at all.
     let lane = match g.lane(&up, &ext).await {
         Ok(l) => l,
-        Err(f) => return Ok(f.person_refusal().unwrap_or_else(|| refuse(StatusCode::BAD_GATEWAY, "upstream_unreachable", f.words()))),
+        Err(f) => return Ok(f.refusal().unwrap_or_else(|| refuse(StatusCode::BAD_GATEWAY, "upstream_unreachable", f.words()))),
     };
     // From here the call counts ([`health`]). Before anything goes out: an upstream that asked
     // roll to wait is left alone, and the operator's limits hold.
@@ -672,8 +729,15 @@ async fn call(State(g): G, Path((id, tool)): Path<(String, String)>, ext: Extens
     }
     match g.hashes(&up, &lane).await {
         Err(why) => {
-            // A connection that stopped working while it was read says so, as itself.
-            if let Some(r) = g.lane(&up, &ext).await.err().and_then(|f| f.person_refusal()) {
+            // A connection that stopped working while it was read says so, as itself, and so
+            // does a roll:// credential that no longer reads.
+            if let Some(r) = g.lane(&up, &ext).await.err().and_then(|f| f.refusal()) {
+                return Ok(r);
+            }
+            if lane.person.is_none()
+                && let Err(f) = g.credential(&up, &lane, false).await
+                && let Some(r) = f.refusal()
+            {
                 return Ok(r);
             }
             // It answered 429 to being read: that's the hold this call now waits out.
@@ -710,7 +774,7 @@ async fn call(State(g): G, Path((id, tool)): Path<(String, String)>, ext: Extens
             return Ok(too_many("upstream_busy", why, wait, None));
         }
         Err(f) => {
-            if let Some(r) = f.person_refusal() {
+            if let Some(r) = f.refusal() {
                 return Ok(r);
             }
             let why = f.words();
@@ -904,6 +968,11 @@ impl Gateway {
         None
     }
 
+    /// Who a request is, for roll secrets.
+    fn who(&self, ext: &Extensions) -> Who {
+        Who { operator: self.operator(ext), user: ext.get::<roll_auth::SignedIn>().cloned(), grant: roll_auth::Grant::on(ext).cloned() }
+    }
+
     /// Whether a request is the operator's: its token, an admin's session, or a token the
     /// operator made (the gate sends those on as the operator's); anyone on an open daemon.
     fn operator(&self, ext: &Extensions) -> bool {
@@ -1040,33 +1109,32 @@ impl Gateway {
         Ok(NewOauth { issuer, client_id, secret, scopes })
     }
 
-    /// A new upstream's credential from its body: where it goes, and the value to seal. The
-    /// operator's alone to set, and a `roll://` reference is never taken as a value.
-    fn new_credential(&self, c: &Value, ext: &Extensions, in_project: bool) -> Result<(CredentialView, Secret), Error> {
+    /// A new upstream's credential from its body: where it goes, and the value to seal or the
+    /// `roll://` reference to bind. A value is the operator's alone to set, or in a project its
+    /// admin's in their session. A reference only names a secret of the upstream's project: whoever
+    /// registers it (a token too) binds it as themselves, and roll secrets decides whether they
+    /// may (`SecretRefs::bind`).
+    fn new_credential(&self, c: &Value, ext: &Extensions, in_project: bool) -> Result<NewCredential, Error> {
         let fields = c.as_object().ok_or_else(|| Error::BadRequest("credential is an object: {header?, scheme?, value}".into()))?;
-        if let Some(k) = fields.keys().find(|k| !matches!(k.as_str(), "header" | "scheme" | "value" | "reference")) {
-            return Err(Error::BadRequest(format!("unknown credential field {k:?}: header, scheme and value")));
-        }
-        // Whether something is a reference is roll secrets' parser's to say, exactly.
-        if let Some(r) = fields.get("reference") {
-            return Err(match r.as_str().map(Reference::parse) {
-                Some(Ok(Some(_))) => Error::BadRequest("an upstream's credential can't be a roll:// reference yet (nothing binds one to an upstream): the operator sets its value, kept sealed".into()),
-                Some(Err(e)) => Error::BadRequest(e.0),
-                _ => Error::BadRequest("reference is a roll:// reference".into()),
-            });
+        if let Some(k) = fields.keys().find(|k| !matches!(k.as_str(), "header" | "scheme" | "value")) {
+            return Err(Error::BadRequest(format!("unknown credential field {k:?}: header, scheme and value (a value or a roll:// reference)")));
         }
         let value = fields.get("value").and_then(Value::as_str).ok_or_else(|| Error::BadRequest("credential needs a value".into()))?;
-        match Reference::parse(value) {
-            Ok(None) => {}
-            Ok(Some(_)) => return Err(Error::BadRequest("a roll:// reference isn't a credential's value (it would be sent as it's written)".into())),
+        // Whether something is a reference is roll secrets' parser's to say, exactly: a near miss
+        // (` roll://…`, `ROLL://…`) is refused, never sent as it's written.
+        let reference = match Reference::parse(value) {
+            Ok(None) => None,
+            Ok(Some(_)) if !in_project => return Err(Error::BadRequest("a roll:// credential is read from the upstream's project: register it in one (project), or send the value".into())),
+            Ok(Some(_)) if self.settings.secrets.is_none() => return Err(Error::BadRequest("roll secrets isn't on this server: an upstream's credential is a value here".into())),
+            Ok(Some(_)) => Some(value.to_string()),
             Err(e) => return Err(Error::BadRequest(e.0)),
-        }
-        // A token registers upstreams (with admin), but the secret roll then sends is the
+        };
+        // A token registers upstreams (with admin), but a value roll then sends is the
         // operator's, or in a project its admin's, set in their own session.
-        if !self.sets_secrets(ext, in_project) {
-            return Err(Error::Forbidden("an upstream's credential is the operator's to set, or a project admin's in their session: a token registers upstreams without one".into()));
+        if reference.is_none() && !self.sets_secrets(ext, in_project) {
+            return Err(Error::Forbidden("an upstream's credential is the operator's to set, or a project admin's in their session: a token registers upstreams without one, or with a roll:// reference it may reveal".into()));
         }
-        if self.settings.seal.is_none() {
+        if reference.is_none() && self.settings.seal.is_none() {
             return Err(Error::BadRequest("upstream credentials aren't on this server (they need ROLL_SECRET_KEY)".into()));
         }
         let header = fields.get("header").and_then(Value::as_str).unwrap_or("Authorization").trim().to_string();
@@ -1084,7 +1152,8 @@ impl Gateway {
         if value.is_empty() || value.len() > CREDENTIAL_MAX || reqwest::header::HeaderValue::from_str(value).is_err() {
             return Err(Error::BadRequest("a credential's value is one line of at most 4 KiB".into()));
         }
-        Ok((CredentialView { header, scheme }, Secret(value.to_string())))
+        let secret = reference.is_none().then(|| Secret(value.to_string()));
+        Ok(NewCredential { view: CredentialView { header, scheme, reference }, value: secret })
     }
 
     /// An upstream by id or name, and its pins.
@@ -1181,8 +1250,13 @@ impl Gateway {
         }
         let (a, id) = (self.access.clone(), up.id.clone());
         let Some(c) = blocking(move || a.upstream_credential(&id)).await.map_err(|_| Failure::Unreachable("its credential couldn't be read".into()))? else { return Ok(None) };
-        let opened = self.settings.seal.as_ref().and_then(|s| s.open(&up.id, &c.sealed).ok()).map(Secret);
-        let Some(value) = opened else { return Err(Failure::Unreachable("its credential can't be opened with this server's ROLL_SECRET_KEY: register it again".into())) };
+        let value = match c.kept {
+            Kept::Sealed(sealed) => match self.settings.seal.as_ref().and_then(|s| s.open(&up.id, &sealed).ok()) {
+                Some(v) => Secret(v),
+                None => return Err(Failure::Unreachable("its credential can't be opened with this server's ROLL_SECRET_KEY: register it again".into())),
+            },
+            Kept::Ref { reference, maker } => self.resolve(up, reference, maker).await?,
+        };
         let text = match &c.scheme {
             Some(s) => format!("{s} {}", value.0),
             None => value.0.clone(),
@@ -1190,6 +1264,31 @@ impl Gateway {
         let mut header = reqwest::header::HeaderValue::from_str(&text).map_err(|_| Failure::Unreachable("its credential isn't a header value".into()))?;
         header.set_sensitive(true);
         Ok(Some((c.header, header)))
+    }
+
+    /// A `roll://` credential's value for one request, read as whoever chose it may now, in the
+    /// project the upstream is at home in. Nothing is kept: the next request reads it again. When
+    /// it doesn't read, that's audited and nothing is sent.
+    async fn resolve(&self, up: &Upstream, reference: String, maker: Option<String>) -> Result<Secret, Failure> {
+        let (secrets, a, id, project) = (self.settings.secrets.clone(), self.access.clone(), up.id.clone(), up.project.clone());
+        let read = tokio::task::spawn_blocking(move || {
+            let read = match (&secrets, &project, &maker) {
+                (None, _, _) => Err("roll secrets isn't on this server".to_string()),
+                (_, None, _) => Err("its project is gone, and a roll:// credential is read from it".to_string()),
+                (_, _, None) => Err("it's still being bound".to_string()),
+                (Some(s), Some(p), Some(m)) => s.resolve(&id, p, &reference, m),
+            };
+            if let Err(why) = &read {
+                a.credential_unavailable(&id, maker.as_deref(), why);
+            }
+            read
+        })
+        .await
+        .map_err(|_| Failure::Unreachable("its credential couldn't be read".into()))?;
+        read.map_err(|why| {
+            tracing::info!(upstream = %up.id, "an upstream's roll:// credential didn't read: {why}");
+            Failure::Credential(format!("{}'s credential is a roll:// reference that doesn't read now, so nothing was sent: {why}", up.name))
+        })
     }
 
     /// One JSON-RPC message to the upstream: its HTTP status, the session it names, and the answer
