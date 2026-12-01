@@ -3860,6 +3860,7 @@ async fn a_private_previews_services_reach_each_other() {
     let (st, hd, _) = ask("POST", &api_h, "/cart", &[("cookie", &cookie), ("origin", "http://shop-pv-2.apps.localhost:7080")]).await;
     assert!(st == StatusCode::FORBIDDEN && !hd.contains_key("access-control-allow-origin"), "{st}");
     assert_eq!(ask("POST", &api_h, "/cart", &[("cookie", &cookie), ("origin", &web_o)]).await.0, StatusCode::OK);
+    assert_eq!(ask("POST", &api_h, "/cart", &[("cookie", &cookie), ("origin", &format!("https://{api_h}"))]).await.0, StatusCode::FORBIDDEN, "its host on another scheme isn't its own");
     let (st, hd, _) = ask("GET", &api_h, "/me", &[("origin", &web_o), ("sec-fetch-dest", "empty")]).await;
     assert_eq!((st, hd.get("access-control-allow-origin").and_then(|v| v.to_str().ok())), (StatusCode::UNAUTHORIZED, Some(web_o.as_str())));
     // 5. No Origin (a `<script src>`): another host's page by its Referer, or a script naming no
