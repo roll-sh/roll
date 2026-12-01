@@ -1056,6 +1056,7 @@ impl Access {
             ip: None,
             duration_ms: 0,
             client: None,
+            connection: None,
             user: maker.filter(|m| m.starts_with("usr_")).map(str::to_string),
         });
     }

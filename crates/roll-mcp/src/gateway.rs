@@ -28,9 +28,10 @@
 //!   answered, logged or shown. One in a project may instead name a `roll://` reference into that
 //!   project: bound by roll secrets as whoever registers it ([`SecretRefs`]), and read as them at
 //!   every request, nothing cached, so a rotation counts at the next request and a maker who lost
-//!   access stops it (`credential_unavailable`, audited; nothing is sent). An `oauth` upstream has none: each signed-in person authorizes
-//!   roll there themselves ([`connect`], [`oauth`]), and a call goes out with the token of the
-//!   person it acts for, in a session with the upstream that is theirs alone ([`Lane`]).
+//!   access stops it (`credential_unavailable`, audited; nothing is sent). An `oauth` upstream
+//!   has none: each signed-in person authorizes roll there themselves ([`connect`], [`oauth`]),
+//!   and a call goes out with the token of the person it acts for, in a session with the
+//!   upstream that is theirs alone ([`Lane`]).
 //! - **Limits and health.** The operator may cap an upstream's calls a minute, across callers and
 //!   for each one; an upstream's own 429 is honoured, and calls, failures and latency are counted,
 //!   all in memory on this node ([`health`]).
@@ -522,17 +523,17 @@ impl Secret {
     }
 }
 
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
 /// A new upstream's credential as its body gave it: where it goes, and its value or the
 /// `roll://` reference it reads (`view.reference`).
 struct NewCredential {
     view: CredentialView,
     value: Option<Secret>,
-}
-
-impl std::fmt::Debug for Secret {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("[redacted]")
-    }
 }
 
 /// A URL's host, for logs (never its path or query: they may hold a key of the upstream's).
