@@ -791,10 +791,18 @@ impl Resources for RollResources {
     /// (`hostaddr`); a source on this host's loopback (private addresses allowed, local
     /// development) is the computes' `host.docker.internal`. Nothing here logs the connection,
     /// and an error never holds the password.
+    ///
+    /// Only into Postgres 18 or later, and only onto the app's own tables: it's made disabled,
+    /// and refused (dropped) if the source publishes a table the target has as a system one or
+    /// as anyone's but the roles that own the app's objects (pg-control's `subscriptions`
+    /// module says why), then enabled. roll never refreshes its publication.
     async fn copy_subscribe(&self, kind: LinkKind, r#ref: &str, name: &str, publication: &str, source: &apps_control::integrations::FollowSource) -> anyhow::Result<()> {
         anyhow::ensure!(kind == LinkKind::Postgres, "{} follows no source", kind.as_str());
         let (c, endpoint, version) = self.follow_target(r#ref).await?.ok_or_else(|| anyhow::anyhow!("postgres {ref} is gone"))?;
-        anyhow::ensure!(version >= 16, "postgres {ref} runs Postgres {version}: a subscription applies as each table's owner (never its own superuser) from 16 on");
+        anyhow::ensure!(
+            version >= 18,
+            "postgres {ref} runs Postgres {version}, and a copy follows its source only into Postgres 18 or later (before 18 a source could have the subscription write the system catalogs): copy once instead (without --follow), with the old app in maintenance"
+        );
         let host = match source.host.as_str() {
             "localhost" | "127.0.0.1" | "::1" if source.hostaddr.is_empty() => "host.docker.internal",
             h => h,
@@ -817,7 +825,43 @@ impl Resources for RollResources {
         // One a try before this left goes first: a subscription's name is the database's once.
         let gone = pg_control::subscriptions::drop_sql(name).map_err(|e| anyhow::anyhow!(e))?;
         c.query(&endpoint, &gone, pg_control::SqlAs::Internal).await.map_err(|e| anyhow::anyhow!("{e}"))?;
-        c.query(&endpoint, &make, pg_control::SqlAs::Internal).await.map(drop).map_err(|e| anyhow::anyhow!("{}", scrub(e.to_string())))
+        c.query(&endpoint, &make, pg_control::SqlAs::Internal).await.map_err(|e| anyhow::anyhow!("{}", scrub(e.to_string())))?;
+        // Disabled until the tables it took are the app's own; whatever goes wrong from here, it goes.
+        let checked = async {
+            let refused = pg_control::subscriptions::refused_sql(name).map_err(|e| anyhow::anyhow!(e))?;
+            let rows: Vec<Vec<Option<String>>> = c.query(&endpoint, &refused, pg_control::SqlAs::Internal).await.map_err(|e| anyhow::anyhow!("{e}"))?.into_iter().flat_map(|r| r.rows).filter(|r| r.len() == 4).collect();
+            if !rows.is_empty() {
+                // The target's own names, shown only as far as they're plain.
+                let plain = |v: &Option<String>| v.as_deref().unwrap_or("").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(63).collect::<String>();
+                let named: Vec<String> = rows
+                    .iter()
+                    .take(3)
+                    .map(|r| {
+                        let whose = match (r[2].as_deref(), r[3].as_deref()) {
+                            (_, Some("true")) => "a superuser's".to_string(),
+                            (None, _) => "no role's".to_string(),
+                            _ => format!("{}'s", plain(&r[2])),
+                        };
+                        format!("{}.{} ({whose})", plain(&r[0]), plain(&r[1]))
+                    })
+                    .collect();
+                anyhow::bail!(
+                    "the source publishes {}{} that postgres {ref} has as a system table or as a role's other than the ones that own the app's tables, which a subscription must never write: publish only the app's tables (CREATE PUBLICATION … FOR TABLE …, then --publication)",
+                    named.join(", "),
+                    if rows.len() > 3 { ", …" } else { "" }
+                );
+            }
+            // roll never runs REFRESH PUBLICATION: the tables checked above are all it ever writes.
+            let enable = pg_control::subscriptions::enable_sql(name).map_err(|e| anyhow::anyhow!(e))?;
+            c.query(&endpoint, &enable, pg_control::SqlAs::Internal).await.map(drop).map_err(|e| anyhow::anyhow!("{e}"))
+        };
+        if let Err(e) = checked.await {
+            if let Err(dropped) = c.query(&endpoint, &gone, pg_control::SqlAs::Internal).await {
+                warn!(endpoint = %endpoint, subscription = name, error = %dropped, "dropping a refused subscription");
+            }
+            return Err(e);
+        }
+        Ok(())
     }
 
     async fn copy_unsubscribe(&self, kind: LinkKind, r#ref: &str, name: &str) -> anyhow::Result<()> {

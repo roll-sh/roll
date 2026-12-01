@@ -587,7 +587,10 @@ async fn a_data_copy_leaves_what_it_made_to_the_owner_role_and_the_apps_role_can
 /// app's role can't read its connection (the source's password, which holds a quote and a
 /// backslash here) or alter it. A cutover sets the target's sequence past the source's rows and
 /// leaves no slot or publication on the source; a cancel of a second follow leaves no slot there
-/// and no subscription on the target.
+/// and no subscription on the target. A source that publishes a table the subscription must
+/// never write is refused, leaving nothing on either side: one it calls `pg_catalog.pg_authid`
+/// (made with `allow_system_table_mods`; 18 refuses it as the subscription is made, as 16 and 17
+/// didn't), and one the target has as the superuser's (roll's own check of the tables it took).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_followed_copy_streams_new_rows_and_its_cutover_and_cancel_leave_no_slot() {
     if !std::env::var("ROLL_SECRETS_DOCKER").is_ok_and(|v| v == "1") {
@@ -631,11 +634,12 @@ async fn a_followed_copy_streams_new_rows_and_its_cutover_and_cancel_leave_no_sl
     let image = pg_control::config::IMAGES.iter().find(|(v, _)| *v == 18).unwrap().1;
     let (ok, _, err) = docker(&["run", "-d", "--name", &src, "--network", pg_control::compute::NETWORK, "-e", "POSTGRES_PASSWORD=pw'\\x9", image, "-c", "wal_level=logical"]);
     assert!(ok, "the source starts: {err}");
-    let on_source = |sql: &str| {
-        let (ok, out, err) = docker(&["exec", &src, "psql", "-U", "postgres", "-X", "-At", "-v", "ON_ERROR_STOP=1", "-c", sql]);
+    let on_source_in = |db: &str, sql: &str| {
+        let (ok, out, err) = docker(&["exec", &src, "psql", "-U", "postgres", "-d", db, "-X", "-At", "-v", "ON_ERROR_STOP=1", "-c", sql]);
         assert!(ok, "{sql}: {err}");
         out
     };
+    let on_source = |sql: &str| on_source_in("postgres", sql);
     let began = Instant::now();
     while !docker(&["exec", &src, "pg_isready", "-q", "-h", "127.0.0.1", "-U", "postgres"]).0 {
         assert!(began.elapsed() < Duration::from_secs(60), "the source never started");
@@ -731,6 +735,54 @@ async fn a_followed_copy_streams_new_rows_and_its_cutover_and_cancel_leave_no_sl
     assert_eq!(out["ended"], true, "{out}");
     assert_eq!(on_source("SELECT (SELECT count(*) FROM pg_replication_slots) || ' ' || (SELECT count(*) FROM pg_publication)"), "0 0", "{out}");
     assert_eq!(count("SELECT count(*) FROM pg_subscription").await, "0");
+
+    // A follow the target refuses to subscribe: the copy fails saying why, no subscription is
+    // left on the target, and the source's slot goes as the copy ends.
+    let refused = |db: &'static str| {
+        let env = env.clone();
+        let url = format!("postgres://postgres:pw%27%5Cx9@{src}:5432/{db}");
+        async move {
+            r.call(reqwest::Method::PATCH, &format!("{env}/variables"), Some(json!({ "set": { "OLD_DATABASE_URL": url }, "seal": ["OLD_DATABASE_URL"] }))).await;
+            let job = r.post(&format!("{env}/data/copy"), json!({ "from_var": "OLD_DATABASE_URL", "follow": true, "into_existing": true })).await["id"].as_str().unwrap().to_string();
+            let began = Instant::now();
+            loop {
+                let j = r.get(&format!("{env}/jobs/{job}")).await;
+                if j["status"] != "running" {
+                    let log = r.get(&format!("{env}/jobs/{job}/logs")).await;
+                    let log = log.as_array().unwrap().iter().map(|l| l["text"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>().join("\n");
+                    assert!(j["status"] == "failed" && log.contains("couldn't subscribe to the source") && !log.contains("following: ") && !log.contains("pw'"), "{j}\n{log}");
+                    break log;
+                }
+                assert!(began.elapsed() < Duration::from_secs(300), "the copy never ended");
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
+    };
+    let nothing_left = async |out: &str| {
+        assert_eq!(count("SELECT count(*) FROM pg_subscription").await, "0", "{out}");
+        let began = Instant::now();
+        while on_source("SELECT count(*) FROM pg_replication_slots") != "0" {
+            assert!(began.elapsed() < Duration::from_secs(60), "the source's slot was never dropped: {out}");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    };
+    // A table it calls pg_catalog.pg_authid (the real one renamed, in a database of its own):
+    // published, so the subscription would write the target's role catalog as its owner, the
+    // bootstrap superuser. 18 refuses it as the subscription is made.
+    on_source("CREATE DATABASE cat");
+    on_source_in("cat", "SET allow_system_table_mods = on; ALTER TABLE pg_catalog.pg_authid RENAME TO pg_authid_real; CREATE TABLE pg_catalog.pg_authid (oid oid PRIMARY KEY, rolsuper bool); INSERT INTO pg_catalog.pg_authid VALUES (10, true)");
+    let log = refused("cat").await;
+    assert!(log.contains("cannot use relation \"pg_catalog.pg_authid\" as logical replication target"), "{log}");
+    nothing_left(&log).await;
+    // A table the target has as the superuser's: the source's is an extension's member, so the
+    // dump leaves it out and the target's own (made by the operator's SQL, as the superuser)
+    // stays. The subscription takes it, and roll's check refuses before it's enabled.
+    on_source("CREATE DATABASE own");
+    on_source_in("own", "CREATE EXTENSION pg_trgm; CREATE TABLE audit (id int PRIMARY KEY, v text); ALTER EXTENSION pg_trgm ADD TABLE audit; CREATE TABLE items (id int PRIMARY KEY)");
+    r.post(&format!("/v1/endpoints/{endpoint}/query"), json!({ "sql": "CREATE TABLE public.audit (id int PRIMARY KEY, v text)" })).await;
+    let log = refused("own").await;
+    assert!(log.contains("the source publishes public.audit (a superuser's)") && log.contains("must never write"), "{log}");
+    nothing_left(&log).await;
 
     r.call(reqwest::Method::DELETE, &format!("/v1/apps/services/{id}"), None).await;
     r.call(reqwest::Method::DELETE, &format!("/v1/apps/services/{id}"), None).await;

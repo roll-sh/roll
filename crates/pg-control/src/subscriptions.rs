@@ -11,7 +11,17 @@
 //! - **It applies as each table's owner** (`run_as_owner = false`, which 16 brought): a trigger
 //!   the table's owner set `ENABLE ALWAYS` or `ENABLE REPLICA` runs as that owner, never as the
 //!   superuser that owns the subscription. Before 16 apply ran as the subscription's owner, so
-//!   [`create_sql`] is for 16 on, and the caller refuses an older server.
+//!   [`create_sql`] is for 16 on.
+//! - **Only into 18 or later, and only the app's own tables.** `CREATE SUBSCRIPTION` registers
+//!   whatever the source publishes that the target has a table of that name for
+//!   (`pg_subscription_rel`), and applying as the table's owner makes a catalog's owner the
+//!   bootstrap superuser: on 16 and 17 a source that publishes a table it calls
+//!   `pg_catalog.pg_authid` writes the target's real one (18 refuses a catalog at create time).
+//!   So the caller refuses a target before 18, makes the subscription disabled
+//!   ([`create_sql`]), refuses and drops it if any table it took is a system one or isn't owned
+//!   by a role that owns the app's objects ([`refused_sql`]), and only then enables it
+//!   ([`enable_sql`]). roll never runs `ALTER SUBSCRIPTION … REFRESH PUBLICATION`, which would
+//!   take tables the check never saw: keep it that way.
 //! - **What names its password stays out of the server's records**: the session that makes it
 //!   logs no statement, an error's included (`log_statement`, `log_min_error_statement`,
 //!   `log_min_duration_statement`), and `pg_stat_statements` keeps no utility statement of it.
@@ -68,8 +78,9 @@ fn hex(b: &[u8]) -> String {
 const QUIET: &str = "SET log_statement = 'none'; SET log_min_error_statement = 'panic'; SET log_min_duration_statement = -1; SET pg_stat_statements.track_utility = off;";
 
 /// The subscription `name` to `publication`, connecting with `conninfo` ([`conninfo`]), on the
-/// slot of the same name the copy made, from where that slot's snapshot left off. `name` and
-/// `publication` are [`plain_name`]s (checked here too). For 16 on (see the module).
+/// slot of the same name the copy made, from where that slot's snapshot left off, disabled until
+/// [`refused_sql`] finds nothing and [`enable_sql`] runs. `name` and `publication` are
+/// [`plain_name`]s (checked here too). For 18 on (see the module).
 pub fn create_sql(name: &str, publication: &str, conninfo: &str) -> Result<String, String> {
     if !plain_name(name) || !plain_name(publication) {
         return Err("a subscription's and a publication's names are lowercase letters, digits and _".into());
@@ -82,8 +93,42 @@ pub fn create_sql(name: &str, publication: &str, conninfo: &str) -> Result<Strin
     Ok(format!(
         "{NO_TRIGGERS} {QUIET} \
          CREATE SUBSCRIPTION {name} CONNECTION E'{connection}' PUBLICATION {publication} \
-         WITH (copy_data = false, create_slot = false, slot_name = '{name}', enabled = true, run_as_owner = false)"
+         WITH (copy_data = false, create_slot = false, slot_name = '{name}', enabled = false, run_as_owner = false)"
     ))
+}
+
+/// Up to four of the tables the subscription `name` took (`pg_subscription_rel`) that it must
+/// never write, none when it may write them all: a system table (a system schema's, or one
+/// `initdb` made), or one whose owner is a superuser, or any role but `roll_owner` and those that
+/// own the app's objects ([`crate::roles::OWNERS_SQL`], which leaves superusers and roles that
+/// may make roles, databases or replication connections out). Applying runs as each table's
+/// owner. Each row: the schema, the table, its owner (none when it has no role), and whether
+/// that owner is a superuser.
+pub fn refused_sql(name: &str) -> Result<String, String> {
+    if !plain_name(name) {
+        return Err("a subscription's name is lowercase letters, digits and _".into());
+    }
+    Ok(format!(
+        "{NO_TRIGGERS} SELECT n.nspname::text, c.relname::text, o.rolname::text, coalesce(o.rolsuper, false)::text \
+         FROM pg_catalog.pg_subscription s \
+         JOIN pg_catalog.pg_database d ON d.oid = s.subdbid AND d.datname = pg_catalog.current_database() \
+         JOIN pg_catalog.pg_subscription_rel sr ON sr.srsubid = s.oid \
+         JOIN pg_catalog.pg_class c ON c.oid = sr.srrelid \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         LEFT JOIN pg_catalog.pg_roles o ON o.oid = c.relowner \
+         WHERE s.subname = '{name}' AND (c.oid < 16384 OR n.nspname IN ('pg_catalog', 'information_schema', 'pg_toast') OR pg_catalog.starts_with(n.nspname, 'pg_') \
+           OR o.oid IS NULL OR o.rolsuper OR NOT (o.rolname = 'roll_owner' OR o.rolname IN ({owners}))) \
+         ORDER BY 1, 2 LIMIT 4",
+        owners = crate::roles::OWNERS_SQL,
+    ))
+}
+
+/// The subscription `name` enabled, once [`refused_sql`] found nothing in it.
+pub fn enable_sql(name: &str) -> Result<String, String> {
+    if !plain_name(name) {
+        return Err("a subscription's name is lowercase letters, digits and _".into());
+    }
+    Ok(format!("{NO_TRIGGERS} ALTER SUBSCRIPTION {name} ENABLE"))
 }
 
 /// The subscription `name` dropped without touching the source (its slot is the source's to
@@ -156,13 +201,15 @@ mod tests {
         // balance and nothing after the password is SQL, whatever standard_conforming_strings is.
         assert!(sql.contains(r"CONNECTION E'host=''db.example.com'' hostaddr=''93.184.216.34'' password=''p\\''w\\\\ x\\'' host=evil'' sslrootcert=''system''' PUBLICATION roll_copy_abc"), "{sql}");
         assert!(sql.starts_with(NO_TRIGGERS) && sql.contains("log_min_error_statement = 'panic'") && sql.contains("track_utility = off") && sql.contains("run_as_owner = false") && sql.contains("copy_data = false"));
+        // Made disabled: it applies nothing until the check of its tables found none it mustn't write.
+        assert!(sql.contains("enabled = false") && !sql.contains("enabled = true"), "{sql}");
         // A file on the server's disk, another server, a NUL: refused by the keyword's name only.
         for bad in [vec![("sslrootcert", "/etc/passwd")], vec![("service", "x")], vec![("password", "a\0b")]] {
             let e = conninfo(&bad).unwrap_err();
             assert!(!e.contains("passwd") && !e.contains("a\0b"), "{e}");
         }
         for name in ["", "Roll", "pg_x", "1x", "a;drop", &"x".repeat(64)] {
-            assert!(!plain_name(name) && create_sql(name, "p", "").is_err() && drop_sql(name).is_err() && state_sql(name).is_err(), "{name:?}");
+            assert!(!plain_name(name) && create_sql(name, "p", "").is_err() && drop_sql(name).is_err() && state_sql(name).is_err() && refused_sql(name).is_err() && enable_sql(name).is_err(), "{name:?}");
         }
     }
 
