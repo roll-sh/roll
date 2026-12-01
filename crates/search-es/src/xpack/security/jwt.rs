@@ -172,10 +172,13 @@ impl Config {
         if audiences.is_empty() {
             return Err(bad(format!("realm [{name}]: [allowed_audiences] is required")));
         }
-        let algs = match get("allowed_signature_algorithms") {
-            None => vec![Alg::Rs256],
-            Some(v) => list(v).iter().map(|a| Alg::parse(a).ok_or_else(|| bad(format!("realm [{name}]: [allowed_signature_algorithms] can't hold [{a}]: roll takes {}", Alg::ALL.map(|a| a.name()).join(", "))))).collect::<EsResult<Vec<_>>>()?,
-        };
+        let mut algs = Vec::new();
+        for a in get("allowed_signature_algorithms").map(list).unwrap_or_else(|| vec!["RS256".into()]) {
+            let Some(alg) = Alg::parse(&a) else {
+                return Err(bad(format!("realm [{name}]: [allowed_signature_algorithms] can't hold [{a}]: roll takes {}", Alg::ALL.map(|a| a.name()).join(", "))));
+            };
+            algs.push(alg);
+        }
         if algs.is_empty() {
             return Err(bad(format!("realm [{name}]: [allowed_signature_algorithms] is empty")));
         }

@@ -189,13 +189,17 @@ fn render(t: &Value, model: &serde_json::Value) -> EsResult<Vec<String>> {
             p.entry(k).or_insert(v);
         }
     }
-    let text = search_painless::mustache::Template::compile(&source, &[]).and_then(|c| c.render_json(&params)).map_err(|_| failed())?;
+    let compiled = search_painless::mustache::Template::compile(&source, &[]).map_err(|_| failed())?;
+    let text = compiled.render_json(&params).map_err(|_| failed())?;
     if t.get("format").and_then(Value::as_str) != Some("json") {
         return Ok((!text.is_empty()).then_some(text).into_iter().collect());
     }
     match crate::json::parse(text.as_bytes()) {
         Ok(Some(Value::Str(s))) => Ok(vec![s]),
-        Ok(Some(Value::Arr(a))) => a.iter().map(|v| v.as_str().map(str::to_string).ok_or_else(failed)).collect(),
+        Ok(Some(Value::Arr(a))) => {
+            let names: Option<Vec<String>> = a.iter().map(|v| v.as_str().map(str::to_string)).collect();
+            names.ok_or_else(failed)
+        }
         _ => Err(failed()),
     }
 }
