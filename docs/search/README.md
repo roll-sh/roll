@@ -1652,7 +1652,7 @@ on the watchdog's machine, are folded in). Work in review or fixing first:
   OpenSearch Dashboards 3.9, Grafana, Filebeat, Logstash, Fluent Bit and Vector against roll.
 
 In progress:
-- item 34's slice 1b (resume, stats, metadata sync, notification in place of 1a's polling);
+- item 34's slice 1b (#1607: resume, stats, metadata sync, notification in place of 1a's polling);
 - **cost that follows use** (gap 1): CPU metered per request, usage across a person's clusters,
   an opt-in spend cap and current comparisons. The price itself is the user's call;
 - **email, Slack and PagerDuty actions** (gap 7): a watch or alert with one of them fails on every
