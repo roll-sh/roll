@@ -63,7 +63,12 @@ jobs:
           key: ${{ matrix.name }}
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' || (github.head_ref == 'secrets-ci-time' && matrix.name == 'secrets') }}
-      - run: cargo test --locked ${{ matrix.packages }} --lib
+      - run: cargo test --locked ${{ matrix.packages }} --lib --timings
+      - uses: actions/upload-artifact@v4
+        if: matrix.name == 'secrets'
+        with:
+          name: timings-${{ github.run_attempt }}
+          path: target/cargo-timings/cargo-timing.html
 
   # Every package's types (TypeScript 7, scripts/typecheck.mjs), the dashboard's node tests, the
   # desktop app's tests and the VS Code extension's.
