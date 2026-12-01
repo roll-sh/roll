@@ -87,7 +87,7 @@ impl Brancher for Postgres {
         let from_ep = s(&from["endpoint"]["id"]).ok_or_else(|| anyhow::anyhow!("{parent}'s branch {} has no endpoint", s(&from["name"]).unwrap_or_default()))?;
         let (Some(from_uri), Some(to_uri)) = (s(&from["connection_uri"]), s(&b["connection_uri"])) else { anyhow::bail!("Postgres branch {} or its parent has no endpoint", made.r#ref) };
         let copied = super::subset::copy(&self.0, (&from_ep, &from_uri), &to_uri, rules).await?;
-        tracing::info!(project = parent, branch = %made.r#ref, rows = copied.rows, tables = copied.tables, "previews: copied a Postgres subset");
+        tracing::info!(project = parent, branch = %made.r#ref, rows = copied.rows, tables = copied.tables, chose_ms = copied.chose_ms, copied_ms = copied.copied_ms, "previews: copied a Postgres subset");
         Ok(made)
     }
 
@@ -2535,7 +2535,7 @@ mod tests {
                  CREATE TABLE categories (id serial PRIMARY KEY, parent_id int REFERENCES categories, name text);
                  CREATE TABLE products (id serial PRIMARY KEY, category_id int NOT NULL REFERENCES categories, name text);
                  CREATE TABLE customers (id bigserial PRIMARY KEY, email text NOT NULL UNIQUE, country text REFERENCES countries, referred_by bigint REFERENCES customers);
-                 CREATE TABLE orders (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, customer_id bigint NOT NULL REFERENCES customers, placed date NOT NULL);
+                 CREATE TABLE orders (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, customer_id bigint NOT NULL REFERENCES customers, placed date NOT NULL, note text);
                  CREATE TABLE order_items (order_id bigint REFERENCES orders, line int, product_id int NOT NULL REFERENCES products, qty int,
                    total int GENERATED ALWAYS AS (qty * 10) STORED, PRIMARY KEY (order_id, line));
                  CREATE INDEX ON order_items (product_id);
@@ -2547,7 +2547,7 @@ mod tests {
                  INSERT INTO categories (parent_id, name) SELECT CASE WHEN i > 1 THEN i - 1 END, 'cat ' || i FROM generate_series(1, 50) i;
                  INSERT INTO products (category_id, name) SELECT 1 + i % 50, 'product ' || i FROM generate_series(1, {products}) i;
                  INSERT INTO customers (email, country, referred_by) SELECT 'person' || i || '@corp.example', 'c' || (1 + i % 50), CASE WHEN i > 1 AND i % 3 = 0 THEN i - 1 END FROM generate_series(1, {customers}) i;
-                 INSERT INTO orders (customer_id, placed) SELECT 1 + (i * 7) % {customers}, date '2025-01-01' + i % 600 FROM generate_series(1, {orders}) i;
+                 INSERT INTO orders (customer_id, placed, note) SELECT 1 + (i * 7) % {customers}, date '2025-01-01' + i % 600, 'ship to door ' || i FROM generate_series(1, {orders}) i;
                  INSERT INTO order_items (order_id, line, product_id, qty) SELECT o, l, 1 + (o * 13 + l) % {products}, l FROM generate_series(1, {orders}) o, generate_series(1, 3) l;
                  INSERT INTO events (customer_id, at) SELECT 1 + i % {customers}, date '2025-01-01' + i % 700 FROM generate_series(1, {orders} / 2) i;
                  INSERT INTO notes (body) SELECT 'note ' || i FROM generate_series(1, {customers}) i;
@@ -2572,7 +2572,10 @@ mod tests {
         let took = started.elapsed();
         assert_eq!(made.r#ref, "br-sub");
         let salt = roll_previews::mask::Salt::new("rpv-subset-salt");
-        pg.mask("proj", "br-sub", None, &[("public.customers.email".to_string(), "email".to_string())].into_iter().collect(), &salt).await.unwrap();
+        let masks: std::collections::BTreeMap<String, String> = [("public.customers.email", "email"), ("public.orders.note", "redact")].into_iter().map(|(c, r)| (c.to_string(), r.to_string())).collect();
+        let masking = std::time::Instant::now();
+        pg.mask("proj", "br-sub", None, &masks, &salt).await.unwrap();
+        let masked_in = masking.elapsed();
 
         let branch = server.connect("pv_subset").await;
         let count = async |db: &tokio_postgres::Client, t: &str| rows(db, &format!("SELECT count(*) FROM {t}")).await[0][0].parse::<i64>().unwrap();
@@ -2622,6 +2625,20 @@ mod tests {
         }
         let full_took = full_started.elapsed();
         let size = rows(&admin, "SELECT pg_size_pretty(pg_database_size('parent')), pg_size_pretty(pg_database_size('pv_subset')), pg_size_pretty(pg_database_size('pv_full'))").await;
-        eprintln!("subset: {kept} of {parent_rows} rows in {took:?} ({}); full copy: {full_took:?} ({}); parent {}", size[0][1], size[0][2], size[0][0]);
+        // The same masks on the full copy, as a branch's.
+        let full = server.connect("pv_full").await;
+        let plan = roll_previews::mask::postgres(&masks, &salt).unwrap();
+        let masking = std::time::Instant::now();
+        full.batch_execute(&plan.update).await.unwrap();
+        for after in &plan.after {
+            full.batch_execute(after).await.unwrap();
+        }
+        eprintln!(
+            "subset: {kept} of {parent_rows} rows in {took:?} ({}), masked in {masked_in:?}; full copy: {full_took:?} ({}), masked in {:?}; parent {}",
+            size[0][1],
+            size[0][2],
+            masking.elapsed(),
+            size[0][0]
+        );
     }
 }

@@ -53,6 +53,9 @@ use super::{Api, seg};
 pub struct Copied {
     pub rows: u64,
     pub tables: usize,
+    /// Choosing the rows on the parent, and copying them (sequences and views included).
+    pub chose_ms: u128,
+    pub copied_ms: u128,
 }
 
 /// Where a row is in its table (a leaf: a plain table or a partition): `ctid`'s block and offset.
@@ -245,6 +248,7 @@ pub async fn copy(api: &Api, from: (&str, &str), to: &str, rules: &SubsetRule) -
 /// [`copy`] between a session on the parent that can only read (`reader`) and the branch's
 /// superuser's (`writer`).
 pub async fn copy_between(reader: &Client, writer: &Client, rules: &SubsetRule) -> anyhow::Result<Copied> {
+    let started = std::time::Instant::now();
     reader.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY; SET LOCAL search_path = pg_catalog, pg_temp").await.map_err(pg)?;
     let large: i64 = reader.query_one("SELECT count(*) FROM pg_catalog.pg_largeobject_metadata", &[]).await.map_err(pg)?.get(0);
     anyhow::ensure!(large == 0, "the parent holds {large} large object(s), and nothing says which rows point at one: a subset can't keep them whole, so branch this database instead");
@@ -384,6 +388,7 @@ pub async fn copy_between(reader: &Client, writer: &Client, rules: &SubsetRule) 
     let sequences: Vec<(String, i64)> = reader.query(SEQUENCES_SQL, &[]).await.map_err(pg)?.iter().map(|r| (r.get(0), r.get(1))).collect();
     let matviews: Vec<String> = reader.query(MATVIEWS_SQL, &[]).await.map_err(pg)?.iter().map(|r| r.get(0)).collect();
 
+    let chose = std::time::Instant::now();
     // The branch: roll's own session there, then one transaction.
     writer.batch_execute(pg_control::roles::TAKE_BACK).await.map_err(|e| anyhow::anyhow!("pinning roll's session on the branch: {}", pg_text(&e)))?;
     writer.batch_execute("BEGIN").await.map_err(pg)?;
@@ -398,7 +403,7 @@ pub async fn copy_between(reader: &Client, writer: &Client, rules: &SubsetRule) 
     for (table, trigger, _) in &live {
         writer.batch_execute(&format!("ALTER TABLE ONLY {table} DISABLE TRIGGER {trigger}")).await.map_err(pg)?;
     }
-    let mut copied = Copied::default();
+    let mut copied = Copied { chose_ms: (chose - started).as_millis(), ..Default::default() };
     for l in leaves.values().filter(|l| !l.kept.is_empty() && !l.columns.is_empty()) {
         let cols = l.columns.join(", ");
         let into = format!("COPY {} ({cols}) FROM STDIN (FORMAT binary)", l.sql);
@@ -446,6 +451,7 @@ pub async fn copy_between(reader: &Client, writer: &Client, rules: &SubsetRule) 
     for v in &matviews {
         writer.batch_execute(&format!("REFRESH MATERIALIZED VIEW {v}")).await.map_err(|e| anyhow::anyhow!("refreshing {v}: {}", pg_text(&e)))?;
     }
+    copied.copied_ms = chose.elapsed().as_millis();
     Ok(copied)
 }
 
