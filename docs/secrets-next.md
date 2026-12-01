@@ -4,6 +4,32 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-12-01 21:15.** The fifty-fifth review is done. It found two live bugs in roll secrets, and one in another thread's route that is now fixed. Landed since 15:15, each with main's CI green:
+- #1543 (b5dfa889b): rotating a Postgres link's app role, with the 54th's items 1, 2, 4 and 5.
+  - It goes through roll apps' rotate when its services hold the role, and through pg-control's `app-role {"rotate": true}` when none do, always as the caller. Redis and NoSQL rotations go as the caller too.
+  - A rotation that may have changed the credential is recorded even when it failed.
+  - It refuses (409) when an apps environment's branch holds the role, or when roll apps runs elsewhere in the fleet but not here (`runs_on`).
+  - `live_rotations` claims make a retry answer the pending rotation, and the request answers 202 after 50 s.
+- #1581 (de88cd50b): a sealed answer's context names the folder (v2, which all six clients ask for and enforce; v1 for older clients), plus the 54th's remaining SDK leftovers.
+- From the other threads:
+  - roll MCP's #1585 (eac210432): `app-role` with `rotate` is `admin` on the Postgres project, so rotating a Postgres link needs `admin` there.
+  - roll apps' #1566: SCRAM verifiers everywhere.
+  - roll apps' review 13 found the old cleartext `ALTER ROLE … PASSWORD` rows in `pg_stat_statements`; its follow-up clears them.
+
+In flight, from the 55th review:
+- items 1, 4 and 7: a leak's live rotation is queued for the sweeper, not run inline in a change's GET or the merge queue (live since #1564 and #1543 met); an interrupted rotation is recorded; a slow non-live rotation answers 202; `runs_on` ignores a lapsed lease;
+- item 2 (security, live for deployments on the two-part setting): an unseal checks the full 128-bit key check whenever one is stored, and otherwise needs a real decrypt, not the 48-bit id alone;
+- items 5 and 6: a Kubernetes registration bounds namespaces and cluster-wide rules; the response scrub catches JSON-escaped echoes;
+- a UX review of the dashboard and the CLI against the category.
+
+Asked of the other threads: `admin` for Redis's and NoSQL's `password` routes (roll MCP); a holders guard on pg-control's rotate route (roll apps, r13).
+
+Ranked next:
+1. The 55th's items above, then the UX review's ranked items.
+2. The fifty-sixth review.
+3. Items 7 and 8 of the 11:30 ranking (the user's call).
+4. roll MCP's two questions for the user: should the hosted fleet hand tenants the superuser at all, and should each project get its own network.
+
 **State, 2026-12-01 15:15.** The fifty-fourth review is done. It found three live bugs: two in an open PR (#1543) and one on main. Landed since 22:10, each with main's CI green:
 - #1564 (df3382976): items 8 and 9.
   - A sealed start refuses a key split forged from the public set id. `ROLL_SECRET_KEY_SEALED` gains a 128-bit key check. The old two-part setting still works on a store that can check its own key, and logs its new form.

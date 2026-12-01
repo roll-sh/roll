@@ -43,6 +43,7 @@ approves it, the request then running as sent) and one evaluator shared by the A
 | operator token | (any) | `ROLL_ADMIN_TOKEN`: everything. The person who runs roll. |
 | scoped token | `rlt_` | created by the operator (or a token allowed to manage access) with the builder |
 | OAuth access token | `rlo_` | issued to an MCP client after the consent screen; one hour |
+| exchanged child | `rlt_` | a token's own narrower child for a sub-agent (RFC 8693 token exchange): at most an hour, revoked with its parent ("Narrowing a token for a sub-agent") |
 | OAuth refresh token | `rlf_` | rotates on every use; 30 days since its last use; a spent one used again revokes the connection |
 | product credentials | `rlc_`, `rla_`, keys… | roll code owner tokens, storage IAM, stream and tasks keys: unchanged, checked by their product |
 
@@ -850,6 +851,12 @@ more, to values of that argument: `{id: "mcpu_1", index: "create_issue:acme/site
   `filters_index`) and answers only those tools in its `tools`. Both ask the grant about each
   tool (`roll_mcp::gateway::reaches_tool`: `Grant::allows` with the tool as the resource's
   `index`).
+- An upstream's pinned prompts and resources are read through routes of their own
+  (`…/prompts/{prompt}/get` and `…/complete`, `…/resources/{resource}/read`), each `read` with
+  the prompt's or resource's own name as `{index}` (`.index("prompt")`, `.index("resource")`), so
+  the same `index` names them: `"index": "search,triage"` reaches the tool `search` and the
+  prompt `triage`, and a name a tool and a prompt share reaches both. `/v1/mcp`'s `prompts/list`,
+  `resources/list` and `resources/templates/list` ask the grant about each, as `tools/list` does.
 - The upstream's own routes stay the upstream's: reading one (its pinned definitions, for whoever
   reviews it), reviewing, removing and its connections need a rule for the whole upstream.
 - An `ask` rule on some tools asks about the tool called. The approval names it
@@ -1243,8 +1250,40 @@ type AuditEvent = {
                                        // User-Agent; one line, at most 120 characters
   user?: string;                       // the person who did it (usr_…), when a person did
   connection?: string;                 // the MCP connection that made it (conn_…), on MCP calls
+  rule?: Decided;                      // the rule that allowed or asked a request ("Which rule decided")
 };
 ```
+
+- **Which rule decided** (`rule`, as GCP's Policy Troubleshooter and AWS's policy simulator name
+  the statement that matched): a request's `allow` or `ask` names the rule that gave it, so
+  "why could this token do that?" has an answer and a token is tightened knowing which rule
+  each request used.
+
+  ```ts
+  type Decided =
+    | { kind: "rule"; index: number; hash: string; text: Rule } // the token's rule `index` (from 0);
+                                                                 // `hash`: its rules then (12 hex digits
+                                                                 // of their JSON's SHA-256)
+    | { kind: "temporary"; approval?: string; text: Rule }      // a rule an approval allowed for a while
+    | { kind: "session"; text: Rule }                            // a person's session: their role in the
+                                                                 // project `text` names, or what they own
+    | { kind: "ask_otherwise" };                                 // no rule: the token asks for the rest
+  ```
+
+  - **How it's found:** the evaluator finds it as it decides (`Scope::decide`: the first rule
+    whose effect is the outcome), never by deciding again; a denial has none, because no rule
+    refuses. A request that needs several actions names the rule of the action its row is about
+    (the weakest), and each second check (a copy's or a link's `reveal`) names its own.
+  - **Its rule, as it was:** `text` is the rule itself, so a row still says what allowed it after
+    the token changes; a `hash` other than the one its rules have now says they've changed since.
+    A read-only secret's rules are narrowed to reading, and `index` and `hash` are still the
+    stored rules'.
+  - **An ask the policy adds** (agents always ask) names the rule that allowed it; the row's
+    `approval` is the person who said yes. A pending approval's `ask` row names the rule that
+    asked.
+  - It's in `GET /v1/access/audit` (and `access_audit_log`'s rows), sinks, the CSV export's last
+    column (as JSON), the audit page's row detail, and `/check`'s answer. Rows from before it
+    existed have none.
 
 - **One agent session's rows** (`connection`, as Cloudflare's MCP portal logs and Kong's MCP
   traces group calls per client session): every row an MCP connection's calls write carries
@@ -1680,6 +1719,86 @@ whose rules name a resource; this one is what the evaluator decides.
   cap on them, and 20,000 revoked) one answer took about 150 ms in a debug build on a loaded machine
   (load ~30; 2026-12-01).
 
+## Narrowing a token for a sub-agent
+
+An agent that hands work to a sub-agent gives it a **child** of its own token: rules within its
+own, for an hour at most, revoked with it. Making a token through `POST /v1/access/tokens` needs
+`admin` on `access`, which an agent never has; this needs nothing but the token itself, as AWS STS
+session policies, GCP's downscoped tokens and GitHub App installation tokens let a holder mint a
+narrower credential. It's RFC 8693 token exchange at the token endpoint, the form MCP's drafts
+point to for delegation.
+
+```sh
+curl -s https://api.roll.sh/v1/access/oauth/token \
+  -d grant_type=urn:ietf:params:oauth:grant-type:token-exchange \
+  -d subject_token="$ROLL_TOKEN" \
+  -d subject_token_type=urn:ietf:params:oauth:token-type:access_token \
+  --data-urlencode 'rules=[{"product":"code","resources":[{"id":"acme/site"}],"actions":{"read":"allow"}}]' \
+  -d expires_in=1200
+# {"access_token":"rlt_…","issued_token_type":"urn:ietf:params:oauth:token-type:access_token",
+#  "token_type":"Bearer","expires_in":1200,"grant_id":"tok_…"}
+
+SUB=$(roll token narrow --rules rules.json --minutes 20)   # the same, with ROLL_TOKEN or `roll login`
+```
+
+- **The request.** `subject_token` is the caller's own `rlt_` or `rlo_` token. `rules` is the
+  child's rules as JSON (a token's own rules when left out); `scope=read-only` keeps only their
+  reads, and any other scope is `invalid_scope`. `expires_in` is 1 to 3600 seconds (3600 when left
+  out). `resource` (or `audience`) is roll's API or its MCP server; the MCP server's makes the
+  child for that server only, as is the child of a token that is. `name` names it (default: the
+  parent's, "(narrowed)"). `ask_otherwise=true` asks a person for what its rules don't allow, only
+  when the parent does. `actor_token` is refused: a child acts as its parent's person, one token
+  for one person, so there's no second party to name. No client authenticates: the subject token
+  is the credential.
+- **The answer** is RFC 8693's (`access_token`, `issued_token_type`, `token_type: Bearer`,
+  `expires_in`) and the child's `grant_id`, with no refresh token: a sub-agent that needs more time
+  asks its parent for another child. Refusals are OAuth errors: rules wider than the parent's
+  `invalid_scope`; a subject token that isn't live, is a rotated secret in its grace, is a
+  workload's, is used from an address its allowlist doesn't hold or belongs to a person who's gone
+  `invalid_grant` (a decoy also tells its owner, as any use does).
+- **The child** is a scoped token (`rlt_`) of its own:
+  - its rules are within the parent's own (`Scope::covers`, never what an approval allowed the
+    parent for a while), as a token that makes tokens is held ("Managing grants");
+  - it never asks for anything else unless its parent does;
+  - it ends after an hour at most, and never after its parent. An hour is an OAuth access token's
+    life: long enough for a sub-agent's task, short enough that a lost child is gone without anyone
+    revoking it, and a longer task exchanges again;
+  - it acts as the parent's person (`user`), within their session as the parent does, with the
+    parent's addresses and request limit;
+  - it isn't consented (only a person's own sign-in is), and `created_by` is
+    `exchange:<parent grant id>`;
+  - it meets the token policy and each product's cap (`meets_policy`, `within_cap`), and doesn't
+    wait for an admin: the policy's `approve_people` approved its parent, and it does no more;
+  - it counts toward the person's 100 live tokens (and everyone's 10,000) while it lives, an ended
+    child freeing its place at once (it's never revoked by hand, so it would hold one for good), and
+    a token holds at most 20 live children: a fan-out of sub-agents, never the person's whole room.
+    A token exchanges at most 60 times a minute per node.
+  - Each child has its parent's request limit of its own: 20 children of a token limited to 60 a
+    minute may make 60 each.
+- **Its lineage.** A child of a child is allowed, two exchanges deep at most (an orchestrator, its
+  workers, a worker's tool); one more is `invalid_grant`. Deeper chains add nothing a wider fan-out
+  can't, and each lookup of a child walks its ancestors.
+- **Revoking.** Revoking a parent revokes its children, and theirs, in the same write: by the
+  operator or a person, in a bulk cut-off, as a leaked secret, or by its client (a refresh token's
+  RFC 7009 revoke, or one used again). The child's own token revoked at
+  `POST /v1/access/oauth/revoke` (RFC 7009) revokes it and its children, so a parent ends a
+  sub-agent's token when the sub-agent is done. Beyond that, a child is honoured only while each of
+  its ancestors is (live, started, approved, not a decoy) and still covers its rules: a parent
+  narrowed, expired or stopped any other way stops its children on their next request. Children of
+  a machine client's or connection's grant follow the grant, not the access token they were
+  exchanged with: revoking one access token ends only it.
+- **Audit.** The exchange is a row on the parent's grant (`decision: exchange`, the child as its
+  `resource`, `args: {child, created_by, rules, expires_at, depth}`, never a token); the child's own
+  requests are rows on the child's grant, whose `created_by` names its parent. Ended children are
+  pruned with the audit log's days, as OAuth connections are.
+- **MCP.** There's no tool for it. Its answer is a credential, and a tool's answer goes into the
+  model's context and transcript, where a token mustn't be; the sub-agent's harness gets it through
+  the CLI or the HTTP route above and passes it on as an environment variable, the way a token
+  reaches an agent today.
+- **Tests:** `roll-access/tests/access.rs::a_token_narrows_itself_for_a_sub_agent` (narrower and
+  held to it, wider refused, never past its parent, two deep at most, revoked with its parent);
+  `roll-cli/tests/token.rs::a_token_from_the_cli_is_held_to_its_rules` (`roll token narrow`).
+
 ## Testing access as code
 
 Rules widen by accident: a `*` where one project was meant, `allow` where `ask` was. A file of
@@ -1882,7 +2001,7 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | --- | --- | --- |
 | `GET /v1/access` | any grant | the caller: the operator, or its own grant (rules, expiry) |
 | `GET /v1/access/catalog` | any grant | products, actions, presets, every classified route, and `lifetime_caps` (`[{product, days, why}]`: products whose own policy caps the grants that reach them) |
-| `POST /v1/access/check` | any grant | `{method, path, body?, headers?, token?, rules?, ask_otherwise?}` → `{decision, product, action, resource, route, why?}`: what the evaluator would decide, without running it. A grant checks itself; the operator names `token`; with `rules` (and `ask_otherwise`), the decision a token made with them would get, never stored: the operator's any rules, a person's as their own token would be, a grant's only rules it covers (403 otherwise). `token` with `rules` is a 400 ("Testing access as code") |
+| `POST /v1/access/check` | any grant | `{method, path, body?, headers?, token?, rules?, ask_otherwise?}` → `{decision, product, action, resource, route, rule, why?}`: what the evaluator would decide, without running it, and the rule that would allow or ask (`rule`, "Which rule decided"; `null` for a denial). A grant checks itself; the operator names `token`; with `rules` (and `ask_otherwise`), the decision a token made with them would get, never stored: the operator's any rules, a person's as their own token would be, a grant's only rules it covers (403 otherwise). `token` with `rules` is a 400 ("Testing access as code") |
 | `GET /v1/access/tokens` | access read | grants, newest first (no secrets), each with `activity`: its last day's requests `{allowed, denied, asked}`; `?product=` (and `&resource=`) only those with a rule on that product by name (naming that `{id}` or `{project}`), as a product's page lists its own tokens; `?kind=workload` the workload tokens instead |
 | `POST /v1/access/tokens` | access admin | `{name, rules, expires_at?, ip_allow?, rate_per_minute?, decoy?}` → 201 `{grant, token}`; `token` is shown this once; `decoy`: a honeytoken ("Decoy tokens"); 403 `reauth_required` from a session without a recent proof |
 | `GET /v1/access/tokens/{id}` | access read | a grant |
@@ -1941,6 +2060,9 @@ The MCP gateway's routes are product `mcp` (its resources are upstream MCP serve
 | `PATCH /v1/mcp/upstreams/{id}` | mcp admin | its limits: how many calls of its tools roll lets through a minute, in all and for each caller ([mcp.md](mcp.md#limits-and-health)) |
 | `DELETE /v1/mcp/upstreams/{id}` | mcp admin | remove it |
 | `POST /v1/mcp/upstreams/{id}/tools/{tool}/call` | mcp read, write or delete; a signed-in person on an upstream that takes their sign-in | one call of a pinned tool, as the action it was pinned with, or the stricter one the operator holds it at |
+| `POST /v1/mcp/upstreams/{id}/prompts/{prompt}/get`, `…/prompts/{prompt}/complete` | mcp read (on the upstream, or `{prompt}` by name in `index`); a signed-in person as for a call | one pinned prompt filled in by the upstream, or what it suggests for an argument ([mcp.md](mcp.md#prompts-and-resources)) |
+| `POST /v1/mcp/upstreams/{id}/resources/{resource}/read` | mcp read (on the upstream, or `{resource}` by name in `index`); a signed-in person as for a call | one pinned resource, at its own URI or one its pinned template stands for |
+| `PUT /v1/mcp/upstreams/{id}/prompts/{prompt}/curation`, `…/resources/{resource}/curation` | mcp admin | how one pinned prompt or resource is offered: another name, or hidden |
 | `PUT /v1/mcp/upstreams/{id}/tools/{tool}/curation` | mcp admin | how one pinned tool is offered: another name, the operator's own description, hidden, or a stricter action than its annotations gave it, never a looser one ([mcp.md](mcp.md#curating)); the pin doesn't move |
 | `GET /v1/mcp/upstreams/{id}/connections` | mcp admin | who signed in to an upstream with their own account (never a token) |
 | `DELETE /v1/mcp/upstreams/{id}/connections/{user}` | mcp admin | drop one person's connection |

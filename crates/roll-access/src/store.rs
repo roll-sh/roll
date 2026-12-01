@@ -17,6 +17,9 @@ mod tasks;
 mod machine;
 mod bootstrap;
 mod reach;
+mod exchange;
+pub use exchange::{CHILD_MAX_MS, EXCHANGED, MAX_EXCHANGE_DEPTH, MAX_LIVE_CHILDREN, parent_of};
+use exchange::revoke_children;
 pub use bootstrap::{BOOTSTRAP_MINUTES, BOOTSTRAP_PREFIX, ChainSecret, ChainState, Issued, MACHINE_HOURS, MACHINE_PREFIX, Machine, Presented};
 pub use machine::{CLIENT_SECRET_PREFIX, ClientKey, ListedClient, MachineClient, TrustedIdentity};
 pub use tasks::{McpTask, TASK_STALE_MS, TASK_TTL_MS, TASKS_PER_OWNER, TaskUpdate, iso};
@@ -215,6 +218,10 @@ const TOUCH_MS: i64 = 60 * 1000;
 /// Live grants kept at most, and per person.
 pub const MAX_GRANTS: usize = 10_000;
 pub const USER_MAX_GRANTS: usize = 100;
+/// The grants those two caps count (`?` is now): every one not revoked but workloads, and an
+/// exchanged child ([`Store::create_child`]) only until it ends, since it ends within the hour and
+/// nothing else would ever free its place.
+const COUNTED_GRANTS: &str = "revoked_at IS NULL AND kind <> 'workload' AND (parent IS NULL OR expires_at > ?)";
 /// A registered client's id prefix: the client itself, signed (`Store::register_client`).
 pub const CLIENT_PREFIX: &str = "rlc_";
 /// How long a registered client's id works before a person consents to it: long, because clients
@@ -281,6 +288,10 @@ pub struct Grant {
     /// Narrowed to reading for this request (`scope=read-only`): never asks.
     #[serde(skip)]
     pub read_only: bool,
+    /// Narrowed so ([`Grant::read_only`]): where each of `rules` is in the stored rules, and those
+    /// rules' hash, for naming the one that decided ([`Grant::decided`]).
+    #[serde(skip)]
+    pub narrowed: Option<(Vec<usize>, String)>,
     /// Its person signed the client in themselves, on the consent screen or by approving its
     /// device code ([`roll_auth::Grant::consented`]). Written once, when the grant is made:
     /// nothing a client sends later (a refresh, a step-up, an assertion) changes it.
@@ -322,7 +333,14 @@ impl Grant {
     /// `asks_again`: a rule for a while that roll's policy now asks several people for (a gate
     /// covers it) asks again instead of allowing, so a gate added later isn't skipped.
     pub fn effective_rules(&self, now: i64, asks_again: impl Fn(&roll_auth::scope::Rule) -> bool) -> Scope {
+        self.effective(now, asks_again).0
+    }
+
+    /// [`Grant::effective_rules`], and the approval of each temporary rule after the grant's own,
+    /// in order: what [`Grant::decided`] names.
+    pub fn effective(&self, now: i64, asks_again: impl Fn(&roll_auth::scope::Rule) -> bool) -> (Scope, Vec<Option<String>>) {
         let mut s = self.rules.clone();
+        let mut approvals = Vec::new();
         s.0.extend(self.temporary.iter().filter(|t| t.until > now).filter_map(|t| {
             let mut r = t.rule.clone();
             if !t.gated && asks_again(&r) {
@@ -332,9 +350,29 @@ impl Grant {
                 }
                 r.actions.values_mut().for_each(|e| *e = roll_auth::scope::Effect::Ask);
             }
+            approvals.push(t.approval.clone());
             Some(r)
         }));
-        s
+        (s, approvals)
+    }
+
+    /// What rule `i` of `scope` is, `scope` and `temporary` being what [`Grant::effective`] made
+    /// of this grant (with rules added after it, such as a person's own, named as the session's).
+    pub fn decided(&self, scope: &Scope, temporary: &[Option<String>], i: usize) -> Option<crate::decided::Decided> {
+        use crate::decided::Decided;
+        let text = scope.0.get(i)?.clone();
+        if self.kind == "session" {
+            return Some(Decided::Session { text });
+        }
+        let own = self.rules.0.len();
+        if i < own {
+            let (index, hash) = match &self.narrowed {
+                Some((at, hash)) => (*at.get(i)?, hash.clone()),
+                None => (i, crate::decided::rules_hash(&self.rules)),
+            };
+            return Some(Decided::Rule { index, hash, text });
+        }
+        Some(Decided::Temporary { approval: temporary.get(i - own)?.clone(), text })
     }
 
     pub fn kind(&self) -> GrantKind {
@@ -354,7 +392,10 @@ impl Grant {
     /// `read`, and nothing asks. A read-only access token's grant, as the evaluator sees it.
     pub fn read_only(&mut self) {
         let narrow = |r: &mut roll_auth::scope::Rule| r.actions.retain(|a, e| *a == roll_auth::scope::Action::Read && *e == roll_auth::scope::Effect::Allow);
+        let hash = crate::decided::rules_hash(&self.rules);
         self.rules.0.iter_mut().for_each(narrow);
+        let at = self.rules.0.iter().enumerate().filter(|(_, r)| !r.actions.is_empty()).map(|(i, _)| i).collect();
+        self.narrowed = Some((at, hash));
         self.rules.0.retain(|r| !r.actions.is_empty());
         self.temporary.iter_mut().for_each(|t| narrow(&mut t.rule));
         self.temporary.retain(|t| !t.rule.actions.is_empty());
@@ -411,12 +452,12 @@ fn insert_oauth_grant(c: &code_sql::Conn<'_>, grant_id: &str, client: &Client, n
     // Only a person consents: the operator's own connection (no `user`) has no personal anything.
     let consented = signed_in == SignedIn::ByPerson && user.is_some();
     // The same room a token takes: everyone's, and its person's.
-    let count: i64 = c.query_row("SELECT COUNT(*) FROM grants WHERE revoked_at IS NULL AND kind <> 'workload'", (), |r| r.get(0))?;
+    let count: i64 = c.query_row(&format!("SELECT COUNT(*) FROM grants WHERE {COUNTED_GRANTS}"), [now], |r| r.get(0))?;
     if count as usize >= MAX_GRANTS {
         return Err(Error::Conflict(format!("at most {MAX_GRANTS} tokens: revoke some first")));
     }
     if let Some(u) = user {
-        let theirs: i64 = c.query_row("SELECT COUNT(*) FROM grants WHERE user_id = ? AND revoked_at IS NULL AND kind <> 'workload'", [u], |r| r.get(0))?;
+        let theirs: i64 = c.query_row(&format!("SELECT COUNT(*) FROM grants WHERE user_id = ? AND {COUNTED_GRANTS}"), params![u, now], |r| r.get(0))?;
         if theirs as usize >= USER_MAX_GRANTS {
             return Err(Error::Conflict(format!("a person has at most {USER_MAX_GRANTS} live tokens and connections: revoke some first")));
         }
@@ -609,6 +650,10 @@ pub struct AuditEvent {
     /// credential; a row still says which token made it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connection: Option<String>,
+    /// The rule that allowed it or asked (docs/permissions.md, "Which rule decided"): a request's
+    /// allow or ask only. A denial, and every other kind of row, has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<crate::decided::Decided>,
 }
 
 /// The window [`Store::failure_jumps`] looks at, and how many server errors in it count.
@@ -710,7 +755,7 @@ fn audit_writer(db: Db, rx: std::sync::mpsc::Receiver<AuditEvent>, pending: Arc<
     }
 }
 
-const AUDIT_FIELDS: &str = "id, at, grant_id, grant_name, source, tool, method, route, product, action, resource, decision, approval, status, args, ip, duration_ms, client, user_id, connection";
+const AUDIT_FIELDS: &str = "id, at, grant_id, grant_name, source, tool, method, route, product, action, resource, decision, approval, status, args, ip, duration_ms, client, user_id, connection, rule";
 
 /// Text as a row may hold it: Postgres refuses a NUL (a path can carry `%00`).
 fn text(s: &str) -> code_sql::Value {
@@ -721,7 +766,7 @@ fn opt(s: &Option<String>) -> code_sql::Value {
     s.as_deref().map_or(code_sql::Value::Null, text)
 }
 
-fn audit_values(e: &AuditEvent) -> [code_sql::Value; 20] {
+fn audit_values(e: &AuditEvent) -> [code_sql::Value; 21] {
     use code_sql::Value::{Int, Null};
     [
         text(&e.id),
@@ -744,6 +789,7 @@ fn audit_values(e: &AuditEvent) -> [code_sql::Value; 20] {
         opt(&e.client),
         opt(&e.user),
         opt(&e.connection),
+        e.rule.as_ref().and_then(|r| serde_json::to_string(r).ok()).map_or(Null, code_sql::Value::Text),
     ]
 }
 
@@ -751,7 +797,7 @@ fn audit_values(e: &AuditEvent) -> [code_sql::Value; 20] {
 /// settling time). A batch that fails is written row by row, so one bad row loses only itself.
 fn write_audit(db: &Db, events: &[AuditEvent]) {
     let insert = |rows: &[AuditEvent]| -> std::result::Result<(), code_sql::Error> {
-        let marks = format!("({})", vec!["?"; 20].join(", "));
+        let marks = format!("({})", vec!["?"; 21].join(", "));
         let sql = format!("INSERT INTO audit ({AUDIT_FIELDS}) VALUES {}", vec![marks.as_str(); rows.len()].join(", "));
         let args: Vec<code_sql::Value> = rows.iter().flat_map(audit_values).collect();
         db.write_unsynced(|c| {
@@ -809,6 +855,7 @@ fn grant_row(r: &code_sql::Row<'_>) -> code_sql::Result<Grant> {
     };
     Ok(Grant {
         read_only: false,
+        narrowed: None,
         id: r.get(0)?,
         name: r.get(1)?,
         kind: match r.get::<_, String>(2)?.as_str() {
@@ -841,7 +888,7 @@ fn grant_row(r: &code_sql::Row<'_>) -> code_sql::Result<Grant> {
     })
 }
 
-pub(crate) const AUDIT_COLUMNS: &str = "id, at, grant_id, grant_name, source, tool, method, route, product, action, resource, decision, approval, status, args, ip, duration_ms, client, user_id, connection";
+pub(crate) const AUDIT_COLUMNS: &str = "id, at, grant_id, grant_name, source, tool, method, route, product, action, resource, decision, approval, status, args, ip, duration_ms, client, user_id, connection, rule";
 
 pub(crate) fn audit_row(r: &code_sql::Row<'_>) -> code_sql::Result<AuditEvent> {
     let a: Option<String> = r.get(14)?;
@@ -866,6 +913,8 @@ pub(crate) fn audit_row(r: &code_sql::Row<'_>) -> code_sql::Result<AuditEvent> {
         client: r.get(17)?,
         user: r.get(18)?,
         connection: r.get(19)?,
+        // A row this version can't read names no rule, rather than failing the page.
+        rule: r.get::<_, Option<String>>(20)?.and_then(|j| serde_json::from_str(&j).ok()),
     })
 }
 
@@ -1054,6 +1103,10 @@ impl Store {
             db.add_column("audit", "connection", "TEXT")?;
         }
         db.ensure_schema("CREATE INDEX IF NOT EXISTS audit_connection ON audit (connection, at) WHERE connection IS NOT NULL;")?;
+        // The rule that allowed or asked ([`crate::decided::Decided`], JSON): older rows have none.
+        if !db.has_column("audit", "rule")? {
+            db.add_column("audit", "rule", "TEXT")?;
+        }
         // What environment and path a request was about (a remembered approval keeps to them), and
         // who approved it so far (a policy can ask for several people).
         // ...and the route's own rule a lend's approval covers too (`also`).
@@ -1140,6 +1193,11 @@ impl Store {
         if !db.has_column("grants", "consented")? {
             db.add_column("grants", "consented", "INTEGER")?;
         }
+        // An exchanged child's parent (store/exchange.rs): revoking a grant finds its children.
+        if !db.has_column("grants", "parent")? {
+            db.add_column("grants", "parent", "TEXT")?;
+        }
+        db.ensure_schema("CREATE INDEX IF NOT EXISTS grants_parent ON grants (parent) WHERE parent IS NOT NULL;")?;
         let (audit_tx, rx) = std::sync::mpsc::sync_channel(AUDIT_QUEUE);
         let (writer, audit_pending) = (db.clone(), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
         let pending = audit_pending.clone();
@@ -1294,13 +1352,13 @@ impl Store {
         let kind_s = if kind == GrantKind::Oauth { "oauth" } else { "token" };
         self.db.write(|c| {
             // Live ones: a revoked token doesn't keep a place.
-            let count: i64 = c.query_row("SELECT COUNT(*) FROM grants WHERE revoked_at IS NULL AND kind <> 'workload'", (), |r| r.get(0))?;
+            let count: i64 = c.query_row(&format!("SELECT COUNT(*) FROM grants WHERE {COUNTED_GRANTS}"), [now], |r| r.get(0))?;
             if count as usize >= MAX_GRANTS {
                 return Err(Error::Conflict(format!("at most {MAX_GRANTS} tokens: revoke some first")));
             }
             // One person never fills everyone's room.
             if let Some(u) = user {
-                let theirs: i64 = c.query_row("SELECT COUNT(*) FROM grants WHERE user_id = ? AND revoked_at IS NULL AND kind <> 'workload'", [u], |r| r.get(0))?;
+                let theirs: i64 = c.query_row(&format!("SELECT COUNT(*) FROM grants WHERE user_id = ? AND {COUNTED_GRANTS}"), params![u, now], |r| r.get(0))?;
                 if theirs as usize >= USER_MAX_GRANTS {
                     return Err(Error::Conflict(format!("a person has at most {USER_MAX_GRANTS} live tokens and connections: revoke some first")));
                 }
@@ -1494,7 +1552,11 @@ impl Store {
         // A refresh token opens nothing but the token endpoint.
         // Only what signs a request in: a token's secret or an access token (never a refresh
         // token, spent or not).
-        Ok(row.filter(|(g, kind, exp)| matches!(kind.as_str(), "token" | "access") && exp.is_none_or(|e| e > now) && g.usable(now)).map(|(g, ..)| g))
+        // An exchanged child only while its ancestors hold it.
+        match row.filter(|(g, kind, exp)| matches!(kind.as_str(), "token" | "access") && exp.is_none_or(|e| e > now) && g.usable(now)) {
+            Some((g, ..)) if self.lineage_holds(&g, now)? => Ok(Some(g)),
+            _ => Ok(None),
+        }
     }
 
     /// A workload token is fixed (minutes, within its identity's scope): never edited, rotated or
@@ -1565,6 +1627,7 @@ impl Store {
                 return Err(Error::NotFound(format!("no token {id}")));
             }
             c.execute("DELETE FROM grant_secrets WHERE grant_id = ?", [id])?;
+            revoke_children(c, id, now, "the token it was made from was revoked")?;
             Ok(())
         })?;
         self.get(id)
@@ -1588,6 +1651,7 @@ impl Store {
             for id in ids {
                 c.execute("UPDATE grants SET revoked_at = ?, revoked_why = ? WHERE id = ? AND revoked_at IS NULL", params![now, why, id])?;
                 c.execute("DELETE FROM grant_secrets WHERE grant_id = ?", [id.as_str()])?;
+                revoke_children(c, id, now, &why)?;
             }
             Ok(())
         })?;
@@ -1688,6 +1752,8 @@ impl Store {
             let Some(id) = id else { return Ok::<_, Error>(None) };
             let mut n = c.execute("UPDATE grants SET revoked_at = ?, revoked_why = ? WHERE id = ? AND revoked_at IS NULL", params![now, why, id])?;
             c.execute("DELETE FROM grant_secrets WHERE grant_id = ?", [&id])?;
+            // The children made from it: whoever has the secret could have made them too.
+            n += revoke_children(c, &id, now, &format!("the token it was made from leaked: {why}"))?;
             // A bootstrap token's or machine credential's: its whole chain, spent or not.
             let chain: Option<Option<String>> = c.query_row("SELECT chain FROM grants WHERE id = ?", [&id], |r| r.get(0)).optional()?;
             if let Some(chain) = chain.flatten() {
@@ -2307,8 +2373,9 @@ impl Store {
     }
 
     /// Drop audit rows older than `days`, approvals decided or expired a day ago, spent codes and
-    /// expired secrets, OAuth connections that ended `days` ago (each `roll login` and MCP client
-    /// connection is one; scoped tokens stay listed), and kept clients no grant names any more.
+    /// expired secrets, OAuth connections and exchanged children that ended `days` ago (each `roll
+    /// login` and MCP client connection is one; scoped tokens stay listed), and kept clients no
+    /// grant names any more.
     pub fn prune(&self, days: i64) -> Result<()> {
         let now = code_sql::now_ms();
         // The audit log in bounded batches, oldest first: one huge delete would hold the write
@@ -2343,7 +2410,7 @@ impl Store {
             }
             c.execute(&format!("DELETE FROM grants WHERE id IN ({ended})"), [day])?;
             // A connection that ended as long ago as the log keeps: nothing still points at it.
-            let gone = "SELECT id FROM grants WHERE kind = 'oauth' AND COALESCE(revoked_at, expires_at) < ?";
+            let gone = "SELECT id FROM grants WHERE (kind = 'oauth' OR parent IS NOT NULL) AND COALESCE(revoked_at, expires_at) < ?";
             for table in ["grant_secrets", "grant_networks", "approvals", "grant_names"] {
                 c.execute(&format!("DELETE FROM {table} WHERE grant_id IN ({gone})"), [before])?;
             }
@@ -2666,6 +2733,7 @@ impl Store {
                     params![now, "its refresh token was used again after it was spent: someone else may have a copy", grant_id],
                 )?;
                 c.execute("DELETE FROM grant_secrets WHERE grant_id = ?", [&grant_id])?;
+                revoke_children(c, &grant_id, now, "the connection it was made from was revoked")?;
                 return Ok(Outcome::Reused(grant_id));
             }
             if exp.is_some_and(|e| e <= now) || revoked.is_some() || grant_exp.is_some_and(|e| e <= now) {
@@ -2705,6 +2773,7 @@ impl Store {
                     client: None,
                     user: None,
                     connection: None,
+                    rule: None,
                 });
                 Err(Error::OAuth("invalid_grant", "this refresh token was just used: use the tokens that answer gave".into()))
             }
@@ -2733,6 +2802,7 @@ impl Store {
                     client: None,
                     user: None,
                     connection: None,
+                    rule: None,
                 });
                 Err(Error::OAuth("invalid_grant", "this refresh token was already used, so the connection was revoked: connect again".into()))
             }
@@ -2748,10 +2818,17 @@ impl Store {
             // A refresh token is the connection: revoking it ends the grant and every access token
             // it gave (RFC 7009 2.1), so a client's sign-out leaves nothing listed as live.
             let grant: Option<String> = c.query_row("SELECT grant_id FROM grant_secrets WHERE hash = ? AND kind = 'refresh'", [&h], |r| r.get(0)).optional()?;
+            // An exchanged child's own token is the child, as a refresh token is its connection:
+            // whoever handed it to a sub-agent ends it when the sub-agent is done.
+            let grant = match grant {
+                Some(g) => Some(g),
+                None => c.query_row("SELECT s.grant_id FROM grant_secrets s JOIN grants g ON g.id = s.grant_id WHERE s.hash = ? AND s.kind = 'token' AND g.parent IS NOT NULL", [&h], |r| r.get(0)).optional()?,
+            };
             match &grant {
                 Some(g) => {
                     c.execute("UPDATE grants SET revoked_at = ?, revoked_why = ? WHERE id = ? AND revoked_at IS NULL", params![now, "its client revoked it", g])?;
                     c.execute("DELETE FROM grant_secrets WHERE grant_id = ?", [g])?;
+                    revoke_children(c, g, now, "the token it was made from was revoked")?;
                 }
                 None => {
                     c.execute("DELETE FROM grant_secrets WHERE hash = ? AND kind = 'access'", [&h])?;

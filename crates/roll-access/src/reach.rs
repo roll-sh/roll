@@ -102,10 +102,13 @@ fn kind(product: &str) -> Option<&'static str> {
     })
 }
 
-/// The rule of `scope` that gives `outcome` for `action` on `target`: the first whose effect it is.
-/// feat/access-matched-rule's `Scope::decide` answers the same once it lands.
+/// The rule of `scope` that gives `outcome` for `action` on `target`, as the gate reports it
+/// (`Scope::decide`, the one evaluator's own answer).
 fn deciding<'a>(scope: &'a Scope, target: &Target, action: Action, outcome: Outcome) -> Option<&'a Rule> {
-    scope.0.iter().find(|r| r.actions.get(&action).map(|e| Outcome::from(*e)) == Some(outcome) && r.matches(target))
+    match scope.decide(target, action) {
+        (o, Some(i)) if o == outcome => scope.0.get(i),
+        _ => None,
+    }
 }
 
 /// What a grant row is, as a reader calls it.
