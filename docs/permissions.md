@@ -1244,8 +1244,40 @@ type AuditEvent = {
                                        // User-Agent; one line, at most 120 characters
   user?: string;                       // the person who did it (usr_…), when a person did
   connection?: string;                 // the MCP connection that made it (conn_…), on MCP calls
+  rule?: Decided;                      // the rule that allowed or asked a request ("Which rule decided")
 };
 ```
+
+- **Which rule decided** (`rule`, as GCP's Policy Troubleshooter and AWS's policy simulator name
+  the statement that matched): a request's `allow` or `ask` names the rule that gave it, so
+  "why could this token do that?" has an answer and a token is tightened knowing which rule
+  each request used.
+
+  ```ts
+  type Decided =
+    | { kind: "rule"; index: number; hash: string; text: Rule } // the token's rule `index` (from 0);
+                                                                 // `hash`: its rules then (12 hex digits
+                                                                 // of their JSON's SHA-256)
+    | { kind: "temporary"; approval?: string; text: Rule }      // a rule an approval allowed for a while
+    | { kind: "session"; text: Rule }                            // a person's session: their role in the
+                                                                 // project `text` names, or what they own
+    | { kind: "ask_otherwise" };                                 // no rule: the token asks for the rest
+  ```
+
+  - **How it's found:** the evaluator finds it as it decides (`Scope::decide`: the first rule
+    whose effect is the outcome), never by deciding again; a denial has none, because no rule
+    refuses. A request that needs several actions names the rule of the action its row is about
+    (the weakest), and each second check (a copy's or a link's `reveal`) names its own.
+  - **Its rule, as it was:** `text` is the rule itself, so a row still says what allowed it after
+    the token changes; a `hash` other than the one its rules have now says they've changed since.
+    A read-only secret's rules are narrowed to reading, and `index` and `hash` are still the
+    stored rules'.
+  - **An ask the policy adds** (agents always ask) names the rule that allowed it; the row's
+    `approval` is the person who said yes. A pending approval's `ask` row names the rule that
+    asked.
+  - It's in `GET /v1/access/audit` (and `access_audit_log`'s rows), sinks, the CSV export's last
+    column (as JSON), the audit page's row detail, and `/check`'s answer. Rows from before it
+    existed have none.
 
 - **One agent session's rows** (`connection`, as Cloudflare's MCP portal logs and Kong's MCP
   traces group calls per client session): every row an MCP connection's calls write carries
@@ -1917,7 +1949,7 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | --- | --- | --- |
 | `GET /v1/access` | any grant | the caller: the operator, or its own grant (rules, expiry) |
 | `GET /v1/access/catalog` | any grant | products, actions, presets, every classified route, and `lifetime_caps` (`[{product, days, why}]`: products whose own policy caps the grants that reach them) |
-| `POST /v1/access/check` | any grant | `{method, path, body?, headers?, token?, rules?, ask_otherwise?}` → `{decision, product, action, resource, route, why?}`: what the evaluator would decide, without running it. A grant checks itself; the operator names `token`; with `rules` (and `ask_otherwise`), the decision a token made with them would get, never stored: the operator's any rules, a person's as their own token would be, a grant's only rules it covers (403 otherwise). `token` with `rules` is a 400 ("Testing access as code") |
+| `POST /v1/access/check` | any grant | `{method, path, body?, headers?, token?, rules?, ask_otherwise?}` → `{decision, product, action, resource, route, rule, why?}`: what the evaluator would decide, without running it, and the rule that would allow or ask (`rule`, "Which rule decided"; `null` for a denial). A grant checks itself; the operator names `token`; with `rules` (and `ask_otherwise`), the decision a token made with them would get, never stored: the operator's any rules, a person's as their own token would be, a grant's only rules it covers (403 otherwise). `token` with `rules` is a 400 ("Testing access as code") |
 | `GET /v1/access/tokens` | access read | grants, newest first (no secrets), each with `activity`: its last day's requests `{allowed, denied, asked}`; `?product=` (and `&resource=`) only those with a rule on that product by name (naming that `{id}` or `{project}`), as a product's page lists its own tokens; `?kind=workload` the workload tokens instead |
 | `POST /v1/access/tokens` | access admin | `{name, rules, expires_at?, ip_allow?, rate_per_minute?, decoy?}` → 201 `{grant, token}`; `token` is shown this once; `decoy`: a honeytoken ("Decoy tokens"); 403 `reauth_required` from a session without a recent proof |
 | `GET /v1/access/tokens/{id}` | access read | a grant |

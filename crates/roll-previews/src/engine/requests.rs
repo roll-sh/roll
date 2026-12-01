@@ -45,7 +45,7 @@ impl Engine {
 
     /// The feedback left on `path` of a preview's pages (the latest 50, oldest first), for the
     /// button that lists it: roll previews' own proxy, and roll apps' for its `pv-` environments.
-    /// Nothing for a branch's preview (no change to read from) or one that doesn't exist.
+    /// Nothing for a preview that doesn't exist.
     pub async fn notes_of(&self, preview: &str, path: &str) -> anyhow::Result<Vec<crate::notes::Note>> {
         let mut here: Vec<crate::notes::Note> = self.open_notes(preview).await?.into_iter().filter(|n| n.path == path).collect();
         let skip = here.len().saturating_sub(50);
@@ -71,22 +71,32 @@ impl Engine {
     }
 
     /// Which notes are open on each of `rows`' previews, by preview (one with none is left out):
-    /// its change's notes nobody has resolved, the latest 500, oldest first. Read for all of them
-    /// at once, however many: one batched read of their changes' notes
-    /// ([`Source::feedback_of`]) and one of what's resolved, so a list counts its rows' notes
-    /// without a read per row. A branch's preview has no change to hold notes.
+    /// the notes nobody has resolved, the latest 500, oldest first. A change's preview's are its
+    /// change's comment reviews; one of no change (a branch's, main's, a Git URL service's) keeps
+    /// its own ([`Store::add_own_note`]). Read for all of them at once, however many: one batched
+    /// read of their changes' notes ([`Source::feedback_of`]), one of the previews' own and one
+    /// of what's resolved, so a list counts its rows' notes without a read per row.
     ///
     /// [`Source::feedback_of`]: crate::ports::Source::feedback_of
+    /// [`Store::add_own_note`]: crate::store::Store::add_own_note
     pub async fn open_notes_in<'a>(&self, rows: impl IntoIterator<Item = &'a crate::store::Row>) -> anyhow::Result<std::collections::HashMap<String, Vec<crate::notes::Note>>> {
-        let with: Vec<(&str, &str)> = rows.into_iter().filter_map(|r| Some((r.id.as_str(), r.change_id.as_deref()?))).collect();
-        if with.is_empty() {
+        let rows: Vec<&crate::store::Row> = rows.into_iter().collect();
+        if rows.is_empty() {
             return Ok(std::collections::HashMap::new());
         }
-        let mut feedback = self.source.feedback_of(&with.iter().map(|(_, change)| change.to_string()).collect::<Vec<_>>()).await?;
-        let resolved = self.store.resolved_notes_of(&with.iter().map(|(id, _)| id.to_string()).collect::<Vec<_>>())?;
+        let changes: Vec<String> = rows.iter().filter_map(|r| r.change_id.clone()).collect();
+        let mut feedback = if changes.is_empty() { Default::default() } else { self.source.feedback_of(&changes).await? };
+        let own: Vec<String> = rows.iter().filter(|r| r.change_id.is_none()).map(|r| r.id.clone()).collect();
+        let mut kept = if own.is_empty() { Default::default() } else { self.store.own_notes_of(&own)? };
+        let resolved = self.store.resolved_notes_of(&rows.iter().map(|r| r.id.clone()).collect::<Vec<_>>())?;
         let mut open = std::collections::HashMap::new();
-        for (id, change) in with {
-            let mut here: Vec<crate::notes::Note> = feedback.remove(change).unwrap_or_default().into_iter().filter(|n| !resolved.contains(&(id.to_string(), n.id.clone()))).collect();
+        for r in rows {
+            let id = r.id.as_str();
+            let all = match r.change_id.as_deref() {
+                Some(change) => feedback.remove(change).unwrap_or_default(),
+                None => crate::notes::thread(kept.remove(id).unwrap_or_default()),
+            };
+            let mut here: Vec<crate::notes::Note> = all.into_iter().filter(|n| !resolved.contains(&(id.to_string(), n.id.clone()))).collect();
             let skip = here.len().saturating_sub(500);
             here.drain(..skip);
             if !here.is_empty() {
@@ -97,7 +107,7 @@ impl Engine {
     }
 
     /// The open notes across `rows` (a project's previews the caller reads), newest first, each
-    /// naming its preview and change: `GET /v1/previews/projects/{project}/notes`. `unanswered`:
+    /// naming its preview and what it previews (a change, or a branch): `GET /v1/previews/projects/{project}/notes`. `unanswered`:
     /// only those nobody but their author has said anything under. One page of at most `limit`,
     /// from after the cursor `after` ([`crate::notes::cursor`]), and where the next starts
     /// (`None`: that was the last). Read as [`Engine::open_notes_in`] reads them, plus two reads
@@ -113,7 +123,6 @@ impl Engine {
         let mut open = self.open_notes_in(live()).await?;
         let mut all: Vec<crate::notes::ProjectNote> = Vec::new();
         for r in live() {
-            let Some(change) = &r.change_id else { continue };
             for mut note in open.remove(&r.id).unwrap_or_default() {
                 let waits = note.unanswered();
                 if unanswered && !waits {
@@ -125,7 +134,7 @@ impl Engine {
                         reply.outside = true;
                     }
                 }
-                all.push(crate::notes::ProjectNote { note, unanswered: waits, preview: r.id.clone(), title: r.title.clone(), change: change.clone(), repo: r.repo.clone(), number: r.number, github_pr: r.github_pr });
+                all.push(crate::notes::ProjectNote { note, unanswered: waits, preview: r.id.clone(), title: r.title.clone(), change: r.change_id.clone(), branch: r.branch.clone(), repo: r.repo.clone(), number: r.number, github_pr: r.github_pr });
             }
         }
         // Newest first; two at one time (a review's is kept to the second) by id, so a cursor
@@ -149,22 +158,78 @@ impl Engine {
         Ok((all, next))
     }
 
-    /// `by` resolves a note on a change's preview page (Vercel Comments): it must be one of the
-    /// change's feedback notes; the page's button stops listing it.
+    /// Every note on a preview's pages, resolved ones too, each with its replies: its change's
+    /// comment reviews, or the preview's own when it previews no change (a branch's, main's, a
+    /// Git URL service's).
+    pub(crate) async fn notes_on(&self, r: &Row) -> Result<Vec<crate::notes::Note>> {
+        match r.change_id.as_deref() {
+            Some(change) => self.source.feedback(change).await.map_err(|e| Error::Internal(format!("{e:#}"))),
+            None => Ok(crate::notes::thread(self.store.own_notes_of(std::slice::from_ref(&r.id))?.remove(&r.id).unwrap_or_default())),
+        }
+    }
+
+    /// `body` (a note or a reply, in a comment review's shape) said on a preview by `by`: a review
+    /// on its change, or kept as the preview's own when it previews none (a reply's or a
+    /// resolve's mail to the note's author queued as roll code's review would queue it). Its id;
+    /// `None` when the change takes none. `outside`: a share link's guest's words.
+    async fn say_on(&self, r: &Row, body: &str, by: &str, outside: bool) -> anyhow::Result<Option<String>> {
+        let Some(change) = r.change_id.as_deref() else {
+            let review = self.store.add_own_note(&r.id, body, by, outside)?;
+            let note_author = match crate::notes::parse_reply(body) {
+                Some((to, _)) => self.notes_on(r).await?.into_iter().find(|n| n.id == to).map(|n| n.by),
+                None => None,
+            };
+            if let Err(e) = self.tell(r, &review, by, body, None, note_author.as_deref()) {
+                tracing::warn!(preview = %r.id, error = %e, "previews: queueing the mail about a note");
+            }
+            return Ok(Some(review));
+        };
+        self.source.comment(change, body, by, outside).await
+    }
+
+    /// `POST …/{id}/notes`: a note (`body` in the dashboard's shape, `feedbackBody`) or a reply to
+    /// one of its notes (`replyBody`), posted by `by` from roll's window, on a preview of no
+    /// change: kept as the preview's own. A change's preview's go on its change as reviews (roll
+    /// code's own route), so they're a 409 here. Its id.
+    pub async fn post_note(&self, id: &str, body: &str, by: &str) -> Result<String> {
+        let r = self.store.row(id)?;
+        if r.change_id.is_some() {
+            return Err(Error::Conflict("a change's preview keeps its notes on the change: post them there as comment reviews".into()));
+        }
+        if body.len() > crate::notes::DRAFT_MAX {
+            return Err(Error::BadRequest(format!("a note is {} KiB at most", crate::notes::DRAFT_MAX >> 10)));
+        }
+        if let Some((to, _)) = crate::notes::parse_reply(body) {
+            if !self.notes_on(&r).await?.iter().any(|n| n.id == to) {
+                return Err(Error::NotFound(format!("no note {to} on this preview")));
+            }
+        } else if crate::notes::parse(body).is_none() {
+            return Err(Error::BadRequest("expected a note (\"**Feedback on the preview** · …\") or a reply (\"**Reply on the preview** · `<note>`\")".into()));
+        }
+        let review = self.say_on(&r, body, by, false).await.map_err(|e| match e.downcast::<Error>() {
+            Ok(e) => e,
+            Err(e) => Error::Internal(format!("{e:#}")),
+        })?;
+        let review = review.ok_or_else(|| Error::Internal("the note wasn't kept".into()))?;
+        self.store.log(id, &format!("{by} left a note on its page"))?;
+        Ok(review)
+    }
+
+    /// `by` resolves a note on a preview's page (Vercel Comments): it must be one of the
+    /// preview's notes; the page's button stops listing it.
     pub async fn resolve_note(&self, id: &str, note: &str, by: &str) -> Result<()> {
         let r = self.store.row(id)?;
-        let change = r.change_id.as_deref().ok_or_else(|| Error::BadRequest("only a change's preview has notes".into()))?;
-        let notes = self.source.feedback(change).await.map_err(|e| Error::Internal(format!("{e:#}")))?;
+        let notes = self.notes_on(&r).await?;
         if !notes.iter().any(|n| n.id == note) {
-            return Err(Error::NotFound(format!("no note {note} on this preview's change")));
+            return Err(Error::NotFound(format!("no note {note} on this preview")));
         }
         self.store.resolve_note(id, note, by)?;
         self.store.log(id, &format!("{by} resolved a note on its page"))?;
-        // Said on the change too: its pull request and the note's Slack thread hear it. Best
-        // effort: the page has it resolved either way.
+        // Said under the note too (on a change: its pull request and the note's Slack thread
+        // hear it). Best effort: the page has it resolved either way.
         let said = code_control::review::preview_note::reply_body(note, crate::notes::RESOLVED);
-        if let Err(e) = self.source.comment(change, &said, by, false).await {
-            tracing::warn!(preview = %id, error = %e, "previews: saying a note was resolved on its change");
+        if let Err(e) = self.say_on(&r, &said, by, false).await {
+            tracing::warn!(preview = %id, error = %e, "previews: saying a note was resolved");
         }
         Ok(())
     }
@@ -173,10 +238,11 @@ impl Engine {
     /// code's issues, which an agent can claim; Vercel Comments' "Create issue"), labelled
     /// `preview-feedback`, its words as they are (a guest's marked as someone's outside the team,
     /// so MCP's lockdown withholds them from an agent that claims it), with where it was left;
-    /// said on the change. Once a note: asked again, the same one.
+    /// said on the change. Once a note: asked again, the same one. A preview of no change has no
+    /// change to say it on, nor a tracker sync to follow it: a 409.
     pub async fn note_to_work(&self, id: &str, note: &str, by: &str) -> Result<crate::notes::NoteWork> {
         let r = self.store.row(id)?;
-        let change = r.change_id.as_deref().ok_or_else(|| Error::BadRequest("only a change's preview has notes".into()))?;
+        let change = r.change_id.as_deref().ok_or_else(|| Error::Conflict("a work item is made from a change's preview's note: this preview has no change".into()))?;
         if let Some((number, url)) = self.store.note_work(id)?.remove(note) {
             return Ok(crate::notes::NoteWork { number, url });
         }
@@ -887,21 +953,20 @@ impl Engine {
             return Err(Error::Forbidden("this share link doesn't take notes".into()));
         }
         let r = self.store.row(id)?;
-        let change = r.change_id.clone().ok_or_else(|| Error::BadRequest("only a change's preview has notes".into()))?;
         let url = self.store.services(id)?.into_iter().next().map(|s| s.url).unwrap_or_default();
         let (by, body) = crate::notes::guest_body(n, &url, id, &share.label).map_err(Error::BadRequest)?;
         // Its place in the hour's ten, taken in one write before the note is made: posts at once
         // can't all pass the count.
         let slot = self.store.take_guest_slot(id, &share.id, crate::notes::GUEST_PER_HOUR)?.ok_or_else(|| Error::Conflict(format!("{} notes an hour through one share link: try again later", crate::notes::GUEST_PER_HOUR)))?;
         // A guest's words: outside the team, wherever the review is read (MCP's lockdown).
-        let made = self.source.comment(&change, &body, &by, true).await;
+        let made = self.say_on(&r, &body, &by, true).await;
         let review = match made {
             Ok(Some(r)) => r,
             Ok(None) | Err(_) => {
                 let _ = self.store.drop_guest_slot(id, &slot);
                 return Err(match made {
                     Err(e) => Error::Internal(format!("{e:#}")),
-                    _ => Error::Conflict("this preview's change takes no notes".into()),
+                    _ => Error::Conflict("this preview takes no notes".into()),
                 });
             }
         };
@@ -934,9 +999,7 @@ impl Engine {
     /// hour, as a picture is. A fork's preview's too: what's kept is read as untrusted data
     /// wherever it's read.
     pub async fn keep_recording(&self, id: &str, guest: Option<&crate::store::LiveShare>, service: &str, bytes: Vec<u8>) -> Result<Option<String>> {
-        if self.store.row(id)?.change_id.is_none() {
-            return Err(Error::BadRequest("only a change's preview has notes".into()));
-        }
+        self.store.row(id)?;
         if !self.store.keeps_recordings() {
             return Ok(None);
         }
@@ -972,14 +1035,13 @@ impl Engine {
     }
 
     /// `GET …/notes/{note}/recording`: a note's session replay, for whoever reads the note: only
-    /// while the note is one of the change's and nobody resolved it (one whose note is gone is
+    /// while the note is one of the preview's and nobody resolved it (one whose note is gone is
     /// dropped here). The recording's JSON, the origin of the service whose page sent it (the
     /// one place its player may load from), and whether it's a guest's.
     pub async fn note_recording(&self, id: &str, note: &str) -> Result<NoteRecording> {
         let r = self.store.row(id)?;
         let none = || Error::NotFound("that note has no session replay".into());
-        let change = r.change_id.as_deref().ok_or_else(none)?;
-        let notes = self.source.feedback(change).await.map_err(|e| Error::Internal(format!("{e:#}")))?;
+        let notes = self.notes_on(&r).await?;
         if !notes.iter().any(|n| n.id == note) || self.store.resolved_notes(id)?.contains(note) {
             self.store.drop_recording(id, note)?;
             return Err(none());
@@ -997,9 +1059,7 @@ impl Engine {
     /// kept sealed. A fork's preview's too: a draft is read as untrusted data wherever it's read,
     /// and posts nothing by itself.
     pub fn keep_draft(&self, id: &str, bytes: &[u8]) -> Result<Option<String>> {
-        if self.store.row(id)?.change_id.is_none() {
-            return Err(Error::BadRequest("only a change's preview has notes".into()));
-        }
+        self.store.row(id)?;
         if !self.store.keeps_drafts() {
             return Ok(None);
         }
@@ -1031,9 +1091,7 @@ impl Engine {
     /// request log is. `None` when there are none. A share link's guest's within their link's
     /// notes an hour, as a picture is.
     pub async fn keep_requests(&self, id: &str, guest: Option<&crate::store::LiveShare>, lines: Vec<crate::RequestLine>) -> Result<Option<String>> {
-        if self.store.row(id)?.change_id.is_none() {
-            return Err(Error::BadRequest("only a change's preview has notes".into()));
-        }
+        self.store.row(id)?;
         if let Some(share) = guest {
             if !share.notes {
                 return Err(Error::Forbidden("this share link doesn't take notes".into()));
@@ -1087,12 +1145,11 @@ impl Engine {
         Ok(by_note)
     }
 
-    /// `note` is one of the preview's change's notes and `by` its author (every name the caller
-    /// goes by; `None` for the operator): who may attach what its reviewer's page handed roll.
+    /// `note` is one of the preview's notes and `by` its author (every name the caller goes by;
+    /// `None` for the operator): who may attach what its reviewer's page handed roll.
     async fn own_note(&self, r: &Row, note: &str, by: Option<&[String]>) -> Result<()> {
-        let change = r.change_id.as_deref().ok_or_else(|| Error::BadRequest("only a change's preview has notes".into()))?;
-        let notes = self.source.feedback(change).await.map_err(|e| Error::Internal(format!("{e:#}")))?;
-        let n = notes.iter().find(|n| n.id == note).ok_or_else(|| Error::NotFound(format!("no note {note} on this preview's change")))?;
+        let notes = self.notes_on(r).await?;
+        let n = notes.iter().find(|n| n.id == note).ok_or_else(|| Error::NotFound(format!("no note {note} on this preview")))?;
         let author = n.by.trim_start_matches('@');
         if by.is_some_and(|names| !names.iter().any(|b| b.trim_start_matches('@').eq_ignore_ascii_case(author))) {
             return Err(Error::Forbidden("only the note's own author attaches what their page kept for it".into()));
@@ -1149,19 +1206,26 @@ impl Engine {
     /// project's `note_mail` is off. Queued: [`Engine::tend_tells`] sends it.
     #[allow(clippy::too_many_arguments)]
     pub fn tell_on_review(&self, change: &str, review: &str, by: &str, body: &str, change_author: &str, note_author: Option<&str>, outside: bool) -> Result<()> {
-        use code_control::review::preview_note;
         // A reader who can't push mails nobody (else any public repo's reader could fill an
         // author's inbox); a share link's guest's note is previews' own, made within its limit.
         if outside && !by.starts_with("guest:") {
             return Ok(());
         }
         let Some(r) = self.store.row_by_change(change)? else { return Ok(()) };
+        self.tell(&r, review, by, body, Some(change_author), note_author)
+    }
+
+    /// [`Engine::tell_on_review`] on preview `r`: a new note tells `author` (the change's; a
+    /// preview of no change has nobody to tell of one), a reply or a resolve `note_author`.
+    fn tell(&self, r: &Row, review: &str, by: &str, body: &str, author: Option<&str>, note_author: Option<&str>) -> Result<()> {
+        use code_control::review::preview_note;
         if !self.store.settings(&r.project_id)?.note_mail {
             return Ok(());
         }
         let page = |path: &str| format!("{}{path}", self.store.services(&r.id).ok().and_then(|s| s.into_iter().next()).map(|s| s.url).unwrap_or_default().trim_end_matches('/'));
         let (to, subject, text) = if let Some((path, _, note)) = preview_note::parse(body) {
-            (change_author.to_string(), format!("{by} left a note on {}'s preview", r.repo), format!("{by} left a note on {} of your change's preview:\n\n{note}\n\nAnswer it in roll, on the change, or on the page itself.", page(&path)))
+            let Some(author) = author else { return Ok(()) };
+            (author.to_string(), format!("{by} left a note on {}'s preview", r.repo), format!("{by} left a note on {} of your change's preview:\n\n{note}\n\nAnswer it in roll, on the change, or on the page itself.", page(&path)))
         } else if let Some((_, reply)) = preview_note::parse_reply(body) {
             let Some(author) = note_author else { return Ok(()) };
             let what = if reply == crate::notes::RESOLVED { format!("{by} resolved your note") } else { format!("{by} replied to your note") };

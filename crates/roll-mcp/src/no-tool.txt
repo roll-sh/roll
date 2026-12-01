@@ -73,6 +73,7 @@ POST /v1/previews/{id}/shell/sessions/{sh}/resize                              i
 GET /v1/previews/{id}/shell/sessions/{sh}/screen                               interactive (a shell, files, a forward): an admin's, live
 POST /v1/previews/{id}/visual/accept                                           a person's call (approving, accepting, cutting off)
 POST /v1/previews/{id}/visual/refuse                                           a person's call (approving, accepting, cutting off)
+POST /v1/previews/{id}/notes                                                   a person's call (a note or a reply roll's window posts as them on a preview of no change; a change's are roll code reviews)
 POST /v1/previews/{id}/notes/{note}/screen                                     a person's call (the picture their own browser took of their tab, attached to their own note by roll's window)
 POST /v1/previews/{id}/notes/{note}/requests                                   a person's call (their own requests through roll, attached to their own note by roll's window)
 GET /v1/previews/{id}/notes/{note}/recording                                   the dashboard's (a note's session replay: a page's DOM for its sandboxed player, megabytes of a page's own words)

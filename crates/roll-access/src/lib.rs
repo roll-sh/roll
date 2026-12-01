@@ -15,6 +15,7 @@ pub mod audit;
 mod bootstrap;
 pub mod catalog;
 pub mod checkup;
+pub mod decided;
 pub mod evaluate;
 pub mod leaks;
 pub mod members;
@@ -143,6 +144,7 @@ mod policy_tests {
             let day = 86_400_000;
             let g = |created: i64, used: Option<i64>| crate::store::Grant {
                 read_only: false,
+                narrowed: None,
                 id: "tok_a".into(),
                 name: "a".into(),
                 kind: "token",
@@ -907,6 +909,7 @@ impl Access {
                     client: None,
                     user: None,
                     connection: None,
+                    rule: None,
                 });
                 out.push(g);
             }
@@ -964,6 +967,7 @@ impl Access {
             client: None,
             user: None,
             connection: None,
+            rule: None,
         });
         Ok(made)
     }
@@ -996,6 +1000,7 @@ impl Access {
                 client: None,
                 user: None,
                 connection: None,
+                rule: None,
             });
         }
         Ok(revoked)
@@ -1042,6 +1047,7 @@ impl Access {
                         client: None,
                         user: None,
                         connection: None,
+                        rule: None,
                     });
                 }
                 continue;
@@ -1071,6 +1077,7 @@ impl Access {
                     client: None,
                     user: None,
                     connection: None,
+                    rule: None,
                 });
                 continue;
             }
@@ -1110,6 +1117,7 @@ impl Access {
                     client: None,
                     user: None,
                     connection: None,
+                    rule: None,
                 });
                 out.push(g);
             }
@@ -1290,6 +1298,7 @@ impl Access {
                 client: None,
                 user: None,
                 connection: None,
+                rule: None,
             });
         }
         Ok(revoked)
@@ -1344,6 +1353,7 @@ impl Access {
                 client: None,
                 user: None,
                 connection: None,
+                rule: None,
             });
             Ok::<_, Error>(made)
         })
@@ -1419,6 +1429,7 @@ impl Access {
             client: client.clone(),
             user: None,
             connection: None,
+            rule: None,
         });
         let name = mail_name(&g.name);
         let from = ip.as_deref().map(|i| format!(" from {i}")).unwrap_or_default();
