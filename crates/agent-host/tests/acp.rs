@@ -345,6 +345,7 @@ fn read_log(path: &Path) -> Vec<Value> {
 }
 
 /// The fake's pid, from the first line it logs.
+#[cfg(target_os = "linux")]
 fn fake_pid(dir: &Path) -> u32 {
     let log = std::fs::read_to_string(dir.join("log.ndjson")).unwrap();
     serde_json::from_str::<Value>(log.lines().next().unwrap()).unwrap()["pid"].as_u64().unwrap() as u32

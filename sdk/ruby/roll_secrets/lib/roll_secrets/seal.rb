@@ -52,6 +52,15 @@ module RollSecrets
     Seal.b64(Seal.public_bytes(key))
   end
 
+  # The associated data rolld seals a resolve's values with when asked for +seal_version+ 2
+  # (crates/roll-secrets/src/api.rs, +resolve+): the folder in its one spelling, so a box for
+  # another folder of +env+ doesn't open as this one.
+  def seal_context(project, env, path, consumer)
+    folder = path.to_s.empty? ? "/" : path.to_s
+    folder = folder.delete_suffix("/") if folder.length > 1
+    "roll-secrets:v2:#{project}:#{env}:#{folder}:#{consumer.to_s.strip}"
+  end
+
   # Opens a box (+v+, +epk+, +nonce+, +ct+) sealed to +key+ for +context+; raises ArgumentError when
   # it doesn't open.
   def open_sealed(box, key, context)

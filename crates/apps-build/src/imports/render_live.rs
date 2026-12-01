@@ -3,7 +3,7 @@
 //! leaves to the dashboard (the instance type, the disk, the custom domains). It's given the
 //! variables' names only, so no value can reach roll.toml or a note.
 
-use super::{Out, domain_notes, env_name, err, link, name_of, plain, run_of, vars_of};
+use super::{Out, domain_notes, env_name, err, link, name_of, plain, run_of, vars_of, volume};
 use crate::project::ProjectError;
 use std::collections::{BTreeMap, BTreeSet};
 use toml::{Table, Value};
@@ -315,21 +315,9 @@ pub fn render_services_to_toml(r: &RenderLive<'_>) -> Result<RenderImport, Proje
         // Its disk: a volume of the same size at the same path, which one instance writes.
         let disk = d["disk"].as_object();
         if let Some(disk) = disk {
-            let mount = disk.get("mountPath").and_then(|m| m.as_str()).unwrap_or("").trim();
+            let mount = disk.get("mountPath").and_then(|m| m.as_str()).unwrap_or("");
             let size = disk.get("sizeGB").and_then(|s| s.as_i64()).unwrap_or(0);
-            if !mount.starts_with('/') || mount == "/" || mount.len() > 200 || mount.contains("..") || size < 1 {
-                notes.push(format!("{name}: its disk isn't carried over (a volume has a mount path other than / and a size in GB): `roll apps set --volume <mount>:<GB> -s {name}`"));
-            } else {
-                let mut volume = Table::new();
-                volume.insert("mount".into(), Value::String(mount.into()));
-                volume.insert("size_gb".into(), Value::Integer(size.min(500)));
-                run_of(t).insert("volume".into(), Value::Table(volume));
-                notes.push(format!(
-                    "{name}: its disk ({size} GB at {}) is a roll volume{}, new and empty: the files on Render's disk don't move (copy them over before the DNS changes); one instance writes a volume",
-                    plain(mount),
-                    if size > 500 { " of 500 GB, a volume's most" } else { "" }
-                ));
-            }
+            notes.push(volume(t, name, "its disk", "Render's disk", mount, size));
         }
         // How many run: autoscaling's range and targets, else the count set by hand. A free
         // instance sleeps when idle, as a roll service with no instances kept does. One with a

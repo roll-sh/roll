@@ -28,6 +28,7 @@ public class ClientTests
     {
         var state = new Changing<(string Digest, string Value, string Token)>(("d1", "one", "rlt_fake_workload"));
         int logins = 0;
+        long version = 1; // the sealed box's v
         using var rolld = new FakeRolld(async (r, ct) =>
         {
             if (r.Path == "/v1/secrets/login")
@@ -58,7 +59,7 @@ public class ClientTests
                     var body = r.Json();
                     using (var k = SealTests.Vector())
                     {
-                        if (body.GetProperty("consumer").GetString() != "app:web" || body.GetProperty("seal_to").GetString() != k.PublicKey)
+                        if (body.GetProperty("consumer").GetString() != "app:web" || body.GetProperty("seal_to").GetString() != k.PublicKey || body.GetProperty("seal_version").GetInt32() != 2)
                         {
                             return FakeRolld.Error(400, "bad resolve");
                         }
@@ -66,12 +67,23 @@ public class ClientTests
                     var box = SealTests.VectorBox;
                     return new(200, new Dictionary<string, object>
                     {
-                        ["sealed"] = new Dictionary<string, object> { ["v"] = 1, ["epk"] = box.Epk, ["nonce"] = box.Nonce, ["ct"] = box.Ct },
+                        ["sealed"] = new Dictionary<string, object> { ["v"] = Interlocked.Read(ref version), ["epk"] = box.Epk, ["nonce"] = box.Nonce, ["ct"] = box.Ct },
                         ["context"] = SealTests.VectorContext,
                         ["problems"] = Array.Empty<object>(),
                         ["leases"] = Array.Empty<string>(),
                         ["dynamic"] = Array.Empty<string>(),
                         ["linked"] = new[] { "DB_URL" },
+                    });
+                case "/v1/secrets/projects/prj_a/environments/staging/resolve":
+                    // Something in between answers staging's resolve with production's box.
+                    return new(200, new Dictionary<string, object>
+                    {
+                        ["sealed"] = new Dictionary<string, object> { ["v"] = 1, ["epk"] = SealTests.VectorBox.Epk, ["nonce"] = SealTests.VectorBox.Nonce, ["ct"] = SealTests.VectorBox.Ct },
+                        ["context"] = SealTests.VectorContext,
+                        ["problems"] = Array.Empty<object>(),
+                        ["leases"] = Array.Empty<string>(),
+                        ["dynamic"] = Array.Empty<string>(),
+                        ["linked"] = Array.Empty<string>(),
                     });
                 default:
                     return FakeRolld.Error(404, "not found");
@@ -90,6 +102,11 @@ public class ClientTests
             var sealedValues = await c.ResolveSealedAsync("production", "", "app:web", key);
             Assert.Equal("postgres://db/shop", sealedValues["DB_URL"]);
             Assert.Equal(new[] { "DB_URL" }, sealedValues.Linked);
+            var other = await Assert.ThrowsAsync<RollSecretsException>(() => c.ResolveSealedAsync("staging", "", "app:web", key));
+            Assert.Equal("sealed_context", other.Code);
+            // A version is compared whole: 4294967297 isn't 1.
+            Interlocked.Exchange(ref version, 4294967297);
+            await Assert.ThrowsAsync<RollSecretsException>(() => c.ResolveSealedAsync("production", "", "app:web", key));
         }
 
         var seen = new BlockingCollection<string>();
@@ -139,8 +156,19 @@ public class ClientTests
         using var c = Client(rolld, o => { o.Api = FakeRolld.Url; o.Token = "rlt_fake"; o.Project = "prj_a"; });
         var seen = new BlockingCollection<string>();
         var errors = new BlockingCollection<Exception>();
-        using (var w = c.Watch("production", new WatchOptions { OnChange = v => seen.Add(v["A"]), Every = TimeSpan.FromMilliseconds(20), OnError = errors.Add }))
+        int thrown = 0;
+        // The app's first OnChange throws: nothing is running yet, so the same values come again.
+        void OnChange(SecretValues v)
         {
+            if (Interlocked.Exchange(ref thrown, 1) == 0)
+            {
+                throw new InvalidOperationException("the app's own failure");
+            }
+            seen.Add(v["A"]);
+        }
+        using (var w = c.Watch("production", new WatchOptions { OnChange = OnChange, Every = TimeSpan.FromMilliseconds(20), OnError = errors.Add }))
+        {
+            Assert.IsType<InvalidOperationException>(await Next(errors));
             Assert.Equal("v1", await Next(seen));
             // A change that doesn't resolve keeps what's running and says why.
             Volatile.Write(ref digest, 2);
@@ -158,6 +186,57 @@ public class ClientTests
         lock (rolld.Seen)
         {
             Assert.Contains(rolld.Seen, s => s.Contains("since=d1&wait=25"));
+        }
+    }
+
+    /// <summary>
+    /// A watch whose values read fails after the digest moved waits before asking again (here a
+    /// 429's Retry-After), rather than going digest, values, failure as fast as the round trip allows.
+    /// </summary>
+    [Fact]
+    public async Task AWatchWaitsAfterAFailedRead()
+    {
+        int digest = 1, limited = 0;
+        long refused = 0, lastRead = 0; // Stopwatch timestamps: the first 429, the latest values read
+        var digests = new ConcurrentQueue<long>();
+        using var rolld = new FakeRolld(r =>
+        {
+            if (r.Path == Env + "/digest")
+            {
+                digests.Enqueue(Stopwatch.GetTimestamp());
+                return new(200, new Dictionary<string, string> { ["digest"] = "d" + Volatile.Read(ref digest) });
+            }
+            if (r.Path.StartsWith(Env + "/values", StringComparison.Ordinal))
+            {
+                Interlocked.Exchange(ref lastRead, Stopwatch.GetTimestamp());
+                if (Volatile.Read(ref limited) == 1)
+                {
+                    Interlocked.CompareExchange(ref refused, Stopwatch.GetTimestamp(), 0);
+                    return new(429, new Dictionary<string, string> { ["error"] = "too many reads", ["code"] = "rate_limited" }, new() { ["Retry-After"] = "1" });
+                }
+                return new(200, FakeRolld.Values(new() { ["A"] = "v" + Volatile.Read(ref digest) }));
+            }
+            return FakeRolld.Error(404, "not found");
+        });
+        using var c = Client(rolld, o => { o.Api = FakeRolld.Url; o.Token = "rlt_fake"; o.Project = "prj_a"; });
+        var seen = new BlockingCollection<string>();
+        var errors = new BlockingCollection<Exception>();
+        using (var w = c.Watch("production", new WatchOptions { OnChange = v => seen.Add(v["A"]), Every = TimeSpan.FromMilliseconds(5), OnError = errors.Add }))
+        {
+            Assert.Equal("v1", await Next(seen));
+            Volatile.Write(ref limited, 1);
+            Volatile.Write(ref digest, 2);
+            var e = Assert.IsType<RollSecretsException>(await Next(errors));
+            Assert.Equal(429, e.Status);
+            Assert.Equal(TimeSpan.FromSeconds(1), e.RetryAfter);
+            await Task.Delay(600);
+            // The digest still differs from what the watch holds, but nothing was asked meanwhile.
+            Assert.DoesNotContain(digests, t => t > Volatile.Read(ref refused));
+            Volatile.Write(ref limited, 0);
+            Assert.Equal("v2", await Next(seen));
+            var waited = Stopwatch.GetElapsedTime(Volatile.Read(ref refused), Volatile.Read(ref lastRead));
+            Assert.True(waited >= TimeSpan.FromMilliseconds(950), $"read again after {waited}");
+            Assert.True(w.Running);
         }
     }
 

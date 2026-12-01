@@ -5,7 +5,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use http_body_util::BodyExt;
-use roll_secrets::links::{Field, Issued, Link, LinkProvider, Links, Mode, Planted};
+use roll_secrets::links::{Field, Issued, Link, LinkProvider, Links, Mode, Planted, SourceFailed};
 use roll_secrets::syncs::{Push, Resources, SyncField, SyncTarget, Syncs};
 use roll_secrets::{Keyring, Options, Secrets, Value as Secret};
 use serde_json::{Value, json};
@@ -26,6 +26,10 @@ struct Fake {
     down: std::sync::atomic::AtomicBool,
     /// Every resource it was asked to read or issue for, in order.
     asked: Mutex<Vec<String>>,
+    /// Its rotation changes the password, then fails (a 5xx after the swap).
+    rotate_fails: std::sync::atomic::AtomicBool,
+    /// Its next rotation says it started, then waits to be let go.
+    rotate_held: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
 }
 
 impl LinkProvider for Fake {
@@ -63,9 +67,17 @@ impl LinkProvider for Fake {
         self.live_keys.lock().unwrap().retain(|k| Some(k.as_str()) != handle["id"].as_str());
         Ok(())
     }
-    fn rotate_source(&self, _: &str) -> roll_secrets::Result<bool> {
+    fn rotate_source(&self, _: &str, _: &Link, _: &roll_secrets::Caller) -> Result<Option<Vec<String>>, SourceFailed> {
+        let held = self.rotate_held.lock().unwrap().take();
+        if let Some((started, go)) = held {
+            started.send(()).unwrap();
+            go.recv().unwrap();
+        }
         *self.password.lock().unwrap() += 1;
-        Ok(true)
+        if self.rotate_fails.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(SourceFailed { error: roll_secrets::Error::Link("the fake product: 500 after the swap".into()), changed: true });
+        }
+        Ok(Some(vec![]))
     }
 }
 
@@ -2707,6 +2719,30 @@ async fn links_read_live_values_issue_managed_credentials_rotate_and_lease_dynam
     api.ok(Method::POST, "/environments/production/secrets/BUCKET_URL/rotate", None).await;
     assert_eq!(api.values("production", "/").await["values"]["BUCKET_URL"], "s3://assets?pw=1");
     assert_ne!(api.ok(Method::GET, "/environments/production/digest", None).await["digest"], digest);
+    // A rotation that failed after the product changed the password is one all the same: the
+    // digest moves (syncs push the new URL), and the audit log has it.
+    let digest = api.ok(Method::GET, "/environments/production/digest", None).await["digest"].clone();
+    api.fake.rotate_fails.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(api.call(Method::POST, "/environments/production/secrets/BUCKET_URL/rotate", None).await.0, StatusCode::BAD_GATEWAY);
+    api.fake.rotate_fails.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert_ne!(api.ok(Method::GET, "/environments/production/digest", None).await["digest"], digest);
+    let audit = api.ok(Method::GET, "/audit?env=production&key=BUCKET_URL", None).await;
+    assert!(audit.as_array().unwrap().iter().any(|r| r["action"] == "secrets.rotate" && r["summary"].as_str().unwrap().contains("may have changed")), "{audit}");
+    // Asked again while one runs (a client the edge cut off), it answers that one with a 202
+    // and starts none of its own.
+    let (started, go) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+    *api.fake.rotate_held.lock().unwrap() = Some((started.0, go.1));
+    let again = async {
+        while started.1.try_recv().is_err() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let answer = api.call(Method::POST, "/environments/production/secrets/BUCKET_URL/rotate", None).await;
+        go.0.send(()).unwrap();
+        answer
+    };
+    let ((first, _), (second, pending)) = tokio::join!(api.call(Method::POST, "/environments/production/secrets/BUCKET_URL/rotate", None), again);
+    assert_eq!((first, second, pending["pending"]["ref"].as_str()), (StatusCode::OK, StatusCode::ACCEPTED, Some("assets")), "{pending}");
+    assert_eq!(api.values("production", "/").await["values"]["BUCKET_URL"], "s3://assets?pw=3", "one rotation, not two");
 
     // Rotation issues a new pair as one change; the old key works until its grace ends.
     let r = api.ok(Method::POST, "/environments/production/secrets/AWS_SECRET_ACCESS_KEY/rotate", None).await;
@@ -2887,12 +2923,22 @@ async fn values_are_sealed_for_services_and_never_appear_in_the_audit_log() {
     let sealed: roll_secrets::crypto::Sealed = serde_json::from_value(r["sealed"].clone()).unwrap();
     let plain = roll_secrets::crypto::open_sealed(&sk, r["context"].as_str().unwrap(), &sealed).unwrap();
     assert_eq!(serde_json::from_slice::<Value>(&plain).unwrap()["STRIPE_KEY"], "sk_live_123");
+    assert_eq!(r["context"], format!("roll-secrets:{}:production:app:web", api.project), "clients from before seal_version 2");
 
     let audit = api.ok(Method::GET, "/audit", None).await;
     let actions: Vec<&str> = audit.as_array().unwrap().iter().map(|a| a["action"].as_str().unwrap()).collect();
     assert_eq!(&actions[..3], ["secrets.resolve", "secrets.export", "secrets.write"]);
     assert_eq!(audit[0]["summary"], "resolved 2 values for app:web");
     assert!(!audit.to_string().contains("sk_live_123"));
+
+    // From seal_version 2 the box names the folder (in its one spelling): one sealed for another
+    // folder of the environment doesn't open as this one.
+    let ask = |path: &str| json!({ "consumer": "app:web", "path": path, "seal_to": roll_secrets::crypto::public_key(&sk), "seal_version": 2 });
+    let (root, api_folder) = (api.ok(Method::POST, "/environments/production/resolve", Some(ask("/"))).await, api.ok(Method::POST, "/environments/production/resolve", Some(ask("/api/"))).await);
+    assert_eq!(api_folder["context"], format!("roll-secrets:v2:{}:production:/api:app:web", api.project));
+    let sealed: roll_secrets::crypto::Sealed = serde_json::from_value(api_folder["sealed"].clone()).unwrap();
+    assert!(roll_secrets::crypto::open_sealed(&sk, root["context"].as_str().unwrap(), &sealed).is_err());
+    assert!(roll_secrets::crypto::open_sealed(&sk, api_folder["context"].as_str().unwrap(), &sealed).is_ok());
 
     // Other managers' JSON exports import too.
     let j = api.ok(Method::POST, "/environments/staging/import", Some(json!({ "json": [{ "key": "FROM_DOPPLER", "value": "d" }, { "key": "PORT", "value": 8080 }] }))).await;
@@ -4235,6 +4281,22 @@ async fn a_leak_request_whose_key_rotated_meanwhile_is_applied_as_already_rotate
     assert!(r["state"] == "applied" && r["outcome"].as_str().is_some_and(|o| o.starts_with("already rotated")) && r["applied_seq"].is_null(), "{r}");
     assert_eq!(api.values("production", "/").await["values"]["SENDGRID_API_KEY"], "SG.key-2");
     assert_eq!(api.sent.5.lock().unwrap().live, ["sgk1", "sgk2"], "nothing issued or revoked");
+}
+
+/// A live link stores no value, but its value as a digest last read it from the product is
+/// matched: a leaked live URL is found (offered for rotation under `off`), and under `managed` its
+/// resource's credential rotates; the old value then matches nothing.
+#[tokio::test]
+async fn a_leaked_live_value_is_found_and_its_resource_rotated() {
+    let api = Api::new().await;
+    api.ok(Method::PUT, &format!("/v1/workspace/projects/{}/resources/bucket/assets", api.project), Some(json!({ "x": 0, "y": 0 }))).await;
+    api.ok(Method::PUT, "/environments/production/secrets/BUCKET_URL", Some(json!({ "link": { "kind": "bucket", "ref": "assets", "field": "url", "mode": "live" } }))).await;
+    api.ok(Method::GET, "/environments/production/digest", None).await;
+    assert_eq!(leak_in_code(&api, "s3://assets?pw=0").await, [("BUCKET_URL".to_string(), true)]);
+    api.ok(Method::PATCH, "", Some(json!({ "leaks": { "rotate": "managed" } }))).await;
+    assert_eq!(leak_in_code(&api, "s3://assets?pw=0").await, [("BUCKET_URL".to_string(), false)]);
+    assert_eq!(api.values("production", "/").await["values"]["BUCKET_URL"], "s3://assets?pw=1");
+    assert!(leak_in_code(&api, "s3://assets?pw=0").await.is_empty(), "the old value matches nothing");
 }
 
 /// A report that text was published (`leaked: true`) rotates a managed key only for a caller

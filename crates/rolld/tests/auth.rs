@@ -543,7 +543,7 @@ async fn every_control_plane_route_needs_the_operator_token() {
         ("/v1/code/chat/links", "a person's chat links (GET, POST): their own session (one that proved who it is lately, to make one), never a token"),
         ("/v1/code/chat/links/{id}", "unlinking one of a person's chat links: their own session, never a token"),
         ("/v1/code/chat/link-codes/{code}", "what a chat link would tie to the account: the person's own session, never a token"),
-        ("/v1/code/github", "the GitHub App: signed webhooks and the installation flow"),
+        ("/v1/code/github", "the GitHub App: signed webhooks, the installation flow, and a person's authorization callback (its state and cookie)"),
         ("/v1/code/linear", "Linear: signed webhooks and OAuth"),
         ("/v1/code/agents/connect", "machines' relay link: machine tokens"),
         ("/v1/code/agents/login", "device login: its own codes"),
@@ -652,6 +652,27 @@ async fn every_control_plane_route_needs_the_operator_token() {
     assert_eq!(call("migrate", writer.clone(), body.clone()).await, 403, "a write grant starts a migration");
     assert_eq!(call("migrate/inspect", writer, serde_json::json!({ "source": { "host": "https://*" } })).await, 400, "a write grant lists a remote");
     assert_eq!(call("migrate", full.clone(), body).await, 400, "an admin grant reaches the migration");
+    // search's own events reach roll-access's audit log through the gate's hook (search-control
+    // `audit::record`): the cluster's making by the operator, the failed migration by the token.
+    let full_id = made["grant"]["id"].as_str().expect("the token's grant id").to_string();
+    let mut seen = Vec::new();
+    for _ in 0..50 {
+        let log: serde_json::Value = http.get(format!("{api}/v1/access/audit?source=product&product=search")).header("authorization", &operator).send().await.unwrap().json().await.unwrap();
+        seen = log.as_array().map(|l| l.iter().filter(|e| e["resource"] == mig.as_str()).map(|e| (e["action"].as_str().unwrap_or_default().to_string(), e["route"].as_str().unwrap_or_default().to_string(), e["status"].as_u64().unwrap_or(0), e["grant_id"].as_str().map(str::to_string))).collect()).unwrap_or_default();
+        seen.sort();
+        if seen.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        seen,
+        [
+            ("cluster.create".to_string(), "/v1/search/clusters".to_string(), 200, None),
+            ("cluster.migrate.start".to_string(), "/v1/search/clusters/{id}/migrate".to_string(), 500, Some(full_id)),
+        ],
+        "search's product events in /v1/access/audit"
+    );
     // Every product this rolld serves routes for has its tools on MCP: one without a ROLL_PRODUCTS
     // switch of its own (previews, with roll code) once went unlisted.
     let served: std::collections::BTreeSet<String> = scoped.lock().unwrap().iter().filter(|(h, _, c)| h == "api" && roll_auth::scope::PRODUCTS.contains(&c.as_str())).map(|(_, _, c)| c.clone()).collect();

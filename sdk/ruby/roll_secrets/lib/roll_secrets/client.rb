@@ -150,10 +150,25 @@ module RollSecrets
     end
 
     # +resolve+ with the values sealed to +key+ (RollSecrets.generate_key) on the server and opened
-    # here: they are never in the clear between the two.
+    # here: they are never in the clear between the two. They open only as the project, +env+,
+    # +path+ and +consumer+ asked for (a SecretsError with the code +sealed_context+ for a box sealed for
+    # anything else).
     def resolve_sealed(env, consumer, key, path: "")
-      r = call("POST", env_path(env) + "/resolve", { "consumer" => consumer, "path" => or_root(path), "seal_to" => RollSecrets.public_key(key) })
-      opened = JSON.parse(RollSecrets.open_sealed(r["sealed"], key, r["context"]))
+      r = call("POST", env_path(env) + "/resolve", { "consumer" => consumer, "path" => or_root(path), "seal_to" => RollSecrets.public_key(key), "seal_version" => 2 })
+      # Opened only as what was asked: the context the answer carries isn't trusted.
+      want = RollSecrets.seal_context(project_id, env, path, consumer)
+      raise SecretsError.new("the sealed values are for #{r["context"]}, not #{want}", 502, "sealed_context") unless r["context"] == want
+      plain = begin
+        RollSecrets.open_sealed(r["sealed"], key, want)
+      rescue ArgumentError
+        raise SecretsError.new("the sealed values don't open as #{want}", 502, "sealed_context")
+      end
+      opened = begin
+        JSON.parse(plain)
+      rescue JSON::ParserError
+        nil # its message quotes the text: an opened value
+      end
+      raise SecretsError.new("the sealed values aren't a map", 502) unless opened.is_a?(Hash)
       Values.of(r, opened)
     end
 
@@ -184,7 +199,8 @@ module RollSecrets
     # RollSecrets::Stop) is set. It long-polls the digest, so a change arrives within a second or
     # two; a server that answers at once is asked again every +every+ seconds. Values that don't
     # resolve never reach the block: what's running keeps the previous ones. Errors go to
-    # +on_error+ and the watch goes on.
+    # +on_error+ and the watch goes on; a read that failed is tried again after a wait
+    # (Client.watch_backoff), and the watch never stops by itself.
     def watch(env, path: "", consumer: nil, every: 5.0, renew_every: 600.0, on_error: nil, stop: nil, &on_change)
       raise ArgumentError, "watch takes a block" unless on_change
       stop ||= Stop.new
@@ -195,19 +211,30 @@ module RollSecrets
       # The digest moved, so a kept answer is the old one: only what changed since the values this
       # watch holds (+…/resolve+ has no delta route, so a consumer resolves the folder).
       answer = Held.empty
+      failures = 0 # rounds that failed in a row: the wait after one grows with them
       until stop.set?
         again = false
+        pause = every
         begin
           asked = monotonic
           # A long poll never outlasts the next renewal.
           wait = last ? (renew_every - (asked - renewed)).clamp(1.0, LONG_POLL.to_f) : 0
-          now = digest(env, path: path, since: last, wait: wait)
-          break if stop.set? # stopped while the poll was held: nothing more is called back
+          v = nil
+          begin
+            now = digest(env, path: path, since: last, wait: wait)
+            break if stop.set? # stopped while the poll was held: nothing more is called back
+            v = consumer ? resolve(env, consumer, path: path) : delta_values(env, path, answer) if now != last
+          rescue StandardError => e
+            # Never at once after a failed read: the digest still differs, so that would loop.
+            failures += 1
+            pause = Client.watch_backoff(e, failures, every)
+            raise
+          end
+          failures = 0
           # Ask again at once after a poll that was held (a long poll isn't a busy loop) or values
-          # that were read; a read that failed waits.
+          # that were read.
           again = !last.nil? && monotonic - asked >= 1
-          if now != last
-            v = consumer ? resolve(env, consumer, path: path) : delta_values(env, path, answer)
+          if v
             before = last
             last = now
             # The next poll is a long one, held until the next change.
@@ -220,12 +247,20 @@ module RollSecrets
               raise SecretsError.new("#{env} doesn't resolve: " + v.problems.map { |p| "#{p.key}: #{p.problem}" }.join("; "), 409, "unresolved")
             end
             leases = v.leases
-            on_change.call(v)
+            begin
+              on_change.call(v)
+            rescue StandardError
+              if before.nil? # nothing running yet: try again after +every+
+                last = nil
+                again = false
+              end
+              raise
+            end
           end
         rescue StandardError => e # the watch goes on, as documented
           fail_with.call(e)
         end
-        break if !again && stop.wait(every)
+        break if !again && stop.wait(pause)
         next unless monotonic - renewed >= renew_every
         renewed = monotonic
         leases.each do |lease|
@@ -234,6 +269,19 @@ module RollSecrets
           fail_with.call(e)
         end
       end
+    end
+
+    # How long a watch waits after a round that failed (+failures+ in a row), as @roll/secrets
+    # does: 1 s doubling with each failure, with jitter, never past +every+; at least a 429's
+    # +Retry-After+ (at most an hour); and a refused token (401, 403) all of +every+, since asking
+    # again soon won't change it. :nodoc:
+    def self.watch_backoff(error, failures, every)
+      d = [every.to_f, 2.0**([failures - 1, 20].min)].min
+      backoff = d / 2 + rand * d / 2
+      return backoff unless error.is_a?(SecretsError)
+      return every.to_f if [401, 403].include?(error.status)
+      return [[error.retry_after, 3600].min.to_f, backoff].max if error.status == 429 && error.retry_after
+      backoff
     end
 
     # One path segment, percent-encoded. :nodoc:
@@ -253,8 +301,8 @@ module RollSecrets
       headers = {}
       headers["Authorization"] = "Bearer #{token}" unless token.to_s.empty?
       headers["Content-Type"] = "application/json" if data
-      status, text, _etag, reason = request(method, @api + path, headers, data, wait: wait)
-      raise error(status, reason, text) unless status.between?(200, 299)
+      status, text, _etag, reason, retry_after = request(method, @api + path, headers, data, wait: wait)
+      raise error(status, reason, text, retry_after) unless status.between?(200, 299)
       return text if raw
       text.empty? ? nil : JSON.parse(text)
     end
@@ -302,14 +350,14 @@ module RollSecrets
       headers = {}
       headers["Authorization"] = "Bearer #{token}" unless token.to_s.empty?
       headers["If-None-Match"] = "\"#{hit[0].digest}\"" if hit && !hit[0].digest.empty?
-      status, text, etag, reason = request("GET", @api + url + (url.include?("?") ? "&" : "?") + "digest=1", headers, nil)
+      status, text, etag, reason, retry_after = request("GET", @api + url + (url.include?("?") ? "&" : "?") + "digest=1", headers, nil)
       if status == 304 && hit
         k = hit[0].dup
         k.off = off
         keep(url, k, keep_dynamic)
         return k.values
       end
-      raise error(status, reason, text) unless status.between?(200, 299)
+      raise error(status, reason, text, retry_after) unless status.between?(200, 299)
       v = Values.of(JSON.parse(text))
       etag = etag.to_s.delete_prefix("W/").delete('"')
       v = v.with(v.values, etag) if v.digest.empty?
@@ -407,7 +455,7 @@ module RollSecrets
       v
     end
 
-    # [status, body, ETag, reason]: a success's body read up to ANSWER_LIMIT (more is an error), an
+    # [status, body, ETag, reason, a 429's Retry-After in seconds]: a success's body read up to ANSWER_LIMIT (more is an error), an
     # error's up to ERROR_LIMIT (the rest isn't read).
     def request(method, url, headers, data, wait: 0)
       uri = URI(url)
@@ -429,13 +477,14 @@ module RollSecrets
               text << chunk
             end
           end
-          return [status, text.force_encoding(Encoding::UTF_8), res["ETag"], res.message]
+          after = res["Retry-After"].to_s.strip if status == 429
+          return [status, text.force_encoding(Encoding::UTF_8), res["ETag"], res.message, after&.match?(/\A\d{1,9}\z/) ? after.to_i : nil]
         end
       end
     end
 
     # The API's error and code, or the status when the body isn't one.
-    def error(status, reason, text)
+    def error(status, reason, text, retry_after = nil)
       err = begin
         JSON.parse(text.empty? ? "{}" : text)
       rescue JSON::ParserError
@@ -443,7 +492,7 @@ module RollSecrets
       end
       err = {} unless err.is_a?(Hash)
       message = err["error"].to_s.empty? ? "#{status} #{reason}".strip : err["error"]
-      SecretsError.new(message, status, err["code"])
+      SecretsError.new(message, status, err["code"], retry_after)
     end
 
     def env_path(env)

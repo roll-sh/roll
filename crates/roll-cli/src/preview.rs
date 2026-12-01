@@ -1392,7 +1392,8 @@ pub async fn run(api: &Api, as_json: bool, cmd: Preview) -> anyhow::Result<()> {
                     let what = match (n["github_pr"].as_i64(), n["number"].as_i64()) {
                         (Some(pr), _) => format!("PR #{pr}"),
                         (None, Some(number)) => format!("#{number}"),
-                        _ => "-".into(),
+                        // A preview of no change keeps its notes itself: its branch.
+                        _ => n["branch"].as_str().map_or_else(|| "-".into(), str::to_string),
                     };
                     let waits = if n["unanswered"] == true { "  unanswered" } else { "" };
                     let outside = if n["outside"] == true { "  (outside the team)" } else { "" };

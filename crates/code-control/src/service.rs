@@ -294,12 +294,13 @@ impl Code {
             None | Some(Value::Null) => None,
             Some(Value::String(s)) if s == "native" => None,
             Some(Value::Object(o)) if o.contains_key("github") => {
-                // Any installation's repositories could be imported this way (see
-                // `api::github_installations`).
-                if *caller != Caller::Admin {
-                    return Err(Error::Forbidden("connecting a GitHub repository needs the admin token".into()));
-                }
+                // Any installation's repositories could be imported with the admin token (see
+                // `api::github_installations`); anyone else only what their own GitHub
+                // authorization reaches (`github::people`).
                 let spec = crate::github::spec(&o["github"])?;
+                if *caller != Caller::Admin {
+                    crate::github::people::check_import(self, caller, &owner.id, &spec).await?;
+                }
                 Some(crate::github::prepare(self, &spec).await?)
             }
             Some(_) => return Err(Error::Invalid("source must be \"native\" or {github: {…}}".into())),

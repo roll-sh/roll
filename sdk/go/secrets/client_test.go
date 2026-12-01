@@ -1,11 +1,13 @@
 package secrets
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdh"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,13 +16,14 @@ import (
 	"time"
 )
 
-// A box sealed by @roll/secrets' sealTo (the same box as the server's seal_to), with a fixed key.
+// A box sealed by rolld's seal_to with a fixed key, as a seal_version 2 resolve of prj_a's
+// production root for app:web is.
 const (
 	vectorKey     = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA"
-	vectorContext = "roll-secrets:prj_a:production:app:web"
+	vectorContext = "roll-secrets:v2:prj_a:production:/:app:web"
 )
 
-var vectorBox = Sealed{V: 1, EPK: "aAGjVaESpknkSH_uG48K1a_unnp97Gh4uRwOYWrjHkk", Nonce: "yct4_uAUdnUKxskR", CT: "-UbR7dzvRmoXgBHnbyoW00qyGY07tIB_0vx6VrXQhPPRNns7PU3irIJq5M5Xjto"}
+var vectorBox = Sealed{V: 1, EPK: "4VGo4G8Cos9YLaeRaeO2xuzOOYy2BYe7w9MvFEJjp3Y", Nonce: "ULZjxqgWrPvCD7rT", CT: "eiOEoWgfJ3dsUzohRzqbLtxVLfxr63k6nxqE-c28sVf68sWmj_IIV0rLvi8YHEM"}
 
 func vectorPrivateKey(t *testing.T) *ecdh.PrivateKey {
 	raw, err := b64.DecodeString(vectorKey)
@@ -38,6 +41,9 @@ func vectorPrivateKey(t *testing.T) *ecdh.PrivateKey {
 // (crates/roll-secrets/src/crypto.rs seal_to, through POST …/resolve with seal_to) to the same key.
 var fromRust = Sealed{V: 1, EPK: "9PO9fuY7QZoMBtaL5PMjpi6H10M9S1AwI39B8G0vFwU", Nonce: "ksbfrm7uIhUUg1Fd", CT: "ynCWA9hcEEbY57aJSraE_2EF7dVVVHEZcQKs45UeXnOWMVc3Fg6lLgCp2YO8kBSphzOUGSYDPA1XdwZl6A7UrOU"}
 
+// Its seal_version 2 vector: the same values, sealed for the folder /api.
+var fromRustV2 = Sealed{V: 1, EPK: "tlPdavb3YZY1q4NDLlEHzoaXY9yfJfyqjs_-8xU0Zlc", Nonce: "pFQ_N3bty1ao5Qsw", CT: "Jyma6EjgodjfWNIok_lLow6nn_Bi4GMlvkaulkA91qcagBdp_6M_yIqi_we2qtxN7Q4Psl1UY2lCe07qr8M5VXw"}
+
 func TestABoxSealedByRollOpensOnlyForItsContext(t *testing.T) {
 	k := vectorPrivateKey(t)
 	if PublicKey(k) != "B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9_AsrhtHHw" {
@@ -48,6 +54,12 @@ func TestABoxSealedByRollOpensOnlyForItsContext(t *testing.T) {
 	}
 	if _, err := Open(fromRust, k, "roll-secrets:prj_fzuo337olof3:sdk-vector:app:api"); err == nil {
 		t.Fatal("opened for another purpose")
+	}
+	if plain, err := Open(fromRustV2, k, sealContext("prj_fzuo337olof3", "sdk-vector", "/api/", " app:web")); err != nil || string(plain) != `{"DATABASE_URL":"postgres://app:hunter2@db/main"}` {
+		t.Fatalf("%q %v", plain, err)
+	}
+	if _, err := Open(fromRustV2, k, sealContext("prj_fzuo337olof3", "sdk-vector", "", "app:web")); err == nil {
+		t.Fatal("opened as another folder")
 	}
 	plain, err := Open(vectorBox, k, vectorContext)
 	if err != nil || string(plain) != `{"DB_URL":"postgres://db/shop"}` {
@@ -102,13 +114,16 @@ func TestAWorkloadLogsInReadsSealedValuesAndWatchesForChanges(t *testing.T) {
 		case r.URL.Path == "/v1/secrets/projects/prj_a/environments/production/values":
 			write(map[string]any{"values": map[string]string{"A": value}, "problems": []any{}, "leases": []string{}})
 		case r.URL.Path == "/v1/secrets/projects/prj_a/environments/production/resolve":
-			var b map[string]string
+			var b map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&b)
-			if b["consumer"] != "app:web" || b["seal_to"] != PublicKey(vectorPrivateKey(t)) {
+			if b["consumer"] != "app:web" || b["seal_to"] != PublicKey(vectorPrivateKey(t)) || b["seal_version"] != 2.0 {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
 			write(map[string]any{"sealed": vectorBox, "context": vectorContext, "problems": []any{}, "leases": []string{}, "dynamic": []string{}, "linked": []string{"DB_URL"}})
+		case r.URL.Path == "/v1/secrets/projects/prj_a/environments/staging/resolve":
+			// Something in between answers staging's resolve with production's box.
+			write(map[string]any{"sealed": vectorBox, "context": vectorContext, "problems": []any{}, "leases": []string{}, "dynamic": []string{}, "linked": []string{}})
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -132,6 +147,9 @@ func TestAWorkloadLogsInReadsSealedValuesAndWatchesForChanges(t *testing.T) {
 	sealed, err := c.ResolveSealed(ctx, "production", "", "app:web", vectorPrivateKey(t))
 	if err != nil || sealed.Values["DB_URL"] != "postgres://db/shop" || len(sealed.Linked) != 1 {
 		t.Fatalf("%+v %v", sealed, err)
+	}
+	if v, err := c.ResolveSealed(ctx, "staging", "", "app:web", vectorPrivateKey(t)); err == nil || err.(*Error).Code != "sealed_context" {
+		t.Fatalf("production's box opened as staging: %+v %v", v, err)
 	}
 
 	seen := make(chan string, 4)
@@ -394,7 +412,10 @@ func TestAnswersExportsAndRefusalsAsRolldGivesThem(t *testing.T) {
 		env := "/v1/secrets/projects/prj_1/environments/"
 		switch r.URL.Path {
 		case env + "production/values":
-			if f := r.URL.Query().Get("format"); f != "" {
+			if f := r.URL.Query().Get("format"); f == "json" {
+				_, _ = w.Write(bytes.Repeat([]byte(" "), answerMax+1))
+				return
+			} else if f != "" {
 				_, _ = fmt.Fprintf(w, "# %s resolve=%s\nA='fake'\n", f, r.URL.Query().Get("resolve"))
 				return
 			}
@@ -428,6 +449,10 @@ func TestAnswersExportsAndRefusalsAsRolldGivesThem(t *testing.T) {
 	if text, err := c.Export(ctx, "production", "", "dotenv", Unresolved()); err != nil || text != "# dotenv resolve=false\nA='fake'\n" {
 		t.Fatalf("%q %v", text, err)
 	}
+	// Past 16 MiB is an error, never a file cut short.
+	if text, err := c.Export(ctx, "production", "", "json"); err == nil || text != "" {
+		t.Fatalf("%d bytes %v", len(text), err)
+	}
 	cached := &Client{API: srv.URL, Token: "rlt_x", Project: "prj_1", CacheTTL: time.Hour}
 	if v, err := cached.Values(ctx, "production", "", Unresolved()); err != nil || v.Values["A"] != "${development.FAKE}" {
 		t.Fatalf("a kept resolve=false read: %+v %v", v, err)
@@ -445,12 +470,24 @@ func TestAnswersExportsAndRefusalsAsRolldGivesThem(t *testing.T) {
 	}
 }
 
-// A Values or a Client printed or logged shows no value and no token.
+// A Values, a Client, a TOTP code or AWS credentials printed or logged show no value, token,
+// code or key.
 func TestPrintingNeverShowsAValueOrTheToken(t *testing.T) {
 	v := Values{Values: map[string]string{"DB_PASSWORD": "fake-pw-not-real"}}
 	c := &Client{API: "https://api.roll.example", Token: "rlt_fake_token_not_real", Project: "prj_1"}
-	for _, s := range []string{fmt.Sprintf("%v", v), fmt.Sprintf("%+v", v), fmt.Sprintf("%#v", v), fmt.Sprintf("%v", c), fmt.Sprintf("%+v", c), fmt.Sprintf("%#v", c)} {
-		if strings.Contains(s, "fake-pw-not-real") || strings.Contains(s, "rlt_fake_token_not_real") {
+	code := TOTP{Code: "fake-code-not-real", ExpiresAt: 60_000, Period: 30}
+	aws := AWSCredentials{AccessKeyID: "fake-id", SecretAccessKey: "fake-secret-not-real", SessionToken: "fake-session-not-real"}
+	var logged strings.Builder
+	log := slog.New(slog.NewJSONHandler(&logged, nil))
+	log.Info("x", "values", v, "code", code, "aws", aws, "p", &code)
+	printed := []string{logged.String()}
+	for _, x := range []any{v, &v, c, code, &code, aws, &aws} {
+		for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%d", "%q"} {
+			printed = append(printed, fmt.Sprintf(verb, x))
+		}
+	}
+	for _, s := range printed {
+		if strings.Contains(s, "not-real") {
 			t.Fatalf("printed a secret: %s", s)
 		}
 	}
@@ -539,5 +576,78 @@ func TestAKeysRecordAndStoredValueAfterALoginFromATokenSource(t *testing.T) {
 	var e *Error
 	if _, err := c.StoredValue(ctx, "staging", "/api", "NOPE"); !errors.As(err, &e) || e.Status != 404 {
 		t.Fatalf("%v", err)
+	}
+}
+
+// A watch whose values read fails after the digest moved waits before asking again (here a 429's
+// Retry-After), rather than going digest, values, failure as fast as the round trip allows.
+func TestAWatchWaitsAfterAFailedRead(t *testing.T) {
+	var mu sync.Mutex
+	digest, limited := "d1", false
+	var digests, reads []time.Time
+	var refused time.Time // the first 429
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/digest"):
+			digests = append(digests, time.Now())
+			_ = json.NewEncoder(w).Encode(map[string]string{"digest": digest})
+		case strings.HasSuffix(r.URL.Path, "/values/delta"), strings.HasSuffix(r.URL.Path, "/values"):
+			reads = append(reads, time.Now())
+			if limited {
+				if refused.IsZero() {
+					refused = time.Now()
+				}
+				w.Header().Set("Retry-After", "1")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "too many reads", "code": "rate_limited"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"delta": false, "digest": digest, "values": map[string]string{"A": digest}, "problems": []any{}, "leases": []string{}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	c := &Client{API: srv.URL, Token: "rlt_test", Project: "prj_1"}
+	seen := make(chan string, 4)
+	errs := make(chan error, 4)
+	go func() {
+		_ = c.Watch(ctx, "staging", Watch{Every: 5 * time.Millisecond, OnChange: func(v *Values) error { seen <- v.Values["A"]; return nil }, OnError: func(err error) {
+			select {
+			case errs <- err:
+			default:
+			}
+		}})
+	}()
+	if got := <-seen; got != "d1" {
+		t.Fatalf("first %q", got)
+	}
+	mu.Lock()
+	digest, limited = "d2", true
+	mu.Unlock()
+	if err := <-errs; err.(*Error).Status != http.StatusTooManyRequests || err.(*Error).RetryAfter != time.Second {
+		t.Fatalf("%#v", err)
+	}
+	time.Sleep(600 * time.Millisecond)
+	mu.Lock()
+	for _, at := range digests {
+		if at.After(refused) {
+			mu.Unlock()
+			t.Fatal("asked again before Retry-After")
+		}
+	}
+	limited = false
+	mu.Unlock()
+	if got := <-seen; got != "d2" {
+		t.Fatalf("after the wait %q", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if waited := reads[len(reads)-1].Sub(refused); waited < 950*time.Millisecond {
+		t.Fatalf("read again after %v", waited)
 	}
 }

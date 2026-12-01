@@ -1545,7 +1545,8 @@ async fn an_admin_resets_a_lost_second_factor() {
     let mut told = false;
     for _ in 0..100 {
         told = std::fs::read_dir(&env.outbox).unwrap().filter_map(|e| e.ok()).any(|e| {
-            let m: Value = serde_json::from_slice(&std::fs::read(e.path()).unwrap()).unwrap();
+            // A message still being written reads as nothing yet: the next look sees it whole.
+            let Ok(m) = serde_json::from_slice::<Value>(&std::fs::read(e.path()).unwrap_or_default()) else { return false };
             m["to"] == "root@example.com" && m["subject"] == "bob asks for a second-factor reset" && m["text"].as_str().unwrap().contains("desk phone")
         });
         if told {

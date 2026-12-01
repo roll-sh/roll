@@ -397,21 +397,7 @@ pub fn railway_project_to_toml(r: &RailwayLive<'_>) -> Result<RailwayImport, Pro
         // Its volume: one of the same size at the same path, which one instance writes.
         let volume = s.volumes.first();
         if let Some(vol) = volume {
-            let mount = vol.mount.trim();
-            let size = (vol.size_mb.max(0) + 1023) / 1024;
-            if !mount.starts_with('/') || mount == "/" || mount.len() > 200 || mount.contains("..") || size < 1 {
-                notes.push(format!("{name}: its volume isn't carried over (a volume has a mount path other than / and a size in GB): `roll apps set --volume <mount>:<GB> -s {name}`"));
-            } else {
-                let mut table = Table::new();
-                table.insert("mount".into(), Value::String(mount.into()));
-                table.insert("size_gb".into(), Value::Integer(size.min(500)));
-                run_of(t).insert("volume".into(), Value::Table(table));
-                notes.push(format!(
-                    "{name}: its volume ({size} GB at {}) is a roll volume{}, new and empty: the files on Railway's volume don't move (copy them over before the DNS changes); one instance writes a volume",
-                    plain(mount),
-                    if size > 500 { " of 500 GB, a volume's most" } else { "" }
-                ));
-            }
+            notes.push(super::volume(t, name, "its volume", "Railway's volume", vol.mount, (vol.size_mb.max(0) + 1023) / 1024));
             if s.volumes.len() > 1 {
                 notes.push(format!("{name}: {} volumes on Railway: a roll service has one, so only the first is carried over", s.volumes.len()));
             }

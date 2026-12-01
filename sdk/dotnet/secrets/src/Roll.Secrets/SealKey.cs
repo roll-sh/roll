@@ -35,6 +35,7 @@ public sealed class SealKey : IDisposable
 
     private readonly byte[] _private;
     private readonly byte[] _public;
+    private volatile bool _disposed;
 
     private SealKey(byte[] raw)
     {
@@ -60,8 +61,11 @@ public sealed class SealKey : IDisposable
 
     /// <summary>Opens a box sealed to this key for <paramref name="context"/>.</summary>
     /// <exception cref="CryptographicException">It doesn't open (another key, another context, changed).</exception>
+    /// <exception cref="ObjectDisposedException">The key was disposed (its private half is gone).</exception>
     public byte[] Open(Sealed box, string context)
     {
+        // Disposing zeroes the key, and a zero key opens a box anyone could have made.
+        ObjectDisposedException.ThrowIf(_disposed, this);
         var fail = new CryptographicException("the box doesn't open");
         if (box is null || box.V != 1 || box.Epk is null || box.Nonce is null || box.Ct is null)
         {
@@ -128,8 +132,12 @@ public sealed class SealKey : IDisposable
         return HKDF.DeriveKey(HashAlgorithmName.SHA256, shared, 32, salt, Info);
     }
 
-    /// <summary>Forgets the private key.</summary>
-    public void Dispose() => CryptographicOperations.ZeroMemory(_private);
+    /// <summary>Forgets the private key: <see cref="Open"/> throws from then on.</summary>
+    public void Dispose()
+    {
+        _disposed = true;
+        CryptographicOperations.ZeroMemory(_private);
+    }
 
     /// <summary>Names the public key only.</summary>
     public override string ToString() => $"SealKey {{ {PublicKey} }}";

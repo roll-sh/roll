@@ -23,7 +23,9 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(target_os = "linux")]
+use std::time::Instant;
 use tokio::sync::mpsc;
 
 const TRANSCRIPT: &str = "ROLL_FAKE_CODEX";
@@ -151,6 +153,8 @@ exec "$0" fake_codex --exact --nocapture -q 3>&1 1>/dev/null"#;
 
 struct Harness {
     dir: tempfile::TempDir,
+    // Kept alive with its session; only the Linux tests take it apart.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     codex: Codex,
     session: Box<dyn Session>,
     rx: mpsc::Receiver<ProviderEvent>,
