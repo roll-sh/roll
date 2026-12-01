@@ -283,7 +283,7 @@ export function NextSteps({ steps, act }: { steps: Step[]; act: Record<Step["key
                 aria-hidden
                 className={`mt-px grid size-[18px] shrink-0 place-items-center rounded-full border ${s.done ? "border-ok/50 text-ok" : s.key === next ? "border-accent/70" : "border-line-3"}`}
               >
-                {s.done && <Check className="size-3" strokeWidth={2.5} />}
+                {s.done && <Check className="size-3.5" strokeWidth={2.5} />}
               </span>
               <span className="min-w-0 flex-1">
                 <span className={`block text-[12.5px] font-medium ${s.done ? "text-muted" : "text-fg"}`}>{s.title}</span>
@@ -291,7 +291,7 @@ export function NextSteps({ steps, act }: { steps: Step[]; act: Record<Step["key
                 {!s.done && (
                   <span className={`mt-1 flex items-center gap-0.5 text-[11.5px] ${s.key === next ? "text-accent" : "text-muted"}`}>
                     {a.label}
-                    <ChevronRight className="size-3" />
+                    <ChevronRight className="size-3.5" />
                   </span>
                 )}
               </span>

@@ -4273,6 +4273,22 @@ async fn a_leak_request_whose_key_rotated_meanwhile_is_applied_as_already_rotate
     assert_eq!(api.sent.5.lock().unwrap().live, ["sgk1", "sgk2"], "nothing issued or revoked");
 }
 
+/// A live link stores no value, but its value as a digest last read it from the product is
+/// matched: a leaked live URL is found (offered for rotation under `off`), and under `managed` its
+/// resource's credential rotates; the old value then matches nothing.
+#[tokio::test]
+async fn a_leaked_live_value_is_found_and_its_resource_rotated() {
+    let api = Api::new().await;
+    api.ok(Method::PUT, &format!("/v1/workspace/projects/{}/resources/bucket/assets", api.project), Some(json!({ "x": 0, "y": 0 }))).await;
+    api.ok(Method::PUT, "/environments/production/secrets/BUCKET_URL", Some(json!({ "link": { "kind": "bucket", "ref": "assets", "field": "url", "mode": "live" } }))).await;
+    api.ok(Method::GET, "/environments/production/digest", None).await;
+    assert_eq!(leak_in_code(&api, "s3://assets?pw=0").await, [("BUCKET_URL".to_string(), true)]);
+    api.ok(Method::PATCH, "", Some(json!({ "leaks": { "rotate": "managed" } }))).await;
+    assert_eq!(leak_in_code(&api, "s3://assets?pw=0").await, [("BUCKET_URL".to_string(), false)]);
+    assert_eq!(api.values("production", "/").await["values"]["BUCKET_URL"], "s3://assets?pw=1");
+    assert!(leak_in_code(&api, "s3://assets?pw=0").await.is_empty(), "the old value matches nothing");
+}
+
 /// A report that text was published (`leaked: true`) rotates a managed key only for a caller
 /// that could rotate it itself (`write`), and a key rotates for a leak at most once an hour.
 #[tokio::test]

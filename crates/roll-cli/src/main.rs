@@ -31,6 +31,7 @@ mod managers;
 mod import_tree;
 mod secrets;
 mod apps;
+mod fly;
 mod heroku;
 mod netlify;
 mod platform_api;

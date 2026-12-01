@@ -51,7 +51,7 @@ pub const MAX_READ: usize = 1000;
 
 struct Line {
     at_ms: i64,
-    /// `{"at_ms":…,"event":…,"entry":{…}}`.
+    /// `{"at_ms":…,"event":…,"actor":…,"entry":{…}}` (`actor` only when roll knows who).
     json: String,
 }
 
@@ -79,6 +79,9 @@ pub struct AuditQuery {
     pub to_ms: Option<i64>,
     /// Event names or categories (Elasticsearch's `event.action` too), any case; empty: all.
     pub events: Vec<String>,
+    /// Who did it through roll (roll's ids: `usr_…`, a token's, `operator`, `roll`); empty: all,
+    /// the cluster's own entries included.
+    pub actors: Vec<String>,
     /// At most this many, newest first (up to [`MAX_READ`]).
     pub size: usize,
 }
@@ -144,6 +147,15 @@ impl AuditLogs {
             self.flush(cluster, &log).await;
             let _io = log.io.lock().await;
             *log.pending.lock() = Pending::default();
+        }
+    }
+
+    /// Writes a cluster's waiting entries now (one that isn't loaded here: nothing else would
+    /// for a while, and a read on another node should find them).
+    pub async fn write_now(&self, cluster: &str) {
+        let log = self.logs.lock().get(cluster).cloned();
+        if let Some(log) = log {
+            self.flush(cluster, &log).await;
         }
     }
 
@@ -262,7 +274,7 @@ impl AuditLogs {
         let floor = now_ms() - self.cfg.retention.as_millis() as i64;
         let from = q.from_ms.unwrap_or(i64::MIN).max(floor);
         let to = q.to_ms.unwrap_or(i64::MAX);
-        let mut top = Top { size: q.size.clamp(1, MAX_READ), heap: BinaryHeap::new(), more: false, events: &q.events };
+        let mut top = Top { size: q.size.clamp(1, MAX_READ), heap: BinaryHeap::new(), more: false, events: &q.events, actors: &q.actors };
         let log = self.logs.lock().get(cluster).cloned();
         let Some(store) = &self.store else {
             if let Some(log) = log {
@@ -302,6 +314,7 @@ struct Top<'a> {
     heap: BinaryHeap<std::cmp::Reverse<(i64, u64, String)>>,
     more: bool,
     events: &'a [String],
+    actors: &'a [String],
 }
 
 impl Top<'_> {
@@ -325,6 +338,9 @@ impl Top<'_> {
                 return;
             }
         }
+        if !self.actors.is_empty() && !v["actor"].as_str().is_some_and(|a| self.actors.iter().any(|w| w == a)) {
+            return;
+        }
         let seq = self.heap.len() as u64;
         self.heap.push(std::cmp::Reverse((at, seq, json.to_string())));
         if self.heap.len() > self.size {
@@ -343,7 +359,9 @@ impl Top<'_> {
 impl Sink for AuditLogs {
     fn record(&self, cluster: &str, r: Record) {
         // `event` is one of search-es's names (ASCII letters and `_`), `entry` its JSON object.
-        let json = format!(r#"{{"at_ms":{},"event":"{}","entry":{}}}"#, r.at_ms, r.event, r.entry);
+        // An actor is roll's own id, but it is written as any string is.
+        let actor = r.actor.as_deref().and_then(|a| serde_json::to_string(a).ok()).map(|a| format!(r#""actor":{a},"#)).unwrap_or_default();
+        let json = format!(r#"{{"at_ms":{},"event":"{}",{actor}"entry":{}}}"#, r.at_ms, r.event, r.entry);
         let log = self.log(cluster);
         {
             let mut p = log.pending.lock();
@@ -370,7 +388,7 @@ mod tests {
     use super::*;
 
     fn rec(at_ms: i64, event: &'static str) -> Record {
-        Record { at_ms, event, entry: format!(r#"{{"event.action":"{event}","n":{at_ms}}}"#) }
+        Record { at_ms, event, entry: format!(r#"{{"event.action":"{event}","n":{at_ms}}}"#), actor: None }
     }
 
     #[tokio::test]

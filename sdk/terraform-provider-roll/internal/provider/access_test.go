@@ -18,13 +18,18 @@ import (
 // Access as code: a plan that would grant too much fails on roll's own decision before anything
 // is made; then a token, the token policy and an MCP upstream are made, changed in place (the
 // token's secret and the upstream's id stay), and adopted by import. An upstream's credential is
-// sent once and is never in the state; a policy setting this provider doesn't know survives it.
+// sent once and is never in the state; a new project registers it again there; a policy setting
+// this provider doesn't know survives it.
 func TestAccessAsCode(t *testing.T) {
 	t.Parallel()
 	f := &fakeRolld{tokens: map[string]map[string]any{}, accessPolicy: map[string]any{"a_newer_setting": true}}
 	srv := httptest.NewServer(f)
 	defer srv.Close()
-	config := func(actions string, maxDays, calls int) string {
+	config := func(actions string, maxDays, calls int, project ...string) string {
+		home := ""
+		if len(project) > 0 {
+			home = fmt.Sprintf("project = %q", project[0])
+		}
 		return fmt.Sprintf(`
 provider "roll" {
   api_url = %q
@@ -62,8 +67,9 @@ resource "roll_mcp_upstream" "docs" {
   credential_wo         = "upstream-key-1"
   credential_wo_version = 1
   calls_per_minute      = %d
+  %s
 }
-`, srv.URL, actions, maxDays, calls)
+`, srv.URL, actions, maxDays, calls, home)
 	}
 	// What the fake holds: the one token, the policy as last PUT, and the one upstream.
 	held := func(check func(token, policy, upstream map[string]any) error) resource.TestCheckFunc {
@@ -125,6 +131,22 @@ resource "roll_mcp_upstream" "docs" {
 						}
 						return nil
 					}),
+				),
+			},
+			{
+				// Into a project: roll moves no upstream between projects, so it's registered again there.
+				Config: config(`read = "allow", delete = "ask", write = "allow"`, 30, 120, "prj_shop"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("roll_mcp_upstream.docs", "id", "mcpu_2"),
+					resource.TestCheckResourceAttr("roll_mcp_upstream.docs", "project", "prj_shop"),
+					func(*terraform.State) error {
+						f.mu.Lock()
+						defer f.mu.Unlock()
+						if u := f.upstreams["mcpu_2"]; len(f.upstreams) != 1 || u["project"] != "prj_shop" || f.received[len(f.received)-1] != "upstream-key-1" {
+							return fmt.Errorf("upstreams %v, received %v", f.upstreams, f.received)
+						}
+						return nil
+					},
 				),
 			},
 			// Adopted by import: the token without its secret, the upstream without its URL (roll

@@ -49,3 +49,44 @@ test("watch follows the digest, keeps values that don't resolve, renews leases a
   await new Promise((r) => setTimeout(r, 40));
   assert.equal(calls.length, n, "nothing after stop");
 });
+
+test("a watch whose values read fails waits before asking again: a 429's Retry-After", async () => {
+  let digest = "d1";
+  let limited = false;
+  let refused = 0; // when the first 429 went out
+  const at: Record<string, number[]> = { digest: [], values: [] };
+  const fetch = (async (url: string | URL | Request) => {
+    const u = new URL(String(url));
+    if (u.pathname.endsWith("/digest")) {
+      at.digest.push(Date.now());
+      return json({ digest });
+    }
+    if (u.pathname.endsWith("/values")) {
+      at.values.push(Date.now());
+      if (limited) refused ||= Date.now();
+      if (limited) return new Response(JSON.stringify({ error: "too many reads", code: "rate_limited" }), { status: 429, headers: { "retry-after": "1" } });
+      return json({ values: { A: digest }, problems: [], leases: [], dynamic: [], linked: [] });
+    }
+    return new Response(JSON.stringify({ error: "no" }), { status: 404 });
+  }) as typeof globalThis.fetch;
+
+  const client = createClient({ api: "http://rolld.test", token: "t", project: "prj_1", fetch });
+  const seen: Values[] = [];
+  const errors: unknown[] = [];
+  const stop = client.watch("staging", { intervalMs: 5, onChange: (v) => void seen.push(v), onError: (e) => errors.push(e) });
+  try {
+    await until(() => seen.length === 1);
+    limited = true;
+    digest = "d2";
+    await until(() => errors.length === 1);
+    await new Promise((r) => setTimeout(r, 600));
+    // The digest still differs from what the watch holds, but nothing was asked meanwhile.
+    assert.equal(at.digest.filter((t) => t > refused).length, 0, "asked again before Retry-After");
+    assert.equal(errors.length, 1);
+    limited = false;
+    await until(() => seen.length === 2);
+    assert.ok(at.values[at.values.length - 1] - refused >= 950, "waited out Retry-After");
+  } finally {
+    stop();
+  }
+});
