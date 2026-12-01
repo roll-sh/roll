@@ -70,7 +70,25 @@ impl Brancher for Postgres {
     /// `Mode::Schema`: branched, then every user table emptied (`schema_only`). Either way the
     /// branch gets a role of its own for the preview's code (pg-control's `app_role`).
     async fn branch(&self, parent: &str, name: &str, mode: Mode) -> anyhow::Result<Branched> {
+        anyhow::ensure!(mode != Mode::Subset, "a subset branch is made with its rules");
         self.create(parent, name, mode, None).await
+    }
+
+    /// A structure-only branch (`schema_only`; one found again is emptied again), then the rows
+    /// `rules` choose, copied from the branch it was made from (`subset.rs`). Masked after, as a
+    /// full copy is, before anything connects.
+    async fn subset(&self, parent: &str, name: &str, rules: &roll_previews::settings::SubsetRule) -> anyhow::Result<Branched> {
+        let made = self.create(parent, name, Mode::Schema, None).await?;
+        let p = self.0.get(&format!("/v1/projects/{}", seg(parent))).await?;
+        let branches = p["branches"].as_array().cloned().unwrap_or_default();
+        let b = branches.iter().find(|b| b["id"] == made.r#ref.as_str()).ok_or_else(|| anyhow::anyhow!("no Postgres branch {}", made.r#ref))?;
+        // The rows come from the branch its structure came from, and nowhere else.
+        let from = branches.iter().find(|x| !b["parent_id"].is_null() && x["id"] == b["parent_id"]).ok_or_else(|| anyhow::anyhow!("Postgres branch {} has no parent", made.r#ref))?;
+        let from_ep = s(&from["endpoint"]["id"]).ok_or_else(|| anyhow::anyhow!("{parent}'s branch {} has no endpoint", s(&from["name"]).unwrap_or_default()))?;
+        let (Some(from_uri), Some(to_uri)) = (s(&from["connection_uri"]), s(&b["connection_uri"])) else { anyhow::bail!("Postgres branch {} or its parent has no endpoint", made.r#ref) };
+        let copied = super::subset::copy(&self.0, (&from_ep, &from_uri), &to_uri, rules).await?;
+        tracing::info!(project = parent, branch = %made.r#ref, rows = copied.rows, tables = copied.tables, "previews: copied a Postgres subset");
+        Ok(made)
     }
 
     /// A branch of the preview's own branch (pg-control's `parent`), with a role of its own: an
@@ -145,6 +163,8 @@ impl Brancher for Postgres {
     /// In place: same branch, endpoint and `DATABASE_URL` (pg-control makes the branch's role
     /// again, same password).
     async fn reset(&self, parent: &str, branch: &str, _kept: Option<&str>, name: &str, mode: Mode) -> anyhow::Result<Branched> {
+        // Its rows are chosen anew: the engine makes it again (`rules_digest`).
+        anyhow::ensure!(mode != Mode::Subset, "a subset branch is made again, not reset in place");
         match self.0.post(&format!("/v1/projects/{}/branches/{}/reset", seg(parent), seg(branch)), json!({ "schema_only": mode == Mode::Schema })).await {
             Ok(_) => Ok(Branched { r#ref: branch.to_string(), kept: Some(APP_ROLE.into()) }),
             // Gone (or an older node without the route): branch again.
@@ -818,6 +838,7 @@ impl Brancher for Stream {
         let made = match mode {
             Mode::Branch => self.0.post(&format!("/v1/streams/{}/branches", seg(parent)), json!({ "name": name })).await,
             Mode::Schema => self.0.post("/v1/streams", json!({ "name": name, "settings": p["settings"] })).await,
+            Mode::Subset => anyhow::bail!("a stream branch can't be a subset"),
         };
         let made = match made {
             Ok(v) => v,

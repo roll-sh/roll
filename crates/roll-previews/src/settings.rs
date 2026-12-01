@@ -30,7 +30,8 @@ pub struct Settings {
     /// a change by one gets no preview unless its title or a label asks (Netlify's and Vercel's
     /// ignored builds for dependency bots). Empty: everyone's.
     pub skip_authors: Vec<String>,
-    /// `"<kind>:<ref>"` → `branch`, `schema` or `skip`; resources not listed get `data`.
+    /// `"<kind>:<ref>"` → `branch`, `schema`, `subset` (Postgres) or `skip`; resources not
+    /// listed get `data` (`branch` or `schema`).
     pub resources: BTreeMap<String, ResourceRule>,
     pub data: Mode,
     /// Re-branch every resource from its parent this often (0: never).
@@ -165,6 +166,102 @@ pub struct Settings {
     /// (Cassandra 5's mask functions). Merged onto what the branch inherits from its parent,
     /// whenever it's made or reset: the preview reads masked values, the parent is untouched.
     pub masking: BTreeMap<String, BTreeMap<String, String>>,
+    /// Which rows a `subset` resource's branches keep: `"postgres:<ref>"` → its rules. A
+    /// `subset` resource without an entry keeps [`SubsetRule::default`]'s.
+    pub subset: BTreeMap<String, SubsetRule>,
+}
+
+/// The rows a Postgres branch made in `subset` mode keeps (Tonic's and Neosync's subsetting):
+/// each table's own share, then every row a kept row references (its foreign keys' parents,
+/// up to the roots), and for the tables in `children` every row that references a row kept for
+/// its own sake. Every foreign key holds in the result.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SubsetRule {
+    /// The share of a table without a rule in `tables`, in percent (10): rows picked at random.
+    pub percent: f64,
+    /// `"schema.table"` → `all`, `none`, a share (`"5%"`) or `"where <condition>"` (SQL over the
+    /// table's columns, run on the parent as a role that can only read).
+    pub tables: BTreeMap<String, String>,
+    /// `"schema.table"`s whose rows come with the rows they reference: an order's items with
+    /// the order. Followed only from rows kept for their own sake (a table's share, or a child
+    /// of one), never from a row kept because something references it, so one product doesn't
+    /// bring every order of it.
+    pub children: Vec<String>,
+}
+
+impl Default for SubsetRule {
+    fn default() -> Self {
+        SubsetRule { percent: 10.0, tables: BTreeMap::new(), children: Vec::new() }
+    }
+}
+
+/// A table's own share of rows in a subset ([`SubsetRule::tables`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum TableRule {
+    All,
+    /// This share of its rows, in percent (0: only the rows other kept rows need).
+    Percent(f64),
+    /// The rows this SQL condition holds for.
+    Where(String),
+}
+
+/// The most rules and children one subset names.
+pub const MAX_SUBSET_TABLES: usize = 500;
+
+impl SubsetRule {
+    /// `table`'s rule (`schema.table`): its own, else the default share.
+    pub fn table(&self, table: &str) -> TableRule {
+        self.tables.get(table).and_then(|r| parse_table_rule(r).ok()).unwrap_or(TableRule::Percent(self.percent))
+    }
+
+    fn check(&self) -> std::result::Result<(), String> {
+        if !self.percent.is_finite() || !(0.0..=100.0).contains(&self.percent) {
+            return Err("percent: 0 to 100".into());
+        }
+        if self.tables.len() > MAX_SUBSET_TABLES || self.children.len() > MAX_SUBSET_TABLES {
+            return Err(format!("at most {MAX_SUBSET_TABLES} tables and {MAX_SUBSET_TABLES} children"));
+        }
+        let named = |t: &str| t.len() <= 200 && t.split('.').count() == 2 && !t.split('.').any(str::is_empty);
+        for (table, rule) in &self.tables {
+            if !named(table) {
+                return Err(format!("tables: {table:?} isn't \"schema.table\""));
+            }
+            parse_table_rule(rule).map_err(|e| format!("tables: {table}: {e}"))?;
+        }
+        for (i, child) in self.children.iter().enumerate() {
+            if !named(child) {
+                return Err(format!("children: {child:?} isn't \"schema.table\""));
+            }
+            if self.children[..i].contains(child) {
+                return Err(format!("children: {child} is there twice"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A table's rule as [`SubsetRule::tables`] writes it.
+pub fn parse_table_rule(rule: &str) -> std::result::Result<TableRule, String> {
+    let rule = rule.trim();
+    let bad = || format!("{rule:?} isn't all, none, a share (\"5%\") or \"where <condition>\"");
+    if rule == "all" {
+        return Ok(TableRule::All);
+    }
+    if rule == "none" {
+        return Ok(TableRule::Percent(0.0));
+    }
+    if let Some(n) = rule.strip_suffix('%') {
+        let n: f64 = n.trim().parse().map_err(|_| bad())?;
+        return if n.is_finite() && (0.0..=100.0).contains(&n) { Ok(TableRule::Percent(n)) } else { Err("a share is 0% to 100%".into()) };
+    }
+    let Some(cond) = rule.get(..6).filter(|w| w.eq_ignore_ascii_case("where ")).map(|_| rule[6..].trim()) else { return Err(bad()) };
+    // One condition: a statement it ended would never run (one statement goes to Postgres), but
+    // it's said here rather than there.
+    if cond.is_empty() || cond.len() > 2000 || cond.contains([';', '\0']) {
+        return Err("a where condition is 1 to 2000 characters of SQL, with no ;".into());
+    }
+    Ok(TableRule::Where(cond.to_string()))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -262,6 +359,7 @@ pub enum Access {
 pub enum ResourceRule {
     Branch,
     Schema,
+    Subset,
     Skip,
 }
 
@@ -978,6 +1076,7 @@ impl Default for Settings {
             release_checks: ReleaseChecksRule::Off,
             teardown: None,
             masking: BTreeMap::new(),
+            subset: BTreeMap::new(),
         }
     }
 }
@@ -1094,6 +1193,9 @@ impl Settings {
             if self.resources[key] == ResourceRule::Schema && !kind.has_schema_mode() {
                 return bad(format!("resources: {key}: a {} branch can't be structure-only yet; branch it or skip it", kind.as_str()));
             }
+            if self.resources[key] == ResourceRule::Subset && !kind.has_subset_mode() {
+                return bad(format!("resources: {key}: only a Postgres branch can be a subset; branch it, make it structure-only or skip it"));
+            }
             if r.is_empty() {
                 return bad(format!("resources: {key:?} has no ref"));
             }
@@ -1156,6 +1258,17 @@ impl Settings {
             }
             if !(64..=16384).contains(&job.memory_mb) {
                 return bad(format!("{name}.memory_mb: 64 to 16384"));
+            }
+        }
+        if self.data == Mode::Subset {
+            return bad("data: branch or schema (a subset is a Postgres resource's: resources {\"postgres:<ref>\": \"subset\"})".into());
+        }
+        for (key, rule) in &self.subset {
+            if key.strip_prefix("postgres:").is_none_or(str::is_empty) {
+                return bad(format!("subset: {key:?} isn't \"postgres:<ref>\" (only Postgres branches can be a subset)"));
+            }
+            if let Err(e) = rule.check() {
+                return bad(format!("subset: {key}: {e}"));
             }
         }
         for (key, cols) in &self.masking {
@@ -1316,6 +1429,7 @@ impl Settings {
             Some(ResourceRule::Skip) => None,
             Some(ResourceRule::Schema) => kind.has_schema_mode().then_some(Mode::Schema),
             Some(ResourceRule::Branch) => Some(Mode::Branch),
+            Some(ResourceRule::Subset) => kind.has_subset_mode().then_some(Mode::Subset),
             None if self.data == Mode::Schema && !kind.has_schema_mode() => None,
             None => Some(self.data),
         }
@@ -1337,10 +1451,10 @@ fn merge(into: &mut Value, patch: &Value) {
         (Value::Object(a), Value::Object(b)) => {
             for (k, v) in b {
                 match a.get_mut(k) {
-                    // `resources`, `env`, `env_for` and `masking` are maps: a patch replaces them
+                    // `resources`, `env`, `env_for`, `masking` and `subset` are maps: a patch replaces them
                     // whole, so a key can be removed. `replay_login` is one request: replaced
                     // whole too, so its body never keeps a field of the one before.
-                    Some(slot) if v.is_object() && !matches!(k.as_str(), "resources" | "env" | "env_for" | "masking" | "routes" | "replay_login") => merge(slot, v),
+                    Some(slot) if v.is_object() && !matches!(k.as_str(), "resources" | "env" | "env_for" | "masking" | "subset" | "routes" | "replay_login") => merge(slot, v),
                     _ => {
                         a.insert(k.clone(), v.clone());
                     }
@@ -1410,6 +1524,26 @@ mod tests {
         assert_eq!(r.mode_of(Kind::Bucket, "b"), Some(Mode::Branch));
         // Structure-only where a kind can't do it: refused, never a silent full copy.
         assert!(Settings::default().patched(&json!({ "resources": { "bucket:b": "schema" } })).is_err());
+        // A subset: Postgres only, never the default, its rules checked; a fork's is structure only.
+        let sub = Settings::default()
+            .patched(&json!({ "resources": { "postgres:p1": "subset" }, "subset": { "postgres:p1": { "percent": 5, "tables": { "public.countries": "all", "public.orders": "where placed > now() - interval '30 days'", "public.log": "none", "public.users": "2.5%" }, "children": ["public.items"] } } }))
+            .unwrap();
+        assert_eq!((sub.mode_of(Kind::Postgres, "p1"), sub.mode_for(Kind::Postgres, "p1", false)), (Some(Mode::Subset), Some(Mode::Schema)));
+        let rule = &sub.subset["postgres:p1"];
+        assert_eq!([rule.table("public.countries"), rule.table("public.log"), rule.table("public.users"), rule.table("public.other")], [TableRule::All, TableRule::Percent(0.0), TableRule::Percent(2.5), TableRule::Percent(5.0)]);
+        assert_eq!(rule.table("public.orders"), TableRule::Where("placed > now() - interval '30 days'".into()));
+        for bad in [
+            json!({ "resources": { "redis:r1": "subset" } }),
+            json!({ "data": "subset" }),
+            json!({ "subset": { "nosql:n1": {} } }),
+            json!({ "subset": { "postgres:p1": { "percent": 101 } } }),
+            json!({ "subset": { "postgres:p1": { "tables": { "orders": "all" } } } }),
+            json!({ "subset": { "postgres:p1": { "tables": { "public.orders": "half" } } } }),
+            json!({ "subset": { "postgres:p1": { "tables": { "public.orders": "where true; DROP TABLE x" } } } }),
+            json!({ "subset": { "postgres:p1": { "children": ["public.items", "public.items"] } } }),
+        ] {
+            assert!(Settings::default().patched(&bad).is_err(), "{bad}");
+        }
         assert!(Settings::default().patched(&json!({ "github": { "hide": ["time", ".clock, #ad"] } })).is_ok());
         assert!(Settings::default().patched(&json!({ "masking": { "search:catalog": { "users.email": "email", "users.address.city": "redact", ".ds-logs-2026.11.18-000001.user.email": "redact" } } })).is_ok());
         for bad in [json!({ "users": "redact" }), json!({ "users.email": "hash" }), json!({ "*.email": "redact" }), json!({ ".kibana.email": "redact" })] {
