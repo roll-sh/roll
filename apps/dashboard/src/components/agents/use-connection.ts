@@ -9,7 +9,7 @@ const LAST_OWNER = "roll:agents:owner";
 
 /**
  * The demo's in-memory owner, shared by its client and its services (loaded only when asked for).
- * `?demo=empty` starts it with no machines, to see the first-run screen; `?demo=busy` gives one
+ * `?demo=empty` starts it with no machines, to see the empty canvas; `?demo=busy` gives one
  * project 30 more threads, to see the canvas at scale.
  */
 let demo: Promise<{ client: AgentsClient; services: AgentsServices }> | null = null;
