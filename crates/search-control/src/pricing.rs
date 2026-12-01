@@ -218,9 +218,11 @@ mod tests {
         // A million cheap requests cost less than the flat $0.005 a million they used to.
         assert!(pings.total_usd < 0.005, "{pings:?}");
         assert!(close(pings.total_usd, p.usd_per_million_requests + 10.0 / 3600.0 * USD_PER_VCPU_HOUR));
-        // One 60-second query costs its minute of a vCPU, more than a million pings.
+        // One 60-second query costs its minute of a vCPU: as much as some 480,000 pings of 25 µs
+        // (it was one ping's price before).
         assert!(close(heavy.request_cpu_usd, 60.0 / 3600.0 * USD_PER_VCPU_HOUR));
-        assert!(heavy.total_usd > pings.total_usd);
+        let ping = p.cost(&UsageTotals { requests: 1, request_cpu_seconds: 25e-6, ..Default::default() }, 0.0, 0);
+        assert!(heavy.total_usd > 400_000.0 * ping.total_usd, "{heavy:?} {ping:?}");
     }
 
     #[test]
