@@ -917,6 +917,10 @@ async fn a_cluster_restores_to_a_moment_in_place() {
     assert!(expires >= t + 86_400 - 5, "{kept}");
     assert_eq!(e.control.delete_expired(expires).await.unwrap(), 1);
     assert_eq!(e.call(Method::GET, &format!("/v1/search/clusters/{undo}"), None).await.0, 404);
+    // Restored, it's kept: a restore is a deliberate keep.
+    let back = e.post(&format!("/v1/search/clusters/{undo}/restore"), json!({})).await;
+    assert_eq!(back["expires_at"], Value::Null, "{back}");
+    assert_eq!(e.control.delete_expired(expires).await.unwrap(), 0);
     // The window is the cluster's own: none leaves no moment to go back to; past the node's
     // maximum is refused.
     let (s, v) = e.call(Method::PATCH, &path, Some(json!({"history_s": 0}))).await;
@@ -925,6 +929,49 @@ async fn a_cluster_restores_to_a_moment_in_place() {
     assert_eq!(s, 400, "{v}");
     let (s, v) = e.call(Method::PATCH, &path, Some(json!({"history_s": 30 * 86_400}))).await;
     assert_eq!(s, 400, "{v}");
+    // Raised again, the window keeps history from now on: what none kept before stays gone, so
+    // `t` is refused (naming the earliest moment), never reset to an empty cluster.
+    let (s, v) = e.call(Method::PATCH, &path, Some(json!({"history_s": 86_400}))).await;
+    assert!(s == 200 && v["restorable_from"].as_i64().unwrap() > t, "{v}");
+    let (s, v) = e.call(Method::POST, &format!("{path}/reset"), Some(json!({"at": t}))).await;
+    assert!(s == 400 && v["error"].as_str().unwrap().contains("earliest moment"), "{s} {v}");
+    assert_eq!(es(Method::GET, "/docs/_count", None).await.1["count"], 0);
+}
+
+/// A reset puts a copy's data in the cluster, so the copy's IP allowlist decides the request too,
+/// and a copy with a list of its own needs admin on it (#1539's rule for branches).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reset_from_a_copy_is_decided_by_the_copys_allowlist() {
+    use reqwest::Method;
+    const OFFICE: &str = "203.0.113.7";
+    const ELSEWHERE: &str = "198.51.100.9";
+    let e = env().await;
+    let c = e.post("/v1/search/clusters", json!({"name": "rsa"})).await;
+    let id = c["id"].as_str().unwrap().to_string();
+    e.post(&format!("/v1/search/clusters/{id}/request"), json!({"method": "PUT", "path": "/d/_doc/1?refresh=true", "body": {"v": 1}})).await;
+    let copy = e.post(&format!("/v1/search/clusters/{id}/branches"), json!({"name": "rsa-copy", "ip_allowlist": ["203.0.113.0/24"]})).await;
+    let copy_id = copy["id"].as_str().unwrap().to_string();
+    let reset = |from: &str, grant: Option<String>| {
+        let mut req = e.http.post(format!("{}/v1/search/clusters/{id}/reset", e.api)).header("x-test-from", from).json(&json!({"from": copy_id}));
+        if let Some(g) = grant {
+            req = req.header("x-test-grant", g);
+        }
+        async move {
+            let r = req.send().await.unwrap();
+            (r.status().as_u16(), r.text().await.unwrap())
+        }
+    };
+    // From outside the copy's list: refused as a read of the copy would be.
+    let (s, v) = reset(ELSEWHERE, None).await;
+    assert!(s == 403 && v.contains("Forbidden due to traffic filtering"), "{s} {v}");
+    // From inside, a token that may delete the cluster and write the copy but not change the
+    // copy's settings: its list is narrower, so no.
+    let token = json!([{ "product": "search", "resources": [{ "id": id }, { "id": copy_id }], "actions": { "read": "allow", "write": "allow", "delete": "allow" } }]).to_string();
+    let (s, v) = reset(OFFICE, Some(token)).await;
+    assert!(s == 403 && v.contains("needs admin on rsa-copy"), "{s} {v}");
+    // The operator, from inside: done.
+    let (s, v) = reset(OFFICE, None).await;
+    assert_eq!(s, 200, "{v}");
 }
 
 /// Every new cluster gets a daily snapshot policy on the default repository (an ordinary one:

@@ -198,6 +198,9 @@ pub struct StoreConfig {
     /// moment in the last this-many ms: the point-in-time branching window. 0: none. A cluster
     /// may have a window of its own ([`Store::set_history_window`]).
     pub manifest_retain_ms: u64,
+    /// The longest window a cluster may have of its own (`--search-history-max`): a longer one
+    /// asked for is kept to this.
+    pub history_max_ms: u64,
     /// Cluster state generations kept per cluster (at least 1).
     pub state_retain: usize,
     /// Segments up to this size are uploaded with one PUT, larger ones as multipart uploads.
@@ -220,6 +223,7 @@ impl Default for StoreConfig {
             cache_bytes: 10 << 30,
             manifest_retain: 4,
             manifest_retain_ms: 0,
+            history_max_ms: u64::MAX,
             state_retain: 4,
             single_put_bytes: 8 << 20,
             verify: None,
@@ -446,6 +450,7 @@ impl Store {
     /// branched or reset. Its owner sets it as it loads the cluster, and garbage collection's node
     /// before a pass, so every node that writes or collects the cluster's history keeps the same.
     pub fn set_history_window(&self, cluster: &str, ms: Option<u64>) {
+        let ms = ms.map(|ms| ms.min(self.inner.cfg.history_max_ms.max(self.inner.cfg.manifest_retain_ms)));
         let mut w = self.inner.windows.lock();
         match ms {
             Some(ms) if ms != self.inner.cfg.manifest_retain_ms => drop(w.insert(cluster.to_string(), ms)),
@@ -1180,6 +1185,21 @@ impl Store {
     }
 
     /// Every retained cluster state, oldest first.
+    /// How far back `cluster`'s retained states reach (Unix ms): `None` while its first state is
+    /// still retained (it can be branched or reset to any moment since it was made: before its
+    /// first state it was empty), else when the oldest retained state was written (what was
+    /// current before then is gone, whatever its window says now).
+    pub async fn history_floor_ms(&self, cluster: &str) -> anyhow::Result<Option<u64>> {
+        keys::validate_cluster(cluster)?;
+        let versions = self.list_versions(&keys::state_prefix(cluster), ".json.zst").await?;
+        let Some(&oldest) = versions.iter().min_by_key(|v| v.generation) else { return Ok(None) };
+        if oldest.generation <= 1 {
+            return Ok(None);
+        }
+        // Gone since the listing (retention moved on): the next one is newer still.
+        Ok(Some(self.get_state(cluster, oldest).await?.map_or(u64::MAX, |s| s.written_ms)))
+    }
+
     pub async fn read_cluster_history(&self, cluster: &str) -> anyhow::Result<Vec<ClusterState>> {
         keys::validate_cluster(cluster)?;
         let versions = self.list_versions(&keys::state_prefix(cluster), ".json.zst").await?;

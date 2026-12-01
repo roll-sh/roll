@@ -236,9 +236,9 @@ async fn clusters_and_requests() {
     let undo = out.split("kept as ").nth(1).and_then(|r| r.split_whitespace().next()).unwrap().to_string();
     let out = e.roll(&["search", "reset", "app", "--from", &undo]).await;
     assert!(out.starts_with("reset app (srch_"), "{out}");
-    let out = e.roll(&["search", "clusters", "update", "app", "--history", "2d"]).await;
+    let out = e.roll(&["search", "clusters", "update", "app", "--history", "12h"]).await;
     assert!(out.starts_with("app "), "{out}");
-    assert!(e.roll(&["search", "clusters", "show", "app"]).await.contains("history   2d;"));
+    assert!(e.roll(&["search", "clusters", "show", "app"]).await.contains("history   12h;"));
 
     // password
     let out = e.roll(&["search", "clusters", "password", "app"]).await;

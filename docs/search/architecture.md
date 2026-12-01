@@ -233,12 +233,16 @@ most `--search-history-max`): its owner keeps its replaced commit points and sta
 collection keeps their WAL ranges and deleted shards' history by each cluster's window, read from
 the catalog before every pass. A node that writes a cluster it hasn't been told about keeps the
 default; the window only ever decides how much history is kept, never what a commit point holds.
+A window that grows keeps more only from then on: the catalog's `history_from` and the store's
+oldest retained state (`Store::history_floor_ms`) bound `at`, so a moment the shorter window
+pruned (its state, its WAL, a deleted index's history) is refused rather than read as empty.
 
 **Resetting in place to a moment** (`Control::reset_at`, README "Backups and history") is a
 point-in-time branch and a reset from a copy, run as one operation on the cluster's owner under
 its lease: the cluster is locked out and unloaded; its undo copy is branched from it as it is
 (a catalog row, `expires_at` set); a point-in-time copy of it at `at` is branched under a name no
-cluster can have (`reset_<id>_<random>`: `_` isn't allowed in names); `Store::begin_reset` reads
+cluster can have (`reset_<id>`: `_` isn't allowed in names; the reset is marked on the cluster's
+row first, so what a crash leaves is found and removed); `Store::begin_reset` reads
 that copy and records the reset (its own copies of the commit points, cut where the copy's WAL
 ranges were cut, at `at`, so nothing written later replays); the point-in-time copy is deleted;
 the cluster's next load carries the reset out through the manifests' compare-and-swap. Security

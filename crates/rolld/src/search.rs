@@ -123,10 +123,10 @@ pub struct SearchArgs {
     /// back it can be branched or reset.
     #[arg(long = "search-history", env = "ROLL_SEARCH_HISTORY", default_value_t = 86_400)]
     pub search_history_s: u64,
-    /// The longest window a cluster may set (`history_s`), in seconds; never less than
-    /// --search-history.
-    #[arg(long = "search-history-max", env = "ROLL_SEARCH_HISTORY_MAX", default_value_t = 14 * 86_400)]
-    pub search_history_max_s: u64,
+    /// The longest window a cluster may set (`history_s`), in seconds; default and never less
+    /// than --search-history. A longer window keeps this node's shared WAL that long too.
+    #[arg(long = "search-history-max", env = "ROLL_SEARCH_HISTORY_MAX")]
+    pub search_history_max_s: Option<u64>,
     /// Days of daily snapshots the policy every new cluster gets keeps (`cloud-snapshot-policy`
     /// on `found-snapshots`; 0: new clusters get none).
     #[arg(long = "search-backup-days", env = "ROLL_SEARCH_BACKUP_DAYS", default_value_t = 14)]
@@ -351,7 +351,7 @@ impl Search {
         cfg.max_in_flight_bytes = (args.search_max_in_flight_body_mb > 0).then(|| usize::try_from(args.search_max_in_flight_body_mb << 20).unwrap_or(usize::MAX));
         cfg.sync_objects |= args.search_sync_objects;
         cfg.history_retention = Duration::from_secs(args.search_history_s);
-        cfg.history_max = Duration::from_secs(args.search_history_max_s.max(args.search_history_s));
+        cfg.history_max = Duration::from_secs(args.search_history_max_s.unwrap_or(0).max(args.search_history_s));
         cfg.default_backup_days = args.search_backup_days;
         cfg.test_features = args.search_test_features;
         cfg.gc_interval = (args.search_gc_interval_s > 0).then(|| Duration::from_secs(args.search_gc_interval_s));

@@ -349,25 +349,10 @@ fn filtered(via: &crate::audit::Via, d: &SearchCluster) -> ControlError {
 /// 403 the gate gives such a `PATCH`.
 async fn branch_allowlist(caller: &Caller, ext: &Extensions, parent: &SearchCluster, o: &ClusterOptions) -> Result<(), ControlError> {
     let Some(given) = o.ip_allowlist.clone() else { return Ok(()) };
-    let cidrs = |rules: &[crate::store::IpRule]| {
-        let mut v: Vec<String> = rules.iter().map(|r| r.cidr.clone()).collect();
-        v.sort_unstable();
-        v.dedup();
-        v
-    };
     if cidrs(&crate::control::ip_rules(given)?) == cidrs(&parent.ip_allowlist) {
         return Ok(());
     }
-    let admin = roll_auth::scope::Action::Admin;
-    let may = match (caller, roll_auth::Grant::on(ext)) {
-        // A person: their grant, resolved by the gate (their projects), or their own cluster.
-        (Caller::Member(..) | Caller::Person(_), _) => caller.may(parent, admin).await,
-        // The operator's scoped token: its rules, on the parent by id (a rule naming a project
-        // isn't resolved here, so it doesn't count: refused, never widened).
-        (Caller::All, Some(g)) => g.allows(&roll_auth::scope::Resource { product: "search".into(), id: Some(parent.id.clone()), ..Default::default() }, admin) == roll_auth::scope::Outcome::Allow,
-        (Caller::All, None) => true,
-    };
-    if may {
+    if may_admin(caller, ext, parent).await {
         Ok(())
     } else {
         Err(ControlError::Forbidden(format!(
@@ -375,6 +360,63 @@ async fn branch_allowlist(caller: &Caller, ext: &Extensions, parent: &SearchClus
             parent.name
         )))
     }
+}
+
+/// The sorted, distinct CIDRs of an IP allowlist.
+fn cidrs(rules: &[crate::store::IpRule]) -> Vec<String> {
+    let mut v: Vec<String> = rules.iter().map(|r| r.cidr.clone()).collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// Whether the caller may change cluster `c`'s settings, its IP allowlist among them (`admin`
+/// there, as `PATCH` needs).
+async fn may_admin(caller: &Caller, ext: &Extensions, c: &SearchCluster) -> bool {
+    let admin = roll_auth::scope::Action::Admin;
+    match (caller, roll_auth::Grant::on(ext)) {
+        // A person: their grant, resolved by the gate (their projects), or their own cluster.
+        (Caller::Member(..) | Caller::Person(_), _) => caller.may(c, admin).await,
+        // The operator's scoped token: its rules, on the cluster by id (a rule naming a project
+        // isn't resolved here, so it doesn't count: refused, never widened).
+        (Caller::All, Some(g)) => g.allows(&roll_auth::scope::Resource { product: "search".into(), id: Some(c.id.clone()), ..Default::default() }, admin) == roll_auth::scope::Outcome::Allow,
+        (Caller::All, None) => true,
+    }
+}
+
+/// A reset puts copy `from`'s data in cluster `b`, so `from`'s IP allowlist decides the request
+/// too, as a read of `from` from the caller's address (403, refused in `from`'s own log; `b`'s
+/// list already admitted it), and a copy whose list differs from `b`'s needs admin on it, as
+/// giving a branch a list of its own does: its data would otherwise reach `b`'s wider list.
+async fn reset_source(c: &Control, caller: &Caller, ext: &Extensions, b: &SearchCluster, from: &SearchCluster) -> Result<(), ControlError> {
+    use crate::audit::{Finished, Kept, Via};
+    use search_es::xpack::security::audit::Outcome;
+    let via = Via::of(ext, true);
+    if !via.admitted(from) {
+        let refused = filtered(&via, from);
+        let route = "/v1/search/clusters/{id}/reset";
+        crate::audit::record(c, &via, Kept::Live(from), Finished { method: "POST", route, path: route, action: None, outcome: Outcome::Refused, status: 403 }).await;
+        return Err(refused);
+    }
+    if cidrs(&from.ip_allowlist) != cidrs(&b.ip_allowlist) && !may_admin(caller, ext, from).await {
+        return Err(ControlError::Forbidden(format!(
+            "{} has an IP allowlist other than {}'s: resetting {} to it needs admin on {} (as giving a branch a list of its own does)",
+            from.name, b.name, b.name, from.name
+        )));
+    }
+    Ok(())
+}
+
+/// `POST …/reset`'s action ([`crate::audit::ROUTES`]).
+const RESET: &str = "cluster.reset";
+
+/// A reset that didn't apply says how in its entry: pending (it applies at the next load) or
+/// dropped.
+fn reset_noted(e: ControlError) -> ControlError {
+    if let ControlError::NotReset { pending, .. } = &e {
+        crate::audit::note(RESET, Some(json!({ "reset": if *pending { "pending" } else { "dropped" } })));
+    }
+    e
 }
 
 /// A new cluster's first entry in its own log (naming the `parent` it is a branch of): who
@@ -470,6 +512,9 @@ struct ClusterView {
     branches: Vec<BranchRef>,
     /// Its point-in-time window in effect, seconds (`history_s`, else the node's default).
     history_window_s: i64,
+    /// The earliest moment it can be reset or branched to now (Unix seconds; `null`: it keeps no
+    /// history).
+    restorable_from: Option<i64>,
     /// Only when created or rotated.
     #[serde(skip_serializing_if = "Option::is_none")]
     password: Option<String>,
@@ -517,6 +562,7 @@ async fn view(c: &Control, caller: &Caller, mut d: SearchCluster, with_password:
         parent_name,
         branches,
         history_window_s: c.window_s(&d),
+        restorable_from: c.restorable_from(&d, crate::control::now()),
         password: with_password.then(|| d.password.clone()),
         cluster: d,
     })
@@ -729,17 +775,13 @@ struct ResetReq {
 }
 
 /// Resets a cluster in place to a copy of it ([`Control::reset`]) or to a moment
-/// ([`Control::reset_at`]), and says so in roll's audit log.
+/// ([`Control::reset_at`]). Its entry is the route's (`audited`), with what it was reset to and the
+/// undo copy; the undo copy's own log starts with who made it.
 async fn reset(State(c): State<AppState>, caller: Caller, Path(id): Path<String>, ext: Extensions, body: bytes::Bytes) -> Result<Response, ControlError> {
     let r: ResetReq = serde_json::from_slice(&body).map_err(|e| ControlError::Invalid(format!("invalid request: {e}")))?;
     let b = c.get(&id).await?;
-    let audit = roll_auth::Audit::on(&ext);
-    let event = |detail: Value| roll_auth::ProductEvent::new("search", "cluster.reset").resource(&b.id).detail(detail);
-    let outcome = |e: &ControlError, ev: roll_auth::ProductEvent| match e {
-        ControlError::Invalid(_) | ControlError::NotFound(_) | ControlError::Forbidden(_) | ControlError::Conflict(_) => ev.refused(),
-        _ => ev.failed(),
-    };
-    // On the cluster's owner already: `per_cluster` sends every per-cluster route there.
+    // On the cluster's owner already: `per_cluster` sends every per-cluster route there, and
+    // `audited` asked the cluster's IP allowlist.
     let (d, undo) = match (r.from, r.at) {
         (Some(from), None) => {
             // The copy is one the caller may write, as branching it needs (the cluster's check
@@ -750,49 +792,40 @@ async fn reset(State(c): State<AppState>, caller: Caller, Path(id): Path<String>
                 Ok(_) | Err(ControlError::NotFound(_)) => return Err(ControlError::NotFound(format!("no search cluster {from}"))),
                 Err(e) => return Err(e),
             };
-            let ev = event(json!({ "from": from.id, "from_name": from.name }));
-            match c.reset(&b, &from).await {
-                Ok(d) => {
-                    audit.record(ev);
-                    (d, None)
-                }
-                Err(e) => {
-                    audit.record(outcome(&e, ev));
-                    return Err(e);
-                }
-            }
+            reset_source(&c, &caller, &ext, &b, &from).await?;
+            crate::audit::note(RESET, Some(json!({ "from": from.id, "from_name": from.name })));
+            (c.reset(&b, &from).await.map_err(reset_noted)?, None)
         }
+        // Its own data as it was: its own list, which already admitted the caller.
         (None, Some(at)) => {
-            let ev = event(json!({ "at": at }));
-            match c.reset_at(&b, at, caller.user(), caller.caps(&c)).await {
-                Ok((d, undo)) => {
-                    audit.record(roll_auth::ProductEvent { detail: Some(json!({ "at": at, "undo": undo.id, "undo_name": undo.name })), ..ev });
-                    // A person's undo copy goes where any branch of theirs goes; one the hook
-                    // can't place is deleted again, and the reset stands without it.
-                    let undo = match caller.is_all() {
-                        true => Some(undo),
-                        false => match c.branched(&b, &undo).await {
-                            Ok(()) => Some(undo),
-                            Err(e) => {
-                                tracing::warn!(cluster = b.name, error = %e, "a reset's undo copy couldn't be put in its cluster's project");
-                                None
-                            }
-                        },
-                    };
-                    (d, undo)
-                }
-                Err(e) => {
-                    audit.record(outcome(&e, ev));
-                    return Err(e);
-                }
-            }
+            crate::audit::note(RESET, Some(json!({ "at": at })));
+            let (d, undo) = c.reset_at(&b, at, caller.user(), caller.caps(&c)).await.map_err(reset_noted)?;
+            crate::audit::note(RESET, Some(json!({ "undo": undo.id, "undo_name": undo.name })));
+            made(&c, &ext, "/v1/search/clusters/{id}/reset", &undo, Some(&b), false).await;
+            // A person's undo copy goes where any branch of theirs goes; one the hook can't place
+            // there is deleted again (restorable), and the answer says so.
+            let placed = match caller.is_all() {
+                true => true,
+                false => match c.branched(&b, &undo).await {
+                    Ok(()) => true,
+                    Err(e) => {
+                        tracing::warn!(cluster = b.name, error = %e, "a reset's undo copy couldn't be put in its cluster's project");
+                        false
+                    }
+                },
+            };
+            (d, Some((undo, placed)))
         }
         _ => return Err(ControlError::Invalid("give one of from (a copy of the cluster) and at (Unix seconds inside its history window)".into())),
     };
     let mut v = serde_json::to_value(view(&c, &caller, d, false).await?).map_err(|e| ControlError::Internal(e.into()))?;
     v["reset"] = json!("applied");
-    if let Some(u) = undo {
+    if let Some((u, placed)) = undo {
         v["undo"] = json!({ "id": u.id, "name": u.name, "expires_at": u.expires_at });
+        if !placed {
+            v["undo"]["deleted"] = json!(true);
+            v["undo"]["note"] = json!("it couldn't be put in the cluster's project, so it was deleted: restore it by its id within the deleted-cluster window");
+        }
     }
     Ok(Json(v).into_response())
 }

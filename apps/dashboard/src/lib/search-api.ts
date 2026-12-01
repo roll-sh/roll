@@ -237,6 +237,9 @@ export interface SearchCluster extends SearchSettings {
   history_s: number | null;
   /** The window in effect (seconds): how far back it can be reset or branched. */
   history_window_s: number;
+  /** The earliest moment it could be reset or branched to when it was read (Unix seconds; null:
+   * it keeps no history); later than the window's start after the window grew. */
+  restorable_from: number | null;
   /** An undo copy's: when it is deleted (Unix seconds); null keeps it. */
   expires_at: number | null;
   /** What its history window and snapshots keep beyond `stored_bytes` (billed as storage with it). */
