@@ -4266,15 +4266,15 @@ fewer rows than the table holds failed (#1562); one end-to-end test that plants 
 bodies parsed at once on a node (#1546) by roll apps' parser that builds no tree (#1557); and a
 private preview's services reaching each other on roll apps too (#1540, on roll apps' #1547).
 
-1. **Notes, drafts and replays on every preview**, not a change's only (in review in its own pull
-   request): a Git URL service's branch
-   previews, main's and hand-made ones show no toolbar button (Vercel's comments work on branch
-   deploys).
-2. **Previews' settings as code**: the Terraform provider manages none of a project's preview
-   rules (masks, access, egress, TTL, budget), its bypass secret or its deploy hooks.
-3. **Subsetting**: a referentially intact percentage or `WHERE` per table (Tonic, Neosync), so a
+Landed from it as well: notes, drafts, replays and the toolbar on every private preview, a branch's,
+main's and a Git URL service's too, kept by the preview where there's no change (#1568); and
+previews' settings as code, `roll_preview_settings`, `roll_preview_bypass` and
+`roll_preview_deploy_hook` in the Terraform provider (#1583: sealed rules sensitive, kept in the
+state as written, never roll's `***`).
+
+1. **Subsetting**, in review in its own pull request: a referentially intact percentage or `WHERE` per table (Tonic, Neosync), so a
    large database is previewable on ext4 and masks proportionally faster.
-4. **A mirrored branch that moved with no change on it** waking its preview, not the sweep: roll
+2. **A mirrored branch that moved with no change on it** waking its preview, not the sweep: roll
    code publishes no event for it (a `push` event from the mirror is a change to its contract).
 
 Blocked on other threads or unowned:
