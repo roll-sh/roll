@@ -835,6 +835,8 @@ pub struct Usage {
     pub totals: UsageTotals,
     pub stored_bytes: i64,
     pub cost: Cost,
+    /// This UTC month's cost so far (what its spend cap, `crate::spend`, is held to).
+    pub month_usd: f64,
 }
 
 /// A metrics range: which ring it reads (`res`), the step of its points and how many.
@@ -3007,7 +3009,8 @@ impl Control {
         let totals = self.store.usage_since(&c.id, since, now).await?;
         let hours = (now_ms() as f64 / 1000.0 - since.max(c.created_at) as f64).max(0.0) / 3600.0;
         let cost = self.cfg.pricing.cost(&totals, hours, c.stored_bytes);
-        Ok(Usage { cluster_id: c.id.clone(), days, hours, totals, stored_bytes: c.stored_bytes, cost })
+        let month_usd = self.month_cost(c, now).await?;
+        Ok(Usage { cluster_id: c.id.clone(), days, hours, totals, stored_bytes: c.stored_bytes, cost, month_usd })
     }
 
     fn start_metering(self: &Arc<Self>) {

@@ -285,7 +285,7 @@ export function SearchClusterPage({ id }: { id: string }) {
             onOpenConsole={openConsole}
           />
         )}
-        {tab === "usage" && <UsageTab cluster={cluster} info={info} />}
+        {tab === "usage" && <UsageTab cluster={cluster} info={info} busy={busy} run={run} />}
         {tab === "settings" && (
           <SettingsTab
             key={cluster.id}
@@ -857,7 +857,7 @@ function usd(n: number) {
 /** A row of the cost estimate: a price (`v`), or a figure roll doesn't price (`shown`). */
 type CostRow = { label: string; detail: string; v?: number; shown?: string };
 
-function UsageTab({ cluster, info }: { cluster: SearchCluster; info: SearchInfo }) {
+function UsageTab({ cluster, info, busy, run }: { cluster: SearchCluster; info: SearchInfo; busy: string | null; run: Run }) {
   const [days, setDays] = useState(30);
   const [usage, setUsage] = useState<SearchUsage | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -884,7 +884,8 @@ function UsageTab({ cluster, info }: { cluster: SearchCluster; info: SearchInfo 
   const u = usage?.days === days ? usage : null;
   const c = u?.cost;
   const p = info.pricing;
-  const cheapest = c ? Math.min(c.elastic_cloud_usd, c.opensearch_service_usd, c.opensearch_serverless_usd) : 0;
+  const others = c ? [c.elastic_cloud_usd, c.elastic_serverless_usd, c.opensearch_service_usd, c.opensearch_serverless_usd].filter((v): v is number => v != null) : [];
+  const cheapest = others.length ? Math.min(...others) : 0;
   const savings = c && cheapest > 0 ? 1 - c.total_usd / cheapest : null;
 
   return (
@@ -907,6 +908,7 @@ function UsageTab({ cluster, info }: { cluster: SearchCluster; info: SearchInfo 
         </div>
       </div>
       {err && <p className="text-[13px] text-danger">{err}</p>}
+      <SpendCap cluster={cluster} monthUsd={usage?.month_usd ?? null} busy={busy} run={run} />
       <Stats
         items={[
           {
@@ -915,7 +917,7 @@ function UsageTab({ cluster, info }: { cluster: SearchCluster; info: SearchInfo 
             hint: u && u.hours > 0 ? `${Math.min(100, (u.loaded_seconds / (u.hours * 3600)) * 100).toFixed(1)}% of the time` : undefined,
           },
           { label: "Memory", value: u ? `${u.loaded_gib_hours.toFixed(3)} GiB-h` : "—", hint: u ? `peak ${formatBytes(u.peak_loaded_bytes)}` : undefined },
-          { label: "Requests", value: u ? formatCount(u.requests) : "—", hint: "every request the cluster served" },
+          { label: "Requests", value: u ? formatCount(u.requests) : "—", hint: u ? `${u.request_cpu_seconds.toFixed(1)} CPU-s on the node` : "every request the cluster served" },
           { label: "Storage", value: u ? `${u.stored_gib_months.toFixed(4)} GiB-mo` : "—", hint: u ? `${formatBytes(u.stored_bytes)} now` : undefined },
         ]}
       />
@@ -931,7 +933,12 @@ function UsageTab({ cluster, info }: { cluster: SearchCluster; info: SearchInfo 
                 <tbody>
                   {[
                     { label: "Memory", detail: `${p.usd_per_gib_hour} USD / GiB-hour loaded`, v: c.memory_usd } as CostRow,
-                    { label: "Requests", detail: `${p.usd_per_million_requests} USD / million`, v: c.requests_usd },
+                    {
+                      label: "Request CPU",
+                      detail: `${(u?.request_cpu_seconds ?? 0).toFixed(1)} CPU-s its searches, writes and queries took, at ${p.usd_per_vcpu_hour} USD / vCPU-hour`,
+                      v: c.request_cpu_usd,
+                    },
+                    { label: "Requests", detail: `${p.usd_per_million_requests.toPrecision(2)} USD / million for what each costs outside the measurement (TLS, HTTP, admission)`, v: c.requests_usd },
                     {
                       label: "Inference",
                       detail: `${(u?.inference_cpu_seconds ?? 0).toFixed(1)} CPU-s of the built-in model at ${p.usd_per_vcpu_hour} USD / vCPU-hour`,
@@ -967,10 +974,11 @@ function UsageTab({ cluster, info }: { cluster: SearchCluster; info: SearchInfo 
           <div className="space-y-4 px-5 py-4">
             <CompareBars
               rows={[
-                { label: "roll", usd: c?.total_usd ?? 0, accent: true },
-                { label: "Elastic Cloud", usd: c?.elastic_cloud_usd ?? 0 },
+                { label: "roll (AWS cost estimate)", usd: c?.total_usd ?? 0, accent: true },
+                { label: "Elastic Cloud Hosted (2 zones)", usd: c?.elastic_cloud_usd ?? 0 },
+                ...(c?.elastic_serverless_usd != null ? [{ label: "Elastic Cloud Serverless (published example)", usd: c.elastic_serverless_usd }] : []),
                 { label: "Amazon OpenSearch Service", usd: c?.opensearch_service_usd ?? 0 },
-                { label: "OpenSearch Serverless", usd: c?.opensearch_serverless_usd ?? 0 },
+                { label: "OpenSearch Serverless (NextGen)", usd: c?.opensearch_serverless_usd ?? 0 },
               ]}
             />
             <p className="text-[13px]">
@@ -979,22 +987,88 @@ function UsageTab({ cluster, info }: { cluster: SearchCluster; info: SearchInfo 
               ) : savings > 0 ? (
                 <>
                   <span className="font-mono font-semibold">{savings > 0.99 ? ">99" : Math.round(savings * 100)}%</span>{" "}
-                  <span className="text-muted">less than the cheapest alternative</span>
+                  <span className="text-muted">below the cheapest alternative&apos;s list price (roll&apos;s cost, not a price)</span>
                 </>
               ) : (
                 <span className="text-muted">About the same as the alternatives for this workload.</span>
               )}
             </p>
             <p className="text-[11px] text-subtle">
-              Always-on list prices for the hours the cluster existed: Elastic Cloud Hosted from {p.elastic_cloud_usd_per_month} USD a
-              month per {p.elastic_cloud_gb_per_block} GB; an m7g.medium.search domain at {p.opensearch_instance_usd_per_hour} USD an hour
-              plus gp3 storage; OpenSearch Serverless at {p.opensearch_serverless_min_ocu} OCU × {p.opensearch_serverless_usd_per_ocu_hour} USD
-              an hour. us-east-1.
+              List prices, us-east-1. Always on for the hours the cluster existed: Elastic Cloud Hosted from {p.elastic_cloud_usd_per_month} USD a
+              month per {p.elastic_cloud_gb_per_block} GB in two zones (roll serves a cluster from one node); Elastic Cloud Serverless as its own
+              example for this much data ({p.elastic_serverless_usd_per_vcu_hour[0]}–{p.elastic_serverless_usd_per_vcu_hour[1]} USD per VCU-hour,
+              with search always provisioned); an m7g.medium.search domain at {p.opensearch_instance_usd_per_hour} USD an hour plus gp3 storage.
+              OpenSearch Serverless NextGen scales to zero, so it&apos;s {p.opensearch_serverless_active_ocu} OCU ×{" "}
+              {p.opensearch_serverless_usd_per_ocu_hour} USD an hour only while roll had the cluster loaded, plus hot storage at{" "}
+              {p.opensearch_serverless_usd_per_gb_month} USD per GB-month.
             </p>
           </div>
         </Panel>
       </div>
     </div>
+  );
+}
+
+/** The cluster's monthly spend cap: off by default; at the cap its endpoint answers 429. */
+function SpendCap({ cluster, monthUsd, busy, run }: { cluster: SearchCluster; monthUsd: number | null; busy: string | null; run: Run }) {
+  const saved = cluster.spend_cap_usd != null ? String(cluster.spend_cap_usd) : "";
+  const [text, setText] = useState(saved);
+  useEffect(() => setText(saved), [saved]);
+  const cap = cluster.spend_cap_usd ?? null;
+  const value = text.trim() === "" ? null : Number(text);
+  const valid = value === null || (Number.isFinite(value) && value > 0);
+  const capped = cluster.spend_capped_at != null;
+  const share = cap && monthUsd != null ? Math.min(1, monthUsd / cap) : 0;
+  return (
+    <Panel
+      title="Spend cap"
+      aside={
+        <span className={`text-[12px] ${capped ? "text-danger" : "text-subtle"}`}>
+          {capped ? "reached: its endpoint answers 429" : cap ? `${usd(monthUsd ?? 0)} of ${usd(cap)} this month` : "off"}
+        </span>
+      }
+    >
+      <div className="space-y-3 px-5 py-4">
+        <p className="max-w-[70ch] text-[13px] text-muted">
+          The most this cluster&apos;s UTC month may cost. At the cap it takes no more searches or writes (clients and the console get a
+          429 saying why) until the month ends or you raise or remove it; storage stays and keeps accruing, and this page and its
+          settings keep working. Usage is checked every minute, so a month can pass the cap by about a minute&apos;s work.
+        </p>
+        {cap != null && (
+          <div className="h-2 rounded-full bg-line" aria-hidden>
+            <div
+              className={`h-full rounded-full transition-[width] duration-300 motion-reduce:transition-none ${capped ? "bg-danger" : "bg-accent"}`}
+              style={{ width: `${share * 100}%` }}
+            />
+          </div>
+        )}
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+            inputMode="decimal"
+            placeholder="no cap"
+            aria-label="Monthly spend cap in US dollars"
+            className={`${input} w-32 font-mono text-[12.5px]`}
+          />
+          <span className="text-[12px] text-subtle">USD a month</span>
+          <button
+            type="button"
+            className={btn}
+            disabled={busy !== null || !valid || text.trim() === saved}
+            onClick={() => run("spend-cap", () => searchApi.update(cluster.id, { spend_cap_usd: value }))}
+          >
+            {busy === "spend-cap" ? <span className="shimmer">Saving…</span> : value === null && cap != null ? "Remove cap" : "Save"}
+          </button>
+        </div>
+        {!valid && <p className="text-[12px] text-danger">A number of US dollars above 0, or empty for no cap.</p>}
+        <p className="text-[12px] text-subtle">
+          Rules on <span className="font-mono">spend_cap_pct</span> warn you at 50, 80 and 100% of it, e.g.{" "}
+          <span className="font-mono">roll search alerts create {cluster.name} --metric spend_cap_pct --op &apos;&gt;=&apos; --threshold 80 …</span>;
+          the Performance tab shows them.
+        </p>
+      </div>
+    </Panel>
   );
 }
 

@@ -1568,6 +1568,9 @@ static ROWS: &[Row] = &[
     // ── search (feature/roll-search) ──
     row("GET", "/v1/search", "search", R, Tgt::AnyGrant),
     row("GET", "/v1/search/clusters", "search", R, list("id")).reveals(SEARCH_SECRETS),
+    // Usage summed over the clusters the caller reaches (the route narrows the list as roll-access
+    // decides; the gate filters `clusters` too).
+    row("GET", "/v1/search/usage", "search", R, Tgt::List { items: Some("clusters"), id_field: "cluster_id", kind: None }),
     row("POST", "/v1/search/clusters", "search", W, create("search", "id")).reveals(SEARCH_SECRETS).lends(Lend::Each(search_parent)),
     row("GET", "/v1/search/clusters/{id}", "search", R, one(PG, "cluster")).reveals(SEARCH_SECRETS),
     row("PATCH", "/v1/search/clusters/{id}", "search", ADMIN, one(PG, "cluster")).reveals(SEARCH_SECRETS),

@@ -39,11 +39,16 @@ export interface SearchPricing {
   usd_per_gb_month_s3: number;
   elastic_cloud_usd_per_month: number;
   elastic_cloud_gb_per_block: number;
+  /** Elastic Cloud Serverless's published examples: [searchable GB up to, USD a month]. */
+  elastic_serverless_examples: [number, number][];
+  /** Its VCU-hour range: search's floor, ingest's floor. */
+  elastic_serverless_usd_per_vcu_hour: [number, number];
   opensearch_instance_usd_per_hour: number;
   opensearch_gp3_usd_per_gb_month: number;
   opensearch_min_storage_gb: number;
+  /** OpenSearch Serverless NextGen: per OCU-hour, at this size while roll had the cluster loaded. */
   opensearch_serverless_usd_per_ocu_hour: number;
-  opensearch_serverless_min_ocu: number;
+  opensearch_serverless_active_ocu: number;
   opensearch_serverless_usd_per_gb_month: number;
 }
 
@@ -118,6 +123,8 @@ export type SearchClusterPatch = Partial<SearchSettings> & {
   cors?: CorsSettings | null;
   /** Requests per minute all browser keys may make together; null: the node's default. */
   browser_per_minute?: number | null;
+  /** The most a UTC month may cost, in USD; null: no cap. */
+  spend_cap_usd?: number | null;
 };
 
 /** A key a web page ships (`/v1/search/clusters/{id}/browser-keys`): read-only and rate limited. */
@@ -236,6 +243,10 @@ export interface SearchCluster extends SearchSettings {
   cors?: CorsSettings | null;
   /** Requests per minute all its browser keys may make together (null: the node's default). */
   browser_per_minute?: number | null;
+  /** The most a UTC month may cost, in USD (null: no cap, the default). */
+  spend_cap_usd?: number | null;
+  /** When this month's cost reached the cap (Unix seconds): its endpoint answers 429. */
+  spend_capped_at?: number | null;
   url: string;
   host: string;
   port: number;
@@ -301,19 +312,46 @@ export interface SearchUsage {
   stored_bytes: number;
   /** CPU seconds the node's embedding model (E5) spent on the cluster's inputs. */
   inference_cpu_seconds: number;
+  /** CPU seconds its requests took on the node (searches, aggregations, ES|QL, scripts, bulk). */
+  request_cpu_seconds: number;
+  /** This UTC month's cost so far (what the spend cap is held to). */
+  month_usd: number;
   /** Provider tokens of chat answers and completions (the provider bills them, not roll). */
   input_tokens: number;
   output_tokens: number;
   cost: {
     memory_usd: number;
     requests_usd: number;
+    request_cpu_usd: number;
     inference_usd: number;
     storage_usd: number;
     total_usd: number;
     elastic_cloud_usd: number;
+    /** null: more data than Elastic's published examples. */
+    elastic_serverless_usd: number | null;
     opensearch_service_usd: number;
     opensearch_serverless_usd: number;
   };
+}
+
+/** `GET /v1/search/usage`: the sums over the clusters the caller reaches, and each one's. */
+export interface SearchUsageAll {
+  days: number;
+  total: {
+    requests: number;
+    request_cpu_seconds: number;
+    inference_cpu_seconds: number;
+    loaded_gib_hours: number;
+    stored_gib_months: number;
+    stored_bytes: number;
+    cost_usd: number;
+    month_usd: number;
+  };
+  clusters: (Omit<SearchUsage, "days" | "hours"> & {
+    name: string;
+    spend_cap_usd: number | null;
+    spend_capped_at: number | null;
+  })[];
 }
 
 /** What an API key may do: `data` is an app's role (every index, templates, pipelines and
@@ -438,6 +476,8 @@ export const searchApi = {
   request: (id: string, method: string, path: string, body?: unknown) =>
     call<ConsoleResponse>("POST", `${cl(id)}/request`, { method, path, body }),
   usage: (id: string, days = 30) => call<SearchUsage>("GET", `${cl(id)}/usage?days=${days}`),
+  /** Usage summed over every cluster the caller reaches, with each cluster's own. */
+  usageAll: (days = 30) => call<SearchUsageAll>("GET", `/v1/search/usage?days=${days}`),
   metrics: (id: string, range: MetricsRange) => call<SearchMetrics>("GET", `${cl(id)}/metrics?range=${range}`),
   slowlog: (id: string) => call<SearchSlowLog>("GET", `${cl(id)}/slowlog`),
   /** Health alert rules with their state (`docs/search/README.md`, "Health alerts"). */

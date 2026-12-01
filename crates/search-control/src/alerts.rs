@@ -109,10 +109,18 @@ pub enum Metric {
     RequestRate,
     /// This UTC month's cost so far, in US dollars (`GET …/usage`'s pricing); no window.
     MonthCostUsd,
+    /// This UTC month's cost so far as a percentage of the cluster's spend cap (`crate::spend`;
+    /// no value without a cap): rules at 50, 80 and 100 warn before and when it stops; no window.
+    SpendCapPct,
 }
 
 impl Metric {
-    pub const ALL: [Metric; 6] = [Metric::P99Ms, Metric::P95Ms, Metric::ErrorRate, Metric::ThrottleRate, Metric::RequestRate, Metric::MonthCostUsd];
+    pub const ALL: [Metric; 7] = [Metric::P99Ms, Metric::P95Ms, Metric::ErrorRate, Metric::ThrottleRate, Metric::RequestRate, Metric::MonthCostUsd, Metric::SpendCapPct];
+
+    /// Whether it's the month so far, which takes no window.
+    fn monthly(self) -> bool {
+        matches!(self, Metric::MonthCostUsd | Metric::SpendCapPct)
+    }
 
     pub fn name(self) -> &'static str {
         match self {
@@ -122,6 +130,7 @@ impl Metric {
             Metric::ThrottleRate => "throttle_rate",
             Metric::RequestRate => "request_rate",
             Metric::MonthCostUsd => "month_cost_usd",
+            Metric::SpendCapPct => "spend_cap_pct",
         }
     }
 
@@ -144,7 +153,7 @@ impl Metric {
             Metric::ErrorRate => share(k.server_errors),
             Metric::ThrottleRate => share(k.rejected),
             Metric::RequestRate => Some(n as f64 / seconds.max(1) as f64),
-            Metric::MonthCostUsd => None,
+            Metric::MonthCostUsd | Metric::SpendCapPct => None,
         }
     }
 }
@@ -473,8 +482,8 @@ impl Control {
             return Err(invalid("[threshold] must be a number"));
         }
         let window_s = match (metric, b.window.as_deref()) {
-            (Metric::MonthCostUsd, None) => 0,
-            (Metric::MonthCostUsd, Some(_)) => return Err(invalid("[month_cost_usd] is the month so far: it takes no [window]")),
+            (m, None) if m.monthly() => 0,
+            (m, Some(_)) if m.monthly() => return Err(invalid(format!("[{}] is the month so far: it takes no [window]", m.name()))),
             (_, None) => return Err(invalid("[window] is required, e.g. 5m (whole minutes, 1m to 24h)")),
             (_, Some(w)) => parse_window(w).ok_or_else(|| invalid("[window] is whole minutes from 1m to 24h, e.g. 5m or 2h"))?,
         };
@@ -699,6 +708,10 @@ impl Control {
                 }
                 let value = match r.metric {
                     Metric::MonthCostUsd => Some(self.month_cost(&c, now_s).await?),
+                    Metric::SpendCapPct => match c.spend_cap_usd {
+                        Some(cap) => Some(self.month_cost(&c, now_s).await? * 100.0 / cap),
+                        None => None,
+                    },
                     m => {
                         // Its whole minutes and the current one so far (a rate is over the seconds
                         // they cover), or on a fleet its whole minutes before the last, as many of

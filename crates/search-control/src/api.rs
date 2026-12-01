@@ -67,6 +67,7 @@ pub fn router(control: Arc<Control>) -> Router {
     Router::new()
         .route("/v1/search", get(info))
         .route("/v1/search/clusters", get(list).post(create))
+        .route("/v1/search/usage", get(usage_across))
         .route("/v1/search/clusters/{id}", get(show).patch(update).delete(remove))
         .route("/v1/search/clusters/{id}/branches", get(branches).post(branch))
         .route("/v1/search/clusters/{id}/password", post(rotate))
@@ -1587,6 +1588,18 @@ async fn alert_deliveries(State(c): State<AppState>, Path((id, rule)): Path<(Str
 #[derive(Deserialize)]
 struct UsageQuery {
     days: Option<i64>,
+}
+
+/// `GET /v1/search/usage?days=N`: usage and cost summed over the clusters the caller sees (a
+/// person's own, and their projects' as roll-access decides; every cluster for the operator),
+/// with each cluster's own and its spend cap.
+async fn usage_across(State(c): State<AppState>, caller: Caller, Query(q): Query<UsageQuery>) -> ApiResult<crate::spend::UsageAcross> {
+    let list = match &caller {
+        Caller::All => c.list().await?,
+        Caller::Person(u) => c.store.list_owned(u).await?,
+        Caller::Member(..) => caller.keep(c.list().await?, |c| c).await,
+    };
+    Ok(Json(c.usage_across(list, q.days.unwrap_or(30).clamp(1, 366)).await?))
 }
 
 async fn usage(State(c): State<AppState>, Path(id): Path<String>, Query(q): Query<UsageQuery>) -> ApiResult<Usage> {
