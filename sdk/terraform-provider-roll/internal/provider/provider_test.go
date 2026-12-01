@@ -52,9 +52,10 @@ type fakeRolld struct {
 	// roll secrets' policy as last PUT (nil: never set).
 	guardrails map[string]any
 	// roll's token policy as last PUT, and the MCP gateway's upstreams by id (a credential's value
-	// goes to received, never back).
+	// goes to received, never back), numbered as registered.
 	accessPolicy map[string]any
 	upstreams    map[string]map[string]any
+	upstreamSeq  int
 }
 
 // tokenPolicy serves GET and PUT /v1/access/policy: a PUT replaces it, and the settings roll
@@ -100,7 +101,7 @@ func (f *fakeRolld) check(r *http.Request, write func(int, any)) {
 }
 
 // mcpUpstreams serves /v1/mcp/upstreams: registered, listed (an origin, never the URL; where a
-// credential goes, never its value), their limits changed, removed.
+// credential goes, never its value; the project it's at home in), their limits changed, removed.
 func (f *fakeRolld) mcpUpstreams(r *http.Request, write func(int, any)) {
 	id := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/v1/mcp/upstreams"), "/")
 	var b map[string]any
@@ -119,7 +120,8 @@ func (f *fakeRolld) mcpUpstreams(r *http.Request, write func(int, any)) {
 	switch {
 	case r.Method == http.MethodPost && id == "":
 		origin := strings.Join(strings.SplitN(fmt.Sprint(b["url"]), "/", 4)[:3], "/")
-		u := map[string]any{"id": fmt.Sprintf("mcpu_%d", len(f.upstreams)+1), "name": b["name"], "origin": origin, "auth": b["auth"], "credential": nil}
+		f.upstreamSeq++
+		u := map[string]any{"id": fmt.Sprintf("mcpu_%d", f.upstreamSeq), "name": b["name"], "origin": origin, "auth": b["auth"], "credential": nil, "project": b["project"]}
 		if c, ok := b["credential"].(map[string]any); ok {
 			f.received = append(f.received, fmt.Sprint(c["value"]))
 			view := map[string]any{"header": "Authorization", "scheme": "Bearer"}
