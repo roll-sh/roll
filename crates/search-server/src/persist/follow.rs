@@ -1267,14 +1267,7 @@ impl ClusterData {
     pub(super) fn notify_followers(self: &Arc<Self>, cluster: &Arc<Cluster>) {
         let Some(grants) = cluster.config.follow_grants.clone() else { return };
         let leader = links::local_ref(cluster).to_string();
-        let held = grants.held(&leader);
-        {
-            let mut f = self.followed.lock();
-            if held.len() != f.len() || held.iter().any(|g| !f.contains(&g.index_uuid)) {
-                *f = Arc::new(held.iter().map(|g| g.index_uuid.clone()).collect());
-                self.any_followed.store(!f.is_empty(), Ordering::Relaxed);
-            }
-        }
+        self.refresh_followed(cluster);
         if self.to_notify.lock().0.is_empty() || self.notifier.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -1304,6 +1297,19 @@ impl ClusterData {
                 }
             }
         });
+    }
+
+    /// As a leader: the indices with followers are those its grants name now (after a request,
+    /// and when a grant is recorded: a follow is authorized by a read, which runs no
+    /// after-request work).
+    pub(super) fn refresh_followed(&self, cluster: &Cluster) {
+        let Some(grants) = cluster.config.follow_grants.as_ref() else { return };
+        let held = grants.held(links::local_ref(cluster));
+        let mut f = self.followed.lock();
+        if held.iter().any(|g| !f.contains(&g.index_uuid)) || f.iter().any(|u| !held.iter().any(|g| &g.index_uuid == u)) {
+            *f = Arc::new(held.iter().map(|g| g.index_uuid.clone()).collect());
+            self.any_followed.store(!f.is_empty(), Ordering::Relaxed);
+        }
     }
 
     /// Starts the cluster's follow task when a follower index has work: it looks at each
@@ -1421,6 +1427,10 @@ impl FollowStorage for ClusterData {
         })
         .await
         .unwrap_or_else(|e| Err(EsError::internal(format!("settling follower indices failed: {e}"))))
+    }
+
+    fn grants_changed(&self, cluster: &Cluster) {
+        self.refresh_followed(cluster);
     }
 
     async fn still_owner(&self, _cluster: &Cluster) -> EsResult<()> {

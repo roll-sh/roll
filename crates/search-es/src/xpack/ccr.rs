@@ -291,6 +291,10 @@ pub trait FollowStorage: Send + Sync {
     /// it), asked of the storage now, not of what this node remembers.
     async fn still_owner(&self, cluster: &Cluster) -> EsResult<()>;
 
+    /// The leader's side: its grants changed (one was recorded). Its next write to a newly
+    /// followed index already tells the followers.
+    fn grants_changed(&self, _cluster: &Cluster) {}
+
     /// What holds follower index `index_uuid`, if anything: an operation of its leader's it read
     /// and can't apply ([`follow_info`] shows the follower paused, with the reason).
     fn stuck(&self, index_uuid: &str) -> Option<String>;
@@ -587,6 +591,7 @@ async fn authorize(ctx: &Ctx<'_>, raw: &str) -> EsResult<Reply> {
             grants.revoke(leader, &[grant]).await?;
             return Err(e);
         }
+        storage.grants_changed(ctx.cluster);
     }
     Reply::ok(obj! {
         "cluster" => ctx.cluster.name.clone(),
