@@ -2212,7 +2212,7 @@ export const appsApi = {
   privateNetwork: (id: string, e: string) => call<PrivateNetwork>("GET", `${env(id, e)}/private-network`),
   setPrivateNetwork: (id: string, e: string, body: { secret: string; routes: { name: string; target: string }[]; kind?: "wireguard" | "tailscale"; login_server?: string }) => call<PrivateNetwork>("PUT", `${env(id, e)}/private-network`, body),
   deletePrivateNetwork: (id: string, e: string) => call<void>("DELETE", `${env(id, e)}/private-network`),
-  /** Copy a Postgres database into the linked one; the answer is the job it runs as (docs/apps/http-api.md, `…/data/copy`). */
+  /** Copy a Postgres database into the linked one, or a Redis into the linked roll Redis (the source's URL says which); the answer is the job it runs as (docs/apps/http-api.md, `…/data/copy`). */
   dataCopy: (id: string, e: string, body: ({ from_var: string } | { from_secret_ref: string }) & { into_existing?: boolean; link?: string }) => call<Job>("POST", `${env(id, e)}/data/copy`, body),
   sandboxes: (id: string, e: string) => call<Sandbox[]>("GET", `${env(id, e)}/sandboxes`),
   createSandbox: (id: string, e: string, body: { image?: string; ttl_s?: number; cpu?: number; memory_mb?: number; variables?: boolean; network?: "none" | "environment" }) => call<Sandbox>("POST", `${env(id, e)}/sandboxes`, body),

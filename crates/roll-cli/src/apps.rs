@@ -3936,10 +3936,15 @@ pub enum DataCmd {
     /// stdin (`--from-url < url.txt`: kept as a sealed variable first, never an argument).
     /// Refused when the target has tables, unless `--into-existing`. Prints each table's rows,
     /// then the totals; exits as the copy did.
+    ///
+    /// A `redis://` or `rediss://` source is copied into the roll Redis the service is linked to
+    /// instead: every key with `DUMP` and `RESTORE`, with what's left of its time to live, and a
+    /// line of keys copied every two seconds. Not one transaction: a copy that fails leaves the
+    /// keys it copied, and `--into-existing` goes on from there, keeping the keys the target has.
     Copy {
         #[command(flatten)]
         target: Target,
-        /// The environment's variable that holds the source's `postgres://` URL. With
+        /// The environment's variable that holds the source's `postgres://` or `redis://` URL. With
         /// `--from-url`: the name the URL from stdin is kept under (default `OLD_DATABASE_URL`).
         #[arg(long, value_name = "NAME", conflicts_with = "from_secret")]
         from_var: Option<String>,
@@ -3953,10 +3958,11 @@ pub enum DataCmd {
         #[arg(long, value_name = "ROLL_REF")]
         from_secret: Option<String>,
         /// Copy into a database that already has tables (a name the dump also makes fails the
-        /// copy, and nothing is changed).
+        /// copy, and nothing is changed), or a Redis that has keys (those it has are kept, never
+        /// replaced).
         #[arg(long)]
         into_existing: bool,
-        /// Which linked Postgres database, when the service is linked to several.
+        /// Which linked Postgres database or Redis, when the service is linked to several.
         #[arg(long, value_name = "DATABASE")]
         link: Option<String>,
     },

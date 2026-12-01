@@ -200,6 +200,7 @@ impl apps_control::integrations::Resources for FakeResources {
         match (kind.as_str(), r#ref) {
             ("postgres", "main") => Ok(vec![("DATABASE_URL".into(), "postgres://app:pw@db.roll.test:5432/main".into())]),
             ("postgres", "orders") => Ok(vec![("DATABASE_URL".into(), format!("postgres://app:{}@db.roll.test:5432/orders", orders_pw()))]),
+            ("redis", "cache") => Ok(vec![("REDIS_URL".into(), "redis://default:rd-pw-cache@redis.roll.test:6379".into())]),
             _ => anyhow::bail!("no {} {ref}", kind.as_str()),
         }
     }
@@ -4815,6 +4816,67 @@ async fn a_data_copy_runs_postgres_tools_with_the_source_in_their_environment_an
     w.apps.resume_service(&id).await;
     assert_eq!(COPY_LOGINS.lock().last().map(String::as_str), Some("ended roll_left"));
     assert!(w.apps.store.copy_logins(10).unwrap().is_empty());
+}
+
+/// Moving a Redis' data in: a `redis://` source goes into the linked roll Redis, key by key with
+/// their times to live, by a tool in a container on the environment's network that has the
+/// source only in its environment; a target with keys is refused unless into_existing (then its
+/// keys are kept), and so is a private source.
+#[tokio::test]
+async fn a_data_copy_of_a_redis_restores_its_keys_into_the_linked_redis() {
+    let w = world_full(|c| c.allow_private = false, false, |_| {}).await;
+    let (svc, _) = image_service(&w, "api", json!({"port": 80})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let env = format!("/v1/apps/services/{id}/environments/production");
+    let copy = format!("{env}/data/copy");
+    let vars = json!({"set": {"OLD_REDIS_URL": "rediss://default:s3cr3t-up@93.184.216.34:6380", "INSIDE_REDIS_URL": "redis://:s3cr3t-in@10.0.0.7:6379"}, "seal": ["OLD_REDIS_URL"]});
+    assert_eq!(call(&w.api, "PATCH", &format!("{env}/variables"), Some(vars)).await.0, StatusCode::OK);
+    let (st, e) = call(&w.api, "POST", &copy, Some(json!({"from_var": "OLD_REDIS_URL"}))).await;
+    assert!(st == StatusCode::BAD_REQUEST && e.to_string().contains("isn't linked to a Postgres database or a Redis"), "{st} {e}");
+    assert_eq!(call(&w.api, "PUT", &format!("/v1/apps/services/{id}/links/redis/cache"), Some(json!({}))).await.0, StatusCode::OK);
+    let (st, e) = call(&w.api, "POST", &copy, Some(json!({"from_var": "INSIDE_REDIS_URL"}))).await;
+    assert!(st == StatusCode::BAD_REQUEST && e.to_string().contains("private address") && !e.to_string().contains("10.0.0.7") && !e.to_string().contains("s3cr3t"), "{st} {e}");
+    let ended = |job: String| {
+        let (api, env) = (w.api.clone(), env.clone());
+        async move {
+            for _ in 0..500 {
+                let (_, j) = call(&api, "GET", &format!("{env}/jobs/{job}"), None).await;
+                if j["status"] != "running" {
+                    let (_, log) = call(&api, "GET", &format!("{env}/jobs/{job}/logs"), None).await;
+                    return (j, log.as_array().unwrap().iter().map(|l| l["text"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>().join("\n"));
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("copy {job} never ended");
+        }
+    };
+    let (st, job) = call(&w.api, "POST", &copy, Some(json!({"from_var": "OLD_REDIS_URL"}))).await;
+    assert_eq!((st, job["command"].as_str()), (StatusCode::ACCEPTED, Some("data copy: OLD_REDIS_URL into redis cache")), "{job}");
+    let (job, log) = ended(job["id"].as_str().unwrap().to_string()).await;
+    assert_eq!((job["status"].as_str(), job["exit_code"].as_i64()), (Some("succeeded"), Some(0)), "{job} {log}");
+    assert!(log.contains("3 of 3 keys") && log.contains("copied 2 keys (2.0 MiB) in ") && log.contains("kept 1 keys redis cache already had"), "{log}");
+    // The tool's image on the app's network; the source dialed at the address that was checked,
+    // over TLS; the target as the link connects. Neither in the command, the job or its log.
+    let spec = w.fake.copies.lock().last().cloned().unwrap();
+    let app = w.fake.instances(&id).into_iter().map(|(n, _, _)| n).find_map(|n| w.fake.spec(&n)).expect("the app's instance");
+    assert_eq!((spec.image.as_str(), &spec.network), (apps_control::redis_copy::IMAGE, &app.network));
+    let var = |k: &str| spec.vars.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+    assert_eq!((var("ROLL_COPY_SRC_HOST"), var("ROLL_COPY_SRC_HOSTADDR"), var("ROLL_COPY_SRC_PORT"), var("ROLL_COPY_SRC_TLS"), var("ROLL_COPY_SRC_VERIFY"), var("ROLL_COPY_SRC_PASSWORD")), (Some("93.184.216.34"), Some("93.184.216.34"), Some("6380"), Some("1"), Some("1"), Some("s3cr3t-up")));
+    assert_eq!((var("ROLL_COPY_DST_HOST"), var("ROLL_COPY_DST_PASSWORD"), var("ROLL_COPY_INTO_EXISTING")), (Some("redis.roll.test"), Some("rd-pw-cache"), Some("0")));
+    assert!(spec.vars.iter().all(|(k, _)| k.starts_with("ROLL_COPY_") || k == "ROLL_INSTANCE"), "none of the app's variables");
+    let command = spec.command.clone().unwrap();
+    assert!(command.contains("python3 -I") && command.contains("RESTORE"), "{command}");
+    for secret in ["s3cr3t-up", "93.184.216.34", "rd-pw-cache", "redis://"] {
+        assert!(!command.contains(secret) && !job.to_string().contains(secret) && !log.contains(secret), "{secret} in the command, the job or its log");
+    }
+    // A target with keys: refused by the tool's check; copied into when asked, keeping them.
+    w.fake.copy_target_tables.store(5, Ordering::SeqCst);
+    let (_, job) = call(&w.api, "POST", &copy, Some(json!({"from_var": "OLD_REDIS_URL"}))).await;
+    let (job, log) = ended(job["id"].as_str().unwrap().to_string()).await;
+    assert_eq!((job["status"].as_str(), job["exit_code"].as_i64()), (Some("failed"), Some(64)), "{job}");
+    assert!(log.contains("refused: redis cache isn't empty (it has 5 keys)") && !log.contains("copied 2"), "{log}");
+    let (_, job) = call(&w.api, "POST", &copy, Some(json!({"from_var": "OLD_REDIS_URL", "into_existing": true}))).await;
+    assert_eq!(ended(job["id"].as_str().unwrap().to_string()).await.0["status"], "succeeded");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

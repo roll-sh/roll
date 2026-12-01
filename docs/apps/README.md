@@ -3411,7 +3411,9 @@ missing. Without a terminal (CI, a script) it asks nothing and does what it alwa
 
 Heroku's `pg:copy`, Fly's `fly pg import` and Render's restore from a dump, for moving in:
 `roll apps data copy -s api --from-var OLD_DATABASE_URL` (`POST …/environments/{env}/data/copy`)
-copies a Postgres database somewhere else into the database the service is linked to.
+copies a Postgres database somewhere else into the database the service is linked to. A
+`redis://` or `rediss://` source is copied into the roll Redis it's linked to instead ("A
+Redis' keys", below): the source's URL says which.
 
 - **Where it runs.** One-off containers of the official `postgres` image (its client tools, at
   the linked database's major version; 18 when the product doesn't say) on the environment's
@@ -3549,7 +3551,64 @@ copies a Postgres database somewhere else into the database the service is linke
   tools' image. An extension the source uses must be one roll Postgres has, or the copy is
   refused naming it (above). Subscriptions aren't copied (they would start replicating from the old database's
   publisher). A transaction pooler in front of the source (PgBouncer in transaction mode) breaks
-  `pg_dump`: use the database's direct URL. Redis and volume copies come later.
+  `pg_dump`: use the database's direct URL. Volume copies come later.
+
+### A Redis' keys
+
+Upstash's migration and Redis Cloud's replica import, for moving in: `roll apps data copy -s
+worker --from-var OLD_REDIS_URL` with a `redis://` or `rediss://` URL copies every key of a Redis
+somewhere else (Heroku Redis, Upstash, Render Key Value, ElastiCache through a public endpoint)
+into the roll Redis the service is linked to. Sidekiq's scheduled and retry sets live there, so a
+move that leaves them behind loses jobs.
+
+- **Where it runs.** A one-off container of the official `python` image (pinned by digest) on
+  the environment's network, 1 vCPU and 1 GiB, metered and listed as a job (`job_…`), as the
+  Postgres copy's are, one copy at a time in an environment (of either kind). The tool speaks
+  the Redis protocol itself with Python's standard library (sockets and TLS): `SCAN` the source,
+  `PTTL` and `DUMP` each key, `RESTORE` it in the target with what's left of its time to live, a
+  page of keys at a time, pipelined, one key's bytes held at a time. A key that expires or is
+  deleted between the `SCAN` and its `DUMP` is counted, not copied. Every two seconds a line says
+  how far it got (`48000 of 120000 keys`, the total the source's `DBSIZE` said), then rolld's
+  totals: `copied 120000 keys (812.4 MiB) in 41.7 s`.
+- **The source's URL** is read as for Postgres (`--from-var`, `--from-secret`, `--from-url`) and
+  reaches the container as variables only: never a command line, the job's record, the log or an
+  error, and the job's log has both sides' passwords taken out. `AUTH` with the URL's password
+  (and its user, when it's another than `default`), `SELECT` with its path's number. Only
+  `ssl_cert_reqs` (`none` or `required`) is taken from its parameters: Heroku Redis signs its own
+  certificates, so its `rediss://` URL needs `?ssl_cert_reqs=none`; every other TLS source's
+  certificate is checked against the image's roots for the URL's name. Another parameter is
+  refused by its name.
+- **The target** is the link's own `REDIS_URL` (the environment's branch of it with data of its
+  own; with several Redis links, `--link <database>` says which). roll Redis' `RESTORE` reads
+  `DUMP`s up to RDB version 15: any Redis 7 or 8's.
+- **Refused.**
+  - A target that has keys, unless `--into-existing`: the tool's `DBSIZE` on the target, before
+    anything is read from the source; the job fails with exit code 64 and says how many it found.
+    With `--into-existing` a key the target already has is kept as it is and counted (`RESTORE`
+    without `REPLACE`): nothing of the target's is ever overwritten.
+  - A source at a private address, as for Postgres: the name is resolved by rolld and the tool
+    dials the address rolld checked, keeping the name for TLS (the operator's
+    `ROLL_APPS_ALLOW_PRIVATE` allows them). The source can't be the Redis it would copy into.
+  - What a source sends is read against a bound: a key's `DUMP` of more than 256 MiB, a name
+    over 1 MiB, or more than 64 GiB from the source in all stops the copy (exit code 71), and so
+    does a reply the tool doesn't read. What a server says is shown as 200 printable characters
+    at most, after words of the tool's own; no key's name is ever printed.
+  - The same environments as Postgres': a preview, a closed one, one that's paused, capped or
+    has nothing deployed yet.
+- **Not one transaction.** Redis has none across keys: a copy that fails leaves the keys it
+  copied, and says so. Run it again with `--into-existing` to go on: what's there is kept, the
+  rest is copied. Exit codes: 0, 64 for a target with keys, 65 when the target couldn't be
+  reached or signed in to, 66 the source, 67 when the target refused a key or stopped answering,
+  68 when reading the source stopped (a source that refuses `DUMP` too), 71 past a bound.
+- **Permissions** are the Postgres copy's (`deploy` on production, `write` elsewhere;
+  `audit.data.copy_started`). `api.rs::a_data_copy_of_a_redis_restores_its_keys_into_the_linked_redis`,
+  and on real Docker between two `redis:7` servers, a 2 MiB value, a time to live and a name that
+  isn't text among them, `docker.rs::a_data_copy_moves_keys_between_two_redis_servers_on_docker`.
+- **What it doesn't do.** An uploaded RDB file isn't taken: the source has to be reachable. A
+  source that refuses `DUMP` (some hosted Redis-compatible services) can't be copied this way.
+  Keys of a Redis Cluster's other shards aren't read: point it at each primary in turn, with
+  `--into-existing` after the first. Writes on the source while it runs may or may not be
+  copied, as `SCAN` promises: stop the old app's writers first.
 
 ## Deploy hooks
 

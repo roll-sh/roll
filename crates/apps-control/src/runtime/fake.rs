@@ -557,6 +557,26 @@ impl Runtime for Fake {
             i.exited.send_replace(Some(0));
             return Ok(None);
         }
+        // A Redis copy's tool: the target's check, a progress line and the totals, as the tool
+        // says them (`copy_target_tables` stands for the target's keys).
+        if var(&spec, "ROLL_COPY_KIND") == Some("redis") {
+            let keys = self.copy_target_tables.load(Ordering::SeqCst);
+            let code = if keys > 0 && var(&spec, "ROLL_COPY_INTO_EXISTING") != Some("1") {
+                log.line(format!("roll-copy: refused keys={keys}"));
+                64
+            } else {
+                log.line("the source has 3 keys");
+                log.line("3 of 3 keys");
+                log.line("roll-copy: ok keys=2 kept=1 gone=0 bytes=2097152");
+                0
+            };
+            self.copies.lock().push(spec.clone());
+            let mut m = self.instances.lock();
+            let i = m.get_mut(name).expect("exists");
+            i.state = FakeState::Stopped;
+            i.exited.send_replace(Some(code));
+            return Ok(None);
+        }
         // A data copy's tools: the target's check, then two tables' rows and the totals, as the
         // script says them.
         if var(&spec, "ROLL_COPY_DST_HOST").is_some() {
