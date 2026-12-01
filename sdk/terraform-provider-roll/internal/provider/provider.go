@@ -1,5 +1,5 @@
 // Package provider is the roll Terraform provider: roll secrets' environments, keys and values
-// (docs/secrets.md, "Terraform"), roll apps' services, roll search's clusters, and access as code
+// (docs/secrets.md, "Terraform"), roll apps' services, roll previews' rules, roll search's clusters, and access as code
 // (docs/permissions.md): tokens, machine clients, the token policy and the MCP gateway's upstreams.
 package provider
 
