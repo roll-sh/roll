@@ -43,6 +43,11 @@ pub const REST_FORWARDED: &str = "/internal/search/rest";
 /// listener decides can be it.
 pub const INTERNAL_CLIENT: &str = "roll-search-control";
 
+/// Where a leader's owner tells a follower cluster's owner that it shipped operations a
+/// follower index of that cluster reads (cross-cluster replication; `?cluster=&leader_index=`):
+/// internal, signed like every forward.
+pub const FOLLOW_NOTIFY: &str = "/internal/search/ccr-notify";
+
 pub fn key(name: &str) -> String {
     format!("{KEY_PREFIX}{name}")
 }
@@ -227,7 +232,17 @@ pub fn rest_router(control: Arc<crate::Control>) -> axum::Router {
 /// signed by a node of the cluster or refused (401): the client address a forward carries is
 /// believed only because a node signed it.
 pub fn internal_router(control: Arc<crate::Control>, cluster: Arc<Cluster>) -> axum::Router {
+    let notified = control.clone();
     axum::Router::new()
+        .route(
+            FOLLOW_NOTIFY,
+            axum::routing::post(move |q: axum::extract::Query<HashMap<String, String>>| async move {
+                if let (Some(c), Some(i)) = (q.get("cluster"), q.get("leader_index")) {
+                    notified.node.follow_notified(c, i);
+                }
+                axum::http::StatusCode::NO_CONTENT
+            }),
+        )
         .nest_service(REST_FORWARDED, rest_router(control))
         .layer(axum::middleware::from_fn_with_state(cluster, roll_cluster::require_signed))
 }
@@ -401,6 +416,28 @@ const ANSWER_BYTES: usize = 100 << 20;
 /// Sends one of the control plane's own REST requests about cluster `name` to the cluster's owner
 /// when that's another node of the fleet, as that node's REST front would take it (`None`: serve
 /// it here, where it's owned or nobody's).
+/// Sends [`FOLLOW_NOTIFY`] for cluster `name` and leader index `index_uuid` to `name`'s owner
+/// (nothing when this node is its owner, or nobody is: the caller tells a loaded cluster
+/// itself, and a cluster asleep follows nothing).
+pub(crate) async fn notify_owner(c: &crate::Control, name: &str, index_uuid: &str) {
+    let Some(cluster) = c.cluster_leases().map(|l| l.cluster().clone()) else { return };
+    let Ok(Route::Forward(owner)) = cluster.route_async(&key(name)).await else { return };
+    let uri = format!("{FOLLOW_NOTIFY}?cluster={}&leader_index={}", urlencode(name), urlencode(index_uuid));
+    let Ok(mut r) = axum::http::Request::builder().method("POST").uri(uri).body(axum::body::Body::empty()) else { return };
+    r.extensions_mut().insert(roll_cluster::ClientAddr(INTERNAL_CLIENT.into()));
+    let _ = cluster.forward(&owner, r, 0).await;
+}
+
+/// A query value, percent-encoded (names and uuids are plain already; this keeps them so).
+fn urlencode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            b => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
 pub(crate) async fn to_owner(c: &crate::Control, name: &str, req: &search_es::EsRequest) -> Option<search_es::EsResponse> {
     let cluster = c.cluster_leases()?.cluster().clone();
     let Ok(Route::Forward(owner)) = cluster.route_async(&key(name)).await else { return None };

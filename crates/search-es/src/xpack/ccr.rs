@@ -126,6 +126,12 @@ pub struct FollowRecord {
     pub parameters: Map,
     /// The version of the leader index's mapping the follower's mapping was last copied from.
     pub leader_mapping_version: u64,
+    /// The leader index's settings version the follower's replicated settings were last
+    /// copied from ([`replicated_setting`]).
+    pub leader_settings_version: u64,
+    /// The leader index's aliases version the follower's aliases were last copied from (0: none
+    /// copied yet: a new follower takes them at its first look).
+    pub leader_aliases_version: u64,
 }
 
 impl FollowRecord {
@@ -144,6 +150,8 @@ impl FollowRecord {
         }
         m.insert("parameters".into(), Value::Obj(self.parameters.clone()));
         m.insert("leader_mapping_version".into(), self.leader_mapping_version.into());
+        m.insert("leader_settings_version".into(), self.leader_settings_version.into());
+        m.insert("leader_aliases_version".into(), self.leader_aliases_version.into());
         Value::Obj(m)
     }
 
@@ -164,6 +172,8 @@ impl FollowRecord {
             reason: s("reason"),
             parameters: v.get("parameters").and_then(Value::as_object).cloned().unwrap_or_default(),
             leader_mapping_version: v.get("leader_mapping_version").and_then(Value::as_i64).unwrap_or(0).max(0) as u64,
+            leader_settings_version: v.get("leader_settings_version").and_then(Value::as_i64).unwrap_or(0).max(0) as u64,
+            leader_aliases_version: v.get("leader_aliases_version").and_then(Value::as_i64).unwrap_or(0).max(0) as u64,
         })
     }
 }
@@ -294,6 +304,10 @@ pub trait FollowStorage: Send + Sync {
     /// partway included: what it dropped stays dropped).
     fn take_dropped(&self, index_uuid: &str) -> Dropping;
 
+    /// What `_ccr/stats` shows of each shard of follower index `index_uuid` (`shards` of them),
+    /// since this instance of it was loaded.
+    fn shard_stats(&self, cluster: &Cluster, index_uuid: &str, shards: u32) -> Vec<FollowShardStats>;
+
     /// The most follower indices the cluster may have (each one costs object-store requests
     /// for as long as it follows).
     fn max_followers(&self) -> usize;
@@ -301,6 +315,29 @@ pub trait FollowStorage: Send + Sync {
     /// Whether no shard of the follower index names any of its leader's WAL any more: what
     /// unfollow needs before it removes the record (whoever would finish a stop goes with it).
     async fn released(&self, cluster: &Cluster, index_uuid: &str, shards: u32) -> EsResult<bool>;
+}
+
+/// What `_ccr/stats` shows of one follower shard ([`FollowStorage::shard_stats`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FollowShardStats {
+    /// The highest `seq_no` the follower knows its leader has: its commit point's checkpoint,
+    /// or the last operation read past it.
+    pub leader_checkpoint: i64,
+    /// What the follower has applied: its processed checkpoint and highest `seq_no`.
+    pub follower_checkpoint: i64,
+    pub follower_max_seq_no: i64,
+    pub total_read_time_millis: u64,
+    pub successful_read_requests: u64,
+    pub failed_read_requests: u64,
+    pub operations_read: u64,
+    pub bytes_read: u64,
+    pub total_write_time_millis: u64,
+    pub successful_write_requests: u64,
+    pub operations_written: u64,
+    /// The read that last failed and is tried again: from which `seq_no`, how many times in a
+    /// row, and the error's type and reason.
+    pub read_exception: Option<(i64, u64, String, String)>,
+    pub time_since_last_read_millis: u64,
 }
 
 /// An operation of a leader's an unfollow dropped ([`FollowStorage::drop_held`]).
@@ -371,6 +408,10 @@ pub trait FollowGrants: Send + Sync {
     fn held(&self, leader: &str) -> Vec<Grant>;
     /// Deletes grants. A failure fails the caller's change: revocation fails closed.
     async fn revoke(&self, leader: &str, grants: &[Grant]) -> EsResult<()>;
+    /// Tells follower cluster `follower` (a grant's) that leader `leader` shipped operations of
+    /// its index `index_uuid` to object storage: its owner's follower indices of it look now.
+    /// Best effort: a message lost is a look that comes with the fallback poll.
+    async fn notify(&self, _follower: &str, _leader: &str, _index_uuid: &str) {}
 }
 
 impl std::fmt::Debug for dyn FollowGrants {
@@ -889,6 +930,10 @@ async fn follow_granted(
         reason: None,
         parameters: req.parameters,
         leader_mapping_version: leader.mapping_version,
+        // The follower starts from a full copy of the leader's settings; its aliases come with
+        // the first look.
+        leader_settings_version: leader.settings_version,
+        leader_aliases_version: 0,
     };
     let (overrides, index_name) = (req.settings, name.to_string());
     ctx.cluster
@@ -985,6 +1030,188 @@ pub fn follow_info(ctx: &Ctx) -> EsResult<Reply> {
     Reply::ok(obj! { "follower_indices" => Value::Arr(out) })
 }
 
+/// The parser name Elasticsearch's unknown-field error carries for a resume.
+const RESUME_FOLLOW: &str = "cluster:admin/xpack/ccr/resume_follow";
+
+/// `POST /<index>/_ccr/resume_follow`: a paused or failed follower follows again, with the
+/// tuning fields of the body (their defaults without one). Its leader index must still be the
+/// one it followed; the storage then rebases it on the leader's newest trusted commit points,
+/// as it does a reopened follower, and the answer waits for that first look.
+pub async fn resume_follow(ctx: &Ctx<'_>) -> EsResult<Reply> {
+    let name = ctx.path_param("index").unwrap_or_default();
+    let st = ctx.state();
+    let idx = st.metadata.indices.get(name).cloned().ok_or_else(|| EsError::index_not_found_bare(name))?;
+    let Some(rec) = record(&st, &idx.uuid) else {
+        return Err(EsError::illegal_argument(format!("follow index [{name}] does not have ccr metadata")));
+    };
+    let body = ctx.body_map()?.unwrap_or_default();
+    for k in body.keys() {
+        if !PARAMETERS.iter().any(|(n, _, _)| n == k) {
+            return Err(crate::xpack::unknown_field(ctx, RESUME_FOLLOW, k));
+        }
+    }
+    let mut errors = Vec::new();
+    let parameters = parse_parameters(&body, &mut errors)?;
+    if !errors.is_empty() {
+        return Err(EsError::action_request_validation(&errors));
+    }
+    if rec.status == FollowStatus::Following {
+        // Elasticsearch's: one persistent task per shard, the first named, the others suppressed.
+        let task = |n: u32| EsError::new(400, "resource_already_exists_exception", format!("task with id {{{}-{n}}} already exist", idx.uuid));
+        return Err(task(0).with_suppressed((1..idx.number_of_shards()).map(task).collect()));
+    }
+    let storage = ctx.cluster.engine.follow_storage().ok_or_else(no_storage)?;
+    // The leader index must be there, and be the one followed (a name created again is
+    // another index).
+    let leader = match ctx.cluster.config.links.as_ref() {
+        Some(l) => l.follow_check(links::local_ref(ctx.cluster), &rec.remote_cluster, &rec.leader_cluster, &rec.leader_index_uuid).await,
+        None => links::FollowCheck::Denied("this node reaches no linked clusters".into()),
+    };
+    let leader = match leader {
+        links::FollowCheck::Granted { leader } => leader,
+        links::FollowCheck::Gone => return Err(EsError::index_not_found_bare(&rec.leader_index)),
+        links::FollowCheck::Denied(why) => return Err(EsError::security(403, format!("following [{}] is no longer allowed: {why}", rec.leader_index))),
+        links::FollowCheck::Unknown(why) => return Err(EsError::new(503, "status_exception", format!("whether [{}] may be followed can't be told now: {why}", rec.leader_index))),
+    };
+    let state = storage.leader_state(&leader, &rec.leader_index_uuid).await?;
+    if index_in_state(&state.json, &rec.leader_index_uuid, ctx.cluster.dialect)?.is_none() {
+        let v = crate::json::parse(&state.json).ok().flatten().unwrap_or(Value::Null);
+        return Err(match v.get("indices").and_then(|i| i.get(&rec.leader_index)).and_then(|i| i.get("uuid")).and_then(Value::as_str) {
+            Some(other) => EsError::illegal_argument(format!(
+                "follow index [{name}] should reference [{other}] as leader index but instead reference [{}] as leader index",
+                rec.leader_index_uuid
+            )),
+            None => EsError::index_not_found_bare(&rec.leader_index),
+        });
+    }
+    let uuid = idx.uuid.clone();
+    ctx.cluster
+        .update(move |st| {
+            set_record(st, &uuid, |r| {
+                (r.status, r.reason) = (FollowStatus::Following, None);
+                r.parameters = parameters;
+            })
+        })
+        .await?;
+    match storage.settle(ctx.cluster, Some(&idx.uuid)).await {
+        // Following again, and held by what it read: `_ccr/info` and the stats say so.
+        Err(e) if is_stuck(&e) => {}
+        r => r?,
+    }
+    Reply::ok(obj! { "acknowledged" => true })
+}
+
+/// The follower indices `_ccr/stats` shows: those with a follow task (following, closed or
+/// not, and failed ones, which keep theirs with a `fatal_exception`), in name order. A paused
+/// one has none.
+fn with_tasks(st: &ClusterState) -> Vec<(Arc<IndexMeta>, FollowRecord)> {
+    let mut v: Vec<_> = followers(st).into_iter().filter(|(_, r)| r.status != FollowStatus::Paused).collect();
+    v.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+    v
+}
+
+/// One follower index's `_ccr/stats` entry.
+fn index_stats(ctx: &Ctx, storage: Option<&Arc<dyn FollowStorage>>, idx: &IndexMeta, rec: &FollowRecord) -> Value {
+    let shards = idx.number_of_shards();
+    let stats = storage.map(|s| s.shard_stats(ctx.cluster, &idx.uuid, shards)).unwrap_or_default();
+    // What stops it for good: an operation it can't apply, or its leader gone.
+    let fatal = storage.and_then(|s| s.stuck(&idx.uuid)).map(|why| ("illegal_state_exception".to_string(), why)).or_else(|| {
+        (rec.status == FollowStatus::Failed).then(|| {
+            let reason = rec.reason.clone().unwrap_or_default();
+            match reason.split_once(": ") {
+                Some((ty, why)) if !ty.contains(' ') => (ty.to_string(), why.to_string()),
+                _ => ("illegal_state_exception".to_string(), reason),
+            }
+        })
+    });
+    let mut lag = 0i64;
+    let mut out = Vec::new();
+    for n in 0..shards {
+        let s = stats.get(n as usize).cloned().unwrap_or(FollowShardStats { leader_checkpoint: -1, follower_checkpoint: -1, follower_max_seq_no: -1, ..Default::default() });
+        let leader = s.leader_checkpoint.max(s.follower_checkpoint);
+        lag += leader - s.follower_checkpoint;
+        let mut m = Map::new();
+        m.insert("remote_cluster".into(), rec.remote_cluster.clone().into());
+        m.insert("leader_index".into(), rec.leader_index.clone().into());
+        m.insert("follower_index".into(), idx.name.clone().into());
+        m.insert("shard_id".into(), (n as i64).into());
+        m.insert("leader_global_checkpoint".into(), leader.into());
+        m.insert("leader_max_seq_no".into(), leader.into());
+        m.insert("follower_global_checkpoint".into(), s.follower_checkpoint.into());
+        m.insert("follower_max_seq_no".into(), s.follower_max_seq_no.into());
+        m.insert("last_requested_seq_no".into(), s.follower_max_seq_no.into());
+        m.insert("outstanding_read_requests".into(), 1i64.into());
+        m.insert("outstanding_write_requests".into(), 0i64.into());
+        m.insert("write_buffer_operation_count".into(), 0i64.into());
+        m.insert("write_buffer_size_in_bytes".into(), 0i64.into());
+        m.insert("follower_mapping_version".into(), idx.mapping_version.into());
+        m.insert("follower_settings_version".into(), idx.settings_version.into());
+        m.insert("follower_aliases_version".into(), idx.aliases_version.into());
+        m.insert("total_read_time_millis".into(), s.total_read_time_millis.into());
+        m.insert("total_read_remote_exec_time_millis".into(), s.total_read_time_millis.into());
+        m.insert("successful_read_requests".into(), s.successful_read_requests.into());
+        m.insert("failed_read_requests".into(), s.failed_read_requests.into());
+        m.insert("operations_read".into(), s.operations_read.into());
+        m.insert("bytes_read".into(), s.bytes_read.into());
+        m.insert("total_write_time_millis".into(), s.total_write_time_millis.into());
+        m.insert("successful_write_requests".into(), s.successful_write_requests.into());
+        m.insert("failed_write_requests".into(), 0i64.into());
+        m.insert("operations_written".into(), s.operations_written.into());
+        let read_exceptions: Vec<Value> = s
+            .read_exception
+            .iter()
+            .map(|(from, retries, ty, reason)| obj! { "from_seq_no" => *from, "retries" => *retries as i64, "exception" => obj! { "type" => ty.clone(), "reason" => reason.clone() } })
+            .collect();
+        m.insert("read_exceptions".into(), Value::Arr(read_exceptions));
+        m.insert("time_since_last_read_millis".into(), s.time_since_last_read_millis.into());
+        if let Some((ty, reason)) = &fatal {
+            m.insert("fatal_exception".into(), obj! { "type" => ty.clone(), "reason" => reason.clone() });
+        }
+        out.push(Value::Obj(m));
+    }
+    obj! { "index" => idx.name.clone(), "total_global_checkpoint_lag" => lag.max(0), "shards" => Value::Arr(out) }
+}
+
+/// `GET /<index>/_ccr/stats`: the named follower indices (comma-separated, no wildcards, as
+/// Elasticsearch: a name without a follow task, a pattern included, answers 404 for them all).
+pub fn follow_stats(ctx: &Ctx) -> EsResult<Reply> {
+    let expr = ctx.path_param("index").unwrap_or("_all");
+    let st = ctx.state();
+    let tasks = with_tasks(&st);
+    let mut picked = Vec::new();
+    for name in expr.split(',') {
+        if name == "_all" {
+            picked.extend(tasks.iter().cloned());
+            continue;
+        }
+        match tasks.iter().find(|(i, _)| i.name == name) {
+            Some(t) => picked.push(t.clone()),
+            None => return Err(EsError::new(404, "resource_not_found_exception", format!("No shard follow tasks for follower indices [{expr}]"))),
+        }
+    }
+    let storage = ctx.cluster.engine.follow_storage();
+    let indices: Vec<Value> = picked.iter().map(|(i, r)| index_stats(ctx, storage.as_ref(), i, r)).collect();
+    Reply::ok(obj! { "indices" => Value::Arr(indices) })
+}
+
+/// `GET /_ccr/stats`: every follower index with a follow task, and auto-follow's counters
+/// (none: auto-follow isn't here yet).
+pub fn stats(ctx: &Ctx) -> EsResult<Reply> {
+    let st = ctx.state();
+    let storage = ctx.cluster.engine.follow_storage();
+    let indices: Vec<Value> = with_tasks(&st).iter().map(|(i, r)| index_stats(ctx, storage.as_ref(), i, r)).collect();
+    Reply::ok(obj! {
+        "auto_follow_stats" => obj! {
+            "number_of_failed_follow_indices" => 0i64,
+            "number_of_failed_remote_cluster_state_requests" => 0i64,
+            "number_of_successful_follow_indices" => 0i64,
+            "recent_auto_follow_errors" => Value::Arr(Vec::new()),
+            "auto_followed_clusters" => Value::Arr(Vec::new()),
+        },
+        "follow_stats" => obj! { "indices" => Value::Arr(indices) },
+    })
+}
+
 /// `POST /<index>/_ccr/unfollow`: the follower becomes an ordinary index. Elasticsearch asks
 /// for it paused, then closed; a paused follower has already put what it applied into segments
 /// of its own and holds nothing of its leader, so this only removes the record and the marker.
@@ -1050,25 +1277,83 @@ pub async fn unfollow(ctx: &Ctx<'_>) -> EsResult<Reply> {
 
 // ------------------------------------------------------------------ for the storage
 
-/// The follower's mapping follows its leader's: `leader` is the leader index as its trusted
-/// state has it. Nothing when the follower already has that version.
-pub async fn sync_mapping(cluster: &Cluster, index_uuid: &str, leader: &IndexMeta) -> EsResult<bool> {
+/// The leader index settings a follower copies as they change (Elasticsearch's flavor: the ones
+/// read when a document is parsed and mapped, as observed: the `index.mapping.*` limits,
+/// `index.max_ngram_diff` and `index.max_shingle_diff`). The rest are the follower's own.
+pub fn replicated_setting(key: &str) -> bool {
+    (key.starts_with("index.mapping.") && (key.ends_with(".limit") || key == "index.mapping.total_fields.ignore_dynamic_beyond_limit"))
+        || matches!(key, "index.max_ngram_diff" | "index.max_shingle_diff")
+}
+
+/// The follower's metadata follows its leader's: `leader` is the leader index as its trusted
+/// state has it. Copied when the leader's version moved past what the record says was copied:
+/// - the mapping, whole;
+/// - the aliases, each as `is_write_index: false` (a follower takes no writes), filters and
+///   routing kept; an alias whose name is an index of the follower cluster is left out;
+/// - the replicated settings ([`replicated_setting`]): set to the leader's, or removed.
+///
+/// The follower's own versions move only for what changed. Returns whether anything did.
+pub async fn sync_metadata(cluster: &Cluster, index_uuid: &str, leader: &IndexMeta) -> EsResult<bool> {
     let st = cluster.state();
     let Some(rec) = record(&st, index_uuid) else { return Ok(false) };
-    if rec.leader_mapping_version >= leader.mapping_version {
+    let mapping = rec.leader_mapping_version < leader.mapping_version;
+    let settings = rec.leader_settings_version < leader.settings_version;
+    let aliases = rec.leader_aliases_version < leader.aliases_version;
+    if !mapping && !settings && !aliases {
         return Ok(false);
     }
-    let (uuid, mapping, version) = (index_uuid.to_string(), leader.mapping.clone(), leader.mapping_version);
+    let (uuid, leader) = (index_uuid.to_string(), leader.clone());
     cluster
         .update(move |st| {
             let Some(name) = st.metadata.indices.values().find(|i| i.uuid == uuid).map(|i| i.name.clone()) else { return Ok(false) };
+            let taken: std::collections::HashSet<String> = st.metadata.indices.keys().cloned().collect();
             if let Some(i) = st.metadata.indices.get_mut(&name) {
                 let i = Arc::make_mut(i);
-                i.mapping = mapping;
-                i.mapping_version += 1;
-                i.version += 1;
+                let mut changed = false;
+                if mapping {
+                    i.mapping = leader.mapping.clone();
+                    i.mapping_version += 1;
+                    changed = true;
+                }
+                if settings {
+                    let mut next = i.settings.clone();
+                    let mine: Vec<String> = next.keys().filter(|k| replicated_setting(k)).cloned().collect();
+                    for k in mine {
+                        if !leader.settings.contains(&k) {
+                            next.remove(&k);
+                        }
+                    }
+                    for (k, v) in leader.settings.iter().filter(|(k, _)| replicated_setting(k)) {
+                        next.insert(k.clone(), v.clone());
+                    }
+                    if next != i.settings {
+                        i.settings = next;
+                        i.settings_version += 1;
+                        changed = true;
+                    }
+                }
+                if aliases {
+                    let next: std::collections::BTreeMap<String, crate::meta::AliasMeta> = leader
+                        .aliases
+                        .iter()
+                        .filter(|(a, _)| !taken.contains(*a))
+                        .map(|(a, m)| (a.clone(), crate::meta::AliasMeta { is_write_index: Some(false), ..m.clone() }))
+                        .collect();
+                    if next != i.aliases {
+                        i.aliases = next;
+                        i.aliases_version += 1;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    i.version += 1;
+                }
             }
-            set_record(st, &uuid, |r| r.leader_mapping_version = version)?;
+            set_record(st, &uuid, |r| {
+                r.leader_mapping_version = r.leader_mapping_version.max(leader.mapping_version);
+                r.leader_settings_version = r.leader_settings_version.max(leader.settings_version);
+                r.leader_aliases_version = r.leader_aliases_version.max(leader.aliases_version);
+            })?;
             Ok(true)
         })
         .await
