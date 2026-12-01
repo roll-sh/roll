@@ -4730,7 +4730,10 @@ a352-5), the bulk DELETE in one pass (cand/a351-3, a351-4), reads with files abo
 (cand/a351-5), and the rounds between (agent 348's TRUNCATE and index builds, agent 354's probe keys).
 **PostgreSQL 18.6 and pgrust are not rerun**: their columns are agent 314's runs of 2026-11-24 and, for
 TPC-B-like, agent 333's of 2026-11-26 (same images, same harness and settings). The next column is
-roll PGO of 2026-11-27 (agent 344's table below, `19c7a8758`).
+roll PGO of 2026-11-27 (agent 344's table below, `19c7a8758`). **The table measures `6e6562be3`.**
+origin has since landed cand/a356-3 (`4af7ff363`: format 5's bulk rewrite and compaction copies,
+behind its switch, off: the code this build runs is unchanged); cand/a352-6 (a bitmap's walk with
+newer versions, a range-read fix) was still in the train and is not in the range-read cells.
 
 Harness `~/.cache/a359/bench`: 344's, copied (the same servers, settings, windows and counts: one
 server a container on the lane's server CPUs, 8 GiB, 2 GB cache, `max_parallel_workers_per_gather=2`,

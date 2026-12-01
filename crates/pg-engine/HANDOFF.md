@@ -26240,7 +26240,9 @@ q01's +0.94% sits at the edge of the placement noise.
 ## The standing on the shipped build, 2026-12-01 (agent 359)
 
 BENCH "Standing, 2026-12-01" re-measures roll's column of the standing on origin's `6e6562be3` with one
-shipped build (`tools/dist-pgo.sh --out`, its own training, staleness 0 of 3,152 hot functions).
+shipped build (`tools/dist-pgo.sh --out`, its own training, staleness 0 of 3,152 hot functions). The
+table measures that commit: cand/a356-3 (format 5 only, its switch off) landed after it and
+cand/a352-6 (range reads) was still in the train.
 PostgreSQL 18.6's and pgrust's columns are agent 314's (2026-11-24) and agent 333's (TPC-B-like,
 2026-11-26), not rerun. No code changed. New in the table: a row group read with one L0 file of
 another table above the last level (agent 358's state b), the point select over the simple protocol
