@@ -280,11 +280,10 @@ fn rewrite_work(dir: &Path) {
     let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
     for sql in [
         "CREATE TABLE IF NOT EXISTS r (id int NOT NULL, v text, k int, n int) WITH (autovacuum_enabled = off)",
-        // (deduplicate_items off: with it on, the size estimate of an index too big to
-        // model overflows in a debug build when a load at one end follows an UPDATE's
-        // entries, `sizing::btest::BtEst::merged`: HANDOFF "Bulk writes, round 31".)
-        "CREATE UNIQUE INDEX IF NOT EXISTS r_id ON r (id) WITH (deduplicate_items = off)",
-        "CREATE INDEX IF NOT EXISTS r_k ON r (k, id) WITH (deduplicate_items = off)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS r_id ON r (id)",
+        // (A batch's rows share their k: each load adds a key of 30,000 entries past the
+        // index's end, `sizing::btest`'s splits of a leaf of one key.)
+        "CREATE INDEX IF NOT EXISTS r_k ON r (k)",
         "SET enable_indexscan = off",
         "SET enable_bitmapscan = off",
     ] {
