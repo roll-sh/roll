@@ -238,7 +238,10 @@ handlers! { ctx;
     IndicesClone => resize::handle(ctx, resize::ResizeType::Clone).await,
 
     ClusterHealth => cluster::health(ctx).await,
-    ClusterState => cluster::state(ctx),
+    ClusterState => match crate::xpack::ccr::authorize_leader(ctx).await {
+        Some(r) => r,
+        None => cluster::state(ctx),
+    },
     ClusterStats => cluster::stats(ctx),
     ClusterGetSettings => cluster::get_settings(ctx),
     ClusterPutSettings => cluster::put_settings(ctx).await,

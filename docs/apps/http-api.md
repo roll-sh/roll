@@ -221,6 +221,7 @@ route as. "deploy*" means `deploy` when `{env}` is `production`, else `write`.
 | `GET /v1/apps/services/{id}/environments/{env}/private-network` | | `PrivateNetwork` (404 none) | read |
 | `PUT /v1/apps/services/{id}/environments/{env}/private-network` | `{ secret, routes, kind?, login_server? }` (a private network into the customer's own, Cloud Run's Direct VPC egress and Fly's WireGuard peering: `secret` is `roll://<this env>/…`, the WireGuard config in roll secrets, bound to whoever sets it and read as them at each use (400 another environment's, 403 one they may not reveal); the config must be one `[Interface]` with an `Address` and `[Peer]`s: `PostUp`/`PostDown`/`PreUp`/`PreDown`, `DNS`, `Table`, `FwMark` and a full tunnel (`AllowedIPs` `0.0.0.0/0` or `::/0`) are 400s, said without the config's text; `routes`: 1–20 `{ name, target }`, `name` a DNS name with a dot (`db.acme.corp`, never under `.internal`) that answers on the project network, `target` `host:port` in the customer's network (WireGuard: an address inside the config's `AllowedIPs`; Tailscale: a tailnet address or a `….ts.net` name, not port 1055; never loopback, link-local or broadcast), each port its own (400), each name one service's in the project environment (409); `kind` `wireguard` (the default) or `tailscale`: the secret is then a Tailscale auth key (one token), the node userspace and ephemeral with no capability, its routes through its SOCKS5 server (a target may be a MagicDNS name), and `login_server` a Headscale control server's http(s) URL (one line, nothing a command line could split). A closed environment's peer answers on its closed network and reaches its endpoint through a network of its own) | `PrivateNetwork` (its peer made now when something is deployed) | admin (it reaches into the customer's network, read as the setter) |
 | `DELETE /v1/apps/services/{id}/environments/{env}/private-network` | | 204 (its peer and forwarders stop now) | admin |
+| `POST /v1/apps/services/{id}/environments/{env}/data/copy` | `{ from_var \| from_secret_ref, into_existing?, link? }` (a Postgres database copied into the one the service is linked to: `from_var` names a variable of the environment that holds the source's `postgres://` URL, `from_secret_ref` a `roll://` reference read once as the caller; never the URL itself. `link`: which linked Postgres database, with several. `pg_dump` piped into `psql` in a container of the official `postgres` image (pinned by digest) on the environment's network, in one transaction, signed in to the target as a role made for the copy; what it made ends up the database's owner role's (`roll_owner`), never a superuser's. The source's extensions are made first by the database's owner, not from the dump. A target with tables fails the job with exit code 64 unless `into_existing`, an extension the target can't have with 69. 400 for a source at a private address or a URL that isn't Postgres', a service with no Postgres link, a preview or a closed environment; 403 for a roll database of another project the caller may not read, or a reference they may not reveal; 409 `not_deployed`, `paused`, `spend_limit`, and `limit_reached` while another copy runs there) | 202 `Job` (`command` says what is copied, never a URL): its log is `…/jobs/{job}/logs`, each table's rows then the totals; `…/jobs/{job}/cancel` cancels it | deploy* |
 | `GET /v1/apps/services/{id}/environments/{env}/sandboxes` | | `Sandbox[]`, oldest first | read |
 | `POST /v1/apps/services/{id}/environments/{env}/sandboxes` | `{ image?, ttl_s?, cpu?, memory_mb?, variables?, network? }` (a short-lived container to run commands in, Vercel Sandbox's and Fly Machines': the live deployment's image, or `image` (a public one); up for `ttl_s` (60–86400, default 600) then removed by the owner's minute sweep; `cpu` 0.25–4 (0.5), `memory_mb` 256–8192 (512), metered as a console for as long as it ran; `variables` (false): the live deployment's variables and files, as a console has them, its links reached through them; `network`: `none` (default: a network of its own, the internet and nothing of the project) or `environment` (its private network); a closed environment's are always on its network (`none` asked is a 400). At most 10 per environment (409); 409 with nothing deployed, at the spend limit or paused) | 201 `Sandbox` | admin (it runs anything, with the variables when asked, as a shell) |
 | `GET /v1/apps/services/{id}/environments/{env}/sandboxes/{sbx}` | | `Sandbox` | read |
@@ -252,7 +253,10 @@ route as. "deploy*" means `deploy` when `{env}` is `production`, else `write`.
 
 A `roll up` upload (`application/gzip`) may carry `X-Roll-Message` (percent-encoded UTF-8: the
 checkout's last commit, by default) and `X-Roll-Revision` (its sha), shown on the deployment,
-and `X-Roll-No-Traffic: 1` (`roll up --no-traffic`): built and health-checked to `ready` at its
+`X-Roll-Branch` (percent-encoded UTF-8, 1–255 bytes, else ignored) and `X-Roll-Dirty: 1` (its tree
+had local changes): the deployment's `git`, and its instances' `ROLL_GIT_COMMIT`,
+`ROLL_GIT_BRANCH` and `ROLL_GIT_DIRTY`, as a Git source's (a redeploy, promote or rollback of it
+keeps them), and `X-Roll-No-Traffic: 1` (`roll up --no-traffic`): built and health-checked to `ready` at its
 own URL, as `no_traffic` is, not put live.
 
 A log's `q` (1–200 characters) returns the lines with every word in it, any case (`"a phrase"` as
@@ -413,9 +417,12 @@ type Run = {
    *  start and every health_every_s, in place of health_path (Cloud Run's gRPC probes). */
   health_grpc?: string;
   /** A worker only: its instances follow `group`'s lag on `stream` (a roll stream on the
-   *  service's project; another's is never read), one per `per_instance` (default 1000) behind,
-   *  within min_instances–max_instances; read every 10 s on the owner, scaled in one at a time. */
-  scale?: { stream: string; group: string; per_instance?: number } | { metric: string /* a gauge of its own, by name */; sum?: boolean /* their sum; default the largest series */; per_instance?: number }; // a worker's: a stream group's lag, or its own gauge (min_instances ≥ 1 for that: a stopped worker reports nothing)
+   *  service's project; another's is never read), or the depth of `queue` in `vhost` (a roll
+   *  queues vhost on the service's project that the project stands for, `Workspace::trusts`;
+   *  its ready and unacknowledged messages), one per `per_instance` (default 1000), within
+   *  min_instances–max_instances; read every 10 s on the owner, scaled in one at a time. Setting
+   *  one needs read on that stream or queue (roll-access). */
+  scale?: { stream: string; group: string; per_instance?: number } | { vhost: string; queue: string /* ≤255 bytes each, no control characters */; per_instance?: number } | { metric: string /* a gauge of its own, by name */; sum?: boolean /* their sum; default the largest series */; per_instance?: number }; // a worker's: a stream group's lag, a queue's depth, or its own gauge (min_instances ≥ 1 for that: a stopped worker reports nothing)
   /** false: no public URL (its up.roll.site names, its deployments' and its custom domains are
    *  404s like an unknown address, at once); the private `<svc>.<env>.internal` still answers.
    *  Default true. Environment.url is null while it's false. */
@@ -557,7 +564,14 @@ type EnvironmentPut = {
    *  person may still open the project (a disabled account is turned away). null: public again. */
   /** `bypass_sha256`: the SHA-256 (hex) of an automation's secret (CI's end-to-end tests): a
    *  request with `X-Roll-Preview-Bypass: <secret>` goes in with no cookie or redirect. */
-  access?: { token?: string; signed_in?: boolean; password?: string /* 8–200: visitors type it on roll's page (its argon2id hash only kept; a session cookie for 7 days, ended by a new password, never by the same one put again; 10 tries a client every 10 minutes) */; sso?: { provider: "github" | "google" | "sso" /* sso: the roll SSO connection that answers for the visitor's email domain (Okta, Entra ID) */; allow: string[] /* 1–100: "@acme.com" (a domain's people), "ada@acme.com" (one person), "org:acme" (a GitHub organisation's members; github only), "group:engineering@acme.com" (a group in acme.com's provider's ID token, for acme.com's people; sso only); kept in lower case */ } /* people the provider vouches for, roll's or not (409 on a node without roll's accounts) */; callers?: string[] /* other services of the project, by name or id (`/env` for one environment), let in with roll's OIDC token for audience `roll-apps:<service id>/<env>` as `x-roll-caller`; alone, a gate only they pass; at most 20 */; bypass_sha256?: string; webhooks?: { path: string /* absolute, exact; no query, %, . or .. */; token_sha256: string }[] /* a preview (ephemeral) environment's only, at most 20 (roll previews' webhook URLs): a request to `path` with `?roll_hook=<token>` goes in, any method, no cookie, `roll_hook` taken out of the query the app sees; listed back as `webhook_paths` only */ } | null;
+  /** `key_sha256` and `untrusted`: roll previews' on its `pv-` environments (400 on any other; 403
+   *  unless the operator sends them). `key_sha256`: the SHA-256 (hex) of the preview's key
+   *  (`ROLL_PREVIEW_KEY`): a request with `X-Roll-Preview-Key: <key>` goes in with no cookie or
+   *  redirect, compared in constant time, never returned. `untrusted: true`: code from outside the
+   *  repo, whose pages register no service worker (`Service-Worker: script` is a 403). Left out,
+   *  each keeps what it was; `key_sha256: null` removes the key. Anyone but the operator gets a 403
+   *  for `access: null` while either is set. */
+  access?: { token?: string; signed_in?: boolean; password?: string /* 8–200: visitors type it on roll's page (its argon2id hash only kept; a session cookie for 7 days, ended by a new password, never by the same one put again; 10 tries a client every 10 minutes) */; sso?: { provider: "github" | "google" | "sso" /* sso: the roll SSO connection that answers for the visitor's email domain (Okta, Entra ID) */; allow: string[] /* 1–100: "@acme.com" (a domain's people), "ada@acme.com" (one person), "org:acme" (a GitHub organisation's members; github only), "group:engineering@acme.com" (a group in acme.com's provider's ID token, for acme.com's people; sso only); kept in lower case */ } /* people the provider vouches for, roll's or not (409 on a node without roll's accounts) */; callers?: string[] /* other services of the project, by name or id (`/env` for one environment), let in with roll's OIDC token for audience `roll-apps:<service id>/<env>` as `x-roll-caller`; alone, a gate only they pass; at most 20 */; bypass_sha256?: string; key_sha256?: string | null; untrusted?: boolean; webhooks?: { path: string /* absolute, exact; no query, %, . or .. */; token_sha256: string }[] /* a preview (ephemeral) environment's only, at most 20 (roll previews' webhook URLs): a request to `path` with `?roll_hook=<token>` goes in, any method, no cookie, `roll_hook` taken out of the query the app sees; listed back as `webhook_paths` only */ } | null;
   /** Creating it: start with this environment's variables, except its sealed ones (ignored when it exists). */
   variables_from?: string;
   /** A push deploys only once its commit's checks pass (statuses other than roll apps' own):
@@ -797,9 +811,10 @@ type Deployment = {
   status: DeployStatus;
   trigger: "push" | "manual" | "rollback" | "upload" | "api" | "settings" | "promote"; // settings: a redeploy
   approved_by?: string[];   // who approved putting it live, where its environment asks for approvals (a single deployment's GET)
+  git?: { branch?: string; dirty?: true }; // an upload from a Git checkout (`roll up`'s X-Roll-Branch, X-Roll-Dirty): its branch, and whether its tree had local changes (a single deployment's GET)
   url: string | null;        // its own URL (`<id>--<env slug>` under the apps domain, the environment's scheme, port and access rules; never a project's preview domain): null for a worker, a service with a volume, one not public over HTTP, one never built, removed, pruned or waiting for its approvals
   actor: string | null;     // who asked: "git:<name>" for a push (its commit's author, as the commit claims it), the calling token or connection ("operator" for the operator's token); null when roll did it on its own
-  revision: string | null;   // git commit of a repo source
+  revision: string | null;   // git commit of a repo or Git URL source, or of the checkout `roll up` uploaded from
   message: string;
   image: string | null;      // the built or pinned image, by digest once known
   plan: Plan | null;         // what the build detected

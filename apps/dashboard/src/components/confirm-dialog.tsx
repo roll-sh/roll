@@ -65,7 +65,7 @@ export function ConfirmHost() {
       footer={
         <>
           {/* Focus starts on the safe answer when the action removes something: Enter can't delete. */}
-          <button type="button" autoFocus={shown.danger} onClick={() => settle(false)} className="h-8 rounded-md px-3 text-[12.5px] text-muted hover:bg-white/[0.05] hover:text-fg">
+          <button type="button" autoFocus={shown.danger} onClick={() => settle(false)} className="h-8 rounded-md px-3 text-[12.5px] text-muted hover:bg-fg/[0.05] hover:text-fg">
             {shown.keep}
           </button>
           <button

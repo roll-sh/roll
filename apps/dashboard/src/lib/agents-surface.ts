@@ -1,8 +1,8 @@
 /**
- * Where the agents surface is and what it shows. Agents have no page in the dashboard nav: the
- * header's control opens them as a popup over whatever page is open (in the desktop app's main
+ * Where the agents surface is and what it shows. Agents have no page of their own in the dashboard:
+ * the nav's Agents row opens them as a popup over whatever page is open (in the desktop app's main
  * window, as the separate Agents window instead), and `/dashboard/agents` shows the same surface
- * filling the window. One store for all of it, so the header, the popup and deep links agree.
+ * filling the window. One store for all of it, so the nav, the popup and deep links agree.
  */
 
 import { useEffect, useRef, useSyncExternalStore } from "react";

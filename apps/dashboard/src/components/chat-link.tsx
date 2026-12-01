@@ -54,7 +54,7 @@ export function ChatLink({ code: linked }: { code?: string }) {
     <AppShell crumb="Chat identities">
       <div className="mx-auto flex w-full max-w-2xl flex-col gap-4">
         <div>
-          <h1 className="text-[22px] font-semibold tracking-[-0.045em]">Chat identities</h1>
+          <h1 className="text-2xl font-semibold tracking-[-0.04em]">Chat identities</h1>
           <p className="text-[13px] text-muted">Your Slack and Discord users roll knows are you. A button you press there acts as you, with what you may do signed in.</p>
         </div>
         <ErrorNote error={error} />

@@ -182,6 +182,7 @@ pub fn router(apps: Arc<Apps>) -> Router {
         .route(&format!("{env}/shell/sessions/{{sh}}/keys"), post(session_keys))
         .route(&format!("{env}/shell/sessions/{{sh}}/resize"), post(session_resize))
         .route(&format!("{env}/private-network"), get(private_network).put(set_private_network).delete(delete_private_network))
+        .route(&format!("{env}/data/copy"), post(data_copy))
         .route(&format!("{env}/sandboxes"), get(sandboxes).post(create_sandbox))
         .route(&format!("{env}/sandboxes/{{sbx}}"), get(get_sandbox).delete(delete_sandbox))
         .route(&format!("{env}/sandboxes/{{sbx}}/exec"), post(sandbox_exec))
@@ -996,6 +997,16 @@ async fn put_env(State(apps): S, Path((id, env)): Path<(String, String)>, ext: E
     if put.get("closed_by").is_some() && !operator {
         return Err(Error::Forbidden("closed_by is the operator's to set (roll previews names its rules' maker)".into()));
     }
+    // A preview's key and its trust are roll previews' (it holds the key, and knows whose code it
+    // runs): anyone else's would open the preview to whoever holds a key of their own choosing,
+    // or let a fork's code register a service worker.
+    if put.get("access").is_some_and(|a| a.get("key_sha256").is_some() || a.get("untrusted").is_some()) && !operator {
+        return Err(Error::Forbidden("access.key_sha256 and access.untrusted are the operator's to set (roll previews sets them on its pv- environments)".into()));
+    }
+    // Nor does anyone else's `access: null` drop them (a later write would find neither to keep).
+    if put.get("access").is_some_and(Value::is_null) && !operator && apps.access(&id, &env).await?.is_some_and(|a| a.key_hash.is_some() || a.untrusted) {
+        return Err(Error::Forbidden("this preview's access holds its key and trust, which are roll previews' to drop: change its way in instead".into()));
+    }
     // A `pv-<id>` environment is roll previews' preview `pv_<id>` (its share links, notes and
     // snapshots find it by that name): only roll previews (the operator, in process) makes one,
     // so no tenant can name an environment after another's preview. A token's or a person's
@@ -1076,7 +1087,10 @@ async fn create_deploy(State(apps): S, Path((id, env)): Path<(String, String)>, 
         let no_cache = headers.get("x-roll-no-cache").is_some_and(|v| v == "1");
         // Built and checked at its own URL, not put live (`roll up --no-traffic`).
         let no_traffic = headers.get("x-roll-no-traffic").is_some_and(|v| v == "1");
-        apps.deploy(&id, &env, json!({ "message": message, "revision": revision, "no_cache": no_cache, "no_traffic": no_traffic, "override": over }), By { trigger: Trigger::Upload, actor }, Some(b), key).await?
+        // The checkout's branch (percent-encoded, as the message) and whether its tree had local changes.
+        let branch = headers.get("x-roll-branch").and_then(|v| v.to_str().ok()).map(|b| percent_encoding::percent_decode_str(b).decode_utf8_lossy().into_owned()).filter(|b| (1..=255).contains(&b.len()) && !b.chars().any(char::is_control));
+        let dirty = headers.get("x-roll-dirty").is_some_and(|v| v == "1");
+        apps.deploy(&id, &env, json!({ "message": message, "revision": revision, "branch": branch, "dirty": dirty, "no_cache": no_cache, "no_traffic": no_traffic, "override": over }), By { trigger: Trigger::Upload, actor }, Some(b), key).await?
     } else if ct.starts_with("application/x-docker-image") {
         // An image built elsewhere (`docker save`'s archive, `roll apps deploy --image-file`).
         let message = headers.get("x-roll-message").and_then(|v| v.to_str().ok()).map(|m| percent_encoding::percent_decode_str(m).decode_utf8_lossy().into_owned()).unwrap_or_default();
@@ -2234,6 +2248,19 @@ async fn delete_private_network(State(apps): S, Path((id, env)): Path<(String, S
     apps.delete_private_network(&id, &env).await?;
     apps.audit("private_network.removed", &id, &env, actor(&ext), json!({})).await;
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// `POST …/data/copy`: a Postgres database copied into the linked one, as a job; see
+/// `crate::data_copy`.
+async fn data_copy(State(apps): S, Path((id, env)): Path<(String, String)>, ext: Extensions, b: Bytes) -> R {
+    let body = body(&b)?;
+    // What it was asked for: names, never the URL they hold.
+    let asked = json!({ "from_var": body.get("from_var"), "from_secret_ref": body.get("from_secret_ref"), "into_existing": body.get("into_existing").and_then(Value::as_bool).unwrap_or(false), "link": body.get("link") });
+    let job = apps.start_data_copy(&id, &env, body, asker(&ext), [roll_auth::Grant::on(&ext), roll_auth::SessionGrant::on(&ext)]).await?;
+    let mut data = asked;
+    data["job"] = json!(job.id);
+    apps.audit("data.copy_started", &id, &env, actor(&ext), data).await;
+    Ok((StatusCode::ACCEPTED, Json(job)).into_response())
 }
 
 async fn sandboxes(State(apps): S, Path((id, env)): Path<(String, String)>) -> R {

@@ -390,6 +390,13 @@ pub struct Access {
     /// A preview's webhook URLs (roll previews': a provider that can't send a header, Stripe's,
     /// GitHub's): one exact path each, in with `?roll_hook=<token>`, the token's SHA-256 only.
     pub webhooks: Vec<HookUrl>,
+    /// A preview's key (roll previews' `ROLL_PREVIEW_KEY`, its services calling each other): a
+    /// request whose `x-roll-preview-key` hashes to it goes in. Its SHA-256 only, a `pv-`
+    /// environment's only, set only by the operator (roll previews in process).
+    pub key_hash: Option<String>,
+    /// A preview of code from outside the repo (a fork's), as roll previews says: it registers no
+    /// service worker. The operator's to set, a `pv-` environment's only.
+    pub untrusted: bool,
 }
 
 /// Whether each secret's digest is set, never the digest: the password's is guessable offline.
@@ -405,6 +412,8 @@ impl std::fmt::Debug for Access {
             .field("preflight", &self.preflight)
             .field("callers", &self.callers)
             .field("webhooks", &self.webhooks)
+            .field("key_hash", &set(&self.key_hash))
+            .field("untrusted", &self.untrusted)
             .finish()
     }
 }
@@ -1395,7 +1404,8 @@ fn is_true(b: &bool) -> bool {
 }
 
 /// What a worker scales on: `group`'s lag on `stream` (a roll stream in the service's project),
-/// or `metric`, a gauge of its own (its Prometheus endpoint's or its OpenTelemetry SDK's: a
+/// `queue`'s depth in `vhost` (a roll queues vhost in the service's project: its ready and
+/// unacknowledged messages), or `metric`, a gauge of its own (its Prometheus endpoint's or its OpenTelemetry SDK's: a
 /// queue's depth, jobs in flight; the largest any series of it says, or their `sum`): one
 /// instance per `per_instance` of it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1405,6 +1415,11 @@ pub struct Scale {
     pub stream: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub group: String,
+    /// A roll queues vhost: the ref of a `queue` resource on the project's canvas.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub vhost: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub queue: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub metric: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1899,11 +1914,17 @@ impl Run {
             // The app's own gauge, by its name (Prometheus' rules); read from running instances,
             // so at least one runs.
             let name_ok = sc.metric.len() <= 200 && sc.metric.bytes().enumerate().all(|(i, b)| b.is_ascii_alphabetic() || b == b'_' || b == b':' || (i > 0 && (b.is_ascii_digit() || b == b'.')));
-            if !name_ok || !sc.stream.is_empty() || !sc.group.is_empty() || !(1..=1_000_000_000).contains(&sc.per_instance) {
-                return bad("scale is { metric: a gauge's name, sum?: bool, per_instance: 1–1e9 }, or a stream's group");
+            if !name_ok || !sc.stream.is_empty() || !sc.group.is_empty() || !sc.vhost.is_empty() || !sc.queue.is_empty() || !(1..=1_000_000_000).contains(&sc.per_instance) {
+                return bad("scale is { metric: a gauge's name, sum?: bool, per_instance: 1–1e9 }, or a stream's group, or a queue");
             }
             if self.min_instances == 0 {
                 return bad("scaling on a metric needs min_instances of at least 1: a stopped worker reports nothing");
+            }
+        } else if let Some(sc) = self.scale.as_ref().filter(|s| !s.vhost.is_empty() || !s.queue.is_empty()) {
+            // A queue by its vhost (the canvas' ref) and its name, as AMQP names one.
+            let named = |s: &str, max: usize| !s.is_empty() && s.len() <= max && !s.chars().any(char::is_control);
+            if !named(&sc.vhost, 255) || !named(&sc.queue, 255) || !sc.stream.is_empty() || !sc.group.is_empty() || sc.sum || !(1..=1_000_000_000).contains(&sc.per_instance) {
+                return bad("scale is { vhost: a roll queues vhost, queue: its queue's name, per_instance: 1–1e9 }");
             }
         } else if let Some(sc) = &self.scale {
             // A stream by its id (`st_…`), never a name; a group as Kafka names one.
@@ -3684,10 +3705,24 @@ pub struct Deployment {
     /// deployment's GET.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub approved_by: Vec<String>,
+    /// An upload from a Git checkout (`roll up`): its branch and whether its tree had local
+    /// changes, on a single deployment's GET.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git: Option<UploadGit>,
     /// Its own URL (`<id>--<env slug>` under the apps domain, the environment's access rules):
     /// none for a worker, a service with a volume, one not public over HTTP, one never built,
     /// removed, pruned or waiting for its approvals.
     pub url: Option<String>,
+}
+
+/// The Git checkout an upload came from (`roll up`'s `X-Roll-Branch` and `X-Roll-Dirty`): its
+/// instances' `ROLL_GIT_BRANCH` and `ROLL_GIT_DIRTY`, beside the deployment's revision.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct UploadGit {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dirty: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]

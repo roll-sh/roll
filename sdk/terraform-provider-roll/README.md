@@ -181,7 +181,8 @@ resource "roll_app_service" "web" {
 
 resource "roll_app_service" "nightly" {
   name     = "nightly"
-  image    = "ghcr.io/acme/jobs:1"
+  image    = "ghcr.io/acme/jobs:1"                 # private: its login comes with it
+  registry_wo = { username = "acme-bot", password = var.ghcr_token }   # write-only; kind = "ecr" too
   type     = "cron"
   schedule = "0 3 * * *"                           # or in run, with its timezone and retries
   run      = jsonencode({ timezone = "Europe/Budapest", retries = 2 })
@@ -239,6 +240,27 @@ resource "roll_app_notification" "failures" {
   kind   = "slack"
   url    = var.slack_webhook
   events = ["deploy.failed", "crash_loop"]
+}
+
+# The project's public status page: what it shows (incidents are posted as they happen).
+resource "roll_app_status_page" "status" {
+  title = "Acme status"
+  items = [{ service = roll_app_service.web.id, check = "home" }]   # none: every check and heartbeat
+}
+
+# A private registry's login for an image service. The password is write-only (Terraform 1.11+).
+resource "roll_app_registry_login" "ghcr" {
+  service             = roll_app_service.nightly.id
+  username            = "acme-bot"
+  password_wo         = var.ghcr_token
+  password_wo_version = 1          # bump it to send a new one
+  # kind = "ecr": username is the access key's id, password_wo its secret access key.
+}
+
+# A URL that deploys production when POSTed to (CI, a registry's webhook): .url, sensitive.
+resource "roll_app_deploy_hook" "ci" {
+  service  = roll_app_service.web.id
+  rotation = 1                     # change it for a new URL; the old one stops working
 }
 
 data "roll_app_service" "api" {
@@ -549,6 +571,31 @@ provider "elasticstack" {
   - A state made before `headers_wo` (`headers` in the state) is upgraded: the headers leave it,
     and so does a `url` with a login in it. Rename `headers` to `headers_wo` and add
     `headers_wo_version`; the next apply sends them once more.
+
+- `roll_app_status_page` is the project's one page: its title and items (a service by id, an
+  environment, production when left out, and one check or heartbeat by name), changed in place
+  and read back; none shows every check and heartbeat. Its incidents (and its own domain) aren't
+  configuration. Making or changing it takes admin on the project's apps: it makes the project's
+  service names public. Import it as `prj_…`.
+
+- `roll_app_registry_login` is an image service's private registry login (one a service).
+  `password_wo` is write-only (Terraform 1.11+) and roll never answers it, so a change made to it
+  elsewhere isn't detected; the API takes no login without its password, so every change to the
+  login (its username, server, kind or region, or a bumped `password_wo_version`) sends the
+  file's password with it. A login removed elsewhere, or dropped by roll when the image moves to
+  another registry, plans a new one. Import it as `svc_…`: the first apply after it with a
+  `password_wo_version` sends the file's login. A service's first deploy starts when it's made,
+  before this resource exists: give the service its login in `registry_wo` (Railway's
+  `registry_credentials`), sent in the create, and keep this resource beside it to rotate it.
+  `registry_wo` is write-only, all of it, and only ever sent when the service is made: a change to
+  it plans nothing.
+
+- `roll_app_deploy_hook` is an environment's deploy hook (one an environment). Its URL is the
+  credential, and roll shows it once, when it's made: `.url` is kept in the state (sensitive) from
+  that answer and never read back. Changing `rotation` makes a new URL in place and the old one
+  stops working; a hook revoked elsewhere (roll revokes a leaked one) plans a new one. Import it
+  as `svc_…/<environment>`, without its URL: change `rotation` to have one in the state. Two of
+  them on one environment take each other's place.
 
 - Identities, syncs and tokens don't change in place: every attribute replaces them, and so do
   `roll_secrets_ca`, `roll_secrets_ssh_ca`, `roll_secrets_transit_key` and
