@@ -581,6 +581,161 @@ async fn a_data_copy_leaves_what_it_made_to_the_owner_role_and_the_apps_role_can
     r.call(reqwest::Method::DELETE, &format!("/v1/apps/services/{id}"), None).await;
 }
 
+/// A data copy that follows its source (roll apps' `data copy --follow`), end to end: a plain
+/// `postgres:18` with `wal_level = logical` copied into a roll database on a real compute, whose
+/// subscription then streams the rows written after the copy. The subscription is roll's: the
+/// app's role can't read its connection (the source's password, which holds a quote and a
+/// backslash here) or alter it. A cutover sets the target's sequence past the source's rows and
+/// leaves no slot or publication on the source; a cancel of a second follow leaves no slot there
+/// and no subscription on the target.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_followed_copy_streams_new_rows_and_its_cutover_and_cancel_leave_no_slot() {
+    if !std::env::var("ROLL_SECRETS_DOCKER").is_ok_and(|v| v == "1") {
+        eprintln!("skipped: its computes, the source and the copy's tools run in Docker (ROLL_SECRETS_DOCKER=1)");
+        return;
+    }
+    let docker = |args: &[&str]| Command::new("docker").args(args).output().map(|o| (o.status.success(), String::from_utf8_lossy(&o.stdout).trim().to_string(), String::from_utf8_lossy(&o.stderr).trim().to_string())).unwrap();
+    // The service's containers and network, and the source, removed by name whatever happens.
+    struct Gone(std::sync::Mutex<Vec<String>>, std::sync::Mutex<Option<(String, String)>>);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let docker = |args: &[&str]| Command::new("docker").args(args).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+            for name in self.0.lock().unwrap().iter() {
+                docker(&["rm", "-f", "-v", name]);
+            }
+            let Some((service, network)) = self.1.lock().unwrap().take() else { return };
+            let mut names: Vec<String> = docker(&["ps", "-a", "--filter", &format!("label=sh.roll.apps={service}"), "--format", "{{.Names}}"]).split_whitespace().map(String::from).collect();
+            names.extend(docker(&["network", "inspect", &network, "-f", "{{range .Containers}}{{.Name}} {{end}}"]).split_whitespace().map(String::from));
+            for name in names.iter().filter(|n| n.starts_with("roll-")) {
+                docker(&["rm", "-f", "-v", name]);
+            }
+            docker(&["network", "rm", &network]);
+        }
+    }
+    let gone = Gone(Default::default(), Default::default());
+    let r = Rolld::start_in(Arc::new(tempfile::tempdir().unwrap()), "postgres,apps,search", true, &[("ROLL_APPS_ALLOW_PRIVATE", "1")], "/v1/info").await;
+    let p = Project::new(&r).await;
+    let (r, project) = (&r, p.id.as_str());
+
+    // The target: a roll database on a compute (its network is roll Postgres' own, `roll`).
+    let pg = r.post("/v1/projects", json!({ "name": "shopdb" })).await;
+    let target = pg["id"].as_str().unwrap().to_string();
+    r.call(reqwest::Method::PUT, &format!("/v1/workspace/projects/{project}/resources/postgres/{target}"), Some(json!({ "x": 0, "y": 0 }))).await;
+    let main = r.get(&format!("/v1/projects/{target}")).await["branches"].as_array().unwrap().iter().find(|b| b["name"] == "main").unwrap().clone();
+    let (endpoint, target_url) = (main["endpoint"]["id"].as_str().unwrap().to_string(), main["connection_uri"].as_str().unwrap().to_string());
+    assert!(pg_connects(&target_url, Duration::from_secs(90)).await, "the compute starts");
+
+    // The source: plain Postgres on the computes' network, its password a quote and a backslash.
+    let src = format!("roll-copyfollow-src-{}", std::process::id());
+    gone.0.lock().unwrap().push(src.clone());
+    let image = pg_control::config::IMAGES.iter().find(|(v, _)| *v == 18).unwrap().1;
+    let (ok, _, err) = docker(&["run", "-d", "--name", &src, "--network", pg_control::compute::NETWORK, "-e", "POSTGRES_PASSWORD=pw'\\x9", image, "-c", "wal_level=logical"]);
+    assert!(ok, "the source starts: {err}");
+    let on_source = |sql: &str| {
+        let (ok, out, err) = docker(&["exec", &src, "psql", "-U", "postgres", "-X", "-At", "-v", "ON_ERROR_STOP=1", "-c", sql]);
+        assert!(ok, "{sql}: {err}");
+        out
+    };
+    let began = Instant::now();
+    while !docker(&["exec", &src, "pg_isready", "-q", "-h", "127.0.0.1", "-U", "postgres"]).0 {
+        assert!(began.elapsed() < Duration::from_secs(60), "the source never started");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    on_source("CREATE TABLE orders (id bigserial PRIMARY KEY, note text); INSERT INTO orders (note) SELECT 'before ' || g FROM generate_series(1, 3) g");
+
+    // A service linked to the target, deployed; the source joins its network too (the copy's
+    // containers run there).
+    let svc = r
+        .post("/v1/apps/services", json!({ "project": project, "name": "web", "source": { "kind": "image", "image": "busybox:1.37" }, "run": { "port": 8080, "start": "mkdir -p /tmp/w; httpd -f -p $PORT -h /tmp/w", "memory_mb": 256, "cpu": 0.5 }, "links": [{ "kind": "postgres", "ref": target }] }))
+        .await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let network = format!("roll-apps-net-{}-production", project.strip_prefix("prj_").unwrap_or(project));
+    *gone.1.lock().unwrap() = Some((id.clone(), network.clone()));
+    let env = format!("/v1/apps/services/{id}/environments/production");
+    let settle = |deploy: String| {
+        let env = env.clone();
+        async move {
+            let began = Instant::now();
+            loop {
+                let d = r.get(&format!("{env}/deploys/{deploy}")).await;
+                match d["status"].as_str().unwrap_or_default() {
+                    "active" => break,
+                    "queued" | "building" | "deploying" => assert!(began.elapsed() < Duration::from_secs(240), "the deploy never ended: {d}"),
+                    _ => panic!("the deploy failed: {d}"),
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
+    };
+    settle(svc["environments"][0]["latest"]["id"].as_str().unwrap().to_string()).await;
+    let (ok, _, err) = docker(&["network", "connect", &network, &src]);
+    assert!(ok, "{err}");
+    let source_url = format!("postgres://postgres:pw%27%5Cx9@{src}:5432/postgres");
+    r.call(reqwest::Method::PATCH, &format!("{env}/variables"), Some(json!({ "set": { "OLD_DATABASE_URL": source_url }, "seal": ["OLD_DATABASE_URL"] }))).await;
+    let follow = || {
+        let env = env.clone();
+        async move {
+            let job = r.post(&format!("{env}/data/copy"), json!({ "from_var": "OLD_DATABASE_URL", "follow": true })).await["id"].as_str().unwrap().to_string();
+            let began = Instant::now();
+            loop {
+                let j = r.get(&format!("{env}/jobs/{job}")).await;
+                if j["status"] != "running" {
+                    let log = r.get(&format!("{env}/jobs/{job}/logs")).await;
+                    let log = log.as_array().unwrap().iter().map(|l| l["text"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>().join("\n");
+                    assert_eq!(j["status"], "succeeded", "{j}\n{log}");
+                    assert!(log.contains("following: ") && !log.contains("pw'"), "{log}");
+                    break job;
+                }
+                assert!(began.elapsed() < Duration::from_secs(300), "the copy never ended");
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
+    };
+    let count = |sql: &'static str| {
+        let url = target_url.clone();
+        async move { pg_rows(&url, sql).await.ok().and_then(|r| r.first().and_then(|r| r.first()).cloned()).unwrap_or_default() }
+    };
+
+    // The copy, then the rows written after it arrive on the target.
+    let job = follow().await;
+    on_source("INSERT INTO orders (note) VALUES ('after 1'), ('after 2')");
+    let began = Instant::now();
+    while count("SELECT count(*) FROM orders").await != "5" {
+        assert!(began.elapsed() < Duration::from_secs(60), "the rows written after the copy never arrived: {}", r.get(&format!("{env}/data/copy/{job}")).await);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let f = r.get(&format!("{env}/data/copy/{job}")).await;
+    assert!(f["state"] == "following" && f["lag"]["worker"] == true, "{f}");
+    // The subscription is roll's: the link's own role can't read its connection or change it.
+    let link_url = r.get(&format!("/v1/projects/{target}")).await["branches"].as_array().unwrap().iter().find(|b| b["name"] == "main").and_then(|b| b["app_connection_uri"].as_str()).unwrap().to_string();
+    let name = f["subscription"].as_str().unwrap().to_string();
+    let read = pg_rows(&link_url, "SELECT subconninfo FROM pg_subscription").await.unwrap_err().to_string();
+    assert!(read.contains("permission denied") || read.contains("db error"), "{read}");
+    let alter = pg_rows(&link_url, &format!("ALTER SUBSCRIPTION {name} DISABLE")).await;
+    assert!(alter.is_err(), "the app's role altered roll's subscription");
+
+    // The cutover: every step, the sequence past the source's rows, nothing left on the source.
+    let out = r.post(&format!("{env}/data/copy/{job}/cutover"), json!({ "timeout_s": 60 })).await;
+    let steps: Vec<&str> = out["steps"].as_array().unwrap().iter().map(|s| s["step"].as_str().unwrap()).collect();
+    assert_eq!((out["ok"].as_bool(), steps), (Some(true), vec!["maintenance", "caught_up", "sequences", "ended", "redeployed", "serving"]), "{out}");
+    assert_eq!(count("SELECT nextval('orders_id_seq')").await, "6", "the sequence is set past the source's last row");
+    assert_eq!(on_source("SELECT (SELECT count(*) FROM pg_replication_slots) || ' ' || (SELECT count(*) FROM pg_publication)"), "0 0", "{out}");
+    assert_eq!(count("SELECT count(*) FROM pg_subscription").await, "0");
+
+    // A second follow (into the target emptied again), canceled: no slot on the source, no
+    // subscription on the target.
+    r.post(&format!("/v1/endpoints/{endpoint}/query"), json!({ "sql": "DROP TABLE orders" })).await;
+    let job = follow().await;
+    assert_eq!(on_source("SELECT count(*) FROM pg_replication_slots"), "1");
+    let out = r.call(reqwest::Method::DELETE, &format!("{env}/data/copy/{job}"), None).await;
+    assert_eq!(out["ended"], true, "{out}");
+    assert_eq!(on_source("SELECT (SELECT count(*) FROM pg_replication_slots) || ' ' || (SELECT count(*) FROM pg_publication)"), "0 0", "{out}");
+    assert_eq!(count("SELECT count(*) FROM pg_subscription").await, "0");
+
+    r.call(reqwest::Method::DELETE, &format!("/v1/apps/services/{id}"), None).await;
+    r.call(reqwest::Method::DELETE, &format!("/v1/apps/services/{id}"), None).await;
+}
+
 /// Whether `SELECT 1` runs over `url` within `patience` (a compute may still be starting).
 async fn pg_connects(url: &str, patience: Duration) -> bool {
     let started = Instant::now();
