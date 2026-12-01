@@ -531,6 +531,7 @@ impl ClusterData {
     /// One look at the leader of a following index: a rebase when a shard's base moved, else
     /// the tail.
     async fn follow_pass(&self, cluster: &Cluster, fi: &FollowIndex, idx: &Arc<IndexMeta>, rec: &FollowRecord) -> anyhow::Result<Pass> {
+        self.follow_looks.fetch_add(1, Ordering::Relaxed);
         // The grant gates everything: bootstraps and rebases, not only batches.
         let leader = match self.follow_check(cluster, fi, rec).await {
             FollowCheck::Granted { leader } => leader,

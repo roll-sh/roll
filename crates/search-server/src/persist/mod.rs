@@ -530,6 +530,8 @@ pub struct ClusterData {
     to_notify: Mutex<(HashSet<String>, u64)>,
     /// The task that tells them runs.
     notifier: AtomicBool,
+    /// Statistics: looks follower indices of this cluster took at their leaders.
+    pub follow_looks: AtomicU64,
     /// Statistics: operations logged, their bytes, full commits, operations replayed at wake.
     pub records: AtomicU64,
     pub record_bytes: AtomicU64,
@@ -643,6 +645,7 @@ impl ClusterData {
             followed: Mutex::new(Arc::new(HashSet::new())),
             to_notify: Mutex::new((HashSet::new(), 0)),
             notifier: AtomicBool::new(false),
+            follow_looks: AtomicU64::new(0),
             records: AtomicU64::new(0),
             record_bytes: AtomicU64::new(0),
             full_commits: AtomicU64::new(0),

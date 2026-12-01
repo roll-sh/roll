@@ -42,6 +42,8 @@ struct World {
     on_poke: Mutex<Option<Poke>>,
     /// What happens in the store just before a leader's grant is recorded.
     on_grant: Mutex<Option<Poke>>,
+    /// Leaders' notifications aren't delivered (followers poll, as in slice 1a).
+    silent: std::sync::atomic::AtomicBool,
 }
 
 type Poke = Box<dyn FnOnce() -> futures::future::BoxFuture<'static, ()> + Send>;
@@ -117,6 +119,13 @@ impl FollowGrants for World {
     }
     async fn load(&self, _leader: &str) -> EsResult<()> {
         Ok(())
+    }
+    async fn notify(&self, follower: &str, _leader: &str, index_uuid: &str) {
+        if !self.silent.load(Ordering::Relaxed) {
+            for n in self.nodes() {
+                n.follow_notified(follower, index_uuid);
+            }
+        }
     }
     fn held(&self, leader: &str) -> Vec<Grant> {
         self.grants.lock().unwrap().get(leader).cloned().unwrap_or_default()
@@ -247,7 +256,8 @@ async fn a_follower_serves_its_leaders_documents_and_keeps_them_when_paused() {
     Box::pin(follows_changes_and_flushes(&n, &store)).await;
     let before_pause = Box::pin(closes_and_reopens(&n, &store)).await;
     Box::pin(pauses_and_reloads(&n, &store, &before_pause)).await;
-    Box::pin(unfollows(&n, &before_pause)).await;
+    let resumed = Box::pin(resumes_and_reports(&n)).await;
+    Box::pin(unfollows(&n, &resumed)).await;
     n.shutdown(Duration::from_secs(30)).await.unwrap();
 }
 
@@ -416,6 +426,44 @@ async fn pauses_and_reloads(n: &Arc<Node>, store: &Store, before_pause: &BTreeMa
     assert_eq!(&docs(n, "foll", "logs-copy").await, before_pause);
     let (status, _) = call(n, "foll", "PUT", "/logs-copy/_doc/x", json!({ "n": 1 })).await;
     assert_eq!(status, 403, "still a follower index");
+}
+
+/// Resume: a paused follower has no stats; resumed with tuning fields (which `_ccr/info`
+/// echoes) it rebases and catches up; a resume while it follows is Elasticsearch's 400. The
+/// leader's aliases and its parse-time settings reach it, and the others don't. Stats: per
+/// shard, caught up. Paused again at the end. Returns the leader's documents then.
+async fn resumes_and_reports(n: &Arc<Node>) -> BTreeMap<String, (i64, i64, String)> {
+    let (status, v) = call(n, "foll", "GET", "/logs-copy/_ccr/stats", Value::Null).await;
+    assert_eq!((status, v["error"]["type"].as_str()), (404, Some("resource_not_found_exception")), "a paused follower has no stats: {v}");
+    assert_eq!(ok(n, "foll", "GET", "/_ccr/stats", Value::Null).await["follow_stats"]["indices"], json!([]));
+    let (status, v) = call(n, "foll", "POST", "/logs-copy/_ccr/resume_follow", json!({ "remote_cluster": "leader" })).await;
+    assert_eq!((status, v["error"]["type"].as_str()), (400, Some("x_content_parse_exception")), "{v}");
+    ok(n, "lead", "POST", "/logs/_aliases", json!({ "actions": [{ "add": { "index": "logs", "alias": "l-alias", "is_write_index": true } }] })).await;
+    ok(n, "lead", "PUT", "/logs/_settings", json!({ "index.mapping.total_fields.limit": 2000, "index.max_result_window": 20000 })).await;
+    assert_eq!(ok(n, "foll", "POST", "/logs-copy/_ccr/resume_follow", json!({ "max_read_request_operation_count": 2048 })).await, json!({ "acknowledged": true }));
+    let info = ok(n, "foll", "GET", "/logs-copy/_ccr/info", Value::Null).await;
+    assert_eq!((info["follower_indices"][0]["status"].as_str(), info["follower_indices"][0]["parameters"]["max_read_request_operation_count"].as_i64()), (Some("active"), Some(2048)));
+    let (status, v) = call(n, "foll", "POST", "/logs-copy/_ccr/resume_follow", Value::Null).await;
+    assert_eq!((status, v["error"]["type"].as_str(), v["error"]["suppressed"].as_array().map(Vec::len)), (400, Some("resource_already_exists_exception"), Some(1)), "{v}");
+    index(n, "d10", json!({ "n": 10 })).await;
+    settle(n).await;
+    let leader = docs(n, "lead", "logs").await;
+    assert_eq!(docs(n, "foll", "logs-copy").await, leader, "caught up with what came while it was paused");
+    let aliases = ok(n, "foll", "GET", "/logs-copy/_alias", Value::Null).await;
+    assert_eq!(aliases["logs-copy"]["aliases"], json!({ "l-alias": { "is_write_index": false } }));
+    let settings = ok(n, "foll", "GET", "/logs-copy/_settings?flat_settings=true", Value::Null).await;
+    let s = &settings["logs-copy"]["settings"];
+    assert_eq!((s["index.mapping.total_fields.limit"].as_str(), s["index.max_result_window"].as_str()), (Some("2000"), None), "only parse-time settings follow: {s}");
+    let stats = ok(n, "foll", "GET", "/logs-copy/_ccr/stats", Value::Null).await;
+    let index = &stats["indices"][0];
+    assert_eq!((index["index"].as_str(), index["total_global_checkpoint_lag"].as_i64(), index["shards"].as_array().map(Vec::len)), (Some("logs-copy"), Some(0), Some(2)), "{stats}");
+    let shards = index["shards"].as_array().unwrap();
+    assert!(shards.iter().all(|s| s["follower_global_checkpoint"] == s["leader_global_checkpoint"] && s["read_exceptions"] == json!([]) && s.get("fatal_exception").is_none()), "{stats}");
+    assert!(shards.iter().map(|s| s["operations_written"].as_i64().unwrap()).sum::<i64>() >= 1, "{stats}");
+    assert!(shards.iter().all(|s| s["follower_aliases_version"].as_i64() >= Some(2)), "{stats}");
+    assert_eq!(ok(n, "foll", "GET", "/_ccr/stats", Value::Null).await["follow_stats"]["indices"][0]["index"], "logs-copy");
+    ok(n, "foll", "POST", "/logs-copy/_ccr/pause_follow", Value::Null).await;
+    leader
 }
 
 /// Unfollow: paused, then closed. Reopened, it takes writes, and is an ordinary index.
@@ -790,6 +838,30 @@ async fn a_stuck_follower_is_paused_and_unfollowed_by_dropping_what_holds_it() {
     assert!(store.read_manifest("foll", &shard).await.unwrap().unwrap().wal.is_empty(), "its commit point names none of the leader's WAL");
     assert!(!l.data.as_ref().unwrap().follow_busy(&l.cluster), "nothing holds the cluster loaded or the leader's WAL any more");
     ok(&n, "foll", "PUT", "/logs-copy/_doc/mine?refresh=true", json!({ "n": 9 })).await;
+    n.shutdown(Duration::from_secs(30)).await.unwrap();
+}
+
+/// Notification: the leader's owner tells the follower when it ships what the follower reads,
+/// so a follower whose poll is an hour away has the leader's new documents at once. With
+/// notifications lost, the same follower reads nothing until its poll (or a look) comes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_follower_reads_what_its_leader_ships_when_told() {
+    let objects = search_store::test_objects("server-follow-notify");
+    let world = Arc::new(World::default());
+    let ((n, _store), _) = following(&objects, &world, false, 2).await;
+    world.silent.store(true, Ordering::Relaxed);
+    index(&n, "quiet", json!({ "n": 1 })).await;
+    let shipped = n.get_loaded("lead").unwrap().data.as_ref().unwrap().clone();
+    shipped.store().wal().sync_remote().await.unwrap();
+    assert!(!docs(&n, "foll", "logs-copy").await.contains_key("quiet"), "nobody told it, and its poll is an hour away");
+    world.silent.store(false, Ordering::Relaxed);
+    index(&n, "told", json!({ "n": 2 })).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while !docs(&n, "foll", "logs-copy").await.contains_key("told") {
+        assert!(std::time::Instant::now() < deadline, "the leader's notification reached the follower");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(docs(&n, "foll", "logs-copy").await, docs(&n, "lead", "logs").await);
     n.shutdown(Duration::from_secs(30)).await.unwrap();
 }
 

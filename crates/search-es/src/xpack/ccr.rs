@@ -1039,11 +1039,7 @@ const RESUME_FOLLOW: &str = "cluster:admin/xpack/ccr/resume_follow";
 /// as it does a reopened follower, and the answer waits for that first look.
 pub async fn resume_follow(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let name = ctx.path_param("index").unwrap_or_default();
-    let st = ctx.state();
-    let idx = st.metadata.indices.get(name).cloned().ok_or_else(|| EsError::index_not_found_bare(name))?;
-    let Some(rec) = record(&st, &idx.uuid) else {
-        return Err(EsError::illegal_argument(format!("follow index [{name}] does not have ccr metadata")));
-    };
+    // The body first, as Elasticsearch parses it before it looks at the index.
     let body = ctx.body_map()?.unwrap_or_default();
     for k in body.keys() {
         if !PARAMETERS.iter().any(|(n, _, _)| n == k) {
@@ -1055,6 +1051,11 @@ pub async fn resume_follow(ctx: &Ctx<'_>) -> EsResult<Reply> {
     if !errors.is_empty() {
         return Err(EsError::action_request_validation(&errors));
     }
+    let st = ctx.state();
+    let idx = st.metadata.indices.get(name).cloned().ok_or_else(|| EsError::index_not_found_bare(name))?;
+    let Some(rec) = record(&st, &idx.uuid) else {
+        return Err(EsError::illegal_argument(format!("follow index [{name}] does not have ccr metadata")));
+    };
     if rec.status == FollowStatus::Following {
         // Elasticsearch's: one persistent task per shard, the first named, the others suppressed.
         let task = |n: u32| EsError::new(400, "resource_already_exists_exception", format!("task with id {{{}-{n}}} already exist", idx.uuid));
@@ -1415,6 +1416,8 @@ mod tests {
             reason: None,
             parameters,
             leader_mapping_version: 3,
+            leader_settings_version: 4,
+            leader_aliases_version: 5,
         };
         assert_eq!(FollowRecord::from_value(&r.to_value()), Some(r.clone()));
         let mut v = r.to_value();
