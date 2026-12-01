@@ -5088,11 +5088,12 @@ async fn a_kubernetes_link_with_role_rules_makes_a_service_account_per_lease_and
     assert!(r["values"].get("KUBE_TOKEN").is_none_or(|v| v == "") && r["leases"] == json!([]), "{r}");
     let problem = r["problems"][0]["problem"].as_str().unwrap();
     assert!(problem.contains("403 to creating the RoleBinding") && problem.contains("create on rolebindings") && !problem.contains("couldn't delete"), "{problem}");
-    let kept = api.sent.0.lock().unwrap();
-    assert!(kube_objects(&kept).is_empty(), "the account and the role are deleted again");
-    assert_eq!(kept.iter().filter(|b| b["kube_obj"]["delete"].as_str().is_some_and(|p| p.contains("/namespaces/flaky/"))).count(), 2);
-    assert_eq!(kept.iter().filter(|b| b.get("kube").is_some()).count(), tokens_before, "no token asked for");
-    drop(kept);
+    {
+        let kept = api.sent.0.lock().unwrap();
+        assert!(kube_objects(&kept).is_empty(), "the account and the role are deleted again");
+        assert_eq!(kept.iter().filter(|b| b["kube_obj"]["delete"].as_str().is_some_and(|p| p.contains("/namespaces/flaky/"))).count(), 2);
+        assert_eq!(kept.iter().filter(|b| b.get("kube").is_some()).count(), tokens_before, "no token asked for");
+    }
 
     // A project admin narrows the cluster: a link outside it is refused at its next issue.
     api.ok(Method::PATCH, &format!("/kubernetes/{}", k["id"].as_str().unwrap()), Some(json!({ "namespaces": ["ci"] }))).await;
