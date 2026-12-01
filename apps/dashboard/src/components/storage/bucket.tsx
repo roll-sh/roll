@@ -432,7 +432,7 @@ function ConnectTab({ bucket, info }: { bucket: Bucket; info: StorageInfo }) {
           { label: "Storage class", value: info.storage_class.toLowerCase().replace("_", "-"), hint: "one S3 object per object" },
         ]}
       />
-      <div className="grid gap-4 lg:grid-cols-5">
+      <div className="grid items-start gap-4 lg:grid-cols-5">
         <Panel title="Connection" className="lg:col-span-2">
           <div className="space-y-4 px-5 py-4">
             {rows.map((r) => (
