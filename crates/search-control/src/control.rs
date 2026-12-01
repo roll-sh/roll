@@ -253,6 +253,10 @@ pub struct ClusterOptions {
     /// Requests per minute all its browser keys may make together; `null`: the node's default.
     #[serde(default, deserialize_with = "present")]
     pub browser_per_minute: Option<Option<i64>>,
+    /// The most a UTC month may cost, in US dollars, before the cluster stops taking billable
+    /// work (`crate::spend`); `null`: no cap (the default).
+    #[serde(default, deserialize_with = "present")]
+    pub spend_cap_usd: Option<Option<f64>>,
     /// The cluster's `reindex.remote.whitelist`: `host:port` patterns (`*` matches any run of
     /// characters) reindex from remote may read, at most [`MAX_WHITELIST`]; `[]`: none.
     pub reindex_whitelist: Option<Vec<String>>,
@@ -592,6 +596,7 @@ pub fn spec_for(c: &SearchCluster) -> ClusterSpec {
         }
     });
     spec.catalog_id = Some(c.id.clone());
+    spec.spend_capped = crate::spend::capped_reason(c);
     // What node-wide fairness and the crawler's site limits count by: its tenant.
     spec.owner = c.tenant();
     // Only until its first load has marked what it inherited: a branch made before marking
@@ -1194,7 +1199,8 @@ impl Control {
     }
 
     async fn wake_for_jobs(&self, c: &SearchCluster) {
-        if self.node.get_loaded(&c.name).is_some() || self.wakes.is_deleting(&c.name) {
+        // At its spend cap its jobs wait (still due) until the cap lifts.
+        if c.spend_capped_at.is_some() || self.node.get_loaded(&c.name).is_some() || self.wakes.is_deleting(&c.name) {
             return;
         }
         if let Some(l) = self.cluster_leases()
@@ -1355,6 +1361,9 @@ impl Control {
             }
             c.browser_per_minute = v;
         }
+        if let Some(v) = o.spend_cap_usd {
+            c.spend_cap_usd = crate::spend::check_cap(v)?;
+        }
         if let Some(v) = o.flavor {
             c.flavor = v.to_ascii_lowercase();
         }
@@ -1433,6 +1442,8 @@ impl Control {
             protected: false,
             project_id: None,
             parent_now: false,
+            spend_cap_usd: None,
+            spend_capped_at: None,
         }
     }
 
@@ -1453,8 +1464,9 @@ impl Control {
     /// Loads a cluster that never unloads (`idle_timeout_s` 0) when it isn't loaded anywhere:
     /// it is up from the moment it exists (or the setting changes, or a node starts), not from
     /// its first request. A failure leaves it to wake with that request.
-    async fn open_always_on(&self, c: &SearchCluster) {
-        if c.idle_timeout_s != 0 || self.node.get_loaded(&c.name).is_some() || self.wakes.is_deleting(&c.name) {
+    pub(crate) async fn open_always_on(&self, c: &SearchCluster) {
+        // One at its spend cap takes no work: loaded again once the cap lifts.
+        if c.idle_timeout_s != 0 || c.spend_capped_at.is_some() || self.node.get_loaded(&c.name).is_some() || self.wakes.is_deleting(&c.name) {
             return;
         }
         // On a fleet, the node it's placed on loads it (taking its lease).
@@ -1528,6 +1540,8 @@ impl Control {
                 // Its first load marks what it inherits (`search_es::branch`).
                 inherit_pending: true,
                 parent_now: at.is_none(),
+                // A cap of its own, starting at the parent's; reached by its own spending only.
+                spend_capped_at: None,
                 made_by: made_by.filter(|_| p.owner.is_none()).map(str::to_string),
                 // The remotes the parent may read from aren't the branch's.
                 reindex_whitelist: Vec::new(),
@@ -1830,12 +1844,20 @@ impl Control {
     /// request runs, or as soon as none does; until then it keeps its current ones. Making the
     /// cluster always-on past the owner's `caps.always_on` is refused (409).
     pub async fn update(&self, id: &str, o: ClusterOptions, caps: Caps) -> Result<SearchCluster> {
+        // A new cap applies at once: lifted by one above this month's cost, reached by one below.
+        let capped = match o.spend_cap_usd {
+            Some(cap) => Some(self.capped_with(&self.get(id).await?, crate::spend::check_cap(cap)?).await?),
+            None => None,
+        };
         self.update_with(id, caps, move |c| {
             // A branch is never protected (one from before the mark may be: it can be opened).
             if c.parent_id.is_some() && o.protected == Some(true) {
                 return Err(ControlError::Invalid(format!("protected: {} is a branch, and a branch is never protected", c.name)));
             }
             *c = Self::apply(c.clone(), o)?;
+            if let Some(at) = capped {
+                c.spend_capped_at = at;
+            }
             Ok(())
         })
         .await
@@ -1982,7 +2004,7 @@ impl Control {
         }
     }
 
-    async fn apply_spec_now(&self, name: &str) {
+    pub(crate) async fn apply_spec_now(&self, name: &str) {
         let _g = self.specs.lock().await;
         self.apply_spec(name).await;
     }
@@ -2558,7 +2580,7 @@ impl Control {
             req.headers.push(("Content-Type".into(), ct.to_string()));
         }
         req.body = body;
-        let resp = self.call(&c, req).await;
+        let resp = self.call_billed(&c, req).await;
         let ct = resp.header("content-type").unwrap_or("application/json").to_string();
         Ok((resp.status, ct, resp.body))
     }
@@ -2952,7 +2974,7 @@ impl Control {
         }
         req.body = body;
         let started = std::time::Instant::now();
-        let resp = self.call(&c, req).await;
+        let resp = self.call_billed(&c, req).await;
         if let Some(body) = resp.stream.clone() {
             return Ok(ConsoleAnswer::Stream { status: resp.status, headers: resp.headers, body });
         }
@@ -2976,13 +2998,16 @@ impl Control {
     // --- metering ---------------------------------------------------------------------------
 
     pub async fn usage(&self, id: &str, days: i64) -> Result<Usage> {
-        let c = self.get(id).await?;
+        self.usage_of(&self.get(id).await?, days).await
+    }
+
+    pub(crate) async fn usage_of(&self, c: &SearchCluster, days: i64) -> Result<Usage> {
         let now = now();
         let since = now - days * 86_400;
         let totals = self.store.usage_since(&c.id, since, now).await?;
         let hours = (now_ms() as f64 / 1000.0 - since.max(c.created_at) as f64).max(0.0) / 3600.0;
         let cost = self.cfg.pricing.cost(&totals, hours, c.stored_bytes);
-        Ok(Usage { cluster_id: c.id, days, hours, totals, stored_bytes: c.stored_bytes, cost })
+        Ok(Usage { cluster_id: c.id.clone(), days, hours, totals, stored_bytes: c.stored_bytes, cost })
     }
 
     fn start_metering(self: &Arc<Self>) {
@@ -3041,6 +3066,9 @@ impl Control {
         for (id, cpu) in self.node.take_inference_cpu() {
             self.meter.count_inference(&id, cpu);
         }
+        for (id, cpu) in self.node.take_request_cpu() {
+            self.meter.count_request_cpu(&id, cpu);
+        }
         for (id, (input, output)) in self.node.take_tokens() {
             self.meter.count_tokens(&id, input, output);
         }
@@ -3069,6 +3097,10 @@ impl Control {
         Box::pin(self.run_suggestions()).await;
         // After this node's minutes are in the catalog: health alerts, then what they owe (a worker
         // of its own: a tenant's dead webhook never holds up this pass).
+        // Caps after this pass's usage is in the catalog, before the alerts that read it.
+        if let Err(e) = self.enforce_spend_caps().await {
+            tracing::warn!(error = %e, "enforcing search spend caps failed");
+        }
         if let Err(e) = self.evaluate_alerts().await {
             tracing::warn!(error = %e, "evaluating search health alerts failed");
         }
@@ -3281,6 +3313,8 @@ mod tests {
             protected: false,
             project_id: None,
             parent_now: false,
+            spend_cap_usd: None,
+            spend_capped_at: None,
         };
         let s = spec_for(&c);
         assert!(s.ip_allowlist.contains("::ffff:203.0.113.9".parse().unwrap()) && !s.ip_allowlist.is_open());

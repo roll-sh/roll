@@ -10,6 +10,7 @@ publish.workspace = true
 bytes.workspace = true
 foldhash.workspace = true
 hashbrown.workspace = true
+libc.workspace = true
 libm.workspace = true
 parking_lot.workspace = true
 search-analysis.workspace = true

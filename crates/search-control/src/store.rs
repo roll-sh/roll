@@ -157,6 +157,13 @@ pub struct SearchCluster {
     /// ([`Store::set_project`]); `None` while it has none, or until the homes pass records it.
     #[serde(skip)]
     pub project_id: Option<String>,
+    /// The most this UTC month may cost, in US dollars (`GET …/usage`'s pricing); past it the
+    /// cluster takes no billable work ([`SearchCluster::spend_capped_at`]). `None`: no cap (the
+    /// default). Branches start with their parent's.
+    pub spend_cap_usd: Option<f64>,
+    /// When this month's cost reached `spend_cap_usd` (Unix seconds); cleared when the cap is
+    /// raised or removed, or a new month starts (`Control::enforce_spend_caps`).
+    pub spend_capped_at: Option<i64>,
 }
 
 impl SearchCluster {
@@ -202,6 +209,8 @@ impl std::fmt::Debug for SearchCluster {
             .field("cors", &self.cors)
             .field("browser_per_minute", &self.browser_per_minute)
             .field("reindex_whitelist", &self.reindex_whitelist)
+            .field("spend_cap_usd", &self.spend_cap_usd)
+            .field("spend_capped_at", &self.spend_capped_at)
             .finish()
     }
 }
@@ -291,6 +300,8 @@ pub struct UsageSample {
     pub requests: i64,
     /// CPU milliseconds the node's embedding pool spent on the cluster's inputs.
     pub inference_ms: i64,
+    /// CPU milliseconds the cluster's requests took on the node (`search_server::Node::take_request_cpu`).
+    pub request_cpu_ms: i64,
     /// Provider tokens of the cluster's completions and chat answers (metered, not priced).
     pub input_tokens: i64,
     pub output_tokens: i64,
@@ -308,6 +319,10 @@ pub struct UsageTotals {
     pub stored_gib_months: f64,
     /// CPU seconds the node's embedding pool spent on the cluster's inputs (E5).
     pub inference_cpu_seconds: f64,
+    /// CPU seconds the cluster's requests took on the node, on every thread they ran on
+    /// (searches, aggregations, ES|QL and SQL, scripts, by-query runs, bulk indexing), embedding
+    /// excluded (that's `inference_cpu_seconds`).
+    pub request_cpu_seconds: f64,
     /// Provider tokens of completions and chat answers, as the provider reported them (else
     /// roll's estimate). The provider bills them: they aren't priced.
     pub input_tokens: i64,
@@ -456,10 +471,10 @@ CREATE INDEX IF NOT EXISTS search_suggestions_due ON search_suggestions (due_at)
 "#;
 
 const COLS: &str = "id, name, region, flavor, password, idle_timeout_s, max_in_flight, max_body_mb, destructive_requires_name, \
-                    parent_id, parent_at, created_at, password_rotated_at, indices, docs, stored_bytes, owner, ip_allowlist, cors, browser_per_minute, inherit_pending, reindex_whitelist, made_by, protected, project_id, parent_now";
+                    parent_id, parent_at, created_at, password_rotated_at, indices, docs, stored_bytes, owner, ip_allowlist, cors, browser_per_minute, inherit_pending, reindex_whitelist, made_by, protected, project_id, parent_now, spend_cap_usd";
 /// What lookups read: [`COLS`] and where the cluster is loaded.
 const READ_COLS: &str = "id, name, region, flavor, password, idle_timeout_s, max_in_flight, max_body_mb, destructive_requires_name, \
-                         parent_id, parent_at, created_at, password_rotated_at, indices, docs, stored_bytes, owner, loaded_on, own_bytes, wake_at, restored_at, ip_allowlist, cors, browser_per_minute, inherit_pending, reindex_whitelist, made_by, protected, project_id, parent_now";
+                         parent_id, parent_at, created_at, password_rotated_at, indices, docs, stored_bytes, owner, loaded_on, own_bytes, wake_at, restored_at, ip_allowlist, cors, browser_per_minute, inherit_pending, reindex_whitelist, made_by, protected, project_id, parent_now, spend_cap_usd, spend_capped_at";
 /// What deleted clusters' reads add to [`READ_COLS`].
 const DELETED_COLS: &str = "deleted_name, deleted_at, purge_at, stored_as, name";
 
@@ -500,16 +515,18 @@ fn row(r: &Row) -> code_sql::Result<SearchCluster> {
         protected: r.get(27)?,
         project_id: r.get(28)?,
         parent_now: r.get(29)?,
+        spend_cap_usd: r.get(30)?,
+        spend_capped_at: r.get(31)?,
     })
 }
 
 fn deleted_row(r: &Row) -> code_sql::Result<DeletedCluster> {
     let mut c = row(r)?;
-    // [`DELETED_COLS`] follow [`READ_COLS`]' 30 (0-29).
-    c.name = r.get(30)?;
+    // [`DELETED_COLS`] follow [`READ_COLS`]' 32 (0-31).
+    c.name = r.get(32)?;
     c.loaded_on = None;
     c.wake_at = None;
-    Ok(DeletedCluster { cluster: c, deleted_at: r.get(31)?, purge_at: r.get(32)?, stored_as: r.get(33)?, reserved: r.get(34)? })
+    Ok(DeletedCluster { cluster: c, deleted_at: r.get(33)?, purge_at: r.get(34)?, stored_as: r.get(35)?, reserved: r.get(36)? })
 }
 
 /// What the catalog keeps of an index's query suggestions (`crate::suggestions`): its settings
@@ -657,6 +674,11 @@ impl Store {
         db.add_column("search_clusters", "project_id", "TEXT")?;
         // Branches made before it aren't known to be copies made without `at` (`parent_now`).
         db.add_column("search_clusters", "parent_now", "INTEGER NOT NULL DEFAULT 0")?;
+        // Clusters made before spend caps have none (`SearchCluster::spend_cap_usd`).
+        db.add_column("search_clusters", "spend_cap_usd", "REAL")?;
+        db.add_column("search_clusters", "spend_capped_at", "INTEGER")?;
+        // Intervals before request CPU was metered had none: their requests were billed flat.
+        db.add_column("search_usage", "request_cpu_ms", "INTEGER NOT NULL DEFAULT 0")?;
         // Hand-overs to a workspace project decided (a home set) and not done yet
         // ([`Store::owe_handover`]).
         db.ensure_schema("CREATE TABLE IF NOT EXISTS search_handovers (cluster_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, at INTEGER NOT NULL)")?;
@@ -823,7 +845,7 @@ impl Store {
                 return Ok(Inserted::Over(over));
             }
             x.execute(
-                &format!("INSERT INTO search_clusters ({COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)"),
+                &format!("INSERT INTO search_clusters ({COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)"),
                 params![
                     c.id,
                     c.name,
@@ -850,7 +872,8 @@ impl Store {
                     c.made_by,
                     c.protected,
                     c.project_id,
-                    c.parent_now
+                    c.parent_now,
+                    c.spend_cap_usd
                 ],
             )
             .map(|_| Inserted::Yes)
@@ -880,7 +903,8 @@ impl Store {
             }
             x.execute(
                 "UPDATE search_clusters SET flavor = ?2, password = ?3, idle_timeout_s = ?4, max_in_flight = ?5, max_body_mb = ?6,
-                 destructive_requires_name = ?7, password_rotated_at = ?8, ip_allowlist = ?9, cors = ?10, browser_per_minute = ?11, reindex_whitelist = ?12, protected = ?13 WHERE id = ?1",
+                 destructive_requires_name = ?7, password_rotated_at = ?8, ip_allowlist = ?9, cors = ?10, browser_per_minute = ?11, reindex_whitelist = ?12, protected = ?13,
+                 spend_cap_usd = ?14, spend_capped_at = ?15 WHERE id = ?1",
                 params![
                     c.id,
                     c.flavor,
@@ -894,7 +918,9 @@ impl Store {
                     cors_json(&c.cors),
                     c.browser_per_minute,
                     whitelist_json(&c.reindex_whitelist),
-                    c.protected
+                    c.protected,
+                    c.spend_cap_usd,
+                    c.spend_capped_at
                 ],
             )?;
             Ok::<_, code_sql::Error>(Ok(()))
@@ -1035,6 +1061,21 @@ impl Store {
     /// of a fleet polls, so it stays cheap however large the catalog grows.
     pub async fn always_on(&self) -> anyhow::Result<Vec<SearchCluster>> {
         self.many("AND idle_timeout_s = 0", None).await
+    }
+
+    /// Clusters with a spend cap, or still capped by one just removed: what each metering pass
+    /// checks (`Control::enforce_spend_caps`).
+    pub async fn spend_capped(&self) -> anyhow::Result<Vec<SearchCluster>> {
+        self.many("AND (spend_cap_usd IS NOT NULL OR spend_capped_at IS NOT NULL)", None).await
+    }
+
+    /// Sets when cluster `id` reached its spend cap (`None`: it's under it), only if it still says
+    /// `was`: two nodes judging the same month write the same thing once. Whether it changed.
+    pub async fn set_spend_capped(&self, id: &str, was: Option<i64>, to: Option<i64>) -> anyhow::Result<bool> {
+        Ok(self.db.write(|x| match was {
+            Some(w) => x.execute("UPDATE search_clusters SET spend_capped_at = ?2 WHERE id = ?1 AND spend_capped_at = ?3", params![id, to, w]),
+            None => x.execute("UPDATE search_clusters SET spend_capped_at = ?2 WHERE id = ?1 AND spend_capped_at IS NULL", params![id, to]),
+        })? == 1)
     }
 
     /// Clusters branched from `id`.
@@ -1781,8 +1822,8 @@ impl Store {
     pub async fn record_usage(&self, id: &str, u: &UsageSample) -> anyhow::Result<()> {
         self.db.write(|x| {
             x.execute(
-                "INSERT INTO search_usage (cluster_id, at, seconds, loaded_bytes, requests, inference_ms, input_tokens, output_tokens) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![id, u.at, u.seconds, u.loaded_bytes, u.requests, u.inference_ms, u.input_tokens, u.output_tokens],
+                "INSERT INTO search_usage (cluster_id, at, seconds, loaded_bytes, requests, inference_ms, input_tokens, output_tokens, request_cpu_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![id, u.at, u.seconds, u.loaded_bytes, u.requests, u.inference_ms, u.input_tokens, u.output_tokens, u.request_cpu_ms],
             )
         })?;
         Ok(())
@@ -1942,14 +1983,15 @@ impl Store {
 
     /// Totals over `[since, now]`.
     pub async fn usage_since(&self, id: &str, since: i64, now: i64) -> anyhow::Result<UsageTotals> {
-        type Sums = (i64, f64, i64, i64, i64, i64, i64);
-        let (seconds, byte_seconds, requests, peak, inference_ms, input_tokens, output_tokens): Sums = self.db.read(|x| {
+        type Sums = (i64, f64, i64, i64, i64, i64, i64, i64);
+        let (seconds, byte_seconds, requests, peak, inference_ms, input_tokens, output_tokens, request_cpu_ms): Sums = self.db.read(|x| {
             x.query_row(
                 "SELECT COALESCE(SUM(seconds), 0), COALESCE(SUM(CAST(seconds AS REAL) * loaded_bytes), 0.0), COALESCE(SUM(requests), 0),
-                        COALESCE(MAX(loaded_bytes), 0), COALESCE(SUM(inference_ms), 0), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0)
+                        COALESCE(MAX(loaded_bytes), 0), COALESCE(SUM(inference_ms), 0), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0),
+                        COALESCE(SUM(request_cpu_ms), 0)
                  FROM search_usage WHERE cluster_id = ?1 AND at >= ?2",
                 params![id, since],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
             )
         })?;
         Ok(UsageTotals {
@@ -1958,6 +2000,7 @@ impl Store {
             requests,
             peak_loaded_bytes: peak,
             inference_cpu_seconds: inference_ms as f64 / 1000.0,
+            request_cpu_seconds: request_cpu_ms as f64 / 1000.0,
             input_tokens,
             output_tokens,
             stored_gib_months: self.storage_byte_seconds(id, since, now).await? / GIB / MONTH_SECONDS,
@@ -2057,6 +2100,8 @@ pub(crate) mod tests {
             protected: false,
             project_id: None,
             parent_now: false,
+            spend_cap_usd: None,
+            spend_capped_at: None,
         }
     }
 

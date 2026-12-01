@@ -30,6 +30,7 @@
 
 pub mod buffer;
 pub mod collector;
+pub mod cpu;
 pub mod doc;
 pub mod error;
 pub mod highlight;

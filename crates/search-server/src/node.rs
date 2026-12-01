@@ -46,8 +46,9 @@
 //!   wake): a cluster past its own `max_resident_bytes` is committed (buffers become segment
 //!   files); past the node's `memory_budget`, the least recently used clusters with nothing in
 //!   flight are unloaded.
-//! - **Metering** ([`Node::take_request_counts`], [`Node::take_tokens`]): requests admitted per
-//!   cluster since the last call, and completions' provider tokens, counted per instance and
+//! - **Metering** ([`Node::take_request_counts`], [`Node::take_request_cpu`], [`Node::take_tokens`]):
+//!   requests admitted per cluster since the last call, the CPU time they took on every thread
+//!   they ran on (`search_index::cpu`), and completions' provider tokens, counted per instance and
 //!   carried over when an instance unloads. Counts and
 //!   observations are keyed by the cluster's catalog id ([`Loaded::id`]), never its name: a
 //!   name freed by a delete may be taken again before the next pass, and what the old cluster
@@ -289,6 +290,11 @@ pub struct Loaded {
     requests: AtomicU64,
     /// `requests` as last reported by [`Node::take_request_counts`].
     metered: AtomicU64,
+    /// CPU nanoseconds its requests took on this node, on every thread they ran on
+    /// (`search_index::cpu`: polls, blocking searches, search pool slices).
+    cpu: search_index::cpu::Sink,
+    /// `cpu` as last reported by [`Node::take_request_cpu`].
+    cpu_metered: AtomicU64,
     /// Request metrics not handed on yet ([`Node::take_observations`]).
     pub metrics: crate::metrics::Recorder,
     lease: Option<HeldLease>,
@@ -331,6 +337,12 @@ impl Loaded {
     fn unmetered(&self) -> u64 {
         let now = self.requests.load(Ordering::SeqCst);
         now.saturating_sub(self.metered.swap(now, Ordering::SeqCst))
+    }
+
+    /// CPU nanoseconds of its requests not reported yet (as [`Loaded::unmetered`]).
+    fn unmetered_cpu(&self) -> u64 {
+        let now = self.cpu.load(Ordering::SeqCst);
+        now.saturating_sub(self.cpu_metered.swap(now, Ordering::SeqCst))
     }
 
     /// The lease epoch the cluster is written under (0: no leases).
@@ -459,6 +471,9 @@ pub struct Node {
     /// Provider tokens of unloaded instances not reported yet ([`Node::take_tokens`]), by
     /// [`Loaded::id`].
     unmetered_tokens: Mutex<HashMap<String, (u64, u64)>>,
+    /// Request CPU nanoseconds of unloaded instances not reported yet ([`Node::take_request_cpu`]),
+    /// by [`Loaded::id`].
+    unmetered_cpu: Mutex<HashMap<String, u64>>,
     /// Observations of unloaded instances not handed on yet ([`Node::take_observations`]), by
     /// [`Loaded::id`].
     unobserved: Mutex<HashMap<String, Observed>>,
@@ -758,7 +773,13 @@ impl Lease {
         }
     }
 
+    /// [`Lease::run_charged`], its CPU charged to the cluster's requests on every thread it
+    /// runs on ([`Node::take_request_cpu`]).
     async fn run(&self, req: EsRequest) -> EsResponse {
+        search_index::cpu::Charged::new(self.loaded.cpu.clone(), self.run_charged(req)).await
+    }
+
+    async fn run_charged(&self, req: EsRequest) -> EsResponse {
         let loaded = &self.loaded;
         loaded.requests.fetch_add(1, Ordering::Relaxed);
         let admitted = self.admitted.lock().take();
@@ -1148,6 +1169,18 @@ fn authenticated_user(c: &auth::Claim) -> Arc<str> {
     Arc::from(c.user.as_deref().unwrap_or("elastic"))
 }
 
+/// A cluster at its spend cap takes no billable work: every request from its clients, and from
+/// clusters linked to it, is refused with 429 and why ([`ClusterSpec::spend_capped`]). roll's
+/// own in-process requests (the control plane's reads; its console checks the cap itself) run.
+fn spend_cap(spec: &ClusterSpec, origin: Origin, linked: bool) -> Result<(), Refused> {
+    match &spec.spend_capped {
+        Some(why) if linked || !matches!(origin, Origin::Internal) => {
+            Err(Rejected { error: EsError::too_many_requests(why.clone()).with_meta("reason_code", "spend_cap"), dialect: spec.dialect }.into())
+        }
+        _ => Ok(()),
+    }
+}
+
 fn unauthorized(reason: String) -> EsError {
     EsError::security(401, reason).with_header_values("WWW-Authenticate", WWW_AUTHENTICATE.iter().map(|s| s.to_string()).collect())
 }
@@ -1241,6 +1274,7 @@ impl Node {
             pending_specs: Mutex::new(HashMap::new()),
             unmetered: Mutex::new(HashMap::new()),
             unmetered_tokens: Mutex::new(HashMap::new()),
+            unmetered_cpu: Mutex::new(HashMap::new()),
             unobserved: Mutex::new(HashMap::new()),
             reaper_kick: Arc::new(tokio::sync::Notify::new()),
             tasks: Arc::new(TaskCount::default()),
@@ -1498,6 +1532,8 @@ impl Node {
             bytes,
             requests: AtomicU64::new(0),
             metered: AtomicU64::new(0),
+            cpu: search_index::cpu::Sink::default(),
+            cpu_metered: AtomicU64::new(0),
             metrics: Default::default(),
             lease: held,
             kept_volatile: AtomicBool::new(false),
@@ -1807,6 +1843,12 @@ impl Node {
         if left > 0 {
             *self.unmetered.lock().entry(loaded.id().to_string()).or_default() += left;
         }
+        let cpu = loaded.unmetered_cpu();
+        if cpu > 0 {
+            let mut m = self.unmetered_cpu.lock();
+            let e = m.entry(loaded.id().to_string()).or_default();
+            *e = e.saturating_add(cpu);
+        }
         // Streams ended before their lease came back, so they've counted theirs.
         let (i, o) = loaded.cluster.xpack.tokens.take();
         if i > 0 || o > 0 {
@@ -2000,6 +2042,25 @@ impl Node {
         v
     }
 
+    /// The CPU time each cluster's requests took on this node since the previous call (metered
+    /// as request CPU): every thread a request ran on, from admission to its answer being
+    /// durable (`search_index::cpu`); loaded clusters and those unloaded meanwhile, each
+    /// nanosecond reported once. Keyed by [`Loaded::id`].
+    pub fn take_request_cpu(&self) -> Vec<(String, Duration)> {
+        let loaded: Vec<Arc<Loaded>> = self.clusters.read().values().filter_map(|s| s.get().cloned()).collect();
+        let mut out: HashMap<String, u64> = std::mem::take(&mut *self.unmetered_cpu.lock());
+        for l in loaded {
+            let n = l.unmetered_cpu();
+            if n > 0 {
+                let e = out.entry(l.id().to_string()).or_default();
+                *e = e.saturating_add(n);
+            }
+        }
+        let mut v: Vec<(String, Duration)> = out.into_iter().map(|(k, n)| (k, Duration::from_nanos(n))).collect();
+        v.sort_unstable();
+        v
+    }
+
     /// Provider tokens of completions and chat answers per cluster since the previous call, as
     /// `(input, output)` (metered, not priced: the provider bills them;
     /// `search_es::xpack::inference::tokens`): loaded clusters and those unloaded meanwhile.
@@ -2076,6 +2137,7 @@ impl Node {
     pub fn forget_cluster(&self, id: &str) {
         self.unmetered.lock().remove(id);
         self.unmetered_tokens.lock().remove(id);
+        self.unmetered_cpu.lock().remove(id);
         self.unobserved.lock().remove(id);
     }
 
@@ -2487,6 +2549,7 @@ impl Node {
             if self.shutting_down.load(Ordering::SeqCst) {
                 return Err(Rejected { error: EsError::new(503, "node_closed_exception", "node is shutting down"), dialect: spec.dialect }.into());
             }
+            spend_cap(&spec, origin, link.is_some())?;
             // Otherwise it is being unloaded: wake it again below.
             if let Ok(mut lease) = self.pin(loaded, spec.dialect) {
                 lease.own_address = own_address;
@@ -2519,6 +2582,8 @@ impl Node {
             }
             via_native = true;
         }
+        // Never woken past its cap: a refused request costs nothing.
+        spend_cap(&spec, origin, link.is_some())?;
         let dialect = spec.dialect;
         loop {
             let loaded = self.open(spec.clone()).await.map_err(|e| {

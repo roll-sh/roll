@@ -761,7 +761,7 @@ impl Control {
     }
 
     /// This UTC month's cost of `c` so far, as `GET …/usage` prices it.
-    async fn month_cost(&self, c: &SearchCluster, now_s: i64) -> anyhow::Result<f64> {
+    pub(crate) async fn month_cost(&self, c: &SearchCluster, now_s: i64) -> anyhow::Result<f64> {
         let start = month_start(now_s);
         let totals = self.store.usage_since(&c.id, start, now_s).await?;
         let hours = (now_s - start.max(c.created_at)).max(0) as f64 / 3600.0;

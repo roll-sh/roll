@@ -30,6 +30,7 @@ pub mod saas;
 pub mod saved;
 pub mod secret_refs;
 pub mod sites;
+pub mod spend;
 pub mod store;
 pub mod suggestions;
 mod wake;

@@ -12,6 +12,11 @@
 //! [`Meter::count_requests`] by every metering pass; each request is billed once, also when its
 //! cluster unloaded in between.
 //!
+//! Requests are billed by the CPU time they took too (and a small flat part each,
+//! `crate::pricing`): the node charges each request's thread CPU time, on every thread it ran on,
+//! to its cluster (`search_server::Node::take_request_cpu`, `search_index::cpu`), and every pass
+//! hands it to [`Meter::count_request_cpu`], recorded like inference below.
+//!
 //! Inference is billed by the CPU time it took: the node's embedding pool measures each job's
 //! thread CPU time (`search_server::embed`), and every metering pass hands each cluster's to
 //! [`Meter::count_inference`], recorded with the interval's requests (milliseconds, rounded up
@@ -173,13 +178,15 @@ struct Counted {
     requests: i64,
     /// CPU time the node's embedding pool spent on its inputs.
     inference: std::time::Duration,
+    /// CPU time its requests took on the node.
+    request_cpu: std::time::Duration,
     input_tokens: i64,
     output_tokens: i64,
 }
 
 impl Counted {
     fn is_empty(&self) -> bool {
-        self.requests == 0 && self.inference.is_zero() && self.input_tokens == 0 && self.output_tokens == 0
+        self.requests == 0 && self.inference.is_zero() && self.request_cpu.is_zero() && self.input_tokens == 0 && self.output_tokens == 0
     }
 }
 
@@ -206,6 +213,11 @@ impl Meter {
     /// CPU time the node's embedding pool spent on `cluster`'s inputs.
     pub fn count_inference(&self, cluster: &str, cpu: std::time::Duration) {
         self.state.lock().counted.entry(cluster.to_string()).or_default().inference += cpu;
+    }
+
+    /// CPU time `cluster`'s requests took on the node.
+    pub fn count_request_cpu(&self, cluster: &str, cpu: std::time::Duration) {
+        self.state.lock().counted.entry(cluster.to_string()).or_default().request_cpu += cpu;
     }
 
     /// Provider tokens of `cluster`'s completions and chat answers.
@@ -332,6 +344,7 @@ impl Meter {
             loaded_bytes,
             requests: counted.requests,
             inference_ms: ms(counted.inference),
+            request_cpu_ms: ms(counted.request_cpu),
             input_tokens: counted.input_tokens,
             output_tokens: counted.output_tokens,
         };
@@ -408,6 +421,8 @@ mod tests {
                     protected: false,
                     project_id: None,
                     parent_now: false,
+                    spend_cap_usd: None,
+                    spend_capped_at: None,
                 },
                 crate::store::Caps::NONE,
             )
