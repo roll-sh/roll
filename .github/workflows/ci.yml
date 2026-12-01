@@ -39,9 +39,6 @@ jobs:
           # `Debug` (roll-secrets, rolld, roll-edge, apps-control).
           - name: secrets
             packages: -p roll-secrets -p roll-debug-scan
-          - name: secrets-ab
-            cache: secrets
-            packages: -p roll-secrets -p roll-debug-scan
           # roll search's segment format (doc values, points, postings, live docs); the rest of
           # search runs in `pnpm test:search` and the on-demand `search` workflow.
           - name: search
@@ -62,27 +59,15 @@ jobs:
       # while two image versions are in rotation, main saves one cache for each. The image's files
       # are cold on its disk, and the first rustc processes spend about 5 s paging them in: read
       # them in the background while the checkout and the cache restore run.
-      - run: (cd ~/.rustup/toolchains/stable-* && cat bin/* lib/*.so* lib/rustlib/x86_64-unknown-linux-gnu/lib/*) > /dev/null 2>&1 < /dev/null &
+      - run: (cd ~/.rustup/toolchains/stable-* && cat bin/cargo bin/rustc lib/*.so* lib/rustlib/x86_64-unknown-linux-gnu/{lib/*,bin/rust-lld}) > /dev/null 2>&1 < /dev/null &
       - uses: actions/checkout@v5
       - run: rustc --version
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.cache || matrix.name }}
+          key: ${{ matrix.name }}
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' || (github.head_ref == 'secrets-ci-time' && matrix.name == 'secrets') }}
-      - run: cargo test --locked ${{ matrix.packages }} --lib --timings
-      - if: matrix.name == 'secrets-ab'
-        run: |
-          touch crates/roll-secrets/src/lib.rs
-          RUSTC_BOOTSTRAP=1 cargo rustc --locked -p roll-secrets --lib --profile test -- -Ztime-passes > /tmp/tp.log 2>&1 || true
-          sed 's/\x1b\[[0-9;]*m//g' /tmp/tp.log | grep -v "^ *Compiling" | head -5
-          sed 's/\x1b\[[0-9;]*m//g' /tmp/tp.log | grep "time:" | sort -t: -k2 -rn | head -40
-          tail -3 /tmp/tp.log
-      - uses: actions/upload-artifact@v4
-        if: startsWith(matrix.name, 'secrets')
-        with:
-          name: timings-${{ matrix.name }}-${{ github.run_attempt }}
-          path: target/cargo-timings/cargo-timing.html
+      - run: cargo test --locked ${{ matrix.packages }} --lib
 
   # Every package's types (TypeScript 7, scripts/typecheck.mjs), the dashboard's node tests, the
   # desktop app's tests and the VS Code extension's.
