@@ -369,11 +369,14 @@ impl Drop for Place {
 /// OTLP exports one environment unpacks and reads at once on a node, of [`otlp_reads`].
 const OTLP_ENV_READS: usize = 2;
 
-/// OTLP exports a node unpacks and reads at once: twice its CPUs, at most 16. Each holds up to
-/// 8 MiB as sent, 8 MiB unpacked and what's kept of it.
+/// OTLP exports a node reads at once: one a CPU, at most 16. Each holds up to 8 MiB as sent,
+/// 8 MiB unpacked and what's kept of it.
 pub(crate) fn otlp_reads() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_mul(2).min(16)
+    std::thread::available_parallelism().map_or(4, |n| n.get()).min(16)
 }
+
+/// The most an OTLP export sends.
+const OTLP_MAX: usize = 8 << 20;
 
 /// OTLP/HTTP from an environment's instances, on the service's owner: the token in the path is
 /// the credential (anything else is the same 404). Answered as OTLP expects: an empty export
@@ -396,16 +399,21 @@ async fn otlp(apps: Arc<Apps>, req: Request) -> Response {
         .dispatch(&key, req, |req, _guard| async move {
             let json = req.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|c| c.starts_with("application/json"));
             let gzip = req.headers().get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()).is_some_and(|c| c.eq_ignore_ascii_case("gzip"));
-            let body = match axum::body::to_bytes(req.into_body(), 8 << 20).await {
-                Ok(b) => b,
-                Err(_) => return (StatusCode::PAYLOAD_TOO_LARGE, "an export is at most 8 MiB").into_response(),
-            };
-            // Taken once the body is here: unpacking and reading it is what costs (a slow sender
-            // holds no place).
+            let too_large = || (StatusCode::PAYLOAD_TOO_LARGE, "an export is at most 8 MiB").into_response();
+            if req.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok()).is_some_and(|n| n > OTLP_MAX as u64) {
+                return too_large();
+            }
+            // Places before the body is read: nothing is held in memory past them. A sender gets
+            // half a minute to send its export.
             let busy = || (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "1")], "too many exports at once; send it again").into_response();
             let Some(_its) = Place::take(&apps, |a| &a.otlp_env_reads, crate::env_key(&id, &env), OTLP_ENV_READS) else { return busy() };
             let Ok(_reading) = apps.otlp_reads.try_acquire() else { return busy() };
-            match apps.ingest_otlp(&id, &env, &token, signal, json, gzip, &body).await {
+            let body = match tokio::time::timeout(std::time::Duration::from_secs(30), axum::body::to_bytes(req.into_body(), OTLP_MAX)).await {
+                Ok(Ok(b)) => b,
+                Ok(Err(_)) => return too_large(),
+                Err(_) => return (StatusCode::REQUEST_TIMEOUT, "the export took too long to send").into_response(),
+            };
+            match apps.ingest_otlp(&id, &env, &token, signal, json, gzip, body).await {
                 Ok(_) if json => (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], "{}").into_response(),
                 Ok(_) => (StatusCode::OK, [(header::CONTENT_TYPE, "application/x-protobuf")], bytes::Bytes::new()).into_response(),
                 Err(e) => e.into_response(),
