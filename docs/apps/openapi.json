@@ -762,7 +762,7 @@
               }
             }
           },
-          "description": "`{ kind?: \"webhook\" | \"slack\" | \"discord\" | \"email\" | \"pagerduty\" | \"opsgenie\", url, routing_key?, api_key?, region?, to?: \"owner\" | \"admins\" | \"members\" | \"author\", events?, environments?, services?, previews?, escalate?: { after_min: number /* 5–1440 */; to: string /* another of the project's targets */ } }` (environments: names; services: names or ids, kept as ids; previews: default false; `email` takes no `url` but `to` (default `owner`): who of the project it mails, each a roll account at its own address, looked up in the project's memberships at each send (`owner` its owners, `admins` its admins and owners, `members` everyone with a role, `author` who started the deploy the event is about, when roll knows their account and they're a member then); at most 50 people an event, the highest roles first; 400 with a `url`, with `to` on another kind, for `to: \"owner\"` on a project without an owner, or where mail isn't set up; `pagerduty` takes its integration's `routing_key`, `opsgenie` its `api_key`, each sealed and never returned, and `region` `us` or `eu`, no `url`: the service's own API)"
+          "description": "`{ kind?: \"webhook\" | \"slack\" | \"discord\" | \"email\" | \"pagerduty\" | \"opsgenie\", url, routing_key?, api_key?, region?, to?: \"owner\" | \"admins\" | \"members\" | \"author\", events?, environments?, services?, previews?, escalate?: { after_min: number /* 5–1440 */; to: string /* another of the project's targets */ } }` (environments: names; services: names or ids, kept as ids; previews: default false; `email` takes no `url` but `to` (default `owner`): who of the project it mails, each a roll account at its own address, looked up in the project's memberships at each send (`owner` its owners, `admins` its admins and owners, `members` everyone with a role, `author` who started the deploy the event is about, when roll knows their account and they're a member then); at most 50 people an event, the highest roles first, and 200 people an hour a project (tests too; what's over it isn't mailed, said in its delivery and logged); 400 with a `url`, with `to` on another kind, for `to: \"owner\"` on a project without an owner, or where mail isn't set up; `pagerduty` takes its integration's `routing_key`, `opsgenie` its `api_key`, each sealed and never returned, and `region` `us` or `eu`, no `url`: the service's own API)"
         },
         "responses": {
           "201": {
@@ -776,7 +776,7 @@
         "tags": [
           "projects"
         ],
-        "x-roll-action": "reveal for a webhook (its secret comes back), write for Slack, Discord, email, PagerDuty and Opsgenie"
+        "x-roll-action": "reveal for a webhook (its secret comes back), admin for email `to: \"admins\"` or `\"members\"` (it mails people, as a chat install posts as them), write for Slack, Discord, other email, PagerDuty and Opsgenie"
       }
     },
     "/v1/apps/projects/{project}/notifications/{nid}": {
@@ -858,7 +858,7 @@
         "tags": [
           "projects"
         ],
-        "x-roll-action": "reveal (it can send a webhook more)"
+        "x-roll-action": "reveal (it can send a webhook more); admin with `to: \"admins\"` or `\"members\"`"
       }
     },
     "/v1/apps/projects/{project}/notifications/{nid}/deliveries": {
@@ -945,7 +945,7 @@
     },
     "/v1/apps/projects/{project}/notifications/{nid}/test": {
       "post": {
-        "description": "Answers `{ ok, code, error }` (sent now, not retried).",
+        "description": "Answers `{ ok, code, error }` (sent now, not retried; an email target's that goes to more than the owner mails only the person asking, or the owners when no member asks).",
         "operationId": "postProjectsProjectNotificationsNidTest",
         "parameters": [
           {
@@ -967,7 +967,7 @@
         ],
         "responses": {
           "200": {
-            "description": "`{ ok, code, error }` (sent now, not retried)"
+            "description": "`{ ok, code, error }` (sent now, not retried; an email target's that goes to more than the owner mails only the person asking, or the owners when no member asks)"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"

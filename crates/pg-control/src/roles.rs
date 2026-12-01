@@ -66,6 +66,42 @@ macro_rules! no_triggers {
 /// [`no_triggers!`] as a value.
 pub const NO_TRIGGERS: &str = no_triggers!();
 
+/// Forgets the statements `pg_stat_statements` recorded that set a password, when the extension
+/// is in this database: anyone holding `pg_read_all_stats` (a read-only grant, the slow-query
+/// tool) reads their text, and before roll sent SCRAM verifiers a branch's role's `ALTER ROLE …
+/// PASSWORD` carried the password itself. Only the extension's own reset is called, by its full
+/// signature (its schema may be the app's, where a looser overload could be made): 3 arguments
+/// before 1.11, 4 (`minmax_only`) since. A statement counts when it names a role (or user) and a
+/// password as words: an app's `SELECT … password_hash …` keeps its statistics. Anything that
+/// goes wrong (the library isn't loaded, an older extension) leaves the statistics as they are.
+macro_rules! forget_passwords {
+    () => {
+        r#"DO $roll_fp$
+DECLARE
+  s name;
+  n int;
+BEGIN
+  SELECT x.nspname, p.pronargs INTO s, n FROM pg_extension e JOIN pg_namespace x ON x.oid = e.extnamespace
+    JOIN pg_depend d ON d.refclassid = 'pg_extension'::regclass AND d.refobjid = e.oid AND d.classid = 'pg_proc'::regclass AND d.deptype = 'e'
+    JOIN pg_proc p ON p.oid = d.objid AND p.proname = 'pg_stat_statements_reset' AND p.pronamespace = e.extnamespace
+  WHERE e.extname = 'pg_stat_statements' ORDER BY p.pronargs DESC LIMIT 1;
+  IF n IN (3, 4) THEN
+    BEGIN
+      EXECUTE format('SELECT %1$I.pg_stat_statements_reset(q.userid, q.dbid, q.queryid%2$s) FROM %1$I.pg_stat_statements q
+                      WHERE q.query ~* ''\m(role|user)\M'' AND q.query ~* ''\mpassword\M''',
+                     s, CASE n WHEN 4 THEN ', false' ELSE '' END);
+    EXCEPTION WHEN OTHERS THEN
+      NULL;
+    END;
+  END IF;
+END
+$roll_fp$; "#
+    };
+}
+
+/// [`forget_passwords!`] as a value.
+pub const FORGET_PASSWORDS: &str = forget_passwords!();
+
 /// Takes every event trigger's function back from a role that isn't a superuser, and disables the
 /// trigger. An event trigger is the superuser's, and its function runs as the superuser whose
 /// statement fires it, so the function is the superuser's too; but `ROLE_SQL` and `OWNER_SQL`
@@ -231,15 +267,17 @@ pub const TOOK_BACK: &str = "01R0L";
 
 /// Makes (or re-passwords) the role and gives it the app's objects: what the superuser owns,
 /// and what the roles of the project's other branches (`{others}`: an array literal) own in
-/// this branch's copy. `{role}` and `{password}` (a SCRAM verifier) are quoted literals.
+/// this branch's copy. Those roles log in here no more (`NOLOGIN`, no password). `{role}` and `{password}` (a SCRAM verifier) are quoted literals.
 /// Extension members, the system schemas, and sequences owned by a column (they follow their
 /// table) are left as they are. Only the catalog's names resolve, and no trigger fires. Changing an owner locks the
 /// object: on a database in use (the root branch's, an app connected) it waits 10 s at most for
 /// each, then fails with nothing changed, never queueing the app's queries behind a long
-/// transaction. It starts by taking back what an older one handed over: event triggers',
+/// transaction. It starts by forgetting the statements that set a password
+/// ([`forget_passwords!`]), and by taking back what an older one handed over: event triggers',
 /// and superusers' tables' triggers' and rules' functions ([`take_back!`]).
 pub const ROLE_SQL: &str = concat!(
     no_triggers!(),
+    forget_passwords!(),
     take_back!(),
     r#"SET lock_timeout = '10s'; DO $roll$
 DECLARE
@@ -260,6 +298,11 @@ BEGIN
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'roll_owner') THEN
     EXECUTE format('GRANT roll_owner TO %I', role);
   END IF;
+  -- Another branch's role came with this copy with the password it had at the branch point,
+  -- which no rotation since reaches: nothing logs in here as it.
+  FOR r IN SELECT o.rolname FROM pg_roles o WHERE o.rolname <> role AND o.rolname = ANY (others) AND NOT o.rolsuper AND o.rolcanlogin LOOP
+    EXECUTE format('ALTER ROLE %I NOLOGIN PASSWORD NULL', r.rolname);
+  END LOOP;
   FOR me IN SELECT o.oid FROM pg_roles o WHERE o.rolname <> role AND (o.rolname = current_user OR (o.rolname = ANY (others) AND NOT o.rolsuper)) LOOP
 "#,
     move_owned!(),

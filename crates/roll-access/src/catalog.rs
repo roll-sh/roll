@@ -509,6 +509,7 @@ pub const OPERATOR_ONLY: &[(&str, &str)] = &[
     ("/v1/access/clients/{id}/rotate", "a token rotates no machine client's credential: the operator, or a person signed in, rotates their own"),
     ("/v1/access/audit/sinks", "where the audit log is sent is the operator's choice"),
     ("/v1/mcp/upstreams/{id}/connect", "a token never signs a person in to an upstream MCP server: a person does, signed in to roll"),
+    ("/v1/code/github/callback", "a person's GitHub authorization ends in the browser that started it (its cookie and the state), never with a token"),
     ("/v1/mcp/upstreams/{id}/connect/callback", "a sign-in to an upstream MCP server ends in the browser session that started it, never with a token"),
     ("/v1/mcp/upstreams/{id}/connection", "a token never ends a person's connection to an upstream MCP server: the person does, signed in, or the operator drops it"),
     ("/v1/access/audit/sinks/{id}", "where the audit log is sent is the operator's choice"),
@@ -1121,12 +1122,27 @@ fn apps_git_login_action(b: &Value) -> Action {
 /// A new apps notification: a webhook (the default) answers its signing secret once, so `reveal`;
 /// a Slack, Discord or email one (the project's owner) answers none, so `write`.
 fn apps_notification_action(b: &Value) -> Action {
+    if mails_the_project(b) {
+        return Action::Admin;
+    }
     match b["kind"].as_str() {
         // Nothing comes back from these (an on-call key was the caller's to begin with).
         // (`chat` is refused here: its own route makes one.)
         Some("slack" | "discord" | "teams" | "googlechat" | "email" | "pagerduty" | "opsgenie" | "chat") => Action::Write,
         _ => Action::Reveal,
     }
+}
+
+/// An apps notification's edit: `reveal` (it can send a webhook more), `admin` when it mails the
+/// project's admins or members.
+fn apps_notification_edit_action(b: &Value) -> Action {
+    if mails_the_project(b) { Action::Admin } else { Action::Reveal }
+}
+
+/// An email notification to the project's admins or members (`to`): it mails people, as a chat
+/// install posts as them, so it's an admin's call.
+fn mails_the_project(b: &Value) -> bool {
+    matches!(b["to"].as_str(), Some("admins" | "members"))
 }
 
 /// A new apps service: `deploy` unless its source is an upload (which deploys only with `roll up`).
@@ -1355,7 +1371,9 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/projects/{id}/branches", "postgres", W, one(PG, "postgres-project")).reveals(PG_SECRETS),
     row("DELETE", "/v1/projects/{id}/branches/{branch}", "postgres", D, one(PG, "postgres-project")),
     // A branch's own app role (feature/roll-previews): its answer has the role's password.
-    row("POST", "/v1/projects/{id}/branches/{branch}/app-role", "postgres", REVEAL, one(PG, "postgres-project")),
+    // Answers the branch's own role's connection string (reveal). Rotating its password (`rotate`)
+    // changes it under the apps and environments that hold it: admin.
+    row("POST", "/v1/projects/{id}/branches/{branch}/app-role", "postgres", REVEAL, one(PG, "postgres-project")).admin_if_field(&["rotate"]),
     row("GET", "/v1/projects/{id}/branches/{branch}/history", "postgres", R, one(PG, "postgres-project")),
     // Rewinds the branch in place (the old state is kept as a branch, but clients see it gone).
     row("POST", "/v1/projects/{id}/branches/{branch}/restore", "postgres", D, one(PG, "postgres-project")),
@@ -1996,7 +2014,8 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/apps/projects/{project}/notifications", "apps", Act::Body(apps_notification_action), one(&["project"], "project")),
     row("DELETE", "/v1/apps/projects/{project}/notifications/{nid}", "apps", W, one(&["project"], "project")),
     // An edit can send a webhook more (events, environments, services): reveal, as a drain's edit is.
-    row("PATCH", "/v1/apps/projects/{project}/notifications/{nid}", "apps", REVEAL, one(&["project"], "project")),
+    // Making one or changing it to mail the project's admins or members is admin.
+    row("PATCH", "/v1/apps/projects/{project}/notifications/{nid}", "apps", Act::Body(apps_notification_edit_action), one(&["project"], "project")),
     row("POST", "/v1/apps/projects/{project}/notifications/{nid}/test", "apps", W, one(&["project"], "project")),
     // A chat install posting the project's events with buttons people answer as themselves: admin,
     // and a person's call besides (roll apps refuses a token: who administers the install is asked).
@@ -2340,6 +2359,13 @@ static ROWS: &[Row] = &[
     row("*", "/v1/code/review-apps/{id}/", "code", ADMIN, Tgt::Product),
     row("GET", "/v1/code/github", "code", R, Tgt::Product),
     row("GET", "/v1/code/github/installations", "code", ADMIN, Tgt::Product),
+    // A person's own GitHub authorization for an owner (roll code checks the owner is the caller's
+    // to manage): who it is and what it reaches are reads; starting one, and dropping it, connect
+    // an outside account: admin. Its callback is operator-only for grants (below).
+    row("GET", "/v1/code/github/me", "code", R, Tgt::Product),
+    row("DELETE", "/v1/code/github/me", "code", ADMIN, Tgt::Product),
+    row("POST", "/v1/code/github/me/authorize", "code", ADMIN, Tgt::Product),
+    row("GET", "/v1/code/github/me/repos", "code", R, Tgt::Product),
     // git smart HTTP with a scoped token (Basic: any user name, the token as password).
     row("GET", "/git/{owner}/{repo}/info/refs", "code", R, one(REPO, "git-repo")),
     row("POST", "/git/{owner}/{repo}/git-upload-pack", "code", R, one(REPO, "git-repo")),
@@ -2494,6 +2520,9 @@ mod tests {
         // A branch's app role answers its password: reveal, never the branch prefix's write.
         let f = find("POST", "/v1/projects/{id}/branches/{branch}/app-role", "x").unwrap();
         assert_eq!(f.row.action("POST", &[], None), Action::Reveal);
+        // Rotating its password under the apps that hold it is admin.
+        let rotate = serde_json::json!({ "rotate": true });
+        assert_eq!(f.row.action_with("POST", &[], Some(&rotate), &axum::http::HeaderMap::new()), Action::Admin);
         // A whole project's values out (a backup) or in (a restore) is admin, never the prefix's write.
         for r in ["backup", "restore"] {
             let f = find("POST", &format!("/v1/secrets/projects/{{project}}/{r}"), "x").unwrap();
@@ -2551,6 +2580,10 @@ mod tests {
         assert_eq!(apps_git_login_action(&serde_json::json!({ "username": "x", "secret": "GIT_TOKEN" })), Action::Deploy, "a project secret sent to the source's host");
         assert_eq!(apps_git_login_action(&serde_json::json!({ "username": "x", "password": "p" })), Action::Write);
         assert_eq!(apps_notification_action(&serde_json::json!({ "kind": "slack", "url": "https://hooks.slack.com/x" })), Action::Write);
+        // Email that mails the project's people is an admin's call, made or changed.
+        assert_eq!(apps_notification_action(&serde_json::json!({ "kind": "email", "to": "members" })), Action::Admin);
+        assert_eq!(apps_notification_action(&serde_json::json!({ "kind": "email", "to": "author" })), Action::Write);
+        assert_eq!(apps_notification_edit_action(&serde_json::json!({ "to": "admins" })), Action::Admin);
         let dep = find("POST", "/v1/apps/services/{id}/environments/{env}/deploys", "x").unwrap();
         assert_eq!(dep.row.action("POST", &[("env".into(), "production".into())], None), Action::Deploy);
         // Past a deploy freeze: a person's call (admin), never a deploy token's.

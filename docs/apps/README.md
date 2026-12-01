@@ -1480,7 +1480,11 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   own role (`DATABASE_URL`, read at each deploy): its password is replaced at the database
   (`Resources::rotate`; pg-control's `rotate_app_role`, the one behind `POST …/app-role
   {"rotate": true}`, set on the compute as roll's own SQL before roll keeps it), and the role can't have two, so the old one stops working for new
-  logins at once. So it rotates only when no other service links the database (400 naming
+  logins at once. That route itself, called directly, is 409 while a service links the database
+  or an environment's own data is the branch (rolld's `apps::guard_app_role_rotation`, as roll
+  secrets' rotation of the link refuses; also while roll apps runs only on other nodes), so only
+  roll apps' rotation, which redeploys them, changes it under running apps
+  (`rolld/tests/secrets.rs::links_resolve_to_working_credentials_and_follow_rotations_in_every_product`). So it rotates only when no other service links the database (400 naming
   them: their new connections would fail), and every environment that uses it is redeployed (a
   named one is 400 while others run with it). Its "revocation" ends the role's sessions that
   began before the change (`pg_terminate_backend`, on the same pass and the same rules, once
@@ -5292,6 +5296,9 @@ instance goes, and an idle worker costs nothing (only running instances are mete
 read that finds a lag (within ten seconds) starts one. A deploy still starts one, so it's seen
 to boot, and it goes once the worker is caught up. While the lag can't be read (an error, or the
 stream not followable) it keeps one, so nothing it can't see leaves its work undone. A worker
+whose stream or queue can't be read keeps its last reading for a minute (six failed reads), then
+runs one instance until a read works again (at once when the read answers 404: it's gone), so it
+never stays scaled out on a reading it can no longer check; the log says so once. A worker
 that follows its own gauge keeps at least one: stopped, it reports nothing.
 `api.rs::a_worker_follows_its_streams_backlog`.
 A deploy starts a scaled-out worker at the instances it wants, not back at its floor; a note
@@ -5336,6 +5343,10 @@ forwards to the database's owner. Settings' "Or follow a Redis queue" picks the 
 project's own, then the queue's kind and name (`roll apps set --scale-redis
 <redis>:<list|sidekiq|bullmq|celery>:<name>[:<per instance>]`, `--scale-due`).
 `api.rs::a_worker_follows_a_redis_queue`, rolld's `a_redis_queues_length_is_read_from_roll_redis`.
+
+A `roll.toml` never names the stream, group, vhost or queue (`scale.stream` and the rest are
+refused there, as `push` is): only the API's gate checks read on them. Its own gauge (`metric`) it
+may. `app.rs::its_shape_is_checked_and_its_build_settings_planned_with`.
 
 
 A deployment that crash-loops soon after it went live can undo itself (`run.rollback_on_crash`,

@@ -42,7 +42,8 @@ variable "registry_password" {
 resource "roll_app_service" "web" {
   name  = "web"
   image = "ghcr.io/acme/web:1"
-  registry_wo = { username = "deploy", password = var.registry_password }
+  # Wholly unknown while Terraform validates (a variable's value isn't read then).
+  registry_wo = var.registry_password != "" ? { username = "deploy", password = var.registry_password } : null
 }
 resource "roll_app_status_page" "page" {
   title = %q

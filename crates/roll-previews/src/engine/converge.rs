@@ -785,7 +785,7 @@ impl Engine {
             // apps): the runtime's gate reads them on each request, so turning a project public or
             // private, or a rotation, restarts nothing there (nor cuts a screenshot short).
             // The feedback button: the runtime's proxy adds it per request; roll apps at deploy.
-            let feedback = s.feedback && r.change_id.is_some() && access_token.is_some();
+            let feedback = s.feedback && access_token.is_some();
             // Egress too: a service moves onto (or off) the preview's own network by restarting.
             let hooks: Vec<(String, String)> = webhooks.iter().filter(|(svc, _, _)| *svc == spec.name).map(|(_, p, h)| (p.clone(), h.clone())).collect();
             let fingerprint = config_fingerprint(&vars, (access_token.is_some() || signed_in) && on_apps, bypass.as_deref().filter(|_| on_apps), trusted, feedback && on_apps)
@@ -1389,12 +1389,9 @@ impl Engine {
         }
     }
 
-    /// The open notes of a change's preview without a crop, whose page and selector pass roll's
-    /// checks (they come from the preview's code), at most [`crate::store::CROPS_PER_RUN`].
+    /// The open notes of a preview without a crop, whose page and selector pass roll's checks
+    /// (they come from the preview's code), at most [`crate::store::CROPS_PER_RUN`].
     async fn crops_wanted(&self, r: &Row) -> Vec<crate::ports::CropAsk> {
-        if r.change_id.is_none() {
-            return Vec::new();
-        }
         let notes = match self.open_notes(&r.id).await {
             Ok(n) => n,
             Err(e) => {

@@ -524,7 +524,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // The internal API: every product's routes, and a clear 404 for the ones that are off.
     let mut router = axum::Router::new();
     if let Some(p) = &postgres {
-        router = router.merge(api::router(p.control.clone()));
+        // A direct rotation of a branch's role waits for nothing roll apps runs with it.
+        let guard = apps::AppRoleGuard { postgres: p.control.clone(), apps: apps.as_ref().map_or_else(|| secrets::AppsAt::Not(cluster.clone()), |a| secrets::AppsAt::Here(a.apps.clone())) };
+        router = router.merge(api::router(p.control.clone()).layer(axum::middleware::from_fn_with_state(guard, apps::guard_app_role_rotation)));
     }
     if let Some(r) = &redis {
         router = router.merge(redis_control::api::router(r.control.clone()));
@@ -733,7 +735,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // Its tokens are roll-access's: grants for syncs a token made, workload tokens for identities.
     // Gateways into private networks: their links follow leases on the node's cluster.
     let gateways = secrets::gateway::Gateways::new(cluster.clone(), access.clone() as std::sync::Arc<dyn roll_auth::Grants>, args.code_webhook_allow_private.unwrap_or(!auth.enforcing()));
-    let secrets = secrets::open(&args, &home, workspace.clone(), !auth.enforcing(), products_api.clone(), access.clone(), people, gateways.clone())?;
+    let secrets = secrets::open(&args, &home, workspace.clone(), !auth.enforcing(), products_api.clone(), access.clone(), people, gateways.clone(), apps.as_ref().map_or_else(|| secrets::AppsAt::Not(cluster.clone()), |a| secrets::AppsAt::Here(a.apps.clone())))?;
     // What canvases, homes and roll secrets' links kept of search clusters from before is put
     // right (docs/search/architecture.md, "Who sees a cluster"): the canvases first, before the
     // API listens (below), so no request acts on a home from before; then the links, which look
@@ -882,6 +884,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     }
     let mcp_config = roll_mcp::Config { api_url: access::api_url(&args), web_url: args.web_url.clone(), locked: auth.enforcing(), products: mcp_products, access: Some(access.clone()), inspector: access::mcp_inspector(), gateway };
     let gated = auth.layer(router.clone());
+    // roll secrets' links act through the gate as whoever asked (a Postgres link's rotation
+    // through roll apps).
+    products_api.set_gated(gated.clone());
     // roll code's agents relay acts on a caller's behalf through the gate too.
     if let Some(c) = &code {
         c.code.relay_through(gated.clone());

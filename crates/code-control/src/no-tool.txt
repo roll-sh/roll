@@ -65,6 +65,11 @@ POST /v1/code/chat/slack/interactions                                           
 GET /v1/code/chat/slack/oauth                                                   a person's: installing is OAuth in a browser
 GET /v1/code/github                                                             an admin's: GitHub installations span tenants
 GET /v1/code/github/installations                                               an admin's: GitHub installations span tenants
+GET /v1/code/github/me                                                          a person's GitHub authorization
+DELETE /v1/code/github/me                                                       a person's GitHub authorization
+POST /v1/code/github/me/authorize                                               a person's GitHub authorization: OAuth in a browser
+GET /v1/code/github/me/repos                                                    a person's GitHub authorization
+GET /v1/code/github/callback                                                    a person's GitHub authorization: GitHub's redirect, in a browser
 GET /v1/code/github/setup                                                       GitHub's redirect after an App install, in a browser
 POST /v1/code/github/webhook                                                    GitHub's own deliveries, signed by GitHub
 GET /v1/code/health                                                             the operator's health probe

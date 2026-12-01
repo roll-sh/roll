@@ -180,6 +180,11 @@ pub fn parse(text: &str) -> Result<Option<AppConfig>, String> {
         if e.run.as_ref().is_some_and(|r| r.contains_key("push")) {
             return Err("roll.toml: push is the service's setting, not the tree's (setting it needs access to the stream)".into());
         }
+        // Nor reads one's lag or a queue's depth: `scale` on a stream or queue needs read on it,
+        // asked only through the API. (A gauge of the app's own, `metric`, is the tree's to say.)
+        if let Some(k) = e.run.as_ref().and_then(|r| r.get("scale")).and_then(|s| s.as_table()).and_then(|s| ["stream", "group", "vhost", "queue"].into_iter().find(|k| s.contains_key(*k))) {
+            return Err(format!("roll.toml: scale.{k} is the service's setting, not the tree's: set it through the API (`roll apps set`, Settings), which checks read on the stream or queue"));
+        }
         // Nor reads a Redis for its scale: who names one needs read on it, and only the API's
         // gate asks.
         if e.run.as_ref().and_then(|r| r.get("scale")).and_then(|s| s.as_table()).is_some_and(|s| s.contains_key("redis")) {
@@ -297,6 +302,9 @@ mod tests {
         assert!(parse("[app.run]\nvolume = { mount = \"/data\", size_gb = 9 }\n").is_err(), "a push can't move a volume");
         let push = "[app.environments.production.run]\npush = [{ stream = \"st_aaaaaaaaaaaa\", topic = \"t\", group = \"g\", path = \"/e\" }]\n";
         assert!(parse(push).unwrap_err().to_string().contains("push is the service's setting"), "nor subscribe to a stream");
+        let scale = "[app.run]\nscale = { vhost = \"vh_a\", queue = \"jobs\", per_instance = 10 }\n";
+        assert!(parse(scale).unwrap_err().contains("scale.vhost is the service's setting"), "nor read a queue");
+        assert!(parse("[app.run]\nscale = { metric = \"jobs_waiting\", per_instance = 10 }\n").is_ok(), "its own gauge is the tree's");
         let redis = "[app.run]\nscale = { redis = \"rd_jobs\", sidekiq = \"default\" }\n";
         assert!(parse(redis).unwrap_err().to_string().contains("--scale-redis"), "nor follow a Redis");
         assert!(parse("[app.environments.production.environments.x]\nstart = \"a\"\n").is_err());

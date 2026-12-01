@@ -26,6 +26,8 @@ describe("the dashboard's assets across deploys", () => {
     const old = await serve(new Request("https://roll.sh/assets/code-A2.js"));
     expect(old.status).toBe(200);
     expect(old.headers.get("cache-control")).toContain("immutable");
+    // Read to the end: the file stays open until its body is (Node 26 fails a handle left to GC).
+    expect(await old.text()).toBe("// code-A2.js\n");
 
     const miss = await serve(new Request("https://roll.sh/assets/code-Z9.js"));
     expect(miss.status).toBe(404);

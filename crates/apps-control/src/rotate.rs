@@ -9,7 +9,9 @@
 //! keep two of, so the old one stops working for new logins at once. Its "revocation" ends the
 //! sessions that logged in with it. Only a link no other service shares rotates this way, and
 //! every environment that uses it is redeployed (one named alone is refused when others run). A
-//! redeploy that fails puts the old password back only when no other went live with the new one.
+//! redeploy that fails puts the old password back only when nothing read the new one: no other
+//! redeploy of the rotation's, nor a deploy someone made since, may go live with it, and no
+//! template was built since.
 //!
 //! The old credential is revoked by [`Apps::revoke_pass`], never by the request: only once no
 //! deployment that may hold it runs, is live, or is still to go live (its instances drained), and
@@ -64,6 +66,14 @@ enum Credential {
     Minted { old: crate::integrations::Minted, new: String },
     /// The resource's own that the link hands out (a database's role).
     Held(crate::integrations::Rotated),
+}
+
+/// Whether roll apps runs on some node of `cluster`'s fleet (its notifier's singleton lease has a
+/// record), for a node that doesn't run it and so can't ask [`Apps::services_linking`]. Blocks on
+/// the cluster's backend.
+pub fn runs_on(cluster: &roll_cluster::Cluster) -> Result<bool> {
+    let key = format!("singleton:{}", crate::notify::SINGLETON);
+    cluster.lease_record(&key).map(|r| r.is_some()).map_err(|e| Error::Internal(format!("reading the fleet's lease {key}: {e}")))
 }
 
 impl Apps {
@@ -237,6 +247,12 @@ impl Apps {
     #[allow(clippy::too_many_arguments)]
     async fn roll_back_held(self: &Arc<Self>, service: &str, kind: LinkKind, r#ref: &str, rotated: crate::integrations::Rotated, settled: &[Redeployed], until: i64, why: String) -> Result<(bool, String)> {
         let with_new: Vec<&str> = settled.iter().filter(|d| !matches!(d.status, DeployStatus::Failed | DeployStatus::Canceled)).map(|d| d.environment.as_str()).collect();
+        let mut with_new: Vec<String> = with_new.into_iter().map(str::to_string).collect();
+        if with_new.is_empty() {
+            // Not the rotation's own: a deploy someone made since, or a template built since (an
+            // environment woken), read the new one too.
+            with_new = self.read_since(service, until).await?;
+        }
         if !with_new.is_empty() {
             return Ok((false, format!("{why}: the database's new credential stays, as {} run{} with it; what still runs with the old one opens no new connection until it's redeployed", with_new.join(", "), if with_new.len() == 1 { "s" } else { "" })));
         }
@@ -254,6 +270,34 @@ impl Apps {
         let (sid, r, old) = (service.to_string(), r#ref.to_string(), rotated.kept);
         self.db(move |s| s.rolled_back_held(&sid, kind, &r, &old, &n, (until, now))).await?;
         Ok((true, format!("{why}: the link keeps its old credential, which works again; the new one's sessions end once nothing runs with it")))
+    }
+
+    /// The environments that use the link where something read its variables after `until`: a
+    /// deployment made since that didn't fail, or a template or instance built since. What
+    /// [`Apps::holds`] asks of a window, for the one that's still open.
+    async fn read_since(self: &Arc<Self>, service: &str, until: i64) -> Result<Vec<String>> {
+        let sid = service.to_string();
+        let (uses, made) = self
+            .db(move |s| {
+                let now = s.now()?;
+                let mut uses = Vec::new();
+                for e in s.environments(&sid)? {
+                    if !e.ephemeral && !s.env_data(&sid, &e.name)? {
+                        uses.push(e.name);
+                    }
+                }
+                let made: Vec<String> = s.deployments_made(&sid, until, now)?.into_iter().filter(|(_, env, st)| uses.contains(env) && !matches!(st, DeployStatus::Failed | DeployStatus::Canceled)).map(|(_, env, _)| env).collect();
+                Ok((uses, made))
+            })
+            .await?;
+        let mut out: Vec<String> = Vec::new();
+        for env in uses {
+            let built = self.lives.lock().get(&crate::env_key(service, &env)).is_some_and(|l| l.built_within(until, i64::MAX));
+            if built || made.contains(&env) {
+                out.push(env);
+            }
+        }
+        Ok(out)
     }
 
     /// Follow `made` (environment, deployment) until none is queued or in progress, for
