@@ -5702,7 +5702,35 @@ impl Scan {
             b.at_col(b.len(), pos);
         }
         lazy.found = rows;
+        // (Past the block, where the next wanted key lies beyond the block after it: the source
+        // seeks to it by the file's index, the blocks between never read, as format 4's keyed
+        // fill does (`fill_keyed_in`). One source of rows alone, as there.)
+        if ok
+            && self.merge.rank.len() == 1
+            && self.dead.is_none()
+            && let Some(mut key) = self.wanted_past(i, lazy)
+        {
+            key.extend_from_slice(&(!self.ts).to_be_bytes());
+            self.merge.sources[i].seek(&key);
+        }
         ok
+    }
+
+    /// After `pass_keys` passed source `i`'s block: the next key its reader wants (`Want::at`,
+    /// past the block's keys), where it lies beyond the block after this one in the file
+    /// (None: it doesn't, or no key is left, or the keys aren't of a form a key is made from).
+    fn wanted_past(&self, i: usize, lazy: &mut batch::LazyRows) -> Option<Vec<u8>> {
+        let w = lazy.want_mut()?;
+        let (prefix, len) = w.keys.form();
+        let word = *w.keys.words().get(w.at)?;
+        let nb = len.checked_sub(8).filter(|n| *n <= 16)?;
+        let mut key = Vec::with_capacity(len + 8);
+        key.extend_from_slice(&prefix.to_ne_bytes());
+        key.extend_from_slice(&word.to_be_bytes()[..nb]);
+        let Cursor::Level { ssts, file, block_idx, .. } = &self.merge.sources[i] else { return None };
+        let f = ssts.get(*file)?;
+        let next_holds = *block_idx + 1 < f.block_count() && user_key(f.block_last_key(*block_idx + 1)) >= key.as_slice();
+        (!next_holds).then_some(key)
     }
 
     /// The entries of the sources ranked after `i` from their heads on, read without moving the
