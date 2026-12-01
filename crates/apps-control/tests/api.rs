@@ -318,6 +318,12 @@ impl apps_control::integrations::Resources for FakeResources {
         anyhow::ensure!(stream == "st_ag2345678abc", "no stream {stream}");
         Ok(BACKLOG.load(Ordering::SeqCst))
     }
+
+    async fn depth(&self, vhost: &str, queue: &str) -> anyhow::Result<u64> {
+        DEPTH_READ.lock().push(vhost.to_string());
+        anyhow::ensure!(queue == "jobs", "no queue {queue}");
+        Ok(DEPTH.load(Ordering::SeqCst))
+    }
 }
 
 fn orders_pw() -> String {
@@ -326,6 +332,9 @@ fn orders_pw() -> String {
 
 /// The fake stream's consumer group lag (a scaling worker's test sets it).
 static BACKLOG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DEPTH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The vhosts whose depth was read.
+static DEPTH_READ: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 struct World {
     apps: Arc<Apps>,
@@ -6693,6 +6702,70 @@ async fn a_worker_follows_its_streams_backlog() {
     assert_eq!((s["backlog"].as_u64(), s["wanted"].as_u64()), (Some(35), Some(4)), "two series of it: the largest, 35, wants 4: {s}");
 }
 
+/// A worker follows a roll queue's depth as it follows a stream's lag: out while it fills, in
+/// and down to zero once it's drained, and only for a queue on its own project's canvas (another
+/// tenant's is never read).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_follows_its_queues_depth() {
+    let w = world_with(|c| c.live.scale_down_after = Duration::ZERO).await;
+    let ws = w.apps.deps.workspace.clone().unwrap();
+    ws.place(roll_workspace::Scope::All, &w.project, roll_workspace::Kind::Queue, "orders", 0.0, 0.0).unwrap();
+    let run = json!({"type": "worker", "min_instances": 0, "max_instances": 4, "scale": {"vhost": "orders", "queue": "jobs", "per_instance": 10}});
+    let (svc, d) = image_service(&w, "mailer", run).await;
+    assert_eq!(d["status"], "active", "{d}");
+    let id = svc["id"].as_str().unwrap().to_string();
+    let live = w.apps.live(&id, "production");
+    let up = |w: &World| w.fake.instances(&id).iter().filter(|(_, _, st)| *st == FakeState::Running).count();
+    let settle = |depth: u64, want: usize| {
+        let (w, live) = (&w, live.clone());
+        async move {
+            DEPTH.store(depth, Ordering::SeqCst);
+            for _ in 0..300 {
+                w.apps.scale_workers().await;
+                live.tick().await;
+                if up(w) == want {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(up(w), want, "{depth} queued at 10 each");
+        }
+    };
+    settle(25, 3).await;
+    let (_, env) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production"), None).await;
+    assert_eq!(env["scaling"], json!({"backlog": 25, "wanted": 3}), "{env}");
+    // Drained: one at a time, down to none (a floor of 0).
+    settle(0, 0).await;
+    // Each run of steps one way is one event, the reason its backlog.
+    let mut ev = Value::Null;
+    for _ in 0..500 {
+        ev = call(&w.api, "GET", "/v1/apps/events?after=0", None).await.1;
+        let ours: Vec<&Value> = ev["events"].as_array().unwrap().iter().filter(|e| e["service"] == id.as_str() && e["kind"].as_str().is_some_and(|k| k.starts_with("scale."))).collect();
+        if ours.len() == 2 {
+            assert_eq!((&ours[0]["kind"], &ours[0]["data"]["to"], &ours[1]["kind"], &ours[1]["data"]["to"]), (&json!("scale.out"), &json!(3), &json!("scale.in"), &json!(0)), "{ev}");
+            ev = Value::Null;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(ev.is_null(), "a scale.out and a scale.in: {ev}");
+    // A queue on another project's canvas only: refused, never read.
+    let other = ws.create("", "elsewhere", "", None).unwrap().id;
+    ws.place(roll_workspace::Scope::All, &other, roll_workspace::Kind::Queue, "billing", 0.0, 0.0).unwrap();
+    let (st, s) = call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(json!({"run": {"scale": {"vhost": "billing", "queue": "jobs"}}}))).await;
+    assert_eq!(st, StatusCode::OK, "{s}");
+    let (_, r) = call(&w.api, "POST", &format!("/v1/apps/services/{id}/environments/production/redeploy"), Some(json!({}))).await;
+    assert_eq!(settled(&w, &id, "production", r["id"].as_str().unwrap()).await["status"], "active");
+    DEPTH_READ.lock().clear();
+    DEPTH.store(25, Ordering::SeqCst);
+    w.apps.scale_workers().await;
+    assert!(!DEPTH_READ.lock().contains(&"billing".to_string()), "another project's queue isn't read");
+    let (_, env) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production"), None).await;
+    assert_eq!(env["scaling"]["backlog"], Value::Null, "{env}");
+    let (_, logs) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production/logs"), None).await;
+    assert!(logs.to_string().contains("queue billing isn't on this service's project"), "{logs}");
+    assert_eq!(call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(json!({"run": {"scale": {"vhost": "orders", "queue": "jobs", "stream": "st_ag2345678abc"}}}))).await.0, StatusCode::BAD_REQUEST, "a queue or a stream, not both");
+}
 
 /// A rollback brings back the variables of the deployment it returns to (in the activity), or
 /// keeps today's when asked.

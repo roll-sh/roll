@@ -283,11 +283,11 @@ function OverviewTab({ db, info }: { db: RedisDb; info: RedisInfo }) {
           {
             label: "Clients",
             value: on ? formatCount(st.connections) : "0",
-            hint: on ? `${formatCount(st.commands)} commands since load` : `${db.durability} durability`,
+            hint: on ? `${formatCount(st.commands)} commands since load` : "none while scaled to zero",
           },
         ]}
       />
-      <div className="grid gap-4 lg:grid-cols-5">
+      <div className="grid items-start gap-4 lg:grid-cols-5">
         <Connection db={db} info={info} />
         <Quickstart db={db} />
       </div>

@@ -99,11 +99,11 @@ pub const INVITE_TTL_MS: i64 = 7 * 24 * 3_600_000;
 pub const INVITES_MAX: i64 = 200;
 
 /// The kinds a project can be the home of: those whose refs are random ids a product never gives
-/// out again (`prj_…`, `rdb_…`, `st_…`, `srch_…`, NoSQL's, `svc_…`). A bucket, a queues vhost, a
+/// out again (`prj_…`, `rdb_…`, `st_…`, `srch_…`, NoSQL's, `svc_…`, `mcpu_…`). A bucket, a queues vhost, a
 /// tasks tenant or a repo goes by a name that can be deleted and made again by someone else, and a
 /// home kept by name would hand the new one the old one's trust; until those products tell the
 /// workspace when they delete one, they get no home (their trust comes from `Owners` alone).
-pub const HOME_KINDS: [Kind; 6] = [Kind::Postgres, Kind::Redis, Kind::Stream, Kind::Nosql, Kind::Search, Kind::Service];
+pub const HOME_KINDS: [Kind; 7] = [Kind::Postgres, Kind::Redis, Kind::Stream, Kind::Nosql, Kind::Search, Kind::Service, Kind::McpUpstream];
 
 /// Who people are, as roll accounts has them now (rolld answers; never cached). `None`: no such
 /// account, or it's disabled.

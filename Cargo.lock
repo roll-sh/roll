@@ -8590,6 +8590,8 @@ dependencies = [
  "hex",
  "hmac 0.12.1",
  "http-body-util",
+ "hyper 1.12.0",
+ "hyper-util",
  "jsonwebtoken",
  "parking_lot",
  "rand 0.8.8",

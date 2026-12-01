@@ -128,6 +128,8 @@ export interface Upstream {
   connection?: OwnConnection | null;
   /** What was pinned for it, by name and action alone. */
   tools: OfferedTool[];
+  /** The workspace project it's at home in (`prj_…`): its members reach it as their roles there allow. `null`: the deployment's. Absent from a rolld before projects. */
+  project?: string | null;
 }
 
 /** A tool's definition as an upstream lists it: text from outside roll, only ever shown as text. */
@@ -182,14 +184,18 @@ export interface NewUpstream {
   auth?: UpstreamAuth;
   credential?: { header?: string; scheme?: string; value: string };
   oauth?: { issuer?: string; client_id?: string; client_secret?: string; scopes?: string };
+  /** Register it in this workspace project: its admins may, and its members reach it by role. */
+  project?: string;
 }
 
 const at = (id: string) => `/v1/mcp/upstreams/${encodeURIComponent(id)}`;
 
 export const gatewayApi = {
-  /** The upstreams the caller reaches: every one for the operator, the `oauth` ones for a person.
+  /** The upstreams the caller reaches: every one for the operator; for a person, the deployment's
+   *  `oauth` ones and their projects' (only `project`'s, when it's given).
    *  A rolld from before `tools` was answered (a tab open across a deploy) lists none. */
-  upstreams: async () => (await call<Upstream[]>("GET", "/v1/mcp/upstreams")).map((u): Upstream => ({ ...u, tools: u.tools ?? [] })),
+  upstreams: async (project?: string) =>
+    (await call<Upstream[]>("GET", project ? `/v1/mcp/upstreams?project=${encodeURIComponent(project)}` : "/v1/mcp/upstreams")).map((u): Upstream => ({ ...u, tools: u.tools ?? [] })),
   register: (u: NewUpstream) => call<Upstream>("POST", "/v1/mcp/upstreams", u),
   /** Asks the upstream what it lists now: on opening a review, never on a timer. */
   upstream: (id: string) => call<UpstreamDetail>("GET", at(id)),

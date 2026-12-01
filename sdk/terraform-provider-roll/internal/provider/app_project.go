@@ -244,13 +244,34 @@ func (r *appRegistryLoginResource) ValidateConfig(ctx context.Context, req resou
 	if resp.Diagnostics.HasError() || m.Kind.IsUnknown() {
 		return
 	}
-	ecr := m.Kind.ValueString() == "ecr"
-	if ecr && !m.Server.IsNull() {
-		resp.Diagnostics.AddAttributeError(path.Root("server"), "server on an ecr login", "an ECR login's registry is the image's own")
+	checkRegistryKind(&resp.Diagnostics, path.Empty(), m.Kind, m.Server, m.Region)
+}
+
+// checkRegistryKind: server is a basic login's, region an ECR one's (`at` the login's attribute).
+func checkRegistryKind(d *diag.Diagnostics, at path.Path, kind, server, region types.String) {
+	ecr := kind.ValueString() == "ecr"
+	if ecr && !server.IsNull() {
+		d.AddAttributeError(at.AtName("server"), "server on an ecr login", "an ECR login's registry is the image's own")
 	}
-	if !ecr && !m.Region.IsNull() {
-		resp.Diagnostics.AddAttributeError(path.Root("region"), "region on a basic login", "region is an ecr login's")
+	if !ecr && !region.IsNull() {
+		d.AddAttributeError(at.AtName("region"), "region on a basic login", "region is an ecr login's")
 	}
+}
+
+// registryBody is `PUT …/registry`'s body (and a service create's `registry`).
+func registryBody(kind, server, username, password, region types.String) map[string]any {
+	if kind.ValueString() == "ecr" {
+		body := map[string]any{"kind": "ecr", "access_key_id": username.ValueString(), "secret_access_key": password.ValueString()}
+		if given(region) {
+			body["region"] = region.ValueString()
+		}
+		return body
+	}
+	body := map[string]any{"username": username.ValueString(), "password": password.ValueString()}
+	if given(server) {
+		body["server"] = server.ValueString()
+	}
+	return body
 }
 
 func (m *appRegistryLoginModel) fill(g *appRegistry) {
@@ -266,15 +287,7 @@ func (m *appRegistryLoginModel) fill(g *appRegistry) {
 // put sends the whole login, its password from the configuration (write-only): the API takes
 // none without one.
 func (r *appRegistryLoginResource) put(ctx context.Context, m, cfg *appRegistryLoginModel, d *diag.Diagnostics) {
-	body := map[string]any{"username": m.Username.ValueString(), "password": cfg.PasswordWO.ValueString()}
-	if m.Kind.ValueString() == "ecr" {
-		body = map[string]any{"kind": "ecr", "access_key_id": m.Username.ValueString(), "secret_access_key": cfg.PasswordWO.ValueString()}
-		if given(cfg.Region) {
-			body["region"] = cfg.Region.ValueString()
-		}
-	} else if given(cfg.Server) {
-		body["server"] = cfg.Server.ValueString()
-	}
+	body := registryBody(m.Kind, cfg.Server, m.Username, cfg.PasswordWO, cfg.Region)
 	var s struct {
 		Registry *appRegistry `json:"registry"`
 	}

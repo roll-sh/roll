@@ -1,4 +1,4 @@
-import { Check, ChevronsUpDown, FlaskConical, LogOut, Settings, UserRound, Users } from "lucide-react";
+import { Check, ChevronsUpDown, FlaskConical, KeyRound, LogOut, Settings, UserRound, Users } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { codeApi, type Owner } from "@/lib/code-api";
@@ -11,7 +11,7 @@ import { tint } from "../agents/identity";
 import { chooseOwner, useShownOwner } from "../agents/use-connection";
 import { useDismiss, walkArrows } from "@/components/ui";
 
-const item = "flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-[12.5px] transition-colors hover:bg-white/[0.05]";
+const item = "flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-[12.5px] transition-colors hover:bg-fg/[0.05]";
 
 function Avatar({ name, size = 22 }: { name: string; size?: number }) {
   return (
@@ -27,7 +27,8 @@ function Avatar({ name, size = 22 }: { name: string; size?: number }) {
 
 /**
  * Who's signed in, at the foot of the sidebar (Linear's account row): a menu that opens upward
- * with the owner to work as (admins can be any), the agents' settings and signing out.
+ * with the owner to work as (admins can be any), MCP and access (tokens, approvals, the audit log;
+ * Home's "Connect an agent" makes a new one), the agents' settings and signing out.
  */
 export function AccountMenu() {
   const shown = useShownOwner();
@@ -73,7 +74,7 @@ export function AccountMenu() {
         ref={trigger}
         onClick={() => setOpen((o) => !o)}
         aria-expanded={open}
-        className={`flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-white/[0.04] ${open ? "bg-white/[0.05]" : ""}`}
+        className={`flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-fg/[0.04] ${open ? "bg-fg/[0.05]" : ""}`}
       >
         <Avatar name={user?.name || owner} />
         <span className="min-w-0 flex-1 leading-tight">
@@ -127,6 +128,9 @@ export function AccountMenu() {
             <UserRound className="size-3.5" /> Account
           </Link>
         )}
+        <Link href="/dashboard/access" onClick={() => setOpen(false)} className={`${item} text-muted hover:text-fg`}>
+          <KeyRound className="size-3.5" /> MCP &amp; access
+        </Link>
         {user?.admin && (
           <Link href="/dashboard/testers" onClick={() => setOpen(false)} className={`${item} text-muted hover:text-fg`}>
             <FlaskConical className="size-3.5" /> Testers

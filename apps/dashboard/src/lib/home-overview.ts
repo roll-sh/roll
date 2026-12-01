@@ -21,10 +21,11 @@ export const KIND_HOME: Record<ResourceKind, string> = {
   queue: "/dashboard/queues",
   tasks: "/dashboard/tasks",
   repo: "/dashboard/code",
+  mcp_upstream: "/dashboard/access",
 };
 
-/** The order Home lists kinds in: what runs your code, then data, then messaging, then source. */
-export const KIND_ORDER: ResourceKind[] = ["service", "postgres", "redis", "nosql", "search", "stream", "queue", "tasks", "bucket", "repo"];
+/** The order Home lists kinds in: what runs your code, then data, then messaging, then source, then the MCP servers agents reach. */
+export const KIND_ORDER: ResourceKind[] = ["service", "postgres", "redis", "nosql", "search", "stream", "queue", "tasks", "bucket", "repo", "mcp_upstream"];
 
 /** How many resources are up, asleep (scaled to zero) and failing. */
 export interface Tally {

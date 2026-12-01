@@ -663,6 +663,13 @@ CREATE TABLE IF NOT EXISTS alert_silences (
     created_at INTEGER NOT NULL
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS alert_silences_env ON alert_silences (service, env);
+-- An upload's Git checkout (`roll up`), carried by what's made from it (a redeploy, a promote,
+-- a rollback).
+CREATE TABLE IF NOT EXISTS deploy_git (
+    deployment TEXT PRIMARY KEY,
+    branch TEXT,
+    dirty INTEGER NOT NULL
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS deploy_git_tags (
     deployment TEXT PRIMARY KEY,
     tag TEXT NOT NULL
@@ -1028,6 +1035,14 @@ pub struct NewDeployment {
     /// Builds from scratch: no cached layer, base images pulled again, a new namespace for the
     /// service's cache mounts ([`Store::build_cache`]).
     pub no_cache: bool,
+    /// The Git checkout it was uploaded from, or the deployment whose it carries.
+    pub git: Option<GitOf>,
+}
+
+pub enum GitOf {
+    Upload(UploadGit),
+    /// A redeploy's, a promote's or a rollback's source.
+    From(String),
 }
 
 /// One minute of one environment's metrics.
@@ -1458,6 +1473,7 @@ fn deploy_row(r: &code_sql::Row<'_>) -> code_sql::Result<Deployment> {
         steps: Vec::new(),
         build_steps: Vec::new(),
         approved_by: Vec::new(),
+        git: None,
         url: None,
     })
 }
@@ -2257,6 +2273,7 @@ impl Store {
             c.execute("DELETE FROM deploy_closed WHERE deployment IN (SELECT id FROM deployments WHERE service = ?)", [id])?;
             c.execute("DELETE FROM deploy_overrides WHERE deployment IN (SELECT id FROM deployments WHERE service = ?)", [id])?;
             c.execute("DELETE FROM deploy_git_tags WHERE deployment IN (SELECT id FROM deployments WHERE service = ?)", [id])?;
+            c.execute("DELETE FROM deploy_git WHERE deployment IN (SELECT id FROM deployments WHERE service = ?)", [id])?;
             c.execute("DELETE FROM state WHERE key LIKE ?", [format!("%:{id}/%")])?;
             c.execute("DELETE FROM status_days WHERE key LIKE ?", [format!("%:{id}/%")])?;
             for t in ["environments", "deployments", "deploy_keys", "fences", "env_access", "registry_auth", "git_auth", "git_github", "github_events", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_runtime_only", "visit_tickets", "visit_sessions", "variable_files", "error_groups", "variables", "links", "domains", "preview_hosts", "runs", "jobs", "metrics", "usage", "form_submissions", "deploy_scans", "env_data", "env_branches", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "volume_hours", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives"] {
@@ -3003,6 +3020,11 @@ impl Store {
             if d.no_cache {
                 c.execute("INSERT INTO deploy_no_cache (deployment) VALUES (?)", [&id])?;
             }
+            match &d.git {
+                Some(GitOf::Upload(g)) => c.execute("INSERT INTO deploy_git (deployment, branch, dirty) VALUES (?, ?, ?)", params![id, g.branch, g.dirty as i64])?,
+                Some(GitOf::From(of)) => c.execute("INSERT INTO deploy_git (deployment, branch, dirty) SELECT ?, branch, dirty FROM deploy_git WHERE deployment = ?", params![id, of])?,
+                None => 0,
+            };
             Ok(c.query_row(&format!("SELECT {DEPLOY_COLS} FROM deployments WHERE id = ?"), [&id], deploy_row)?)
         })
     }
@@ -4270,6 +4292,11 @@ impl Store {
     pub fn set_deploy_git_tag(&self, deployment: &str, tag: &str) -> Result<()> {
         self.db.execute("INSERT INTO deploy_git_tags (deployment, tag) VALUES (?, ?) ON CONFLICT (deployment) DO NOTHING", params![deployment, tag])?;
         Ok(())
+    }
+
+    /// The Git checkout an upload came from ([`GitOf`]).
+    pub fn upload_git(&self, deployment: &str) -> Result<Option<UploadGit>> {
+        Ok(self.db.query_row("SELECT branch, dirty FROM deploy_git WHERE deployment = ?", [deployment], |r| Ok(UploadGit { branch: r.get(0)?, dirty: r.get::<_, i64>(1)? != 0 })).optional()?)
     }
 
     pub fn deploy_git_tag(&self, deployment: &str) -> Result<Option<String>> {

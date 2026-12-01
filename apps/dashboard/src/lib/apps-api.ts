@@ -258,7 +258,8 @@ export interface Run {
   block_on?: Exclude<Severity, "unknown">;
   /** A worker follows `group`'s lag on `stream` (a roll stream of its project): one instance per `per_instance` behind. */
   /** A worker follows a stream group's lag, or a gauge of its own (`metric`: the largest series, or their `sum`). */
-  scale?: { stream?: string; group?: string; metric?: string; sum?: boolean; per_instance?: number };
+  /** A worker's: a stream group's lag, a queue's depth (`vhost` a queue resource on the project, `queue` its name), or its own gauge. */
+  scale?: { stream?: string; group?: string; vhost?: string; queue?: string; metric?: string; sum?: boolean; per_instance?: number };
   /** Commands on a schedule, each a job of the live deployment at its due times (Heroku Scheduler); at most 20. */
   schedules?: Scheduled[];
   /** A web service's: a roll stream's records POSTed to `path` as they arrive, the group's offset committed on a 2xx (Cloud Run's Pub/Sub push); at most 4. */
@@ -1098,6 +1099,8 @@ export interface Deployment {
   pruned_at?: number;
   /** When each step began (`build`, `pre_deploy`, `rollout`, then `live` or `failed`): on a single deployment's GET. */
   steps?: { step: string; at: number }[];
+  /** An upload from a Git checkout (`roll up`): its branch, and whether its tree had local changes. On a single deployment's GET. */
+  git?: { branch?: string; dirty?: true };
   /** Its build's steps from BuildKit's progress, in order: how long each took, which its cache answered, where it failed. On a single deployment's GET. */
   build_steps?: BuildStep[];
   /** Its image's last scan for known vulnerabilities, once one ran. */

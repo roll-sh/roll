@@ -132,7 +132,7 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
     <AppShell
       bleed
       crumb={
-        <button onClick={() => setSettings(true)} className="flex min-w-0 items-center gap-2 rounded-md py-0.5 pr-1.5 pl-0.5 transition-colors hover:bg-white/[0.05]" title="Project settings">
+        <button onClick={() => setSettings(true)} className="flex min-w-0 items-center gap-2 rounded-md py-0.5 pr-1.5 pl-0.5 transition-colors hover:bg-fg/[0.05]" title="Project settings">
           <ProjectIcon project={project} className="size-5" />
           <span title={project.name} className="truncate">{project.name}</span>
           {project.description && <span title={project.description} className="truncate font-normal text-subtle max-lg:hidden">{project.description}</span>}
@@ -145,7 +145,7 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
               <span className="rounded border border-accent/40 px-1.5 font-mono text-[10.5px] text-accent">{pending}</span>
               <span className="max-md:hidden">{pending === 1 ? "staged change" : "staged changes"}</span>
               {staged.length > 0 && (
-                <button disabled={busy} onClick={() => workspace.unstage(project.id)} className="rounded px-1.5 py-1 hover:bg-white/[0.05] hover:text-fg disabled:opacity-50">
+                <button disabled={busy} onClick={() => workspace.unstage(project.id)} className="rounded px-1.5 py-1 hover:bg-fg/[0.05] hover:text-fg disabled:opacity-50">
                   Discard
                 </button>
               )}
@@ -171,7 +171,7 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
             </button>
           )}
           <ProjectDrift project={project} />
-          <button className={`${btn} ${agentsOpen ? "border-line-3 bg-white/[0.06]" : ""}`} onClick={() => setAgentsOpen((o) => !o)} aria-pressed={agentsOpen} title="This project's agents">
+          <button className={`${btn} ${agentsOpen ? "border-line-3 bg-fg/[0.06]" : ""}`} onClick={() => setAgentsOpen((o) => !o)} aria-pressed={agentsOpen} title="This project's agents">
             <Bot className="size-3.5" />
             <span className="max-md:hidden">Agents</span>
             {working > 0 && <span className="pulse-dot size-1.5 rounded-full bg-accent" aria-label={`${working} working`} />}
@@ -182,7 +182,7 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
               Add
             </button>
           )}
-          <button onClick={() => setSettings(true)} aria-label="Project settings" title="Project settings" className="grid size-7 place-items-center rounded-md text-muted hover:bg-white/[0.05] hover:text-fg">
+          <button onClick={() => setSettings(true)} aria-label="Project settings" title="Project settings" className="grid size-7 place-items-center rounded-md text-muted hover:bg-fg/[0.05] hover:text-fg">
             <Settings className="size-4" />
           </button>
         </>

@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -18,6 +19,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
@@ -52,6 +54,17 @@ type appServiceModel struct {
 	URL          types.String `tfsdk:"url"`
 	GitUsername  types.String `tfsdk:"git_username"`
 	GitToken     types.String `tfsdk:"git_token"`
+	RegistryWO   types.Object `tfsdk:"registry_wo"`
+}
+
+// registry_wo: a private image's login, sent when the service is made (write-only, never in the
+// plan or the state).
+type appServiceRegistryModel struct {
+	Kind     types.String `tfsdk:"kind"`
+	Server   types.String `tfsdk:"server"`
+	Username types.String `tfsdk:"username"`
+	Password types.String `tfsdk:"password"`
+	Region   types.String `tfsdk:"region"`
 }
 
 // The run settings with an attribute of their own: `run` refuses them, so each has one place.
@@ -141,6 +154,15 @@ func (r *appServiceResource) Schema(_ context.Context, _ resource.SchemaRequest,
 			"url":          schema.StringAttribute{Computed: true, PlanModifiers: keep, Description: "Production's URL."},
 			"git_username": schema.StringAttribute{Optional: true, Description: "With git_url: a private repository's login (a deploy token's user, say)."},
 			"git_token":    schema.StringAttribute{Optional: true, Sensitive: true, Description: "With git_username: its token or app password. Sealed by roll, sent only to the URL's host, never read back."},
+			"registry_wo": schema.SingleNestedAttribute{Optional: true, WriteOnly: true, Description: "With image: a private registry's login, sent when the service is made so its first deploy can pull (Terraform 1.11+). " +
+				"Write-only, all of it: never in the plan or the state, and a change to it isn't seen. Rotate it later with roll_app_registry_login.",
+				Attributes: map[string]schema.Attribute{
+					"kind":     schema.StringAttribute{Optional: true, WriteOnly: true, Validators: []validator.String{stringvalidator.OneOf("basic", "ecr")}, Description: "basic (the default) or ecr, as roll_app_registry_login's."},
+					"server":   schema.StringAttribute{Optional: true, WriteOnly: true, Description: "basic: the registry (the image's, or Docker Hub's, when left out)."},
+					"username": schema.StringAttribute{Required: true, WriteOnly: true, Description: "basic: its username. ecr: the access key's id."},
+					"password": schema.StringAttribute{Required: true, WriteOnly: true, Sensitive: true, Description: "basic: its password or token. ecr: the secret access key."},
+					"region":   schema.StringAttribute{Optional: true, WriteOnly: true, Description: "ecr: the registry's region (read from its host when left out)."},
+				}},
 		},
 	}
 }
@@ -163,6 +185,17 @@ func (r *appServiceResource) ValidateConfig(ctx context.Context, req resource.Va
 		resp.Diagnostics.AddAttributeError(path.Root("schedule"), "schedule", "set it here or in run, not both")
 	}
 	checkJSONObject(&resp.Diagnostics, "build", m.Build, nil)
+	var reg *appServiceRegistryModel
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("registry_wo"), &reg)...)
+	if reg == nil {
+		return
+	}
+	if m.Image.IsNull() {
+		resp.Diagnostics.AddAttributeError(path.Root("registry_wo"), "a registry login without an image", "registry_wo is for an image source")
+	}
+	if !reg.Kind.IsUnknown() {
+		checkRegistryKind(&resp.Diagnostics, path.Root("registry_wo"), reg.Kind, reg.Server, reg.Region)
+	}
 }
 
 func given(v types.String) bool { return !v.IsNull() && !v.IsUnknown() && v.ValueString() != "" }
@@ -302,6 +335,14 @@ func (r *appServiceResource) Create(ctx context.Context, req resource.CreateRequ
 	}
 	if given(m.Branch) {
 		body["branch"] = m.Branch.ValueString()
+	}
+	// The registry login, from the configuration (write-only): in the create, before the first pull.
+	var reg *appServiceRegistryModel
+	if resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("registry_wo"), &reg)...); resp.Diagnostics.HasError() {
+		return
+	}
+	if reg != nil {
+		body["registry"] = registryBody(reg.Kind, reg.Server, reg.Username, reg.Password, reg.Region)
 	}
 	var s appServiceAnswer
 	if err := r.c.call(ctx, http.MethodPost, "/v1/apps/services", body, &s); err != nil {
