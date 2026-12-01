@@ -2326,7 +2326,8 @@ mod tests {
         use roll_previews::ports::Brancher;
         let server = Postgres18::start_named(format!("rpv-sudo-planted-{}", std::process::id())).await;
         let su = server.connect("postgres").await;
-        su.batch_execute("CREATE ROLE br_planted LOGIN PASSWORD 'app'; CREATE DATABASE pv_planted OWNER br_planted").await.unwrap();
+        su.batch_execute("CREATE ROLE br_planted LOGIN PASSWORD 'app'").await.unwrap();
+        su.batch_execute("CREATE DATABASE pv_planted OWNER br_planted").await.unwrap();
         let info = format!("host=127.0.0.1 port={} user=br_planted password=app dbname=pv_planted", server.port);
         let (app, connection) = tokio_postgres::connect(&info, tokio_postgres::NoTls).await.unwrap();
         tokio::spawn(connection);
