@@ -1290,8 +1290,20 @@ async fn a_restore_point_puts_the_data_back_without_seeding_again() {
     assert!(seeds > 0);
     e.engine.restore(&p.id, &point.id, "ana").unwrap();
     e.engine.pass().await.unwrap();
-    assert_eq!(*e.pg.restored.lock(), [(live, copy.clone())], "the preview's branch put back in place");
+    assert_eq!(*e.pg.restored.lock(), [(live.clone(), copy.clone())], "the preview's branch put back in place");
     assert_eq!(e.apps.seeds.lock().len(), seeds, "the point holds what the seed made: it isn't run again");
+    assert_eq!(e.engine.store.row(&p.id).unwrap().state, State::Ready);
+    // A put-back that doesn't finish leaves the masked branch with the preview's own data in it:
+    // it's branched again (and masked), never masked again in place, where a superuser's rewrite
+    // would run what the preview's code left there.
+    e.pg.fail_restores.store(1, Ordering::SeqCst);
+    e.engine.restore(&p.id, &point.id, "ana").unwrap();
+    e.engine.pass().await.unwrap();
+    let (made, masks) = (e.pg.made.load(Ordering::SeqCst), e.pg.masks.lock().len());
+    e.engine.store.update(&p.id, |r| r.next_at = 0).unwrap();
+    e.engine.pass().await.unwrap();
+    assert_eq!(e.pg.made.load(Ordering::SeqCst), made + 1, "branched again");
+    assert_eq!(e.pg.masks.lock()[masks..].iter().map(|(b, _)| b.as_str()).collect::<Vec<_>>(), [live.as_str()], "the new branch is masked");
     assert_eq!(e.engine.store.row(&p.id).unwrap().state, State::Ready);
     // A Redis reset is a new database: the point's Redis part, put back from the old one's
     // history, goes (its Postgres part stays: pg-control resets a branch from any copy).
