@@ -322,7 +322,7 @@ function BranchesTab({ bucket, all, busy, run }: { bucket: Bucket; all: Bucket[]
   const [name, setName] = useState(`${bucket.name}-preview`.slice(0, 63));
   const err = bucketNameError(name);
   return (
-    <div className="grid gap-4 lg:grid-cols-5">
+    <div className="grid items-start gap-4 lg:grid-cols-5">
       <Panel title="Branches" aside={<span className="font-mono text-[12px] text-subtle">{children.length}</span>} className="lg:col-span-3">
         {children.length === 0 ? (
           <p className="px-5 py-6 text-[13px] text-muted">
