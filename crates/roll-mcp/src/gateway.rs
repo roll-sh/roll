@@ -251,6 +251,9 @@ pub struct Offered {
     pub roll_approval: bool,
     /// Its upstream takes each person's own sign-in: it's offered to the person it's listed for.
     pub oauth: bool,
+    /// roll signs in to its upstream (a person's own sign-in, or the operator's credential): what
+    /// it reads there isn't public (the flow guard's private mark).
+    pub private: bool,
     /// The argument the operator marked as its resource: a rule may reach it for some values only.
     pub resource_arg: Option<String>,
     /// The workspace project its upstream is at home in: a member's role there reaches it.
@@ -1591,6 +1594,7 @@ impl Gateway {
                     definition,
                     roll_approval,
                     oauth: up.auth == Auth::Oauth,
+                    private: up.auth == Auth::Oauth || up.credential.is_some(),
                     resource_arg: p.curation.resource_arg.clone(),
                     project: up.project.clone(),
                     deployment_wide: up.deployment_wide(),

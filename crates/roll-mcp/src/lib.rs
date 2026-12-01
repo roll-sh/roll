@@ -1611,7 +1611,7 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>) -
     };
     // A lookup's answer still reaches the person or the model: the policy's `agents_ask` holds it
     // as it holds the agent's own calls, and refuses rather than asks (`unattended`).
-    on_connection(ctx, &mut ext, McpCall { tool, args: Arc::new(redacted), ip: ctx.ip, elicits: ctx.url_elicitation, client: ctx.client.clone(), connection: None, quiet, unattended: quiet });
+    on_connection(ctx, &mut ext, McpCall { tool, args: Arc::new(redacted), ip: ctx.ip, elicits: ctx.url_elicitation, client: ctx.client.clone(), connection: None, quiet, unattended: quiet, egress: egress(ctx, name) });
     let started = std::time::Instant::now();
     // A credential headed where people and other agents read it is refused before it's sent
     // (guard.rs): a data-loss check, not a permission (the gate decides those).
@@ -1640,11 +1640,15 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>) -
         return Some(refused);
     }
     let mut narrowing = None;
+    // What the answer marks the grant with for the flow guard (`mark_flow`), from where it came.
+    let mut from = From::Fronted;
     let (mut result, route) = if let Some(t) = tools::all().iter().find(|t| t.name == name) {
         outside = t.outside;
         narrowing = t.narrowing();
+        from = From::Roll(t);
         (run(ctx, t, &args, ext).await, format!("{} {}", t.method, t.path))
     } else if let Some(o) = ctx.upstream.iter().find(|o| o.name == name) {
+        from = From::Upstream(o);
         (run_upstream(ctx, o, &args, ext).await, "POST /v1/mcp/upstreams/{id}/tools/{tool}/call".to_string())
     } else {
         let set = ctx.m.sets.iter().find(|s| s.tools().iter().any(|t| t["name"] == name))?;
@@ -1674,6 +1678,8 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>) -
         s["withheld"] = json!(notice);
         result["content"] = json!([{ "type": "text", "text": notice }]);
     }
+    // Before lockdown takes outside text out: what reaches the model is what marks the grant.
+    mark_flow(ctx, name, &result, outside, from).await;
     if ctx.lockdown && lockdown::withhold(&mut result["structuredContent"]) + lockdown::withhold_fields(&mut result["structuredContent"], outside) > 0 {
         let text = text::fit(text::render(&result["structuredContent"]), narrowing.as_deref());
         if let Some(content) = result["content"].as_array_mut() {
@@ -1724,6 +1730,76 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>) -
         }
     }
     Some(result)
+}
+
+/// Where a tool comes from, for the flow guard's marks.
+#[derive(Clone, Copy)]
+enum From<'a> {
+    Roll(&'a tools::Tool),
+    Upstream(&'a gateway::Offered),
+    /// A fronted set's (roll code's): its definition says what it reads.
+    Fronted,
+}
+
+/// Whether a call of `name` sends data out (the flow guard's `egress`, roll_access::flow): a roll
+/// tool's flag, or a fronted set's open-world tool that isn't read-only. An upstream's tool is the
+/// gate's to weigh (what it was pinned as).
+fn egress(ctx: &Ctx, name: &str) -> bool {
+    match tools::all().iter().find(|t| t.name == name) {
+        Some(t) => t.egress(),
+        None => ctx.m.sets.iter().flat_map(|s| s.tools()).find(|t| t["name"] == name).is_some_and(|d| d["annotations"]["openWorldHint"] == true && d["annotations"]["readOnlyHint"] != true),
+    }
+}
+
+/// The flow guard's marks a call's answer sets on its grant (docs/mcp.md, "Flow guard"): text
+/// from outside roll (an outside record, a field anyone can write, anything an upstream answered,
+/// unless lockdown keeps it from the model) and data that isn't public (a product's data, a
+/// revealed value, a read of an upstream that roll signs in to). A person's session is a person,
+/// and the operator holds no grant: neither is marked. Refusals mark nothing.
+async fn mark_flow(ctx: &Ctx, name: &str, result: &Value, outside: &[&str], from: From<'_>) {
+    let (Principal::Grant(g), Some(access)) = (&ctx.principal, &ctx.m.config.access) else { return };
+    if g.kind == roll_auth::GrantKind::Session || result["isError"] == true || result["structuredContent"]["status"] == "approval_pending" {
+        return;
+    }
+    let s = &result["structuredContent"];
+    let untrusted = !ctx.lockdown
+        && match from {
+            From::Upstream(_) => true,
+            _ => outside_record(s) || (!outside.is_empty() && has_field(s, outside)),
+        };
+    let private = match from {
+        From::Roll(t) => t.private(),
+        From::Upstream(o) => o.private && o.action == roll_auth::scope::Action::Read,
+        From::Fronted => tools::reads_data(name),
+    };
+    if untrusted {
+        let what = match from {
+            From::Upstream(_) => format!("{name}, an upstream MCP server's answer"),
+            _ => format!("{name}, text by someone outside"),
+        };
+        access.mark(&g.id, roll_access::flow::Mark::Untrusted, &what).await;
+    }
+    if private {
+        access.mark(&g.id, roll_access::flow::Mark::Private, name).await;
+    }
+}
+
+/// Whether an answer holds an outside record (`"outside": true` anywhere in it).
+fn outside_record(v: &Value) -> bool {
+    match v {
+        Value::Object(o) => o.get("outside") == Some(&Value::Bool(true)) || o.values().any(outside_record),
+        Value::Array(a) => a.iter().any(outside_record),
+        _ => false,
+    }
+}
+
+/// Whether an answer has one of `fields` (a tool's `outside` ones) with something in it.
+fn has_field(v: &Value, fields: &[&str]) -> bool {
+    match v {
+        Value::Object(o) => fields.iter().any(|f| o.get(*f).is_some_and(|x| !x.is_null())) || o.values().any(|x| has_field(x, fields)),
+        Value::Array(a) => a.iter().any(|x| has_field(x, fields)),
+        _ => false,
+    }
 }
 
 /// A tool's product, and whether it writes (a built-in tool's method, a fronted set's
@@ -1818,7 +1894,7 @@ async fn guard_route(ctx: &Arc<Ctx>, method: &str, route: &str, body: Option<Val
     let mut req = req.body(body.map_or(Body::empty(), |b| Body::from(b.to_string()))).map_err(|e| e.to_string())?;
     // rolld keeps `X-Roll-Guard` on roll secrets' routes only for an in-process call carrying this
     // extension with tool "guard" (secrets' #169): keep both if this ever changes.
-    on_connection(ctx, req.extensions_mut(), McpCall { tool: "guard".into(), args: Arc::new(json!({ "route": route })), ip: ctx.ip, elicits: false, client: ctx.client.clone(), connection: None, quiet: true, unattended: false });
+    on_connection(ctx, req.extensions_mut(), McpCall { tool: "guard".into(), args: Arc::new(json!({ "route": route })), ip: ctx.ip, elicits: false, client: ctx.client.clone(), connection: None, quiet: true, unattended: false, egress: false });
     let resp = match ctx.m.api.clone().oneshot(req).await {
         Ok(r) => r,
         Err(e) => match e {},
@@ -1887,7 +1963,7 @@ async fn read_route_as(ctx: &Arc<Ctx>, route: &str, what: &str, args: Value, una
         req = req.header(k, v);
     }
     let mut req = req.body(Body::empty()).map_err(|e| fail(e.to_string()))?;
-    on_connection(ctx, req.extensions_mut(), McpCall { tool: what.into(), args: Arc::new(args), ip: ctx.ip, elicits: false, client: ctx.client.clone(), connection: None, quiet: false, unattended });
+    on_connection(ctx, req.extensions_mut(), McpCall { tool: what.into(), args: Arc::new(args), ip: ctx.ip, elicits: false, client: ctx.client.clone(), connection: None, quiet: false, unattended, egress: false });
     let resp = match ctx.m.api.clone().oneshot(req).await {
         Ok(r) => r,
         Err(e) => match e {},

@@ -71,6 +71,9 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
     if let Some(code) = p.code {
         let c = code.clone();
         r.by_fn("default-branch", move |repo: &str| c.default_branch_of(repo));
+        // The flow guard's (roll_access::flow): a write to a public repo sends data out.
+        let c = code.clone();
+        r.by_fn("public-repo", move |repo: &str| c.is_public(repo).then(|| repo.to_string()));
         for kind in ["change", "thread", "work", "document"] {
             let code = code.clone();
             r.by_fn(kind, move |id: &str| code.repo_of(kind, id));
