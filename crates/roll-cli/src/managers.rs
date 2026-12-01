@@ -108,14 +108,14 @@ fn place(name: &str, base: &str, from: &str) -> anyhow::Result<(String, String)>
 }
 
 /// A CLI's run: its stdout, or the last line of its stderr when it failed.
-enum Ran {
+pub(crate) enum Ran {
     Ok(Vec<u8>),
     Failed(String),
 }
 
 /// Run `bin args` with the user's own environment (their logins), with nothing on stdin. Its
 /// stdout is read up to 16 MiB, its stderr's end kept, and it's killed after 60 s.
-async fn run(bin: &str, args: &[&str]) -> anyhow::Result<Ran> {
+pub(crate) async fn run(bin: &str, args: &[&str]) -> anyhow::Result<Ran> {
     let what = format!("{bin} {}", args.iter().take(2).copied().collect::<Vec<_>>().join(" "));
     let mut child = tokio::process::Command::new(bin)
         .args(args)

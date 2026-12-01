@@ -151,7 +151,9 @@ class RollSecretsSpringTest {
             assertTrue(Set.of("DB_URL", "API_KEY").containsAll(e.keys()), e.keys().toString());
             assertFalse(e.toString().contains("fake"));
 
-            // Closing the context stops the watch.
+            // Closing the context stops the watch: the long poll in flight (already counted) is
+            // cancelled, and no request starts once the close has begun.
+            assertTrue(rolld.awaitHeld(5_000), "no long poll held");
             app.close();
             int asked = rolld.seen().size();
             Thread.sleep(1_500);

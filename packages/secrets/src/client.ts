@@ -1,5 +1,5 @@
 import { SecretsError } from "./errors.js";
-import { openSealed } from "./seal.js";
+import { openSealed, publicKey } from "./seal.js";
 import type { Deleted, ExportFormat, Lease, Problem, SealedValues, Secret, SecretInfo, Totp, TransitPublicKey, Values, ValuesDelta, Written } from "./types.js";
 
 export type ClientOptions = {
@@ -61,8 +61,29 @@ function failure(res: Response, text: string): SecretsError {
   } catch {
     // not JSON: the status says it
   }
-  return new SecretsError(err.error ?? `${res.status} ${res.statusText}`.trim(), res.status, err.code ?? null);
+  const after = res.status === 429 ? res.headers.get("retry-after")?.trim() : undefined;
+  const retryAfter = after && /^\d+$/.test(after) ? Number(after) : null;
+  return new SecretsError(err.error ?? `${res.status} ${res.statusText}`.trim(), res.status, err.code ?? null, retryAfter);
 }
+
+/**
+ * How long a watch waits after a round that failed (`failures` in a row), as the Go, Python, Java,
+ * .NET and Ruby clients do: 1 s doubling with each failure, with jitter, never past the interval;
+ * at least a 429's `Retry-After` (at most an hour); and a refused token (401, 403) the whole
+ * interval, since asking again soon won't change it. A watch never stops by itself: `onError` sees
+ * each failure, and a token given `reveal` back recovers without a restart.
+ */
+function watchBackoff(error: unknown, failures: number, every: number): number {
+  const d = Math.min(every, 1000 * 2 ** Math.min(failures - 1, 20));
+  const backoff = d / 2 + (Math.random() * d) / 2;
+  if (!(error instanceof SecretsError)) return backoff;
+  if (error.status === 401 || error.status === 403) return every;
+  if (error.status === 429 && error.retryAfter !== null) return Math.max(Math.min(error.retryAfter, 3600) * 1000, backoff);
+  return backoff;
+}
+
+/** The associated data rolld seals a resolve's values with (crates/roll-secrets/src/api.rs, `resolve`). */
+const sealContext = (project: string, environment: string, consumer: string) => `roll-secrets:${project}:${environment}:${consumer.trim()}`;
 
 /** Where a workload's OIDC token comes from: called again for each login (a file replaced on disk, a fresh CI token). */
 export type TokenSource = () => string | Promise<string>;
@@ -449,6 +470,8 @@ function makeClient(options: ClientOptions, login?: ReturnType<typeof relogin>) 
       leases = v.leases;
       await o.onChange(v);
     };
+    // Rounds that failed in a row: the wait after one grows with them (`watchBackoff`).
+    let failures = 0;
     const tick = async () => {
       if (stopped) return;
       // How soon to ask again: at once after a held or changed answer, else `every`.
@@ -472,7 +495,10 @@ function makeClient(options: ClientOptions, login?: ReturnType<typeof relogin>) 
             fail(e);
           });
         }
+        failures = 0;
       } catch (e) {
+        // Never at once after a failed read: the digest still differs, so that would loop.
+        next = watchBackoff(e, ++failures, every);
         fail(e);
       }
       if (!stopped) timer = setTimeout(tick, next);
@@ -511,12 +537,44 @@ function makeClient(options: ClientOptions, login?: ReturnType<typeof relogin>) 
     };
   }
 
-  /** A sealed resolve's values, opened with the key pair whose public key was `sealTo`. */
-  function open(r: SealedValues, secretKey: Uint8Array): Record<string, string> {
-    return JSON.parse(new TextDecoder().decode(openSealed(r.sealed, secretKey, r.context))) as Record<string, string>;
+  /**
+   * A sealed resolve's values, opened with the key pair whose public key was `sealTo`, only as what
+   * was asked: the box must be sealed for this project, `environment` and `consumer` (the context
+   * the answer carries isn't trusted). Throws `SecretsError` (code `sealed_context`) for an answer
+   * sealed for anything else.
+   */
+  async function open(r: SealedValues, secretKey: Uint8Array, asked: { environment: string; consumer: string }): Promise<Record<string, string>> {
+    const context = sealContext(await projectId(), asked.environment, asked.consumer);
+    if (r.context !== context) throw new SecretsError(`the sealed values are for ${r.context}, not ${context}`, 502, "sealed_context");
+    let plain: Uint8Array;
+    try {
+      plain = openSealed(r.sealed, secretKey, context);
+    } catch {
+      throw new SecretsError(`the sealed values don't open as ${context}`, 502, "sealed_context");
+    }
+    let values: unknown;
+    try {
+      values = JSON.parse(new TextDecoder().decode(plain));
+    } catch {
+      values = null;
+    }
+    if (!values || typeof values !== "object" || Array.isArray(values)) throw new SecretsError("the sealed values aren't a map", 502);
+    return values as Record<string, string>;
   }
 
-  return { values, secret, storedValue, set, delete: del, resolve, digest, totp, renew, watch, open, transit, project: projectId };
+  /**
+   * `resolve` with the values sealed to `secretKey`'s public key on the server and opened here (they
+   * are never in the clear between the two), as the other clients' `resolveSealed`: opened only
+   * as the project, environment and consumer asked for.
+   */
+  async function resolveSealed(environment: string, o: { consumer: string; path?: string; secretKey: Uint8Array }): Promise<Values> {
+    const r = await resolve(environment, { consumer: o.consumer, path: o.path, sealTo: publicKey(o.secretKey) });
+    const values = await open(r, o.secretKey, { environment, consumer: o.consumer });
+    const { sealed: _sealed, context: _context, ...rest } = r;
+    return { ...rest, values };
+  }
+
+  return { values, secret, storedValue, set, delete: del, resolve, resolveSealed, digest, totp, renew, watch, open, transit, project: projectId };
 }
 
 export type SecretsClient = ReturnType<typeof createClient>;
