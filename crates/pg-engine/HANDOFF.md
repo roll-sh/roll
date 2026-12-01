@@ -26237,6 +26237,48 @@ instructions, base -> change:
 So on the shipped build the change is level on TPC-H's total, -0.9% on bulk and the range reads.
 q01's +0.94% sits at the edge of the placement noise.
 
+## The standing on the shipped build, 2026-12-01 (agent 359)
+
+BENCH "Standing, 2026-12-01" re-measures roll's column of the standing on origin's `6e6562be3` with one
+shipped build (`tools/dist-pgo.sh --out`, its own training, staleness 0 of 3,152 hot functions).
+PostgreSQL 18.6's and pgrust's columns are agent 314's (2026-11-24) and agent 333's (TPC-B-like,
+2026-11-26), not rerun. No code changed. New in the table: a row group read with one L0 file of
+another table above the last level (agent 358's state b), the point select over the simple protocol
+(roll only), and each read cell's LSM state when its reads start.
+
+- User instructions, the rows that decide: the 22 66.79 G (74.93 on 11-27) against pgrust's 86.56
+  (0.77x); the bulk script 59.77 G against 86.14 (0.69x); TPC-B-like by 333's measure 232.9 k / 242.9 k
+  a transaction against PostgreSQL's 313.9 k / 341.2 k; a point select 28.4 k / 27.5 k against pgrust's
+  43.5 k / 45.2 k; the range reads 253.7 k and 1.613 M against PostgreSQL's 347.4 k and 2.103 M; idle
+  sessions 10.5 / 39.0 / 293 MB.
+- With the L0 file: the 22 +0.20%, the point select -0.9% (extended) / +1.0% (simple), the 100-row
+  read -0.4%; no row changes sides.
+- Behind, largest ratio first, with owners (BENCH has the table): the bulk DELETE with its compaction
+  3.48x pgrust (agent 351); q02 1.83x pgrust (none); q14 1.70x pgrust (agent 356); the count after the
+  DELETE 1.68x pgrust (format 5, agent 356); q11 1.67x PostgreSQL (none); q20 1.66x PostgreSQL (none);
+  CREATE UNIQUE INDEX 1.16x pgrust (none); q08 1.11x, q01 1.09x, q19 1.06x, q16 1.02x (none); q10
+  1.01x (agent 352). No longer behind: TRUNCATE, q05, q17, q04, q07, q03, q21, q13, CREATE INDEX.
+- What the table cannot say: the machine was nearly quiet today (0.0-0.7 foreign cores on the server
+  CPUs for most cells) and loaded on the days PostgreSQL and pgrust were measured (4-7.6 by
+  `lane.sh`). Cycles, tps, p99, wall times and kernel instructions a read are marked † and claim
+  nothing; roll's user instructions a read also fall on a quiet lane (its polling), so part of the
+  read cells' drop since 11-27 is the lane. A same-day run of all three settles those rows; it was
+  not this task's (the brief: roll only).
+- TPC-B-like: no compaction fell into either counted window today and one fell into each of 344's:
+  36-42 k of the 49-54 k drop a transaction is that, 12.7 k is the connection threads' (227.5 k ->
+  214.9 k at 8 clients).
+- A read cell's "fresh" state is not always the same: after `pgbench -i`, CHECKPOINT and the quiet
+  wait one trial run began its reads with three L0 files (the primary key's index, 10.5 MB, among
+  them) where every cell of the table began with none. The harness records the manifest in each
+  cell's line now (`lsm=`); a cell should be read with it.
+- The first close after a load rewrites the load's linked runs and takes the memtable with them, so
+  358's state b needs a clean restart before its write (`lsm-states.sh`'s load does one; the
+  standing's read cells did not, and the harness's state b does now).
+
+Left: the rows above; a same-day three-server run for the † rows. Harness `~/.cache/a359/bench`
+(`cells.sh`, `chainc.sh`, `table3.py`; `STATE=b` on `tpch.sh` / `oltp.sh`). The shipped recipe took 87
+minutes on a machine at load 15-40 (client 28 min, instrumented 26, training 13, optimised 20).
+
 ## The standing on the shipped build, 2026-11-27 (agent 344)
 
 BENCH "Standing, 2026-11-27" re-measures roll's column of the standing on origin's `19c7a8758` with
