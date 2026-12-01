@@ -1053,7 +1053,7 @@ async fn get_prompt(State(g): G, Path((id, prompt)): Path<(String, String)>, ext
     };
     let r = match g.read_item(&up, &lane, &item, &ext, "prompts/get", json!({ "name": item.name, "arguments": arguments })).await {
         Ok(r) => r,
-        Err(r) => return Ok(r),
+        Err(r) => return Ok(*r),
     };
     let messages: Vec<Value> = r["messages"].as_array().into_iter().flatten().take(BLOCKS_MAX).map(|m| json!({ "role": if m["role"] == "assistant" { "assistant" } else { "user" }, "block": block(&m["content"]) })).collect();
     Ok(Json(json!({ "upstream": up.id, "prompt": item.name, "outside": true, "upstream_description": r["description"].as_str(), "messages": messages })).into_response())
@@ -1081,7 +1081,7 @@ async fn complete_prompt(State(g): G, Path((id, prompt)): Path<(String, String)>
     let params = json!({ "ref": { "type": "ref/prompt", "name": item.name }, "argument": { "name": name, "value": value }, "context": { "arguments": context } });
     let r = match g.read_item(&up, &lane, &item, &ext, "completion/complete", params).await {
         Ok(r) => r,
-        Err(r) => return Ok(r),
+        Err(r) => return Ok(*r),
     };
     let values: Vec<Value> = r["completion"]["values"].as_array().into_iter().flatten().filter_map(Value::as_str).take(100).map(|v| json!({ "upstream_text": clip(v, 512), "outside": true })).collect();
     Ok(Json(json!({ "upstream": up.id, "prompt": item.name, "outside": true, "values": values, "has_more": r["completion"]["hasMore"] == true })).into_response())
@@ -1107,7 +1107,7 @@ async fn read_resource(State(g): G, Path((id, resource)): Path<(String, String)>
     }
     let r = match g.read_item(&up, &lane, &item, &ext, "resources/read", json!({ "uri": uri })).await {
         Ok(r) => r,
-        Err(r) => return Ok(r),
+        Err(r) => return Ok(*r),
     };
     let contents: Vec<Value> = r["contents"]
         .as_array()
@@ -1585,32 +1585,32 @@ impl Gateway {
     /// One read of a pinned prompt or resource, limited, checked and counted as a call is: the
     /// operator's limits and an upstream's hold first, then the pin against what the upstream
     /// lists now, then the request. Its result, or roll's answer instead.
-    async fn read_item(&self, up: &Upstream, lane: &Lane, item: &PinnedItem, ext: &Extensions, method: &str, params: Value) -> Result<Value, Response> {
+    async fn read_item(&self, up: &Upstream, lane: &Lane, item: &PinnedItem, ext: &Extensions, method: &str, params: Value) -> Result<Value, Box<Response>> {
         if let Some(r) = self.too_many(up, lane, ext) {
-            return Err(r);
+            return Err(Box::new(r));
         }
         let what = item.kind.as_str();
         match self.hashes(up, lane).await {
             Err(why) => {
                 if let Some(r) = self.lane(up, ext).await.err().and_then(|f| f.refusal()) {
-                    return Err(r);
+                    return Err(Box::new(r));
                 }
                 if lane.person.is_none()
                     && let Err(f) = self.credential(up, lane, false).await
                     && let Some(r) = f.refusal()
                 {
-                    return Err(r);
+                    return Err(Box::new(r));
                 }
                 if let Some(r) = self.busy(up, lane) {
-                    return Err(r);
+                    return Err(Box::new(r));
                 }
                 self.health.record(&up.id, Outcome::Unreachable(&why));
-                return Err(refuse(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{} can't be checked against its review: {why}", up.name)));
+                return Err(Box::new(refuse(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{} can't be checked against its review: {why}", up.name))));
             }
             Ok(now) => match now.get(&item.kind.key(&item.name)) {
                 Some(h) if *h == item.hash => {}
-                Some(_) => return Err(refuse(StatusCode::CONFLICT, "held", format!("{}'s {what} {} changed since it was reviewed: it's held until an operator reviews it again", up.name, item.name))),
-                None => return Err(refuse(StatusCode::CONFLICT, "held", format!("{} no longer lists the {what} {}: it's held until an operator reviews it again", up.name, item.name))),
+                Some(_) => return Err(Box::new(refuse(StatusCode::CONFLICT, "held", format!("{}'s {what} {} changed since it was reviewed: it's held until an operator reviews it again", up.name, item.name)))),
+                None => return Err(Box::new(refuse(StatusCode::CONFLICT, "held", format!("{} no longer lists the {what} {}: it's held until an operator reviews it again", up.name, item.name)))),
             },
         }
         let sent = Instant::now();
@@ -1623,17 +1623,17 @@ impl Gateway {
             Err(f @ Failure::Rpc { .. }) => {
                 let said = f.words();
                 self.health.record(&up.id, Outcome::ToolError(sent.elapsed(), &said));
-                Err((StatusCode::BAD_GATEWAY, Json(json!({ "error": format!("{} answered an error to this {what}", up.name), "code": "upstream_error", "outside": true, "upstream_text": said }))).into_response())
+                Err(Box::new((StatusCode::BAD_GATEWAY, Json(json!({ "error": format!("{} answered an error to this {what}", up.name), "code": "upstream_error", "outside": true, "upstream_text": said }))).into_response()))
             }
             Err(Failure::Busy(wait)) => {
                 let when = wait.map_or_else(|| "it didn't say for how long: try again later".to_string(), |w| format!("nothing more is sent to it for now: try again in {} s", seconds(w)));
                 let why = format!("{} asked roll to wait (it answered HTTP 429), {when}", up.name);
                 self.health.record(&up.id, Outcome::Limited(&why));
-                Err(too_many("upstream_busy", why, wait, None))
+                Err(Box::new(too_many("upstream_busy", why, wait, None)))
             }
             Err(f) => {
                 if let Some(r) = f.refusal() {
-                    return Err(r);
+                    return Err(Box::new(r));
                 }
                 let why = f.words();
                 // A page to open is passed on for a tool's call alone; asking is an answer.
@@ -1644,7 +1644,7 @@ impl Gateway {
                     self.health.record(&up.id, Outcome::Unreachable(&why));
                     "upstream_unreachable"
                 };
-                Err(refuse(StatusCode::BAD_GATEWAY, code, format!("{} didn't answer the {what}: {why}", up.name)))
+                Err(Box::new(refuse(StatusCode::BAD_GATEWAY, code, format!("{} didn't answer the {what}: {why}", up.name))))
             }
         }
     }
@@ -2322,7 +2322,8 @@ impl Session {
             if let Some(name) = params["name"].as_str().filter(|_| method == "tools/call" || method == "prompts/get") {
                 h.push(("mcp-name".to_string(), name.to_string()));
             }
-            if let Some(uri) = params["uri"].as_str().filter(|_| method == "resources/read") {
+            // A header's value is visible ASCII: a URI past that is named by its body alone.
+            if let Some(uri) = params["uri"].as_str().filter(|u| method == "resources/read" && u.bytes().all(|b| b.is_ascii_graphic())) {
                 h.push(("mcp-name".to_string(), uri.to_string()));
             }
         }

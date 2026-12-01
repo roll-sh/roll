@@ -70,7 +70,7 @@ describe("the MCP servers panel", () => {
     expect(fake.disconnect).toHaveBeenCalledWith("mcpu_github");
   });
 
-  it("pins the tools an admin ticked with the hashes they were read with, limits the server's calls, and reads again when one moved", async () => {
+  it("pins the tools, prompts and resources an admin ticked with the hashes they were read with, limits the server's calls, and reads again when one moved", async () => {
     const tool = (description: string) => ({ name: "t", description, inputSchema: { type: "object" } });
     const detail = (changedTo: string): UpstreamDetail => ({
       ...upstream("github", connected),
@@ -82,6 +82,10 @@ describe("the MCP servers panel", () => {
         { name: "create_issue", listed_as: "github__create_issue", action: "write", hash: "h-old", state: "held", held: "changed", pinned: tool("Open an issue"), now: tool(changedTo), now_hash: `h-${changedTo.length}` },
       ],
       unpinned: [{ name: "close_issue", reason: "new", now: tool("Close an issue"), now_hash: "h-close", action: "delete" }],
+      prompts: [{ name: "triage", listed_as: "github__triage", hash: "h-triage", state: "offered", pinned: { name: "triage", description: "Triage an issue" }, curation: { alias: null, hidden: false } }],
+      unpinned_prompts: [{ name: "release_notes", reason: "new", now: { name: "release_notes", description: "Write release notes" }, now_hash: "h-notes" }],
+      resources: [{ name: "readme", listed_as: "github__readme", hash: "h-readme", state: "offered", pinned: { name: "readme", uri: "repo://readme" }, curation: { alias: null, hidden: false } }],
+      unpinned_resources: [{ name: "issue", reason: "new", now: { name: "issue", uriTemplate: "repo://issues/{n}" }, now_hash: "h-issue" }],
       limits: { calls_per_minute: null, per_caller_per_minute: 20 },
       stats: { window_minutes: 15, calls: 1204, tool_errors: 3, unreachable: 0, limited: 7, p50_ms: 180, p95_ms: 2400, last_error_at: Date.now() - 60_000, last_error: { kind: "tool_error", upstream_text: "no such issue\u202e", outside: true } },
     });
@@ -119,18 +123,28 @@ describe("the MCP servers panel", () => {
     await waitFor(() => expect(fake.limit).toHaveBeenCalledWith("mcpu_github", { calls_per_minute: 120 }));
     await waitFor(() => expect(health.getByRole("button", { name: "Save limits" })).toBeDisabled());
 
-    // What's offered starts ticked; the changed and the new one are ticked by the reviewer.
+    // What's offered starts ticked; the changed and the new ones are ticked by the reviewer, prompts
+    // and resources beside tools.
     await userEvent.click(screen.getByRole("checkbox", { name: "Offer github__create_issue" }));
     await userEvent.click(screen.getByRole("checkbox", { name: "Offer github__close_issue" }));
-    await userEvent.click(screen.getByRole("button", { name: "Pin 3 tools" }));
-    await waitFor(() => expect(fake.review).toHaveBeenCalledWith("mcpu_github", { search: "h-search", create_issue: "h-38", close_issue: "h-close" }));
+    await userEvent.click(screen.getByRole("checkbox", { name: "Offer prompt github__release_notes" }));
+    await userEvent.click(screen.getByRole("button", { name: "Pin 3 tools, 2 prompts and 1 resource" }));
+    await waitFor(() =>
+      expect(fake.review).toHaveBeenCalledWith("mcpu_github", {
+        tools: { search: "h-search", create_issue: "h-38", close_issue: "h-close" },
+        prompts: { triage: "h-triage", release_notes: "h-notes" },
+        resources: { readme: "h-readme" },
+      }),
+    );
 
     // It moved in between (409): nothing was pinned, it's read again, and only what's offered stays ticked.
     expect(await screen.findByRole("status")).toHaveTextContent("nothing was pinned");
     await waitFor(() => expect(fake.upstream).toHaveBeenCalledTimes(2));
     await waitFor(() => expect(screen.getByRole("checkbox", { name: "Offer github__create_issue" })).not.toBeChecked());
     await userEvent.click(screen.getByRole("checkbox", { name: "Offer github__create_issue" }));
-    await userEvent.click(screen.getByRole("button", { name: "Pin 2 tools" }));
-    await waitFor(() => expect(fake.review).toHaveBeenLastCalledWith("mcpu_github", { search: "h-search", create_issue: "h-14" }));
+    // A kind with nothing ticked is still sent, as an empty map.
+    await userEvent.click(screen.getByRole("checkbox", { name: "Offer resource github__readme" }));
+    await userEvent.click(screen.getByRole("button", { name: "Pin 2 tools and 1 prompt" }));
+    await waitFor(() => expect(fake.review).toHaveBeenLastCalledWith("mcpu_github", { tools: { search: "h-search", create_issue: "h-14" }, prompts: { triage: "h-triage" }, resources: {} }));
   });
 });
