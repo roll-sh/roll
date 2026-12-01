@@ -85,6 +85,90 @@ pub fn minimal_tuple_len_order(row: &[Value], types: &[DataType], order: &[usize
     hoff + data_len(order.iter().map(|&i| (&row[i], &types[i])), ctx)
 }
 
+/// `minimal_tuple_len_order` of rows read one after another whose leading columns (in
+/// `order`) stay from one row to the next (`hashjoin::same_value`: a nested loop's outer
+/// columns in each of an outer row's joined rows): the tuple's bytes up to the last of them
+/// are kept, not counted again for each row (a numeric's and a char(n)'s length are worked
+/// out from the value). The columns tracked are found as `hashjoin::Lead` finds them.
+#[derive(Default)]
+pub struct OrderLen {
+    vals: Vec<Value>,
+    /// The tuple's data bytes after each tracked value.
+    offs: Vec<i64>,
+    miss: usize,
+    started: bool,
+}
+
+impl OrderLen {
+    pub fn of(&mut self, row: &[Value], types: &[DataType], order: &[usize], ctx: &super::ExecCtx) -> i64 {
+        if self.started && self.vals.is_empty() || super::hashjoin::lead_off() {
+            return minimal_tuple_len_order(row, types, order, ctx);
+        }
+        if !self.started {
+            self.started = true;
+            self.miss = usize::MAX;
+            self.vals.resize(order.len(), Value::Null);
+            self.offs.resize(order.len(), 0);
+            self.track(0, row, types, order, ctx);
+        }
+        let m = self.vals.iter().zip(order).take_while(|(a, i)| super::hashjoin::same_value(a, &row[**i])).count();
+        if m < self.vals.len() {
+            if m == self.miss {
+                self.vals.truncate(m);
+                self.offs.truncate(m);
+            } else {
+                self.miss = m;
+                self.track(m, row, types, order, ctx);
+            }
+        } else {
+            self.miss = usize::MAX;
+        }
+        let k = self.vals.len();
+        let has_null = order.iter().any(|&i| row[i].is_null());
+        let bitmap = if has_null { order.len().div_ceil(8) as i64 } else { 0 };
+        let hoff = maxalign(15 + bitmap + 8) - 8;
+        let off = self.offs.last().copied().unwrap_or(0);
+        hoff + data_len_from(off, order[k..].iter().map(|&i| (&row[i], &types[i])), ctx)
+    }
+
+    /// The tracked values from place `m` on become `row`'s.
+    fn track(&mut self, m: usize, row: &[Value], types: &[DataType], order: &[usize], ctx: &super::ExecCtx) {
+        let mut off = if m == 0 { 0 } else { self.offs[m - 1] };
+        for j in m..self.vals.len() {
+            let i = order[j];
+            self.vals[j] = row[i].clone();
+            off = data_len_from(off, std::iter::once((&row[i], &types[i])), ctx);
+            self.offs[j] = off;
+        }
+    }
+}
+
+/// `data_len` of values laid out after `off` bytes of the tuple's data: the bytes after them.
+fn data_len_from<'a>(mut off: i64, vals: impl Iterator<Item = (&'a Value, &'a DataType)>, ctx: &super::ExecCtx) -> i64 {
+    let text = |v: &Value, ty: &DataType| crate::types::text::format_value(v, ty, ctx.fmt());
+    for (v, ty) in vals {
+        if v.is_null() {
+            continue;
+        }
+        off += match (v, ty) {
+            (Value::Int4(_) | Value::Date(_) | Value::Oid(_) | Value::Float4(_), _) => align(off, 4) - off + 4,
+            (Value::Int8(_) | Value::Float8(_) | Value::Timestamp(_) | Value::Timestamptz(_) | Value::Time(_), _) => {
+                align(off, 8) - off + 8
+            }
+            (Value::Int2(_), _) => align(off, 2) - off + 2,
+            (Value::Bool(_) | Value::Char(_), _) => 1,
+            (Value::Text(s), DataType::Text | DataType::Varchar(_)) => varlena(off, s.len() as i64),
+            (Value::Text(s), DataType::Bpchar(m)) if s.is_ascii() => {
+                let n = s.len() as i64;
+                varlena(off, if *m > 4 { n.max(*m as i64 - 4) } else { n })
+            }
+            (Value::Bytea(b), _) => varlena(off, b.len() as i64),
+            _ => crate::catalog::relsize::datum_bytes(off as usize, v, ty, &text) as i64,
+        };
+    }
+    off
+}
+
 /// `minimal_tuple_len` of rows of the same columns counted one after another (a hashed
 /// DISTINCT's groups): ints, floats, dates, times, bools, text and bytea laid out inline,
 /// any other value by `minimal_tuple_len`.

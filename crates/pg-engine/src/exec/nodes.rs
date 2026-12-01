@@ -7514,6 +7514,8 @@ impl HashJoinNode {
         // (The keys of the rows in the table, in its rows' order while it has one batch: the
         // batch's table is made of them, not of the keys evaluated again.)
         let mut prekeys = Some(Vec::new());
+        // (The tuples' lengths, the columns that stay from row to row counted once a run.)
+        let mut lens = super::workmem::OrderLen::default();
         // (A Parallel Hash over a whole index-only scan: its rows read as the table's, the
         // same rows in another order, which nothing reads.)
         let inner_plan = match (&ph, &st) {
@@ -7559,7 +7561,7 @@ impl HashJoinNode {
                     continue;
                 }
                 let h = super::pghash::combine(&k, &ktypes, Some(&cat));
-                let tlen = super::workmem::minimal_tuple_len_order(&r, &ttypes, &order, ctx);
+                let tlen = lens.of(&r, &ttypes, &order, ctx);
                 hj.build_insert(r, h, tlen, ctx)?;
                 if hj.batched() {
                     prekeys = None;
