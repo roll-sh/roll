@@ -92,24 +92,30 @@ const index = await cards.hmac(email); // a lookup column over encrypted emails
 ```
 
 All six runtime clients (TypeScript, Go, Python, Java, .NET and Ruby) have this surface, and
-behave alike in two places:
+behave alike in these places:
 
-- **A sealed resolve opens only as what was asked.** The client builds the box's associated data
-  (`roll-secrets:<project>:<env>:<consumer>`, below in "Over HTTP") from the project, environment
-  and consumer it asked for, never from the `context` the answer carries, and refuses an answer
-  sealed for anything else with the code `sealed_context`. Something between the two that holds a
-  box sealed to the same key for staging, or for another consumer, can't pass it off as production.
-  The folder isn't in the associated data, so a box for another folder of the same environment
-  would still open.
+- **A sealed resolve opens only as what was asked.** The client asks for `seal_version` 2 and
+  builds the box's associated data (`roll-secrets:v2:<project>:<env>:<folder>:<consumer>`, below
+  in "Over HTTP") from the project, environment, folder and consumer it asked for, never from the
+  `context` the answer carries, and refuses an answer sealed for anything else with the code
+  `sealed_context`. Something between the two that holds a box sealed to the same key for staging,
+  for another folder or for another consumer can't pass it off as what was asked. A box's `v` is
+  compared whole: `4294967297` isn't version 1.
 - **A watch waits after a read that fails.** The digest still differs from what the watch holds,
   so asking at once would loop as fast as the round trip allows (a token that lost `reveal`, or a
   429, from every running app). It waits 1 s, doubling with each failure in a row, with jitter,
   never more than its interval; at least a 429's `Retry-After` (at most an hour); and the whole
   interval after a 401 or 403, since asking again soon won't change it. It never stops by itself:
   each failure goes to its error callback (each client's error carries a 429's `retryAfter`), and a
-  token given `reveal` back recovers without a restart. Closing Java's watch (and so a Spring
+  token given `reveal` back recovers without a restart. When the first values' callback throws,
+  nothing is running yet, so the next round delivers the same values again; after that, a callback
+  that throws waits for the next change. Closing Java's watch (and so a Spring
   context with `roll.secrets.refresh`) starts no request once it has begun, cancels the one in
   flight, and waits (5 s at most) for the watch's thread to end.
+- **The token goes only where it was sent.** No client follows a redirect to another origin with
+  `Authorization`: fetch and Go's and Python's clients drop it there, .NET's on every redirect, and
+  Java's and Ruby's follow none. No client cuts an answer short: the Go, Python, Java, .NET and
+  Ruby clients fail on one over 16 MiB.
 
 
 - **Go:** `Values(…, secrets.WithoutDynamic(), secrets.Unresolved())`, `Export`, `Set`, `Delete`,
@@ -1295,7 +1301,8 @@ URI.
   hidden again as a revealed value is (typed keys only: the row doesn't know an untyped key's
   value). The clients ask for a code (`totp(env, key)` in TypeScript, `TOTP` in Go, `totp` in
   Python) or compute one from a seed they already resolved, a sealed resolve's say (`totpAt`,
-  `TOTPAt`, `totp_at`), each checked against RFC 6238's vectors.
+  `TOTPAt`, `totp_at`), each checked against RFC 6238's vectors. They take every seed rolld takes:
+  base32 of any length, the bits left over dropped.
 
 ### Owners
 
@@ -4243,10 +4250,18 @@ unresolved reference or a dynamic credential fails the deploy, saying which. It 
   preview's environment as `app:<service>` gets its overrides and the unprotected rest, never
   production's values. Its digest leaves the protected base out the same way.
 - **Over HTTP** (another node or process): `POST …/environments/{env}/resolve`
-  `{"path": "/", "consumer": "app:<service>", "seal_to": "<X25519 public key>"}`. With `seal_to`
-  the answer is one `roll-seal-v1` box (the same box as docs/code/agents.md, "Endpoints"; associated
-  data `roll-secrets:<project>:<env>:<consumer>`), so the values are never in the clear outside the
-  process that holds the private key. Without `seal_to` it is plain JSON over the internal API.
+  `{"path": "/", "consumer": "app:<service>", "seal_to": "<X25519 public key>", "seal_version": 2}`.
+  With `seal_to` the answer is one `roll-seal-v1` box (the same box as docs/code/agents.md,
+  "Endpoints"), so the values are never in the clear outside the process that holds the private
+  key. Its associated data, also the answer's `context`:
+  - `seal_version` 2: `roll-secrets:v2:<project>:<env>:<folder>:<consumer>`, the folder in its one
+    spelling (`/`, or `/api` for `/api/`), so a box for one folder doesn't open as another. No
+    version 1 context starts `roll-secrets:v2:` (projects are `prj_…`).
+  - 1, the default, for clients from before 2: `roll-secrets:<project>:<env>:<consumer>`, which
+    names no folder.
+
+  `seal_version` without `seal_to` is a 400. Without `seal_to` the answer is plain JSON over the
+  internal API.
 
 ### roll search's inference endpoints
 
@@ -7750,7 +7765,7 @@ isn't in the workspace is 404.
 | `POST /environments/{env}/reach/cut-off?path=&key=` | `{why, tokens?, identities?, leases?, placeholders?, shares?, syncs?, backups?, freeze?}` | `CutOff`: what was cut, what was left to the operator (`skipped`: tokens reaching beyond the project) and what failed, with why (a project admin's; idempotent) |
 | `DELETE /environments/{env}/reach/cut-off?path=` | | 204: the folder's freeze lifted (a project admin's; 404 when it isn't frozen) |
 | `GET /environments/{env}/digest?path=&since=&wait=` | | `{digest}` (read: changes when the values would; a rule limited to some keys gets the digest of those keys alone, which no other key's write moves; a live link counts its value's keyed fingerprint as the product answers, read at most every 10 s, and at once when roll rotates it or the product's own password, reset or restore route changes it). With `since` (a digest the caller has) and `wait` (seconds, at most 25), a long poll: it answers as soon as the digest differs, else with the same one when `wait` runs out (at most 32 held per caller, an admin's session counting as its person and not as the one `operator`, and 4096 per node; past that it answers at once); `roll run --watch`, `roll secrets render --watch` and every runtime client's watch (TypeScript, Go, Python, Java, .NET and Ruby) use it (and roll apps' redeploys in process, through `SecretSource::wait_digest`: one held poll per environment), so a change to the project's own values reaches them in a second or two (a live link's product-side change, or another project's shared folder, within about 10 s) |
-| `POST /environments/{env}/resolve` | `{path?, consumer, seal_to?, untrusted?, dynamic?, codes?, placeholders?, placeholder_minutes?, maker?}` | `Values` or `{sealed, context, problems, leases, dynamic, linked, followed, placeholders}` (`placeholders: true`: each key bound to hosts is an `rlph_…` placeholder in `values`, named in `placeholders`, for 1 to 43,200 minutes (default 1,440); refused for a workload identity's login; `maker`: who made the consumer, who must reveal here; not a sensitive key's for a reader that couldn't read it unless its binding has `untrusted`; not a key holding a reference, which is left out as a problem; `dynamic: false`: a consumer that can't renew leases, such as a preview's service, gets no dynamic credential; those keys are left out, named in `dynamic`; a key linked to a resource the ephemeral environment branched is left out and named in `followed`, in the clear beside a sealed box: names only) |
+| `POST /environments/{env}/resolve` | `{path?, consumer, seal_to?, seal_version?, untrusted?, dynamic?, codes?, placeholders?, placeholder_minutes?, maker?}` | `Values` or `{sealed, context, problems, leases, dynamic, linked, followed, placeholders}` (`placeholders: true`: each key bound to hosts is an `rlph_…` placeholder in `values`, named in `placeholders`, for 1 to 43,200 minutes (default 1,440); refused for a workload identity's login; `maker`: who made the consumer, who must reveal here; not a sensitive key's for a reader that couldn't read it unless its binding has `untrusted`; not a key holding a reference, which is left out as a problem; `dynamic: false`: a consumer that can't renew leases, such as a preview's service, gets no dynamic credential; those keys are left out, named in `dynamic`; a key linked to a resource the ephemeral environment branched is left out and named in `followed`, in the clear beside a sealed box: names only) |
 | `GET /environments/{env}/changes?before=&limit=` | | `Change[]` newest first (without the changes that only wrote another person's personal values; `keys` never counts those) |
 | `POST /environments/{env}/changes` | `Batch` | 201 `Applied` |
 | `POST /environments/{env}/diff` | `{dotenv} \| {json}, path?` | `{added, changed, same, missing, references, linked}`: a local copy against the folder by fingerprint, names only (`reveal`, audited) |
