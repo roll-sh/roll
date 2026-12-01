@@ -549,7 +549,7 @@ function BranchesTab({ db, all, busy, run }: { db: RedisDb; all: RedisDb[]; busy
   const noWindow = db.history_retention_s === 0;
 
   return (
-    <div className="grid gap-4 lg:grid-cols-5">
+    <div className="grid items-start gap-4 lg:grid-cols-5">
       <Panel title="Branches" aside={<span className="font-mono text-[12px] text-subtle">{children.length}</span>} className="lg:col-span-3">
         {children.length === 0 ? (
           <p className="px-5 py-6 text-[13px] text-muted">

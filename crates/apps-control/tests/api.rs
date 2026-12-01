@@ -3863,6 +3863,29 @@ async fn a_private_previews_services_reach_each_other() {
     // A link followed again by someone already in: its token off the URL the app sees.
     let (_, _, body) = ask("GET", &api_h, "/cart?roll_share=x&y=1", &[("cookie", &cookie)]).await;
     assert_eq!(body["query"], "y=1", "{body}");
+    // A grant in a URL becomes a cookie on a navigation only: any page can put the URL in an
+    // `<img>`, and the cookie would sign the reviewer in as its owner's guest.
+    struct Shared;
+    #[async_trait]
+    impl apps_control::integrations::PreviewShares for Shared {
+        async fn live(&self, _service: &str, _env: &str, token: &str, _followed: bool) -> Option<apps_control::integrations::Share> {
+            (token == "share-1").then_some(apps_control::integrations::Share { ends_ms: i64::MAX / 2, notes: true })
+        }
+        async fn note(&self, _service: &str, _env: &str, _token: &str, _body: &[u8]) -> Result<String, (u16, String)> {
+            Err((404, String::new()))
+        }
+        async fn notes(&self, _service: &str, _env: &str, _token: &str, _path: &str) -> Vec<apps_control::integrations::Note> {
+            Vec::new()
+        }
+    }
+    w.apps.set_preview_shares(Arc::new(Shared));
+    let shared = format!("/__roll/pass?roll_share=share-1&from={}&to=%2F", q(&web));
+    let image = [("sec-fetch-mode", "no-cors"), ("sec-fetch-dest", "image")];
+    let (st, hd, _) = ask("GET", &api_h, &shared, &image).await;
+    assert!(st == StatusCode::FORBIDDEN && hd.get("set-cookie").is_none() && hd["cache-control"] == "no-store" && hd["referrer-policy"] == "no-referrer", "{st} {hd:?}");
+    assert_eq!(ask("GET", &api_h, "/?roll_share=share-1", &image).await.0, StatusCode::FORBIDDEN, "nor the share link itself");
+    let (st, hd, _) = ask("GET", &api_h, &shared, &[("sec-fetch-mode", "navigate"), ("sec-fetch-dest", "document")]).await;
+    assert!(st == StatusCode::FOUND && hd["set-cookie"].to_str().unwrap().starts_with("roll_share_pv-1=share-1;"), "{st} {hd:?}");
     // 4. A cookie's request another site's page made (its Origin): 403, never the app's; the
     // preview's own page's goes on, and one without the cookie reads why.
     let (st, hd, _) = ask("POST", &api_h, "/cart", &[("cookie", &cookie), ("origin", "http://shop-pv-2.apps.localhost:7080")]).await;
@@ -3930,9 +3953,16 @@ async fn a_private_previews_services_reach_each_other() {
     r.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, session: "ses_1".into() });
     let t: Value = serde_json::from_slice(&w.api.clone().oneshot(r).await.unwrap().into_body().collect().await.unwrap().to_bytes()).unwrap();
     let url = t["url"].as_str().unwrap_or_else(|| panic!("{t}"));
-    let (st, hd, _) = ask("GET", &web2_h, &path_of(url, &web2), &[("cookie", &format!("roll_visit_state_pv-2={state}"))]).await;
-    assert_eq!(st, StatusCode::FOUND, "{hd:?}");
+    let state_cookie = format!("roll_visit_state_pv-2={state}");
+    let (st, hd, _) = ask("GET", &web2_h, &path_of(url, &web2), &[("cookie", &state_cookie), ("sec-fetch-mode", "cors"), ("sec-fetch-dest", "empty")]).await;
+    assert!(st == StatusCode::FORBIDDEN && hd.get("set-cookie").is_none(), "a ticket opens nothing but a navigation: {hd:?}");
+    let (st, hd, _) = ask("GET", &web2_h, &path_of(url, &web2), &[("cookie", &state_cookie), ("sec-fetch-mode", "navigate"), ("sec-fetch-dest", "document")]).await;
+    assert_eq!(st, StatusCode::FOUND, "and stays for one: {hd:?}");
     let session = hd["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
+    // Her session and a share link's cookie (one another page planted): she's herself.
+    let (_, _, alone) = ask("GET", &web2_h, "/me", &[("cookie", &session)]).await;
+    let (st, _, both) = ask("GET", &web2_h, "/me", &[("cookie", &format!("roll_share_pv-2=share-1; {session}"))]).await;
+    assert!(st == StatusCode::OK && alone["visitor"].is_string() && both["visitor"] == alone["visitor"] && both["cookie"] == "", "{alone} {both}");
     let signed_in = || ask("GET", &web2_h, "/x", &[("cookie", session.as_str()), ("sec-fetch-dest", "document")]);
     let (st, hd, _) = signed_in().await;
     let first = hd["location"].to_str().unwrap().to_string();
@@ -9453,7 +9483,7 @@ async fn a_forks_tree_cant_read_a_private_previews_grants() {
     assert_eq!(settled(&w, &id, "pv-1", d["id"].as_str().unwrap()).await["status"], "active");
     let h = host(&e["url"]);
     let get = |path: String, cookie: Option<String>| {
-        let mut r = Request::builder().uri(path).header("host", &h).header("accept", "text/html").header("sec-fetch-dest", "document");
+        let mut r = Request::builder().uri(path).header("host", &h).header("accept", "text/html").header("sec-fetch-mode", "navigate").header("sec-fetch-dest", "document");
         if let Some(c) = cookie {
             r = r.header("cookie", c);
         }
