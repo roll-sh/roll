@@ -138,6 +138,45 @@ database's data in"](README.md#moving-a-databases-data-in).
   (PgBouncer, a `-pooler` host).
 - The roll database must be empty. `--into-existing` copies into one that has tables. If the dump
   makes a name that is already there, the copy fails and changes nothing.
+
+### Move a large database with minutes of downtime
+
+A copy reads one snapshot, so the old app takes no writes while it runs. For a large database,
+let the roll database follow the old one instead, and stop writes only for the cutover. The old
+database's `wal_level` must be `logical`; each platform's section says whether it can be. The
+rules are in the reference, ["Following the source until a
+cutover"](README.md#following-the-source-until-a-cutover).
+
+1. Copy and keep following. The old app keeps running:
+
+   ```sh
+   heroku config:get DATABASE_URL -a old-app | roll apps data copy -s api --from-url --follow
+   ```
+
+   The last line names the copy (`job_…`) and says that the roll database follows the old one.
+   A copy that the old database can't follow is refused with what to change (exit code 71).
+2. Check how far behind it is:
+
+   ```sh
+   roll apps data copy -s api --status job_…
+   ```
+
+3. Stop writes to the old database: put the old app in maintenance mode, or scale it to zero.
+   If the roll service already serves the traffic, the cutover does this for you.
+4. Cut over. Each step prints its outcome:
+
+   ```sh
+   roll apps data copy -s api --cutover job_…
+   ```
+
+   The cutover puts the roll environment in maintenance, waits until the roll database has every
+   change, sets its sequences, drops the subscription and the old database's replication slot,
+   redeploys the service with the roll database's `DATABASE_URL`, and lifts maintenance.
+5. Remove `OLD_DATABASE_URL`, as after a copy.
+
+To stop following without a cutover, run `roll apps data copy -s api --cancel job_…`. A follow
+that nobody cuts over ends by itself after 7 days, with a warning a day before. Until it ends,
+the old database keeps its write-ahead log for the replication slot.
 - Add `-e staging` to copy into another environment's database.
 
 ### A volume's files
@@ -231,7 +270,8 @@ has no `ROLL_GIT_COMMIT`. See ["Secrets and environments"](README.md#secrets-and
 config vars, see ["From the running app"](#from-the-running-app).
 
 The database's URL for ["Move the data"](#move-the-data) is the app's `DATABASE_URL` config var:
-`heroku config:get DATABASE_URL -a <app>`.
+`heroku config:get DATABASE_URL -a <app>`. Heroku Postgres doesn't replicate to a server outside
+Heroku, so `--follow` is refused: copy once, with the old app in maintenance.
 
 | In Heroku | In roll.toml |
 | --- | --- |
@@ -445,6 +485,8 @@ more than one.
 
 The database's URL for ["Move the data"](#move-the-data) is the Postgres service's
 `DATABASE_PUBLIC_URL` variable. Its `DATABASE_URL` names a host that only answers inside Railway.
+Railway's Postgres is a container you control: for `--follow`, run `ALTER SYSTEM SET wal_level =
+logical` as `postgres` and restart the Postgres service.
 
 | In `railway.json` | In roll.toml |
 | --- | --- |
@@ -697,7 +739,8 @@ No equivalent yet: a choice of region.
 `roll apps import` reads `render.yaml`, the Blueprint.
 
 The database's URL for ["Move the data"](#move-the-data) is the "External Database URL" on the
-database's page. The internal one only answers inside Render.
+database's page. The internal one only answers inside Render. Render sets the database's
+`wal_level`, not you: if the copy refuses `--follow` for it, copy once.
 
 | In `render.yaml` | In roll.toml |
 | --- | --- |
@@ -918,7 +961,8 @@ No equivalent yet: a choice of region.
 
 For ["Move the data"](#move-the-data), the database needs an address that the internet can
 reach. A Fly Postgres app answers on its private network only, unless you gave it a public
-address.
+address. A Fly Postgres app is a server you run: for `--follow`, run `ALTER SYSTEM SET wal_level =
+logical` as `postgres` and restart its machines.
 
 | In `fly.toml` | In roll.toml |
 | --- | --- |
@@ -1078,7 +1122,9 @@ roll up
 ```
 
 The database is the storage provider's, not Vercel's. For ["Move the data"](#move-the-data), use
-the provider's direct (unpooled) URL.
+the provider's direct (unpooled) URL. For `--follow` on Neon (Vercel Postgres is Neon's), turn on
+logical replication in the Neon project's settings, which restarts its computes. Supabase's
+databases have it on already.
 
 roll detects the framework (Next.js, Astro, SvelteKit, Nuxt, Remix, Vite) and builds it. A
 framework with a server runs as a web service. A build that only writes files is served as a
@@ -1361,7 +1407,8 @@ service"](#from-the-running-cloud-run-service)).
 For ["Move the data"](#move-the-data), the Cloud SQL instance needs an address that the internet
 can reach: its public IP address, with roll's addresses in its authorized networks, or the Cloud
 SQL Auth Proxy that runs on a machine that roll can reach. The `/cloudsql/…` socket only answers
-on Cloud Run.
+on Cloud Run. For `--follow`, set the instance's `cloudsql.logical_decoding` flag on (it restarts
+the instance) and give the copy's user `REPLICATION` (`ALTER USER … WITH REPLICATION`).
 
 ### From the running Cloud Run service
 

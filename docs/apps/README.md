@@ -3547,9 +3547,99 @@ copies a Postgres database somewhere else into the database the service is linke
   copy into which database, and when, is a person's call.
 - **What it doesn't do.** `pg_dump` reads servers as old as 9.2, but not one newer than the
   tools' image. An extension the source uses must be one roll Postgres has, or the copy is
-  refused naming it (above). Subscriptions aren't copied (they would start replicating from the old database's
-  publisher). A transaction pooler in front of the source (PgBouncer in transaction mode) breaks
+  refused naming it (above). Subscriptions and publications aren't copied (a subscription would
+  start replicating from the old database's publisher; a publication for all tables is a
+  superuser's to make). A transaction pooler in front of the source (PgBouncer in transaction mode) breaks
   `pg_dump`: use the database's direct URL. Redis and volume copies come later.
+
+### Following the source until a cutover
+
+A copy is one dump, so the old database takes no writes for as long as it runs: an hour for 50
+GB. Neon's logical-replication import, Heroku's follower-then-promote and AWS DMS do it with
+minutes of downtime instead, and so does `roll apps data copy --follow` (`follow: true`): the
+copy as above, then the target keeps taking the source's changes until a cutover
+(`--cutover <copy>`) moves the environment onto it.
+
+- **Lined up.** The copy makes a publication for all tables on the source (`roll_copy_<id>`;
+  `--publication NAME` takes one of the source's own instead, when its role may not make one),
+  then a logical replication slot of the same name with its snapshot exported, over a
+  replication connection it keeps open while `pg_dump --snapshot` reads at that snapshot. After
+  the restore, the target subscribes on that slot copying no rows (`copy_data = false`): every
+  change is in the dump or in the stream, never both, never neither. The job ends `succeeded`
+  with a line that says it follows; the follow itself is `GET …/data/copy/{copy}` (`roll apps
+  data copy --status <copy>`): its state and how far behind the target is, as the target's
+  subscription reads it (what it received, what it applied, the bytes between, its apply
+  errors). The environment's log says when the subscription stops receiving changes, and once an
+  hour how far behind it is.
+- **Refused** (exit code 71), with what to change:
+  - a source whose `wal_level` isn't `logical`: on RDS the parameter group's
+    `rds.logical_replication = 1` (Aurora: the cluster's), on Neon the project's logical
+    replication setting, on Cloud SQL the `cloudsql.logical_decoding` flag, Supabase's projects
+    have it (through their direct connection, not the pooler), and elsewhere `ALTER SYSTEM SET
+    wal_level = logical` and a restart. Heroku Postgres doesn't replicate to a server outside
+    Heroku at all: copy once there, with the old app in maintenance.
+  - a source older than Postgres 10, which has no logical replication.
+  - a table with no primary key or replica identity, named (three at most): under a publication
+    for all tables, an `UPDATE` or `DELETE` on one fails on the source. Give it a primary key, or
+    `ALTER TABLE … REPLICA IDENTITY FULL`. Not checked for a publication of your own.
+  - a role that may not make the publication (it's a superuser's, `rds_superuser`'s on RDS): the
+    copy says the one command to run there as one (`CREATE PUBLICATION roll_copy FOR ALL
+    TABLES`), then `--publication roll_copy`. A role without `REPLICATION` (`rds_replication` on
+    RDS), or a server with no free slot, can't make the slot.
+  - an environment with data of its own (a follow copies into the linked database itself), and a
+    second copy in an environment where one follows (409 `limit_reached`).
+- **The subscription is roll's.** It's made as the target's superuser through pg-control's
+  internal path (`SqlAs::Internal`, starting with `NO_TRIGGERS`), never the app's role: its
+  `CONNECTION` holds the source's password, which `pg_subscription.subconninfo` keeps where only
+  a superuser may read it (checked on 16, 17 and 18), and only its owner may alter or drop it.
+  The session that makes it logs no statement (an error's neither) and `pg_stat_statements`
+  keeps none of it; the connection string is an escape string, so it reads the same whatever
+  `standard_conforming_strings` the database's owner set. It applies as each table's owner
+  (`run_as_owner = false`; before 16 a subscription applied as its own superuser, so the target
+  must be 16 or newer, which every roll Postgres is), so a trigger the owner set `ENABLE ALWAYS`
+  runs with the owner's rights. The target's server dials the source at the address the copy
+  checked (`hostaddr`, the same SSRF guard), `verify-ca` and `verify-full` against its own roots
+  (`sslrootcert=system`).
+- **Nothing is left on the source.** What a follow makes is recorded before it's made
+  (`copy_follows`, the source's URL sealed). A copy that fails after the slot was made, a cancel,
+  a cutover and a process that stopped mid-copy all end the same way: the target's subscription
+  dropped without touching the source (disabled, its slot let go, dropped: this works with the
+  source gone), then the source's slot (its sender ended first) and the publication the copy
+  made, from a container on the environment's network as the copy's own (this works with the
+  target gone). A side that couldn't be dropped is tried again every 10 minutes, and the follow
+  names the SQL to run on the source yourself meanwhile (`said`). A follow nobody cuts over is
+  abandoned after 7 days: a `data.copy_expiring` event (notified by default) and a line in the
+  environment's log a day before, then it's ended. Deleting the service ends its follows first.
+- **The cutover** (`POST …/data/copy/{copy}/cutover`, `roll apps data copy --cutover <copy>
+  [--timeout SECONDS]`) answers each step's outcome, in order, and stops at the first that fails:
+  1. `maintenance`: a web service's maintenance on (roll's 503 on its public names); a worker or
+     a cron service has none, so it's paused (scaled to zero) instead. One already in
+     maintenance or paused stays so afterwards.
+  2. `caught_up`: the source's current position read, then waited for (60 s, `timeout_s` up to
+     600) until the slot has confirmed it: the target has every change made before the source
+     stopped taking writes.
+  3. `sequences`: each sequence the source used set to its `last_value` in the target (logical
+     replication carries rows, not sequences).
+  4. `ended`: the subscription, slot and publication dropped, as above.
+  5. `redeployed`: the environment's own variable named as the link's URL (`DATABASE_URL`, or
+     with the link's prefix), which pointed at the old database, removed (unless it's this
+     database already), then redeployed and followed until it's live. A paused worker gets a
+     template made again first, so it resumes on the new URL.
+  6. `serving`: maintenance lifted, or the worker resumed.
+
+  A failure before `ended` puts the environment back (`put_back`) and the copy follows again;
+  from `ended` on, maintenance stays on until it's lifted by hand (`roll apps env --serve`). The
+  cutover only stops what this environment writes: another app writing to the source (the old
+  platform's, a worker elsewhere) must be stopped first, or `caught_up` waits on it. It's
+  `deploy` (it redeploys production), the cancel `write`, the status `read`; both are audited
+  (`audit.data.copy_cutover` with each step's outcome, `audit.data.copy_canceled`). There's no
+  MCP tool: when to move production onto another database is a person's call.
+- **Canceling** (`DELETE …/data/copy/{copy}`, `--cancel <copy>`) ends the follow as above and
+  answers each side's outcome. A copy still copying is canceled as its job is, and its end drops
+  what it made. The rows already copied stay.
+- **What it doesn't do.** Logical replication carries rows, not schema: a migration on the
+  source while it's followed stops the subscription (the environment's log says so) until the
+  target has the same change. Large objects aren't replicated, nor are unlogged tables.
 
 ## Deploy hooks
 
