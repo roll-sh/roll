@@ -1983,6 +1983,72 @@ async fn a_notes_people_are_told_by_mail() {
     assert_eq!(e.engine.store.pending_tells(&p.id).unwrap().len(), 1, "nothing more queued");
 }
 
+/// A note on a branch's preview reaches someone: a `note` event on previews' feed (for roll MCP's
+/// events and webhooks), seen only by those who see its project, and mail to the branch's last
+/// pusher as roll code said, or else to the preview's maker.
+#[tokio::test]
+async fn a_note_on_a_branch_preview_reaches_someone() {
+    use tower::ServiceExt;
+    struct Mailbox(parking_lot::Mutex<Vec<(String, String)>>);
+    impl roll_previews::ports::Visitors for Mailbox {
+        fn may_open(&self, _: &str, _: &str, _: &str) -> bool {
+            false
+        }
+        fn mail(&self, handle: &str, _project: &str, subject: &str, _text: &str) -> anyhow::Result<bool> {
+            self.0.lock().push((handle.into(), subject.into()));
+            Ok(true)
+        }
+    }
+    let e = env(json!({ "enabled": true }));
+    let mailbox = Arc::new(Mailbox(Default::default()));
+    let _ = e.engine.visitors.set(mailbox.clone());
+    // roll code said bob pushed feat-x (an agent machine's push names nobody).
+    e.code.heads.lock().insert("acme/web@feat-x".into(), "cs_x".into());
+    e.code.heads.lock().insert("acme/web@feat-y".into(), "cs_y".into());
+    let push = |branch: &str, pusher: &str| roll_previews::ports::BranchPush { repo: "acme/web".into(), branch: branch.into(), pusher: pusher.into() };
+    e.code.repos_changed.lock().pushes = vec![push("feat-x", "bob")];
+    e.engine.pass().await.unwrap();
+    let (x, _) = e.engine.create(&e.project, "acme/web", Some("feat-x"), None, "ada").await.unwrap();
+    let (y, _) = e.engine.create(&e.project, "acme/web", Some("feat-y"), None, "ada").await.unwrap();
+    let call = |method: &str, path: String, body: serde_json::Value, who: Option<&str>| {
+        let mut req = axum::http::Request::builder().method(method).uri(path).header("content-type", "application/json").body(axum::body::Body::from(body.to_string())).unwrap();
+        if let Some(user) = who {
+            req.extensions_mut().insert(roll_auth::SignedIn { user: user.into(), handle: user.into(), admin: false, code_owner: None, session: "ses_1".into() });
+        }
+        let router = roll_previews::api::router(e.engine.clone());
+        async move {
+            let resp = router.oneshot(req).await.unwrap();
+            let status = resp.status().as_u16();
+            (status, serde_json::from_slice::<serde_json::Value>(&axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap()).unwrap_or_default())
+        }
+    };
+    let words = format!("The total is cut off {}", "and wraps ".repeat(60));
+    let note = format!("**Feedback on the preview** · `/cart` · `button.pay`\n\n{words}");
+    let (status, made) = call("POST", format!("/v1/previews/{}/notes", x.id), json!({ "body": note }), None).await;
+    assert_eq!(status, 201, "{made}");
+    assert_eq!(call("POST", format!("/v1/previews/{}/notes", y.id), json!({ "body": note }), None).await.0, 201);
+
+    // On the feed: where, by whom, an excerpt of 280 characters, as seen by the team.
+    let (_, feed) = call("GET", "/v1/previews/events?wait=1".into(), json!(null), None).await;
+    let notes: Vec<&serde_json::Value> = feed["events"].as_array().unwrap().iter().filter(|ev| ev["kind"] == "note").collect();
+    assert_eq!(notes.len(), 2, "{feed}");
+    let ev = notes.iter().find(|ev| ev["preview"] == x.id.as_str()).unwrap();
+    let d = &ev["data"];
+    assert!(ev["project"] == e.project.as_str() && ev["change"].is_null() && d["id"] == made["id"] && d["reply_to"].is_null() && d["path"] == "/cart" && d["branch"] == "feat-x" && d["by"] == "operator" && d["outside"] == false, "{ev}");
+    let excerpt = d["note"].as_str().unwrap();
+    assert!(excerpt.starts_with("The total is cut off and wraps") && excerpt.chars().count() == 280 && excerpt.ends_with('…'), "{excerpt}");
+    // Someone who doesn't see the project sees none of it.
+    let (status, theirs) = call("GET", "/v1/previews/events".into(), json!(null), Some("usr_b")).await;
+    assert!(status == 200 && theirs["events"].as_array().unwrap().iter().all(|ev| ev["project"] != e.project.as_str()) && theirs["next"].as_i64() >= feed["next"].as_i64(), "{theirs}");
+
+    // Mail: feat-x's note to its last pusher, feat-y's (nobody pushed it lately) to its maker.
+    e.engine.tend_tells().await;
+    let mut sent = mailbox.0.lock().clone();
+    sent.sort();
+    assert_eq!(sent.iter().map(|(to, _)| to.as_str()).collect::<Vec<_>>(), ["ada", "bob"], "{sent:?}");
+    assert!(sent.iter().all(|(_, subject)| subject.contains("operator left a note")), "{sent:?}");
+}
+
 /// A guest's note through a share link that takes notes: on the change as `guest:<name>`, its
 /// words inert for a pull request, the link's label said; a link that takes none refuses; ten an
 /// hour per link; a guest sees only their link's notes.
