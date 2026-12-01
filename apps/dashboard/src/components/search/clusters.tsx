@@ -1,8 +1,8 @@
 import { HorizonMark } from "@roll/brand";
 import { ChevronRight, GitBranch, Moon, Plus, RotateCcw } from "lucide-react";
 import { Link } from "@/components/link";
-import { useState } from "react";
-import { formatBytes } from "@/lib/roll-api";
+import { useEffect, useState } from "react";
+import { formatBytes, formatUsd } from "@/lib/roll-api";
 import {
   formatCount,
   formatDuration,
@@ -13,6 +13,7 @@ import {
   type SearchCluster,
   type SearchInfo,
   type SearchSettings,
+  type SearchUsageAll,
 } from "@/lib/search-api";
 import { AppShell } from "../app-shell";
 import { ago, btn, Connecting, EmptyPanel, ErrorNote, input, Offline, panel, primary, Stats } from "../ui";
@@ -95,6 +96,7 @@ export function SearchClusters() {
         <div className="arrive">
           <Overview info={info} clusters={clusters} />
           <ClusterList clusters={clusters} info={info} busy={busy} onUnload={(c) => run(`unload-${c.id}`, () => searchApi.unload(c.id))} />
+          <UsageAcross />
         </div>
       )}
 
@@ -127,6 +129,66 @@ function Overview({ info, clusters }: { info: SearchInfo; clusters: SearchCluste
         ]}
       />
     </div>
+  );
+}
+
+/** Usage over the last 30 days summed across the clusters you reach (`GET /v1/search/usage`), each
+ * with its month so far and its spend cap. */
+function UsageAcross() {
+  const [u, setU] = useState<SearchUsageAll | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  useEffect(() => {
+    let alive = true;
+    searchApi.usageAll(30).then(
+      (v) => alive && setU(v),
+      (e) => alive && setErr(e instanceof Error ? e.message : String(e)),
+    );
+    return () => {
+      alive = false;
+    };
+  }, []);
+  if (err) return <p className="mt-6 text-[13px] text-danger">{err}</p>;
+  if (!u) return null;
+  return (
+    <section className={`${panel} mt-6 overflow-hidden`} aria-label="Usage across clusters">
+      <div className="flex flex-wrap items-baseline justify-between gap-3 border-b border-line px-5 py-3">
+        <h2 className="text-[13px] font-medium">Usage, last 30 days</h2>
+        <span className="text-[12px] text-subtle">
+          AWS cost estimate {formatUsd(u.total.cost_usd)} · this month {formatUsd(u.total.month_usd)} · {formatCount(u.total.requests)} requests ·{" "}
+          {u.total.request_cpu_seconds.toFixed(1)} CPU-s
+        </span>
+      </div>
+      <table className="w-full text-[13px]">
+        <thead className="text-left text-[11px] text-subtle">
+          <tr>
+            <th className="px-5 py-2 font-normal">Cluster</th>
+            <th className="px-3 py-2 text-right font-normal">Requests</th>
+            <th className="px-3 py-2 text-right font-normal">Request CPU</th>
+            <th className="px-3 py-2 text-right font-normal">30 days</th>
+            <th className="px-3 py-2 text-right font-normal">This month</th>
+            <th className="px-5 py-2 text-right font-normal">Spend cap</th>
+          </tr>
+        </thead>
+        <tbody>
+          {u.clusters.map((c) => (
+            <tr key={c.cluster_id} className="border-t border-line">
+              <td className="px-5 py-2">
+                <Link href={`/dashboard/search/${c.cluster_id}`} className="hover:underline">
+                  {c.name}
+                </Link>
+              </td>
+              <td className="px-3 py-2 text-right font-mono tabular-nums">{formatCount(c.requests)}</td>
+              <td className="px-3 py-2 text-right font-mono tabular-nums">{c.request_cpu_seconds.toFixed(1)} s</td>
+              <td className="px-3 py-2 text-right font-mono tabular-nums">{formatUsd(c.cost.total_usd)}</td>
+              <td className="px-3 py-2 text-right font-mono tabular-nums">{formatUsd(c.month_usd)}</td>
+              <td className={`px-5 py-2 text-right font-mono tabular-nums ${c.spend_capped_at != null ? "text-danger" : "text-subtle"}`}>
+                {c.spend_cap_usd == null ? "—" : `${formatUsd(c.spend_cap_usd)}${c.spend_capped_at != null ? " reached" : ""}`}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </section>
   );
 }
 
@@ -343,9 +405,9 @@ function CreateCluster({
       {name && !valid && <p className="text-[12px] text-danger">{NAME_HINT}</p>}
       <SettingsFields value={settings} onChange={setSettings} />
       <p className="text-[12px] text-subtle">
-        The name is the cluster&apos;s user name and host label, so it can&apos;t change later. Billed only while loaded:
-        memory at {info.pricing.usd_per_gib_hour} USD per GiB-hour and {info.pricing.usd_per_million_requests} USD per
-        million requests, plus S3 storage at {info.pricing.usd_per_gb_month_s3} USD per GB-month.
+        The name is the cluster&apos;s user name and host label, so it can&apos;t change later. It costs roll only while loaded:
+        memory at {info.pricing.usd_per_gib_hour} USD per GiB-hour and the CPU its requests take at {info.pricing.usd_per_vcpu_hour} USD per
+        vCPU-hour, plus S3 storage at {info.pricing.usd_per_gb_month_s3} USD per GB-month (AWS list prices, not a price).
       </p>
     </form>
   );

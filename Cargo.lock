@@ -8709,6 +8709,7 @@ dependencies = [
  "bytes",
  "foldhash 0.2.0",
  "hashbrown 0.16.1",
+ "libc",
  "libm",
  "parking_lot",
  "rand 0.8.8",

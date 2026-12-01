@@ -1023,7 +1023,7 @@ fn print_usage_across(u: &Value) {
         f(&t["cost_usd"]),
         f(&t["month_usd"])
     );
-    println!("\n{:<24} {:>12} {:>12} {:>10} {:>12}  {}", "CLUSTER", "REQUESTS", "CPU-S", "COST", "MONTH", "CAP");
+    println!("\n{:<24} {:>12} {:>12} {:>10} {:>12}  CAP", "CLUSTER", "REQUESTS", "CPU-S", "COST", "MONTH");
     for c in u["clusters"].as_array().into_iter().flatten() {
         let cap = match c["spend_cap_usd"].as_f64() {
             Some(v) if c["spend_capped_at"].is_i64() => format!("${v:.2} reached"),

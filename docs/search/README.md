@@ -960,7 +960,7 @@ origins (browser search), once they're on main.
 | GET | `/v1/search/clusters` | list (a person: their own, and their projects' that their role lets them read: [Who sees a cluster](architecture.md#who-sees-a-cluster)); `?deleted=true`: recently deleted clusters kept for restoring, newest first, with `deleted_at` and `purge_at` (Unix seconds), the name each had and its last figures (`stored_bytes` is still billed) |
 | POST | `/v1/search/clusters` | create `{name, flavor?, parent?, at?, idle_timeout_s?, max_in_flight?, max_body_mb?, destructive_requires_name?, protected?}` (`protected`: only the project's admins and owners change its data; off unless set, and always off for a new branch); answers with `url`, `username`, `password` (once) and `id` — the shape `search-yaml run --cluster-hook` expects; `owner` is the signed-in person who isn't an admin, and a branch's is its parent's. `X-Roll-Project: prj_…` makes it in that workspace project, as its home and with no owner (`made_by`: who made it, for their caps): the caller's role there decides (an admin or owner), and its members reach it by theirs; without it a person's cluster is their own |
 | GET | `/v1/search/clusters/{id or name}` | settings, `status` (`loaded` with live index count and requests in flight, and live `docs` once every index is open, or `asleep` with `wakes_at`, unix seconds, when a background job is due to wake it), last metered `indices`/`docs`/`stored_bytes` and `own_bytes` (what a branch references that its parent's latest commit points don't; all of `stored_bytes` for a cluster that isn't a branch), `url`, `branches` (each `{id, name, parent_at, created_at}`); a branch's `parent_id`, `parent_name` and `parent_at` (Unix seconds: the parent's state it started from). roll previews compares `parent_at` with `_cat/indices`' `creation.date` (Unix milliseconds) to leave out indices the parent made after the branch, so both fields stay |
-| PATCH | `/v1/search/clusters/{id}` | `flavor`, `idle_timeout_s` (0: always loaded), `max_in_flight`, `max_body_mb`, `destructive_requires_name`, `ip_allowlist` (below), `cors` and `browser_per_minute` (above: browser search), `reindex_whitelist` (`host:port` patterns reindex from remote may read, "Migrating into roll"), `protected` (an admin's, as the whole `PATCH` is; `true` on a branch is a 400: [Who sees a cluster](architecture.md#who-sees-a-cluster)); the idle timeout, body limit, `max_in_flight`, allowlist and CORS apply at once (also to a cluster that is waking up); a new flavor or `destructive_requires_name` needs a reload: the cluster is put to sleep now, or as soon as no request runs (always-on clusters included), and keeps its current ones until then |
+| PATCH | `/v1/search/clusters/{id}` | `flavor`, `idle_timeout_s` (0: always loaded), `max_in_flight`, `max_body_mb`, `destructive_requires_name`, `ip_allowlist` (below), `cors` and `browser_per_minute` (above: browser search), `reindex_whitelist` (`host:port` patterns reindex from remote may read, "Migrating into roll"), `protected` (an admin's, as the whole `PATCH` is; `true` on a branch is a 400: [Who sees a cluster](architecture.md#who-sees-a-cluster)), `spend_cap_usd` (US dollars a UTC month, `null`: none; "Metering and pricing"); the idle timeout, body limit, `max_in_flight`, allowlist and CORS apply at once (also to a cluster that is waking up); a new flavor or `destructive_requires_name` needs a reload: the cluster is put to sleep now, or as soon as no request runs (always-on clusters included), and keeps its current ones until then |
 | DELETE | `/v1/search/clusters/{id}` | waits for running requests and for a wake in progress (which is locked out and unloaded, never left serving); the cluster leaves the list, its REST endpoint answers as for a missing cluster and its name is free at once, but its storage is kept for `--search-deleted-retention-days` (7) and billed as storage, for `restore` (0 days: removed at once); branches keep working |
 | POST | `/v1/search/clusters/{id}/restore` | a deleted cluster (by its id) back as it was within its window: data, snapshots, settings, owner, password and API keys; under its own name, else 409 and `{"name": "…"}` restores it under another (the new name is its Basic auth user, API key id suffix and host label; the password stays). Scoped like every per-cluster route (owner, admins, the operator); 404 once purged |
 | GET, POST | `/v1/search/clusters/{id}/branches` | list; branch `{name, at?}` (`at`: Unix seconds within `--search-history`) |
@@ -971,7 +971,8 @@ origins (browser search), once they're on main.
 | POST | `/v1/search/clusters/{id}/request` | console: `{method, path, body?}` (a JSON body, sent byte for byte so `_source` keeps its key order, or a string such as NDJSON, sent as is) → `{status, headers, body, took_ms, truncated}`; an answer the cluster streams (`_inference/…/_stream`) is passed through as it comes instead, with its status and `Content-Type: text/event-stream`. Accepts bodies up to the cluster's `max_body_mb` (the request may be up to twice that plus 1 MiB, for JSON escapes) |
 | GET, POST | `/v1/search/clusters/{id}/saved-searches` | Discover's saved searches, by name: `{saved_searches: [{id, name, view, mode, made_by, updated_by, created_at, updated_at}]}` (not the whole view: that's one search's own GET); save `{name, search}` → 201 with the saved search. `search` is the view: `{view, time_field?, mode, query?, filters?, range?, columns?, sort?}`, `mode` `kql`/`esql` on Elasticsearch-flavor clusters and `dql`/`ppl` on OpenSearch ones, `filters` at most 50 `{field, value, negate}` (a string of at most 4 KiB, a number or a boolean; `kql` and `dql` only, a 400 with `esql` or `ppl`), `range` `{last: "15m"\|null}` or `{gte, lt}` (epoch ms), `sort` `{column, field, order}` or null; a name is 1 to 128 characters (no control, bidi or zero-width characters), a query at most 16 KiB, the whole view at most 32 KiB as JSON. Unknown keys are 400, a name the cluster has already (trimmed) 409, at most 200 a cluster (409 past it). Read for listing, write for saving; MCP: `search_list_saved_searches`, `search_save_search` |
 | GET, PUT, DELETE | `/v1/search/clusters/{id}/saved-searches/{search}` | one, with its whole view (`search`); `PUT {name?, search?}` renames it, replaces its view, or both, recording `updated_by`; `DELETE` → 204. MCP: `search_get_saved_search`, `search_update_saved_search`, `search_delete_saved_search` |
-| GET | `/v1/search/clusters/{id}/usage?days=30` | loaded seconds, GiB-hours, requests, stored GiB-months, provider tokens (`input_tokens`, `output_tokens`; not priced), cost, and the same workload on Elastic Cloud Hosted, an Amazon OpenSearch Service domain and OpenSearch Serverless |
+| GET | `/v1/search/clusters/{id}/usage?days=30` | loaded seconds, GiB-hours, requests, `request_cpu_seconds`, `inference_cpu_seconds`, stored GiB-months, provider tokens (`input_tokens`, `output_tokens`; not priced), cost (roll's AWS cost estimate), `month_usd` (this UTC month so far), and the same workload on Elastic Cloud Hosted, Elastic Cloud Serverless (`null` past its published examples), an Amazon OpenSearch Service domain and OpenSearch Serverless NextGen ("Metering and pricing") |
+| GET | `/v1/search/usage?days=30` | usage summed over the clusters the caller reaches (`total`: requests, request and inference CPU seconds, GiB-hours, GiB-months, stored bytes, `cost_usd`, `month_usd`) and each one's (`clusters`: the per-cluster usage above with `name`, `spend_cap_usd` and `spend_capped_at`) |
 | GET | `/v1/search/clusters/{id}/metrics?range=1h\|24h\|14d` | request metrics (architecture.md, "Observability"): `{range, step_s, from, to, points, totals}`; each point (`at`, the start of its step: a minute for `1h`, 15 minutes for `24h`, 2 hours for `14d`; only steps with requests) and `totals` hold `all`, `search`, `index` and `other`, each `{requests, rate, 2xx, 4xx, 5xx, rejected, p50_ms, p95_ms, p99_ms}` (`rate` per second; `rejected`: 429s; percentiles `null` when nothing ran). Includes what the cluster's node recorded since the last metering pass |
 | GET | `/v1/search/clusters/{id}/slowlog` | the search and indexing slow logs, newest first, at most 500: `{entries, max_entries}`, each entry Elasticsearch's JSON slow log line (`@timestamp`, `log.level`, `log.logger`, `elasticsearch.index.name`, `elasticsearch.shard.id`, `elasticsearch.slowlog.{message,took,took_millis,source,total_hits,stats,search_type,total_shards,id,routing}`) |
 | GET | `/v1/search/clusters/{id}/audit?from=&to=&event=&size=` | the cluster's security audit log (below), newest first: `{flavor, retention_days, entries: [{at_ms, event, entry}], more}`. `from` (inclusive) and `to` (exclusive) are Unix milliseconds; `event` takes names or categories, comma-separated (an Elasticsearch `event.action` such as `put_user` too); `size` up to 1,000 (100). Never wakes the cluster. A read in roll's permissions, not a reveal: entries hold no secret |
@@ -1407,8 +1408,9 @@ while it sleeps and nothing through its Elasticsearch API reads or changes them.
 - **A rule** is `{name?, metric, op, threshold, window, targets}`:
   - `metric`: `p99_ms` or `p95_ms` (latency over the window, milliseconds), `error_rate` (5xx,
     percent of requests), `throttle_rate` (429s, percent of requests), `request_rate` (requests
-    a second), or `month_cost_usd` (this UTC month's cost so far, priced as `…/usage` prices it;
-    no window);
+    a second), `month_cost_usd` (this UTC month's cost so far, priced as `…/usage` prices it;
+    no window), or `spend_cap_pct` (the same as a percentage of the cluster's spend cap, no value
+    without one: "Metering and pricing"; no window);
   - `op`: `>`, `>=`, `<` or `<=`; `window`: whole minutes from `1m` to `24h` (`5m`, `2h`);
   - `targets` (1 to 5): `{type: "webhook", url, secret}` (the secret, 16 to 200 characters, is
     the receiver's too, and is never answered), or `{type: "slack" | "discord", install, channel}`:
@@ -1517,7 +1519,63 @@ Provider tokens of completions and chat answers are metered beside them, not pri
 bills them): `input_tokens` and `output_tokens`, the provider's own figures when its answer carries
 them, else roll's estimate (rag.md, "Metering"), taken each pass like requests, also from clusters
 unloaded in between. Prices are AWS list prices in `crates/search-control/src/pricing.rs`, each
-with its source.
+with its source: roll's own cost, shown as "AWS cost estimate". The price customers pay isn't set
+here.
+
+**Request CPU.** A request is billed by the CPU it took, so a 60-second ES|QL query costs its
+minute of a vCPU and a ping almost nothing (`request_cpu_seconds`, `cost.request_cpu_usd`, at
+`usd_per_vcpu_hour`). The node charges a request's thread CPU time (`CLOCK_THREAD_CPUTIME_ID`) on
+every thread it runs on to its cluster (`search_index::cpu`): each poll of its future from admission
+to its answer being durable (a search's `block_in_place` included), the blocking thread a search
+runs on, the search pool's segment slices, and a refresh's buffer writes. Regions nest without
+counting a nanosecond twice, so a request that calls another cluster in process charges each its
+own share. Not counted: background merges and flushes, the embedding pool (billed as inference),
+a streamed answer's body after the first byte, a script's compile thread. The meter keeps a
+counter per cluster instance (one `Arc<AtomicU64>`) and nothing per request; the cost is two reads
+of the thread clock per poll or pool job. A small flat part per request remains,
+`usd_per_million_requests`, for what the measurement doesn't see (TLS, reading and parsing the
+request, authentication and admission, writing the answer, the front proxy):
+`UNMEASURED_CPU_SECONDS_PER_REQUEST` of a vCPU each, measured on `search-dev` as the node's process
+CPU over a run of small requests less what was charged to them. Requests used to be billed flat at
+$0.005 a million (2,000 small requests a vCPU-second); a cheap request now costs less than that,
+a heavy one what it used.
+
+**Usage across clusters.** `GET /v1/search/usage?days=30` (`roll search usage`, the MCP tool
+`search_usage_all`, the Search page's usage panel) sums the clusters the caller reaches (a person's own and their projects' as
+roll-access decides; every cluster for the operator) and lists each one's usage, cost, this month
+so far (`month_usd`) and spend cap.
+
+**Spend cap** (`crates/search-control/src/spend.rs`; off by default). `PATCH …/{id}
+{"spend_cap_usd": 25}` sets the most a cluster's UTC month may cost (`null` removes it; `roll search
+clusters set app --spend-cap 25`, the Usage tab). Every metering pass compares each capped
+cluster's month so far with its cap, after recording the pass's usage. At the cap:
+
+- its endpoint answers every client and linked cluster 429 `es_rejected_execution_exception`,
+  `reason_code: spend_cap`, with a reason naming the cap and how to raise it, before waking it or
+  checking further credentials (a request that names the cluster learns it's capped);
+- the console and the control plane's routes that search or write for a person answer the same;
+  its reads that don't search (the cluster, its indices, mappings, settings, usage, metrics) keep
+  answering, and so does changing the cap;
+- an always-on cluster is unloaded, and no cluster is woken for its background jobs (they wait,
+  still due);
+- storage is kept and keeps accruing: nothing is deleted.
+
+Raising or removing the cap lifts it at once (the `PATCH` compares the new cap with the month so
+far); a new month lifts it at the first pass. A month can pass its cap by what one metering
+interval (60 s) used before the pass saw it, and storage after. This is Vercel's pause and
+Supabase's spend cap, per cluster and opt-in; alert rules on `spend_cap_pct` (this month's cost as
+a percentage of the cap, "Health alerts") warn at 50, 80 and 100%.
+
+**The comparisons** (`Pricing`, each number with its source and the date it was read): Elastic
+Cloud Hosted from $99 a month per 120 GB, which is two zones where roll serves a cluster from one
+owner node; Elastic Cloud Serverless as its own published examples ($24 a month for a 2 GB dev
+project, $190 for 20 GB; VCU-hours from $0.09 for search to $0.14 for ingest, with search always
+provisioned), and no bar past 20 GB; an Amazon OpenSearch Service m7g.medium.search domain with gp3
+storage; and OpenSearch Serverless's NextGen collections (GA 2026-05-28), which have no minimum and
+scale to zero after 10 idle minutes: 1 OCU at $0.24 an OCU-hour for the hours roll had the cluster
+loaded (roll's own idle unload ends sooner, so this favours NextGen), plus hot storage at $0.30 a
+GB-month. The older always-on comparison (one OCU around the clock) is gone. The always-on
+alternatives bill the hours the cluster existed.
 
 ## Tests
 
@@ -1599,10 +1657,11 @@ Then:
   its own name (item 32's manifest swap, `reset` taking `at`), a history window per cluster
   rather than one node flag, and a daily snapshot policy on `found-snapshots` for every new
   cluster;
-- **cost that follows use** (gap 1): CPU time metered per request (as `embed.rs` measures jobs)
-  rather than a flat price per million, usage across a person's clusters, a hard spend cap, and
-  the comparison bars brought up to date (OpenSearch Serverless's NextGen collections scale to
-  zero; Elastic Serverless is missing). The price itself is the user's call;
+- **cost that follows use, what's left** (gap 1; request CPU, usage across clusters, the opt-in
+  per-cluster spend cap and current comparisons landed: "Metering and pricing"): the public price
+  and any free tier (the user's call; the meter and every rate are ready for it), a spend cap per
+  person across their clusters, background work (merges, scheduled jobs, connector syncs) metered
+  as CPU;
 - **the tools teams already have** (gap 4, replacing item 18's "Visualizations"): Kibana 9.5.5,
   OpenSearch Dashboards 3.9 and Grafana's Elasticsearch data source against roll, and Filebeat,
   Fluent Bit, Vector and Logstash shipping to it, as a Docker matrix beside the client matrix, and
