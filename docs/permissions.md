@@ -851,6 +851,12 @@ more, to values of that argument: `{id: "mcpu_1", index: "create_issue:acme/site
   `filters_index`) and answers only those tools in its `tools`. Both ask the grant about each
   tool (`roll_mcp::gateway::reaches_tool`: `Grant::allows` with the tool as the resource's
   `index`).
+- An upstream's pinned prompts and resources are read through routes of their own
+  (`…/prompts/{prompt}/get` and `…/complete`, `…/resources/{resource}/read`), each `read` with
+  the prompt's or resource's own name as `{index}` (`.index("prompt")`, `.index("resource")`), so
+  the same `index` names them: `"index": "search,triage"` reaches the tool `search` and the
+  prompt `triage`, and a name a tool and a prompt share reaches both. `/v1/mcp`'s `prompts/list`,
+  `resources/list` and `resources/templates/list` ask the grant about each, as `tools/list` does.
 - The upstream's own routes stay the upstream's: reading one (its pinned definitions, for whoever
   reviews it), reviewing, removing and its connections need a rule for the whole upstream.
 - An `ask` rule on some tools asks about the tool called. The approval names it
@@ -2007,6 +2013,9 @@ The MCP gateway's routes are product `mcp` (its resources are upstream MCP serve
 | `PATCH /v1/mcp/upstreams/{id}` | mcp admin | its limits: how many calls of its tools roll lets through a minute, in all and for each caller ([mcp.md](mcp.md#limits-and-health)) |
 | `DELETE /v1/mcp/upstreams/{id}` | mcp admin | remove it |
 | `POST /v1/mcp/upstreams/{id}/tools/{tool}/call` | mcp read, write or delete; a signed-in person on an upstream that takes their sign-in | one call of a pinned tool, as the action it was pinned with, or the stricter one the operator holds it at |
+| `POST /v1/mcp/upstreams/{id}/prompts/{prompt}/get`, `…/prompts/{prompt}/complete` | mcp read (on the upstream, or `{prompt}` by name in `index`); a signed-in person as for a call | one pinned prompt filled in by the upstream, or what it suggests for an argument ([mcp.md](mcp.md#prompts-and-resources)) |
+| `POST /v1/mcp/upstreams/{id}/resources/{resource}/read` | mcp read (on the upstream, or `{resource}` by name in `index`); a signed-in person as for a call | one pinned resource, at its own URI or one its pinned template stands for |
+| `PUT /v1/mcp/upstreams/{id}/prompts/{prompt}/curation`, `…/resources/{resource}/curation` | mcp admin | how one pinned prompt or resource is offered: another name, or hidden |
 | `PUT /v1/mcp/upstreams/{id}/tools/{tool}/curation` | mcp admin | how one pinned tool is offered: another name, the operator's own description, hidden, or a stricter action than its annotations gave it, never a looser one ([mcp.md](mcp.md#curating)); the pin doesn't move |
 | `GET /v1/mcp/upstreams/{id}/connections` | mcp admin | who signed in to an upstream with their own account (never a token) |
 | `DELETE /v1/mcp/upstreams/{id}/connections/{user}` | mcp admin | drop one person's connection |
