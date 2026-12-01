@@ -37,6 +37,9 @@ use crate::obj;
 /// `(status, fields, failure reason)`, as [`Run::run_type`] gives it.
 pub(super) type Step = (&'static str, Vec<(String, Value)>, Option<String>);
 
+/// The most attachments a Slack message holds (Slack's own limit).
+const MAX_ATTACHMENTS: usize = 100;
+
 fn failed(e: EsError) -> Step {
     ("failure", vec![("error".to_string(), e.to_value_with_root(false))], None)
 }
@@ -164,6 +167,10 @@ impl Run<'_> {
             out.insert("text".into(), text.into());
         }
         let mut attachments = Vec::new();
+        let fixed = m.get("attachments").and_then(Value::as_array).map_or(0, Vec::len);
+        if fixed > MAX_ATTACHMENTS {
+            return Err(EsError::illegal_argument(format!("a slack message holds at most {MAX_ATTACHMENTS} attachments; this one has {fixed}")));
+        }
         for a in m.get("attachments").and_then(Value::as_array).into_iter().flatten() {
             attachments.push(self.slack_attachment(a.as_object().unwrap_or(&Map::new()), model, account)?);
         }
@@ -172,6 +179,9 @@ impl Run<'_> {
             let template = d.get("attachment_template").and_then(Value::as_object).cloned().unwrap_or_default();
             match super::exec::resolve(model, &path) {
                 Some(Value::Arr(items)) => {
+                    if attachments.len() + items.len() > MAX_ATTACHMENTS {
+                        return Err(EsError::illegal_argument(format!("a slack message holds at most {MAX_ATTACHMENTS} attachments; [{path}] lists {}", items.len())));
+                    }
                     for item in items {
                         let Value::Obj(fields) = item else { return Err(EsError::illegal_argument(format!("dynamic attachment could not be resolved. expected context [{path}] to be a list of objects, but found [{}] instead", item.to_json()))) };
                         let mut item_model = fields.clone();

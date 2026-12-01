@@ -561,17 +561,19 @@ async fn send_email(cluster: &Cluster, id: &str, name: &str, data: &Map, subject
         timeout: std::time::Duration::from_secs(60),
     };
     let from = smtp.get("from_address").map(Value::to_es_string).unwrap_or_default();
+    // The envelope takes checked addresses only: a stored value may carry a display name.
+    let envelope_from = crate::notify::mail::address(&from).map_err(|e| fail(400, e))?;
     let roots = crate::notify::smtp::roots(cluster.config.node_setting(crate::notify::smtp::EXTRA_ROOTS)).map_err(|e| fail(500, e))?;
     let egress = crate::egress::Egress::of_cluster(cluster, ALLOW_PRIVATE);
     let mut statuses = Vec::new();
     let mut failed = 0;
     for r in &recipients {
         let mail = crate::notify::mail::Mail { from: from.clone(), to: vec![r.clone()], subject: subject.to_string(), text: Some(message.to_string()), id: crate::meta::names::time_based_id(), ..Default::default() };
-        let outcome = match crate::notify::mail::render(&mail) {
+        let outcome = match crate::notify::mail::render(&mail).and_then(|data| crate::notify::mail::address(r).map(|to| (data, to))) {
             Err(e) => Err(e),
-            Ok(data) => match crate::notify::bounded("email", &data, crate::notify::MAX_EMAIL_BYTES).and_then(|()| cluster.xpack.notify.take(crate::notify::Kind::Email)) {
+            Ok((data, to)) => match crate::notify::bounded("email", &data, crate::notify::MAX_EMAIL_BYTES).and_then(|()| cluster.xpack.notify.take(crate::notify::Kind::Email)) {
                 Err(e) => Err(e.reason().to_string()),
-                Ok(()) => crate::notify::smtp::send(&egress, roots.clone(), &account, &from, std::slice::from_ref(r), &data).await.map_err(|e| match e {
+                Ok(()) => crate::notify::smtp::send(&egress, roots.clone(), &account, &envelope_from, std::slice::from_ref(&to), &data).await.map_err(|e| match e {
                     crate::notify::smtp::Error::Recipient(..) => "Invalid Addresses".to_string(),
                     other => other.to_string(),
                 }),

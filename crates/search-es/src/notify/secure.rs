@@ -86,7 +86,8 @@ pub fn take(d: Dialect, persistent: &mut Settings, transient: &mut Settings) -> 
             Some(SettingValue::List(_)) | None => return Err(EsError::illegal_argument(format!("secure setting [{k}] takes a string"))),
         }
     }
-    for (k, v) in persistent.iter().chain(transient.iter()) {
+    // A persistent reset reaches them; a transient one doesn't (they're never transient).
+    for (k, v) in persistent.iter() {
         if k.contains('*') && matches!(v, SettingValue::Null) {
             out.push(Change::RemoveMatching(k.clone()));
         }

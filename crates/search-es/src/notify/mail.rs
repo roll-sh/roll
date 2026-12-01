@@ -26,9 +26,14 @@ pub struct Mail {
     pub attachments: Vec<(String, String, Vec<u8>)>,
 }
 
-/// A mailbox's address (`addr` or `Name <addr>`), checked: an ASCII `local@domain` without
-/// spaces, controls or characters that would end it in a header or a command.
+/// A mailbox's address (`addr` or `Name <addr>`), checked: no control character anywhere (a line
+/// break would start another header or SMTP command), and an ASCII `local@domain` without spaces
+/// or characters that would end it in a header or a command. Only this address ever goes into an
+/// envelope (`MAIL FROM`, `RCPT TO`).
 pub fn address(mailbox: &str) -> Result<String, String> {
+    if mailbox.chars().any(char::is_control) {
+        return Err(format!("[{}] isn't an email address", mailbox.chars().filter(|c| !c.is_control()).take(100).collect::<String>()));
+    }
     let m = mailbox.trim();
     let addr = match (m.rfind('<'), m.ends_with('>')) {
         (Some(i), true) => &m[i + 1..m.len() - 1],
@@ -166,7 +171,7 @@ mod tests {
     fn addresses_and_headers() {
         assert_eq!(address("Bob <bob@example.com>").unwrap(), "bob@example.com");
         assert_eq!(address(" ops@example.com ").unwrap(), "ops@example.com");
-        for bad in ["bob", "a b@example.com", "a@exa mple.com", "a@example.com>\r\nRCPT TO:<x@y.z", "<a@b.c>x"] {
+        for bad in ["bob", "a b@example.com", "a@exa mple.com", "a@example.com>\r\nRCPT TO:<x@y.z", "<a@b.c>x", "x\r\nRCPT TO:<v@e.example> <a@b.c>"] {
             assert!(address(bad).is_err(), "{bad}");
         }
         let m = Mail { from: "Wätcher <w@example.com>".into(), to: vec!["a@example.com".into()], bcc: vec!["hidden@example.com".into()], subject: "x\r\nBcc: evil@example.com".into(), text: Some("hi".into()), id: "a_b".into(), ..Default::default() };
