@@ -320,6 +320,9 @@ enum Put {
 /// (for windowed retention).
 type StateTrack = Arc<tokio::sync::Mutex<HashMap<Version, u64>>>;
 
+/// The segments a commit point or pin names, with their sizes.
+type SegmentSizes = Arc<[(SegmentId, u64)]>;
+
 struct Inner {
     objects: Objects,
     cfg: StoreConfig,
@@ -333,7 +336,7 @@ struct Inner {
     /// Clusters' own point-in-time windows (ms), where they differ from `manifest_retain_ms`.
     windows: Mutex<HashMap<String, u64>>,
     /// What [`Store::kept_bytes`] read of immutable commit points: their segments and sizes.
-    kept_memo: Mutex<HashMap<String, Arc<[(SegmentId, u64)]>>>,
+    kept_memo: Mutex<HashMap<String, SegmentSizes>>,
     counters: StoreCounters,
     _lock: std::fs::File,
 }

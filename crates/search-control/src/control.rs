@@ -1370,8 +1370,17 @@ impl Control {
         if !(1..=2047).contains(&c.max_body_mb) {
             return Err(ControlError::Invalid("max_body_mb must be between 1 and 2047".into()));
         }
+        Ok(())
+    }
+
+    /// A `history_s` a request sets: 0 to the node's maximum. Checked only when given, so a
+    /// maximum lowered since a cluster set its window doesn't refuse its other changes (its
+    /// window is capped anyway: [`Control::window_s`]).
+    fn check_history(&self, o: &ClusterOptions) -> Result<()> {
         let max = self.history_max_s();
-        if c.history_s.is_some_and(|h| !(0..=max).contains(&h)) {
+        if let Some(Some(h)) = o.history_s
+            && !(0..=max).contains(&h)
+        {
             return Err(ControlError::Invalid(format!("history_s must be between 0 and {max} (this node's maximum)")));
         }
         Ok(())
@@ -1513,6 +1522,7 @@ impl Control {
     /// unless `backups` is `false`, which loads it once to put the policy.
     pub async fn create(&self, name: &str, mut o: ClusterOptions, owner: Option<&str>, caps: Caps) -> Result<SearchCluster> {
         let backups = o.backups.take().unwrap_or(true);
+        self.check_history(&o)?;
         let c = Self::apply(SearchCluster { owner: owner.map(str::to_string), ..self.fresh(name) }, o)?;
         self.check(&c)?;
         self.check_free(name).await?;
@@ -1633,6 +1643,7 @@ impl Control {
         // Side by side with other branches of it, never while it is reset or deleted: a reset
         // carried out mid-copy would give the branch some of each.
         let _op = self.operation(&p, false, "branch")?;
+        self.check_history(&o)?;
         let now = now();
         if let Some(t) = at {
             self.check_window(&p, t, now)?;
@@ -2100,6 +2111,7 @@ impl Control {
     /// request runs, or as soon as none does; until then it keeps its current ones. Making the
     /// cluster always-on past the owner's `caps.always_on` is refused (409).
     pub async fn update(&self, id: &str, o: ClusterOptions, caps: Caps) -> Result<SearchCluster> {
+        self.check_history(&o)?;
         self.update_with(id, caps, move |c| {
             // A branch is never protected (one from before the mark may be: it can be opened).
             if c.parent_id.is_some() && o.protected == Some(true) {

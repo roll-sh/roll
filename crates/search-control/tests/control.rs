@@ -927,6 +927,10 @@ async fn a_new_cluster_backs_up_daily_and_its_backups_are_billed() {
     let none = e.post("/v1/search/clusters", json!({"name": "bk-none", "backups": false})).await;
     let (nu, np) = creds(&none);
     assert_eq!(e.es(&nu, &np, Method::GET, "/_slm/policy", None).await.1, json!({}));
+    let os = e.post("/v1/search/clusters", json!({"name": "bk-os", "flavor": "opensearch"})).await;
+    let (ou, op) = creds(&os);
+    let (s, v) = e.es(&ou, &op, Method::GET, "/_plugins/_sm/policies/cloud-snapshot-policy", None).await;
+    assert_eq!((s, &v["sm_policy"]["snapshot_config"]["repository"]), (200, &json!("found-snapshots")), "{v}");
     // A snapshot of an index that is then deleted keeps its segments: billed with the cluster.
     assert!(e.es(&u, &pw, Method::PUT, "/docs/_doc/1?refresh=true", Some(json!({"v": "x".repeat(4096)}))).await.0 < 300);
     assert_eq!(e.es(&u, &pw, Method::POST, "/docs/_flush", None).await.0, 200);
