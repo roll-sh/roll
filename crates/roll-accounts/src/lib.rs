@@ -873,6 +873,14 @@ impl Accounts {
         Ok(self.db.read(|c| c.query_row("SELECT id FROM users WHERE handle = ?", [handle], |r| r.get(0)).optional())?)
     }
 
+    /// The enabled account that linked GitHub user `github_id` (GitHub's numeric id, never a login,
+    /// which a rename frees for someone else), if any.
+    pub fn user_by_github(&self, github_id: u64) -> Result<Option<String>> {
+        Ok(self.db.read(|c| {
+            c.query_row("SELECT u.id FROM identities i JOIN users u ON u.id = i.user_id WHERE i.provider = 'github' AND i.subject = ? AND u.disabled = 0", [github_id.to_string()], |r| r.get(0)).optional()
+        })?)
+    }
+
     pub fn user(&self, id: &str) -> Result<User> {
         self.db.read(|c| load_user(c, id))?.ok_or_else(|| Error::NotFound(format!("no user {id}")))
     }

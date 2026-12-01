@@ -41,11 +41,12 @@ type fakeApps struct {
 	sealed   map[string]map[string]any // drain id → {url, headers}: what's never answered
 	page     map[string]any            // the project's status page, or nil
 	pulls    map[string]string         // svc → its registry login's password
+	first    map[string]string         // svc → the password an image service's first deploy pulled with ("" for none)
 	hooks    map[string]string         // svc/env → its deploy hook's token
 }
 
 func newFakeApps() *fakeApps {
-	return &fakeApps{services: map[string]map[string]any{}, vars: map[string]map[string]any{}, domains: map[string]map[string]any{}, envs: map[string]map[string]any{}, puts: map[string]map[string]any{}, links: map[string]map[string]any{}, notify: map[string]map[string]any{}, logins: map[string]string{}, drains: map[string]map[string]any{}, sealed: map[string]map[string]any{}, pulls: map[string]string{}, hooks: map[string]string{}}
+	return &fakeApps{services: map[string]map[string]any{}, vars: map[string]map[string]any{}, domains: map[string]map[string]any{}, envs: map[string]map[string]any{}, puts: map[string]map[string]any{}, links: map[string]map[string]any{}, notify: map[string]map[string]any{}, logins: map[string]string{}, drains: map[string]map[string]any{}, sealed: map[string]map[string]any{}, pulls: map[string]string{}, first: map[string]string{}, hooks: map[string]string{}}
 }
 
 // merge is the API's Patch: a key replaced, or back to its default (gone) when null.
@@ -258,6 +259,14 @@ func (f *fakeApps) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if l, ok := body["git_login"].(map[string]any); ok {
 			f.logins[id] = fmt.Sprintf("%s:%s", l["username"], l["password"])
 			s["git_login"] = map[string]any{"host": "gitlab.example.com", "username": l["username"]}
+		}
+		// An image's first deploy starts here: it pulls with the login the create carried.
+		if body["source"].(map[string]any)["kind"] == "image" {
+			f.first[id] = ""
+			if l, ok := body["registry"].(map[string]any); ok {
+				f.pulls[id], f.first[id] = fmt.Sprint(l["password"]), fmt.Sprint(l["password"])
+				s["registry"] = map[string]any{"server": "ghcr.io", "username": l["username"]}
+			}
 		}
 		write(201, s)
 		return

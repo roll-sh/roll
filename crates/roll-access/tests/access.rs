@@ -2612,6 +2612,10 @@ async fn a_link_or_a_branch_needs_rights_on_what_it_takes() {
             { "product": "streams", "resources": [{ "id": "st_9" }], "actions": { "read": "allow" } },
         ]), json!({})).await;
         assert_eq!(d.call(&reader, Method::PATCH, "/v1/apps/services/svc_a", Some(scale)).await.0, StatusCode::OK);
+        // Or on a queue's depth: read on that vhost.
+        let scale = json!({ "run": { "scale": { "vhost": "orders", "queue": "jobs" } } });
+        let (s, e) = d.call(&reader, Method::PATCH, "/v1/apps/services/svc_a", Some(scale)).await;
+        assert_eq!((s, e["needs"]["product"].as_str(), e["needs"]["action"].as_str()), (StatusCode::FORBIDDEN, Some("queues"), Some("read")), "{e}");
         // A stream pushed to a web service: read on it (apps consumes it for the service), and write
         // with a dead-letter topic (apps appends to it).
         let push = |dead: bool| {
