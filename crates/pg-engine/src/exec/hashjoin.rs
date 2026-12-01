@@ -52,6 +52,109 @@ impl Drop for BatchFile {
 struct Files {
     file: Option<TempFile>,
     batches: Vec<[Option<BatchFile>; 2]>,
+    /// The last inner row saved (`Lead`).
+    lead: Lead,
+}
+
+/// Whether `a` and `b` are one value: the same allocation of a string or a numeric (a joined
+/// row's copy of its outer row's value), equal integers or dates, two NULLs. Values that are
+/// the same encode alike and take the same bytes of a tuple.
+pub(super) fn same_value(a: &Value, b: &Value) -> bool {
+    use std::sync::Arc;
+    match (a, b) {
+        (Value::Text(x), Value::Text(y)) => Arc::ptr_eq(x, y),
+        (Value::Numeric(x), Value::Numeric(y)) => Arc::ptr_eq(x, y),
+        (Value::Int4(x), Value::Int4(y)) => x == y,
+        (Value::Int8(x), Value::Int8(y)) => x == y,
+        (Value::Date(x), Value::Date(y)) => x == y,
+        (Value::Null, Value::Null) => true,
+        _ => false,
+    }
+}
+
+/// The leading values of the last inner row saved to a batch file and their encoding: the
+/// next row with the same ones (`same_value`) copies the bytes instead of encoding each value
+/// again. A build side that is a nested loop gives each outer row's columns once per inner
+/// row, the same `Arc`s, before the inner row's (TPC-H q02: six columns of supplier and
+/// nation, 80 partsupp rows each, seven of eight rows written to a batch file). The values
+/// tracked are those that stay from one row to the next: a place that differs in two rows
+/// running ends them there (none left: every row is encoded whole, as before).
+#[derive(Default)]
+struct Lead {
+    vals: Vec<Value>,
+    /// Their encodings end to end, and where each ends.
+    enc: Vec<u8>,
+    ends: Vec<u32>,
+    /// Where the row before differed (`usize::MAX`: nowhere).
+    miss: usize,
+    started: bool,
+}
+
+impl Lead {
+    /// `put_tagged_row` of `row`.
+    fn put(&mut self, buf: &mut Vec<u8>, tag: [u32; 2], row: &[Value]) {
+        if self.started && self.vals.is_empty() || lead_off() {
+            return put_tagged_row(buf, tag, row);
+        }
+        buf.extend_from_slice(&tag[0].to_le_bytes());
+        buf.extend_from_slice(&tag[1].to_le_bytes());
+        let start = buf.len();
+        buf.extend_from_slice(&[0; 4]);
+        crate::storage::sst::put_varint(buf, row.len() as u64);
+        if !self.started {
+            self.started = true;
+            self.miss = usize::MAX;
+            self.vals.resize(row.len(), Value::Null);
+            self.ends.resize(row.len(), 0);
+            self.track(0, row);
+        }
+        let k = self.vals.len().min(row.len());
+        let m = self.vals[..k].iter().zip(row).take_while(|(a, b)| same_value(a, b)).count();
+        if m < self.vals.len() {
+            if m == self.miss {
+                // (This place differs row after row: the values before it are the run's.)
+                self.vals.truncate(m);
+                self.ends.truncate(m);
+            } else {
+                self.miss = m;
+                self.track(m, row);
+            }
+        } else {
+            self.miss = usize::MAX;
+        }
+        let k = self.vals.len().min(row.len());
+        buf.extend_from_slice(&self.enc[..self.ends[..k].last().map_or(0, |&e| e as usize)]);
+        for v in &row[k..] {
+            crate::storage::row::encode_value(buf, v);
+        }
+        let n = (buf.len() - start - 4) as u32;
+        buf[start..start + 4].copy_from_slice(&n.to_le_bytes());
+    }
+
+    /// The tracked values from place `m` on become `row`'s.
+    fn track(&mut self, m: usize, row: &[Value]) {
+        self.enc.truncate(if m == 0 { 0 } else { self.ends[m - 1] as usize });
+        for i in m..self.vals.len() {
+            match row.get(i) {
+                Some(v) => {
+                    self.vals[i] = v.clone();
+                    crate::storage::row::encode_value(&mut self.enc, v);
+                    self.ends[i] = self.enc.len() as u32;
+                }
+                None => {
+                    self.vals.truncate(i);
+                    self.ends.truncate(i);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// (TEMPORARY, a360's measuring: ROLL_LEAD=0 turns `Lead` and `OrderLen` off.)
+pub(super) fn lead_off() -> bool {
+    static N: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("ROLL_LEAD").is_ok_and(|v| v == "0"))
 }
 
 impl Files {
@@ -61,7 +164,14 @@ impl Files {
 
     /// ExecHashJoinSaveTuple: the file made at its first tuple.
     fn save(&mut self, batch: usize, side: usize, hash: u32, row: &[Value], tlen: i64, ctx: &ExecCtx) -> Result<()> {
-        self.save_with(batch, side, tlen, ctx, |buf| put_tagged_row(buf, [hash, tlen as u32], row))
+        if side != INNER {
+            return self.save_with(batch, side, tlen, ctx, |buf| put_tagged_row(buf, [hash, tlen as u32], row));
+        }
+        // (An inner row: its leading values' bytes copied when the row before had them.)
+        let mut lead = std::mem::take(&mut self.lead);
+        let r = self.save_with(batch, side, tlen, ctx, |buf| lead.put(buf, [hash, tlen as u32], row));
+        self.lead = lead;
+        r
     }
 
     /// `save` of a row as its file had it (`RowReader::read_tagged_raw`).
