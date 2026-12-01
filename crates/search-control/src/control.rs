@@ -315,7 +315,7 @@ pub struct IpRuleFields {
 const DESCRIPTION_CHARS: usize = 200;
 
 /// An allowlist as given, checked and made canonical.
-fn ip_rules(given: Vec<IpRuleInput>) -> Result<Vec<IpRule>> {
+pub(crate) fn ip_rules(given: Vec<IpRuleInput>) -> Result<Vec<IpRule>> {
     if given.len() > search_server::allow::MAX_ENTRIES {
         return Err(ControlError::Invalid(format!("ip_allowlist: at most {} entries", search_server::allow::MAX_ENTRIES)));
     }

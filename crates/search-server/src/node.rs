@@ -2545,12 +2545,19 @@ impl Node {
         audit::failed_login(&audit::AuditLog(self.audit.clone()), &snap, req, user.as_deref());
     }
 
-    /// Records one of roll's control-plane actions on cluster `name` in its audit log, kept
-    /// under `under` (the name, or the one a deleted cluster's storage has): with the loaded
-    /// cluster's ids, or a sleeping one's as it last had them here. Never wakes the cluster.
+    /// Cluster `name` as loaded here, if it is the one with catalog id `catalog_id` (a deleted
+    /// cluster's name may be another's by now).
+    pub fn loaded_as(&self, name: &str, catalog_id: Option<&str>) -> Option<Arc<Loaded>> {
+        self.get_loaded(name).filter(|l| catalog_id.is_none() || l.spec().catalog_id.as_deref() == catalog_id)
+    }
+
+    /// Records one of roll's control-plane actions on cluster `name` (catalog id `catalog_id`) in
+    /// its audit log, kept under `under` (the name, or the one a deleted cluster's storage has):
+    /// with the loaded cluster's ids, or a sleeping one's as it last had them here, never those of
+    /// another cluster that took the name since. Never wakes the cluster.
     pub fn audit_control(&self, under: &str, name: &str, dialect: Dialect, catalog_id: Option<&str>, ev: &search_es::xpack::security::audit::ControlEvent) {
         use search_es::xpack::security::audit;
-        let snap = match self.get_loaded(name) {
+        let snap = match self.loaded_as(name, catalog_id) {
             Some(l) => audit::snapshot(&l.cluster),
             None => self.audit.remembered(name, catalog_id).unwrap_or_else(|| Arc::new(audit::Snapshot::defaults(dialect, name, &stable_node_id(name), &self.cfg.node_name))),
         };

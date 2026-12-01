@@ -297,17 +297,18 @@ async fn audited(c: &Control, d: &SearchCluster, req: Request, next: Next) -> Re
     let (method, path) = (req.method().clone(), req.uri().path().to_string());
     let action = match crate::audit::does(&method, &route) {
         Some(Does::Action(a)) => Some(a),
-        Some(Does::Reads) | None => None,
+        Some(Does::Reads) => None,
+        None if matches!(method, Method::GET | Method::HEAD | Method::OPTIONS) => None,
+        // A route that changes something and nobody listed: recorded anyway, by its pattern.
+        None => {
+            debug_assert!(false, "{method} {route} has no row in search_control::audit::ROUTES");
+            Some(crate::audit::UNKNOWN)
+        }
     };
     let via = Arc::new(Via::of(req.extensions(), crate::audit::relayed(&route)));
     let finished = |outcome, status| Finished { method: method.as_str(), route: &route, path: &path, action, outcome, status };
     if !via.admitted(d) {
-        let from = via.address.map(|a| a.to_string()).unwrap_or_default();
-        let resp = ControlError::Forbidden(format!(
-            "Forbidden due to traffic filtering: {from} isn't in cluster {}'s IP allowlist, which decides requests to the cluster through roll as it decides those to its endpoint (its settings, the allowlist among them, stay reachable)",
-            d.name
-        ))
-        .into_response();
+        let resp = filtered(&via, d).into_response();
         crate::audit::record(c, &via, Kept::Live(d), finished(Outcome::Refused, resp.status().as_u16())).await;
         return resp;
     }
@@ -331,6 +332,49 @@ async fn audited(c: &Control, d: &SearchCluster, req: Request, next: Next) -> Re
         },
     }
     resp
+}
+
+/// The answer to a request cluster `d`'s IP allowlist doesn't admit.
+fn filtered(via: &crate::audit::Via, d: &SearchCluster) -> ControlError {
+    let from = via.address.map(|a| a.to_string()).unwrap_or_default();
+    ControlError::Forbidden(format!(
+        "Forbidden due to traffic filtering: {from} isn't in cluster {}'s IP allowlist, which decides requests to the cluster through roll as it decides those to its endpoint (its settings, the allowlist among them, stay reachable)",
+        d.name
+    ))
+}
+
+/// A branch of `parent` with these options: a copy of its data, so its IP allowlist is the
+/// parent's unless the caller may change the parent's (`admin` there, as `PATCH` needs). One
+/// that differs (wider, narrower, or none) from somebody who may only write is refused with the
+/// 403 the gate gives such a `PATCH`.
+async fn branch_allowlist(caller: &Caller, ext: &Extensions, parent: &SearchCluster, o: &ClusterOptions) -> Result<(), ControlError> {
+    let Some(given) = o.ip_allowlist.clone() else { return Ok(()) };
+    let cidrs = |rules: &[crate::store::IpRule]| {
+        let mut v: Vec<String> = rules.iter().map(|r| r.cidr.clone()).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
+    if cidrs(&crate::control::ip_rules(given)?) == cidrs(&parent.ip_allowlist) {
+        return Ok(());
+    }
+    let admin = roll_auth::scope::Action::Admin;
+    let may = match (caller, roll_auth::Grant::on(ext)) {
+        // A person: their grant, resolved by the gate (their projects), or their own cluster.
+        (Caller::Member(..) | Caller::Person(_), _) => caller.may(parent, admin).await,
+        // The operator's scoped token: its rules, on the parent by id (a rule naming a project
+        // isn't resolved here, so it doesn't count: refused, never widened).
+        (Caller::All, Some(g)) => g.allows(&roll_auth::scope::Resource { product: "search".into(), id: Some(parent.id.clone()), ..Default::default() }, admin) == roll_auth::scope::Outcome::Allow,
+        (Caller::All, None) => true,
+    };
+    if may {
+        Ok(())
+    } else {
+        Err(ControlError::Forbidden(format!(
+            "a branch's ip_allowlist other than its parent's needs admin on {} (as changing the parent's does): leave it out to keep the parent's",
+            parent.name
+        )))
+    }
 }
 
 /// A new cluster's first entry in its own log (naming the `parent` it is a branch of): who
@@ -556,6 +600,15 @@ async fn create(State(c): State<AppState>, caller: Caller, method: Method, heade
             // A branch is cut on the node holding the parent, which commits it first. It is the
             // parent owner's. Branching copies the parent's indices: it takes write there.
             let parent = caller.get_to(&c, p, roll_auth::scope::Action::Write).await?;
+            // A copy of the parent's data: its IP allowlist decides who may make one, here and
+            // again on the parent's owner, and a branch keeps the list unless they may change it.
+            let via = crate::audit::Via::of(&ext, true);
+            if !via.admitted(&parent) {
+                let finished = crate::audit::Finished { method: "POST", route: "/v1/search/clusters", path: "/v1/search/clusters", action: Some(BRANCHED), outcome: search_es::xpack::security::audit::Outcome::Refused, status: 403 };
+                crate::audit::record(&c, &via, crate::audit::Kept::Live(&parent), finished).await;
+                return Err(filtered(&via, &parent));
+            }
+            branch_allowlist(&caller, &ext, &parent, &r.opts).await?;
             // A branch goes only in its parent's project (rolld puts it there): a project the
             // request names (the gate puts a create there too) must be that one, or another
             // project's members would reach a copy of this one's data.
@@ -600,22 +653,24 @@ async fn show(State(c): State<AppState>, caller: Caller, Path(id): Path<String>)
 
 async fn update(State(c): State<AppState>, caller: Caller, Path(id): Path<String>, Json(o): Json<ClusterOptions>) -> ApiResult<ClusterView> {
     // What it sets, by name, for the audit log: the allowlist is an entry of its own, with the
-    // list as it is kept (networks aren't secrets, and "to what?" is the next question).
+    // list as it is kept (networks aren't secrets, and "to what?" is the next question). Every
+    // field is named here: a new setting doesn't compile until it is.
+    let ClusterOptions { flavor, idle_timeout_s, max_in_flight, max_body_mb, destructive_requires_name, ip_allowlist, cors, browser_per_minute, reindex_whitelist, protected } = &o;
     let set: Vec<&str> = [
-        ("flavor", o.flavor.is_some()),
-        ("idle_timeout_s", o.idle_timeout_s.is_some()),
-        ("max_in_flight", o.max_in_flight.is_some()),
-        ("max_body_mb", o.max_body_mb.is_some()),
-        ("destructive_requires_name", o.destructive_requires_name.is_some()),
-        ("cors", o.cors.is_some()),
-        ("browser_per_minute", o.browser_per_minute.is_some()),
-        ("reindex_whitelist", o.reindex_whitelist.is_some()),
-        ("protected", o.protected.is_some()),
+        ("flavor", flavor.is_some()),
+        ("idle_timeout_s", idle_timeout_s.is_some()),
+        ("max_in_flight", max_in_flight.is_some()),
+        ("max_body_mb", max_body_mb.is_some()),
+        ("destructive_requires_name", destructive_requires_name.is_some()),
+        ("cors", cors.is_some()),
+        ("browser_per_minute", browser_per_minute.is_some()),
+        ("reindex_whitelist", reindex_whitelist.is_some()),
+        ("protected", protected.is_some()),
     ]
     .into_iter()
     .filter_map(|(name, given)| given.then_some(name))
     .collect();
-    let allowlist = o.ip_allowlist.is_some();
+    let allowlist = ip_allowlist.is_some();
     let d = c.update(&id, o, caller.caps(&c)).await?;
     if allowlist {
         crate::audit::note(crate::audit::ALLOWLIST_SET, Some(json!({ "ip_allowlist": d.ip_allowlist.iter().map(|r| r.cidr.as_str()).collect::<Vec<_>>() })));
@@ -644,6 +699,8 @@ struct BranchReq {
 async fn branch(State(c): State<AppState>, caller: Caller, Path(id): Path<String>, method: Method, headers: HeaderMap, ext: Extensions, body: bytes::Bytes) -> Result<Response, ControlError> {
     let r: BranchReq = serde_json::from_slice(&body).map_err(|e| ControlError::Invalid(format!("invalid request: {e}")))?;
     let parent = c.get(&id).await?;
+    // The parent's IP allowlist already admitted the caller (`audited`).
+    branch_allowlist(&caller, &ext, &parent, &r.opts).await?;
     if let Some(resp) = forward(&c, &parent.name, method, &format!("/v1/search/clusters/{id}/branches"), &headers, body.clone()).await {
         return Ok(resp);
     }
@@ -775,6 +832,7 @@ async fn request(State(c): State<AppState>, Path(id): Path<String>, method: Meth
         // A streamed answer (server-sent events) goes on as the cluster sends it, with its status
         // and content type: the console's envelope would have to wait for its end.
         ConsoleAnswer::Stream { status, headers, body } => {
+            crate::audit::note(CONSOLE, Some(json!({ "answered": status })));
             use futures::StreamExt;
             let body = body.take().map_or_else(Body::empty, |s| Body::from_stream(s.map(Ok::<_, std::convert::Infallible>)));
             let mut resp = Response::new(body);

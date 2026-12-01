@@ -270,8 +270,11 @@ routes, Discover: every `/v1/search/clusters/{id}/…` route but the ones that m
 from an address outside it, 403 `{"error": "Forbidden due to traffic filtering: <address> isn't in
 cluster <name>'s IP allowlist…"}`, as Kibana sits behind Elastic Cloud's traffic filters. Managing
 the cluster stays behind roll's sign-in alone and works from anywhere: its settings (the allowlist
-itself, so nobody locks themselves out), keys, branches, alerts, usage, metrics and the audit log
-("Audit log" below has the list). Branches start with their parent's list. How the client address
+itself, so nobody locks themselves out), keys, alerts, usage, metrics and the audit log ("Audit
+log" below has the list). Branching isn't managing: a branch is a copy of the cluster's data, so
+the parent's list decides who may make one (`POST …/branches` and `POST /v1/search/clusters` with
+a `parent`). Branches start with their parent's list, and a branch with a list of its own (wider,
+narrower or none) needs `admin` on the parent, as changing the parent's does (else 403). How the client address
 is decided (PROXY protocol, a trusted proxy's header, the fleet's signed forwards), and what an
 owner must allow for roll apps and previews, is in architecture.md, "Client addresses and IP
 allowlists". `crates/search-control/tests/control.rs` `ip_allowlists_turn_addresses_away_before_credentials`,

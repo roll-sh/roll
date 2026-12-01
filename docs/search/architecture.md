@@ -636,9 +636,12 @@ from its proxy), and cluster names are DNS labels anyway.
 
 **Managing a cluster** isn't filtered: `/v1/search` and the dashboard sit behind roll's own
 sign-in and tokens, as Elastic Cloud's console and API aren't subject to traffic filters. A
-cluster's settings (the allowlist among them), keys, branches, alerts, usage, metrics and audit
-log are reachable from anywhere (`search-control` `audit.rs`, `MANAGEMENT`), so a list that locks
-its owner out can still be changed.
+cluster's settings (the allowlist among them), keys, alerts, usage, metrics and audit log are
+reachable from anywhere (`search-control` `audit.rs`, `MANAGEMENT`), so a list that locks its
+owner out can still be changed. Branching is filtered by the parent's list (a copy of its data),
+on both routes that make one, and a branch's own list, when it differs from the parent's, needs
+`admin` on the parent (`api::branch_allowlist`: the person's `Reach`, or an operator's token's
+rules on the parent), so `write` can't make an open copy.
 
 **What a person sends on to the cluster through roll is filtered**: the console, the per-index
 routes, Discover, ES|QL, synonyms and the rest of `/v1/search/clusters/{id}/…` are that person's

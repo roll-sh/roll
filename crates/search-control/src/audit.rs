@@ -235,6 +235,10 @@ pub const ROUTES: &[(&str, &str, Does)] = &[
     ("POST", "/chat/{profile}", Reads),
 ];
 
+/// The action of a route that changes something and has no row in [`ROUTES`] (a debug build
+/// panics instead): its entry still names the route's pattern.
+pub const UNKNOWN: &str = "cluster.unknown";
+
 /// The action of a refused request that only reads.
 pub const READ: &str = "cluster.read";
 
@@ -248,7 +252,8 @@ pub const ALLOWLIST_SET: &str = "cluster.allowlist.set";
 /// Managing a cluster, and roll's own records about it: not requests to the cluster's API on
 /// the caller's behalf, so its IP allowlist doesn't decide them. Each is a pattern past the
 /// cluster, with everything under it.
-const MANAGEMENT: &[&str] = &["/branches", "/password", "/unload", "/restore", "/reset", "/usage", "/metrics", "/audit", "/keys", "/browser-keys", "/remotes", "/alerts", "/site-verifications"];
+/// Branching isn't one: a branch is a copy of the cluster's data, so the parent's list decides it.
+const MANAGEMENT: &[&str] = &["/password", "/unload", "/restore", "/reset", "/usage", "/metrics", "/audit", "/keys", "/browser-keys", "/remotes", "/alerts", "/site-verifications"];
 
 /// The pattern past the cluster (`/keys/{key}` of `/v1/search/clusters/{id}/keys/{key}`).
 fn tail(pattern: &str) -> Option<&str> {
@@ -345,6 +350,13 @@ pub async fn record(control: &crate::Control, via: &Via, kept: Kept<'_>, f: Fini
             }
             (n, d) => d.or(n),
         };
+        // A console request answered 200 by roll whatever the cluster said: the cluster's own
+        // status decides how it ended.
+        let outcome = match detail.as_ref().and_then(|d| d["answered"].as_u64()) {
+            Some(401 | 403) if f.outcome == Outcome::Success => Outcome::Refused,
+            Some(400..) if f.outcome == Outcome::Success => Outcome::Failure,
+            _ => f.outcome,
+        };
         let ev = ControlEvent {
             action,
             actor: &via.actor,
@@ -353,13 +365,13 @@ pub async fn record(control: &crate::Control, via: &Via, kept: Kept<'_>, f: Fini
             address: address.as_deref(),
             method: f.method,
             route: f.route,
-            outcome: f.outcome,
+            outcome,
             status: f.status,
             detail: detail.as_ref(),
         };
         // The operator's log: what outlives the cluster's data. Never the detail (a tenant's
         // index names and paths).
-        tracing::info!(target: "roll::search::audit", cluster = %c.id, name = %c.name, action, actor = %via.actor, address = address.as_deref().unwrap_or("-"), method = f.method, route = f.route, outcome = f.outcome.as_str(), status = f.status, "search audit");
+        tracing::info!(target: "roll::search::audit", cluster = %c.id, name = %c.name, action, actor = %via.actor, address = address.as_deref().unwrap_or("-"), method = f.method, route = f.route, outcome = outcome.as_str(), status = f.status, "search audit");
         if let Some(under) = under {
             control.node.audit_control(under, &c.name, dialect, Some(&c.id), &ev);
         }
@@ -368,7 +380,7 @@ pub async fn record(control: &crate::Control, via: &Via, kept: Kept<'_>, f: Fini
         if let Some(d) = detail {
             e = e.detail(d);
         }
-        via.audit.record(match f.outcome {
+        via.audit.record(match outcome {
             Outcome::Success => e,
             Outcome::Failure => e.failed(),
             Outcome::Refused => e.refused(),
@@ -377,7 +389,7 @@ pub async fn record(control: &crate::Control, via: &Via, kept: Kept<'_>, f: Fini
     // Nothing flushes a cluster that isn't loaded here for long (a deleted one never loads
     // again, a sleeping one may wake on another node): written now.
     if let Some(under) = under
-        && control.node.get_loaded(&c.name).is_none()
+        && control.node.loaded_as(&c.name, Some(&c.id)).is_none()
     {
         control.node.audit.write_now(under).await;
     }
@@ -387,12 +399,16 @@ pub async fn record(control: &crate::Control, via: &Via, kept: Kept<'_>, f: Fini
 mod tests {
     use super::*;
 
-    /// The routes `api.rs` mounts under a cluster, as `(method, pattern past the cluster)`.
+    /// The routes `api.rs`'s router mounts under a cluster, as `(method, pattern past the
+    /// cluster)`: its body with whitespace collapsed, so a call split over lines counts too.
     fn mounted() -> Vec<(String, String)> {
         let src = include_str!("api.rs");
+        let start = src.find("pub fn router(").expect("api.rs's router");
+        let body: String = src[start..start + src[start..].find("\n}\n").expect("its end")].split_whitespace().collect::<Vec<_>>().join(" ");
         let mut out = Vec::new();
-        for line in src.lines().map(str::trim).filter(|l| l.starts_with(".route(\"/v1/search/clusters/{id}")) {
-            let (pattern, handlers) = line[".route(\"".len()..].split_once("\", ").expect("a route's pattern, then its handlers");
+        for call in body.split(".route(").skip(1).filter(|c| c.starts_with("\"/v1/search/clusters/{id}")) {
+            let (pattern, handlers) = call[1..].split_once("\", ").expect("a route's pattern, then its handlers");
+            let handlers = handlers.split(".route(").next().unwrap_or(handlers);
             for (word, method) in [("get(", "GET"), ("post(", "POST"), ("put(", "PUT"), ("patch(", "PATCH"), ("delete(", "DELETE")] {
                 // `get(a).put(b)`, `axum::routing::put(a)`: the word after a `.`, a `:` or at the start.
                 let named = handlers.match_indices(word).any(|(i, _)| i == 0 || matches!(handlers.as_bytes()[i - 1], b'.' | b':'));
@@ -427,7 +443,7 @@ mod tests {
             assert!(!relayed(&format!("/v1/search/clusters/{{id}}{p}")), "{p}");
         }
         // `/keysmith` isn't under `/keys`; a route nobody listed is the caller's request.
-        for p in ["/request", "/indices", "/indices/{index}/search", "/esql", "/slowlog", "/analytics", "/keysmith", "/something-new"] {
+        for p in ["/request", "/branches", "/indices", "/indices/{index}/search", "/esql", "/slowlog", "/analytics", "/keysmith", "/something-new"] {
             assert!(relayed(&format!("/v1/search/clusters/{{id}}{p}")), "{p}");
         }
         assert_eq!(params("/v1/search/clusters/{id}/indices/{index}/docs/{doc}", "/v1/search/clusters/srch_1/indices/logs%2Da/docs/7"), Some(json!({"index": "logs-a", "doc": "7"})));

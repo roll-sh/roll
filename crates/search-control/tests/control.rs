@@ -3243,6 +3243,18 @@ async fn the_audit_log_names_who_did_what_through_roll() {
     // roll's own request (a job: nobody's address) isn't asked.
     let own = e.post(&format!("{path}/request"), json!({"method": "GET", "path": "/orders"})).await;
     assert_eq!(own["status"], 200, "{own}");
+    // A branch is a copy of the data: a developer (write, not admin) can't make one from outside
+    // the list, by either route, nor one from inside with a list of its own (an open one).
+    let dev = json!([{ "product": "search", "resources": [{ "id": c["id"] }], "actions": { "read": "allow", "write": "allow" } }]).to_string();
+    let as_dev = |from: &str, url: String, body: Value| e.http.post(url).header("x-test-grant", dev.as_str()).header("x-test-from", from).json(&body).send();
+    for (url, body) in [(format!("{}{path}/branches", e.api), json!({"name": "who-dev"})), (format!("{}/v1/search/clusters", e.api), json!({"name": "who-dev", "parent": "who"}))] {
+        let r = as_dev(ELSEWHERE, url, body).await.unwrap();
+        assert_eq!(r.status(), 403);
+        assert!(r.text().await.unwrap().contains("Forbidden due to traffic filtering"));
+    }
+    let r = as_dev(OFFICE, format!("{}{path}/branches", e.api), json!({"name": "who-dev", "ip_allowlist": []})).await.unwrap();
+    assert_eq!(r.status(), 403);
+    assert!(r.text().await.unwrap().contains("needs admin on who"));
 
     let (s, page) = e.call_from("ana", ELSEWHERE, Method::GET, &format!("{path}/audit?size=1000"), None).await;
     assert_eq!(s, 200, "{page}");
