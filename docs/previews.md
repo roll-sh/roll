@@ -3886,6 +3886,14 @@ type Settings = {
   the preview is ready and prints its URL (`--service` for another), exiting 1 if it fails, is
   deleted or isn't ready within `--timeout` (600 s): the next step tests that URL with the
   bypass secret.
+- **Terraform** (`sdk/terraform-provider-roll`, its README): the rules as code, so masks, access
+  and egress change through review. `roll_preview_settings` (one a project) has the stable rules
+  as attributes and the rest as `settings = jsonencode({...})`; an attribute left out keeps
+  roll's. `env`, `env_for`, `github_login` and `replay_login` are sensitive: the state keeps what
+  was written, never the `***` roll answers for a sealed value, and a change made elsewhere shows
+  where roll's masked answer can tell. `roll_preview_bypass` holds the CI secret from the one
+  answer that has it (a new `rotation` replaces it; destroy revokes it), and
+  `roll_preview_deploy_hook` a hook's URL. `TestPreviewsAsCode` drives them against a fake.
 
 Every one of them plays the mark states: `deploying` while creating or updating, `success` when
 ready, `error` on failure, and `sleep` for a sleeping preview.
