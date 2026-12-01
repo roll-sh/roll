@@ -80,7 +80,12 @@ export function QueuesOverview() {
               { label: "Messages ready", value: count(o.totals.messages_ready), hint: `${count(o.totals.messages_unacked)} unacked` },
               { label: "Publish rate", value: formatRate(o.rates.publish), hint: `deliver ${formatRate(o.rates.deliver)} · ack ${formatRate(o.rates.ack)}` },
               { label: "Connections", value: count(o.totals.connections), hint: `${count(o.totals.channels)} channels · ${count(o.totals.consumers)} consumers` },
-              { label: "Stored", value: formatBytes(o.totals.stored_bytes), hint: `${o.storage.backend} · meta ${o.storage.metadata}` },
+              {
+                label: "Stored",
+                value: formatBytes(o.totals.stored_bytes),
+                // Where on the server (a path, a bucket) is the operator's detail: on hover, not in the line.
+                hint: <span title={`${o.storage.backend} · meta ${o.storage.metadata}`}>{o.storage.backend.replace(/\s*\(.*\)\s*$/, "")}</span>,
+              },
             ]}
           />
 
@@ -101,7 +106,7 @@ export function QueuesOverview() {
                   <Link key={label as string} href={href as string} className="group bg-panel px-5 py-4 transition hover:bg-panel-2">
                     <span className="flex items-center justify-between text-[12px] text-subtle">
                       {label}
-                      <ArrowRight {...ICON} className="size-3 opacity-0 transition group-hover:opacity-100" />
+                      <ArrowRight {...ICON} className="size-3.5 opacity-0 transition group-hover:opacity-100" />
                     </span>
                     <span className="mt-1 block font-mono text-xl font-semibold tracking-[-0.03em] tabular-nums">{count(n as number)}</span>
                   </Link>
@@ -119,7 +124,7 @@ export function QueuesOverview() {
             </Panel>
           </div>
 
-          <div className="grid gap-4 lg:grid-cols-5">
+          <div className="grid items-start gap-4 lg:grid-cols-5">
             <Panel title="Endpoints" className="lg:col-span-3">
               <ul>
                 {o.endpoints.amqp && <EndpointRow label="AMQP" note="0-9-1 · 1.0" value={o.endpoints.amqp} />}

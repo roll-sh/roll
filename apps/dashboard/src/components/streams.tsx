@@ -535,7 +535,7 @@ function ConnectPanel({ detail, busy, run, onSecret }: { detail: StreamDetail; b
                 className="p-0.5 text-subtle opacity-0 transition group-hover:opacity-100 hover:text-danger"
                 title="Revoke"
               >
-                <Trash2 className="size-3" />
+                <Trash2 className="size-3.5" />
               </button>
             </li>
           ))}
@@ -606,7 +606,7 @@ function TopicView({ streamId, name, busy, run }: { streamId: string; name: stri
             {live && <span className="inline-block size-1.5 animate-pulse rounded-full bg-accent" title="live" />}
           </h2>
           <button onClick={() => setLive((l) => !l)} className={btn}>
-            {live ? <Pause className="size-3" /> : <Play className="size-3" />} {live ? "Pause" : "Tail"}
+            {live ? <Pause className="size-3.5" /> : <Play className="size-3.5" />} {live ? "Pause" : "Tail"}
           </button>
         </div>
         <form

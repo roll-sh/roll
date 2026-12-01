@@ -6,8 +6,9 @@ import { useAgentsSnapshot, useHold } from "../agents/use-agents";
 import { useAgentsConnection, useDemoParam } from "../agents/use-connection";
 
 /**
- * The agents where the work is (docs/code/agents.md): a few rows in the sidebar, a project's own
- * agents on its canvas. A row opens its conversation over the page; nothing navigates away.
+ * The agents where the work is (docs/code/agents.md): the live ones as rows in the sidebar, a
+ * project's own agents on its canvas. A row opens its conversation over the page; nothing
+ * navigates away.
  * A project's agents are the threads in agent projects whose repository the project holds.
  */
 export function useAgents(): AgentsData | null {
@@ -57,7 +58,8 @@ function Dot({ status }: { status: Thread["status"] }) {
         : status === "error"
           ? "bg-danger"
           : "bg-subtle";
-  return <i aria-hidden className={`size-1.5 shrink-0 rounded-full ${cls}`} />;
+  // A block: an inline `<i>` takes no size, and the dot didn't show.
+  return <i aria-hidden className={`block size-1.5 shrink-0 rounded-full ${cls}`} />;
 }
 
 const LABEL: Record<Thread["status"], string> = { running: "Working", starting: "Starting", waiting: "Waiting for you", error: "Failed", idle: "Done" };
@@ -68,7 +70,7 @@ export function AgentRow({ thread, compact = false }: { thread: Thread; compact?
   return (
     <button
       onClick={() => showAgents({ kind: "thread", thread: thread.id })}
-      className="group flex w-full items-start gap-2 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-white/[0.04]"
+      className="group flex w-full items-start gap-2 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-fg/[0.04]"
       title={thread.title}
     >
       <span className="mt-[5px]">
@@ -82,42 +84,33 @@ export function AgentRow({ thread, compact = false }: { thread: Thread; compact?
   );
 }
 
-/** The sidebar's agents: what's working or waiting right now, and a way to start one. */
+/** The threads that are live: waiting on you, working or failed. */
+export function liveThreads(data: AgentsData): Thread[] {
+  return threadsOf(data).filter((t) => t.status !== "idle");
+}
+
+/**
+ * The sidebar's live agents, under the projects: what's working, waiting or failed right now, each
+ * row opening its conversation over the page. Nothing while nothing is live: the nav's Agents row
+ * is the way in.
+ */
 export function SidebarAgents() {
   const data = useAgents();
-  const threads = data ? threadsOf(data).filter((t) => t.status !== "idle") : [];
+  const threads = data ? liveThreads(data) : [];
+  if (!threads.length) return null;
   return (
-    <div className="mt-4">
-      <div className="flex items-center justify-between px-2 pb-1 text-[11px] font-medium text-subtle">
-        <button onClick={() => showAgents({ kind: "canvas" })} className="flex items-center gap-1.5 transition-colors hover:text-fg" title="All agents (⌘J)">
-          Agents
-          {threads.length > 0 && <span className="font-mono text-[10px] text-accent tabular-nums">{threads.length}</span>}
-        </button>
-        <button
-          onClick={() => showAgents({ kind: "new" })}
-          aria-label="New agent"
-          title="New agent"
-          className="grid size-5 place-items-center rounded-md text-muted transition-colors hover:bg-white/[0.06] hover:text-fg"
-        >
-          <Plus className="size-3.5" />
-        </button>
+    <div className="fade-in mt-4">
+      <div className="px-2 pb-1 text-[11px] font-medium text-subtle">Active</div>
+      <div className="space-y-px">
+        {threads.slice(0, 4).map((t) => (
+          <AgentRow key={t.id} thread={t} compact />
+        ))}
+        {threads.length > 4 && (
+          <button onClick={() => showAgents({ kind: "canvas" })} className="px-2 py-1 text-[11px] text-subtle hover:text-fg">
+            {threads.length - 4} more
+          </button>
+        )}
       </div>
-      {threads.length ? (
-        <div className="space-y-px">
-          {threads.slice(0, 4).map((t) => (
-            <AgentRow key={t.id} thread={t} compact />
-          ))}
-          {threads.length > 4 && (
-            <button onClick={() => showAgents({ kind: "canvas" })} className="px-2 py-1 text-[11px] text-subtle hover:text-fg">
-              {threads.length - 4} more
-            </button>
-          )}
-        </div>
-      ) : (
-        <button onClick={() => showAgents({ kind: "canvas" })} className="w-full px-2 py-1 text-left text-[11.5px] text-subtle transition-colors hover:text-muted">
-          {data ? "None running" : "Open agents"}
-        </button>
-      )}
     </div>
   );
 }
@@ -146,9 +139,9 @@ export function ProjectAgents({ open, repos, onClose }: { open: boolean; repos: 
           disabled={!repos.size}
           className="ml-auto flex h-6 items-center gap-1 rounded-md border border-line-2 bg-raised px-1.5 text-[11px] text-muted inset-shadow-highlight transition-colors hover:text-fg disabled:opacity-40"
         >
-          <Plus className="size-3" /> New
+          <Plus className="size-3.5" /> New
         </button>
-        <button onClick={onClose} aria-label="Close agents" className="grid size-6 place-items-center rounded-md text-muted hover:bg-white/[0.06] hover:text-fg">
+        <button onClick={onClose} aria-label="Close agents" className="grid size-6 place-items-center rounded-md text-muted hover:bg-fg/[0.06] hover:text-fg">
           <X className="size-3.5" />
         </button>
       </div>

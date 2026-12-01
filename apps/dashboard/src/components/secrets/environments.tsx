@@ -6,6 +6,7 @@ import { Dialog } from "../agents/ui/dialog";
 import { Switch } from "../agents/ui/switch";
 import { useSecrets } from "./secrets-page";
 import { ago, button, card, dangerButton, ErrorNote, errorText, field, sized, ghost, iconButton, label, primary, Section, until, useLoad } from "./ui";
+import { enterSubmits } from "@/components/ui";
 
 /**
  * The project's environments: add, rename (references to the slug are rewritten), reorder (the
@@ -130,15 +131,15 @@ function EnvRow({ env: e, first, last, onMove, onDelete, onError }: { env: Envir
         <GripVertical className="size-3.5 cursor-grab text-faint" aria-hidden />
         <span className="flex flex-col">
           <button className={`${iconButton} h-3.5`} disabled={first} onClick={() => onMove(-1)} aria-label={`Move ${e.name} up`}>
-            <ArrowUp className="size-3" />
+            <ArrowUp className="size-3.5" />
           </button>
           <button className={`${iconButton} h-3.5`} disabled={last} onClick={() => onMove(1)} aria-label={`Move ${e.name} down`}>
-            <ArrowDown className="size-3" />
+            <ArrowDown className="size-3.5" />
           </button>
         </span>
         <span className="min-w-0 flex-1 leading-tight">
           <span className="flex items-center gap-1.5 text-[13px] font-medium">
-            {e.protected && <Lock className="size-3 text-muted" />}
+            {e.protected && <Lock className="size-3.5 text-muted" />}
             {e.name}
           </span>
           <span className="font-mono text-[11px] text-subtle">
@@ -158,7 +159,10 @@ function EnvRow({ env: e, first, last, onMove, onDelete, onError }: { env: Envir
       </div>
       {e.protected && <Notify env={e} onError={onError} />}
       {e.protected && (
-        <div className="mt-2 flex flex-wrap items-end gap-2 pl-12">
+        <div
+          className="mt-2 flex flex-wrap items-end gap-2 pl-12"
+          onKeyDown={enterSubmits(policyChanged && Number.isInteger(n) && n >= 1, () => policy({ protected: true, approvals: n, approvers: list }))}
+        >
           <label>
             <span className={label}>Approvals</span>
             <input value={approvals} onChange={(ev) => setApprovals(ev.target.value)} inputMode="numeric" className={`${sized} h-7 w-16 font-mono`} />

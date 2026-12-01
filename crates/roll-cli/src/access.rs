@@ -100,6 +100,17 @@ pub enum Token {
     /// Which tokens need attention and why (admin over everything, never expiring, unused,
     /// narrower than their rules, roaming), each with its fix.
     Checkup,
+    /// Run a file of assertions about what tokens may do (YAML): each test names a token (`self`,
+    /// a `tok_…` id, or rules under `tokens:` nobody made yet), a request and the decision
+    /// expected (allow, ask or deny). roll decides each without running it; any that differs
+    /// exits 1, so a change that grants too much fails in CI.
+    ///
+    /// Example:
+    ///   roll token test access-tests.yaml
+    Test {
+        /// The file of tests (docs/permissions.md, "Testing access as code").
+        file: std::path::PathBuf,
+    },
     /// Which credential this CLI uses and where it came from (`ROLL_TOKEN`, `ROLL_ADMIN_TOKEN`,
     /// `roll login`), what it may do, and any other credential set that loses to it.
     Whoami,
@@ -780,7 +791,8 @@ pub enum Mcp {
         #[command(subcommand)]
         what: Option<SinkCmd>,
     },
-    /// Every request made with a token and every MCP tool call, newest first.
+    /// Every request made with a token and every MCP tool call, newest first (--connection: one
+    /// agent session's).
     Audit {
         /// csv or jsonl: the matching events as that, for a spreadsheet or a log tool.
         #[arg(long)]
@@ -788,6 +800,15 @@ pub enum Mcp {
         /// Only this token (tok_…).
         #[arg(long)]
         token: Option<String>,
+        /// Only this MCP connection (conn_…): one agent session's calls.
+        #[arg(long)]
+        connection: Option<String>,
+        /// Only what this person did (usr_…).
+        #[arg(long)]
+        user: Option<String>,
+        /// mcp, api, session, product, access, accounts or gateway.
+        #[arg(long)]
+        source: Option<String>,
         #[arg(long)]
         product: Option<String>,
         /// allow, deny or ask.
@@ -1251,6 +1272,7 @@ pub async fn token(api: &Api, json_out: bool, cmd: Token, credential: &Credentia
             }
             eprintln!("roll token tighten {id} --apply to keep only that");
         }
+        Token::Test { file } => crate::token_test::run(api, json_out, &file).await?,
         Token::Checkup => {
             let list = api.get("/v1/access/checkup").await?;
             if json_out {
@@ -1634,10 +1656,10 @@ pub async fn mcp(api: &Api, json_out: bool, cmd: Mcp) -> anyhow::Result<()> {
                 println!("approvals are also posted to {} in {}; decided there by {}", s(&v["chat"]["channel"]), s(&v["chat"]["install"]), who.join(", "));
             }
         }
-        Mcp::Audit { format, token, product, decision, resource, action, limit } => {
+        Mcp::Audit { format, token, connection, user, source, product, decision, resource, action, limit } => {
             let mut q = url::form_urlencoded::Serializer::new(String::new());
             q.append_pair("limit", &limit.to_string());
-            for (k, v) in [("grant", token), ("product", product), ("decision", decision), ("resource", resource), ("action", action), ("format", format.clone())] {
+            for (k, v) in [("grant", token), ("connection", connection), ("user", user), ("source", source), ("product", product), ("decision", decision), ("resource", resource), ("action", action), ("format", format.clone())] {
                 if let Some(v) = v {
                     q.append_pair(k, &v);
                 }
@@ -1655,7 +1677,8 @@ pub async fn mcp(api: &Api, json_out: bool, cmd: Mcp) -> anyhow::Result<()> {
                 let who = e["grant_name"].as_str().unwrap_or("operator");
                 let what = e["tool"].as_str().map(str::to_string).unwrap_or_else(|| format!("{} {}", s(&e["method"]), s(&e["route"])));
                 let res = e["resource"].as_str().map(|r| format!(" {r}")).unwrap_or_default();
-                println!("{:<8} {:<5} {}  {who}: {what}{res}  ({})", when(&e["at"]), s(&e["decision"]), s(&e["status"]), s(&e["action"]));
+                let conn = e["connection"].as_str().map(|c| format!(" {c}")).unwrap_or_default();
+                println!("{:<8} {:<5} {}  {who}: {what}{res}  ({}){conn}", when(&e["at"]), s(&e["decision"]), s(&e["status"]), s(&e["action"]));
             }
         }
     }

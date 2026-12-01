@@ -30,6 +30,7 @@ API, once, in front of every route, so no surface can do more than another.
 | Supabase MCP | `read_only` runs SQL as a read-only Postgres role; `project_ref` pins one project; feature groups | read-only SQL enforced by the database, not by parsing; project pinning; tools listed by what the token can do |
 | Neon MCP | branch-based workflows; tools for run SQL, migrations on a branch | branch tools; destructive actions marked as such |
 | Vercel / Linear MCP | OAuth 2.1 with dynamic client registration; consent per workspace | the MCP authorization spec end to end, with a consent screen that narrows the grant |
+| Tailscale ACL `tests`, AWS IAM Access Analyzer `check-no-new-access` | the policy carries assertions, and CI fails a change that grants too much | a file of expected decisions run through the evaluator (`roll token test`), and the same question in a Terraform plan ("Testing access as code") |
 | MCP authorization (2025-06-18, 2025-11-25) | protected resource metadata (RFC 9728), PKCE, resource indicators (RFC 8707), DCR (RFC 7591) | all of it ([mcp.md](mcp.md#authorization)) |
 
 Two things none of them combine and roll does: **ask** (an action that pauses until a person
@@ -438,6 +439,11 @@ first, so they can't hide what runs, and anything that makes or changes credenti
   session's role is, so the superuser itself always drops (`pg_has_role` alone says a superuser
   is a member of every role); a database that holds the trigger's older function gets today's with
   the next write-only query.
+  `{"app_role": true}` runs the SQL signed in as the endpoint's branch's own role (its
+  `app_connection_uri`'s, on the compute; no session of the superuser's), only for the operator and
+  a grant that may `admin` the endpoint (it's less than the superuser, but the role owns its objects
+  and can drop them), never with `read_only`, and a 409 for a branch with no role. roll previews
+  reads a preview's branch this way, so what the preview's code planted runs with its role's rights.
 
   **SQL as the superuser runs in a database it doesn't own.** The database's owner is a role
   handed to code: a branch's app role, or `roll_owner`, which every write-only grant's SQL is a
@@ -453,12 +459,79 @@ first, so they can't hide what runs, and anything that makes or changes credenti
     its setting back in the same transaction), so none keeps a row or runs as the superuser.
     `crates/pg-control/tests/e2e.rs` (`rolls_own_superuser_sql_runs_nothing_of_the_owners`)
     plants both and checks nothing ran.
+  - An event trigger is a superuser's, and its function runs as the superuser whose statement
+    fires it, so its function is a superuser's too. roll hands no owner role such a function
+    (nor a trigger's function on a table that stays a superuser's), and its own superuser
+    sessions fire no event trigger (`event_triggers = off` from Postgres 17; before it they run
+    as a replica's). An older roll gave a branch's app role, and the database's `roll_owner`
+    (so every write-only grant), every routine in the app's schemas, though, and a role that
+    owns an event trigger's function can replace its body: the next DDL as the superuser would
+    run it. So before anything runs as the superuser through roll (the
+    admin side of every query, the app role's own SQL at a deploy, and a session of roll's own
+    ahead of the operator's SQL and an `admin` grant's), for every event trigger whose
+    function's owner isn't a superuser, roll:
+    - **disables the trigger** (`ALTER EVENT TRIGGER … DISABLE`). Taking the function back
+      doesn't undo a body the role already replaced, and roll can't tell that body from the
+      operator's own, so a trigger that code could have rewritten doesn't keep running as the
+      superuser unread. Before 17 it's also the only way to change the owner without firing a
+      trigger set `ENABLE ALWAYS` or `ENABLE REPLICA`;
+    - **takes the function back** (`ALTER FUNCTION … OWNER TO` the project's superuser). A role
+      that holds its function's row in an open transaction delays this by 5 s at most: the
+      trigger stays disabled, and the next SQL through roll takes the function;
+    - **says so**: on the trigger's comment (`\dy+`), in rolld's log, and as `notices` in the
+      answer of the query that did it (`POST /v1/endpoints/{id}/query`: the SQL editor shows
+      them, `roll db sql` prints them; if the SQL fails they follow its error).
+
+    Read the function, then enable the trigger as the notice says (`ALTER EVENT TRIGGER …
+    ENABLE`, or `ENABLE ALWAYS` or `ENABLE REPLICA` as it was). A function that's a superuser's
+    is left alone, so the trigger stays enabled from then on. roll doesn't turn event triggers
+    off for the operator's SQL instead: that would silently stop the operator's own triggers,
+    and the setting only exists from 17. A read replica can't change anything, and the one
+    event that fires there is `login`: while an enabled `login` trigger's function isn't a
+    superuser's, SQL as the superuser on a replica is refused, until any SQL through roll on
+    the branch's primary has disabled the trigger. The superuser's own connections (`psql` with
+    the project's connection string) don't pass through roll, so nothing runs ahead of them: a
+    database from before this is put right by its next deploy or its next query through roll.
+    `an_event_triggers_function_is_taken_back_from_the_roles_handed_to_code` replays the attack,
+    from a branch's app role and from a writer through `roll_owner`.
+  - The same goes for a trigger or a rule on a table a superuser owns: its functions (the
+    trigger's own, one in its `WHEN` clause, one in a rule's action) run as whoever's statement
+    fires it, so once a role that owns one has replaced its body, the operator's `INSERT` runs
+    it as the superuser. roll's own sessions fire neither (they run as a replica's), but the
+    operator's SQL keeps them. So in the same places, for every trigger (not an internal one)
+    and rule on a superuser's table (partitioned and foreign ones too) that calls a function
+    whose owner isn't a superuser, roll disables it (`ALTER TABLE … DISABLE TRIGGER` or
+    `DISABLE RULE`), takes the function back, and says so the same way: the trigger's or rule's
+    comment, rolld's log and the query's `notices`, with how to enable it as it was (`ALTER TABLE
+    … ENABLE TRIGGER …`, or `ENABLE REPLICA`/`ENABLE ALWAYS`). Disabling waits 5 s at most for
+    writes in progress on the table; a transaction writing to it for longer fails the SQL, which
+    can be sent again. A `SECURITY DEFINER` function is taken back too, and made `SECURITY
+    INVOKER`: its owner can drop `SECURITY DEFINER` whenever it likes (`ALTER FUNCTION …
+    SECURITY INVOKER`), between roll's look and the operator's statement too, and a superuser's
+    `SECURITY DEFINER` function would run the body the role wrote as the superuser for anyone,
+    the role included, through a trigger on a table of its own. Triggers and rules on the app's
+    own tables are left alone: its role can put any there, and writing to its tables as the
+    superuser runs them as any trigger would. A trigger the operator puts on their own table
+    that calls the app's function (`EXECUTE FUNCTION set_updated_at()`) is disabled too, since
+    the app can rewrite that function: the next deploy gives the table to the app's role, and the
+    function with it, and the trigger can be enabled again then.
+    `a_triggers_function_on_a_superusers_table_is_taken_back_from_the_roles_handed_to_code`
+    replays it, with a rule and a `SECURITY DEFINER` function.
+  - Not covered: what can't be disabled. A view's query, `INSTEAD OF` triggers and rules (Postgres
+    disables neither on a view), a column's default, a check constraint, an index's expression,
+    an operator or an aggregate that calls a role's function all run it as the superuser whose
+    statement uses them; taking the function back would stop the next rewrite, not one already
+    made. roll no longer hands an owner role a function a trigger or rule (a view's too) calls on a
+    relation that stays a superuser's, and a relation the project's superuser made is the app
+    role's after the next deploy.
   - The operator's own SQL and an `admin` grant's is theirs, so it keeps the database's
-    `search_path` (`SELECT * FROM users` has to work). Where the app's role or a write-only grant
+    `search_path` (`SELECT * FROM users` has to work) and its triggers. Where the app's role or
+    a write-only grant
     could have planted something, qualify what you call (`pg_catalog.format(…)`, `public.users`)
     or start with `SET search_path = pg_catalog, pg_temp`, or send the SQL with a grant that may
-    only write: its role isn't worth taking over. A trigger or a view's function on a table the
-    superuser's SQL touches runs as the superuser too, whatever the path.
+    only write: its role isn't worth taking over. A function on a table the app's role owns (a
+    trigger's, a default's), or one a view the superuser's SQL reads calls, runs as the superuser
+    too, whatever the path.
 - Redis commands: commands that only read are `read`; `FLUSHDB`, `FLUSHALL`, `SWAPDB` and scripts
   (`EVAL`, `FCALL`, `FUNCTION`, `SCRIPT`) are `delete`; the server's own, Redis's `@dangerous`
   category (`ACL`, `CONFIG`, `MONITOR` and `SYNC`, which stream everyone's commands and data,
@@ -615,7 +688,12 @@ and **environment** where the product says (a secrets environment, an app enviro
   functions are `queue:<name>`, `topic:<name>`, `schedule:<id>` and `function:<id>`, so a rule for
   a queue never matches a topic of the same name. An upstream MCP server (product `mcp`) named by
   its name is checked under its id (`mcpu_…`): removed and registered again under the same name,
-  it's a new resource that no old rule reaches.
+  it's a new resource that no old rule reaches. One registered in a workspace project is in the
+  project it's at home in (never one whose canvas it was only dropped on), so a rule on that
+  project reaches it: a member's role (`mcp` is a member product: viewer `read`, developer also
+  `write`, admin and owner everything), or a token confined to the project. A registration
+  naming `project` in its body is decided by that project (`admin` there); one naming none needs
+  a rule on every upstream, as before (docs/mcp.md, "In a project").
 
 Moving a resource into or out of a workspace project changes which tokens reach it, so the
 workspace's membership routes (`PUT`/`DELETE …/projects/{id}/resources/{kind}/{ref}`) need
@@ -1164,8 +1242,28 @@ type AuditEvent = {
                                        // (from initialize, carried in the session id), else its
                                        // User-Agent; one line, at most 120 characters
   user?: string;                       // the person who did it (usr_…), when a person did
+  connection?: string;                 // the MCP connection that made it (conn_…), on MCP calls
 };
 ```
+
+- **One agent session's rows** (`connection`, as Cloudflare's MCP portal logs and Kong's MCP
+  traces group calls per client session): every row an MCP connection's calls write carries
+  its id, so "what did this agent do in that session" is `?connection=conn_…` (the audit page:
+  a row's "this session's actions"; `access_audit_log`'s `connection`; `roll mcp audit
+  --connection`). That covers the gate's row for each tool call (an upstream server's tool's
+  through the gateway too), the operator's calls, a refused credential, products' own events
+  for those calls (`roll_auth::Actor::connection`) and MCP Events subscriptions. Two sessions of
+  one token have two ids, and a person's dashboard changes (`session` rows) have none, so their
+  agent's calls stand apart from them.
+  - **Where it comes from:** `initialize` mints it into the `Mcp-Session-Id` it answers
+    (docs/mcp.md, "Sessions"), and each later request on that session carries it back. A
+    request on no session (a 2026-07-28 request, which the protocol gives none, or a client that
+    keeps none) gets one of its own: its rows are one group.
+  - **What it is:** a random label (`conn_` and 16 base-32 characters), not a secret and never a
+    token: knowing it lets nobody do anything. The client sends it back, so, like `client`, it's
+    what the client says: an agent could send another connection's id. A row still names its
+    token, and the audit page's link filters by both.
+  - Rows from before it existed have none (the column is added empty, as `user` was).
 
 - **A person's requests** (`source: "session"`): "who changed this?" has an answer for people as
   it has for tokens. Every request a signed-in person makes with a method other than GET, HEAD or
@@ -1257,7 +1355,7 @@ type AuditEvent = {
   (PagerDuty's integration key on an apps notification) and is redacted.
 - The log is kept for 90 days (`ROLL_ACCESS_AUDIT_DAYS`; older rows are deleted 5,000 at a time,
   so a large prune never holds the database's write lock) and read through `/v1/access/audit`,
-  filtered by grant, person, product, decision, source and time. A person reading it sees their
+  filtered by grant, person, connection, product, decision, source and time. A person reading it sees their
   own tokens' rows and what they did themselves.
 - An OAuth connection (each `roll login`, each MCP client's) that ended as long ago as the log
   keeps is forgotten with its secrets, networks and approvals, and so is a kept client no grant
@@ -1536,6 +1634,94 @@ and Google mail a sign-in from somewhere new): a leaked token is used from somew
   OAuth client put in a name (Slack's `<!channel>`, Discord's `[label](url)`) is dropped, and Slack
   text is escaped.
 
+## Testing access as code
+
+Rules widen by accident: a `*` where one project was meant, `allow` where `ask` was. A file of
+tests says what tokens must and must not be able to do, and `roll token test <file>` asks roll
+for each decision. Any that differs exits 1, so a change that grants too much fails in CI
+before it's applied (Tailscale's ACL `tests`, AWS Access Analyzer's `check-no-new-access`).
+
+```yaml
+# access-tests.yaml
+tokens:                       # rules nobody has made a token with yet
+  agent:
+    rules:
+      - product: postgres
+        resources: [{ project: prj_x4k9 }]
+        actions: { read: allow, write: allow, delete: ask }
+    ask_otherwise: false      # optional
+
+tests:
+  - name: the agent reads its project's databases
+    token: agent              # a name under tokens, a token's id (tok_…), or self
+    method: GET
+    path: /v1/projects/prj_ab12
+    expect: allow             # allow, ask or deny
+  - name: the agent asks before it deletes one
+    token: agent
+    method: DELETE
+    path: /v1/projects/prj_ab12
+    expect: ask
+  - name: the deploy token can't run SQL that writes
+    token: tok_7Qm2           # a token in use, by its id
+    method: POST
+    path: /v1/endpoints/ep_ab12/query
+    body: { sql: "delete from orders" }
+    expect: deny
+```
+
+Run with the operator's token, after someone changes `delete: ask` to `delete: allow` in that
+file's rules:
+
+```
+$ roll token test access-tests.yaml
+      TEST                                        TOKEN     EXPECT  GOT    ROUTE                          RESOURCE
+pass  the agent reads its project's databases     agent     allow   allow  GET /v1/projects/{id}          prj_ab12
+FAIL  the agent asks before it deletes one        agent     ask     allow  DELETE /v1/projects/{id}       prj_ab12
+pass  the deploy token can't run SQL that writes  tok_7Qm2  deny    deny   POST /v1/endpoints/{id}/query  -
+
+2 passed, 1 failed
+Error: 1 of 3 access tests failed
+$ echo $?
+1
+```
+
+Each row is roll's answer: the decision, the route the request matched and the resource it's
+about (only one the rules reach: a denied request names none). A test with no `name` is shown
+as its request.
+
+- The file is YAML (JSON is YAML too). It's read strictly: a key it doesn't know, a decision
+  that isn't `allow`, `ask` or `deny`, a `token` that is neither `self`, a `tok_…` id nor a name
+  under `tokens`, and a file with no tests are errors before anything is asked. A test is
+  `token`, `method`, `path` and `expect`, with `name`, `body` (when the decision reads it: SQL,
+  a copy) and `headers` (`x-roll-project` on a create) optional.
+- Every test is one `POST /v1/access/check`. The evaluator is the only judge: the command
+  matches no rule, route or resource itself, so a test can't pass in the file and fail at the
+  gate. Rules under `tokens` go to roll as written (`rules`, `ask_otherwise`): roll reads them
+  as it reads a new token's, and a mistake in them fails the tests that use them with roll's
+  reason.
+- Nothing is run, made or changed: the requests aren't sent, and proposed rules aren't stored.
+- A decision is about what exists: a path names a real resource, and roll resolves it (a
+  database's project, a service's environment) as it would for the request. Run the file against
+  the roll the rules are for.
+- Who may ask what is `check`'s rule: any credential asks about itself (`token: self`, the
+  credential the command runs with: `ROLL_TOKEN`, or `roll login`'s; the operator's own is always
+  `allow`); the operator (or a signed-in person, for their own tokens) asks about a token by id; the operator asks about
+  any `rules`; a token asks only about rules within its own, as it could only make such a token.
+  So CI needs no operator token to test proposed rules: a token whose rules cover them does.
+  A person's `rules` are decided as their own token's would be, held within their session.
+- A failed test prints roll's reason beneath its row when roll gives one; a test roll wouldn't
+  answer (no such token, rules wider than the caller's) fails with that refusal as its `error`.
+  `--json` prints `{passed, failed, tests: [{name, token, method, path, expect, pass, decision,
+  product, action, resource, route, why, error?}]}` and exits the same way.
+
+In Terraform, the same question is `data "roll_access_check"`: a plan asserts a decision in a
+`postcondition`, on the rules it's about to give a `roll_token`, and fails before anything is
+applied. The provider (`sdk/terraform-provider-roll`, its README) manages tokens (`roll_token`,
+`roll_secrets_token`), machine clients (`roll_machine_client`), this policy
+(`roll_access_policy`) and the MCP gateway's upstreams (`roll_mcp_upstream`; reviewing and
+curating their tools stays a person's).
+
 ## Revoking at once
 
 An incident's cut-off revokes many tokens in one write: `POST /v1/access/tokens/revoke {ids, why}`
@@ -1650,7 +1836,7 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | --- | --- | --- |
 | `GET /v1/access` | any grant | the caller: the operator, or its own grant (rules, expiry) |
 | `GET /v1/access/catalog` | any grant | products, actions, presets, every classified route, and `lifetime_caps` (`[{product, days, why}]`: products whose own policy caps the grants that reach them) |
-| `POST /v1/access/check` | any grant | `{method, path, body?, token?}` → `{decision, product, action, resource, route}`: what the evaluator would decide, without running it (a grant checks itself; the operator names `token`) |
+| `POST /v1/access/check` | any grant | `{method, path, body?, headers?, token?, rules?, ask_otherwise?}` → `{decision, product, action, resource, route, why?}`: what the evaluator would decide, without running it. A grant checks itself; the operator names `token`; with `rules` (and `ask_otherwise`), the decision a token made with them would get, never stored: the operator's any rules, a person's as their own token would be, a grant's only rules it covers (403 otherwise). `token` with `rules` is a 400 ("Testing access as code") |
 | `GET /v1/access/tokens` | access read | grants, newest first (no secrets), each with `activity`: its last day's requests `{allowed, denied, asked}`; `?product=` (and `&resource=`) only those with a rule on that product by name (naming that `{id}` or `{project}`), as a product's page lists its own tokens; `?kind=workload` the workload tokens instead |
 | `POST /v1/access/tokens` | access admin | `{name, rules, expires_at?, ip_allow?, rate_per_minute?, decoy?}` → 201 `{grant, token}`; `token` is shown this once; `decoy`: a honeytoken ("Decoy tokens"); 403 `reauth_required` from a session without a recent proof |
 | `GET /v1/access/tokens/{id}` | access read | a grant |
@@ -1670,7 +1856,7 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | `GET /v1/access/approvals/decided` | any grant (its own), a person (their tokens'), the operator (all) | `{events, next}`: approvals decided after `?after=` (each decision's `seq`, given in the deciding write, so none is missed), oldest first, `?limit=` (at most 500); `?latest=1` answers only the newest place (not with `after`). Each says its `id`, `state`, `product`, `action`, `resource`, `tool`, `summary`, `decided_by` and `reason`, never the request's arguments. MCP Events' `access.approval` reads it |
 | `POST /v1/access/approvals/{id}/approve` | operator | `{remember?: "1h" \| "8h" \| "1d" \| "7d" \| "30d" \| "always"}`: also allow the same action on the same resource ("Remembered approvals") |
 | `POST /v1/access/approvals/{id}/deny` | operator | `{reason?}` |
-| `GET /v1/access/audit` | access read | `?grant=&user=&product=&action=&decision=&source=&resource=&before=&limit=`; `user` is who did it (a person's `usr_…`: their sessions' requests and their own tokens'); `resource` is who touched it: that resource or anything under it (`cl_1` finds `cl_1/logs-a`); `&format=jsonl` answers one event per line and `&format=csv` a row each (UTC times, every cell quoted; a formula character is defused with `'` at a cell's start and after a `;`, tab or `|` inside it, which some spreadsheets split on), as a download (the audit page and `roll mcp audit --format csv` or `jsonl`). Rows that name people (`usr_` ids: an account event's actor, a change's `by`, a resource) carry `actor_handle` and `resource_handle`, disabled and deleted people too, looked up for each answer; the CSV has them, then `user`, as its last columns |
+| `GET /v1/access/audit` | access read | `?grant=&user=&connection=&product=&action=&decision=&source=&resource=&before=&limit=`; `user` is who did it (a person's `usr_…`: their sessions' requests and their own tokens'); `connection` is one MCP connection's rows (`conn_…`, "Audit"); `resource` is who touched it: that resource or anything under it (`cl_1` finds `cl_1/logs-a`); `&format=jsonl` answers one event per line and `&format=csv` a row each (UTC times, every cell quoted; a formula character is defused with `'` at a cell's start and after a `;`, tab or `|` inside it, which some spreadsheets split on), as a download (the audit page and `roll mcp audit --format csv` or `jsonl`). Rows that name people (`usr_` ids: an account event's actor, a change's `by`, a resource) carry `actor_handle` and `resource_handle`, disabled and deleted people too, looked up for each answer; the CSV has them, then `user`, then `connection`, as its last columns |
 | `POST /v1/access/leaks/github` | public (GitHub's signature) | GitHub secret scanning reports: `[{token, type, url, source}]` → `[{token_hash, token_type, label}]`; live tokens are revoked |
 | `GET /v1/access/audit/sinks` | operator | where the log streams: `Sink[]` (`{id, url, status, error, cursor_at, delivered_at, created_at, created_by}`) |
 | `POST /v1/access/audit/sinks` | operator | `{url, from_start?}` → 201 `{sink, secret}`; the secret is shown this once |

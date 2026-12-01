@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -34,8 +35,21 @@ func vectorPrivateKey(t *testing.T) *ecdh.PrivateKey {
 	return k
 }
 
+// @roll/secrets' own vector (packages/secrets/test/seal.test.ts): sealed by rolld
+// (crates/roll-secrets/src/crypto.rs seal_to, through POST …/resolve with seal_to) to the same key.
+var fromRust = Sealed{V: 1, EPK: "9PO9fuY7QZoMBtaL5PMjpi6H10M9S1AwI39B8G0vFwU", Nonce: "ksbfrm7uIhUUg1Fd", CT: "ynCWA9hcEEbY57aJSraE_2EF7dVVVHEZcQKs45UeXnOWMVc3Fg6lLgCp2YO8kBSphzOUGSYDPA1XdwZl6A7UrOU"}
+
 func TestABoxSealedByRollOpensOnlyForItsContext(t *testing.T) {
 	k := vectorPrivateKey(t)
+	if PublicKey(k) != "B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9_AsrhtHHw" {
+		t.Fatal(PublicKey(k))
+	}
+	if plain, err := Open(fromRust, k, "roll-secrets:prj_fzuo337olof3:sdk-vector:app:web"); err != nil || string(plain) != `{"DATABASE_URL":"postgres://app:hunter2@db/main"}` {
+		t.Fatalf("%q %v", plain, err)
+	}
+	if _, err := Open(fromRust, k, "roll-secrets:prj_fzuo337olof3:sdk-vector:app:api"); err == nil {
+		t.Fatal("opened for another purpose")
+	}
 	plain, err := Open(vectorBox, k, vectorContext)
 	if err != nil || string(plain) != `{"DB_URL":"postgres://db/shop"}` {
 		t.Fatalf("%q %v", plain, err)
@@ -96,6 +110,9 @@ func TestAWorkloadLogsInReadsSealedValuesAndWatchesForChanges(t *testing.T) {
 				return
 			}
 			write(map[string]any{"sealed": vectorBox, "context": vectorContext, "problems": []any{}, "leases": []string{}, "dynamic": []string{}, "linked": []string{"DB_URL"}})
+		case r.URL.Path == "/v1/secrets/projects/prj_a/environments/staging/resolve":
+			// Something in between answers staging's resolve with production's box.
+			write(map[string]any{"sealed": vectorBox, "context": vectorContext, "problems": []any{}, "leases": []string{}, "dynamic": []string{}, "linked": []string{}})
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -119,6 +136,9 @@ func TestAWorkloadLogsInReadsSealedValuesAndWatchesForChanges(t *testing.T) {
 	sealed, err := c.ResolveSealed(ctx, "production", "", "app:web", vectorPrivateKey(t))
 	if err != nil || sealed.Values["DB_URL"] != "postgres://db/shop" || len(sealed.Linked) != 1 {
 		t.Fatalf("%+v %v", sealed, err)
+	}
+	if v, err := c.ResolveSealed(ctx, "staging", "", "app:web", vectorPrivateKey(t)); err == nil || err.(*Error).Code != "sealed_context" {
+		t.Fatalf("production's box opened as staging: %+v %v", v, err)
 	}
 
 	seen := make(chan string, 4)
@@ -370,12 +390,86 @@ func TestSetAndDeleteWriteOneKeyAndDropTheCache(t *testing.T) {
 	}
 }
 
-// A Values or a Client printed or logged shows no value and no token.
+// An answer's lists as rolld gives them, an export as text, and refusals as *Error with roll's
+// code and message (the status when the body isn't roll's).
+func TestAnswersExportsAndRefusalsAsRolldGivesThem(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		answer := func(status int, v any) {
+			w.WriteHeader(status)
+			_ = json.NewEncoder(w).Encode(v)
+		}
+		env := "/v1/secrets/projects/prj_1/environments/"
+		switch r.URL.Path {
+		case env + "production/values":
+			if f := r.URL.Query().Get("format"); f != "" {
+				_, _ = fmt.Fprintf(w, "# %s resolve=%s\nA='fake'\n", f, r.URL.Query().Get("resolve"))
+				return
+			}
+			if r.URL.Query().Get("resolve") == "false" {
+				answer(200, map[string]any{"values": map[string]string{"A": "${development.FAKE}"}, "problems": []any{}, "leases": []string{}, "dynamic": []string{}, "linked": []string{}})
+				return
+			}
+			answer(200, map[string]any{"values": map[string]string{"DB_HOST": "db.internal", "DB_PASSWORD": "fake-pw"}, "problems": []any{}, "leases": []string{}, "dynamic": []string{},
+				"linked": []string{"DB_HOST", "DB_PASSWORD"}, "links": []map[string]string{{"name": "DB_HOST", "kind": "postgres", "ref": "pg_1"}, {"name": "DB_PASSWORD", "kind": "postgres", "ref": "pg_1"}},
+				"plain": []string{"DB_HOST"}, "sensitive": []string{"DB_PASSWORD"}, "withheld": []string{"SIGNING_KEY"}})
+		case env + "production/values/delta":
+			// The delta route always resolves: a resolve=false read never asks it.
+			answer(200, map[string]any{"delta": false, "digest": "d1", "values": map[string]string{"A": "fake-resolved"}, "problems": []any{}, "leases": []string{}, "dynamic": []string{}, "linked": []string{}, "stamps": map[string]string{}})
+		case env + "previews/values":
+			answer(403, map[string]string{"error": "whoever chose the reference can no longer reveal there", "code": "maker_unreachable"})
+		case env + "gone/values":
+			answer(410, map[string]string{"error": "the project was deleted", "code": "gone"})
+		default:
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte("<html>upstream down</html>"))
+		}
+	}))
+	defer srv.Close()
+	c := &Client{API: srv.URL, Token: "rlt_x", Project: "prj_1"}
+	ctx := context.Background()
+
+	v, err := c.Values(ctx, "production", "")
+	if err != nil || len(v.Links) != 2 || v.Links[0] != (Link{Name: "DB_HOST", Kind: "postgres", Ref: "pg_1"}) || fmt.Sprint(v.Plain, v.Sensitive, v.Withheld) != "[DB_HOST] [DB_PASSWORD] [SIGNING_KEY]" {
+		t.Fatalf("%#v %+v %v", v.Links, v, err)
+	}
+	if text, err := c.Export(ctx, "production", "", "dotenv", Unresolved()); err != nil || text != "# dotenv resolve=false\nA='fake'\n" {
+		t.Fatalf("%q %v", text, err)
+	}
+	cached := &Client{API: srv.URL, Token: "rlt_x", Project: "prj_1", CacheTTL: time.Hour}
+	if v, err := cached.Values(ctx, "production", "", Unresolved()); err != nil || v.Values["A"] != "${development.FAKE}" {
+		t.Fatalf("a kept resolve=false read: %+v %v", v, err)
+	}
+	for env, want := range map[string]Error{
+		"previews": {Status: 403, Code: "maker_unreachable", Message: "whoever chose the reference can no longer reveal there"},
+		"gone":     {Status: 410, Code: "gone", Message: "the project was deleted"},
+		"down":     {Status: 502, Message: "502 Bad Gateway"},
+	} {
+		_, err := c.Values(ctx, env, "")
+		var e *Error
+		if !errors.As(err, &e) || *e != want {
+			t.Fatalf("%s: %#v", env, err)
+		}
+	}
+}
+
+// A Values, a Client, a TOTP code or AWS credentials printed or logged show no value, token,
+// code or key.
 func TestPrintingNeverShowsAValueOrTheToken(t *testing.T) {
 	v := Values{Values: map[string]string{"DB_PASSWORD": "fake-pw-not-real"}}
 	c := &Client{API: "https://api.roll.example", Token: "rlt_fake_token_not_real", Project: "prj_1"}
-	for _, s := range []string{fmt.Sprintf("%v", v), fmt.Sprintf("%+v", v), fmt.Sprintf("%#v", v), fmt.Sprintf("%v", c), fmt.Sprintf("%+v", c), fmt.Sprintf("%#v", c)} {
-		if strings.Contains(s, "fake-pw-not-real") || strings.Contains(s, "rlt_fake_token_not_real") {
+	code := TOTP{Code: "fake-code-not-real", ExpiresAt: 60_000, Period: 30}
+	aws := AWSCredentials{AccessKeyID: "fake-id", SecretAccessKey: "fake-secret-not-real", SessionToken: "fake-session-not-real"}
+	var logged strings.Builder
+	log := slog.New(slog.NewJSONHandler(&logged, nil))
+	log.Info("x", "values", v, "code", code, "aws", aws, "p", &code)
+	printed := []string{logged.String()}
+	for _, x := range []any{v, &v, c, code, &code, aws, &aws} {
+		for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%d", "%q"} {
+			printed = append(printed, fmt.Sprintf(verb, x))
+		}
+	}
+	for _, s := range printed {
+		if strings.Contains(s, "not-real") {
 			t.Fatalf("printed a secret: %s", s)
 		}
 	}
@@ -464,5 +558,78 @@ func TestAKeysRecordAndStoredValueAfterALoginFromATokenSource(t *testing.T) {
 	var e *Error
 	if _, err := c.StoredValue(ctx, "staging", "/api", "NOPE"); !errors.As(err, &e) || e.Status != 404 {
 		t.Fatalf("%v", err)
+	}
+}
+
+// A watch whose values read fails after the digest moved waits before asking again (here a 429's
+// Retry-After), rather than going digest, values, failure as fast as the round trip allows.
+func TestAWatchWaitsAfterAFailedRead(t *testing.T) {
+	var mu sync.Mutex
+	digest, limited := "d1", false
+	var digests, reads []time.Time
+	var refused time.Time // the first 429
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/digest"):
+			digests = append(digests, time.Now())
+			_ = json.NewEncoder(w).Encode(map[string]string{"digest": digest})
+		case strings.HasSuffix(r.URL.Path, "/values/delta"), strings.HasSuffix(r.URL.Path, "/values"):
+			reads = append(reads, time.Now())
+			if limited {
+				if refused.IsZero() {
+					refused = time.Now()
+				}
+				w.Header().Set("Retry-After", "1")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "too many reads", "code": "rate_limited"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"delta": false, "digest": digest, "values": map[string]string{"A": digest}, "problems": []any{}, "leases": []string{}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	c := &Client{API: srv.URL, Token: "rlt_test", Project: "prj_1"}
+	seen := make(chan string, 4)
+	errs := make(chan error, 4)
+	go func() {
+		_ = c.Watch(ctx, "staging", Watch{Every: 5 * time.Millisecond, OnChange: func(v *Values) error { seen <- v.Values["A"]; return nil }, OnError: func(err error) {
+			select {
+			case errs <- err:
+			default:
+			}
+		}})
+	}()
+	if got := <-seen; got != "d1" {
+		t.Fatalf("first %q", got)
+	}
+	mu.Lock()
+	digest, limited = "d2", true
+	mu.Unlock()
+	if err := <-errs; err.(*Error).Status != http.StatusTooManyRequests || err.(*Error).RetryAfter != time.Second {
+		t.Fatalf("%#v", err)
+	}
+	time.Sleep(600 * time.Millisecond)
+	mu.Lock()
+	for _, at := range digests {
+		if at.After(refused) {
+			mu.Unlock()
+			t.Fatal("asked again before Retry-After")
+		}
+	}
+	limited = false
+	mu.Unlock()
+	if got := <-seen; got != "d2" {
+		t.Fatalf("after the wait %q", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if waited := reads[len(reads)-1].Sub(refused); waited < 950*time.Millisecond {
+		t.Fatalf("read again after %v", waited)
 	}
 }

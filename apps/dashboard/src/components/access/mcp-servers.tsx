@@ -11,40 +11,62 @@ import {
   type OfferedTool,
   type Upstream,
 } from "@/lib/mcp-gateway-api";
+import { workspaceApi, type WorkspaceProject } from "@/lib/workspace-api";
+import { manages } from "@/lib/workspace-members";
 import { btn, ErrorNote, Panel } from "../ui";
-import { ActionChip, RegisterUpstream, UpstreamReview } from "./mcp-upstream-admin";
+import { ActionChip, RegisterUpstream, UpstreamReview, type UpstreamHome } from "./mcp-upstream-admin";
 import { relative, usePoll } from "./shell";
 
 /**
  * The MCP servers roll fronts (docs/mcp.md, "Gateway"). Everyone signed in sees the ones they
  * reach, connects their own account to one that takes a sign-in, and reads which tools it gives
- * their agents; an admin also registers servers and reviews what each lists. Hidden while the
- * list doesn't answer (a roll code token, or a rolld without the gateway).
+ * their agents; the operator, and a project's admins for its servers, also register servers and
+ * review what each lists. Hidden while the list doesn't answer (a roll code token, or a rolld
+ * without the gateway). `?mcp=<id>` opens that server (a project's canvas links here).
  */
 export function McpServers({ admin }: { admin: boolean }) {
   const { data: upstreams, refresh } = usePoll(() => gatewayApi.upstreams().catch(() => null), 15_000);
   const [landing, setLanding] = useState<{ outcome: ConnectOutcome; upstream: string | null } | null>(null);
   const [open, setOpen] = useState<string | null>(null);
+  const [focus, setFocus] = useState(false);
   const [adding, setAdding] = useState(false);
   const section = useRef<HTMLDivElement>(null);
+  // The caller's projects: their names, and the ones they manage (an admin there registers and
+  // reviews its servers). rolld decides anyway; this only shows what it would allow.
+  const [projects, setProjects] = useState<WorkspaceProject[]>([]);
+  useEffect(() => {
+    workspaceApi.projects().then(setProjects, () => {});
+  }, []);
+  const names = new Map(projects.map((p) => [p.id, p.name]));
+  const managed = new Set(projects.filter((p) => manages(p.role)).map((p) => p.id));
+  const mayManage = (u: Upstream) => admin || (!!u.project && managed.has(u.project));
+  const homes: UpstreamHome[] = [...(admin ? [{ id: null, name: "The whole deployment" }] : []), ...projects.filter((p) => managed.has(p.id)).map((p) => ({ id: p.id, name: p.name }))];
+  const registers = admin || homes.length > 0;
 
   // A sign-in's way back: say how it went once, and take it out of the address (a reload, or a
-  // copied link, shouldn't say it again).
+  // copied link, shouldn't say it again). A server asked for by id opens, once, the same way.
   useEffect(() => {
     const l = connectLanding(window.location.search);
-    if (!l) return;
-    setLanding(l);
-    window.history.replaceState(window.history.state, "", `${window.location.pathname}${withoutLanding(window.location.search)}${window.location.hash}`);
+    const q = new URLSearchParams(window.location.search);
+    const asked = q.get("mcp");
+    if (!l && !asked) return;
+    if (l) setLanding(l);
+    if (asked) {
+      setOpen(asked);
+      setFocus(true);
+      q.delete("mcp");
+    }
+    window.history.replaceState(window.history.state, "", `${window.location.pathname}${withoutLanding(q.toString() ? `?${q}` : "")}${window.location.hash}`);
   }, []);
-  // Back where they pressed Connect, once the panel is there.
+  // Back where they pressed Connect, or at the server they asked for, once the panel is there.
   const shown = upstreams !== null;
   useEffect(() => {
-    if (landing && shown) section.current?.scrollIntoView({ block: "center" });
-  }, [landing, shown]);
+    if ((landing || focus) && shown) section.current?.scrollIntoView({ block: focus ? "start" : "center" });
+  }, [landing, focus, shown]);
 
   if (!upstreams) return null;
-  // Nothing to connect to and nothing to say: a person who isn't an admin sees no empty panel.
-  if (upstreams.length === 0 && !admin && !landing) return null;
+  // Nothing to connect to and nothing to say: a person who registers none sees no empty panel.
+  if (upstreams.length === 0 && !registers && !landing) return null;
   const notice = landing && landingNotice(landing);
   return (
     <div ref={section} id="mcp-servers">
@@ -53,7 +75,7 @@ export function McpServers({ admin }: { admin: boolean }) {
         aside={
           <span className="flex items-center gap-3">
             {upstreams.length > 0 && <span className="font-mono text-[12px] text-subtle">{upstreams.length}</span>}
-            {admin && !adding && (
+            {registers && !adding && (
               <button onClick={() => setAdding(true)} className={btn}>
                 Add a server
               </button>
@@ -76,6 +98,7 @@ export function McpServers({ admin }: { admin: boolean }) {
         )}
         {adding && (
           <RegisterUpstream
+            homes={homes}
             onCancel={() => setAdding(false)}
             onMade={async (made) => {
               setAdding(false);
@@ -93,7 +116,7 @@ export function McpServers({ admin }: { admin: boolean }) {
         )}
         <ul className="divide-y divide-line">
           {upstreams.map((u) => (
-            <UpstreamRow key={u.id} u={u} admin={admin} open={open === u.id} onToggle={() => setOpen((o) => (o === u.id ? null : u.id))} refresh={refresh} onGone={() => setOpen(null)} />
+            <UpstreamRow key={u.id} u={u} project={u.project ? (names.get(u.project) ?? u.project) : null} admin={mayManage(u)} open={open === u.id} onToggle={() => setOpen((o) => (o === u.id ? null : u.id))} refresh={refresh} onGone={() => setOpen(null)} />
           ))}
         </ul>
       </Panel>
@@ -101,7 +124,24 @@ export function McpServers({ admin }: { admin: boolean }) {
   );
 }
 
-function UpstreamRow({ u, admin, open, onToggle, refresh, onGone }: { u: Upstream; admin: boolean; open: boolean; onToggle: () => void; refresh: () => Promise<void>; onGone: () => void }) {
+function UpstreamRow({
+  u,
+  project,
+  admin,
+  open,
+  onToggle,
+  refresh,
+  onGone,
+}: {
+  u: Upstream;
+  /** The project it's at home in, by name: its members reach it by role. `null`: the deployment's. */
+  project: string | null;
+  admin: boolean;
+  open: boolean;
+  onToggle: () => void;
+  refresh: () => Promise<void>;
+  onGone: () => void;
+}) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const run = async (f: () => Promise<void>) => {
@@ -137,9 +177,14 @@ function UpstreamRow({ u, admin, open, onToggle, refresh, onGone }: { u: Upstrea
         </button>
         <span className="min-w-0 truncate font-mono text-[12px] text-subtle">{u.origin}</span>
         <span className="font-mono text-[12px] text-subtle">{u.tools.length === 0 ? "not reviewed" : u.tools.length === 1 ? "1 tool" : `${u.tools.length} tools`}</span>
+        {project && u.project && (
+          <a href={`/dashboard/projects/${encodeURIComponent(u.project)}`} className="rounded border border-line px-1.5 py-0.5 text-[11.5px] text-muted hover:text-fg" title="Its project's members reach it as their roles there allow">
+            {project}
+          </a>
+        )}
         <span className="ml-auto flex flex-wrap items-center gap-3 text-[12px]">
           {u.auth === "shared" ? (
-            <span className="text-muted">the operator&apos;s credential</span>
+            <span className="text-muted">{u.project ? "the project's credential" : "the operator's credential"}</span>
           ) : conn === undefined ? (
             <span className="text-muted">takes each person&apos;s sign-in: sign in to roll as yourself to connect</span>
           ) : conn === null ? (
@@ -192,7 +237,11 @@ function OfferedTools({ u }: { u: Upstream }) {
       ) : (
         <>
           <p className="mb-2 text-muted">
-            {u.auth === "oauth" ? "Listed to your agents while you're connected, and run there as you:" : "Listed to the operator's tokens, with the operator's credential:"}
+            {u.auth === "oauth"
+              ? "Listed to your agents while you're connected, and run there as you:"
+              : u.project
+                ? "Listed to the project's members' agents as their roles allow, with the project's credential:"
+                : "Listed to the operator's tokens, with the operator's credential:"}
           </p>
           <ToolList tools={u.tools} />
         </>

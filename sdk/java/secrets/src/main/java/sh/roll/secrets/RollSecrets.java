@@ -16,19 +16,25 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
  * A client for roll secrets (docs/secrets.md, "Consumption"): an environment's values, the runtime
  * resolve (sealed to a key only this process holds, if asked), the digest that changes when the
- * values would, and a watch that follows it. It mirrors {@code @roll/secrets} and
- * {@code sdk/go/secrets}, with the JDK only.
+ * values would, a watch that follows it, one key's record, stored value and TOTP code, and one
+ * key's writes. It mirrors {@code @roll/secrets} and {@code sdk/go/secrets}, with the JDK only.
  *
- * <p>A client holds a roll token ({@code rlt_…}) with a rule on one project, the operator token,
- * or the short-lived token a workload identity's login gives ({@link Builder#identity}). It's safe
- * to share between threads.
+ * <p>A client holds a roll token ({@code rlt_…}) with a rule on the project, the short-lived token
+ * a workload identity's login gives ({@link Builder#identity}), the operator token, or a person's
+ * own sign-in (a connection they signed in themselves, {@code roll login}'s {@code rlo_…}): only
+ * that last one reads the person's personal overrides in {@link #values} (docs/secrets.md,
+ * "Secrets", Type). {@link #set} and {@link #delete} act on the shared value. It's safe to share
+ * between threads.
  */
 public final class RollSecrets {
     /** The most of an answer that's read: past it, the answer is refused. */
@@ -40,6 +46,7 @@ public final class RollSecrets {
     private final HttpClient http;
     private final Duration timeout;
     private final Duration cacheTtl;
+    private final int cacheSize;
     private final Clock clock;
     private final Relogin login;
     private volatile String token;
@@ -88,6 +95,7 @@ public final class RollSecrets {
         this.http = b.http != null ? b.http : HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
         this.timeout = b.timeout;
         this.cacheTtl = b.cacheTtl;
+        this.cacheSize = b.cacheSize;
         this.clock = b.clock;
         this.token = b.token;
         this.project = b.project;
@@ -120,6 +128,7 @@ public final class RollSecrets {
         private HttpClient http;
         private Duration timeout = Duration.ofSeconds(30);
         private Duration cacheTtl = Duration.ZERO;
+        private int cacheSize;
         private Clock clock = Clock.systemUTC();
 
         private Builder(Function<String, String> env) {
@@ -141,7 +150,10 @@ public final class RollSecrets {
             return this;
         }
 
-        /** A roll token with a rule on the project, or the operator token. */
+        /**
+         * A roll token ({@code rlt_…}) with a rule on the project, the operator token, or a
+         * person's own sign-in ({@code rlo_…}; only it reads the person's personal overrides).
+         */
         public Builder token(String token) {
             this.token = token;
             return this;
@@ -193,6 +205,18 @@ public final class RollSecrets {
             return this;
         }
 
+        /**
+         * How many folders {@link #cacheTtl} keeps; past it, the one read longest ago goes. Zero
+         * (the default): no cap.
+         */
+        public Builder cacheSize(int cacheSize) {
+            if (cacheSize < 0) {
+                throw new IllegalArgumentException("cacheSize can't be negative");
+            }
+            this.cacheSize = cacheSize;
+            return this;
+        }
+
         /** The clock the cache's TTL is measured with (for tests). */
         public Builder clock(Clock clock) {
             this.clock = Objects.requireNonNull(clock);
@@ -231,13 +255,23 @@ public final class RollSecrets {
         } else {
             r.method(method, HttpRequest.BodyPublishers.noBody());
         }
+        HttpRequest req = r.build();
+        // On a watch's thread the request starts only while the watch runs, and its close cancels it.
+        CompletableFuture<HttpResponse<InputStream>> sent = Watch.start(() -> http.sendAsync(req, HttpResponse.BodyHandlers.ofInputStream()));
         HttpResponse<InputStream> res;
         try {
-            res = http.send(r.build(), HttpResponse.BodyHandlers.ofInputStream());
-        } catch (IOException e) {
-            throw new RollSecretsException(0, "io", "roll secrets didn't answer: " + e.getClass().getSimpleName(), e);
+            res = sent.get();
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause() != null ? e.getCause() : e;
+            if (cause instanceof RuntimeException re) {
+                throw re;
+            }
+            throw new RollSecretsException(0, "io", "roll secrets didn't answer: " + cause.getClass().getSimpleName(), cause);
         } catch (InterruptedException e) {
+            sent.cancel(true);
             Thread.currentThread().interrupt();
+            throw new RollSecretsException(0, "interrupted", "interrupted");
+        } catch (CancellationException e) {
             throw new RollSecretsException(0, "interrupted", "interrupted");
         }
         String text;
@@ -265,7 +299,12 @@ public final class RollSecrets {
             } catch (IllegalArgumentException notJson) {
                 // the status says it
             }
-            throw new RollSecretsException(status, code, message != null ? message : "HTTP " + status);
+            Duration after = null;
+            String retry = status == 429 ? res.headers().firstValue("Retry-After").orElse("").trim() : "";
+            if (retry.matches("[0-9]{1,9}")) {
+                after = Duration.ofSeconds(Long.parseLong(retry));
+            }
+            throw new RollSecretsException(status, code, message != null ? message : "HTTP " + status, after);
         }
         return new Answer(status, text, etag);
     }
@@ -358,6 +397,11 @@ public final class RollSecrets {
         return "/v1/secrets/projects/" + seg(projectId()) + "/environments/" + seg(env);
     }
 
+    /** The associated data rolld seals a resolve's values with (crates/roll-secrets/src/api.rs, {@code resolve}). */
+    static String sealContext(String project, String env, String consumer) {
+        return "roll-secrets:" + project + ":" + env + ":" + consumer.strip();
+    }
+
     // Reading.
 
     /** {@code env}'s values at the root, references resolved. */
@@ -376,26 +420,56 @@ public final class RollSecrets {
      * won't renew leases ({@code ?dynamic=false}).
      */
     public Values values(String env, String path, boolean dynamic) {
+        return values(env, path, dynamic, true);
+    }
+
+    /**
+     * {@link #values(String, String, boolean)}; with {@code resolve} false, references come back
+     * as written ({@code ${staging.DB_URL}}) instead of their values ({@code ?resolve=false}).
+     */
+    public Values values(String env, String path, boolean dynamic, boolean resolve) {
         String e = env(env);
-        String q = valuesQuery(path, dynamic);
+        String q = valuesQuery(path, null, dynamic, resolve);
         if (cacheTtl.isZero() || cacheTtl.isNegative()) {
             return Values.of(call("GET", e + "/values" + q, null), null);
         }
-        return cached(e, q, dynamic);
+        return cached(e, q, dynamic, resolve);
     }
 
-    private static String valuesQuery(String path, boolean dynamic) {
-        String q = query(path);
-        return q + (dynamic ? "" : (q.isEmpty() ? "?" : "&") + "dynamic=false");
+    /**
+     * {@code env}'s values under {@code path} as a file in {@code format} ({@code dotenv},
+     * {@code shell}, {@code json}, {@code yaml}, {@code docker} or {@code kubernetes}; the server
+     * refuses others with a 400): the text, as {@code roll secrets export} writes it. Never kept by
+     * {@link Builder#cacheTtl}.
+     */
+    public String export(String env, String path, String format) {
+        return export(env, path, format, true, true);
     }
 
-    private String valuesUrl(String env, String path, boolean dynamic) {
-        return env(env) + "/values" + valuesQuery(path, dynamic);
+    /** {@link #export(String, String, String)}; {@code dynamic} and {@code resolve} as in {@link #values(String, String, boolean, boolean)}. */
+    public String export(String env, String path, String format, boolean dynamic, boolean resolve) {
+        String url = env(env) + "/values" + valuesQuery(path, Objects.requireNonNull(format, "format"), dynamic, resolve);
+        return authed(t -> send(t, "GET", url, null, Map.of(), Duration.ZERO)).body();
+    }
+
+    /** {@code …/values}' query, in the order the other clients send it (the cache's key). */
+    private static String valuesQuery(String path, String format, boolean dynamic, boolean resolve) {
+        StringBuilder q = new StringBuilder(query(path));
+        if (format != null && !format.isEmpty()) {
+            q.append(q.length() == 0 ? '?' : '&').append("format=").append(URLEncoder.encode(format, StandardCharsets.UTF_8));
+        }
+        if (!resolve) {
+            q.append(q.length() == 0 ? '?' : '&').append("resolve=false");
+        }
+        if (!dynamic) {
+            q.append(q.length() == 0 ? '?' : '&').append("dynamic=false");
+        }
+        return q.toString();
     }
 
     /** A fresh read (a watch that saw the digest move): a kept answer for the folder goes. */
     private Values freshValues(String env, String path, boolean dynamic) {
-        String url = valuesUrl(env, path, dynamic);
+        String url = env(env) + "/values" + valuesQuery(path, null, dynamic, true);
         Values v = Values.of(call("GET", url, null), null);
         cache.remove(url);
         return v;
@@ -405,15 +479,16 @@ public final class RollSecrets {
      * From memory within cacheTtl, else asks for what changed since the kept answer
      * ({@code …/values/delta}; the full set when nothing is kept). Where that fails, a conditional
      * read: a 304 keeps the values. {@code e} is the environment's route, {@code q} the query.
+     * References as written ({@code resolve} false) have no delta route: conditional reads only.
      */
-    private Values cached(String e, String q, boolean dynamic) {
+    private Values cached(String e, String q, boolean dynamic, boolean resolve) {
         String url = e + "/values" + q;
         Cached hit = cache.get(url);
         if (hit != null && clock.millis() - hit.at() < cacheTtl.toMillis()) {
             return hit.held().values;
         }
         boolean off = hit != null && hit.held().off;
-        if (!off && !noDelta) {
+        if (resolve && !off && !noDelta) {
             Held h = hit != null ? hit.held().copy() : new Held();
             Values v = tryDelta(e + "/values/delta" + q, h);
             if (v != null) {
@@ -447,12 +522,19 @@ public final class RollSecrets {
     /**
      * Keeps an answer for cacheTtl, unless it holds dynamic credentials (they end with their
      * lease; with {@code dynamic=false} there are none, only their names) or a key that didn't
-     * resolve (the digest may not move when the link recovers).
+     * resolve (the digest may not move when the link recovers). Past cacheSize, the folder read
+     * longest ago goes.
      */
     private void keep(String url, Held h, boolean dynamic) {
         if ((dynamic && !h.values.dynamic().isEmpty()) || !h.values.problems().isEmpty()) {
             cache.remove(url);
-        } else {
+            return;
+        }
+        synchronized (cache) {
+            if (cacheSize > 0 && !cache.containsKey(url) && cache.size() >= cacheSize) {
+                cache.entrySet().stream().min(java.util.Comparator.comparingLong(x -> x.getValue().at()))
+                        .ifPresent(oldest -> cache.remove(oldest.getKey()));
+            }
             cache.put(url, new Cached(h, clock.millis()));
         }
     }
@@ -550,6 +632,107 @@ public final class RollSecrets {
         return Json.str(a, "value");
     }
 
+    private String secretUrl(String env, String path, String key, String suffix) {
+        return env(env) + "/secrets/" + seg(key) + suffix + query(path);
+    }
+
+    /**
+     * {@code key}'s record as {@code path}'s folder ({@code ""} for the root) sees it, without its
+     * value: its version, comment, link kind and where it's set ({@link SecretInfo#source()}: its
+     * own, a base's or an import's). Null when the folder has no such key.
+     */
+    public SecretInfo secret(String env, String path, String key) {
+        try {
+            return SecretInfo.of(call("GET", secretUrl(env, path, key, ""), null));
+        } catch (RollSecretsException e) {
+            if (e.status() == 404) {
+                return null;
+            }
+            throw e;
+        }
+    }
+
+    /**
+     * {@code key}'s value as stored, references left as written ({@code resolve=false}). A reveal:
+     * the token needs {@code reveal}, the read is audited, and {@link Builder#cacheTtl} never
+     * keeps it. A linked key's value still comes from its link.
+     *
+     * @throws RollSecretsException 404 when there's no such key, 409 {@code unresolved} when it
+     *     doesn't read (sensitive, a link that failed); an error never holds the value
+     */
+    public String storedValue(String env, String path, String key) {
+        String url = secretUrl(env, path, key, "/value");
+        Map<String, Object> a = call("GET", url + (url.contains("?") ? "&" : "?") + "resolve=false", null);
+        List<Map<String, Object>> problems = Json.objects(a, "problems");
+        if (!problems.isEmpty()) {
+            throw new RollSecretsException(409, "unresolved", key + " doesn't read: " + Problem.of(problems.get(0)).problem());
+        }
+        String value = Json.str(a, "value");
+        if (value == null) {
+            throw new RollSecretsException(502, null, "the answer for " + key + " has no value");
+        }
+        return value;
+    }
+
+    /** {@link #set(String, String, String, String, String, String)} without a comment or message. */
+    public Written set(String env, String path, String key, String value) {
+        return set(env, path, key, value, null, null);
+    }
+
+    /**
+     * Sets {@code key} to {@code value} in {@code path}'s folder (the shared value), replacing a
+     * link the key had; {@code comment} and the change's {@code message} may be null. Answers the
+     * change and the key's new version; the same value again writes nothing ({@code change} null).
+     * Drops every kept {@link #values} answer, also when it fails.
+     *
+     * @throws RollSecretsException 409 {@code approval_required} for a protected environment or a
+     *     folder that needs approval (open a change request instead); an error never holds the
+     *     value
+     */
+    public Written set(String env, String path, String key, String value, String comment, String message) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("value", Objects.requireNonNull(value, "value"));
+        body.put("link", Json.NULL); // replaces a link the key had
+        if (comment != null) {
+            body.put("comment", comment);
+        }
+        if (message != null) {
+            body.put("message", message);
+        }
+        try {
+            return Written.of(call("PUT", secretUrl(env, path, key, ""), body));
+        } finally {
+            cache.clear();
+        }
+    }
+
+    /**
+     * Deletes {@code key} (the shared value) from {@code path}'s folder. A key that isn't there (or
+     * only shows through a base or an import) is {@code deleted} false, not an error;
+     * {@code approval_required} as for {@link #set}. Drops every kept {@link #values} answer.
+     */
+    public Deleted delete(String env, String path, String key) {
+        try {
+            return new Deleted(true, Change.of(call("DELETE", secretUrl(env, path, key, ""), null), "change"));
+        } catch (RollSecretsException e) {
+            if (e.status() == 404) {
+                return new Deleted(false, null);
+            }
+            throw e;
+        } finally {
+            cache.clear();
+        }
+    }
+
+    /**
+     * A TOTP key's current code (docs/secrets.md, "TOTP keys"): it needs {@code reveal}, as reading
+     * the seed does, and is audited without the code. For a seed already in hand,
+     * {@link Totp#at(String, Instant)} computes it here.
+     */
+    public Totp totp(String env, String path, String key) {
+        return Totp.of(call("GET", secretUrl(env, path, key, "/totp"), null));
+    }
+
     /**
      * {@code env}'s values as {@code consumer} ({@code app:web}), what a running service gets:
      * dynamic credentials' leases are the consumer's, and the read is the consumer's in the audit
@@ -572,7 +755,8 @@ public final class RollSecrets {
 
     /**
      * {@link #resolve} with the values sealed to {@code key} on the server and opened here: they
-     * are never in the clear between the two.
+     * are never in the clear between the two. They open only as the project, {@code env} and
+     * {@code consumer} asked for (code {@code sealed_context} for a box sealed for anything else).
      */
     public Values resolveSealed(String env, String path, String consumer, SealKey key) {
         Map<String, Object> body = new LinkedHashMap<>();
@@ -580,8 +764,18 @@ public final class RollSecrets {
         body.put("path", orRoot(path));
         body.put("seal_to", key.publicKey());
         Map<String, Object> a = call("POST", env(env) + "/resolve", body);
+        // Opened only as what was asked: the context the answer carries isn't trusted.
+        String want = sealContext(projectId(), env, consumer);
         String context = Json.str(a, "context");
-        byte[] plain = key.open(Sealed.of(Json.obj(a, "sealed")), context == null ? "" : context);
+        if (!want.equals(context)) {
+            throw new RollSecretsException(502, "sealed_context", "the sealed values are for " + context + ", not " + want);
+        }
+        byte[] plain;
+        try {
+            plain = key.open(Sealed.of(Json.obj(a, "sealed")), want);
+        } catch (IllegalArgumentException e) {
+            throw new RollSecretsException(502, "sealed_context", "the sealed values don't open as " + want);
+        }
         Map<String, Object> values;
         try {
             values = Json.object(new String(plain, StandardCharsets.UTF_8));
@@ -668,7 +862,7 @@ public final class RollSecrets {
         }
         if (!h.off && !noDelta) {
             String e = env(env);
-            String q = valuesQuery(o.path, o.dynamic);
+            String q = valuesQuery(o.path, null, o.dynamic, true);
             Values v = tryDelta(e + "/values/delta" + q, h);
             if (v != null) {
                 // The newest answer: a kept one for the folder goes.
@@ -742,6 +936,21 @@ public final class RollSecrets {
         }
     }
 
+    /**
+     * The workload's OIDC token as {@link #builder()} finds it for {@code ROLL_IDENTITY}:
+     * {@code ROLL_OIDC_TOKEN}, the file {@code ROLL_OIDC_TOKEN_FILE} names (read now: a projected
+     * token is replaced on disk), or GitHub Actions' token for the audience
+     * {@code ROLL_OIDC_AUDIENCE} (by default {@code api} without trailing slashes: a token minted
+     * for one roll server isn't good at another). For {@link Builder#oidcToken}:
+     * {@code .oidcToken(() -> RollSecrets.oidcTokenFromEnv(api))}.
+     */
+    public static String oidcTokenFromEnv(String api) {
+        return Oidc.token(api.replaceAll("/+$", ""), k -> {
+            String v = System.getenv(k);
+            return v == null || v.isBlank() ? null : v.trim();
+        });
+    }
+
     /** Where a workload's OIDC token comes from when nothing else says. */
     static final class Oidc {
         private Oidc() { }
@@ -755,7 +964,7 @@ public final class RollSecrets {
             if (file != null) {
                 try {
                     // Read again for each login: Kubernetes replaces a projected token on disk.
-                    return Files.readString(Path.of(file));
+                    return Files.readString(Path.of(file)).trim();
                 } catch (IOException e) {
                     throw new RollSecretsException(0, "io", "ROLL_OIDC_TOKEN_FILE can't be read", e);
                 }

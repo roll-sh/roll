@@ -7,8 +7,10 @@ The standard library only, but for sealed resolves, which need ``cryptography`` 
 extra).
 
 A client holds a roll token (``rlt_…``, roll-access's) with a rule on one project, the operator
-token, or the short-lived token a workload identity's login gives (``login``,
-``login_with_identity``, ``from_env``).
+token, the short-lived token a workload identity's login gives (``login``,
+``login_with_identity``, ``from_env``), or a person's own sign-in (a connection they signed in
+themselves: ``roll login``'s ``rlo_…``). Only that last one reads the person's personal overrides
+in ``values`` (docs/secrets.md, "Secrets"); ``set`` and ``delete`` act on the shared value.
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ import hashlib
 import hmac as _hmac
 import json
 import os
+import random
 import threading
 import time
 import urllib.error
@@ -31,6 +34,7 @@ __all__ = [
     "Client",
     "Values",
     "Problem",
+    "Link",
     "SecretInfo",
     "Source",
     "SecretsError",
@@ -49,12 +53,44 @@ __all__ = [
 
 
 class SecretsError(Exception):
-    """An answer that wasn't a success: its status, roll's code and message. Never a value."""
+    """An answer that wasn't a success: its status, roll's code and message. Never a value.
+    ``retry_after`` is a 429's ``Retry-After`` in seconds, when it gave one."""
 
-    def __init__(self, message: str, status: int, code: Optional[str] = None):
+    def __init__(self, message: str, status: int, code: Optional[str] = None, retry_after: Optional[int] = None):
         super().__init__(message)
         self.status = status
         self.code = code
+        self.retry_after = retry_after
+
+
+def _failure(e: urllib.error.HTTPError) -> SecretsError:
+    """An answer that wasn't a success as a ``SecretsError``: roll's message and code, or the status."""
+    try:
+        err = json.loads(e.read(1 << 16) or b"{}")
+    except ValueError:
+        err = {}
+    after = ((e.headers.get("Retry-After") if e.headers else None) or "").strip() if e.code == 429 else ""
+    return SecretsError(err.get("error") or f"{e.code} {e.reason}", e.code, err.get("code"), int(after) if after.isascii() and after.isdigit() else None)
+
+
+def _watch_backoff(error: Exception, failures: int, every: float) -> float:
+    """How long a watch waits after a round that failed (``failures`` in a row), as @roll/secrets
+    does: 1 s doubling with each failure, with jitter, never past ``every``; at least a 429's
+    ``Retry-After`` (at most an hour); and a refused token (401, 403) all of ``every``, since
+    asking again soon won't change it."""
+    d = min(every, 2.0 ** min(failures - 1, 20))
+    backoff = d / 2 + random.random() * d / 2
+    if isinstance(error, SecretsError):
+        if error.status in (401, 403):
+            return every
+        if error.status == 429 and error.retry_after is not None:
+            return max(min(error.retry_after, 3600), backoff)
+    return backoff
+
+
+def _seal_context(project: str, env: str, consumer: str) -> str:
+    """The associated data rolld seals a resolve's values with (crates/roll-secrets/src/api.rs, ``resolve``)."""
+    return f"roll-secrets:{project}:{env}:{consumer.strip()}"
 
 
 @dataclass
@@ -74,13 +110,25 @@ class Followed:
     field: str
 
 
+@dataclass
+class Link:
+    """A linked key and what it links: the provider's resource kind and the resource."""
+
+    name: str
+    kind: str
+    ref: str
+
+
 @dataclass(repr=False)
 class Values:
     """An environment's values. ``dynamic`` keys hold a credential that ends with its lease
     (``leases``; ``renew`` keeps it); ``linked`` keys come from a link to a resource; ``followed``
     keys link a resource a preview branched, and aren't in ``values``; ``withheld`` are sensitive
-    keys left out (only roll's runtimes and syncs read them). ``digest`` is the folder's digest the
-    values were read against, when the read asked for it (a cached or delta read does)."""
+    keys left out (only roll's runtimes and syncs read them), ``sensitive`` those included (a
+    runtime's read: never show them). ``links`` names what each ``linked`` key links, and
+    ``plain`` the linked keys whose link field isn't a credential (a host, a port), which a log may
+    show; every other value is a secret. ``digest`` is the folder's digest the values were read
+    against, when the read asked for it (a cached or delta read does)."""
 
     values: Dict[str, str]
     problems: List[Problem] = field(default_factory=list)
@@ -89,6 +137,9 @@ class Values:
     linked: List[str] = field(default_factory=list)
     followed: List[Followed] = field(default_factory=list)
     withheld: List[str] = field(default_factory=list)
+    links: List[Link] = field(default_factory=list)
+    plain: List[str] = field(default_factory=list)
+    sensitive: List[str] = field(default_factory=list)
     digest: str = ""
 
     def __repr__(self) -> str:
@@ -105,6 +156,9 @@ class Values:
             linked=list(d.get("linked") or []),
             followed=[Followed(f["name"], f["kind"], f["parent"], f["field"]) for f in d.get("followed") or []],
             withheld=list(d.get("withheld") or []),
+            links=[Link(x["name"], x["kind"], x["ref"]) for x in d.get("links") or []],
+            plain=list(d.get("plain") or []),
+            sensitive=list(d.get("sensitive") or []),
             digest=d.get("digest") or "",
         )
 
@@ -174,6 +228,16 @@ def _q(path: str) -> str:
     return "?path=" + urllib.parse.quote(path, safe="") if path else ""
 
 
+def _values_q(path: str, dynamic: bool = True, resolve: bool = True, format: str = "") -> str:
+    """``…/values``' query: ``path``, then ``format``, ``resolve=false`` and ``dynamic=false``."""
+    q = [("format", format)] if format else []
+    q += [("resolve", "false")] if not resolve else []
+    q += [("dynamic", "false")] if not dynamic else []
+    if not q:
+        return _q(path)
+    return (_q(path) + "&" if path else "?") + urllib.parse.urlencode(q)
+
+
 class Client:
     """Reads one project's secrets."""
 
@@ -218,7 +282,7 @@ class Client:
                 raise
             return do(self._login.token(self, stale=token))
 
-    def _send(self, token: str, method: str, path: str, body: Any = None) -> Any:
+    def _send(self, token: str, method: str, path: str, body: Any = None, raw: bool = False) -> Any:
         data = None if body is None else json.dumps(body).encode()
         req = urllib.request.Request(self.api + path, data=data, method=method)
         if token:
@@ -229,11 +293,9 @@ class Client:
             with urllib.request.urlopen(req, timeout=self.timeout) as res:
                 text = res.read(16 << 20)
         except urllib.error.HTTPError as e:
-            try:
-                err = json.loads(e.read(1 << 16) or b"{}")
-            except ValueError:
-                err = {}
-            raise SecretsError(err.get("error") or f"{e.code} {e.reason}", e.code, err.get("code")) from None
+            raise _failure(e) from None
+        if raw:
+            return text.decode()
         return json.loads(text) if text else None
 
     def project_id(self) -> str:
@@ -249,14 +311,13 @@ class Client:
     def _env(self, env: str) -> str:
         return f"/v1/secrets/projects/{urllib.parse.quote(self.project_id(), safe='')}/environments/{urllib.parse.quote(env, safe='')}"
 
-    def values(self, env: str, path: str = "", fresh: bool = False, dynamic: bool = True) -> Values:
-        """``env``'s values under ``path`` (the root by default), references resolved. ``fresh``
-        skips ``cache_ttl`` (a watch that saw the digest move reads anew). ``dynamic=False`` issues
-        no dynamic credential (for a reader that can't renew a lease): those keys are left out and
-        named in ``Values.dynamic``, and such an answer can be kept."""
-        e, q = self._env(env), _q(path)
-        if not dynamic:
-            q += ("&" if q else "?") + "dynamic=false"
+    def values(self, env: str, path: str = "", fresh: bool = False, dynamic: bool = True, resolve: bool = True) -> Values:
+        """``env``'s values under ``path`` (the root by default), references resolved
+        (``resolve=False``: as written). ``fresh`` skips ``cache_ttl`` (a watch that saw the digest
+        move reads anew). ``dynamic=False`` issues no dynamic credential (for a reader that can't
+        renew a lease): those keys are left out and named in ``Values.dynamic``, and such an answer
+        can be kept."""
+        e, q = self._env(env), _values_q(path, dynamic, resolve)
         url = e + "/values" + q
         if self.cache_ttl <= 0 or fresh:
             v = Values._of(self._call("GET", url))
@@ -264,13 +325,22 @@ class Client:
                 with self._lock:
                     self._cache.pop(url, None)
             return v
-        return copy.deepcopy(self._cached(e, q, keep_dynamic=not dynamic))
+        return copy.deepcopy(self._cached(e, q, keep_dynamic=not dynamic, delta=resolve))
 
-    def _cached(self, e: str, q: str, keep_dynamic: bool = False) -> Values:
+    def export(self, env: str, format: str, path: str = "", dynamic: bool = True, resolve: bool = True) -> str:
+        """``env``'s values under ``path`` as text in ``format``: ``dotenv``, ``shell``, ``json``,
+        ``yaml``, ``docker`` (an ``--env-file``) or ``kubernetes`` (a Secret). Never kept by
+        ``cache_ttl``."""
+        url = self._env(env) + "/values" + _values_q(path, dynamic, resolve, format)
+        return self._authed(lambda token: self._send(token, "GET", url, raw=True))
+
+    def _cached(self, e: str, q: str, keep_dynamic: bool = False, delta: bool = True) -> Values:
         """Kept for ``cache_ttl``, then asks for what changed since the kept answer
         (``…/values/delta``; the full set when nothing is kept). Where that fails, a conditional
         read: a 304 keeps the values. ``e`` is the environment's route, ``q`` the query;
-        ``keep_dynamic``: read with ``dynamic=false``, so naming dynamic keys holds no credential."""
+        ``keep_dynamic``: read with ``dynamic=false``, so naming dynamic keys holds no credential;
+        ``delta=False`` (a ``resolve=false`` read, which the delta route doesn't take: it always
+        resolves): conditional reads only."""
         url = e + "/values" + q
         with self._lock:
             hit = self._cache.get(url)
@@ -278,7 +348,7 @@ class Client:
             return hit[0].values
         held = hit[0] if hit else _Held()
         off = held.off
-        if not off and not self._no_delta:
+        if delta and not off and not self._no_delta:
             h = replace(held)
             v = self._try_delta(e + "/values/delta" + q, h)
             if v is not None:
@@ -435,11 +505,7 @@ class Client:
             if e.code == 304 and hit:
                 self._keep(url, replace(hit[0], off=off), keep_dynamic)
                 return hit[0].values
-            try:
-                err = json.loads(e.read(1 << 16) or b"{}")
-            except ValueError:
-                err = {}
-            raise SecretsError(err.get("error") or f"{e.code} {e.reason}", e.code, err.get("code")) from None
+            raise _failure(e) from None
         v = Values._of(json.loads(text))
         etag = etag.removeprefix("W/").strip('"')
         v.digest = v.digest or etag
@@ -453,14 +519,29 @@ class Client:
 
     def resolve_sealed(self, env: str, consumer: str, key: Any, path: str = "") -> Values:
         """``resolve`` with the values sealed to ``key`` (``generate_key``) on the server and opened
-        here: they are never in the clear between the two."""
+        here: they are never in the clear between the two. They open only as the project, ``env``
+        and ``consumer`` asked for (a ``SecretsError`` with the code ``sealed_context`` for a box
+        sealed for anything else)."""
         r = self._call("POST", self._env(env) + "/resolve", {"consumer": consumer, "path": path or "/", "seal_to": public_key(key)})
-        opened = json.loads(open_sealed(r["sealed"], key, r["context"]))
+        # Opened only as what was asked: the context the answer carries isn't trusted.
+        want = _seal_context(self.project_id(), env, consumer)
+        if r.get("context") != want:
+            raise SecretsError(f"the sealed values are for {r.get('context')}, not {want}", 502, "sealed_context")
+        try:
+            plain = open_sealed(r.get("sealed") or {}, key, want)
+        except ValueError:
+            raise SecretsError(f"the sealed values don't open as {want}", 502, "sealed_context") from None
+        try:
+            opened = json.loads(plain)
+        except ValueError:
+            opened = None
+        if not isinstance(opened, dict):
+            raise SecretsError("the sealed values aren't a map", 502)
         return Values._of(r, values=opened)
 
     def digest(self, env: str, path: str = "", since: Optional[str] = None, wait: float = 0) -> str:
         """Moves whenever ``env``'s values under ``path`` would; reads no value. With ``since`` and
-        ``wait`` (seconds, at most 60), a long poll: it answers as soon as the digest differs from
+        ``wait`` (seconds, at most 25, the server's limit), a long poll: it answers as soon as the digest differs from
         ``since``, or with the same one when ``wait`` runs out."""
         q = _q(path)
         if since and wait >= 1:
@@ -498,7 +579,8 @@ class Client:
         """Calls ``on_change`` with the values now, then again whenever the digest moves, renewing
         the latest values' dynamic leases meanwhile (as ``roll run --watch`` does), until ``stop``
         is set. Values that don't resolve never reach ``on_change``: what's running keeps the
-        previous ones. Errors go to ``on_error`` and the watch goes on."""
+        previous ones. Errors go to ``on_error`` and the watch goes on; a read that failed is
+        tried again after a wait (``_watch_backoff``), and the watch never stops by itself."""
         stop = stop or threading.Event()
         fail = on_error or (lambda _e: None)
         last: Optional[str] = None
@@ -507,19 +589,30 @@ class Client:
         # The digest moved, so a kept answer is the old one: only what changed since the values
         # this watch holds (``…/resolve`` has no delta route, so a consumer resolves the folder).
         answer = _Held()
+        failures = 0  # rounds that failed in a row: the wait after one grows with them
         while not stop.is_set():
             # A long poll: a change arrives within a second or two; ``every`` paces a server
             # without them. It never outlasts the next renewal.
-            held = False
+            pause = every
             asked = time.monotonic()
             try:
                 until_renew = max(1.0, renew_every - (asked - renewed))
-                now = self.digest(env, path, since=last, wait=min(25.0, until_renew)) if last else self.digest(env, path)
-                held = last is not None and (now != last or time.monotonic() - asked >= 1)
-                if stop.is_set():
-                    break  # stopped while the poll was held: nothing more is called back
-                if now != last:
-                    v = self.resolve(env, consumer, path) if consumer else self._delta_values(env, path, answer)
+                try:
+                    now = self.digest(env, path, since=last, wait=min(25.0, until_renew)) if last else self.digest(env, path)
+                    if stop.is_set():
+                        break  # stopped while the poll was held: nothing more is called back
+                    v = None
+                    if now != last:
+                        v = self.resolve(env, consumer, path) if consumer else self._delta_values(env, path, answer)
+                except Exception as e:  # noqa: BLE001
+                    # Never at once after a failed read: the digest still differs, so that would loop.
+                    failures += 1
+                    pause = _watch_backoff(e, failures, every)
+                    raise
+                failures = 0
+                if last is not None and (now != last or time.monotonic() - asked >= 1):
+                    pause = 0
+                if v is not None:
                     before, last = last, now
                     if v.problems:
                         if before is None:
@@ -527,10 +620,15 @@ class Client:
                         p = v.problems[0]
                         raise SecretsError(f"{env} doesn't resolve: {p.key}: {p.problem}", 409, "unresolved")
                     leases = v.leases
-                    on_change(v)
+                    try:
+                        on_change(v)
+                    except Exception:
+                        if before is None:
+                            last = None  # nothing running yet: try again next time
+                        raise
             except Exception as e:  # noqa: BLE001 - the watch goes on, as documented
                 fail(e)
-            if not held and stop.wait(every):
+            if pause and stop.wait(pause):
                 break
             if time.monotonic() - renewed >= renew_every:
                 renewed = time.monotonic()

@@ -376,6 +376,24 @@ async fn tools_follow_the_tokens_rules() {
     // And it's named in the audit log by what it called itself (the session id carries it).
     let log = d.audit_until(|l| l[0]["client"] == "cursor 1.2").await;
     assert_eq!(log[0]["client"], "cursor 1.2", "{log}");
+    // One connection's calls share its id (the session id's last part), another connection's
+    // have their own, and `?connection=` (the tool's `connection` too) reads one session alone.
+    let first = session.rsplit('.').next().unwrap().to_string();
+    assert!(first.starts_with("conn_"), "{session}");
+    let list = json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "postgres_list_projects", "arguments": {} } });
+    d.http_with(&asker, Method::POST, "/v1/mcp", Some(list.clone()), &[("mcp-session-id", &session)]).await;
+    let init = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": { "name": "cursor", "version": "1.2" } } });
+    let (_, h, _) = d.http(&asker, Method::POST, "/v1/mcp", Some(init)).await;
+    let other = h["mcp-session-id"].to_str().unwrap().to_string();
+    d.http_with(&asker, Method::POST, "/v1/mcp", Some(list), &[("mcp-session-id", &other)]).await;
+    let second = other.rsplit('.').next().unwrap().to_string();
+    let log = d.audit_until(|l| l.as_array().is_some_and(|a| a.iter().any(|e| e["connection"] == second.as_str()))).await;
+    let of = |c: &str| log.as_array().unwrap().iter().filter(|e| e["connection"] == c).map(|e| e["tool"].as_str().unwrap_or("").to_string()).collect::<Vec<_>>();
+    assert_eq!((of(&first), of(&second)), (vec!["postgres_list_projects".to_string(), "postgres_delete_project".to_string()], vec!["postgres_list_projects".to_string()]), "{log}");
+    let (_, _, one) = d.http(OPERATOR, Method::GET, &format!("/v1/access/audit?connection={first}"), None).await;
+    assert!(one.as_array().is_some_and(|a| a.len() == 2 && a.iter().all(|e| e["connection"] == first.as_str())), "{one}");
+    let by_tool = d.tool(OPERATOR, "access_audit_log", json!({ "connection": second, "source": "mcp" })).await.to_string();
+    assert!(by_tool.contains(&second) && !by_tool.contains(&first), "{by_tool}");
 
     // Every call is audited with its tool and redacted arguments.
     d.tool(&reader, "postgres_query", json!({ "endpoint": "ep_x", "sql": "select 'password'", "approval": "apr_secret" })).await;

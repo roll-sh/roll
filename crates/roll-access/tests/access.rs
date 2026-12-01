@@ -347,7 +347,7 @@ impl Daemon {
     /// [`Daemon::via_mcp`] with the answer's body.
     async fn via_mcp_body(&self, token: &str, method: Method, path: &str) -> (StatusCode, Value) {
         let mut req = Request::builder().method(method).uri(path).header("authorization", format!("Bearer {token}")).body(Body::empty()).unwrap();
-        req.extensions_mut().insert(roll_access::evaluate::McpCall { tool: "test_tool".into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, quiet: false, unattended: false });
+        req.extensions_mut().insert(roll_access::evaluate::McpCall { tool: "test_tool".into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false });
         let resp = self.router.clone().oneshot(req).await.unwrap();
         let status = resp.status();
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
@@ -357,7 +357,7 @@ impl Daemon {
     /// A request roll's MCP server makes for a tool call (its `McpCall` extension), with `token`.
     async fn via_mcp(&self, token: &str, method: Method, path: &str) -> StatusCode {
         let mut req = Request::builder().method(method).uri(path).header("authorization", format!("Bearer {token}")).body(Body::empty()).unwrap();
-        req.extensions_mut().insert(roll_access::evaluate::McpCall { tool: "test_tool".into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, quiet: false, unattended: false });
+        req.extensions_mut().insert(roll_access::evaluate::McpCall { tool: "test_tool".into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false });
         self.router.clone().oneshot(req).await.unwrap().status()
     }
 
@@ -434,6 +434,21 @@ async fn a_scoped_token_does_only_what_its_rules_say() {
         // It can ask what it may do without doing it.
         let (_, c) = d.call(&token, Method::POST, "/v1/access/check", Some(json!({ "method": "DELETE", "path": "/v1/projects/pa" }))).await;
         assert_eq!((c["decision"].as_str(), c["action"].as_str()), (Some("deny"), Some("delete")), "{c}");
+        // Rules nobody holds yet are decided as a token made with them would be (`rules`): the
+        // operator's any, a token's only within its own, and nothing is made of them.
+        let tokens = async || d.call(OPERATOR, Method::GET, "/v1/access/tokens", None).await.1.as_array().map(Vec::len);
+        let before = tokens().await;
+        let proposed = |rules: Value| json!({ "method": "DELETE", "path": "/v1/projects/pa", "rules": rules });
+        let (_, c) = d.call(OPERATOR, Method::POST, "/v1/access/check", Some(proposed(json!([{ "product": "postgres", "resources": "*", "actions": { "read": "allow", "delete": "ask" } }])))).await;
+        assert_eq!((c["decision"].as_str(), c["action"].as_str()), (Some("ask"), Some("delete")), "{c}");
+        let own = json!([{ "product": "postgres", "resources": [{ "project": project.id }], "actions": { "read": "allow" } }]);
+        let (s, c) = d.call(&token, Method::POST, "/v1/access/check", Some(proposed(own))).await;
+        assert_eq!((s, c["decision"].as_str()), (StatusCode::OK, Some("deny")), "{c}");
+        let (s, c) = d.call(&token, Method::POST, "/v1/access/check", Some(proposed(json!([{ "product": "postgres", "resources": "*", "actions": { "delete": "allow" } }])))).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "wider than its own: {c}");
+        let (s, _) = d.call(OPERATOR, Method::POST, "/v1/access/check", Some(json!({ "method": "GET", "path": "/v1/projects", "token": grant, "rules": [] }))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "a token or rules, never both");
+        assert_eq!(tokens().await, before, "a check stores nothing");
 
         // The operator's routes stay the operator's, and the token's own info is its own.
         let (s, me) = d.call(&token, Method::GET, "/v1/access", None).await;
@@ -1627,6 +1642,7 @@ async fn the_audit_log_keeps_changes_for_its_days_and_streams_them() {
             duration_ms: 1,
             client: None,
             user: None,
+            connection: None,
         };
         // One more than a prune's batch (store.rs `PRUNE_BATCH`), so it takes two.
         for n in 0..5_001 {
@@ -1683,6 +1699,7 @@ async fn the_audit_log_keeps_changes_for_its_days_and_streams_them() {
             duration_ms: 1,
             client: None,
             user: None,
+            connection: None,
         };
         for n in 0..3 {
             d.access.store.audit(&row(n));
@@ -2595,6 +2612,10 @@ async fn a_link_or_a_branch_needs_rights_on_what_it_takes() {
             { "product": "streams", "resources": [{ "id": "st_9" }], "actions": { "read": "allow" } },
         ]), json!({})).await;
         assert_eq!(d.call(&reader, Method::PATCH, "/v1/apps/services/svc_a", Some(scale)).await.0, StatusCode::OK);
+        // Or on a queue's depth: read on that vhost.
+        let scale = json!({ "run": { "scale": { "vhost": "orders", "queue": "jobs" } } });
+        let (s, e) = d.call(&reader, Method::PATCH, "/v1/apps/services/svc_a", Some(scale)).await;
+        assert_eq!((s, e["needs"]["product"].as_str(), e["needs"]["action"].as_str()), (StatusCode::FORBIDDEN, Some("queues"), Some("read")), "{e}");
         // A stream pushed to a web service: read on it (apps consumes it for the service), and write
         // with a dead-letter topic (apps appends to it).
         let push = |dead: bool| {
@@ -3673,6 +3694,7 @@ async fn an_agents_activity_and_feedback_reach_the_operator() {
                 duration_ms: 5,
                 client: None,
                 user: None,
+                connection: None,
             });
         }
         let jumps = d.access.store.failure_jumps(now, &|_| false).unwrap();

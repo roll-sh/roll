@@ -448,7 +448,7 @@ function Row({ preview: p, open, onOpen }: { preview: Preview; open: boolean; on
             >
               <span className="text-muted">{s.name}</span>
               <span className="max-w-[300px] truncate">{host(s.url)}</span>
-              <ExternalLink className="size-3 shrink-0" strokeWidth={1.5} />
+              <ExternalLink className="size-3.5 shrink-0" strokeWidth={1.5} />
             </a>
           ))}
           {!p.services.length && <span className="text-[11px] text-subtle">No services</span>}
@@ -573,7 +573,7 @@ function BranchForm({
         <button type="submit" disabled={!repo || !branch.trim() || busy} className="h-8 rounded-lg bg-fg px-3 text-[12.5px] font-medium text-bg transition-opacity hover:opacity-90 disabled:opacity-40">
           {busy ? "Creating…" : "Create preview"}
         </button>
-        <button type="button" onClick={onCancel} className="h-8 rounded-lg px-2.5 text-[12.5px] text-muted hover:bg-white/[0.05] hover:text-fg">
+        <button type="button" onClick={onCancel} className="h-8 rounded-lg px-2.5 text-[12.5px] text-muted hover:bg-fg/[0.05] hover:text-fg">
           Cancel
         </button>
       </div>

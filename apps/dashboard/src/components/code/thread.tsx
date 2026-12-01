@@ -77,7 +77,7 @@ export function SuggestionView({ original, suggestion }: { original: string[] | 
   return (
     <div className="overflow-hidden rounded-lg border border-line">
       <p className="flex items-center gap-1.5 border-b border-line bg-panel-2 px-3 py-1.5 text-[11px] text-subtle">
-        <Wand2 className="size-3" /> Suggested change
+        <Wand2 className="size-3.5" /> Suggested change
       </p>
       {rows.length === 0 ? (
         <p className="px-3 py-2 text-[12px] text-subtle">Deletes the selected lines.</p>
@@ -244,7 +244,7 @@ export function ThreadCard({
               {thread.outdated && <span className="rounded-full border border-line px-1.5 py-px">outdated</span>}
               {thread.resolved && (
                 <button type="button" onClick={() => setExpanded(false)} className="ml-auto inline-flex items-center gap-1 hover:text-fg">
-                  <Check className="size-3 text-ok" /> resolved
+                  <Check className="size-3.5 text-ok" /> resolved
                 </button>
               )}
             </div>

@@ -1,4 +1,5 @@
 mod access;
+mod token_test;
 mod mcp_install;
 mod mcp_upstream;
 mod agent;
@@ -973,6 +974,10 @@ async fn main() -> anyhow::Result<()> {
         Db::Sql { endpoint, sql } => {
             let v = api.post(&format!("/v1/endpoints/{endpoint}/query"), json!({ "sql": sql })).await?;
             if !cli.json {
+                // What roll did to the database before the SQL ran (an event trigger it disabled).
+                for n in v["notices"].as_array().into_iter().flatten() {
+                    eprintln!("roll: {}", s(n));
+                }
                 for r in v["results"].as_array().into_iter().flatten() {
                     let cols: Vec<String> = r["columns"].as_array().into_iter().flatten().map(s).collect();
                     if !cols.is_empty() {

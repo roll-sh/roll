@@ -1,6 +1,6 @@
 import { BellRing, Check, Send, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
-import { appsApi, type NotifyDelivery, type NotifyEscalation, type NotifyEvent, type NotifyTarget, type OpenAlert } from "@/lib/apps-api";
+import { appsApi, type NotifyDelivery, type NotifyEmailTo, type NotifyEscalation, type NotifyEvent, type NotifyTarget, type OpenAlert } from "@/lib/apps-api";
 import { btn, CopyButton, input, Panel, primary, useCopy } from "../ui";
 import { clock, lasted, since, SureButton, type Runner } from "./shared";
 
@@ -63,12 +63,21 @@ const KINDS: { value: NotifyTarget["kind"]; label: string; placeholder: string }
   { value: "opsgenie", label: "Opsgenie", placeholder: "API key (an API integration's)" },
 ];
 
+/** Who of the project an email target mails, each at their own account's address. */
+const EMAIL_TO: { value: NotifyEmailTo; label: string; hint: string }[] = [
+  { value: "owner", label: "Owners", hint: "The project's owners." },
+  { value: "admins", label: "Admins", hint: "Its admins and owners." },
+  { value: "members", label: "Members", hint: "Everyone with a role on the project." },
+  { value: "author", label: "Who deployed", hint: "Who started the deploy, when roll knows their account and they're a member." },
+];
+
 /** A project's notification targets: where its services' failed deploys and crash loops go. */
 export function NotificationsPanel({ project, projectName, runner }: { project: string; projectName: string; runner: Runner }) {
   const [targets, setTargets] = useState<NotifyTarget[] | null>(null);
   const [kind, setKind] = useState<NotifyTarget["kind"]>("slack");
   const [url, setUrl] = useState("");
   const [region, setRegion] = useState<"us" | "eu">("us");
+  const [to, setTo] = useState<NotifyEmailTo>("owner");
   const oncall = kind === "pagerduty" || kind === "opsgenie";
   const [events, setEvents] = useState<NotifyEvent[]>(["check.down", "check.slow", "heartbeat.missed", "alert.slo", "alert.anomaly", "deploy.failed", "rollout.waiting", "deploy.ready", "error.new", "error.regressed", "crash_loop", "spend.alert", "spend.spike", "spend.limit", "alert.memory", "alert.cpu", "alert.metric", "alert.errors", "alert.latency", "alert.capacity", "alert.log", "alert.route", "cron.failed", "domain.expiring", "domain.expired", "domain.tls_failed", "volume.backup_failed", "volume.full"]);
   const [envs, setEnvs] = useState("");
@@ -105,7 +114,7 @@ export function NotificationsPanel({ project, projectName, runner }: { project: 
 
   const add = async () => {
     const environments = envs.split(",").map((e) => e.trim()).filter(Boolean);
-    const where = kind === "email" ? {} : kind === "pagerduty" ? { routing_key: url.trim(), region } : kind === "opsgenie" ? { api_key: url.trim(), region } : { url: url.trim() };
+    const where = kind === "email" ? { to } : kind === "pagerduty" ? { routing_key: url.trim(), region } : kind === "opsgenie" ? { api_key: url.trim(), region } : { url: url.trim() };
     const t = await runner.run("notification", () => appsApi.addNotifyTarget(project, { kind, ...where, events, environments, previews, ...(only.length ? { services: only } : {}) }));
     if (t) {
       setUrl("");
@@ -206,7 +215,16 @@ export function NotificationsPanel({ project, projectName, runner }: { project: 
           ))}
         </select>
         {kind === "email" ? (
-          <p className="min-w-0 flex-1 text-[12px] text-muted">To the project's owner, at their account's address.</p>
+          <>
+            <select value={to} onChange={(e) => setTo(e.target.value as NotifyEmailTo)} aria-label="To" className={`${input} w-32 text-[12px]`}>
+              {EMAIL_TO.map((t) => (
+                <option key={t.value} value={t.value}>
+                  {t.label}
+                </option>
+              ))}
+            </select>
+            <p className="min-w-0 flex-1 text-[12px] text-muted">{EMAIL_TO.find((t) => t.value === to)?.hint} Each at their account's address, as the project's members are when it's sent.</p>
+          </>
         ) : (
           <>
             <input

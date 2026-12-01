@@ -591,8 +591,8 @@ impl Secrets {
         let (key_type, key_fields) = parse_public_key(&req.public_key)?;
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default();
         let (after, before) = (now.saturating_sub(60), now + minutes * 60);
-        // The key id names who asked, as sshd logs it.
-        let key_id: String = format!("roll-secrets:{name}:{}", caller.principal).chars().map(|c| if c.is_ascii_graphic() { c } else { '-' }).take(128).collect();
+        // The key id names who asked, as sshd logs it: an admin account's session as its person.
+        let key_id: String = format!("roll-secrets:{name}:{}", caller.did()).chars().map(|c| if c.is_ascii_graphic() { c } else { '-' }).take(128).collect();
         let (certificate, serial) = sign_cert(&ca, &Cert { key_type: &key_type, key_fields: &key_fields, host: false, key_id: &key_id, principals: &principals, valid_after: after, valid_before: before }, &serial());
         self.audit_or_fail(project, caller, "ssh_ca.sign_user", &format!("{name} signed a {key_type} key for {} (serial {serial}, {minutes} min)", principals.join(", ")))?;
         Ok(UserCert { certificate, serial, principals, valid_before: before as i64 * 1000 })

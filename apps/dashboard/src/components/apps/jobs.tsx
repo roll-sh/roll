@@ -68,7 +68,7 @@ function Schedules({ service, env, schedules, states, runner, onRan }: { service
                 title="Run it now, as a job (its schedule stays as it is)"
                 onClick={() => void runner.run(`run:${s.name}`, () => appsApi.startJob(service, env, { command: s.command ?? "", ...(s.timeout_s ? { timeout_s: s.timeout_s } : {}) })).then((j) => j && onRan(j))}
               >
-                <Play className="size-3" /> Run now
+                <Play className="size-3.5" /> Run now
               </button>
               <SureButton className="p-1 text-subtle hover:text-fg" label={`Remove the schedule ${s.name}`} sure="Sure? Remove" disabled={runner.busy !== null} onSure={() => save(schedules.filter((x) => x.name !== s.name))}>
                 <Trash2 className="size-3.5" />

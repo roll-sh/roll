@@ -18,6 +18,10 @@ from roll_secrets import _unb64
 KEY = X25519PrivateKey.from_private_bytes(_unb64("AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA"))
 CONTEXT = "roll-secrets:prj_a:production:app:web"
 BOX = {"v": 1, "epk": "aAGjVaESpknkSH_uG48K1a_unnp97Gh4uRwOYWrjHkk", "nonce": "yct4_uAUdnUKxskR", "ct": "-UbR7dzvRmoXgBHnbyoW00qyGY07tIB_0vx6VrXQhPPRNns7PU3irIJq5M5Xjto"}
+# @roll/secrets' own vector (packages/secrets/test/seal.test.ts): sealed by rolld
+# (crates/roll-secrets/src/crypto.rs seal_to, through POST …/resolve with seal_to) to the same key.
+FROM_RUST_CONTEXT = "roll-secrets:prj_fzuo337olof3:sdk-vector:app:web"
+FROM_RUST = {"v": 1, "epk": "9PO9fuY7QZoMBtaL5PMjpi6H10M9S1AwI39B8G0vFwU", "nonce": "ksbfrm7uIhUUg1Fd", "ct": "ynCWA9hcEEbY57aJSraE_2EF7dVVVHEZcQKs45UeXnOWMVc3Fg6lLgCp2YO8kBSphzOUGSYDPA1XdwZl6A7UrOU"}
 
 
 class Printing(unittest.TestCase):
@@ -32,6 +36,10 @@ class Printing(unittest.TestCase):
 
 class SealedBoxes(unittest.TestCase):
     def test_a_box_sealed_by_roll_opens_only_for_its_context(self):
+        self.assertEqual(roll_secrets.public_key(KEY), "B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9_AsrhtHHw")
+        self.assertEqual(roll_secrets.open_sealed(FROM_RUST, KEY, FROM_RUST_CONTEXT), b'{"DATABASE_URL":"postgres://app:hunter2@db/main"}')
+        with self.assertRaises(ValueError):
+            roll_secrets.open_sealed(FROM_RUST, KEY, "roll-secrets:prj_fzuo337olof3:sdk-vector:app:api")
         self.assertEqual(roll_secrets.open_sealed(BOX, KEY, CONTEXT), b'{"DB_URL":"postgres://db/shop"}')
         with self.assertRaises(ValueError):
             roll_secrets.open_sealed(BOX, KEY, "roll-secrets:prj_a:staging:app:web")
@@ -90,6 +98,9 @@ class Rolld(BaseHTTPRequestHandler):
             if (b.get("consumer"), b.get("seal_to")) != ("app:web", roll_secrets.public_key(KEY)):
                 return self.answer(400)
             return self.answer(200, {"sealed": BOX, "context": CONTEXT, "problems": [], "leases": [], "dynamic": [], "linked": ["DB_URL"]})
+        if self.path == "/v1/secrets/projects/prj_a/environments/staging/resolve":
+            # Something in between answers staging's resolve with production's box.
+            return self.answer(200, {"sealed": BOX, "context": CONTEXT, "problems": [], "leases": [], "dynamic": [], "linked": []})
         self.answer(404)
 
     def do_GET(self):
@@ -121,6 +132,9 @@ class AWorkload(unittest.TestCase):
 
         sealed = c.resolve_sealed("production", "app:web", KEY)
         self.assertEqual((sealed.values, sealed.linked), ({"DB_URL": "postgres://db/shop"}, ["DB_URL"]))
+        with self.assertRaises(roll_secrets.SecretsError) as e:
+            c.resolve_sealed("staging", "app:web", KEY)
+        self.assertEqual(e.exception.code, "sealed_context", "production's box opened as staging")
 
         seen, stop = [], threading.Event()
         first, changed = threading.Event(), threading.Event()
@@ -265,6 +279,61 @@ class ATransitKey(unittest.TestCase):
         self.assertEqual(Echo.sent[0], {"path": "/v1/secrets/projects/prj_1/transit/cards/encrypt", "plaintext": "aMOpbGxvIOKckw==", "context": "order:42"})
         self.assertEqual(cards.decrypt(ct, "order:42").decode(), "héllo ✓")
         self.assertEqual(cards.decrypt(cards.encrypt(bytes([0, 255, 128, 7]))), bytes([0, 255, 128, 7]))
+
+
+class Answers(BaseHTTPRequestHandler):
+    """An answer's lists as rolld gives them, an export as text, and refusals."""
+
+    def log_message(self, *_):
+        pass
+
+    def answer(self, status, body, kind="application/json"):
+        data = body if isinstance(body, bytes) else json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", kind)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        env = "/v1/secrets/projects/prj_1/environments/"
+        u = urllib.parse.urlsplit(self.path)
+        q = dict(urllib.parse.parse_qsl(u.query))
+        if u.path == env + "production/values" and q.get("format"):
+            return self.answer(200, f"# {q['format']} resolve={q.get('resolve')}\nA='fake'\n".encode(), "text/plain")
+        if u.path == env + "production/values" and q.get("resolve") == "false":
+            return self.answer(200, {"values": {"A": "${development.FAKE}"}, "problems": [], "leases": [], "dynamic": [], "linked": []})
+        if u.path == env + "production/values":
+            return self.answer(200, {"values": {"DB_HOST": "db.internal", "DB_PASSWORD": "fake-pw"}, "problems": [], "leases": [], "dynamic": [], "linked": ["DB_HOST", "DB_PASSWORD"],
+                                     "links": [{"name": "DB_HOST", "kind": "postgres", "ref": "pg_1"}, {"name": "DB_PASSWORD", "kind": "postgres", "ref": "pg_1"}],
+                                     "plain": ["DB_HOST"], "sensitive": ["DB_PASSWORD"], "withheld": ["SIGNING_KEY"]})
+        if u.path == env + "previews/values":
+            return self.answer(403, {"error": "whoever chose the reference can no longer reveal there", "code": "maker_unreachable"})
+        if u.path == env + "gone/values":
+            return self.answer(410, {"error": "the project was deleted", "code": "gone"})
+        self.answer(502, b"<html>upstream down</html>", "text/html")
+
+    def do_POST(self):
+        # The delta route always resolves: a resolve=false read never asks it.
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self.answer(200, {"delta": False, "digest": "d1", "values": {"A": "fake-resolved"}, "problems": [], "leases": [], "dynamic": [], "linked": [], "stamps": {}})
+
+
+class AnswersAndRefusals(unittest.TestCase):
+    def test_answers_exports_and_refusals_as_rolld_gives_them(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Answers)
+        threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+        self.addCleanup(server.shutdown)
+        c = roll_secrets.Client(f"http://127.0.0.1:{server.server_address[1]}", "rlt_x", project="prj_1")
+        v = c.values("production")
+        self.assertEqual(v.links[0], roll_secrets.Link("DB_HOST", "postgres", "pg_1"))
+        self.assertEqual((v.plain, v.sensitive, v.withheld), (["DB_HOST"], ["DB_PASSWORD"], ["SIGNING_KEY"]))
+        self.assertEqual(c.export("production", "dotenv", resolve=False), "# dotenv resolve=false\nA='fake'\n")
+        cached = roll_secrets.Client(c.api, "rlt_x", project="prj_1", cache_ttl=3600)
+        self.assertEqual(cached.values("production", resolve=False).values, {"A": "${development.FAKE}"}, "a kept resolve=false read")
+        for env, want in {"previews": (403, "maker_unreachable", "whoever chose the reference can no longer reveal there"), "gone": (410, "gone", "the project was deleted"), "down": (502, None, "502 Bad Gateway")}.items():
+            with self.assertRaises(roll_secrets.SecretsError) as e:
+                c.values(env)
+            self.assertEqual((e.exception.status, e.exception.code, str(e.exception)), want, env)
 
 
 class Writes(BaseHTTPRequestHandler):
@@ -474,3 +543,72 @@ class AWatchDelta(unittest.TestCase):
         s["values"]["A"], s["versions"]["A"] = "9", 2
         self.assertTrue(got[2].wait(5))
         self.assertEqual((seen[2], s["full"]), ({"A": "9", "B": "3"}, 1), "a 404 reads in full")
+
+
+class Limited(BaseHTTPRequestHandler):
+    """A rolld whose values reads answer 429 with ``Retry-After: 1`` while ``limited``."""
+
+    state = {"digest": "d1", "limited": False, "refused": 0.0, "digests": [], "reads": []}
+
+    def log_message(self, *_):
+        pass
+
+    def answer(self, code, body, headers=()):
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        for h in headers:
+            self.send_header(*h)
+        self.end_headers()
+        self.wfile.write(json.dumps(body).encode())
+
+    def values(self):
+        s = Limited.state
+        s["reads"].append(time.monotonic())
+        if s["limited"]:
+            s["refused"] = s["refused"] or time.monotonic()
+            return self.answer(429, {"error": "too many reads", "code": "rate_limited"}, [("Retry-After", "1")])
+        self.answer(200, {"values": {"A": s["digest"]}, "problems": [], "leases": [], "dynamic": [], "linked": []})
+
+    def do_GET(self):
+        if urllib.parse.urlsplit(self.path).path.endswith("/digest"):
+            Limited.state["digests"].append(time.monotonic())
+            return self.answer(200, {"digest": Limited.state["digest"]})
+        self.values()
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.values()
+
+
+class AWatchAfterAFailedRead(unittest.TestCase):
+    def test_waits_before_asking_again(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Limited)
+        threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+        self.addCleanup(server.shutdown)
+        c = roll_secrets.Client(f"http://127.0.0.1:{server.server_address[1]}", "rlt_x", project="prj_1")
+        s, seen, errors, stop = Limited.state, [], [], threading.Event()
+        got = [threading.Event() for _ in range(2)]
+        failed = threading.Event()
+
+        def on_change(v):
+            seen.append(v.values["A"])
+            got[len(seen) - 1].set()
+
+        def on_error(e):
+            errors.append(e)
+            failed.set()
+
+        watching = threading.Thread(target=c.watch, args=("production", on_change), kwargs={"every": 0.005, "stop": stop, "on_error": on_error})
+        watching.start()
+        self.addCleanup(watching.join)
+        self.addCleanup(stop.set)
+        self.assertTrue(got[0].wait(5))
+        s.update(digest="d2", limited=True)
+        self.assertTrue(failed.wait(5))
+        self.assertEqual((errors[0].status, errors[0].retry_after), (429, 1))
+        time.sleep(0.6)
+        # The digest still differs from what the watch holds, but nothing was asked meanwhile.
+        self.assertEqual([t for t in s["digests"] if t > s["refused"]], [], "asked again before Retry-After")
+        s["limited"] = False
+        self.assertTrue(got[1].wait(5))
+        self.assertGreaterEqual(s["reads"][-1] - s["refused"], 0.95)

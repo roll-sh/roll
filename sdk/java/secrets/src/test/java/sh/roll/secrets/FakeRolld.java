@@ -64,6 +64,15 @@ final class FakeRolld implements AutoCloseable {
             }
         }
 
+        void answerText(int status, String text) throws IOException {
+            byte[] b = text.getBytes(StandardCharsets.UTF_8);
+            x.getResponseHeaders().set("Content-Type", "text/plain");
+            x.sendResponseHeaders(status, b.length);
+            try (OutputStream out = x.getResponseBody()) {
+                out.write(b);
+            }
+        }
+
         void header(String name, String value) {
             x.getResponseHeaders().set(name, value);
         }

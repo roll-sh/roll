@@ -1,0 +1,295 @@
+{
+ "description": "cross-cluster replication on one cluster: info, pause_follow and unfollow of an index that isn't a follower or doesn't exist, and what PUT _ccr/follow refuses before it reaches a leader (Elasticsearch 9.5.5 with a trial license, security off; the answers are those recorded in docs/search/cross-cluster-replication.md's reference run, with this suite's index names)",
+ "steps": [
+  {
+   "req": "PUT /compat-xpack-ccr-plain",
+   "body": {},
+   "status": 200,
+   "response": {
+    "acknowledged": true,
+    "shards_acknowledged": true,
+    "index": "compat-xpack-ccr-plain"
+   }
+  },
+  {
+   "req": "GET /compat-xpack-ccr-plain/_ccr/info",
+   "status": 200,
+   "response": {
+    "follower_indices": []
+   }
+  },
+  {
+   "req": "GET /compat-xpack-ccr-missing/_ccr/info",
+   "status": 404,
+   "response": {
+    "error": {
+     "root_cause": [
+      {
+       "type": "index_not_found_exception",
+       "reason": "no such index [compat-xpack-ccr-missing]",
+       "resource.type": "index_or_alias",
+       "resource.id": "compat-xpack-ccr-missing",
+       "index_uuid": "_na_",
+       "index": "compat-xpack-ccr-missing"
+      }
+     ],
+     "type": "index_not_found_exception",
+     "reason": "no such index [compat-xpack-ccr-missing]",
+     "resource.type": "index_or_alias",
+     "resource.id": "compat-xpack-ccr-missing",
+     "index_uuid": "_na_",
+     "index": "compat-xpack-ccr-missing"
+    },
+    "status": 404
+   }
+  },
+  {
+   "req": "POST /compat-xpack-ccr-plain/_ccr/pause_follow",
+   "status": 400,
+   "response": {
+    "error": {
+     "root_cause": [
+      {
+       "type": "illegal_argument_exception",
+       "reason": "index [compat-xpack-ccr-plain] is not a follower index"
+      }
+     ],
+     "type": "illegal_argument_exception",
+     "reason": "index [compat-xpack-ccr-plain] is not a follower index"
+    },
+    "status": 400
+   }
+  },
+  {
+   "req": "POST /compat-xpack-ccr-missing/_ccr/pause_follow",
+   "status": 404,
+   "response": {
+    "error": {
+     "root_cause": [
+      {
+       "type": "index_not_found_exception",
+       "reason": "no such index [compat-xpack-ccr-missing]",
+       "index_uuid": "_na_",
+       "index": "compat-xpack-ccr-missing"
+      }
+     ],
+     "type": "index_not_found_exception",
+     "reason": "no such index [compat-xpack-ccr-missing]",
+     "index_uuid": "_na_",
+     "index": "compat-xpack-ccr-missing"
+    },
+    "status": 404
+   }
+  },
+  {
+   "req": "POST /compat-xpack-ccr-plain/_ccr/unfollow",
+   "status": 400,
+   "response": {
+    "error": {
+     "root_cause": [
+      {
+       "type": "illegal_argument_exception",
+       "reason": "index [compat-xpack-ccr-plain] is not a follower index"
+      }
+     ],
+     "type": "illegal_argument_exception",
+     "reason": "index [compat-xpack-ccr-plain] is not a follower index"
+    },
+    "status": 400
+   }
+  },
+  {
+   "req": "PUT /compat-xpack-ccr-f/_ccr/follow?wait_for_active_shards=1",
+   "status": 400,
+   "response": {
+    "error": {
+     "root_cause": [
+      {
+       "type": "parse_exception",
+       "reason": "request body or source parameter is required"
+      }
+     ],
+     "type": "parse_exception",
+     "reason": "request body or source parameter is required"
+    },
+    "status": 400
+   }
+  },
+  {
+   "req": "PUT /compat-xpack-ccr-f/_ccr/follow?wait_for_active_shards=1",
+   "body": {},
+   "status": 400,
+   "response": {
+    "error": {
+     "root_cause": [
+      {
+       "type": "action_request_validation_exception",
+       "reason": "Validation Failed: 1: remote_cluster is missing;2: leader_index is missing;"
+      }
+     ],
+     "type": "action_request_validation_exception",
+     "reason": "Validation Failed: 1: remote_cluster is missing;2: leader_index is missing;"
+    },
+    "status": 400
+   }
+  },
+  {
+   "req": "PUT /compat-xpack-ccr-f/_ccr/follow?wait_for_active_shards=1",
+   "body": {
+    "remote_cluster": "leader"
+   },
+   "status": 400,
+   "response": {
+    "error": {
+     "root_cause": [
+      {
+       "type": "action_request_validation_exception",
+       "reason": "Validation Failed: 1: leader_index is missing;"
+      }
+     ],
+     "type": "action_request_validation_exception",
+     "reason": "Validation Failed: 1: leader_index is missing;"
+    },
+    "status": 400
+   }
+  },
+  {
+   "req": "PUT /compat-xpack-ccr-f/_ccr/follow?wait_for_active_shards=1",
+   "body": {
+    "leader_index": "leader-1"
+   },
+   "status": 400,
+   "response": {
+    "error": {
+     "root_cause": [
+      {
+       "type": "action_request_validation_exception",
+       "reason": "Validation Failed: 1: remote_cluster is missing;"
+      }
+     ],
+     "type": "action_request_validation_exception",
+     "reason": "Validation Failed: 1: remote_cluster is missing;"
+    },
+    "status": 400
+   }
+  },
+  {
+   "req": "PUT /compat-xpack-ccr-f/_ccr/follow?wait_for_active_shards=1",
+   "raw": "{\"remote_cluster\":\"leader\",\"leader_index\":\"leader-1\",\"bogus\":1}",
+   "headers": {
+    "Content-Type": "application/json"
+   },
+   "status": 400,
+   "response": {
+    "error": {
+     "root_cause": [
+      {
+       "type": "x_content_parse_exception",
+       "reason": "[1:54] [indices:admin/xpack/ccr/put_follow] unknown field [bogus]"
+      }
+     ],
+     "type": "x_content_parse_exception",
+     "reason": "[1:54] [indices:admin/xpack/ccr/put_follow] unknown field [bogus]"
+    },
+    "status": 400
+   }
+  },
+  {
+   "req": "PUT /compat-xpack-ccr-f/_ccr/follow?wait_for_active_shards=1",
+   "body": {
+    "remote_cluster": "leader",
+    "leader_index": "leader-1",
+    "max_read_request_operation_count": 0
+   },
+   "status": 400,
+   "response": {
+    "error": {
+     "root_cause": [
+      {
+       "type": "action_request_validation_exception",
+       "reason": "Validation Failed: 1: max_read_request_operation_count must be larger than 0;"
+      }
+     ],
+     "type": "action_request_validation_exception",
+     "reason": "Validation Failed: 1: max_read_request_operation_count must be larger than 0;"
+    },
+    "status": 400
+   }
+  },
+  {
+   "req": "PUT /compat-xpack-ccr-f/_ccr/follow?wait_for_active_shards=1",
+   "body": {
+    "remote_cluster": "leader",
+    "leader_index": "leader-1",
+    "max_retry_delay": "10m"
+   },
+   "status": 400,
+   "response": {
+    "error": {
+     "root_cause": [
+      {
+       "type": "action_request_validation_exception",
+       "reason": "Validation Failed: 1: [max_retry_delay] must be less than [5m] but was [10m];"
+      }
+     ],
+     "type": "action_request_validation_exception",
+     "reason": "Validation Failed: 1: [max_retry_delay] must be less than [5m] but was [10m];"
+    },
+    "status": 400
+   }
+  },
+  {
+   "req": "PUT /COMPAT-xpack-ccr-f/_ccr/follow?wait_for_active_shards=1",
+   "body": {
+    "remote_cluster": "leader",
+    "leader_index": "leader-1"
+   },
+   "status": 400,
+   "response": {
+    "error": {
+     "root_cause": [
+      {
+       "type": "invalid_index_name_exception",
+       "reason": "Invalid index name [COMPAT-xpack-ccr-f], must be lowercase",
+       "index_uuid": "_na_",
+       "index": "COMPAT-xpack-ccr-f"
+      }
+     ],
+     "type": "invalid_index_name_exception",
+     "reason": "Invalid index name [COMPAT-xpack-ccr-f], must be lowercase",
+     "index_uuid": "_na_",
+     "index": "COMPAT-xpack-ccr-f"
+    },
+    "status": 400
+   }
+  },
+  {
+   "req": "PUT /compat-xpack-ccr-f/_ccr/follow?wait_for_active_shards=1",
+   "body": {
+    "remote_cluster": "nope",
+    "leader_index": "leader-1"
+   },
+   "status": 404,
+   "response": {
+    "error": {
+     "root_cause": [
+      {
+       "type": "no_such_remote_cluster_exception",
+       "reason": "no such remote cluster: [nope]"
+      }
+     ],
+     "type": "no_such_remote_cluster_exception",
+     "reason": "no such remote cluster: [nope]"
+    },
+    "status": 404
+   }
+  },
+  {
+   "req": "DELETE /compat-xpack-ccr-plain",
+   "status": 200,
+   "response": {
+    "acknowledged": true
+   }
+  }
+ ]
+}

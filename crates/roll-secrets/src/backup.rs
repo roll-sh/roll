@@ -275,7 +275,7 @@ impl Secrets {
             archive.identities.len(),
             archive.syncs.len()
         );
-        self.audit_taken(project, caller, "project.backup", &carried, &summary);
+        self.audit_now(project, caller, "project.backup", None, None, &carried, &summary);
         Ok(Backup { sealed, warnings })
     }
 
@@ -920,7 +920,7 @@ impl Secrets {
             "checked a backup of {} against the project: {} keys missing, {} changed, {} registrations missing, {} changed (nothing written)",
             v.project, v.keys.counts.missing, v.keys.counts.changed, v.registrations.counts.missing, v.registrations.counts.changed
         );
-        self.audit_taken(project, caller, "backup.verify", &[], &summary);
+        self.audit_now(project, caller, "backup.verify", None, None, &[], &summary);
         Ok(v)
     }
 
@@ -947,9 +947,10 @@ impl Secrets {
 /// A backup someone took (or, asked for, a verify they ran), as its audit row says: who, when,
 /// and the registrations it carried with their keys (by name: `CA internal`).
 pub(crate) struct Taken {
-    /// Who took it: a person (an admin's session too: the row's `taken_by`, since its actor is
-    /// `operator`), `operator` (the deployment's token, or an admin's session before `taken_by`
-    /// was recorded: nothing tells whose), `token:…`; a scheduled one is its schedule's maker's.
+    /// Who took it: a person (an admin's session too, as the row's actor; on a row from before
+    /// that, its `taken_by`), `operator` (the deployment's token, or an admin's session before
+    /// either was recorded: nothing tells whose), `token:…`; a scheduled one is its schedule's
+    /// maker's.
     pub actor: String,
     pub at: i64,
     pub registrations: Vec<String>,

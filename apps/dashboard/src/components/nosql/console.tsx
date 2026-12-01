@@ -425,7 +425,7 @@ export function CqlConsole({ db, schema: st, prefill }: { db: NosqlDb; schema: S
                 </>
               ) : (
                 <>
-                  <Play className="size-3" /> Run
+                  <Play className="size-3.5" /> Run
                 </>
               )}
             </button>

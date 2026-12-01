@@ -88,10 +88,10 @@ export function Activity({ env }: { env: Environment }) {
                 ))}
                 {r.keys.length > 6 && <span className="text-[11px] text-subtle">+{r.keys.length - 6}</span>}
                 <span className="ml-auto flex items-center gap-1.5 text-[11px] whitespace-nowrap text-subtle">
-                  <ActorMark who={r.actor} />
+                  <ActorMark who={r.actor} asOperator={r.as_operator} />
                   {r.approval && <ApprovalMark approval={r.approval} />}
                   <span title={new Date(r.at).toLocaleString()}>{ago(r.at)}</span>
-                  {r.action.startsWith("secrets.rotate") || r.action.endsWith(".rotate") ? <RotateCw className="size-3" /> : r.action.startsWith("lease.") ? <KeyRound className="size-3" /> : null}
+                  {r.action.startsWith("secrets.rotate") || r.action.endsWith(".rotate") ? <RotateCw className="size-3.5" /> : r.action.startsWith("lease.") ? <KeyRound className="size-3.5" /> : null}
                 </span>
               </div>
             </li>

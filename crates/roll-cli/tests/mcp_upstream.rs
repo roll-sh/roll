@@ -75,7 +75,7 @@ async fn serve() -> (String, String, Fake, tempfile::TempDir) {
     let gate = roll_auth::Gate::new(Some(roll_auth::AdminToken::new(OPERATOR).unwrap()), Vec::new());
     gate.set_authorizer(Arc::new(roll_access::evaluate::Evaluator(access.clone())));
     // Loopback over plain http is the development switch (`ROLL_MCP_GATEWAY_ALLOW_PRIVATE`).
-    let settings = roll_mcp::gateway::Settings { allow_private: true, seal: Some(Arc::new(TestSeal)), locked: true, live_for: std::time::Duration::ZERO, api_url: api.clone(), web_url: WEB.into() };
+    let settings = roll_mcp::gateway::Settings { allow_private: true, seal: Some(Arc::new(TestSeal)), secrets: None, locked: true, live_for: std::time::Duration::ZERO, api_url: api.clone(), web_url: WEB.into() };
     let gateway = roll_mcp::gateway::Gateway::new(access.clone(), settings).unwrap();
     let router = roll_access::api::router(access).merge(roll_mcp::gateway::routes(gateway)).layer(axum::middleware::from_fn_with_state(gate, roll_auth::check));
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });

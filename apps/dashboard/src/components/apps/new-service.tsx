@@ -510,7 +510,7 @@ export function NewServiceSheet({
                   role="radio"
                   aria-checked={kind === k}
                   onClick={() => setKind(k)}
-                  className={`rounded-md px-2 py-1 text-[11.5px] transition-colors duration-150 ${kind === k ? "bg-white/[0.08] text-fg" : "text-muted hover:text-fg"}`}
+                  className={`rounded-md px-2 py-1 text-[11.5px] transition-colors duration-150 ${kind === k ? "bg-fg/[0.08] text-fg" : "text-muted hover:text-fg"}`}
                 >
                   {k === "web" ? "Web" : k === "worker" ? "Worker" : "Cron"}
                 </button>
@@ -578,7 +578,7 @@ export function NewServiceSheet({
                         onClick={() => toggle(setMake, k)}
                         className={`flex h-7 items-center gap-1 rounded-md border border-dashed px-2 text-[12px] transition-colors ${on ? "border-accent/50 bg-accent/[0.08] text-fg" : "border-line-2 text-muted hover:text-fg"}`}
                       >
-                        <Plus className="size-3" strokeWidth={1.5} />
+                        <Plus className="size-3.5" strokeWidth={1.5} />
                         New {KIND_LABEL[k]}
                       </button>
                     );
@@ -610,7 +610,7 @@ export function NewServiceSheet({
                   Its example file expects <span className="font-mono text-fg">{unset.slice(0, 8).join(", ")}</span>
                   {unset.length > 8 ? ` and ${unset.length - 8} more` : ""}: set them now, or the first deploy may crash without them.
                 </span>
-                <button type="button" className="rounded-md px-2 py-1 text-[11.5px] text-accent hover:bg-white/[0.05]" onClick={() => setEnv((e) => [e.trimEnd(), ...unset.map((n) => `${n}=`)].filter(Boolean).join("\n"))}>
+                <button type="button" className="rounded-md px-2 py-1 text-[11.5px] text-accent hover:bg-fg/[0.05]" onClick={() => setEnv((e) => [e.trimEnd(), ...unset.map((n) => `${n}=`)].filter(Boolean).join("\n"))}>
                   Add them
                 </button>
               </div>
@@ -630,7 +630,7 @@ export function NewServiceSheet({
             </span>
           )}
         </span>
-        <button onClick={onClose} className="rounded-md px-2 py-1 text-[11.5px] text-muted hover:bg-white/[0.05] hover:text-fg">
+        <button onClick={onClose} className="rounded-md px-2 py-1 text-[11.5px] text-muted hover:bg-fg/[0.05] hover:text-fg">
           {from === "upload" ? "Done" : "Cancel"}
         </button>
         {from !== "upload" && from !== "file" && (
@@ -639,7 +639,7 @@ export function NewServiceSheet({
             disabled={!ready}
             className="flex h-7 items-center gap-1.5 rounded-md bg-fg px-2.5 text-[12px] font-medium text-bg transition-opacity hover:opacity-90 disabled:opacity-50"
           >
-            {busy && <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" />}
+            {busy && <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" />}
             {busy ? step || "Deploying…" : "Deploy"}
           </button>
         )}

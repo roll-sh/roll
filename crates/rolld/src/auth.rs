@@ -33,12 +33,16 @@ pub const RULES: &[Rule] = &[
     // evaluator before it, and each tool call goes through the gate again.
     Rule { route: "/v1/mcp", access: Access::Product("MCP: 401 with OAuth discovery without a token") },
     // The MCP gateway (docs/mcp.md, "Gateway"). Its registry is the operator's, or a scoped
-    // token's as the catalogue decides. People reach what is their own: the list (the upstreams
-    // that take their own sign-in), signing in to one and out of it, and a call of its tools as
+    // token's as the catalogue decides, and a project's upstreams are also its members', as their
+    // roles allow. People reach what is their own: the list (the upstreams that take their own
+    // sign-in, and their projects'), signing in to one and out of it, and a call of its tools as
     // themselves (a call is the action its tool was pinned with; the route refuses a person the
-    // operator's shared credential).
+    // operator's shared credential, never a project's).
     Rule { route: "/v1/mcp/upstreams", access: Access::User("the MCP gateway: the upstreams that take a person's own sign-in") },
-    Rule { route: "/v1/mcp/upstreams/{id}", access: Access::Operator },
+    // One upstream: the operator's for the deployment's, and its project's members' for one at
+    // home in a project (the catalogue's actions decide by their role there; docs/mcp.md, "In a
+    // project"). The gateway refuses a person the deployment's.
+    Rule { route: "/v1/mcp/upstreams/{id}", access: Access::User("the MCP gateway: an upstream at home in a project, as the person's role there allows") },
     Rule { route: "/v1/mcp/upstreams/{id}/connect", access: Access::User("the MCP gateway: a person signs in to an upstream with their own account") },
     Rule { route: "/v1/mcp/upstreams/{id}/connect/client", access: Access::Public("the MCP gateway's client metadata document, which an upstream's authorization server fetches: who roll is and where a code may be sent") },
     Rule { route: "/v1/mcp/upstreams/{id}/connection", access: Access::User("the MCP gateway: a person ends their own connection to an upstream") },
@@ -256,13 +260,28 @@ impl Auth {
 
     /// `router` behind the gate, without listing its routes (the MCP server's view of the API).
     pub fn layer(&self, router: axum::Router) -> axum::Router {
-        router.layer(axum::middleware::from_fn_with_state(self.gate.clone(), roll_auth::check))
+        // Inside the gate: whatever a product forwards to another node (`Cluster::dispatch`)
+        // carries the client's address as the gate read it (`roll_auth::ClientIp`, a trusted
+        // proxy's header or the signed `Forwarded`), not this node's TCP peer.
+        router.layer(axum::middleware::from_fn(carry_client_addr)).layer(axum::middleware::from_fn_with_state(self.gate.clone(), roll_auth::check))
     }
 
     /// `router` answering the dashboard's origins (CORS), preflights included.
     pub fn cors(&self, router: axum::Router) -> axum::Router {
         router.layer(roll_auth::cors(&self.origins))
     }
+}
+
+/// The gate's client address as roll-cluster's, unless the request already names one (a product
+/// that knows better, or roll-access deciding a grant): a forward to the owner then logs and
+/// limits the client, never the node that sent it on.
+async fn carry_client_addr(mut req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    if req.extensions().get::<roll_cluster::ClientAddr>().is_none()
+        && let Some(ip) = req.extensions().get::<roll_auth::ClientIp>().map(|c| c.0)
+    {
+        req.extensions_mut().insert(roll_cluster::ClientAddr(ip.to_string()));
+    }
+    next.run(req).await
 }
 
 /// Whether rolld serves the internet through its edge (`ROLL_EDGE=1`): the public listeners reach

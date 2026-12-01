@@ -298,6 +298,8 @@ idle instances. Only Neon branches cheaply, and only Postgres. roll previews:
   a quarter of a shorter TTL ahead), the change, its pull request comment, the sheet and its
   activity say when, and how to keep it; using it again takes the warning back when using it
   pushes the time back.
+  Both happen on time: the warning and the end are the preview's due times (`discover_at`),
+  read by the pass at that time (15 s at most; "Converging" below), not at the next sweep.
   A change's preview deleted by its TTL or by hand stays deleted until the change's next push
   (`dismissed(change_id, head)`).
 - **Limits**:
@@ -465,15 +467,50 @@ previews there are:
   - the project of a request (a preview made, refreshed, reset or deleted, its rules saved, a
     deploy hook, a Git URL service's push);
   - the project of a preview that was just converged (a slot it freed, its head's browser
-    checks, a notice that's due).
+    checks, a notice that's due);
+  - a project the workspace says changed (`Engine::hear_workspace`): a resource put on its
+    canvas, taken off it or moved to another project (`Workspace::on_canvas`), the project
+    deleted, a member added, removed or given another role, a group's role, a resource given
+    a home in it. A repo taken off a canvas, or one the project no longer stands for after a
+    member left, has its previews go on the next pass;
+  - a project with a preview whose time has come (`Store::discover_due`). A preview's row keeps
+    when its project is next due whatever is heard of it (`discover_at`): when its warning
+    starts, then when it goes (its TTL, its keep or a fixed expiry). The discovering node reads
+    the projects that are due by that column's index on every pass, so **a preview goes when
+    its TTL ends**, and says it's going when its warning starts, on the pass at that time
+    (15 s at most). One used meanwhile is due early: its project is discovered, nothing is
+    found to do, and its due time moves on. A `keep` asks for its project at once.
 - **Every project is discovered on the sweep**, every 60 s (`Config::discover_every`), and at
-  once when roll code's feed lagged. Only the sweep finds what nothing says: a TTL running out,
-  a repo put on or taken off a canvas, a settled preview's usage. The broadcast is only a nudge,
-  so a dropped event costs one sweep at most. A sweep that's wanted stays wanted until it has
-  read the projects: a read that fails leaves it for the next pass.
-- **The housekeeping that reads every preview** (dynamic credentials' leases, log drains,
-  refused egress) runs on the timer pass only, however many passes events wake in between. A
-  burst of events is one pass.
+  once when roll code's feed lagged. The sweep is the safety net under all of the above, and the
+  only thing that finds what nothing says:
+  - a branch a GitHub mirror moved with no change on it (`update_ref` publishes no landing and
+    no `push` event; one with a change is a `change` event);
+  - a repo whose owner changed in roll code, or a resource's home moved to another project
+    (the workspace tells the project that gained it, not the one that lost it);
+  - a settled preview's usage, and the reset and idle schedules.
+
+  The broadcast is only a nudge, so a dropped event costs one sweep at most. A sweep that's
+  wanted stays wanted until it has read the projects: a read that fails leaves it for the next
+  pass.
+- **The timer pass's housekeeping reads only what's due or runs here**, never every preview,
+  however many passes events wake in between (a burst of events is one pass):
+  - dynamic credentials by their own rows (`leases`), bypass makers by when they're next
+    checked;
+  - log drains by what the node's runtime runs (`Apps::running`: the services `status` would
+    say are running, from the runtime's own table). A preview's project is read once when a
+    service of it is first seen running, and its row again only when a follower is about to
+    start (never for one that's going);
+  - refused egress by the active previews of the projects whose rules hold any preview to
+    listed hosts (`Store::egress_watched`). `settings.egress_watch` says which projects those
+    are; it's derived in the rules' own write (`put_settings`) and again on the sweep, for
+    rules a node on an older version stored.
+
+  Each still asks the cluster whether this node holds the preview before it acts on it.
+  With 40 projects and 400 settled previews an idle timer pass makes 6 store calls on the
+  discovering node and 4 on any other, and reads no preview (it was 45 and 44 calls, and all 400
+  rows, on every node every 15 s). Ten services running on the node change nothing once each
+  preview's project has been read; a project whose rules list egress hosts adds its own
+  previews' rows and one read of its rules.
 
 In a cluster, discovering previews is one node's job (`singleton("previews")`). roll code's
 events are heard on their repo's owner, and a preview is converged on its lease's holder: either
@@ -534,7 +571,12 @@ behind the `Apps` trait:
     The pull request then hears one voice: previews' `roll/preview` and comment. A roll apps
     older than that, such as a node not yet upgraded on a fleet, refuses the field. Then the
     environment is made without it, and both report.
-  - The branches' URLs and the project's overrides are set as its variables.
+  - The branches' URLs and the project's overrides are set as its variables, with
+    `ROLL_PREVIEW_KEY` (Safety, "Its own services").
+  - A private preview's environment is made with its gate's `access`: the link's `token` or
+    `signed_in: true`, the bypass secret's `bypass_sha256`, the preview key's `key_sha256`
+    (`null`: none), `untrusted` (the code is a fork's) and its webhook URLs (`webhooks`). Hashes
+    only, never a secret (`Target::apps_access`).
   - Every variable of a link to a branched resource comes from the branch, under roll apps'
     names (a stream's `KAFKA_BROKERS`/`KAFKA_USERNAME`/`KAFKA_PASSWORD`, a bucket's
     `AWS_ENDPOINT_URL`, a search cluster's `ELASTICSEARCH_API_KEY` or `OPENSEARCH_URL`/
@@ -1289,6 +1331,26 @@ thirty-fourth review found them in the clear.
         and fails on `duplicate key` in one pass. So masking never leaves a branch that a copy or
         a restore of it would refuse: the constraints hold on what's written, or the mask fails
         and nothing serves the branch.
+      - **Unique paths inside JSON.** A path's rule is rewritten the same way where a unique index
+        or an exclusion constraint (with `=`) reads that path, one above it or one under it:
+        `((profile->>'email'))`, `((doc->'doors'->0->>'pin'))`, `(doc #>> '{a,b}')`,
+        `(doc['a']['b'])`, `lower()` or `upper()` of one, or the column itself. roll reads each
+        such index from the catalog on the branch as the rewrite runs (`pg_index`, each key's
+        expression as `pg_get_indexdef` writes it; `roll_json_indexes` in `mask.sql`), never from
+        its name. A number set aside is a string until it's taken back, so it comes back a number.
+        An index that reads the column any other way (a cast, another function, two paths in one
+        key, its predicate) isn't followed: every path masked inside that column is then written
+        one-to-one in one pass, since a value set aside might not pass through its expression.
+        That holds where the values aren't dense; where they are, the mask fails and its error
+        names that index and says why (nothing is left unmasked). Under `lower()` or `upper()`,
+        two values whose capitals sit in different places can mask to one: then too the mask
+        fails on `duplicate key`. Measured on `postgres:18-alpine` (2026-11-30, load 40 to 50
+        from other work, best of three): 10,000 rows whose `profile->>'email'` holds every
+        4-digit code under a unique index mask under `format` to 10,000 codes, none as it was,
+        in 1.3 s (0.93 s, then 0.34 s to take them back); in one pass, as before, the first
+        collision fails it on `duplicate key`
+        (`data.rs::masks_on_real_postgres_reach_a_path_inside_jsonb_on_the_branch_only` checks
+        100 such rows under five indexes).
       - **Inside JSON**: `"schema.table.column.profile.email": rule` masks that path inside a
         `json` or `jsonb` column, named by its keys as a search mask names a nested field. Every
         element of an array on the way is masked, so `contacts.phone` is every contact's phone
@@ -1310,8 +1372,8 @@ thirty-fourth review found them in the clear.
         - a word-list rule's output may not fit a `varchar(n)` (up to 31 characters
           for `address`); the shape-keeping rules always fit, and suggestions only offer what
           fits;
-        - a unique index over an expression of a JSON path is kept one-to-one in what's
-          written, but not rewritten in two passes: on values that dense the mask fails;
+        - a unique index over a JSON column that roll doesn't follow to a path (a cast, another
+          function) gives its paths one pass: on values that dense the mask fails, naming it;
         - a foreign key's two sides only stay equal when both get the same shape-keeping rule
           (or `hash`); suggestions leave such columns alone;
         - the salt is in the statement's text while it runs. Postgres shows the first 1,024
@@ -1377,8 +1439,10 @@ thirty-fourth review found them in the clear.
       So nothing still connected reads the unmasked rows, and nothing the preview's code left in
       it (a trigger, a function) runs inside a superuser's rewrite.
     - Every statement roll runs as the superuser on a branch pins `search_path` to
-      `pg_catalog, pg_temp`, and the schema diff reads the branch as the branch's own role:
-      functions the preview's code planted (a `public.format`, a database-wide `search_path`)
+      `pg_catalog, pg_temp`, and the schema diff and the data browser read the branch signed in
+      as the branch's own role (pg-control's `/query` `app_role`; never `SET ROLE` in a
+      superuser's session, which a planted function's `RESET ROLE` undoes): functions the
+      preview's code planted (a `public.format`, a database-wide `search_path`, a view's function)
       never run with the superuser's rights. Measured: a planted `public.format` that would
       make the role a superuser leaves it as it was.
     - A mask that fails (a rule a column's type can't take) fails the preview and is retried;
@@ -1758,6 +1822,24 @@ thirty-fourth review found them in the clear.
       follows) and then read whatever that code can, from outside, for as long as the preview
       lives, around the egress rule. Its pages' calls from the browser still work (below).
       Either way a fork's key opens only the fork's own preview.
+      **On roll apps too.** A service roll apps serves gets the same `ROLL_PREVIEW_KEY` in its
+      `pv-` environment's variables (set over any of that name, sealed there like every variable
+      previews sets, hidden in what the preview shows), so a service on roll's runtime and one on
+      roll apps call each other with one key. roll apps' gate gets only its SHA-256, in the
+      environment's `access` next to the bypass secret's: `key_sha256` (`null` when the preview has
+      none, such as a fork's under `egress_forks: "roll"`, which drops the one roll apps holds),
+      and `untrusted`, whether the code is from outside the repo. A request carrying the key gets
+      in with no cookie and no redirect, as on the runtime. The key is in the variables' config
+      fingerprint, so a rebuild's new key (or a fork's turning into the repo's own) deploys the
+      environment again; the fingerprint keeps a hash of the variables, never the key.
+      roll apps' gate for its `pv-` environments takes these fields since #1547 (an older roll
+      apps refuses the deploy: `400 access.key_sha256 isn't a field`). Its gate does the rest as
+      roll's runtime does: own-origin preflights, the hand-off between `pv-` hosts, a foreign
+      `Origin`'s 403, no service worker for a fork's code and #1502's Fetch Metadata rule. Two
+      rules of its own: only the operator can clear a `pv-` environment's `access` once it holds
+      the key or `untrusted` (anyone else gets a 403), and a roll person's session ends on any of
+      its hosts where `signed_in` is off.
+      `engine.rs::a_webhook_url_reaches_roll_apps_gate`.
     - *A page's preflight.* A browser sends a CORS preflight without credentials, so no cookie
       could let one in. An `OPTIONS` with `Access-Control-Request-Method` whose `Origin` is one
       of the preview's own hosts (its services', and the earlier pushes it keeps) is answered by
@@ -2099,13 +2181,19 @@ and live in `scripts/preview-cost.sh` and, on roll apps, `scripts/preview-apps.s
 A data branch can be looked at from the sheet too (Neon's Tables, Supabase's table editor): a
 Postgres branch's "Tables" lists the tables its own role can read (with about how many rows), and
 one's first 50 rows, cells as text cut at 200 characters (`…/data/{kind:parent}?table=`). It's
-read as the branch's own role, in a read-only transaction of at most 5 s with only the catalog in
-its path, so it sees what the preview's code sees (masked as the preview's is), and a table is
-taken only from that list, its name quoted, never run. Only a branch that's ready and masked with
+read signed in as the branch's own role (pg-control's `/query` with `app_role`, which logs in as
+it on the compute), never as a superuser's session switched to the role: a view the preview's
+code made can call a function that does `RESET ROLE`, and in a superuser's session that's the
+superuser again, `COPY … TO PROGRAM` included (a read-only transaction doesn't stop a program).
+Signed in as the role, the function runs with the role's rights only. The read is a read-only
+transaction of at most 5 s with only the catalog in its path, so it sees what the preview's code
+sees (masked as the preview's is), and a table is taken only from that list, its name quoted,
+never run. The MCP tool `previews_tables` reads it the same way. Only a branch that's ready and masked with
 today's rules, as `connect` gives (409 otherwise); another kind's is a 409 until its product has
 a way to show it (connect to it with `roll preview connect`). It's `reveal` (copies of
 production's data). `a_previews_data_branch_is_looked_at_from_the_sheet`,
-`a_browsed_tables_name_is_quoted`.
+`a_browsed_tables_name_is_quoted`, `masks_on_real_postgres_run_nothing_a_branch_planted`
+(rolld, Docker), `rolls_own_superuser_sql_runs_nothing_of_the_owners` (pg-control).
 A page can be read through roll too (Vercel MCP's `web_fetch_vercel_url`; roll MCP's
 `previews_fetch`): `…/fetch?path=/checkout` (`roll preview fetch <preview> /checkout`) answers its
 status, the headers worth seeing (content type, location, cache control, length), and its text up
@@ -2741,11 +2829,19 @@ request is converged next, never lost. A deploy a backend accepted but hasn't fi
 sent: what it carried is recorded, so a change back to how it was before is sent again.
 
 `previews` has an index on `next_at` (`previews_next_at`): a pass reads the previews that are due
-by it, and a settled one's `next_at` is the largest there is. `discover_wanted` holds the projects
-a node that doesn't discover asked the one that does to look at, until that node takes them.
+by it, and a settled one's `next_at` is the largest there is. `next_at` is the converge's due
+time, on the preview's holder (a retry's backoff, a converge's lease, a deploy's poll).
+`discover_at` is the discovering node's (`previews_discover_at`): when the preview's project is
+next discovered whatever is heard of it, which is when its warning starts and then when it goes;
+`NULL` for one that's going, or a baseline its changes hold. Discovery writes it, and never in
+the past for a preview it leaves standing. `discover_wanted` holds the projects a node that
+doesn't discover asked the one that does to look at, until that node takes them.
+`settings.egress_watch` (`settings_egress_watch`) is 1 for a project whose rules hold any of its
+previews to listed hosts (`egress` or `egress_forks` is `roll`, with `egress_hosts`).
 
 ```sql
-settings(project_id TEXT PRIMARY KEY, json TEXT NOT NULL, updated_at INTEGER NOT NULL)
+settings(project_id TEXT PRIMARY KEY, json TEXT NOT NULL, updated_at INTEGER NOT NULL,
+         egress_watch INTEGER NOT NULL DEFAULT 0)
 discover_wanted(project_id TEXT PRIMARY KEY, at INTEGER NOT NULL)   -- `*`: every project
 previews(id TEXT PRIMARY KEY, project_id TEXT NOT NULL, slug TEXT NOT NULL UNIQUE,
          repo TEXT NOT NULL, change_id TEXT UNIQUE, branch TEXT, number INTEGER, title TEXT NOT NULL,
@@ -2755,7 +2851,8 @@ previews(id TEXT PRIMARY KEY, project_id TEXT NOT NULL, slug TEXT NOT NULL UNIQU
          error TEXT, attempts INTEGER NOT NULL, next_at INTEGER NOT NULL,
          asleep INTEGER NOT NULL, reset_requested TEXT, last_reset_at INTEGER,
          last_active_at INTEGER NOT NULL, expires_at INTEGER,
-         created_by TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)
+         created_by TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+         discover_at INTEGER)              -- its project's next discovery by time alone
 resources(preview_id TEXT NOT NULL, kind TEXT NOT NULL, parent TEXT NOT NULL, mode TEXT NOT NULL,
           ref TEXT, state TEXT NOT NULL, error TEXT, bytes INTEGER NOT NULL, updated_at INTEGER NOT NULL,
           PRIMARY KEY (preview_id, kind, parent))
@@ -2854,7 +2951,7 @@ previews in it), the operator and admins see every project.
 | `POST /v1/previews/{id}/try` | `{service?, path, steps}` (a page state's steps, 10 at most) | `{run, status, step_failed?, text, errors, login?}`: the page in a browser after the steps, masked (`login`: how its `github.login` sign-in went, when the project has one); two at a time per preview (409); `reveal` (roll MCP's `previews_try`; `roll preview try`) |
 | `GET /v1/previews/{id}/try/{run}/screenshot` | | `image/png`, the run's picture, kept 5 minutes; `reveal` (roll MCP's `previews_try_screenshot`) |
 | `GET /v1/previews/{id}/data/{resource}?table=` | | `{tables: [{name, rows}]}` (its tables, as its own role sees them, at most 200) or, with `table`, `{table, columns, rows: (string \| null)[][], more}` (the first 50 rows, cells cut at 200 characters); `resource` is `kind:parent`; read as the branch's own role, read-only, 5 s at most; 409 for a branch not ready or masked yet and for a kind with no way to show it yet (Postgres only for now); `reveal` |
-| `POST /v1/previews/{id}/otlp/{token}/v1/traces` | OTLP/HTTP traces: protobuf or JSON (`Content-Type`), gzip or not, at most 8 MiB | `{"partialSuccess": {}}`; 404 for anything but the preview's own token (derived from its id with the store's key, as its SMTP password is). Public in rolld's gate: the token in the path is the credential. A service gets it as `OTEL_EXPORTER_OTLP_ENDPOINT` when the project's `traces` is on. Spans are kept on the preview's holder, in memory: its newest 20,000, for 6 hours |
+| `POST /v1/previews/{id}/otlp/{token}/v1/traces` | OTLP/HTTP traces: protobuf or JSON (`Content-Type`), gzip or not, at most 8 MiB; at most 4 read and parsed at once on a node (the rest wait, their bodies not yet read) | `{"partialSuccess": {}}`; 404 for anything but the preview's own token (derived from its id with the store's key, as its SMTP password is). Public in rolld's gate: the token in the path is the credential. A service gets it as `OTEL_EXPORTER_OTLP_ENDPOINT` when the project's `traces` is on. Spans are kept on the preview's holder, in memory: its newest 20,000, for 6 hours |
 | `GET /v1/previews/{id}/traces?minutes=` | | `{ minutes, traces: [{ trace, name, service, start_ms, ms, spans, error }] }`: its recent traces (5 to 360 minutes, 60 by default), newest first, at most 100, the root span's name masked as logs are |
 | `GET /v1/previews/{id}/traces/{trace}` | | `{ trace, spans }`: one trace's spans, oldest first, names and attributes masked |
 | `GET /v1/previews/{id}/routes?minutes=` | | `{ minutes, main, routes: [{ name, count, p50_ms, p95_ms, main_p50_ms, main_count, slower, repeated?, grew?, budget_ms, over_budget }] }`: each route's time from its traces (a trace's root span's name, as an SDK names a request by its route), against the same route on main's preview (the repo's default branch's, else the project's baseline; `main` its id), the slower ones first: `slower` with at least 5 traces on both sides and a p50 half again main's and 100 ms more. Names masked |
@@ -4096,31 +4193,51 @@ Ranked again on 2026-11-30, afternoon, from a seventeenth review done in this th
 delegated reviews stopped on the API's rate limit), against Vercel's toolbar and comments,
 Netlify's previews, Railway and Render, and the gaps the landings above left written down.
 
-1. **A preview's words never reach a terminal as escapes** (security), in review in its own pull
-   request: everything `roll preview` prints of a preview's words is printable only, and its logs
-   keep their colours only.
-2. **Another preview's page reading this one's answers as a script** (security): a `GET` without
-   `Origin` (`<script src>`) from another preview on the same preview domain still carries the
-   visitor's cookie ("Not covered", in the gate). Turned away when its `Referer` names a host
-   outside the preview, and for good once the preview domain is a public suffix, as
-   `vercel.app` and `netlify.app` are (a request to the Public Suffix List is the operator's).
-3. **A preview's end on time, not on the next sweep**: since #1472 a TTL running out, a repo taken
-   off a canvas or no longer trusted, and a mirrored branch that moved wait for the 60 s sweep. The
-   TTL as the preview's due time, and the workspace's changes as nudges.
-4. **The idle timer pass reading only what's due**: each node still reads every preview every
-   15 s for drains and refused egress; which previews a node holds kept where a pass reads it.
-5. **A unique index over a `jsonb` path's expression**: masking rewrites a plain unique column in
-   two passes, an expression index over a path in one, so a dense one can refuse the rewrite.
+Landed from it: a preview's words reaching a terminal without their escapes (#1500); another
+preview's page turned away from this one's scripts and styles (#1502: a foreign `Referer`, or none
+for a script-like destination; the Public Suffix List stays the operator's call); a preview's TTL
+as its due time and the workspace's changes as nudges, with an idle pass reading only what's due
+or runs on the node (#1516; a mirrored branch that moved with no change on it still waits for the
+sweep); and, found by roll secrets' 53rd review, masking that fires no event trigger as the
+superuser (#1521).
 
+Landed from it: masking a `jsonb` path under a unique expression index in two passes (#1534).
+
+Ranked again on 2026-12-01, after an eighteenth product review (against Vercel, Netlify, Render and
+Railway, Neon, Tonic and Neosync, Chromatic, Jam, Signadot). Its first two are security bugs of the
+class #1521 began: roll's superuser SQL running the owner's code.
+
+1. **A data branch browsed as its own role** (security, critical), in review in its own pull
+   request: the sheet's Data view and `previews_tables` read as the superuser with `SET LOCAL
+   ROLE`, which a planted view's function undoes (`RESET ROLE`, then `COPY … TO PROGRAM`).
+2. **Masking that runs none of the owner's code** (security), in review in its own pull request:
+   the owner's rules (a `DO INSTEAD NOTHING` leaves rows unmasked), a partition's triggers and a
+   CHECK's function still run as the superuser during the rewrite; disabled or refused, and the
+   rewrite checked to have left no real value.
+3. **One end-to-end test that plants for previews' superuser SQL**, as pg-control's `planted()`
+   does for its own: a `RESET ROLE` view, rules, a partition trigger, a CHECK (with 1 and 2).
+4. **The trace intake bounded** (security), previews' cap in review in its own pull request: an 8 MiB OTLP/JSON body becomes ~190 MiB of
+   `serde_json::Value` before its span limit applies (roll apps' `otlp.rs`, told), with no cap on
+   requests at once; previews caps its own calls.
+5. **Notes, drafts and replays on every preview**, not a change's only: a Git URL service's branch
+   previews, main's and hand-made ones show no toolbar button (Vercel's comments work on branch
+   deploys).
+6. **Previews' settings as code**: the Terraform provider manages none of a project's preview
+   rules (masks, access, egress, TTL, budget), its bypass secret or its deploy hooks.
+7. **Subsetting**: a referentially intact percentage or `WHERE` per table (Tonic, Neosync), so a
+   large database is previewable on ext4 and masks proportionally faster.
+8. **A mirrored branch that moved with no change on it** waking its preview, not the sweep: roll
+   code publishes no event for it (a `push` event from the mirror is a change to its contract).
 
 Blocked on other threads or unowned:
 
 1. **The masks' salt kept out of a server that logs every statement** (pg-control): with
    `log_statement = all` the masking statement is logged with its salt; pg-control's internal
    session for it would turn that logging off.
-2. **A private preview's services reaching each other on roll apps** (roll apps' gate,
-   `apps-control/src/public.rs`): the service key, own-origin preflights and the hand-off
-   between `pv-` hosts that #1451 gave roll's runtime (its pull request says what it needs).
+2. **A private preview's services reaching each other on roll apps**: roll apps is building its
+   `pv-` gate's half (`roll-apps/pv-gate`: the key, own-origin preflights, the hand-off and the
+   hardening of #1451 and #1502); previews' half (the key's hash and the fork flag in the deploy,
+   `ROLL_PREVIEW_KEY` in its variables) follows it onto main.
 3. **The event feed waiting for your own events in roll MCP's follower too**: its feeds follow
    `GET /v1/previews/events`.
 4. **Restore points for buckets**: buckets need a put-back on roll storage's side (roll storage

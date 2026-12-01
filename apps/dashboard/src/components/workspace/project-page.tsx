@@ -2,13 +2,15 @@ import { Bot, Eye, Plus, Settings } from "lucide-react";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { ResourceKind, WorkspaceProject } from "@/lib/workspace-api";
-import { freeSpot, missing, resourceKey, service as serviceView, suggestName, type ResourceView } from "@/lib/workspace-resources";
+import { freeSpot, mcpUpstream, missing, resourceKey, service as serviceView, suggestName, type ResourceView } from "@/lib/workspace-resources";
+import { manages } from "@/lib/workspace-members";
 import { useWorkspace, workspace, type WorkspaceState } from "@/lib/workspace-store";
 import { useProjectServices } from "../apps/live";
 import { appsApi } from "@/lib/apps-api";
 import { FolderDeploy } from "../apps/folder-deploy";
 import { ProjectDrift } from "../apps/project-drift";
 import { NewServiceSheet } from "../apps/new-service";
+import { NewMcpServerSheet } from "./new-mcp-server";
 import { AppShell } from "../app-shell";
 import { SkeletonCrumb } from "../loading";
 import { useMarkBusy } from "../mark-state";
@@ -61,6 +63,8 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
   }, [askedAdd]);
   /** Where a new service's card goes while its sheet is open. */
   const [newService, setNewService] = useState<{ x: number; y: number } | null>(null);
+  /** Where a new MCP server's card goes while its sheet is open (only its admins register one). */
+  const [newMcp, setNewMcp] = useState<{ x: number; y: number } | null>(null);
   const live = useProjectServices(project.id, ws.kinds.has("service"));
   const staged = ws.staged[project.id] ?? [];
   const busy = staged.some((s) => s.phase === "creating");
@@ -107,6 +111,7 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
       // A service needs a source before it can be anything: its own sheet, made at once.
       setAdding(false);
       setSelected(null);
+      setNewMcp(null);
       setNewService(freeSpot([...cards, ...staged]));
       return;
     }
@@ -115,6 +120,14 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
     setAdding(false);
     setSelected(s.id);
   };
+  const addMcp = manages(project.role)
+    ? () => {
+        setAdding(false);
+        setSelected(null);
+        setNewService(null);
+        setNewMcp(freeSpot(cards));
+      }
+    : undefined;
   const attach = (v: ResourceView) => {
     const spot = freeSpot(cards);
     setAdding(false);
@@ -132,7 +145,7 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
     <AppShell
       bleed
       crumb={
-        <button onClick={() => setSettings(true)} className="flex min-w-0 items-center gap-2 rounded-md py-0.5 pr-1.5 pl-0.5 transition-colors hover:bg-white/[0.05]" title="Project settings">
+        <button onClick={() => setSettings(true)} className="flex min-w-0 items-center gap-2 rounded-md py-0.5 pr-1.5 pl-0.5 transition-colors hover:bg-fg/[0.05]" title="Project settings">
           <ProjectIcon project={project} className="size-5" />
           <span title={project.name} className="truncate">{project.name}</span>
           {project.description && <span title={project.description} className="truncate font-normal text-subtle max-lg:hidden">{project.description}</span>}
@@ -145,7 +158,7 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
               <span className="rounded border border-accent/40 px-1.5 font-mono text-[10.5px] text-accent">{pending}</span>
               <span className="max-md:hidden">{pending === 1 ? "staged change" : "staged changes"}</span>
               {staged.length > 0 && (
-                <button disabled={busy} onClick={() => workspace.unstage(project.id)} className="rounded px-1.5 py-1 hover:bg-white/[0.05] hover:text-fg disabled:opacity-50">
+                <button disabled={busy} onClick={() => workspace.unstage(project.id)} className="rounded px-1.5 py-1 hover:bg-fg/[0.05] hover:text-fg disabled:opacity-50">
                   Discard
                 </button>
               )}
@@ -171,7 +184,7 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
             </button>
           )}
           <ProjectDrift project={project} />
-          <button className={`${btn} ${agentsOpen ? "border-line-3 bg-white/[0.06]" : ""}`} onClick={() => setAgentsOpen((o) => !o)} aria-pressed={agentsOpen} title="This project's agents">
+          <button className={`${btn} ${agentsOpen ? "border-line-3 bg-fg/[0.06]" : ""}`} onClick={() => setAgentsOpen((o) => !o)} aria-pressed={agentsOpen} title="This project's agents">
             <Bot className="size-3.5" />
             <span className="max-md:hidden">Agents</span>
             {working > 0 && <span className="pulse-dot size-1.5 rounded-full bg-accent" aria-label={`${working} working`} />}
@@ -182,7 +195,7 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
               Add
             </button>
           )}
-          <button onClick={() => setSettings(true)} aria-label="Project settings" title="Project settings" className="grid size-7 place-items-center rounded-md text-muted hover:bg-white/[0.05] hover:text-fg">
+          <button onClick={() => setSettings(true)} aria-label="Project settings" title="Project settings" className="grid size-7 place-items-center rounded-md text-muted hover:bg-fg/[0.05] hover:text-fg">
             <Settings className="size-4" />
           </button>
         </>
@@ -201,7 +214,10 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
           selected={selected}
           onSelect={(k) => {
             setSelected(k);
-            if (k) setNewService(null);
+            if (k) {
+              setNewService(null);
+              setNewMcp(null);
+            }
             setAdding(false);
           }}
           onMove={(c, x, y) => {
@@ -217,6 +233,7 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
             project={project}
             onNew={stage}
             onAttach={attach}
+            onMcp={addMcp}
             drop={
               ws.kinds.has("service") ? (
                 <FolderDeploy
@@ -238,7 +255,7 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
         <AddMenu open={canvas && adding} ws={ws} project={project} onClose={() => {
             setAdding(false);
             addButton.current?.focus();
-          }} onNew={stage} onAttach={attach} />
+          }} onNew={stage} onAttach={attach} onMcp={addMcp} />
         {error && (
           <button
             onClick={() => setError(null)}
@@ -248,13 +265,28 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
           </button>
         )}
         <Inspector
-          open={canvas && (!!current || !!newService)}
+          open={canvas && (!!current || !!newService || !!newMcp)}
           onClose={() => {
             setSelected(null);
             setNewService(null);
+            setNewMcp(null);
           }}
         >
-          {newService && !current ? (
+          {newMcp && !current ? (
+            <NewMcpServerSheet
+              key={`mcp:${newMcp.x}:${newMcp.y}`}
+              project={project}
+              onClose={() => setNewMcp(null)}
+              onMade={async (u) => {
+                // rolld put its card on the canvas; move it to the free spot, then on to its review:
+                // nothing is offered to agents before one.
+                workspace.added(project.id, mcpUpstream(u), newMcp.x, newMcp.y);
+                setNewMcp(null);
+                await workspace.place(project.id, "mcp_upstream", u.id, newMcp.x, newMcp.y).catch(fail);
+                void navigate({ href: mcpUpstream(u).href });
+              }}
+            />
+          ) : newService && !current ? (
             <NewServiceSheet
               project={project}
               spot={newService}
@@ -327,14 +359,28 @@ function ProjectLoading() {
  * code, a database or storage, its secrets and variables, or something already made. Then a folder
  * dropped anywhere on that list's foot deploys it.
  */
-function Empty({ ws, project, onNew, onAttach, drop }: { ws: WorkspaceState; project: WorkspaceProject; onNew: (k: ResourceKind) => void; onAttach: (v: ResourceView) => void; drop?: ReactNode }) {
+function Empty({
+  ws,
+  project,
+  onNew,
+  onAttach,
+  onMcp,
+  drop,
+}: {
+  ws: WorkspaceState;
+  project: WorkspaceProject;
+  onNew: (k: ResourceKind) => void;
+  onAttach: (v: ResourceView) => void;
+  onMcp?: () => void;
+  drop?: ReactNode;
+}) {
   return (
     <div className="pointer-events-none absolute inset-0 overflow-y-auto p-4">
       <div className="rise pointer-events-auto mx-auto flex min-h-full w-full max-w-[440px] flex-col justify-center py-6">
         <h2 className="text-center text-[18px] font-semibold tracking-[-0.045em]">What should {project.name} run?</h2>
         <p className="mt-1 text-center text-[12.5px] text-muted">Everything in a project scales to zero when it&apos;s idle.</p>
         <div className="mt-5 overflow-hidden rounded-xl border border-line-2 bg-sheet shadow-card inset-shadow-highlight">
-          <AddList ws={ws} project={project} inline onNew={onNew} onAttach={onAttach} />
+          <AddList ws={ws} project={project} inline onNew={onNew} onAttach={onAttach} onMcp={onMcp} />
         </div>
         {drop && <div className="mt-3">{drop}</div>}
       </div>
@@ -350,6 +396,7 @@ function AddMenu({
   onClose,
   onNew,
   onAttach,
+  onMcp,
 }: {
   open: boolean;
   ws: WorkspaceState;
@@ -357,6 +404,7 @@ function AddMenu({
   onClose: () => void;
   onNew: (k: ResourceKind) => void;
   onAttach: (v: ResourceView) => void;
+  onMcp?: () => void;
 }) {
   return (
     // Closed, it stays mounted to fade out, but out of the Tab order and the screen reader's view.
@@ -368,7 +416,7 @@ function AddMenu({
       }`}
       onKeyDown={(e) => e.key === "Escape" && onClose()}
     >
-      <AddList ws={ws} project={project} open={open} onNew={onNew} onAttach={onAttach} />
+      <AddList ws={ws} project={project} open={open} onNew={onNew} onAttach={onAttach} onMcp={onMcp} />
     </div>
   );
 }

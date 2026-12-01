@@ -44,9 +44,10 @@ The guides show the steps and link here for the rules.
 ## Clients
 
 A service reads its environment from code with `@roll/secrets` (`packages/secrets`) and the same
-token `roll run` uses (a roll token, or a workload identity's login). `resolve` with `sealTo`
-returns the values sealed to a key only that process holds, and `watch` follows the digest and
-renews dynamic credentials' leases, as `roll run --watch` does:
+token `roll run` uses (a roll token, or a workload identity's login). `resolveSealed` has the
+values sealed to a key only that process holds (`resolve` with `sealTo`, then `open`, for an answer
+carried elsewhere), and `watch` follows the digest and renews dynamic credentials' leases, as `roll
+run --watch` does:
 
 ```ts
 import { createClient, generateKeyPair, loginWithIdentity } from "@roll/secrets";
@@ -54,7 +55,7 @@ import { createClient, generateKeyPair, loginWithIdentity } from "@roll/secrets"
 const secrets = createClient({ api: process.env.ROLL_API_URL!, token: process.env.ROLL_TOKEN! });
 const { values } = await secrets.values("staging");
 const keys = generateKeyPair();
-const env = secrets.open(await secrets.resolve("staging", { consumer: "app:web", sealTo: keys.publicKey }), keys.secretKey);
+const { values: env } = await secrets.resolveSealed("staging", { consumer: "app:web", secretKey: keys.secretKey });
 const stop = secrets.watch("staging", { onChange: (v) => reconfigure(v.values) });
 
 // A process that reads values per request keeps them a while: within the TTL from memory,
@@ -90,14 +91,46 @@ const ct = await cards.encrypt(cardNumber, `order:${id}`);
 const index = await cards.hmac(email); // a lookup column over encrypted emails
 ```
 
-The Go and Python clients name these `Values(…, secrets.WithoutDynamic())`, `Set`, `Delete`,
-`Secret` (a `*SecretInfo`, nil when missing), `StoredValue` and
-`secrets.LoginWithIdentity(ctx, api, identity, tokenSource)`, and `values(…, dynamic=False)`,
-`set`, `delete`, `secret` (a `SecretInfo`, None when missing), `stored_value` and
-`roll_secrets.login_with_identity(api, identity, token_source)`. All three export the OIDC
-token source their `fromEnv`/`FromEnv`/`from_env` uses (`oidcTokenFromEnv`, `OIDCTokenFromEnv`,
-`oidc_token_from_env`): `ROLL_OIDC_TOKEN`, the file `ROLL_OIDC_TOKEN_FILE` names, or GitHub
-Actions' token for `ROLL_OIDC_AUDIENCE` (the API's URL by default). In TypeScript,
+All six runtime clients (TypeScript, Go, Python, Java, .NET and Ruby) have this surface, and
+behave alike in two places:
+
+- **A sealed resolve opens only as what was asked.** The client builds the box's associated data
+  (`roll-secrets:<project>:<env>:<consumer>`, below in "Over HTTP") from the project, environment
+  and consumer it asked for, never from the `context` the answer carries, and refuses an answer
+  sealed for anything else with the code `sealed_context`. Something between the two that holds a
+  box sealed to the same key for staging, or for another consumer, can't pass it off as production.
+  The folder isn't in the associated data, so a box for another folder of the same environment
+  would still open.
+- **A watch waits after a read that fails.** The digest still differs from what the watch holds,
+  so asking at once would loop as fast as the round trip allows (a token that lost `reveal`, or a
+  429, from every running app). It waits 1 s, doubling with each failure in a row, with jitter,
+  never more than its interval; at least a 429's `Retry-After` (at most an hour); and the whole
+  interval after a 401 or 403, since asking again soon won't change it. It never stops by itself:
+  each failure goes to its error callback (each client's error carries a 429's `retryAfter`), and a
+  token given `reveal` back recovers without a restart. Closing Java's watch (and so a Spring
+  context with `roll.secrets.refresh`) starts no request once it has begun, cancels the one in
+  flight, and waits (5 s at most) for the watch's thread to end.
+
+
+- **Go:** `Values(…, secrets.WithoutDynamic(), secrets.Unresolved())`, `Export`, `Set`, `Delete`,
+  `Secret` (a `*SecretInfo`, nil when missing), `StoredValue` and
+  `secrets.LoginWithIdentity(ctx, api, identity, tokenSource)`.
+- **Python:** `values(…, dynamic=False, resolve=False)`, `export`, `set`, `delete`, `secret` (a
+  `SecretInfo`, None when missing), `stored_value` and
+  `roll_secrets.login_with_identity(api, identity, token_source)`.
+- **Java:** `values(env, path, dynamic, resolve)`, `export`, `set`, `delete`, `secret` (null when
+  missing), `storedValue`, and a workload login through the builder (`identity`, `oidcToken`).
+- **.NET:** `ValuesAsync(env, new ValuesOptions { Dynamic = false, Resolve = false })`,
+  `ExportAsync`, `SetAsync`, `DeleteAsync`, `SecretAsync` (null when missing), `StoredValueAsync`
+  and `RollSecretsClient.LoginWithIdentityAsync(api, identity, tokenSource)`.
+- **Ruby:** `values(env, dynamic: false, resolve: false)`, `export`, `set`, `delete`, `secret` (nil
+  when missing), `stored_value` and `RollSecrets.login_with_identity(api, identity, token_source)`.
+
+Each exports the OIDC token source its `fromEnv`/`FromEnv`/`from_env` (or builder) uses
+(`oidcTokenFromEnv`, `OIDCTokenFromEnv`, `oidc_token_from_env`, Java's
+`RollSecrets.oidcTokenFromEnv`, .NET's `Oidc.TokenFromEnvAsync`): `ROLL_OIDC_TOKEN`, the file
+`ROLL_OIDC_TOKEN_FILE` names, or GitHub Actions' token for `ROLL_OIDC_AUDIENCE` (the API's URL by
+default). In TypeScript,
 `await fromEnv()` reads `ROLL_API_URL`, `ROLL_TOKEN` or `ROLL_IDENTITY`, and `ROLL_PROJECT`.
 
 In Go, `sdk/go/secrets` has the same surface, and `FromEnv` logs a workload identity in with
@@ -844,15 +877,16 @@ threshold of them. The key is then only in rolld's memory: never in its environm
 log.
 
 ```
-ROLL_SECRET_KEY_SEALED=3f9c0a1b2c3d4e5f:3 rolld …   # as `roll secrets key split` prints it
+ROLL_SECRET_KEY_SEALED=3f9c0a1b2c3d4e5f:3:<key check> rolld …   # as `roll secrets key split` prints it
 roll secrets unseal --status                          # sealed, 0 of 3 shares
 roll secrets unseal                                   # each holder: their share, without echo
 ```
 
 - **What runs while sealed.** Nothing but the unseal: no product starts, nothing is opened with the
   key, and every other route (health included, so load balancers keep the node out) answers 503
-  `{"sealed": true}`. `ROLL_SECRET_KEY_SEALED` is `<split id>:<threshold>`: naming the split
-  means only its shares count, whoever posts first. It can't be set beside `ROLL_SECRET_KEY`,
+  `{"sealed": true}`. `ROLL_SECRET_KEY_SEALED` is `<split id>:<threshold>:<key check>`: naming the
+  split means only its shares count, and naming the key means only its shares unseal, whoever
+  posts first. It can't be set beside `ROLL_SECRET_KEY`,
   `ROLL_SECRET_KEY_KMS` or their `_PREVIOUS`: finish a rotation (health reports `"resealed": all`)
   before starting sealed, and split the new key.
 - **Unsealing.** `POST /v1/secrets/unseal {"share": "rlks_…"}` takes one share and answers the
@@ -862,11 +896,26 @@ roll secrets unseal                                   # each holder: their share
   refused, and the others stay. A share of another split drops every share given so far, and so
   does a threshold whose shares don't combine or whose key isn't the store's: the holders start
   over, and the log says why (never with a share).
-- **The key is checked against the store.** roll secrets records the deployment key's id (the
-  12-hex-character id customer-wrapped keys already carry, which reveals nothing of the key) each
-  time it opens with a key that opens its data, and a rotation moves it on. The combined key must
-  be the one recorded, or open a project's data key. A store with nothing to check against yet (a
-  new one) takes the first key whose split `ROLL_SECRET_KEY_SEALED` names.
+- **The key is checked against the setting and the store.** The key check is the first 32 hex
+  characters of SHA-256(`roll-secrets:unseal:v1` ‖ the key), which reveals nothing of the key, and
+  the combined key must give it. roll secrets also records the deployment key's id (the
+  12-hex-character id customer-wrapped keys already carry) each time it opens with a key that
+  opens its data, and a rotation moves it on. The combined key must be the one recorded, or open a
+  project's data key. A store with nothing to check against yet (a new one) has only the setting's
+  check, and that's what it's for: shares that combine into any key at all can be made from the
+  split's id and threshold alone, both in the setting and in every share, so without it whoever
+  posted a threshold first would choose a new store's key. The check is 128 bits rather than the
+  key id because finding another key with a given 48-bit id is within reach of anyone who reads
+  the setting.
+- **A setting from before the key check.** `roll secrets key split` printed `<split id>:<threshold>`
+  until December 2026, and rolld still takes it: a store that has opened before (it recorded its
+  key id, or has projects) checks the key itself, so existing nodes unseal as they did, with the
+  same shares. On a new store it unseals nothing: the last share is answered 409, and every share
+  is dropped. To move to the new form, unseal once as before: rolld logs the full setting with the
+  check (`roll_secret_key_sealed=<split id>:<threshold>:<key check>`; the check names the key, it
+  reveals nothing of it), so set that and restart, one node at a time. Or compute it on a machine
+  where the holders combine the key: `roll secrets key combine | roll secrets key split …` gives a
+  new split and its full setting (hand out its shares, and have holders destroy the old ones).
 - **Who may unseal.** The route needs no token (it's public in rolld's gate): before the key exists
   there's nothing to authenticate against, so the shares are the credential, as in Vault. One
   address may post 10 shares a minute; a split may fail 5 times an hour (failures are kept in the
@@ -1358,10 +1407,10 @@ isn't: "public certificate web's private key is also linked into development"), 
 `history_days` or else 90 days, that carried registrations' keys: `key` the person, the detail what
 it carried and what to do, re-issue a CA, rotate a credential; only for its admins; offboarding
 writes a `backup.left` audit row saying the same, and that a schedule they set up stops; an admin
-account's backup from their session is theirs too, though its audit row's actor is `operator`:
-the row keeps who took it beside it (`taken_by`, outside the chain and every export), and
-offboarding visits each project they backed up, member or not; one taken from an admin's session
-before that was kept is the operator's, which nothing flags),
+account's backup from their session is theirs too (its audit row's actor is the person; a row
+from before that keeps them beside it, `taken_by`), and offboarding visits each project they
+backed up, member or not; one taken from an admin's session before either was kept is the
+operator's, which nothing flags),
 `unplaced` (a key bound to hosts without a `header` or `query`, from before a placement
 was required: a trusted reader's placeholder may ride in any header, and an untrusted consumer's
 doesn't swap; see "Using a key without seeing it"), `public_repo_no_leak_rotation` (a warning: a
@@ -1650,7 +1699,14 @@ its network. Every credential of the link is one of two roles:
   or read and write the server's files. The link asks roll Postgres for the role the first time
   one of those fields resolves on a branch that has none (the root branch included; that wakes
   the compute once), and reads the branch's `app_connection_uri` after that. `host`, `port` and
-  `database` name no role and are read as before.
+  `database` name no role and are read as before. A leaked password is rotated at roll
+  Postgres: `POST …/app-role {"rotate": true}` (`Control::rotate_app_role`; reveal on the
+  project, as the route is) sets a new one on the compute before roll keeps it and answers the
+  new `app_connection_uri`. The old one logs in no more at once, and sessions it opened stay
+  until they end. roll apps' Postgres link hands out the same role (its `DATABASE_URL`), and its
+  link rotation calls the same function, so either side's rotation is the other's too: a
+  resolve reads the new one, and apps' running deployments keep the old one until they're
+  redeployed (apps' own rotation redeploys them, then ends the old sessions).
 - **The issued fields** are a role made for the link (`roll_` and 12 letters and digits). It
   holds `pg_read_all_data`, so it reads every table whoever owns it. With `permission: write`
   (the default) it also holds `pg_write_all_data` and everything on the schema `public`, and
@@ -2934,7 +2990,8 @@ sweeper:
   digest key (signed within the hour of the upgrade), so `audit verify` stays `ok`; it lists the
   pulled kid in `pulled`, `countersigned` by that digest.
 - **Audited.** Each operator's rotation, either kind, is an `issuer.rotate` row (actor
-  `operator`) in every project's audit log: the key signs for all of them.
+  `operator`, or an admin account's person with `as_operator`) in every project's audit log: the
+  key signs for all of them.
 ### Kubernetes service-account tokens
 A short-lived token of a Kubernetes service account for each lease, as Vault's Kubernetes secrets
 engine gives, so a pod, a CI job or a person gets cluster access for minutes rather than a token
@@ -4315,12 +4372,21 @@ webhook design do.
   public repo, an outside scanner's report; it matches only values the caller may reveal). A plain
   scan (`roll secrets scan`, a pre-commit or pre-receive hook, roll MCP's guard) is text that hasn't left yet, so
   it reports values and never rotates. GitHub's secret scanning reports only roll's own token
-  formats, which roll-access revokes. A live link stores no value, so its value can't be matched in
-  text. Its resource's credential is rotated through the same route (`…/rotate`), by hand.
+  formats, which roll-access revokes.
+- **Live links.** A live link stores no value, so what's matched is its value's fingerprint as a
+  digest last read it from the product (`live_fingerprints`: written when a digest's read finds it
+  changed, at most every 10 seconds per link and node, and taken only at the resource's current
+  generation, so a value roll rotated away stops matching at once). A scan never asks a product.
+  A live link whose folder no digest has read (no `roll run --watch`, deploy, sync or `…/digest`
+  since it was linked or since its product changed it outside roll) isn't found until one does,
+  and a credential changed outside roll without telling it (`source_changed`) matches its old
+  value until the next digest reads the new one. Its resource's credential is one for every
+  environment that links it: a leak rotates it once (`…/rotate`'s live rotation, which needs
+  `admin` from a person).
 - **The event.** Each folder that leaked gets `secret.leaked` in the project that holds the value.
   It goes out once a day for the same keys and place, and also whenever a rotation starts. It
-  carries `rotatable: true` when roll can rotate one of the keys, meaning a shared managed link.
-  A person's personal value, a plain value, and a live or dynamic link are never rotatable.
+  carries `rotatable: true` when roll can rotate one of the keys, meaning a shared managed or live
+  link. A person's personal value, a plain value, and a dynamic link are never rotatable.
 - **`leaks.rotate`, a project setting** (`PATCH /v1/secrets/projects/{project}
   {leaks: {rotate}}`, an admin's, audited as `leaks.rotate`; Settings, "Leaked keys";
   `roll secrets leaks managed|off`; Terraform's `roll_secrets_project` `leak_rotate`; held at
@@ -4329,8 +4395,8 @@ webhook design do.
     `secret_leak` blocker lists where the key can be rotated (`rotate: [{environment, folder}]`),
     and the dashboard gives it a Rotate button. The button calls `…/secrets/{key}/rotate` as the
     person who clicks it, with their own rights (`write` there).
-  - **`managed`:** each leaked managed credential rotates at once, through the same rotate path as
-    `…/rotate` and the schedule, with **no grace**. The leaked value is the old one, so the old
+  - **`managed`:** each leaked managed credential, and each leaked live link's resource, rotates at
+    once, through the same rotate path as `…/rotate` and the schedule, with **no grace**. The leaked value is the old one, so the old
     credential is retired now and revoked as soon as the new one is stored. A failed revoke goes to
     the sweeper and is retried a minute later. Whatever still holds the old value stops working
     until it reads again.
@@ -4362,7 +4428,8 @@ webhook design do.
 - **Once.** A credential is claimed in `leak_rotations` (by environment and credential id, with the
   folder and key it was found by) in the same write as the event, before anything is issued. So one leak rotates it once, on one node,
   however often the change is read again. After the rotation the stored value differs, so the old
-  one no longer matches. A rotation that failed, or whose node stopped, is claimed again when the
+  one no longer matches. A live link's resource is claimed as `live:<kind>:<ref>:<generation>`:
+  its rotation moves the generation, so a request for the one before finds it already rotated. A rotation that failed, or whose node stopped, is claimed again when the
   same value is found an hour later or more. A rotation waiting in a change request isn't: its
   reviewers decide.
 - **Audit and events.** The rotation is `secrets.rotation_succeeded` by `roll:leaks`, with
@@ -5538,6 +5605,7 @@ Agent's templates do).
   "Upstreams"). They're bound on `gateway.configure`, read as the host machine
   (`agent:<machine>`), and sent the same way. A refusal leaves the upstream with no key and bars
   its provider, so no other key of it is tried.
+  roll's MCP gateway takes one as a project upstream's credential (docs/mcp.md, "The credential").
 - **Who reads it.** The product asks rolld in process (`resolve_as` or `resolve_for`), naming the workspace resource that needs the value: a replication target
   resolves for the source bucket that replicates through it. The project is the one whose canvas
   holds that resource *and* that stands for it (`Workspace::trusts`): a person's canvas only
@@ -6462,7 +6530,7 @@ and the operator always pass):
 - what an admin's session makes is the person's (`Caller::maker`, recorded through
   `Secrets::maker_of`, or `Caller::did` for a folder shared with another project, a one-time share,
   a secret request, a gateway, an ACME binding, a placeholder and a dynamic lease, so offboarding
-  revokes an admin's leases too), though the audit log names it `operator`: it acts only while
+  revokes an admin's leases too), and the audit log names the person (`as_operator`): it acts only while
   they're still an admin or a member who may. Rows from before that are `operator`, which always
   passes; health flags them (`operator_made`), except leases, which end at their expiry;
 - what a person **registers** through a token of theirs (a sink, a notify URL, a provider) is
@@ -7194,8 +7262,9 @@ may only tighten it`.
 
 ### Audit log
 
-Every read of values and every write is recorded: time, principal (`operator`, `token:tok_…`,
-`app:…`), action, environment, path, keys, a summary and the client address (as rolld's gate saw
+Every read of values and every write is recorded: time, who (`actor`: a person's `usr_…`,
+`token:tok_…`, `app:…`, `operator` for the deployment's own token), action, environment, path,
+keys, a summary and the client address (as rolld's gate saw
 it, MCP's calls included; else the peer's, or with `ROLL_CODE_TRUST_FORWARDED_FOR` the last
 `X-Forwarded-For` entry, the one the trusted proxy appended: earlier ones are the client's to
 write). A value never is. A request that roll-access's gate let through because a person approved
@@ -7205,6 +7274,25 @@ allows it. The dashboard's audit log and an environment's
 activity show it as "approved by …". This is how roll secrets does access requests (a time-boxed
 `reveal` an approver grants, as Infisical's and 1Password's): a token that asks for `reveal`.
 Listing metadata isn't audited. Revealing, exporting, resolving and every write are.
+
+**An admin account's session** acts with the operator's rights but is recorded as its person:
+`actor` is their `usr_…`, and `as_operator` is `true` (in CSV, an `as_operator` column), so the row
+still says it had the operator's rights. Vault's audit entries name the token's entity whatever its
+policies (`auth.entity_id`, `auth.display_name`,
+https://developer.hashicorp.com/vault/docs/audit/schema), and Infisical's name the user
+(`actor.metadata.userId`, https://infisical.com/docs/documentation/platform/audit-logs). So read
+alerts count each admin apart, reach and insights name who read, offboarding and health find an
+admin's backups, an SSH certificate's key id names them for sshd's log, and the events feed,
+audit sinks and exports say who did it; `actor=usr_…` finds what one admin did. `operator` is the
+deployment's own token (`ROLL_ADMIN_TOKEN`, no session) alone. Rows written before this say
+`operator` for every admin and stay so (the chain covers them): their readers take them as they
+are, so an old row counts toward the operator's alerts, not an admin's. The other columns that say
+who did something name the person the same way: a change's `by` (the history, `GET …/changes`), a
+value's `updated_by` and a version's `by`, and a revalidation is looked up by its person, so it's
+one row a day for an admin's session too. `roll secrets audit` marks such a row `usr_… (as
+operator)`. A backup's row from the
+last of them may keep its person beside it (`taken_by`, outside the chain), which offboarding,
+health and reach still read.
 
 **A personal value's write** is recorded in a row of its own, apart from the row for the shared
 keys of the same change, and that row is its person's alone: `GET …/audit` and its exports leave
@@ -7388,7 +7476,14 @@ with signed digests, so such a change shows:
 - **The chain.** Each row has a `seq` (1, 2, 3… per project) and `hash = sha256(previous hash,
   row)`, written in the row's own transaction. The row's bytes are a length-prefixed encoding of
   every field the API shows but `id` (`crates/roll-secrets-chain`, `canonical`), so they hash the same from SQLite,
-  Postgres or an export. The project's head (`audit_heads`) is updated in that transaction too:
+  Postgres or an export. There are two forms, told apart by a label hashed first, so neither's bytes
+  pass as the other's: v1, and v2 (v1's fields, then `as_operator`) for an admin account's rows
+  alone. Rows written before v2, and every row since that isn't an admin's, hash as they always
+  did; dropping the flag from a row or adding it changes its hash. An export with v2 rows (any
+  admin account's row) verifies offline only with a `roll` built from #1511 (2026-11-30) on, every
+  `cli-v*` release among them: one built before reads such a row as v1 and calls it `edited`. Since
+  then `roll` refuses a row with a field it doesn't know ("the export is from a newer roll") rather
+  than hash it without that field, so the next form says so instead of `edited`. The project's head (`audit_heads`) is updated in that transaction too:
   writers queue on the head's row lock (or SQLite's one writer), and a unique index on
   `(project_id, seq)` refuses a second row at one number anyway, so racing writers, on one node or
   several, never fork the chain.
@@ -7422,7 +7517,8 @@ with signed digests, so such a change shows:
   unaudited and no change fails (52–300 in 10 s, each retried once: the only retries left). What's
   left is the chain itself: one batch at a time per project, each holding the claim for about three
   round trips and a commit. At 50 resolvers or more that's within 2x of before the chain on every
-  line; few readers per node make small batches (eight nodes sharing ten readers: 0.4x). of `{project, seq, hash, start}` under a key
+  line; few readers per node make small batches (eight nodes sharing ten readers: 0.4x).
+- **The head's MAC.** The head carries an HMAC-SHA256 of `{project, seq, hash, start}` under a key
   derived from `ROLL_SECRET_KEY` (HKDF, its own label `audit:head:v1`), checked before every append
   and remade after it (two HMACs a write). Plain SHA-256 lets a database writer recompute every
   hash; the MAC means they can't move the head to match: not back over rows they cut from the end,
@@ -7486,7 +7582,8 @@ with signed digests, so such a change shows:
   `<kid>` in the same write: its private half is wiped (so no database edit makes it roll's again)
   and it moves to the JWKS's `pulled`. Every project's head is made due, and the rotation signs
   every chain under the new key before it answers (`{kid, pulled, signed}`). Each is an
-  `audit.key.rotate` row (actor `operator`) in every project's log, either kind of rotation. Then:
+  `audit.key.rotate` row (actor `operator`, or an admin account's person with `as_operator`) in
+  every project's log, either kind of rotation. Then:
   a digest on a pulled key never vouches for anything itself, whatever time it claims (an attacker
   chooses that too). It's reported in `pulled`; the chain walks through it, and the next digest
   under a good key covers it (its hash runs through every row before it, and roll signs it only
@@ -7520,8 +7617,10 @@ with signed digests, so such a change shows:
   apart from roll, since keys fetched from the server being checked would vouch for themselves.
   Save it once, and again after each rotation of the digest key (an emergency's names the pulled
   key). It carries the legacy issuer keys too; an issuer JWKS saved before the upgrade can be given
-  as a second `--jwks` (its keys count only where the digest JWKS names them). A file whose digests name another project than `-p`, or more than one, is refused (a A file whose digests name another project than `-p`, or more than one, is refused (a
-  `prj_…` id needs no server; a name is looked up). An export of the newest 10,000 rows starts
+  as a second `--jwks` (its keys count only where the digest JWKS names them). A file whose digests
+  name another project than `-p`, or more than one, is refused (a `prj_…` id needs no server; a
+  name is looked up), and so is a row with a field this `roll` doesn't know: a newer roll's export,
+  which an older one can't hash ("The chain" above). An export of the newest 10,000 rows starts
   checking at its first digest, and a row without a `seq` after the chain began is `unchained`.
   Staleness isn't checked offline: an export is a copy from some time.
 - **Retention** cuts the chain only at a digest at least 400 days old, which is then where the log
@@ -7571,7 +7670,7 @@ isn't in the workspace is 404.
 | `DELETE /environments/{env}/folder-policies?path=` | | 204; 404 when the folder has none (`admin`) |
 | `GET /environments/{env}/folders?path=` | | `{path, folders: Folder[]}` |
 | `POST /environments/{env}/folders` | `{path}` | 201 `Folder` |
-| `DELETE /environments/{env}/folders?path=` | | `{change: Change \| null}` |
+| `DELETE /environments/{env}/folders?path=` | | `{change: Change \| null}` (other people's personal values under it go too, but `keys` counts only shared keys and the caller's own, and `change` is `null` when it deleted only others', as the change view shows it) |
 | `GET /environments/{env}/imports?path=` | | `Import[]` |
 | `PUT /environments/{env}/imports?path=` | `Import[]` | `Import[]` |
 | `GET /environments/{env}/exports?path=` | | `Export[]` |
@@ -7604,7 +7703,7 @@ isn't in the workspace is 404.
 | `GET /environments/{env}/reach?path=&key=` | | `Reach` (a project admin's): tokens and identities that reach it, syncs, live leases and attributed shares, projects it's shared with, folders that import it, readers in 30 days, `frozen` |
 | `POST /environments/{env}/reach/cut-off?path=&key=` | `{why, tokens?, identities?, leases?, placeholders?, shares?, syncs?, backups?, freeze?}` | `CutOff`: what was cut, what was left to the operator (`skipped`: tokens reaching beyond the project) and what failed, with why (a project admin's; idempotent) |
 | `DELETE /environments/{env}/reach/cut-off?path=` | | 204: the folder's freeze lifted (a project admin's; 404 when it isn't frozen) |
-| `GET /environments/{env}/digest?path=&since=&wait=` | | `{digest}` (read: changes when the values would; a rule limited to some keys gets the digest of those keys alone, which no other key's write moves; a live link counts its value's keyed fingerprint as the product answers, read at most every 10 s, and at once when roll rotates it or the product's own password, reset or restore route changes it). With `since` (a digest the caller has) and `wait` (seconds, at most 25), a long poll: it answers as soon as the digest differs, else with the same one when `wait` runs out (at most 32 held per caller, an admin's session counting as its person and not as the one `operator`, and 4096 per node; past that it answers at once); `roll run --watch`, `roll secrets render --watch` and the TS, Go and Python watches use it (and roll apps' redeploys in process, through `SecretSource::wait_digest`: one held poll per environment), so a change to the project's own values reaches them in a second or two (a live link's product-side change, or another project's shared folder, within about 10 s) |
+| `GET /environments/{env}/digest?path=&since=&wait=` | | `{digest}` (read: changes when the values would; a rule limited to some keys gets the digest of those keys alone, which no other key's write moves; a live link counts its value's keyed fingerprint as the product answers, read at most every 10 s, and at once when roll rotates it or the product's own password, reset or restore route changes it). With `since` (a digest the caller has) and `wait` (seconds, at most 25), a long poll: it answers as soon as the digest differs, else with the same one when `wait` runs out (at most 32 held per caller, an admin's session counting as its person and not as the one `operator`, and 4096 per node; past that it answers at once); `roll run --watch`, `roll secrets render --watch` and every runtime client's watch (TypeScript, Go, Python, Java, .NET and Ruby) use it (and roll apps' redeploys in process, through `SecretSource::wait_digest`: one held poll per environment), so a change to the project's own values reaches them in a second or two (a live link's product-side change, or another project's shared folder, within about 10 s) |
 | `POST /environments/{env}/resolve` | `{path?, consumer, seal_to?, untrusted?, dynamic?, codes?, placeholders?, placeholder_minutes?, maker?}` | `Values` or `{sealed, context, problems, leases, dynamic, linked, followed, placeholders}` (`placeholders: true`: each key bound to hosts is an `rlph_…` placeholder in `values`, named in `placeholders`, for 1 to 43,200 minutes (default 1,440); refused for a workload identity's login; `maker`: who made the consumer, who must reveal here; not a sensitive key's for a reader that couldn't read it unless its binding has `untrusted`; not a key holding a reference, which is left out as a problem; `dynamic: false`: a consumer that can't renew leases, such as a preview's service, gets no dynamic credential; those keys are left out, named in `dynamic`; a key linked to a resource the ephemeral environment branched is left out and named in `followed`, in the clear beside a sealed box: names only) |
 | `GET /environments/{env}/changes?before=&limit=` | | `Change[]` newest first (without the changes that only wrote another person's personal values; `keys` never counts those) |
 | `POST /environments/{env}/changes` | `Batch` | 201 `Applied` |
@@ -7848,9 +7947,8 @@ type Change = { seq: number; environment: string; path: string; message: string;
 type ChangeDetail = Change & { items: Item[]; state?: { key: string; path: string; version: number; fp: string; comment: string; tags: string[]; link: Link | null; at: number }[] };
 // what: added | changed | deleted | comment | tags | link | rotated
 type Version = { version: number; seq: number; op: "set" | "delete"; what: string[]; purged: boolean; fp: string | null; comment: string; tags: string[]; link: Link | null; at: number; by: string };
-type Values = { values: Record<string, string>; problems: { key: string; problem: string }[]; leases: string[]; dynamic: string[]; linked: string[]; links?: Linked[]; plain?: string[]; withheld: string[]; sensitive: string[]; followed: Followed[]; placeholders?: Placeholder[] }; // links: linked's keys with what each links, {name, kind, ref} (the provider's resource kind and the resource; names only), so a consumer that replaces some resources with its own (roll apps' environments with data of their own) leaves out only the keys reaching those; placeholders: keys bound to hosts answered as rlph_… in values (a resolve that asked); plain: of linked, keys whose link field isn't a credential (a host, a port), which a consumer hiding secret values in logs may show (every other value is a secret); followed: keys linked to what the ephemeral environment's preview branched, not in values; leases: ids of dynamic credentials issued; dynamic: the keys holding one; linked: keys from any link (addresses a consumer on another network rewrites)
+type Values = { values: Record<string, string>; problems: { key: string; problem: string }[]; leases: string[]; dynamic: string[]; linked: string[]; links?: Linked[]; plain?: string[]; withheld: string[]; sensitive: string[]; followed: Followed[]; placeholders?: Placeholder[]; digest?: string; seq?: number }; // digest (with ?digest=1, not with seq or at): the folder's `…/digest`, taken just before this read; seq: with ?seq= or ?at=, the change the values are as of; links: linked's keys with what each links, {name, kind, ref} (the provider's resource kind and the resource; names only), so a consumer that replaces some resources with its own (roll apps' environments with data of their own) leaves out only the keys reaching those; placeholders: keys bound to hosts answered as rlph_… in values (a resolve that asked); plain: of linked, keys whose link field isn't a credential (a host, a port), which a consumer hiding secret values in logs may show (every other value is a secret); followed: keys linked to what the ephemeral environment's preview branched, not in values; leases: ids of dynamic credentials issued; dynamic: the keys holding one; linked: keys from any link (addresses a consumer on another network rewrites)
 type ValuesDelta = Values & { delta: boolean; digest: string; basis?: string; removed: string[]; stamps: Record<string, string> }; // delta: only the keys changed since the answer held are in values (and their stamps in stamps), removed the names it no longer answers, every list the folder's whole; not delta: the full set, every key's stamp; basis (sent back with the next claim) absent when the stamps couldn't be worked out
-type Values = { values: Record<string, string>; problems: { key: string; problem: string }[]; leases: string[]; dynamic: string[]; linked: string[]; links?: Linked[]; plain?: string[]; followed: Followed[]; digest?: string }; // plain, links: as above; digest (with ?digest=1, not with seq or at): the folder's `…/digest`, taken just before this read; leases: ids of dynamic credentials issued; dynamic: the keys holding one; linked: keys from any link (addresses a consumer on another network rewrites)
 type Grid = { path: string; environments: string[]; rows: { key: string; cells: Record<string, Cell | null>; status: "same" | "different" | "missing"; required: boolean }[]; folders: string[]; previews: number };
 type Reach = { environment: string; path: string; key: string | null; protected: boolean; untrusted: boolean; tokens: Holder[]; identities: Holder[]; syncs: { id: string; kind: string; target: unknown; last_synced_at: number | null }[]; placeholders: { id: string; key: string; consumer: string; maker: string | null; through: string; expires_at: number }[]; projects: string[]; imported_by: string[]; truncated: boolean; readers: { actor: string; last_at: number; reads: number }[]; uncounted: string }; // untrusted: checks, sandboxes and previews may read it (not protected)
 type Holder = { id: string; name: string; actions: Action[]; expires_at: number | null; last_used_at: number | null; created_by: string };
@@ -7902,7 +8000,7 @@ type Sync = {
 };
 type NewSync = { environment: string; path?: string; kind: string; target: Record<string, unknown>; keys?: string[]; prefix?: string };
 type SyncKind = { kind: string; label: string; values: boolean; signed: boolean; certificate: boolean; fields: { name: string; label: string; required: boolean; placeholder: string }[] }; // certificate: keys names one managed pki key
-type AuditEntry = { id: number; seq?: number; hash?: string; at: number; actor: string; action: string; environment: string | null; path: string | null; keys: string[]; summary: string; ip: string | null; approval?: Approval; digest?: string };
+type AuditEntry = { id: number; seq?: number; hash?: string; at: number; actor: string; as_operator?: boolean; action: string; environment: string | null; path: string | null; keys: string[]; summary: string; ip: string | null; approval?: Approval; digest?: string };
 type AuditVerification = { ok: boolean; from: number | null; through: number | null; signed_at: number | null; head: number | null; rows: number; digests: number; unchained: number; broken: { seq?: number; reason: string; detail: string } | null; legacy?: { signer: "issuer key"; digests: number; through: number }; pulled?: { kid: string; pulled_at: number; digests: number; first: number; last: number; countersigned: number | null }[] }; // digests: the ones that vouch (digest key and legacy); pulled: digests on pulled keys, countersigned by the next good digest's own row, or null (a `pulled` break)
 // The approval that let the request through roll-access's gate (docs/permissions.md, "What a
 // product is told about an approval"): an `ask` approved (no `until`), or a rule an approval
@@ -7935,8 +8033,9 @@ tokens(id PK, project_id, name, hash UNIQUE, prefix, environments, paths, action
 identities(id PK, project_id, name, issuer, audience, subject, claims, environments, paths,
        actions, ttl_minutes, created_at, created_by, last_used_at, last_subject)
 audit(id INTEGER PK, project_id, at, actor, action, env_id, path, keys, summary, ip, approval,
-      seq, hash, digest, event, event_data, taken_by, personal_of)  -- UNIQUE (project_id, seq); digest: an audit.digest row's JWS; event: the feed's kind ("Events");
-      -- taken_by: on a backup's or a verify's row from an admin's session, the person (its actor is `operator`); outside the chain and every export
+      seq, hash, digest, event, event_data, taken_by, personal_of, as_operator)  -- UNIQUE (project_id, seq); digest: an audit.digest row's JWS; event: the feed's kind ("Events");
+      -- as_operator: 1 on an admin account's row (its actor is the person); in the chain (v2)
+      -- taken_by: on a backup's or a verify's row from an admin's session from before the actor named the person (it said `operator`); read, no longer written; outside the chain and every export
       -- personal_of: on the row of a personal value's write, its person (`usr_…`): the reads answer the row to them and the operator token only; outside the chain and every export
 audit_heads(project_id PK, seq, hash, at, digest_seq, digest_at, start_seq, mac)  -- mac: HMAC under ROLL_SECRET_KEY
 event_marks(project_id, mark, at, PRIMARY KEY (project_id, mark))  -- events written once a day

@@ -73,6 +73,17 @@ public class ClientTests
                         ["dynamic"] = Array.Empty<string>(),
                         ["linked"] = new[] { "DB_URL" },
                     });
+                case "/v1/secrets/projects/prj_a/environments/staging/resolve":
+                    // Something in between answers staging's resolve with production's box.
+                    return new(200, new Dictionary<string, object>
+                    {
+                        ["sealed"] = new Dictionary<string, object> { ["v"] = 1, ["epk"] = SealTests.VectorBox.Epk, ["nonce"] = SealTests.VectorBox.Nonce, ["ct"] = SealTests.VectorBox.Ct },
+                        ["context"] = SealTests.VectorContext,
+                        ["problems"] = Array.Empty<object>(),
+                        ["leases"] = Array.Empty<string>(),
+                        ["dynamic"] = Array.Empty<string>(),
+                        ["linked"] = Array.Empty<string>(),
+                    });
                 default:
                     return FakeRolld.Error(404, "not found");
             }
@@ -90,6 +101,8 @@ public class ClientTests
             var sealedValues = await c.ResolveSealedAsync("production", "", "app:web", key);
             Assert.Equal("postgres://db/shop", sealedValues["DB_URL"]);
             Assert.Equal(new[] { "DB_URL" }, sealedValues.Linked);
+            var other = await Assert.ThrowsAsync<RollSecretsException>(() => c.ResolveSealedAsync("staging", "", "app:web", key));
+            Assert.Equal("sealed_context", other.Code);
         }
 
         var seen = new BlockingCollection<string>();
@@ -162,6 +175,57 @@ public class ClientTests
     }
 
     /// <summary>
+    /// A watch whose values read fails after the digest moved waits before asking again (here a
+    /// 429's Retry-After), rather than going digest, values, failure as fast as the round trip allows.
+    /// </summary>
+    [Fact]
+    public async Task AWatchWaitsAfterAFailedRead()
+    {
+        int digest = 1, limited = 0;
+        long refused = 0, lastRead = 0; // Stopwatch timestamps: the first 429, the latest values read
+        var digests = new ConcurrentQueue<long>();
+        using var rolld = new FakeRolld(r =>
+        {
+            if (r.Path == Env + "/digest")
+            {
+                digests.Enqueue(Stopwatch.GetTimestamp());
+                return new(200, new Dictionary<string, string> { ["digest"] = "d" + Volatile.Read(ref digest) });
+            }
+            if (r.Path.StartsWith(Env + "/values", StringComparison.Ordinal))
+            {
+                Interlocked.Exchange(ref lastRead, Stopwatch.GetTimestamp());
+                if (Volatile.Read(ref limited) == 1)
+                {
+                    Interlocked.CompareExchange(ref refused, Stopwatch.GetTimestamp(), 0);
+                    return new(429, new Dictionary<string, string> { ["error"] = "too many reads", ["code"] = "rate_limited" }, new() { ["Retry-After"] = "1" });
+                }
+                return new(200, FakeRolld.Values(new() { ["A"] = "v" + Volatile.Read(ref digest) }));
+            }
+            return FakeRolld.Error(404, "not found");
+        });
+        using var c = Client(rolld, o => { o.Api = FakeRolld.Url; o.Token = "rlt_fake"; o.Project = "prj_a"; });
+        var seen = new BlockingCollection<string>();
+        var errors = new BlockingCollection<Exception>();
+        using (var w = c.Watch("production", new WatchOptions { OnChange = v => seen.Add(v["A"]), Every = TimeSpan.FromMilliseconds(5), OnError = errors.Add }))
+        {
+            Assert.Equal("v1", await Next(seen));
+            Volatile.Write(ref limited, 1);
+            Volatile.Write(ref digest, 2);
+            var e = Assert.IsType<RollSecretsException>(await Next(errors));
+            Assert.Equal(429, e.Status);
+            Assert.Equal(TimeSpan.FromSeconds(1), e.RetryAfter);
+            await Task.Delay(600);
+            // The digest still differs from what the watch holds, but nothing was asked meanwhile.
+            Assert.DoesNotContain(digests, t => t > Volatile.Read(ref refused));
+            Volatile.Write(ref limited, 0);
+            Assert.Equal("v2", await Next(seen));
+            var waited = Stopwatch.GetElapsedTime(Volatile.Read(ref refused), Volatile.Read(ref lastRead));
+            Assert.True(waited >= TimeSpan.FromMilliseconds(950), $"read again after {waited}");
+            Assert.True(w.Running);
+        }
+    }
+
+    /// <summary>
     /// Values are kept for CacheTtl, revalidated with their digest (a 304 keeps them; here a rolld
     /// without delta reads), and never kept when they hold dynamic credentials or come without an
     /// ETag.
@@ -215,6 +279,15 @@ public class ClientTests
         await c.ValuesAsync("production");
         await c.ValuesAsync("production");
         Assert.Equal(6, asked.Count); // nothing to revalidate by: never kept
+
+        // Past CacheSize, the folder read longest ago goes.
+        etag = true;
+        using var small = Client(rolld, o => { o.Api = FakeRolld.Url; o.Token = "rlt_fake"; o.Project = "prj_a"; o.CacheTtl = TimeSpan.FromSeconds(20); o.CacheSize = 1; o.TimeProvider = clock; });
+        await small.ValuesAsync("production");
+        await small.ValuesAsync("production", "/b");
+        await small.ValuesAsync("production", "/b");
+        await small.ValuesAsync("production");
+        Assert.Equal(9, asked.Count);
     }
 
     /// <summary>
@@ -257,6 +330,11 @@ public class ClientTests
                     a["basis"] = "b1";
                     a["removed"] = Array.Empty<string>();
                     a["stamps"] = changed.Keys.ToDictionary(k => k, k => versions[k].ToString());
+                    // Every list is the whole folder's, newest: the merge takes them as they come.
+                    a["links"] = new[] { new Dictionary<string, string> { ["name"] = "B", ["kind"] = "postgres", ["ref"] = "pg_fake" + versions["B"] } };
+                    a["plain"] = new[] { "A" };
+                    a["sensitive"] = new[] { "B" };
+                    a["followed"] = new[] { new Dictionary<string, string> { ["name"] = "C", ["kind"] = "postgres", ["parent"] = "pg_fake", ["field"] = "url" } };
                     return new(200, a);
                 }
                 return FakeRolld.Error(404, "not found");
@@ -264,8 +342,9 @@ public class ClientTests
         });
         using var c = Client(rolld, o => { o.Api = FakeRolld.Url; o.Token = "rlt_fake"; o.Project = "prj_a"; });
         var seen = new BlockingCollection<string>();
+        SecretValues? last = null;
         string Show(SecretValues v) => string.Join(",", v.Values.OrderBy(x => x.Key).Select(x => x.Key + "=" + x.Value));
-        using (var w = c.Watch("production", new WatchOptions { OnChange = v => seen.Add(Show(v)), Every = TimeSpan.FromMilliseconds(20) }))
+        using (var w = c.Watch("production", new WatchOptions { OnChange = v => { last = v; seen.Add(Show(v)); }, Every = TimeSpan.FromMilliseconds(20) }))
         {
             Assert.Equal("A=1,B=2", await Next(seen));
             lock (values)
@@ -273,6 +352,10 @@ public class ClientTests
                 (values["B"], versions["B"]) = ("3", 2);
             }
             Assert.Equal("A=1,B=3", await Next(seen));
+            Assert.Equal(new LinkedKey("B", "postgres", "pg_fake2"), Assert.Single(last!.Links));
+            Assert.Equal(new[] { "A" }, last.Plain);
+            Assert.Equal(new[] { "B" }, last.Sensitive);
+            Assert.Equal(new FollowedKey("C", "postgres", "pg_fake", "url"), Assert.Single(last.Followed));
             lock (values)
             {
                 Assert.Equal(new[] { "A,B", "B" }, deltas); // only B came back, merged into what the watch held
@@ -299,6 +382,9 @@ public class ClientTests
             Env + "/values" => new(200, FakeRolld.Values(new() { ["API_KEY"] = fake })),
             Env + "/resolve" => new(200, new Dictionary<string, object> { ["sealed"] = new Dictionary<string, object> { ["v"] = 1, ["epk"] = "x", ["nonce"] = "y", ["ct"] = fake } }),
             Env + "/digest" => new(200, null, null),
+            "/v1/secrets/projects/prj_a/environments/preview/digest" => FakeRolld.Error(403, "whoever chose this reference can no longer reveal there", "maker_unreachable"),
+            "/v1/secrets/projects/prj_a/environments/old/digest" => FakeRolld.Error(410, "the environment old was deleted", "gone"),
+            "/v1/secrets/projects/prj_a/environments/proxied/digest" => new(502, new FakeRolld.Raw("<html>bad gateway</html>")),
             _ => FakeRolld.Error(403, "this token can't read production", "forbidden"),
         });
         using var c = Client(rolld, o => { o.Api = FakeRolld.Url + "/"; o.Token = "rlt_fake_token"; });
@@ -311,6 +397,16 @@ public class ClientTests
         Assert.Equal(403, forbidden.Status);
         Assert.Equal("forbidden", forbidden.Code);
         Assert.Equal("this token can't read production", forbidden.Message);
+        foreach (var (env, status, code, message) in new (string, int, string?, string)[]
+        {
+            ("preview", 403, "maker_unreachable", "whoever chose this reference can no longer reveal there"),
+            ("old", 410, "gone", "the environment old was deleted"),
+            ("proxied", 502, null, "502 Bad Gateway"), // not JSON: the status says it
+        })
+        {
+            var e = await Assert.ThrowsAsync<RollSecretsException>(() => c.DigestAsync(env));
+            Assert.Equal((status, code, message), (e.Status, e.Code, e.Message));
+        }
         var empty = await Assert.ThrowsAsync<RollSecretsException>(() => c.DigestAsync("production"));
         Assert.Equal("invalid", empty.Code);
         using var key = SealKey.Generate();
@@ -326,6 +422,164 @@ public class ClientTests
         Assert.DoesNotContain("rlt_fake_token", c.ToString());
         Assert.DoesNotContain("rlt_fake_token", new RollSecretsOptions { Token = "rlt_fake_token" }.ToString());
         Assert.Throws<NotSupportedException>(() => ((IDictionary<string, string>)v.Values).Add("B", "x"));
+    }
+
+    /// <summary>
+    /// A key's record, its stored value and its code, an export, and values with references as
+    /// written, after a login whose OIDC token comes from a source (asked again when the server
+    /// refuses the roll token).
+    /// </summary>
+    [Fact]
+    public async Task AKeysRecordStoredValueAndCodeAfterALoginWithATokenSource()
+    {
+        int logins = 0, valueReads = 0, exports = 0;
+        string current = "rlt_fake_reads";
+        static Dictionary<string, object?> Record(string key, int version, string comment, object? link, object source) => new()
+        {
+            ["key"] = key, ["path"] = "/api", ["type"] = "shared", ["version"] = version, ["comment"] = comment, ["tags"] = Array.Empty<string>(),
+            ["link"] = link, ["source"] = source, ["updated_at"] = 1, ["updated_by"] = "rlt_fake", ["expires_at"] = null,
+        };
+        using var rolld = new FakeRolld(r =>
+        {
+            if (r.Path == "/v1/secrets/login")
+            {
+                var b = r.Json();
+                if (b.GetProperty("identity").GetString() != "idn_ci" || b.GetProperty("token").GetString() != "fake-oidc")
+                {
+                    return FakeRolld.Error(401, "no identity idn_ci takes this token");
+                }
+                logins++;
+                return new(200, new Dictionary<string, object> { ["token"] = current, ["project"] = "prj_a", ["expires_at"] = DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeMilliseconds() });
+            }
+            if (r.Header("Authorization") != "Bearer " + current || r.Query.GetValueOrDefault("path") != "/api")
+            {
+                return FakeRolld.Error(401, "who");
+            }
+            switch (r.Path)
+            {
+                case Env + "/secrets/A":
+                    return new(200, Record("A", 3, "made up", null, new Dictionary<string, string> { ["kind"] = "own" }));
+                case Env + "/secrets/B":
+                    return new(200, Record("B", 1, "", new Dictionary<string, string> { ["kind"] = "postgres", ["ref"] = "pg_fake", ["field"] = "url", ["mode"] = "live" },
+                        new Dictionary<string, string> { ["kind"] = "base", ["environment"] = "development" }));
+                case Env + "/secrets/A/value":
+                    valueReads++;
+                    return new(200, new Dictionary<string, object> { ["value"] = r.Query.GetValueOrDefault("resolve") == "false" ? "${development.FAKE_URL}" : "fake-resolved", ["problems"] = Array.Empty<object>() });
+                case Env + "/secrets/OTP/totp":
+                    return new(200, new Dictionary<string, object> { ["code"] = "000111", ["expires_at"] = 1_700_000_010_000L, ["period"] = 30 });
+                case Env + "/values" when r.Query.ContainsKey("format"):
+                    exports++;
+                    Assert.Equal("dotenv", r.Query["format"]);
+                    return new(200, new FakeRolld.Raw("A=fake-resolved\n"));
+                case Env + "/values":
+                    Assert.Equal("false", r.Query["resolve"]);
+                    return new(200, FakeRolld.Values(new() { ["A"] = "${development.FAKE_URL}" }));
+                default:
+                    return FakeRolld.Error(404, "no secret NOPE in production:/api");
+            }
+        });
+
+        int sourced = 0;
+        using var c = await RollSecretsClient.LoginWithIdentityAsync(FakeRolld.Url, "idn_ci", _ => { sourced++; return Task.FromResult("fake-oidc"); },
+            new RollSecretsOptions { HttpClient = rolld.Client(), CacheTtl = TimeSpan.FromHours(1) });
+        Assert.Equal((1, 1, "prj_a"), (sourced, logins, await c.ProjectIdAsync())); // the source gives the login its OIDC token
+
+        var a = await c.SecretAsync("production", "/api", "A");
+        Assert.Equal((3L, "made up", (string?)null, "own"), (a!.Version, a.Comment, a.LinkKind, a.Source.Kind));
+        var b = await c.SecretAsync("production", "/api", "B");
+        Assert.Equal(("postgres", "base", "development"), (b!.LinkKind, b.Source.Kind, b.Source.Environment)); // a link shows its kind only
+        Assert.Null(await c.SecretAsync("production", "/api", "NOPE"));
+
+        Assert.Equal("${development.FAKE_URL}", await c.StoredValueAsync("production", "/api", "A")); // the reference as written
+        await c.StoredValueAsync("production", "/api", "A");
+        Assert.Equal(2, valueReads); // never kept, whatever CacheTtl says
+        Assert.Equal(404, (await Assert.ThrowsAsync<RollSecretsException>(() => c.StoredValueAsync("production", "/api", "NOPE"))).Status);
+
+        var code = await c.TotpAsync("production", "/api", "OTP");
+        Assert.Equal(("000111", 30, 1_700_000_010_000L), (code.Code, code.Period, code.ExpiresAt.ToUnixTimeMilliseconds()));
+
+        var api = new ValuesOptions { Path = "/api" };
+        Assert.Equal("${development.FAKE_URL}", (await c.ValuesAsync("production", api with { Resolve = false }))["A"]);
+        Assert.Equal("A=fake-resolved\n", await c.ExportAsync("production", "dotenv", api));
+        await c.ExportAsync("production", "dotenv", api);
+        Assert.Equal(2, exports); // an export is never kept
+
+        // The roll token stops working (revoked, ended): the client logs in again, asking the source anew.
+        current = "rlt_fake_reads2";
+        Assert.Equal(3, (await c.SecretAsync("production", "/api", "A"))!.Version);
+        Assert.Equal((2, 2), (sourced, logins));
+    }
+
+    /// <summary>
+    /// Values without dynamic credentials are kept; a set and a delete write one key and drop what's
+    /// kept; approval_required is an error without the value.
+    /// </summary>
+    [Fact]
+    public async Task SetAndDeleteWriteOneKeyAndDropTheCache()
+    {
+        var stored = new Dictionary<string, string> { ["A"] = "1" };
+        int generation = 0, reads = 0;
+        bool protectedEnv = false;
+        var writes = new List<string>();
+        using var rolld = new FakeRolld(r =>
+        {
+            if (r.Path == Env + "/values/delta")
+            {
+                return FakeRolld.Error(404, "no route");
+            }
+            if (r.Path == Env + "/values")
+            {
+                reads++;
+                // PW is a dynamic link's: dynamic=false leaves it out and names it.
+                bool noDynamic = r.Query.GetValueOrDefault("dynamic") == "false";
+                var values = new Dictionary<string, string>(stored);
+                if (!noDynamic)
+                {
+                    values["PW"] = "fake-issued";
+                }
+                var answer = (Dictionary<string, object>)FakeRolld.Values(values, new[] { "PW" });
+                answer["leases"] = noDynamic ? Array.Empty<string>() : new[] { "lse_fake" };
+                return new(200, answer, new() { ["ETag"] = $"\"g{generation}\"" });
+            }
+            string key = r.Path[(r.Path.LastIndexOf('/') + 1)..];
+            Assert.Equal("/api", r.Query["path"]);
+            if (protectedEnv)
+            {
+                return FakeRolld.Error(409, "production is protected: open a change request", "approval_required");
+            }
+            var change = new Dictionary<string, object> { ["seq"] = ++generation, ["environment"] = "production", ["path"] = "/api", ["message"] = "", ["by"] = "rlt_fake", ["at"] = 0, ["keys"] = 1, ["kind"] = "write" };
+            if (r.Method == "PUT")
+            {
+                writes.Add(r.Body);
+                stored[key] = r.Json().GetProperty("value").GetString()!;
+                return new(200, new Dictionary<string, object?> { ["change"] = change, ["secret"] = new Dictionary<string, object> { ["key"] = key, ["version"] = 2 }, ["warnings"] = Array.Empty<string>() });
+            }
+            return stored.Remove(key)
+                ? new(200, new Dictionary<string, object?> { ["change"] = change, ["secret"] = null, ["warnings"] = Array.Empty<string>() })
+                : FakeRolld.Error(404, $"no secret {key} in production:/api");
+        });
+        using var c = Client(rolld, o => { o.Api = FakeRolld.Url; o.Token = "rlt_fake"; o.Project = "prj_a"; o.CacheTtl = TimeSpan.FromHours(1); });
+        var noDynamic = new ValuesOptions { Dynamic = false };
+
+        var before = await c.ValuesAsync("production", noDynamic);
+        Assert.Equal(("1", (string?)null, "PW", 0), (before["A"], before.Get("PW"), string.Join(",", before.Dynamic), before.Leases.Count));
+        await c.ValuesAsync("production", noDynamic);
+        Assert.Equal(1, reads); // it holds no credential, so it's kept
+
+        var w = await c.SetAsync("production", "/api", "B", "fake-value-1", comment: "made up");
+        Assert.Equal((2L, 1L), (w.Secret!.Version, w.Change!.Seq));
+        Assert.Equal(new[] { "{\"value\":\"fake-value-1\",\"link\":null,\"comment\":\"made up\"}" }, writes);
+        Assert.Equal("fake-value-1", (await c.ValuesAsync("production", noDynamic))["B"]); // a set drops the cache
+
+        var deleted = await c.DeleteAsync("production", "/api", "B");
+        Assert.Equal((true, 2L), (deleted.Deleted, deleted.Change!.Seq));
+        Assert.Null((await c.ValuesAsync("production", noDynamic)).Get("B")); // a delete drops the cache
+        Assert.Equal(new DeleteResult(false, null), await c.DeleteAsync("production", "/api", "B")); // a missing key is no change
+
+        protectedEnv = true;
+        var e = await Assert.ThrowsAsync<RollSecretsException>(() => c.SetAsync("production", "/api", "C", "fake-value-2"));
+        Assert.Equal((409, "approval_required"), (e.Status, e.Code));
+        Assert.DoesNotContain("fake-value-2", e.ToString()); // the value is in no error
     }
 
     [Fact]

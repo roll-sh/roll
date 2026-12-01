@@ -10,7 +10,7 @@ use crate::live::{EnvLive, Template};
 use crate::logs::{LogSink, Stream};
 use crate::model::*;
 use crate::runtime::{BuildJob, InstanceSpec};
-use crate::store::{EnvRow, NewDeployment, ServiceRow, Switch};
+use crate::store::{EnvRow, GitOf, NewDeployment, ServiceRow, Switch};
 use crate::{Apps, Code, Error, PENDING_CLAIM_TTL, Result, closed_network_name, fingerprint, lease_key, network_name, volume_name};
 use bytes::Bytes;
 use serde_json::{Value, json};
@@ -59,7 +59,7 @@ impl Apps {
             let over = o.remove("override").is_some_and(|v| v == true);
             self.refuse_frozen(service, env, over, by.actor.clone()).await?;
         }
-        crate::only_fields(&o, &["revision", "image", "message", "no_traffic", "no_cache", "image_upload", "closed"])?;
+        crate::only_fields(&o, &["revision", "image", "message", "no_traffic", "no_cache", "image_upload", "closed", "branch", "dirty"])?;
         self.require_closed(service, env, &o).await?;
         let text = |k: &str| -> Result<Option<String>> {
             match o.get(k) {
@@ -69,6 +69,11 @@ impl Apps {
             }
         };
         let (revision, image, message) = (text("revision")?, text("image")?, text("message")?);
+        // An upload from a Git checkout: its branch and local changes (`X-Roll-Branch`, `X-Roll-Dirty`).
+        let git = match (upload.is_some(), text("branch")?, o.get("dirty") == Some(&Value::Bool(true))) {
+            (true, branch, dirty) if branch.is_some() || dirty => Some(GitOf::Upload(UploadGit { branch, dirty })),
+            _ => None,
+        };
         // Built and health-checked, not switched to: its own URL runs it (Cloud Run's
         // `--no-traffic`); a rollback to it puts it live.
         let mut no_traffic = match o.get("no_traffic") {
@@ -183,7 +188,7 @@ impl Apps {
                 }
             }
         }
-        let d = NewDeployment { trigger, revision, message, image, plan: None, rollback_of: None, run: svc.for_env(&row)?.run, upload: upload_key, status: DeployStatus::Queued, actor: by.actor, no_traffic, no_cache };
+        let d = NewDeployment { trigger, revision, message, image, plan: None, rollback_of: None, run: svc.for_env(&row)?.run, upload: upload_key, status: DeployStatus::Queued, actor: by.actor, no_traffic, no_cache, git };
         if no_cache && d.image.is_some() {
             return Err(Error::BadRequest("no_cache is for a deploy that builds; an image is pulled as it is".into()));
         }
@@ -280,6 +285,7 @@ impl Apps {
         let d = NewDeployment {
             trigger: Trigger::Settings,
             revision: old.revision.clone(),
+            git: Some(GitOf::From(old.id.clone())),
             message,
             image: Some(image),
             plan: old.plan.clone(),
@@ -340,6 +346,7 @@ impl Apps {
         let d = NewDeployment {
             trigger: Trigger::Promote,
             revision: old.revision.clone(),
+            git: Some(GitOf::From(old.id.clone())),
             message: message.unwrap_or_else(|| format!("Promote {} from {from}", old.id)),
             image: Some(image),
             plan: old.plan.clone(),
@@ -426,6 +433,7 @@ impl Apps {
         let d = NewDeployment {
             trigger: Trigger::Rollback,
             revision: old.revision.clone(),
+            git: Some(GitOf::From(old.id.clone())),
             message: format!("Roll back to {}", old.id),
             image: Some(image),
             plan: old.plan.clone(),
@@ -484,6 +492,7 @@ impl Apps {
         let d = NewDeployment {
             trigger: Trigger::Rollback,
             revision: old.revision.clone(),
+            git: Some(GitOf::From(old.id.clone())),
             message: format!("A view of {} with its own values", old.id),
             image: Some(image),
             plan: old.plan.clone(),
@@ -715,6 +724,8 @@ impl Apps {
         d.vulnerabilities = self.db(move |s| s.scan(&id)).await?.map(|(sum, _)| sum);
         let id = dep.to_string();
         d.approved_by = self.db(move |s| s.approvals_of(&id)).await?;
+        let id = dep.to_string();
+        d.git = self.db(move |s| s.upload_git(&id)).await?;
         let (sid, e) = (service.to_string(), env.to_string());
         let (svc, row) = self.db(move |s| Ok((s.service(&sid)?, s.environment(&sid, &e)?))).await?;
         d.url = self.deployment_url(&svc, &row, &d);
@@ -1883,7 +1894,7 @@ impl Apps {
         build_env.extend(cache_vars);
         // Per deployment (the cache would never hit) or only for the running app (its port, its
         // workers for its instance's size).
-        build_env.retain(|(k, _)| k != "ROLL_DEPLOYMENT" && k != "PORT" && k != "WEB_CONCURRENCY");
+        build_env.retain(|(k, _)| !matches!(k.as_str(), "ROLL_DEPLOYMENT" | "ROLL_GIT_DIRTY" | "PORT" | "WEB_CONCURRENCY"));
         // The commit changes every push: out of the hash and the secrets, or no build would hit
         // the cache. A tree's own Dockerfile still gets it as an `ARG` it declares, which Docker
         // keys its own cache on.
@@ -1907,6 +1918,16 @@ impl Apps {
         // Variables kept as files are files in the build's steps too, at the same paths.
         let (sid, e) = (svc.id.clone(), d.environment.clone());
         overrides.build_files = self.db(move |s| s.variable_files(&sid, &e)).await?.into_iter().filter(|(k, _)| overrides.build_env.contains(k)).collect();
+        // Other builders' files name its commands if it was made since roll reads them, or says
+        // so; otherwise the plan only says what they'd change.
+        let read = match build_cfg.read_builder_files {
+            Some(r) => r,
+            None => {
+                let sid = svc.id.clone();
+                self.db(move |s| s.reads_builder_files(&sid)).await?
+            }
+        };
+        overrides.builder_files = if read { apps_build::BuilderFiles::Apply } else { apps_build::BuilderFiles::Note };
         // A Procfile's command for what this service runs (a cron's command is its own).
         overrides.process = match run.kind {
             _ if from_root => None,
@@ -2459,6 +2480,8 @@ impl Apps {
         if self.db(move |s| s.fail_orphans(&sid, &spare, took)).await.is_ok_and(|n| n > 0) {
             self.changed(service);
         }
+        // A data copy an earlier process ran left its login: ended now, with its job failed.
+        self.retry_copy_logins().await;
         let sid = service.to_string();
         let Ok(envs) = self.db(move |s| s.environments(&sid)).await else { return };
         for e in envs {
@@ -2975,11 +2998,12 @@ impl Apps {
             if n.is_multiple_of(10) {
                 self.flush_meters(false).await;
                 self.cron_pass(code_sql::now_ms()).await;
-                // Links' old credentials that nothing runs with any more.
+                // Links' old credentials that nothing runs with any more, and drains' old keys.
                 let this = self.clone();
                 tokio::spawn(async move {
                     if let Ok(now) = this.db(|s| s.now()).await {
                         this.revoke_pass(now).await;
+                        this.retired_drain_keys_pass(now).await;
                     }
                 });
             }
@@ -3575,6 +3599,7 @@ impl Apps {
             self.intercepts_checked.store(now, std::sync::atomic::Ordering::Relaxed);
             self.refresh_intercepts(&services, now).await;
             self.retry_orphan_branches().await;
+            self.retry_copy_logins().await;
             self.reap_sandboxes(now).await;
             self.peering_pass().await;
         }

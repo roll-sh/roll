@@ -12,7 +12,7 @@ import {
   type Endpoint,
   type Health,
   type Project,
-  type QueryResult,
+  type QueryOutput,
   type Usage,
 } from "@/lib/roll-api";
 import { AppShell } from "./app-shell";
@@ -410,7 +410,7 @@ function Branches({
                   {b.name}
                   {parent && (
                     <span className="flex items-center gap-1 text-[11px] text-subtle">
-                      <GitBranch className="size-3" /> {parent}
+                      <GitBranch className="size-3.5" /> {parent}
                     </span>
                   )}
                 </p>
@@ -631,7 +631,7 @@ function SqlConsole({ branch }: { branch: Branch }) {
   const { setState, play } = useMarkState();
   const [sql, setSql] = useState(EXAMPLES[0]);
   const [running, setRunning] = useState(false);
-  const [out, setOut] = useState<{ results: QueryResult[]; took_ms: number } | null>(null);
+  const [out, setOut] = useState<QueryOutput | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const ref = useRef<HTMLTextAreaElement>(null);
   const ep = branch.endpoint;
@@ -689,7 +689,7 @@ function SqlConsole({ branch }: { branch: Branch }) {
             </>
           ) : (
             <>
-              <Play className="size-3" /> Run <kbd className="font-mono text-[10px] opacity-60">⌘↵</kbd>
+              <Play className="size-3.5" /> Run <kbd className="font-mono text-[10px] opacity-60">⌘↵</kbd>
             </>
           )}
         </button>
@@ -703,6 +703,11 @@ function SqlConsole({ branch }: { branch: Branch }) {
         {err && <p className="rise px-5 py-3 font-mono text-[12px] text-danger">{err}</p>}
         {out && (
           <div className="rise">
+            {out.notices?.map((n, i) => (
+              <p key={i} className="border-b border-line px-5 py-2 text-[12px] leading-relaxed text-muted">
+                {n}
+              </p>
+            ))}
             {last ? (
               <div className="max-h-72 overflow-auto">
                 <table className="w-full text-left font-mono text-[11px]">

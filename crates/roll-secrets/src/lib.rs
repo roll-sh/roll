@@ -242,6 +242,19 @@ CREATE TABLE IF NOT EXISTS source_generations (
     generation INTEGER NOT NULL,
     PRIMARY KEY (kind, ref)
 ) WITHOUT ROWID;
+-- A live link's value's fingerprint as a digest last read it from its product, with the resource's
+-- generation then: a live link stores no value, so this is what leak matching compares text with.
+-- Written only when it changes, and taken only at the resource's current generation.
+CREATE TABLE IF NOT EXISTS live_fingerprints (
+    project_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    ref TEXT NOT NULL,
+    field TEXT NOT NULL,
+    options TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    fp TEXT NOT NULL,
+    PRIMARY KEY (project_id, kind, ref, field, options)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS leases (
     id TEXT PRIMARY KEY,
     project_id TEXT NOT NULL,
@@ -548,10 +561,14 @@ impl Secrets {
         // The events feed (events.rs): a row's event, written with it.
         db.add_column("audit", "event", "TEXT")?;
         db.add_column("audit", "event_data", "TEXT")?;
-        // Who took a backup or ran a verify, where the actor doesn't say (audit.rs, `New`).
+        // Who took a backup or ran a verify from an admin's session, on rows from when the actor
+        // said `operator` (audit.rs, `New`): read for those rows, no longer written.
         db.add_column("audit", "taken_by", "TEXT")?;
         // Whose personal value a write's row is about (audit.rs, `Row::personal_of`).
         db.add_column("audit", "personal_of", "TEXT")?;
+        // An admin account's session did it: the actor is its person (audit.rs, `entry`; hashed
+        // in the chain's v2 form). Absent on every other row.
+        db.add_column("audit", "as_operator", "INTEGER")?;
         db.ensure_schema(events::SCHEMA)?;
         db.ensure_schema(notifications::SCHEMA)?;
         // When a subscription was last taken (or retries): a pass takes the oldest first.

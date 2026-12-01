@@ -39,6 +39,14 @@ type fakeApps struct {
 	logins   map[string]string         // svc → "user:token"
 	drains   map[string]map[string]any // id → LogDrain
 	sealed   map[string]map[string]any // drain id → {url, headers}: what's never answered
+	page     map[string]any            // the project's status page, or nil
+	pulls    map[string]string         // svc → its registry login's password
+	first    map[string]string         // svc → the password an image service's first deploy pulled with ("" for none)
+	hooks    map[string]string         // svc/env → its deploy hook's token
+}
+
+func newFakeApps() *fakeApps {
+	return &fakeApps{services: map[string]map[string]any{}, vars: map[string]map[string]any{}, domains: map[string]map[string]any{}, envs: map[string]map[string]any{}, puts: map[string]map[string]any{}, links: map[string]map[string]any{}, notify: map[string]map[string]any{}, logins: map[string]string{}, drains: map[string]map[string]any{}, sealed: map[string]map[string]any{}, pulls: map[string]string{}, first: map[string]string{}, hooks: map[string]string{}}
 }
 
 // merge is the API's Patch: a key replaced, or back to its default (gone) when null.
@@ -132,6 +140,27 @@ func (f *fakeApps) project(parts []string, method string, body map[string]any) (
 	}
 	if parts[1] == "drains" {
 		return f.drain(parts[2:], method, body)
+	}
+	if parts[1] == "status-page" {
+		switch {
+		case method == http.MethodPut:
+			if f.page == nil {
+				f.page = map[string]any{"url": "https://status-k3x9.up.roll.site"}
+			}
+			f.page["title"], f.page["items"] = body["title"], body["items"]
+			// The environment is answered whether or not it was sent.
+			for _, it := range f.page["items"].([]any) {
+				if it := it.(map[string]any); it["environment"] == nil || it["environment"] == "" {
+					it["environment"] = "production"
+				}
+			}
+		case f.page == nil:
+			return 404, map[string]string{"error": "prj_a has no status page"}
+		case method == http.MethodDelete:
+			f.page = nil
+			return 204, nil
+		}
+		return 200, f.page
 	}
 	if parts[1] == "services" {
 		list := []any{}
@@ -231,6 +260,14 @@ func (f *fakeApps) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			f.logins[id] = fmt.Sprintf("%s:%s", l["username"], l["password"])
 			s["git_login"] = map[string]any{"host": "gitlab.example.com", "username": l["username"]}
 		}
+		// An image's first deploy starts here: it pulls with the login the create carried.
+		if body["source"].(map[string]any)["kind"] == "image" {
+			f.first[id] = ""
+			if l, ok := body["registry"].(map[string]any); ok {
+				f.pulls[id], f.first[id] = fmt.Sprint(l["password"]), fmt.Sprint(l["password"])
+				s["registry"] = map[string]any{"server": "ghcr.io", "username": l["username"]}
+			}
+		}
 		write(201, s)
 		return
 	}
@@ -251,6 +288,12 @@ func (f *fakeApps) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case http.MethodDelete:
 			delete(f.services, parts[0])
 			delete(f.logins, parts[0])
+			delete(f.pulls, parts[0])
+			for id := range f.hooks {
+				if strings.HasPrefix(id, parts[0]+"/") {
+					delete(f.hooks, id)
+				}
+			}
 			// Production goes with its service.
 			delete(f.envs, parts[0]+"/production")
 			delete(f.puts, parts[0]+"/production")
@@ -258,6 +301,33 @@ func (f *fakeApps) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		write(200, s)
+		return
+	}
+	if parts[1] == "registry" {
+		if r.Method == http.MethodDelete {
+			delete(f.pulls, parts[0])
+			s["registry"] = nil
+		} else {
+			f.pulls[parts[0]] = fmt.Sprint(body["password"])
+			s["registry"] = map[string]any{"server": "ghcr.io", "username": body["username"]}
+			if body["server"] != nil {
+				s["registry"].(map[string]any)["server"] = body["server"]
+			}
+		}
+		write(200, s)
+		return
+	}
+	// …/environments/{env}/hook: the token's in the answer once.
+	if len(parts) == 4 && parts[1] == "environments" && parts[3] == "hook" {
+		id := parts[0] + "/" + parts[2]
+		if r.Method == http.MethodDelete {
+			delete(f.hooks, id)
+			write(204, nil)
+			return
+		}
+		f.next++
+		f.hooks[id] = fmt.Sprintf("rlk_hook%d", f.next)
+		write(201, map[string]any{"path": "/v1/apps/hooks/" + id + "/" + f.hooks[id]})
 		return
 	}
 	if parts[1] == "git-login" {
@@ -321,11 +391,19 @@ func (f *fakeApps) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			write(204, nil)
 			return
 		}
-		if f.envs[id] == nil {
+		e := f.envs[id]
+		if e == nil && parts[2] == "production" {
+			e = map[string]any{"name": "production", "url": fmt.Sprintf("https://%s.up.roll.site", s["name"])}
+		}
+		if e == nil {
 			write(404, map[string]string{"error": "no environment"})
 			return
 		}
-		write(200, f.envs[id])
+		out := map[string]any{"hook": f.hooks[id] != ""}
+		for k, v := range e {
+			out[k] = v
+		}
+		write(200, out)
 		return
 	}
 	// …/environments/{env}/variables | /domains[/host]
@@ -475,7 +553,7 @@ func notInState(secrets ...string) resource.TestCheckFunc {
 
 func TestAppsAsCode(t *testing.T) {
 	t.Parallel()
-	f := &fakeApps{services: map[string]map[string]any{}, vars: map[string]map[string]any{}, domains: map[string]map[string]any{}, envs: map[string]map[string]any{}, puts: map[string]map[string]any{}, links: map[string]map[string]any{}, notify: map[string]map[string]any{}, logins: map[string]string{}, drains: map[string]map[string]any{}, sealed: map[string]map[string]any{}}
+	f := newFakeApps()
 	srv := httptest.NewServer(f)
 	defer srv.Close()
 	// web's run and build settings, as jsonencode writes them, and the same run settings by hand:
@@ -689,6 +767,16 @@ resource "roll_app_environment" "open" {
 				Check:            resource.ComposeAggregateTestCheckFunc(settingIs("web", "run", "health_path", "/healthz"), settingIs("web", "run", "cpu", 2)),
 			},
 			{
+				// Staging's access changed by hand (its password taken off): the state can't show it.
+				PreConfig: func() {
+					f.mu.Lock()
+					defer f.mu.Unlock()
+					for id, e := range f.envs {
+						if strings.HasSuffix(id, "/staging") {
+							e["access"] = map[string]any{"signed_in": false}
+						}
+					}
+				},
 				// Changed in place: the service's size and run settings (a key taken out is its default again, and so is its whole build), the variable's value, the environment's branch, the drain's filters, the link's prefix and the target's filters (their secrets stay).
 				Config: changed(drainURL),
 				Check: resource.ComposeAggregateTestCheckFunc(
@@ -718,13 +806,13 @@ resource "roll_app_environment" "open" {
 					},
 					resource.TestCheckResourceAttr("roll_app_service.web", "max_instances", "3"),
 					resource.TestCheckResourceAttr("roll_app_environment.staging", "branch", "develop"),
-					// Only its branch changed: its `access` didn't go again (the password set once
-					// more would sign its visitors out).
+					// Only its branch changed, and its `access` went again whole, so the hand's change
+					// is put back (the same password keeps its hash: its visitors stay signed in).
 					func(*terraform.State) error {
 						f.mu.Lock()
 						defer f.mu.Unlock()
 						for id, body := range f.puts {
-							if _, sent := body["access"]; strings.HasSuffix(id, "/staging") && (sent || body["branch"] != "develop") {
+							if strings.HasSuffix(id, "/staging") && (fmt.Sprint(body["access"]) != "map[password:staging's password signed_in:true]" || body["branch"] != "develop") {
 								return fmt.Errorf("staging's PUT: %v", body)
 							}
 						}

@@ -27,7 +27,7 @@ branch instantly and keep their data on object storage.
 
 ```
           clients (Elasticsearch / OpenSearch REST, official clients, Rally)
-                                   │  HTTP/1.1 + TLS, Basic / ApiKey / Bearer
+                                   │  HTTP/1.1 + TLS, Basic / ApiKey / Bearer (OTLP also over gRPC, HTTP/2)
                     ┌──────────────┴──────────────┐
                     │ search-server (node)        │  tenants → clusters, auth, wake-on-request,
                     │  search-es: REST semantics  │  idle unload, quotas

@@ -51,6 +51,111 @@ type fakeRolld struct {
 	patches     []map[string]any
 	// roll secrets' policy as last PUT (nil: never set).
 	guardrails map[string]any
+	// roll's token policy as last PUT, and the MCP gateway's upstreams by id (a credential's value
+	// goes to received, never back), numbered as registered.
+	accessPolicy map[string]any
+	upstreams    map[string]map[string]any
+	upstreamSeq  int
+}
+
+// tokenPolicy serves GET and PUT /v1/access/policy: a PUT replaces it, and the settings roll
+// always answers are there whether set or not.
+func (f *fakeRolld) tokenPolicy(r *http.Request, write func(int, any)) {
+	if r.Method == http.MethodPut {
+		f.accessPolicy = map[string]any{}
+		_ = json.NewDecoder(r.Body).Decode(&f.accessPolicy)
+	}
+	out := map[string]any{"max_days": nil, "require_expiry": false, "max_idle_days": nil, "approve_people": []any{}, "approval_rules": []any{}}
+	for k, v := range f.accessPolicy {
+		out[k] = v
+	}
+	write(200, out)
+}
+
+// check stands in for POST /v1/access/check: the rules given (or the named token's) decide by the
+// action a method is, as roll's evaluator would for one product's routes.
+func (f *fakeRolld) check(r *http.Request, write func(int, any)) {
+	var b map[string]any
+	_ = json.NewDecoder(r.Body).Decode(&b)
+	rules, _ := b["rules"].([]any)
+	if id, ok := b["token"].(string); ok {
+		if f.tokens[id] == nil {
+			write(404, map[string]string{"error": "no token " + id})
+			return
+		}
+		rules, _ = f.tokens[id]["rules"].([]any)
+	}
+	action := map[string]string{http.MethodGet: "read", http.MethodDelete: "delete"}[fmt.Sprint(b["method"])]
+	if action == "" {
+		action = "write"
+	}
+	decision, product := "deny", any(nil)
+	for _, rule := range rules {
+		rule, _ := rule.(map[string]any)
+		actions, _ := rule["actions"].(map[string]any)
+		if effect, ok := actions[action].(string); ok && decision != "allow" {
+			decision, product = effect, rule["product"]
+		}
+	}
+	write(200, map[string]any{"decision": decision, "product": product, "action": action, "resource": nil, "route": fmt.Sprint(b["method"], " ", b["path"])})
+}
+
+// mcpUpstreams serves /v1/mcp/upstreams: registered, listed (an origin, never the URL; where a
+// credential goes, never its value; the project it's at home in), their limits changed, removed.
+func (f *fakeRolld) mcpUpstreams(r *http.Request, write func(int, any)) {
+	id := strings.TrimPrefix(strings.TrimPrefix(r.URL.Path, "/v1/mcp/upstreams"), "/")
+	var b map[string]any
+	_ = json.NewDecoder(r.Body).Decode(&b)
+	limits := func(u map[string]any) {
+		now, _ := u["limits"].(map[string]any)
+		if now == nil {
+			now = map[string]any{"calls_per_minute": nil, "per_caller_per_minute": nil}
+		}
+		given, _ := b["limits"].(map[string]any)
+		for k, v := range given {
+			now[k] = v
+		}
+		u["limits"] = now
+	}
+	switch {
+	case r.Method == http.MethodPost && id == "":
+		origin := strings.Join(strings.SplitN(fmt.Sprint(b["url"]), "/", 4)[:3], "/")
+		f.upstreamSeq++
+		u := map[string]any{"id": fmt.Sprintf("mcpu_%d", f.upstreamSeq), "name": b["name"], "origin": origin, "auth": b["auth"], "credential": nil, "project": b["project"]}
+		if c, ok := b["credential"].(map[string]any); ok {
+			f.received = append(f.received, fmt.Sprint(c["value"]))
+			view := map[string]any{"header": "Authorization", "scheme": "Bearer"}
+			if h, ok := c["header"].(string); ok {
+				view["header"], view["scheme"] = h, nil
+			}
+			if s, ok := c["scheme"].(string); ok && s != "" {
+				view["scheme"] = s
+			}
+			u["credential"] = view
+		}
+		limits(u)
+		if f.upstreams == nil {
+			f.upstreams = map[string]map[string]any{}
+		}
+		f.upstreams[u["id"].(string)] = u
+		write(201, u)
+	case r.Method == http.MethodGet && id == "":
+		list := []any{}
+		for _, u := range f.upstreams {
+			list = append(list, u)
+		}
+		write(200, list)
+	case f.upstreams[id] == nil:
+		write(404, map[string]string{"error": "no upstream " + id})
+	case r.Method == http.MethodPatch:
+		limits(f.upstreams[id])
+		write(200, f.upstreams[id])
+	case r.Method == http.MethodDelete:
+		delete(f.upstreams, id)
+		write(204, nil)
+	default:
+		write(404, map[string]string{"error": "no route"})
+	}
 }
 
 // secretsPolicy serves GET and PUT /v1/secrets/policy as roll does: a PUT replaces it, a floor
@@ -389,6 +494,18 @@ func (f *fakeRolld) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.HasPrefix(r.URL.Path, "/v1/access/tokens") {
 		f.grants(r, write)
+		return
+	}
+	if r.URL.Path == "/v1/access/policy" {
+		f.tokenPolicy(r, write)
+		return
+	}
+	if r.URL.Path == "/v1/access/check" {
+		f.check(r, write)
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, "/v1/mcp/upstreams") {
+		f.mcpUpstreams(r, write)
 		return
 	}
 	api := "http://" + r.Host

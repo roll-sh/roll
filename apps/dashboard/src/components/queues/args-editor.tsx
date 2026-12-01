@@ -103,7 +103,7 @@ export function ArgumentsEditor({
       <div className="flex items-center justify-between">
         <span className="text-[11px] text-subtle">{label}</span>
         <button type="button" onClick={() => onChange([...rows, argRow()])} className="inline-flex items-center gap-1 text-[11px] text-subtle hover:text-fg">
-          <Plus {...ICON} className="size-3" /> Add
+          <Plus {...ICON} className="size-3.5" /> Add
         </button>
       </div>
       {rows.length > 0 && (

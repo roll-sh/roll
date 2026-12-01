@@ -68,9 +68,18 @@ export interface Quote {
 export interface Overview {
   services: Service[];
   runtime: "docker" | "fargate";
+  /** The node that answered, on Docker (null on Fargate). */
+  node: NodeStatus | null;
   /** Where generated URLs live: `up.roll.site`, `apps.localhost`. */
   domain: string;
   prices: Prices;
+}
+
+export interface NodeStatus {
+  /** `ROLL_APPS_DOCKER_RUNTIME` (`runsc`): customer containers' OCI runtime; null: the daemon's default. */
+  oci_runtime: string | null;
+  /** Whether a container on an instances' network gets data from 169.254.169.254, probed at start. */
+  metadata_endpoint: "checking" | "blocked" | "reachable" | "unchecked";
 }
 
 export type Source =
@@ -249,7 +258,8 @@ export interface Run {
   block_on?: Exclude<Severity, "unknown">;
   /** A worker follows `group`'s lag on `stream` (a roll stream of its project): one instance per `per_instance` behind. */
   /** A worker follows a stream group's lag, or a gauge of its own (`metric`: the largest series, or their `sum`). */
-  scale?: { stream?: string; group?: string; metric?: string; sum?: boolean; per_instance?: number };
+  /** A worker's: a stream group's lag, a queue's depth (`vhost` a queue resource on the project, `queue` its name), or its own gauge. */
+  scale?: { stream?: string; group?: string; vhost?: string; queue?: string; metric?: string; sum?: boolean; per_instance?: number };
   /** Commands on a schedule, each a job of the live deployment at its due times (Heroku Scheduler); at most 20. */
   schedules?: Scheduled[];
   /** A web service's: a roll stream's records POSTed to `path` as they arrive, the group's offset committed on a 2xx (Cloud Run's Pub/Sub push); at most 4. */
@@ -734,7 +744,8 @@ export interface EnvironmentPut {
   /** Private: visitors need `?roll_access=<token>` once; null makes it public again. */
   /** `signed_in`: people signed in to roll who can open the project get in (alone, or with a token). */
   /** Who gets in: a link's token, people signed in to roll, or a password visitors type (8–200; replaces the whole of access). */
-  access?: { token?: string; signed_in?: boolean; password?: string; sso?: Sso; callers?: string[]; bypass_sha256?: string } | null;
+  /** `key_sha256`, `untrusted`: roll previews' own on its pv- environments (the operator's only). */
+  access?: { token?: string; signed_in?: boolean; password?: string; sso?: Sso; callers?: string[]; bypass_sha256?: string; key_sha256?: string | null; untrusted?: boolean } | null;
   /** Creating it: start with this environment's variables. */
   variables_from?: string;
   wait_for_ci?: boolean;
@@ -1088,6 +1099,8 @@ export interface Deployment {
   pruned_at?: number;
   /** When each step began (`build`, `pre_deploy`, `rollout`, then `live` or `failed`): on a single deployment's GET. */
   steps?: { step: string; at: number }[];
+  /** An upload from a Git checkout (`roll up`): its branch, and whether its tree had local changes. On a single deployment's GET. */
+  git?: { branch?: string; dirty?: true };
   /** Its build's steps from BuildKit's progress, in order: how long each took, which its cache answered, where it failed. On a single deployment's GET. */
   build_steps?: BuildStep[];
   /** Its image's last scan for known vulnerabilities, once one ran. */
@@ -1584,11 +1597,14 @@ export interface Usage {
 export interface NotifyTarget {
   id: string;
   project: string;
-  /** `email`: the project's owner, at their account's address (never an address someone names).
-   *  `chat`: cards with buttons through one of roll code's chat installs (`bindChat` makes it). */
+  /** `email`: the project's people `to` names, each at their account's address (never an address
+   *  someone names). `chat`: cards with buttons through one of roll code's chat installs
+   *  (`bindChat` makes it). */
   kind: "webhook" | "slack" | "discord" | "teams" | "googlechat" | "email" | "pagerduty" | "opsgenie" | "chat";
   /** The URL's host (the URL itself isn't returned); an email target's says who it reaches. */
   host: string;
+  /** An email target's: who of the project it mails, looked up at each send. */
+  to?: NotifyEmailTo;
   events: NotifyEvent[];
   /** Only these environments' events; empty: every environment's. */
   environments: string[];
@@ -1602,6 +1618,10 @@ export interface NotifyTarget {
   /** Only in the answer to its creation, for a webhook: what its requests are signed with. */
   secret?: string;
 }
+
+/** Who an email target mails: the project's owners, its admins (and owners), everyone with a
+ *  role on it, or who started the deploy (when roll knows their account and they're a member). */
+export type NotifyEmailTo = "owner" | "admins" | "members" | "author";
 
 export interface NotifyEscalation {
   /** 5–1440 minutes. */
@@ -2005,9 +2025,9 @@ export const appsApi = {
    *  must administer the install; a token is refused). */
   bindChat: (project: string, body: { install: string; channel: string; events?: NotifyEvent[]; environments?: string[]; services?: string[]; previews?: boolean; escalate?: NotifyEscalation }) =>
     call<NotifyTarget>("POST", `/v1/apps/projects/${enc(project)}/chat`, body),
-  addNotifyTarget: (project: string, body: { kind: NotifyTarget["kind"]; url?: string; routing_key?: string; api_key?: string; region?: "us" | "eu"; events?: NotifyEvent[]; environments?: string[]; services?: string[]; previews?: boolean; escalate?: NotifyEscalation }) => call<NotifyTarget>("POST", `/v1/apps/projects/${enc(project)}/notifications`, body),
-  /** Its events and filters (given ones replace); its URL and secret stay. */
-  updateNotifyTarget: (project: string, id: string, body: { events?: NotifyEvent[]; environments?: string[]; services?: string[]; previews?: boolean; escalate?: NotifyEscalation | null }) =>
+  addNotifyTarget: (project: string, body: { kind: NotifyTarget["kind"]; url?: string; routing_key?: string; api_key?: string; region?: "us" | "eu"; to?: NotifyEmailTo; events?: NotifyEvent[]; environments?: string[]; services?: string[]; previews?: boolean; escalate?: NotifyEscalation }) => call<NotifyTarget>("POST", `/v1/apps/projects/${enc(project)}/notifications`, body),
+  /** Its events and filters, and an email target's `to` (given ones replace); its URL and secret stay. */
+  updateNotifyTarget: (project: string, id: string, body: { events?: NotifyEvent[]; environments?: string[]; services?: string[]; previews?: boolean; escalate?: NotifyEscalation | null; to?: NotifyEmailTo }) =>
     call<NotifyTarget>("PATCH", `/v1/apps/projects/${enc(project)}/notifications/${enc(id)}`, body),
   /** A project's alerts, newest first: the open ones, or with `state` its history, a page of at
    *  most `limit` (100) opened before the alert whose `seq` is `before`. */
@@ -2192,6 +2212,8 @@ export const appsApi = {
   privateNetwork: (id: string, e: string) => call<PrivateNetwork>("GET", `${env(id, e)}/private-network`),
   setPrivateNetwork: (id: string, e: string, body: { secret: string; routes: { name: string; target: string }[]; kind?: "wireguard" | "tailscale"; login_server?: string }) => call<PrivateNetwork>("PUT", `${env(id, e)}/private-network`, body),
   deletePrivateNetwork: (id: string, e: string) => call<void>("DELETE", `${env(id, e)}/private-network`),
+  /** Copy a Postgres database into the linked one; the answer is the job it runs as (docs/apps/http-api.md, `…/data/copy`). */
+  dataCopy: (id: string, e: string, body: ({ from_var: string } | { from_secret_ref: string }) & { into_existing?: boolean; link?: string }) => call<Job>("POST", `${env(id, e)}/data/copy`, body),
   sandboxes: (id: string, e: string) => call<Sandbox[]>("GET", `${env(id, e)}/sandboxes`),
   createSandbox: (id: string, e: string, body: { image?: string; ttl_s?: number; cpu?: number; memory_mb?: number; variables?: boolean; network?: "none" | "environment" }) => call<Sandbox>("POST", `${env(id, e)}/sandboxes`, body),
   sandboxExec: (id: string, e: string, s: string, body: { command: string; timeout_s?: number }) => call<SandboxRun>("POST", `${env(id, e)}/sandboxes/${encodeURIComponent(s)}/exec`, body),

@@ -778,6 +778,14 @@ pub struct Target {
     /// With `access_token` or `signed_in`: the project's bypass secret's SHA-256 (hex), which
     /// opens it for automation too (`x-roll-preview-bypass`).
     pub bypass_sha256: Option<String>,
+    /// The SHA-256 (hex) of the key its preview's services call each other with
+    /// (`ROLL_PREVIEW_KEY`, sent in `x-roll-preview-key`; [`crate::store::Store::service_key`]): a
+    /// backend whose own gate serves it (roll apps) lets a request carrying it in, as the
+    /// runtime's gate does. None: the preview has none (a fork's under `egress_forks: "roll"`),
+    /// and the backend drops any it holds.
+    pub key_sha256: Option<String>,
+    /// Its code is from outside the repo (the preview's `trusted` is false).
+    pub untrusted: bool,
     /// Its webhook URLs' paths and their tokens' SHA-256 (hex): a backend whose own gate serves
     /// it (roll apps) lets a request to exactly that path in with the token (`?roll_hook=`).
     pub webhooks: Vec<(String, String)>,
@@ -805,6 +813,32 @@ pub struct Target {
     /// The project's `traces`: a backend that keeps traces itself (roll apps) turns its own on
     /// for the preview's environment.
     pub traces: bool,
+}
+
+impl Target {
+    /// What a backend whose own gate serves the service (roll apps' `pv-` environment's
+    /// `access`) is sent: None for a public preview. The link's token, or signing in through
+    /// roll (team access); with either, the bypass secret's hash, the preview key's (`null`
+    /// drops one the backend holds), whether the code is a fork's, and the webhook URLs. Hashes
+    /// only: never the bypass secret, a webhook's token or the key.
+    pub fn apps_access(&self) -> Option<serde_json::Value> {
+        use serde_json::json;
+        let mut a = match (&self.access_token, self.signed_in) {
+            (Some(token), _) => json!({ "token": token }),
+            (None, true) => json!({ "signed_in": true }),
+            (None, false) => return None,
+        };
+        if let Some(hash) = &self.bypass_sha256 {
+            a["bypass_sha256"] = json!(hash);
+        }
+        a["key_sha256"] = json!(self.key_sha256);
+        a["untrusted"] = json!(self.untrusted);
+        // Its webhook URLs (roll apps' gate: that path only, `?roll_hook=`, no cookie).
+        if !self.webhooks.is_empty() {
+            a["webhooks"] = json!(self.webhooks.iter().map(|(path, hash)| json!({ "path": path, "token_sha256": hash })).collect::<Vec<_>>());
+        }
+        Some(a)
+    }
 }
 
 /// A deploy the backend accepted that hasn't finished (a build, a rollout): the converge leaves
@@ -1231,6 +1265,11 @@ pub trait Apps: Send + Sync {
     }
     /// What it's doing on this node (`None`: never started here).
     fn status(&self, preview: &str, service: &str) -> Option<ServiceState>;
+    /// The services running on this node now, as `(preview, service)`: every one [`Apps::status`]
+    /// would say is `Running`, from what the backend itself holds (nothing is read to answer).
+    /// The engine's timer pass follows their output from this, without reading the previews. No
+    /// default, as `warm`.
+    fn running(&self) -> Vec<(String, String)>;
     /// Asleep but frozen, not stopped (the runtime's warm window): its process, and whatever
     /// credentials it holds, come back on the next request. No default: a backend that wraps
     /// another must pass it on (a frozen service's leases were revoked when one didn't).

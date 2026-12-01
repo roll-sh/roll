@@ -338,7 +338,18 @@ pub async fn serve_front(listener: tokio::net::TcpListener, control: Arc<crate::
     axum::serve(listener, front.into_make_service_with_connect_info::<Peer>()).with_graceful_shutdown(stop).await
 }
 
+/// A REST port's request: an OTLP gRPC call (HTTP/2, [`search_server::grpc`]) as the OTLP/HTTP
+/// request it stands for, so it is forwarded to its cluster's owner and answered as that
+/// request is; anything else as it came.
 async fn rest(c: Arc<crate::Control>, req: axum::extract::Request) -> axum::response::Response {
+    if search_server::grpc::is_call(&req) {
+        let call = search_server::grpc::call(req, search_server::http::BODY_IDLE_TIMEOUT, |req| async move { Some(rest_http(c, req.map(axum::body::Body::new)).await) });
+        return call.await.map(axum::body::Body::new);
+    }
+    rest_http(c, req).await
+}
+
+async fn rest_http(c: Arc<crate::Control>, req: axum::extract::Request) -> axum::response::Response {
     let node = c.node.clone();
     let fleet = c.cluster_leases().map(|l| l.cluster().clone());
     let name = fleet.as_ref().and_then(|_| search_server::auth::cluster_named(req.headers(), req.uri().path(), node.domain()));

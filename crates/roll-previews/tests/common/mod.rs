@@ -404,6 +404,8 @@ pub struct FakeApps {
     pub hooks: Mutex<HashMap<(String, String), Vars>>,
     /// The bypass secret's SHA-256 each service was last deployed with (roll apps' own copy).
     pub bypass: Mutex<HashMap<(String, String), Option<String>>>,
+    /// The `access` each service's `pv-` environment was last deployed with (roll apps' body).
+    pub access: Mutex<HashMap<(String, String), Option<serde_json::Value>>>,
     /// Each preview's request log (newest first), and JSON answers by `<preview> <path>`.
     pub request_log: Mutex<HashMap<String, Vec<roll_previews::RequestLine>>>,
     pub json: Mutex<HashMap<String, String>>,
@@ -494,6 +496,8 @@ pub struct FakeApps {
     pub files: Mutex<HashMap<String, Vec<u8>>>,
     /// Services the runtime says run on this node, and those put to sleep.
     pub running: Mutex<std::collections::HashSet<(String, String)>>,
+    /// The hosts each preview's egress proxy refused, as the engine's timer pass asks for them.
+    pub refused: Mutex<HashMap<String, Vec<String>>>,
     pub slept: Mutex<Vec<(String, String)>>,
     /// The PNG every screenshot is (unset: the backend can't take one), and the previews taken.
     pub shot: Mutex<Option<Vec<u8>>>,
@@ -527,6 +531,7 @@ impl Apps for FakeApps {
         self.vars.lock().insert((t.preview.clone(), t.service.clone()), t.vars.clone());
         self.hooks.lock().insert((t.preview.clone(), t.service.clone()), t.webhooks.clone());
         self.bypass.lock().insert((t.preview.clone(), t.service.clone()), t.bypass_sha256.clone());
+        self.access.lock().insert((t.preview.clone(), t.service.clone()), t.apps_access());
         if self.still.load(Ordering::SeqCst) > 0 {
             self.still.fetch_sub(1, Ordering::SeqCst);
             return Err(roll_previews::ports::StillDeploying("building".into()).into());
@@ -746,11 +751,14 @@ impl Apps for FakeApps {
     fn status(&self, p: &str, s: &str) -> Option<ServiceState> {
         self.running.lock().contains(&(p.to_string(), s.to_string())).then_some(ServiceState::Running)
     }
+    fn running(&self) -> Vec<(String, String)> {
+        self.running.lock().iter().cloned().collect()
+    }
     fn warm(&self, _: &str, _: &str) -> bool {
         false
     }
-    async fn egress_refused(&self, _: &str) -> Vec<String> {
-        Vec::new()
+    async fn egress_refused(&self, p: &str) -> Vec<String> {
+        self.refused.lock().get(p).cloned().unwrap_or_default()
     }
     async fn intercepted(&self, _: &str) -> Option<roll_previews::AppsIntercepted> {
         None

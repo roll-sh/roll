@@ -17,6 +17,7 @@
 pub mod alerts;
 pub mod analytics;
 pub mod evaluate;
+pub mod follows;
 pub mod judgments;
 pub mod api;
 pub mod audit;

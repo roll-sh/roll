@@ -35,8 +35,8 @@ sidebar app.
 - **`roll agent …`** in `crates/roll-cli`: `login`, `up`, `status`, `logout`.
 - **`crates/code-control/src/agents/`**: the relay and the `/v1/code/agents` API, machines and
   machine tokens, device login, sandboxes and shares.
-- **`apps/dashboard`**: the agents in the header of every page (running, waiting, "New agent"),
-  opening as a popup over the page; the same surface fills the window at `/dashboard/agents`;
+- **`apps/dashboard`**: the agents as a row in the sidebar's nav on every page (how many are live,
+  "New agent"), opening as a popup over the page; the same surface fills the window at `/dashboard/agents`;
   public shares at `/agents/s/<id>` (listed, to copy or revoke, in the agents settings' "Shared links") (`src/routes/agents/s/$id`, replayed by `lib/agents-replay.ts`).
 - **`apps/desktop`**: the desktop app (Electron): roll in a main window and the canvas in its own
   Agents window, plus this machine's daemon, a tray and notifications (see "Desktop app").
@@ -1575,10 +1575,14 @@ settle with them before this is marketed; API keys have no such question.
 
 ## Canvas
 
-Agents have no page in the dashboard nav. The header of every page shows how many are running
-and waiting, and "New agent"; either opens the agents as a popup over the page (⌘J toggles it;
-`#agents`, `#agents/new` and `#agents/<thread>` open it from a link, and the popup keeps the URL
-in step). In the desktop app's main window the same control opens the Agents window instead,
+Agents are a row in the dashboard's nav (Home, Code, Agents; MCP & access is in the account
+menu), not a page of their own: the row shows how many are live (accent when one waits on you) and a "+" for a new agent, and
+either opens the agents as a popup over the page, beside the sidebar (⌘J toggles it; `#agents`,
+`#agents/new` and `#agents/<thread>` open it from a link, and the popup keeps the URL in step).
+While the popup is open the Agents row is the nav's current one, not the page's under it. Under
+the projects the sidebar lists the live threads (waiting on you, working, failed; at most four,
+then "n more"), each opening its conversation over the page; with nothing live that list isn't
+there. In the desktop app's main window the same control opens the Agents window instead,
 which shows `/dashboard/agents`: the same surface, filling the window. `lib/agents-surface.ts`
 holds what's open, so the header, the popup, the window and deep links agree.
 
@@ -2011,8 +2015,10 @@ The surface has three views:
   there used to close it). The pill and the open bar are one shape: the text stays put while the
   toolbar grows in under it (docs/code/agents-design.md, "Motion").
 
-- **Getting started.** An owner with no machines sees the globe (`RollMark`) and the two ways in
-  side by side, the same as "Add machine" on the canvas: connect your computer (install,
+- **Getting started.** An owner with no machines sees the canvas as it always is, with one tile on
+  it where the first machine's card will be ("Add a machine: your computer, or a sandbox"; no page
+  of its own, no demo link). It opens "Add a machine", the same dialog as the header's button, with
+  the two ways in side by side: connect your computer (install,
   `roll agent login`, `roll agent up`) or rent a sandbox (sizes and prices from
   `GET …/sandboxes`, optional provider keys). A new sandbox is on the canvas at once and pulses
   while it boots. A sandbox's card shows its size, status, price and this month's usage, with

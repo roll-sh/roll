@@ -4,8 +4,10 @@
 // one key's writes. It mirrors @roll/secrets.
 //
 // A client holds a roll token (`rlt_…`, roll-access's) with a rule on one project, the operator
-// token, or the short-lived token a workload identity's login gives (Login, LoginWithIdentity,
-// FromEnv).
+// token, the short-lived token a workload identity's login gives (Login, LoginWithIdentity,
+// FromEnv), or a person's own sign-in (a connection they signed in themselves: `roll login`'s
+// `rlo_…`). Only that last one reads the person's personal overrides in Values (docs/secrets.md,
+// "Secrets"); Set and Delete act on the shared value.
 package secrets
 
 import (
@@ -16,6 +18,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"sort"
@@ -30,7 +34,8 @@ import (
 type Client struct {
 	// API is rolld's API, e.g. https://api.roll.example (no trailing /v1).
 	API string
-	// Token is a roll token with a rule on the project, or the operator token.
+	// Token is a roll token with a rule on the project, a person's own sign-in, or the operator
+	// token.
 	Token string
 	// Project is the project's id (prj_…). A token with a rule on one project knows it, so it may
 	// be left empty.
@@ -82,8 +87,16 @@ type Values struct {
 	Dynamic  []string          `json:"dynamic"`
 	Linked   []string          `json:"linked"`
 	Followed []Followed        `json:"followed,omitempty"`
+	// Links are the Linked keys with what each links (the provider's resource kind and the
+	// resource; names only).
+	Links []Link `json:"links,omitempty"`
+	// Plain are the Linked keys whose link field isn't a credential (a host, a port): a log may show
+	// them. Every other value is a secret.
+	Plain []string `json:"plain,omitempty"`
 	// Withheld are sensitive keys left out: only roll's runtimes and syncs read them.
 	Withheld []string `json:"withheld,omitempty"`
+	// Sensitive are sensitive keys included (a runtime's read): never show them.
+	Sensitive []string `json:"sensitive,omitempty"`
 	// Digest is the folder's digest the values were read against, when the read asked for it (a
 	// cached or delta read does).
 	Digest string `json:"digest,omitempty"`
@@ -102,6 +115,12 @@ func (v Values) String() string {
 // GoString is String, for %#v.
 func (v Values) GoString() string { return v.String() }
 
+// Format is String under every verb (%d, %x… too).
+func (v Values) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, v.String()) }
+
+// LogValue is String, for log/slog's handlers (a JSON handler would print every value).
+func (v Values) LogValue() slog.Value { return slog.StringValue(v.String()) }
+
 // String never shows the token: a Client printed or logged with %v or %+v.
 func (c *Client) String() string {
 	return fmt.Sprintf("Client{API: %q, Project: %q}", c.API, c.Project)
@@ -110,12 +129,22 @@ func (c *Client) String() string {
 // GoString is String, for %#v.
 func (c *Client) GoString() string { return c.String() }
 
+// Format is String under every verb.
+func (c *Client) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, c.String()) }
+
 // Followed is a key left out because it links a resource the environment's preview branched.
 type Followed struct {
 	Name   string `json:"name"`
 	Kind   string `json:"kind"`
 	Parent string `json:"parent"`
 	Field  string `json:"field"`
+}
+
+// Link is a linked key and what it links: the provider's resource kind and the resource.
+type Link struct {
+	Name string `json:"name"`
+	Kind string `json:"kind"`
+	Ref  string `json:"ref"`
 }
 
 // Lease is a dynamic credential's lease.
@@ -137,6 +166,8 @@ type Error struct {
 	Status  int
 	Code    string
 	Message string
+	// RetryAfter is a 429's Retry-After, when it gave one in seconds.
+	RetryAfter time.Duration
 }
 
 func (e *Error) Error() string { return e.Message }
@@ -204,20 +235,36 @@ func (c *Client) send(ctx context.Context, token, method, path string, body, out
 		return err
 	}
 	if res.StatusCode >= 300 {
-		var e struct {
-			Error string `json:"error"`
-			Code  string `json:"code"`
-		}
-		_ = json.Unmarshal(data, &e)
-		if e.Error == "" {
-			e.Error = res.Status
-		}
-		return &Error{Status: res.StatusCode, Code: e.Code, Message: e.Error}
+		return failure(res, data)
 	}
 	if out == nil || len(data) == 0 {
 		return nil
 	}
+	// A *string takes the answer as text (Export).
+	if text, ok := out.(*string); ok {
+		*text = string(data)
+		return nil
+	}
 	return json.Unmarshal(data, out)
+}
+
+// failure is an answer that isn't a success as an *Error: roll's message and code, or the status.
+func failure(res *http.Response, data []byte) *Error {
+	var e struct {
+		Error string `json:"error"`
+		Code  string `json:"code"`
+	}
+	_ = json.Unmarshal(data, &e)
+	if e.Error == "" {
+		e.Error = res.Status
+	}
+	out := &Error{Status: res.StatusCode, Code: e.Code, Message: e.Error}
+	if res.StatusCode == http.StatusTooManyRequests {
+		if n, err := strconv.ParseUint(strings.TrimSpace(res.Header.Get("Retry-After")), 10, 32); err == nil {
+			out.RetryAfter = time.Duration(n) * time.Second
+		}
+	}
+	return out
 }
 
 // ProjectID is the project: as given, or the token's own (GET /v1/secrets/whoami).
@@ -268,33 +315,50 @@ func orRoot(path string) string {
 // ValuesOption changes what Values reads.
 type ValuesOption func(*valuesOptions)
 
-type valuesOptions struct{ noDynamic bool }
+type valuesOptions struct{ noDynamic, unresolved bool }
 
 // WithoutDynamic reads without issuing dynamic credentials (`dynamic=false`), for a reader that
 // can't renew a lease: those keys are left out and named in Values.Dynamic, and such an answer can
 // be kept by CacheTTL.
 func WithoutDynamic() ValuesOption { return func(o *valuesOptions) { o.noDynamic = true } }
 
-// Values are env's values under path ("" for the root), references resolved.
-func (c *Client) Values(ctx context.Context, env, path string, opts ...ValuesOption) (*Values, error) {
+// Unresolved reads references as written (`resolve=false`) instead of their values.
+func Unresolved() ValuesOption { return func(o *valuesOptions) { o.unresolved = true } }
+
+// valuesQuery is `…/values`' query for path, format ("" for JSON) and opts.
+func valuesQuery(path, format string, opts []ValuesOption) (string, valuesOptions) {
 	var o valuesOptions
 	for _, f := range opts {
 		f(&o)
 	}
+	q := url.Values{}
+	if path != "" {
+		q.Set("path", path)
+	}
+	if format != "" {
+		q.Set("format", format)
+	}
+	if o.unresolved {
+		q.Set("resolve", "false")
+	}
+	if o.noDynamic {
+		q.Set("dynamic", "false")
+	}
+	if len(q) == 0 {
+		return "", o
+	}
+	return "?" + q.Encode(), o
+}
+
+// Values are env's values under path ("" for the root), references resolved (unless Unresolved).
+func (c *Client) Values(ctx context.Context, env, path string, opts ...ValuesOption) (*Values, error) {
 	e, err := c.env(ctx, env)
 	if err != nil {
 		return nil, err
 	}
-	q := query(path)
-	if o.noDynamic {
-		if path == "" {
-			q += "?dynamic=false"
-		} else {
-			q += "&dynamic=false"
-		}
-	}
+	q, o := valuesQuery(path, "", opts)
 	if c.CacheTTL > 0 {
-		v, err := c.cachedValues(ctx, e, q, o.noDynamic)
+		v, err := c.cachedValues(ctx, e, q, o.noDynamic, o.unresolved)
 		if err != nil {
 			return nil, err
 		}
@@ -302,6 +366,18 @@ func (c *Client) Values(ctx context.Context, env, path string, opts ...ValuesOpt
 	}
 	var v Values
 	return &v, c.call(ctx, http.MethodGet, e+"/values"+q, nil, &v)
+}
+
+// Export is env's values under path as text in format: `dotenv`, `shell`, `json`, `yaml`, `docker`
+// (an `--env-file`) or `kubernetes` (a Secret). CacheTTL never keeps it.
+func (c *Client) Export(ctx context.Context, env, path, format string, opts ...ValuesOption) (string, error) {
+	e, err := c.env(ctx, env)
+	if err != nil {
+		return "", err
+	}
+	q, _ := valuesQuery(path, format, opts)
+	var text string
+	return text, c.call(ctx, http.MethodGet, e+"/values"+q, nil, &text)
 }
 
 // Change is one change to an environment: its number in the project, who made it and when.
@@ -646,15 +722,19 @@ func (v *Values) clone() *Values {
 	out.Dynamic = append([]string(nil), v.Dynamic...)
 	out.Linked = append([]string(nil), v.Linked...)
 	out.Followed = append([]Followed(nil), v.Followed...)
+	out.Links = append([]Link(nil), v.Links...)
+	out.Plain = append([]string(nil), v.Plain...)
 	out.Withheld = append([]string(nil), v.Withheld...)
+	out.Sensitive = append([]string(nil), v.Sensitive...)
 	return &out
 }
 
 // cachedValues answers from memory within CacheTTL, else asks for what changed since the kept
 // answer (`…/values/delta`; the full set when nothing is kept). Where that fails, a conditional
 // read: a 304 keeps the values. e is the environment's route, q the query; noDynamic: read with
-// `dynamic=false`, so naming dynamic keys holds no credential.
-func (c *Client) cachedValues(ctx context.Context, e, q string, noDynamic bool) (*Values, error) {
+// `dynamic=false`, so naming dynamic keys holds no credential; unresolved: `resolve=false`, which
+// the delta route doesn't take (it always resolves), so only conditional reads.
+func (c *Client) cachedValues(ctx context.Context, e, q string, noDynamic, unresolved bool) (*Values, error) {
 	now := time.Now
 	if c.Now != nil {
 		now = c.Now
@@ -667,7 +747,7 @@ func (c *Client) cachedValues(ctx context.Context, e, q string, noDynamic bool) 
 		return hit.values, nil
 	}
 	off := hit.off
-	if !off && !c.noDelta.Load() {
+	if !off && !unresolved && !c.noDelta.Load() {
 		h := hit.held
 		v, err := c.readDelta(ctx, e+"/values/delta"+q, &h)
 		if err == nil {
@@ -754,15 +834,7 @@ func (c *Client) revalidate(ctx context.Context, token, path string, hit cached,
 		return nil, err
 	}
 	if res.StatusCode >= 300 {
-		var e struct {
-			Error string `json:"error"`
-			Code  string `json:"code"`
-		}
-		_ = json.Unmarshal(data, &e)
-		if e.Error == "" {
-			e.Error = res.Status
-		}
-		return nil, &Error{Status: res.StatusCode, Code: e.Code, Message: e.Error}
+		return nil, failure(res, data)
 	}
 	var v Values
 	if err := json.Unmarshal(data, &v); err != nil {
@@ -788,7 +860,8 @@ func (c *Client) Resolve(ctx context.Context, env, path, consumer string) (*Valu
 }
 
 // ResolveSealed is Resolve with the values sealed to key on the server and opened here: they are
-// never in the clear between the two.
+// never in the clear between the two. They open only as the project, env and consumer asked for
+// (an *Error with the code sealed_context for a box sealed for anything else).
 func (c *Client) ResolveSealed(ctx context.Context, env, path, consumer string, key *ecdh.PrivateKey) (*Values, error) {
 	e, err := c.env(ctx, env)
 	if err != nil {
@@ -806,13 +879,22 @@ func (c *Client) ResolveSealed(ctx context.Context, env, path, consumer string, 
 	if err := c.call(ctx, http.MethodPost, e+"/resolve", map[string]any{"consumer": consumer, "path": orRoot(path), "seal_to": PublicKey(key)}, &s); err != nil {
 		return nil, err
 	}
-	plain, err := Open(s.Sealed, key, s.Context)
+	// Opened only as what was asked: the context the answer carries isn't trusted.
+	p, err := c.ProjectID(ctx)
 	if err != nil {
 		return nil, err
 	}
+	want := sealContext(p, env, consumer)
+	if s.Context != want {
+		return nil, &Error{Status: http.StatusBadGateway, Code: "sealed_context", Message: fmt.Sprintf("the sealed values are for %s, not %s", s.Context, want)}
+	}
+	plain, err := Open(s.Sealed, key, want)
+	if err != nil {
+		return nil, &Error{Status: http.StatusBadGateway, Code: "sealed_context", Message: "the sealed values don't open as " + want}
+	}
 	v := Values{Problems: s.Problems, Leases: s.Leases, Dynamic: s.Dynamic, Linked: s.Linked, Followed: s.Followed}
 	if err := json.Unmarshal(plain, &v.Values); err != nil {
-		return nil, errors.New("the sealed values aren't a map")
+		return nil, &Error{Status: http.StatusBadGateway, Message: "the sealed values aren't a map"}
 	}
 	return &v, nil
 }
@@ -823,7 +905,7 @@ func (c *Client) Digest(ctx context.Context, env, path string) (string, error) {
 }
 
 // DigestSince long-polls the digest: it answers as soon as it differs from since, or with the same
-// one once wait (at most a minute) runs out. A server without long polls answers at once.
+// one once wait (at most 25 s, the server's limit) runs out. A server without long polls answers at once.
 func (c *Client) DigestSince(ctx context.Context, env, path, since string, wait time.Duration) (string, error) {
 	e, err := c.env(ctx, env)
 	if err != nil {
@@ -878,8 +960,30 @@ type Watch struct {
 	OnError func(error)
 }
 
+// watchBackoff is how long a watch waits after a round that failed (failures in a row), as
+// @roll/secrets does: 1 s doubling with each failure, with jitter, never past every; at least a
+// 429's Retry-After (at most an hour); and a refused token (401, 403) all of every, since asking
+// again soon won't change it.
+func watchBackoff(err error, failures int, every time.Duration) time.Duration {
+	d := min(every, time.Second<<min(failures-1, 20))
+	backoff := d/2 + rand.N(d/2+1)
+	var e *Error
+	if !errors.As(err, &e) {
+		return backoff
+	}
+	if e.Status == http.StatusUnauthorized || e.Status == http.StatusForbidden {
+		return every
+	}
+	if e.Status == http.StatusTooManyRequests && e.RetryAfter > 0 {
+		return max(min(e.RetryAfter, time.Hour), backoff)
+	}
+	return backoff
+}
+
 // Watch calls w.OnChange with env's values now, then again whenever its digest moves, renewing
 // the dynamic leases of the latest values meanwhile (as `roll run --watch` does), until ctx ends.
+// A read that fails goes to w.OnError and is tried again after a wait (watchBackoff); the watch
+// never stops by itself.
 func (c *Client) Watch(ctx context.Context, env string, w Watch) error {
 	every, renewEvery := w.Every, w.RenewEvery
 	if every <= 0 {
@@ -895,15 +999,31 @@ func (c *Client) Watch(ctx context.Context, env string, w Watch) error {
 	var last string
 	var leases []string
 	var h held
-	tick := func() {
-		// A long poll: a change arrives within a second or two (Every paces a server without them).
+	// Rounds that failed in a row: the wait after one grows with them (watchBackoff).
+	failures := 0
+	failed := func(err error) time.Duration {
+		failures++
+		fail(err)
+		return watchBackoff(err, failures, every)
+	}
+	// tick reads the digest, and the values when it moved, and says when to ask again: at once
+	// after a held long poll or a change, after every when the server answered at once (no long
+	// polls), and after a backoff when a read failed (the digest still differs, so asking at once
+	// would loop).
+	tick := func() time.Duration {
+		// A long poll: a change arrives within a second or two.
+		asked := time.Now()
 		now, err := c.DigestSince(ctx, env, w.Path, last, 25*time.Second)
 		if err != nil {
-			fail(err)
-			return
+			return failed(err)
+		}
+		again := every
+		if last != "" && (now != last || time.Since(asked) >= time.Second) {
+			again = 0
 		}
 		if now == last {
-			return
+			failures = 0
+			return again
 		}
 		var v *Values
 		if w.Consumer != "" {
@@ -912,9 +1032,9 @@ func (c *Client) Watch(ctx context.Context, env string, w Watch) error {
 			v, err = c.deltaValues(ctx, env, w.Path, &h)
 		}
 		if err != nil {
-			fail(err) // the next tick tries again
-			return
+			return failed(err) // the next tick tries again
 		}
+		failures = 0
 		before := last
 		last = now
 		if len(v.Problems) > 0 {
@@ -923,23 +1043,27 @@ func (c *Client) Watch(ctx context.Context, env string, w Watch) error {
 				last = ""
 			}
 			fail(&Error{Status: 409, Code: "unresolved", Message: fmt.Sprintf("%s doesn't resolve: %s: %s", env, v.Problems[0].Key, v.Problems[0].Problem)})
-			return
+			return again
 		}
 		leases = v.Leases
 		if err := w.OnChange(v); err != nil {
+			if before == "" {
+				last = ""
+			}
 			fail(err)
 		}
+		return again
 	}
-	tick()
-	check, renew := time.NewTicker(every), time.NewTicker(renewEvery)
-	defer check.Stop()
+	next := time.NewTimer(0)
+	renew := time.NewTicker(renewEvery)
+	defer next.Stop()
 	defer renew.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-check.C:
-			tick()
+		case <-next.C:
+			next.Reset(tick())
 		case <-renew.C:
 			for _, l := range leases {
 				if _, err := c.Renew(ctx, l, 0); err != nil {

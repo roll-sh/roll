@@ -306,9 +306,11 @@ lifetime, its idle days, the wait for a person) leaves it, so it saves; in the a
 approval rules' add rows it adds. Enter also creates a search watch, a machine client, an
 enterprise provider and an AI client (from its name; never from a rules builder's fields), and adds
 a preview deploy hook. `apps/dashboard/scripts/enter-does-nothing.mjs` lists inputs with no form or
-key-handling container around them in their own file: 84 in 47 files, from 146; search's
-pipelines (4), access audit and consent, the apps shell and secrets' audit and environments (3
-each) are next.
+key-handling container around them in their own file: 80 in 47 files, from 146. Enter also opens
+an app's shell, downloads a path from it, and saves a protected environment's approval policy.
+Left on purpose: the audit filters (both apply as you type), MCP's consent screen (giving a client
+access stays a click), search pipelines' processor fields (one document, saved from its editor)
+and a protected environment's type-the-name delete.
 
 ## The project page
 
@@ -407,10 +409,30 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **At phone width, the stat figures' sub-lines clip** ("scaled to zero", "wakes on the first
-   connection", a database's id): the figures grid keeps two columns at 390 px. Then empty states'
-   wording and first action, compared side by side across products. Tables passed: numbers are
-   mono through their table's class everywhere; an app's metrics were the one left-aligned table.
+1. **A fresh review against Linear and Vercel.** The 2026-11-30 evening review's list is done
+   (below); the next pass refreshes this list.
+
+Looked at and fixed in the 2026-11-30 evening review (a fresh reviewer; shots in
+`~/.cache/roll-polish/review-1130b/`):
+- Light mode: the sidebar's current page and every hover were white on white (`bg-white/[…]`, 70
+  uses in 22 files); they're `bg-fg/[…]` now (#1527).
+- Segmented labels wrapped ("Claude Code" on two lines), and command blocks cut off under their
+  copy button; labels stay on one line and commands wrap. Side-by-side panels stretched to one
+  height left 200–430 px of blank; they size to their content (#1528).
+- Framed pages' titles used four sizes; they use the dashboard's one (#1529).
+- Redis's card said "Idle" where every other card and its own page say "scaled to zero"; its
+  Clients figure said "async durability"; the queues' Stored line printed a server path; the
+  default vhost was a lone "/" (#1530).
+- Word figures ("scaled to zero") were 20 px semibold mono; they're in the UI face. A project's
+  icon letters showed capitals but saved as typed (#1531).
+- Home listed each project's spend twice (its card and the month panel) (#1532).
+- MCP and access's token policy was a run-on sentence of nine controls; it's a titled panel, one
+  setting a row, that says "Saved" (#1538).
+- 142 lucide icons were 12 px; they're 14 px (#1541).
+
+Looked at and left: "View on roll.sh" in roll code (the rule covers the logo, lockups and titles;
+this names where the link goes). A bucket's name in mono (an identifier). Pages outside the frame
+(sign-in, consent, shares) keep their own title sizes.
 
 Looked at and fixed in the 2026-11-30 review (the pages the earlier sweeps skipped: Deploy,
 Invites, Testers, agents' Connect and Shares, a token's page, queues' tabs, code's owner and repo

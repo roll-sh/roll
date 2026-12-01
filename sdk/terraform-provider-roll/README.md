@@ -3,8 +3,10 @@
 roll secrets as code (docs/secrets.md, "Terraform"): a project's environments, its keys (a value,
 or a link to a roll resource on the project's canvas) and, as a data source, an environment's
 values for another provider's configuration. Also roll apps' services (docs/apps/README.md,
-"Terraform"), machine clients, and roll search's clusters, API keys and snapshot repositories
-(docs/search/README.md, "Terraform").
+"Terraform"), roll search's clusters, API keys and snapshot repositories
+(docs/search/README.md, "Terraform"), and access as code (docs/permissions.md, "Testing access as
+code"): tokens, machine clients, roll's token policy, the MCP gateway's upstreams, and a data
+source that asks roll's evaluator for a decision so a plan can assert it.
 
 ```hcl
 provider "roll" {
@@ -179,7 +181,8 @@ resource "roll_app_service" "web" {
 
 resource "roll_app_service" "nightly" {
   name     = "nightly"
-  image    = "ghcr.io/acme/jobs:1"
+  image    = "ghcr.io/acme/jobs:1"                 # private: its login comes with it
+  registry_wo = { username = "acme-bot", password = var.ghcr_token }   # write-only; kind = "ecr" too
   type     = "cron"
   schedule = "0 3 * * *"                           # or in run, with its timezone and retries
   run      = jsonencode({ timezone = "Europe/Budapest", retries = 2 })
@@ -239,6 +242,27 @@ resource "roll_app_notification" "failures" {
   events = ["deploy.failed", "crash_loop"]
 }
 
+# The project's public status page: what it shows (incidents are posted as they happen).
+resource "roll_app_status_page" "status" {
+  title = "Acme status"
+  items = [{ service = roll_app_service.web.id, check = "home" }]   # none: every check and heartbeat
+}
+
+# A private registry's login for an image service. The password is write-only (Terraform 1.11+).
+resource "roll_app_registry_login" "ghcr" {
+  service             = roll_app_service.nightly.id
+  username            = "acme-bot"
+  password_wo         = var.ghcr_token
+  password_wo_version = 1          # bump it to send a new one
+  # kind = "ecr": username is the access key's id, password_wo its secret access key.
+}
+
+# A URL that deploys production when POSTed to (CI, a registry's webhook): .url, sensitive.
+resource "roll_app_deploy_hook" "ci" {
+  service  = roll_app_service.web.id
+  rotation = 1                     # change it for a new URL; the old one stops working
+}
+
 data "roll_app_service" "api" {
   name = "api"                   # made elsewhere: .url, .environments
 }
@@ -268,6 +292,54 @@ resource "roll_machine_client" "web_ci" {
     # audience: roll's API URL when left out
   }
   # or, instead of oidc, a key it signs with: public_jwk = jsonencode({ kty = "OKP", crv = "Ed25519", x = "…" })
+}
+
+# Access as code (docs/permissions.md, "Testing access as code"): a token with any rules, tested
+# by roll's own evaluator before it's made. A plan whose rules would let the agent delete a
+# database without asking fails here, and nothing is applied.
+locals {
+  agent_rules = jsonencode([
+    { product = "postgres", resources = [{ project = "prj_…" }], actions = { read = "allow", write = "allow", delete = "ask" } },
+  ])
+}
+
+data "roll_access_check" "agent_delete" {
+  method = "DELETE"
+  path   = "/v1/projects/prj_…"
+  rules  = local.agent_rules       # or token = "tok_…" for one that exists; neither: the provider's own
+  lifecycle {
+    postcondition {
+      condition     = self.decision != "allow"
+      error_message = "the agent's token must ask before it deletes a database"
+    }
+  }
+}
+
+resource "roll_token" "agent" {
+  name       = "agent"
+  rules      = local.agent_rules
+  expires_at = "2027-06-01T00:00:00Z"
+  depends_on = [data.roll_access_check.agent_delete]
+  # .token is the secret (rlt_…), sensitive, set once when it's made
+}
+
+# roll's rules for every token: the operator's, one per server.
+resource "roll_access_policy" "tokens" {
+  max_days       = 90
+  require_expiry = true
+  approve_people = ["reveal", "admin"]
+  approval_rules = jsonencode([{ product = "secrets", actions = ["reveal"], environments = ["production"], approvals = 2 }])
+  mcp_lockdown   = true
+}
+
+# Another MCP server behind roll's gateway (docs/mcp.md). Its credential is write-only.
+resource "roll_mcp_upstream" "docs" {
+  name                  = "docs"
+  url                   = "https://mcp.example.com/mcp"
+  credential_wo         = var.docs_mcp_key
+  credential_wo_version = 1
+  calls_per_minute      = 600
+  # project             = "prj_…"   # at home in a workspace project: its members reach it by role
 }
 
 # roll search (docs/search/README.md, "Terraform"): a cluster, a key for a client, a snapshot
@@ -355,6 +427,45 @@ provider "elasticstack" {
   the pinned keys), and a `public_jwk` isn't read back at all, so when either is in the file the
   first apply after an import registers it again (a rotate).
 
+- `roll_token` is a token with rules of any product, where `roll_secrets_token` writes one
+  secrets rule for you. `rules` is JSON, the list `POST /v1/access/tokens` takes
+  (docs/permissions.md, "The grant"): roll reads it, and a mistake in it is roll's error at apply
+  (or at plan, through `data "roll_access_check"`). Its name, rules, `expires_at`, `ip_allow`,
+  `rate_per_minute` and `ask_otherwise` change in place on the grant, so its secret stays. The
+  secret is in `.token` (sensitive) from when it's made and is never read back: keep the state as
+  private as the token, or use `roll_machine_client`, which has no secret. It needs the
+  operator's token or one with `admin` on `access`, which makes and changes only rules it covers.
+  Import it by its id (`tok_…`): everything but the secret.
+- `data "roll_access_check"` asks roll what it would decide for one request (`POST
+  /v1/access/check`): `decision` is `allow`, `ask` or `deny`, with the `product`, `action`,
+  `resource` and `route` it was decided as. Give it `rules` (decided as a token made with them
+  would be, and never stored), a `token` id, or neither (the provider's own credential). The
+  operator's token asks about any rules and any token; a scoped one only about itself and rules
+  within its own. Assert the answer in a `postcondition` or a `check` block: with `rules` from
+  the file it's read at plan, so a change that grants too much fails before anything is applied.
+  It decides against what exists in the roll it asks (a path names a real resource).
+- `roll_access_policy` is roll's token policy (the operator's token; one per server, imported by
+  `policy`). It owns every setting it has: one left out is off, and destroying it turns them all
+  off. A setting of a newer roll that this provider doesn't have is left as it is.
+  `approval_rules` and `agents_ask` are JSON, as `PUT /v1/access/policy` takes them.
+- `roll_mcp_upstream` registers an MCP server behind roll's gateway. roll changes only its
+  limits in place (`calls_per_minute`, `per_caller_per_minute`); a new `name`, `url`, `auth`,
+  `project`, header or `credential_wo_version` registers it again, and the old one's pinned tools
+  go with it. `project` (optional, `prj_…`) registers it at home in a workspace project
+  (docs/mcp.md, "In a project"): the project's members reach it as their roles there allow, and a
+  token of one of its admins may register it there (without a credential: only the operator's
+  token sets one). Left out, it's the whole deployment's. roll has no route that moves an
+  upstream between projects, so a new `project` registers it again there; while its project is
+  deleted (and restorable) roll answers no project, and the state keeps the one it had. `credential_wo` is write-only (Terraform 1.11+): sealed by roll, never read back, never in
+  the plan or the state, and the operator's token alone may set one. `url` is in the state though
+  roll answers only its origin: a hosted server's URL with a key in its path makes the state as
+  private as that key. Import it by its id (`mcpu_…`): the URL in the file is taken as roll's
+  when it's at the origin roll shows. Not in Terraform yet: reviewing and pinning its tools,
+  each tool's curation (another name, a description, hidden, a stricter action), and an `oauth`
+  upstream's client registered by hand (`auth = "oauth"` has roll find the authorization server
+  and register itself). An upstream offers nothing until a person has reviewed it, in the
+  dashboard or with `roll mcp upstream review`.
+
 - A search cluster's `name` replaces it; everything else changes in place (`PATCH`), `flavor`
   too: roll switches the cluster between Elasticsearch and OpenSearch keeping its id and its data
   (it reloads as soon as no request runs), where a replacement would delete it and make a new,
@@ -420,10 +531,10 @@ provider "elasticstack" {
   go in `access_password_wo` and `access_token_wo` (write-only, Terraform 1.11+; bump
   `access_password_wo_version` or `access_token_wo_version` to send a new one). roll takes an
   environment's `access` whole, so with either set the environment's access is this resource's:
-  write the rest of it (`signed_in`, `sso`, `callers`…) in `settings`' `access`, and an apply
-  that changes any of it (or bumps a version) sends them together. An apply that changes
-  something else (its branch, a rate limit) sends no `access`: roll leaves it as it is, and its
-  visitors stay signed in. Taken out with its version, the password
+  write the rest of it (`signed_in`, `sso`, `callers`…) in `settings`' `access`, and every
+  apply sends them together, so an access changed outside Terraform is put back by the next one.
+  roll keeps the password's hash when the same one comes again, so its visitors stay signed in.
+  Taken out with its version, the password
   goes; with no `access` left in `settings` either, the environment is open again. A state made
   before this (a password inside `settings`) loses it at the next apply, once the file has moved
   it.
@@ -466,6 +577,31 @@ provider "elasticstack" {
   - A state made before `headers_wo` (`headers` in the state) is upgraded: the headers leave it,
     and so does a `url` with a login in it. Rename `headers` to `headers_wo` and add
     `headers_wo_version`; the next apply sends them once more.
+
+- `roll_app_status_page` is the project's one page: its title and items (a service by id, an
+  environment, production when left out, and one check or heartbeat by name), changed in place
+  and read back; none shows every check and heartbeat. Its incidents (and its own domain) aren't
+  configuration. Making or changing it takes admin on the project's apps: it makes the project's
+  service names public. Import it as `prj_…`.
+
+- `roll_app_registry_login` is an image service's private registry login (one a service).
+  `password_wo` is write-only (Terraform 1.11+) and roll never answers it, so a change made to it
+  elsewhere isn't detected; the API takes no login without its password, so every change to the
+  login (its username, server, kind or region, or a bumped `password_wo_version`) sends the
+  file's password with it. A login removed elsewhere, or dropped by roll when the image moves to
+  another registry, plans a new one. Import it as `svc_…`: the first apply after it with a
+  `password_wo_version` sends the file's login. A service's first deploy starts when it's made,
+  before this resource exists: give the service its login in `registry_wo` (Railway's
+  `registry_credentials`), sent in the create, and keep this resource beside it to rotate it.
+  `registry_wo` is write-only, all of it, and only ever sent when the service is made: a change to
+  it plans nothing.
+
+- `roll_app_deploy_hook` is an environment's deploy hook (one an environment). Its URL is the
+  credential, and roll shows it once, when it's made: `.url` is kept in the state (sensitive) from
+  that answer and never read back. Changing `rotation` makes a new URL in place and the old one
+  stops working; a hook revoked elsewhere (roll revokes a leaked one) plans a new one. Import it
+  as `svc_…/<environment>`, without its URL: change `rotation` to have one in the state. Two of
+  them on one environment take each other's place.
 
 - Identities, syncs and tokens don't change in place: every attribute replaces them, and so do
   `roll_secrets_ca`, `roll_secrets_ssh_ca`, `roll_secrets_transit_key` and
