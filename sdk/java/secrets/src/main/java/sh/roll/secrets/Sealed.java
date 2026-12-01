@@ -12,7 +12,10 @@ public record Sealed(int v, String epk, String nonce, String ct) {
         if (o == null) {
             return new Sealed(0, "", "", "");
         }
-        return new Sealed((int) Json.num(o, "v"), Json.str(o, "epk"), Json.str(o, "nonce"), Json.str(o, "ct"));
+        // Compared whole, never narrowed: 4294967297 isn't version 1.
+        Object v = o.get("v");
+        int version = v instanceof Long n && n == n.intValue() ? n.intValue() : 0;
+        return new Sealed(version, Json.str(o, "epk"), Json.str(o, "nonce"), Json.str(o, "ct"));
     }
 
     @Override

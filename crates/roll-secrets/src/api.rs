@@ -967,6 +967,12 @@ struct ResolveBody {
     consumer: String,
     #[serde(default)]
     seal_to: Option<String>,
+    /// The context the values are sealed for (docs/secrets.md, "Sealed resolves"): 1 (the default,
+    /// for clients from before 2) `roll-secrets:<project>:<env>:<consumer>`, 2
+    /// `roll-secrets:v2:<project>:<env>:<folder>:<consumer>`, which a box for another folder of
+    /// the environment doesn't open as. No v1 context starts `roll-secrets:v2:`: projects are `prj_…`.
+    #[serde(default)]
+    seal_version: Option<u8>,
     /// The consumer runs code nobody vetted (a preview or a check of a change): nothing from a
     /// protected environment resolves, asked for or reached through a reference, an import or
     /// an ephemeral environment's base.
@@ -1004,7 +1010,14 @@ async fn resolve(State(s): S, Who(c): Who, Path((project, env)): Path<(String, S
     if !ok_consumer {
         return Err(Error::BadRequest("consumer is kind:name (app:web, preview:acme/site#12)".into()));
     }
-    let path = r.path.unwrap_or_else(|| "/".into());
+    let path = crate::names::path(r.path.as_deref().unwrap_or("/"))?;
+    let seal = match (r.seal_to, r.seal_version.unwrap_or(1)) {
+        (None, _) if r.seal_version.is_some() => return Err(Error::BadRequest("seal_version goes with seal_to".into())),
+        (None, _) => None,
+        (Some(to), 1) => Some((to, format!("roll-secrets:{project}:{env}:{consumer}"))),
+        (Some(to), 2) => Some((to, format!("roll-secrets:v2:{project}:{env}:{path}:{consumer}"))),
+        _ => return Err(Error::BadRequest("seal_version is 1 or 2".into())),
+    };
     let (p, e, cons) = (project.clone(), env.clone(), consumer.clone());
     let (untrusted, dynamic, codes, placeholders, minutes, maker) = (r.untrusted, r.dynamic, r.codes, r.placeholders, r.placeholder_minutes, r.maker);
     if (minutes.is_some() || maker.is_some()) && !placeholders {
@@ -1019,11 +1032,10 @@ async fn resolve(State(s): S, Who(c): Who, Path((project, env)): Path<(String, S
         Ok::<_, Error>(v)
     })
     .await?;
-    let out = match r.seal_to {
+    let out = match seal {
         None => ok(&v),
-        Some(to) => {
+        Some((to, context)) => {
             let plain = zeroize::Zeroizing::new(serde_json::to_vec(&v.values).expect("JSON"));
-            let context = format!("roll-secrets:{project}:{env}:{consumer}");
             let sealed = crate::crypto::seal_to(&to, &context, &plain).map_err(|e| Error::BadRequest(e.to_string()))?;
             ok(json!({ "sealed": sealed, "context": context, "problems": v.problems, "leases": v.leases, "dynamic": v.dynamic, "linked": v.linked, "followed": v.followed, "placeholders": v.placeholders }))
         }

@@ -2887,12 +2887,22 @@ async fn values_are_sealed_for_services_and_never_appear_in_the_audit_log() {
     let sealed: roll_secrets::crypto::Sealed = serde_json::from_value(r["sealed"].clone()).unwrap();
     let plain = roll_secrets::crypto::open_sealed(&sk, r["context"].as_str().unwrap(), &sealed).unwrap();
     assert_eq!(serde_json::from_slice::<Value>(&plain).unwrap()["STRIPE_KEY"], "sk_live_123");
+    assert_eq!(r["context"], format!("roll-secrets:{}:production:app:web", api.project), "clients from before seal_version 2");
 
     let audit = api.ok(Method::GET, "/audit", None).await;
     let actions: Vec<&str> = audit.as_array().unwrap().iter().map(|a| a["action"].as_str().unwrap()).collect();
     assert_eq!(&actions[..3], ["secrets.resolve", "secrets.export", "secrets.write"]);
     assert_eq!(audit[0]["summary"], "resolved 2 values for app:web");
     assert!(!audit.to_string().contains("sk_live_123"));
+
+    // From seal_version 2 the box names the folder (in its one spelling): one sealed for another
+    // folder of the environment doesn't open as this one.
+    let ask = |path: &str| json!({ "consumer": "app:web", "path": path, "seal_to": roll_secrets::crypto::public_key(&sk), "seal_version": 2 });
+    let (root, api_folder) = (api.ok(Method::POST, "/environments/production/resolve", Some(ask("/"))).await, api.ok(Method::POST, "/environments/production/resolve", Some(ask("/api/"))).await);
+    assert_eq!(api_folder["context"], format!("roll-secrets:v2:{}:production:/api:app:web", api.project));
+    let sealed: roll_secrets::crypto::Sealed = serde_json::from_value(api_folder["sealed"].clone()).unwrap();
+    assert!(roll_secrets::crypto::open_sealed(&sk, root["context"].as_str().unwrap(), &sealed).is_err());
+    assert!(roll_secrets::crypto::open_sealed(&sk, api_folder["context"].as_str().unwrap(), &sealed).is_ok());
 
     // Other managers' JSON exports import too.
     let j = api.ok(Method::POST, "/environments/staging/import", Some(json!({ "json": [{ "key": "FROM_DOPPLER", "value": "d" }, { "key": "PORT", "value": 8080 }] }))).await;
