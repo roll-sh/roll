@@ -2399,12 +2399,9 @@ code's tools through `/v1/mcp?toolsets=code`, where their session decides throug
    and reads how they went ([Limits and health](#limits-and-health)). What's left, in order:
    a person's tokens in roll secrets once it has a home
    for a credential that is a person's and no project's (they're sealed in roll-access until
-   then, and why is written there); a `roll://` reference to the project's own secret as the
-   shared credential of an upstream at home in a project ([In a project](#in-a-project)): bound
-   with roll secrets' `bind_ref` when it's set, its maker stored where no tenant writes it, and
-   read with `resolve_as` on each call (the maker re-checked every time), never logged or
-   answered; refused for the deployment's upstreams, which belong to no project. Also: the
-   dashboard's "Add a server" for a project's admin (today the API and the CLI), `project` on
+   then, and why is written there). A project upstream's shared credential can be a roll
+   secret ([The credential](#the-credential)). Also: the dashboard's "Add a server" for a
+   project's admin (today the API and the CLI), `project` on
    Terraform's `roll_mcp_upstream`, and upstreams per group (a group's role on a project already
    reaches them).
 2. **The user's decisions on Postgres superusers** (found 2026-11-30 with roll secrets): (a) whether a tenant on the hosted fleet ever holds a project's superuser (the dashboard's SQL console, `admin` grants' SQL; Neon never gives it out), since `COPY … TO PROGRAM` is a shell in the compute container; (b) network isolation between computes (today one shared Docker network `roll`, with the host reachable through `host-gateway`; IMDS is blocked by hop limit 1). Meanwhile secrets, apps and previews hand code the branch's owner role (`app_connection_uri`), not the superuser.
