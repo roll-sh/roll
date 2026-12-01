@@ -179,6 +179,7 @@ fn audit(a: &Access, parent: &Grant, child: &Grant, depth: usize, ip: Option<std
         client: None,
         user: parent.user.clone(),
         connection: None,
+        rule: None,
     };
     if let Some(e) = a.store.queue_audit(e) {
         a.store.audit(&e);
