@@ -1036,8 +1036,21 @@ which copies every setting, comes with its own routes (slice 3).
   notifications arrive: it backs off as an idle look does, and the next notification wakes it.
   The 1 s to 30 s backoff stays as the fallback for a lost message (a node restarting, a call
   that failed).
-- **Cost** (`probe_follow_looks`, scaled ten times: a 100 ms poll and a 3 s idle poll for 1 s
-  and 30 s, each 30 s window for five minutes): MEASURED
+- **Cost** (`probe_follow_looks`, `--ignored`; scaled ten times: a 100 ms poll and a 3 s idle
+  poll for 1 s and 30 s, each 30 s window for five minutes of rolld's time), looks per five
+  minutes of one follower index:
+
+  | Leader | Polling (1a) | Notified (1b) |
+  |---|---|---|
+  | idle | 10 | 10 |
+  | a write every 10 s | 125 | 61 |
+
+  An idle follower costs what it did: about 120 looks an hour, some 720 requests (§10), all of
+  them the fallback, which stays at 30 s so a lost message costs at most that. A leader that
+  writes now and then halves its follower's looks: each write is one look when it lands, and
+  the rest are the fallback. A longer fallback while notifications arrive would take the idle
+  cost down with it; that is a setting (`--search-follow-idle-poll`), and the fallback's length
+  is the delay a lost message costs.
 
 **Section 7's other 1b points, deferred.**
 - **`forget_follower` and the retention view** (the leader's `_stats` showing each follower's
