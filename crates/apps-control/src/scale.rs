@@ -1,9 +1,10 @@
 //! Workers that follow their work (docs/apps/README.md, "Workers that follow their work"): a
 //! worker with `run.scale` runs one instance per `per_instance` messages its stream consumer
-//! group is behind, within `min_instances`–`max_instances`. Every ten seconds the service's
-//! owner reads the lag (only for a stream on the service's own project: another tenant's stream
-//! is never read) and sets the worker's target; the reaper starts instances at once and stops
-//! one only after fewer were wanted for `scale_down_after`.
+//! group is behind, or its queue holds, within `min_instances`–`max_instances`. Every ten
+//! seconds the service's owner reads the lag or the depth (only for a stream or queue on the
+//! service's own project: another tenant's is never read) and sets the worker's target; the
+//! reaper starts instances at once and stops one only after fewer were wanted for
+//! `scale_down_after`.
 //!
 //! With `metric` instead, the worker follows a gauge of its own: the newest point of each of its
 //! series from the last minute (its Prometheus endpoint's, [`crate::prom`], or its SDK's OTLP
@@ -44,6 +45,24 @@ impl Apps {
             }
             let sid = l.service.clone();
             let Ok(svc) = self.db(move |s| s.service(&sid)).await else { continue };
+            if !sc.vhost.is_empty() {
+                if let Err(why) = self.queue_followable(&svc.project, &sc.vhost) {
+                    l.note_scale(&format!("scaling on a queue is off: {why}"));
+                    l.set_wanted(0, None);
+                    continue;
+                }
+                match self.deps.resources.depth(&sc.vhost, &sc.queue).await {
+                    Ok(depth) => {
+                        l.note_scale("");
+                        l.set_wanted(sc.instances(depth, run.min_instances, run.max_instances), Some(depth));
+                    }
+                    Err(e) => {
+                        l.forget_backlog();
+                        l.note_scale(&format!("scale: reading {}'s depth: {e:#}", sc.queue));
+                    }
+                }
+                continue;
+            }
             // A canvas proves ownership only where the operator placed it (as roll secrets
             // refuses links on a person's project).
             if let Err(why) = self.stream_followable(&svc.project, &sc.stream) {
@@ -66,6 +85,21 @@ impl Apps {
 }
 
 impl Apps {
+    /// Whether a service of `project` may read `vhost`'s queues: it's on the project's canvas,
+    /// and the project stands for it (`Workspace::trusts`: the operator's project, or one whose
+    /// owner roll can tell it's theirs). Another tenant's queue is never read.
+    pub(crate) fn queue_followable(&self, project: &str, vhost: &str) -> std::result::Result<(), String> {
+        let ws = self.deps.workspace.as_ref().ok_or("no workspace on this node")?;
+        let p = ws.get(roll_workspace::Scope::All, project).map_err(|e| format!("its project: {e}"))?;
+        if !p.resources.iter().any(|r| r.kind == roll_workspace::Kind::Queue && r.r#ref == vhost) {
+            return Err(format!("queue {vhost} isn't on this service's project"));
+        }
+        if !ws.trusts(&p, roll_workspace::Kind::Queue, vhost) {
+            return Err(format!("queue {vhost} is on this project's canvas, but roll can't tell it's the project's"));
+        }
+        Ok(())
+    }
+
     /// A gauge of the environment's own, now: each series' newest point of the last minute, the
     /// largest or the sum. An error says why there's nothing to follow.
     pub(crate) async fn gauge(self: &Arc<Self>, service: &str, env: &str, name: &str, sum: bool) -> Result<f64, String> {

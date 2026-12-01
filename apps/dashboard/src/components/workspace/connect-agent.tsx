@@ -230,6 +230,15 @@ export function ConnectAgent({ prominent }: { prominent: boolean }) {
             )}
             {error && <p className="rise mt-2.5 text-[11.5px] text-danger">{error}</p>}
           </div>
+          <Link
+            href="/dashboard/access"
+            onClick={() => toggle(false)}
+            className="flex items-center gap-2 border-t border-line px-4 py-2.5 text-[11.5px] text-muted transition-colors duration-150 hover:text-fg"
+          >
+            <KeyRound className="size-3.5 text-subtle" />
+            Tokens, approvals and the audit log
+            <ArrowUpRight className="ml-auto size-3.5 text-subtle" />
+          </Link>
         </PopoverPopup>
       </Popover>
     </AgentsLayer>

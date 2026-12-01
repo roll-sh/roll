@@ -802,7 +802,23 @@ static TOOLS: &[Tool] = &[
         ],
     ),
     t("access_list_approvals", "List approvals", "Approvals, newest first: pending ones wait for the operator.", "access", "GET", "/v1/access/approvals", &[q("state", Ty::Choice(&["pending", "approved", "denied", "expired", "used"]), "Only approvals in this state"), q("grant", Ty::Str, "Only this token's or connection's approvals (its id)"), q("limit", Ty::Int, "At most this many, newest first (default 100, up to 500)")]),
-    t("access_audit_log", "Audit log", "Every request made with a token and every MCP tool call, newest first.", "access", "GET", "/v1/access/audit", &[q("grant", Ty::Str, "Only this token (tok_…)"), q("product", Ty::Str, "Only this product"), q("decision", Ty::Str, "allow, deny or ask"), q("limit", Ty::Int, "At most (default 100)")]),
+    t(
+        "access_audit_log",
+        "Audit log",
+        "Every request made with a token, every MCP tool call and every change a person made signed in, newest first. Each MCP call's row names its connection (conn_…): pass it as connection for one agent session's actions end to end.",
+        "access",
+        "GET",
+        "/v1/access/audit",
+        &[
+            q("grant", Ty::Str, "Only this token (tok_…)"),
+            q("connection", Ty::Str, "Only this MCP connection (conn_…, a row's connection): one agent session's calls"),
+            q("user", Ty::Str, "Only what this person did (usr_…): their sessions' changes and their own tokens' requests"),
+            q("source", Ty::Str, "Only rows of this kind: mcp (tool calls), api (token requests), session (people's changes), product (products' events), access (changes to tokens), accounts (sign-ins), gateway (sign-ins to MCP servers)"),
+            q("product", Ty::Str, "Only this product"),
+            q("decision", Ty::Str, "allow, deny or ask"),
+            q("limit", Ty::Int, "At most (default 100)"),
+        ],
+    ),
     t("access_activity", "Agent activity: tools, connections, days", "How agents used roll's MCP server lately (default 7 days, up to 30): per tool its calls, refused and failed calls, average, median, 95th percentile and longest duration and last call; per connection; per day. Answers \"which tools fail\" and \"which agent is busiest\". A person's are their own connections'.", "access", "GET", "/v1/access/activity", &[q("days", Ty::Int, "Days back, 1-30 (default 7)")]),
     t(
         "access_send_feedback",
@@ -1540,7 +1556,7 @@ static TOOLS: &[Tool] = &[
         b("name", Ty::Str, "New name"),
         b("source", Ty::Obj, "Where it's built from (repo or image), as apps_get_service shows it"),
         b("build", Ty::Obj, "Build settings to change"),
-        b("run", Ty::Obj, "Run settings to change (instances, memory, start command, h2c, alerts {memory_pct, error_pct, p95_ms}; schedules [{name, schedule (cron or @daily), command, timezone?, timeout_s?}] runs commands as jobs of the live deployment, replacing the list; health checks health_path, health_every_s, health_failures, or a worker's health_command; rollout {steps, step_s, error_pct, manual?} for gradual rollouts (manual waits for apps_rollout); rebuild_on_base rebuilds the same revision when a base image moves; only size, scale, health checks, timers, alerts, rollout and restarts are write; any other run setting needs deploy, as source and build do; a worker's scale {stream, group, per_instance} needs read on that stream)"),
+        b("run", Ty::Obj, "Run settings to change (instances, memory, start command, h2c, alerts {memory_pct, error_pct, p95_ms}; schedules [{name, schedule (cron or @daily), command, timezone?, timeout_s?}] runs commands as jobs of the live deployment, replacing the list; health checks health_path, health_every_s, health_failures, or a worker's health_command; rollout {steps, step_s, error_pct, manual?} for gradual rollouts (manual waits for apps_rollout); rebuild_on_base rebuilds the same revision when a base image moves; only size, scale, health checks, timers, alerts, rollout and restarts are write; any other run setting needs deploy, as source and build do; a worker's scale {stream, group, per_instance} needs read on that stream, {vhost, queue, per_instance} (a queue's depth) read on that queue)"),
     ]),
     t(
         "apps_deploy",
