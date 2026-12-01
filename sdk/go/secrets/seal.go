@@ -48,10 +48,15 @@ func boxKey(shared, epk, recipient []byte) ([]byte, error) {
 	return hkdf.Key(sha256.New, shared, salt, "roll-seal-v1", 32)
 }
 
-// sealContext is the associated data rolld seals a resolve's values with
-// (crates/roll-secrets/src/api.rs, resolve).
-func sealContext(project, env, consumer string) string {
-	return "roll-secrets:" + project + ":" + env + ":" + strings.TrimSpace(consumer)
+// sealContext is the associated data rolld seals a resolve's values with when asked for
+// seal_version 2 (crates/roll-secrets/src/api.rs, resolve): the folder in its one spelling, so a
+// box for another folder of env doesn't open as this one.
+func sealContext(project, env, path, consumer string) string {
+	folder := orRoot(path)
+	if len(folder) > 1 {
+		folder = strings.TrimSuffix(folder, "/")
+	}
+	return "roll-secrets:v2:" + project + ":" + env + ":" + folder + ":" + strings.TrimSpace(consumer)
 }
 
 // Open opens a box sealed to key for context.

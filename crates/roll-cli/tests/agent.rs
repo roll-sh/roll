@@ -134,8 +134,11 @@ fn wait_for(child: &mut Child, timeout: Duration) -> Option<std::process::ExitSt
 }
 
 /// The environment process `pid` was started with (Linux's `/proc/<pid>/environ`) holds none of
-/// the sandbox variables and not `secret`.
+/// the sandbox variables and not `secret`. Elsewhere there's no `/proc` to read: nothing to check.
 fn assert_environ_clean(pid: u32, secret: &str) {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
     let environ = std::fs::read(format!("/proc/{pid}/environ")).unwrap();
     let vars: Vec<String> = environ.split(|b| *b == 0).map(|v| String::from_utf8_lossy(v).into_owned()).collect();
     assert!(vars.iter().any(|v| v.starts_with("ROLL_AGENT_CONFIG=")), "that's the daemon's environment: {vars:?}");

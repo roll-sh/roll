@@ -1801,6 +1801,7 @@ async fn operator_audit(ctx: &Arc<Ctx>, name: &str, route: &str, status: u16, ar
             client: ctx.client.as_deref().map(str::to_string),
             user: None,
             connection: ctx.connection.as_deref().map(str::to_string),
+            rule: None,
         };
         let access = access.clone();
         if let Some(e) = access.store.queue_audit(e) {
@@ -1942,6 +1943,7 @@ async fn refused_audit(ctx: &Arc<Ctx>, name: &str, found: &guard::Found, started
         client: ctx.client.as_deref().map(str::to_string),
         user: None,
         connection: ctx.connection.as_deref().map(str::to_string),
+        rule: None,
     };
     if let Some(e) = access.store.queue_audit(e) {
         let _ = tokio::task::spawn_blocking(move || access.store.audit(&e)).await;

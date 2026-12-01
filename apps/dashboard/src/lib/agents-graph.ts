@@ -59,6 +59,8 @@ export interface GraphOptions {
   showArchived?: boolean;
   /** Provider subagents shown per thread at most (the newest). */
   maxSubagents?: number;
+  /** Terminals not to draw: a sign-in's, which its card drives (`components/agents/sign-in.tsx`). */
+  hidden?: ReadonlySet<string>;
 }
 
 export const keyOf = {
@@ -186,6 +188,7 @@ export function deriveGraph(data: AgentsData, opts: GraphOptions = {}): Graph {
   for (const r of terminals) {
     const t = r.value;
     if (t.thread && t.thread === opts.docked) continue;
+    if (opts.hidden?.has(t.id)) continue;
     if (!t.thread && !t.project && t.status === "exited" && t.exit_code === 0) continue;
     const parent = [t.thread && keyOf.thread(t.thread), t.project && keyOf.project(t.project), keyOf.machine(r.machine)].find(
       (k): k is string => !!k && nodes.has(k),
