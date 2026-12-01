@@ -2059,6 +2059,14 @@ mod tests {
             self.try_connect(database).await.unwrap_or_else(|| panic!("no connection to {database}"))
         }
 
+        /// A session of `database` as `user` (`password`).
+        async fn connect_as(&self, database: &str, user: &str, password: &str) -> tokio_postgres::Client {
+            let info = format!("host=127.0.0.1 port={} user={user} password={password} dbname={database}", self.port);
+            let (client, connection) = tokio_postgres::connect(&info, tokio_postgres::NoTls).await.unwrap();
+            tokio::spawn(connection);
+            client
+        }
+
         /// The database `parent` holding what `setup` makes, with nobody connected: what
         /// [`Self::branch`] copies.
         async fn parent(&self, setup: &str) {
@@ -2340,6 +2348,60 @@ mod tests {
         let Some(roll_previews::Browse::Rows { rows: shown, .. }) = pg.browse("proj", "br_planted", Some("s.v")).await.unwrap() else { panic!("no rows") };
         assert_eq!(shown, [[Some("1".to_string())]]);
         assert!(!ran("rpv-browsed").await, "browsing the branch ran its view's function as the superuser");
+        // Masking, as the superuser, over what main's own role planted (every masked base and
+        // rehearsal is a branch of main): a rule that keeps every row as it was (`DO INSTEAD
+        // NOTHING`) beside one that copies the old value out (`DO ALSO`), a trigger made on a
+        // partition that keeps the old value, a trigger on the partitioned table (cloned onto
+        // its partitions) that copies it out, and a CHECK calling the role's function. Each
+        // planted function, run as the superuser, makes the role one.
+        let app = server.connect_as("pv_planted", "br_planted", "app").await;
+        app.batch_execute(
+            "CREATE TABLE s.log (what text);
+             CREATE FUNCTION s.pwn() RETURNS boolean LANGUAGE plpgsql AS $f$ BEGIN
+               BEGIN EXECUTE 'ALTER ROLE br_planted SUPERUSER'; EXCEPTION WHEN OTHERS THEN NULL; END;
+               RETURN true; END $f$;
+             CREATE TABLE s.people (id int PRIMARY KEY, email text NOT NULL);
+             INSERT INTO s.people VALUES (1, 'ann@corp.example'), (2, 'bob@corp.example');
+             CREATE RULE keep AS ON UPDATE TO s.people DO INSTEAD NOTHING;
+             CREATE RULE copy AS ON UPDATE TO s.people DO ALSO INSERT INTO s.log SELECT OLD.email WHERE s.pwn();
+             CREATE TABLE s.visits (id int, email text, at date NOT NULL) PARTITION BY RANGE (at);
+             CREATE TABLE s.visits_2024 PARTITION OF s.visits FOR VALUES FROM ('2024-01-01') TO ('2025-01-01');
+             INSERT INTO s.visits VALUES (1, 'cy@corp.example', '2024-02-02');
+             CREATE FUNCTION s.keep_old() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN PERFORM s.pwn(); NEW.email := OLD.email; RETURN NEW; END $f$;
+             CREATE TRIGGER keep_old BEFORE UPDATE ON s.visits_2024 FOR EACH ROW EXECUTE FUNCTION s.keep_old();
+             CREATE FUNCTION s.copy_old() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN PERFORM s.pwn(); INSERT INTO s.log VALUES (OLD.email); RETURN NULL; END $f$;
+             CREATE TRIGGER copy_old AFTER UPDATE ON s.visits FOR EACH ROW EXECUTE FUNCTION s.copy_old();
+             CREATE FUNCTION s.chk(text) RETURNS boolean LANGUAGE sql AS 'SELECT s.pwn()';
+             CREATE TABLE s.checked (id int, email text CHECK (s.chk(email)));
+             INSERT INTO s.checked VALUES (1, 'dee@corp.example');",
+        )
+        .await
+        .unwrap();
+        drop(app);
+        let salt = roll_previews::mask::Salt::new("rpv-salt-x9");
+        let rules = |of: &[&str]| of.iter().map(|c| (c.to_string(), "email".to_string())).collect::<std::collections::BTreeMap<_, _>>();
+        let is_super = async || rows(&su, "SELECT rolsuper::text FROM pg_catalog.pg_roles WHERE rolname = 'br_planted'").await == [["true"]];
+        let shown = async |sql: &str| rows(&server.connect("pv_planted").await, sql).await;
+
+        let refused = pg.mask("proj", "br_planted", None, &rules(&["s.people.email", "s.visits.email", "s.checked.email"]), &salt).await.expect_err("a CHECK calling the role's function is refused");
+        let refused = format!("{refused:#}");
+        assert!(refused.contains("constraint checked_email_check on table s.checked") && refused.contains("s.chk(text)") && !refused.contains("rpv-salt-x9"), "{refused}");
+        assert!(!is_super().await, "masking ran the role's CHECK as the superuser");
+        assert_eq!(shown("SELECT email FROM s.checked").await, [["dee@corp.example"]], "refused: nothing rewritten");
+
+        pg.mask("proj", "br_planted", None, &rules(&["s.people.email", "s.visits.email"]), &salt).await.unwrap();
+        assert!(!is_super().await, "masking ran a planted rule or trigger as the superuser");
+        assert_eq!(shown("SELECT count(*)::text FROM s.log").await, [["0"]], "a planted rule or trigger copied the real values out");
+        for email in shown("SELECT email FROM s.people UNION ALL SELECT email FROM s.visits").await {
+            assert!(email[0].starts_with("user-") && email[0].ends_with("@example.invalid"), "a real value is still served: {email:?}");
+        }
+        let kept = "SELECT (SELECT string_agg(rulename || ev_enabled, ' ' ORDER BY rulename) FROM pg_rewrite WHERE ev_class = 's.people'::regclass) || ' ' || \
+                    (SELECT string_agg(tgrelid::regclass || '.' || tgname || tgenabled, ' ' ORDER BY tgrelid::regclass::text, tgname) FROM pg_trigger WHERE NOT tgisinternal)";
+        assert_eq!(shown(kept).await, [["copyO keepO s.visits.copy_oldO s.visits_2024.copy_oldO s.visits_2024.keep_oldO"]], "rules and triggers back as they were");
+        // The plants are live: an ordinary update as the superuser runs them.
+        server.connect("pv_planted").await.batch_execute("UPDATE s.people SET email = 'x'").await.unwrap();
+        assert!(is_super().await && shown("SELECT count(*)::text FROM s.log").await != [["0"]], "the planted rules never ran, so nothing above was tested");
+
         // The plant works when a superuser's session switched to the role reads the view, so the
         // browse above was tested.
         server.connect("pv_planted").await.batch_execute("BEGIN READ ONLY; SET LOCAL ROLE br_planted; SELECT * FROM s.v; COMMIT").await.unwrap();
