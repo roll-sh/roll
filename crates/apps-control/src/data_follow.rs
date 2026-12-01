@@ -25,7 +25,7 @@
 //!   `DATABASE_URL` (its own variable of that name, the old database's, removed) and served
 //!   again. Each step's outcome is the answer.
 
-use crate::data_copy::{Conn, DEFAULT_IMAGE, EXIT_DROP, EXIT_FOLLOW, EXIT_LAG, MARK};
+use crate::data_copy::{Conn, DEFAULT_IMAGE, EXIT_DROP, EXIT_LAG, MARK};
 use crate::integrations::{FollowSource, Subscription};
 use crate::logs::Stream;
 use crate::model::{DeployStatus, LinkKind, RunStatus, RunType};

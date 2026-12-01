@@ -4910,7 +4910,7 @@ async fn a_copy_that_follows_its_source_is_cut_over_step_by_step_and_a_cancel_dr
     let steps: Vec<&str> = out["steps"].as_array().unwrap().iter().map(|s| s["step"].as_str().unwrap()).collect();
     assert_eq!((out["ok"].as_bool(), steps), (Some(true), vec!["maintenance", "caught_up", "sequences", "ended", "redeployed", "serving"]), "{out}");
     assert!(out["steps"][4]["said"].as_str().unwrap().contains("the environment's own DATABASE_URL, the old database's, removed"), "{out}");
-    assert_eq!(FOLLOWS.lock()[1..], [format!("sequences orders public.users_id_seq=42"), format!("unsubscribe orders {slot}")]);
+    assert_eq!(FOLLOWS.lock()[1..], ["sequences orders public.users_id_seq=42".to_string(), format!("unsubscribe orders {slot}")]);
     let steps_run: Vec<String> = w.fake.copies.lock().iter().map(|s| s.vars.iter().find(|(n, _)| n == "ROLL_COPY_STEP").map(|(_, v)| v.clone()).unwrap_or_default()).collect();
     assert_eq!(steps_run[steps_run.len() - 2..], ["drain".to_string(), "drop".to_string()], "the source caught up, then its slot and publication dropped");
     let (_, e) = call(&w.api, "GET", &env, None).await;

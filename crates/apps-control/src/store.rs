@@ -6085,7 +6085,7 @@ impl Store {
 
     /// Every followed copy's record, oldest first.
     pub fn copy_follows(&self) -> Result<Vec<CopyFollow>> {
-        let rows = self.db.query(&format!("SELECT {FOLLOW_COLS} FROM copy_follows ORDER BY started"), [], follow_row)?;
+        let rows = self.db.query(&format!("SELECT {FOLLOW_COLS} FROM copy_follows ORDER BY started"), params![], follow_row)?;
         rows.into_iter().collect()
     }
 

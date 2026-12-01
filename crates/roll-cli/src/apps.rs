@@ -3989,7 +3989,7 @@ pub enum DataCmd {
 }
 
 async fn data(api: &Api, json_out: bool, cmd: DataCmd) -> anyhow::Result<()> {
-    let DataCmd::Copy { target, from_var, from_url, from_secret, into_existing, link, follow, publication, status, cutover, timeout, cancel } = cmd;
+    let DataCmd::Copy { target, from_var, from_url, from_secret, into_existing, link, follow: keep_following, publication, status, cutover, timeout, cancel } = cmd;
     let svc = service(api, &target).await?;
     let env = env_path(&svc, &target.env);
     // A copy that follows its source: how it is, its cutover, its cancel.
@@ -4056,7 +4056,7 @@ async fn data(api: &Api, json_out: bool, cmd: DataCmd) -> anyhow::Result<()> {
     if let Some(l) = link {
         body["link"] = json!(l);
     }
-    if follow {
+    if keep_following {
         body["follow"] = json!(true);
     }
     if let Some(p) = publication {

@@ -861,7 +861,7 @@ impl Resources for RollResources {
         anyhow::ensure!(kind == LinkKind::Postgres, "{} follows no source", kind.as_str());
         let (c, endpoint, _) = self.follow_target(r#ref).await?.ok_or_else(|| anyhow::anyhow!("postgres {ref} is gone"))?;
         let results = c.query(&endpoint, &pg_control::subscriptions::setval_sql(values), pg_control::SqlAs::Internal).await.map_err(|e| anyhow::anyhow!("{e}"))?;
-        Ok(results.into_iter().flat_map(|r| r.rows).filter_map(|r| r.first().cloned().flatten()).filter_map(|v| v.parse::<u64>().ok()).last().unwrap_or(0))
+        Ok(results.into_iter().flat_map(|r| r.rows).filter_map(|r| r.first().cloned().flatten()).filter_map(|v| v.parse::<u64>().ok()).next_back().unwrap_or(0))
     }
 
     /// A URL that connects to one of this deployment's own endpoints, as `connection_uri` writes
