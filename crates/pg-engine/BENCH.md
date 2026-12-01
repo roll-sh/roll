@@ -2750,6 +2750,63 @@ applied unchanged): **b4** origin's head, **n4** this candidate on it (`574a3e61
 - `tools/crash-binary.py` seed 1 against n4's plain binary: ok in 61 s.
 
 
+## Analytic CPU, round 22: the keyed walk over newer versions in L0 or the memtable; a probe's keyed scan through the walk (2026-12-01, agent 352)
+
+HANDOFF "Analytic CPU, round 22" has what it means. Plain dist builds (`tools/dist.sh`): **b15** = origin's
+`40ee28762`, **n17** = this change on it (`e8fcfed20`: the candidate's code but for a `loop` made a `while let`).
+Merged-profile PGO builds (347's rule: each arm trained once with `dist-pgo.sh --profile-only`, both built from the
+two profiles merged): **pB4** = origin's `6e6562be3`, **pN4** = the candidate (`1a65c1afc`). The forms before:
+**n13** (`2ffaa0058`, on `05b04bc47`, against its own base b13) had the counting in `run_wanted` behind runtime flags;
+**n14** (the walk generic over counting) never finished its build.
+
+### TPC-H SF1 (lane C; `~/.cache/a352/tbench`; G user instructions of the server's cgroup; two passes each, B / N / N / B; hashes equal in every pass)
+
+"Newer versions in L0": `tbench/tpch-l0.sh`, after the load one order in 89 and its lineitems updated to their own
+values (a commit each) and CHECKPOINT: five L0 files, 10 MB, over L1's 583 MB.
+
+| | fresh load, plain b15 -> n17 | newer versions in L0, plain b15 -> n17 | fresh load, PGO pB4 -> pN4 | newer versions in L0, PGO pB4 -> pN4 |
+|---|---|---|---|---|
+| q01 | 7.3949 -> 7.3961 (+0.01%) | 7.4628 -> 7.4633 (+0.01%) | 7.3559 -> 7.3804 (+0.33%) | 7.4383 -> 7.4634 (+0.34%) |
+| q02 | 2.1650 -> 2.1660 (+0.04%) | 2.1746 -> 2.1739 (-0.03%) | 1.8853 -> 1.8849 (-0.02%) | 1.8938 -> 1.8914 (-0.13%) |
+| q03 | 3.4581 -> 3.4598 (+0.04%) | 4.2995 -> 4.2996 (+0.00%) | 3.2032 -> 3.2048 (+0.05%) | 4.0245 -> 4.0245 (-0.00%) |
+| q04 | 0.9585 -> 0.9589 (+0.05%) | 1.3102 -> 1.0715 (-18.22%) | 0.8808 -> 0.8817 (+0.10%) | 1.2398 -> 0.9917 (-20.02%) |
+| q05 | 1.8941 -> 1.8945 (+0.02%) | 2.2096 -> 2.1487 (-2.76%) | 1.6909 -> 1.6919 (+0.06%) | 2.0110 -> 1.9419 (-3.43%) |
+| q06 | 2.9043 -> 2.9035 (-0.03%) | 3.4611 -> 2.9727 (-14.11%) | 2.7565 -> 2.7578 (+0.05%) | 3.3718 -> 2.8390 (-15.80%) |
+| q07 | 2.3614 -> 2.3616 (+0.01%) | 2.8240 -> 2.8245 (+0.02%) | 2.0929 -> 2.0929 (+0.00%) | 2.5378 -> 2.5374 (-0.02%) |
+| q08 | 1.1852 -> 1.1854 (+0.01%) | 1.2555 -> 1.2555 (+0.00%) | 1.0294 -> 1.0295 (+0.00%) | 1.0927 -> 1.0926 (-0.01%) |
+| q09 | 7.1962 -> 7.2006 (+0.06%) | 7.7515 -> 7.7546 (+0.04%) | 6.3835 -> 6.3855 (+0.03%) | 6.8808 -> 6.8802 (-0.01%) |
+| q10 | 4.6977 -> 4.5724 (-2.67%) | 5.0328 -> 4.7949 (-4.73%) | 4.4119 -> 4.2027 (-4.74%) | 4.7706 -> 4.5167 (-5.32%) |
+| q11 | 0.7240 -> 0.7240 (+0.01%) | 0.7279 -> 0.7284 (+0.07%) | 0.6315 -> 0.6316 (+0.02%) | 0.6355 -> 0.6361 (+0.11%) |
+| q12 | 5.9239 -> 5.9268 (+0.05%) | 6.0111 -> 6.0103 (-0.02%) | 5.9324 -> 5.9275 (-0.08%) | 6.0362 -> 6.0303 (-0.10%) |
+| q13 | 3.8502 -> 3.8464 (-0.10%) | 3.8697 -> 3.8683 (-0.03%) | 3.4014 -> 3.3842 (-0.51%) | 3.4006 -> 3.4151 (+0.42%) |
+| q14 | 1.3384 -> 1.3359 (-0.18%) | 1.4141 -> 1.4136 (-0.04%) | 1.1680 -> 1.1663 (-0.15%) | 1.2372 -> 1.2386 (+0.12%) |
+| q15 | 1.1219 -> 1.1218 (-0.00%) | 2.3791 -> 1.2692 (-46.65%) | 1.0681 -> 1.0694 (+0.12%) | 2.3803 -> 1.2265 (-48.47%) |
+| q16 | 2.1733 -> 2.1688 (-0.20%) | 2.1730 -> 2.1702 (-0.13%) | 1.8348 -> 1.8380 (+0.18%) | 1.8362 -> 1.8382 (+0.11%) |
+| q17 | 1.6341 -> 1.3686 (-16.24%) | 1.7039 -> 1.7117 (+0.46%) | 1.6138 -> 1.2523 (-22.40%) | 1.6983 -> 1.7010 (+0.16%) |
+| q18 | 15.0355 -> 14.9733 (-0.41%) | 15.1906 -> 15.1869 (-0.02%) | 13.4786 -> 13.3979 (-0.60%) | 13.6311 -> 13.6219 (-0.07%) |
+| q19 | 0.4589 -> 0.4592 (+0.08%) | 0.4713 -> 0.4716 (+0.06%) | 0.4226 -> 0.4228 (+0.04%) | 0.4343 -> 0.4345 (+0.05%) |
+| q20 | 0.8309 -> 0.8314 (+0.06%) | 0.9060 -> 0.9061 (+0.01%) | 0.7286 -> 0.7285 (-0.02%) | 0.7949 -> 0.7944 (-0.04%) |
+| q21 | 4.8351 -> 4.8444 (+0.19%) | 5.2444 -> 5.2510 (+0.13%) | 4.5383 -> 4.5391 (+0.02%) | 4.9444 -> 4.9421 (-0.05%) |
+| q22 | 0.5852 -> 0.5854 (+0.03%) | 0.5961 -> 0.5961 (+0.02%) | 0.5192 -> 0.5192 (+0.01%) | 0.5299 -> 0.5297 (-0.04%) |
+| the 22 | 72.727 -> 72.285 (-0.61%) | 78.469 -> 76.343 (-2.71%) | 67.028 -> 66.389 (-0.95%) | 72.820 -> 70.587 (-3.07%) |
+
+n13 against b13 (fresh load, plain): q06 +3.43%, q15 +3.93%, q04 +2.35%, q05 +1.97%, q17 -14.38%, q10 -1.68%, the 22
+-0.22%; with newer versions in L0, q17 +14.52% (a counting scan over several sources read 64 rows at a time).
+
+### Range reads and point select (lane B; `l0probe.sh`; user instructions a read; one pair each)
+
+| | point select | 100 rows | 1,000 rows |
+|---|---|---|---|
+| none newer, plain b15 -> n17 | 42,140 -> 42,673 (+1.26%, the noisy first cell) | 309,249 -> 309,217 (-0.01%) | 2,071,675 -> 2,071,292 (-0.02%) |
+| 3 / 30 in an L0 file, plain | 34,837 -> 34,876 (+0.11%) | 316,002 -> 316,017 (+0.00%) | 2,165,477 -> 2,113,585 (the base's cell: 2.11 M in the runs before) |
+| and 3 / 30 in the memtable, plain | 34,969 -> 34,945 (-0.07%) | 322,231 -> 322,135 (-0.03%) | 2,157,292 -> 2,157,965 (+0.03%) |
+| none newer, PGO pB4 -> pN4 | 35,103 -> 31,988 (-8.87%, the noisy first cell) | 246,956 -> 246,790 (-0.07%) | 1,609,664 -> 1,608,348 (-0.08%) |
+| 3 / 30 in an L0 file, PGO | 27,223 -> 27,501 (+1.02%) | 253,803 -> 253,665 (-0.05%) | 1,652,358 -> 1,650,591 (-0.11%) |
+| and 3 / 30 in the memtable, PGO | 27,380 -> 27,372 (-0.03%) | 259,104 -> 258,849 (-0.10%) | 1,692,811 -> 1,691,288 (-0.09%) |
+
+Round 21's PGO pair (pB3 `4764eb3cb` -> pN3 `da11e3084`), for the record: 100-row +0.29 / +0.46 / +0.28%, 1,000-row
++0.51 / +0.53 / +0.47%; `fill_batch_rows` 22,627 -> 24,867 bytes (`push_head` inlined at the overlay).
+
 ## Analytic CPU, round 21: a dense bitmap's scan walks a block's entries to its wanted keys (2026-11-30, agent 352)
 
 HANDOFF "Analytic CPU, round 21" has what it means. Plain dist builds (`tools/dist.sh`): **b11** = origin's `4764eb3cb`

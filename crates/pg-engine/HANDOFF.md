@@ -25118,6 +25118,101 @@ entries: their values are made from the key, so `run_rows` reads and copies each
 any of this round's code sees them. A fill that hands the probe the entry's key columns in
 place (`run_ios_ahead` reads nothing else) would leave the 85% it turns away uncopied.
 
+## Analytic CPU, round 22: the keyed walk over newer versions in L0 or the memtable; a probe's keyed scan through the walk (agent 352)
+
+BENCH "Analytic CPU, round 22" has the tables. Round 21's "Left" items 1 (a dense bitmap over a table with newer
+versions in L0 or the memtable read every row) and 2 (q10's probe-keyed lineitem scan, 354's `keyed_fits` path, read
+every row for `Pre::keyed_whole` to drop), and the shipped build's range reads after round 21 (+0.5% in its PGO pair).
+
+**What changed** (`storage/sst.rs`, `storage/mod.rs`, `storage/batch.rs`, `exec/parscan.rs`; cand/a352-6).
+
+- **Newer versions over the table** (`Scan::fill_keyed_sides`, `sst::Sides::apply_keyed`). Where the table's file
+  in L1 is the oldest source ranked first and other sources hold rows of the range (`sides_ok`: an L0 file, the
+  memtable, as `Scan::sides` takes them for `run_patched`), the table's blocks are walked as round 21 walks them
+  (`Block::run_wanted`, unchanged), and after each block the other sources' entries of the keys walked are put in:
+  a newer version of a row the walk took replaces its value, a row of a wanted key the walk found none of goes in
+  (when it is newer than every version the table's file holds), an entry of a key not wanted, one the snapshot
+  doesn't see or an older version of a key taken is passed; a deletion of a row the walk took, or an entry it can't
+  put in, takes the rows from it back out of the batch (`undo`) and the merge reads on from there. On through the
+  table's next blocks while the other sources' entries at hand last; not in a block the sources' limit or the scan's
+  end falls in (there, 64 rows the usual way, `KEYED_STRETCH`, then the walk again). The keys walked end at the entry
+  the walk stopped on, or with it when it is the key taken last (the batch filled right after its row).
+- **A probe's keyed scan through the walk** (`exec/parscan.rs` `KeyWant`, `Reader::credit`). A parallel scan's chunk
+  whose first stage probes a hash table with its keys read from an index (`Decode::keyed`, 354's) now asks its fill
+  for those keys' rows (`FillRows::fill_keyed`), as a dense bitmap's `KeyedFill` does; `Pre::keyed_whole` still tests
+  every row it gets. Such a scan counts every row of its range as read (`seq_tup_read`, `n_tup_read` as a
+  sequential scan's), so its walk is `Block::run_counted`: every entry walked (no restart gone to, no block passed),
+  each row passed (a key not wanted whose newest version the snapshot sees and is no deletion) told to the reader with
+  the batch row it lies before (`WantKeys::counts`, `WantKeys::passed(n, at)`), and counted as the reader reaches that
+  row, as a row it had been handed would be: a scan stopped early (a LIMIT) counts what it reached, not what the fill
+  walked ahead. A key not wanted whose newest version the snapshot doesn't see is left to the merge (an older version
+  may be a row); a walk to a block's end leaves the block's last key decided, so an older version of it at the next
+  block's start isn't counted again. Over several sources such a scan reads the usual way for the rest of the scan
+  (`Scan::keyed_plain`: the other sources' rows passed would have to be counted too). The rows it passes count in
+  `KEYED_PASSED` as `keyed_whole`'s drops do.
+- **`run_counted` is a function of its own** and `run_wanted` is as round 21 left it. With the counting in
+  `run_wanted` behind runtime flags (n13) the dense bitmaps lost: q06 +3.43%, q15 +3.93%, q04 +2.35%, q05 +1.97%
+  (per-query profiles: `run_wanted` ~45% more against the fill around it). A const-generic `run_wanted::<COUNTS>`
+  (n14) never built: the dist build's fat-LTO step sat on its one codegen unit for over six hours (the rlib in 18
+  minutes, as every other build). Two functions: the bitmaps' walk is the landed one.
+- **The range reads' +0.5% in round 21's PGO pair** (`Cursor::push_head_aside`). `Scan::position` was not
+  un-inlined: both builds have it out of line (28,226 / 28,258 bytes). `pgo-layout.py diff` paired names that
+  differed only in their impl's index (`Msk` / `Msj`: round 21 removed `KeyedState`'s `impl Default`, which renumbered
+  every later impl of `storage`, and a merged profile matches by name, so each arm used its own profile for every
+  `Scan` method). By symbols and calls, the one change in the range reads' code was `Cursor::push_head::<false>`:
+  round 21's keyed fill no longer called it, and with one caller left it was inlined into `Scan::fill_batch_rows` at
+  `Scan::overlay`'s call (a row taken now and then), +2,240 bytes. That call now goes through an out-of-line
+  `push_head_aside`. `KeyWant`'s impls are the last in `exec/parscan.rs`, so no symbol of the module is renumbered.
+
+**Measured** (plain dist, `tools/dist.sh`; **b15** = origin's `40ee28762`, **n17** = this change on it
+(`e8fcfed20`: the candidate's code but for a `loop` made a `while let` for clippy); TPC-H SF1 over the wire, 327's
+`tbench`, lane C at 0.8-2.2 foreign cores, user instructions, two passes each (the base's last two); hashes equal
+in all):
+
+- A fresh load (every table in L1): q17 1.6341 -> 1.3686 G (**-16.2%**), q10 4.6977 -> 4.5725 G (**-2.7%**), q18
+  -0.41%; the dense bitmaps level (q04 +0.05%, q05 +0.02%, q06 -0.03%, q15 -0.00%). The 22: 72.727 -> 72.285 G
+  (**-0.61%**).
+- With newer versions in L0 (`tbench/tpch-l0.sh`: after the load, one order in 89 and its lineitems updated to
+  their own values, a commit each, CHECKPOINT: five L0 files, 10 MB): q15 2.3790 -> 1.2693 G (**-46.7%**), q04
+  1.3102 -> 1.0715 G (**-18.2%**), q06 3.4610 -> 2.9727 G (**-14.1%**), q10 5.0317 -> 4.7949 G (**-4.7%**), q05
+  2.2097 -> 2.1487 G (**-2.8%**), q17 +0.44% (below). The 22: 78.467 -> 76.343 G (**-2.71%**).
+- Range reads and point select (`l0probe.sh`, lane B, one pair b15 -> n17): 100-row -0.01 / +0.00 / -0.03%,
+  1,000-row -0.02 / (-2.40%: the base's cell, 2,165,477 against 2,113,585 here and 2,110,931-2,113,383 in the runs
+  before) / +0.03%, point select +1.26 (the first cell, as noisy in every run) / +0.11 / -0.07% (none newer / 30 in an
+  L0 file / the memtable too).
+- **The shipped build's pair** (PGO, 347's rule: each arm trained once, both built from the two profiles merged;
+  **pB4** = origin's `6e6562be3`, **pN4** = the candidate, `1a65c1afc`; lane C at 3.1-6.2 foreign cores, B / N / N /
+  B): a fresh load q17 -22.4%, q10 -4.7%, q18 -0.6%, **q01 +0.33%**, the 22 **-0.95%**; newer versions in L0 q15
+  -48.5%, q04 -20.0%, q06 -15.8%, q10 -5.3%, q05 -3.4%, q01 +0.34%, q17 +0.16%, the 22 **-3.07%**; hashes equal.
+  Range reads level: 100-row -0.07 / -0.05 / -0.10%, 1,000-row -0.08 / -0.11 / -0.09% (point select -8.9, the noisy
+  first cell / +1.02 / -0.03%). `pgo-layout.py diff`: 2 of 300 functions differ, 0.68% of the counts: `fill_batch_rows`
+  74,957 -> 72,717 bytes (the overlay's `push_head` out of line, `push_head_aside` 1,859 bytes; `position::<false>`
+  28,019 in both), `partial_chunk` 25,759 -> 26,270 (the counting reads). **q01's +0.33%** (both states, all four
+  passes; level in the plain pair, +0.01%) is not placed: q01 aggregates whole runs (`Pre::aggregate`), where this
+  change adds a few instructions a run of 256 rows, and per-symbol profiles of q01 (perf record over the server's
+  cgroup) spread more than the 24 M instructions (~4 a row) between their passes.
+
+**Checks.** `storage::tests::keyed_fills_hand_out_the_wanted_rows`: with newer versions in the memtable and then in
+an L0 file (updates, deletions, keys deleted before written again; at the snapshot before them and after), every
+wanted row once, in order, as the snapshot sees it, and a sparse set's walk reads under half the rows; a counting
+reader at batches of 7 and 256: the rows handed and passed are every row of the range. `parallel_scan` (14):
+`probe_keys_read_from_an_index` checks `seq_tup_read` of the parallel keyed scans against the serial ones, before
+and after updates (it found the fill counting rows past where a LIMIT's scan stopped, and an older version at a
+block's start counted again). `tools/quick-check.sh` with `QC_CHECKED=1` and `QC_TESTS="parallel_scan crash_bulk
+storage_linked_gc crash_ctids big_tables heap_order_scan pk_clustered stored_filters disk_full"` on `1a65c1afc` (on
+`6e6562be3`): 29 test binaries, clippy 16 warnings, none new in a changed file, tests 467 passed in 25 binaries, crash
+seeds 1-3 x 2 rounds, `power_cut_at_every_point` and `power_cut_after_a_full_disk_at_every_point`, checked 467 passed
+(verify-checked), regress 51,148 / 51,150 (0 newly differing), isolation 1,647 / 1,648, pg_dump 14,609 passed.
+`tools/crash-binary.py` seeds 1-3 and `--power drop` seed 1 against n17 and against pN4: ok.
+
+**Left.** (0) q01 +0.33% in the shipped build (above). (1) q17 with newer versions in L0, +0.44%: a probe's keyed
+scan over several sources goes the usual way (`keyed_plain`), and its reader still asks at each row whether rows passed are owed (~1.2 instructions a row);
+counting the other sources' rows passed would let it walk. (2) A deletion in L0 of a row the walk took ends the walk
+at that row (`undo`): a table with many deleted rows in L0 reads them the usual way. (3) Agent 358's `sources()`
+(round "Reads on a database that is not freshly compacted", second candidate) leaves out files with no key of the
+range, so an L0 file of another table no longer stops the walk; files of the same table do, and they are what the
+walk with `Sides` reads.
+
 ## Analytic CPU, round 21: a dense bitmap's scan walks a block's entries to its wanted keys (agent 352)
 
 BENCH "Analytic CPU, round 21" has the tables. Round 20's "Left" item 1 (q05: a dense bitmap that wants every sixth
