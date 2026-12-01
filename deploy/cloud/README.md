@@ -50,6 +50,10 @@
   `fleet` profile (release with 16 codegen units, Cargo.toml), the build job adds 12 GB of swap,
   and the build prints its peak memory (`peak memory: … MiB`) so the headroom is visible (#1569).
   First build with it (f6f73a274): 9.6 GB peak against 16 GB plus 15 GB of swap, and it deployed.
+  The next ten builds took 32-41 minutes at 9.1-10.4 GB peak, never reaching swap. The build step
+  is now time-boxed at 75 minutes, so a stuck or swapping build fails and opens the issue instead
+  of holding the queue (#1599). A merge that waits long is usually queued behind another
+  deploy's alarm waits, not building.
 - **Still failing some deploys (2026-12-01):** after f6f73a274's roll an instance stayed without a
   node behind the load balancer for over an hour (ECS's zone rebalancing left us-east-1b empty), so
   the old tcp-resets alarm stayed in ALARM and 7f218311c gave up after its 60-minute wait. Waiting
