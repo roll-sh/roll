@@ -107,6 +107,14 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
   command. A multi-stage Dockerfile whose last stage isn't what runs is built at its stage with
   `build.target` (`--target`, a stage's name and never a flag; the tree's own Dockerfile only;
   Fly's `build.target`, Render's Docker target; `docker.rs::generated_node_python_and_go_images_build_and_answer`).
+- **Base images** (`apps_build::check_base`): every image a build pulls (a Dockerfile's `FROM`s,
+  `COPY --from=<image>`, `RUN --mount=…,from=<image>` and its `# syntax=` frontend, plus
+  `builder_image` and `run_image`) comes from a public registry, as `source.image` does: never one
+  at a private or loopback address (the daemon fetches it and says what answered), and never one
+  of roll apps' own images (`roll-apps-…`, another service's build, which a build without
+  `--pull` takes from the daemon's local tags). A setting is refused with a 400; a Dockerfile's
+  fails the build before it runs. A name made of a build argument (`FROM $BASE`) is only known
+  as the build runs, so it gets past this check. `api.rs::a_buildpacks_service_builds_with_the_lifecycle`.
 - **Buildpacks** (`builder = "buildpacks"`, as Heroku, Fly and Cloud Run offer;
   `apps-build/src/buildpacks.rs`): the builder image's Cloud Native Buildpacks detect and build
   the tree instead of roll's providers. Set it in Settings → Build, with `roll apps set --builder
