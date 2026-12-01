@@ -621,7 +621,7 @@ async fn a_jwt_realm_signs_services_in_by_their_identity_providers_tokens() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
     let rng = ring::rand::SystemRandom::new();
-    let pair = |rng| {
+    let pair = |rng: &ring::rand::SystemRandom| {
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, rng).unwrap();
         EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), rng).unwrap()
     };

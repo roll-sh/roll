@@ -407,7 +407,6 @@ pub async fn prepare(cluster: &Cluster, authorization: Option<&str>) {
 
 /// Why a realm's keys couldn't be fetched (never shown to a client: their token just fails).
 async fn fetch(cluster: &Cluster, url: &str) -> Result<KeySet, String> {
-    use futures_util::StreamExt;
     let egress = crate::egress::Egress::of_cluster(cluster, ALLOW_PRIVATE);
     let u = reqwest::Url::parse(url).map_err(|e| e.to_string())?;
     if u.scheme() != "https" && !egress.allow_private() {
@@ -426,10 +425,9 @@ async fn fetch(cluster: &Cluster, url: &str) -> Result<KeySet, String> {
     if resp.status() != reqwest::StatusCode::OK {
         return Err(format!("the JWKS URL answered {}", resp.status()));
     }
+    let mut resp = resp;
     let mut body = Vec::new();
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| e.to_string())?;
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
         if body.len() + chunk.len() > roll_oidc::MAX_JWKS_BYTES {
             return Err("the JWKS is too large".into());
         }
@@ -486,6 +484,7 @@ fn describe(jwt: &Jwt<'_>) -> String {
             parts.push(format!("'{k}:{t}'"));
         }
     }
+    parts.sort();
     parts.join(" ")
 }
 

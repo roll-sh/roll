@@ -617,10 +617,14 @@ impl Keys {
             }
             (None, Some(get)) => {
                 let keys = self.keys(get, issuer, false)?;
+                let keys: Arc<KeySet> = keys;
                 let first = check(jwt, Keyring::Jwks(&keys), &policy, now_s);
                 let known_kid = jwt.kid.as_ref().is_none_or(|want| keys.has_kid(want));
                 match first {
-                    Err(Error::Invalid(m)) if !known_kid && m.contains("signature") => check(jwt, Keyring::Jwks(&self.keys(get, issuer, true)?), &policy, now_s),
+                    Err(Error::Invalid(m)) if !known_kid && m.contains("signature") => {
+                        let fresh: Arc<KeySet> = self.keys(get, issuer, true)?;
+                        check(jwt, Keyring::Jwks(&fresh), &policy, now_s)
+                    }
                     other => other,
                 }
             }

@@ -72,7 +72,7 @@ fn check(rule: &Value, within: Option<&str>, depth: usize) -> Result<(), (String
 }
 
 /// The user's values of field `name`.
-fn values<'a>(user: &'a User<'_>, name: &str) -> Vec<Value> {
+fn values(user: &User<'_>, name: &str) -> Vec<Value> {
     match name {
         "username" => vec![Value::from(user.username)],
         "dn" => user.dn.map(Value::from).into_iter().collect(),

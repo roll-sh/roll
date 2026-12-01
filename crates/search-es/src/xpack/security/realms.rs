@@ -134,7 +134,7 @@ pub async fn put(ctx: &Ctx<'_>) -> EsResult<Reply> {
     let mut secrets = Map::new();
     for (k, plain) in given_secrets {
         let sealed = if plain == REDACTED {
-            stored.as_ref().and_then(|r| r.pointer(&["secrets", &k])).cloned().ok_or_else(|| EsError::illegal_argument(format!("realm [{name}]: [{k}] has no stored value to keep")))?
+            stored.as_ref().and_then(|r| r.pointer(&["secrets", k.as_str()])).cloned().ok_or_else(|| EsError::illegal_argument(format!("realm [{name}]: [{k}] has no stored value to keep")))?
         } else {
             Value::from(crate::seal::seal_given(cluster, &secret_kind(cluster, &name, &k), &plain)?)
         };
