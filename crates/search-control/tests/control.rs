@@ -942,7 +942,6 @@ async fn a_cluster_restores_to_a_moment_in_place() {
 /// and a copy with a list of its own needs admin on it (#1539's rule for branches).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_reset_from_a_copy_is_decided_by_the_copys_allowlist() {
-    use reqwest::Method;
     const OFFICE: &str = "203.0.113.7";
     const ELSEWHERE: &str = "198.51.100.9";
     let e = env().await;

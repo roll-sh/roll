@@ -706,7 +706,7 @@ async fn update(State(c): State<AppState>, caller: Caller, Path(id): Path<String
     // What it sets, by name, for the audit log: the allowlist is an entry of its own, with the
     // list as it is kept (networks aren't secrets, and "to what?" is the next question). Every
     // field is named here: a new setting doesn't compile until it is.
-    let ClusterOptions { flavor, idle_timeout_s, max_in_flight, max_body_mb, destructive_requires_name, ip_allowlist, cors, browser_per_minute, reindex_whitelist, protected } = &o;
+    let ClusterOptions { flavor, idle_timeout_s, max_in_flight, max_body_mb, destructive_requires_name, ip_allowlist, cors, browser_per_minute, reindex_whitelist, protected, history_s, expires_at, backups } = &o;
     let set: Vec<&str> = [
         ("flavor", flavor.is_some()),
         ("idle_timeout_s", idle_timeout_s.is_some()),
@@ -717,6 +717,10 @@ async fn update(State(c): State<AppState>, caller: Caller, Path(id): Path<String
         ("browser_per_minute", browser_per_minute.is_some()),
         ("reindex_whitelist", reindex_whitelist.is_some()),
         ("protected", protected.is_some()),
+        ("history_s", history_s.is_some()),
+        ("expires_at", expires_at.is_some()),
+        // Refused on an update (create only); named so the entry says what was asked.
+        ("backups", backups.is_some()),
     ]
     .into_iter()
     .filter_map(|(name, given)| given.then_some(name))
