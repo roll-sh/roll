@@ -627,7 +627,10 @@ first, so they can't hide what runs, and anything that makes or changes credenti
   `POST /v1/search/clusters/{id}/branches` does there, so a token whose rules name one project
   can't branch a cluster outside it.
 - The search console (`POST /v1/search/clusters/{id}/request`, any method and path as the
-  cluster's owner) is `admin` at the gate. A console request that answers or sets a credential
+  cluster's owner) is `admin` at the gate. The gate decides who may; the cluster's IP allowlist
+  then decides from where, as for a request to its endpoint (search asks it itself, for the
+  console and every other route that goes on to the cluster's API: no token or permission is
+  checked there). A console request that answers or sets a credential
   also needs `reveal` on the cluster, as `POST …/keys` does: search decides it on the API the
   cluster's own router picks for the request (`search_es::routes::handles_credentials`:
   `Api::answers_credentials`, new API keys, service, OAuth2, SAML, OIDC and PKI tokens,
@@ -1009,7 +1012,10 @@ token's: the row, the resource, the rules. Making a project is the person's own
   and on what the request lends.
 - A session's request that changes something (anything but a GET, HEAD or OPTIONS) is an audit
   row, allowed or refused (`source: "session"`, "Audit" below): who, the route, what it was
-  about and how it ended. Its reads aren't rows. Membership changes have rows of their own too
+  about and how it ended. Its reads aren't rows. search also records what anyone changes on a
+  cluster through `/v1/search`, a session's requests included, as `source: "product"` rows
+  (`product=search`, `cluster.delete`, `cluster.allowlist.set`, …; resource the cluster's id) and
+  in that cluster's own audit log (docs/search/README.md, "Audit log"). Membership changes have rows of their own too
   (`product=workspace`: `member.invite`, `member.accept`, `member.role`, `member.remove`,
   `member.leave`, `home.set`, …).
 - A person (their session, or a token of theirs) puts a resource on a canvas, or makes a project
