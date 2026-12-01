@@ -27,6 +27,7 @@
 mod compare;
 pub mod exec;
 pub mod http;
+mod notify;
 pub(crate) mod parse;
 pub mod schedule;
 

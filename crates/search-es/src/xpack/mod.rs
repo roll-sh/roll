@@ -88,6 +88,8 @@ pub struct Runtime {
     pub chat: std::sync::Arc<chat::limits::Limiter>,
     /// Provider tokens of completions not metered yet ([`inference::tokens`]).
     pub tokens: std::sync::Arc<inference::tokens::Tokens>,
+    /// What the cluster's notifications may still send ([`crate::notify::Limits`]).
+    pub notify: crate::notify::Limits,
 }
 
 /// The `_nodes` header plus the node, as the cache-clearing APIs answer.

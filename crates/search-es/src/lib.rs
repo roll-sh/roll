@@ -33,6 +33,7 @@ pub mod join;
 pub mod json;
 pub mod mapping;
 pub mod meta;
+pub mod notify;
 pub mod opensearch;
 pub mod otlp;
 pub mod query;

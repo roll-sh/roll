@@ -1147,7 +1147,7 @@ pub fn get_settings(ctx: &Ctx) -> EsResult<Reply> {
     let include_defaults = ctx.bool_param("include_defaults", false)?;
     let st = ctx.state();
     let mut out = Map::new();
-    out.insert("persistent".into(), st.metadata.persistent.to_json(flat));
+    out.insert("persistent".into(), crate::notify::secure::shown(&st, &st.metadata.persistent).to_json(flat));
     out.insert("transient".into(), st.metadata.transient.to_json(flat));
     if include_defaults {
         let mut set = st.metadata.persistent.clone();
@@ -1187,6 +1187,14 @@ pub async fn put_settings(ctx: &Ctx<'_>) -> EsResult<Reply> {
     if persistent.is_empty() && transient.is_empty() {
         return Err(EsError::action_request_validation(&["no settings to update".into()]));
     }
+    // Notification accounts' secure settings (a keystore's on Elasticsearch): sealed and kept
+    // apart, never answered (`crate::notify::secure`).
+    let secure = crate::notify::secure::take(ctx.cluster.dialect, &mut persistent, &mut transient)?;
+    let secure_set: Vec<String> = secure.iter().filter_map(|c| match c {
+        crate::notify::secure::Change::Set(k, _) | crate::notify::secure::Change::Keep(k) => Some(k.clone()),
+        _ => None,
+    }).collect();
+    let secure = crate::notify::secure::seal_changes(ctx.cluster, secure)?;
     cluster_settings::validate_update_in(ctx.cluster.dialect, "persistent", &persistent)?;
     cluster_settings::validate_update_in(ctx.cluster.dialect, "transient", &transient)?;
     // A remote naming a roll search cluster: only one of this cluster's owner.
@@ -1199,6 +1207,7 @@ pub async fn put_settings(ctx: &Ctx<'_>) -> EsResult<Reply> {
         }
     }
     let (p, t) = (persistent.clone(), transient.clone());
+    let now = ctx.now_ms;
     ctx.cluster
         .update(move |st| {
             // Settings with validators reading the cluster state.
@@ -1219,6 +1228,7 @@ pub async fn put_settings(ctx: &Ctx<'_>) -> EsResult<Reply> {
                 trans.merge(&t);
                 cluster_settings::validate_watermarks(|k| trans.get(k).or_else(|| pers.get(k)).map(str::to_string), watermarks.len())?;
             }
+            crate::notify::secure::apply(st, &secure, now)?;
             st.metadata.transient.merge(&t);
             st.metadata.persistent.merge(&p);
             Ok(())
@@ -1233,9 +1243,13 @@ pub async fn put_settings(ctx: &Ctx<'_>) -> EsResult<Reply> {
         }
         out
     };
+    let mut persistent = applied(&persistent);
+    for k in secure_set {
+        persistent.set(k, crate::notify::secure::REDACTED);
+    }
     Reply::ok(obj! {
         "acknowledged" => true,
-        "persistent" => applied(&persistent).to_json(flat),
+        "persistent" => persistent.to_json(flat),
         "transient" => applied(&transient).to_json(flat),
     })
 }

@@ -638,15 +638,9 @@ impl Run<'_> {
                     Err(e) => failed(e),
                 }
             }
-            "email" => {
-                if !simulate {
-                    return failed(self.no_account("email"));
-                }
-                match self.email_message(id, body, &model) {
-                    Ok(m) => ("simulated", vec![("email".into(), obj! { "message" => m })], None),
-                    Err(e) => failed(e),
-                }
-            }
+            "slack" => self.slack(body, &model, simulate).await,
+            "pagerduty" => self.pagerduty(body, payload, &model, simulate).await,
+            "email" => self.email(id, body, payload, &model, simulate).await,
             other => {
                 if simulate {
                     ("simulated", vec![(other.to_string(), obj! {})], None)
@@ -657,56 +651,10 @@ impl Run<'_> {
         }
     }
 
-    /// The error of a notification action roll can't send: no account, or no transport.
+    /// The error of a notification action roll can't send (`jira`): no account, or no transport.
     fn no_account(&self, ty: &str) -> EsError {
         let configured = self.cluster.config.node_settings.iter().any(|(k, _)| k.starts_with(&format!("xpack.notification.{ty}.account.")));
-        if configured {
-            EsError::illegal_state(format!("roll search does not send [{ty}] notifications"))
-        } else {
-            EsError::illegal_argument(format!("no accounts of type [{ty}] configured. Please set up an account using the [xpack.notification.{ty}] settings"))
-        }
-    }
-
-    fn email_message(&self, id: &str, body: &Value, model: &Value) -> EsResult<Value> {
-        let mut m = Map::new();
-        m.insert("id".into(), format!("{id}_{}_1", self.record_id).into());
-        let text = |k: &str| -> EsResult<Option<String>> { body.get(k).map(|t| self.render(t, model).map(|r| r.0)).transpose() };
-        for k in ["from", "reply_to"] {
-            if let Some(v) = text(k)? {
-                m.insert(k.into(), v.into());
-            }
-        }
-        if let Some(p) = body.get("priority") {
-            m.insert("priority".into(), p.clone());
-        }
-        m.insert("sent_date".into(), crate::xpack::entsearch::now_nanos_string().into());
-        for k in ["to", "cc", "bcc"] {
-            let list: Vec<Value> = match body.get(k) {
-                None => continue,
-                Some(Value::Arr(a)) => a.iter().map(|x| self.render(x, model).map(|r| Value::from(r.0))).collect::<EsResult<_>>()?,
-                Some(v) => self.render(v, model)?.0.split(',').map(|s| Value::from(s.trim())).filter(|s| s.as_str() != Some("")).collect(),
-            };
-            m.insert(k.into(), Value::Arr(list));
-        }
-        if let Some(s) = text("subject")? {
-            m.insert("subject".into(), s.into());
-        }
-        match body.get("body") {
-            None => {}
-            Some(Value::Obj(b)) => {
-                let mut out = Map::new();
-                for k in ["text", "html"] {
-                    if let Some(t) = b.get(k) {
-                        out.insert(k.into(), self.render(t, model)?.0.into());
-                    }
-                }
-                m.insert("body".into(), Value::Obj(out));
-            }
-            Some(t) => {
-                m.insert("body".into(), obj! { "text" => self.render(t, model)?.0 });
-            }
-        }
-        Ok(Value::Obj(m))
+        if configured { EsError::illegal_state(format!("roll search does not send [{ty}] notifications")) } else { super::notify::no_accounts(ty) }
     }
 
     /// The `index` action (`ExecutableIndexAction`): one document, or a bulk of the payload's

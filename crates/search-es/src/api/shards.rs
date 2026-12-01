@@ -346,7 +346,9 @@ pub fn reload_secure_settings(ctx: &Ctx) -> EsResult<Reply> {
                 obj! { "type" => "security_exception", "reason" => "Provided keystore password was incorrect" },
             );
         } else {
-            m.insert("secure_setting_names".into(), Value::Arr(Vec::new()));
+            // A roll node has no keystore: the cluster's notification secure settings stand in.
+            let names = crate::notify::secure::names(&ctx.state());
+            m.insert("secure_setting_names".into(), Value::Arr(names.into_iter().map(Value::from).collect()));
         }
         nodes.insert(node.id.clone(), Value::Obj(m));
     }
