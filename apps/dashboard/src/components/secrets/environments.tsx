@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { ENV_SLUG, KEY_TYPES, LABEL_PART, SECRET_KEY, secretsHealth, type Environment, type EnvironmentBreak, type EnvironmentDeletion, type KeyType, type PasswordClass, type Required } from "@/lib/secrets-api";
 import { Picker, type PickerOption } from "../agents/ui/picker";
 import { actorOptions, usePeople } from "./people";
+import { Streams } from "./audit";
 import { Select } from "../agents/ui/select";
 import { Dialog } from "../agents/ui/dialog";
 import { Switch } from "../agents/ui/switch";
@@ -101,6 +102,10 @@ export function EnvironmentsView() {
       <CustomerKey onError={setError} />
 
       <DeploymentKey />
+
+      <div id="audit-streams">
+        <Streams />
+      </div>
 
       <DeleteEnvironment
         env={deleting}

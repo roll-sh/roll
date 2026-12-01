@@ -45,8 +45,9 @@ export function EnvView({ env }: { env: Environment }) {
   /** The imports panel, open with one import picked out (an imported key's source was clicked). */
   const [importsOpen, setImportsOpen] = useState<{ highlight: Import | null } | null>(null);
   const [query, setQuery] = useState("");
-  const [adding, setAdding] = useState(false);
-  const [importing, setImporting] = useState(false);
+  // `?add=secret` / `?add=paste`: an empty project's buttons open the form or the paste dialog here.
+  const [adding, setAdding] = useState(search.add === "secret");
+  const [importing, setImporting] = useState(search.add === "paste");
   const [reaching, setReaching] = useState<string | null>(null);
   const [binding, setBinding] = useState<string | null>(null);
   const [pulling, setPulling] = useState(false);
@@ -62,9 +63,15 @@ export function EnvView({ env }: { env: Environment }) {
   /** A write a 409 `confirm_required` held back: linking a public certificate whose key a protected environment shares. */
   const [confirming, setConfirming] = useState<Pending | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [note, setNote] = useState<{ text: string; warnings: string[] } | null>(null);
+  /** What the last action did; `seq`: the change it made, a click away in the history. */
+  const [note, setNote] = useState<{ text: string; warnings: string[]; seq?: number } | null>(null);
   const filter = useRef<HTMLInputElement>(null);
   useSlashFocus(filter);
+
+  // Opened once: a reload doesn't open it again.
+  useEffect(() => {
+    if (search.add) go({ ...search, add: undefined }, true);
+  }, []);
 
   // `n` adds a secret, `h` opens the history (not while typing).
   useEffect(() => {
@@ -85,7 +92,10 @@ export function EnvView({ env }: { env: Environment }) {
   const keys = useMemo(() => new Set(secrets.map((s) => s.key)), [secrets]);
   const refSource = useRefSource(env.slug, keys);
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
-  const isUnread = (s: Secret) => insightOf.get(s.key)?.last_read_at === null;
+  const isUnread = (s: Secret) => {
+    const k = insightOf.get(s.key);
+    return !!k && unread90(k);
+  };
   const unreadCount = secrets.filter(isUnread).length;
   // A key's shared row and your override under it show together: either one matching shows both.
   const hits = new Set(secrets.filter((s) => words.every((w) => s.key.toLowerCase().includes(w) || s.comment.toLowerCase().includes(w) || s.tags.some((t) => t.includes(w)))).map((s) => s.key));
@@ -126,7 +136,7 @@ export function EnvView({ env }: { env: Environment }) {
     setError(null);
     try {
       const r = await run();
-      setNote({ text: r.change ? `${done} · change #${r.change.seq}` : `${done} · nothing changed`, warnings: r.warnings ?? [] });
+      setNote(r.change ? { text: done, warnings: r.warnings ?? [], seq: r.change.seq } : { text: `${done} · nothing changed`, warnings: r.warnings ?? [] });
       refresh();
       return true;
     } catch (e) {
@@ -168,9 +178,7 @@ export function EnvView({ env }: { env: Environment }) {
                 <span className="flex items-center gap-1">
                   <Lock className="size-3.5" /> Protected: writes open a change request ({Math.max(1, env.approvals)} {env.approvals === 1 ? "approval" : "approvals"})
                 </span>
-              ) : (
-                <span>Writes apply at once, each one a change you can roll back.</span>
-              )}
+              ) : null}
             </p>
           </div>
           <span className="ml-auto flex flex-wrap items-center gap-1.5">
@@ -310,6 +318,14 @@ export function EnvView({ env }: { env: Environment }) {
             <div className="fade-in flex items-start gap-2 text-[12px] text-muted" role="status">
               <span className="min-w-0 flex-1">
                 {note.text}
+                {note.seq !== undefined && (
+                  <>
+                    {" · "}
+                    <button className="text-accent hover:underline" onClick={() => setDrawer({ kind: "change", seq: note.seq! })}>
+                      change #{note.seq}
+                    </button>
+                  </>
+                )}
                 <Warnings items={note.warnings} className="mt-1.5" />
               </span>
               <button onClick={() => setNote(null)} className="text-subtle hover:text-fg" aria-label="Dismiss">
@@ -360,7 +376,7 @@ export function EnvView({ env }: { env: Environment }) {
                 cli={[`roll secrets set -p ${project.name} -e ${env.slug} KEY=value`, `roll run -p ${project.name} --env ${env.slug} -- <cmd>`]}
                 install
               >
-                Add one, paste a .env file, or link a resource so its connection string and credentials stay correct when it changes.
+                Add one, paste a .env file, or link a resource so its connection string and credentials stay correct when it changes. Writes here apply at once, each one a change you can roll back.
                 {standard.length > 1 && " Compare promotes keys from another environment."} From the CLI:
               </Teach>
             ) : (
@@ -415,6 +431,7 @@ export function EnvView({ env }: { env: Environment }) {
                     onBind={() => setBinding(s.key)}
                     onCopied={(text) => setNote({ text, warnings: [] })}
                     sub={s.type === "personal" && overridden.has(s.key)}
+                    credential={s.link ? secrets.filter((x) => x.type === "shared" && x.link?.kind === s.link!.kind && x.link.ref === s.link!.ref && x.link.mode === s.link!.mode).map((x) => x.key) : []}
                     onSource={(src) => (src.kind === "import" ? setImportsOpen({ highlight: { ...(src.project && { project: src.project }), environment: src.environment, path: src.path } }) : go({ env: src.environment, path: p, key: s.key }))}
                   />
                 ))}
@@ -437,6 +454,12 @@ export function EnvView({ env }: { env: Environment }) {
     </div>
   );
 }
+
+const DAY_MS = 86_400_000;
+/** Added (still its first version) inside the 90 days reads are counted over: unread, but not unused. */
+const addedLately = (k: KeyInsight, now = Date.now()) => k.version === 1 && now - k.updated_at < 90 * DAY_MS;
+/** Nobody read it in 90 days, and it's older than that: a candidate to clean up. */
+const unread90 = (k: KeyInsight) => k.last_read_at === null && !addedLately(k);
 
 function NewFolder({ path, onCreate }: { path: string; onCreate: (path: string) => void }) {
   const [name, setName] = useState<string | null>(null);
@@ -604,6 +627,7 @@ function SecretRow({
   onBind,
   onCopied,
   sub = false,
+  credential,
 }: {
   env: Environment;
   secret: Secret;
@@ -628,10 +652,14 @@ function SecretRow({
   onCopied: (text: string) => void;
   /** The caller's override, drawn under the shared row it replaces. */
   sub?: boolean;
+  /** The keys here linked to the same resource as this one: a rotation rewrites them all. */
+  credential: string[];
 }) {
   const { api, project, resourceName, required, personal: mayOwn } = useSecrets();
   const [editing, setEditing] = useState<null | EditMode>(null);
   const [confirming, setConfirming] = useState(false);
+  /** A rotation waiting for its confirm (AWS Secrets Manager's "Rotate secret immediately"). */
+  const [rotating, setRotating] = useState(false);
   const row = useRef<HTMLDivElement>(null);
   const totp = required.some((r) => r.key === s.key && r.path === s.path && r.type === "totp");
   const own = s.source.kind === "own";
@@ -643,7 +671,8 @@ function SecretRow({
 
   const del = () =>
     onWrite(() => api.remove(env.slug, s.key, path, personal ? "personal" : undefined), { path, ops: [{ op: "delete", key: s.key, type: personal ? "personal" : undefined }], message: `deleted ${s.key}` }, `Deleted ${s.key}${personal ? " (your override)" : ""}`).then(() => setConfirming(false));
-  const rotate = () => onWrite(() => api.rotate(env.slug, s.key, path), { path, ops: [] }, `Rotated ${s.key}`);
+  const rotate = () => onWrite(() => api.rotate(env.slug, s.key, path), { path, ops: [] }, `Rotated ${credential.length > 1 ? credential.join(", ") : s.key}`).then(() => setRotating(false));
+  const grace = Number(s.link?.options?.grace_minutes ?? 60);
 
   return (
     <div ref={row} role="row" aria-selected={onSelect ? selected : undefined} className={`group/row ${sub ? "" : "border-t border-line first:border-t-0"} ${selected ? "bg-accent/[0.06]" : focus ? "bg-accent/[0.05]" : ""}`}>
@@ -736,14 +765,27 @@ function SecretRow({
           {insight && (
             <span
               className={`ml-auto shrink-0 pl-2 text-[11px] ${insight.last_read_at ? "text-faint" : "text-subtle"}`}
-              title={insight.last_read_at ? `Last read by ${insight.last_read_by ?? "?"} · ${insight.reads_30d} ${insight.reads_30d === 1 ? "read" : "reads"} in 30 days` : "Nobody revealed, exported, resolved or synced it in 90 days"}
+              title={insight.last_read_at ? `Last read by ${insight.last_read_by ?? "?"} · ${insight.reads_30d} ${insight.reads_30d === 1 ? "read" : "reads"} in 30 days` : addedLately(insight) ? `Added ${ago(insight.updated_at)}; nobody has read it yet` : "Nobody revealed, exported, resolved or synced it in 90 days"}
             >
-              {insight.last_read_at ? `read ${ago(insight.last_read_at)}` : "never in 90 days"}
+              {insight.last_read_at ? `read ${ago(insight.last_read_at)}` : addedLately(insight) ? "not read since added" : "never in 90 days"}
             </span>
           )}
         </div>
         <div role="cell" className="flex items-center justify-end gap-0.5">
-          {confirming ? (
+          {rotating ? (
+            <span className="fade-in flex flex-wrap items-center justify-end gap-1" role="alertdialog" aria-label={`Rotate ${s.key}`}>
+              <span className="text-[11px] text-muted">
+                {credential.length > 1 ? `Rotates ${credential.join(" and ")}.` : `Rotates ${s.key}.`}{" "}
+                {s.link?.mode === "managed" ? `The old credential works for ${grace} more minutes.` : "The resource's old password stops working now."}
+              </span>
+              <button onClick={rotate} className={dangerButton}>
+                Rotate
+              </button>
+              <button onClick={() => setRotating(false)} className={ghost}>
+                Keep
+              </button>
+            </span>
+          ) : confirming ? (
             <span className="fade-in flex items-center gap-1">
               <button onClick={del} className={dangerButton}>
                 Delete {personal ? "override" : s.key.length > 16 ? "" : s.key}
@@ -809,8 +851,8 @@ function SecretRow({
                     </MenuItem>
                   )}
                   {s.link && canRotate(s.link) && own && (
-                    <MenuItem onClick={rotate}>
-                      <RotateCw className="size-3.5" /> Rotate {s.link.mode === "managed" ? "credential" : "the resource's password"}
+                    <MenuItem onClick={() => setRotating(true)}>
+                      <RotateCw className="size-3.5" /> Rotate {s.link.mode === "managed" ? "credential" : "the resource's password"}…
                     </MenuItem>
                   )}
                   {own && (

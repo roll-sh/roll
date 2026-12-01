@@ -4,7 +4,8 @@ import type { AuditEntry, AuditFilter, AuditFormat, Sink, SinkFormat } from "@/l
 import { Picker, type PickerOption } from "../agents/ui/picker";
 import { Select } from "../agents/ui/select";
 import { actorOptions, usePeople } from "./people";
-import { useSecrets } from "./secrets-page";
+import { Link } from "@/components/link";
+import { secretsHref, useSecrets } from "./secrets-page";
 import { ActorMark, ApprovalMark, ago, button, card, dangerButton, ErrorNote, errorText, field, sized, ghost, primary, saveText, Section, stamp, Teach, useLoad } from "./ui";
 
 const PAGE = 100;
@@ -128,9 +129,13 @@ export function AuditView() {
 
   return (
     <div className="mx-auto max-w-5xl space-y-8 px-4 py-5">
-      <Streams />
       <div>
-        <Integrity />
+        <div className="flex flex-wrap items-start gap-x-3">
+          <Integrity />
+          <Link href={`${secretsHref(project.id, { view: "environments" })}#audit-streams`} className="mb-3 ml-auto text-[12px] text-accent hover:underline">
+            Stream it to a SIEM
+          </Link>
+        </div>
         <div className="flex flex-wrap items-center gap-2">
           <Select label="Environment" value={env} onChange={setEnv} options={[{ value: ALL, label: "All environments" }, ...envs.map((e) => ({ value: e.slug, label: e.name }))]} className="w-44" />
           <input value={key} onChange={(e) => setKey(e.target.value)} placeholder="Key" aria-label="Key" className={`${sized} w-40 font-mono`} />
@@ -205,8 +210,8 @@ export function AuditView() {
   );
 }
 
-/** Audit streams to a SIEM (`admin`): new rows in order, in signed batches. */
-function Streams() {
+/** Audit streams to a SIEM (`admin`): new rows in order, in signed batches. In Settings, under the project's other set-up. */
+export function Streams() {
   const { api } = useSecrets();
   const sinks = useLoad(() => api.sinks(), [api]);
   const [adding, setAdding] = useState(false);

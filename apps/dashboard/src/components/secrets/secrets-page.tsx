@@ -1,6 +1,6 @@
 import { useLocation, useNavigate } from "@tanstack/react-router";
-import { ArrowLeftRight, ChevronDown, ChevronRight, FileKey, HeartPulse, KeyRound, Lock, Plug, Radio, RefreshCw, ScrollText, Settings2, ShieldCheck, type LucideIcon } from "lucide-react";
-import { createContext, useContext, useEffect, useMemo, type ReactNode } from "react";
+import { ArrowLeftRight, ChevronDown, ChevronRight, FileKey, HeartPulse, Keyboard, KeyRound, Lock, Plug, Radio, RefreshCw, ScrollText, Settings2, ShieldCheck, type LucideIcon } from "lucide-react";
+import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { secretsApi, secretsWhoami, type Environment, type Link as SecretLink, type Required, type SecretsApi } from "@/lib/secrets-api";
 import { stringifySearch, type Search } from "@/lib/search";
@@ -27,6 +27,8 @@ import { PeopleScope } from "./people";
 import { CredentialsView, KeysView } from "./panels";
 import { SyncsView } from "./syncs";
 import { button, ErrorNote, useLoad } from "./ui";
+import { Dialog } from "../agents/ui/dialog";
+import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../agents/ui/menu";
 
 export type View = "overview" | "health" | "compare" | "environments" | "access" | "syncs" | "credentials" | "keys" | "events" | "audit";
 
@@ -83,8 +85,10 @@ function Surface({ project, search }: { project: WorkspaceProject; search: Searc
   const overview = useLoad(() => api.overview(), [api]);
   const required = useLoad(() => api.required(), [api]);
   const who = useLoad(() => secretsWhoami(), []);
-  // Again whenever the environments do (a write reloads them): findings follow writes.
-  const health = useLoad(() => api.health(), [api, overview.data]);
+  // Again after each write (`reloadEnvs`): findings follow writes. Not on the overview's first
+  // answer, which loaded it a second time on every page.
+  const [writes, setWrites] = useState(0);
+  const health = useLoad(() => api.health(), [api, writes]);
   const envs = overview.data?.environments ?? [];
   const standard = envs.filter((e) => e.kind === "standard").sort((a, b) => a.position - b.position);
   const previews = envs.filter((e) => e.kind === "ephemeral");
@@ -95,7 +99,10 @@ function Surface({ project, search }: { project: WorkspaceProject; search: Searc
     envs,
     standard,
     previews,
-    reloadEnvs: overview.reload,
+    reloadEnvs: () => {
+      overview.reload();
+      setWrites((n) => n + 1);
+    },
     historyDays: overview.data?.history_days ?? null,
     validityChecks: overview.data?.validity_checks ?? "off",
     leakRotate: overview.data?.leaks?.rotate ?? "off",
@@ -113,6 +120,18 @@ function Surface({ project, search }: { project: WorkspaceProject; search: Searc
   const view: View = (["health", "compare", "environments", "access", "syncs", "credentials", "keys", "events", "audit"] as const).find((v) => v === search.view) ?? "overview";
   // A link to a panel that has moved tabs (`?view=syncs#transit-keys`, from before Syncs was split) goes to its tab.
   const hash = useLocation({ select: (l) => l.hash });
+  // `?` opens the keyboard shortcuts (not while typing).
+  const [shortcuts, setShortcuts] = useState(false);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement | null;
+      if (e.key !== "?" || e.metaKey || e.ctrlKey || t?.closest("input, textarea, select, [contenteditable], [role=dialog]")) return;
+      e.preventDefault();
+      setShortcuts(true);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
   const moved = movedPanel(search.view, hash);
   useEffect(() => {
     if (moved) navigate({ href: `${secretsHref(project.id, { ...search, view: moved })}#${hash.replace(/^#/, "")}`, replace: true });
@@ -169,8 +188,9 @@ function Surface({ project, search }: { project: WorkspaceProject; search: Searc
         }
       >
         <div className="absolute inset-0 flex flex-col">
-          <ViewsBar env={env?.slug ?? null} view={env ? null : view} loading={!overview.data && !overview.error} />
-          <div className={`relative min-h-0 flex-1 overflow-y-auto ${overview.data ? "arrive" : ""}`}>{body}</div>
+          <ViewsBar env={env?.slug ?? null} view={env ? null : view} loading={!overview.data && !overview.error} onShortcuts={() => setShortcuts(true)} />
+          <div id="secrets-body" tabIndex={-1} className={`relative min-h-0 flex-1 overflow-y-auto outline-none ${overview.data ? "arrive" : ""}`}>{body}</div>
+          <Shortcuts open={shortcuts} onClose={() => setShortcuts(false)} />
         </div>
       </AppShell>
       </PeopleScope>
@@ -196,21 +216,31 @@ const tab = (on: boolean) =>
     on ? "border-line-2 bg-panel-2 text-fg shadow-card inset-shadow-highlight" : "border-transparent text-muted hover:bg-fg/[0.04] hover:text-fg"
   }`;
 
+type Tab = { view: View; label: string; Icon: LucideIcon };
+type Side = Tab | { group: string; Icon: LucideIcon; items: Tab[] };
+
 /** Overview, one tab per standard environment, then the project-wide views. */
-function ViewsBar({ env, view, loading }: { env: string | null; view: View | null; loading: boolean }) {
+function ViewsBar({ env, view, loading, onShortcuts }: { env: string | null; view: View | null; loading: boolean; onShortcuts: () => void }) {
   const { standard, previews, search, project, serious, go } = useSecrets();
   const path = search.path && search.path !== "/" ? search.path : undefined;
-  const side: { view: View; label: string; Icon: LucideIcon }[] = [
+  // The project-wide views, grouped as Infisical's and Doppler's shorter navs are: what's wrong,
+  // comparing, who reaches what, where values go, what happened, and the project's set-up.
+  const side: Side[] = [
     { view: "health", label: "Health", Icon: HeartPulse },
     { view: "compare", label: "Compare", Icon: ArrowLeftRight },
-    { view: "environments", label: "Environments", Icon: Settings2 },
     { view: "access", label: "Access", Icon: ShieldCheck },
-    { view: "syncs", label: "Syncs", Icon: RefreshCw },
-    { view: "credentials", label: "Credentials", Icon: Plug },
-    { view: "keys", label: "Keys & certificates", Icon: FileKey },
-    { view: "events", label: "Events", Icon: Radio },
-    { view: "audit", label: "Audit", Icon: ScrollText },
+    { group: "Integrations", Icon: Plug, items: [
+      { view: "syncs", label: "Syncs", Icon: RefreshCw },
+      { view: "credentials", label: "Credentials", Icon: Plug },
+      { view: "keys", label: "Keys & certificates", Icon: FileKey },
+    ] },
+    { group: "Changes", Icon: ScrollText, items: [
+      { view: "events", label: "Events", Icon: Radio },
+      { view: "audit", label: "Audit", Icon: ScrollText },
+    ] },
+    { view: "environments", label: "Settings", Icon: Settings2 },
   ];
+  const flat = side.flatMap((s) => ("group" in s ? s.items : [s]));
   return (
     <>
     {/* A phone: one select (Overview, each environment, then the views), as the project's views
@@ -237,7 +267,7 @@ function ViewsBar({ env, view, loading }: { env: string | null; view: View | nul
             </optgroup>
           )}
           <optgroup label="Project">
-            {side.map((s) => (
+            {flat.map((s) => (
               <option key={s.view} value={`view:${s.view}`}>
                 {s.label}
                 {s.view === "health" && serious > 0 ? ` (${serious} to fix)` : ""}
@@ -273,19 +303,65 @@ function ViewsBar({ env, view, loading }: { env: string | null; view: View | nul
         </Link>
       )}
       <span className="ml-auto" />
-      {side.map((s) => (
-        <Link key={s.view} href={secretsHref(project.id, { view: s.view })} className={tab(view === s.view)} title={s.label}>
-          {/* Icons alone up to 1400px, labels alone up to 2xl, both above: the bar fits without scrolling from 1280px. */}
-          <s.Icon className="size-3.5 min-[1400px]:max-2xl:hidden" />
-          <span className="max-[1400px]:hidden">{s.label}</span>
-          {s.view === "health" && serious > 0 && (
-            <span className="grid h-4 min-w-4 place-items-center rounded-full bg-danger/15 px-1 font-mono text-[10px] text-danger tabular-nums" aria-label={`${serious} to fix now`}>
-              {serious}
-            </span>
-          )}
-        </Link>
-      ))}
+      {side.map((s) =>
+        "group" in s ? (
+          <Menu key={s.group}>
+            <MenuTrigger className={tab(s.items.some((i) => i.view === view))} title={s.items.map((i) => i.label).join(", ")}>
+              <s.Icon className="size-3.5" />
+              {s.items.find((i) => i.view === view)?.label ?? s.group}
+              <ChevronDown className="size-3 text-muted" />
+            </MenuTrigger>
+            <MenuPopup align="end" className="w-52">
+              {s.items.map((i) => (
+                <MenuItem key={i.view} onClick={() => go({ view: i.view })}>
+                  <i.Icon className="size-3.5" /> {i.label}
+                </MenuItem>
+              ))}
+            </MenuPopup>
+          </Menu>
+        ) : (
+          <Link key={s.view} href={secretsHref(project.id, { view: s.view })} className={tab(view === s.view)} title={s.label}>
+            <s.Icon className="size-3.5" />
+            {s.label}
+            {s.view === "health" && serious > 0 && (
+              <span className="grid h-4 min-w-4 place-items-center rounded-full bg-danger/15 px-1 font-mono text-[10px] text-danger tabular-nums" aria-label={`${serious} to fix now`}>
+                {serious}
+              </span>
+            )}
+          </Link>
+        ),
+      )}
+      <button className={`${tab(false)} px-2`} onClick={onShortcuts} aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)">
+        <Keyboard className="size-3.5" />
+      </button>
     </nav>
     </>
+  );
+}
+
+const SHORTCUTS: [string, string][] = [
+  ["n", "Add a secret (in an environment)"],
+  ["h", "History of the environment"],
+  ["/", "Filter keys"],
+  ["Esc", "Clear the selection, close a form"],
+  ["⇧ click", "Select a range of rows"],
+  ["?", "These shortcuts"],
+];
+
+/** The surface's keyboard shortcuts, which nothing else announces (`?`). */
+function Shortcuts({ open, onClose }: { open: boolean; onClose: () => void }) {
+  return (
+    <Dialog open={open} onClose={onClose} title="Keyboard shortcuts" className="w-[min(380px,100%)]">
+      <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-[12.5px]">
+        {SHORTCUTS.map(([k, what]) => (
+          <div key={k} className="contents">
+            <dt>
+              <kbd className="rounded border border-line-2 bg-panel-2 px-1.5 py-0.5 font-mono text-[11px]">{k}</kbd>
+            </dt>
+            <dd className="text-muted">{what}</dd>
+          </div>
+        ))}
+      </dl>
+    </Dialog>
   );
 }

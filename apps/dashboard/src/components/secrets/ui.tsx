@@ -264,6 +264,37 @@ export function ApprovalMark({ approval }: { approval: NonNullable<AuditEntry["a
   );
 }
 
+/** How long a copied value stays on the clipboard (1Password's 90 seconds). */
+export const CLIPBOARD_MS = 90_000;
+let clearing: (() => void) | null = null;
+
+/**
+ * Copies a value and clears the clipboard `CLIPBOARD_MS` later, unless something else may have
+ * been copied since (the window lost focus, or a copy happened in the page): clearing would wipe
+ * that instead. A later copy of a value takes over the timer.
+ */
+export async function copySecret(value: string) {
+  await navigator.clipboard?.writeText(value);
+  clearing?.();
+  let moved = false;
+  const mark = () => {
+    moved = true;
+  };
+  const stop = () => {
+    clearTimeout(timer);
+    window.removeEventListener("blur", mark);
+    document.removeEventListener("copy", mark);
+    clearing = null;
+  };
+  const timer = setTimeout(() => {
+    stop();
+    if (!moved && document.hasFocus()) navigator.clipboard?.writeText("").catch(() => {});
+  }, CLIPBOARD_MS);
+  window.addEventListener("blur", mark);
+  document.addEventListener("copy", mark);
+  clearing = stop;
+}
+
 /** How long a revealed value stays on screen. */
 export const REVEAL_MS = 20_000;
 
@@ -320,7 +351,7 @@ export function Reveal({ load, className = "" }: { load: () => Promise<{ value: 
   const copy = async () => {
     const v = shown ?? (await fetchValue());
     if (!v) return;
-    await navigator.clipboard?.writeText(v.value);
+    await copySecret(v.value);
     setCopied(true);
     setTimeout(() => setCopied(false), 1200);
   };
@@ -347,7 +378,7 @@ export function Reveal({ load, className = "" }: { load: () => Promise<{ value: 
       <button onClick={toggle} className={`${iconButton} shrink-0`} aria-hidden tabIndex={-1} title={shown ? "Hide" : "Reveal (audited)"}>
         {shown ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
       </button>
-      <button onClick={copy} className={`${iconButton} shrink-0`} aria-label="Copy the value" title="Copy (audited)">
+      <button onClick={copy} className={`${iconButton} shrink-0`} aria-label="Copy the value" title={copied ? "Copied: cleared from the clipboard in 90 s" : "Copy (audited; cleared from the clipboard after 90 s)"}>
         {copied ? <Check className="size-3.5 text-ok" /> : <Copy className="size-3.5" />}
       </button>
       {error && <span className="shrink-0 text-[11px] text-danger">{error}</span>}

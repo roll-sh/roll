@@ -86,7 +86,7 @@ export function RequestsPanel({ env, onChanged }: { env: Environment; onChanged:
         <Teach title={state === "open" ? "No open change requests" : "No change requests yet"} cli={[`roll secrets envs ls -p ${project.name}`]}>
           {env.protected
             ? `Writes to ${env.name} open a request here instead of applying. Someone other than the author approves it, then it applies as one change.`
-            : `${env.name} isn't protected, so writes apply at once. Protect it under Environments to require approvals.`}
+            : `${env.name} isn't protected, so writes apply at once. Protect it in Settings to require approvals.`}
         </Teach>
       )}
       {rows.map((r) => (

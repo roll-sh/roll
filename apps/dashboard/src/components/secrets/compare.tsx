@@ -63,7 +63,7 @@ export function CompareView() {
     }
   };
 
-  if (standard.length < 2) return <Teach title="Compare needs two environments">Add another under Environments, then compare and promote keys between them.</Teach>;
+  if (standard.length < 2) return <Teach title="Compare needs two environments">Add another in Settings, then compare and promote keys between them.</Teach>;
 
   return (
     <div className="mx-auto max-w-5xl px-4 py-5">

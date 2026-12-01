@@ -56,6 +56,10 @@ export function AppShell({ crumb, actions, bleed = false, wide = false, children
   return (
     <LucideProvider strokeWidth={1.5}>
       <div data-agents className={`flex w-full ${bleed ? "h-svh overflow-hidden" : "min-h-svh"}`}>
+        {/* The first stop for a keyboard: past the sidebar and the top bar, to the page. */}
+        <a href="#main" className="sr-only rounded-md bg-panel px-3 py-1.5 text-[12.5px] text-fg shadow-pop focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50">
+          Skip to content
+        </a>
         <aside className="sticky top-0 hidden h-svh w-56 shrink-0 md:block">{sidebar}</aside>
 
         <div className={`flex min-w-0 flex-1 flex-col md:py-2 md:pr-2 ${bleed ? "h-svh" : ""}`}>
@@ -93,11 +97,11 @@ export function AppShell({ crumb, actions, bleed = false, wide = false, children
             <UnreachableNotice />
 
             {bleed ? (
-              <main className="relative min-h-0 flex-1">
+              <main id="main" tabIndex={-1} className="relative min-h-0 flex-1 outline-none">
                 <ContentBoundary>{children}</ContentBoundary>
               </main>
             ) : (
-              <main className={`mx-auto w-full flex-1 px-4 py-6 md:px-6 ${column}`}>
+              <main id="main" tabIndex={-1} className={`mx-auto w-full flex-1 px-4 py-6 outline-none md:px-6 ${column}`}>
                 <ContentBoundary>{children}</ContentBoundary>
               </main>
             )}
