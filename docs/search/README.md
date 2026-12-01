@@ -1187,10 +1187,10 @@ as a reset from a copy is (the routes table has the outcomes). What it decides:
   it.
 - *Open scrolls and points in time* are dropped: the cluster is unloaded for the reset (its
   running requests are waited for) and its next request sees the restored data.
-- *Followers* (item 34, cross-cluster replication, in review): a reset rewinds sequence numbers, as
-  a restore does on Elasticsearch, so a follower of a reset index has to follow it again. The
-  reset's commit points carry the reset's mark (`roll.instance.reset`) for the follower check to
-  read once that lands; today no follower exists on main.
+- *Followers* (item 34, cross-cluster replication): every reset starts a new history id of the
+  cluster (`Store::begin_reset`), as a restore does, so a follower of a reset index moves to the
+  new history whole (#1475's rebase) and never serves operations of both; nothing needs following
+  again.
 - *Alerts* keep running: health alerts read request metrics, which a reset doesn't change. Watches
   and monitors are configuration and stay.
 - *Billing*: the undo copy is a branch, billed as one (what it holds that the cluster no longer
@@ -1661,9 +1661,8 @@ In progress:
 - **an undo in place and backups by default** (gap 3, `feature/search-undo-in-place`): `reset`
   taking `at` with an undo copy, a history window per cluster, a daily snapshot policy on
   `found-snapshots` for every new cluster, and what the window and snapshots keep billed
-  ([Backups and history](#backups-and-history)). Left: the follower check of item 34 reading a
-  reset's mark; a point-in-time copy left by a crash between its copy and its record (named
-  `reset_<id>_…`, no catalog row) isn't swept;
+  ([Backups and history](#backups-and-history)). Left: a point-in-time copy left by a crash
+  between its copy and its record (named `reset_<id>_…`, no catalog row) isn't swept;
 - **who did what** (the review's gap 2): every state-changing control-plane action on a cluster
   (delete, allowlist, credentials, keys, branch, reset) in that cluster's audit log with the
   person, their address and the route; console requests through the control plane carry their
