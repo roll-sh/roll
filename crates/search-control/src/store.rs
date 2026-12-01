@@ -267,6 +267,10 @@ fn remote_row(r: &Row) -> code_sql::Result<RemoteLink> {
     Ok(RemoteLink { cluster_id: r.get(0)?, alias: r.get(1)?, target_id: r.get(2)?, key_id: r.get(3)?, credentials: r.get(4)?, minted: r.get(5)?, created_at: r.get(6)?, made_by: r.get(7)? })
 }
 
+fn follow_grant_row(r: &Row) -> code_sql::Result<crate::follows::FollowGrantRow> {
+    Ok(crate::follows::FollowGrantRow { leader_id: r.get(0)?, follower_id: r.get(1)?, index_uuid: r.get(2)?, key_id: r.get(3)?, expires_at: r.get(4)?, created_at: r.get(5)? })
+}
+
 /// One entry of a cluster's IP allowlist.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IpRule {
@@ -675,6 +679,10 @@ impl Store {
         )?;
         // Who linked a remote (links made before hold only between clusters of one owner).
         db.add_column("search_remotes", "made_by", "TEXT")?;
+        // Cross-cluster replication: what a leader granted its followers (`crate::follows`).
+        db.ensure_schema(
+            "CREATE TABLE IF NOT EXISTS search_follow_grants (leader_id TEXT NOT NULL, follower_id TEXT NOT NULL, index_uuid TEXT NOT NULL, key_id TEXT NOT NULL, expires_at INTEGER, created_at INTEGER NOT NULL, PRIMARY KEY (leader_id, follower_id, index_uuid))",
+        )?;
         // The web crawler's verified sites and unverified crawls (`crate::sites`).
         db.ensure_schema(
             "CREATE TABLE IF NOT EXISTS search_crawler_sites (cluster_id TEXT NOT NULL, site TEXT NOT NULL, owner TEXT NOT NULL, kind TEXT NOT NULL, token TEXT NOT NULL, status TEXT NOT NULL, error TEXT, failures INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, verified_at INTEGER, lapsed_at INTEGER, checked_at INTEGER, due_at INTEGER, claimed_at INTEGER, PRIMARY KEY (cluster_id, site))",
@@ -1206,6 +1214,7 @@ impl Store {
             x.execute("DELETE FROM search_storage WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_revokes WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_remotes WHERE cluster_id = ?1", params![id])?;
+            x.execute("DELETE FROM search_follow_grants WHERE leader_id = ?1 OR follower_id = ?1", params![id])?;
             x.execute("DELETE FROM search_metrics WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_browser_usage WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_slowlog WHERE cluster_id = ?1", params![id])?;
@@ -1418,6 +1427,7 @@ impl Store {
             x.execute("DELETE FROM search_suggestions WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_storage WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_remotes WHERE cluster_id = ?1", params![id])?;
+            x.execute("DELETE FROM search_follow_grants WHERE leader_id = ?1 OR follower_id = ?1", params![id])?;
             x.execute("DELETE FROM search_crawler_sites WHERE cluster_id = ?1", params![id])?;
             x.execute("DELETE FROM search_revokes WHERE cluster_id = ?1", params![id])
         })?;
@@ -1499,15 +1509,64 @@ impl Store {
         Ok(self.db.read(|x| x.query(&format!("SELECT {REMOTE_COLS} FROM search_remotes WHERE cluster_id = ?1 ORDER BY alias"), params![cluster_id], remote_row))?)
     }
 
-    /// Forgets cluster `cluster_id`'s credentials for remote `alias`; returns them.
+    /// Forgets cluster `cluster_id`'s credentials for remote `alias`; returns them. The
+    /// replication grants the link's target gave the cluster for the link's key go in the same
+    /// transaction: whoever removes a link deletes its grants.
     pub async fn delete_remote(&self, cluster_id: &str, alias: &str) -> anyhow::Result<Option<RemoteLink>> {
         Ok(self.db.write(|x| {
             let old = x.query_row(&format!("SELECT {REMOTE_COLS} FROM search_remotes WHERE cluster_id = ?1 AND alias = ?2"), params![cluster_id, alias], remote_row).optional()?;
-            if old.is_some() {
+            if let Some(old) = &old {
                 x.execute("DELETE FROM search_remotes WHERE cluster_id = ?1 AND alias = ?2", params![cluster_id, alias])?;
+                x.execute("DELETE FROM search_follow_grants WHERE follower_id = ?1 AND leader_id = ?2 AND key_id = ?3", params![cluster_id, old.target_id, old.key_id])?;
             }
             Ok::<_, code_sql::Error>(old)
         })?)
+    }
+
+    /// Records a leader's grant to a follower index (replacing the one it had).
+    pub async fn put_follow_grant(&self, g: &crate::follows::FollowGrantRow) -> anyhow::Result<()> {
+        self.db.write(|x| {
+            x.execute(
+                "INSERT INTO search_follow_grants (leader_id, follower_id, index_uuid, key_id, expires_at, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+                 ON CONFLICT (leader_id, follower_id, index_uuid) DO UPDATE SET key_id = excluded.key_id, expires_at = excluded.expires_at, created_at = excluded.created_at",
+                params![g.leader_id, g.follower_id, g.index_uuid, g.key_id, g.expires_at, g.created_at],
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Every grant cluster `leader_id` gave.
+    pub async fn follow_grants_of(&self, leader_id: &str) -> anyhow::Result<Vec<crate::follows::FollowGrantRow>> {
+        Ok(self.db.read(|x| {
+            x.query(
+                "SELECT leader_id, follower_id, index_uuid, key_id, expires_at, created_at FROM search_follow_grants WHERE leader_id = ?1 ORDER BY follower_id, index_uuid",
+                params![leader_id],
+                follow_grant_row,
+            )
+        })?)
+    }
+
+    /// The grant `leader_id` gave `follower_id` for its index `index_uuid`.
+    pub async fn follow_grant(&self, leader_id: &str, follower_id: &str, index_uuid: &str) -> anyhow::Result<Option<crate::follows::FollowGrantRow>> {
+        Ok(self.db.read(|x| {
+            x.query_row(
+                "SELECT leader_id, follower_id, index_uuid, key_id, expires_at, created_at FROM search_follow_grants WHERE leader_id = ?1 AND follower_id = ?2 AND index_uuid = ?3",
+                params![leader_id, follower_id, index_uuid],
+                follow_grant_row,
+            )
+            .optional()
+        })?)
+    }
+
+    /// Deletes grants of `leader_id`: `(follower id, index uuid)` each.
+    pub async fn delete_follow_grants(&self, leader_id: &str, grants: &[(String, String)]) -> anyhow::Result<()> {
+        self.db.write(|x| {
+            for (follower, index_uuid) in grants {
+                x.execute("DELETE FROM search_follow_grants WHERE leader_id = ?1 AND follower_id = ?2 AND index_uuid = ?3", params![leader_id, follower, index_uuid])?;
+            }
+            Ok::<_, code_sql::Error>(())
+        })?;
+        Ok(())
     }
 
     /// Stores what a node handed on of a cluster's search analytics, in one transaction: the
