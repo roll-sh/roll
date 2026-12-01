@@ -2433,6 +2433,34 @@ async fn a_link_puts_its_variables_in_the_instances() {
     let ended: Vec<String> = MINTED.lock().iter().filter(|l| l.starts_with("end ")).cloned().collect();
     assert!(ended.len() == 2 && ended.contains(&"end sessions:pw".to_string()) && !ended.contains(&format!("end sessions:{now}")), "{ended:?}");
     assert!(!w.fake.instances(&rid).iter().any(|(_, d, _)| *d == was), "ended only after its old instances drained");
+    // Someone redeploys production while the rotation's own redeploys fail: theirs reads the new
+    // one, so it stays (the old one back would leave it no new connection).
+    call(&w.api, "PATCH", &format!("/v1/apps/services/{rid}"), Some(json!({"run": {"health_timeout_s": 2}}))).await;
+    for e in ["production", "staging"] {
+        call(&w.api, "PATCH", &format!("{rbase}/{e}/variables"), Some(json!({"set": {"FAKE_UNHEALTHY": "1"}}))).await;
+    }
+    let ids = |l: Value| l.as_array().unwrap().iter().filter_map(|d| d["id"].as_str().map(str::to_string)).collect::<Vec<_>>();
+    let before = ids(call(&w.api, "GET", &format!("{rbase}/production/deploys"), None).await.1);
+    let rotation = {
+        let (api, orders) = (w.api.clone(), orders.clone());
+        tokio::spawn(async move { call(&api, "POST", &format!("{orders}/rotate"), None).await })
+    };
+    for _ in 0..1000 {
+        if ids(call(&w.api, "GET", &format!("{rbase}/production/deploys"), None).await.1).iter().any(|d| !before.contains(d)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let (st, theirs) = call(&w.api, "POST", &format!("{rbase}/production/redeploy"), Some(json!({}))).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{theirs}");
+    let (st, e) = rotation.await.unwrap();
+    assert!(st == StatusCode::CONFLICT && e.to_string().contains("new credential stays, as production runs with it"), "{e}");
+    assert_ne!(orders_pw(), now, "not put back");
+    for e in ["production", "staging"] {
+        call(&w.api, "PATCH", &format!("{rbase}/{e}/variables"), Some(json!({"unset": ["FAKE_UNHEALTHY"]}))).await;
+    }
+    settled(&w, &rid, "production", theirs["id"].as_str().unwrap()).await;
+    call(&w.api, "PATCH", &format!("/v1/apps/services/{rid}"), Some(json!({"run": {"health_timeout_s": 1}}))).await;
     call(&w.api, "DELETE", &orders, None).await;
     // A service link gives another web service's URLs, named for it: private on the project
     // network, public when it's public. Only another web service of the project links, and its
