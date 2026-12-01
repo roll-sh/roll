@@ -33,6 +33,10 @@
   a miss under `/assets/` is a 404 nothing caches (`no-store`, Cloudflare `BYPASS`), and a tab
   whose chunk still fails to load reloads once. During a roll a node of the older build doesn't
   have the newer build's chunks yet: such a miss reloads the tab.
+- **Agent sandboxes run on agent37** since 2026-11-30 18:50 UTC: a stack update of the
+  template then live plus `Agent37Template=roll-agent-sandbox` (agent37's template, revision 1,
+  from `deploy/agent/Dockerfile`'s runtime stage with an amd64 `roll`), its key in
+  `roll-cloud/agent37-api-key`. Every node logs `roll code: sandboxes on` with `backend: agent37`.
 - **The one thing the user owes: the stack update.** Run it with AWS credentials for the stack
   (deploy/cloud/README.md, "Stack updates"), passing `SystemDbConnections=7`. It also turns on
   search (`ROLL_PRODUCTS`) and lets the deploy role read the nodes' logs (`diagnose` prints a
@@ -126,8 +130,10 @@ Every later `aws cloudformation deploy` of the stack takes the same `--s3-bucket
 - Parameters are listed at the top of the template: instance types, Spot mix, node counts, alarm
   thresholds, Elastic IPs, and isolated work's `PreviewPort`, `ChecksOnSpot` and `SandboxImage`
   (the agent sandbox image, `deploy/agent/Dockerfile` built for arm64 and pushed where Fargate can
-  pull it; empty runs no sandboxes). The defaults are the testing size in docs/cloud/README.md,
-  "Cost".
+  pull it; empty runs no sandboxes), or `Agent37Template` for sandboxes as agent37 instances
+  instead: the workspace template made from the same Dockerfile built for amd64, once
+  `roll-cloud/agent37-api-key` holds the API key (docs/code/agents.md, "Sandboxes"). The
+  defaults are the testing size in docs/cloud/README.md, "Cost".
 
 Read the outputs:
 

@@ -276,6 +276,47 @@ async fn a_local_tree_is_planned_before_anything_is_made() {
     assert_eq!(t.json(&["list"]).await, serde_json::json!([]), "nothing made");
 }
 
+/// `roll up` from a Git checkout: the deployment names its commit, branch and local changes, and
+/// its instances get them as a Git source's do (`ROLL_GIT_*`). The remote, which can carry a
+/// credential, is never sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upload_from_a_git_checkout_carries_its_commit_and_branch() {
+    let t = start().await;
+    let app = t.work.path().join("web");
+    std::fs::create_dir_all(&app).unwrap();
+    let git = |args: &[&str]| {
+        let o = std::process::Command::new("git").arg("-C").arg(&app).args(args).output().unwrap();
+        assert!(o.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&o.stderr));
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    };
+    git(&["init", "-q", "-b", "feature/login"]);
+    git(&["remote", "add", "origin", "https://bot:ghp_remote_secret@github.com/acme/web.git"]);
+    std::fs::write(app.join("package.json"), r#"{"scripts":{"start":"node server.js"}}"#).unwrap();
+    std::fs::write(app.join("server.js"), "").unwrap();
+    git(&["add", "."]);
+    git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "Sign-in page"]);
+    let sha = git(&["rev-parse", "HEAD"]);
+    std::fs::write(app.join("notes.txt"), "wip").unwrap();
+    let out = tokio::process::Command::new(env!("CARGO_BIN_EXE_roll")).args(["--json", "up", "web", "-p", "acme", "--detach"]).current_dir(t.work.path()).env("ROLL_API_URL", &t.api).env_remove("ROLL_API_KEY").output().await.unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let dep: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((dep["revision"].as_str(), dep["message"].as_str()), (Some(sha.as_str()), Some("Sign-in page (with local changes)")), "{dep}");
+    let (id, env) = (dep["service"].as_str().unwrap(), dep["environment"].as_str().unwrap());
+    let one: Value = reqwest::get(format!("{}/v1/apps/services/{id}/environments/{env}/deploys/{}", t.api, dep["id"].as_str().unwrap())).await.unwrap().json().await.unwrap();
+    assert_eq!(one["git"], serde_json::json!({"branch": "feature/login", "dirty": true}), "{one}");
+    for _ in 0..200 {
+        if t.json(&["deploys", "-s", "web", "-p", "acme"]).await[0]["status"] == "active" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let vars = t.ok(&["vars", "-s", "web", "-p", "acme", "--reveal"]).await;
+    for want in [format!("ROLL_GIT_COMMIT={sha}"), "ROLL_GIT_BRANCH=feature/login".into(), "ROLL_GIT_DIRTY=1".into()] {
+        assert!(vars.lines().any(|l| l == want), "{want}: {vars}");
+    }
+    assert!(!vars.contains("ghp_remote_secret") && !vars.contains("ROLL_GIT_URL"), "{vars}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_projects_services_logs_read_together() {
     let t = start().await;
