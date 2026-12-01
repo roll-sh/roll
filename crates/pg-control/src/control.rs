@@ -728,10 +728,21 @@ impl Control {
         // Detached: the role made for a read-only query is dropped even if this request isn't
         // awaited to the end.
         let app: String = app.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ' ')).take(63).collect();
+        let login = match as_ {
+            SqlAs::App => {
+                let branch = self.store.branch(&ep.branch_id)?.ok_or_else(|| ControlError::NotFound(format!("branch {}", ep.branch_id)))?;
+                let password = branch.app_password.ok_or_else(|| ControlError::Conflict(format!("branch {} has no role of its own yet", branch.id)))?;
+                Some((branch.id, password))
+            }
+            _ => None,
+        };
         let (sql, password, pg_version) = (sql.to_string(), project.password.clone(), project.pg_version);
         let out = tokio::spawn(async move {
             let mut notices = Vec::new();
-            let out = run_sql(addr, &password, pg_version, &sql, as_, &app, &mut notices).await;
+            let out = match login {
+                Some((role, password)) => run_as_app(addr, &role, &password, &sql, &app).await,
+                None => run_sql(addr, &password, pg_version, &sql, as_, &app, &mut notices).await,
+            };
             (notices, out)
         })
         .await;
@@ -1019,6 +1030,12 @@ pub enum SqlAs {
     /// resolve, and from Postgres 17 no event trigger fires ([`crate::roles::catalog_only`]),
     /// whatever the database's owner set.
     Internal,
+    /// The endpoint's branch's own role (`app_connection_uri`'s), logged in with its password on
+    /// the compute, with only the catalog's names in its path to start with: what the branch's
+    /// code runs as, so whatever the SQL reaches (a view, a function, a trigger the code made)
+    /// runs with that role's rights and nothing more. No session of the superuser's is opened. A
+    /// branch with no role yet is a conflict.
+    App,
 }
 
 /// Drives a session of roll's own and keeps what its take-back said it did: the warnings that
@@ -1045,6 +1062,28 @@ async fn close(client: tokio_postgres::Client, connection: JoinHandle<Vec<String
     if let Some(notices) = notices {
         notices.extend(said);
     }
+}
+
+/// `sql` as the branch's own role ([`SqlAs::App`]): its login, on the compute, starting with only
+/// the catalog's names in its path (a role that isn't a superuser can't turn event triggers off;
+/// those it fires run as itself).
+async fn run_as_app(addr: SocketAddr, role: &str, password: &str, sql: &str, app: &str) -> Result<Vec<tokio_postgres::SimpleQueryMessage>> {
+    let mut config = tokio_postgres::Config::new();
+    config
+        .host(addr.ip().to_string())
+        .port(addr.port())
+        .user(role)
+        .password(password)
+        .dbname("main")
+        .application_name(app)
+        .options("-c search_path=pg_catalog,pg_temp")
+        .connect_timeout(std::time::Duration::from_secs(10));
+    let (client, connection) = config.connect(tokio_postgres::NoTls).await.map_err(|e| ControlError::Internal(anyhow::anyhow!("signing in as the branch's role: {}", pg_error_text(&e))))?;
+    let connection = tokio::spawn(connection);
+    let messages = client.simple_query(sql).await;
+    drop(client);
+    let _ = connection.await;
+    messages.map_err(|e| ControlError::Invalid(pg_error_text(&e)))
 }
 
 async fn run_sql(
