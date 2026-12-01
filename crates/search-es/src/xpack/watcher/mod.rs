@@ -5,8 +5,9 @@
 //! with its status bookkeeping (versions, sequence numbers, per-action ack, execution and
 //! throttle states). A watch runs for real ([`exec`]): inputs `simple`, `search`, `http`,
 //! `chain` and `transform`; conditions `always`, `never`, `compare`, `array_compare` and
-//! painless `script`s; transforms `search`, `script` and `chain`; actions `index`, `logging`
-//! and `webhook`, with throttling, acks, action conditions and transforms and `foreach`.
+//! painless `script`s; transforms `search`, `script` and `chain`; actions `index`, `logging`,
+//! `webhook`, `slack`, `pagerduty` and `email` ([`notify`]), with throttling, acks, action
+//! conditions and transforms and `foreach`.
 //!
 //! **Triggers** ([`schedule`]) run on the cluster's job scheduler
 //! ([`crate::opensearch::jobs`]): an active watch keeps the time it next fires in its stored
@@ -19,10 +20,11 @@
 //! that user (Elasticsearch's stored security headers): the user and roles are kept with the
 //! watch (never credentials) and its internal calls are authorized as them.
 //!
-//! **What is emulated:** `email`, `slack`, `pagerduty` and `jira` actions are simulated as
-//! Elasticsearch simulates them, but roll search sends no notifications: executing one fails
-//! as Elasticsearch does without an account. `http` inputs and `webhook` actions only reach
-//! public addresses ([`http`]).
+//! **Notifications** go through the cluster's accounts (`xpack.notification.*` settings, their
+//! secrets as sealed secure settings: [`crate::notify::secure`]): Slack and PagerDuty over HTTPS,
+//! email through the tenant's own SMTP server ([`notify`]). `jira` actions are simulated but never
+//! sent. `http` inputs and every action only reach public addresses ([`http`],
+//! [`crate::notify`]).
 
 mod compare;
 pub mod exec;

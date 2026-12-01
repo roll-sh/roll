@@ -204,8 +204,19 @@ Reproduce the YAML numbers with `scripts/search-yaml-suites.sh roll` (set `ROLL_
   creator (an alert's `monitor_user` is always the empty user). An interval past a Java `int`
   is refused, and one too long for a time never comes due. A branch's copies of its parent's monitors
   are paused until put again. Notifications (`_plugins/_notifications`: configs CRUD and listing,
-  `channels`, `features`, `feature/test`): webhook, Slack, Chime and Teams channels send, through
-  the egress check (public addresses only unless `roll.notifications.allow_private_hosts`).
+  `channels`, `features`, `feature/test`): webhook, Slack, Chime, Teams and email channels send,
+  through the egress check (public addresses only unless `roll.notifications.allow_private_hosts`).
+  An `email` channel sends one message per recipient (its `recipient_list`, then its
+  `email_group`s') through its `smtp_account`, each with its own `email_recipient_status` and the
+  channel's `207 Errors` when some failed, as 3.9 reports them (checked against 3.9.0 with a fake
+  SMTP server); an `smtp_account`'s `host`, `port` and `from_address` and every recipient are
+  checked when it's stored (`Invalid email address`). **Differences:** the account's credentials
+  are OpenSearch's keystore settings `opensearch.notifications.core.email.<account name>.username`
+  and `.password`, which roll takes through `PUT _cluster/settings` (persistent; sealed, printed
+  `::es_redacted::`, as Watcher's above), and both are required; `method` must be `ssl` or
+  `start_tls` (`none` fails the message: roll sends mail only over TLS), the port 465, 587 or 2525,
+  and certificates are verified; messages count against the cluster's email rate limit (Watcher's
+  above).
   **Difference:** a channel's URL and headers are sealed at rest and never answered in the clear:
   `GET` prints the URL as `<scheme>://<host>[:<port>]/::es_redacted::` and header values as
   `::es_redacted::` (the plugin prints them), and an update that sends them back keeps the
@@ -216,7 +227,7 @@ Reproduce the YAML numbers with `scripts/search-yaml-suites.sh roll` (set `ROLL_
   `headers`. Pinned by `os_alerting.json` (63 steps
   from a fresh OpenSearch 3.9.0; the configs' `url` and `header_params` masked where roll
   redacts them). Not yet: workflows, cluster-metrics and PPL monitors, findings and comments,
-  email/SNS/SES channels, the legacy destinations API, bucket-level `action_execution_policy`
+  SNS channels and SES accounts, the legacy destinations API, bucket-level `action_execution_policy`
   scopes other than per alert, the alert history's rollover and retention (one dated index,
   kept), and the aggregation printer beyond composite defaults (other aggregations are stored as
   given).
@@ -699,6 +710,51 @@ password and `Authorization` redacted. So a watch read back with `GET` and put a
 refused (400 `found a redacted value in field [path]`) unless the update says `if_seq_no` and
 goes to the same scheme, host and port, when each redacted value keeps the stored one, as the
 password does on Elasticsearch. The watcher suites pass as before (89 and 9).
+
+Watcher's `slack`, `pagerduty` and `email` actions send through the cluster's accounts as
+Elasticsearch 9.5.5 does: what they post, what the receivers get and what the watch record shows
+were captured from 9.5.5 against fake Slack, PagerDuty and SMTP receivers, and
+`xpack::watcher::notify`'s test checks roll against the same bytes.
+- **Accounts** are the same settings: `xpack.notification.<type>.account.<name>.*` (cluster
+  settings, or the node's), `message_defaults` (Slack: `from`, `to`, `icon`, `text`,
+  `attachment.*`), `event_defaults` (PagerDuty: `description`, `incident_key`, `client`,
+  `client_url`, `event_type`, `attach_payload`), `email_defaults` (`from`, `reply_to`, `priority`,
+  `to`, `cc`, `bcc`, `subject`) and `xpack.notification.<type>.default_account`. An action naming
+  an account that doesn't exist uses the default one, as 9.5.5 does.
+- **Difference: secure settings.** Elasticsearch reads `secure_url` (Slack),
+  `secure_service_api_key` (PagerDuty) and `smtp.secure_password` (email) from each node's
+  keystore and refuses them in `PUT _cluster/settings` (`not dynamically updateable`). A roll node
+  has no keystore a tenant reaches, so roll takes them there, `persistent` only, sealed at rest
+  (bound to the cluster and the setting) and kept apart from the other settings; `GET
+  _cluster/settings` and the update's answer print them as `::es_redacted::` (given back, the
+  stored value stays; `null` removes it), and `_nodes/reload_secure_settings` lists their names in
+  `secure_setting_names`. A node without `ROLL_SECRET_KEY` refuses them (400). A branch keeps
+  their names but not the parent's values: an action using one fails until it's set on the branch.
+  Roll secrets references (`roll://…`) aren't taken here yet.
+- **slack**: one request per `to` recipient (`{channel, username, icon_emoji|icon_url, text,
+  attachments}`), static and `dynamic_attachments`; the record's `sent_messages` as 9.5.5 prints
+  them (a failed one with its `request` and `response`, the URL's path left out).
+- **pagerduty**: Events API v2 (`events.pagerduty.com/v2/enqueue`), `event_type` `trigger`,
+  `resolve` or `acknowledge`, `incident_key` as the dedup key (the watch's id when there's none),
+  `attach_payload`, `contexts` as links and images; the record's `sent_event` as 9.5.5 prints it.
+  A refused event's reason is roll's (`received [<status>] status code from pagerduty`).
+- **email**: through the account's SMTP server, which must be the tenant's own: roll never sends
+  tenant mail through mail infrastructure of its own. **Differences**, all refusals where
+  Elasticsearch would send: TLS is required (port 465 or `smtp.ssl.enable` for implicit TLS,
+  otherwise STARTTLS, required whatever `smtp.starttls.*` says; certificates are always verified,
+  `smtp.ssl.trust` is ignored); the account must sign in (`smtp.user` and
+  `smtp.secure_password`; AUTH PLAIN or LOGIN, only over TLS); the port defaults to 587 (465 with
+  `smtp.ssl.enable`) and must be 465, 587 or 2525; an action's own `user`/`password` isn't taken.
+  HTML bodies are always sanitized (formatting, tables, blocks and links kept; no images). Data
+  attachments and `attach_data` are attached (JSON or YAML); `http` and `reporting` attachments
+  fail the action when it's sent. `domain_allowlist` and `recipient_allowlist` apply. A simulated
+  email shows no account defaults, as on 9.5.5.
+- **Limits** (roll's): every host goes through the egress rules (public addresses only, no
+  redirects, no proxy: an action's `proxy` is kept but unused); each cluster may send 30 Slack
+  messages in a burst then 60 a minute, 60 PagerDuty events then 120 a minute, and 20 emails then
+  10 a minute (past that an action fails with a 429 `es_rejected_execution_exception`); a Slack
+  message weighs at most 64 KiB, a PagerDuty event 512 KiB, an email 2 MiB, and a message names at
+  most 50 recipients. `jira` actions are simulated but never sent.
 
 Task results: on the Elasticsearch dialect `.tasks` is a hidden, restricted system index (as
 `TaskResultsService` creates it); the OpenSearch dialect keeps it an ordinary index, which its
@@ -2805,8 +2861,9 @@ the rest are skipped by the tests' own prerequisites.
   connectors, on demand and on their schedules, as Elastic Cloud runs native connectors:
   architecture.md "Connectors"; self-managed connectors are left to the tenant's connector
   service; watches fire on the cluster's job scheduler and wake a sleeping
-  cluster; `http` inputs and webhooks reach public addresses only; email, Slack, PagerDuty and
-  Jira actions are simulated but never sent); ML jobs/datafeeds/trained models, logstash pipelines, searchable
+  cluster; `http` inputs, webhooks and Slack, PagerDuty and email actions reach public addresses
+  only, the accounts' secrets as sealed secure settings (above); Jira actions are simulated but
+  never sent); ML jobs/datafeeds/trained models, logstash pipelines, searchable
   snapshots, migration, SSL certificates and streams keep their stored objects, validation,
   state transitions and stats shapes as Elasticsearch reports them, without the native
   processes behind them. ES|QL: ~110 scalar functions with Elasticsearch's arity/type errors and

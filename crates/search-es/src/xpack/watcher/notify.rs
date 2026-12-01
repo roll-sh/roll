@@ -578,3 +578,136 @@ fn slack_record(req: &http::Request) -> Value {
     }
     r
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::cluster::{Cluster, ClusterConfig, MemoryStore};
+    use crate::json::Value;
+    use crate::notify::testing;
+    use std::sync::Arc;
+
+    async fn call(c: &Cluster, method: &str, uri: &str, body: &str) -> (u16, String) {
+        let req = if body.is_empty() { crate::rest::EsRequest::new(method, uri) } else { crate::rest::EsRequest::json(method, uri, body.to_string()) };
+        let r = crate::rest::handle(c, req).await;
+        (r.status, String::from_utf8_lossy(&r.body).into_owned())
+    }
+
+    fn json(s: &str) -> Value {
+        crate::json::parse(s.as_bytes()).unwrap().unwrap()
+    }
+
+    /// The accounts' settings, their secrets as secure settings.
+    fn accounts(hook: u16, smtp: u16) -> String {
+        format!(
+            r#"{{"persistent":{{
+            "xpack.notification.slack.account.ops.secure_url":"http://127.0.0.1:{hook}/services/T000/B000/slack-token-1",
+            "xpack.notification.slack.account.ops.message_defaults.from":"roll-watcher",
+            "xpack.notification.pagerduty.account.pd.secure_service_api_key":"routing-key-2",
+            "xpack.notification.pagerduty.account.pd.event_defaults.client":"defclient",
+            "xpack.notification.email.account.mail.smtp.host":"127.0.0.1","xpack.notification.email.account.mail.smtp.port":{smtp},
+            "xpack.notification.email.account.mail.smtp.user":"alice","xpack.notification.email.account.mail.smtp.secure_password":"smtp-pw-3",
+            "xpack.notification.email.account.mail.email_defaults.from":"watcher@example.com"}}}}"#
+        )
+    }
+
+    const WATCH: &str = r#"{"trigger":{"schedule":{"interval":"1h"}},"input":{"simple":{"count":3,"host":"db-1"}},"actions":{
+        "chat":{"slack":{"account":"ops","message":{"to":["#ops","@alice"],"text":"{{ctx.watch_id}}: {{ctx.payload.count}} errors on {{ctx.payload.host}}","attachments":[{"title":"Errors","text":"count {{ctx.payload.count}}","color":"danger"}]}}},
+        "page":{"pagerduty":{"account":"pd","description":"{{ctx.payload.count}} errors","incident_key":"errs-{{ctx.payload.host}}","attach_payload":true,"contexts":[{"type":"link","href":"https://example.com/d","text":"dash"}]}},
+        "mail":{"email":{"account":"mail","to":["ops@example.com","Bob <bob@example.com>"],"cc":"carol@example.com","subject":"{{ctx.watch_id}} fired","body":{"text":"{{ctx.payload.count}} errors","html":"<b>{{ctx.payload.count}}</b> errors<script>x()</script>"},"priority":"high"}}}}"#;
+
+    /// One watch with a slack, a pagerduty and an email action, each sent through its account to
+    /// a fake receiver, in the shapes Elasticsearch 9.5.5 sent and recorded (captured against the
+    /// same fakes); the accounts' secrets sealed, and printed nowhere.
+    #[tokio::test]
+    async fn slack_pagerduty_and_email_actions_reach_their_accounts() {
+        let (hook, mut posts) = testing::http().await;
+        let mut smtp = testing::smtp().await;
+        let mut cfg = ClusterConfig::new("w");
+        cfg.sealer = crate::seal::Sealer::from_secret("0123456789abcdef0123456789abcdef-k");
+        cfg.node_settings.push((super::http::ALLOW_PRIVATE.into(), "true".into()));
+        cfg.node_settings.push((crate::notify::PAGERDUTY_URL_SETTING.into(), format!("http://127.0.0.1:{hook}/v2/enqueue")));
+        cfg.node_settings.push((crate::notify::smtp::EXTRA_ROOTS.into(), smtp.ca.clone()));
+        let c = Cluster::open(cfg, Arc::new(MemoryStore::new())).await.unwrap();
+        let (s, put) = call(&c, "PUT", "/_cluster/settings?flat_settings=true", &accounts(hook, smtp.port)).await;
+        assert_eq!(s, 200, "{put}");
+        let secrets = ["slack-token-1", "routing-key-2", "smtp-pw-3"];
+        let (_, got) = call(&c, "GET", "/_cluster/settings?flat_settings=true", "").await;
+        assert_eq!(json(&got).pointer(&["persistent", "xpack.notification.email.account.mail.smtp.secure_password"]), Some(&Value::from("::es_redacted::")));
+        let stored = format!("{:?}", c.state().metadata);
+        for text in [&put, &got, &stored] {
+            assert!(!secrets.iter().any(|s| text.contains(s)), "a secret in the clear: {text}");
+        }
+        assert_eq!(call(&c, "PUT", "/_watcher/watch/w1?active=false", WATCH).await.0, 201);
+        let (s, ran) = call(&c, "POST", "/_watcher/watch/w1/_execute", "{}").await;
+        assert_eq!(s, 200, "{ran}");
+        assert!(!secrets.iter().any(|s| ran.contains(s)), "a secret in the record: {ran}");
+        let actions = json(&ran).pointer(&["watch_record", "result", "actions"]).and_then(Value::as_array).cloned().unwrap();
+        let of = |id: &str| actions.iter().find(|a| a.get("id").and_then(Value::as_str) == Some(id)).cloned().unwrap();
+        let slack = of("chat");
+        assert_eq!(slack.get("status").and_then(Value::as_str), Some("success"), "{}", slack.to_json());
+        assert_eq!(
+            slack.pointer(&["slack", "sent_messages"]).unwrap().to_json(),
+            r##"[{"status":"success","to":"#ops","message":{"from":"roll-watcher","text":"w1: 3 errors on db-1","attachments":[{"color":"danger","title":"Errors","text":"count 3"}]}},{"status":"success","to":"@alice","message":{"from":"roll-watcher","text":"w1: 3 errors on db-1","attachments":[{"color":"danger","title":"Errors","text":"count 3"}]}}]"##
+        );
+        let page = of("page");
+        assert_eq!(
+            page.pointer(&["pagerduty", "sent_event"]).unwrap().to_json(),
+            r#"{"event":{"description":"3 errors","incident_key":"errs-db-1","client":"defclient","account":"pd","attach_payload":true,"contexts":[{"type":"link","href":"https://example.com/d","text":"dash"}]}}"#
+        );
+        let mail = of("mail");
+        assert_eq!(mail.get("status").and_then(Value::as_str), Some("success"), "{}", mail.to_json());
+        assert_eq!(mail.pointer(&["email", "account"]), Some(&Value::from("mail")));
+        assert_eq!(mail.pointer(&["email", "message", "from"]), Some(&Value::from("watcher@example.com")));
+        assert_eq!(mail.pointer(&["email", "message", "body", "html"]), Some(&Value::from("<b>3</b> errors")));
+        // What the receivers got: Elasticsearch's bodies, byte for byte.
+        let mut bodies = Vec::new();
+        while let Ok(p) = posts.try_recv() {
+            bodies.push((p.line, p.body));
+        }
+        bodies.sort();
+        assert_eq!(
+            bodies,
+            [
+                ("POST /services/T000/B000/slack-token-1 HTTP/1.1".to_string(), r##"{"channel":"#ops","username":"roll-watcher","text":"w1: 3 errors on db-1","attachments":[{"color":"danger","title":"Errors","text":"count 3"}]}"##.to_string()),
+                ("POST /services/T000/B000/slack-token-1 HTTP/1.1".to_string(), r##"{"channel":"@alice","username":"roll-watcher","text":"w1: 3 errors on db-1","attachments":[{"color":"danger","title":"Errors","text":"count 3"}]}"##.to_string()),
+                (
+                    "POST /v2/enqueue HTTP/1.1".to_string(),
+                    r#"{"routing_key":"routing-key-2","event_action":"trigger","dedup_key":"errs-db-1","payload":{"summary":"3 errors","custom_details":{"payload":{"count":3,"host":"db-1"}},"source":"w1","severity":"critical"},"client":"defclient","links":[{"type":"link","href":"https://example.com/d","text":"dash"}]}"#.to_string()
+                ),
+            ]
+        );
+        let session = smtp.rx.try_recv().unwrap();
+        assert!(session.tls);
+        assert_eq!(session.auth.as_deref(), Some("\0alice\0smtp-pw-3"));
+        assert_eq!(session.from, "watcher@example.com");
+        assert_eq!(session.rcpts, ["ops@example.com", "bob@example.com", "carol@example.com"]);
+        assert!(session.data.contains("Subject: w1 fired\r\n") && session.data.contains("X-Priority: 2\r\n") && !session.data.contains("Bcc"), "{}", session.data);
+    }
+
+    /// Without the private-address setting, accounts pointing at loopback aren't reached, and a
+    /// branch-less cluster on a node without a sealing key keeps no secure setting in the clear.
+    #[tokio::test]
+    async fn private_targets_are_refused() {
+        let (hook, mut posts) = testing::http().await;
+        let mut smtp = testing::smtp().await;
+        let mut cfg = ClusterConfig::new("w");
+        cfg.sealer = crate::seal::Sealer::from_secret("0123456789abcdef0123456789abcdef-k");
+        cfg.node_settings.push((crate::notify::smtp::EXTRA_ROOTS.into(), smtp.ca.clone()));
+        cfg.node_settings.push((crate::notify::PAGERDUTY_URL_SETTING.into(), format!("http://127.0.0.1:{hook}/v2/enqueue")));
+        let c = Cluster::open(cfg, Arc::new(MemoryStore::new())).await.unwrap();
+        assert_eq!(call(&c, "PUT", "/_cluster/settings", &accounts(hook, smtp.port)).await.0, 200);
+        let (_, ran) = call(&c, "POST", "/_watcher/watch/_execute", &format!(r#"{{"watch":{WATCH}}}"#)).await;
+        let actions = json(&ran).pointer(&["watch_record", "result", "actions"]).and_then(Value::as_array).cloned().unwrap();
+        for a in &actions {
+            assert_eq!(a.get("status").and_then(Value::as_str), Some("failure"), "{}", a.to_json());
+            assert!(a.to_json().contains("private address"), "{}", a.to_json());
+        }
+        assert!(posts.try_recv().is_err() && smtp.rx.try_recv().is_err(), "something was sent");
+        let mut keyless = ClusterConfig::new("k");
+        keyless.node_settings.push((super::http::ALLOW_PRIVATE.into(), "true".into()));
+        let k = Cluster::open(keyless, Arc::new(MemoryStore::new())).await.unwrap();
+        let (s, body) = call(&k, "PUT", "/_cluster/settings", &accounts(hook, smtp.port)).await;
+        assert_eq!(s, 400, "{body}");
+        assert!(body.contains("ROLL_SECRET_KEY"), "{body}");
+    }
+}

@@ -331,8 +331,11 @@ Secrets a cluster stores for later use are sealed in its state (`search-es` `sea
 watch's HTTP passwords, headers (all but `Content-Type`, `Content-Length`, `Content-Encoding`,
 `Accept`/`Accept-*`, `User-Agent`, `Cache-Control` and `If-*`), URLs (path and params: webhook
 URLs carry their token in the path) and bodies that name a credential at their top level
-(`routing_key`, `token`, `secret`, `password`, an API key), connector secrets, Fleet secrets and
-inference endpoints' keys. AES-256-GCM under a key derived from the deployment's `ROLL_SECRET_KEY` (rolld;
+(`routing_key`, `token`, `secret`, `password`, an API key), connector secrets, Fleet secrets,
+inference endpoints' keys, and notification accounts' secure settings (Slack URLs, PagerDuty
+keys, SMTP passwords: Elasticsearch's and OpenSearch's keystore settings, taken through
+`PUT _cluster/settings` and kept apart from the other settings, each bound to its own name too:
+`notify/secure.rs`). AES-256-GCM under a key derived from the deployment's `ROLL_SECRET_KEY` (rolld;
 search-dev reads the same variable), a fresh nonce per value, and as associated data the
 value's kind bound to the cluster's id in the catalog (`<kind>:<cluster id>`, plus the entry's id
 for connector and Fleet secrets). The binding is per cluster (and per entry for those two), not

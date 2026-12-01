@@ -14,8 +14,10 @@
 //! **Sending.** `webhook`, `slack`, `chime` and `microsoft_teams` channels send; the URL is a
 //! tenant's choice, so it goes through the node's egress check like a watch's webhook
 //! ([`crate::xpack::watcher::http::send_with`]: public addresses only unless the node setting
-//! [`ALLOW_PRIVATE`] is on, no redirects, no proxy, a bounded read). Email, SNS and SES channels
-//! are stored and listed but roll sends no mail: a message to one fails.
+//! [`ALLOW_PRIVATE`] is on, no redirects, no proxy, a bounded read). `email` channels send through
+//! their `smtp_account` ([`send_email`]: the tenant's own server, over TLS, signed in with the
+//! account's secure settings, one message per recipient, within the cluster's rate limit). SNS and
+//! SES channels are stored and listed, but a message to one fails.
 
 use crate::cluster::Cluster;
 use crate::error::{EsError, EsResult};
@@ -144,6 +146,35 @@ fn validate(config: &Map) -> EsResult<Map> {
                 return Err(EsError::illegal_argument(format!("Unsupported method {method}")));
             }
             d.insert("method".into(), method.into());
+        }
+        "smtp_account" => {
+            let host = data.get("host").map(Value::to_es_string).unwrap_or_default();
+            if host.is_empty() {
+                return Err(EsError::illegal_argument("host is null or empty"));
+            }
+            let port = data.get("port").and_then(|p| p.as_i64().or_else(|| p.to_es_string().parse().ok())).filter(|p| (1..=65535).contains(p)).ok_or_else(|| EsError::illegal_argument("Invalid port"))?;
+            let from = data.get("from_address").map(Value::to_es_string).unwrap_or_default();
+            crate::notify::mail::address(&from).map_err(|_| EsError::illegal_argument("Invalid email address"))?;
+            d.insert("host".into(), host.into());
+            d.insert("port".into(), port.into());
+            d.insert("method".into(), data.get("method").map(Value::to_es_string).unwrap_or_else(|| "none".into()).into());
+            d.insert("from_address".into(), from.into());
+        }
+        "email" | "email_group" => {
+            if ty == "email" {
+                d.insert("email_account_id".into(), data.get("email_account_id").map(Value::to_es_string).unwrap_or_default().into());
+            }
+            let mut recipients = Vec::new();
+            for r in data.get("recipient_list").and_then(Value::as_array).into_iter().flatten() {
+                let addr = r.get("recipient").map(Value::to_es_string).unwrap_or_default();
+                crate::notify::mail::address(&addr).map_err(|_| EsError::illegal_argument("Invalid email address"))?;
+                recipients.push(obj! { "recipient" => addr });
+            }
+            d.insert("recipient_list".into(), Value::Arr(recipients));
+            if ty == "email" {
+                let groups: Vec<Value> = data.get("email_group_id_list").and_then(Value::as_array).cloned().unwrap_or_default().iter().map(|g| Value::from(g.to_es_string())).collect();
+                d.insert("email_group_id_list".into(), Value::Arr(groups));
+            }
         }
         _ => d = data.clone(),
     }
@@ -397,8 +428,13 @@ async fn delete(ctx: &Ctx<'_>, ids: Vec<String>, listed: bool) -> EsResult<Reply
 
 /// One delivery's status entry (`EventStatus`).
 fn status_entry(id: &str, ty: &str, name: &str, code: u16, text: &str) -> Value {
+    status_entry_with(id, ty, name, code, text, Vec::new())
+}
+
+/// [`status_entry`] with an email channel's per-recipient statuses.
+fn status_entry_with(id: &str, ty: &str, name: &str, code: u16, text: &str, recipients: Vec<Value>) -> Value {
     obj! {
-        "config_id" => id, "config_type" => ty, "config_name" => name, "email_recipient_status" => Value::Arr(vec![]),
+        "config_id" => id, "config_type" => ty, "config_name" => name, "email_recipient_status" => Value::Arr(recipients),
         "delivery_status" => obj! { "status_code" => code.to_string(), "status_text" => text },
     }
 }
@@ -413,7 +449,8 @@ pub struct Failed {
 impl Failed {
     pub fn error(&self) -> EsError {
         let reason = format!("{{\"event_status_list\": [{}]}}", self.entry.to_json());
-        status(self.code.max(400), reason)
+        // An email channel that reached some of its recipients answers 207, as the plugin does.
+        status(if self.code == 207 { 207 } else { self.code.max(400) }, reason)
     }
 }
 
@@ -440,6 +477,7 @@ pub async fn send(cluster: &Cluster, id: &str, subject: &str, message: &str) -> 
         }
         "slack" | "microsoft_teams" => ("POST".to_string(), obj! { "text" => message }.to_json(), Vec::new()),
         "chime" => ("POST".to_string(), obj! { "Content" => message }.to_json(), Vec::new()),
+        "email" => return send_email(cluster, id, &name, &data, subject, message).await,
         other => return Err(fail(400, format!("roll search sends no {other} messages"))),
     };
     if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
@@ -468,6 +506,98 @@ pub async fn send(cluster: &Cluster, id: &str, subject: &str, message: &str) -> 
     let event = obj! {
         "event_source" => obj! { "title" => subject, "reference_id" => id, "severity" => "info", "tags" => Value::Arr(vec![]) },
         "status_list" => crate::arr![status_entry(id, &ty, &name, resp.status, &bounded(&resp.body))],
+    };
+    Ok(event.to_json())
+}
+
+/// Sends an `email` channel's message: one message per recipient (its `recipient_list`, then its
+/// groups'), as the plugin sends them, through the channel's `smtp_account` and its credentials
+/// (secure settings `opensearch.notifications.core.email.<account name>.username` and
+/// `.password`; [`crate::notify::secure`]). Only over TLS (`method` `ssl` or `start_tls`) and
+/// signed in ([`crate::notify::smtp`]); `ses_account` isn't sent from.
+async fn send_email(cluster: &Cluster, id: &str, name: &str, data: &Map, subject: &str, message: &str) -> Result<String, Failed> {
+    let fail = |code: u16, text: String| Failed { code, entry: status_entry(id, "email", name, code, &text), text };
+    let st = cluster.state();
+    let config_of = |cid: &str| st.metadata.xpack.get(CONFIGS, cid).and_then(|r| r.get("config")).cloned();
+    let account_id = data.get("email_account_id").map(Value::to_es_string).unwrap_or_default();
+    let Some(account) = config_of(&account_id) else { return Err(fail(404, format!("Channel {account_id} not found"))) };
+    let account_name = account.get("name").map(Value::to_es_string).unwrap_or_default();
+    let smtp = match account.get("config_type").and_then(Value::as_str) {
+        Some("smtp_account") => account.get("smtp_account").cloned().unwrap_or(Value::Null),
+        Some(other) => return Err(fail(400, format!("roll search sends no {other} mail: use an smtp_account"))),
+        None => return Err(fail(400, format!("Channel {account_id} isn't an email account"))),
+    };
+    let mut recipients: Vec<String> = data.get("recipient_list").and_then(Value::as_array).into_iter().flatten().filter_map(|r| r.get("recipient").map(Value::to_es_string)).collect();
+    for g in data.get("email_group_id_list").and_then(Value::as_array).into_iter().flatten() {
+        let gid = g.to_es_string();
+        let Some(group) = config_of(&gid).filter(|c| c.get("config_type").and_then(Value::as_str) == Some("email_group")) else { return Err(fail(404, format!("Channel {gid} not found"))) };
+        recipients.extend(group.pointer(&["email_group", "recipient_list"]).and_then(Value::as_array).into_iter().flatten().filter_map(|r| r.get("recipient").map(Value::to_es_string)));
+    }
+    drop(st);
+    if recipients.is_empty() {
+        return Err(fail(400, "Email recipient list is empty".into()));
+    }
+    if recipients.len() > crate::notify::MAX_RECIPIENTS {
+        return Err(fail(400, format!("an email channel sends to at most {} recipients; this one has {}", crate::notify::MAX_RECIPIENTS, recipients.len())));
+    }
+    let tls = match smtp.get("method").map(Value::to_es_string).as_deref() {
+        Some("ssl") => crate::notify::smtp::Tls::Implicit,
+        Some("start_tls") => crate::notify::smtp::Tls::StartTls,
+        _ => return Err(fail(400, format!("roll search sends mail only over TLS: set smtp account {account_id}'s method to ssl or start_tls"))),
+    };
+    let key = |k: &str| format!("{}{account_name}.{k}", crate::notify::secure::OS_EMAIL);
+    let creds = (crate::notify::secure::open(cluster, &key("username")), crate::notify::secure::open(cluster, &key("password")));
+    let (user, password) = match creds {
+        (Ok(Some(u)), Ok(Some(p))) => (u.expose().to_string(), p),
+        (Err(e), _) | (_, Err(e)) => return Err(fail(400, e.reason().to_string())),
+        _ => return Err(fail(400, format!("roll search sends mail only through an account that signs in: set the secure settings [{}] and [{}]", key("username"), key("password")))),
+    };
+    let account = crate::notify::smtp::Account {
+        host: smtp.get("host").map(Value::to_es_string).unwrap_or_default(),
+        port: smtp.get("port").and_then(Value::as_i64).and_then(|p| u16::try_from(p).ok()).unwrap_or(587),
+        tls,
+        user,
+        password,
+        timeout: std::time::Duration::from_secs(60),
+    };
+    let from = smtp.get("from_address").map(Value::to_es_string).unwrap_or_default();
+    let roots = crate::notify::smtp::roots(cluster.config.node_setting(crate::notify::smtp::EXTRA_ROOTS)).map_err(|e| fail(500, e))?;
+    let egress = crate::egress::Egress::of_cluster(cluster, ALLOW_PRIVATE);
+    let mut statuses = Vec::new();
+    let mut failed = 0;
+    for r in &recipients {
+        let mail = crate::notify::mail::Mail { from: from.clone(), to: vec![r.clone()], subject: subject.to_string(), text: Some(message.to_string()), id: crate::meta::names::time_based_id(), ..Default::default() };
+        let outcome = match crate::notify::mail::render(&mail) {
+            Err(e) => Err(e),
+            Ok(data) => match crate::notify::bounded("email", &data, crate::notify::MAX_EMAIL_BYTES).and_then(|()| cluster.xpack.notify.take(crate::notify::Kind::Email)) {
+                Err(e) => Err(e.reason().to_string()),
+                Ok(()) => crate::notify::smtp::send(&egress, roots.clone(), &account, &from, std::slice::from_ref(r), &data).await.map_err(|e| match e {
+                    crate::notify::smtp::Error::Recipient(..) => "Invalid Addresses".to_string(),
+                    other => other.to_string(),
+                }),
+            },
+        };
+        let (code, text) = match outcome {
+            Ok(()) => ("200".to_string(), "Success".to_string()),
+            Err(e) => {
+                failed += 1;
+                ("502".to_string(), format!("sendEmail Error, status:{e}"))
+            }
+        };
+        statuses.push(obj! { "recipient" => r.clone(), "delivery_status" => obj! { "status_code" => code, "status_text" => text } });
+    }
+    let (code, text) = match (failed, statuses.as_slice()) {
+        (0, _) => (200, "Success".to_string()),
+        (_, [one]) => (502, one.pointer(&["delivery_status", "status_text"]).map(Value::to_es_string).unwrap_or_default()),
+        _ => (207, "Errors".to_string()),
+    };
+    let entry = status_entry_with(id, "email", name, code, &text, statuses);
+    if failed > 0 {
+        return Err(Failed { code, text, entry });
+    }
+    let event = obj! {
+        "event_source" => obj! { "title" => subject, "reference_id" => id, "severity" => "info", "tags" => Value::Arr(vec![]) },
+        "status_list" => crate::arr![entry],
     };
     Ok(event.to_json())
 }

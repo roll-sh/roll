@@ -1651,6 +1651,18 @@ on the watchdog's machine; its gaps are folded in below). Work in review or fixi
   deletes refused on a follower, the follower user's `remote_indices` enforced, the grant written
   under the leader's lock, a follow checked as index creation is, and idle polling backed off and
   capped).
+- email, Slack and PagerDuty actions (the review's gap 7, `feature/search-alert-actions`,
+  compatibility.md "Watcher's `slack`, `pagerduty` and `email` actions"): Watcher's three actions
+  send through the cluster's accounts as Elasticsearch 9.5.5 sends them (checked byte for byte
+  against what 9.5.5 sent to the same fake receivers), and OpenSearch's `email` channels through
+  their `smtp_account` as 3.9 does; the accounts' secrets are secure settings taken through
+  `PUT _cluster/settings`, sealed and never answered; mail goes only through the tenant's own SMTP
+  server, over TLS and signed in; every host through the egress rules; rate limits and size bounds
+  per cluster. Left (after it): health alerts' PagerDuty and email targets (search-control's
+  catalog would keep a PagerDuty routing key and an SMTP account per rule); `roll://` references
+  for the accounts' secrets through roll's API, as snapshot repositories take them; an email
+  action's own `user`/`password`; `http` and `reporting` email attachments; Jira actions; SNS
+  channels and SES accounts.
 
 In progress:
 - **who did what** (the review's gap 2): every state-changing control-plane action on a cluster
@@ -1685,7 +1697,7 @@ Then:
 - item 11: `roll search chat` on a TTY prints a visible break instead of the joiner, if a terminal
   (iTerm2, by its source) deletes U+2060;
 - the review's other gaps, in its order: single sign-on on the data plane (SAML, OIDC, JWT realms;
-  gap 6); email, Slack and PagerDuty actions for watches and alerts (7); app search without a
+  gap 6); app search without a
   designed mapping (8); a live tail and export in Discover, and an app's logs one click from the
   app (9); dashboard component tests and a search coverage map (10); a path from roll streams
   into search (11); region, uptime and a status page (12); a version policy, with Elasticsearch
@@ -2163,9 +2175,9 @@ deterministic (#396).
      `feature/search-os-alerting`; compatibility.md): query, bucket and document-level monitors
      on the cluster's job scheduler, alerts and their states in the plugin's indices, throttles,
      acknowledgements, and notification channels (`_plugins/_notifications`, webhook, Slack,
-     Chime, Teams) through the egress check. Left: workflows (composite monitors),
-     cluster-metrics and PPL monitors, findings and comments, email/SNS channels, and the legacy
-     destinations API.
+     Chime, Teams, and email through the tenant's own SMTP account) through the egress check.
+     Left: workflows (composite monitors), cluster-metrics and PPL monitors, findings and
+     comments, SNS channels and SES accounts, and the legacy destinations API.
    - Visualizations.
 19. **Vector search's footprint** (docs/benchmarks/search.md, "Vector search": 1M × 384 against
    Elasticsearch 9.5.5 and OpenSearch 3.9). Roll leads on indexing (4,735 docs/s against 3,585

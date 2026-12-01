@@ -419,3 +419,49 @@ async fn huge_intervals_never_come_due() {
     let monitor = r#"{"name":"m","schedule":{"period":{"interval":3000000000,"unit":"MINUTES"}},"inputs":[],"triggers":[]}"#;
     assert_eq!(call(&c, "POST", "/_plugins/_alerting/monitors", monitor).await.0, 400);
 }
+
+/// A monitor's action through an `email` channel: one message per recipient through the
+/// channel's `smtp_account`, over STARTTLS, signed in with the account's secure settings (never
+/// answered), a refused recipient its own failed status, as OpenSearch 3.9 reports them.
+#[tokio::test]
+async fn email_channel_sends_through_its_smtp_account() {
+    let mut smtp = crate::notify::testing::smtp().await;
+    let mut cfg = ClusterConfig::new("c");
+    cfg.dialect = Dialect::OpenSearch;
+    cfg.sealer = crate::seal::Sealer::from_secret("0123456789abcdef0123456789abcdef-k");
+    cfg.node_settings.push((crate::opensearch::notifications::ALLOW_PRIVATE.into(), "true".into()));
+    cfg.node_settings.push((crate::notify::smtp::EXTRA_ROOTS.into(), smtp.ca.clone()));
+    let c = Arc::new(Cluster::open(cfg, Arc::new(MemoryStore::new())).await.unwrap());
+    ok(&c, "PUT", "/_cluster/settings", r#"{"persistent":{"opensearch.notifications.core.email.mailer.username":"bob","opensearch.notifications.core.email.mailer.password":"os-pw-4"}}"#).await;
+    let shown = ok(&c, "GET", "/_cluster/settings?flat_settings=true", "").await;
+    assert_eq!(shown.pointer(&["persistent", "opensearch.notifications.core.email.mailer.password"]), Some(&Value::from("::es_redacted::")));
+    let port = smtp.port;
+    ok(&c, "POST", "/_plugins/_notifications/configs", &format!(r#"{{"config_id":"smtp1","config":{{"name":"mailer","config_type":"smtp_account","smtp_account":{{"host":"127.0.0.1","port":{port},"method":"start_tls","from_address":"alerts@example.com"}}}}}}"#)).await;
+    ok(&c, "POST", "/_plugins/_notifications/configs", r#"{"config_id":"grp1","config":{"name":"oncall","config_type":"email_group","email_group":{"recipient_list":[{"recipient":"g1@example.com"}]}}}"#).await;
+    ok(&c, "POST", "/_plugins/_notifications/configs", r#"{"config_id":"mail","config":{"name":"ops-mail","config_type":"email","email":{"email_account_id":"smtp1","recipient_list":[{"recipient":"ops@example.com"}],"email_group_id_list":["grp1"]}}}"#).await;
+    let (s, v) = call(&c, "POST", "/_plugins/_notifications/configs", r#"{"config":{"name":"x","config_type":"email","email":{"email_account_id":"smtp1","recipient_list":[{"recipient":"notanemail"}]}}}"#).await;
+    assert_eq!((s, v.pointer(&["error", "reason"]).map(Value::to_es_string)), (400, Some("Invalid email address".into())));
+    ok(&c, "PUT", "/logs/_doc/1?refresh=true", r#"{"level":"error"}"#).await;
+    let monitor = r#"{"name":"m","enabled":true,"schedule":{"period":{"interval":1,"unit":"MINUTES"}},
+        "inputs":[{"search":{"indices":["logs"],"query":{"size":0,"query":{"term":{"level":"error"}}}}}],
+        "triggers":[{"query_level_trigger":{"id":"t","name":"errors","severity":"1","condition":{"script":{"source":"ctx.results[0].hits.total.value > 0"}},
+          "actions":[{"id":"a","name":"mail","destination_id":"mail","subject_template":{"source":"{{ctx.monitor.name}} fired"},"message_template":{"source":"{{ctx.results.0.hits.total.value}} errors"}}]}}]}"#;
+    let id = ok(&c, "POST", "/_plugins/_alerting/monitors", monitor).await.get("_id").map(Value::to_es_string).unwrap();
+    assert_eq!(run_at(&c, next_run_of(&c, &id)).await, 1);
+    let mut sessions = vec![smtp.rx.try_recv().unwrap(), smtp.rx.try_recv().unwrap()];
+    sessions.sort_by(|a, b| a.rcpts.cmp(&b.rcpts));
+    assert_eq!(sessions.iter().map(|s| s.rcpts.clone()).collect::<Vec<_>>(), [vec!["g1@example.com".to_string()], vec!["ops@example.com".to_string()]]);
+    for s in &sessions {
+        assert!(s.tls && s.auth.as_deref() == Some("\0bob\0os-pw-4") && s.from == "alerts@example.com", "{s:?}");
+        assert!(s.data.contains("Subject: m fired\r\n") && s.data.contains(&crate::notify::testing::b64("1 errors")), "{}", s.data);
+    }
+    assert_eq!(states(&alerts_of(&c, &id).await), ["ACTIVE"]);
+    // A refused recipient fails on its own: the others are sent.
+    ok(&c, "PUT", "/_plugins/_notifications/configs/mail", r#"{"config":{"name":"ops-mail","config_type":"email","email":{"email_account_id":"smtp1","recipient_list":[{"recipient":"ops@example.com"},{"recipient":"reject@example.com"}]}}}"#).await;
+    let (s, v) = call(&c, "POST", "/_plugins/_notifications/feature/test/mail", "").await;
+    assert_eq!(s, 207, "{}", v.to_json());
+    let reason = v.pointer(&["error", "reason"]).map(Value::to_es_string).unwrap_or_default();
+    assert!(reason.contains(r#"{"recipient":"reject@example.com","delivery_status":{"status_code":"502","status_text":"sendEmail Error, status:Invalid Addresses"}}"#), "{reason}");
+    assert!(reason.contains(r#""delivery_status":{"status_code":"207","status_text":"Errors"}"#), "{reason}");
+    assert!(!format!("{:?}", c.state().metadata).contains("os-pw-4"), "stored in the clear");
+}

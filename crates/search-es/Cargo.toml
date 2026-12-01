@@ -90,6 +90,8 @@ serde_json.workspace = true
 
 [dev-dependencies]
 search-test-support.workspace = true
+# Notification tests: the fake SMTP server's certificate.
+rcgen.workspace = true
 # The chat answer sanitizer's tests parse its output as GitHub-flavored markdown.
 comrak.workspace = true
 reqwest.workspace = true

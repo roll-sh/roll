@@ -17,6 +17,8 @@ pub mod html;
 pub mod mail;
 pub mod secure;
 pub mod smtp;
+#[cfg(test)]
+pub(crate) mod testing;
 
 use crate::error::{EsError, EsResult};
 use std::collections::{BTreeSet, HashMap};
