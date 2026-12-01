@@ -24,7 +24,7 @@ import { auditLabel, canWrite, queueStripText, summaryFromEvent, summaryFromStat
 import { Picker } from "../agents/ui/picker";
 import { CodeShell } from "./shell";
 import { LiveChart } from "../queues/live-chart";
-import { ago, btn, Confirm, Connecting, CopyButton, ErrorNote, input, Panel, primary, Stats, useCopy } from "../ui";
+import { ago, btn, Confirm, Connecting, CopyButton, ErrorNote, input, Panel, primary, SaveBar, Stats, useCopy } from "../ui";
 import { CodeBrowser } from "./browser";
 import { CodeSearch } from "./search";
 import { ChangesTab } from "./changes";
@@ -454,9 +454,16 @@ function GeneralSettings({
           />
         </Field>
         {!valid && <p className="text-[12px] text-danger">Use 1–100 letters, digits, ., - or _ (not ending in .git).</p>}
-        <button type="submit" disabled={!dirty || !valid || busy !== null} className={primary}>
-          {busy === "general" ? <span className="shimmer">Saving…</span> : "Save"}
-        </button>
+        <SaveBar
+          dirty={dirty}
+          invalid={!valid}
+          busy={busy === "general"}
+          onReset={() => {
+            setName(repo.name);
+            setDescription(repo.description ?? "");
+            setVisibility(repo.visibility);
+          }}
+        />
       </form>
     </Panel>
   );
@@ -529,9 +536,14 @@ function SettingsTab({
               />
             </Field>
           </div>
-          <button type="submit" disabled={!dirty || busy !== null} className={primary}>
-            {busy === "settings" ? <span className="shimmer">Saving…</span> : "Save"}
-          </button>
+          <SaveBar
+            dirty={dirty}
+            busy={busy === "settings"}
+            onReset={() => {
+              setPolicy(policyOf(repo.land_policy));
+              setChecks(repo.required_checks);
+            }}
+          />
         </form>
       </Panel>
 

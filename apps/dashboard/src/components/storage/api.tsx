@@ -20,9 +20,9 @@ import {
 import { errorMessage, isOperatorOnly, StorageError } from "@/lib/storage-session";
 import { AppShell } from "../app-shell";
 import { iconBtn } from "../tasks/ui";
-import { btn, Confirm, Connecting, CopyButton, ErrorNote, input, Offline, Panel, SecretField, useCopy } from "../ui";
+import { btn, Confirm, Connecting, CopyButton, ErrorNote, input, Offline, Panel, SaveBar, SecretField, useCopy } from "../ui";
 import { OperatorOnlyNote, StorageIdentity, useConsoleSession, useScope } from "./console";
-import { Field, InlineConfirm, SaveBar, useAction } from "./shared";
+import { Field, InlineConfirm, useAction } from "./shared";
 
 const noop = async () => {};
 const MAX_OIDC = 10;
