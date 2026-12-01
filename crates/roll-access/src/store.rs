@@ -602,6 +602,12 @@ pub struct AuditEvent {
     /// `?user=` finds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
+    /// The MCP connection that made it (`conn_…`, docs/mcp.md "Sessions"): every row one agent
+    /// session's calls wrote shares it, the gateway's upstream calls and products' events for them
+    /// included. What `?connection=` finds. An opaque label the client sends back, never a
+    /// credential; a row still says which token made it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection: Option<String>,
 }
 
 /// The window [`Store::failure_jumps`] looks at, and how many server errors in it count.
@@ -618,6 +624,8 @@ pub struct AuditQuery {
     pub source: Option<String>,
     /// The person who did it (`usr_…`): their sessions' requests and their own tokens'.
     pub user: Option<String>,
+    /// The MCP connection that made it (`conn_…`): one agent session's rows.
+    pub connection: Option<String>,
     /// What it was about: this resource, or anything under it (`cl_1` finds `cl_1/logs-a`).
     pub resource: Option<String>,
     pub action: Option<String>,
@@ -701,7 +709,7 @@ fn audit_writer(db: Db, rx: std::sync::mpsc::Receiver<AuditEvent>, pending: Arc<
     }
 }
 
-const AUDIT_FIELDS: &str = "id, at, grant_id, grant_name, source, tool, method, route, product, action, resource, decision, approval, status, args, ip, duration_ms, client, user_id";
+const AUDIT_FIELDS: &str = "id, at, grant_id, grant_name, source, tool, method, route, product, action, resource, decision, approval, status, args, ip, duration_ms, client, user_id, connection";
 
 /// Text as a row may hold it: Postgres refuses a NUL (a path can carry `%00`).
 fn text(s: &str) -> code_sql::Value {
@@ -712,7 +720,7 @@ fn opt(s: &Option<String>) -> code_sql::Value {
     s.as_deref().map_or(code_sql::Value::Null, text)
 }
 
-fn audit_values(e: &AuditEvent) -> [code_sql::Value; 19] {
+fn audit_values(e: &AuditEvent) -> [code_sql::Value; 20] {
     use code_sql::Value::{Int, Null};
     [
         text(&e.id),
@@ -734,6 +742,7 @@ fn audit_values(e: &AuditEvent) -> [code_sql::Value; 19] {
         Int(e.duration_ms),
         opt(&e.client),
         opt(&e.user),
+        opt(&e.connection),
     ]
 }
 
@@ -741,7 +750,7 @@ fn audit_values(e: &AuditEvent) -> [code_sql::Value; 19] {
 /// settling time). A batch that fails is written row by row, so one bad row loses only itself.
 fn write_audit(db: &Db, events: &[AuditEvent]) {
     let insert = |rows: &[AuditEvent]| -> std::result::Result<(), code_sql::Error> {
-        let marks = format!("({})", vec!["?"; 19].join(", "));
+        let marks = format!("({})", vec!["?"; 20].join(", "));
         let sql = format!("INSERT INTO audit ({AUDIT_FIELDS}) VALUES {}", vec![marks.as_str(); rows.len()].join(", "));
         let args: Vec<code_sql::Value> = rows.iter().flat_map(audit_values).collect();
         db.write_unsynced(|c| {
@@ -831,7 +840,7 @@ fn grant_row(r: &code_sql::Row<'_>) -> code_sql::Result<Grant> {
     })
 }
 
-pub(crate) const AUDIT_COLUMNS: &str = "id, at, grant_id, grant_name, source, tool, method, route, product, action, resource, decision, approval, status, args, ip, duration_ms, client, user_id";
+pub(crate) const AUDIT_COLUMNS: &str = "id, at, grant_id, grant_name, source, tool, method, route, product, action, resource, decision, approval, status, args, ip, duration_ms, client, user_id, connection";
 
 pub(crate) fn audit_row(r: &code_sql::Row<'_>) -> code_sql::Result<AuditEvent> {
     let a: Option<String> = r.get(14)?;
@@ -855,6 +864,7 @@ pub(crate) fn audit_row(r: &code_sql::Row<'_>) -> code_sql::Result<AuditEvent> {
         duration_ms: r.get(16)?,
         client: r.get(17)?,
         user: r.get(18)?,
+        connection: r.get(19)?,
     })
 }
 
@@ -1038,6 +1048,11 @@ impl Store {
             db.add_column("audit", "user_id", "TEXT")?;
         }
         db.ensure_schema("CREATE INDEX IF NOT EXISTS audit_user ON audit (user_id, at) WHERE user_id IS NOT NULL;")?;
+        // The MCP connection that made it (`?connection=`): older rows have none.
+        if !db.has_column("audit", "connection")? {
+            db.add_column("audit", "connection", "TEXT")?;
+        }
+        db.ensure_schema("CREATE INDEX IF NOT EXISTS audit_connection ON audit (connection, at) WHERE connection IS NOT NULL;")?;
         // What environment and path a request was about (a remembered approval keeps to them), and
         // who approved it so far (a policy can ask for several people).
         // ...and the route's own rule a lend's approval covers too (`also`).
@@ -2012,7 +2027,7 @@ impl Store {
         let limit = q.limit.unwrap_or(100).clamp(1, 1000) as i64;
         let mut sql = format!("SELECT {AUDIT_COLUMNS} FROM audit WHERE at < ?");
         let mut args: Vec<code_sql::Value> = vec![code_sql::Value::Int(q.before.unwrap_or(i64::MAX))];
-        for (col, v) in [("grant_id", &q.grant), ("product", &q.product), ("decision", &q.decision), ("source", &q.source), ("action", &q.action), ("user_id", &q.user)] {
+        for (col, v) in [("grant_id", &q.grant), ("product", &q.product), ("decision", &q.decision), ("source", &q.source), ("action", &q.action), ("user_id", &q.user), ("connection", &q.connection)] {
             if let Some(v) = v.as_deref().filter(|v| !v.is_empty()) {
                 sql.push_str(&format!(" AND {col} = ?"));
                 args.push(code_sql::Value::Text(v.to_string()));
@@ -2688,6 +2703,7 @@ impl Store {
                     duration_ms: 0,
                     client: None,
                     user: None,
+                    connection: None,
                 });
                 Err(Error::OAuth("invalid_grant", "this refresh token was just used: use the tokens that answer gave".into()))
             }
@@ -2715,6 +2731,7 @@ impl Store {
                     duration_ms: 0,
                     client: None,
                     user: None,
+                    connection: None,
                 });
                 Err(Error::OAuth("invalid_grant", "this refresh token was already used, so the connection was revoked: connect again".into()))
             }

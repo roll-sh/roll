@@ -716,8 +716,9 @@ impl Control {
     /// the API names who sent it (`roll tok_…`), so an agent's queries can be told from others'.
     /// `app` is an id roll made (letters, digits, `_`, `-`, spaces).
     ///
-    /// Its `notices` are what roll did to the database before the SQL ran: an event trigger it
-    /// disabled because its function wasn't a superuser's ([`crate::roles::TAKE_BACK`]). They're
+    /// Its `notices` are what roll did to the database before the SQL ran: an event trigger, or a
+    /// superuser's table's trigger or rule, it disabled because a function it calls wasn't a
+    /// superuser's ([`crate::roles::TAKE_BACK`]). They're
     /// logged here too, and follow the error of SQL that fails.
     pub async fn query_tagged(self: &Arc<Self>, endpoint_id: &str, sql: &str, as_: SqlAs, app: &str) -> Result<QueryOutput> {
         let ep = self.endpoint_or_404(endpoint_id)?;
@@ -1105,13 +1106,14 @@ async fn run_sql(
     // Everything roll itself runs as the superuser resolves only the catalog's names and fires no
     // event trigger, and starts by taking back every event trigger's function that isn't a
     // superuser's (an app role that an older roll handed one could have rewritten it), with its
-    // trigger disabled: before 17 a connection can't turn event triggers off, and roll's DDL here
+    // trigger disabled, and the same for a superuser's tables' triggers and rules: before 17 a connection can't turn event triggers off, and roll's DDL here
     // (a query role's `DROP OWNED`, the app role's objects) runs as a replica's, where one a
     // superuser set `ENABLE ALWAYS` or `ENABLE REPLICA` still fires.
     //
     // The operator's SQL is theirs: it keeps the database's path and triggers, as their own
     // connection would. So the take-back runs before it on a session of roll's own, or their DDL
-    // (for a `login` trigger, their session) would run the app role's function as the superuser.
+    // (for a `login` trigger, their session; their writes, for a table's trigger or rule) would
+    // run the app role's function as the superuser.
     // That session writes whatever the database's owner set (`default_transaction_read_only`),
     // and if it fails their SQL doesn't run.
     if as_ == SqlAs::Owner {
@@ -1120,7 +1122,7 @@ async fn run_sql(
         close(roll, roll_conn, took.is_ok().then_some(&mut *notices)).await;
         took.map_err(|e| {
             ControlError::Invalid(format!(
-                "before SQL runs as the superuser, roll takes event triggers' functions back from roles that aren't superusers, which failed: {}",
+                "before SQL runs as the superuser, roll takes the functions of event triggers, and of superusers' tables' triggers and rules, back from roles that aren't superusers, which failed: {}",
                 pg_error_text(&e)
             ))
         })?;

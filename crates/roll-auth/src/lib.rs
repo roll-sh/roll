@@ -41,7 +41,7 @@ pub mod roles;
 pub mod scope;
 pub mod totp;
 
-pub use audit::{Actor, Audit, AuditLog, AuditTo, EventOutcome, ProductEvent};
+pub use audit::{Actor, Audit, AuditLog, AuditTo, EventOutcome, McpConnection, ProductEvent};
 use axum::extract::{MatchedPath, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;

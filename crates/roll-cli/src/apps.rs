@@ -540,6 +540,10 @@ pub enum AppsCmd {
         /// A worker follows a stream group's lag: `<stream>:<group>[:<per instance>]`, or `none`.
         #[arg(long, value_name = "STREAM:GROUP[:PER]")]
         scale: Option<String>,
+        /// A worker follows a roll queue's depth: `<vhost>:<queue>[:<per instance>]` (the vhost a
+        /// queue on the service's project), or `none`.
+        #[arg(long, value_name = "VHOST:QUEUE[:PER]", conflicts_with = "scale")]
+        scale_queue: Option<String>,
         /// Public URLs (`true`), or only the project's private network (`false`).
         #[arg(long)]
         public: Option<bool>,
@@ -1570,10 +1574,16 @@ pub enum AppsCmd {
         /// delivered or failed one; not an on-call page resolved since).
         #[arg(long, value_name = "DELIVERY", requires = "deliveries")]
         redeliver: Option<String>,
-        /// Email the project's owner (at their account's address; a project's first service
-        /// adds this once, so it's for one removed before).
+        /// Email the project's people (each at their own account's address): its owner by
+        /// default (a project's first service adds that once, so it's for one removed before), or
+        /// whoever `--to` names.
         #[arg(long, conflicts_with_all = ["add", "remove", "edit", "test", "deliveries"])]
         email: bool,
+        /// With `--email` or `--edit` (an email target's): who of the project it mails, looked up
+        /// at each send: `owner`, `admins` (and owners), `members` (everyone with a role) or
+        /// `author` (who started the deploy, when roll knows their account).
+        #[arg(long, value_name = "WHO", value_parser = ["owner", "admins", "members", "author"])]
+        to: Option<String>,
         /// With `--add`, `--email` or `--edit`: an alert it was sent that's still open and not
         /// acknowledged this many minutes on (5–1440) goes to `--escalate-to`, once.
         #[arg(long, value_name = "MIN", requires = "escalate_to")]
@@ -2490,14 +2500,45 @@ fn ago_ms(d: &str) -> anyhow::Result<i64> {
     })
 }
 
-/// The git commit `dir` is checked out at: its sha, its subject, and whether the tree has local
-/// changes. None outside a git checkout (or without git).
-fn git_head(dir: &Path) -> Option<(String, String, bool)> {
+/// The git commit a directory is checked out at.
+struct GitHead {
+    sha: String,
+    subject: String,
+    /// None on a detached HEAD.
+    branch: Option<String>,
+    /// The tree has local changes (an untracked file counts).
+    dirty: bool,
+}
+
+/// The git commit `dir` is checked out at. None outside a git checkout (or without git). Never
+/// its remote: a URL can carry a credential.
+fn git_head(dir: &Path) -> Option<GitHead> {
     let git = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(dir).args(args).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string());
     let head = git(&["log", "-1", "--format=%H%x00%s"])?;
     let (sha, subject) = head.split_once('\0')?;
+    let branch = git(&["symbolic-ref", "-q", "--short", "HEAD"]).filter(|b| !b.is_empty());
     let dirty = git(&["status", "--porcelain"]).is_some_and(|s| !s.is_empty());
-    Some((sha.to_string(), subject.chars().take(500).collect(), dirty))
+    Some(GitHead { sha: sha.to_string(), subject: subject.chars().take(500).collect(), branch, dirty })
+}
+
+/// An upload's message (the one given, else the checkout's last commit, said to have local
+/// changes when the tree isn't clean) and its commit, branch and local changes: the instances'
+/// `ROLL_GIT_*`, as a Git source's. Text is percent-encoded: a subject or a branch needn't be ASCII.
+fn with_git(mut req: reqwest::RequestBuilder, message: Option<&String>, git: Option<&GitHead>) -> reqwest::RequestBuilder {
+    let message = message.cloned().or_else(|| git.map(|g| if g.dirty { format!("{} (with local changes)", g.subject) } else { g.subject.clone() }));
+    if let Some(m) = &message {
+        req = req.header("x-roll-message", urlencoding::encode(m).into_owned());
+    }
+    if let Some(g) = git {
+        req = req.header("x-roll-revision", &g.sha);
+        if let Some(b) = &g.branch {
+            req = req.header("x-roll-branch", urlencoding::encode(b).into_owned());
+        }
+        if g.dirty {
+            req = req.header("x-roll-dirty", "1");
+        }
+    }
+    req
 }
 
 /// Arguments as one `sh -c` command, each quoted when the shell would split or expand it.
@@ -3066,16 +3107,7 @@ pub async fn up(api: &Api, json_out: bool, u: Up) -> anyhow::Result<()> {
     if u.override_freeze {
         req = req.header("x-roll-override", "1");
     }
-    // The message: the one given, else the checkout's last commit (said to have local changes
-    // when the tree isn't clean), percent-encoded since a subject needn't be ASCII.
-    let message = u.message.clone().or_else(|| git.as_ref().map(|(_, subject, dirty)| if *dirty { format!("{subject} (with local changes)") } else { subject.clone() }));
-    if let Some(m) = &message {
-        req = req.header("x-roll-message", urlencoding::encode(m).into_owned());
-    }
-    if let Some((sha, _, _)) = &git {
-        req = req.header("x-roll-revision", sha);
-    }
-    let res = req.send().await.with_context(|| format!("can't reach {}", api.base))?;
+    let res = with_git(req, u.message.as_ref(), git.as_ref()).send().await.with_context(|| format!("can't reach {}", api.base))?;
     let status = res.status();
     let dep: Value = res.json().await.unwrap_or(Value::Null);
     if !status.is_success() {
@@ -3417,10 +3449,8 @@ async fn up_all(api: &Api, json_out: bool, dir: &Path, u: &Up) -> anyhow::Result
                 if u.override_freeze {
                     req = req.header("x-roll-override", "1");
                 }
-                if let Some(m) = &u.message {
-                    req = req.header("x-roll-message", urlencoding::encode(m).into_owned());
-                }
-                let res = req.send().await.with_context(|| format!("can't reach {}", api.base))?;
+                let git = git_head(&dir.join(root));
+                let res = with_git(req, u.message.as_ref(), git.as_ref()).send().await.with_context(|| format!("can't reach {}", api.base))?;
                 let (ok, v) = (res.status().is_success(), res.json::<Value>().await.unwrap_or(Value::Null));
                 anyhow::ensure!(ok, "{n}: {}", v["error"].as_str().unwrap_or("the upload failed"));
                 Some(v)
@@ -4225,7 +4255,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             }
             v
         }
-        AppsCmd::Set { target, name, repo, root, image, upload, builder, dockerfile, builder_image, run_image, stage, install, build_command, output, build_start, health_timeout, health_every, health_failures, health_command, alert_memory, alert_errors, alert_p95, alert_log, alert_log_count, alert_cpu, alert_metric, alert_anomaly, min, max, cpu, memory, port, start, pre_deploy, teardown, health, schedule, timezone, kind, concurrency, suspend_after, sleep_after, timeout, retries, volume, watch, packages, build_timeout, build_size, submodules, submodule_repos, lfs, otel, rollout, rollout_step, rollout_errors, rollout_manual, rollout_checks, overlap, h2c, health_grpc, scale, public, drain, cpu_target, busy_cpu, memory_target, latency_target, oidc_audience, push, restart, restart_tries, affinity, tcp, udp, rollback_on_crash, rebuild_on_base, block_on, queue, alert_capacity, alert_route, skew_protection, rollout_slo_burn, rollout_p95, floor, floor_timezone, set } => {
+        AppsCmd::Set { target, name, repo, root, image, upload, builder, dockerfile, builder_image, run_image, stage, install, build_command, output, build_start, health_timeout, health_every, health_failures, health_command, alert_memory, alert_errors, alert_p95, alert_log, alert_log_count, alert_cpu, alert_metric, alert_anomaly, min, max, cpu, memory, port, start, pre_deploy, teardown, health, schedule, timezone, kind, concurrency, suspend_after, sleep_after, timeout, retries, volume, watch, packages, build_timeout, build_size, submodules, submodule_repos, lfs, otel, rollout, rollout_step, rollout_errors, rollout_manual, rollout_checks, overlap, h2c, health_grpc, scale, scale_queue, public, drain, cpu_target, busy_cpu, memory_target, latency_target, oidc_audience, push, restart, restart_tries, affinity, tcp, udp, rollback_on_crash, rebuild_on_base, block_on, queue, alert_capacity, alert_route, skew_protection, rollout_slo_burn, rollout_p95, floor, floor_timezone, set } => {
             let svc = service(api, &target).await?;
             // The service's rollout with what was given replaced (the API takes it whole).
             let rollout = if rollout.is_some() || rollout_step.is_some() || rollout_errors.is_some() || rollout_manual.is_some() || rollout_checks.is_some() || overlap.is_some() || rollout_slo_burn.is_some() || rollout_p95.is_some() {
@@ -4460,6 +4490,11 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                         }
                         Some(sc)
                     }
+                }),
+                ("scale", match scale_queue.as_deref() {
+                    None => None,
+                    Some("none") => Some(Value::Null),
+                    Some(v) => Some(queue_scale(v)?),
                 }),
             ] {
                 if let Some(v) = v {
@@ -6094,9 +6129,12 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 v
             }
         }
-        AppsCmd::Notifications { target, chat, channel, add, kind, region, events, only_env, only_service, previews, every_env, every_service, remove, test, edit, deliveries, redeliver, email, escalate_after, escalate_to, no_escalate } => {
+        AppsCmd::Notifications { target, chat, channel, add, kind, region, events, only_env, only_service, previews, every_env, every_service, remove, test, edit, deliveries, redeliver, email, to, escalate_after, escalate_to, no_escalate } => {
             if add.is_none() && edit.is_none() && !email && chat.is_none() && (events.is_some() || !only_env.is_empty() || !only_service.is_empty() || previews.is_some() || escalate_after.is_some()) {
                 bail!("--events, --only-env, --only-service, --previews and --escalate-after go with --add, --chat, --email or --edit");
+            }
+            if to.is_some() && !email && edit.is_none() && kind != "email" {
+                bail!("--to goes with --email or --edit (an email target's)");
             }
             let escalate = escalate_after.zip(escalate_to).map(|(after_min, to)| json!({ "after_min": after_min, "to": to }));
             let (add, kind) = if email { (Some(String::new()), "email".to_string()) } else { (add, kind) };
@@ -6144,8 +6182,11 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 if no_escalate {
                     body.insert("escalate".into(), Value::Null);
                 }
+                if let Some(t) = &to {
+                    body.insert("to".into(), json!(t));
+                }
                 if body.is_empty() {
-                    bail!("nothing to change: --events, --only-env, --only-service, --previews or --escalate-after");
+                    bail!("nothing to change: --events, --only-env, --only-service, --previews, --escalate-after or --to");
                 }
                 let t = api.call(reqwest::Method::PATCH, &format!("{path}/{}", enc(&id)), Some(Value::Object(body))).await?;
                 if !json_out {
@@ -6170,7 +6211,11 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                     }
                 }
                 if kind == "email" {
-                    body.as_object_mut().expect("object").remove("url");
+                    let o = body.as_object_mut().expect("object");
+                    o.remove("url");
+                    if let Some(t) = &to {
+                        o.insert("to".into(), json!(t));
+                    }
                 }
                 if let Some(e) = events {
                     body["events"] = json!(e);
@@ -7068,6 +7113,21 @@ fn route_alert(rule: &str) -> anyhow::Result<Value> {
     Ok(out)
 }
 
+/// `--scale-queue`'s `<vhost>:<queue>[:<per instance>]` as `run.scale`: the vhost up to the first
+/// `:`, a number after the last one the messages per instance.
+fn queue_scale(v: &str) -> anyhow::Result<Value> {
+    let (vhost, rest) = v.split_once(':').filter(|(h, q)| !h.is_empty() && !q.is_empty()).ok_or_else(|| anyhow::anyhow!("--scale-queue is <vhost>:<queue>[:<per instance>]"))?;
+    let (queue, per) = match rest.rsplit_once(':') {
+        Some((q, p)) if !q.is_empty() && p.parse::<u64>().is_ok() => (q, p.parse::<u64>().ok()),
+        _ => (rest, None),
+    };
+    let mut sc = json!({ "vhost": vhost, "queue": queue });
+    if let Some(p) = per {
+        sc["per_instance"] = json!(p);
+    }
+    Ok(sc)
+}
+
 /// `--floor`'s `FROM..TO=N` as one of `schedule_scale`.
 fn floor_rule(rule: &str, timezone: Option<&str>) -> anyhow::Result<Value> {
     let bad = || anyhow::anyhow!("--floor is FROM..TO=N, like 'mon 08:00..fri 18:00=3': {rule}");
@@ -7227,10 +7287,10 @@ mod tests {
         std::fs::write(d.path().join("a"), "1").unwrap();
         git(&["add", "a"]);
         git(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "Café ✓ ready"]);
-        let (sha, subject, dirty) = git_head(d.path()).unwrap();
-        assert_eq!((sha.len(), subject.as_str(), dirty), (40, "Café ✓ ready", false));
+        let g = git_head(d.path()).unwrap();
+        assert_eq!((g.sha.len(), g.subject.as_str(), g.dirty), (40, "Café ✓ ready", false));
         std::fs::write(d.path().join("b"), "2").unwrap();
-        assert!(git_head(d.path()).unwrap().2, "an untracked file is a local change");
+        assert!(git_head(d.path()).unwrap().dirty, "an untracked file is a local change");
         assert!(git_head(tempfile::tempdir().unwrap().path()).is_none());
     }
 

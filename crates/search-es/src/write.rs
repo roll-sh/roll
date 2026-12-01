@@ -463,6 +463,9 @@ fn check_target(st: &ClusterState, t: &Target, args: &WriteArgs, expr: &str) -> 
     if t.index.is_closed() {
         return Err(EsError::closed_index(&t.index.name, &t.index.uuid));
     }
+    // A follower index takes only its leader's operations (refused again at the shard's write
+    // entry, `ShardEngine::check_write`, which paths that don't come through here pass too).
+    crate::xpack::ccr::refuse_write(st, &t.index)?;
     crate::meta::blocks::check(std::iter::once(t.index.as_ref()), crate::meta::blocks::Level::Write)?;
     Ok(())
 }
@@ -991,9 +994,7 @@ pub fn apply_index(p: Prepared, args: &WriteArgs, auto_id: bool, id: &str) -> Es
     op.if_seq_no = args.if_seq_no;
     op.if_primary_term = args.if_primary_term;
     op.auto_generated_id = auto_id;
-    if let Some(log) = &p.shard.log {
-        log.check()?;
-    }
+    p.shard.check_write()?;
     let t = std::time::Instant::now();
     let r = p.shard.shard.index(op);
     let c = &p.shard.counters;
@@ -1067,9 +1068,7 @@ pub fn apply_delete(cluster: &Cluster, idx: &Arc<IndexMeta>, id: &str, routing: 
     op.version_type = args.version_type.unwrap_or(VersionType::Internal);
     op.if_seq_no = args.if_seq_no;
     op.if_primary_term = args.if_primary_term;
-    if let Some(log) = &shard.log {
-        log.check()?;
-    }
+    shard.check_write()?;
     let t = std::time::Instant::now();
     let r = shard.shard.delete(op).map_err(convert::index_error)?;
     shard.counters.delete_time_nanos.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
@@ -1300,9 +1299,7 @@ impl<'c> CopyTarget<'c> {
         op.origin = search_index::Origin::Replay { seq_no, primary_term, version };
         let target_shard = crate::meta::routing::shard_for(dst, id, routing);
         let ts = self.de.shard(target_shard);
-        if let Some(log) = &ts.log {
-            log.check()?;
-        }
+        ts.check_write()?;
         if let search_index::OpResult::Indexed { .. } = ts.shard.index(op).map_err(convert::index_error)? {
             log_op(ts, &LoggedOp::Index { id, routing, source, seq_no, primary_term, version })?;
         }
