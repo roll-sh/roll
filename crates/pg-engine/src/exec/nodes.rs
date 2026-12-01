@@ -5821,8 +5821,8 @@ struct NestLoopNode {
     ahead: Option<Box<Ahead>>,
 }
 
-/// Inner rows a batch of a serial nested loop's outer rows reads together, about: the
-/// batch's outer rows are as many as gave that many inner rows in the batch before, the
+/// Inner rows a batch of a serial nested loop's outer rows fetches together, about: the
+/// batch's outer rows are as many as fetched that many inner rows in the batch before, the
 /// first batch's one. (TPC-H q02's build side, 80 inner rows an outer row, plain dist: 2.173 G
 /// rescanning per outer row; 1.944 G at 128, 1.964 at 512, 1.972 at 2,048, 1.990 at 16,384,
 /// 1.938 with every outer row in one batch, whose rows a multi-get reads in the table's
@@ -6524,10 +6524,12 @@ impl NestLoopNode {
                 a.serial = true;
                 continue;
             }
+            // (The next batch's outer rows: as many as fetch about `AHEAD_ROWS` rows, going by
+            // this one's.)
+            let per = (a.sc.fetched() as usize).div_ceil(a.ls.len()).max(1);
+            a.size = (AHEAD_ROWS / per).clamp(1, AHEAD_MAX);
             a.lk.take_counts(&mut a.sc);
             a.lk.flush(ctx);
-            let per = (a.rows.len() / nright.max(1)).max(1).div_ceil(a.ls.len());
-            a.size = (AHEAD_ROWS / per).clamp(1, AHEAD_MAX);
         }
     }
 

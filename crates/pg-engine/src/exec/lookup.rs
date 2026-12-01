@@ -101,6 +101,11 @@ impl LookupScratch {
         self.max = entries;
     }
 
+    /// The rows fetched since the counts were last taken (`Lookup::take_counts`).
+    pub fn fetched(&self) -> u64 {
+        self.fetched
+    }
+
     /// `max` as a count no batch reaches when there is none.
     #[inline]
     fn cap(&self) -> usize {
