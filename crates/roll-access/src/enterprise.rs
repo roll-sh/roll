@@ -1072,6 +1072,7 @@ impl Access {
             duration_ms: 0,
             client: Some("Claude".into()),
             user: None,
+            connection: None,
         };
         if let Some(ev) = self.store.queue_audit(ev) {
             self.store.audit(&ev);

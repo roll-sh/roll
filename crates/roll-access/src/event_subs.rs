@@ -261,8 +261,9 @@ impl Access {
     }
 
     /// A subscription made, refreshed or ended, in the audit log as its connection's (the callback
-    /// by its host only: a path or query may hold the receiver's token).
-    pub fn audit_event_sub(&self, grant_id: &str, what: &str, name: &str, url: &str, decision: &str) {
+    /// by its host only: a path or query may hold the receiver's token), on the MCP connection
+    /// that asked (`connection`).
+    pub fn audit_event_sub(&self, grant_id: &str, what: &str, name: &str, url: &str, decision: &str, connection: Option<&str>) {
         let host = url::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_string)).unwrap_or_default();
         let e = crate::store::AuditEvent {
             id: crate::new_id("aud"),
@@ -284,6 +285,7 @@ impl Access {
             duration_ms: 0,
             client: None,
             user: None,
+            connection: connection.map(str::to_string),
         };
         if let Some(e) = self.store.queue_audit(e) {
             self.store.audit(&e);

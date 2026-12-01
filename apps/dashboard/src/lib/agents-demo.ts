@@ -885,7 +885,7 @@ export class DemoOwner implements AgentsTransport {
   });
   /**
    * `speed` scales every delay (tests run the demo fast); `keepAlive` starts new work whenever
-   * the canvas goes quiet; `empty` starts with no machines (`?demo=empty`: the first-run screen);
+   * the canvas goes quiet; `empty` starts with no machines (`?demo=empty`: the empty canvas);
    * `busy` gives one project many threads (`?demo=busy`); `many` adds that many threads across
    * the projects (`?demo=1000`: the list and the board at scale).
    */

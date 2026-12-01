@@ -417,9 +417,12 @@ type Run = {
    *  start and every health_every_s, in place of health_path (Cloud Run's gRPC probes). */
   health_grpc?: string;
   /** A worker only: its instances follow `group`'s lag on `stream` (a roll stream on the
-   *  service's project; another's is never read), one per `per_instance` (default 1000) behind,
-   *  within min_instances–max_instances; read every 10 s on the owner, scaled in one at a time. */
-  scale?: { stream: string; group: string; per_instance?: number } | { metric: string /* a gauge of its own, by name */; sum?: boolean /* their sum; default the largest series */; per_instance?: number }; // a worker's: a stream group's lag, or its own gauge (min_instances ≥ 1 for that: a stopped worker reports nothing)
+   *  service's project; another's is never read), or the depth of `queue` in `vhost` (a roll
+   *  queues vhost on the service's project that the project stands for, `Workspace::trusts`;
+   *  its ready and unacknowledged messages), one per `per_instance` (default 1000), within
+   *  min_instances–max_instances; read every 10 s on the owner, scaled in one at a time. Setting
+   *  one needs read on that stream or queue (roll-access). */
+  scale?: { stream: string; group: string; per_instance?: number } | { vhost: string; queue: string /* ≤255 bytes each, no control characters */; per_instance?: number } | { metric: string /* a gauge of its own, by name */; sum?: boolean /* their sum; default the largest series */; per_instance?: number }; // a worker's: a stream group's lag, a queue's depth, or its own gauge (min_instances ≥ 1 for that: a stopped worker reports nothing)
   /** false: no public URL (its up.roll.site names, its deployments' and its custom domains are
    *  404s like an unknown address, at once); the private `<svc>.<env>.internal` still answers.
    *  Default true. Environment.url is null while it's false. */

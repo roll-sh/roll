@@ -108,7 +108,15 @@ pub struct Actor {
     /// The request's method and route pattern, as the gate saw them.
     pub method: Option<Method>,
     pub route: Option<String>,
+    /// The MCP connection a tool call came on ([`McpConnection`]).
+    pub connection: Option<Arc<str>>,
 }
+
+/// On a request roll's MCP server makes for a tool call: the connection the call came on
+/// (`conn_…`, docs/mcp.md "Sessions"), so a product's event for it is that session's row too. An
+/// opaque label, never a credential.
+#[derive(Clone, Debug)]
+pub struct McpConnection(pub Arc<str>);
 
 impl Actor {
     pub fn of(ext: &Extensions) -> Actor {
@@ -134,6 +142,7 @@ impl Actor {
             approval: Approved::on(ext).map(|a| a.id.clone()),
             method: ext.get::<AuditTo>().and_then(|t| t.method.clone()),
             route: ext.get::<MatchedPath>().map(|m| m.as_str().to_string()),
+            connection: ext.get::<McpConnection>().map(|c| c.0.clone()),
         }
     }
 }
