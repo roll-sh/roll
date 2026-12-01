@@ -1349,6 +1349,7 @@ roll implements the MCP authorization spec (2025-06-18 and 2025-11-25) with OAut
 | authorization: the dashboard's consent screen | `GET <dashboard>/oauth/authorize` | OAuth 2.1 §4.1 |
 | tokens: `authorization_code` (PKCE `S256` required) and `refresh_token` | `POST /v1/access/oauth/token` | OAuth 2.1, RFC 7636, RFC 8707 |
 | revocation | `POST /v1/access/oauth/revoke` | RFC 7009 |
+| a token's narrower child for a sub-agent: `urn:ietf:params:oauth:grant-type:token-exchange` (no MCP tool: its answer is a credential) | `POST /v1/access/oauth/token` | RFC 8693; docs/permissions.md, "Narrowing a token for a sub-agent" |
 
 - The issuer is the API's origin, and the resource is `<api>/v1/mcp`. The token endpoint checks
   `resource` against the one the code was issued for (RFC 8707), so a roll token is never accepted

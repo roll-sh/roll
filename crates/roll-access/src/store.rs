@@ -16,6 +16,9 @@ pub use device::{DEVICE_TTL_MS, DeviceRequest, normalize_user_code, show_user_co
 mod tasks;
 mod machine;
 mod bootstrap;
+mod exchange;
+pub use exchange::{CHILD_MAX_MS, EXCHANGED, MAX_EXCHANGE_DEPTH, MAX_LIVE_CHILDREN, parent_of};
+use exchange::revoke_children;
 pub use bootstrap::{BOOTSTRAP_MINUTES, BOOTSTRAP_PREFIX, ChainSecret, ChainState, Issued, MACHINE_HOURS, MACHINE_PREFIX, Machine, Presented};
 pub use machine::{CLIENT_SECRET_PREFIX, ClientKey, ListedClient, MachineClient, TrustedIdentity};
 pub use tasks::{McpTask, TASK_STALE_MS, TASK_TTL_MS, TASKS_PER_OWNER, TaskUpdate, iso};
@@ -214,6 +217,10 @@ const TOUCH_MS: i64 = 60 * 1000;
 /// Live grants kept at most, and per person.
 pub const MAX_GRANTS: usize = 10_000;
 pub const USER_MAX_GRANTS: usize = 100;
+/// The grants those two caps count (`?` is now): every one not revoked but workloads, and an
+/// exchanged child ([`Store::create_child`]) only until it ends, since it ends within the hour and
+/// nothing else would ever free its place.
+const COUNTED_GRANTS: &str = "revoked_at IS NULL AND kind <> 'workload' AND (parent IS NULL OR expires_at > ?)";
 /// A registered client's id prefix: the client itself, signed (`Store::register_client`).
 pub const CLIENT_PREFIX: &str = "rlc_";
 /// How long a registered client's id works before a person consents to it: long, because clients
@@ -410,12 +417,12 @@ fn insert_oauth_grant(c: &code_sql::Conn<'_>, grant_id: &str, client: &Client, n
     // Only a person consents: the operator's own connection (no `user`) has no personal anything.
     let consented = signed_in == SignedIn::ByPerson && user.is_some();
     // The same room a token takes: everyone's, and its person's.
-    let count: i64 = c.query_row("SELECT COUNT(*) FROM grants WHERE revoked_at IS NULL AND kind <> 'workload'", (), |r| r.get(0))?;
+    let count: i64 = c.query_row(&format!("SELECT COUNT(*) FROM grants WHERE {COUNTED_GRANTS}"), [now], |r| r.get(0))?;
     if count as usize >= MAX_GRANTS {
         return Err(Error::Conflict(format!("at most {MAX_GRANTS} tokens: revoke some first")));
     }
     if let Some(u) = user {
-        let theirs: i64 = c.query_row("SELECT COUNT(*) FROM grants WHERE user_id = ? AND revoked_at IS NULL AND kind <> 'workload'", [u], |r| r.get(0))?;
+        let theirs: i64 = c.query_row(&format!("SELECT COUNT(*) FROM grants WHERE user_id = ? AND {COUNTED_GRANTS}"), params![u, now], |r| r.get(0))?;
         if theirs as usize >= USER_MAX_GRANTS {
             return Err(Error::Conflict(format!("a person has at most {USER_MAX_GRANTS} live tokens and connections: revoke some first")));
         }
@@ -1139,6 +1146,11 @@ impl Store {
         if !db.has_column("grants", "consented")? {
             db.add_column("grants", "consented", "INTEGER")?;
         }
+        // An exchanged child's parent (store/exchange.rs): revoking a grant finds its children.
+        if !db.has_column("grants", "parent")? {
+            db.add_column("grants", "parent", "TEXT")?;
+        }
+        db.ensure_schema("CREATE INDEX IF NOT EXISTS grants_parent ON grants (parent) WHERE parent IS NOT NULL;")?;
         let (audit_tx, rx) = std::sync::mpsc::sync_channel(AUDIT_QUEUE);
         let (writer, audit_pending) = (db.clone(), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
         let pending = audit_pending.clone();
@@ -1293,13 +1305,13 @@ impl Store {
         let kind_s = if kind == GrantKind::Oauth { "oauth" } else { "token" };
         self.db.write(|c| {
             // Live ones: a revoked token doesn't keep a place.
-            let count: i64 = c.query_row("SELECT COUNT(*) FROM grants WHERE revoked_at IS NULL AND kind <> 'workload'", (), |r| r.get(0))?;
+            let count: i64 = c.query_row(&format!("SELECT COUNT(*) FROM grants WHERE {COUNTED_GRANTS}"), [now], |r| r.get(0))?;
             if count as usize >= MAX_GRANTS {
                 return Err(Error::Conflict(format!("at most {MAX_GRANTS} tokens: revoke some first")));
             }
             // One person never fills everyone's room.
             if let Some(u) = user {
-                let theirs: i64 = c.query_row("SELECT COUNT(*) FROM grants WHERE user_id = ? AND revoked_at IS NULL AND kind <> 'workload'", [u], |r| r.get(0))?;
+                let theirs: i64 = c.query_row(&format!("SELECT COUNT(*) FROM grants WHERE user_id = ? AND {COUNTED_GRANTS}"), params![u, now], |r| r.get(0))?;
                 if theirs as usize >= USER_MAX_GRANTS {
                     return Err(Error::Conflict(format!("a person has at most {USER_MAX_GRANTS} live tokens and connections: revoke some first")));
                 }
@@ -1493,7 +1505,11 @@ impl Store {
         // A refresh token opens nothing but the token endpoint.
         // Only what signs a request in: a token's secret or an access token (never a refresh
         // token, spent or not).
-        Ok(row.filter(|(g, kind, exp)| matches!(kind.as_str(), "token" | "access") && exp.is_none_or(|e| e > now) && g.usable(now)).map(|(g, ..)| g))
+        // An exchanged child only while its ancestors hold it.
+        match row.filter(|(g, kind, exp)| matches!(kind.as_str(), "token" | "access") && exp.is_none_or(|e| e > now) && g.usable(now)) {
+            Some((g, ..)) if self.lineage_holds(&g, now)? => Ok(Some(g)),
+            _ => Ok(None),
+        }
     }
 
     /// A workload token is fixed (minutes, within its identity's scope): never edited, rotated or
@@ -1564,6 +1580,7 @@ impl Store {
                 return Err(Error::NotFound(format!("no token {id}")));
             }
             c.execute("DELETE FROM grant_secrets WHERE grant_id = ?", [id])?;
+            revoke_children(c, id, now, "the token it was made from was revoked")?;
             Ok(())
         })?;
         self.get(id)
@@ -1587,6 +1604,7 @@ impl Store {
             for id in ids {
                 c.execute("UPDATE grants SET revoked_at = ?, revoked_why = ? WHERE id = ? AND revoked_at IS NULL", params![now, why, id])?;
                 c.execute("DELETE FROM grant_secrets WHERE grant_id = ?", [id.as_str()])?;
+                revoke_children(c, id, now, &why)?;
             }
             Ok(())
         })?;
@@ -1687,6 +1705,8 @@ impl Store {
             let Some(id) = id else { return Ok::<_, Error>(None) };
             let mut n = c.execute("UPDATE grants SET revoked_at = ?, revoked_why = ? WHERE id = ? AND revoked_at IS NULL", params![now, why, id])?;
             c.execute("DELETE FROM grant_secrets WHERE grant_id = ?", [&id])?;
+            // The children made from it: whoever has the secret could have made them too.
+            n += revoke_children(c, &id, now, &format!("the token it was made from leaked: {why}"))?;
             // A bootstrap token's or machine credential's: its whole chain, spent or not.
             let chain: Option<Option<String>> = c.query_row("SELECT chain FROM grants WHERE id = ?", [&id], |r| r.get(0)).optional()?;
             if let Some(chain) = chain.flatten() {
@@ -2306,8 +2326,9 @@ impl Store {
     }
 
     /// Drop audit rows older than `days`, approvals decided or expired a day ago, spent codes and
-    /// expired secrets, OAuth connections that ended `days` ago (each `roll login` and MCP client
-    /// connection is one; scoped tokens stay listed), and kept clients no grant names any more.
+    /// expired secrets, OAuth connections and exchanged children that ended `days` ago (each `roll
+    /// login` and MCP client connection is one; scoped tokens stay listed), and kept clients no
+    /// grant names any more.
     pub fn prune(&self, days: i64) -> Result<()> {
         let now = code_sql::now_ms();
         // The audit log in bounded batches, oldest first: one huge delete would hold the write
@@ -2342,7 +2363,7 @@ impl Store {
             }
             c.execute(&format!("DELETE FROM grants WHERE id IN ({ended})"), [day])?;
             // A connection that ended as long ago as the log keeps: nothing still points at it.
-            let gone = "SELECT id FROM grants WHERE kind = 'oauth' AND COALESCE(revoked_at, expires_at) < ?";
+            let gone = "SELECT id FROM grants WHERE (kind = 'oauth' OR parent IS NOT NULL) AND COALESCE(revoked_at, expires_at) < ?";
             for table in ["grant_secrets", "grant_networks", "approvals", "grant_names"] {
                 c.execute(&format!("DELETE FROM {table} WHERE grant_id IN ({gone})"), [before])?;
             }
@@ -2665,6 +2686,7 @@ impl Store {
                     params![now, "its refresh token was used again after it was spent: someone else may have a copy", grant_id],
                 )?;
                 c.execute("DELETE FROM grant_secrets WHERE grant_id = ?", [&grant_id])?;
+                revoke_children(c, &grant_id, now, "the connection it was made from was revoked")?;
                 return Ok(Outcome::Reused(grant_id));
             }
             if exp.is_some_and(|e| e <= now) || revoked.is_some() || grant_exp.is_some_and(|e| e <= now) {
@@ -2747,10 +2769,17 @@ impl Store {
             // A refresh token is the connection: revoking it ends the grant and every access token
             // it gave (RFC 7009 2.1), so a client's sign-out leaves nothing listed as live.
             let grant: Option<String> = c.query_row("SELECT grant_id FROM grant_secrets WHERE hash = ? AND kind = 'refresh'", [&h], |r| r.get(0)).optional()?;
+            // An exchanged child's own token is the child, as a refresh token is its connection:
+            // whoever handed it to a sub-agent ends it when the sub-agent is done.
+            let grant = match grant {
+                Some(g) => Some(g),
+                None => c.query_row("SELECT s.grant_id FROM grant_secrets s JOIN grants g ON g.id = s.grant_id WHERE s.hash = ? AND s.kind = 'token' AND g.parent IS NOT NULL", [&h], |r| r.get(0)).optional()?,
+            };
             match &grant {
                 Some(g) => {
                     c.execute("UPDATE grants SET revoked_at = ?, revoked_why = ? WHERE id = ? AND revoked_at IS NULL", params![now, "its client revoked it", g])?;
                     c.execute("DELETE FROM grant_secrets WHERE grant_id = ?", [g])?;
+                    revoke_children(c, g, now, "the token it was made from was revoked")?;
                 }
                 None => {
                     c.execute("DELETE FROM grant_secrets WHERE hash = ? AND kind = 'access'", [&h])?;

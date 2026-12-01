@@ -425,7 +425,7 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
         blocking(move || match id {
             // Narrowed to reading, as a read-only secret's grant is: roll's work for a grant only
             // reads, and never sees a credential its token could reveal.
-            Some(id) => Ok(a.store.get(&id).ok().filter(|g| g.usable(code_sql::now_ms())).map(|mut g| {
+            Some(id) => Ok(a.store.get(&id).ok().filter(|g| g.usable(code_sql::now_ms()) && a.store.lineage_holds(g, code_sql::now_ms()).unwrap_or(false)).map(|mut g| {
                 g.read_only();
                 g
             })),

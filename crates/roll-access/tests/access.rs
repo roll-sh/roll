@@ -2520,6 +2520,62 @@ async fn a_machine_client_trades_its_credential_for_a_token_its_rules_bound() {
 /// publishing): a token from its repository and branch signs in for an hour's token within its
 /// rules; anyone else's, another audience, an expired one or one another key signed doesn't, and a
 /// shared issuer's identity must name one repository.
+/// An agent narrows its own token for a sub-agent (RFC 8693 token exchange): the child does only
+/// what it asked for, never more than its parent, never past its parent's end, at most two
+/// exchanges deep, and its parent's revoke stops it (and its own child) at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_narrows_itself_for_a_sub_agent() {
+    let d = Daemon::new(50);
+    let ends = chrono::Utc::now().timestamp_millis() + 30 * 60_000;
+    let both = json!([{ "product": "workspace", "resources": "*", "actions": { "read": "allow", "write": "allow" } }]);
+    let (parent, parent_id) = d.token(both.clone(), json!({ "expires_at": ends })).await;
+    let reads = json!([{ "product": "workspace", "resources": "*", "actions": { "read": "allow" } }]);
+    let exchange = |subject: String, rules: Value| {
+        let d = &d;
+        async move {
+            let rules = rules.to_string();
+            d.form("/v1/access/oauth/token", &[("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"), ("subject_token", &subject), ("subject_token_type", "urn:ietf:params:oauth:token-type:access_token"), ("rules", &rules)]).await
+        }
+    };
+    let (s, got) = exchange(parent.clone(), reads.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{got}");
+    assert_eq!((got["issued_token_type"].as_str(), got["token_type"].as_str()), (Some("urn:ietf:params:oauth:token-type:access_token"), Some("Bearer")), "{got}");
+    assert!(got.get("refresh_token").is_none(), "{got}");
+    // An hour asked (the default), its parent's end given: never past it.
+    let left = got["expires_in"].as_i64().unwrap();
+    assert!((1700..=1800).contains(&left), "{got}");
+    let (child, child_id) = (got["access_token"].as_str().unwrap().to_string(), got["grant_id"].as_str().unwrap().to_string());
+    let (_, row) = d.call(OPERATOR, Method::GET, &format!("/v1/access/tokens/{child_id}"), None).await;
+    assert_eq!((row["created_by"].as_str(), row["expires_at"].as_i64()), (Some(format!("exchange:{parent_id}").as_str()), Some(ends)), "{row}");
+
+    // Within its rules it works; outside them it's refused.
+    assert_eq!(d.call(&child, Method::GET, "/v1/workspace/projects", None).await.0, StatusCode::OK);
+    assert_eq!(d.call(&child, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "nope" }))).await.0, StatusCode::FORBIDDEN);
+    // Wider than its parent, or than itself, is invalid_scope.
+    let search = json!([{ "product": "search", "resources": "*", "actions": { "read": "allow" } }]);
+    assert_eq!(exchange(parent.clone(), search).await.1["error"], "invalid_scope");
+    assert_eq!(exchange(child.clone(), both).await.1["error"], "invalid_scope");
+
+    // A child of a child, and no deeper.
+    let (s, got) = exchange(child.clone(), reads.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{got}");
+    let grandchild = got["access_token"].as_str().unwrap().to_string();
+    assert_eq!(d.call(&grandchild, Method::GET, "/v1/workspace/projects", None).await.0, StatusCode::OK);
+    assert_eq!(exchange(grandchild.clone(), reads).await.1["error"], "invalid_grant", "two deep at most");
+
+    // The exchange is on the parent's audit log, naming the child.
+    let log = d.audit_until(&format!("/v1/access/audit?grant={parent_id}"), |l| l.as_array().is_some_and(|r| r.iter().any(|e| e["decision"] == "exchange"))).await;
+    assert!(log.as_array().unwrap().iter().any(|e| e["decision"] == "exchange" && e["args"]["child"] == child_id.as_str()), "{log}");
+    assert!(!log.to_string().contains(&child), "no token in the log");
+
+    // Revoking the parent revokes its children, theirs too, in the same write.
+    assert_eq!(d.call(OPERATOR, Method::DELETE, &format!("/v1/access/tokens/{parent_id}"), None).await.0, StatusCode::OK);
+    assert_eq!(d.call(&child, Method::GET, "/v1/workspace/projects", None).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(d.call(&grandchild, Method::GET, "/v1/workspace/projects", None).await.0, StatusCode::UNAUTHORIZED);
+    let (_, row) = d.call(OPERATOR, Method::GET, &format!("/v1/access/tokens/{child_id}"), None).await;
+    assert!(row["revoked_at"].is_i64(), "{row}");
+}
+
 #[tokio::test]
 async fn a_ci_job_signs_in_with_its_own_oidc_token() {
     use base64::Engine;
