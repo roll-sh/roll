@@ -25118,6 +25118,70 @@ entries: their values are made from the key, so `run_rows` reads and copies each
 any of this round's code sees them. A fill that hands the probe the entry's key columns in
 place (`run_ios_ahead` reads nothing else) would leave the 85% it turns away uncopied.
 
+## Range reads through a unique index compare less (agent 352)
+
+BENCH "Range reads through a unique index compare less" has the tables. The coordinator's "behind" row (range reads,
+274.6k against PostgreSQL's 347.4k): a 1,000-row `SELECT abalance FROM pgbench_accounts WHERE aid BETWEEN ...` cost
+~2.07 M user instructions a read, ~2,070 a row.
+
+**Where they went** (perf record with LBR call stacks over the server, the merged-profile build of `6e6562be3`,
+the 1,000-row read with nothing newer): the executor sending the rows 48%; the scan node 32% (`ScanNode::next_raw_ref`
+12.5%, `fetch_dense_ref` 8.8%, and **libc's `__memcmp_evex_movbe`, 10.5%**, called from those two alone); storage's
+`Scan::fill_batch_rows` 10.3% (both range reads, the index's entries and the table's rows, ~80 instructions a row
+each, its libc share a little memmove). The range read is two: `read_entries` reads the primary key's entries,
+`fetch_dense_ref` reads the table's rows between the first and last entry's row keys and matches them to the entries.
+The memcmp calls were three slice compares of ~17-byte keys: `dense_keys`' test that the keys ascend (one a key),
+the matching loop's `<` and `==` (two a row), and `next_secondary_ref`'s `entry_prefix` equality of the entry after
+the one handed out (one a row: a run of equal keys is put in heap order).
+
+**What changed** (`exec/scan.rs`, `storage/keys.rs`; cand/a352-7). Fewer compares, not the same ones inlined
+(agent 277's word compares across the cursor path cost +3-4%):
+
+- `fetch_dense_ref` tests its keys in one pass, each key's value read once as a number (`keys::int_key_tail`: the 8
+  bytes after the integer tag that follows a key's 8-byte prefix, ordered as the keys are among keys of one prefix;
+  exactly the keys `dense_keys` takes), and matches the table's rows to the keys by those numbers: one integer compare
+  where two slice compares were. A row key of another shape in the range sends the keys `fetch_stored`'s way.
+- `next_secondary_ref` looks for no run of equal keys on a unique index's entries (`distinct_entries`: a valid btree
+  index that a non-deferrable constraint, or none, keeps unique, on NOT NULL columns, read at a statement's snapshot,
+  not under a row mark; `unique_point`'s reason: each entry is a row's value at the snapshot, and those are unique).
+  No compare a row, and none of the run path at each batch's end, where the last entry handed out read the next batch
+  in the same call to see whether it went on (the rows copied out owned, a one-row run put in heap order).
+- That run path was also what moved a batch's entries on: the refill at the top of `next_secondary_ref` never reset
+  `epos`, and its first form lost every batch after the first (128 of a 1,000-row read's rows). It starts each new
+  batch from its first entry now (`epos = 0`). A scan made with `tid_order` false (three of `ScanNode`'s
+  constructors) could reach that refill after a batch's last entry before this change too; not looked into.
+
+**Measured** (plain dist, `tools/dist.sh`; **b19** = origin's `cf831a2d9`, **n20** = this change (`af14d04b2`, the
+candidate's code but for a `while` made `if` + `loop` for clippy); sums and hashes equal in every run):
+
+- `l0probe.sh` (lane B, one pair; none newer / 30 in an L0 file / the memtable too): 1,000-row 2,071,720 -> 1,842,367
+  (**-11.07%**, -229 a row) / -10.85% / -10.60%; 100-row 309,372 -> 286,510 (**-7.39%**) / -7.20% / -6.99%; point
+  select -4.67% (the first cell, noisy in every run) / -0.34% / +0.44%.
+- `tools/bench/lsm-states.sh oltp` (lane A, states a and b): range1k 2,064.8k -> 1,835.5k (-11.1% in both), range100
+  308.8k -> 286.0k (-7.4% in both), point selects level (simple 39.4k / 39.3k, extended 34.2k / 34.2k).
+- TPC-H SF1 (lane C, B / N / N / B): the 22 72.287 -> 72.289 G (+0.00%); q13 +0.40%, q20 -0.61% (their spread), the
+  rest within 0.2%.
+- Plain builds' symbols: the same functions out of line; `next_secondary_ref` still inlined into `next_raw_ref`
+  (4,666 -> 5,171 bytes), `fetch_dense_ref` 3,536 -> 2,945.
+
+**Checks.** `heap_order_scan::unique_index_range_reads_every_batch`: a unique and a deferrable primary key's index
+scans over 3,000 of 5,000 rows (several batches of entries) return what the sequential scan returns; it fails on the
+first form. `tools/quick-check.sh` with `QC_CHECKED=1` and `QC_TESTS="parallel_scan crash_bulk
+storage_linked_gc crash_ctids big_tables heap_order_scan pk_clustered stored_filters disk_full index_key_format"` on
+`2577375f4` (on `cf831a2d9`): 30 test binaries, clippy 16 warnings, none new in a changed file, tests 485 passed in 26
+binaries, crash seeds 1-3 x 2 rounds, `power_cut_at_every_point` and `power_cut_after_a_full_disk_at_every_point`,
+checked 485 passed (verify-checked), regress 51,148 / 51,150 (0 newly differing), isolation 1,647 / 1,648, pg_dump
+14,609 passed. `tools/crash-binary.py` seeds 1-3 and `--power drop` seed 1 against n20 (its tree but for a `while`
+made `if` + `loop` for clippy): ok.
+
+**Not done.** The shipped build's pair (PGO, 347's rule): to follow.
+
+**Left.** (1) The executor's share of a range read (48%: sending the rows) is the standing table's to name. (2)
+`next_secondary_cols` (format 5's twin of `next_secondary_ref`) has the same refill and still compares each entry's
+prefix. (3) Storage's ~80 instructions a row in each of the two range reads (`run_rows_to` inlined into
+`fill_batch_rows`): the index's entries are made into rows of a batch only for `fetch_dense_ref` to read their data
+keys back.
+
 ## Analytic CPU, round 22: the keyed walk over newer versions in L0 or the memtable; a probe's keyed scan through the walk (agent 352)
 
 BENCH "Analytic CPU, round 22" has the tables. Round 21's "Left" items 1 (a dense bitmap over a table with newer

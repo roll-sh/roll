@@ -2750,6 +2750,45 @@ applied unchanged): **b4** origin's head, **n4** this candidate on it (`574a3e61
 - `tools/crash-binary.py` seed 1 against n4's plain binary: ok in 61 s.
 
 
+## Range reads through a unique index compare less (2026-12-01, agent 352)
+
+HANDOFF "Range reads through a unique index compare less" has what it means. Plain dist builds (`tools/dist.sh`):
+**b19** = origin's `cf831a2d9`, **n20** = the change (`af14d04b2`: the candidate's code but for a loop's form). User instructions a read; result sums and hashes
+equal in every run.
+
+### Range reads and point select (`l0probe.sh`, lane B, one pair b19 -> n20)
+
+| | point select | 100 rows | 1,000 rows |
+|---|---|---|---|
+| none newer | 45,380 -> 43,263 (-4.67%, the noisy first cell) | 309,372 -> 286,510 (-7.39%) | 2,071,720 -> 1,842,367 (-11.07%) |
+| 3 / 30 in an L0 file | 34,997 -> 34,879 (-0.34%) | 316,042 -> 293,280 (-7.20%) | 2,113,671 -> 1,884,307 (-10.85%) |
+| and 3 / 30 in the memtable | 34,947 -> 35,101 (+0.44%) | 321,924 -> 299,408 (-6.99%) | 2,157,889 -> 1,929,051 (-10.60%) |
+
+### `tools/bench/lsm-states.sh oltp` (lane A, scale 10, states a and b)
+
+| read | b19 a | b19 b | n20 a | n20 b |
+|---|---:|---:|---:|---:|
+| point_simple | 39.4 k | -0.0% | 39.3 k | +0.6% |
+| point | 34.2 k | +0.9% | 34.2 k | +0.8% |
+| range100 | 308.8 k | +0.9% | 286.0 k (-7.4%) | +0.8% |
+| range1k | 2,064.8 k | +0.2% | 1,835.5 k (-11.1%) | +0.2% |
+
+### TPC-H SF1 (lane C, B / N / N / B, G user instructions)
+
+The 22: 72.287 -> 72.289 (+0.00%); q13 3.8465 -> 3.8620 (+0.40%), q20 0.8311 -> 0.8260 (-0.61%), every other query
+within 0.2%.
+
+### Where a 1,000-row read's instructions went before (merged-profile build of `6e6562be3`, perf record with LBR call stacks)
+
+| | share |
+|---|---:|
+| the executor (`run_each_kept_picked`: the rows sent) | 48% |
+| `ScanNode::next_raw_ref` (with `next_secondary_ref`) | 12.5% |
+| libc `__memcmp_evex_movbe` (from `next_raw_ref` +751: `entry_prefix`; `fetch_dense_ref` +3183: the matching loop; +1135: `dense_keys`) | 10.5% |
+| `Scan::fill_batch_rows` (both range reads) | 10.3% |
+| `ScanNode::fetch_dense_ref` | 8.8% |
+| libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
+
 ## Analytic CPU, round 22: the keyed walk over newer versions in L0 or the memtable; a probe's keyed scan through the walk (2026-12-01, agent 352)
 
 HANDOFF "Analytic CPU, round 22" has what it means. Plain dist builds (`tools/dist.sh`): **b15** = origin's
