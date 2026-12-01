@@ -23,18 +23,21 @@ import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
 
 class RollSecretsTest {
-    // A box sealed by @roll/secrets' sealTo (the same box as the server's seal_to), with a fixed
-    // key: the same vector as sdk/go/secrets and sdk/python/roll_secrets.
+    // A box sealed by rolld's seal_to with a fixed key, as a seal_version 2 resolve of prj_a's
+    // production root for app:web is: the same vector as sdk/go/secrets and sdk/python/roll_secrets.
     static final String VECTOR_KEY = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA";
-    static final String VECTOR_CONTEXT = "roll-secrets:prj_a:production:app:web";
-    static final Sealed VECTOR_BOX = new Sealed(1, "aAGjVaESpknkSH_uG48K1a_unnp97Gh4uRwOYWrjHkk", "yct4_uAUdnUKxskR",
-            "-UbR7dzvRmoXgBHnbyoW00qyGY07tIB_0vx6VrXQhPPRNns7PU3irIJq5M5Xjto");
+    static final String VECTOR_CONTEXT = "roll-secrets:v2:prj_a:production:/:app:web";
+    static final Sealed VECTOR_BOX = new Sealed(1, "4VGo4G8Cos9YLaeRaeO2xuzOOYy2BYe7w9MvFEJjp3Y", "ULZjxqgWrPvCD7rT",
+            "eiOEoWgfJ3dsUzohRzqbLtxVLfxr63k6nxqE-c28sVf68sWmj_IIV0rLvi8YHEM");
 
     // Sealed by rolld itself (crates/roll-secrets/src/crypto.rs `seal_to`, through POST …/resolve)
     // to the same key: packages/secrets/test/seal.test.ts's vector.
     static final String ROLLD_CONTEXT = "roll-secrets:prj_fzuo337olof3:sdk-vector:app:web";
     static final Sealed ROLLD_BOX = new Sealed(1, "9PO9fuY7QZoMBtaL5PMjpi6H10M9S1AwI39B8G0vFwU", "ksbfrm7uIhUUg1Fd",
             "ynCWA9hcEEbY57aJSraE_2EF7dVVVHEZcQKs45UeXnOWMVc3Fg6lLgCp2YO8kBSphzOUGSYDPA1XdwZl6A7UrOU");
+    // Its seal_version 2 vector: the same values, sealed for the folder /api.
+    static final Sealed ROLLD_BOX_V2 = new Sealed(1, "tlPdavb3YZY1q4NDLlEHzoaXY9yfJfyqjs_-8xU0Zlc", "pFQ_N3bty1ao5Qsw",
+            "Jyma6EjgodjfWNIok_lLow6nn_Bi4GMlvkaulkA91qcagBdp_6M_yIqi_we2qtxN7Q4Psl1UY2lCe07qr8M5VXw");
 
     static SealKey vectorKey() {
         return SealKey.fromPrivateBytes(Base64.getUrlDecoder().decode(VECTOR_KEY));
@@ -51,6 +54,12 @@ class RollSecretsTest {
         assertEquals("{\"DATABASE_URL\":\"postgres://app:hunter2@db/main\"}", new String(k.open(ROLLD_BOX, ROLLD_CONTEXT), StandardCharsets.UTF_8));
         assertThrows(IllegalArgumentException.class, () -> k.open(ROLLD_BOX, "roll-secrets:prj_fzuo337olof3:sdk-vector:app:api"));
         assertThrows(IllegalArgumentException.class, () -> SealKey.generate().open(ROLLD_BOX, ROLLD_CONTEXT));
+        String v2 = RollSecrets.sealContext("prj_fzuo337olof3", "sdk-vector", "/api/", " app:web");
+        assertEquals("{\"DATABASE_URL\":\"postgres://app:hunter2@db/main\"}", new String(k.open(ROLLD_BOX_V2, v2), StandardCharsets.UTF_8));
+        assertThrows(IllegalArgumentException.class, () -> k.open(ROLLD_BOX_V2, RollSecrets.sealContext("prj_fzuo337olof3", "sdk-vector", "", "app:web")));
+        // A version is compared whole: 4294967297 isn't 1.
+        Sealed wide = Sealed.of(Map.of("v", 4294967297L, "epk", ROLLD_BOX.epk(), "nonce", ROLLD_BOX.nonce(), "ct", ROLLD_BOX.ct()));
+        assertThrows(IllegalArgumentException.class, () -> k.open(wide, ROLLD_CONTEXT));
         // The public key seal_to sends, as Node's own X25519 derives it from the vector's key.
         assertEquals("B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9_AsrhtHHw", k.publicKey());
     }
@@ -104,7 +113,7 @@ class RollSecretsTest {
                     return;
                 case ENV + "/resolve": {
                     Map<String, Object> b = r.json();
-                    if (!"app:web".equals(b.get("consumer")) || !vectorKey().publicKey().equals(b.get("seal_to"))) {
+                    if (!"app:web".equals(b.get("consumer")) || !vectorKey().publicKey().equals(b.get("seal_to")) || !Long.valueOf(2).equals(b.get("seal_version"))) {
                         r.answer(400, Map.of("error", "bad resolve"));
                         return;
                     }

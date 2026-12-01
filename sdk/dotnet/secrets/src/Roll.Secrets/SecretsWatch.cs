@@ -171,6 +171,11 @@ public sealed class SecretsWatch : IDisposable, IAsyncDisposable
                         {
                             _o.OnChange(v);
                         }
+                        catch when (before is null)
+                        {
+                            last = null; // nothing running yet: try again next round
+                            throw;
+                        }
                         finally
                         {
                             _callbackThread = -1;

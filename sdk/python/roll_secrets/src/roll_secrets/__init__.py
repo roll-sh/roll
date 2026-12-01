@@ -88,9 +88,44 @@ def _watch_backoff(error: Exception, failures: int, every: float) -> float:
     return backoff
 
 
-def _seal_context(project: str, env: str, consumer: str) -> str:
-    """The associated data rolld seals a resolve's values with (crates/roll-secrets/src/api.rs, ``resolve``)."""
-    return f"roll-secrets:{project}:{env}:{consumer.strip()}"
+def _seal_context(project: str, env: str, path: str, consumer: str) -> str:
+    """The associated data rolld seals a resolve's values with when asked for ``seal_version`` 2
+    (crates/roll-secrets/src/api.rs, ``resolve``): the folder in its one spelling, so a box for
+    another folder of ``env`` doesn't open as this one."""
+    folder = path or "/"
+    if len(folder) > 1 and folder.endswith("/"):
+        folder = folder[:-1]
+    return f"roll-secrets:v2:{project}:{env}:{folder}:{consumer.strip()}"
+
+
+# The most of an answer the client reads: a longer one is an error, never cut short.
+_ANSWER_MAX = 16 << 20
+
+
+def _read_answer(res: Any) -> bytes:
+    text = res.read(_ANSWER_MAX + 1)
+    if len(text) > _ANSWER_MAX:
+        raise SecretsError("the answer is over 16 MiB", 502)
+    return text
+
+
+def _origin(url: str) -> tuple:
+    u = urllib.parse.urlsplit(url)
+    return (u.scheme.lower(), u.hostname, u.port or {"http": 80, "https": 443}.get(u.scheme.lower()))
+
+
+class _Redirects(urllib.request.HTTPRedirectHandler):
+    """Follows a redirect with ``Authorization`` only to the same origin, as fetch and Go's client
+    do: a token never goes to a host the server sent the client to."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001, ANN201
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and _origin(new.full_url) != _origin(req.full_url):
+            new.remove_header("Authorization")
+        return new
+
+
+_opener = urllib.request.build_opener(_Redirects)
 
 
 @dataclass
@@ -290,8 +325,8 @@ class Client:
         if data is not None:
             req.add_header("Content-Type", "application/json")
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as res:
-                text = res.read(16 << 20)
+            with _opener.open(req, timeout=self.timeout) as res:
+                text = _read_answer(res)
         except urllib.error.HTTPError as e:
             raise _failure(e) from None
         if raw:
@@ -499,8 +534,8 @@ class Client:
         if hit and hit[0].digest:
             req.add_header("If-None-Match", '"' + hit[0].digest + '"')
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as res:
-                text, etag = res.read(16 << 20), res.headers.get("ETag") or ""
+            with _opener.open(req, timeout=self.timeout) as res:
+                text, etag = _read_answer(res), res.headers.get("ETag") or ""
         except urllib.error.HTTPError as e:
             if e.code == 304 and hit:
                 self._keep(url, replace(hit[0], off=off), keep_dynamic)
@@ -519,12 +554,12 @@ class Client:
 
     def resolve_sealed(self, env: str, consumer: str, key: Any, path: str = "") -> Values:
         """``resolve`` with the values sealed to ``key`` (``generate_key``) on the server and opened
-        here: they are never in the clear between the two. They open only as the project, ``env``
-        and ``consumer`` asked for (a ``SecretsError`` with the code ``sealed_context`` for a box
+        here: they are never in the clear between the two. They open only as the project, ``env``,
+        ``path`` and ``consumer`` asked for (a ``SecretsError`` with the code ``sealed_context`` for a box
         sealed for anything else)."""
-        r = self._call("POST", self._env(env) + "/resolve", {"consumer": consumer, "path": path or "/", "seal_to": public_key(key)})
+        r = self._call("POST", self._env(env) + "/resolve", {"consumer": consumer, "path": path or "/", "seal_to": public_key(key), "seal_version": 2})
         # Opened only as what was asked: the context the answer carries isn't trusted.
-        want = _seal_context(self.project_id(), env, consumer)
+        want = _seal_context(self.project_id(), env, path, consumer)
         if r.get("context") != want:
             raise SecretsError(f"the sealed values are for {r.get('context')}, not {want}", 502, "sealed_context")
         try:
@@ -652,6 +687,27 @@ class Totp:
 _TOTP_ALGORITHMS = {"SHA1": hashlib.sha1, "SHA256": hashlib.sha256, "SHA512": hashlib.sha512}
 
 
+def _base32_seed(s: str) -> bytes:
+    """RFC 4648 base32 as the server decodes it (crates/roll-secrets/src/totp.rs): any case,
+    spaces and trailing padding ignored, any length, the bits left over dropped."""
+    out, buf, bits = bytearray(), 0, 0
+    for c in s.rstrip("="):
+        if c == " ":
+            continue
+        if "A" <= c <= "Z" or "a" <= c <= "z":
+            v = (ord(c) & ~0x20) - ord("A")
+        elif "2" <= c <= "7":
+            v = ord(c) - ord("2") + 26
+        else:
+            raise ValueError("a TOTP seed is an otpauth://totp/ URI or base32")
+        buf, bits = (buf << 5) | v, bits + 5
+        if bits >= 8:
+            bits -= 8
+            out.append(buf >> bits)
+            buf &= (1 << bits) - 1
+    return bytes(out)
+
+
 def totp_at(seed: str, at: Optional[float] = None) -> Totp:
     """The code of ``seed`` (an ``otpauth://totp/`` URI or bare base32: SHA1, 6 digits, 30 s) at
     ``at`` (Unix seconds; now by default), as the server computes it (RFC 6238): for a seed a sealed
@@ -677,11 +733,7 @@ def totp_at(seed: str, at: Optional[float] = None) -> Totp:
             raise ValueError("digits must be 6–8")
         if not 15 <= period <= 120:
             raise ValueError("period must be 15–120 seconds")
-    raw = raw.replace(" ", "").upper().rstrip("=")
-    try:
-        secret = base64.b32decode(raw + "=" * (-len(raw) % 8))
-    except (ValueError, TypeError):
-        raise ValueError("a TOTP seed is an otpauth://totp/ URI or base32") from None
+    secret = _base32_seed(raw)
     if not 10 <= len(secret) <= 128:
         raise ValueError("a TOTP secret is 16–205 base32 characters (80–1024 bits)")
     unix = int(time.time() if at is None else at)
@@ -853,7 +905,7 @@ def oidc_token_from_env(api: str, getenv: Optional[Callable[[str], str]] = None)
     req = urllib.request.Request(url + ("&" if "?" in url else "?") + "audience=" + urllib.parse.quote(audience, safe=""))
     req.add_header("Authorization", "Bearer " + bearer)
     try:
-        with urllib.request.urlopen(req, timeout=30) as res:
+        with _opener.open(req, timeout=30) as res:
             value = json.loads(res.read(64 << 10)).get("value")
     except (urllib.error.URLError, ValueError):
         value = None
@@ -968,7 +1020,7 @@ def _container_url_ok(url: str) -> bool:
 
 def _fetch(req: urllib.request.Request, what: str, timeout: float) -> bytes:
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as res:
+        with _opener.open(req, timeout=timeout) as res:
             return res.read(64 << 10)
     except urllib.error.HTTPError as e:
         raise SecretsError(f"{what} answered {e.code}", 502, "aws") from None

@@ -152,8 +152,8 @@ impl Project<'_> {
         v["values"][key].as_str().unwrap_or_else(|| panic!("{key} didn't resolve: {v}")).to_string()
     }
 
-    async fn rotate(&self, key: &str) {
-        self.rolld.post(&format!("/v1/secrets/projects/{}/environments/production/secrets/{key}/rotate", self.id), json!({})).await;
+    async fn rotate(&self, key: &str) -> Value {
+        self.rolld.post(&format!("/v1/secrets/projects/{}/environments/production/secrets/{key}/rotate", self.id), json!({})).await
     }
 
     /// Revokes the rotated-out credentials still waiting out their grace period now (the list keeps
@@ -207,7 +207,7 @@ async fn s3_puts(endpoint: &str, region: &str, key_id: &str, secret: &str) -> bo
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn links_resolve_to_working_credentials_and_follow_rotations_in_every_product() {
     let docker = std::env::var("ROLL_SECRETS_DOCKER").is_ok_and(|v| v == "1");
-    let products = if docker { "postgres,redis,streams,storage,nosql,search" } else { "redis,streams,storage,nosql,search" };
+    let products = if docker { "postgres,apps,redis,streams,storage,nosql,search" } else { "redis,streams,storage,nosql,search" };
     let r = Rolld::start(products, docker).await;
     let p = Project::new(&r).await;
 
@@ -307,6 +307,13 @@ async fn links_resolve_to_working_credentials_and_follow_rotations_in_every_prod
     assert_ne!(rotated, url);
     assert_eq!(redis_auth(&rotated).await, "+OK", "the new password logs in");
     assert_ne!(redis_auth(&url).await, "+OK", "the old one doesn't");
+    // The rotation is asked of roll Redis as whoever asks: a token that administers every
+    // folder and nothing on Redis gets a 403, and the password stays.
+    let rules = json!([{ "product": "secrets", "resources": "*", "actions": { "read": "allow", "write": "allow", "reveal": "allow", "admin": "allow" } }]);
+    let token = r.post("/v1/access/tokens", json!({ "name": "folder-admin", "rules": rules })).await["token"].as_str().unwrap().to_string();
+    let a = r.http.post(format!("{}/v1/secrets/projects/{}/environments/production/secrets/REDIS_URL/rotate", r.api, p.id)).bearer_auth(&token).json(&json!({})).send().await.unwrap();
+    assert_eq!(a.status().as_u16(), 403, "{}", a.text().await.unwrap());
+    assert_eq!(p.value("REDIS_URL").await, rotated, "a refused rotation keeps the password");
 
     if !docker {
         eprintln!("postgres: skipped (its computes run in Docker; ROLL_SECRETS_DOCKER=1 links it)");
@@ -334,6 +341,26 @@ async fn links_resolve_to_working_credentials_and_follow_rotations_in_every_prod
     assert!(pg_rows(&url, "COPY (SELECT 1) TO PROGRAM 'true'").await.is_err(), "the link's URL runs a program in the compute");
     // It owns the app's tables: the one from before the link, and what it makes.
     pg_rows(&url, "ALTER TABLE before_link ADD COLUMN note text; CREATE TABLE orders (id int)").await.unwrap();
+    // Rotating the live link gives the branch's role a new password: the old URL logs in no more
+    // and the new one does. No roll apps service links the database yet, so roll Postgres rotates
+    // it, and the answer says who else must connect again.
+    let rotated = p.rotate("DATABASE_URL").await;
+    let was = url;
+    let url = p.value("DATABASE_URL").await;
+    assert_ne!(url, was);
+    assert_eq!(p.value("PGUSER").await, user, "a rotation keeps the role");
+    assert!(pg_connects(&url, Duration::from_secs(30)).await && !pg_connects(&was, Duration::ZERO).await, "the new password logs in and the old one doesn't");
+    assert!(rotated["warnings"][0].as_str().unwrap().contains("no roll apps service links it"), "{rotated}");
+    // Once a service links it, the rotation is roll apps' (which redeploys what runs with it):
+    // the answer names the service.
+    let svc = r.post("/v1/apps/services", json!({ "project": p.id, "name": "web", "source": { "kind": "upload" } })).await["id"].as_str().unwrap().to_string();
+    r.call(reqwest::Method::PUT, &format!("/v1/apps/services/{svc}/environments/production"), Some(json!({}))).await;
+    r.call(reqwest::Method::PUT, &format!("/v1/apps/services/{svc}/links/postgres/{pid}"), Some(json!({}))).await;
+    let rotated = p.rotate("DATABASE_URL").await;
+    assert!(rotated["warnings"][0].as_str().unwrap().contains(&svc), "{rotated}");
+    let (was, url) = (url, p.value("DATABASE_URL").await);
+    assert_ne!(url, was);
+    assert!(pg_connects(&url, Duration::from_secs(30)).await && !pg_connects(&was, Duration::ZERO).await, "roll apps' rotation changes the password too");
     let old = p.value("APP_DATABASE_URL").await;
     assert!(pg_connects(&old, Duration::from_secs(30)).await, "the role's URL connects");
     // The managed role reads and writes the app's table and migrates it, as no superuser either.
