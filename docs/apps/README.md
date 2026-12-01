@@ -115,6 +115,17 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
   `--pull` takes from the daemon's local tags). A setting is refused with a 400; a Dockerfile's
   fails the build before it runs. A name made of a build argument (`FROM $BASE`) is only known
   as the build runs, so it gets past this check. `api.rs::a_buildpacks_service_builds_with_the_lifecycle`.
+- **Fetched by the build** (`apps_build::check_fetches`): BuildKit fetches an `ADD <url>` itself,
+  from the build server's network rather than the build's, so it could reach the host's loopback,
+  private addresses and the cloud's metadata service, outside the environment's egress rules. Every
+  Dockerfile roll builds (the tree's own, generated ones and buildpacks', on every builder) fails
+  before it runs when an `ADD` (or `ONBUILD ADD`) has a URL source (`http://`, `https://`, `git://`,
+  `ssh://`, `git@host:repo`, anything with `://`, with `--checksum` or in the JSON form) or a source
+  made of a variable (a build argument can make it a URL). Download it in a `RUN` step instead
+  (`RUN curl -fsSLo <file> <url>`), which runs on the build's own network under the environment's
+  egress rules, and `COPY` a file of the tree. `ADD` of the tree's files and archives and of a
+  heredoc stays. A custom frontend (`# syntax=` other than `docker/dockerfile`) can fetch anything
+  the same way, so it's refused too. `api.rs::a_buildpacks_service_builds_with_the_lifecycle`.
 - **Buildpacks** (`builder = "buildpacks"`, as Heroku, Fly and Cloud Run offer;
   `apps-build/src/buildpacks.rs`): the builder image's Cloud Native Buildpacks detect and build
   the tree instead of roll's providers. Set it in Settings → Build, with `roll apps set --builder
@@ -3893,8 +3904,8 @@ The plan's `otel` says which agent was added. It starts only while the environme
 on: `NODE_OPTIONS=--require …/register.js`, the agent's `sitecustomize` directory first on
 `PYTHONPATH`, or `JAVA_TOOL_OPTIONS=-javaagent:…`, each joined to the app's own value. Off, the
 image just carries the agent. Java, Scala and Clojure get OpenTelemetry's Java agent (2.33.1),
-which the Dockerfile fetches from Maven Central with `ADD --checksum=sha256:…` (checked in a real build: BuildKit refuses
-any other bytes) into the image that runs. .NET 8 and later get OpenTelemetry's .NET automatic
+which a stage of its own downloads from Maven Central with `curl` and checks against its
+SHA-256 (never `ADD <url>`: see "Fetched by the build"), and the image that runs copies it. .NET 8 and later get OpenTelemetry's .NET automatic
 instrumentation (1.19.1): a stage of its own downloads the release's glibc zip for the build's
 architecture, checks it against its SHA-256 and unpacks it, and the image that runs copies it to
 `/opt/roll-otel/dotnet` (16 MB once the debug symbols are dropped). While traces are on it
