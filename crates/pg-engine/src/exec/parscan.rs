@@ -419,6 +419,13 @@ impl FillRows for ListFill {
     }
 }
 
+/// (TEMPORARY, a360's measuring: ROLL_DISPLACED_SLOW=1 turns `DisplacedFill::fill`'s whole
+/// batches off.)
+fn displaced_slow() -> bool {
+    static N: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("ROLL_DISPLACED_SLOW").is_ok_and(|v| v == "1"))
+}
+
 /// Rows `DisplacedFill` put in their places (tests distinguish this source).
 pub static DISPLACED_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -546,6 +553,28 @@ impl<F: FillRows> FillRows for DisplacedFill<F> {
     }
 
     fn fill(&mut self, b: &mut RowBatch, max: usize) -> Result<()> {
+        // (The source's next rows straight into an empty `b`: when none of them is passed over
+        // and no displaced row comes before one of them, they are `b`'s as they are; a table's
+        // displaced rows are few, and every row of every batch was compared and pushed again.
+        // Else they are taken one at a time, below.)
+        if b.is_empty() && self.batch.remaining() == 0 && !self.done && !displaced_slow() {
+            self.inner.fill(b, max)?;
+            let (Some(first), Some(last)) = ((!b.is_empty()).then(|| b.key(0)), b.last_key()) else {
+                self.done = true;
+                return self.fill(b, max);
+            };
+            // (A displaced row the snapshot doesn't see isn't met.)
+            while self.skip.get(self.at.0).is_some_and(|s| s.as_slice() < first) {
+                self.at.0 += 1;
+            }
+            let passed = self.skip.get(self.at.0).is_some_and(|s| s.as_slice() <= last);
+            let put = matches!(self.put.get(self.at.1), Some((_, Some(a), ..)) if a.as_slice() <= last);
+            if !passed && !put {
+                return Ok(());
+            }
+            std::mem::swap(b, &mut self.batch);
+            b.clear();
+        }
         let target = b.len() + max;
         while b.len() < target {
             if self.batch.remaining() == 0 && !self.done {
