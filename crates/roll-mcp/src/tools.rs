@@ -2006,7 +2006,7 @@ static TOOLS: &[Tool] = &[
             b("paths", Ty::Arr, "What a change must touch (gitignore-style; [] is anything)"),
             b("ignore_paths", Ty::Arr, "Touching only these doesn't count"),
             b("skip_authors", Ty::Arr, "Globs on who opened it (\"*[bot]\"): no preview unless asked"),
-            b("resources", Ty::Obj, "\"<kind>:<ref>\" → branch, schema or skip"),
+            b("resources", Ty::Obj, "\"<kind>:<ref>\" → branch, schema, subset (Postgres) or skip"),
             b("data", Ty::Str, "The default: branch (with data) or schema"),
             b("reset_every_hours", Ty::Int, "Reset to fresh data every so often (0: never)"),
             b("sleep_after_s", Ty::Int, "Sleep after this long idle"),

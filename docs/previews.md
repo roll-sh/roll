@@ -38,7 +38,8 @@ idle instances. Only Neon branches cheaply, and only Postgres. roll previews:
   after 5 minutes idle. A sleeping preview pays only for bytes. The first request to any of its
   URLs wakes it and waits for it.
 - **Use real data, safely.** Branches come from the resources in the project (production or
-  staging), as `branch` (everything), `schema` (structure, no rows) or `skip`. Production secrets
+  staging), as `branch` (everything), `schema` (structure, no rows), `subset` (Postgres: some
+  rows, every foreign key holding) or `skip`. Production secrets
   are never inherited unless the project allows it. Fork pull requests need `approve-run`.
 - **Keep one record for every surface.** The same preview drives the roll code change, the
   GitHub PR (a comment that updates in place, a commit status and a deployment), the
@@ -1248,6 +1249,60 @@ thirty-fourth review found them in the clear.
   receiver or history ever sees the rows, and a reset does the same before its swap.
   With `data: "schema"` those kinds are left out unless a rule says `branch`, so a project that
   asked for no rows never gets a full copy by default.
+- **A subset holds every foreign key.** `subset` (Postgres only, per resource: `resources:
+  {"postgres:<ref>": "subset"}`; never `data`'s default) is a structure-only branch, then the
+  rows `subset["postgres:<ref>"]` chooses, copied in from the parent (Tonic's and Neosync's
+  subsetting). Rules:
+
+  ```json
+  "subset": { "postgres:prj_1": {
+    "percent": 10,                                   // a table without a rule: this share, at random (10)
+    "tables": { "public.countries": "all",           // every row
+                "public.audit_log": "none",          // only rows other kept rows need
+                "public.users": "2.5%",              // a share
+                "public.orders": "where placed > now() - interval '30 days'" },
+    "children": ["public.order_items"] } }           // rows that reference a row kept for its own sake
+  ```
+
+  - Each table's own rows are its rule's. Then, until nothing new comes in, every row a kept row
+    references is kept (up every foreign key, to the roots, self-references too), and for each
+    table in `children` every row that references a row kept for its own sake (its table's
+    rule, or a child of one) is kept for its own sake too. A row kept only because something
+    references it isn't followed down, so a kept product doesn't bring every order of it.
+  - The rows are chosen on the parent (the branch the structure came from, never another) in one
+    `REPEATABLE READ READ ONLY` transaction, so a row and what it references are read as of one
+    moment, by a login role made for this subset alone that holds only `pg_read_all_data` and
+    `BYPASSRLS` (row security would hide rows a kept row references), valid for an hour and
+    dropped after. A `where` (the project's rules: the operator's or a maintainer's, never the
+    change's) runs as that role: a function of the app's it calls, `RESET ROLE` or not, has
+    that role's rights and writes nothing. Names other than the table's columns go in full
+    (`public.f(id)`): only the catalog's resolve. The transaction holds the parent's oldest
+    snapshot while it runs, as `pg_dump` does.
+  - The rows go to the branch with binary `COPY`, table by table, streamed through rolld:
+    nothing else of the parent is read or copied. The branch is written as its superuser under
+    the rules for roll's own SQL: pg-control's take-back first, only the catalog's names,
+    `session_replication_role = replica` (no ordinary trigger, no foreign key check: the rows
+    are whole), `ENABLE ALWAYS` and `ENABLE REPLICA` triggers of the written tables switched off
+    and put back as they were. A table whose rows would make Postgres run a function no
+    superuser owns (a CHECK, an index's expression or predicate, a generated column, a domain,
+    a partition key) is refused before anything is written, naming the object and the function,
+    as masking refuses one. It's one transaction: a subset that fails leaves structure only,
+    and the converge makes it again.
+  - Sequences are set past both the parent's values and the copied rows' highest (lowest for a
+    descending one) ids. Materialized views populated on the parent are refreshed, as their
+    owner.
+  - Partitioned tables are one table to the rules (a partition's name is refused: name its
+    table). Extensions' tables are copied whole unless a rule says otherwise. Refused, saying
+    so: a database that holds large objects (nothing says which rows point at one) and a
+    partitioned table with a foreign table among its partitions. A rule naming a table the
+    parent doesn't have fails the branch, naming it.
+  - Masking then runs on the subset exactly as on a full copy, before anything serves it. A
+    subset is never reset in place: a reset or new rules make it again (`rules_digest`). Its rules are part of what a restore point was masked by. A fork's
+    preview gets `schema`, as with `branch` (`data_forks`). `data_at`, masked bases and release
+    rehearsals are for `branch` resources only.
+  - On ext4 the structure-only branch still copies the data directory before emptying it
+    (pg-control's `schema_only`): a subset saves the stored bytes, the masking's time and the
+    rows, not that copy's time. Measured below.
 - **Nothing serves data that isn't ready.** A reset first stops the preview's services. A
   service doesn't start while any of its preview's data is being branched, reset, masked or
   seeded. A mask that fails is retried before its branch counts as ready.
@@ -3087,7 +3142,7 @@ type Preview = {
 };
 type Service = { name: string; repo: string; url: string; share_url: string | null; revision: string | null; deployed: string | null;
                  state: "pending" | "deploying" | "running" | "sleeping" | "failed"; error: string | null };
-type Resource = { kind: Kind; parent: string; ref: string | null; mode: "branch" | "schema";
+type Resource = { kind: Kind; parent: string; ref: string | null; mode: "branch" | "schema" | "subset";
                   state: "pending" | "ready" | "resetting" | "failed" | "deleting"; error: string | null; bytes: number };
 type Kind = "postgres" | "redis" | "bucket" | "nosql" | "stream" | "queue" | "tasks" | "search";
 type Activity = { at: number; message: string };
@@ -3100,7 +3155,7 @@ type Settings = {
   paths: string[];                    // what a change must touch (gitignore-style); [] is anything
   ignore_paths: string[];             // touching only these doesn't count ([])
   skip_authors: string[];             // globs on who opened it (a pull request's GitHub login: "*[bot]"): no preview unless asked ([])
-  resources: Record<string, "branch" | "schema" | "skip">;   // "<kind>:<ref>" → mode; unlisted: `data`
+  resources: Record<string, "branch" | "schema" | "subset" | "skip">;   // "<kind>:<ref>" → mode (subset: Postgres only); unlisted: `data`
   data: "branch" | "schema";          // the default mode ("branch")
   reset_every_hours: number;          // 0: never
   sleep_after_s: number;              // 600
@@ -3136,6 +3191,7 @@ type Settings = {
   rehearse_when_queued?: boolean;      // when a change is queued to land, its release rehearsed on today's data by roll (false)
   release_checks?: "off" | "check" | "required"; // check: its release rehearsed on today's data at every head; required: also keeps it from landing until, at its head, that passed and main's code didn't break on its migrated data (needs release; "off")
   teardown: Job | null;               // once when the preview goes, before its services and branches
+  subset: Record<string, { percent?: number; tables?: Record<string, string>; children?: string[] }>; // "postgres:<ref>" → which rows a subset keeps: percent (10) for a table without a rule; tables "schema.table" → "all" | "none" | "<n>%" | "where <condition>"; children: tables whose rows come with the rows they reference ("A subset holds every foreign key")
   masking: Record<string, Record<string, string>>; // "postgres:<ref>" → {"schema.table.column": "null" | "redact" | "hash" | "email" | "fixed:<value>" | "name" | "first_name" | "last_name" | "phone" | "address" | "street" | "city" | "postcode" | "format" | "keep", "schema.table.column.profile.email": a rule for that path inside a json or jsonb column (keys only, 8 deep at most; arrays on the way are walked)}, "nosql:<ref>" → {"ks.table.column": "mask_default()"}, "search:<ref>" → {"index.field": "redact" | "remove" | "email"} (redact and email only on a text-like field of the parent's: a number, a date or a vector is refused when set, use remove; an index whose name has dots, `logs.2024.user.email`, is split off at the longest name the cluster has)
 };
 ```

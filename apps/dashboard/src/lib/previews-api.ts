@@ -33,7 +33,7 @@ export interface PreviewResource {
   parent: string;
   /** The branch, once it exists. */
   ref: string | null;
-  mode: "branch" | "schema";
+  mode: "branch" | "schema" | "subset";
   state: "pending" | "ready" | "resetting" | "failed" | "deleting";
   error: string | null;
   /** Bytes the branch owns (not its parent's). */
@@ -46,9 +46,9 @@ export interface PreviewResource {
  * What to tell someone about a resource whose previews would get its data as it is (the
  * server's `data: "real"`, from the settings), with the way out; `null` when they wouldn't.
  */
-export function unmaskedNote(kind: string, mode: "branch" | "schema" | "skip", masks: number): string | null {
+export function unmaskedNote(kind: string, mode: ResourceRule, masks: number): string | null {
   // Queues and tasks never copy messages; a repo or a service holds no data to branch.
-  if (mode !== "branch" || ["queue", "tasks", "repo", "service"].includes(kind)) return null;
+  if ((mode !== "branch" && mode !== "subset") || ["queue", "tasks", "repo", "service"].includes(kind)) return null;
   if (kind === "postgres" || kind === "nosql" || kind === "search")
     return masks > 0 ? null : "Previews get its data as it is: mask what holds people's data, or use Schema only.";
   if (kind === "stream") return "Previews get its messages as they are (they can't be masked): use Schema only, or skip it.";
@@ -238,7 +238,45 @@ export interface PreviewVisitor {
   last_at: number;
 }
 
-export type ResourceRule = "branch" | "schema" | "skip";
+/** `subset`: Postgres only. */
+export type ResourceRule = "branch" | "schema" | "subset" | "skip";
+
+/** Which rows a Postgres resource's `subset` branches keep (docs/previews.md, "A subset holds every
+ * foreign key"). */
+export interface SubsetRule {
+  /** A table without a rule: this share of its rows (10). */
+  percent?: number;
+  /** `"schema.table"` → `all`, `none`, `"5%"` or `"where <condition>"`. */
+  tables?: Record<string, string>;
+  /** Tables whose rows come with the kept rows they reference. */
+  children?: string[];
+}
+
+/** A subset's rules as the settings' lines: `* = 10%` (the default share), `schema.table = rule`
+ * and `schema.table = children`. */
+export function subsetLines(rule: SubsetRule | undefined): string {
+  if (!rule) return "";
+  return [
+    ...(rule.percent !== undefined ? [`* = ${rule.percent}%`] : []),
+    ...Object.entries(rule.tables ?? {}).map(([t, r]) => `${t} = ${r}`),
+    ...(rule.children ?? []).map((t) => `${t} = children`),
+  ].join("\n");
+}
+
+/** [`subsetLines`] back to the rules (`null`: none written); the server checks each rule. */
+export function parseSubset(text: string): SubsetRule | null {
+  const rule: SubsetRule = {};
+  for (const line of text.split("\n")) {
+    const at = line.indexOf("=");
+    if (at < 0) continue;
+    const [table, value] = [line.slice(0, at).trim(), line.slice(at + 1).trim()];
+    if (!table || !value) continue;
+    if (table === "*") rule.percent = Number(value.replace(/%$/, ""));
+    else if (value === "children") rule.children = [...(rule.children ?? []), table];
+    else rule.tables = { ...rule.tables, [table]: value };
+  }
+  return Object.keys(rule).length ? rule : null;
+}
 
 /** A command on the change's tree: the seed, or the release. */
 export interface PreviewJob {
@@ -586,6 +624,8 @@ export interface PreviewSettings {
    * `"search:<ref>"` → `{"index.field": "redact" | "remove" | "email"}`.
    */
   masking: Record<string, Record<string, string>>;
+  /** Which rows a `subset` resource keeps: `"postgres:<ref>"` → its rules. A patch replaces the whole map. */
+  subset?: Record<string, SubsetRule>;
 }
 
 /** A partial update: objects merge (except `resources` and `env`, which are replaced whole). */

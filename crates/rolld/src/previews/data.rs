@@ -2522,7 +2522,10 @@ mod tests {
         use roll_previews::ports::Brancher;
         let scale: i64 = std::env::var("RPV_SUBSET_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
         let server = Postgres18::start_named(format!("rpv-subset-{}", std::process::id())).await;
-        server.connect("postgres").await.batch_execute("CREATE ROLE app LOGIN PASSWORD 'app'; CREATE DATABASE parent").await.unwrap();
+        let admin = server.connect("postgres").await;
+        admin.batch_execute("CREATE ROLE app LOGIN PASSWORD 'app'").await.unwrap();
+        admin.batch_execute("CREATE DATABASE parent").await.unwrap();
+        drop(admin);
         let (customers, products, orders) = (2000 * scale, 500 * scale, 20_000 * scale);
         server
             .connect("parent")
@@ -2575,7 +2578,7 @@ mod tests {
         let count = async |db: &tokio_postgres::Client, t: &str| rows(db, &format!("SELECT count(*) FROM {t}")).await[0][0].parse::<i64>().unwrap();
         // Every foreign key holds: each one dropped and added again checks every row.
         let fks = rows(&branch, "SELECT conrelid::regclass::text, quote_ident(conname), pg_get_constraintdef(oid) FROM pg_constraint WHERE contype = 'f' AND conparentid = 0 ORDER BY 1, 2").await;
-        assert_eq!(fks.len(), 7, "{fks:?}");
+        assert_eq!(fks.len(), 8, "{fks:?}");
         for fk in &fks {
             let check = format!("BEGIN; ALTER TABLE {0} DROP CONSTRAINT {1}; ALTER TABLE {0} ADD CONSTRAINT {1} {2}; ROLLBACK", fk[0], fk[1], fk[2]);
             branch.batch_execute(&check).await.unwrap_or_else(|e| panic!("{} {} doesn't hold in the subset: {}", fk[0], fk[2], e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_string())));
