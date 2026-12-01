@@ -169,17 +169,22 @@ impl Engine {
     }
 
     /// `body` (a note or a reply, in a comment review's shape) said on a preview by `by`: a review
-    /// on its change, or kept as the preview's own when it previews none (a reply's or a
-    /// resolve's mail to the note's author queued as roll code's review would queue it). Its id;
-    /// `None` when the change takes none. `outside`: a share link's guest's words.
+    /// on its change, or kept as the preview's own when it previews none, with its `note` event,
+    /// and its mail queued as roll code's review would queue it: a new note to the branch's last
+    /// pusher (or the preview's maker), a reply or a resolve to the note's author. Its id; `None`
+    /// when the change takes none. `outside`: a share link's guest's words.
     async fn say_on(&self, r: &Row, body: &str, by: &str, outside: bool) -> anyhow::Result<Option<String>> {
         let Some(change) = r.change_id.as_deref() else {
-            let review = self.store.add_own_note(&r.id, body, by, outside)?;
-            let note_author = match crate::notes::parse_reply(body) {
-                Some((to, _)) => self.notes_on(r).await?.into_iter().find(|n| n.id == to).map(|n| n.by),
+            let note = match crate::notes::parse_reply(body) {
+                Some((to, _)) => self.notes_on(r).await?.into_iter().find(|n| n.id == to),
                 None => None,
             };
-            if let Err(e) = self.tell(r, &review, by, body, None, note_author.as_deref()) {
+            let event = crate::notes::NoteEvent::of(r, body, by, outside, note.as_ref().map(|n| n.path.as_str()));
+            let event = event.ok_or_else(|| Error::BadRequest("expected a note or a reply".into()))?;
+            let review = self.store.add_own_note(&r.id, body, by, outside, &event)?;
+            let note_author = note.map(|n| n.by);
+            let told = self.branch_person(r);
+            if let Err(e) = self.tell(r, &review, by, body, told.as_deref(), note_author.as_deref()) {
                 tracing::warn!(preview = %r.id, error = %e, "previews: queueing the mail about a note");
             }
             return Ok(Some(review));
@@ -1200,6 +1205,26 @@ impl Engine {
         Ok(())
     }
 
+    /// Who a new note on preview `r` of no change tells: the branch's last pusher, as roll code
+    /// said, or else the person who made the preview (roll's own previews, main's baseline and
+    /// discovered ones, have no maker to tell).
+    fn branch_person(&self, r: &Row) -> Option<String> {
+        let pusher = r.branch.as_deref().and_then(|b| self.store.branch_pusher(&r.repo, b).ok().flatten());
+        pusher.or_else(|| (r.created_by != crate::store::BASELINE_BY && !r.created_by.contains(':')).then(|| r.created_by.clone()))
+    }
+
+    /// The `note` event of review `review` just made on `change` by `by` (`body`; a reply's note
+    /// on `note_path`), when it's a note or a reply on the change's preview: roll code keeps the
+    /// note and says it to the repo's webhooks and automations; previews' feed says it to its own
+    /// followers (roll MCP's events and webhooks).
+    pub fn heard_review(&self, change: &str, review: &str, by: &str, body: &str, note_path: Option<&str>, outside: bool) -> Result<()> {
+        let Some(r) = self.store.row_by_change(change)? else { return Ok(()) };
+        match crate::notes::NoteEvent::of(&r, body, by, outside, note_path) {
+            Some(event) => self.store.emit_note(&r.id, review, &event),
+            None => Ok(()),
+        }
+    }
+
     /// A review just made on `change` by `by` (`body`): a note tells `change_author`, a reply
     /// tells `note_author` (the note's), "Resolved." saying who resolved it (Vercel's comment
     /// notifications). Not to a guest (no account), nor to whoever wrote it, nor when the
@@ -1215,8 +1240,8 @@ impl Engine {
         self.tell(&r, review, by, body, Some(change_author), note_author)
     }
 
-    /// [`Engine::tell_on_review`] on preview `r`: a new note tells `author` (the change's; a
-    /// preview of no change has nobody to tell of one), a reply or a resolve `note_author`.
+    /// [`Engine::tell_on_review`] on preview `r`: a new note tells `author` (the change's; on a
+    /// preview of no change, [`Engine::branch_person`]), a reply or a resolve `note_author`.
     fn tell(&self, r: &Row, review: &str, by: &str, body: &str, author: Option<&str>, note_author: Option<&str>) -> Result<()> {
         use code_control::review::preview_note;
         if !self.store.settings(&r.project_id)?.note_mail {
@@ -1225,7 +1250,12 @@ impl Engine {
         let page = |path: &str| format!("{}{path}", self.store.services(&r.id).ok().and_then(|s| s.into_iter().next()).map(|s| s.url).unwrap_or_default().trim_end_matches('/'));
         let (to, subject, text) = if let Some((path, _, note)) = preview_note::parse(body) {
             let Some(author) = author else { return Ok(()) };
-            (author.to_string(), format!("{by} left a note on {}'s preview", r.repo), format!("{by} left a note on {} of your change's preview:\n\n{note}\n\nAnswer it in roll, on the change, or on the page itself.", page(&path)))
+            let (of, answer) = match (&r.change_id, &r.branch) {
+                (Some(_), _) => ("your change's preview".to_string(), "in roll, on the change, or on the page itself"),
+                (None, Some(b)) => (format!("the preview of {b}"), "in roll or on the page itself"),
+                (None, None) => ("its preview".to_string(), "in roll or on the page itself"),
+            };
+            (author.to_string(), format!("{by} left a note on {}'s preview", r.repo), format!("{by} left a note on {} of {of}:\n\n{note}\n\nAnswer it {answer}.", page(&path)))
         } else if let Some((_, reply)) = preview_note::parse_reply(body) {
             let Some(author) = note_author else { return Ok(()) };
             let what = if reply == crate::notes::RESOLVED { format!("{by} resolved your note") } else { format!("{by} replied to your note") };

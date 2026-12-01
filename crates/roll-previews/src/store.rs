@@ -454,6 +454,16 @@ CREATE TABLE IF NOT EXISTS own_notes (
     outside INTEGER NOT NULL,
     PRIMARY KEY (preview_id, id)
 );
+-- Who last pushed a branch in roll code, as its `push` events said (a new note on the branch's or
+-- main's preview tells them): one row a branch, gone after `PUSHERS_KEEP_MS` without a push.
+CREATE TABLE IF NOT EXISTS branch_pushers (
+    repo TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    pusher TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (repo, branch)
+);
+CREATE INDEX IF NOT EXISTS branch_pushers_at ON branch_pushers (at);
 -- A note's draft from a team reviewer's page (`POST /__roll/draft`): what they wrote and where,
 -- sealed, kept under a token for roll's window to read and post. The note it became claims it
 -- (`note_id`), which empties `sealed`: the row then only says it was posted, until it ends.
@@ -3273,19 +3283,65 @@ impl Store {
     }
 
     /// A note or a reply left on a preview of no change (`body` in a comment review's shape),
-    /// kept as the preview's own: its id (`pvn_…`). At most [`OWN_NOTES_MAX`] a preview.
-    pub fn add_own_note(&self, preview: &str, body: &str, by: &str, outside: bool) -> Result<String> {
+    /// kept as the preview's own: its id (`pvn_…`). At most [`OWN_NOTES_MAX`] a preview. Its
+    /// `note` event (`event`, the note's id added) is recorded in the same write.
+    pub fn add_own_note(&self, preview: &str, body: &str, by: &str, outside: bool, event: &crate::notes::NoteEvent) -> Result<String> {
         let now = self.now_ms()?;
         let id = format!("pvn_{}", new_token());
+        let data = event.data(&id);
         self.db.write(|c| {
             let n: i64 = c.query_row("SELECT COUNT(*) FROM own_notes WHERE preview_id = ?", [preview], |r| r.get(0))?;
             if n >= OWN_NOTES_MAX {
                 return Err(Error::Conflict(format!("a preview keeps {OWN_NOTES_MAX} notes and replies at most")));
             }
+            let project: String = c.query_row("SELECT project_id FROM previews WHERE id = ?", [preview], |r| r.get(0)).optional()?.ok_or_else(|| Error::NotFound(format!("no preview {preview}")))?;
             c.execute("INSERT INTO own_notes (preview_id, id, by, body, at, outside) VALUES (?, ?, ?, ?, ?, ?)", params![preview, id, by, body, now, outside as i64])?;
+            emit(c, now, "note", &project, preview, None, &data)?;
             Ok::<_, Error>(())
         })?;
+        self.events_written();
         Ok(id)
+    }
+
+    /// The `note` event of review `review` just made on a change's preview `preview` (roll code
+    /// keeps the note: this only tells the feed). Once a review.
+    pub fn emit_note(&self, preview: &str, review: &str, event: &crate::notes::NoteEvent) -> Result<()> {
+        let now = self.now_ms()?;
+        let data = event.data(review);
+        self.db.write(|c| {
+            let Some((project, change)) = c.query_row("SELECT project_id, change_id FROM previews WHERE id = ?", [preview], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))).optional()? else { return Ok(()) };
+            let had = c.query_row("SELECT 1 FROM events WHERE preview_id = ? AND kind = 'note' AND data = ?", params![preview, data.to_string()], |_| Ok(())).optional()?;
+            if had.is_none() {
+                emit(c, now, "note", &project, preview, change.as_deref(), &data)?;
+            }
+            Ok::<_, Error>(())
+        })?;
+        self.events_written();
+        Ok(())
+    }
+
+    /// Who pushed each of `pushes`' branches last, as roll code said (one write for them all);
+    /// a branch not pushed for [`PUSHERS_KEEP_MS`] is forgotten.
+    pub fn note_pushes(&self, pushes: &[crate::ports::BranchPush]) -> Result<()> {
+        if pushes.is_empty() {
+            return Ok(());
+        }
+        let now = self.now_ms()?;
+        self.db.write(|c| {
+            for p in pushes {
+                c.execute(
+                    "INSERT INTO branch_pushers (repo, branch, pusher, at) VALUES (?, ?, ?, ?) ON CONFLICT (repo, branch) DO UPDATE SET pusher = excluded.pusher, at = excluded.at",
+                    params![p.repo, p.branch, p.pusher, now],
+                )?;
+            }
+            c.execute("DELETE FROM branch_pushers WHERE at < ?", [now - PUSHERS_KEEP_MS])?;
+            Ok::<_, Error>(())
+        })
+    }
+
+    /// Who last pushed `branch` of `repo` in roll code, if it's said so lately.
+    pub fn branch_pusher(&self, repo: &str, branch: &str) -> Result<Option<String>> {
+        Ok(self.db.read(|c| c.query_row("SELECT pusher FROM branch_pushers WHERE repo = ? AND branch = ?", [repo, branch], |r| r.get(0)).optional())?)
     }
 
     /// The notes and replies kept by `previews` themselves ([`Store::add_own_note`]), as comments
@@ -5194,6 +5250,8 @@ pub struct GonePush {
 /// How many of a preview's evicted pushes still say they're gone.
 pub const GONE_KEPT: usize = 30;
 
+/// How long who pushed a branch is kept ([`Store::note_pushes`]).
+const PUSHERS_KEEP_MS: i64 = 90 * 24 * 3_600_000;
 /// How long an event is kept for followers (`GET /v1/previews/events`).
 const EVENTS_KEEP_MS: i64 = 7 * 24 * 3_600_000;
 /// How often a waiting follower reads the events again for another node's (its own node's wake

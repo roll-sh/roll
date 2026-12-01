@@ -32,6 +32,16 @@ const WORK_CHANGED_KEPT: usize = 1024;
 /// instead.
 const REPOS_CHANGED_KEPT: usize = 1024;
 
+/// The branch a roll code `push` event's push took, and who pushed it: a person's handle only (an
+/// agent machine's push names no one to tell of a note). A push to `refs/land/<branch>` lands on
+/// that branch.
+fn branch_push(data: &serde_json::Value) -> Option<(String, String)> {
+    let r#ref = data["ref"].as_str()?;
+    let branch = r#ref.strip_prefix("refs/heads/").or_else(|| r#ref.strip_prefix("refs/land/"))?;
+    let pusher = data["pusher"].as_str().filter(|p| !p.is_empty() && !p.contains(':'))?;
+    (data["accepted"] == true && data["after"].is_string()).then(|| (branch.to_string(), pusher.to_string()))
+}
+
 /// The events that wake the engine: a change opened, pushed to, queued, approved, landed or
 /// closed and a git push to any branch (a branch preview follows its branch with no change to say
 /// so), whose repo's projects are discovered, and a work item, which only its notes follow.
@@ -47,6 +57,9 @@ pub struct CodeSource {
     /// The repos those events named since the engine last asked ([`Source::repos_changed`]):
     /// their ids, and whether some went unheard.
     repos_changed: Arc<Mutex<(HashSet<String>, bool)>>,
+    /// Who last pushed each branch since the engine last asked, by (repo id, branch)
+    /// ([`crate::ports::ReposChanged::pushes`]).
+    pushes: Arc<Mutex<HashMap<(String, String), String>>>,
 }
 
 impl CodeSource {
@@ -63,6 +76,8 @@ impl CodeSource {
         let changed = work_changed.clone();
         let repos_changed: Arc<Mutex<(HashSet<String>, bool)>> = Arc::default();
         let repos = repos_changed.clone();
+        let pushes: Arc<Mutex<HashMap<(String, String), String>>> = Arc::default();
+        let pushed = pushes.clone();
         let name = move |repo: Option<&str>| {
             let mut repos = repos.lock();
             match repo {
@@ -94,6 +109,15 @@ impl CodeSource {
                         if e.kind != "work" {
                             name(Some(&e.repo_id));
                         }
+                        if e.kind == "push"
+                            && let Some((branch, pusher)) = branch_push(&e.data)
+                        {
+                            let mut pushed = pushed.lock();
+                            let key = (e.repo_id.clone(), branch);
+                            if pushed.len() < REPOS_CHANGED_KEPT || pushed.contains_key(&key) {
+                                pushed.insert(key, pusher);
+                            }
+                        }
                         // Only a finished item resolves a note: claims, leases and edits name
                         // nothing. An event that doesn't say counts as one that might.
                         if e.kind == "work" && e.data["state"].as_str().is_none_or(|s| s == "done" || s == "closed") {
@@ -117,7 +141,7 @@ impl CodeSource {
                 }
             }
         });
-        Arc::new(CodeSource { code, nudge, specs: Mutex::new(HashMap::new()), work_changed, repos_changed })
+        Arc::new(CodeSource { code, nudge, specs: Mutex::new(HashMap::new()), work_changed, repos_changed, pushes })
     }
 
     fn repo(&self, full: &str) -> anyhow::Result<RepoRow> {
@@ -602,7 +626,13 @@ impl Source for CodeSource {
                 }
             }
         }
-        crate::ports::ReposChanged { repos, missed }
+        let mut pushes = Vec::new();
+        for ((id, branch), pusher) in std::mem::take(&mut *self.pushes.lock()) {
+            if let Ok(Some(r)) = self.code.db.repo_by_id(&id) {
+                pushes.push(crate::ports::BranchPush { repo: r.full_name(), branch, pusher });
+            }
+        }
+        crate::ports::ReposChanged { repos, missed, pushes }
     }
 }
 
@@ -660,7 +690,12 @@ impl PreviewBackend for Backend {
         // A mirrored pull request's author is a GitHub login, not a roll handle (GitHub tells them).
         let change_author = if change.github_pr.is_some() { "" } else { change.author.as_str() };
         // A reply's note: whose it is.
-        let note_author = code_control::review::preview_note::parse_reply(&review.body).and_then(|(note, _)| self.source.code.db.review(&note).ok().flatten()).map(|n| n.reviewer.name);
+        let note = code_control::review::preview_note::parse_reply(&review.body).and_then(|(note, _)| self.source.code.db.review(&note).ok().flatten());
+        let note_path = note.as_ref().and_then(|n| code_control::review::preview_note::parse(&n.body)).map(|(path, _, _)| path);
+        let note_author = note.map(|n| n.reviewer.name);
+        if let Err(e) = engine.heard_review(&change.id, &review.id, &review.reviewer.name, &review.body, note_path.as_deref(), review.outside) {
+            tracing::warn!(change = %change.id, error = %e, "previews: a note's event");
+        }
         if let Err(e) = engine.tell_on_review(&change.id, &review.id, &review.reviewer.name, &review.body, change_author, note_author.as_deref(), review.outside) {
             tracing::warn!(change = %change.id, error = %e, "previews: queueing mail about a note");
         }
