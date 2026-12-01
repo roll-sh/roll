@@ -123,8 +123,7 @@ fn record_interrupted(c: &code_sql::Conn<'_>, keys: &crate::Keyring, kind: &str,
         tracing::warn!(%kind, "a live rotation whose node stopped midway may have changed the credential, and has no project to record it in");
         return Ok(());
     };
-    let started = chrono::DateTime::from_timestamp_millis(claim.started_at).map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string()).unwrap_or_default();
-    let why = format!("the rotation started at {started} didn't finish (its node stopped midway)");
+    let why = format!("the rotation started at {} didn't finish (its node stopped midway)", crate::deleted::utc(claim.started_at));
     let mut data = serde_json::json!({ "mode": "live", "scheduled": claim.by == ROTATION, "reason": why });
     if claim.by == crate::leaks::LEAKS {
         data["via"] = serde_json::json!("leak");

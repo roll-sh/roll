@@ -724,7 +724,7 @@ const ROTATE_WAIT: std::time::Duration = std::time::Duration::from_secs(50);
 /// mode), as does asking a live link's again meanwhile, which starts no second one.
 async fn rotate(State(s): S, Who(c): Who, Path((project, env, key)): Path<(String, String, String)>, Query(q): Q) -> crate::Result<Response> {
     let path = path_of(&q);
-    let asked = chrono::Utc::now().timestamp_millis();
+    let asked = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
     let running = {
         let (s, project, env, path, key, c) = (s.clone(), project.clone(), env.clone(), path.clone(), key.clone(), c.clone());
         tokio::task::spawn_blocking(move || s.rotate(&project, &env, &path, &key, &c))
