@@ -2507,7 +2507,7 @@ mod tests {
     }
 
     /// A `subset` branch on a real Postgres 18, through previews' Postgres adapter (pg-control
-    /// faked: [`fake_pg_control_for_subset`]): orders by a `WHERE`, their items as `children`,
+    /// faked: [`fake_pg_control_for_subset`]): orders by a `WHERE`, their items as their children,
     /// 10% of the rest. Every foreign key holds (each is dropped and added again, which checks
     /// every row), so every row a kept row references came too, up self-references and through a
     /// partitioned table; the `WHERE`'s orders are all there with all their items; sequences go
@@ -2564,7 +2564,7 @@ mod tests {
         let rules: roll_previews::settings::SubsetRule = serde_json::from_value(serde_json::json!({
             "percent": 10,
             "tables": { "public.orders": "where public.pick(id)", "public.notes": "none" },
-            "children": ["public.order_items"]
+            "children": { "public.order_items": ["public.orders"] }
         }))
         .unwrap();
         let started = std::time::Instant::now();

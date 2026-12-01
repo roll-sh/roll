@@ -11,10 +11,11 @@
 //! that role (dropped after; stale ones past their `VALID UNTIL` with the next subset).
 //!
 //! Each table's own rows are its rule's (`all`, a share sampled with `TABLESAMPLE BERNOULLI`, a
-//! `WHERE`), and a table without one gets the default share (none, for one in `children`). Then, until nothing new comes in:
-//! every row a kept row references is kept (up its foreign keys to the roots), and for the
-//! tables in `children` every row that references a row kept for its own sake (a table's share,
-//! or a child of one) is kept for its own sake too. Rows are known by `(tableoid, ctid)`, which
+//! `WHERE`), and a table without one gets the default share (none, for one in `children`).
+//! Then, until nothing new comes in: every row a kept row references is kept (up its foreign
+//! keys to the roots), and for a table in `children` its rows that reference a row of the
+//! tables named there kept for its own sake (a table's share, or a child of one) are kept for
+//! their own sake too. Rows are known by `(tableoid, ctid)`, which
 //! is stable within the snapshot, so a table needs no primary key. Only the rows found new since
 //! a foreign key was last followed are followed again.
 //!
@@ -267,16 +268,21 @@ pub async fn copy_between(reader: &Client, writer: &Client, rules: &SubsetRule) 
         }
     }
     let by_name: HashMap<&str, (u32, &Rel)> = rels.iter().map(|(o, r)| (r.name.as_str(), (*o, r))).collect();
-    let mut children: HashSet<u32> = HashSet::new();
-    for name in rules.tables.keys().chain(&rules.children) {
-        match by_name.get(name.as_str()) {
-            None => anyhow::bail!("the subset's rules name {name}, which isn't a table of the parent's"),
-            Some((oid, rel)) if rel.unit != *oid => anyhow::bail!("the subset's rules name {name}, a partition: name the table it's a partition of"),
-            Some(_) => {}
-        }
+    let unit = |name: &str| match by_name.get(name) {
+        None => anyhow::bail!("the subset's rules name {name}, which isn't a table of the parent's"),
+        Some((oid, rel)) if rel.unit != *oid => anyhow::bail!("the subset's rules name {name}, a partition: name the table it's a partition of"),
+        Some((oid, _)) => Ok(*oid),
+    };
+    for name in rules.tables.keys() {
+        unit(name)?;
     }
-    for name in &rules.children {
-        children.insert(by_name[name.as_str()].0);
+    // A child's table → the tables its rows come with.
+    let mut children: HashMap<u32, HashSet<u32>> = HashMap::new();
+    for (child, parents) in &rules.children {
+        let c = unit(child)?;
+        for p in parents {
+            children.entry(c).or_default().insert(unit(p)?);
+        }
     }
 
     // Each table's own rows.
@@ -287,7 +293,7 @@ pub async fn copy_between(reader: &Client, writer: &Client, rules: &SubsetRule) 
             Some(_) => rules.table(&rel.name),
             None if rel.extension => TableRule::All,
             // A child's rows come with their parents, unless a rule gives it a share too.
-            None if children.contains(oid) => TableRule::Percent(0.0),
+            None if children.contains_key(oid) => TableRule::Percent(0.0),
             None => TableRule::Percent(rules.percent),
         };
         let sql = match &rule {
@@ -323,6 +329,13 @@ pub async fn copy_between(reader: &Client, writer: &Client, rules: &SubsetRule) 
             fks.push(ForeignKey { child, parent, child_cols: r.get(2), parent_cols: r.get(3) });
         }
     }
+    let comes_with = |fk: &ForeignKey| children.get(&rels[&fk.child].unit).is_some_and(|p| p.contains(&rels[&fk.parent].unit));
+    for (child, parents) in &rules.children {
+        for p in parents {
+            let (c, p_oid) = (by_name[child.as_str()].0, by_name[p.as_str()].0);
+            anyhow::ensure!(fks.iter().any(|fk| rels[&fk.child].unit == c && rels[&fk.parent].unit == p_oid), "the subset's rules have {child} come with {p}, but no foreign key of {child}'s references {p}");
+        }
+    }
     // A partitioned table's rows are its top table's partitions' (a key declared on a partition
     // that is itself partitioned reads its siblings' too: rows that only keep more).
     let leaves_of = |rel: u32| -> Vec<u32> { if rels[&rel].partitioned { under.get(&rels[&rel].unit).cloned().unwrap_or_default() } else { vec![rel] } };
@@ -346,7 +359,7 @@ pub async fn copy_between(reader: &Client, writer: &Client, rules: &SubsetRule) 
                 moved |= follow(reader, &sql, &new, &mut leaves, false).await?;
             }
             // Down: the child rows that reference the parent's rows kept for their own sake.
-            if !children.contains(&child.unit) {
+            if !comes_with(fk) {
                 continue;
             }
             for leaf in leaves_of(fk.parent) {

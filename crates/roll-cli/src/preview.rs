@@ -358,7 +358,7 @@ pub enum Preview {
         /// `branches=["feat/*"]`); values are JSON, or a string. A resource is branched as
         /// `branch`, `schema`, `subset` (Postgres: some rows, every foreign key holding) or `skip`:
         /// `resources={"postgres:prj_1":"subset"}`, with which rows in
-        /// `subset={"postgres:prj_1":{"percent":10,"tables":{"public.countries":"all","public.orders":"where placed > now() - interval '30 days'"},"children":["public.order_items"]}}`.
+        /// `subset={"postgres:prj_1":{"percent":10,"tables":{"public.countries":"all","public.orders":"where placed > now() - interval '30 days'"},"children":{"public.order_items":["public.orders"]}}}`.
         #[arg(long = "set")]
         set: Vec<String>,
     },

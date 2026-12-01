@@ -173,8 +173,8 @@ pub struct Settings {
 
 /// The rows a Postgres branch made in `subset` mode keeps (Tonic's and Neosync's subsetting):
 /// each table's own share, then every row a kept row references (its foreign keys' parents,
-/// up to the roots), and for the tables in `children` every row that references a row kept for
-/// its own sake. Every foreign key holds in the result.
+/// up to the roots), and for each table in `children` its rows that reference a row of the
+/// tables named there kept for its own sake. Every foreign key holds in the result.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SubsetRule {
@@ -183,16 +183,17 @@ pub struct SubsetRule {
     /// `"schema.table"` → `all`, `none`, a share (`"5%"`) or `"where <condition>"` (SQL over the
     /// table's columns, run on the parent as a role that can only read).
     pub tables: BTreeMap<String, String>,
-    /// `"schema.table"`s whose rows come with the rows they reference: an order's items with
-    /// the order. Without a rule in `tables` such a table has no share of its own. Followed only from rows kept for their own sake (a table's share, or a child
-    /// of one), never from a row kept because something references it, so one product doesn't
-    /// bring every order of it.
-    pub children: Vec<String>,
+    /// `"schema.table"` → the tables whose kept rows bring its rows that reference them: an
+    /// order's items with the order (`{"public.order_items": ["public.orders"]}`, not with every
+    /// product kept). Without a rule in `tables` such a table has no share of its own. Followed
+    /// only from rows kept for their own sake (a table's share, or a child of one), never from a
+    /// row kept because something references it.
+    pub children: BTreeMap<String, Vec<String>>,
 }
 
 impl Default for SubsetRule {
     fn default() -> Self {
-        SubsetRule { percent: 10.0, tables: BTreeMap::new(), children: Vec::new() }
+        SubsetRule { percent: 10.0, tables: BTreeMap::new(), children: BTreeMap::new() }
     }
 }
 
@@ -229,12 +230,20 @@ impl SubsetRule {
             }
             parse_table_rule(rule).map_err(|e| format!("tables: {table}: {e}"))?;
         }
-        for (i, child) in self.children.iter().enumerate() {
+        for (child, parents) in &self.children {
             if !named(child) {
                 return Err(format!("children: {child:?} isn't \"schema.table\""));
             }
-            if self.children[..i].contains(child) {
-                return Err(format!("children: {child} is there twice"));
+            if parents.is_empty() || parents.len() > 50 {
+                return Err(format!("children: {child}: 1 to 50 tables it comes with"));
+            }
+            for (i, p) in parents.iter().enumerate() {
+                if !named(p) {
+                    return Err(format!("children: {child}: {p:?} isn't \"schema.table\""));
+                }
+                if parents[..i].contains(p) {
+                    return Err(format!("children: {child}: {p} is there twice"));
+                }
             }
         }
         Ok(())
@@ -1526,7 +1535,7 @@ mod tests {
         assert!(Settings::default().patched(&json!({ "resources": { "bucket:b": "schema" } })).is_err());
         // A subset: Postgres only, never the default, its rules checked; a fork's is structure only.
         let sub = Settings::default()
-            .patched(&json!({ "resources": { "postgres:p1": "subset" }, "subset": { "postgres:p1": { "percent": 5, "tables": { "public.countries": "all", "public.orders": "where placed > now() - interval '30 days'", "public.log": "none", "public.users": "2.5%" }, "children": ["public.items"] } } }))
+            .patched(&json!({ "resources": { "postgres:p1": "subset" }, "subset": { "postgres:p1": { "percent": 5, "tables": { "public.countries": "all", "public.orders": "where placed > now() - interval '30 days'", "public.log": "none", "public.users": "2.5%" }, "children": { "public.items": ["public.orders"] } } } }))
             .unwrap();
         assert_eq!((sub.mode_of(Kind::Postgres, "p1"), sub.mode_for(Kind::Postgres, "p1", false)), (Some(Mode::Subset), Some(Mode::Schema)));
         let rule = &sub.subset["postgres:p1"];
@@ -1540,7 +1549,8 @@ mod tests {
             json!({ "subset": { "postgres:p1": { "tables": { "orders": "all" } } } }),
             json!({ "subset": { "postgres:p1": { "tables": { "public.orders": "half" } } } }),
             json!({ "subset": { "postgres:p1": { "tables": { "public.orders": "where true; DROP TABLE x" } } } }),
-            json!({ "subset": { "postgres:p1": { "children": ["public.items", "public.items"] } } }),
+            json!({ "subset": { "postgres:p1": { "children": { "public.items": ["public.orders", "public.orders"] } } } }),
+            json!({ "subset": { "postgres:p1": { "children": { "public.items": [] } } } }),
         ] {
             assert!(Settings::default().patched(&bad).is_err(), "{bad}");
         }

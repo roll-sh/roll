@@ -301,7 +301,7 @@ function Form({
                         aria-label={`Subset of ${names.get(id) ?? r.ref}`}
                         key={subsetLines(s.subset?.[id])}
                         defaultValue={subsetLines(s.subset?.[id])}
-                        placeholder={"* = 10%\npublic.countries = all\npublic.orders = where placed > now() - interval '30 days'\npublic.order_items = children"}
+                        placeholder={"* = 10%\npublic.countries = all\npublic.orders = where placed > now() - interval '30 days'\npublic.order_items = with public.orders"}
                         rows={Math.max(2, subsetLines(s.subset?.[id]).split("\n").length)}
                         onBlur={(e) => {
                           const rule = parseSubset(e.target.value);
@@ -314,7 +314,7 @@ function Form({
                         spellCheck={false}
                       />
                       <p className="mt-1 text-[11px] text-subtle">
-                        Its structure, then some of its rows, every foreign key holding: one table per line, schema.table = all, none, a share (5%) or where &lt;condition&gt; (run on the parent as a role that only reads); * = the share of the rest (10%). Every row a kept row references comes too; schema.table = children brings a table's rows with the kept rows they reference (and none of its own).
+                        Its structure, then some of its rows, every foreign key holding: one table per line, schema.table = all, none, a share (5%) or where &lt;condition&gt; (run on the parent as a role that only reads); * = the share of the rest (10%). Every row a kept row references comes too; schema.table = with schema.parent brings a table's rows with the parent's rows they reference (and none of its own): an order's items with the order.
                       </p>
                     </div>
                   )}

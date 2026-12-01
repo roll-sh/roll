@@ -66,9 +66,9 @@ describe("previews api", () => {
   });
 
   it("reads a subset's rules from lines and writes them back", () => {
-    const text = "* = 5%\npublic.countries = all\npublic.orders = where placed > now() - interval '30 days'\npublic.order_items = children\n\nnot a rule";
+    const text = "* = 5%\npublic.countries = all\npublic.orders = where placed > now() - interval '30 days'\npublic.order_items = with public.orders\n\nnot a rule";
     const rule = parseSubset(text);
-    expect(rule).toEqual({ percent: 5, tables: { "public.countries": "all", "public.orders": "where placed > now() - interval '30 days'" }, children: ["public.order_items"] });
+    expect(rule).toEqual({ percent: 5, tables: { "public.countries": "all", "public.orders": "where placed > now() - interval '30 days'" }, children: { "public.order_items": ["public.orders"] } });
     expect(parseSubset(subsetLines(rule!))).toEqual(rule);
     expect(parseSubset("")).toBeNull();
   });

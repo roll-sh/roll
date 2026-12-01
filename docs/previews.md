@@ -1261,14 +1261,16 @@ thirty-fourth review found them in the clear.
                 "public.audit_log": "none",          // only rows other kept rows need
                 "public.users": "2.5%",              // a share
                 "public.orders": "where placed > now() - interval '30 days'" },
-    "children": ["public.order_items"] } }           // rows that reference a row kept for its own sake (and, without a rule, no share of their own)
+    "children": { "public.order_items": ["public.orders"] } } }  // an order's items come with it (and, without a rule, have no share of their own)
   ```
 
   - Each table's own rows are its rule's (a table in `children` without one has none). Then, until nothing new comes in, every row a kept row
     references is kept (up every foreign key, to the roots, self-references too), and for each
-    table in `children` every row that references a row kept for its own sake (its table's
-    rule, or a child of one) is kept for its own sake too. A row kept only because something
-    references it isn't followed down, so a kept product doesn't bring every order of it.
+    table in `children` its rows that reference a row of a table named there kept for its own
+    sake (its table's rule, or a child of one) are kept for their own sake too. Only the
+    foreign keys named are followed down, and only from such rows: items come with their
+    orders, not with every product kept, and a row kept only because something references it
+    brings nothing down. A child naming a table it has no foreign key to fails the branch.
   - The rows are chosen on the parent (the branch the structure came from, never another) in one
     `REPEATABLE READ READ ONLY` transaction, so a row and what it references are read as of one
     moment, by a login role made for this subset alone that holds only `pg_read_all_data` and
@@ -3191,7 +3193,7 @@ type Settings = {
   rehearse_when_queued?: boolean;      // when a change is queued to land, its release rehearsed on today's data by roll (false)
   release_checks?: "off" | "check" | "required"; // check: its release rehearsed on today's data at every head; required: also keeps it from landing until, at its head, that passed and main's code didn't break on its migrated data (needs release; "off")
   teardown: Job | null;               // once when the preview goes, before its services and branches
-  subset: Record<string, { percent?: number; tables?: Record<string, string>; children?: string[] }>; // "postgres:<ref>" → which rows a subset keeps: percent (10) for a table without a rule; tables "schema.table" → "all" | "none" | "<n>%" | "where <condition>"; children: tables whose rows come with the rows they reference ("A subset holds every foreign key")
+  subset: Record<string, { percent?: number; tables?: Record<string, string>; children?: Record<string, string[]> }>; // "postgres:<ref>" → which rows a subset keeps: percent (10) for a table without a rule; tables "schema.table" → "all" | "none" | "<n>%" | "where <condition>"; children "schema.table" → the tables whose kept rows bring its rows that reference them ("A subset holds every foreign key")
   masking: Record<string, Record<string, string>>; // "postgres:<ref>" → {"schema.table.column": "null" | "redact" | "hash" | "email" | "fixed:<value>" | "name" | "first_name" | "last_name" | "phone" | "address" | "street" | "city" | "postcode" | "format" | "keep", "schema.table.column.profile.email": a rule for that path inside a json or jsonb column (keys only, 8 deep at most; arrays on the way are walked)}, "nosql:<ref>" → {"ks.table.column": "mask_default()"}, "search:<ref>" → {"index.field": "redact" | "remove" | "email"} (redact and email only on a text-like field of the parent's: a number, a date or a vector is refused when set, use remove; an index whose name has dots, `logs.2024.user.email`, is split off at the longest name the cluster has)
 };
 ```

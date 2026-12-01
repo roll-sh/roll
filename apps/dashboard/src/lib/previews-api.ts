@@ -248,18 +248,19 @@ export interface SubsetRule {
   percent?: number;
   /** `"schema.table"` → `all`, `none`, `"5%"` or `"where <condition>"`. */
   tables?: Record<string, string>;
-  /** Tables whose rows come with the kept rows they reference (without a rule: none of their own). */
-  children?: string[];
+  /** `"schema.table"` → the tables whose kept rows bring its rows that reference them (without a rule
+   * of its own it has no share). */
+  children?: Record<string, string[]>;
 }
 
 /** A subset's rules as the settings' lines: `* = 10%` (the default share), `schema.table = rule`
- * and `schema.table = children`. */
+ * and `schema.table = with schema.parent, schema.other` (its children). */
 export function subsetLines(rule: SubsetRule | undefined): string {
   if (!rule) return "";
   return [
     ...(rule.percent !== undefined ? [`* = ${rule.percent}%`] : []),
     ...Object.entries(rule.tables ?? {}).map(([t, r]) => `${t} = ${r}`),
-    ...(rule.children ?? []).map((t) => `${t} = children`),
+    ...Object.entries(rule.children ?? {}).map(([t, parents]) => `${t} = with ${parents.join(", ")}`),
   ].join("\n");
 }
 
@@ -272,7 +273,10 @@ export function parseSubset(text: string): SubsetRule | null {
     const [table, value] = [line.slice(0, at).trim(), line.slice(at + 1).trim()];
     if (!table || !value) continue;
     if (table === "*") rule.percent = Number(value.replace(/%$/, ""));
-    else if (value === "children") rule.children = [...(rule.children ?? []), table];
+    else if (value.startsWith("with ")) {
+      const parents = value.slice(5).split(",").map((p) => p.trim()).filter(Boolean);
+      rule.children = { ...rule.children, [table]: [...(rule.children?.[table] ?? []), ...parents] };
+    }
     else rule.tables = { ...rule.tables, [table]: value };
   }
   return Object.keys(rule).length ? rule : null;
