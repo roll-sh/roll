@@ -204,7 +204,8 @@ export function feedbackBody(p: Preview, f: PreviewFeedback, note: string, withC
   return `${body}\n\n<details><summary>On the page: ${summary}</summary>\n\n${parts.join("\n\n")}\n\n</details>`;
 }
 
-/** The note the preview page's button sent, to post on the change as a comment review. */
+/** The note the preview page's button sent, to post on the change as a comment review, or on a
+ * preview of no change (a branch's, main's, a Git URL service's) as the preview's own note. */
 export function FeedbackForm({ preview: p, feedback: f, onPosted }: { preview: Preview; feedback: PreviewFeedback; onPosted?: () => void }) {
   const [note, setNote] = useState(f.note);
   const [busy, setBusy] = useState(false);
@@ -218,11 +219,12 @@ export function FeedbackForm({ preview: p, feedback: f, onPosted }: { preview: P
   const [screenLost, setScreenLost] = useState<string | null>(null);
   const summary = contextSummary(f);
   const change = p.number && p.repo ? `/dashboard/code/${p.repo}/changes/${p.number}` : null;
-  if (!p.change) return <p className="text-[12px] text-muted">Feedback goes on a change; this preview is a branch's.</p>;
   if (posted)
     return (
       <p className="rounded-lg border border-line bg-panel px-3 py-2 text-[12px] text-soft">
-        Posted on the change{screenLost && ` without your screen's picture (${screenLost})`}{change && (
+        Posted on the {p.change ? "change" : "preview"}
+        {screenLost && ` without your screen's picture (${screenLost})`}
+        {p.change && change && (
           <>
             {" · "}
             <a href={change} className="text-accent hover:underline">
@@ -238,10 +240,11 @@ export function FeedbackForm({ preview: p, feedback: f, onPosted }: { preview: P
       className="space-y-2 rounded-lg border border-line bg-panel p-3"
       onSubmit={async (e) => {
         e.preventDefault();
-        if (!note.trim() || busy || !p.change) return;
+        if (!note.trim() || busy) return;
         setBusy(true);
         try {
-          const review = await codeApi.submitReview(p.change, { verdict: "comment", body: feedbackBody(p, f, note, withContext) });
+          const body = feedbackBody(p, f, note, withContext);
+          const review = p.change ? await codeApi.submitReview(p.change, { verdict: "comment", body }) : await previewsApi.postNote(p.id, body);
           // roll has the note: its draft is claimed first, so the page lets go of the text (one
           // that doesn't claim leaves the page keeping it, and the note stands all the same).
           if (f.draft) await previewsApi.claimDraft(p.id, review.id, f.draft).catch(() => {});
