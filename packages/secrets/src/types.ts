@@ -159,7 +159,7 @@ export type Problem = { key: string; problem: string };
 /** `withheld`: sensitive keys left out (only roll's runtimes and syncs read them); `sensitive`: those included (a runtime's read), never to be shown. */
 /** `digest` (with `?digest=1`): the folder's `…/digest`, taken just before this read (a watch compares from it). */
 /** `followed`: keys linked to a resource the ephemeral environment's preview branched, left out of `values`. */
-/** `plain`: of `linked`, keys whose link field isn't a credential (a host, a port): logs may show them; every other value is a secret. */
+/** `plain`: keys that aren't credentials (tagged `plain`, and linked keys whose field is a host or a port): logs may show them; every other value is a secret. */
 /** `GET …/secrets/{key}/totp`: a TOTP key's code (a credential), valid until `expires_at` (ms: the end of its step). */
 export type Totp = { code: string; expires_at: number; period: number };
 export type Values = { values: Record<string, string>; problems: Problem[]; leases: string[]; dynamic: string[]; linked: string[]; links?: Linked[]; plain?: string[]; withheld?: string[]; sensitive?: string[]; followed?: Followed[]; placeholders?: Placeholder[]; digest?: string };
@@ -193,6 +193,8 @@ export type KeyInsight = { key: string; version: number; updated_at: number; upd
   exposed_in: string[];
   /** Why a credential's value is easy to guess; only for a caller who may reveal it. */
   weak?: string;
+  /** Its value was found leaked and nobody dismissed that: gone once the value changes. */
+  leak?: LeakAlert;
 };
 /** A token or identity that reaches a folder, with what it may do there. */
 /** `disabled_at`: an identity a cut-off disabled (it doesn't log in). `skipped`: why the caller's cut-off would leave this token (it reaches beyond the project: only the operator revokes it). */
@@ -523,7 +525,17 @@ export type DeletedProject = { project: string; name: string; environment?: stri
 export type Recovered = { project: string; name: string; recovered_at: number; rotated: number; rotation_failed: string[] };
 export type Place = { project: string; project_name: string; environment: string; path: string; key: string; version: number; updated_at: number; linked: boolean };
 /** One thing to fix (`GET …/health`), worst first: where, never a value. */
-export type Finding = { issue: "decoy_used" | "production_unprotected" | "backup_left" | "off_policy" | "expired" | "rotation_failing" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "public_repo_no_leak_rotation" | "unplaced" | "operator_made" | "stored_cloud_key" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy };
+/** How much a finding matters: `critical` and `serious` are to fix now (badges, Home, `roll secrets health`'s exit code), `warning` is worth a look. */
+export type FindingLevel = "critical" | "serious" | "warning";
+/** Where a leaked value was found, and whether roll can rotate it (`…/rotate`); otherwise revoke it where it was issued and set a new value. */
+export type LeakAlert = { found: string; first_at: number; last_at: number; rotatable: boolean };
+/** Why a finding isn't to fix (GitHub secret scanning's reasons). */
+export type DismissReason = "revoked" | "false_positive" | "used_in_tests" | "wont_fix";
+/** A finding someone dismissed (`POST …/health/dismiss`): listed, not counted. A leak's holds for the value that leaked. */
+export type Dismissal = { reason: DismissReason; comment?: string; by: string; at: number };
+/** A finding as Health lists it: what `…/health/dismiss` and `…/health/reopen` name. */
+export type FindingRef = { issue: Finding["issue"]; environment: string; path: string; key: string };
+export type Finding = { issue: "leaked" | "decoy_used" | "production_unprotected" | "backup_left" | "off_policy" | "expired" | "rotation_failing" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "public_repo_no_leak_rotation" | "unplaced" | "operator_made" | "stored_cloud_key" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; level: FindingLevel; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy; leak?: LeakAlert; dismissed?: Dismissal };
 /** roll secrets' policy (`GET`/`PUT /v1/secrets/policy`, the operator's or an admin account's): floors every project may only tighten; `null` is no floor. */
 export type Guardrails = { production_approvals: number | null; leaks_rotate: "managed" | null; sync_kinds: string[] | null; no_stored_cloud_keys: boolean; max_token_days: number | null; no_breakglass: boolean; updated_at: number | null; updated_by: string | null };
 /** One project's findings (`GET /v1/secrets/findings`). */

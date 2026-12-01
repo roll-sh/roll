@@ -4,6 +4,7 @@ import { createContext, useContext, useEffect, useMemo, type ReactNode } from "r
 import { Link } from "@/components/link";
 import { secretsApi, secretsWhoami, type Environment, type Link as SecretLink, type Required, type SecretsApi } from "@/lib/secrets-api";
 import { stringifySearch, type Search } from "@/lib/search";
+import { toFix } from "@/lib/secrets-health";
 import { movedPanel } from "@/lib/secrets-tabs";
 import type { WorkspaceProject } from "@/lib/workspace-api";
 import { resourceKey } from "@/lib/workspace-resources";
@@ -50,7 +51,7 @@ type Ctx = {
   resourceName: (l: SecretLink) => string;
   /** The project's required keys (typed ones say what a value must be). */
   required: Required[];
-  /** Expired, missing and exposed findings across the project (`…/health`): the Health tab's count. */
+  /** Open critical and serious findings across the project (`…/health`, `toFix`): the Health tab's count. */
   serious: number;
   reloadRequired: () => void;
   /** Whether the caller can own personal values (a signed-in person, `whoami`): the operator's token and a made token can't. */
@@ -105,7 +106,7 @@ function Surface({ project, search }: { project: WorkspaceProject; search: Searc
     reloadRequired: required.reload,
     // Offered until the API says otherwise: it refuses the save either way.
     personal: who.data?.personal !== false,
-    serious: (health.data ?? []).filter((f) => f.issue === "decoy_used" || f.issue === "expired" || f.issue === "missing" || f.issue === "exposed" || f.issue === "public").length,
+    serious: toFix(health.data ?? []).length,
   };
 
   const env = search.env ? envs.find((e) => e.slug === search.env) : undefined;

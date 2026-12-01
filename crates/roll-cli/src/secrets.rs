@@ -459,8 +459,9 @@ pub enum Secrets {
         #[arg(long, requires = "watch", value_name = "COMMAND")]
         exec: Option<String>,
     },
-    /// Every finding in every environment, worst first: expired, missing, exposed, weak,
-    /// expiring, stale, unread. Fails when there's an expired, missing, exposed or in-the-browser one.
+    /// Every finding in every environment, worst first: leaked, expired, missing, exposed, weak,
+    /// expiring, stale, unread. Fails on an open one at `--fail-on`'s level or worse (serious:
+    /// leaked, decoy used, expired, missing, exposed, in the browser); dismissed ones never fail.
     Health {
         /// Every project you can read, not only this one.
         #[arg(long, conflicts_with = "code")]
@@ -468,6 +469,30 @@ pub enum Secrets {
         /// Also the keys no repository on the project's canvas mentions (roll code's search).
         #[arg(long)]
         code: bool,
+        /// Fail on an open finding at this level or worse: critical (leaked, decoy used), serious
+        /// (the default; also expired, missing, exposed, in the browser), warning (any), or never.
+        /// With --json it fails only when this is given.
+        #[arg(long, value_name = "LEVEL", value_parser = ["critical", "serious", "warning", "never"])]
+        fail_on: Option<String>,
+    },
+    /// Say a finding on Health isn't to fix, with a reason (audited): it stays listed, marked
+    /// dismissed, and stops counting. A leak's holds for the value that leaked. `--reopen` takes it
+    /// back. `--env` and `--path` name the finding's environment and folder (no `--env`: one of
+    /// the project's own, such as a public repository's).
+    Dismiss {
+        /// The finding's issue, as `roll secrets health` lists it (leaked, exposed, stale…).
+        issue: String,
+        /// Its key (what health lists in the key column).
+        key: String,
+        /// revoked (revoked where it was issued), false_positive, used_in_tests or wont_fix.
+        #[arg(long, value_parser = ["revoked", "false_positive", "used_in_tests", "wont_fix"], required_unless_present = "reopen")]
+        reason: Option<String>,
+        /// Why, in a line, for the audit log.
+        #[arg(long, default_value = "")]
+        comment: String,
+        /// Take a dismissal back: the finding counts again.
+        #[arg(long, conflicts_with_all = ["reason", "comment"])]
+        reopen: bool,
     },
     /// Every managed credential roll issues and rotates: its environment, keys, resource,
     /// schedule, next due date, and why its last scheduled rotation failed. Fails when one is
@@ -971,7 +996,7 @@ pub(crate) const HELP_GROUPS: &[(&str, &[&str])] = &[
     (
         "Operations",
         &[
-            "health", "insights", "events", "audit", "sinks", "backup", "backup-schedule", "restore", "keygen", "recover", "purge", "retention", "leaks", "breakglass", "validity-checks", "decoy", "kms", "key", "unseal",
+            "health", "dismiss", "insights", "events", "audit", "sinks", "backup", "backup-schedule", "restore", "keygen", "recover", "purge", "retention", "leaks", "breakglass", "validity-checks", "decoy", "kms", "key", "unseal",
             "issuer", "policy",
         ],
     ),
@@ -2556,17 +2581,17 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
         }
         return Ok(());
     }
-    if let Secrets::Health { all: true, .. } = &cmd {
+    if let Secrets::Health { all: true, fail_on, .. } = &cmd {
         let v = api.get("/v1/secrets/findings").await?;
-        if json_out {
-            println!("{}", serde_json::to_string_pretty(&v)?);
-            return Ok(());
-        }
         let all: Vec<Value> = v.as_array().into_iter().flatten().flat_map(|p| p["findings"].as_array().cloned().unwrap_or_default().into_iter().map(move |mut f| {
             f["project_name"] = p["project_name"].clone();
             f
         })).collect();
-        return report_health(&all, true);
+        if json_out {
+            println!("{}", serde_json::to_string_pretty(&v)?);
+            return fail_health(&all, fail_on.as_deref());
+        }
+        return report_health(&all, true, fail_on.as_deref());
     }
     // Finding a key spans projects.
     if let Secrets::Find { key } = &cmd {
@@ -2901,12 +2926,31 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 render_watch(&c, &env, &file, &tpl, &out, text, leases, follow, interval, exec.as_deref()).await?;
             }
         }
-        Secrets::Health { all: false, code } => {
+        Secrets::Health { all: false, code, fail_on } => {
             let v = c.call(Method::GET, &format!("{}/health{}", c.base(), if code { "?code=1" } else { "" }), None).await?;
+            let found = v.as_array().cloned().unwrap_or_default();
             if json_out {
-                return print(&v);
+                print(&v)?;
+                return fail_health(&found, fail_on.as_deref());
             }
-            report_health(&v.as_array().cloned().unwrap_or_default(), false)?;
+            report_health(&found, false, fail_on.as_deref())?;
+        }
+        Secrets::Dismiss { issue, key, reason, comment, reopen } => {
+            // The finding as health lists it: one with no environment is the project's.
+            let finding = json!({ "issue": issue, "environment": args.env.clone().unwrap_or_default(), "path": c.at.path, "key": key });
+            if reopen {
+                c.call(Method::POST, &format!("{}/health/reopen", c.base()), Some(finding)).await?;
+                eprintln!("{issue} on {key} counts again");
+            } else {
+                let mut body = finding;
+                body["reason"] = json!(reason);
+                body["comment"] = json!(comment);
+                let v = c.call(Method::POST, &format!("{}/health/dismiss", c.base()), Some(body)).await?;
+                if json_out {
+                    return print(&v);
+                }
+                eprintln!("{issue} on {key} dismissed ({}): it stays on Health, and doesn't count", s(&v["reason"]));
+            }
         }
         Secrets::Rotations { rotate_due } => {
             let v = c.call(Method::GET, &format!("{}/rotations", c.base()), None).await?;
@@ -6675,7 +6719,7 @@ async fn doctor(api: &Api, args: &AtArgs) -> anyhow::Result<()> {
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .filter(|f| f["environment"] == at.env.as_str() && ["expired", "missing", "exposed", "public"].contains(&f["issue"].as_str().unwrap_or_default()))
+                    .filter(|f| f["environment"] == at.env.as_str() && !f["dismissed"].is_object() && f["level"].as_str().is_some_and(|l| l != "warning"))
                     .map(|f| format!("{} {} ({})", s(&f["issue"]), s(&f["key"]), s(&f["detail"])))
                     .collect();
                 checks.push(if serious.is_empty() { (true, format!("nothing in {} needs fixing now", at.env)) } else { (false, format!("{} needs fixing: {}", at.env, serious.join("; "))) });
@@ -6710,18 +6754,28 @@ async fn doctor(api: &Api, args: &AtArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Print findings, and fail when one needs fixing now; `projects`: say which project each is in.
-fn report_health(found: &[Value], projects: bool) -> anyhow::Result<()> {
+/// Print findings, and fail on open ones at `fail_on`'s level or worse (default serious);
+/// `projects`: say which project each is in. A dismissed one says why.
+fn report_health(found: &[Value], projects: bool, fail_on: Option<&str>) -> anyhow::Result<()> {
     for f in found {
         let project = if projects { format!("{:<16} ", s(&f["project_name"])) } else { String::new() };
-        println!("{:<9} {project}{:<14} {:<28} {}{}", s(&f["issue"]).to_uppercase(), s(&f["environment"]), s(&f["key"]), s(&f["detail"]), if f["path"] == "/" { String::new() } else { format!("  ({})", s(&f["path"])) });
+        let dismissed = if f["dismissed"].is_object() { format!("  [dismissed: {}]", s(&f["dismissed"]["reason"])) } else { String::new() };
+        println!("{:<9} {project}{:<14} {:<28} {}{}{dismissed}", s(&f["issue"]).to_uppercase(), s(&f["environment"]), s(&f["key"]), s(&f["detail"]), if f["path"] == "/" { String::new() } else { format!("  ({})", s(&f["path"])) });
     }
-    let serious = found.iter().filter(|f| ["expired", "missing", "exposed", "public"].contains(&f["issue"].as_str().unwrap_or_default())).count();
-    if found.is_empty() {
+    if found.iter().all(|f| f["dismissed"].is_object()) {
         eprintln!("Nothing to fix");
     }
-    if serious > 0 {
-        bail!("{serious} to fix now (expired, missing, exposed or in the browser)");
+    fail_health(found, Some(fail_on.unwrap_or("serious")))
+}
+
+/// Fail when an open (undismissed) finding is at `fail_on`'s level or worse; nothing to check
+/// without one (`--json` without `--fail-on`).
+fn fail_health(found: &[Value], fail_on: Option<&str>) -> anyhow::Result<()> {
+    let rank = |l: &str| ["critical", "serious", "warning"].iter().position(|x| *x == l);
+    let Some(worst) = fail_on.and_then(rank) else { return Ok(()) };
+    let open = found.iter().filter(|f| !f["dismissed"].is_object() && rank(f["level"].as_str().unwrap_or("warning")).is_some_and(|r| r <= worst)).count();
+    if open > 0 {
+        bail!("{open} open finding(s) at {} or worse to fix (roll secrets dismiss ISSUE KEY --reason … if one isn't)", fail_on.unwrap_or_default());
     }
     Ok(())
 }
