@@ -518,8 +518,8 @@ async fn every_control_plane_route_needs_the_operator_token() {
     assert!(named.as_array().is_some_and(|l| l.iter().any(|e| e["route"] == "sign_in" && e["actor_handle"] == "ada")), "{named}");
     let csv = http.get(format!("{api}/v1/access/audit?product=accounts&format=csv")).header("authorization", &operator).send().await.unwrap().text().await.unwrap();
     // The handles, then the person who did it by id (`?user=` finds the same rows), then the MCP
-    // connection (none for a sign-in).
-    assert!(csv.lines().next().unwrap().ends_with(",actor_handle,resource_handle,user,connection") && csv.lines().any(|l| l.contains("\"sign_in\"") && l.ends_with(&format!(",\"ada\",\"ada\",\"{ada}\",\"\""))), "{csv}");
+    // connection and the rule that decided (none for a sign-in).
+    assert!(csv.lines().next().unwrap().ends_with(",actor_handle,resource_handle,user,connection,rule") && csv.lines().any(|l| l.contains("\"sign_in\"") && l.ends_with(&format!(",\"ada\",\"ada\",\"{ada}\",\"\",\"\""))), "{csv}");
 
     // `/v1/info` answers before the gate: the dashboard's sidebar reads it before sign-in.
     assert_eq!(send("internal", "api".into(), "/v1/info".into(), None).await, 200);
