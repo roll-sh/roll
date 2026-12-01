@@ -614,8 +614,8 @@ name one by its id or its name. A rule names a whole upstream, or some of its to
 
 | route | who | what |
 | --- | --- | --- |
-| `GET /v1/mcp/upstreams` | mcp read; a signed-in person | `?project=` keeps those at home in that project. The upstreams the caller's rules reach: `[{id, name, origin, auth, credential, oauth, protocol, reviewed_at, reviewed_by, created_at, created_by, limits, project}]`; `project` is the workspace project it's at home in, or `null` for the deployment's ([In a project](#in-a-project)); `limits` is `{calls_per_minute, per_caller_per_minute}`, each a number or `null` ([Limits and health](#limits-and-health)); `origin` is the URL's scheme, host and port (a path or query can hold a key, so neither is answered); `credential` is `{header, scheme}` or `null`, never a value; `oauth` (an `oauth` upstream's) is `{issuer, client_id, client, scopes}`, never a secret. A person who isn't an admin sees the deployment's `oauth` upstreams and their projects' upstreams their roles reach. For the person the request acts for, each `oauth` upstream carries `connection`: `{state, why, issuer, scopes, expires_at, connected_at, refreshed_at}` (`state` is `connected` or `reconnect`), or `null`. Each carries `tools`: what was pinned for it, `[{name, listed_as, action, resource_arg?}]` (never a definition: that's the reviewer's to read, below), so a person sees what connecting gives their agent: `name` is the tool's own at the upstream (what a rule names), `listed_as` what an agent lists it as (`<upstream>__<alias>` once [curated](#curating)), `resource_arg` the argument whose values a rule can name under it ([A tool's resource](#a-tools-resource)), and a hidden tool is in nobody's; a token is answered only the tools its rules reach |
-| `POST /v1/mcp/upstreams` | mcp admin; with `project`, admin there (a project admin) | `{name, url, credential?: {header?, scheme?, value}}`, or `{name, url, auth: "oauth", oauth?: {issuer?, client_id?, client_secret?, scopes?}}`, either with `limits?: {calls_per_minute?, per_caller_per_minute?}` and `project?` → 201 the upstream. `name`: 1 to 32 lowercase letters, digits and `-`, not one of roll's own tool prefixes. `project` (`prj_…`) makes it that project's: at home there and on its canvas (404 for a project that isn't there, or isn't the caller's). `credential` is the operator's alone to set, or in a project its admin's in their own session (a token is refused it, 403), and so is an `oauth` upstream altogether |
+| `GET /v1/mcp/upstreams` | mcp read; a signed-in person | `?project=` keeps those at home in that project. The upstreams the caller's rules reach: `[{id, name, origin, auth, credential, oauth, protocol, reviewed_at, reviewed_by, created_at, created_by, limits, project}]`; `project` is the workspace project it's at home in, or `null` for the deployment's ([In a project](#in-a-project)); `limits` is `{calls_per_minute, per_caller_per_minute}`, each a number or `null` ([Limits and health](#limits-and-health)); `origin` is the URL's scheme, host and port (a path or query can hold a key, so neither is answered); `credential` is `{header, scheme}`, with `ref` when it's a `roll://` reference ([The credential](#the-credential)), or `null`, never a value; `oauth` (an `oauth` upstream's) is `{issuer, client_id, client, scopes}`, never a secret. A person who isn't an admin sees the deployment's `oauth` upstreams and their projects' upstreams their roles reach. For the person the request acts for, each `oauth` upstream carries `connection`: `{state, why, issuer, scopes, expires_at, connected_at, refreshed_at}` (`state` is `connected` or `reconnect`), or `null`. Each carries `tools`: what was pinned for it, `[{name, listed_as, action, resource_arg?}]` (never a definition: that's the reviewer's to read, below), so a person sees what connecting gives their agent: `name` is the tool's own at the upstream (what a rule names), `listed_as` what an agent lists it as (`<upstream>__<alias>` once [curated](#curating)), `resource_arg` the argument whose values a rule can name under it ([A tool's resource](#a-tools-resource)), and a hidden tool is in nobody's; a token is answered only the tools its rules reach |
+| `POST /v1/mcp/upstreams` | mcp admin; with `project`, admin there (a project admin) | `{name, url, credential?: {header?, scheme?, value}}`, or `{name, url, auth: "oauth", oauth?: {issuer?, client_id?, client_secret?, scopes?}}`, either with `limits?: {calls_per_minute?, per_caller_per_minute?}` and `project?` → 201 the upstream. `name`: 1 to 32 lowercase letters, digits and `-`, not one of roll's own tool prefixes. `project` (`prj_…`) makes it that project's: at home there and on its canvas (404 for a project that isn't there, or isn't the caller's). `credential.value` is the operator's alone to set, or in a project its admin's in their own session (a token is refused it, 403), and so is an `oauth` upstream altogether. With `project`, `credential.value` may be a `roll://` reference into that project, bound as whoever registers it (a token too; 403 when they may not reveal it, 400 for one that isn't into the project, or with no project) |
 | `GET /v1/mcp/upstreams/{id}` | mcp read (the whole upstream); a project's member, for its upstream | the upstream, read again now: `reachable`, `error`, `tools` (each pinned tool: `name`, `listed_as`, `action`, `hash`, `state` `offered` or `held`, `held` `changed`, `gone` or `unreachable`, `pinned`, `curation` `{alias, description, hidden, action, resource_arg}`, `resource_args` (the arguments that can be marked as its resource) and, when it changed, `now` and `now_hash`; `state` is the pin against what the upstream lists, so a hidden tool says `offered` or `held` too and is offered to nobody) and `unpinned` (what it lists that isn't pinned: `{name, reason, now, now_hash, action}`). With `admin` on it, `stats` too: `{window_minutes, calls, tool_errors, unreachable, limited, p50_ms, p95_ms, last_error_at, last_error}`, how its calls went on the node that answered ([Limits and health](#limits-and-health)) |
 | `PATCH /v1/mcp/upstreams/{id}` | mcp admin; a project admin, for its upstream | `{limits: {calls_per_minute?, per_caller_per_minute?} \| null}` → the upstream: how many calls of its tools roll lets through a minute. A limit left out stays as it is, `null` clears it, and `limits: null` clears both. 400 for a limit that isn't a whole number from 1 to 100,000 |
 | `POST /v1/mcp/upstreams/{id}/review` | mcp admin; a project admin, for its upstream | read what the upstream lists and pin it → the upstream as `GET` answers it. With `{"tools": {"<name>": "<hash>"}}`, exactly those, each only if it still hashes so (the `now_hash` a `GET` showed): a tool that moved in between is a 409 `moved`, and nothing is pinned |
@@ -653,8 +653,10 @@ members reach it as their roles there allow, and nobody else reaches it at all.
   there, so a project's admin or owner (in their session, or a token of theirs), or the operator.
   It's made at home in the project and put on its canvas (workspace kind `mcp_upstream`). Without
   `project` it's the deployment's, as before: `mcp admin` registers it, and nothing about it
-  changes. A project admin sets a `shared` upstream's credential, or registers an `oauth` one, in
-  their own session; a token never does either.
+  changes. A project admin sets a `shared` upstream's credential's value, or registers an `oauth`
+  one, in their own session; a token never does either. A token may name a `roll://` reference
+  instead, which roll secrets binds only if the token may reveal it
+  ([The credential](#the-credential)).
 - **Where it is.** The gate puts an upstream in the project it's at home in
   (`Workspace::home_of`, kind `mcp_upstream`), never in a project whose canvas it was only dropped
   on (docs/members.md, "The canvas rule"): a person places on a canvas only what's at home in the
@@ -673,7 +675,8 @@ members reach it as their roles there allow, and nobody else reaches it at all.
   [some tools](#what-a-rule-can-name) or [some values](#a-tools-resource), and a person's token
   reaches only what their session does too.
 - **Whose credential.** A project's `shared` upstream carries its project's credential, for
-  whoever the gate let reach it there. A project's `oauth` upstream still runs as each person, with
+  whoever the gate let reach it there: a value, or one of the project's roll secrets
+  ([The credential](#the-credential)). A project's `oauth` upstream still runs as each person, with
   their own sign-in ([A person's own sign-in](#a-persons-own-sign-in)): reaching it through a
   project gives nobody anyone else's token, and only someone whose role reads it may connect.
 - **Everyone else.** A person outside the project doesn't see it in the list, and a call or a
@@ -918,15 +921,36 @@ the tool. The answer is the tool's `name`, `listed_as`, `action` (what a call is
 ### The credential
 
 A `shared` upstream has one header, the same for every caller: `credential: {header, scheme, value}`
-(`Authorization` and `Bearer` by default; `"scheme": ""` sends the value alone). Only the operator
-sets it. It's sealed with `ROLL_SECRET_KEY`, bound to the upstream's id, opened for each request,
-and never answered, logged or printed; without the key upstreams take no credential. The caller's
-own roll token is never sent to an upstream.
+(`Authorization` and `Bearer` by default; `"scheme": ""` sends the value alone). The caller's own
+roll token is never sent to an upstream. Its value is one of two things:
 
-A `roll://` reference is not taken yet. An upstream at home in a project is now a workspace
-resource that roll secrets could bind one to (`bind_ref`, with its maker kept and re-checked by
-`resolve_as` on each use); that binding isn't built ([Next](#next), item 1). `Reference::parse`
-decides what is one, so a `roll://…` value is refused rather than sent as it's written.
+- **A value.** Set by the operator, or in a project by its admin in their own session. It's sealed
+  with `ROLL_SECRET_KEY`, bound to the upstream's id, opened for each request, and never answered,
+  logged or printed; without the key upstreams take no value.
+- **A roll secret** (an upstream in a project only): `"value": "roll://ENV[/folder]/KEY"`, or
+  `roll://PROJECT@ENV/KEY` naming the upstream's own project. The credential then lives in roll
+  secrets, versioned, rotated and audited there (docs/secrets.md, "Other roll products"):
+  - **Bound as whoever registers it.** roll secrets' `bind_ref`, for the upstream (workspace kind
+    `mcp_upstream`, `mcp:mcp_upstream:<id>` in its audit log), with the request's caller: a person,
+    a token or the operator, who must be allowed to reveal the key without an approval. It must
+    read from the project the upstream is at home in, never another canvas it's on. Who chose it
+    (its maker) is kept beside the upstream in roll-access, which no tenant writes. A refusal
+    leaves nothing registered.
+  - **Read as them at every request.** Each request the gateway sends resolves it again with
+    `resolve_as` and the maker, so their rights are looked up again each time, and nothing is
+    cached: a rotation counts at the next request. When it doesn't read (the maker was removed
+    from the project, demoted, or their token revoked; the key is gone or became sensitive; the
+    upstream's project is gone), nothing is sent: a call answers 409 `credential_unavailable` with
+    roll secrets' reason, and the audit log gets `mcp.credential.unavailable` (source `gateway`)
+    naming the upstream and the maker. Registering it again, as someone who may reveal it, binds
+    it to them.
+  - **Shown, since it isn't a secret.** The answer's `credential` is `{header, scheme, ref}`; the
+    value is never answered, logged or printed.
+
+  The deployment's upstreams have no project to read one from, so a reference there is a 400.
+  `Reference::parse` decides what is one: a near miss (` roll://…`, `ROLL://…`) is a 400, never
+  sent as it's written. An `oauth` upstream's tokens are each person's and stay in roll-access
+  ([A person's own sign-in](#a-persons-own-sign-in)); an `oauth` client secret is a value.
 
 ### A person's own sign-in
 
@@ -1203,6 +1227,7 @@ its id or its name, and every command takes `--json`.
 | `roll mcp upstream add <name> <url>` | register a `shared` upstream. `--credential-stdin` reads its credential from stdin, with `--header H` and `--scheme S` (`""` sends the value alone) saying where it goes |
 | `roll mcp upstream add <name> <url> --auth oauth` | register one that takes each person's own sign-in, with `--issuer`, `--client-id`, `--client-secret-stdin` and `--scopes` when roll's client there was registered by hand |
 | `roll mcp upstream add … --project P` | register it in workspace project `P` (its admin may): its members reach it as their roles there allow ([In a project](#in-a-project)) |
+| `roll mcp upstream add … --project P --credential-ref roll://ENV/KEY` | its credential is that roll secret of `P`, read at each request as you may read it then ([The credential](#the-credential)); `--header` and `--scheme` as above |
 | `roll mcp upstream show <id\|name>` | the upstream read again now: its limits, how its calls went over the last 15 minutes on the node that answered (calls, tool errors, unreachable, limited, p50 and p95, and the last error), each pinned tool with its state (`offered`, or `held` as `changed`, `gone` or `unreachable`), action (what a call is decided as) and hash, how it was curated (`listed as`, `hidden`, the action you hold it at beside what its annotations say, your description), and each tool it lists that isn't pinned (`new`, or why it can't be pinned), with their definitions |
 | `roll mcp upstream review <id\|name> --tool NAME… \| --all` | pin exactly the named tools, or every tool it lists now; whatever else was pinned stops being offered |
 | `roll mcp upstream curate <id\|name> <tool>` | how one pinned tool is offered ([Curating](#curating)): `--alias NAME` or `--no-alias`, `--description-stdin` (your description, read from stdin) or `--no-description`, `--hide` or `--show`, `--action write\|delete` (decide its calls as a stricter action than it was pinned; a looser one is refused) or `--no-action`, `--resource-arg NAME` (the string argument a call is about, so a rule can name its values: [A tool's resource](#a-tools-resource)) or `--no-resource-arg`. `<tool>` is the upstream's own name; what isn't named stays as it is |
@@ -1216,7 +1241,8 @@ its id or its name, and every command takes `--json`.
   as an argument stays in the shell's history and shows in the process list, so there is no flag
   that takes one: `--credential <value>` and `--client-secret <value>` are refused before anything
   is sent, without repeating the value (`roll mcp upstream add tracker https://… --credential-stdin
-  < key.txt`).
+  < key.txt`). `--credential-ref roll://…` does go on the command line: a reference names where
+  the credential is, and reading it still takes being allowed to reveal it.
 - **A review pins the hashes that were read.** `review` reads the upstream, prints what it would
   pin (each tool's state, action, hash and definition, and what would stop being offered), asks,
   and sends each name with the hash it just showed; without a terminal it needs `--yes`.
