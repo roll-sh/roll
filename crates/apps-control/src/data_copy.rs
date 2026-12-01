@@ -263,6 +263,21 @@ if [ "$d" != 0 ]; then echo "roll-copy: failed at=dump"; exit 68; fi
 echo "roll-copy: ok $(cat "$t/total")"
 "#;
 
+/// How long a followed copy's subscription may take to be made.
+const SUBSCRIBE: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// What a copy's task holds in this process (its cancel, its place among the environment's jobs,
+/// the environment's one copy), let go when it's dropped: when the task ends, however it ends.
+struct Held(Arc<Apps>, String);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.cancels.lock().remove(&self.1);
+        self.0.running_jobs.lock().remove(&self.1);
+        self.0.copies.lock().remove(&self.1);
+    }
+}
+
 /// The containers' script, its SQL in place.
 pub(crate) fn script() -> String {
     SCRIPT.replace("{extensions}", EXTENSIONS_SQL).replace("{follow}", FOLLOW_SQL).replace("{sequences}", SEQUENCES_SQL)
@@ -693,6 +708,8 @@ impl Apps {
         let (this, live, id, sid, target_ref) = (self.clone(), live.clone(), job.id.clone(), service.to_string(), target_ref.to_string());
         let host = source.host.clone();
         tokio::spawn(async move {
+            // The environment's copy slot and the rest, let go however this ends.
+            let held = Held(this.clone(), id.clone());
             let began = std::time::Instant::now();
             let sys = log.stream(Stream::System);
             // How a container ended, as the job's end.
@@ -825,7 +842,10 @@ impl Apps {
             let mut following = false;
             if let Some(plan) = &follow {
                 if status == RunStatus::Succeeded {
-                    match this.follow_subscribe(&id, &target_ref, plan).await {
+                    // A source that never answers is bounded where it's dialed (connect_timeout,
+                    // statement_timeout); this bounds the rest.
+                    let subscribed = tokio::time::timeout(SUBSCRIBE, this.follow_subscribe(&id, &target_ref, plan)).await.unwrap_or_else(|_| Err(format!("postgres {target_ref} didn't subscribe to the source in {} minutes", SUBSCRIBE.as_secs() / 60)));
+                    match subscribed {
                         Ok(said) => {
                             following = true;
                             sys.line(said);
@@ -838,9 +858,7 @@ impl Apps {
                 }
                 this.follow_job_ended(&id, status, following);
             }
-            this.cancels.lock().remove(&id);
-            this.running_jobs.lock().remove(&id);
-            this.copies.lock().remove(&id);
+            drop(held);
             let id2 = id.clone();
             let _ = this.db(move |s| s.finish_job(&id2, status, code)).await;
             this.changed(&sid);

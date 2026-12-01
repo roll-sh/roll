@@ -808,7 +808,7 @@ impl Resources for RollResources {
             h => h,
         };
         let port = source.port.to_string();
-        let mut parts = vec![("host", host), ("port", port.as_str()), ("user", source.user.as_str()), ("password", source.password.as_str()), ("dbname", source.database.as_str()), ("sslmode", source.sslmode.as_str()), ("channel_binding", source.channel_binding.as_str()), ("application_name", "roll-data-copy")];
+        let mut parts = vec![("host", host), ("port", port.as_str()), ("user", source.user.as_str()), ("password", source.password.as_str()), ("dbname", source.database.as_str()), ("sslmode", source.sslmode.as_str()), ("channel_binding", source.channel_binding.as_str()), ("application_name", "roll-data-copy"), ("connect_timeout", "10")];
         if !source.hostaddr.is_empty() {
             parts.push(("hostaddr", source.hostaddr.as_str()));
         }

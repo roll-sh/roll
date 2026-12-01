@@ -43,9 +43,10 @@ pub fn plain_name(name: &str) -> bool {
 }
 
 /// libpq's keywords a subscription's connection takes: where the source is, who to be, and how
-/// to talk to it. Nothing that names a file on the server's disk (`sslrootcert` only as
-/// `system`, the server's own roots), nor another server (`service`).
-const KEYWORDS: [&str; 11] = ["host", "hostaddr", "port", "user", "password", "dbname", "sslmode", "channel_binding", "options", "sslrootcert", "application_name"];
+/// to talk to it, and how long to wait for it to answer (`connect_timeout`). Nothing that names a
+/// file on the server's disk (`sslrootcert` only as `system`, the server's own roots), nor
+/// another server (`service`).
+const KEYWORDS: [&str; 12] = ["host", "hostaddr", "port", "user", "password", "dbname", "sslmode", "channel_binding", "options", "sslrootcert", "application_name", "connect_timeout"];
 
 /// A libpq connection string from `parts` (keyword, value), each value quoted (`'…'`, with `\`
 /// and `'` escaped), so none can add a keyword of its own. A keyword outside [`KEYWORDS`], a
@@ -209,6 +210,8 @@ mod tests {
         assert!(sql.starts_with(NO_TRIGGERS) && sql.contains("run_as_owner = false") && sql.contains("copy_data = false"));
         // Made disabled: it applies nothing until the check of its tables found none it mustn't write.
         assert!(sql.contains("enabled = false") && !sql.contains("enabled = true"), "{sql}");
+        // A source that never answers is given up on (the server's default waits forever).
+        assert_eq!(conninfo(&[("connect_timeout", "10")]).unwrap(), "connect_timeout='10'");
         // A file on the server's disk, another server, a NUL: refused by the keyword's name only.
         for bad in [vec![("sslrootcert", "/etc/passwd")], vec![("service", "x")], vec![("password", "a\0b")]] {
             let e = conninfo(&bad).unwrap_err();
