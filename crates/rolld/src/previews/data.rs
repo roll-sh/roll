@@ -2315,6 +2315,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "needs Docker"]
     async fn masks_on_real_postgres_run_nothing_a_branch_planted() {
+        use roll_previews::ports::Brancher;
         let server = Postgres18::start_named(format!("rpv-sudo-planted-{}", std::process::id())).await;
         let su = server.connect("postgres").await;
         su.batch_execute("CREATE ROLE br_planted LOGIN PASSWORD 'app'; CREATE DATABASE pv_planted OWNER br_planted").await.unwrap();
