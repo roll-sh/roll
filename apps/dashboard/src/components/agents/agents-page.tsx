@@ -68,6 +68,7 @@ import { selection } from "@/lib/agents-selection";
 import { layoutOf } from "@/lib/agents-views";
 import { agentsSurface } from "@/lib/agents-surface";
 import { showInboxToast } from "./threads-sidebar";
+import { useSignInTerminals } from "./sign-in";
 
 /** Threads whose detail the canvas follows besides the open one, so their subagents show. */
 const MAX_FOLLOWED_BUSY = 12;
@@ -1120,7 +1121,9 @@ function CanvasViewBody({
   const docked = selected?.startsWith("t:") ? selected.slice(2) : null;
   // Only the canvas needs the graph (the list and the board are rows).
   const graphData = canvasShown ? data : EMPTY_DATA;
-  const whole = useMemo(() => deriveGraph(graphData, { showArchived, expanded, docked }), [graphData, showArchived, expanded, docked]);
+  // A sign-in's terminal is driven from its card: on the canvas only once asked for ("Show terminal").
+  const hidden = useSignInTerminals();
+  const whole = useMemo(() => deriveGraph(graphData, { showArchived, expanded, docked, hidden }), [graphData, showArchived, expanded, docked, hidden]);
   const display = view.display;
   const viewed = useMemo(() => {
     const g = applyView(whole, data, { filter, pins: view.pins }, Date.now());

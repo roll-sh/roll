@@ -86,7 +86,7 @@ Repo = {
           queue_batch: number /* changes in the merge queue's batch being tested now; 0 when none */}
 }
 GET    /v1/code/repos?owner= → Repo[]
-POST   /v1/code/repos {owner, name, description?, visibility?, default_branch?, source} → Repo   409 name taken; a GitHub source needs the admin token
+POST   /v1/code/repos {owner, name, description?, visibility?, default_branch?, source} → Repo   409 name taken; a GitHub source needs the admin token, or the owner's own GitHub authorization (see GitHub)
 GET    /v1/code/repos/{owner}/{repo} → Repo     an old name answers 301 with Location and {redirect: "owner/new"} (404 to callers who can't read the repo)
 PATCH  /v1/code/repos/{owner}/{repo} {name?, description?, visibility?, land_policy?, required_checks?, default_branch?} → Repo
 DELETE /v1/code/repos/{owner}/{repo} → 204
@@ -1294,18 +1294,62 @@ DELETE /v1/code/mcp     ends the session: 204, then 404
 ## GitHub
 
 ```
-GET  /v1/code/github → {configured, app_slug: string | null, install_url: string | null}
+GET  /v1/code/github → {configured, app_slug: string | null, install_url: string | null,
+       user_auth: boolean /* the App's client id and secret are set (ROLL_GITHUB_CLIENT_ID, ROLL_GITHUB_CLIENT_SECRET) */}
 GET  /v1/code/github/installations → [{id, account, account_type: "User" | "Organization",
        repos: [{owner, name, full_name, private, default_branch, connected_repo: "owner/name" | null}]}]
 POST /v1/code/github/webhook          X-Hub-Signature-256 verified; 401 on a bad signature, 202 when processing outlives GitHub's timeout
 GET  /v1/code/github/setup            the App's setup URL: 302 to {web}/dashboard/code?github=installed
+
+# A person's own GitHub authorization, per roll owner: the owner's own sign-in or token, or the
+# admin (Code::manages); 401 anonymous, 403 agent tokens, review apps and other owners, 404 no
+# such owner, 400 no `owner`. Without the App's client id and secret or ROLL_SECRET_KEY, `me`
+# answers {connected: false, enabled: false} and the rest are 404.
+GET    /v1/code/github/me?owner= → {connected: false, enabled: boolean}
+                                 | {connected: true, enabled: true, login, id, avatar_url: string | null,
+                                    expires_at: number | null /* unix s: the refresh token's expiry (it lapses unless used); null: never */}
+POST   /v1/code/github/me/authorize {owner, return_to} → {url}   /* GitHub's authorize URL (client_id, state, redirect_uri={api}/v1/code/github/callback) */
+                                 also sets the cookie roll_github_oauth (HttpOnly, SameSite=Lax, Secure on https, Path=/v1/code/github/callback, 10 min);
+                                 send it with credentials. 400 a return_to that isn't a dashboard path (/…, not //… or /\…)
+GET    /v1/code/github/callback?code=&state=   no caller: GitHub's redirect. The state is single-use, lives 10 minutes and must come with the
+                                 cookie of the browser that started it. 302 to {web}{return_to} with github=connected, or
+                                 github=error&reason=state (unknown, used, expired or another browser's) | denied | github (the code refused) | sealing;
+                                 the cookie cleared. Never a token in a URL or a log.
+GET    /v1/code/github/me/repos?owner=&q= → {installations: [{id, account, account_type: "User" | "Organization"}],
+                                 repos: [{owner, name, full_name, private, default_branch, pushed_at: number | null /* unix s */,
+                                          installation_id, can_import /* the person can push to it */, connected_repo: "owner/name" | null}],
+                                 install_url, truncated}
+                                 GitHub's /user/installations and /user/installations/{id}/repositories with the person's token (the App's
+                                 installations the person can reach, and what they can reach in each), newest push first, q a case-insensitive
+                                 substring of full_name; at most 10 installations × 3 pages of 100 (else truncated). 409 {error, connected: false,
+                                 reconnect: false} not connected; 409 {…, reconnect: true} when GitHub refused the token and its refresh: the
+                                 stored tokens are gone, connect again. 503 GitHub's rate limit or GitHub down.
+DELETE /v1/code/github/me?owner= → 204   forgets the tokens at once and revokes them at GitHub (best effort, in the background)
 ```
+
+Importing with a person's authorization: `POST /v1/code/repos` with `source: {github:
+{installation_id, owner, repo}}` from someone who manages `owner` (not an agent's token) checks,
+with the owner's stored token, that GitHub shows them the repository with push access (`GET
+/repos/{o}/{r}`) and that `installation_id` is one of their `/user/installations`; otherwise 403
+saying to connect GitHub. A 401 at GitHub renews the token once with its refresh token (one renewal
+at a time per node; a refresh token works once), and a second one forgets it (409 as above). The
+rest is the admin's import: the answer is 201 once GitHub confirmed the repository (a few calls to
+GitHub, each up to 30 s), with `import.state: "importing"`; the history, open issues and pull
+requests come in the background on the repo's owner node, so poll `GET /v1/code/repos/{owner}/{repo}`
+until `import.state` is `done` (seconds for a small repo, minutes for a large history).
+
+Tokens are sealed with `ROLL_SECRET_KEY` to the owner (`github_people` in control.db), looked up on
+every request and never cached, logged or answered. None of these routes names a repo, so any node
+answers them in a cluster. The dashboard must be same-site with the API (`roll.sh` and
+`api.roll.sh`; `localhost` on any port) for the browser to keep the `SameSite=Lax` cookie from the
+authorize answer.
 
 `Repo.github` also has `remote_head` (GitHub's default branch as last seen), `connected` (it's
 `false` once the App loses access) and `private` (whether the GitHub repository is private, as
 connecting and each delivery about it last said; absent on links from before it was kept). With `ROLL_CODE_TOKEN` set, listing installations and
 connecting a repository need the admin token: an installation isn't tied to a roll owner, so an
-owner token could otherwise import another account's repositories.
+owner token could otherwise import another account's repositories. People import through their
+own GitHub authorization instead (above).
 
 ## CORS
 

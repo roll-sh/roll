@@ -1563,10 +1563,19 @@ on the server meanwhile.
   relay sends them again on the next link). A request answered after the wake resumes the
   conversation ("Requests across a restart", in the domain model).
 
-**Logging providers in.** The owner logs the providers in from a terminal on the canvas
-(`terminal.open` with `command: "claude /login"` or `"codex login --device-auth"`): both are
-browserless flows that print a URL and take a code, and the login stays in the sandbox's home
-volume. An endpoint set on the sandbox ("Endpoints"), sealed to its daemon like any machine's, or
+**Logging providers in.** The owner signs the providers in from the machine's card, without a
+terminal in the way (`components/agents/sign-in.tsx`, `lib/agents-login.ts`): "Sign in to Claude
+Code" opens a hidden terminal running the provider's own plain login (`claude auth login`, which
+skips Claude Code's first-run theme picker; `codex login --device-auth` on a sandbox, `codex login`
+on a computer), reads the sign-in page's link (and Codex's one-time code) from what it prints, and
+shows them as a button and a code to copy; Claude's page answers with a code the person pastes into
+the card, which types it into that terminal. The card says when the daemon sees the provider
+logged in ("Signed in") or why not (the provider's own error, with Codex's "turn device sign-in on"
+hint), and "Show terminal" puts the terminal on the canvas for anything it didn't foresee. Both
+are browserless flows that print a URL and take a code; the authorization is the provider's own
+(PKCE: the code is useless without the verifier only the machine holds), and the login stays on the
+machine (a sandbox's home volume): roll relays the code as it relays any terminal input and keeps
+no credential. An endpoint set on the sandbox ("Endpoints"), sealed to its daemon like any machine's, or
 provider API keys through the sandbox's env at creation, are the alternatives. roll never reads,
 copies or pools these credentials. A subscription login on a machine roll hosts is still the owner's own login
 on a machine they rent, but it isn't their own computer: whether Anthropic's (and OpenAI's)
@@ -1689,8 +1698,8 @@ The surface has three views:
   **A machine that can't run an agent** (`readiness` in `lib/agents-setup.ts`, `ProviderSetup` in
   `provider-setup.tsx`): online with no provider installed, or with providers but none logged in
   (a login the daemon reports as unknown counts as usable). It can still hold projects, but
-  nothing offers a launch that would fail. Its card leads with what to do: log in to each
-  installed provider (a terminal on the machine running its login; a sandbox's device login),
+  nothing offers a launch that would fail. Its card leads with what to do: sign in to each
+  installed provider (in the card: "Logging providers in"; a sandbox's device login),
   add an agent from the ACP registry or use an endpoint or gateway (machine settings, opened at
   Providers with "Add agent" open, or at Endpoints), or check again after doing it elsewhere;
   "Add a project" stays, no longer the primary button. Its projects' + and "Start an agent" say
@@ -2022,12 +2031,15 @@ The surface has three views:
   `roll agent login`, `roll agent up`) or rent a sandbox (sizes and prices from
   `GET …/sandboxes`, optional provider keys). A new sandbox is on the canvas at once and pulses
   while it boots. A sandbox's card shows its size, status, price and this month's usage, with
-  start, stop and delete, and puts logging a provider in first (a terminal on the canvas running
-  the device login). The daemon probes its providers again whenever a terminal exits while one is
+  start, stop and delete, and puts signing a provider in first (in the card, its terminal shown
+  only when asked for). The daemon probes its providers again whenever a terminal exits while one is
   logged out, so a finished login moves the card on by itself ("Check again" is there for a login
-  done elsewhere). A machine with no projects offers adding one (a folder, a clone of one of the
-  owner's roll code repos, or a new repo, with auto-pull offered right there: on for a clone, off
-  for a folder); a project's card has "Settings" in its menu (in the side panel beside the canvas: auto-pull and
+  done elsewhere). A machine with no projects offers adding one: one searchable list of the
+  owner's roll code repos (cloned), the person's own GitHub repos (through their own authorization
+  of roll's GitHub App, docs/code/http-api.md "GitHub": imported as a roll repo, then cloned; the
+  dialog opens again after GitHub's page), a new repo by the name typed, and a folder already on a
+  computer (never on a sandbox), with auto-pull offered right there: on for a clone, off for a
+  folder; a project's card has "Settings" in its menu (in the side panel beside the canvas: auto-pull and
   its last result, new-thread defaults, scripts); a project with no threads offers starting one. Offline
   machines are dimmed with when they were last seen. A sandbox that isn't connected is never
   "offline": it's asleep ("Asleep · wakes when an agent needs it", no Stop), stopped, or waking
