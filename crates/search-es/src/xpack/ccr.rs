@@ -286,9 +286,13 @@ pub trait FollowStorage: Send + Sync {
     fn stuck(&self, index_uuid: &str) -> Option<String>;
 
     /// Finishes the stop of a follower index that is held ([`FollowStorage::stuck`]) by dropping
-    /// every operation of its leader's it can't apply, and returns them. Only an unfollow that
-    /// chose to asks it (`drop_held_operations`).
-    async fn drop_held(&self, cluster: &Cluster, index_uuid: &str) -> EsResult<Vec<Dropped>>;
+    /// every operation of its leader's it can't apply, for this call only. Only an unfollow
+    /// that chose to asks it (`drop_held_operations`).
+    async fn drop_held(&self, cluster: &Cluster, index_uuid: &str) -> EsResult<()>;
+
+    /// What [`FollowStorage::drop_held`] dropped since this was last asked (a call that failed
+    /// partway included: what it dropped stays dropped).
+    fn take_dropped(&self, index_uuid: &str) -> Dropping;
 
     /// The most follower indices the cluster may have (each one costs object-store requests
     /// for as long as it follows).
@@ -310,14 +314,39 @@ pub struct Dropped {
     pub reason: String,
 }
 
+/// What unfollows dropped: every one counted, the first [`DROPPED_NAMED`] named (memory stays
+/// bounded however far the follower lagged).
+#[derive(Clone, Debug, Default)]
+pub struct Dropping {
+    pub count: u64,
+    pub named: Vec<Dropped>,
+}
+
+impl Dropping {
+    /// Counts one; names it while fewer than [`DROPPED_NAMED`] are (`reason` is made only then).
+    pub fn add(&mut self, shard: u32, seq_no: i64, id: Option<&str>, reason: impl FnOnce() -> String) {
+        self.count += 1;
+        if self.named.len() < DROPPED_NAMED {
+            self.named.push(Dropped { shard, seq_no, id: id.map(str::to_string), reason: reason() });
+        }
+    }
+}
+
+const STUCK: &str = "roll_follower_held";
+
 /// What a request a held follower can't do answers: 409, with what holds it (as `_ccr/info`
 /// shows it).
 pub fn stuck_error(why: &str) -> EsError {
-    EsError::new(409, "illegal_state_exception", why.to_string())
+    EsError::new(409, "illegal_state_exception", why.to_string()).with_hidden(STUCK, Value::Bool(true))
+}
+
+/// Whether `e` is [`stuck_error`]'s.
+pub fn is_stuck(e: &EsError) -> bool {
+    e.hidden(STUCK).is_some()
 }
 
 /// The most dropped operations an unfollow's answer names (it counts them all).
-const DROPPED_NAMED: usize = 100;
+pub const DROPPED_NAMED: usize = 100;
 
 /// A leader's yes to one follower: follower cluster `follower` may read the leader index
 /// `index_uuid`, for as long as key `key_id` replicates it.
@@ -910,7 +939,7 @@ pub async fn pause_follow(ctx: &Ctx<'_>) -> EsResult<Reply> {
     // it can't apply is paused all the same: its stop stays where it is (`_ccr/info` says
     // why), and an unfollow can drop what holds it.
     match storage.settle(ctx.cluster, Some(&idx.uuid)).await {
-        Err(_) if storage.stuck(&idx.uuid).is_some() => {}
+        Err(e) if is_stuck(&e) => {}
         r => r?,
     }
     Reply::ok(obj! { "acknowledged" => true })
@@ -972,16 +1001,13 @@ pub async fn unfollow(ctx: &Ctx<'_>) -> EsResult<Reply> {
     // only in the leader's WAL once the record is gone. A follower held by an operation it
     // can't apply (its leader index is gone with the mapping the operation needs) finishes
     // only if the caller chose to drop what holds it; otherwise the answer says what that is.
-    let drop = ctx.query("drop_held_operations").is_some_and(|v| v.is_empty() || v == "true");
-    let mut dropped = Vec::new();
-    if let Err(e) = storage.settle(ctx.cluster, Some(&idx.uuid)).await {
-        match storage.stuck(&idx.uuid) {
-            Some(why) if !drop => {
-                return Err(stuck_error(&format!("{why}; unfollow with [drop_held_operations=true] to drop what the follower can't apply")));
-            }
-            Some(_) => dropped = storage.drop_held(ctx.cluster, &idx.uuid).await?,
-            None => return Err(e),
+    let drop = ctx.bool_param("drop_held_operations", false)?;
+    match storage.settle(ctx.cluster, Some(&idx.uuid)).await {
+        Err(e) if is_stuck(&e) && !drop => {
+            return Err(stuck_error(&format!("{}; unfollow with [drop_held_operations=true] to drop what the follower can't apply", e.reason())));
         }
+        Err(e) if is_stuck(&e) => storage.drop_held(ctx.cluster, &idx.uuid).await?,
+        r => r?,
     }
     if !storage.released(ctx.cluster, &idx.uuid, idx.number_of_shards()).await? {
         return Err(EsError::new(503, "status_exception", format!("follower index [{}] hasn't finished pausing yet", idx.name)));
@@ -1009,15 +1035,17 @@ pub async fn unfollow(ctx: &Ctx<'_>) -> EsResult<Reply> {
     {
         release_grant(ctx.cluster, links, &rec.remote_cluster, &target, &rec.leader_index_uuid);
     }
-    if dropped.is_empty() {
+    // What was dropped, by this call or by one that failed partway before it.
+    let dropped = storage.take_dropped(&idx.uuid);
+    if dropped.count == 0 {
         return Reply::ok(obj! { "acknowledged" => true });
     }
     let named: Vec<Value> = dropped
+        .named
         .iter()
-        .take(DROPPED_NAMED)
         .map(|d| obj! { "shard" => d.shard as i64, "seq_no" => d.seq_no, "id" => d.id.clone().map(Value::from).unwrap_or(Value::Null), "reason" => d.reason.clone() })
         .collect();
-    Reply::ok(obj! { "acknowledged" => true, "dropped_operations" => dropped.len() as i64, "dropped" => Value::Arr(named) })
+    Reply::ok(obj! { "acknowledged" => true, "dropped_operations" => dropped.count as i64, "dropped" => Value::Arr(named) })
 }
 
 // ------------------------------------------------------------------ for the storage

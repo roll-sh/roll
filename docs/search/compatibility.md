@@ -2619,7 +2619,8 @@ the rest are skipped by the tests' own prerequisites.
     reason as `fatal_exception` (Elasticsearch's field of `_ccr/stats`), until it applies it.
     It can still be paused. Unfollowing it answers 409 `illegal_state_exception` with that
     reason, unless `drop_held_operations=true` (roll's parameter) chooses to drop what it can't
-    apply; the answer then names the dropped operations.
+    apply; the answer then counts the dropped operations and names the first 100. A document
+    whose last operation was dropped keeps its previous version, or is missing if it was new.
   - A follower index looks at its leader every second while it finds something and backs off
     to every 30 s when it doesn't: the first operation after an idle period is up to 30 s late.
   - `index.xpack.ccr.following_index` is a private setting: it can't be set or changed.

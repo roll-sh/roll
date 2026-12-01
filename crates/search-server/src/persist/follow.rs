@@ -169,6 +169,21 @@ fn stuck_of(e: &anyhow::Error) -> Option<String> {
     e.downcast_ref::<Stuck>().map(|s| s.0.clone())
 }
 
+/// One warn line for what one shard's stop replay dropped, when the replay ends.
+struct DropLine<'a> {
+    shard: &'a ShardId,
+    count: u64,
+    first: Option<i64>,
+}
+
+impl Drop for DropLine<'_> {
+    fn drop(&mut self) {
+        if self.count > 0 {
+            tracing::warn!(shard = %self.shard, dropped = self.count, first_seq_no = self.first, "an unfollow dropped operations its follower couldn't apply");
+        }
+    }
+}
+
 /// What the follow task remembers of one follower index between looks.
 #[derive(Default)]
 pub(super) struct FollowIndex {
@@ -182,10 +197,14 @@ pub(super) struct FollowIndex {
     /// at a catch-up, or on the way to a stop point). `_ccr/info` shows it
     /// ([`FollowStorage::stuck`]); a read that fails and is tried again isn't it.
     pub(super) stuck: Mutex<Option<String>>,
-    /// Set by an unfollow that chose to drop what holds the follower
-    /// ([`FollowStorage::drop_held`]): a stop then counts an operation it can't apply and goes
-    /// on, and names it here.
-    dropping: Mutex<Option<Vec<ccr::Dropped>>>,
+    /// Set while an unfollow that chose to drop what holds the follower runs
+    /// ([`FollowStorage::drop_held`], cleared when it ends however it ends): a stop then counts
+    /// an operation it can't apply and goes on.
+    dropping: std::sync::atomic::AtomicBool,
+    /// What such stops dropped, until an unfollow answers with it ([`FollowStorage::take_dropped`]):
+    /// a count, and the first [`ccr::DROPPED_NAMED`] named. Kept when the stop fails partway,
+    /// because what it dropped stays dropped.
+    dropped: Mutex<ccr::Dropping>,
     /// Looks in a row that started over because the leader's state moved during them.
     restarts: std::sync::atomic::AtomicU32,
     /// The leader's newest state whose mapping of the leader index the follower copied: a
@@ -773,9 +792,11 @@ impl ClusterData {
     /// map, unless the follower index was deleted meanwhile (the deletion found the rebase's
     /// states in their place): then they write nothing any more.
     async fn put_back(&self, cluster: &Cluster, uuid: &str, before: Option<HashMap<u32, Arc<ShardState>>>) {
-        let alive = cluster.state().metadata.indices.values().any(|i| i.uuid == uuid);
         let gone = {
             let mut shards = self.shards.lock();
+            // Read under the lock: a deletion's `reconcile` reads the state before it takes the
+            // same lock, so either this sees the index gone or it removes what goes back here.
+            let alive = cluster.state().metadata.indices.values().any(|i| i.uuid == uuid);
             match before {
                 Some(b) if alive => {
                     shards.insert(uuid.to_string(), b);
@@ -1052,6 +1073,8 @@ impl ClusterData {
         }
         let se = ie.shard(n);
         let state = cluster.state();
+        // What this shard drops, said once when the replay ends, however it ends.
+        let mut said = DropLine { shard: &st.id, count: 0, first: None };
         loop {
             let Some((leader_shard, closed, after, at)) = st.follow_stop.lock().as_ref().map(|s| (s.leader_shard.clone(), s.closed.clone(), s.after_seq_no, s.at.clone())) else { return Ok(()) };
             let batch = self.store.read_follow_tail(None, &leader_shard, &closed, after, &at, None, self.follow_config().read_bytes).await?;
@@ -1061,18 +1084,19 @@ impl ClusterData {
                     let logged = record::decode(&op.payload).with_context(|| format!("the leader's WAL record at seq_no {} of shard {}", op.seq_no, st.id))?;
                     // The leader acknowledged it: an operation the engine refuses (a mapping
                     // nothing retained has any more) holds the stop where it is, and its file
-                    // is read again by the next look. It is never dropped.
+                    // is read again by the next look, unless an unfollow chose to drop what
+                    // holds the follower: then it is counted as the leader's own recovery
+                    // counts it, and the unfollow's answer counts it (naming the first few).
                     if let Err(e) = Engine::replay_on(ie, &cluster.scripts, &state, idx, n, &logged) {
-                        // Unless an unfollow chose to drop it: then it is counted as the
-                        // leader's own recovery counts it, and named in the unfollow's answer.
-                        if let Some(dropped) = fi.dropping.lock().as_mut() {
-                            tracing::warn!(shard = %st.id, seq_no = op.seq_no, error = %e.reason(), "an unfollow drops an operation its follower couldn't apply");
+                        if fi.dropping.load(Ordering::SeqCst) {
                             se.shard.mark_seq_no_processed(op.seq_no);
                             let id = match &logged {
-                                search_es::engine::LoggedOp::Index { id, .. } | search_es::engine::LoggedOp::Delete { id, .. } => Some(id.to_string()),
+                                search_es::engine::LoggedOp::Index { id, .. } | search_es::engine::LoggedOp::Delete { id, .. } => Some(*id),
                                 search_es::engine::LoggedOp::NoOp { .. } => None,
                             };
-                            dropped.push(ccr::Dropped { shard: n, seq_no: op.seq_no, id, reason: e.reason().to_string() });
+                            fi.dropped.lock().add(n, op.seq_no, id, || e.reason().to_string());
+                            said.count += 1;
+                            said.first.get_or_insert(op.seq_no);
                             continue;
                         }
                         let why = format!("follower shard {} can't apply its leader's operation at seq_no {}, so it can't finish stopping: {}", st.id, op.seq_no, e.reason());
@@ -1260,12 +1284,23 @@ impl FollowStorage for ClusterData {
         self.follows.lock().get(index_uuid).and_then(|fi| fi.stuck.lock().clone())
     }
 
-    async fn drop_held(&self, cluster: &Cluster, index_uuid: &str) -> EsResult<Vec<ccr::Dropped>> {
+    async fn drop_held(&self, cluster: &Cluster, index_uuid: &str) -> EsResult<()> {
         let fi = self.follow_index(index_uuid);
-        *fi.dropping.lock() = Some(Vec::new());
-        let r = self.settle(cluster, Some(index_uuid)).await;
-        let dropped = fi.dropping.lock().take().unwrap_or_default();
-        r.map(|()| dropped)
+        // For this request only: cleared when it ends, answered, failed or cancelled (a stop
+        // that runs on after a cancel then holds again).
+        struct Scope<'a>(&'a FollowIndex);
+        impl Drop for Scope<'_> {
+            fn drop(&mut self) {
+                self.0.dropping.store(false, Ordering::SeqCst);
+            }
+        }
+        fi.dropping.store(true, Ordering::SeqCst);
+        let _scope = Scope(&fi);
+        self.settle(cluster, Some(index_uuid)).await
+    }
+
+    fn take_dropped(&self, index_uuid: &str) -> ccr::Dropping {
+        self.follows.lock().get(index_uuid).map(|fi| std::mem::take(&mut *fi.dropped.lock())).unwrap_or_default()
     }
 
     async fn released(&self, _cluster: &Cluster, index_uuid: &str, shards: u32) -> EsResult<bool> {
