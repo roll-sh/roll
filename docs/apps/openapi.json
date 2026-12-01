@@ -2372,7 +2372,7 @@
     },
     "/v1/apps/services/{id}/environments/{env}/data/copy": {
       "post": {
-        "description": "Answers 202 `Job` (`command` says what is copied, never a URL): its log is `…/jobs/{job}/logs`, each table's rows then the totals; `…/jobs/{job}/cancel` cancels it.",
+        "description": "Answers 202 `Job` (`command` says what is copied, never a URL): its log is `…/jobs/{job}/logs`, each table's rows then the totals (a follow's last line says it follows); `…/jobs/{job}/cancel` cancels it.",
         "operationId": "postServicesIdEnvironmentsEnvDataCopy",
         "parameters": [
           {
@@ -2400,11 +2400,11 @@
               }
             }
           },
-          "description": "`{ from_var | from_secret_ref, into_existing?, link? }` (a Postgres database copied into the one the service is linked to: `from_var` names a variable of the environment that holds the source's `postgres://` URL, `from_secret_ref` a `roll://` reference read once as the caller; never the URL itself. `link`: which linked Postgres database, with several. `pg_dump` piped into `psql` in a container of the official `postgres` image (pinned by digest) on the environment's network, in one transaction, signed in to the target as a role made for the copy; what it made ends up the database's owner role's (`roll_owner`), never a superuser's. The source's extensions are made first by the database's owner, not from the dump. A target with tables fails the job with exit code 64 unless `into_existing`, an extension the target can't have with 69. 400 for a source at a private address or a URL that isn't Postgres', a service with no Postgres link, a preview or a closed environment; 403 for a roll database of another project the caller may not read, or a reference they may not reveal; 409 `not_deployed`, `paused`, `spend_limit`, and `limit_reached` while another copy runs there)"
+          "description": "`{ from_var | from_secret_ref, into_existing?, link?, follow?, publication? }` (a Postgres database copied into the one the service is linked to: `from_var` names a variable of the environment that holds the source's `postgres://` URL, `from_secret_ref` a `roll://` reference read once as the caller; never the URL itself. `link`: which linked Postgres database, with several. `pg_dump` piped into `psql` in a container of the official `postgres` image (pinned by digest) on the environment's network, in one transaction, signed in to the target as a role made for the copy; what it made ends up the database's owner role's (`roll_owner`), never a superuser's. The source's extensions are made first by the database's owner, not from the dump. A target with tables fails the job with exit code 64 unless `into_existing`, an extension the target can't have with 69. 400 for a source at a private address or a URL that isn't Postgres', a service with no Postgres link, a preview or a closed environment; 403 for a roll database of another project the caller may not read, or a reference they may not reveal; `follow`: the copy then follows the source (logical replication) until a cutover: a publication for all tables made on the source (`publication`: one of the source's own instead, which the source's role may not make), a slot made with its snapshot exported and the dump taken at it, then a subscription on the target (roll's own, applying as each table's owner, `copy_data = false`); refused, exit code 71, for a source whose `wal_level` isn't `logical` (each platform's fix said), one older than 10, a table with no primary key or replica identity (under a publication for all tables an `UPDATE` on it fails on the source), a missing `publication`, or a role that can't make the publication or the slot; 400 too for `follow` in an environment with data of its own. 409 `not_deployed`, `paused`, `spend_limit`, and `limit_reached` while another copy runs there or one follows its source there)"
         },
         "responses": {
           "202": {
-            "description": "202 `Job` (`command` says what is copied, never a URL): its log is `…/jobs/{job}/logs`, each table's rows then the totals; `…/jobs/{job}/cancel` cancels it"
+            "description": "202 `Job` (`command` says what is copied, never a URL): its log is `…/jobs/{job}/logs`, each table's rows then the totals (a follow's last line says it follows); `…/jobs/{job}/cancel` cancels it"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"
@@ -2415,6 +2415,149 @@
           "services"
         ],
         "x-roll-action": "deploy*"
+      }
+    },
+    "/v1/apps/services/{id}/environments/{env}/data/copy/{copy}": {
+      "delete": {
+        "description": "Answers `{ id, ended, subscription?, source?, said? }`: the follow stopped: the target's subscription dropped (without the source, so it works with the source or the target gone), then the source's slot (its sender ended first) and the publication the copy made, from a container on the environment's network. `ended` false with each side's outcome when one couldn't be dropped: roll tries again every 10 minutes, and `said` on `GET` names the SQL to run on the source yourself. A copy still copying is canceled as its job is (`ended` false; its end drops what it made). 409 during a cutover. Audited as `audit.data.copy_canceled`.",
+        "operationId": "deleteServicesIdEnvironmentsEnvDataCopyCopy",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "env",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "copy",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`{ id, ended, subscription?, source?, said? }`: the follow stopped: the target's subscription dropped (without the source, so it works with the source or the target gone), then the source's slot (its sender ended first) and the publication the copy made, from a container on the environment's network. `ended` false with each side's outcome when one couldn't be dropped: roll tries again every 10 minutes, and `said` on `GET` names the SQL to run on the source yourself. A copy still copying is canceled as its job is (`ended` false; its end drops what it made). 409 during a cutover. Audited as `audit.data.copy_canceled`"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Delete copy",
+        "tags": [
+          "services"
+        ],
+        "x-roll-action": "write"
+      },
+      "get": {
+        "description": "Answers `CopyFollow`: a copy that follows its source (`{copy}` is its job), and how far behind it the target is now, as the target's subscription reads it (`lag`, null while it copies or ends). 404 for a copy that doesn't follow, or once it's cut over or canceled.",
+        "operationId": "getServicesIdEnvironmentsEnvDataCopyCopy",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "env",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "copy",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "`CopyFollow`: a copy that follows its source (`{copy}` is its job), and how far behind it the target is now, as the target's subscription reads it (`lag`, null while it copies or ends). 404 for a copy that doesn't follow, or once it's cut over or canceled"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Get copy",
+        "tags": [
+          "services"
+        ],
+        "x-roll-action": "read"
+      }
+    },
+    "/v1/apps/services/{id}/environments/{env}/data/copy/{copy}/cutover": {
+      "post": {
+        "description": "Answers `{ id, ok, steps: { step, ok, said }[] }`, the steps in order, stopping at the first that fails: `maintenance` (a web service's maintenance on; a worker or a cron, which has none, paused), `caught_up` (the source's position read, then waited for until the slot confirms it), `sequences` (each sequence the source used set to its `last_value` in the target), `ended` (the subscription, slot and publication dropped), `redeployed` (the environment's own variable named the link's `DATABASE_URL`, the old database's, removed, then redeployed and followed until live), `serving` (maintenance lifted, or resumed). A failure before `ended` puts the environment back (`put_back`) and the copy follows again; after it, maintenance stays on. 409 unless the copy follows now. Audited as `audit.data.copy_cutover` (each step's outcome).",
+        "operationId": "postServicesIdEnvironmentsEnvDataCopyCopyCutover",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "env",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "copy",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          },
+          "description": "`{ timeout_s? }` (how long to wait for the target to catch up: 1–600, default 60)"
+        },
+        "responses": {
+          "200": {
+            "description": "`{ id, ok, steps: { step, ok, said }[] }`, the steps in order, stopping at the first that fails: `maintenance` (a web service's maintenance on; a worker or a cron, which has none, paused), `caught_up` (the source's position read, then waited for until the slot confirms it), `sequences` (each sequence the source used set to its `last_value` in the target), `ended` (the subscription, slot and publication dropped), `redeployed` (the environment's own variable named the link's `DATABASE_URL`, the old database's, removed, then redeployed and followed until live), `serving` (maintenance lifted, or resumed). A failure before `ended` puts the environment back (`put_back`) and the copy follows again; after it, maintenance stays on. 409 unless the copy follows now. Audited as `audit.data.copy_cutover` (each step's outcome)"
+          },
+          "4XX": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "summary": "Cutover copy",
+        "tags": [
+          "services"
+        ],
+        "x-roll-action": "deploy"
       }
     },
     "/v1/apps/services/{id}/environments/{env}/deploys": {
