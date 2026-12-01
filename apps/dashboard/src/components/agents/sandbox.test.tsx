@@ -1,13 +1,16 @@
-import { screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { EndpointProfile, Machine } from "@/lib/agents-api";
 import type { Sandbox } from "@/lib/sandboxes-api";
 import { AddMachineDialog } from "./add-machine";
 import { MachineNode } from "./nodes";
+import { resetSignIns } from "./sign-in";
 import type { SandboxesState } from "./sandbox";
 import { machine, machineConfig, provider, SEAL_KEY, T0 } from "@/test/agents";
 import { agentsHarness, fakeServices, renderAgents, SIZE } from "@/test/agents-render";
+
+afterEach(() => resetSignIns());
 
 const sb = (over: Partial<Sandbox> = {}): Sandbox => ({
   id: "sbx_1",
@@ -72,7 +75,7 @@ describe("a sandbox machine on the canvas", () => {
     expect(remove).toHaveBeenCalledWith("acme", "sbx_1");
   });
 
-  it("puts logging a provider in first, in a terminal running the device login, and shows that terminal", async () => {
+  it("puts signing a provider in first: Codex's device code in the card, its terminal only when asked for", async () => {
     const m = sandboxMachine("running", {
       info: {
         hostname: "box",
@@ -87,11 +90,16 @@ describe("a sandbox machine on the canvas", () => {
     const h = agentsHarness({ machines: [m], reply: () => ({ type: "created", id: "trm_9" }), ctx: { services: fakeServices(), sandboxes: state(sb()) } });
     renderAgents(<MachineNode machine={m} />, h);
     const login = screen.getByRole("group", { name: "Log in to a provider" });
-    await userEvent.click(within(login).getByRole("button", { name: "Log in to Codex" }));
+    await userEvent.click(within(login).getByRole("button", { name: "Sign in to Codex" }));
     expect(h.command).toHaveBeenCalledWith("mch_1", expect.any(String), { type: "terminal.open", command: "codex login --device-auth", cols: 100, rows: 26 });
-    await waitFor(() => expect(h.focus).toHaveBeenCalledWith("x:trm_9"));
-    await userEvent.click(within(login).getByRole("button", { name: "Log in to Claude Code" }));
-    expect(h.command).toHaveBeenLastCalledWith("mch_1", expect.any(String), expect.objectContaining({ command: "claude /login" }));
+    const out = "1. Open this link in your browser and sign in to your account\r\n   https://auth.openai.com/codex/device\r\n\r\n2. Enter this one-time code (expires in 15 minutes)\r\n   DIWY-D7JO4\r\n";
+    act(() => h.client.enqueue({ type: "delta", machine: "mch_1", delta: { type: "terminal", terminal: "trm_9", data: btoa(out) } }));
+    const card = await screen.findByRole("group", { name: "Sign in to Codex" });
+    expect(within(card).getByText("DIWY-D7JO4")).toBeInTheDocument();
+    expect(within(card).getByRole("link", { name: "Open OpenAI sign-in" })).toHaveAttribute("href", "https://auth.openai.com/codex/device");
+    expect(h.focus).not.toHaveBeenCalled();
+    await userEvent.click(within(card).getByRole("button", { name: "Show terminal" }));
+    expect(h.focus).toHaveBeenCalledWith("x:trm_9");
     // Logged in somewhere the daemon didn't see (the daemon checks again when a terminal exits).
     await userEvent.click(within(login).getByRole("button", { name: /check again/i }));
     expect(h.command).toHaveBeenLastCalledWith("mch_1", expect.any(String), { type: "provider.refresh" });

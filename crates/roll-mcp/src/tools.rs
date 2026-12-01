@@ -668,25 +668,30 @@ fn advisors() -> Value {
 ) a ORDER BY kind, \"table\"" })
 }
 
+/// What a statement's text shows: never one that sets a password (`ALTER ROLE … PASSWORD '…'`,
+/// recorded in the clear by `pg_stat_statements` before roll sent SCRAM verifiers, and by anyone's
+/// own SQL since), which a read-only grant would otherwise read back.
+const SHOWN_QUERY: &str = "CASE WHEN query ~* '\\mpassword\\M' THEN '[not shown: a statement that sets a password]' ELSE left(query, {n}) END";
+
 /// The slowest statements by mean time (`pg_stat_statements`, which every compute preloads; the
 /// database needs `CREATE EXTENSION pg_stat_statements` once).
 fn slow_queries() -> Value {
-    json!({ "read_only": true, "sql": "SELECT left(query, 500) AS query, calls, round(mean_exec_time::numeric, 2) AS mean_ms, round(total_exec_time::numeric, 2) AS total_ms, rows, round((100.0 * shared_blks_hit / nullif(shared_blks_hit + shared_blks_read, 0))::numeric, 1) AS cache_hit_pct \
+    json!({ "read_only": true, "sql": format!("SELECT {} AS query, calls, round(mean_exec_time::numeric, 2) AS mean_ms, round(total_exec_time::numeric, 2) AS total_ms, rows, round((100.0 * shared_blks_hit / nullif(shared_blks_hit + shared_blks_read, 0))::numeric, 1) AS cache_hit_pct \
 FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) AND query NOT LIKE '%pg_stat_statements%' \
-ORDER BY mean_exec_time DESC LIMIT 20" })
+ORDER BY mean_exec_time DESC LIMIT 20", SHOWN_QUERY.replace("{n}", "500")) })
 }
 
 /// Every client session on the database now, blocked ones first (Neon's and PlanetScale's live
 /// connections): what it runs, waits on and is blocked by, and how long its transaction has been
 /// open. Read-only (the read-only role has `pg_read_all_stats`).
 fn activity() -> Value {
-    json!({ "read_only": true, "sql": r#"SELECT pid, usename AS "user", application_name AS app, client_addr::text AS client, state,
+    json!({ "read_only": true, "sql": format!(r#"SELECT pid, usename AS "user", application_name AS app, client_addr::text AS client, state,
   wait_event_type || coalesce(':' || wait_event, '') AS waiting_on, pg_blocking_pids(pid) AS blocked_by,
   round(extract(epoch FROM now() - xact_start)::numeric, 1) AS transaction_s, round(extract(epoch FROM now() - query_start)::numeric, 1) AS query_s,
-  left(query, 300) AS query
+  {} AS query
 FROM pg_stat_activity
 WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'
-ORDER BY cardinality(pg_blocking_pids(pid)) DESC, xact_start NULLS LAST"# })
+ORDER BY cardinality(pg_blocking_pids(pid)) DESC, xact_start NULLS LAST"#, SHOWN_QUERY.replace("{n}", "300")) })
 }
 
 /// A database's health in one read (Neon's `inspect_database`): each check's value, `ok` or
@@ -778,7 +783,7 @@ static TOOLS: &[Tool] = &[
     t(
         "access_check",
         "Check before acting",
-        "Whether this connection may make a request (allow, ask or deny), and as which action on what, without making it.",
+        "Whether this connection may make a request (allow, ask or deny), and as which action on what, without making it. An allow or ask names the rule that decides it (rule).",
         "access",
         "POST",
         "/v1/access/check",
@@ -805,7 +810,7 @@ static TOOLS: &[Tool] = &[
     t(
         "access_audit_log",
         "Audit log",
-        "Every request made with a token, every MCP tool call and every change a person made signed in, newest first. Each MCP call's row names its connection (conn_…): pass it as connection for one agent session's actions end to end.",
+        "Every request made with a token, every MCP tool call and every change a person made signed in, newest first. Each MCP call's row names its connection (conn_…): pass it as connection for one agent session's actions end to end. An allowed or asked request's row names the rule that decided it (rule: the token's rule by index, an approval's temporary rule, or ask_otherwise).",
         "access",
         "GET",
         "/v1/access/audit",

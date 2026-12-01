@@ -64,7 +64,7 @@ rust_tests() {
   if [[ ${RUST_CLIPPY:-1} == 1 ]]; then
     cargo clippy "${CLIPPY_PKGS[@]}" --all-targets -- -D warnings || clippy=1
   fi
-  local times=$TARGET/.test-times-$gate logs half=$(( $(nproc) / 2 ))
+  local times=$TARGET/.test-times-$gate logs half=$(( $(nproc 2>/dev/null || sysctl -n hw.ncpu) / 2 ))
   local jobs=${ROLL_TEST_JOBS:-$(( half > 4 ? half : 4 ))}
   logs=$(mktemp -d "${TMPDIR:-/tmp}/roll-$gate-tests.XXXXXX")
   touch "$times"
