@@ -1256,7 +1256,7 @@ async fn a_persons_cli_login_runs_development_and_asks_once_for_production() {
     assert_eq!(does(bob, reqwest::Method::POST, format!("/v1/workspace/invites/{invite}/accept"), serde_json::Value::Null).await.0, 200);
     for (env, value) in [("development", "fake-dev-value"), ("production", "fake-prod-value")] {
         let (s, v) = does(ada, reqwest::Method::POST, format!("/v1/secrets/projects/{project}/environments/{env}/changes"), serde_json::json!({ "path": "/", "ops": [{ "op": "set", "key": "APP_KEY", "value": value }] })).await;
-        assert_eq!(s, 200, "{env}: {v}");
+        assert_eq!(s, 201, "{env}: {v}");
     }
 
     // `roll login`: a public client with a loopback redirect, and the consent screen's Allow with
