@@ -4687,7 +4687,7 @@ async fn a_project_that_requires_signed_images_refuses_unsigned_ones() {
 /// of the copy's own that is recorded until it's ended, the source's extensions made first by
 /// the database's owner; a target with tables, a private source, another project's roll database
 /// (by a token, or by the session a token acts within) and an extension the target can't have
-/// are refused.
+/// are refused. A variable naming a port on this host's loopback is never served by it (#1497).
 #[tokio::test]
 async fn a_data_copy_runs_postgres_tools_with_the_source_in_their_environment_and_refuses_what_it_must() {
     let w = world_full(|c| c.allow_private = false, false, |_| {}).await;
@@ -4700,7 +4700,12 @@ async fn a_data_copy_runs_postgres_tools_with_the_source_in_their_environment_an
         "INSIDE_URL": "postgres://old:s3cr3t-in@10.0.0.5/shop",
         "ORDERS_URL": "postgres://app:s3cr3t-orders@db.roll.test:5432/orders",
         "APP_DATABASE_URL": "postgres://roll_app1:s3cr3t-app@db.roll.test:5432/main",
+        "SIDE": "http://127.0.0.1:2222/",
     }, "seal": ["OLD_DATABASE_URL"]});
+    // URLs reached as Docker's links reach them, even on 2222 (as if a roll product listened
+    // there): only what the copy reads is under test.
+    let links = w._dir.path().join("links");
+    w.fake.use_links(apps_control::runtime::links::Links::new(links.clone()).allowing([2222]));
     assert_eq!(call(&w.api, "PATCH", &format!("{env}/variables"), Some(vars)).await.0, StatusCode::OK);
     // Nothing to copy into yet; then the service's own link.
     let (st, e) = call(&w.api, "POST", &copy, Some(json!({"from_var": "OLD_DATABASE_URL"}))).await;
@@ -4754,6 +4759,7 @@ async fn a_data_copy_runs_postgres_tools_with_the_source_in_their_environment_an
     let (job, log) = ended(job["id"].as_str().unwrap().to_string()).await;
     assert_eq!((job["status"].as_str(), job["exit_code"].as_i64()), (Some("succeeded"), Some(0)), "{job} {log}");
     assert!(log.contains("public.users: 2 rows") && log.contains("copied 2 tables, 7 rows in "), "{log}");
+    assert!(!links.join("2222").join("s.sock").exists(), "the app's variables are read, never served");
     // Two containers: the look, then the copy.
     let ran = w.fake.copies.lock().clone();
     assert_eq!(ran.iter().map(|s| s.vars.iter().find(|(n, _)| n == "ROLL_COPY_STEP").map(|(_, v)| v.as_str())).collect::<Vec<_>>(), [Some("look"), Some("copy")]);

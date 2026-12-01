@@ -7,7 +7,9 @@
 //! relay on the project's network (`socat`, pinned by digest) answers TCP on that port under the
 //! alias `roll-link-<port>`, connecting each caller to the socket through a bind mount, which no
 //! firewall sees. A container reaches only the ports its project's links name, never the rest of
-//! the host.
+//! the host: only ports roll's own products listen on are ever served ([`Links::allowing`], rolld's
+//! listeners), and a relay is made only for a port that is served, so a variable a tenant wrote
+//! (`http://127.0.0.1:22/`, `roll-link-22:22`) reaches nothing.
 
 use parking_lot::Mutex;
 use std::collections::{BTreeSet, HashMap};
@@ -24,14 +26,29 @@ pub struct Links {
     dir: PathBuf,
     /// Ports served on a socket, and the loopback host each stands for.
     serving: Mutex<HashMap<u16, String>>,
+    /// The loopback ports roll's own products listen on: the only ones [`Links::reach`] serves.
+    allowed: BTreeSet<u16>,
 }
 
 impl Links {
     /// Sockets under `dir`. A previous process's directories stay: a relay still running mounts
     /// one (a bind mount holds the directory itself, so one made again would be another the
     /// relay never sees), and [`Links::reach`] binds the socket in it again.
+    /// None of the host's ports are served until [`Links::allowing`] names roll's own.
     pub fn new(dir: PathBuf) -> Links {
-        Links { dir, serving: Mutex::new(HashMap::new()) }
+        Links { dir, serving: Mutex::new(HashMap::new()), allowed: BTreeSet::new() }
+    }
+
+    /// Served only on `ports`: the loopback ports roll's own products listen on (rolld's
+    /// listeners). Anything else a URL names is rewritten all the same but never served.
+    pub fn allowing(mut self, ports: impl IntoIterator<Item = u16>) -> Links {
+        self.allowed = ports.into_iter().collect();
+        self
+    }
+
+    /// Whether `port` is served now: the only ports a relay is made for.
+    pub fn serves(&self, port: u16) -> bool {
+        self.serving.lock().contains_key(&port)
     }
 
     /// The port's socket directory (a relay mounts it).
@@ -51,6 +68,11 @@ impl Links {
 
     fn serve(&self, host: &str, port: u16) {
         if self.serving.lock().contains_key(&port) {
+            return;
+        }
+        if !self.allowed.contains(&port) {
+            // The port only, never the URL it was in (it can hold a credential).
+            tracing::warn!(port, "apps: a link named a loopback port no roll product listens on; it isn't served");
             return;
         }
         let dir = self.socket_dir(port);
@@ -168,6 +190,17 @@ fn rewrite(url: &str) -> (String, Vec<(String, u16)>) {
 
 #[cfg(test)]
 mod tests {
+    /// Only roll's own ports are served (a socket for the relay), and only a served port is one
+    /// a relay is made for.
+    #[tokio::test]
+    async fn only_roll_ports_are_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let links = super::Links::new(dir.path().to_path_buf()).allowing([55432]);
+        assert_eq!(links.reach("http://127.0.0.1:22/ postgres://a:b@127.0.0.1:55432/main"), "http://roll-link-22:22/ postgres://a:b@roll-link-55432:55432/main");
+        assert!(links.serves(55432) && dir.path().join("55432/s.sock").exists());
+        assert!(!links.serves(22) && !dir.path().join("22").exists());
+    }
+
     #[test]
     fn loopback_ports_become_relays_and_nothing_else_moves() {
         let (out, found) = super::rewrite("postgres://roll:pw@127.0.0.1:55432/main?options=endpoint%3Dep_1&sslmode=disable");

@@ -5401,6 +5401,12 @@ and a host firewall can drop every packet from a container to the host (ai-serve
   32 MiB and 64 processes, and it restarts with the daemon.
 - **Narrower than before.** A container reaches only the ports its project's links name, not
   the rest of the host. Removing the network removes its relays.
+- **Only roll's own ports.** Only URLs roll writes are rewritten this way (links, roll's own
+  listener URLs, roll secrets' links), never a variable a tenant set. A port is served only when
+  one of rolld's listeners answers it on loopback (`Docker::with_link_ports`); anything else is
+  refused with a warning naming the port. A relay is made only for a port that is served, so a
+  variable naming `roll-link-22:22` makes none. `api.rs::a_data_copy_runs_postgres_tools_…`
+  checks a copy leaves no socket for a loopback port a variable names.
 - **Where it's off.** With a remote Docker daemon, on macOS (Docker Desktop's
   `host.docker.internal` reaches the host's loopback itself), or with
   `ROLL_APPS_LINK_RELAY=0`, URLs are rewritten to `host.docker.internal` as before. Deployments

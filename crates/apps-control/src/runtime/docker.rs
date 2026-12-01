@@ -176,7 +176,9 @@ impl Docker {
     /// [`super::Runtime::create`]'s container (and its sandbox and waker).
     async fn create_container(&self, spec: &InstanceSpec) -> anyhow::Result<()> {
         if let (Some(links), Some(net)) = (&self.links, &spec.network) {
-            for port in super::links::ports(&spec.vars) {
+            // Only ports this node serves: those come from roll's own link URLs, on ports roll's
+            // products listen on. A variable can name any `roll-link-<port>:`; that makes no relay.
+            for port in super::links::ports(&spec.vars).into_iter().filter(|p| links.serves(*p)) {
                 ensure_relay(links, net, port).await?;
             }
         }
@@ -378,6 +380,13 @@ impl Docker {
         let egress = relay.then(|| super::egress::Proxies::new(scratch.with_file_name("egress"), private));
         let ingress = relay.then(|| super::ingress::Ingress::new(scratch.with_file_name("ingress")));
         Docker { known: Mutex::new(Known::default()), scratch, engine, netns, links, egress, ingress, oci_runtime, metadata: Arc::new(Mutex::new(MetadataEndpoint::Unchecked)) }
+    }
+
+    /// Links served only on `ports`: the loopback ports roll's own products listen on (rolld's
+    /// listeners). With none named, no link to this host's loopback is served.
+    pub fn with_link_ports(mut self, ports: impl IntoIterator<Item = u16>) -> Docker {
+        self.links = self.links.map(|l| l.allowing(ports));
+        self
     }
 
     /// Under `runtime` rather than whatever `ROLL_APPS_DOCKER_RUNTIME` says (a test's), network

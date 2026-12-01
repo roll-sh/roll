@@ -43,6 +43,10 @@ async fn get(public: &axum::Router, host: &str) -> (StatusCode, Duration) {
     (status, t.elapsed())
 }
 
+/// The ports links are served on: any, as these tests' databases and listeners are on ports the
+/// OS picks (rolld names its own listeners'; `links::Links::allowing`).
+const ANY_PORT: std::ops::RangeInclusive<u16> = 1..=u16::MAX;
+
 /// A roll database on this host's loopback, as rolld's Postgres proxy is (`127.0.0.1:55432`):
 /// `postgres/main`'s `DATABASE_URL` is whatever [`LOOPBACK_DB`] says, when a test sets it.
 struct LoopbackDb;
@@ -132,7 +136,7 @@ impl World {
         let mut cfg = AppsConfig::new(self._dir.path().to_path_buf());
         cfg.live.probe_every = Duration::from_millis(5);
         let deps = Deps {
-            runtime: Arc::new(Docker::new(self._dir.path().join("scratch"))),
+            runtime: Arc::new(Docker::new(self._dir.path().join("scratch")).with_link_ports(ANY_PORT)),
             builder: Arc::new(DockerBuilder::new(2)),
             sources: None,
             secrets: Arc::new(NoSecrets),
@@ -226,7 +230,7 @@ async fn docker_world_on(docker: impl FnOnce(std::path::PathBuf) -> Docker, setu
     setup(&mut cfg);
     let dns = Arc::new(StaticDns::default());
     let deps = Deps {
-        runtime: Arc::new(docker(dir.path().join("scratch"))),
+        runtime: Arc::new(docker(dir.path().join("scratch")).with_link_ports(ANY_PORT)),
         builder: Arc::new(DockerBuilder::new(2)),
         sources: None,
         secrets,

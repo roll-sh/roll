@@ -1026,6 +1026,11 @@ fn sealer(home: &Path, secret_key: Option<&str>) -> anyhow::Result<Sealer> {
     Sealer::new(&key)
 }
 
+/// The ports rolld's listeners answer on this host's loopback (bound there, or on every address).
+fn link_ports(listeners: &[(&'static str, std::net::SocketAddr)]) -> std::collections::BTreeSet<u16> {
+    listeners.iter().filter(|(_, a)| a.ip().is_loopback() || a.ip().is_unspecified()).map(|(_, a)| a.port()).filter(|p| *p != 0).collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn start(
     args: &crate::Args,
@@ -1040,6 +1045,7 @@ pub async fn start(
     products: crate::secrets::Api,
     search_guard: Option<Arc<crate::secrets::SearchGuard>>,
     open: bool,
+    listeners: &[(&'static str, std::net::SocketAddr)],
 ) -> anyhow::Result<AppsNode> {
     let a = &args.apps;
     let single = cluster.backend_name() == "memory";
@@ -1127,8 +1133,10 @@ pub async fn start(
             info!(cluster = %f.cluster, project = %f.codebuild_project, "apps: instances run as Fargate tasks, builds in CodeBuild");
             (apps_control::runtime::fargate::Fargate::new(f.clone()).await?, apps_control::runtime::codebuild::CodeBuild::new(f).await?)
         }
+        // Links to this host's loopback are served only on ports rolld's own listeners answer
+        // there: a URL a tenant wrote never makes the node relay anything else.
         None => (
-            Arc::new(apps_control::runtime::docker::Docker::new(home.join("apps").join("scratch"))),
+            Arc::new(apps_control::runtime::docker::Docker::new(home.join("apps").join("scratch")).with_link_ports(link_ports(listeners))),
             Arc::new(apps_control::runtime::docker::DockerBuilder::new(a.builds.max(1))),
         ),
     };
