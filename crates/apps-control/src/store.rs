@@ -6011,6 +6011,16 @@ impl Store {
             .collect()
     }
 
+    /// Every environment with data of its own holding a branch of a `kind` resource: (service,
+    /// environment, the branch's `kept`).
+    pub fn env_branches_of(&self, kind: LinkKind) -> Result<Vec<(String, String, String)>> {
+        Ok(self.db.query(
+            "SELECT b.service, b.env, b.kept FROM env_branches b JOIN env_data d ON d.service = b.service AND d.env = b.env WHERE b.kind = ? ORDER BY b.service, b.env",
+            [kind.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?)
+    }
+
     /// A branch made for the environment, kept sealed; one already there (two deploys at once)
     /// stays.
     pub fn put_env_branch(&self, service: &str, env: &str, kind: LinkKind, r#ref: &str, m: &crate::integrations::Minted) -> Result<()> {
