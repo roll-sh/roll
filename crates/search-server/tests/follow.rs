@@ -42,8 +42,9 @@ struct World {
     on_poke: Mutex<Option<Poke>>,
     /// What happens in the store just before a leader's grant is recorded.
     on_grant: Mutex<Option<Poke>>,
-    /// Leaders' notifications aren't delivered (followers poll, as in slice 1a).
-    silent: std::sync::atomic::AtomicBool,
+    /// Leaders' notifications are delivered (off by default: the other tests say themselves
+    /// when a follower looks).
+    notifying: std::sync::atomic::AtomicBool,
 }
 
 type Poke = Box<dyn FnOnce() -> futures::future::BoxFuture<'static, ()> + Send>;
@@ -121,7 +122,7 @@ impl FollowGrants for World {
         Ok(())
     }
     async fn notify(&self, follower: &str, _leader: &str, index_uuid: &str) {
-        if !self.silent.load(Ordering::Relaxed) {
+        if self.notifying.load(Ordering::Relaxed) {
             for n in self.nodes() {
                 n.follow_notified(follower, index_uuid);
             }
@@ -438,7 +439,7 @@ async fn resumes_and_reports(n: &Arc<Node>) -> BTreeMap<String, (i64, i64, Strin
     assert_eq!(ok(n, "foll", "GET", "/_ccr/stats", Value::Null).await["follow_stats"]["indices"], json!([]));
     let (status, v) = call(n, "foll", "POST", "/logs-copy/_ccr/resume_follow", json!({ "remote_cluster": "leader" })).await;
     assert_eq!((status, v["error"]["type"].as_str()), (400, Some("x_content_parse_exception")), "{v}");
-    ok(n, "lead", "POST", "/logs/_aliases", json!({ "actions": [{ "add": { "index": "logs", "alias": "l-alias", "is_write_index": true } }] })).await;
+    ok(n, "lead", "POST", "/_aliases", json!({ "actions": [{ "add": { "index": "logs", "alias": "l-alias", "is_write_index": true } }] })).await;
     ok(n, "lead", "PUT", "/logs/_settings", json!({ "index.mapping.total_fields.limit": 2000, "index.max_result_window": 20000 })).await;
     assert_eq!(ok(n, "foll", "POST", "/logs-copy/_ccr/resume_follow", json!({ "max_read_request_operation_count": 2048 })).await, json!({ "acknowledged": true }));
     let info = ok(n, "foll", "GET", "/logs-copy/_ccr/info", Value::Null).await;
@@ -849,12 +850,11 @@ async fn a_follower_reads_what_its_leader_ships_when_told() {
     let objects = search_store::test_objects("server-follow-notify");
     let world = Arc::new(World::default());
     let ((n, _store), _) = following(&objects, &world, false, 2).await;
-    world.silent.store(true, Ordering::Relaxed);
     index(&n, "quiet", json!({ "n": 1 })).await;
     let shipped = n.get_loaded("lead").unwrap().data.as_ref().unwrap().clone();
     shipped.store().wal().sync_remote().await.unwrap();
     assert!(!docs(&n, "foll", "logs-copy").await.contains_key("quiet"), "nobody told it, and its poll is an hour away");
-    world.silent.store(false, Ordering::Relaxed);
+    world.notifying.store(true, Ordering::Relaxed);
     index(&n, "told", json!({ "n": 2 })).await;
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     while !docs(&n, "foll", "logs-copy").await.contains_key("told") {
@@ -886,7 +886,7 @@ async fn probe_follow_looks() {
     let window = Duration::from_secs(30);
     let mut next = 1;
     for (mode, silent) in [("polling (1a)", true), ("notified (1b)", false)] {
-        world.silent.store(silent, Ordering::Relaxed);
+        world.notifying.store(!silent, Ordering::Relaxed);
         for writes in [false, true] {
             // Settle into the mode first: an idle poll's worth of quiet.
             tokio::time::sleep(Duration::from_secs(4)).await;
