@@ -1063,6 +1063,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         None => asks_otherwise.then_some(crate::decided::Decided::AskOtherwise),
     };
     let mut approved: Option<roll_auth::Approved> = None;
+    let mut approved_rule: Option<roll_auth::scope::Rule> = None;
     match outcome {
         Outcome::Deny => {
             ctx.audit(Some(row), Some(action), resource.clone(), "deny", None, StatusCode::FORBIDDEN);
@@ -1199,7 +1200,19 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
             });
             let asked = Asked { headers: &parts.headers, path: original.path(), body: &bytes, request_hash, args: ctx.args.clone(), environment, scope_path, scope_index, scope_key: lent_key.clone().filter(|_| lent.is_some()), product: about, summary, also: lent_also_rule.clone(), rule: decided(rule) };
             match ask(&ctx, row, action, resource.clone(), asked).await {
-                Ok(a) => approved = Some(roll_auth::Approved { by: approvers(&a), id: a.id.into(), until: None }),
+                Ok(a) => {
+                    // What the person approved reaches the product too, for this request alone: a
+                    // product that asks the grant again (roll secrets' reveal) sees the approved
+                    // action on the approved resource allowed, as a remembered approval's rule is.
+                    // Only about one resource, where the request was: never a lend's (its rules go
+                    // already), nor a route that answers per environment or index, nor a part a rule
+                    // can't name exactly, where a rule from it would reach more than was asked.
+                    let one = matches!(&target, Target::One(r) if r.id.is_some()) && lent.is_none() && !row.filters_itself && !row.filters_index;
+                    if one && a.scope_index.as_deref().is_none_or(|ix| roll_auth::scope::rememberable_part(&a.product, ix)) && let Ok(r) = crate::api::rule_of(&a) {
+                        approved_rule = Some(r);
+                    }
+                    approved = Some(roll_auth::Approved { by: approvers(&a), id: a.id.into(), until: None });
+                }
                 Err(resp) => return *resp,
             }
         }
@@ -1272,7 +1285,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         id: ctx.grant.id.as_str().into(),
         name: ctx.grant.name.as_str().into(),
         kind: ctx.grant.kind(),
-        scope: if lent_rules.is_empty() { scope.clone() } else { std::sync::Arc::new(Scope(scope.0.iter().cloned().chain(lent_rules).collect())) },
+        scope: if lent_rules.is_empty() && approved_rule.is_none() { scope.clone() } else { std::sync::Arc::new(Scope(scope.0.iter().cloned().chain(lent_rules).chain(approved_rule).collect())) },
         user: ctx.grant.user.as_deref().map(Into::into),
         ask_otherwise: ctx.grant.ask_otherwise,
         consented: ctx.grant.consented,
@@ -1907,7 +1920,9 @@ async fn post_process(
                 let id = item.get(id_field).and_then(Value::as_str)?;
                 let named = prefix.as_ref().map(|p| format!("{p}/{id}"));
                 let id = named.as_deref().unwrap_or(id);
-                Some(if product == "workspace" { Resource { project: Some(id.into()), ..Resource::new("workspace", id) } } else { a.resource_with(person, product, kind, id, &mut memo.borrow_mut()) })
+                // A project is listed to a grant that reaches any part of it (a rule limited to its
+                // development environment): its name is how a person names it (`roll run -p shop`).
+                Some(if product == "workspace" { Resource { project: Some(id.into()), filters_itself: true, ..Resource::new("workspace", id) } } else { a.resource_with(person, product, kind, id, &mut memo.borrow_mut()) })
             };
             let may = |item: &Value, act: Action| resource(item).is_some_and(|r| s.outcome(&Target::One(r), act) == Outcome::Allow);
             if filter_list {

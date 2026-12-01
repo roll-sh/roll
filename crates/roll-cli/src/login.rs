@@ -20,9 +20,10 @@ pub struct Login {
     /// The roll to sign in to (default: `ROLL_API_URL`, else your last login's). Commands then go
     /// to it when `ROLL_API_URL` isn't set.
     pub url: Option<String>,
-    /// The preset the consent screen starts from (you choose what it may do there): read-only,
+    /// The preset the consent screen starts from (you choose what it may do there): developer
+    /// (`roll run` reveals in environments that aren't protected; protected ones ask), read-only,
     /// agent, project, development, previews.
-    #[arg(long, default_value = "development")]
+    #[arg(long, default_value = "developer")]
     scope: String,
     /// Don't open a browser here: show a code to enter on roll in any browser (over SSH, in a
     /// container). Over SSH it's the default.

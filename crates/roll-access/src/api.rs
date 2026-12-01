@@ -290,6 +290,17 @@ pub fn presets() -> Value {
             "description": "Everything in development environments; revealing secrets asks. Production is out of reach.",
             "rules": [{ "product": "*", "resources": "project", "environments": ["development"], "actions": { "read": "allow", "write": "allow", "delete": "allow", "reveal": "ask" } }],
         },
+        // `roll login`'s (its `--scope` default): a developer's role (docs/members.md, D3) on their
+        // own machine. Its reveals without asking are why no other client starts from it, and why
+        // the consent screen says so (#354).
+        {
+            "id": "developer", "name": "Developer's CLI",
+            "description": "What roll run needs: read everything; write and reveal in environments that aren't protected (never production). Protected environments, deleting and deploying ask.",
+            "rules": [
+                { "product": "*", "resources": "project", "actions": { "read": "allow", "write": "ask", "delete": "ask", "reveal": "ask", "deploy": "ask" } },
+                { "product": "*", "resources": "project", "unprotected": true, "actions": { "read": "allow", "write": "allow", "delete": "ask", "reveal": "allow" } },
+            ],
+        },
         {
             "id": "previews", "name": "Previews only",
             "description": "Preview environments only: create, change and tear them down. Nothing they were branched from.",

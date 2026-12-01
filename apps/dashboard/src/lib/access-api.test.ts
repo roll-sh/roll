@@ -98,6 +98,8 @@ describe("the builder", () => {
     expect(rulesOf(d)).toEqual(rules);
     expect(draftOf([{ product: "*", resources: [{ id: "a" }], actions: {} }])).toBeNull();
     expect(draftOf([{ product: "x", resources: [{ project: "p" }, { id: "a" }], actions: {} }, { product: "y", resources: "*", actions: {} }])).toBeNull();
+    // roll login's preset: editing it in the matrix would drop "not protected" and reveal everywhere.
+    expect(draftOf([{ product: "*", resources: "*", unprotected: true, actions: { reveal: "allow" } }])).toBeNull();
   });
 });
 

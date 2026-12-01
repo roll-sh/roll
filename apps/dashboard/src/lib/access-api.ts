@@ -47,6 +47,8 @@ export interface Rule {
   resources: "*" | Selector[];
   environments?: string[];
   paths?: string[];
+  /** Only environments the product says aren't protected, never `production` (a developer's default). */
+  unprotected?: boolean;
   /** Secrets only: only these keys of its folders (`STRIPE_KEY`), never the folder as a whole. */
   keys?: string[];
   actions: Partial<Record<Action, Effect>>;
@@ -1072,6 +1074,7 @@ export function describeRule(r: Rule, projectName: (id: string) => string = (id)
           .join(", ");
   const parts = [productName(r.product), actions.join(", ") || "nothing", where];
   if (r.environments?.length) parts.push(r.environments.join(", "));
+  if (r.unprotected) parts.push("environments that aren't protected");
   if (r.paths?.length) parts.push(r.paths.join(", "));
   if (r.keys?.length) parts.push(`keys ${r.keys.join(", ")}`);
   return parts.join(" · ");
@@ -1393,10 +1396,10 @@ const onlyIds = (r: Rule): string[] | null =>
 export function draftOf(rules: Rule[]): Draft | null {
   const d = emptyDraft();
   if (rules.length === 0) return d;
-  // Every rule shares the environments and has no paths; a product's rule may name its own
-  // resources (ids); the others share one place (everything, or one project).
+  // Every rule shares the environments and has no paths or `unprotected`; a product's rule may
+  // name its own resources (ids); the others share one place (everything, or one project).
   const envs = (r: Rule) => JSON.stringify(r.environments ?? []);
-  if (new Set(rules.map(envs)).size !== 1 || rules.some((r) => r.paths?.length)) return null;
+  if (new Set(rules.map(envs)).size !== 1 || rules.some((r) => r.paths?.length || r.unprotected)) return null;
   d.environments = rules[0].environments ?? [];
   const placed = rules.filter((r) => onlyIds(r) === null);
   if (new Set(placed.map((r) => JSON.stringify(r.resources))).size > 1) return null;

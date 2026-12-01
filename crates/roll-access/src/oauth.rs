@@ -42,7 +42,7 @@ pub fn public_router(access: Arc<Access>) -> Router {
 }
 
 /// The scopes a client may ask for: each is a preset the consent screen starts from.
-pub const SCOPES: &[&str] = &["read-only", "agent", "project", "development", "previews", "full"];
+pub const SCOPES: &[&str] = &["read-only", "agent", "project", "development", "developer", "previews", "full"];
 
 fn api(a: &Access) -> String {
     a.config.api_url.trim_end_matches('/').to_string()

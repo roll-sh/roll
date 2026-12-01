@@ -2779,6 +2779,10 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 ops.push(op);
             }
             write(&c, &env, ops, message, request, json_out).await?;
+            if personal && !json_out {
+                let keys: Vec<&str> = pairs.iter().map(|p| p.split_once('=').map_or(p.as_str(), |(k, _)| k)).collect();
+                println!("Your override of {}: you read it instead of the shared value; everyone else still reads theirs.", keys.join(", "));
+            }
         }
         Secrets::Expire { keys, on, request } => {
             let at = expiry(&on)?;
