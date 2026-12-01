@@ -1205,9 +1205,12 @@ impl LinkProvider for Postgres {
             Some(AppsAt::Here(apps)) => {
                 let rt = tokio::runtime::Handle::current();
                 let asking = |e: apps_control::Error| Error::Link(format!("asking roll apps what runs with postgres {ref}: {e}"));
-                let held = rt.block_on(apps.env_branches_of("postgres", r#ref)).map_err(asking)?;
-                if let Some((service, env, _)) = held.iter().find(|(_, _, kept)| serde_json::from_str::<Json>(kept).is_ok_and(|k| k["id"] == id)) {
-                    return Err(Error::Conflict("conflict", format!("postgres {ref}'s branch {name} is the data of roll apps' service {service}'s environment {env}, whose deployments log in with its role: a new password would cut their new connections, and roll apps rotates a service's link to the database, never an environment's own branch")).into());
+                // TODO(roll apps' `Apps::environments_holding`, not on main yet): call
+                // `apps.environments_holding("postgres", id)` and delete the shim.
+                let held = environments_holding(apps, "postgres", r#ref, id).map_err(asking)?;
+                if !held.is_empty() {
+                    let envs: Vec<String> = held.iter().map(|(service, env)| format!("{service}'s {env}")).collect();
+                    return Err(Error::Conflict("conflict", format!("postgres {ref}'s branch {name} is the data of roll apps' environments {}, whose deployments log in with its role: a new password would cut their new connections, and roll apps rotates a service's link to the database, never an environment's own branch", envs.join(", "))).into());
                 }
                 match b["parent_id"].is_null() {
                     true => rt.block_on(apps.services_linking("postgres", r#ref)).map_err(asking)?,
@@ -1237,6 +1240,27 @@ impl LinkProvider for Postgres {
         let v = rotation_answer(self.0.call_acting(Method::POST, &format!("/v1/apps/services/{}/links/postgres/{}/rotate", enc(service), enc(r#ref)), Some(json!({})), &who)?, &through, |s| s == 409 || s >= 500)?;
         Ok(Some(rotated_through_apps(service, &v)))
     }
+}
+
+/// Shim for roll apps' `Apps::environments_holding(kind, branch_id) -> Vec<(service, env)>`
+/// (their PR, not on main yet): the environments with data of their own that run with the branch
+/// `branch_id` of `kind` `ref` (`env_branches.kept`'s id), read through apps' public store. Only
+/// the services that link the database make such branches. Delete it once theirs lands; `ref` is
+/// the shim's alone.
+fn environments_holding(apps: &apps_control::Apps, kind: &str, r#ref: &str, branch_id: &str) -> apps_control::Result<Vec<(String, String)>> {
+    let kind = apps_control::model::LinkKind::parse(kind)?;
+    let mut held = Vec::new();
+    for service in apps.store.linking(kind, r#ref)? {
+        for env in apps.store.environments(&service)? {
+            if !apps.store.env_data(&service, &env.name)? {
+                continue;
+            }
+            if apps.store.env_branches(&service, &env.name)?.iter().any(|(k, r, m)| *k == kind && r == r#ref && serde_json::from_str::<Json>(&m.kept).is_ok_and(|k| k["id"] == branch_id)) {
+                held.push((service.clone(), env.name));
+            }
+        }
+    }
+    Ok(held)
 }
 
 /// What a Postgres link's caller is told after roll apps rotated the credential its service holds

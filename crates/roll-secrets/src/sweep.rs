@@ -93,8 +93,7 @@ impl Applied {
     fn pending(p: Pending) -> Applied {
         let what = format!("{} {}", p.kind, p.r#ref);
         let warnings = vec![format!(
-            "the rotation of {what}'s credential that started at {} is still going (roll apps redeploys what runs with it, 15 minutes at most), so this started none of its own: its `secrets.rotate` audit row and a rotation.succeeded or rotation.failed event say how it ends",
-            chrono::DateTime::from_timestamp_millis(p.started_at).map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)).unwrap_or_default()
+            "a rotation of {what}'s credential is still going (roll apps redeploys what runs with it, 15 minutes at most), so this started none of its own: its `secrets.rotate` audit row and a rotation.succeeded or rotation.failed event say how it ends"
         )];
         Applied { change: None, items: vec![], warnings, request: None, pending: Some(p) }
     }

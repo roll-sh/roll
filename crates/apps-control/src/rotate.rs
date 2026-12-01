@@ -84,16 +84,6 @@ impl Apps {
         self.db(move |s| s.linking(kind, &r)).await
     }
 
-    /// The environments with data of their own that run with a branch of `kind` `ref`: (service
-    /// id, environment, what made the branch, as [`crate::integrations::Resources::branch`] kept
-    /// it). Their branch's credential is no service's link, so [`Apps::rotate_link`] never
-    /// rotates it, and another product rotating it would cut what runs there.
-    pub async fn env_branches_of(self: &Arc<Self>, kind: &str, r#ref: &str) -> Result<Vec<(String, String, String)>> {
-        let kind = LinkKind::parse(kind)?;
-        let r = r#ref.to_string();
-        self.db(move |s| s.env_branches_of(kind, &r)).await
-    }
-
     /// `POST …/links/{kind}/{ref}/rotate`, on a task of its own: the request waits for it, but a
     /// dropped connection doesn't cancel it.
     pub async fn rotate_link(self: &Arc<Self>, service: &str, kind: &str, r#ref: &str, body: Value, actor: Option<String>) -> Result<Rotation> {

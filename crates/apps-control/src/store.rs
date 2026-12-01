@@ -3803,16 +3803,6 @@ impl Store {
         )?)
     }
 
-    /// Every environment's branch of `kind` `ref`: (service, environment, kept), deleted services'
-    /// left out.
-    pub fn env_branches_of(&self, kind: LinkKind, r#ref: &str) -> Result<Vec<(String, String, String)>> {
-        Ok(self.db.query(
-            "SELECT b.service, b.env, b.kept FROM env_branches b JOIN services s ON s.id = b.service WHERE b.kind = ? AND b.ref = ? AND s.deleted_at IS NULL ORDER BY b.service, b.env",
-            params![kind.as_str(), r#ref],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?)
-    }
-
     /// The names of the services other than `service` that link `kind` `ref` (a deleted one
     /// that could be restored reads the link again then).
     pub fn others_linking(&self, service: &str, kind: LinkKind, r#ref: &str) -> Result<Vec<String>> {
