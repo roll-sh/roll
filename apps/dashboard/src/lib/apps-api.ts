@@ -1098,6 +1098,8 @@ export interface Deployment {
   pruned_at?: number;
   /** When each step began (`build`, `pre_deploy`, `rollout`, then `live` or `failed`): on a single deployment's GET. */
   steps?: { step: string; at: number }[];
+  /** An upload from a Git checkout (`roll up`): its branch, and whether its tree had local changes. On a single deployment's GET. */
+  git?: { branch?: string; dirty?: true };
   /** Its build's steps from BuildKit's progress, in order: how long each took, which its cache answered, where it failed. On a single deployment's GET. */
   build_steps?: BuildStep[];
   /** Its image's last scan for known vulnerabilities, once one ran. */

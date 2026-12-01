@@ -3648,10 +3648,24 @@ pub struct Deployment {
     /// deployment's GET.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub approved_by: Vec<String>,
+    /// An upload from a Git checkout (`roll up`): its branch and whether its tree had local
+    /// changes, on a single deployment's GET.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git: Option<UploadGit>,
     /// Its own URL (`<id>--<env slug>` under the apps domain, the environment's access rules):
     /// none for a worker, a service with a volume, one not public over HTTP, one never built,
     /// removed, pruned or waiting for its approvals.
     pub url: Option<String>,
+}
+
+/// The Git checkout an upload came from (`roll up`'s `X-Roll-Branch` and `X-Roll-Dirty`): its
+/// instances' `ROLL_GIT_BRANCH` and `ROLL_GIT_DIRTY`, beside the deployment's revision.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct UploadGit {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dirty: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]

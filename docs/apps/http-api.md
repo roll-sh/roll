@@ -253,7 +253,10 @@ route as. "deploy*" means `deploy` when `{env}` is `production`, else `write`.
 
 A `roll up` upload (`application/gzip`) may carry `X-Roll-Message` (percent-encoded UTF-8: the
 checkout's last commit, by default) and `X-Roll-Revision` (its sha), shown on the deployment,
-and `X-Roll-No-Traffic: 1` (`roll up --no-traffic`): built and health-checked to `ready` at its
+`X-Roll-Branch` (percent-encoded UTF-8, 1–255 bytes, else ignored) and `X-Roll-Dirty: 1` (its tree
+had local changes): the deployment's `git`, and its instances' `ROLL_GIT_COMMIT`,
+`ROLL_GIT_BRANCH` and `ROLL_GIT_DIRTY`, as a Git source's (a redeploy, promote or rollback of it
+keeps them), and `X-Roll-No-Traffic: 1` (`roll up --no-traffic`): built and health-checked to `ready` at its
 own URL, as `no_traffic` is, not put live.
 
 A log's `q` (1–200 characters) returns the lines with every word in it, any case (`"a phrase"` as
@@ -801,9 +804,10 @@ type Deployment = {
   status: DeployStatus;
   trigger: "push" | "manual" | "rollback" | "upload" | "api" | "settings" | "promote"; // settings: a redeploy
   approved_by?: string[];   // who approved putting it live, where its environment asks for approvals (a single deployment's GET)
+  git?: { branch?: string; dirty?: true }; // an upload from a Git checkout (`roll up`'s X-Roll-Branch, X-Roll-Dirty): its branch, and whether its tree had local changes (a single deployment's GET)
   url: string | null;        // its own URL (`<id>--<env slug>` under the apps domain, the environment's scheme, port and access rules; never a project's preview domain): null for a worker, a service with a volume, one not public over HTTP, one never built, removed, pruned or waiting for its approvals
   actor: string | null;     // who asked: "git:<name>" for a push (its commit's author, as the commit claims it), the calling token or connection ("operator" for the operator's token); null when roll did it on its own
-  revision: string | null;   // git commit of a repo source
+  revision: string | null;   // git commit of a repo or Git URL source, or of the checkout `roll up` uploaded from
   message: string;
   image: string | null;      // the built or pinned image, by digest once known
   plan: Plan | null;         // what the build detected
