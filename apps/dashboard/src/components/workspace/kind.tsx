@@ -1,4 +1,4 @@
-import { Boxes, Database, GitBranch, Inbox, ListChecks, Package, Server, TextSearch, Waves, Zap, type LucideIcon } from "lucide-react";
+import { Boxes, Cable, Database, GitBranch, Inbox, ListChecks, Package, Server, TextSearch, Waves, Zap, type LucideIcon } from "lucide-react";
 import type { ResourceKind } from "@/lib/workspace-api";
 
 export const KIND_ICON: Record<ResourceKind, LucideIcon> = {
@@ -12,6 +12,7 @@ export const KIND_ICON: Record<ResourceKind, LucideIcon> = {
   tasks: ListChecks,
   repo: GitBranch,
   service: Server,
+  mcp_upstream: Cable,
 };
 
 /** A resource kind's icon on a raised tile. */

@@ -187,9 +187,11 @@ pub(crate) fn secret_path(p: &str) -> Option<String> {
     roll_secrets_ref::folder(p)
 }
 
-/// A worker's `run.scale.stream`: apps reads that stream group's lag for it (read on the stream).
+/// A worker's `run.scale.stream` or `run.scale.vhost`: apps reads that stream group's lag, or
+/// that vhost's queue's depth, for it (read on the stream or queue).
 fn apps_scale(b: &Value) -> Vec<Lent> {
-    b.pointer("/run/scale/stream").and_then(Value::as_str).map(|s| Lent { kind: "stream".into(), r#ref: s.into(), action: Action::Read, folder: None, key: None }).into_iter().collect()
+    let lent = |kind: &str, field: &str| b.pointer(&format!("/run/scale/{field}")).and_then(Value::as_str).map(|s| Lent { kind: kind.into(), r#ref: s.into(), action: Action::Read, folder: None, key: None });
+    lent("stream", "stream").into_iter().chain(lent("queue", "vhost")).collect()
 }
 
 /// A web service's `run.push`: apps reads each stream for it as a consumer group (read on it), and
@@ -480,6 +482,7 @@ pub fn workspace_kind(product: &str) -> Option<&'static str> {
         "tasks" => "tasks",
         "search" => "search",
         "apps" => "service",
+        "mcp" => "mcp_upstream",
         _ => return None,
     })
 }
@@ -619,6 +622,7 @@ pub fn placement(row: &Row, params: &[(String, String)]) -> Option<(&'static str
         "tasks" => "tasks",
         "search" => "search",
         "service" => "apps",
+        "mcp_upstream" => "mcp",
         // An unknown kind: the workspace refuses it anyway; check it as the workspace's own.
         _ => "workspace",
     };
@@ -1285,8 +1289,12 @@ static ROWS: &[Row] = &[
     // reaches every value. The list keeps an upstream such a rule reaches, and the
     // gateway answers only the tools the grant reaches in it; reading one (its pinned definitions,
     // for whoever reviews it) stays the whole upstream's.
-    row("GET", "/v1/mcp/upstreams", "mcp", R, list("id")).filters_index(),
-    row("POST", "/v1/mcp/upstreams", "mcp", ADMIN, Tgt::Product),
+    // An upstream homed in a workspace project is in it (docs/mcp.md, "In a project"): its items
+    // are resolved as upstreams, so a member's role there reaches them. A registration naming
+    // `project` in its body is decided by that project (`admin` there), and one naming none by a
+    // rule on every upstream, as before; the route homes and places it itself.
+    row("GET", "/v1/mcp/upstreams", "mcp", R, list_of(crate::upstreams::KIND, "id")).filters_index(),
+    row("POST", "/v1/mcp/upstreams", "mcp", ADMIN, Tgt::Create { project: None, place: None, id_field: "id" }).project_in_body("project"),
     row("GET", "/v1/mcp/upstreams/{id}", "mcp", R, one(&["id"], crate::upstreams::KIND)),
     // Its limits (how many calls a minute roll lets through to it): the operator's, like a review.
     row("PATCH", "/v1/mcp/upstreams/{id}", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
@@ -2042,7 +2050,7 @@ static ROWS: &[Row] = &[
     // admin on the service (its credentials), and reveal on the resource, as linking it.
     row("POST", "/v1/apps/services/{id}/links/{kind}/{ref}/rotate", "apps", ADMIN, one(PG, "service")).lends(Lend::Path("kind", "ref")).needs_too(apps_rotate_also),
     row("*", "/v1/apps/services/{id}", "apps", M, one(PG, "service")),
-    // A worker scaled on a stream group's lag has apps read that stream for it, and a web service's
+    // A worker scaled on a stream group's lag or a queue's depth has apps read it for it, and a web service's
     // pushes consume one (and dead-letter into it): read there too, write with a dead letter.
     row("PATCH", "/v1/apps/services/{id}", "apps", Act::Body(apps_patch_action), one(PG, "service")).lends(Lend::Each(apps_patch_lends)),
     row("*", "/v1/apps/services/{id}/", "apps", M, one(PG, "service")),

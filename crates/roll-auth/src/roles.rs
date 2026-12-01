@@ -74,8 +74,9 @@ pub enum DeveloperDefault {
 }
 
 /// The products whose routes are open to members (docs/members.md, "Phasing": v1 is workspace and
-/// secrets, v1.1 previews and search). Other products' routes keep answering a person as they did.
-pub const MEMBER_PRODUCTS: &[&str] = &["workspace", "secrets", "previews", "search"];
+/// secrets, v1.1 previews and search, then the MCP gateway's upstreams homed in a project). Other
+/// products' routes keep answering a person as they did.
+pub const MEMBER_PRODUCTS: &[&str] = &["workspace", "secrets", "previews", "search", "mcp"];
 
 /// The built-in roles (D1: `viewer`, `developer`, `admin`, `owner`), weakest first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -112,6 +113,18 @@ impl Role {
             Role::Owner => &[Action::Read, Action::Write, Action::Delete, Action::Admin],
         }
     }
+
+    /// What the role may do to the project's upstream MCP servers (docs/mcp.md, "Gateway"): a call
+    /// of a tool is the action it was pinned with, so a viewer calls read-only tools, a developer
+    /// also the ones that write, and an admin or owner every one, and registers, reviews, curates
+    /// and removes them. An upstream has no environments and holds no value a role reveals.
+    fn mcp(self) -> &'static [Action] {
+        match self {
+            Role::Viewer => &[Action::Read],
+            Role::Developer => &[Action::Read, Action::Write],
+            Role::Admin | Role::Owner => &[Action::Read, Action::Write, Action::Delete, Action::Admin],
+        }
+    }
 }
 
 /// One membership as the rules see it.
@@ -135,8 +148,8 @@ fn on(product: &str, project: &str, actions: &[Action]) -> Rule {
 /// The rules of one membership: the project itself, and each member product in it.
 pub fn rules(m: &Membership) -> Vec<Rule> {
     let p = m.project.as_str();
-    let mut out = vec![on("workspace", p, m.role.workspace())];
-    for product in MEMBER_PRODUCTS.iter().filter(|p| **p != "workspace") {
+    let mut out = vec![on("workspace", p, m.role.workspace()), on("mcp", p, m.role.mcp())];
+    for product in MEMBER_PRODUCTS.iter().filter(|p| !matches!(**p, "workspace" | "mcp")) {
         let viewer: &[Action] = if decisions::VIEWER_REVEALS { &[Action::Read, Action::Reveal] } else { &[Action::Read] };
         match m.role {
             Role::Viewer => out.push(on(product, p, viewer)),
@@ -264,6 +277,10 @@ mod tests {
             assert_eq!(weakest_allowed("workspace", Action::Delete), Some(Role::Owner));
             assert_eq!(weakest_allowed("search", Action::Read), Some(Role::Viewer));
             assert_eq!(weakest_allowed("search", Action::Admin), Some(Role::Admin));
+            assert_eq!(weakest_allowed("mcp", Action::Read), Some(Role::Viewer));
+            assert_eq!(weakest_allowed("mcp", Action::Write), Some(Role::Developer));
+            assert_eq!(weakest_allowed("mcp", Action::Delete), Some(Role::Admin));
+            assert_eq!(weakest_allowed("mcp", Action::Reveal), None, "an upstream holds nothing a role reveals");
             assert_eq!(weakest_allowed("storage", Action::Read), None, "not a member product");
         }
     }
