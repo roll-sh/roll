@@ -1007,7 +1007,13 @@ async fn a_narrowed_token_pages_past_services_it_cant_read() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_previews_answer_shows_a_credential_to_a_grant_that_cant_reveal() {
     let home = tempfile::tempdir().unwrap();
-    let env = vec![("ROLL_ADMIN_TOKEN", TOKEN.to_string()), ("ROLL_PRODUCTS", "code".to_string()), ("RUST_LOG", "warn,rolld::auth=debug".to_string())];
+    // The deployment key: a project's pasted variables are kept sealed with it.
+    let env = vec![
+        ("ROLL_ADMIN_TOKEN", TOKEN.to_string()),
+        ("ROLL_PRODUCTS", "code".to_string()),
+        ("ROLL_SECRET_KEY", "fake-deployment-key-for-the-previews-answers-test".to_string()),
+        ("RUST_LOG", "warn,rolld::auth=debug".to_string()),
+    ];
     let mut cmd = rolld(home.path(), &[], &env);
     let started = common::on_any_port(&mut cmd, common::LISTENERS, home.path());
     let mut child = cmd.stdout(Stdio::piped()).spawn().expect("rolld starts");
