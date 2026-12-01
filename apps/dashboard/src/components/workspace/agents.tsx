@@ -139,7 +139,7 @@ export function ProjectAgents({ open, repos, onClose }: { open: boolean; repos: 
           disabled={!repos.size}
           className="ml-auto flex h-6 items-center gap-1 rounded-md border border-line-2 bg-raised px-1.5 text-[11px] text-muted inset-shadow-highlight transition-colors hover:text-fg disabled:opacity-40"
         >
-          <Plus className="size-3" /> New
+          <Plus className="size-3.5" /> New
         </button>
         <button onClick={onClose} aria-label="Close agents" className="grid size-6 place-items-center rounded-md text-muted hover:bg-fg/[0.06] hover:text-fg">
           <X className="size-3.5" />

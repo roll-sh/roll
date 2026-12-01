@@ -226,7 +226,7 @@ function MessageDetail({ m }: { m: BrowsedMessage }) {
         {m.x_death && m.x_death.length > 0 && (
           <div>
             <p className="mb-1.5 flex items-center gap-1.5 text-[11px] text-subtle">
-              <Skull {...ICON} className="size-3" /> x-death
+              <Skull {...ICON} className="size-3.5" /> x-death
             </p>
             <table className="w-full font-mono text-[11px]">
               <thead>

@@ -178,7 +178,7 @@ export function DomainsTab({ service, env, runner }: { service: string; env: Env
               <li key={d.hostname} className="space-y-3 px-5 py-4">
                 <div className="flex flex-wrap items-center gap-3">
                   <a href={`https://${d.hostname}`} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 font-mono text-[13px] hover:underline">
-                    {d.hostname} <ExternalLink className="size-3 text-subtle" />
+                    {d.hostname} <ExternalLink className="size-3.5 text-subtle" />
                   </a>
                   <span className="inline-flex items-center gap-1.5 text-[12px] text-muted">
                     <i className={`size-1.5 rounded-full ${s.dot}`} />
