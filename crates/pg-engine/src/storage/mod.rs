@@ -5680,7 +5680,8 @@ impl Scan {
             None => false,
         };
         if ok {
-            if !rows.is_empty() {
+            let mut key = std::mem::take(&mut self.keyed);
+            if !rows.is_empty() && !b.push_cols(&rows, pos, lazy.buf_of(batch, b), batch, lazy, &mut key) {
                 let buf = lazy.buf_of(batch, b);
                 for &r in &rows {
                     // (The row after the last one taken: a step, not a restart's walk.)
@@ -5692,6 +5693,7 @@ impl Scan {
                     b.push_col(pos, user_key(pos.key()), buf, batch, lazy);
                 }
             }
+            self.keyed = key;
             lazy.pass((b.len() - from - rows.len()) as u64);
             // (As after a run to the block's end: its last key decided, so another version of
             // it at the next block's head is passed.)

@@ -791,6 +791,20 @@ impl ColDir {
     /// key column: (row, whether its user key is `sk`'s, its commit ts). None: no key column, `sk`
     /// not of its length, or after the last row.
     #[inline]
+    /// Row `r`'s user key, from the key column (its shared bytes, then its word's, big-endian)
+    /// into `out`. False: no key column, or not of a form a key is made from.
+    pub fn user_key_into(&self, d: &[u8], r: usize, out: &mut Vec<u8>) -> bool {
+        let Some(k) = self.keys.as_ref() else { return false };
+        let (ulen, c) = ((k.len as usize).saturating_sub(8), k.c as usize);
+        if c > ulen || ulen - c > 8 {
+            return false;
+        }
+        out.clear();
+        out.extend_from_slice(&d[k.pre as usize..k.pre as usize + c]);
+        out.extend_from_slice(&k.word.get(d, r).to_be_bytes()[8 - (ulen - c)..]);
+        true
+    }
+
     pub fn key_seek(&self, d: &[u8], sk: &[u8]) -> Option<(u32, bool, u64)> {
         let k = self.keys.as_ref()?;
         let (l, c) = (k.len as usize, k.c as usize);
