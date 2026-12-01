@@ -12,6 +12,7 @@ pub mod ids;
 pub mod reconciler;
 pub mod roles;
 pub mod store;
+pub mod subscriptions;
 
 pub use config::Config;
 pub use control::{Control, DecoyLogin, DecoyRole, SqlAs};
