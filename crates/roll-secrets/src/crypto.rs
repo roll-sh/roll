@@ -98,6 +98,10 @@ pub struct Keyring {
     /// records which deployment key sealed it inside: kms.rs).
     current_id: String,
     previous_id: Option<String>,
+    /// The keys' 128-bit checks ([`roll_keyshares::deployment_key_check`]): what a sealed start
+    /// compares, since another key with a given 48-bit id can be found.
+    current_check: String,
+    previous_check: Option<String>,
     /// The audit chain's head MAC keys (audit.rs), current and previous: a database writer without
     /// the deployment key can't move the head.
     audit: Zeroizing<[u8; 32]>,
@@ -150,7 +154,7 @@ fn mac(key: &[u8; 32], msg: &[u8]) -> Hmac<Sha256> {
 impl Keyring {
     pub fn new(current: &str, previous: Option<&str>) -> Result<Keyring, CryptoError> {
         let previous = previous.filter(|p| !p.trim().is_empty());
-        Ok(Keyring { current: kek(current)?, previous: previous.map(kek).transpose()?, current_id: kek_id(current), previous_id: previous.map(kek_id), audit: audit_key(current), audit_previous: previous.map(audit_key), aws_server_id: derived_hex::<16>(current, b"aws:server-id:v1") })
+        Ok(Keyring { current: kek(current)?, previous: previous.map(kek).transpose()?, current_id: kek_id(current), previous_id: previous.map(kek_id), current_check: roll_keyshares::deployment_key_check(current), previous_check: previous.map(roll_keyshares::deployment_key_check), audit: audit_key(current), audit_previous: previous.map(audit_key), aws_server_id: derived_hex::<16>(current, b"aws:server-id:v1") })
     }
 
     /// The audit chain's head MAC of `msg` (audit.rs), with the current deployment key.
@@ -172,6 +176,16 @@ impl Keyring {
     /// The previous deployment key's id, during a rotation.
     pub fn previous_id(&self) -> Option<&str> {
         self.previous_id.as_deref()
+    }
+
+    /// The current deployment key's check ([`roll_keyshares::deployment_key_check`]).
+    pub fn current_check(&self) -> &str {
+        &self.current_check
+    }
+
+    /// The previous deployment key's check, during a rotation.
+    pub fn previous_check(&self) -> Option<&str> {
+        self.previous_check.as_deref()
     }
 
     /// An AWS login server ID unique to this deployment: 32 hex characters derived from the

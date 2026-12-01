@@ -38,10 +38,11 @@ const TEXT: [&str; 26] = [
 /// `author` and `committer` (a git signature's name and email are free text), and a tree entry's
 /// `last_change` (its message). Lists have each object marked, an object itself.
 const OWNED: [&str; 4] = ["checks", "author", "committer", "last_change"];
-/// What an upstream MCP server answered through roll's gateway, in the envelope its call's route
-/// answers (an outside record): a content block's text, and its structured answer, which is its
-/// author's keys and all (any shape, any words). Each is replaced whole.
-const UPSTREAM: [&str; 2] = ["upstream_text", "upstream_structured"];
+/// What an upstream MCP server answered through roll's gateway, in the envelope its routes answer
+/// (an outside record): a content block's text, its structured answer, which is its author's keys
+/// and all (any shape, any words), a prompt's description and a resource's bytes. Each is
+/// replaced whole.
+const UPSTREAM: [&str; 4] = ["upstream_text", "upstream_structured", "upstream_description", "upstream_blob"];
 /// An author roll names after what they typed (a share link's guest, `guest:<name>`): the name is
 /// their text too, so only the prefix stays.
 const CHOSEN_AUTHOR: &str = "guest:";

@@ -1361,7 +1361,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let home_arg = home.path().display().to_string();
-        let args = Args::parse_from(["rolld", "--home", &home_arg, "--api", &format!("127.0.0.1:{port}"), "--products", "tasks", "--secret-key-sealed", &format!("{set}:2")]);
+        let args = Args::parse_from(["rolld", "--home", &home_arg, "--api", &format!("127.0.0.1:{port}"), "--products", "tasks", "--secret-key-sealed", &format!("{set}:2:{}", roll_keyshares::deployment_key_check(KEY))]);
         // Its own runtime: rolld's startup isn't a Send future.
         std::thread::spawn(move || tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(run_with(args)));
         let (http, api) = (reqwest::Client::new(), format!("http://127.0.0.1:{port}"));
