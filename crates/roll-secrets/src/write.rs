@@ -947,6 +947,9 @@ pub struct Applied {
     /// The change request opened instead, on a protected environment (promote).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request: Option<crate::requests::Request>,
+    /// A live link's rotation still running, answered instead of a second one (a 202).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending: Option<crate::sweep::Pending>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1231,7 +1234,7 @@ impl Secrets {
                 let all = items.len() as i64;
                 let items: Vec<ItemDiff> = items.into_iter().filter(|d| d.owner.is_empty() || Some(d.owner.as_str()) == caller.owner()).map(|d| d.seen_by(caller, project, env_slug, false)).collect();
                 let change = if all == 0 { None } else { without_theirs(change, all - items.len() as i64) };
-                Ok(Applied { change, items, warnings, request: None })
+                Ok(Applied { change, items, warnings, request: None, pending: None })
             }
             Err(e) => {
                 self.discard(&prepared);
@@ -1521,10 +1524,10 @@ impl Secrets {
         })?;
         if guarded {
             if items.is_empty() {
-                return Ok(Applied { change: None, items: vec![], warnings: vec![], request: None });
+                return Ok(Applied { change: None, items: vec![], warnings: vec![], request: None, pending: None });
             }
             let request = self.open_request_items(project, to, &path, message, items, &[], caller)?;
-            return Ok(Applied { change: None, items: vec![], warnings: vec![], request: Some(request) });
+            return Ok(Applied { change: None, items: vec![], warnings: vec![], request: Some(request), pending: None });
         }
         self.commit(project, to, items, Via::Promote, &message, None, false, caller)
     }

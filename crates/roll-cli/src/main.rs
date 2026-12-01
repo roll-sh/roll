@@ -36,6 +36,7 @@ mod heroku;
 mod netlify;
 mod platform_api;
 mod railway;
+mod cloudrun;
 mod render;
 mod vercel;
 mod aws_login;

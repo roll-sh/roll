@@ -49,6 +49,11 @@
   6c11aec8b squeezed through, 17.5 minutes on that one crate. The image now builds with the
   `fleet` profile (release with 16 codegen units, Cargo.toml), the build job adds 12 GB of swap,
   and the build prints its peak memory (`peak memory: … MiB`) so the headroom is visible (#1569).
+  First build with it (f6f73a274): 9.6 GB peak against 16 GB plus 15 GB of swap, and it deployed.
+- **Still failing some deploys (2026-12-01):** after f6f73a274's roll an instance stayed without a
+  node behind the load balancer for over an hour (ECS's zone rebalancing left us-east-1b empty), so
+  the old tcp-resets alarm stayed in ALARM and 7f218311c gave up after its 60-minute wait. Waiting
+  can't fix an instance that lingers that long: this needs the stack update (#1337).
 - **When a deploy fails,** the workflow opens the issue "Production deploys are failing" (label
   `deploy-failure`) with why. A green deploy closes it only if it contains every commit that
   failed there: builds and deploys are separate jobs, and #1561 was closed by an older commit's
