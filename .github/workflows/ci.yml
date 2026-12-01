@@ -54,9 +54,12 @@ jobs:
       CARGO_INCREMENTAL: '0'
       CARGO_TERM_COLOR: always
     steps:
-      - uses: actions/checkout@v5
       # The runner image's own stable Rust (updated weekly): installing the newest stable costs
-      # about 10 s a job whenever the image lags it. The cache key follows the version.
+      # about 10 s a job whenever the image lags it. The cache key follows the version. Its files
+      # are cold on the image's disk, and the first rustc processes spend about 5 s paging them in:
+      # read them in the background while the checkout and the cache restore run.
+      - run: (cd ~/.rustup/toolchains/stable-* && cat bin/* lib/*.so* lib/rustlib/x86_64-unknown-linux-gnu/lib/* > /dev/null &)
+      - uses: actions/checkout@v5
       - run: rustc --version
       - uses: Swatinem/rust-cache@v2
         with:
