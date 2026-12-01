@@ -476,6 +476,9 @@ impl Secrets {
                 // retry while one runs (a client the edge cut off) answers that one.
                 let started = match self.claim_live_rotation(&link, caller)? {
                     Ok(started) => started,
+                    // A leak isn't answered by one already running: the leaked value may be the
+                    // password that one just set. It fails, and the leak says so.
+                    Err(p) if leak => return Err(Error::Conflict("conflict", format!("a rotation of {} {}'s credential was already running when the leak was found, and may have set the leaked one: rotate it again once it ends", p.kind, p.r#ref))),
                     Err(pending) => return Ok(Applied::pending(pending)),
                 };
                 let out = provider.rotate_source(&link.r#ref, &link, caller);
