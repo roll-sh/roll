@@ -5865,7 +5865,7 @@ impl ScanNode {
                         })
                         .collect();
                     let (lo, hi) = (bounds[0].clone(), bounds[bounds.len() - 1].clone());
-                    for (key, at, anchor) in d.into_iter().filter(|(k, ..)| *k >= lo && *k < hi) {
+                    for (key, at, anchor) in d.iter().filter(|(k, ..)| *k >= lo && *k < hi).cloned() {
                         fills[chunk(&key)].skip.push(key.clone());
                         let s = txn.scan_snap(&key, &prefix_end(&key), &snap);
                         let row = if toast.is_some() { s.raw() } else { s }.next().transpose()?;

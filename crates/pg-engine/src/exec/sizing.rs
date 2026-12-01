@@ -6553,24 +6553,33 @@ pub fn row_tids(t: &Table, rows: &[(Vec<u8>, bytes::Bytes)], ctx: &ExecCtx) -> O
 /// longest run whose keys rise in heap order, each with its place in heap order and the key
 /// of the run row after it there (None: after them all). None: the model can't name them
 /// (rows updated or deleted, or not modelled).
-pub fn displaced_inserts(t: &Table, ctx: &ExecCtx) -> Option<Vec<(Vec<u8>, u64, Option<Vec<u8>>)>> {
+pub fn displaced_inserts(t: &Table, ctx: &ExecCtx) -> Option<Arc<heapsim::Displaced>> {
     use super::heaporder::{displaced, is_set};
     heap_blocks(t, ctx).ok().flatten()?;
     let rf = ctx.sess.db.relfiles.of(t.oid).read();
-    let keys = rf.heaps.get(&t.oid)?.inserted_in_heap_order()?;
-    let (bits, _) = displaced(&keys);
-    let mut out = Vec::new();
-    // (Walked backward: the run row after each.)
-    let mut next: Option<&[u8]> = None;
-    for (i, k) in keys.iter().enumerate().rev() {
-        if is_set(&bits, i) {
-            out.push((k.to_vec(), i as u64, next.map(<[u8]>::to_vec)));
-        } else {
-            next = Some(k);
-        }
+    let h = rf.heaps.get(&t.oid)?;
+    // (The answer for the heap as it is, from the scan before: `Heap::displaced_kept`.)
+    if let Some(kept) = h.displaced_kept() {
+        return kept;
     }
-    out.reverse();
-    Some(out)
+    let out = h.inserted_in_heap_order().map(|keys| {
+        let (bits, _) = displaced(&keys);
+        let mut out = Vec::new();
+        // (Walked backward: the run row after each.)
+        let mut next: Option<&[u8]> = None;
+        for (i, k) in keys.iter().enumerate().rev() {
+            if is_set(&bits, i) {
+                out.push((k.to_vec(), i as u64, next.map(<[u8]>::to_vec)));
+            } else {
+                next = Some(k);
+            }
+        }
+        out.reverse();
+        tracing::warn!("a360 TEMPORARY displaced {} of {}", out.len(), keys.len());
+        Arc::new(out)
+    });
+    h.keep_displaced(out.clone());
+    out
 }
 
 /// The rows' locations as a bitmap heap scan reads them: their HOT chains' roots (what
