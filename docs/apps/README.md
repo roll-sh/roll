@@ -2983,6 +2983,56 @@ written from their published API references, and
 `roll-cli/tests/apps.rs::a_vercel_project_and_a_netlify_site_are_imported_through_their_apis` runs
 the CLI against a fake of both.
 
+**A running Cloud Run service**: `roll apps import --from cloudrun --service NAME --region R
+[--project P] [--write] [--vars-out FILE [--force]]` reads one service through the Cloud Run Admin
+API, from the CLI only (`roll-cli/src/cloudrun.rs`, on the shared client: a fixed host, no
+redirects, 4 MiB and 30 s, no answer quoted). The token is `GOOGLE_OAUTH_ACCESS_TOKEN`, else what
+`gcloud auth print-access-token` prints (run on the user's machine, its output never printed); the
+project is `--project`, else `gcloud config get-value project`. Its reads are `GET
+/v2/projects/{p}/locations/{r}/services/{s}` and `…:getIamPolicy` on `run.googleapis.com`, and v1's
+`/apis/domains.cloudrun.com/v1/namespaces/{p}/domainmappings` (v2 has none) on the region's own
+`{r}-run.googleapis.com`, following `metadata.continue`. A 403 or 404 on the policy and a 404 on the
+domain mappings are notes that they weren't read; any other refusal fails the import, and a 401,
+403 or 404 says what to check (the token's hour, Cloud Run Viewer, the name and region). The CLI
+takes every variable's `value` out of the answer before
+`apps_build::imports::cloudrun_service_to_toml` sees it, telling it only whether a value names a
+Cloud SQL socket (`/cloudsql/`):
+
+- the service is one web service; `image` its serving container's image (the one with a port), or
+  `root = "."` for an image Cloud Run built from source (`…pkg.dev/…/cloud-run-source-deploy/…`,
+  `gcf-artifacts`, or a `buildConfig`), with a note; an image in Artifact Registry or Container
+  Registry is a note on `roll apps registry`;
+- `port` the container port when it isn't 8080 (roll's PORT is 8080 too), `run.h2c` an `h2c` port;
+  `start` the command with its args (args alone are a note: they follow the image's entrypoint);
+- `run.cpu` and `run.memory_mb` the limits (Kubernetes quantities; outside 0.25–8 vCPU or
+  256–16384 MB, the nearest and a note); `run.min_instances` and `run.max_instances` the revision's
+  scaling, a service-level floor over it, or a manual count as both; `run.concurrency`
+  `maxInstanceRequestConcurrency`; `run.timeout_s` a request timeout other than 300 s;
+  `run.affinity` session affinity;
+- the probes are the health check: an HTTP path (the startup probe's, else the liveness probe's)
+  `run.health_path`, a gRPC probe `run.health_grpc` with `h2c`, the startup probe's whole span
+  `run.health_timeout_s` (1–900), the liveness probe's period and threshold `run.health_every_s`
+  and `run.health_failures`;
+- internal ingress is `run.public = false`; a load balancer's ingress, a policy with no `allUsers`
+  invoker (unless `invokerIamDisabled`), or a policy that wasn't read, is a note on how to close
+  the roll service (`run.public = false`, `roll apps env --sso` or `--signed-in`);
+- a `secretKeyRef` variable is a note naming it and its secret (with `roll secrets import --from
+  gcp`), never read; a secret volume a note with `--as-file`; each Cloud SQL instance (its volume,
+  or v1's annotation) a note with a database to declare and `roll apps data copy`, and a variable
+  naming its socket is left out; the service account (workload identity federation through
+  `run.oidc_audiences`), a VPC connection, sidecars, Cloud Storage, NFS and in-memory volumes,
+  CPU always allocated, a GPU, split traffic, the `run.app` URL and the region are notes; each
+  domain mapping of the service is a note with its `roll domains add`.
+
+Cloud Run jobs aren't read (a job's schedule is in Cloud Scheduler, another API): moving-from.md
+says how to make one a cron service. `--vars-out FILE` writes the serving container's plain
+variables through `apps.rs::imported_services`: a new 0600 file, refused if it exists unless
+`--force` (before Google is asked anything), written last. `ROLL_CLOUDRUN_API` points the CLI at
+another API for both hosts, for roll's own tests, and only takes plain http on a loopback address.
+Nothing here was run against Google itself: the calls were written from the Admin API reference,
+and `roll-cli/tests/apps.rs::a_running_cloud_run_service_is_imported_through_its_api` runs the CLI
+against a fake API and a fake `gcloud`.
+
 ## A Procfile's other processes
 
 A service runs one process, so a deploy takes one line of a Procfile: `web:` for a web service
