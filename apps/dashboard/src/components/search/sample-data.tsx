@@ -261,7 +261,7 @@ function KeyLine({ cluster, made, onMake, onSaved, onManage }: { cluster: Search
         <span className="shimmer">Making a key…</span>
       ) : (
         <button onClick={onMake} className="inline-flex items-center gap-1 text-accent hover:underline">
-          <KeyRound className="size-3" /> Make a key
+          <KeyRound className="size-3.5" /> Make a key
         </button>
       )}{" "}
       · {manage}

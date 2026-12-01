@@ -590,7 +590,7 @@ function GithubConnect({ busy, onCreate, onCancel }: { busy: boolean; onCreate: 
                         <div className="min-w-0 flex-1">
                           <p className="flex items-center gap-1.5 truncate text-[13px]">
                             {r.full_name}
-                            {r.private && <Lock className="size-3 text-subtle" aria-label="private" />}
+                            {r.private && <Lock className="size-3.5 text-subtle" aria-label="private" />}
                           </p>
                           <p className="font-mono text-[11px] text-subtle">{r.default_branch}</p>
                         </div>

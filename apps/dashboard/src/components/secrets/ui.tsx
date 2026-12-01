@@ -84,7 +84,7 @@ export function Warnings({ items, className = "" }: { items: string[]; className
     <ul className={`fade-in space-y-0.5 rounded-lg border border-line-2 bg-panel-2 px-3 py-2 text-[11.5px] text-soft ${className}`}>
       {items.map((w) => (
         <li key={w} className="flex gap-1.5">
-          <Braces className="mt-0.5 size-3 shrink-0 text-muted" />
+          <Braces className="mt-0.5 size-3.5 shrink-0 text-muted" />
           {w}
         </li>
       ))}
@@ -179,7 +179,7 @@ export function SourceMark({ source, onOpen }: { source: Secret["source"] | Cell
   const title = kind === "import" ? `Imported${from ? ` from ${from}` : ""}: read-only here` : `Inherited from the base environment${from ? ` ${from}` : ""}`;
   const body = (
     <>
-      {kind === "import" ? <ImportIcon className="size-3 shrink-0" /> : <CornerDownRight className="size-3 shrink-0" />}
+      {kind === "import" ? <ImportIcon className="size-3.5 shrink-0" /> : <CornerDownRight className="size-3.5 shrink-0" />}
       <span className="truncate">{from || kind}</span>
     </>
   );
@@ -196,17 +196,17 @@ export function SourceMark({ source, onOpen }: { source: Secret["source"] | Cell
 
 export const RefMark = ({ refs }: { refs?: string[] }) => (
   <span title={refs?.length ? `References ${refs.join(", ")}` : "Has references"} className="inline-flex items-center text-muted">
-    <Braces className="size-3" />
+    <Braces className="size-3.5" />
   </span>
 );
 export const PersonalMark = ({ title = "Your personal override replaces the shared value for you" }: { title?: string }) => (
   <span title={title} className="inline-flex items-center gap-0.5 text-[11px] text-accent">
-    <User className="size-3" />
+    <User className="size-3.5" />
   </span>
 );
 export const CommentMark = ({ text }: { text?: string }) => (
   <span title={text || "Has a comment"} className="inline-flex items-center text-subtle">
-    <MessageSquare className="size-3" />
+    <MessageSquare className="size-3.5" />
   </span>
 );
 /** A value that stops working outside roll: quiet when far off, a count of days within two weeks, red once it has. */
@@ -216,13 +216,13 @@ export function ExpiryMark({ at, now = Date.now() }: { at: number; now?: number 
   if (at <= now)
     return (
       <span title={`Expired ${date}`} className="inline-flex shrink-0 items-center gap-0.5 font-mono text-[10.5px] text-danger">
-        <Clock className="size-3" />
+        <Clock className="size-3.5" />
         expired
       </span>
     );
   return (
     <span title={`Expires ${date}`} className={`inline-flex shrink-0 items-center gap-0.5 font-mono text-[10.5px] ${days <= 14 ? "text-fg" : "text-subtle"}`}>
-      <Clock className="size-3" />
+      <Clock className="size-3.5" />
       {days <= 14 && `${days}d`}
     </span>
   );
@@ -231,7 +231,7 @@ export function ExpiryMark({ at, now = Date.now() }: { at: number; now?: number 
 /** Who did something. `asOperator`: an admin account's session, acting with the operator's rights (an audit row's `as_operator`). */
 export const ActorMark = ({ who, asOperator }: { who: string; asOperator?: boolean }) => (
   <span className="inline-flex min-w-0 items-center gap-1 truncate">
-    <AtSign className="size-3 shrink-0 text-faint" />
+    <AtSign className="size-3.5 shrink-0 text-faint" />
     <span className="truncate">{who}</span>
     {asOperator && (
       <span className="shrink-0 text-[10.5px] text-subtle" title="An admin account's session, acting with the operator's rights">
@@ -246,7 +246,7 @@ export function ApprovalMark({ approval }: { approval: NonNullable<AuditEntry["a
   const until = approval.until ? `, allowed until ${new Date(approval.until).toLocaleString()}` : ", this request only";
   return (
     <span className="inline-flex shrink-0 items-center gap-0.5 text-[10.5px] text-subtle" title={`Approved in ${approval.id}${until}`}>
-      <BadgeCheck className="size-3" />
+      <BadgeCheck className="size-3.5" />
       approved{approval.by?.length ? ` by ${approval.by.join(", ")}` : ""}
     </span>
   );

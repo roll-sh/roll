@@ -571,7 +571,12 @@ behind the `Apps` trait:
     The pull request then hears one voice: previews' `roll/preview` and comment. A roll apps
     older than that, such as a node not yet upgraded on a fleet, refuses the field. Then the
     environment is made without it, and both report.
-  - The branches' URLs and the project's overrides are set as its variables.
+  - The branches' URLs and the project's overrides are set as its variables, with
+    `ROLL_PREVIEW_KEY` (Safety, "Its own services").
+  - A private preview's environment is made with its gate's `access`: the link's `token` or
+    `signed_in: true`, the bypass secret's `bypass_sha256`, the preview key's `key_sha256`
+    (`null`: none), `untrusted` (the code is a fork's) and its webhook URLs (`webhooks`). Hashes
+    only, never a secret (`Target::apps_access`).
   - Every variable of a link to a branched resource comes from the branch, under roll apps'
     names (a stream's `KAFKA_BROKERS`/`KAFKA_USERNAME`/`KAFKA_PASSWORD`, a bucket's
     `AWS_ENDPOINT_URL`, a search cluster's `ELASTICSEARCH_API_KEY` or `OPENSEARCH_URL`/
@@ -1434,8 +1439,10 @@ thirty-fourth review found them in the clear.
       So nothing still connected reads the unmasked rows, and nothing the preview's code left in
       it (a trigger, a function) runs inside a superuser's rewrite.
     - Every statement roll runs as the superuser on a branch pins `search_path` to
-      `pg_catalog, pg_temp`, and the schema diff reads the branch as the branch's own role:
-      functions the preview's code planted (a `public.format`, a database-wide `search_path`)
+      `pg_catalog, pg_temp`, and the schema diff and the data browser read the branch signed in
+      as the branch's own role (pg-control's `/query` `app_role`; never `SET ROLE` in a
+      superuser's session, which a planted function's `RESET ROLE` undoes): functions the
+      preview's code planted (a `public.format`, a database-wide `search_path`, a view's function)
       never run with the superuser's rights. Measured: a planted `public.format` that would
       make the role a superuser leaves it as it was.
     - A mask that fails (a rule a column's type can't take) fails the preview and is retried;
@@ -1815,6 +1822,24 @@ thirty-fourth review found them in the clear.
       follows) and then read whatever that code can, from outside, for as long as the preview
       lives, around the egress rule. Its pages' calls from the browser still work (below).
       Either way a fork's key opens only the fork's own preview.
+      **On roll apps too.** A service roll apps serves gets the same `ROLL_PREVIEW_KEY` in its
+      `pv-` environment's variables (set over any of that name, sealed there like every variable
+      previews sets, hidden in what the preview shows), so a service on roll's runtime and one on
+      roll apps call each other with one key. roll apps' gate gets only its SHA-256, in the
+      environment's `access` next to the bypass secret's: `key_sha256` (`null` when the preview has
+      none, such as a fork's under `egress_forks: "roll"`, which drops the one roll apps holds),
+      and `untrusted`, whether the code is from outside the repo. A request carrying the key gets
+      in with no cookie and no redirect, as on the runtime. The key is in the variables' config
+      fingerprint, so a rebuild's new key (or a fork's turning into the repo's own) deploys the
+      environment again; the fingerprint keeps a hash of the variables, never the key.
+      roll apps' gate for its `pv-` environments takes these fields since #1547 (an older roll
+      apps refuses the deploy: `400 access.key_sha256 isn't a field`). Its gate does the rest as
+      roll's runtime does: own-origin preflights, the hand-off between `pv-` hosts, a foreign
+      `Origin`'s 403, no service worker for a fork's code and #1502's Fetch Metadata rule. Two
+      rules of its own: only the operator can clear a `pv-` environment's `access` once it holds
+      the key or `untrusted` (anyone else gets a 403), and a roll person's session ends on any of
+      its hosts where `signed_in` is off.
+      `engine.rs::a_webhook_url_reaches_roll_apps_gate`.
     - *A page's preflight.* A browser sends a CORS preflight without credentials, so no cookie
       could let one in. An `OPTIONS` with `Access-Control-Request-Method` whose `Origin` is one
       of the preview's own hosts (its services', and the earlier pushes it keeps) is answered by
@@ -2156,13 +2181,19 @@ and live in `scripts/preview-cost.sh` and, on roll apps, `scripts/preview-apps.s
 A data branch can be looked at from the sheet too (Neon's Tables, Supabase's table editor): a
 Postgres branch's "Tables" lists the tables its own role can read (with about how many rows), and
 one's first 50 rows, cells as text cut at 200 characters (`…/data/{kind:parent}?table=`). It's
-read as the branch's own role, in a read-only transaction of at most 5 s with only the catalog in
-its path, so it sees what the preview's code sees (masked as the preview's is), and a table is
-taken only from that list, its name quoted, never run. Only a branch that's ready and masked with
+read signed in as the branch's own role (pg-control's `/query` with `app_role`, which logs in as
+it on the compute), never as a superuser's session switched to the role: a view the preview's
+code made can call a function that does `RESET ROLE`, and in a superuser's session that's the
+superuser again, `COPY … TO PROGRAM` included (a read-only transaction doesn't stop a program).
+Signed in as the role, the function runs with the role's rights only. The read is a read-only
+transaction of at most 5 s with only the catalog in its path, so it sees what the preview's code
+sees (masked as the preview's is), and a table is taken only from that list, its name quoted,
+never run. The MCP tool `previews_tables` reads it the same way. Only a branch that's ready and masked with
 today's rules, as `connect` gives (409 otherwise); another kind's is a 409 until its product has
 a way to show it (connect to it with `roll preview connect`). It's `reveal` (copies of
 production's data). `a_previews_data_branch_is_looked_at_from_the_sheet`,
-`a_browsed_tables_name_is_quoted`.
+`a_browsed_tables_name_is_quoted`, `masks_on_real_postgres_run_nothing_a_branch_planted`
+(rolld, Docker), `rolls_own_superuser_sql_runs_nothing_of_the_owners` (pg-control).
 A page can be read through roll too (Vercel MCP's `web_fetch_vercel_url`; roll MCP's
 `previews_fetch`): `…/fetch?path=/checkout` (`roll preview fetch <preview> /checkout`) answers its
 status, the headers worth seeing (content type, location, cache control, length), and its text up

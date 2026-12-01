@@ -65,7 +65,7 @@ export function QueueList() {
         className={`inline-flex items-center gap-1 hover:text-fg ${sort.key === k ? "text-fg" : ""}`}
       >
         {label}
-        {sort.key === k && (sort.desc ? <ArrowDown className="size-3" strokeWidth={1.5} /> : <ArrowUp className="size-3" strokeWidth={1.5} />)}
+        {sort.key === k && (sort.desc ? <ArrowDown className="size-3.5" strokeWidth={1.5} /> : <ArrowUp className="size-3.5" strokeWidth={1.5} />)}
       </button>
     </th>
   );

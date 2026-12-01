@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -34,6 +35,21 @@ const (
 type AWSCredentials struct {
 	AccessKeyID, SecretAccessKey, SessionToken string
 }
+
+// String never shows the secret key or the session token: credentials printed or logged with %v,
+// %+v, %#v or any other verb, or with log/slog, show the access key's id alone.
+func (c AWSCredentials) String() string {
+	return fmt.Sprintf("AWSCredentials{AccessKeyID: %q, SecretAccessKey: [redacted], SessionToken: [redacted]}", c.AccessKeyID)
+}
+
+// GoString is String, for %#v.
+func (c AWSCredentials) GoString() string { return c.String() }
+
+// Format is String under every verb.
+func (c AWSCredentials) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, c.String()) }
+
+// LogValue is String, for log/slog's handlers.
+func (c AWSCredentials) LogValue() slog.Value { return slog.StringValue(c.String()) }
 
 func sha256Hex(s string) string {
 	h := sha256.Sum256([]byte(s))

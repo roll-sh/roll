@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
+	"strings"
 )
 
 // Sealed is a roll-seal-v1 box, as crates/roll-secrets/src/crypto.rs makes it: X25519 between a
@@ -45,6 +46,12 @@ func boxKey(shared, epk, recipient []byte) ([]byte, error) {
 	}
 	salt := append(append(make([]byte, 0, 64), epk...), recipient...)
 	return hkdf.Key(sha256.New, shared, salt, "roll-seal-v1", 32)
+}
+
+// sealContext is the associated data rolld seals a resolve's values with
+// (crates/roll-secrets/src/api.rs, resolve).
+func sealContext(project, env, consumer string) string {
+	return "roll-secrets:" + project + ":" + env + ":" + strings.TrimSpace(consumer)
 }
 
 // Open opens a box sealed to key for context.
