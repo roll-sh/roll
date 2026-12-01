@@ -32,11 +32,15 @@ const fake = vi.hoisted(() => ({
   connect: vi.fn(),
   disconnect: vi.fn(),
   leave: vi.fn(),
+  register: vi.fn(),
+  projects: vi.fn(),
 }));
 vi.mock("@/lib/mcp-gateway-api", async (orig) => ({ ...(await orig<typeof import("@/lib/mcp-gateway-api")>()), gatewayApi: fake, browser: { leave: fake.leave } }));
+vi.mock("@/lib/workspace-api", async (orig) => ({ ...(await orig<typeof import("@/lib/workspace-api")>()), workspaceApi: { projects: fake.projects } }));
 
 beforeEach(() => {
   for (const f of Object.values(fake)) f.mockReset();
+  fake.projects.mockResolvedValue([]);
 });
 
 describe("the MCP servers panel", () => {
@@ -68,6 +72,38 @@ describe("the MCP servers panel", () => {
     await userEvent.click(within(row("github")).getByRole("button", { name: "Disconnect" }));
     await waitFor(() => expect(within(row("github")).getByText("Not connected")).toBeInTheDocument());
     expect(fake.disconnect).toHaveBeenCalledWith("mcpu_github");
+  });
+
+  it("registers a project admin's server in their project, its credential sent once, and goes on to its review", async () => {
+    const shop = { id: "prj_shop", name: "shop", description: "", icon: null, created_at: 0, role: "admin" as const, resources: [] };
+    fake.projects.mockResolvedValue([shop, { ...shop, id: "prj_blog", name: "blog", role: "developer" as const }]);
+    let list: Upstream[] = [];
+    fake.upstreams.mockImplementation(async () => list);
+    const made: Upstream = { ...upstream("docs", undefined), auth: "shared", oauth: null, credential: { header: "Authorization", scheme: "Bearer" }, reviewed_at: null, reviewed_by: null, tools: [], project: "prj_shop" };
+    fake.register.mockImplementation(async () => {
+      list = [made];
+      return made;
+    });
+    fake.upstream.mockResolvedValue({ ...made, reachable: true, error: null, tools: [], unpinned: [{ name: "search", reason: "new", now: { name: "search", inputSchema: { type: "object" } }, now_hash: "h-search", action: "read" }] });
+    window.history.replaceState(null, "", "/dashboard/access");
+    render(<McpServers admin={false} />);
+
+    // Not the operator: only the project they're an admin of is offered, and it's where it goes.
+    await userEvent.click(await screen.findByRole("button", { name: "Add a server" }));
+    expect(screen.getByText("Project").parentElement).toHaveTextContent("shop");
+    expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
+    await userEvent.type(screen.getByLabelText(/^Name/), "docs");
+    await userEvent.type(screen.getByLabelText(/^URL/), "https://mcp.docs.example/mcp");
+    await userEvent.type(screen.getByLabelText(/^Value/), "key-1");
+    await userEvent.click(screen.getByRole("button", { name: "Add server" }));
+    await waitFor(() =>
+      expect(fake.register).toHaveBeenCalledWith({ name: "docs", url: "https://mcp.docs.example/mcp", credential: { header: "Authorization", scheme: "Bearer", value: "key-1" }, project: "prj_shop" }),
+    );
+
+    // Nothing is offered before a review: theirs opens, as a project admin's.
+    expect(await screen.findByRole("checkbox", { name: "Offer docs__search" })).not.toBeChecked();
+    expect(fake.upstream).toHaveBeenCalledWith("mcpu_docs");
+    expect(screen.getByRole("link", { name: "shop" })).toHaveAttribute("href", "/dashboard/projects/prj_shop");
   });
 
   it("pins the tools an admin ticked with the hashes they were read with, limits the server's calls, and reads again when one moved", async () => {

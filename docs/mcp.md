@@ -1182,7 +1182,13 @@ through `lib/mcp-gateway-api.ts`) is all of the above for a person at a screen:
   Reconnect with why, and Disconnect. The way back (`?mcp_connect=`) is said once, in one line,
   and taken out of the address; a person with nothing to connect to sees no panel. A server of a
   project names it (a link to the project), and says its calls carry the project's credential
-  rather than the operator's. On the project's canvas it's a card of its own kind, MCP server.
+  rather than the operator's. On the project's canvas it's a card of its own kind, MCP server,
+  whose Open goes to it here (`?mcp=<id>`).
+- **A project's admin** registers a server in the project from its canvas: Add, then MCP server,
+  opens this register form in a sheet with the project filled in, and registering goes on to its
+  review here. On this page their "Add a server" offers the projects they're an admin of (the
+  operator's also the whole deployment), and they review, curate, limit and remove their
+  projects' servers as an admin does below.
 - **An admin** also registers an upstream (a shared credential's value is typed once and never
   shown again) and reviews it: every tool it lists now against what was pinned (offered; held:
   changed, gone or unreachable; new; or why it can't be pinned), ticked or not, and pinned with
@@ -1212,7 +1218,8 @@ through `lib/mcp-gateway-api.ts`) is all of the above for a person at a screen:
   A last error in the server's own words is shown the same way.
 
 Its tests are `apps/dashboard/src/components/access/mcp-servers.test.tsx`: a person's landing,
-Connect and Disconnect; an admin's review pinning the hashes it was shown, a tool curated by its
+Connect and Disconnect; a project admin's server registered in their project, going on to its
+review; an admin's review pinning the hashes it was shown, a tool curated by its
 own name and held at a stricter action, a limit saved beside its health, and a 409 read again.
 
 ### From the CLI
@@ -1270,8 +1277,10 @@ sequence written out, a pinned tool curated and held at a stricter action, its l
 ### In Terraform
 
 `roll_mcp_upstream` (`sdk/terraform-provider-roll`, its README) registers an upstream as code: its
-name, URL, `auth`, a credential that's write-only (never in the plan or the state) and its limits.
-Limits change in place; anything else registers it again, as the routes do. Reviewing and pinning
+name, URL, `auth`, its `project` (optional: a workspace project it's at home in), a credential
+that's write-only (never in the plan or the state) and its limits. Limits change in place;
+anything else registers it again, as the routes do: no route moves an upstream between projects,
+so a new `project` registers it again there. Reviewing and pinning
 its tools, and each tool's curation, aren't in Terraform yet: they stay a person's reading, in
 the dashboard or with `roll mcp upstream review`.
 
@@ -2400,10 +2409,8 @@ code's tools through `/v1/mcp?toolsets=code`, where their session decides throug
    a person's tokens in roll secrets once it has a home
    for a credential that is a person's and no project's (they're sealed in roll-access until
    then, and why is written there). A project upstream's shared credential can be a roll
-   secret ([The credential](#the-credential)). Also: the dashboard's "Add a server" for a
-   project's admin (today the API and the CLI), `project` on
-   Terraform's `roll_mcp_upstream`, and upstreams per group (a group's role on a project already
-   reaches them).
+   secret ([The credential](#the-credential)). Also: upstreams per group (a group's role on a
+   project already reaches them).
 2. **The user's decisions on Postgres superusers** (found 2026-11-30 with roll secrets): (a) whether a tenant on the hosted fleet ever holds a project's superuser (the dashboard's SQL console, `admin` grants' SQL; Neon never gives it out), since `COPY … TO PROGRAM` is a shell in the compute container; (b) network isolation between computes (today one shared Docker network `roll`, with the host reachable through `host-gateway`; IMDS is blocked by hop limit 1). Meanwhile secrets, apps and previews hand code the branch's owner role (`app_connection_uri`), not the superuser.
 3. **Upstream prompts and resources, and URL elicitation through the gateway** (Cloudflare portals, Docker): pinned and held as tools are, each a route with a catalogue row; sampling stays off.
 4. **The user's decisions:** quotas per grant beyond requests a minute (counts or money; ask or refuse past them), and a catalogue of known upstreams in the dashboard (which vendors roll names).
