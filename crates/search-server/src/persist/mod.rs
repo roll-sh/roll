@@ -525,6 +525,9 @@ pub struct ClusterData {
     /// As a leader: the uuids of this cluster's indices that have followers (its grants),
     /// as of the last request.
     followed: Mutex<Arc<HashSet<String>>>,
+    /// Whether `followed` names any index (a write of a cluster without followers looks no
+    /// further).
+    any_followed: AtomicBool,
     /// As a leader: followed indices written since their followers were last told, and the
     /// highest LSN those writes have.
     to_notify: Mutex<(HashSet<String>, u64)>,
@@ -643,6 +646,7 @@ impl ClusterData {
             follows_at: AtomicU64::new(u64::MAX),
             follow_wake: tokio::sync::Notify::new(),
             followed: Mutex::new(Arc::new(HashSet::new())),
+            any_followed: AtomicBool::new(false),
             to_notify: Mutex::new((HashSet::new(), 0)),
             notifier: AtomicBool::new(false),
             follow_looks: AtomicU64::new(0),

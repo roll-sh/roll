@@ -1250,7 +1250,7 @@ impl ClusterData {
     /// is in object storage, [`ClusterData::notify_followers`]). Nothing for an index without
     /// followers.
     pub(super) fn note_followed_write(&self, index_uuid: &str, lsn: u64) {
-        if !self.followed.lock().contains(index_uuid) {
+        if !self.any_followed.load(Ordering::Relaxed) || !self.followed.lock().contains(index_uuid) {
             return;
         }
         let mut n = self.to_notify.lock();
@@ -1272,6 +1272,7 @@ impl ClusterData {
             let mut f = self.followed.lock();
             if held.len() != f.len() || held.iter().any(|g| !f.contains(&g.index_uuid)) {
                 *f = Arc::new(held.iter().map(|g| g.index_uuid.clone()).collect());
+                self.any_followed.store(!f.is_empty(), Ordering::Relaxed);
             }
         }
         if self.to_notify.lock().0.is_empty() || self.notifier.swap(true, Ordering::SeqCst) {
