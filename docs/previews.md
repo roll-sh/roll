@@ -1645,16 +1645,19 @@ thirty-fourth review found them in the clear.
     as they are. The names from before are never read (one set from another host can't be told
     from roll's), only kept from the app until browsers drop them: people come in again by their
     link, or are signed in again.
-  - *Only a navigation signs someone in.* A way in that says who the visitor is (`/__roll/pass`,
-    `/__roll/visit`, a share link's `?roll_share=`) is taken only on a browser's own top-level
-    navigation (`Sec-Fetch-Mode: navigate`, `Sec-Fetch-Dest: document`): an `<img>`, a script or
-    a frame on any page of the preview domain sets nothing (`/__roll/pass` and `/__roll/visit`
-    answer 403), so nobody plants their own share link or session on a reviewer. Browsers send
-    Fetch Metadata over HTTPS and to localhost; on plain HTTP a request with none is taken as a
-    navigation. The link's own `?roll_access=` lets in whoever has it, whoever's browser carries
-    it, so it isn't held to this (a client that isn't a browser can still follow `share_url`).
-    A top-level navigation another site starts can still carry someone else's share link, as a
-    link to it would; the reviewer sees the page they land on.
+  - *Only a navigation signs someone in.* Every way in that sets a cookie (`/__roll/pass`,
+    `/__roll/visit`, the link's `?roll_access=` and a share link's `?roll_share=`) is taken only on
+    a browser's own top-level navigation (`Sec-Fetch-Mode: navigate` and `Sec-Fetch-Dest:
+    document`); anything else is a 403 that sets nothing, before the token is looked at. So an
+    `<img>`, a script or a frame on any page of the preview domain plants nobody's share link or
+    session on a reviewer. A request with no Fetch Metadata at all is taken only over plain HTTP
+    (local development: browsers send it over HTTPS and to localhost); over HTTPS it's refused.
+    roll apps' gate has the same rule. A client that isn't a browser opens a private preview with
+    the bypass header, not a link. Someone already in (a cookie) who follows the link again gets
+    the page, its token taken off the URL. A top-level navigation another site starts can still
+    carry someone else's share link, as a link to it would; the reviewer sees the page they land
+    on. Under team access a live roll session wins over a share link's cookie (the session is
+    read first).
   - Anything else gets a 401 page. It links "through roll": the project's Previews tab with
     `?preview=<id>&go=<service>`. A person signed in to roll is sent on to the service with its
     link, so a reviewer who comes from the pull request's plain URL gets in, and the token is

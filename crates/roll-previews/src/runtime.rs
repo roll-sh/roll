@@ -1191,13 +1191,16 @@ impl Runtime {
             req.extensions_mut().insert(ShareVisit(live));
             return None;
         }
+        // A link's token or a share link's in the URL becomes a cookie only on a browser's own
+        // top-level navigation: anything else (an image, a script, a frame on another tenant's page)
+        // is a 403 that sets nothing, before the token is even looked at.
+        if (given("roll_access").is_some() || given("roll_share").is_some()) && !self.top_navigation(req) {
+            return Some(not_a_navigation());
+        }
         if !token.is_empty() && given("roll_access").is_some_and(|v| same(v, &token)) {
             return Some(self.enter(req, "roll_access", &cookie, &token, 2_592_000));
         }
-        // A share link's guest is someone: only their own browser's navigation makes them one (the
-        // link's token above lets anyone who has it in, whoever's browser carries it).
         if let Some(t) = given("roll_share").map(str::to_string)
-            && self.top_navigation(req)
             && let Some(crate::store::LiveShare { ends, .. }) = self.share_live(preview, &t).await
         {
             let t = t.as_str();
@@ -1418,9 +1421,9 @@ impl Runtime {
     }
 
     /// Whether `req` is a browser's own top-level navigation (`Sec-Fetch-Mode: navigate`,
-    /// `Sec-Fetch-Dest: document`): the only request a way in that says who the visitor is
-    /// ([`PASS_PATH`], [`crate::visit::PATH`], a share link) takes, so an image, a script or a
-    /// frame on any page signs nobody in. A browser sends Fetch Metadata over HTTPS (and to
+    /// `Sec-Fetch-Dest: document`): the only request a way in takes ([`PASS_PATH`],
+    /// [`crate::visit::PATH`], a link's or a share link's token in the URL), so an image, a script
+    /// or a frame on any page signs nobody in. roll apps' gate (`public.rs`) has the same rule. A browser sends Fetch Metadata over HTTPS (and to
     /// localhost); on plain HTTP (local development) a request without any is taken as one.
     fn top_navigation(&self, req: &Request) -> bool {
         let said = |h: &str| req.headers().get(h).and_then(|v| v.to_str().ok()).map(str::to_ascii_lowercase);
@@ -4393,13 +4396,17 @@ mod tests {
         for headers in [IMAGE, ""] {
             let planted = https(ask("GET", "api-pr1-shop", &pass, headers)).await;
             assert!(planted.starts_with("HTTP/1.1 403") && !set(&planted), "{headers:?}: {planted}");
-            let entered = https(ask("GET", "api-pr1-shop", &format!("/cart?roll_share={stoken}"), headers)).await;
-            assert!(!set(&entered) && !entered.contains("service saw"), "{headers:?}: {entered}");
+            for entry in [format!("/cart?roll_share={stoken}"), format!("/cart?roll_access={token}")] {
+                let entered = https(ask("GET", "api-pr1-shop", &entry, headers)).await;
+                assert!(entered.starts_with("HTTP/1.1 403") && !set(&entered) && !entered.contains("service saw"), "{entry} {headers:?}: {entered}");
+            }
         }
         let passed = https(ask("GET", "api-pr1-shop", &pass, PAGE)).await;
         assert!(passed.starts_with("HTTP/1.1 302") && passed.contains(&format!("set-cookie: __Host-roll_share_{}={stoken}; Path=/; Max-Age=", row.id)) && passed.contains("; Secure"), "{passed}");
         let entered = https(ask("GET", "api-pr1-shop", &format!("/cart?roll_share={stoken}"), PAGE)).await;
         assert!(entered.contains(&format!("set-cookie: __Host-roll_share_{}={stoken};", row.id)), "{entered}");
+        let entered = https(ask("GET", "api-pr1-shop", &format!("/cart?roll_access={token}"), PAGE)).await;
+        assert!(entered.contains(&format!("set-cookie: __Host-roll_access_{}={token};", row.id)), "{entered}");
         let planted = https(ask("GET", "api-pr1-shop", "/hello", &format!("Cookie: roll_share_{}={stoken}\r\n", row.id))).await;
         assert!(!planted.contains("service saw"), "the old name, which any host under the domain can set: {planted}");
         let kept = https(ask("GET", "api-pr1-shop", "/hello", &format!("Cookie: __Host-roll_share_{}={stoken}; roll_access_{}={token}\r\n", row.id, row.id))).await;
