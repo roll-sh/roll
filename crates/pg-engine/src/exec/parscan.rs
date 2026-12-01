@@ -1711,6 +1711,11 @@ struct Reader<'c> {
     /// The columns its rows are read for (`Decode::need`, set where `lazy` is): rows of column
     /// blocks are made of these alone, the others NULL (None: whole).
     mask: Option<Arc<[bool]>>,
+    /// The probe's keys, when known (`Decode::keyed`): the fill reads their rows (`KeyWant`).
+    want: Option<Box<KeyWant>>,
+    /// Rows the fill passed, not handed, before the rows read so far (`credit`): the chunk's
+    /// loop reads it while a row borrows the reader.
+    passed: std::rc::Rc<std::cell::Cell<u64>>,
 }
 
 impl Drop for Reader<'_> {
@@ -1792,7 +1797,7 @@ impl<'c> Reader<'c> {
             Source::Fill(f) if f.lazy() => Some(Box::default()),
             _ => None,
         };
-        Reader { src, batch, cur: None, left, done: false, skip: Vec::new(), skip_from: 0, lazy, mask: None }
+        Reader { src, batch, cur: None, left, done: false, skip: Vec::new(), skip_from: 0, lazy, mask: None, want: None, passed: Default::default() }
     }
 
     /// The reader of `d`'s rows: rows of column blocks it leaves unmade are made of the columns
@@ -1803,9 +1808,44 @@ impl<'c> Reader<'c> {
             fill_reads(self.src, &self.mask);
             fill_wants(&mut self, d);
         }
+        // (A probe's keys known: the fill reads the rows of those, the others passed and
+        // counted, not pushed. Not of column blocks: `fill_lazy` reads them its own way.)
+        if self.lazy.is_none()
+            && let Some(k) = &d.keyed
+        {
+            self.want = Some(Box::new(KeyWant { set: k.clone(), a: 0, log: Vec::new(), head: 0 }));
+        }
         self
     }
 
+    /// The count of rows the fill passed for the reader (`KeyWant`), read all the same: the
+    /// chunk's loop takes it into its rows read.
+    fn passed(&self) -> std::rc::Rc<std::cell::Cell<u64>> {
+        self.passed.clone()
+    }
+
+    /// The rows the fill passed before the batch's row `upto` (every one: None) counted
+    /// (`passed`): a row reached, the batch done, the reader done.
+    #[inline(always)]
+    fn credit(want: &mut Option<Box<KeyWant>>, passed: &std::cell::Cell<u64>, upto: Option<usize>) {
+        if let Some(w) = want {
+            w.credit(upto, passed);
+        }
+    }
+
+    /// Every row the fill passed counted (`credit`), at the chunk's end or the slice's.
+    fn credit_all(&mut self) {
+        Self::credit(&mut self.want, &self.passed, None);
+    }
+
+    /// The fill of the batch, by the probe's keys when they're known (`want`).
+    #[inline(always)]
+    fn fill_one(f: &mut Box<dyn FillRows>, batch: &mut RowBatch, want: &mut Option<Box<KeyWant>>) -> Result<()> {
+        match want {
+            None => f.fill(batch, FILL),
+            Some(w) => f.fill_keyed(batch, FILL, &mut **w),
+        }
+    }
 
     /// Whether the rows come a batch at a time (`next_run`).
     fn fills(&self) -> bool {
@@ -1820,9 +1860,10 @@ impl<'c> Reader<'c> {
             return None;
         }
         if self.batch.remaining() == 0 {
+            Self::credit(&mut self.want, &self.passed, None);
             self.batch.clear();
             let r = match &mut self.lazy {
-                None => f.fill(self.batch, FILL),
+                None => Self::fill_one(f, self.batch, &mut self.want),
                 Some(l) => fill_lazy(f, self.batch, l, self.mask.as_deref()),
             };
             if let Err(e) = r {
@@ -1835,6 +1876,7 @@ impl<'c> Reader<'c> {
         }
         let start = self.batch.pos();
         let n = self.batch.remaining().min(self.left);
+        Self::credit(&mut self.want, &self.passed, Some(start + n - 1));
         self.left -= n;
         for _ in 0..n {
             self.batch.advance();
@@ -1857,10 +1899,11 @@ impl<'c> Reader<'c> {
         match &mut *self.src {
             Source::Fill(f) => loop {
                 if self.batch.remaining() == 0 {
+                    Self::credit(&mut self.want, &self.passed, None);
                     self.batch.clear();
                     self.skip.clear();
                     let r = match &mut self.lazy {
-                        None => f.fill(self.batch, FILL),
+                        None => Self::fill_one(f, self.batch, &mut self.want),
                         Some(l) => {
                             let r = fill_lazy(f, self.batch, l, self.mask.as_deref());
                             // (Without `Pre` every row is read by index.)
@@ -1896,6 +1939,7 @@ impl<'c> Reader<'c> {
                         // (The run of dropped rows from here passed over at once.)
                         let k = self.skip[i - self.skip_from..].iter().take(self.left).take_while(|f| **f == DROP).count();
                         self.batch.set_pos(i + k);
+                        Self::credit(&mut self.want, &self.passed, Some(i + k - 1));
                         self.left -= k;
                         *skipped += k as u32;
                         if self.left == 0 {
@@ -1904,6 +1948,7 @@ impl<'c> Reader<'c> {
                         continue;
                     }
                 }
+                Self::credit(&mut self.want, &self.passed, Some(i));
                 self.left -= 1;
                 self.batch.advance();
                 return Some(Ok(self.batch.get(i)));
@@ -2676,12 +2721,13 @@ fn run_rows<'d>(
         };
         let mut dropped = 0u32;
         let mut passed = false;
+        let fill_passed = scan.passed();
         while let Some(r) = scan.next_row_with(pre.as_mut().filter(|p| !p.off), &mut dropped, &mut passed) {
             n = n.wrapping_add(1);
             if n % 1024 == 1023 && stopped() {
                 return false;
             }
-            read += 1 + std::mem::take(&mut dropped);
+            read += 1 + std::mem::take(&mut dropped) + fill_passed.take() as u32;
             let (key, bytes) = match r {
                 Ok(kv) => kv,
                 Err(e) => {
@@ -2831,7 +2877,8 @@ fn run_rows<'d>(
         if !batch.is_empty() && out.send(Msg::Rows(batch)).is_err() {
             return false;
         }
-        read += dropped;
+        scan.credit_all();
+        read += dropped + fill_passed.take() as u32;
         // (The chunk's lookups counted before its end is.)
         scratch.flush(&d.stages);
         let _ = out.send(match err {
@@ -3040,6 +3087,8 @@ fn partial_chunk<'d>(
     let full = |pa: &Partials| if keep { pa.groups() >= HELD_GROUPS } else { pa.rows() >= PART_ROWS };
     // (Rows read and not counted in a part yet.)
     let mut read = 0u64;
+    // (Rows the fill passed, read all the same: `Reader::passed`.)
+    let fill_passed = scan.passed();
     let send_part = |pa: &mut Partials, read: &mut u64| {
         if keep {
             // (The rows read so far go now, in the chunk's order, in a part of no groups:
@@ -3079,7 +3128,12 @@ fn partial_chunk<'d>(
             pre = None;
         }
         if let Some(pre) = &mut pre {
-            let run = match scan.next_run() {
+            let run = scan.next_run();
+            if !matches!(run, Some(Ok(_))) {
+                scan.credit_all();
+            }
+            read += fill_passed.take();
+            let run = match run {
                 Some(Ok(run)) => run,
                 Some(Err(e)) => return (send_part(&mut pa, &mut read) && out.send(Msg::Err(e)).is_ok(), pa),
                 None => break,
@@ -3152,12 +3206,16 @@ fn partial_chunk<'d>(
             }
             continue;
         }
-        let Some(r) = scan.next_row() else { break };
+        let Some(r) = scan.next_row() else {
+            scan.credit_all();
+            read += fill_passed.take();
+            break;
+        };
         n += 1;
         if n.is_multiple_of(4096) && stopped() {
             return (false, pa);
         }
-        read += 1;
+        read += 1 + fill_passed.take();
         let (k, v) = match r {
             Ok(e) => e,
             Err(e) => return (send_part(&mut pa, &mut read) && out.send(Msg::Err(e)).is_ok(), pa),
@@ -3533,6 +3591,75 @@ impl Drop for ParScan {
             let _ = w.join();
             ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         }
+    }
+}
+
+
+/// A probe's `KeySet` as the keys a chunk's reader wants of its fill (`Reader::want`: a scan
+/// whose probe keys are known, `Decode::keyed`), every row of the range counted as read: the
+/// rows the fill passed are counted as the chunk's reader reaches the row after them
+/// (`Reader::credit`). (The last impl of the module: one
+/// put before others renumbers their symbols, and a merged profile no longer matches them.)
+struct KeyWant {
+    set: Arc<KeySet>,
+    a: usize,
+    /// The stretches passed, each with the batch row it lies before, in order; from `head` on
+    /// not counted yet.
+    log: Vec<(usize, u64)>,
+    head: usize,
+}
+
+impl KeyWant {
+    /// The stretches up to row `upto` of the batch (all: None) into `to`. (Every row read asks:
+    /// most often none is left.)
+    #[inline(always)]
+    fn credit(&mut self, upto: Option<usize>, to: &std::cell::Cell<u64>) {
+        if self.head < self.log.len() {
+            self.credit_from_log(upto, to);
+        }
+    }
+
+    #[inline(never)]
+    fn credit_from_log(&mut self, upto: Option<usize>, to: &std::cell::Cell<u64>) {
+        let mut n = 0;
+        while let Some(&(at, k)) = self.log.get(self.head) {
+            if upto.is_some_and(|u| at > u) {
+                break;
+            }
+            n += k;
+            self.head += 1;
+        }
+        if self.head == self.log.len() {
+            self.log.clear();
+            self.head = 0;
+        }
+        to.set(to.get() + n);
+    }
+}
+
+impl crate::storage::batch::WantKeys for KeyWant {
+    fn next(&mut self, from: &[u8], out: &mut Vec<u8>) -> Option<bool> {
+        let mut w = Want { set: &self.set, a: self.a, skips: 0 };
+        let r = w.next(from, out);
+        self.a = w.a;
+        r
+    }
+
+    fn after(&mut self, key: &[u8], out: &mut Vec<u8>) -> Option<bool> {
+        let mut w = Want { set: &self.set, a: self.a, skips: 0 };
+        let r = w.after(key, out);
+        self.a = w.a;
+        r
+    }
+
+    fn counts(&self) -> bool {
+        true
+    }
+
+    fn passed(&mut self, n: u64, at: usize) {
+        self.log.push((at, n));
+        // (Dropped by their keys, as `Pre::keyed_whole` drops the ones handed to it.)
+        KEYED_PASSED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
     }
 }
 

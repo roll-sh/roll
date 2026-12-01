@@ -20,6 +20,20 @@ pub trait WantKeys {
         let _ = (key, out);
         None
     }
+
+    /// The reader counts every row of the range as read, the ones it doesn't want too (a
+    /// sequential scan's statistics: `seq_tup_read`): the scan then passes no row unread (no
+    /// seek, no restart gone to, no block passed) and tells it how many it passed (`passed`).
+    fn counts(&self) -> bool {
+        false
+    }
+
+    /// `n` more rows of the range passed, not handed to the reader (`counts`): they lie
+    /// before the batch's row `at` (the next row pushed; the batch's length when none is), and
+    /// the reader counts them as it reaches that row, as it would have had they come.
+    fn passed(&mut self, n: u64, at: usize) {
+        let _ = (n, at);
+    }
 }
 
 /// A source of rows a batch at a time (`TxnScan`, a store `Scan`): up to `max` more rows

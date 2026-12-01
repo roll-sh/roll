@@ -4195,6 +4195,14 @@ impl Cursor {
         }
     }
 
+    /// `push_head` of a row taken now and then (`Scan::overlay`), out of line: inlined there, it
+    /// grew `Scan::fill_batch_rows` by its size and a range read's rows cost 0.5% more
+    /// instructions in the shipped build (once the keyed fill no longer called it).
+    #[inline(never)]
+    fn push_head_aside(&self, ulen: usize, batch: &mut batch::RowBatch) {
+        self.push_head::<false>(ulen, batch, None);
+    }
+
     /// The head entry (not a tombstone) into `batch` under its first `ulen` key bytes (the
     /// user key), by reference; the cursor stays on it.
     fn push_head<const C: bool>(&self, ulen: usize, batch: &mut batch::RowBatch, lazy: Option<&mut batch::LazyRows>) {
@@ -4712,6 +4720,11 @@ pub struct Scan {
     sides_off: bool,
     /// `fill_batch_keyed`'s buffer of the wanted key it asked for last.
     keyed: Vec<u8>,
+    /// `fill_keyed_sides` found no key wanted from where it stopped on.
+    keyed_done: bool,
+    /// A counting reader's fill (`WantKeys::counts`) met other sources with rows of the range:
+    /// its batches go the usual way (`fill_batch`) from then on, without a `position` first.
+    keyed_plain: bool,
     /// Its store's data directory has column blocks switched on (`StoreOptions::colblocks`):
     /// its files may have them (`Merge::scan`).
     colstore: bool,
@@ -4740,6 +4753,11 @@ thread_local! {
 
 /// `Scan::zip` is tried while the rows go fewer than this many at a time from one source.
 const ZIP_RUN: usize = 8;
+
+/// `Scan::fill_batch_keyed` with other sources than the table's file over the range, where the
+/// walk with them can't go (a block the sources' limit or the scan's end falls in, a block of
+/// another kind): this many rows read the usual way before the walk is tried again.
+const KEYED_STRETCH: usize = 64;
 
 /// A marked file is written again (`Store::reclaim_dead`) once its dead entries are at least
 /// 1 / `RECLAIM_DEAD` of its entries.
@@ -4867,6 +4885,8 @@ impl Scan {
             ov: None,
             sides_off: false,
             keyed: Vec::new(),
+            keyed_done: false,
+            keyed_plain: false,
             colstore: false,
             read_mask: None,
         }
@@ -4893,6 +4913,8 @@ impl Scan {
             ov: None,
             sides_off: false,
             keyed: Vec::new(),
+            keyed_done: false,
+            keyed_plain: false,
             colstore,
             read_mask: None,
         }
@@ -4976,6 +4998,7 @@ impl Scan {
         self.dead_run = 0;
         self.zip_ok = false;
         self.sides_off = false;
+        self.keyed_plain = false;
         true
     }
 
@@ -5116,7 +5139,7 @@ impl Scan {
     /// a hot range's rows, values put back) is `fill_batch`'s: every row, the reader's own test
     /// left to drop them.
     pub fn fill_batch_keyed(&mut self, batch: &mut batch::RowBatch, max: usize, want: &mut dyn batch::WantKeys) -> Result<()> {
-        if self.rows.is_some() || self.merge.cols || self.resolve || !self.rdels.is_empty() {
+        if self.rows.is_some() || self.merge.cols || self.resolve || !self.rdels.is_empty() || self.keyed_plain {
             return self.fill_batch(batch, max);
         }
         let target = batch.len() + max;
@@ -5139,10 +5162,37 @@ impl Scan {
             /// Not a row this path reads: `fill_batch` from it.
             Rest,
         }
+        // (The reader counts every row of the range: `Block::run_counted`.)
+        let counts = want.counts();
         while batch.len() < target {
             let Some(i) = self.position::<false>()? else { break };
-            if self.merge.rank.len() != 1 || self.dead.is_some() {
+            if self.dead.is_some() {
                 return self.fill_rest(batch, target);
+            }
+            if self.merge.rank.len() != 1 {
+                // (Newer versions over the table, in L0 or the memtable: the walk with them put
+                // in, else a stretch of rows read the usual way. Not for a reader that counts
+                // every row: the other sources' rows aren't counted there.)
+                let off = std::mem::take(&mut self.sides_off);
+                if counts {
+                    // (Every row the usual way: the other sources' rows passed would be counted
+                    // too. So the scan's next batches.)
+                    self.keyed_plain = true;
+                    return self.fill_rest(batch, target);
+                }
+                let walked = !off && self.sides_ok(i) && self.fill_keyed_sides(i, batch, target, want, key)?;
+                match walked {
+                    true if self.keyed_done => {
+                        self.rows = Some(Box::new(Vec::new().into_iter()));
+                        break;
+                    }
+                    true => {}
+                    false => {
+                        let to = target.min(batch.len() + KEYED_STRETCH);
+                        self.fill_rest(batch, to)?;
+                    }
+                }
+                continue;
             }
             let ts = self.ts;
             let step = {
@@ -5154,7 +5204,14 @@ impl Scan {
                 }
                 let k = pos.key();
                 let ulen = k.len().saturating_sub(8);
-                match want.next(&k[..ulen], key) {
+                let mut next = want.next(&k[..ulen], key);
+                if counts && next == Some(false) {
+                    // (Every row counted: walked past every key.)
+                    key.clear();
+                    key.extend_from_slice(&[0xFF; 9]);
+                    next = Some(true);
+                }
+                match next {
                     None => Step::Rest,
                     Some(false) => Step::Done,
                     // (A key before the row asked from is no answer: no seek goes back.)
@@ -5166,7 +5223,7 @@ impl Scan {
                         // goes on there; else the source seeks.)
                         let next_holds = |key: &[u8]| *block_idx + 1 < ssts[*file].block_count() && user_key(ssts[*file].block_last_key(*block_idx + 1)) >= key;
                         let inside = |key: &[u8]| b.last_key().is_some_and(|l| user_key(l) >= key);
-                        if !hit && !inside(key) {
+                        if !hit && !inside(key) && !counts {
                             match next_holds(key) {
                                 true => {
                                     b.skip_rest(pos);
@@ -5182,14 +5239,27 @@ impl Scan {
                                     b.step(pos);
                                     Step::Next
                                 }
+                                // (A row passed, counted: on to the next one.)
+                                false if counts => {
+                                    want.passed(1, batch.len());
+                                    b.step(pos);
+                                    Step::Next
+                                }
                                 false => Step::Seek,
                             }
                         } else {
                             if hit {
                                 b.push_value(pos, &k[..ulen], batch);
+                            } else if counts {
+                                // (The row `position` handed out, passed.)
+                                want.passed(1, batch.len());
                             }
                             let decided = self.decided.get_or_insert_with(Vec::new);
-                            match b.run_wanted(pos, ts, target - batch.len(), want, key, batch, decided, &mut self.decided_ts) {
+                            let w = match counts {
+                                true => b.run_counted(pos, ts, target - batch.len(), want, key, batch, decided, &mut self.decided_ts),
+                                false => b.run_wanted(pos, ts, target - batch.len(), want, key, batch, decided, &mut self.decided_ts),
+                            };
+                            match w {
                                 None if hit => {
                                     b.step(pos);
                                     Step::Next
@@ -5198,7 +5268,7 @@ impl Scan {
                                 Some(w) if w.done => Step::Done,
                                 // (At the block's end: on to the block that holds the next
                                 // wanted key, when the keys' reader can say which that is.)
-                                Some(_) if pos.index() >= b.len() => {
+                                Some(_) if pos.index() >= b.len() && !counts => {
                                     let known = match key.as_slice() == decided.as_slice() {
                                         true => want.after(decided, key),
                                         false => Some(true),
@@ -5231,6 +5301,137 @@ impl Scan {
             }
         }
         Ok(())
+    }
+
+    /// `fill_keyed_in` where other sources than `i`, the oldest (the table in L1), have rows of
+    /// the range (`sides_ok`): `i`'s blocks walked to the wanted keys (`sst::Block::run_wanted`)
+    /// from the head `position` handed out, and after each block the other sources' entries of
+    /// the wanted keys among those walked put in (`sst::Sides::apply_keyed`: a newer version of a
+    /// row replaces its value, a row of a key the table lacks goes in, others passed), on through
+    /// `i`'s next blocks while the other sources' entries at hand last. Not in a block the
+    /// sources' limit or the scan's end falls in. Then each source is past what was walked or
+    /// put in and the merge ranks them again. False: not done (nothing read).
+    #[inline(never)]
+    fn fill_keyed_sides(&mut self, i: usize, batch: &mut batch::RowBatch, target: usize, want: &mut dyn batch::WantKeys, key: &mut Vec<u8>) -> Result<bool> {
+        let ts = self.ts;
+        let Merge { sources, rank, end, cur, .. } = &mut self.merge;
+        let (others, src) = sources.split_at_mut(i);
+        let src = &mut src[0];
+        let usable = |c: &Cursor, sides: &sst::Sides| matches!(c, Cursor::Level { block: Some(b), end, whole, .. } if !b.derived() && (*whole || end.is_empty()) && sides.limit_in(b).is_none());
+        let decided = self.decided.get_or_insert_with(Vec::new);
+        let decided_ts = &mut self.decided_ts;
+        let mut done = false;
+        let (left, undone, walked) = {
+            let others = &*others;
+            let Some(mut sides) = sst::Sides::new(ts, false, (!end.is_empty()).then_some(end.as_slice())) else { return Ok(false) };
+            for &j in &rank[1..] {
+                let ok = match &others[j] {
+                    Cursor::Level { ssts, file, block: Some(ob), block_idx, pos, .. } if pos.index() < ob.len() => {
+                        let more = *block_idx + 1 < ssts[*file].block_count() || *file + 1 < ssts.len();
+                        let buf = batch.buf_index(ob.bytes());
+                        sides.file(ob, pos, buf, more)
+                    }
+                    Cursor::Mem { buf, done, .. } => sides.mem(&buf.keys, &buf.ents[buf.at..], !*done),
+                    Cursor::Level { .. } => false,
+                };
+                if !ok {
+                    return Ok(false);
+                }
+            }
+            if !usable(src, &sides) {
+                return Ok(false);
+            }
+            sides.start();
+            let mut first = true;
+            let mut walked = 0;
+            let mut scratch = Vec::new();
+            while let Cursor::Level { ssts, file, block: Some(b), pos, .. } = &mut *src {
+                let f = &ssts[*file].meta;
+                sides.base_max = f.max_ts.max(f.commit_ts.unwrap_or(0));
+                let k = pos.key();
+                if k.len() < 8 {
+                    break;
+                }
+                let (uk, kts) = (&k[..k.len() - 8], key_ts(k));
+                match want.next(uk, key) {
+                    Some(false) => {
+                        done = true;
+                        break;
+                    }
+                    Some(true) if key.as_slice() >= uk => {}
+                    _ => break,
+                }
+                // (Keys the walk's buffers hold.)
+                if uk.len() > 32 || key.len() > 32 {
+                    break;
+                }
+                let r0 = batch.len();
+                // (The block's first entry, a row `position` handed out, or the first of a
+                // block walked on to: an older version of the key decided last, passed.)
+                let hit = key.as_slice() == uk && (first || uk != decided.as_slice());
+                if hit {
+                    if kts > ts || batch.len() >= target {
+                        break;
+                    }
+                    match b.value_ref_plain(pos) {
+                        Some(_) => b.push_value(pos, uk, batch),
+                        None if b.has_value(pos) => break,
+                        None => {}
+                    }
+                    decided.clear();
+                    decided.extend_from_slice(uk);
+                    *decided_ts = kts;
+                }
+                first = false;
+                let Some(w) = b.run_wanted(pos, ts, target - batch.len(), want, key, batch, decided, decided_ts) else {
+                    // (Not walked after all: the head taken back, for the merge.)
+                    batch.truncate(r0);
+                    break;
+                };
+                walked += 1;
+                done = w.done;
+                // (The keys walked: up to the entry the walk stopped on, or all of the block; with
+                // that entry's key when it is the one taken last, an older version of it next: the
+                // walk ends when the batch is full, right after a row.)
+                let upto: (Vec<u8>, bool) = match pos.index() < b.len() {
+                    true => {
+                        let u = user_key(pos.key());
+                        (u.to_vec(), u == decided.as_slice())
+                    }
+                    false => (user_key(b.last_key().expect("a block's last key")).to_vec(), true),
+                };
+                sides.apply_keyed(b, pos, batch, r0, target, (&upto.0, upto.1), want, &mut scratch);
+                if done || sides.undone || batch.len() >= target || !src.block_done() {
+                    break;
+                }
+                src.fill()?;
+                if src.head().is_none() || !usable(src, &sides) {
+                    break;
+                }
+            }
+            (sides.left(), sides.undone, walked)
+        };
+        if walked == 0 && !done {
+            return Ok(false);
+        }
+        self.keyed_done = done && !undone;
+        self.sides_off = undone;
+        if undone {
+            // (Rows were taken back: the key decided before them isn't known.)
+            if let Some(d) = &mut self.decided {
+                d.clear();
+            }
+            self.decided_ts = u64::MAX;
+        }
+        for (&j, l) in rank[1..].iter().zip(&left) {
+            match (&mut others[j], l) {
+                (Cursor::Level { block: Some(ob), pos, .. }, sst::SideLeft::File(Some(l))) => l.put(ob, pos),
+                (Cursor::Mem { buf, .. }, sst::SideLeft::Mem(n)) => buf.skip(*n),
+                _ => {}
+            }
+        }
+        *cur = None;
+        Ok(true)
     }
 
     /// `fill_batch` up to `target` rows in all, from the head `position` just handed out and
@@ -5836,7 +6037,7 @@ impl Scan {
             {
                 return Ok(());
             }
-            oth.push_head::<false>(uk.len(), batch, None);
+            oth.push_head_aside(uk.len(), batch);
             decided.clear();
             decided.extend_from_slice(uk);
             self.decided_ts = kts;
@@ -7708,7 +7909,9 @@ mod tests {
     /// doesn't hold, and none.
     #[test]
     fn keyed_fills_hand_out_the_wanted_rows() {
-        struct Set(Vec<Vec<u8>>, usize);
+        // (The wanted keys, the goes to a later key, whether the reader counts every row, the rows
+        // passed then.)
+        struct Set(Vec<Vec<u8>>, usize, bool, u64);
         impl batch::WantKeys for Set {
             fn next(&mut self, from: &[u8], out: &mut Vec<u8>) -> Option<bool> {
                 let a = self.0.partition_point(|k| k.as_slice() < from);
@@ -7725,6 +7928,14 @@ mod tests {
                 out.clear();
                 out.extend_from_slice(k);
                 Some(true)
+            }
+
+            fn counts(&self) -> bool {
+                self.2
+            }
+
+            fn passed(&mut self, n: u64, _at: usize) {
+                self.3 += n;
             }
         }
         let dir = tempfile::tempdir().unwrap();
@@ -7760,12 +7971,15 @@ mod tests {
             ("none", Vec::new()),
         ];
         let (start, end) = (key(0), b"tabl0001999999z".to_vec());
-        let check = |model: &Model, ts: u64, what: &str, passes: bool| {
+        // (`walk`: 1, the table alone: at most the wanted rows and the range ends' read; 2, newer versions over it
+        // in another source: a sparse set's walk reads under half the rows; 0, not looked at.)
+        let check = |model: &Model, ts: u64, what: &str, walk: u8| {
+            let passes = walk == 1;
             let all = model_at(model, ts);
             for (name, set) in &sets {
                 let expect: Vec<_> = all.iter().filter(|(k, _)| set.binary_search(k).is_ok()).cloned().collect();
-                for max in [1, 7, 256] {
-                    let mut want = Set(set.clone(), 0);
+                for (max, counting) in [(1, false), (7, false), (256, false), (7, true), (256, true)] {
+                    let mut want = Set(set.clone(), 0, counting, 0);
                     let mut sc = s.scan_raw(&start, &end, ts);
                     let (mut b, mut got) = (batch::RowBatch::default(), Vec::new());
                     loop {
@@ -7780,6 +7994,11 @@ mod tests {
                     assert!(got.iter().all(|r| all.binary_search(r).is_ok()), "{what}, {name}, batches of {max}: a row the snapshot doesn't see");
                     let kept: Vec<_> = got.iter().filter(|(k, _)| set.binary_search(k).is_ok()).cloned().collect();
                     assert_eq!(kept, expect, "{what}, {name}, batches of {max}");
+                    if counting {
+                        // (Every row of the range read or counted as passed, none twice.)
+                        assert_eq!(got.len() as u64 + want.3, all.len() as u64, "{what}, {name}, batches of {max}: rows read {} and passed {}", got.len(), want.3);
+                        continue;
+                    }
                     // (A sparse set over the table alone: most rows never come. No key wanted:
                     // none does, the scan done at its first row.)
                     if passes && set.is_empty() {
@@ -7788,17 +8007,24 @@ mod tests {
                         // (Over the table alone a block's entries are walked: the wanted keys'
                         // rows come and few others, the rows of the block each range ends in.)
                         assert!(want.1 > 0 && got.len() <= expect.len() + 200, "{what}, {name}, batches of {max}: {} rows read for {} wanted, {} goes to a later key", got.len(), expect.len(), want.1);
+                    } else if walk == 2 && *name == "every 40th" && max == 256 {
+                        assert!(got.len() < all.len() / 2, "{what}, {name}, batches of {max}: {} of {} rows read", got.len(), all.len());
                     }
                 }
             }
         };
-        check(&model, t0, "the load's snapshot", true);
-        check(&model, t1, "after updates and deletions", true);
-        // (Another source with rows ahead: every row the usual way, the wanted ones among them.)
+        check(&model, t0, "the load's snapshot", 1);
+        check(&model, t1, "after updates and deletions", 1);
+        // (Newer versions in another source: updates, deletions, rows deleted before written
+        // again; the walk with them put in (`fill_keyed_sides`), from the memtable, then from
+        // an L0 file.)
         write(&s, &mut model, (0..n).filter(|i| i % 13 == 1).map(|i| (key(i), (i % 5 != 0).then(|| Bytes::from(format!("v2-{i}"))))).collect());
         let t2 = s.visible_ts();
-        check(&model, t1, "a memtable over it, the snapshot before", false);
-        check(&model, t2, "a memtable over it", false);
+        check(&model, t1, "a memtable over it, the snapshot before", 0);
+        check(&model, t2, "a memtable over it", 2);
+        s.flush_memtables().unwrap();
+        check(&model, t1, "an L0 file over it, the snapshot before", 0);
+        check(&model, t2, "an L0 file over it", 2);
     }
 
     /// Every version written: key -> [(ts, value)].
