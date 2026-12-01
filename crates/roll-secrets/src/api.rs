@@ -720,17 +720,18 @@ async fn version_value(State(s): S, Who(c): Who, Path((project, env, key, versio
 const ROTATE_WAIT: std::time::Duration = std::time::Duration::from_secs(50);
 
 /// A rotation, answered within [`ROTATE_WAIT`]. One still going finishes on its own thread (a
-/// blocking task isn't cancelled), which records it; a 202 says it's pending, as does asking
-/// again meanwhile, which starts no second one.
+/// blocking task isn't cancelled), which records it; a 202 says it's pending (whatever the link's
+/// mode), as does asking a live link's again meanwhile, which starts no second one.
 async fn rotate(State(s): S, Who(c): Who, Path((project, env, key)): Path<(String, String, String)>, Query(q): Q) -> crate::Result<Response> {
     let path = path_of(&q);
+    let asked = chrono::Utc::now().timestamp_millis();
     let running = {
         let (s, project, env, path, key, c) = (s.clone(), project.clone(), env.clone(), path.clone(), key.clone(), c.clone());
         tokio::task::spawn_blocking(move || s.rotate(&project, &env, &path, &key, &c))
     };
     let applied = match tokio::time::timeout(ROTATE_WAIT, running).await {
         Ok(done) => done.map_err(|e| Error::Internal(e.to_string()))??,
-        Err(_) => blocking(s, move |s| s.rotation_pending(&project, &env, &path, &key, &c)).await?,
+        Err(_) => blocking(s, move |s| s.rotation_pending(&project, &env, &path, &key, asked, &c)).await?,
     };
     let status = if applied.pending.is_some() { StatusCode::ACCEPTED } else { StatusCode::OK };
     Ok((status, Json(applied)).into_response())

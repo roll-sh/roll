@@ -66,12 +66,19 @@ enum Credential {
     Held(crate::integrations::Rotated),
 }
 
-/// Whether roll apps runs on some node of `cluster`'s fleet (its notifier's singleton lease has a
-/// record), for a node that doesn't run it and so can't ask [`Apps::services_linking`]. Blocks on
-/// the cluster's backend.
+/// Whether roll apps runs on some node of `cluster`'s fleet (its notifier's singleton lease is
+/// held: not expired or released, by a live member), for a node that doesn't run it and so can't
+/// ask [`Apps::services_linking`]. A lease's record outlives it, so a fleet that dropped roll apps
+/// reads `false` once the lease expires. Blocks on the cluster's backend.
 pub fn runs_on(cluster: &roll_cluster::Cluster) -> Result<bool> {
+    use roll_cluster::backend::Holder;
     let key = format!("singleton:{}", crate::notify::SINGLETON);
-    cluster.lease_record(&key).map(|r| r.is_some()).map_err(|e| Error::Internal(format!("reading the fleet's lease {key}: {e}")))
+    let holder = cluster.lease_holder(&key).map_err(|e| Error::Internal(format!("reading the fleet's lease {key}: {e}")))?;
+    Ok(match holder {
+        Holder::Free => false,
+        Holder::Me { .. } => true,
+        Holder::Other { url, live, .. } => live && url.is_some(),
+    })
 }
 
 impl Apps {
@@ -401,5 +408,25 @@ impl Apps {
             }
         }
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use roll_cluster::{Cluster, ClusterConfig, Memory, MemoryStore};
+
+    /// roll apps counts as running on the fleet only while a live node holds its notifier's lease:
+    /// never on a lone node that has no record, and not once the holder let it go.
+    #[test]
+    fn runs_on_counts_only_a_held_notifier_lease() {
+        let lone = Cluster::join(Box::new(Memory::solo()), ClusterConfig::for_tests("n0", "http://127.0.0.1:1", b"0123456789abcdef".to_vec())).unwrap();
+        assert!(!super::runs_on(&lone).unwrap(), "a single node with no record");
+        let store = MemoryStore::new();
+        let join = |id: &str| Cluster::join(Box::new(Memory::new(store.clone())), ClusterConfig::for_tests(id, format!("http://{id}.test"), b"0123456789abcdef".to_vec())).unwrap();
+        let (apps, other) = (join("n1"), join("n2"));
+        assert!(apps.acquire(&format!("singleton:{}", crate::notify::SINGLETON)).unwrap().is_some());
+        assert!(super::runs_on(&other).unwrap(), "held by a live node");
+        apps.leave();
+        assert!(!super::runs_on(&other).unwrap(), "released: its record stays, and doesn't count");
     }
 }

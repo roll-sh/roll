@@ -2743,6 +2743,15 @@ async fn links_read_live_values_issue_managed_credentials_rotate_and_lease_dynam
     let ((first, _), (second, pending)) = tokio::join!(api.call(Method::POST, "/environments/production/secrets/BUCKET_URL/rotate", None), again);
     assert_eq!((first, second, pending["pending"]["ref"].as_str()), (StatusCode::OK, StatusCode::ACCEPTED, Some("assets")), "{pending}");
     assert_eq!(api.values("production", "/").await["values"]["BUCKET_URL"], "s3://assets?pw=3", "one rotation, not two");
+    // A rotation whose node stopped midway may have changed the password: once its claim lapses,
+    // the next one records it as a failure that may have changed it, as whoever asked it.
+    let lapsed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64 - 21 * 60_000;
+    api.db
+        .write(|c| c.execute("INSERT INTO live_rotations (kind, ref, by, started_at, project_id, env, path, key) VALUES ('bucket', 'assets', 'usr_crashed', ?, ?, 'production', '/', 'BUCKET_URL')", code_sql::params![lapsed, api.project.as_str()]))
+        .unwrap();
+    api.ok(Method::POST, "/environments/production/secrets/BUCKET_URL/rotate", None).await;
+    let audit = api.ok(Method::GET, "/audit?env=production&key=BUCKET_URL", None).await;
+    assert!(audit.as_array().unwrap().iter().any(|r| r["actor"] == "usr_crashed" && r["summary"].as_str().unwrap().contains("didn't finish (its node stopped midway)")), "{audit}");
 
     // Rotation issues a new pair as one change; the old key works until its grace ends.
     let r = api.ok(Method::POST, "/environments/production/secrets/AWS_SECRET_ACCESS_KEY/rotate", None).await;
@@ -4294,7 +4303,15 @@ async fn a_leaked_live_value_is_found_and_its_resource_rotated() {
     api.ok(Method::GET, "/environments/production/digest", None).await;
     assert_eq!(leak_in_code(&api, "s3://assets?pw=0").await, [("BUCKET_URL".to_string(), true)]);
     api.ok(Method::PATCH, "", Some(json!({ "leaks": { "rotate": "managed" } }))).await;
-    assert_eq!(leak_in_code(&api, "s3://assets?pw=0").await, [("BUCKET_URL".to_string(), false)]);
+    // Its rotation is the sweeper's: what found the leak (a change's read, the merge queue, a
+    // land) answers while the product still rotates (roll apps' redeploys).
+    let (started, go) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+    *api.fake.rotate_held.lock().unwrap() = Some((started.0, go.1));
+    let found = tokio::time::timeout(std::time::Duration::from_secs(10), leak_in_code(&api, "s3://assets?pw=0")).await.expect("the leak's check waits for no rotation");
+    assert_eq!(found, [("BUCKET_URL".to_string(), false)]);
+    go.0.send(()).unwrap();
+    api.secrets.sweep_rotations().unwrap();
+    drop(started.1);
     assert_eq!(api.values("production", "/").await["values"]["BUCKET_URL"], "s3://assets?pw=1");
     assert!(leak_in_code(&api, "s3://assets?pw=0").await.is_empty(), "the old value matches nothing");
 }

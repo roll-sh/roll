@@ -1,6 +1,7 @@
 //! Leases, rotation and the sweeper (docs/secrets.md, "Links", "Where it runs"): dynamic
 //! credentials and retired managed ones are revoked when they expire, managed links rotate on
-//! their schedule, ephemeral environments expire, and old audit rows go.
+//! their schedule, ephemeral environments expire, and old audit rows go. Leaked live links'
+//! rotations, and live rotations whose node stopped midway, are [`Secrets::sweep_rotations`]'.
 //!
 //! Every node sweeps; each item is claimed in a write before its provider is called, so no two
 //! nodes act on one item.
@@ -80,14 +81,62 @@ const ROTATION: &str = "roll:rotation";
 /// than roll apps follows the redeploys of a Postgres link's rotation (15 minutes).
 const LIVE_ROTATION_HELD_MS: i64 = 20 * 60_000;
 
-/// A live link's rotation still running: a request that asks again (or stopped waiting) gets it,
-/// as a 202, instead of a second rotation.
+/// A rotation still running: a request that asks again (or stopped waiting) gets it, as a 202,
+/// instead of a second rotation.
 #[derive(Clone, Debug, Serialize)]
 pub struct Pending {
     pub kind: String,
     pub r#ref: String,
     pub started_at: i64,
+    /// The key the request named.
+    pub key: String,
 }
+
+/// A live rotation's claim as stored: who asked, when, and where (NULL on claims from before
+/// their place was kept).
+struct Claim {
+    by: String,
+    started_at: i64,
+    project: Option<String>,
+    env: Option<String>,
+    path: Option<String>,
+    key: Option<String>,
+}
+
+fn claim_of(c: &code_sql::Conn<'_>, kind: &str, r#ref: &str) -> Result<Option<Claim>> {
+    Ok(c.query_row("SELECT by, started_at, project_id, env, path, key FROM live_rotations WHERE kind = ? AND ref = ?", [kind, r#ref], |r| {
+        Ok(Claim { by: r.get(0)?, started_at: r.get(1)?, project: r.get(2)?, env: r.get(3)?, path: r.get(4)?, key: r.get(5)? })
+    })
+    .optional()?)
+}
+
+/// Record a claim whose node stopped before the product answered (in the write that takes it
+/// over or lets it go): the credential may have changed, so it's a failed rotation that may have,
+/// as its asker's, with `rotation.failed`, as [`Secrets::rotate`] records one the product failed.
+fn record_interrupted(c: &code_sql::Conn<'_>, keys: &crate::Keyring, kind: &str, r#ref: &str, claim: &Claim, now: i64) -> Result<()> {
+    let project = claim.project.as_deref();
+    let known = match project {
+        Some(p) => c.query_row("SELECT 1 FROM projects WHERE project_id = ?", [p], |r| r.get::<_, i64>(0)).optional()?.is_some(),
+        None => false,
+    };
+    let (Some(project), true) = (project, known) else {
+        tracing::warn!(%kind, "a live rotation whose node stopped midway may have changed the credential, and has no project to record it in");
+        return Ok(());
+    };
+    let started = chrono::DateTime::from_timestamp_millis(claim.started_at).map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string()).unwrap_or_default();
+    let why = format!("the rotation started at {started} didn't finish (its node stopped midway)");
+    let mut data = serde_json::json!({ "mode": "live", "scheduled": claim.by == ROTATION, "reason": why });
+    if claim.by == crate::leaks::LEAKS {
+        data["via"] = serde_json::json!("leak");
+    }
+    let event = crate::events::Event::new(crate::events::Kind::RotationFailed, data);
+    let keys_named: Vec<String> = claim.key.iter().cloned().collect();
+    let summary = format!("rotating {kind} {ref}'s credential failed, and it may have changed: {why}", ref = r#ref);
+    crate::audit::record_event(c, keys, project, &Caller::consumer(&claim.by), "secrets.rotate", claim.env.as_deref(), claim.path.as_deref(), &keys_named, &summary, now, event)
+}
+
+/// Where a live rotation is asked: project, environment slug, folder and key.
+type Place<'a> = (&'a str, &'a str, &'a str, &'a str);
 
 impl Applied {
     fn pending(p: Pending) -> Applied {
@@ -392,22 +441,74 @@ impl Secrets {
         }
     }
 
-    /// Claim `link`'s resource for a rotation of its own credential, in one write: when it
-    /// started (what [`Secrets::release_live_rotation`] names), or the one already running. A
-    /// claim older than [`LIVE_ROTATION_HELD_MS`] is a node's that stopped midway, and is taken over.
-    fn claim_live_rotation(&self, link: &Link, caller: &Caller) -> Result<std::result::Result<i64, Pending>> {
+    /// Claim `link`'s resource for a rotation of its own credential asked at `place`, in one
+    /// write: when it started (what [`Secrets::release_live_rotation`] names), or the one already
+    /// running. A claim older than [`LIVE_ROTATION_HELD_MS`] is a node's that stopped midway: it's
+    /// recorded as a rotation that may have changed the credential ([`record_interrupted`]),
+    /// its readers move on, and it's taken over.
+    fn claim_live_rotation(&self, link: &Link, caller: &Caller, (project, slug, path, key): Place<'_>) -> Result<std::result::Result<i64, Pending>> {
         let now = self.db.now_ms()?;
-        self.db.write(|c| {
-            let held: Option<i64> = c.query_row("SELECT started_at FROM live_rotations WHERE kind = ? AND ref = ?", params![link.kind, link.r#ref], |r| r.get(0)).optional()?;
-            if let Some(started_at) = held.filter(|at| *at > now - LIVE_ROTATION_HELD_MS) {
-                return Ok(Err(Pending { kind: link.kind.clone(), r#ref: link.r#ref.clone(), started_at }));
+        let keys = self.keys()?;
+        let pending = |started_at| Pending { kind: link.kind.clone(), r#ref: link.r#ref.clone(), started_at, key: key.to_string() };
+        let (claimed, lapsed) = self.db.write(|c| {
+            let mut lapsed = false;
+            if let Some(held) = claim_of(c, &link.kind, &link.r#ref)? {
+                if held.started_at > now - LIVE_ROTATION_HELD_MS {
+                    return Ok((Err(pending(held.started_at)), false));
+                }
+                // Only the claim read: another claimant may have taken it over meanwhile.
+                if c.execute("DELETE FROM live_rotations WHERE kind = ? AND ref = ? AND started_at = ?", params![link.kind, link.r#ref, held.started_at])? == 1 {
+                    record_interrupted(c, keys, &link.kind, &link.r#ref, &held, now)?;
+                    lapsed = true;
+                }
             }
-            c.execute(
-                "INSERT INTO live_rotations (kind, ref, by, started_at) VALUES (?, ?, ?, ?) ON CONFLICT (kind, ref) DO UPDATE SET by = excluded.by, started_at = excluded.started_at",
-                params![link.kind, link.r#ref, caller.did(), now],
+            let took = c.execute(
+                "INSERT INTO live_rotations (kind, ref, by, started_at, project_id, env, path, key) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (kind, ref) DO NOTHING",
+                params![link.kind, link.r#ref, caller.did(), now, project, slug, path, key],
             )?;
-            Ok::<_, Error>(Ok(now))
-        })
+            if took == 0 {
+                let at: Option<i64> = c.query_row("SELECT started_at FROM live_rotations WHERE kind = ? AND ref = ?", params![link.kind, link.r#ref], |r| r.get(0)).optional()?;
+                return Ok((Err(pending(at.unwrap_or(now))), lapsed));
+            }
+            Ok::<_, Error>((Ok(now), lapsed))
+        })?;
+        if lapsed {
+            self.interrupted_moved(&link.kind, &link.r#ref);
+        }
+        Ok(claimed)
+    }
+
+    /// After a claim whose node stopped midway is recorded: every folder that links the resource
+    /// live reads it anew, and the syncs that push it check theirs.
+    fn interrupted_moved(&self, kind: &str, r#ref: &str) {
+        if let Err(e) = self.source_changed(kind, r#ref) {
+            tracing::warn!(%kind, "a live rotation whose node stopped midway didn't move its readers: {e}");
+        }
+    }
+
+    /// Live rotations whose node stopped midway ([`LIVE_ROTATION_HELD_MS`] after they started),
+    /// each let go in the write that records it ([`record_interrupted`]): how many.
+    fn sweep_interrupted_rotations(&self) -> Result<usize> {
+        let now = self.db.now_ms()?;
+        let lapsed: Vec<(String, String, i64)> =
+            self.db.read(|c| c.query("SELECT kind, ref, started_at FROM live_rotations WHERE started_at <= ? LIMIT 100", [now - LIVE_ROTATION_HELD_MS], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))))?;
+        let keys = self.keys()?;
+        let mut n = 0;
+        for (kind, r, at) in lapsed {
+            let taken = self.db.write(|c| {
+                let Some(held) = claim_of(c, &kind, &r)?.filter(|h| h.started_at == at) else { return Ok(false) };
+                if c.execute("DELETE FROM live_rotations WHERE kind = ? AND ref = ? AND started_at = ?", params![kind, r, at])? != 1 {
+                    return Ok(false);
+                }
+                record_interrupted(c, keys, &kind, &r, &held, now)?;
+                Ok::<_, Error>(true)
+            })?;
+            if taken {
+                self.interrupted_moved(&kind, &r);
+                n += 1;
+            }
+        }
+        Ok(n)
     }
 
     /// The claim [`Secrets::claim_live_rotation`] made at `started`, let go (a newer one stays).
@@ -418,23 +519,35 @@ impl Secrets {
         }
     }
 
-    /// The live rotation of `key`'s resource still running, for a request that stopped waiting
-    /// for it (`…/rotate` answers within a minute): it goes on, and so does its record.
-    pub fn rotation_pending(&self, project: &str, slug: &str, path: &str, key: &str, caller: &Caller) -> Result<Applied> {
+    /// The rotation of `key` asked at `asked` still running, for a request that stopped waiting
+    /// for it (`…/rotate` answers within a minute): it goes on, and so does its record. Always a
+    /// pending one, whatever the link's mode: a live link's claim names when it started.
+    pub fn rotation_pending(&self, project: &str, slug: &str, path: &str, key: &str, asked: i64, caller: &Caller) -> Result<Applied> {
         let path = names::path(path)?;
         caller.need(Action::Write, &Scope::at(project, slug, &path).key(key))?;
         let now = self.db.now_ms()?;
-        let pending = self.db.read(|c| {
+        let (link, claimed) = self.db.read(|c| {
             let env = envs::by_slug(c, project, slug)?;
             let link: Option<String> = c.query_row("SELECT link FROM secrets WHERE env_id = ? AND path = ? AND key = ? AND owner = ''", [&env.id, &path, key], |r| r.get(0)).optional()?.flatten();
-            let Some(link) = link.and_then(|l| serde_json::from_str::<Link>(&l).ok()).filter(|l| l.mode == Mode::Live) else { return Ok::<_, Error>(None) };
-            let at: Option<i64> = c.query_row("SELECT started_at FROM live_rotations WHERE kind = ? AND ref = ?", params![link.kind, link.r#ref], |r| r.get(0)).optional()?;
-            Ok(at.filter(|at| *at > now - LIVE_ROTATION_HELD_MS).map(|started_at| Pending { kind: link.kind, r#ref: link.r#ref, started_at }))
+            let link = link.and_then(|l| serde_json::from_str::<Link>(&l).ok());
+            let claimed: Option<i64> = match link.as_ref().filter(|l| l.mode == Mode::Live) {
+                Some(l) => c.query_row("SELECT started_at FROM live_rotations WHERE kind = ? AND ref = ?", params![l.kind, l.r#ref], |r| r.get(0)).optional()?,
+                None => None,
+            };
+            Ok::<_, Error>((link, claimed.filter(|at| *at > now - LIVE_ROTATION_HELD_MS)))
         })?;
-        Ok(match pending {
-            Some(p) => Applied::pending(p),
-            // Done since (its row says how), or not a live link's (still being issued).
-            None => Applied { change: None, items: vec![], warnings: vec![format!("{key}'s rotation is still going, or finished just now: its `secrets.rotate` audit row and a rotation.succeeded or rotation.failed event say how it ended")], request: None, pending: None },
+        let (kind, r#ref) = link.map(|l| (l.kind, l.r#ref)).unwrap_or_default();
+        let pending = Pending { kind, r#ref, started_at: claimed.unwrap_or(asked), key: key.to_string() };
+        Ok(match claimed {
+            Some(_) => Applied::pending(pending),
+            // A managed link's (still being issued), or a live one done since (its row says how).
+            None => Applied {
+                change: None,
+                items: vec![],
+                warnings: vec![format!("{key}'s rotation is still going, or finished just now: its `secrets.rotate` audit row and a rotation.succeeded or rotation.failed event say how it ends")],
+                request: None,
+                pending: Some(pending),
+            },
         })
     }
 
@@ -474,7 +587,7 @@ impl Secrets {
                 caller.need(Action::Admin, &Scope::at(project, slug, &path))?;
                 // One rotation of a resource at a time, claimed before its product is asked: a
                 // retry while one runs (a client the edge cut off) answers that one.
-                let started = match self.claim_live_rotation(&link, caller)? {
+                let started = match self.claim_live_rotation(&link, caller, (project, slug, &path, key))? {
                     Ok(started) => started,
                     // A leak isn't answered by one already running: the leaked value may be the
                     // password that one just set. It fails, and the leak says so.
@@ -670,6 +783,25 @@ impl Secrets {
         let o = self.sweep_outbound()?;
         out.synced += o.synced;
         out.failed += o.failed;
+        let r = self.sweep_rotations()?;
+        out.rotated += r.rotated;
+        out.failed += r.failed;
+        Ok(out)
+    }
+
+    /// Rotations that wait on a product (a live link's resource; roll apps may redeploy for 15
+    /// minutes), apart from the other background work so they never hold it up: leaked live
+    /// links' rotations ([`Secrets::respond`] queues them), and live rotations whose node stopped
+    /// midway, recorded as ones that may have changed the credential.
+    pub fn sweep_rotations(&self) -> Result<Swept> {
+        let mut out = Swept::default();
+        match self.sweep_interrupted_rotations() {
+            Ok(n) => out.failed += n,
+            Err(e) => tracing::warn!("recording live rotations whose node stopped failed: {e}"),
+        }
+        let (rotated, failed) = self.rotate_queued_leaks()?;
+        out.rotated += rotated;
+        out.failed += failed;
         Ok(out)
     }
 
