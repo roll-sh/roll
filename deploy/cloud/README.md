@@ -142,6 +142,13 @@ Every later `aws cloudformation deploy` of the stack takes the same `--s3-bucket
   instead: the workspace template made from the same Dockerfile built for amd64, once
   `roll-cloud/agent37-api-key` holds the API key (docs/code/agents.md, "Sandboxes"). The
   defaults are the testing size in docs/cloud/README.md, "Cost".
+- roll code's GitHub App (docs/code/github-app.md) is off until `GitHubAppId` is set, with
+  `GitHubAppSlug`: first put the App's private key (the PEM) in `roll-cloud/github-app-private-key`
+  and its webhook secret in `roll-cloud/github-app-webhook-secret`. `GitHubAppClientId` turns on
+  people's own GitHub authorization (picking and importing their own repositories; callback
+  `https://api.<Domain>/v1/code/github/callback`) once `roll-cloud/github-app-client-secret` holds
+  the App's client secret. `GET https://api.<Domain>/v1/code/github` then says `configured` and
+  `user_auth`.
 
 Read the outputs:
 

@@ -1,6 +1,7 @@
 import type { DiffStat, ProviderInfo, Run, RunStatus, Thread, ThreadStatus, Usage } from "@/lib/agents-api";
 import { changesTitle, threadChanges } from "@/lib/agents-collection";
 import { delegatedTasks } from "@/lib/agents-worklog";
+import { signInCommand } from "@/lib/agents-login";
 
 /** `deliveredLabel` with what didn't complete in red: "2 delegated tasks finished · Build, Docs failed". */
 export function DeliveredText({ run }: { run: Pick<Run, "prompt" | "delivers"> }) {
@@ -98,15 +99,11 @@ export function modelName(providers: readonly ProviderInfo[], provider: string, 
 }
 
 /**
- * The command that logs a provider in, run in a terminal on the machine. A sandbox has no browser,
- * so it gets the device flows (print a URL, take a code) that work from any screen.
+ * The command that logs a provider in, run in a terminal on the machine (`lib/agents-login.ts`). A
+ * sandbox has no browser, so it gets the device flows (print a URL, take a code) that work from any
+ * screen.
  */
-export function loginCommand(p: ProviderInfo, sandbox = false): string {
-  if (p.id === "claude") return "claude /login";
-  if (p.id === "codex") return sandbox ? "codex login --device-auth" : "codex login";
-  if (p.id.startsWith("acp:")) return `${p.id.slice(4)} auth login`;
-  return `${p.id} login`;
-}
+export const loginCommand = (p: ProviderInfo, sandbox = false) => signInCommand(p, sandbox);
 
 export function shortPath(path: string, home?: string | null) {
   if (home && path.startsWith(home)) return `~${path.slice(home.length)}`;

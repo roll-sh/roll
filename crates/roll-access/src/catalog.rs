@@ -508,6 +508,7 @@ pub const OPERATOR_ONLY: &[(&str, &str)] = &[
     ("/v1/access/clients/{id}/rotate", "a token rotates no machine client's credential: the operator, or a person signed in, rotates their own"),
     ("/v1/access/audit/sinks", "where the audit log is sent is the operator's choice"),
     ("/v1/mcp/upstreams/{id}/connect", "a token never signs a person in to an upstream MCP server: a person does, signed in to roll"),
+    ("/v1/code/github/callback", "a person's GitHub authorization ends in the browser that started it (its cookie and the state), never with a token"),
     ("/v1/mcp/upstreams/{id}/connect/callback", "a sign-in to an upstream MCP server ends in the browser session that started it, never with a token"),
     ("/v1/mcp/upstreams/{id}/connection", "a token never ends a person's connection to an upstream MCP server: the person does, signed in, or the operator drops it"),
     ("/v1/access/audit/sinks/{id}", "where the audit log is sent is the operator's choice"),
@@ -2339,6 +2340,13 @@ static ROWS: &[Row] = &[
     row("*", "/v1/code/review-apps/{id}/", "code", ADMIN, Tgt::Product),
     row("GET", "/v1/code/github", "code", R, Tgt::Product),
     row("GET", "/v1/code/github/installations", "code", ADMIN, Tgt::Product),
+    // A person's own GitHub authorization for an owner (roll code checks the owner is the caller's
+    // to manage): who it is and what it reaches are reads; starting one, and dropping it, connect
+    // an outside account: admin. Its callback is operator-only for grants (below).
+    row("GET", "/v1/code/github/me", "code", R, Tgt::Product),
+    row("DELETE", "/v1/code/github/me", "code", ADMIN, Tgt::Product),
+    row("POST", "/v1/code/github/me/authorize", "code", ADMIN, Tgt::Product),
+    row("GET", "/v1/code/github/me/repos", "code", R, Tgt::Product),
     // git smart HTTP with a scoped token (Basic: any user name, the token as password).
     row("GET", "/git/{owner}/{repo}/info/refs", "code", R, one(REPO, "git-repo")),
     row("POST", "/git/{owner}/{repo}/git-upload-pack", "code", R, one(REPO, "git-repo")),
