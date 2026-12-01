@@ -540,8 +540,10 @@ impl Lookup {
         for (k, desc, nulls_first, coll, pad) in &self.keys {
             let Some(v) = k.run(l) else { return false };
             if v.is_null() {
-                // (An equality with NULL finds nothing: the scan still counts.)
-                sc.loops += 1;
+                // (An equality with NULL finds nothing, and no scan is counted: _bt_first
+                // leaves before its count when the keys can't be satisfied, qual_ok, as the
+                // scan node does. PostgreSQL 18.6 over 404 outer rows, one with a NULL key:
+                // idx_scan 403, golden a360_nestloop_batches.)
                 return true;
             }
             // (A bpchar probe of a char(n) key, padded as the key is stored.)
@@ -1222,11 +1224,8 @@ impl Lookup {
             match how {
                 How::Batch => {}
                 How::Left => got.push(Got::Left),
-                How::Null => {
-                    // (An equality with NULL finds nothing: the scan still counts.)
-                    sc.loops += 1;
-                    got.push(Got::Rows(n as u32, n as u32));
-                }
+                // (An equality with NULL finds nothing, and no scan is counted: `rows_under`.)
+                How::Null => got.push(Got::Rows(n as u32, n as u32)),
                 How::Alone => match self.rows(l, &mut one, sc) {
                     true => {
                         out.append(&mut one);
@@ -1527,11 +1526,8 @@ impl Lookup {
             match how {
                 How::Batch => {}
                 How::Left => got.push(Got::Left),
-                How::Null => {
-                    // (An equality with NULL finds nothing: the scan still counts.)
-                    sc.loops += 1;
-                    got.push(Got::Rows(n as u32, n as u32));
-                }
+                // (An equality with NULL finds nothing, and no scan is counted: `rows_under`.)
+                How::Null => got.push(Got::Rows(n as u32, n as u32)),
                 How::Alone => match self.rows_cols(l, &mut one, sc) {
                     true => {
                         out.append(&mut one);
