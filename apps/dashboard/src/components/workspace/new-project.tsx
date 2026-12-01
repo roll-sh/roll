@@ -1,6 +1,6 @@
 import { Check, Lock, Plus, X } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
-import { useState, useSyncExternalStore } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { addRepo, needsOwner, pickKey, type RepoPick } from "@/lib/project-repos";
 import { DESCRIPTION_MAX, PROJECT_NAME, type ResourceKind, type WorkspaceIcon, type WorkspaceProject } from "@/lib/workspace-api";
 import { CREATABLE, freeSpot, KIND_BLURB, KIND_LABEL, suggestName } from "@/lib/workspace-resources";
@@ -18,6 +18,20 @@ const setOpen = (v: boolean) => {
   for (const l of listeners) l();
 };
 export const openNewProject = () => setOpen(true);
+// Back from connecting GitHub (the repository list sent the person there): the list opens again.
+let resume = false;
+const RESUME = "new";
+/** What was typed before the trip, so the dialog comes back as it was left. */
+const DRAFT = "roll:new-project:draft";
+function draft(): { name?: string; description?: string } {
+  try {
+    const kept = sessionStorage.getItem(DRAFT);
+    sessionStorage.removeItem(DRAFT);
+    return kept ? JSON.parse(kept) : {};
+  } catch {
+    return {};
+  }
+}
 const useOpen = () =>
   useSyncExternalStore(
     (l) => (listeners.add(l), () => listeners.delete(l)),
@@ -32,6 +46,14 @@ const useOpen = () =>
 export function NewProjectDialog() {
   const shown = useOpen();
   const [key, setKey] = useState(0);
+  useEffect(() => {
+    const url = new URL(window.location.href);
+    if (url.searchParams.get(RESUME) !== "project") return;
+    url.searchParams.delete(RESUME);
+    window.history.replaceState(window.history.state, "", url);
+    resume = true;
+    setOpen(true);
+  }, []);
   return (
     <Dialog
       open={shown}
@@ -56,12 +78,17 @@ const slug = (s: string) =>
 function Form({ onDone }: { onDone: () => void }) {
   const ws = useWorkspace();
   const navigate = useNavigate();
-  const [name, setName] = useState("");
-  const [description, setDescription] = useState("");
+  const [kept] = useState(() => (resume ? draft() : {}));
+  const [name, setName] = useState(typeof kept.name === "string" ? slug(kept.name) : "");
+  const [description, setDescription] = useState(typeof kept.description === "string" ? kept.description.slice(0, DESCRIPTION_MAX) : "");
   const [icon, setIcon] = useState<WorkspaceIcon | null>(null);
   const [kinds, setKinds] = useState<Set<ResourceKind>>(new Set());
   const [picks, setPicks] = useState<RepoPick[]>([]);
-  const [picking, setPicking] = useState(false);
+  const [picking, setPicking] = useState(() => {
+    const again = resume;
+    resume = false;
+    return again;
+  });
   const at = useRepoOwner();
   // The project, once it's made: a repository that failed after it is tried again, not the project.
   const [made, setMade] = useState<WorkspaceProject | null>(null);
@@ -162,6 +189,15 @@ function Form({ onDone }: { onDone: () => void }) {
                 }}
               >
                 <RepoPicker
+                  owner={at.owner}
+                  returnTo={`${window.location.pathname}?${RESUME}=project`}
+                  onLeave={() => {
+                    try {
+                      sessionStorage.setItem(DRAFT, JSON.stringify({ name, description }));
+                    } catch {
+                      // No storage (a private window): the dialog comes back empty.
+                    }
+                  }}
                   suggest={clean || "my-app"}
                   taken={new Set(picks.map(pickKey))}
                   autoFocus

@@ -7,7 +7,7 @@ import { NameHint, useRepoName } from "../code/names";
 import { enterSubmits } from "../ui";
 import { Head, Label } from "./inspector";
 import { KindTile } from "./kind";
-import { OwnerField, RepoMark, RepoPicker, useRepoOwner } from "./repo-picker";
+import { OwnerField, RepoMark, RepoPicker, useRepoOwner, type RepoOwner } from "./repo-picker";
 
 const field = "h-8 w-full rounded-lg border border-line-2 bg-canvas px-2.5 font-mono text-[12px] outline-none placeholder:text-subtle focus:border-accent/60";
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -31,6 +31,8 @@ export function NewRepoSheet({
   onAdded: (r: Repo) => void;
 }) {
   const [pick, setPick] = useState<Exclude<RepoPick, { type: "existing" }> | null>(null);
+  // One owner for the sheet: whose GitHub the list reads, and who a new repository is made under.
+  const at = useRepoOwner();
   const [adding, setAdding] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -45,12 +47,12 @@ export function NewRepoSheet({
     });
   };
 
-  if (pick) return <Details key={pick.type === "github" ? pick.repo.full_name : pick.name} project={project} pick={pick} spot={spot} onBack={() => setPick(null)} onClose={onClose} onAdded={onAdded} />;
+  if (pick) return <Details key={pick.type === "github" ? pick.repo.full_name : pick.name} project={project} pick={pick} at={at} spot={spot} onBack={() => setPick(null)} onClose={onClose} onAdded={onAdded} />;
   return (
     <>
       <Head tile={<KindTile kind="repo" size={30} />} title="Add a repository" sub={<>The code {project.name} is built from</>} onClose={onClose} />
       <div className="relative flex min-h-0 flex-1 flex-col border-t border-line">
-        <RepoPicker suggest={project.name} onPick={choose} autoFocus className="flex-1" />
+        <RepoPicker owner={at.owner} suggest={project.name} returnTo={`/dashboard/projects/${project.id}?add=repo`} onPick={choose} autoFocus className="flex-1" />
         {adding && (
           <div className="fade-in absolute inset-0 grid place-items-center bg-sheet/80 text-[12px] text-muted" role="status">
             <span className="flex items-center gap-2">
@@ -68,6 +70,7 @@ export function NewRepoSheet({
 function Details({
   project,
   pick,
+  at,
   spot,
   onBack,
   onClose,
@@ -75,13 +78,13 @@ function Details({
 }: {
   project: WorkspaceProject;
   pick: Exclude<RepoPick, { type: "existing" }>;
+  at: RepoOwner;
   spot: { x: number; y: number };
   onBack: () => void;
   onClose: () => void;
   onAdded: (r: Repo) => void;
 }) {
   const github = pick.type === "github" ? pick.repo : null;
-  const at = useRepoOwner();
   const [name, setName] = useState(github ? github.name : pick.type === "new" ? pick.name : "");
   const [visibility, setVisibility] = useState<Visibility>(github ? (github.private ? "private" : "public") : "private");
   const [branch, setBranch] = useState("main");
