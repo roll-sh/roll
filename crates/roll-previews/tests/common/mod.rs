@@ -496,6 +496,8 @@ pub struct FakeApps {
     pub files: Mutex<HashMap<String, Vec<u8>>>,
     /// Services the runtime says run on this node, and those put to sleep.
     pub running: Mutex<std::collections::HashSet<(String, String)>>,
+    /// The hosts each preview's egress proxy refused, as the engine's timer pass asks for them.
+    pub refused: Mutex<HashMap<String, Vec<String>>>,
     pub slept: Mutex<Vec<(String, String)>>,
     /// The PNG every screenshot is (unset: the backend can't take one), and the previews taken.
     pub shot: Mutex<Option<Vec<u8>>>,
@@ -749,11 +751,14 @@ impl Apps for FakeApps {
     fn status(&self, p: &str, s: &str) -> Option<ServiceState> {
         self.running.lock().contains(&(p.to_string(), s.to_string())).then_some(ServiceState::Running)
     }
+    fn running(&self) -> Vec<(String, String)> {
+        self.running.lock().iter().cloned().collect()
+    }
     fn warm(&self, _: &str, _: &str) -> bool {
         false
     }
-    async fn egress_refused(&self, _: &str) -> Vec<String> {
-        Vec::new()
+    async fn egress_refused(&self, p: &str) -> Vec<String> {
+        self.refused.lock().get(p).cloned().unwrap_or_default()
     }
     async fn intercepted(&self, _: &str) -> Option<roll_previews::AppsIntercepted> {
         None

@@ -445,9 +445,9 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     `roll agent up` (orchestrator, SQLite store, git worktrees and checkpoints, PTYs, the
     orchestrator MCP, the relay link, and the providers in `provider/{codex,claude,acp}`).
     `crates/code-control/src/agents/` is the relay and `/v1/code/agents` (machines, device login,
-    the mirror, SSE, commands, grants, sandboxes, shares). `apps/dashboard` has them in the
-    header of every page, opening as a popup (canvas, conversations, new agent; no nav page), and
-    filling the window at `/dashboard/agents`; `apps/desktop` is the Electron shell (roll in its
+    the mirror, SSE, commands, grants, sandboxes, shares). `apps/dashboard` has them as a
+    row in the sidebar's nav on every page, opening as a popup (canvas, conversations, new agent;
+    no page of their own in the shell), and filling the window at `/dashboard/agents`; `apps/desktop` is the Electron shell (roll in its
     main window, the agents in an Agents window).
   - The daemon owns the truth for its machine; the relay only mirrors full records (upserts keyed
     by id, newest `seq` wins) and forwards commands. Never make the relay decide thread state.
@@ -571,6 +571,11 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     are fenced by the ownership markers in object storage (`Store::claim_next`), never by the
     lease's epoch, and acknowledged once their WAL batch is in object storage. A call about one
     cluster under `/v1/search/clusters/{id}/` runs on its owner; put new ones there.
+  - OTLP over gRPC (`search-server/src/grpc.rs`, HTTP/2 on the REST port; logs-end-to-end.md,
+    "gRPC") is a transport onto the OTLP/HTTP intake: a call becomes that intake's request and
+    goes down the listener's own path (the allowlist, auth, budgets, the bounded inflate, the
+    fleet's forward). Never authenticate, inflate or decode a message in it, and never size
+    anything from a message's length prefix. The REST API stays HTTP/1.1.
   - Elasticsearch's YAML suites and module sources are downloaded at test time into `target/`
     (they aren't Apache-licensed): never commit them. Only test ids go in
     `crates/search-yaml/baseline/`, and a pass count only goes up (`docs/search/compatibility.md`

@@ -45,7 +45,7 @@ The answer:
   - what was made through the project, or set to it: the resource's **home** (`homes`, D6). A
     create the evaluator places with `X-Roll-Project` sets it; `PUT …/homes/{kind}/{ref}` moves it.
     Only kinds whose ids are never given out again have one (`HOME_KINDS`: postgres, redis,
-    stream, nosql, search, service); a product deleting the resource drops it
+    stream, nosql, search, service, mcp_upstream); a product deleting the resource drops it
     (`Workspace::forget_resource`). A person homes or places only what `Owners` says is theirs;
   - what `Owners` (set by rolld) says is one of the project's **owners'** (role `owner`):
     - for the person who made the project, as before members: everything, when they're an admin
@@ -112,12 +112,15 @@ off the rest.
 
 - **Name**: 1–48 characters of `[a-z0-9-]`, not starting or ending with `-`. Names are unique per
   owner.
-- **Kind**: `postgres`, `redis`, `stream`, `bucket`, `nosql`, `search`, `queue`, `tasks`, `repo` or
+- **Kind**: `postgres`, `redis`, `stream`, `bucket`, `nosql`, `search`, `queue`, `tasks`, `repo`,
   `service` (a roll apps service, docs/apps/README.md; roll apps places a new service on its
-  project's canvas itself).
+  project's canvas itself) or `mcp_upstream` (an upstream MCP server roll's gateway fronts,
+  docs/mcp.md "In a project"; registered in a project, it's at home there and placed on its
+  canvas by the gateway, and the project's members reach it by role).
 - **Ref**: the product's own id, 1–200 characters. It is a Postgres project id, a Redis database
   id, a stream id, a bucket name, a NoSQL database id, a search cluster id, a queues vhost name, a
-  tasks tenant id, `owner/name` for a repo, or a service id (`svc_…`). In a path it is
+  tasks tenant id, `owner/name` for a repo, a service id (`svc_…`), or an upstream MCP server's id
+  (`mcpu_…`, never its name). In a path it is
   one percent-encoded segment (`acme%2Fsite`).
 
 ## Routes
@@ -161,6 +164,11 @@ Bodies are JSON. Every error is `{"error": string}`, plus a `code` when a produc
 - `PUT` adds the resource, moves it on the canvas, or moves it from another project of the same
   owner, in one write.
   `added_at` changes only when the resource joins a project.
+- A product's hook runs after a canvas gains or loses a resource (`Workspace::on_canvas`, with
+  the project's id; a move between projects tells both), outside the write and on the node that
+  made the change. roll previews discovers the project at once, so a repo taken off a canvas has
+  its previews go on the next pass (docs/previews.md, "Converging"). A hook that's missed (a
+  crash after the commit) is the sweep's to find.
 - `DELETE` of a project removes the project and its membership rows, once every product that
   registered a veto (`Workspace::before_delete`) agrees; a refusal is answered as the product gave
   it, `{"error", "code"}`. roll secrets refuses while the project holds secrets: 403 for anyone

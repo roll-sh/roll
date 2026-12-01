@@ -149,10 +149,13 @@ pub enum Kind {
     Repo,
     /// A roll apps service (`svc_…`; docs/apps/README.md).
     Service,
+    /// An upstream MCP server roll's MCP gateway fronts (`mcpu_…`; docs/mcp.md, "Gateway").
+    #[serde(rename = "mcp_upstream")]
+    McpUpstream,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 10] = [Kind::Postgres, Kind::Redis, Kind::Stream, Kind::Bucket, Kind::Nosql, Kind::Search, Kind::Queue, Kind::Tasks, Kind::Repo, Kind::Service];
+    pub const ALL: [Kind; 11] = [Kind::Postgres, Kind::Redis, Kind::Stream, Kind::Bucket, Kind::Nosql, Kind::Search, Kind::Queue, Kind::Tasks, Kind::Repo, Kind::Service, Kind::McpUpstream];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -166,6 +169,7 @@ impl Kind {
             Kind::Tasks => "tasks",
             Kind::Repo => "repo",
             Kind::Service => "service",
+            Kind::McpUpstream => "mcp_upstream",
         }
     }
 
@@ -248,6 +252,10 @@ pub enum HomeBack {
 /// a recovery window).
 pub type OnDelete = Box<dyn Fn(&Deleting<'_>) + Send + Sync>;
 
+/// Run after a project's canvas gains or loses a resource ([`Workspace::on_canvas`]): the
+/// project's id. A resource moved from one project to another tells both.
+pub type OnCanvas = Box<dyn Fn(&str) + Send + Sync>;
+
 /// Who owns a product's resource, as far as a person's project may stand for it: rolld answers
 /// from the products' own records (a repo under the person's roll code owner), and an admin's
 /// projects stand for anything. Looked up on every use; a failed lookup is a no.
@@ -281,6 +289,7 @@ pub struct Workspace {
     db: Db,
     before_delete: std::sync::RwLock<Vec<BeforeDelete>>,
     on_delete: std::sync::RwLock<Vec<OnDelete>>,
+    on_canvas: std::sync::RwLock<Vec<OnCanvas>>,
     owners: std::sync::OnceLock<std::sync::Arc<dyn Owners>>,
     people: std::sync::OnceLock<std::sync::Arc<dyn People>>,
     /// roll-access's grants as they are now, for an invite's inviter at accept time.
@@ -328,7 +337,7 @@ impl Workspace {
         })?;
         // Members came after owners: every project's maker is its owner.
         db.migrate("workspace-members", members::migrate)?;
-        Ok(Workspace { db, before_delete: Default::default(), on_delete: Default::default(), owners: Default::default(), people: Default::default(), grants: Default::default(), web_url: Default::default(), on_event: Default::default(), on_homed: Default::default(), in_delete: Default::default(), in_restore: Default::default() })
+        Ok(Workspace { db, before_delete: Default::default(), on_delete: Default::default(), on_canvas: Default::default(), owners: Default::default(), people: Default::default(), grants: Default::default(), web_url: Default::default(), on_event: Default::default(), on_homed: Default::default(), in_delete: Default::default(), in_restore: Default::default() })
     }
 
     /// Every project `scope` sees, with its resources, oldest first.
@@ -644,6 +653,20 @@ impl Workspace {
         self.on_delete.write().expect("on_delete").push(f);
     }
 
+    /// Run `f` after a resource is put on a project's canvas or taken off it, outside the
+    /// transaction, on the node that made the change (roll previews: the project is discovered at
+    /// once, so a repo taken off has its previews go then, not at the next sweep). Not for a
+    /// resource only moved on the canvas it's on. It must not block.
+    pub fn on_canvas(&self, f: OnCanvas) {
+        self.on_canvas.write().expect("on_canvas").push(f);
+    }
+
+    fn canvas_changed(&self, project: &str) {
+        for f in self.on_canvas.read().expect("on_canvas").iter() {
+            f(project);
+        }
+    }
+
     /// Put a resource in project `id` at (`x`, `y`): add it, move it on the canvas, or move it
     /// out of another project of the same owner. `added_at` is kept while it stays in the same
     /// project.
@@ -655,13 +678,20 @@ impl Workspace {
             return Err(Error::BadRequest("x and y must be finite numbers".into()));
         }
         let now = self.db.now_ms()?;
-        self.db.write(|c| {
+        // Where it was before, when that's another project (or nowhere): told after the write,
+        // which may run again.
+        let mut was: Option<Option<String>> = None;
+        let placed = self.db.write(|c| {
             let owner = owner_of(c, scope, id)?;
             let current = c
                 .query_row("SELECT project_id, added_at FROM resources WHERE owner = ? AND kind = ? AND ref = ?", [owner.as_str(), kind.as_str(), r#ref], |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
                 })
                 .optional()?;
+            was = match &current {
+                Some((project, _)) if project == id => None,
+                other => Some(other.as_ref().map(|(project, _)| project.clone())),
+            };
             let added_at = match &current {
                 Some((project, added_at)) if project == id => *added_at,
                 _ => now,
@@ -677,8 +707,15 @@ impl Workspace {
                     params![owner, kind.as_str(), r#ref, id, x, y, added_at],
                 )?;
             }
-            Ok(Resource { kind, r#ref: r#ref.to_string(), x, y, added_at })
-        })
+            Ok::<_, Error>(Resource { kind, r#ref: r#ref.to_string(), x, y, added_at })
+        })?;
+        if let Some(from) = was {
+            self.canvas_changed(id);
+            if let Some(from) = from {
+                self.canvas_changed(&from);
+            }
+        }
+        Ok(placed)
     }
 
     /// Take a resource out of project `id`.
@@ -693,7 +730,9 @@ impl Workspace {
                 0 => Err(Error::NotFound(format!("{} {ref:?} isn't in project {id}", kind.as_str()))),
                 _ => Ok(()),
             }
-        })
+        })?;
+        self.canvas_changed(id);
+        Ok(())
     }
 }
 

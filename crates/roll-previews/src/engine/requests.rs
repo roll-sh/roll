@@ -1233,6 +1233,8 @@ impl Engine {
             0 => "no longer kept: its rules decide when it goes".to_string(),
             h => format!("kept for {h} hours past its TTL"),
         })?;
+        // When it goes moved: its project's next discovery says so, and keeps its due time.
+        self.kick_project(&r.project_id);
         self.store.view(self.store.row(id)?)
     }
 

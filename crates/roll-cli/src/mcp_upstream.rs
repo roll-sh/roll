@@ -16,9 +16,13 @@ use std::fmt::Write as _;
 
 #[derive(Subcommand)]
 pub enum Upstream {
-    /// The upstream MCP servers you reach: every one for the operator, the ones that take a
-    /// sign-in for a person (with their own connection to each).
-    List,
+    /// The upstream MCP servers you reach: every one for the operator; for a person, the ones that
+    /// take a sign-in (with their own connection to each) and their projects'.
+    List {
+        /// Only the ones at home in this workspace project (prj_…).
+        #[arg(long)]
+        project: Option<String>,
+    },
     /// Register an upstream MCP server (Streamable HTTP). None of its tools is offered until it's
     /// reviewed (`roll mcp upstream review`).
     Add(Add),
@@ -116,6 +120,11 @@ pub struct Add {
     /// The scopes asked for, space separated (default: the ones the upstream names).
     #[arg(long)]
     scopes: Option<String>,
+    /// Register it in this workspace project (prj_…): its members reach it as their roles there
+    /// allow, and its admins may register one. Without it, it's the whole deployment's (the
+    /// operator's).
+    #[arg(long)]
+    project: Option<String>,
     // A secret on the command line is in the shell's history and the process list: these two
     // exist only to say where it goes instead, and their values are never read.
     #[arg(long, hide = true)]
@@ -389,6 +398,9 @@ fn print_upstream(d: &Value) {
         None => "never reviewed".to_string(),
     };
     println!("{}  {}  {}  {}  {reviewed}", cell(&d["name"]), cell(&d["id"]), cell(&d["origin"]), cell(&d["auth"]));
+    if let Some(p) = d["project"].as_str() {
+        println!("project: {}", line(p));
+    }
     if let Some(c) = d["credential"].as_object() {
         println!("credential: in {}{}", cell(&c["header"]), c["scheme"].as_str().map(|w| format!(" ({})", line(w))).unwrap_or_default());
     }
@@ -477,6 +489,9 @@ fn new_upstream(a: Add) -> anyhow::Result<Value> {
         bail!("a secret never goes on the command line (it stays in your shell's history and shows in the process list): pass {flag} and pipe it in. Nothing was registered; treat what you typed as seen");
     }
     let mut body = json!({ "name": a.name, "url": a.url });
+    if let Some(p) = a.project {
+        body["project"] = json!(p);
+    }
     match a.auth {
         Auth::Shared => {
             if a.issuer.is_some() || a.client_id.is_some() || a.scopes.is_some() {
@@ -548,8 +563,12 @@ fn go_ahead(yes: bool, question: &str) -> anyhow::Result<()> {
 
 pub async fn upstream(api: &Api, json_out: bool, cmd: Upstream) -> anyhow::Result<()> {
     match cmd {
-        Upstream::List => {
-            let list = api.get("/v1/mcp/upstreams").await?;
+        Upstream::List { project } => {
+            let path = match &project {
+                Some(p) => format!("/v1/mcp/upstreams?project={}", urlencoding::encode(p)),
+                None => "/v1/mcp/upstreams".to_string(),
+            };
+            let list = api.get(&path).await?;
             if json_out {
                 println!("{}", json_text(&list));
                 return Ok(());
@@ -559,10 +578,11 @@ pub async fn upstream(api: &Api, json_out: bool, cmd: Upstream) -> anyhow::Resul
                 println!("no upstream MCP servers here (an operator registers one: roll mcp upstream add <name> <url>)");
                 return Ok(());
             }
-            println!("{:<26} {:<16} {:<36} {:<7} {:>5}  {:<14} YOU", "ID", "NAME", "ORIGIN", "AUTH", "TOOLS", "REVIEWED");
+            println!("{:<26} {:<16} {:<36} {:<7} {:<17} {:>5}  {:<14} YOU", "ID", "NAME", "ORIGIN", "AUTH", "PROJECT", "TOOLS", "REVIEWED");
             for u in &list {
                 let reviewed = u["reviewed_at"].as_i64().map_or_else(|| "never".to_string(), |t| crate::ago(t / 1000));
-                println!("{:<26} {:<16} {:<36} {:<7} {:>5}  {reviewed:<14} {}", cell(&u["id"]), cell(&u["name"]), cell(&u["origin"]), cell(&u["auth"]), u["tools"].as_array().map_or(0, Vec::len), connection(u));
+                let project = u["project"].as_str().map_or_else(|| "-".to_string(), line);
+                println!("{:<26} {:<16} {:<36} {:<7} {project:<17} {:>5}  {reviewed:<14} {}", cell(&u["id"]), cell(&u["name"]), cell(&u["origin"]), cell(&u["auth"]), u["tools"].as_array().map_or(0, Vec::len), connection(u));
             }
         }
         Upstream::Add(a) => {
@@ -574,6 +594,9 @@ pub async fn upstream(api: &Api, json_out: bool, cmd: Upstream) -> anyhow::Resul
             }
             let name = cell(&up["name"]);
             println!("registered {name} ({}) at {}", cell(&up["id"]), cell(&up["origin"]));
+            if let Some(p) = up["project"].as_str() {
+                println!("it's project {}'s: its members reach it as their roles there allow", line(p));
+            }
             match up["auth"].as_str() {
                 Some("oauth") => println!("it takes each person's own sign-in: connect to it yourself ({}), then pin its tools with `roll mcp upstream review {name}` as yourself", dashboard(api)),
                 _ => println!("none of its tools is offered yet: read them with `roll mcp upstream show {name}`, then pin them with `roll mcp upstream review {name}`"),
