@@ -174,12 +174,15 @@ struct Held {
     chunks: Vec<Vec<u8>>,
     /// The batches' buffers, in the order met.
     bufs: Vec<Bytes>,
-    /// The batch before's buffers (where they lie): a block met again in the next batch is
-    /// counted once in `bytes`.
+    /// The batch before's buffers (where they lie, ascending): a block met again in the next
+    /// batch is counted once in `bytes`. And the batch being added's (where, how long; kept).
     seen: Vec<usize>,
-    /// The tails and the places of the batch being added (kept: no allocation a batch).
+    met: Vec<(usize, usize)>,
+    /// The tails and the places of the batch being added, and which of its buffers its kept
+    /// rows' values lie in (kept: no allocation a batch).
     tails: Vec<u8>,
     places: Vec<u8>,
+    used: Vec<bool>,
     /// What it holds, about: the chunks and the buffers (blocks the cache may have let go).
     bytes: usize,
 }
@@ -210,14 +213,9 @@ impl Held {
         let (Some(&first), Some(&last)) = (left.first(), left.last()) else { return };
         let theirs = batch.bufs();
         let (base, nb) = (self.bufs.len(), theirs.len());
-        for b in theirs {
-            if !self.seen.contains(&(b.as_ptr() as usize)) {
-                self.bytes += b.len();
-            }
-        }
-        self.seen.clear();
-        self.seen.extend(theirs.iter().map(|b| b.as_ptr() as usize));
-        self.bufs.extend(theirs.iter().cloned());
+        let mut used = std::mem::take(&mut self.used);
+        used.clear();
+        used.resize(nb, false);
         let (a, z) = (batch.key(first as usize), batch.key(last as usize));
         let klen = a.len();
         let share = sst::common_prefix(a, z);
@@ -247,6 +245,9 @@ impl Held {
                 let (buf, off, len) = batch.place(i as usize);
                 fits &= off < (1 << 24) && len < (1 << 16);
                 own |= buf == batch::OWN_BUF;
+                if let Some(u) = used.get_mut(buf as usize) {
+                    *u = true;
+                }
                 let place = buf.min(nb as u32) as u64 | (off as u64) << 8 | (len as u64) << 32;
                 let n = places.len();
                 places.extend_from_slice(&place.to_le_bytes());
@@ -254,8 +255,35 @@ impl Held {
             }
         }
         if !fits {
-            own = left.iter().any(|&i| batch.place(i as usize).0 == batch::OWN_BUF);
+            used.fill(false);
+            own = false;
+            for &i in left {
+                let buf = batch.place(i as usize).0;
+                own |= buf == batch::OWN_BUF;
+                if let Some(u) = used.get_mut(buf as usize) {
+                    *u = true;
+                }
+            }
         }
+        // (The buffers the kept rows' values lie in, each kept by a reference: a block counted
+        // once, met again in the batch (a batch of column blocks' rows and an L0 file's names
+        // the file's block again after each of theirs) or in the batch before. Not the others:
+        // a column block a batch made its rows from holds no value of theirs. Their places
+        // stay, empty.)
+        let mut met = std::mem::take(&mut self.met);
+        met.clear();
+        met.extend(theirs.iter().zip(&used).filter(|x| *x.1).map(|(b, _)| (b.as_ptr() as usize, b.len())));
+        met.sort_unstable();
+        met.dedup_by_key(|m| m.0);
+        for &(p, len) in &met {
+            if self.seen.binary_search(&p).is_err() {
+                self.bytes += len;
+            }
+        }
+        self.seen.clear();
+        self.seen.extend(met.iter().map(|m| m.0));
+        self.met = met;
+        self.bufs.extend(theirs.iter().zip(&used).map(|(b, &u)| if u { b.clone() } else { Bytes::new() }));
         if own {
             self.bufs.push(Bytes::copy_from_slice(batch.own()));
             self.bytes += batch.own().len();
@@ -276,7 +304,7 @@ impl Held {
                 Self::whole(c, batch.key(i as usize), buf.min(nb as u32), off, len);
             }
         }
-        (self.tails, self.places) = (tails, places);
+        (self.tails, self.places, self.used) = (tails, places, used);
     }
 
     /// A `WHOLE` row: its key's length and its key, its buffer among the batch's, the place
@@ -644,7 +672,8 @@ impl Rewrite {
                     return self.stop("too few rows deleted for the compaction");
                 }
                 if self.held.bytes as u128 * self.rows as u128 > self.hold as u128 * all as u128 {
-                    return self.stop("the table's rows are more than a statement holds");
+                    let why = format!("the table's rows are more than a statement holds ({} bytes for {all} of {} rows, {} buffers; it holds {})", self.held.bytes, self.rows, self.held.bufs.len(), self.hold);
+                    return self.stop(&why);
                 }
                 self.state = State::Keeping;
             }
