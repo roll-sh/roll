@@ -325,8 +325,9 @@ state, or draw a project's logo inline (only in an `<img>`).
   (32px tile, name at 14px/590, machine and path in mono, an `ok` tick), then Start an agent
   (primary, focused), Open settings, and a quiet "Add another" at the right.
 - **Empty and loading states:** loading shows the Horizon mark (40px, thinking) over a
-  shimmering line. With no machines, the globe (`RollMark`) shows big over the `DotField` with
-  both ways in. An empty view is one calm sentence with a text link back.
+  shimmering line. With no machines, the canvas shows one dashed tile in its middle (a
+  machine card's width, 296 px: a 32px tile with a plus, "Add a machine" at 13.5/590, one 12px
+  subtle line; the dash goes accent on hover and focus), which opens "Add a machine". An empty view is one calm sentence with a text link back.
 
 ## Type
 
