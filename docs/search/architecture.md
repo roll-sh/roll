@@ -652,12 +652,34 @@ probe credentials or learn the flavor or version. A name that isn't a cluster st
 401 it gets today: whether a cluster exists can be told from outside, as on Elastic Cloud (404
 from its proxy), and cluster names are DNS labels anyway.
 
-The **control plane** isn't filtered: `/v1/search` and the dashboard sit behind roll's own
-sign-in and tokens, as Elastic Cloud's console and API aren't subject to traffic filters. Its
-own requests to a cluster (the console, the per-index routes, links' API keys, previews'
-masking) run in process (`Control::call`, `Origin::Internal`). On a fleet they are forwarded to
-the owner signed with `INTERNAL_CLIENT` in place of an address. So the dashboard's console keeps
-working from anywhere, also on a cluster whose allowlist admits nobody the person is at.
+**Managing a cluster** isn't filtered: `/v1/search` and the dashboard sit behind roll's own
+sign-in and tokens, as Elastic Cloud's console and API aren't subject to traffic filters. A
+cluster's settings (the allowlist among them), keys, alerts, usage, metrics and audit log are
+reachable from anywhere (`search-control` `audit.rs`, `MANAGEMENT`), so a list that locks its
+owner out can still be changed. Branching is filtered by the parent's list (a copy of its data),
+on both routes that make one, and a branch's own list, when it differs from the parent's, needs
+`admin` on the parent (`api::branch_allowlist`: the person's `Reach`, or an operator's token's
+rules on the parent), so `write` can't make an open copy.
+
+**What a person sends on to the cluster through roll is filtered**: the console, the per-index
+routes, Discover, ES|QL, synonyms and the rest of `/v1/search/clusters/{id}/…` are that person's
+requests to the cluster's API, as Kibana's are on Elastic Cloud, where it sits behind the traffic
+filters. `api::audited` checks the list against the address rolld's gate decided
+(`roll_auth::ClientIp`: the connection's peer, or a trusted proxy's header when roll-access names
+one) before the route runs, on the cluster's owner, with the same `IpAllowlist::admits` the node
+asks. A refused request gets 403 `{"error": "Forbidden due to traffic filtering: …"}` and an
+entry in the cluster's audit log (README.md, "Audit log"). A route nobody classified is filtered.
+On a fleet the node a person reached hands that address to the owner signed, in the forward's
+`x-roll-code-client` (`cluster::on_owner`), and the owner's gate reads it from there: the owner's
+check is the one that counts.
+
+**roll's own requests** to a cluster run in process (`Control::call`, `Origin::Internal`), and on
+a fleet are forwarded to the owner signed with `INTERNAL_CLIENT` in place of an address: jobs,
+metering's sampling, migrations' copies, links' API keys, previews' masking, and any call that
+came with nobody's address. No allowlist filters them. They say who they are for in two headers
+only the node's own callers set (`x-roll-actor`, `x-roll-client-address`; the node drops both
+from every request with another origin): the person and their address for a request made on
+somebody's behalf, `roll` otherwise.
 A linked remote cluster's part of a cross-cluster search (README.md, "Cross-cluster search") is
 such a request too: it goes from the local cluster's node to the remote's owner in process or
 signed, never through the public endpoint, so the remote's allowlist doesn't apply to it (and

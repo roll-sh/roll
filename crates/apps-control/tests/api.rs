@@ -6758,9 +6758,18 @@ async fn a_worker_follows_its_queues_depth() {
     assert_eq!(settled(&w, &id, "production", r["id"].as_str().unwrap()).await["status"], "active");
     DEPTH_READ.lock().clear();
     DEPTH.store(25, Ordering::SeqCst);
-    w.apps.scale_workers().await;
+    // A background pass that began before the PATCH may still write the old queue's reading
+    // once; the next pass clears it, so wait for that (bounded) rather than racing it.
+    let mut env = Value::Null;
+    for _ in 0..300 {
+        w.apps.scale_workers().await;
+        env = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production"), None).await.1;
+        if env["scaling"]["backlog"].is_null() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert!(!DEPTH_READ.lock().contains(&"billing".to_string()), "another project's queue isn't read");
-    let (_, env) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production"), None).await;
     assert_eq!(env["scaling"]["backlog"], Value::Null, "{env}");
     let (_, logs) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production/logs"), None).await;
     assert!(logs.to_string().contains("queue billing isn't on this service's project"), "{logs}");
@@ -9109,6 +9118,7 @@ async fn a_projects_owner_is_emailed_by_default() {
     let w = world().await;
     let mail = Arc::new(FakeMail::default());
     w.apps.set_mailbox(mail.clone());
+    w.ws.set_people(Arc::new(Accounts));
     let project = w.apps.deps.workspace.as_ref().unwrap().create("usr_ada", "shop", "", None).unwrap().id;
     let new = |name: &str| json!({ "project": project, "name": name, "source": {"kind": "image", "image": "nginx:1.27"}, "run": {"port": 80} });
     assert_eq!(call(&w.api, "POST", "/v1/apps/services", Some(new("web"))).await.0, StatusCode::CREATED);
@@ -9131,6 +9141,73 @@ async fn a_projects_owner_is_emailed_by_default() {
     // An operator's project has no owner to email.
     let (st, _) = call(&w.api, "POST", &format!("/v1/apps/projects/{}/notifications", w.project), Some(json!({"kind": "email"}))).await;
     assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
+/// Accounts as roll accounts has them: every `usr_…` one can sign in, at its own address.
+struct Accounts;
+
+impl roll_workspace::People for Accounts {
+    fn person(&self, user: &str) -> Option<roll_workspace::Person> {
+        user.strip_prefix("usr_").map(|h| roll_workspace::Person { handle: h.into(), email: Some(format!("{user}@example.com")), admin: false })
+    }
+}
+
+/// Email to the team (Render's, Railway's, Heroku's; Vercel's to who pushed): a target's `to` is
+/// resolved from the project's memberships at each send, so a failed deploy mails its members as
+/// they are then (not one removed since), `admins` its admins and owners, and `author` the person
+/// who started it; the target shows its rule, never an address.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_deploy_emails_the_projects_people_as_they_are_now() {
+    let w = world().await;
+    let mail = Arc::new(FakeMail::default());
+    w.apps.set_mailbox(mail.clone());
+    w.ws.set_people(Arc::new(Accounts));
+    let project = w.ws.create("usr_ada", "team", "", None).unwrap().id;
+    for (user, role) in [("usr_bob", "admin"), ("usr_cy", "viewer"), ("usr_dee", "developer")] {
+        let (_, link) = w.ws.invite(&roll_workspace::Actor::operator(), &project, &format!("{user}@example.com"), role, None).unwrap();
+        w.ws.accept(user, link.split("token=").nth(1).unwrap(), None).unwrap();
+    }
+    let base = format!("/v1/apps/projects/{project}/notifications");
+    let mut targets = Vec::new();
+    for to in ["members", "admins", "author"] {
+        let (st, t) = call(&w.api, "POST", &base, Some(json!({"kind": "email", "to": to, "events": ["deploy.failed"]}))).await;
+        assert_eq!((st, &t["to"]), (StatusCode::CREATED, &json!(to)), "{t}");
+        targets.push(t["id"].as_str().unwrap().to_string());
+    }
+    assert!(!call(&w.api, "GET", &base, None).await.1.to_string().contains('@'), "rules, never addresses");
+    assert_eq!(call(&w.api, "POST", &base, Some(json!({"kind": "email", "to": "ops@example.com"}))).await.0, StatusCode::BAD_REQUEST);
+    // An event with no deploy has no author: said in the answer (and a delivery's log), mailed to no one.
+    let (_, test) = call(&w.api, "POST", &format!("{base}/{}/test", targets[2]), None).await;
+    assert!(test["ok"] == false && test["error"].as_str().is_some_and(|e| e.contains("no one to mail")), "{test}");
+    // dee leaves before anything fails; bob's own deploy fails its health check.
+    w.ws.remove_member(&roll_workspace::Actor::operator(), &project, "usr_dee").unwrap();
+    let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": project, "name": "web", "source": {"kind": "image", "image": "nginx:1.27"}, "run": {"port": 80, "health_path": "/healthz", "health_timeout_s": 1} }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{svc}");
+    let id = svc["id"].as_str().unwrap();
+    settled(&w, id, "production", svc["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    call(&w.api, "PATCH", &format!("/v1/apps/services/{id}/environments/production/variables"), Some(json!({"set": {"FAKE_UNHEALTHY": "1"}}))).await;
+    let mut req = Request::builder().method("POST").uri(format!("/v1/apps/services/{id}/environments/production/deploys")).header("content-type", "application/json").body(Body::from("{}")).unwrap();
+    req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_bob".into(), handle: "bob".into(), admin: false, code_owner: None, session: "ses_1".into() });
+    let resp = w.api.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let d: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(settled(&w, id, "production", d["id"].as_str().unwrap()).await["status"], "failed");
+    let to = |why: &str| -> Vec<String> {
+        let mut v: Vec<String> = mail.0.lock().iter().filter(|(_, subject, text)| subject.contains("deploy failed") && text.contains(why)).map(|(u, ..)| u.clone()).collect();
+        v.sort();
+        v.dedup();
+        v
+    };
+    for _ in 0..1000 {
+        if to("member of the project").len() >= 3 && to("admins and owners").len() >= 2 && !to("you started this deploy").is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(to("member of the project"), ["usr_ada", "usr_bob", "usr_cy"]);
+    assert_eq!(to("admins and owners"), ["usr_ada", "usr_bob"]);
+    assert_eq!(to("you started this deploy"), ["usr_bob"]);
+    assert!(!mail.0.lock().iter().any(|(u, ..)| u == "usr_dee"), "a member removed since gets nothing");
 }
 
 /// Any service runs a command on a schedule (Heroku Scheduler, Vercel crons): a job of its live

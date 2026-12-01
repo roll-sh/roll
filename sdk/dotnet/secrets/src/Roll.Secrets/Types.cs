@@ -18,11 +18,20 @@ public class RollSecretsException : Exception
         Code = code;
     }
 
+    internal RollSecretsException(int status, string? code, string message, TimeSpan? retryAfter)
+        : this(status, code, message)
+    {
+        RetryAfter = retryAfter;
+    }
+
     /// <summary>The HTTP status, or 0 when there was no answer.</summary>
     public int Status { get; }
 
     /// <summary>roll's code for the error, or null when the answer named none.</summary>
     public string? Code { get; }
+
+    /// <summary>A 429's <c>Retry-After</c>, or null when it gave none in seconds.</summary>
+    public TimeSpan? RetryAfter { get; }
 }
 
 /// <summary>A key that didn't resolve (a reference to nothing, a cycle, a link that failed).</summary>

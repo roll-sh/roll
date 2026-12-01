@@ -5695,9 +5695,11 @@ fn key_shares(cmd: KeyCmd) -> anyhow::Result<()> {
                     eprintln!("{shares} shares, any {threshold} recover the key: give each to a different holder.");
                 }
             }
-            // What a sealed start names, should this be the deployment key: the split, not a share.
+            // What a sealed start names, should this be the deployment key: the split and the key's
+            // check, never a share or the key.
             let set: String = keyshares::Share::parse(1, &parts[0])?.set.iter().map(|b| format!("{b:02x}")).collect();
-            eprintln!("For a deployment key, start rolld sealed with ROLL_SECRET_KEY_SEALED={set}:{threshold} (docs/secrets.md, \"Starting sealed\").");
+            let check = keyshares::deployment_key_check(key);
+            eprintln!("For a deployment key, start rolld sealed with ROLL_SECRET_KEY_SEALED={set}:{threshold}:{check} (docs/secrets.md, \"Starting sealed\").");
         }
         KeyCmd::Combine { out } => {
             let mut given: Vec<zeroize::Zeroizing<String>> = Vec::new();

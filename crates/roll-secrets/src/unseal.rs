@@ -8,8 +8,10 @@
 //!   log or error carries one.
 //! - A share of another split resets the progress, and so does a combination that fails (shares
 //!   that don't belong together, or a key that isn't the store's): holders start over.
-//! - The combined key must be the store's: [`check_key`] compares it with the key id recorded the
-//!   last time roll secrets opened ([`record_key`]), else with the projects' data keys.
+//! - The combined key must be the one `ROLL_SECRET_KEY_SEALED` names ([`Sealed::check`]), and the
+//!   store's: [`check_key`] compares it with the key id recorded the last time roll secrets
+//!   opened ([`record_key`]), else with the projects' data keys. A new store has nothing to
+//!   compare with, so there the name is the only check, and a setting without one unseals nothing.
 
 use crate::crypto::Keyring;
 use crate::{Result, kms};
@@ -50,36 +52,52 @@ const ADDRESS_WINDOW: Duration = Duration::from_secs(60);
 pub const FAILURES_PER_SET: i64 = 5;
 const FAILURE_WINDOW_MS: i64 = 3_600_000;
 
-/// `ROLL_SECRET_KEY_SEALED=<set id>:<threshold>`: which split unseals this node (`roll secrets
-/// key split` prints it). Naming the split keeps the first caller from choosing it.
+/// `ROLL_SECRET_KEY_SEALED=<set id>:<threshold>:<key check>`: which split unseals this node, and
+/// which key it must give ([`roll_keyshares::deployment_key_check`]), as `roll secrets key split`
+/// prints it. Naming the split keeps another split's shares out; naming the key keeps the first
+/// caller from choosing it, since shares for any key can be made from the split's id alone. The
+/// two-part form (from before splits printed the check) unseals only a store that can check the
+/// key itself ([`check_key`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sealed {
     pub set: [u8; 8],
     pub threshold: u8,
+    pub check: Option<[u8; 16]>,
+}
+
+fn unhex<const N: usize>(text: &str) -> Option<[u8; N]> {
+    let text = text.trim().to_ascii_lowercase();
+    if text.len() != N * 2 {
+        return None;
+    }
+    let mut out = [0u8; N];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(text.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 impl Sealed {
     pub fn parse(text: &str) -> std::result::Result<Sealed, String> {
-        let bad = || format!("ROLL_SECRET_KEY_SEALED is `<set id>:<threshold>` (16 hex characters, then 2 to 255), as roll secrets key split prints it; got `{}`", text.trim());
-        let (set, threshold) = text.trim().split_once(':').ok_or_else(bad)?;
-        let set = set.trim().to_ascii_lowercase();
-        if set.len() != 16 {
-            return Err(bad());
-        }
-        let mut id = [0u8; 8];
-        for (i, b) in id.iter_mut().enumerate() {
-            *b = u8::from_str_radix(&set[i * 2..i * 2 + 2], 16).map_err(|_| bad())?;
-        }
+        let bad = || format!("ROLL_SECRET_KEY_SEALED is `<set id>:<threshold>:<key check>` (16 hex characters, 2 to 255, 32 hex characters), as roll secrets key split prints it; got `{}`", text.trim());
+        let mut parts = text.trim().split(':');
+        let (Some(set), Some(threshold), check, None) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return Err(bad()) };
+        let set = unhex::<8>(set).ok_or_else(bad)?;
         let threshold: u8 = threshold.trim().parse().map_err(|_| bad())?;
         if threshold < 2 {
             return Err(bad());
         }
-        Ok(Sealed { set: id, threshold })
+        let check = check.map(|c| unhex::<16>(c).ok_or_else(bad)).transpose()?;
+        Ok(Sealed { set, threshold, check })
     }
 
     /// The split's id as `ROLL_SECRET_KEY_SEALED` names it.
     pub fn set_hex(set: &[u8; 8]) -> String {
-        set.iter().map(|b| format!("{b:02x}")).collect()
+        hex(set)
     }
 }
 
@@ -303,13 +321,29 @@ impl Unsealer {
                 return self.refuse(&mut self.progress.lock().unwrap(), StatusCode::BAD_REQUEST, "the shares give a key that isn't a deployment key: every share was dropped".into());
             }
         };
+        // The key ROLL_SECRET_KEY_SEALED names, before the store: on a new store it's the only check.
+        let check = roll_keyshares::deployment_key_check(&key);
+        if self.sealed.check.is_some_and(|c| hex(&c) != check) {
+            self.failed("the combined key isn't the one ROLL_SECRET_KEY_SEALED names").await;
+            return self.refuse(&mut self.progress.lock().unwrap(), StatusCode::BAD_REQUEST, "the shares give another key than this node's ROLL_SECRET_KEY_SEALED names: every share was dropped".into());
+        }
         let db = self.db.clone();
         match blocking(move || check_key(&db, &keys)).await {
             Ok(KeyCheck::Wrong) => {
                 self.failed("the combined key isn't the store's deployment key").await;
                 return self.refuse(&mut self.progress.lock().unwrap(), StatusCode::BAD_REQUEST, "the shares give a key that isn't this store's deployment key (an older split?): every share was dropped".into());
             }
-            Ok(KeyCheck::Unknown) => tracing::info!("roll secrets: unsealed with a key the store has nothing to check against yet (a new store)"),
+            // Shares for any key can be made from the split's id: with nothing naming the key, the
+            // first to post a threshold would choose it. Not counted as a failure: no try gets closer.
+            Ok(KeyCheck::Unknown) if self.sealed.check.is_none() => {
+                self.reset("a new store, and ROLL_SECRET_KEY_SEALED doesn't name the key");
+                return self.refuse(&mut self.progress.lock().unwrap(), StatusCode::CONFLICT, "this store has nothing to check the key against yet, and ROLL_SECRET_KEY_SEALED doesn't name it: start this node with the `<set id>:<threshold>:<key check>` that roll secrets key split prints. Every share was dropped".into());
+            }
+            Ok(KeyCheck::Unknown) => tracing::info!("roll secrets: unsealed with the key ROLL_SECRET_KEY_SEALED names (a new store)"),
+            Ok(KeyCheck::Matches) if self.sealed.check.is_none() => {
+                let named = format!("{}:{}:{check}", Sealed::set_hex(&self.sealed.set), self.sealed.threshold);
+                tracing::warn!(roll_secret_key_sealed = %named, "roll secrets: unsealed; ROLL_SECRET_KEY_SEALED doesn't name the key: set it to this value, which does (it reveals nothing of the key)");
+            }
             Ok(KeyCheck::Matches) => tracing::info!("roll secrets: unsealed"),
             Err(e) => {
                 self.reset("the store couldn't be read to check the key");
@@ -371,7 +405,7 @@ mod tests {
 
     fn sealed_for(shares: &[String]) -> Sealed {
         let s = Share::parse(1, &shares[0]).unwrap();
-        Sealed { set: s.set, threshold: s.threshold }
+        Sealed { set: s.set, threshold: s.threshold, check: None }
     }
 
     async fn post(u: &Arc<Unsealer>, from: [u8; 4], share: &str) -> (u16, Json) {
@@ -414,6 +448,54 @@ mod tests {
         assert_eq!(post(&u, [10, 0, 2, 1], &mine[0]).await.0, 429, "one address is limited");
         assert_eq!(post(&u, [10, 0, 2, 2], &mine[2]).await.1["have"], 1);
         assert_eq!(post(&u, [10, 0, 2, 2], &mine[0]).await, (200, json!({ "sealed": false, "have": 2, "need": 2 })));
+        assert_eq!(key.await.unwrap().as_str(), KEY);
+    }
+
+    /// Shares of `key` for split `set` (threshold 2), made from what anyone reading
+    /// `ROLL_SECRET_KEY_SEALED` or a share knows: the split's id and threshold.
+    fn forged(set: [u8; 8], key: &str) -> Vec<String> {
+        use base64::Engine as _;
+        use sha2::{Digest, Sha256};
+        let check = Sha256::new().chain_update(b"roll-key-shares:v1").chain_update(set).chain_update(key).finalize();
+        // Every coefficient 0: each share's bytes are the secret itself, and any two combine to it.
+        (1..=2u8)
+            .map(|index| {
+                let mut raw = vec![1u8];
+                raw.extend_from_slice(&set);
+                raw.extend_from_slice(&[2, index]);
+                raw.extend_from_slice(key.as_bytes());
+                raw.extend_from_slice(&check[..8]);
+                let sum = Sha256::new().chain_update("rlks_").chain_update(&raw).finalize();
+                raw.extend_from_slice(&sum[..4]);
+                format!("rlks_{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw))
+            })
+            .collect()
+    }
+
+    /// A new store has nothing to check a key against: shares forged for another key are refused
+    /// for not being the key ROLL_SECRET_KEY_SEALED names, and without the key named (its form from
+    /// before splits printed it) no key unseals it; the named key's own shares do.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_forged_split_doesnt_choose_a_new_stores_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("secrets.db")), "unseal").unwrap();
+        let mine: Vec<String> = roll_keyshares::split(KEY.as_bytes(), 3, 2).unwrap();
+        let unnamed = sealed_for(&mine);
+        let forged = forged(unnamed.set, OTHER);
+        assert_eq!(&roll_keyshares::combine(&forged).unwrap()[..], OTHER.as_bytes(), "the forgery is a valid split");
+
+        let (u, _) = Unsealer::new(unnamed, db.clone()).unwrap();
+        assert_eq!(post(&u, [10, 0, 3, 1], &forged[0]).await.1["have"], 1);
+        let (status, body) = post(&u, [10, 0, 3, 1], &forged[1]).await;
+        assert_eq!((status, &body["sealed"], &body["have"]), (409, &json!(true), &json!(0)), "{body}");
+
+        let named = Sealed::parse(&format!("{}:2:{}", Sealed::set_hex(&unnamed.set), roll_keyshares::deployment_key_check(KEY))).unwrap();
+        let (u, key) = Unsealer::new(named, db).unwrap();
+        post(&u, [10, 0, 3, 2], &forged[0]).await;
+        let (status, body) = post(&u, [10, 0, 3, 2], &forged[1]).await;
+        assert_eq!((status, &body["sealed"], &body["have"]), (400, &json!(true), &json!(0)), "{body}");
+        post(&u, [10, 0, 3, 2], &mine[1]).await;
+        assert_eq!(post(&u, [10, 0, 3, 2], &mine[0]).await, (200, json!({ "sealed": false, "have": 2, "need": 2 })));
         assert_eq!(key.await.unwrap().as_str(), KEY);
     }
 }

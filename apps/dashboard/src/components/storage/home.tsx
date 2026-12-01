@@ -237,7 +237,7 @@ function BucketList({ buckets, info, mtd }: { buckets: Bucket[]; info: StorageIn
                   {b.public && <PublicBadge />}
                   {b.parent && (
                     <span className="flex items-center gap-1 truncate text-[11px] text-subtle">
-                      <GitBranch className="size-3" /> {b.parent.name}
+                      <GitBranch className="size-3.5" /> {b.parent.name}
                     </span>
                   )}
                 </p>

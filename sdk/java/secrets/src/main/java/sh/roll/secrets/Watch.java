@@ -2,6 +2,9 @@ package sh.roll.secrets;
 
 import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.Supplier;
 
 /**
  * A running {@link RollSecrets#watch}: a daemon thread that follows the digest. {@link #close()}
@@ -37,11 +40,42 @@ public final class Watch implements AutoCloseable {
         return thread.isAlive() && !stopped;
     }
 
-    /** Stops the watch, abandoning a held long poll, and waits for its thread to end. */
+    /** The watch whose thread this is, so its requests go through {@link #start}. */
+    private static final ThreadLocal<Watch> CURRENT = new ThreadLocal<>();
+    /** The request in flight, which {@link #close()} cancels. */
+    private CompletableFuture<?> inflight;
+
+    /**
+     * Starts a request: at once on any thread but a watch's; on a watch's, only while it runs
+     * (checked under the lock {@link #close()} takes, so none starts once it has begun), and kept
+     * so that close cancels it.
+     */
+    static <T> CompletableFuture<T> start(Supplier<CompletableFuture<T>> request) {
+        Watch w = CURRENT.get();
+        if (w == null) {
+            return request.get();
+        }
+        synchronized (w.lock) {
+            if (w.stopped) {
+                throw new RollSecretsException(0, "interrupted", "the watch was stopped");
+            }
+            CompletableFuture<T> f = request.get();
+            w.inflight = f;
+            return f;
+        }
+    }
+
+    /**
+     * Stops the watch: no request starts once it has begun, the one in flight (a held long poll)
+     * is cancelled, and it waits (5 s at most) for the watch's thread to end.
+     */
     @Override
     public void close() {
         synchronized (lock) {
             stopped = true;
+            if (inflight != null) {
+                inflight.cancel(true);
+            }
         }
         thread.interrupt();
         if (Thread.currentThread() != thread) {
@@ -60,26 +94,61 @@ public final class Watch implements AutoCloseable {
         }
     }
 
+    /**
+     * How long a watch waits after a round that failed ({@code failures} in a row), as
+     * {@code @roll/secrets} does: 1 s doubling with each failure, with jitter, never past
+     * {@code every}; at least a 429's {@code Retry-After} (at most an hour); and a refused token
+     * (401, 403) all of {@code every}, since asking again soon won't change it.
+     */
+    static long backoffMillis(RuntimeException e, int failures, long every) {
+        long d = Math.min(every, 1000L << Math.min(failures - 1, 20));
+        long backoff = d / 2 + ThreadLocalRandom.current().nextLong(d / 2 + 1);
+        if (e instanceof RollSecretsException r) {
+            if (r.status() == 401 || r.status() == 403) {
+                return every;
+            }
+            if (r.status() == 429 && r.retryAfter() != null) {
+                return Math.max(Math.min(r.retryAfter().toSeconds(), 3600) * 1000, backoff);
+            }
+        }
+        return backoff;
+    }
+
     private void run() {
+        CURRENT.set(this);
         String last = null;
         List<String> leases = List.of();
         long renewAt = System.nanoTime() + o.renewEvery.toNanos();
+        // Rounds that failed in a row: the wait after one grows with them.
+        int failures = 0;
         while (!stopped) {
             long next = o.every.toMillis();
             try {
                 long asked = System.nanoTime();
-                String now = client.digestSince(env, o.path, last, WAIT);
-                if (stopped) {
-                    return;
+                String now;
+                boolean changed;
+                Values v = null;
+                try {
+                    now = client.digestSince(env, o.path, last, WAIT);
+                    if (stopped) {
+                        return;
+                    }
+                    changed = !now.equals(last);
+                    if (changed) {
+                        v = client.load(env, o, held);
+                    }
+                } catch (RuntimeException e) {
+                    // Never at once after a failed read: the digest still differs, so that would loop.
+                    next = backoffMillis(e, ++failures, o.every.toMillis());
+                    throw e;
                 }
-                boolean changed = !now.equals(last);
+                failures = 0;
                 // At once after a changed or held answer; `every` after an unchanged one that came
                 // straight back (a server without long polls).
                 if (changed || System.nanoTime() - asked >= 1_000_000_000L) {
                     next = 0;
                 }
                 if (changed) {
-                    Values v = client.load(env, o, held); // a failure is retried on the next round
                     String before = last;
                     last = now;
                     if (!v.problems().isEmpty()) {
@@ -107,7 +176,9 @@ public final class Watch implements AutoCloseable {
                     }
                 }
             } catch (RuntimeException e) {
-                next = o.every.toMillis(); // never at once after a failure: that would spin
+                if (next == 0) {
+                    next = o.every.toMillis(); // values that don't resolve, or OnChange threw: not at once
+                }
                 fail(e);
             }
             if (System.nanoTime() - renewAt >= 0) {

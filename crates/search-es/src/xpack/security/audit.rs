@@ -22,6 +22,14 @@
 //! credentials gave one. Configuration changes are built field by field from what the request
 //! names (a user's `has_password`, a grant's `has_password`, never the secret), never by copying
 //! the body.
+//!
+//! **Who did it through roll.** A request roll's control plane makes for somebody (the
+//! dashboard's console, a per-index route, a new API key) names them in its entries: roll's id
+//! of the person or token ([`ACTOR_HEADER`]) as the user the cluster's owner ran for
+//! (`user.run_by.name` in realm `roll`; OpenSearch's `audit_request_initiating_user`), from the
+//! address they reached roll at. What they did to the cluster outside its own API (deleted it,
+//! changed its IP allowlist, rotated its password) is an entry of its own ([`control`]:
+//! `roll_control`, OpenSearch's `ROLL_CONTROL`), which no cluster setting turns off.
 
 use super::{AuthKind, Principal};
 use crate::cluster::{Cluster, Dialect};
@@ -36,6 +44,22 @@ use std::sync::{Arc, OnceLock};
 /// The header `search-server` sets to the address a client connected from (`ip:port`; the
 /// PROXY protocol's source behind a load balancer). The node drops any copy a client sends.
 pub const CLIENT_ADDRESS_HEADER: &str = "x-roll-client-address";
+
+/// The header roll's control plane sets to who it makes a request for: roll's id of a person
+/// (`usr_…`) or a token, `operator`, or [`SYSTEM_ACTOR`] for roll's own work. The node drops any
+/// copy a client sends.
+pub const ACTOR_HEADER: &str = "x-roll-actor";
+
+/// The actor of roll's own requests (jobs, sampling): nobody asked.
+pub const SYSTEM_ACTOR: &str = "roll";
+
+/// The realm roll's actors are in, in Elasticsearch's entries.
+const ROLL_REALM: &str = "roll";
+
+/// The event roll's control-plane actions are recorded under, on Elasticsearch-flavor clusters
+/// and on OpenSearch-flavor ones.
+pub const CONTROL_EVENT: &str = "roll_control";
+pub const CONTROL_CATEGORY: &str = "ROLL_CONTROL";
 
 /// `xpack.security.audit.enabled`.
 pub const ENABLED: &str = "xpack.security.audit.enabled";
@@ -76,6 +100,8 @@ pub struct Record {
     pub event: &'static str,
     /// The entry as the product writes it: one JSON object.
     pub entry: String,
+    /// Who did it through roll ([`ACTOR_HEADER`]), when roll knows: what a reader filters by.
+    pub actor: Option<String>,
 }
 
 /// Where a cluster's entries go.
@@ -345,6 +371,8 @@ pub struct Request {
     method: String,
     path: String,
     address: Option<String>,
+    /// Who roll's control plane made the request for ([`ACTOR_HEADER`]).
+    actor: Option<String>,
     /// Set by the request's first dispatch ([`enter`]): later ones are calls it makes itself.
     entered: AtomicBool,
 }
@@ -367,6 +395,7 @@ pub fn scope(cluster: &Cluster, req: &EsRequest) -> Option<Arc<Request>> {
         method: req.method.to_ascii_uppercase(),
         path: req.uri.split_once('?').map_or(req.uri.as_str(), |(p, _)| p).to_string(),
         address: req.header(CLIENT_ADDRESS_HEADER).map(str::to_string),
+        actor: req.header(ACTOR_HEADER).map(str::to_string),
         entered: AtomicBool::new(false),
     }))
 }
@@ -398,8 +427,11 @@ impl Request {
         let d = self.snap.origin.dialect;
         let Some(event) = self.snap.filter.wants(d, kind, user, request) else { return };
         let entry = Entry { origin: &self.snap.origin, request: Some(self), at_ms: crate::time::now_millis() };
-        let v = build(event, &entry);
-        self.log.0.record(&self.snap.origin.cluster_name, Record { at_ms: entry.at_ms, event, entry: v.to_json() });
+        let mut v = build(event, &entry);
+        if let (Some(actor), Value::Obj(m)) = (&self.actor, &mut v) {
+            ran_for(m, d, actor, self.address.as_deref());
+        }
+        self.log.0.record(&self.snap.origin.cluster_name, Record { at_ms: entry.at_ms, event, entry: v.to_json(), actor: self.actor.clone() });
     }
 
     /// A request whose credentials failed (`Authorization` as sent: only a Basic user name is
@@ -543,6 +575,7 @@ fn record_failed_login(log: &AuditLog, snap: &Snapshot, req: &EsRequest, user: O
                 method: req.method.to_ascii_uppercase(),
                 path: path.to_string(),
                 address: req.header(CLIENT_ADDRESS_HEADER).map(str::to_string),
+                actor: req.header(ACTOR_HEADER).map(str::to_string),
                 entered: AtomicBool::new(true),
             };
             &owned
@@ -566,7 +599,134 @@ fn record_failed_login(log: &AuditLog, snap: &Snapshot, req: &EsRequest, user: O
             Value::Obj(m)
         }
     };
-    log.0.record(&snap.origin.cluster_name, Record { at_ms: e.at_ms, event, entry: v.to_json() });
+    log.0.record(&snap.origin.cluster_name, Record { at_ms: e.at_ms, event, entry: v.to_json(), actor: request.actor.clone() });
+}
+
+/// Names who roll's control plane made a request for, in an entry of the cluster's own: the
+/// user the authenticated one ran for, and the address they reached roll at (Elasticsearch's
+/// entries of a security change name no origin of their own). A request that already ran as
+/// another user of the cluster keeps Elasticsearch's own `user.run_by.*` (the entry's
+/// [`Record::actor`] still says who).
+fn ran_for(m: &mut Map, dialect: Dialect, actor: &str, address: Option<&str>) {
+    match dialect {
+        Dialect::Elasticsearch => {
+            if !m.contains_key("user.run_by.name") {
+                m.insert("user.run_by.name".into(), actor.into());
+                m.insert("user.run_by.realm".into(), ROLL_REALM.into());
+            }
+            if let Some(a) = address
+                && !m.contains_key("origin.address")
+            {
+                m.insert("origin.type".into(), "rest".into());
+                m.insert("origin.address".into(), a.into());
+            }
+        }
+        Dialect::OpenSearch => {
+            m.insert("audit_request_initiating_user".into(), actor.into());
+        }
+    }
+}
+
+/// How one of roll's control-plane actions ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Success,
+    /// It was answered with an error (its status says which).
+    Failure,
+    /// The cluster's IP allowlist turned the actor's address away.
+    Refused,
+}
+
+impl Outcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Outcome::Success => "success",
+            Outcome::Failure => "failure",
+            Outcome::Refused => "refused",
+        }
+    }
+}
+
+/// One thing somebody did to a cluster through roll's control plane (`/v1/search`): never a
+/// secret, a query string or a body.
+#[derive(Clone, Debug)]
+pub struct ControlEvent<'a> {
+    /// What was done: `cluster.delete`, `cluster.allowlist.set`, `cluster.key.create`.
+    pub action: &'a str,
+    /// Who: roll's id of the person or token, `operator`, or [`SYSTEM_ACTOR`].
+    pub actor: &'a str,
+    /// What they were called then (a person's handle, a token's name).
+    pub actor_name: Option<&'a str>,
+    /// roll's id of the token a person's request came with, when it wasn't their session.
+    pub token: Option<&'a str>,
+    /// The address they reached roll at.
+    pub address: Option<&'a str>,
+    pub method: &'a str,
+    /// The route's pattern (`/v1/search/clusters/{id}/keys/{key}`), never the path.
+    pub route: &'a str,
+    pub outcome: Outcome,
+    /// The answer's HTTP status.
+    pub status: u16,
+    /// What it was about, by name: the route's own parameters, a console request's method and
+    /// path, the settings changed.
+    pub detail: Option<&'a serde_json::Value>,
+}
+
+/// Records a control-plane action in a cluster's log (kept under `under`: the cluster's name, or
+/// the name a deleted cluster's storage has), in its product's entry format. It isn't one of the
+/// cluster's own events, so no setting of the cluster filters it out.
+pub fn control(log: &AuditLog, under: &str, origin: &Origin, ev: &ControlEvent) {
+    let e = Entry { origin, request: None, at_ms: crate::time::now_millis() };
+    let detail = ev.detail.map(crate::scripting::from_serde);
+    let (event, m) = match origin.dialect {
+        Dialect::Elasticsearch => {
+            let mut m = e.es_head(CONTROL_EVENT, ev.action);
+            m.insert("event.outcome".into(), ev.outcome.as_str().into());
+            m.insert("user.name".into(), ev.actor.into());
+            m.insert("user.realm".into(), ROLL_REALM.into());
+            if let Some(n) = ev.actor_name {
+                m.insert("user.full_name".into(), n.into());
+            }
+            if let Some(t) = ev.token {
+                m.insert("roll.token".into(), t.into());
+            }
+            m.insert("origin.type".into(), "rest".into());
+            if let Some(a) = ev.address {
+                m.insert("origin.address".into(), a.into());
+            }
+            m.insert("url.path".into(), ev.route.into());
+            m.insert("request.method".into(), ev.method.into());
+            m.insert("http.response.status_code".into(), i64::from(ev.status).into());
+            if let Some(d) = detail {
+                m.insert("roll.detail".into(), d);
+            }
+            (CONTROL_EVENT, m)
+        }
+        Dialect::OpenSearch => {
+            let mut m = e.os_head(CONTROL_CATEGORY, "REST");
+            if let Some(a) = ev.address {
+                m.insert("audit_request_remote_address".into(), a.into());
+            }
+            m.insert("audit_rest_request_method".into(), ev.method.into());
+            m.insert("audit_rest_request_path".into(), ev.route.into());
+            m.insert("audit_request_effective_user".into(), ev.actor.into());
+            m.insert("audit_request_initiating_user".into(), ev.actor.into());
+            if let Some(n) = ev.actor_name {
+                m.insert("audit_roll_actor_name".into(), n.into());
+            }
+            if let Some(t) = ev.token {
+                m.insert("audit_roll_token".into(), t.into());
+            }
+            m.insert("audit_request_privilege".into(), ev.action.into());
+            m.insert("audit_roll_outcome".into(), ev.outcome.as_str().into());
+            m.insert("audit_rest_response_status".into(), i64::from(ev.status).into());
+            if let Some(d) = detail {
+                m.insert("audit_roll_detail".into(), d);
+            }
+            (CONTROL_CATEGORY, m)
+        }
+    };
+    log.0.record(under, Record { at_ms: e.at_ms, event, entry: Value::Obj(m).to_json(), actor: Some(ev.actor.to_string()) });
 }
 
 fn clone_origin(o: &Origin) -> Origin {
@@ -1049,6 +1209,45 @@ mod tests {
         assert_eq!(f.wants(d, Kind::AccessGranted, Some("bob"), Some("indices:admin/create")), Some("GRANTED_PRIVILEGES"));
         assert_eq!(f.wants(d, Kind::AccessGranted, Some("bob"), Some("indices:data/read/search")), None);
         assert_eq!(f.wants(d, Kind::ConfigChange, Some("admin"), None), None);
+    }
+
+    #[test]
+    fn a_control_plane_action_is_an_entry_in_each_products_fields() {
+        struct Keep(parking_lot::Mutex<Vec<(String, Record)>>);
+        impl Sink for Keep {
+            fn record(&self, cluster: &str, r: Record) {
+                self.0.lock().push((cluster.to_string(), r));
+            }
+        }
+        let keep = Arc::new(Keep(Default::default()));
+        let detail = serde_json::json!({"ip_allowlist": ["10.0.0.0/8"]});
+        let ev = ControlEvent {
+            action: "cluster.allowlist.set",
+            actor: "usr_ana",
+            actor_name: Some("ana"),
+            token: Some("tok_1"),
+            address: Some("203.0.113.7"),
+            method: "PATCH",
+            route: "/v1/search/clusters/{id}",
+            outcome: Outcome::Success,
+            status: 200,
+            detail: Some(&detail),
+        };
+        for d in [Dialect::Elasticsearch, Dialect::OpenSearch] {
+            control(&AuditLog(keep.clone()), "kept-as", &Snapshot::defaults(d, "c1", "n1", "node-1").origin, &ev);
+        }
+        let got = keep.0.lock();
+        let entry = |i: usize| crate::json::parse(got[i].1.entry.as_bytes()).unwrap().unwrap();
+        assert!(got.iter().all(|(under, r)| under == "kept-as" && r.actor.as_deref() == Some("usr_ana")));
+        let (es, os) = (entry(0), entry(1));
+        assert_eq!((got[0].1.event, got[1].1.event), (CONTROL_EVENT, CONTROL_CATEGORY));
+        for (k, v) in [("event.type", "roll_control"), ("event.action", "cluster.allowlist.set"), ("event.outcome", "success"), ("user.name", "usr_ana"), ("user.realm", "roll"), ("roll.token", "tok_1"), ("origin.address", "203.0.113.7"), ("url.path", "/v1/search/clusters/{id}")] {
+            assert_eq!(es.get(k).and_then(Value::as_str), Some(v), "{k}");
+        }
+        for (k, v) in [("audit_category", "ROLL_CONTROL"), ("audit_request_privilege", "cluster.allowlist.set"), ("audit_roll_outcome", "success"), ("audit_request_effective_user", "usr_ana"), ("audit_request_remote_address", "203.0.113.7"), ("audit_cluster_name", "c1")] {
+            assert_eq!(os.get(k).and_then(Value::as_str), Some(v), "{k}");
+        }
+        assert_eq!(es.pointer(&["roll.detail", "ip_allowlist"]).map(Value::to_json), os.pointer(&["audit_roll_detail", "ip_allowlist"]).map(Value::to_json));
     }
 
     #[test]

@@ -304,7 +304,8 @@ export function mcpUpstream(u: Upstream): ResourceView {
     state: reviewed ? "online" : "idle",
     stateLabel: reviewed ? "Reviewed" : "Not reviewed",
     meta: `${u.tools.length} ${u.tools.length === 1 ? "tool" : "tools"}`,
-    href: "/dashboard/access",
+    // Opened in MCP & access: its review for the project's admins, its tools for its members.
+    href: `/dashboard/access?mcp=${encodeURIComponent(u.id)}`,
     facts: [
       ["origin", u.origin],
       ["calls carry", auth],
@@ -356,8 +357,8 @@ export async function loadInventory(): Promise<Inventory> {
     () => null,
   );
   const on = (k: ResourceKind) => !products || KIND_PRODUCT[k] === "mcp" || products.has(KIND_PRODUCT[k] as Product);
-  // An MCP server is registered from MCP & access, never made on a canvas: it counts as a kind
-  // only where a project has one.
+  // An MCP server is registered with its own form (the Add list's, for a project's admins), never
+  // staged on a canvas: it counts as a kind only where a project has one.
   const kinds = new Set(RESOURCE_KINDS.filter((k) => on(k) && k !== "mcp_upstream"));
   const lists = await Promise.all([
     on("postgres") ? api.projects().then((l) => l.map(pg), () => []) : [],
@@ -439,7 +440,7 @@ export async function createResource(kind: ResourceKind, name: string, projectId
     case "service":
       throw new Error("A service needs a source: make it with New service.");
     case "mcp_upstream":
-      throw new Error("An MCP server is registered from MCP & access, in this project.");
+      throw new Error("An MCP server is registered with its own form: Add, then MCP server.");
   }
 }
 

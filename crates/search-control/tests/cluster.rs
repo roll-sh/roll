@@ -21,7 +21,19 @@ struct Node {
     cluster: Arc<Cluster>,
     api: String,
     rest: String,
+    /// What the node's handlers put in roll's audit log (roll-access's, behind the real gate).
+    events: Arc<Events>,
     _home: tempfile::TempDir,
+}
+
+/// roll's audit log as this test's gate stand-in hands it to products ([`gate`]).
+#[derive(Default)]
+struct Events(parking_lot::Mutex<Vec<(roll_auth::Actor, roll_auth::ProductEvent)>>);
+
+impl roll_auth::AuditLog for Events {
+    fn record(&self, by: &roll_auth::Actor, e: roll_auth::ProductEvent) {
+        self.0.lock().push((by.clone(), e));
+    }
 }
 
 async fn node(id: &str, leases: &MemoryStore, objects: &search_store::Objects, catalog: &Arc<search_control::store::Store>) -> Node {
@@ -48,8 +60,10 @@ async fn node_with(id: &str, leases: &MemoryStore, objects: &search_store::Objec
     f(&mut cfg);
     let control = Control::with_catalog(cfg, objects.clone(), catalog.clone()).await.unwrap();
     control.join(cluster.clone()).unwrap();
+    let events = Arc::new(Events::default());
     let router = search_control::api::router(control.clone())
         .merge(search_control::cluster::internal_router(control.clone(), cluster.clone()))
+        .layer(axum::middleware::from_fn_with_state(events.clone(), gate))
         .layer(axum::middleware::from_fn_with_state(cluster.clone(), roll_cluster::accept_forwarded));
     tokio::spawn(async move { axum::serve(api_listener, router).await });
     // As rolld serves a fleet node's REST port; `x-test-client` from loopback (this test's
@@ -57,7 +71,28 @@ async fn node_with(id: &str, leases: &MemoryStore, objects: &search_store::Objec
     let opts = search_server::ListenOptions { client: search_server::ClientAddresses::new(Some("x-test-client"), Some("127.0.0.0/8")).unwrap(), ..Default::default() };
     let front = control.clone();
     tokio::spawn(async move { search_control::cluster::serve_front(rest_listener, front, &opts, std::future::pending()).await });
-    Node { control, cluster, api, rest, _home: home }
+    Node { control, cluster, api, rest, events, _home: home }
+}
+
+/// What rolld's gate does on every node, behind `accept_forwarded` (rolld's outermost layer), from
+/// what crosses a hop: the client address (`roll_auth::ClientIp`) from the signed forward, else
+/// `x-test-from` (the connection's peer here); the person from `x-test-as` (a header, as the
+/// session cookie the real gate resolves is: an admin, who sees the operator's clusters); and
+/// where products' events go (`roll_auth::AuditTo`). A request with no address is roll's own.
+async fn gate(axum::extract::State(events): axum::extract::State<Arc<Events>>, mut req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    let ip = match req.extensions().get::<roll_cluster::Forwarded>() {
+        Some(f) => f.client.as_deref().and_then(|c| c.parse().ok()),
+        None => req.headers().get("x-test-from").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()),
+    };
+    if let Some(ip) = ip {
+        req.extensions_mut().insert(roll_auth::ClientIp(ip));
+    }
+    if let Some(who) = req.headers().get("x-test-as").and_then(|v| v.to_str().ok()).map(str::to_string) {
+        req.extensions_mut().insert(roll_auth::Operator);
+        req.extensions_mut().insert(roll_auth::SignedIn { user: format!("usr_{who}"), handle: who, admin: true, code_owner: None, session: "ses_test".into() });
+    }
+    req.extensions_mut().insert(roll_auth::AuditTo::new(events));
+    next.run(req).await
 }
 
 async fn call(http: &reqwest::Client, method: reqwest::Method, url: String, auth: Option<(&str, &str)>, body: Option<Value>) -> (u16, Value) {
@@ -302,6 +337,31 @@ async fn a_forward_carries_the_clients_address_to_the_owner() {
     assert!(other.control.node.loaded().is_empty(), "checked on the owner");
     // roll's own request through the other node (a link's key, made on the owner) isn't filtered.
     other.control.mint_link("vault", "svc_1").await.unwrap();
+    // A person's console request through the other node: the owner decides it by the address
+    // that node's gate decided, and records it once, as the person, in the cluster's log and in
+    // roll's (from the actor its own gate rebuilt), never on the node that forwarded it.
+    other.events.0.lock().clear();
+    owner.events.0.lock().clear();
+    let console = |from: &'static str| http.post(format!("{}/v1/search/clusters/vault/request", other.api)).header("x-test-from", from).header("x-test-as", "ana").json(&json!({"method": "GET", "path": "/"})).send();
+    assert_eq!(console("198.51.100.1").await.unwrap().status(), 403);
+    assert_eq!(console("203.0.113.5").await.unwrap().status(), 200);
+    let (s, log) = call(&http, reqwest::Method::GET, format!("{}/v1/search/clusters/vault/audit?event=roll_control&actor=usr_ana", other.api), None, None).await;
+    assert_eq!(s, 200, "{log}");
+    let mut seen: Vec<(&str, &str)> = log["entries"].as_array().unwrap().iter().map(|x| (x["entry"]["event.outcome"].as_str().unwrap(), x["entry"]["origin.address"].as_str().unwrap())).collect();
+    seen.sort_unstable();
+    assert_eq!(seen, [("refused", "198.51.100.1"), ("success", "203.0.113.5")], "{log}");
+    assert!(other.events.0.lock().is_empty(), "the forwarding node records nothing");
+    let vault = c["id"].as_str().unwrap();
+    let mut rows: Vec<_> = owner
+        .events
+        .0
+        .lock()
+        .iter()
+        .map(|(by, e)| (by.user.clone(), by.ip.map(|i| i.to_string()), e.action.clone(), e.resource.clone(), e.route.clone(), e.outcome))
+        .collect();
+    rows.sort_by(|a, b| a.1.cmp(&b.1));
+    let row = |ip: &str, outcome| (Some("usr_ana".to_string()), Some(ip.to_string()), "cluster.console.request".to_string(), Some(vault.to_string()), Some("/v1/search/clusters/{id}/request".to_string()), outcome);
+    assert_eq!(rows, [row("198.51.100.1", roll_auth::EventOutcome::Refused), row("203.0.113.5", roll_auth::EventOutcome::Done)]);
 
     // The internal route takes only signed forwards: a client can't name its own address there,
     // nor reach an open cluster unsigned.

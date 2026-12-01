@@ -273,13 +273,22 @@ anyone. The cluster's owner sets it like any setting: `PATCH`, `roll search clus
 --allow`/`--allow-any`, or the dashboard's Settings. It is the `PATCH` route's `admin` action
 for roll-access. Every request to the endpoint is checked first, before its credentials and
 before a sleeping cluster wakes. A request from elsewhere gets 403
-`{"ok":false,"message":"Forbidden due to traffic filtering"}`, wrong credentials included. Only
-the data plane is filtered: `/v1/search`, the dashboard and its console stay behind roll's
-sign-in and work from anywhere. Branches start with their parent's list. How the client address
+`{"ok":false,"message":"Forbidden due to traffic filtering"}`, wrong credentials included. The
+same list decides what a person sends on to the cluster through roll (the console, the per-index
+routes, Discover: every `/v1/search/clusters/{id}/…` route but the ones that manage the cluster):
+from an address outside it, 403 `{"error": "Forbidden due to traffic filtering: <address> isn't in
+cluster <name>'s IP allowlist…"}`, as Kibana sits behind Elastic Cloud's traffic filters. Managing
+the cluster stays behind roll's sign-in alone and works from anywhere: its settings (the allowlist
+itself, so nobody locks themselves out), keys, alerts, usage, metrics and the audit log ("Audit
+log" below has the list). Branching isn't managing: a branch is a copy of the cluster's data, so
+the parent's list decides who may make one (`POST …/branches` and `POST /v1/search/clusters` with
+a `parent`). Branches start with their parent's list, and a branch with a list of its own (wider,
+narrower or none) needs `admin` on the parent, as changing the parent's does (else 403). How the client address
 is decided (PROXY protocol, a trusted proxy's header, the fleet's signed forwards), and what an
 owner must allow for roll apps and previews, is in architecture.md, "Client addresses and IP
-allowlists". `crates/search-control/tests/control.rs` `ip_allowlists_turn_addresses_away_before_credentials`
-and `tests/cluster.rs` `a_forward_carries_the_clients_address_to_the_owner` cover it.
+allowlists". `crates/search-control/tests/control.rs` `ip_allowlists_turn_addresses_away_before_credentials`,
+`the_audit_log_names_who_did_what_through_roll` and `tests/cluster.rs`
+`a_forward_carries_the_clients_address_to_the_owner` cover it.
 
 **Search from the browser** (Algolia's search-only and secured API keys, Typesense's scoped keys,
 Meilisearch's tenant tokens, Elastic Cloud's per-deployment `http.cors.*` and Elastic's search
@@ -980,7 +989,7 @@ origins (browser search), once they're on main.
 | GET | `/v1/search/clusters/{id}/usage?days=30` | loaded seconds, GiB-hours, requests, stored GiB-months, provider tokens (`input_tokens`, `output_tokens`; not priced), cost, and the same workload on Elastic Cloud Hosted, an Amazon OpenSearch Service domain and OpenSearch Serverless |
 | GET | `/v1/search/clusters/{id}/metrics?range=1h\|24h\|14d` | request metrics (architecture.md, "Observability"): `{range, step_s, from, to, points, totals}`; each point (`at`, the start of its step: a minute for `1h`, 15 minutes for `24h`, 2 hours for `14d`; only steps with requests) and `totals` hold `all`, `search`, `index` and `other`, each `{requests, rate, 2xx, 4xx, 5xx, rejected, p50_ms, p95_ms, p99_ms}` (`rate` per second; `rejected`: 429s; percentiles `null` when nothing ran). Includes what the cluster's node recorded since the last metering pass |
 | GET | `/v1/search/clusters/{id}/slowlog` | the search and indexing slow logs, newest first, at most 500: `{entries, max_entries}`, each entry Elasticsearch's JSON slow log line (`@timestamp`, `log.level`, `log.logger`, `elasticsearch.index.name`, `elasticsearch.shard.id`, `elasticsearch.slowlog.{message,took,took_millis,source,total_hits,stats,search_type,total_shards,id,routing}`) |
-| GET | `/v1/search/clusters/{id}/audit?from=&to=&event=&size=` | the cluster's security audit log (below), newest first: `{flavor, retention_days, entries: [{at_ms, event, entry}], more}`. `from` (inclusive) and `to` (exclusive) are Unix milliseconds; `event` takes names or categories, comma-separated (an Elasticsearch `event.action` such as `put_user` too); `size` up to 1,000 (100). Never wakes the cluster. A read in roll's permissions, not a reveal: entries hold no secret |
+| GET | `/v1/search/clusters/{id}/audit?from=&to=&event=&actor=&size=` | the cluster's security audit log (below), newest first: `{flavor, retention_days, entries: [{at_ms, event, actor?, entry}], more}`. `from` (inclusive) and `to` (exclusive) are Unix milliseconds; `event` takes names or categories, comma-separated (an Elasticsearch `event.action` such as `put_user` or `cluster.delete` too); `actor` takes who did it through roll, comma-separated (`usr_…`, `tok_…`, `operator`, `roll`), and leaves out entries roll can't attribute; `size` up to 1,000 (100). Never wakes the cluster. A read in roll's permissions, not a reveal: entries hold no secret |
 | POST | `/v1/search/clusters/{id}/keys` | a new API key of the cluster `{name, expires_in_s?, access?, indices?}`: `reveal` at the gate for a `read` key, `write` for an `append` key (it adds documents), `delete` for a `data` key (its role deletes indices), `admin` for an `admin` one; each refused (403) to a grant that can't also reveal (`access`: `admin`, the default, everything the cluster's own user may do; `data`: a link's role, every index's data plus the cluster's templates, pipelines and lifecycle policies, without security, or with `indices` given those indices' data only (and `monitor`): templates, pipelines and lifecycle policies are the whole cluster's, so a narrowed key gets none; either way `post_behavioral_analytics_event`, so an app records its clicks (`_application/analytics/{collection}/event/search_click`) with the key it searches with (a cluster privilege in Elasticsearch too: a narrowed key may post to any collection); `read`: `read` and `view_index_metadata` on the indices, no cluster privilege; `append`: `create_doc` and `auto_configure` on exactly the named indices, no cluster privilege, so a log drain adds to its data streams and reads nothing; `otel`: `create_doc` and `auto_configure` on OpenTelemetry's own data streams (`logs-*.otel-*`, `traces-*.otel-*`, `metrics-*.otel-*`) and nothing else, an OpenTelemetry Collector's key for the OTLP intake (`write` at the gate, as `append`; it takes no `indices`). `indices`: the index names or patterns it reaches, default every index (`["*"]`); not with `admin`; no remote (`alias:…`), hidden or system (`.…`) names; `append` takes names only. An OpenSearch-flavor cluster has no `append` or `otel`, its index action also overwrites, and its `read` role holds `cluster_composite_ops_ro`, which OpenSearch needs for `_msearch`, `_mget` and scrolls. roll secrets' and apps' search links ask for these through their `permission` (`read`, `append`; left out, `data`) and `names` options) → `{id, name, access, indices?, api_key, url, expires_at?}` (`access` and `indices`: what the key was made with): `api_key` is `base64(<key id>@<cluster>:<key>)` for `Authorization: ApiKey …`, in this answer only (roll secrets' managed links use it instead of sharing the password); on an OpenSearch-flavor cluster (whose clients sign in with a user) the key is an internal user of its own: `{id, name, access, username, password, url, expires_at?}` without `api_key`, `username` being `<user>@<cluster>`, refused once `expires_in_s` passes |
 | DELETE | `/v1/search/clusters/{id}/keys/{key}` | revoke it (204; 404 when it's gone). On a deleted cluster (by its id) the revoke is kept and applied by its restore (204) |
 | GET | `/v1/search/clusters/{id}/browser-keys` | `{keys}`: the browser keys that still work, newest first, each `{id, name, indices or application, filter?, rate_limit, created_at, expires_at, usage_24h: {requests, throttled, refused, reasons}}` (no secret; `usage_24h` covers the hour in progress and the 23 before). Wakes the cluster |
@@ -1230,7 +1239,9 @@ rewritten daily keeps up to its window's or its snapshots' worth of old segments
 Every cluster has a security audit log, as Elastic Cloud's audit logging and OpenSearch Security's
 audit log give one (`search-es` `xpack::security::audit` decides and writes entries,
 `search-server` `audit` keeps them). The owner and admins read it from the API (`GET …/audit`)
-and in the dashboard (Settings → Audit log: a table filtered by time and event, newest first).
+and in the dashboard (Settings → Audit log: a table filtered by time, event and who did it,
+newest first). It holds what came over the cluster's endpoint and what people did to the cluster
+through roll.
 
 - **What it records by default:** failed logins, access denials, `run_as` denials and security
   configuration changes: users (put, delete, password, enable, disable), roles, role mappings,
@@ -1257,7 +1268,8 @@ and in the dashboard (Settings → Audit log: a table filtered by time and event
   string or request body. A failed login names the user only when Basic credentials gave one.
   Changes are built field by field (a user's `has_password`, a grant's `has_password`), never by
   copying the body. OpenSearch's `log_request_body`, `write_log_diffs` and headers are accepted
-  and never acted on. `control.rs` `the_audit_log_records_what_matters_for_security` looks for every credential and
+  and never acted on. `the_audit_log_names_who_did_what_through_roll` does the same for a console request's
+  query string and body and a new key's secret. `control.rs` `the_audit_log_records_what_matters_for_security` looks for every credential and
   marker of its requests in the answered and the stored entries.
 - **Storage:** object storage next to the cluster's data
   (`search/c/<cluster>/audit/<first ms>-<last ms>-<token>.ndjson.zst`). A node batches a
@@ -1274,19 +1286,74 @@ and in the dashboard (Settings → Audit log: a table filtered by time and event
   overwrite each other); the owner flushes what waits before a read. A deleted cluster's entries
   go with its storage: kept with it for the deletion window and back with a restore
   (`Store::move_audit`), gone with its purge; a new cluster of the same name starts with none,
-  and so does a branch. A node
+  and so does a branch (each then gets its `cluster.create`). A node
   without object storage keeps them in memory within the same window and size.
 - **Who reached it:** `origin.address` (`audit_request_remote_address`) is the client address the
   cluster's IP allowlist checks (architecture.md, "Client addresses and IP allowlists"): the
   connection's peer, the PROXY header's source, a trusted proxy's header, and on a fleet the
   address the node a client reached decided (`cluster::origin_of`), without a port. The node sets
-  it and drops any copy a client sends; roll's own control-plane requests (the console, the
-  per-index routes, `…/keys`) carry none.
-- **Refused by the IP allowlist:** not recorded. The allowlist turns a request away before its
-  credentials are read (and without waking a sleeping cluster), as Elastic Cloud's traffic
-  filters turn it away at the proxy, where Elasticsearch's audit log never sees it.
+  it and drops any copy a client sends. A request roll's control plane makes for somebody carries
+  the address they reached roll at (below); roll's own work carries none.
+- **What people do through roll** (`search-control` `audit`). Every `/v1/search/clusters/{id}/…`
+  route that changes something writes an entry once it has answered, so after whatever it
+  committed: event `roll_control` (OpenSearch-flavor: category `ROLL_CONTROL`), which no setting
+  of the cluster turns off. A failed attempt is an entry too (`failure`); one from somebody who
+  may not see the cluster isn't (they get its 404 first).
+  - *Who:* `user.name` (`audit_request_effective_user`) is roll's id of the signed-in person
+    (`usr_…`, with their handle in `user.full_name` / `audit_roll_actor_name`, and the token's id
+    in `roll.token` / `audit_roll_token` when a token of theirs made the request), of the
+    operator's token (`tok_…`), `operator` (the admin token, an open daemon) or `roll` (roll's
+    own work: a link's key, a job, any call in process that came with nobody's address). The
+    realm is `roll`. Every such entry also has `actor` beside `event`, which `?actor=` filters by.
+  - *From where:* `origin.address` (`audit_request_remote_address`) is the address rolld's gate
+    decided (`roll_auth::ClientIp`: the peer, or a trusted proxy's header), carried signed to the
+    cluster's owner on a fleet.
+  - *What:* `event.action` (`audit_request_privilege`) names the action, `url.path` and
+    `request.method` the route's pattern (`/v1/search/clusters/{id}/keys/{key}`, never the path),
+    `event.outcome` (`audit_roll_outcome`) `success`, `failure` or `refused`,
+    `http.response.status_code` (`audit_rest_response_status`) the answer's status, and
+    `roll.detail` (`audit_roll_detail`) what it was about by name: the route's own parameters
+    (`{"index": "logs"}`, `{"key": "<key id>"}`), the settings a `PATCH` named, the allowlist as
+    it is now kept, a branch's id, a console request's method, path and the status the cluster
+    answered (`{"method": "DELETE", "path": "/logs", "answered": 200}`, as the cluster's own
+    entries name a request: never its query string or body).
+  - *The actions:* `cluster.create` (in the new cluster's own log), `cluster.settings.set`,
+    `cluster.allowlist.set` (a `PATCH` that sets both writes both), `cluster.delete`,
+    `cluster.restore`, `cluster.branch.create`, `cluster.reset`, `cluster.unload`,
+    `cluster.password.rotate`, `cluster.key.create`/`.delete`,
+    `cluster.browser_key.create`/`.revoke`/`.rotate`/`.copy`/`.prune`,
+    `cluster.remote.link`/`.unlink`, `cluster.alert.create`/`.delete`/`.test`,
+    `cluster.site_verification.start`/`.delete`/`.check`, `cluster.console.request`,
+    `cluster.repository.put`, `cluster.migrate.start`, `cluster.index.create`/`.delete`/
+    `.mapping.set`/`.settings.set`/`.refresh`/`.bulk`/`.delete_by_query`/`.update_by_query`,
+    `cluster.doc.create`/`.put`/`.delete`, `cluster.synonyms.put`/`.delete`/`.rule.put`/
+    `.rule.delete`, `cluster.query_rules.put`/`.delete`, `cluster.judgments.put`/`.delete`/
+    `.from_clicks`, `cluster.suggestions.rebuild`, `cluster.saved_search.create`/`.update`/
+    `.delete`, and `cluster.read` for a refused request that only reads. `audit.rs` `ROUTES` is
+    the table; a test fails on a route under a cluster that isn't in it.
+  - *A delete's entry* is written to the deleted cluster's kept storage: there for the deletion
+    window, back with a restore, gone with its purge (and never written when the node keeps no
+    deleted clusters). Every entry is also a line of rolld's own log (`search audit`: cluster id
+    and name, action, actor, address, route pattern, outcome, status; never the detail), which is
+    what outlives a cluster's data.
+  - *roll's own audit log has each one too*: a `source: "product"` row of roll-access
+    (`GET /v1/access/audit?source=product&product=search`, and its SIEM sinks), through the gate's
+    `roll_auth::Audit`: product `search`, the same action, the cluster's id as the resource, the
+    route's pattern, the outcome (a `failure` is status 500, a `refused` is `deny`) and the
+    detail. Who did it is the gate's to say there, never search's. `rolld/tests/auth.rs`
+    `every_control_plane_route_needs_the_operator_token` reads two back.
+- **Requests roll makes for somebody** (the console, the per-index routes, a key made or revoked)
+  authenticate as the cluster's owner, and the cluster's own entries of them (a denial, a
+  security change, granted access when the cluster records it) name who they were for:
+  `user.run_by.name` in realm `roll` (`audit_request_initiating_user`), from that person's
+  address, with `actor` beside `event`. roll's own requests (jobs, sampling, links) say `roll`.
+- **Refused by the IP allowlist:** at the endpoint, not recorded. The allowlist turns a request
+  away before its credentials are read (and without waking a sleeping cluster), as Elastic Cloud's
+  traffic filters turn it away at the proxy, where Elasticsearch's audit log never sees it.
   Elasticsearch's own IP filter (`xpack.security.http.filter.*`) would log `connection_denied`;
-  roll's allowlist is the traffic filter, and a refused address costs a cluster nothing.
+  roll's allowlist is the traffic filter, and a refused address costs a cluster nothing. Through
+  roll it is recorded (`refused`, with who and from where): that caller is signed in and may see
+  the cluster, so the entries can't be made from outside.
 - **A sleeping cluster:** the node refuses a wrong cluster password without waking it, and records
   the failure as the cluster's filter said when it last unloaded on that node (its defaults if it
   never did there).
@@ -2655,3 +2722,10 @@ deterministic (#396).
    expressions it was opened by, so a search could be authorized on those and take the alias
    bound (`xpack/security/dls.rs`). Then roll's scoped tokens on an alias can page with
    `search_after` on a point in time.
+36. **The rest of who-did-what** (the 2026-11-30 product review's gap 2, the part left). The
+   cluster's own log keeps 7 days and 32 MiB by operator flags with no export of its own (roll's
+   audit log and its sinks have the control-plane entries, not the cluster's own: failed logins
+   and denials at the endpoint); `POST /v1/search/clusters/{id}/inference/secrets` (rolld's secrets glue,
+   outside search's router) writes no entry of its own, only those of the search routes it
+   calls; and a migration's copies run later as roll's own work (its start is the person's
+   entry).

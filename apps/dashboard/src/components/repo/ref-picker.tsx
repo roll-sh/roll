@@ -47,7 +47,7 @@ export function RefPicker({ repo, rev, kind, path = "" }: { repo: string; rev: s
       >
         <GitBranch className="size-3.5 shrink-0 text-subtle" />
         <span title={label} className="truncate">{label}</span>
-        <ChevronDown className="size-3 shrink-0 text-subtle" />
+        <ChevronDown className="size-3.5 shrink-0 text-subtle" />
       </button>
       {open && (
         <div className="rise absolute top-full left-0 z-20 mt-1 w-64 overflow-hidden rounded-lg border border-line bg-panel">

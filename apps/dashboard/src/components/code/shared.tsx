@@ -35,7 +35,7 @@ export { POLL_MS, Field, Segmented, useAction, type Run } from "../redis/shared"
 export function VisibilityBadge({ visibility }: { visibility: Visibility }) {
   return (
     <span className="inline-flex items-center gap-1 rounded-full border border-line px-2 py-0.5 text-[11px] font-normal tracking-normal text-muted">
-      {visibility === "private" && <Lock className="size-3" />}
+      {visibility === "private" && <Lock className="size-3.5" />}
       {visibility}
     </span>
   );
@@ -93,17 +93,17 @@ export function ChecksSummary({ checks }: { checks: Check[] }) {
     <span className="inline-flex items-center gap-2 font-mono text-[11px]">
       {ok > 0 && (
         <span className="inline-flex items-center gap-1 text-ok">
-          <CircleCheck className="size-3" /> {ok}
+          <CircleCheck className="size-3.5" /> {ok}
         </span>
       )}
       {bad > 0 && (
         <span className="inline-flex items-center gap-1 text-danger">
-          <CircleX className="size-3" /> {bad}
+          <CircleX className="size-3.5" /> {bad}
         </span>
       )}
       {run > 0 && (
         <span className="inline-flex items-center gap-1 text-accent">
-          <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" /> {run}
+          <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" /> {run}
         </span>
       )}
     </span>

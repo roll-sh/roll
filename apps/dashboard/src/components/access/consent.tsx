@@ -251,7 +251,7 @@ function Ask({ req }: { req: AuthorizeRequest }) {
               revoke it any time in MCP &amp; access.
             </p>
             <p className="mt-2 flex flex-wrap items-center gap-1 font-mono text-[11px] text-subtle">
-              <ExternalLink className="size-3" /> returns to {back.protocol}//{back.host}
+              <ExternalLink className="size-3.5" /> returns to {back.protocol}//{back.host}
               {client.uri ? ` · ${client.uri}` : ""} · client {client.id}
             </p>
           </div>

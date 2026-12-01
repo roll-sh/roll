@@ -67,7 +67,7 @@ function Hero() {
         >
           <span className="rounded-full bg-accent/15 px-2 py-0.5 font-medium text-accent">New</span>
           Previews run your own Playwright tests
-          <ArrowRight className="size-3" strokeWidth={1.5} />
+          <ArrowRight className="size-3.5" strokeWidth={1.5} />
         </Link>
         <h1 className="rise mt-7 max-w-6xl text-[2.9rem] leading-[0.96] font-semibold tracking-[-0.06em] text-balance [animation-delay:80ms] sm:text-[4.75rem] lg:text-[6rem]">
           Serverless infrastructure for everything.

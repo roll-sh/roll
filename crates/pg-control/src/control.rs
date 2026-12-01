@@ -716,8 +716,9 @@ impl Control {
     /// the API names who sent it (`roll tok_…`), so an agent's queries can be told from others'.
     /// `app` is an id roll made (letters, digits, `_`, `-`, spaces).
     ///
-    /// Its `notices` are what roll did to the database before the SQL ran: an event trigger it
-    /// disabled because its function wasn't a superuser's ([`crate::roles::TAKE_BACK`]). They're
+    /// Its `notices` are what roll did to the database before the SQL ran: an event trigger, or a
+    /// superuser's table's trigger or rule, it disabled because a function it calls wasn't a
+    /// superuser's ([`crate::roles::TAKE_BACK`]). They're
     /// logged here too, and follow the error of SQL that fails.
     pub async fn query_tagged(self: &Arc<Self>, endpoint_id: &str, sql: &str, as_: SqlAs, app: &str) -> Result<QueryOutput> {
         let ep = self.endpoint_or_404(endpoint_id)?;
@@ -727,10 +728,21 @@ impl Control {
         // Detached: the role made for a read-only query is dropped even if this request isn't
         // awaited to the end.
         let app: String = app.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ' ')).take(63).collect();
+        let login = match as_ {
+            SqlAs::App => {
+                let branch = self.store.branch(&ep.branch_id)?.ok_or_else(|| ControlError::NotFound(format!("branch {}", ep.branch_id)))?;
+                let password = branch.app_password.ok_or_else(|| ControlError::Conflict(format!("branch {} has no role of its own yet", branch.id)))?;
+                Some((branch.id, password))
+            }
+            _ => None,
+        };
         let (sql, password, pg_version) = (sql.to_string(), project.password.clone(), project.pg_version);
         let out = tokio::spawn(async move {
             let mut notices = Vec::new();
-            let out = run_sql(addr, &password, pg_version, &sql, as_, &app, &mut notices).await;
+            let out = match login {
+                Some((role, password)) => run_as_app(addr, &role, &password, &sql, &app).await,
+                None => run_sql(addr, &password, pg_version, &sql, as_, &app, &mut notices).await,
+            };
             (notices, out)
         })
         .await;
@@ -1018,6 +1030,12 @@ pub enum SqlAs {
     /// resolve, and from Postgres 17 no event trigger fires ([`crate::roles::catalog_only`]),
     /// whatever the database's owner set.
     Internal,
+    /// The endpoint's branch's own role (`app_connection_uri`'s), logged in with its password on
+    /// the compute, with only the catalog's names in its path to start with: what the branch's
+    /// code runs as, so whatever the SQL reaches (a view, a function, a trigger the code made)
+    /// runs with that role's rights and nothing more. No session of the superuser's is opened. A
+    /// branch with no role yet is a conflict.
+    App,
 }
 
 /// Drives a session of roll's own and keeps what its take-back said it did: the warnings that
@@ -1046,6 +1064,28 @@ async fn close(client: tokio_postgres::Client, connection: JoinHandle<Vec<String
     }
 }
 
+/// `sql` as the branch's own role ([`SqlAs::App`]): its login, on the compute, starting with only
+/// the catalog's names in its path (a role that isn't a superuser can't turn event triggers off;
+/// those it fires run as itself).
+async fn run_as_app(addr: SocketAddr, role: &str, password: &str, sql: &str, app: &str) -> Result<Vec<tokio_postgres::SimpleQueryMessage>> {
+    let mut config = tokio_postgres::Config::new();
+    config
+        .host(addr.ip().to_string())
+        .port(addr.port())
+        .user(role)
+        .password(password)
+        .dbname("main")
+        .application_name(app)
+        .options("-c search_path=pg_catalog,pg_temp")
+        .connect_timeout(std::time::Duration::from_secs(10));
+    let (client, connection) = config.connect(tokio_postgres::NoTls).await.map_err(|e| ControlError::Internal(anyhow::anyhow!("signing in as the branch's role: {}", pg_error_text(&e))))?;
+    let connection = tokio::spawn(connection);
+    let messages = client.simple_query(sql).await;
+    drop(client);
+    let _ = connection.await;
+    messages.map_err(|e| ControlError::Invalid(pg_error_text(&e)))
+}
+
 async fn run_sql(
     addr: SocketAddr,
     password: &str,
@@ -1066,13 +1106,14 @@ async fn run_sql(
     // Everything roll itself runs as the superuser resolves only the catalog's names and fires no
     // event trigger, and starts by taking back every event trigger's function that isn't a
     // superuser's (an app role that an older roll handed one could have rewritten it), with its
-    // trigger disabled: before 17 a connection can't turn event triggers off, and roll's DDL here
+    // trigger disabled, and the same for a superuser's tables' triggers and rules: before 17 a connection can't turn event triggers off, and roll's DDL here
     // (a query role's `DROP OWNED`, the app role's objects) runs as a replica's, where one a
     // superuser set `ENABLE ALWAYS` or `ENABLE REPLICA` still fires.
     //
     // The operator's SQL is theirs: it keeps the database's path and triggers, as their own
     // connection would. So the take-back runs before it on a session of roll's own, or their DDL
-    // (for a `login` trigger, their session) would run the app role's function as the superuser.
+    // (for a `login` trigger, their session; their writes, for a table's trigger or rule) would
+    // run the app role's function as the superuser.
     // That session writes whatever the database's owner set (`default_transaction_read_only`),
     // and if it fails their SQL doesn't run.
     if as_ == SqlAs::Owner {
@@ -1081,7 +1122,7 @@ async fn run_sql(
         close(roll, roll_conn, took.is_ok().then_some(&mut *notices)).await;
         took.map_err(|e| {
             ControlError::Invalid(format!(
-                "before SQL runs as the superuser, roll takes event triggers' functions back from roles that aren't superusers, which failed: {}",
+                "before SQL runs as the superuser, roll takes the functions of event triggers, and of superusers' tables' triggers and rules, back from roles that aren't superusers, which failed: {}",
                 pg_error_text(&e)
             ))
         })?;

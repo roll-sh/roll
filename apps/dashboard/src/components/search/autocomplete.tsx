@@ -112,7 +112,7 @@ function Blocked({ status, busy, onUnblock }: { status: SuggestionsStatus; busy:
             {prefix && <span className="text-subtle">…</span>}
           </span>
           <button disabled={busy} onClick={() => onUnblock(t, prefix)} className="rounded p-0.5 text-subtle transition hover:text-fg" aria-label={`Allow “${t}” again`}>
-            <X className="size-3" />
+            <X className="size-3.5" />
           </button>
         </span>
       ))}
