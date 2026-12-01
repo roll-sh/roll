@@ -286,6 +286,7 @@ impl Access {
             client: None,
             user: None,
             connection: connection.map(str::to_string),
+            rule: None,
         };
         if let Some(e) = self.store.queue_audit(e) {
             self.store.audit(&e);
