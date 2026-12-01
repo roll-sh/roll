@@ -21,6 +21,8 @@ import calendar
 import json
 import os
 import shlex
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -425,8 +427,8 @@ TOOLS = {"kibana": kibana, "osd": osd, "grafana": grafana, "filebeat": filebeat,
 
 # ---------------------------------------------------------------------------------- main
 
-def start_nodes():
-    procs = []
+def start_nodes(procs):
+    """Starts the two nodes (into `procs` as each starts, so a failure here still stops them)."""
     dev = os.environ.get("SEARCH_DEV")
     if not dev:
         subprocess.run(["cargo", "build", "-q", "-p", "search-server", "--bin", "search-dev"], cwd=ROOT, check=True)
@@ -447,7 +449,6 @@ def start_nodes():
         expect(st in (200, 201), f"internal user {user}: {st} {r}")
     seed(ES)
     seed(OS)
-    return procs
 
 
 def main():
@@ -458,9 +459,12 @@ def main():
         sys.exit(f"tools: unknown {unknown}; known: {' '.join(TOOLS)}")
     os.makedirs(OUT, exist_ok=True)
     TMP = tempfile.mkdtemp(prefix=f"roll-tools-{ID}-")
-    procs = start_nodes()
+    # A stop (SIGTERM, SIGINT) unwinds through the `finally`s: containers, nodes and TMP go.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    procs = []
     results = []
     try:
+        start_nodes(procs)
         for t in want:
             s = Step(t)
             print(f"tools: {t} ({s.image})", flush=True)
@@ -476,6 +480,12 @@ def main():
     finally:
         for p in procs:
             p.terminate()
+        for p in procs:
+            try:
+                p.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                p.kill()
+        shutil.rmtree(TMP, ignore_errors=True)
     print()
     print("| tool | image | check | result |")
     print("|---|---|---|---|")

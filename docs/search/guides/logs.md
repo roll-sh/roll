@@ -19,8 +19,9 @@ So you know before you start:
   template, ILM policy and data stream, Logstash writes to `logs-generic-default`. Fluent Bit
   needs `Suppress_Type_Name On`, as it does for Elasticsearch 8 and later. Other versions and
   other shippers aren't tested. See [the tools matrix](../compatibility.md#tools).
-- **No alerting UI.** Watcher's API is served but has no screen, OpenSearch's Alerting plugin isn't
-  served, and Discover-style browsing has no saved searches or visualizations. Kibana 9.5.5,
+- **No alerting UI.** Watcher's API and, on OpenSearch-flavor clusters, the Alerting plugin's
+  (`_plugins/_alerting`) are served but have no screen, and Discover-style browsing has no saved
+  searches or visualizations. Kibana 9.5.5,
   OpenSearch Dashboards 3.9 and Grafana's Elasticsearch data source connect to a cluster for
   those (the same matrix; Kibana's alerting v2 preview and OpenSearch Dashboards' tenants don't
   work).

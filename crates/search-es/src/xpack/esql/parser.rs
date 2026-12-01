@@ -49,6 +49,8 @@ pub fn lex(src: &str) -> EsResult<Vec<Token>> {
     let mut patterns = false;
     // In a `FROM` or `TS` command's sources.
     let mut sources = false;
+    // In a `LOOKUP JOIN` command.
+    let mut lookup = false;
     while i < b.len() {
         let c = b[i];
         if c.is_ascii_whitespace() {
@@ -133,12 +135,13 @@ pub fn lex(src: &str) -> EsResult<Vec<Token>> {
             out.push(Token { tok: Tok::Quoted(s), start, end: i });
             continue;
         }
-        // A source that starts with `.`, a hidden or system index (`FROM .alerts-*`).
+        // A source that starts with `.`, a hidden or system index: `FROM .alerts-*`, an exclusion
+        // (`-.ds-x`), a remote's (`c1:.alerts-*`), and `LOOKUP JOIN .lookup-x`.
         if c == b'.'
-            && sources
-            && match out.last().map(|t| &t.tok) {
-                Some(Tok::Op(",")) => true,
-                Some(Tok::Ident(k)) => k.eq_ignore_ascii_case("FROM") || k.eq_ignore_ascii_case("TS"),
+            && match out.last() {
+                Some(Token { tok: Tok::Op(","), .. }) => sources,
+                Some(Token { tok: Tok::Op("-" | ":"), end, .. }) => sources && *end == i,
+                Some(Token { tok: Tok::Ident(k), .. }) => (sources && (k.eq_ignore_ascii_case("FROM") || k.eq_ignore_ascii_case("TS"))) || (lookup && k.eq_ignore_ascii_case("JOIN")),
                 _ => false,
             }
             && b.get(i + 1).is_some_and(|n| n.is_ascii_alphanumeric() || *n == b'_' || *n == b'*')
@@ -206,6 +209,7 @@ pub fn lex(src: &str) -> EsResult<Vec<Token>> {
             if matches!(out.last().map(|t: &Token| &t.tok), None | Some(Tok::Pipe)) {
                 patterns = ["KEEP", "DROP", "FROM", "RENAME"].iter().any(|k| word.eq_ignore_ascii_case(k));
                 sources = word.eq_ignore_ascii_case("FROM") || word.eq_ignore_ascii_case("TS");
+                lookup = word.eq_ignore_ascii_case("LOOKUP");
             }
             out.push(Token { tok: Tok::Ident(word.to_string()), start, end: j });
             i = j;
@@ -1792,6 +1796,11 @@ mod tests {
         let q = parse("TS .metrics-a | EVAL x = .5", &[], &[]).unwrap();
         let Cmd::Ts { sources, .. } = &q.cmds[0] else { panic!() };
         assert_eq!(sources, &[".metrics-a"]);
+        let q = parse("FROM logs-*, -.ds-x, c1:.alerts-* | LOOKUP JOIN .lookup-x ON k | EVAL y = 1, z = .5", &[], &[]).unwrap();
+        let Cmd::From { sources, .. } = &q.cmds[0] else { panic!() };
+        assert_eq!(sources, &["logs-*", "-.ds-x", "c1:.alerts-*"]);
+        let Cmd::LookupJoin { index, .. } = &q.cmds[1] else { panic!() };
+        assert_eq!(index, ".lookup-x");
     }
 
     #[test]
