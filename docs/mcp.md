@@ -520,6 +520,86 @@ How it works:
 
 Chat messages that reach an agent aren't marked yet (`## Next`).
 
+### Flow guard
+
+An agent is dangerous when it has three things at once, Simon Willison's "lethal trifecta": it
+read text someone outside wrote (an issue, an upstream's answer), it read private data, and it can
+send data out. The outside text can tell it to send the private data out. Lockdown withholds the
+first; the credential guard catches only what looks like a credential. The flow guard watches the
+combination, as Snyk's toxic-flow analysis (formerly Invariant) and small MCP gateways tag tools
+as untrusted, private or egress. roll sees its own tools and the gateway's upstream tools in one
+place, which no single MCP server can.
+
+When a token has read outside text and private data within the last hour, an agent's call that
+sends data out asks a person first, whatever the token's rules allow (`roll_access::flow`). It never
+widens anything: a call the rules refuse is refused, one they ask about asks as before.
+
+**The marks.** Two marks per grant, never per MCP connection (a client names its own `conn_` id):
+every connection and session of one token shares them. Each is a pair of columns on the grant's
+row (`untrusted_at`/`untrusted_what`, `private_at`/`private_what`), so the gate reads them in the
+grant lookup it already does on every request.
+- `untrusted`, set by an answer (not a refusal) that holds text from outside roll:
+  - a record marked `"outside": true` anywhere in it (roll's lockdown list above: a stranger's
+    work item, a fork's change, preview or mail, a guest's note);
+  - a field a tool names as anyone's to write (`Tool::outside`: a site's form submissions, search
+    analytics' queries, a chat profile's answer);
+  - anything an upstream MCP server answered through the [gateway](#gateway).
+
+  A lockdown connection's answers don't set it: what lockdown withholds never reaches the model.
+- `private`, set by an answer that reads data that isn't public:
+  - a tool that reads a product's data (`tools::reads_data`: Postgres query results, storage
+    objects, search hits and documents, secrets' values, queue and stream messages, logs, roll
+    code's files and diffs, …);
+  - a tool whose route can `reveal`;
+  - an upstream tool pinned `read` on an upstream roll signs in to (the operator's credential,
+    or each person's own sign-in): one anyone could call without a credential is public.
+
+  It errs toward marking: a repo's file may be public, and still marks.
+- A mark lasts an hour from the last read that set it (`flow::WINDOW_MS`). An agent works on one
+  task for minutes, and what it read stays in its context while it does; a mark that outlived the
+  task would ask about the next one (a long-lived CI token), and a shorter one would let a slow
+  agent wait it out. A mark is written at once the first time and then at most once a minute per
+  node, so a busy agent costs a write a minute (and a mark's hour may end up to a minute early).
+- roll's MCP server sets the marks after each call's answer (`mark_flow` in roll-mcp: only it has
+  the answer parsed), through `Access::mark`. A person's session is never marked (a person, not an
+  agent), and the operator's own connection holds no grant.
+
+**Egress.** A call that can send data where people or systems outside the grant read it. Bodies
+are never parsed for it.
+- A roll tool that reaches outside roll and isn't read-only (`Tool::egress`: `openWorldHint` and
+  not `readOnlyHint`): a webhook or a topic's endpoints, a log drain, a notification and its test,
+  a task's URL, an alert's test delivery, a domain check (its DNS lookup names what it's given),
+  a Git URL, a model provider's call. A fronted set's tool (roll code's) by the same annotations.
+  `McpCall::egress` carries it to the gate.
+- An upstream MCP server's tool that isn't pinned `read`: whatever it's sent leaves roll.
+- A write (`write`, `deploy`) to a public roll code repo: its comments, work items and changes are
+  anyone's to read. The gate asks rolld's `public-repo` resolver, only once a grant has both marks.
+- Not covered: a git push isn't an MCP call (the agent's git does it with the token), so it's the
+  API's and isn't guarded.
+
+**The guard.** In the evaluator, after the rules and the policy's `agents_ask`: when an agent's
+call (`McpCall`, not a quiet probe) that its rules allow is egress, and its grant has both marks,
+the outcome becomes `ask`. The approval says why ("flow guard: …" in its summary, and in its
+`flow`: "this token read outside text (`public__search`, an upstream MCP server's answer) and
+private data (`tracker__search`) in the last hour; this call sends data out (…)"), and so does the
+tool's `approval_pending` answer (`flow`). The audit row's decision is `ask (flow guard)`.
+- Approving runs the call once and lets the same destination (the tool and the resource it's
+  about) through for that grant for the guard's hour (`flow_passes`, written in the same write
+  that uses the approval). The call's row then names the approval, as a remembered rule's does.
+  `remember` is refused on such an approval: the rules allow the call already, so a rule would add
+  nothing.
+- A hop to an owner carries the first node's decision: the owner doesn't ask again.
+- roll's own quiet work for a grant (an MCP Events delivery, a completion) is refused rather than
+  asked, as every ask of it is.
+
+**The policy** (`PUT /v1/access/policy`, the access page's policy, Terraform's
+`roll_access_policy`): `flow_guard` is `ask` (the default), `refuse` (the call is refused, `403
+{"code": "flow_guard", "flow": …}`) or `off`. Calls of the API itself are never guarded: a
+script's flow is the code a person wrote, and CI doesn't read strangers' text to decide what to
+send. An MCP client is a model that does. The default asks for MCP calls because a person can say
+yes in seconds, and refusing would break the common case (reading an issue, then commenting) for
+everyone; an operator who'd rather an agent never sends data out after reading both sets `refuse`.
+
 ### With OAuth (Claude Code, Claude.ai, Cursor, VS Code, …)
 
 Add the server by its URL. The client finds roll's authorization server, registers itself, and

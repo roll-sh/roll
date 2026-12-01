@@ -2138,8 +2138,10 @@ async fn outcome(tool: &str, narrowing: Option<&[&str]>, resp: Response) -> Valu
         // Waiting on a person is an outcome the agent acts on, not a failure.
         if code == "approval_pending" {
             data["status"] = json!("approval_pending");
+            // The flow guard asked (docs/mcp.md, "Flow guard"): the agent says why to its person.
+            let why = body["flow"].as_str().map(|w| format!(" roll's flow guard asks because {w}.")).unwrap_or_default();
             let text = format!(
-                "This needs the user's approval ({}). Tell them, then call {tool} again with the same arguments and \"approval\": \"{}\" to wait for the decision (without it, the same call still finds its approval and runs once approved).",
+                "This needs the user's approval ({}).{why} Tell them, then call {tool} again with the same arguments and \"approval\": \"{}\" to wait for the decision (without it, the same call still finds its approval and runs once approved).",
                 body["url"].as_str().unwrap_or("the roll dashboard"),
                 body["approval"].as_str().unwrap_or("")
             );

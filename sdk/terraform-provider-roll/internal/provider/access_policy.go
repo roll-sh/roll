@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
 	"github.com/hashicorp/terraform-plugin-framework/path"
@@ -13,6 +14,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
@@ -34,12 +36,13 @@ type accessPolicyModel struct {
 	MCPRequireGrant     types.Bool   `tfsdk:"mcp_require_grant"`
 	OAuthClients        types.List   `tfsdk:"oauth_clients"`
 	ApprovalWaitMinutes types.Int64  `tfsdk:"approval_wait_minutes"`
+	FlowGuard           types.String `tfsdk:"flow_guard"`
 }
 
 const accessPolicyPath = "/v1/access/policy"
 
 // The settings this resource writes. One roll has that isn't here (a newer roll's) is left as it is.
-var accessPolicyKeys = []string{"max_days", "require_expiry", "max_idle_days", "approve_people", "approval_rules", "agents_ask", "mcp_lockdown", "mcp_read_only", "mcp_require_grant", "oauth_clients", "approval_wait_minutes"}
+var accessPolicyKeys = []string{"max_days", "require_expiry", "max_idle_days", "approve_people", "approval_rules", "agents_ask", "mcp_lockdown", "mcp_read_only", "mcp_require_grant", "oauth_clients", "approval_wait_minutes", "flow_guard"}
 
 type accessPolicyResource struct{ c *client }
 
@@ -69,6 +72,7 @@ func (r *accessPolicyResource) Schema(_ context.Context, _ resource.SchemaReques
 			"mcp_require_grant":     flag("roll's MCP server takes only tokens and OAuth connections, never the operator's token or an admin's session."),
 			"oauth_clients":         schema.ListAttribute{Optional: true, ElementType: types.StringType, Description: "The OAuth clients that may connect (any when left out): a host (claude.ai, *.example.com), an exact https URL, localhost, an app's scheme (cursor:) or device."},
 			"approval_wait_minutes": schema.Int64Attribute{Optional: true, Validators: []validator.Int64{int64validator.Between(1, 1440)}, Description: "How long a request that asks a person waits for one, in minutes (10 when left out)."},
+			"flow_guard":            schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("ask"), Validators: []validator.String{stringvalidator.OneOf("ask", "refuse", "off")}, Description: "What an agent's call that sends data out does once its token read outside text and private data in the last hour (docs/mcp.md, \"Flow guard\"): ask (a person; the default), refuse or off."},
 		},
 	}
 }
@@ -91,6 +95,9 @@ func (r *accessPolicyResource) Configure(_ context.Context, req resource.Configu
 // body is the settings as roll takes them: every one of this resource's, set or off.
 func (m *accessPolicyModel) body(ctx context.Context, d *diag.Diagnostics) map[string]any {
 	b := map[string]any{"require_expiry": m.RequireExpiry.ValueBool(), "mcp_lockdown": m.MCPLockdown.ValueBool(), "mcp_read_only": m.MCPReadOnly.ValueBool(), "mcp_require_grant": m.MCPRequireGrant.ValueBool()}
+	if g := m.FlowGuard.ValueString(); g != "" {
+		b["flow_guard"] = g
+	}
 	for k, v := range map[string]types.Int64{"max_days": m.MaxDays, "max_idle_days": m.MaxIdleDays, "approval_wait_minutes": m.ApprovalWaitMinutes} {
 		if !v.IsNull() {
 			b[k] = v.ValueInt64()
@@ -122,6 +129,11 @@ func (m *accessPolicyModel) fill(v map[string]json.RawMessage, was *accessPolicy
 	m.MaxDays, m.MaxIdleDays, m.ApprovalWaitMinutes = jInt(flat, "max_days"), jInt(flat, "max_idle_days"), jInt(flat, "approval_wait_minutes")
 	m.RequireExpiry, m.MCPLockdown, m.MCPReadOnly, m.MCPRequireGrant = jBool(flat, "require_expiry"), jBool(flat, "mcp_lockdown"), jBool(flat, "mcp_read_only"), jBool(flat, "mcp_require_grant")
 	m.OAuthClients = jList(flat, "oauth_clients", was.OAuthClients)
+	// roll leaves the default (ask) out of its answer.
+	m.FlowGuard = types.StringValue("ask")
+	if g, ok := flat["flow_guard"].(string); ok {
+		m.FlowGuard = types.StringValue(g)
+	}
 	actions := []attr.Value{}
 	if xs, ok := flat["approve_people"].([]any); ok {
 		for _, x := range xs {

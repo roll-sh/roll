@@ -40,6 +40,7 @@ import {
   type Catalog,
   type Grant,
   type Policy,
+  type FlowGuard,
   type McpClient,
   type Rule,
 } from "@/lib/access-api";
@@ -904,6 +905,13 @@ function PolicyPanel() {
           {box(Boolean(p.mcp_lockdown), (v) => void save({ ...p, mcp_lockdown: v }), "always in lockdown")}
           {box(Boolean(p.mcp_read_only), (v) => void save({ ...p, mcp_read_only: v }), "only read")}
           {box(Boolean(p.mcp_require_grant), (v) => void save({ ...p, mcp_require_grant: v }), "never with the admin token")}
+        </PolicyRow>
+        <PolicyRow title="Sending data out after reading" note="An agent's token read outside text and private data in the last hour, then calls something that sends data out.">
+          <select value={p.flow_guard ?? "ask"} onChange={(e) => void save({ ...p, flow_guard: e.target.value as FlowGuard })} aria-label="Flow guard" className={input}>
+            <option value="ask">ask a person</option>
+            <option value="refuse">refuse</option>
+            <option value="off">let it through</option>
+          </select>
         </PolicyRow>
         <div className="space-y-2 px-5 py-3">
           <ApprovalRules rules={p.approval_rules ?? []} save={(approval_rules) => save({ ...p, approval_rules })} />
