@@ -66,9 +66,15 @@ jobs:
           free -m
           df -h /
       - uses: docker/setup-buildx-action@v3
+      # 32-41 minutes and 9-10 GB at its peak (2026-12-01): a build past 75 minutes is stuck or
+      # swapping, and fails (and opens the failure issue) instead of holding the queue.
       - name: Build and push
         shell: bash
+        timeout-minutes: 75
         run: deploy/cloud/deploy.sh push "$TAG" 2>&1 | tee -a "$RUNNER_TEMP/deploy.log"
+      - name: Memory after the build
+        if: always()
+        run: free -m
       - name: Report the failure
         if: failure()
         env:

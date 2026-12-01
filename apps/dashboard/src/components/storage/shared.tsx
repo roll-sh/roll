@@ -124,24 +124,6 @@ export function PublicBadge() {
   );
 }
 
-/** The footer of a settings form: whether there are unsaved changes, reset and save. */
-export function SaveBar({ dirty, busy, onReset, label = "Save" }: { dirty: boolean; busy: boolean; onReset: () => void; label?: string }) {
-  return (
-    <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
-      <span className="text-[12px] text-subtle">{dirty ? "Unsaved changes" : "Up to date"}</span>
-      <div className="flex gap-2">
-        {dirty && (
-          <button type="button" onClick={onReset} className={btn}>
-            Reset
-          </button>
-        )}
-        <button type="submit" disabled={busy || !dirty} className={primary}>
-          {busy ? <span className="shimmer">Saving…</span> : label}
-        </button>
-      </div>
-    </div>
-  );
-}
 
 /** A labelled checkbox with a one-line explanation. */
 export function Check({

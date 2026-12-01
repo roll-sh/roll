@@ -1,8 +1,8 @@
 import { ExternalLink } from "lucide-react";
 import { useState } from "react";
 import { indexDocumentError, storageApi, websiteUrlFor, type Bucket, type StorageInfo } from "@/lib/storage-api";
-import { btn, ErrorNote, input, Panel, primary } from "../ui";
-import { Field, SaveBar, useAction } from "./shared";
+import { btn, ErrorNote, input, Panel, primary, SaveBar } from "../ui";
+import { Field, useAction } from "./shared";
 
 /** Static website hosting: index and error documents, and where the site is served. */
 export function WebsitePanel({ bucket, info, onChanged }: { bucket: Bucket; info: StorageInfo; onChanged: () => Promise<unknown> }) {

@@ -25,6 +25,7 @@ pub mod rate;
 pub mod sinks;
 pub mod client_credentials;
 pub mod enterprise;
+pub mod exchange;
 mod clients_api;
 pub mod redact;
 pub mod store;
