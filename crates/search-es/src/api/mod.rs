@@ -62,6 +62,8 @@ pub fn extra_params(api: Api) -> &'static [&'static str] {
         // `RestGetSourceAction` reads it though the spec leaves it out.
         Api::GetSource | Api::ExistsSource => &["_source_exclude_vectors"],
         Api::CatTasks => &["ts", "pri", "size", "detailed"],
+        // roll's: an unfollow of a follower held by an operation it can't apply drops it.
+        Api::CcrUnfollow => &["drop_held_operations"],
         // `RestIndicesAction` and `RestCatRecoveryAction` read `IndicesOptions.fromRequest`
         // though the spec leaves its parameters out (`local` only on indices).
         Api::CatIndices => &["ts", "pri", "size", "ignore_unavailable", "allow_no_indices", "ignore_throttled", "local"],

@@ -3,7 +3,8 @@
 roll secrets as code (docs/secrets.md, "Terraform"): a project's environments, its keys (a value,
 or a link to a roll resource on the project's canvas) and, as a data source, an environment's
 values for another provider's configuration. Also roll apps' services (docs/apps/README.md,
-"Terraform"), roll search's clusters, API keys and snapshot repositories
+"Terraform"), roll previews' rules, bypass secret and deploy hooks (docs/previews.md, "Surfaces"),
+roll search's clusters, API keys and snapshot repositories
 (docs/search/README.md, "Terraform"), and access as code (docs/permissions.md, "Testing access as
 code"): tokens, machine clients, roll's token policy, the MCP gateway's upstreams, and a data
 source that asks roll's evaluator for a decision so a plan can assert it.
@@ -261,6 +262,43 @@ resource "roll_app_registry_login" "ghcr" {
 resource "roll_app_deploy_hook" "ci" {
   service  = roll_app_service.web.id
   rotation = 1                     # change it for a new URL; the old one stops working
+}
+
+# roll previews (docs/previews.md, "Surfaces"): a project's rules, reviewed as code. An attribute
+# left out keeps roll's; destroying it turns previews off.
+resource "roll_preview_settings" "rules" {
+  enabled       = true
+  access        = "team"                  # link, team or public
+  egress        = "roll"                  # only roll's products, and:
+  egress_hosts  = ["api.stripe.com"]
+  ttl_hours     = 72
+  max_usd_month = 200
+  mail          = "catch"
+  masking = {
+    "postgres:orders" = { "public.users.email" = "email", "public.users.phone" = "redact" }
+  }
+  env = { LOG_LEVEL = "debug", STRIPE_KEY = "roll://staging/STRIPE_KEY" }   # sensitive
+  # Any other rule the API's Settings has; objects merge into roll's.
+  settings = jsonencode({
+    github  = { screenshot = true, pages = ["/", "/pricing"] }
+    secrets = { base = "staging" }
+    release = { image = "node:22", run = "npm run migrate" }
+  })
+  # Sign-ins (sensitive): roll seals a typed value that isn't a $NAME and answers it as ***; the
+  # state keeps what was written.
+  github_login = jsonencode({ page = "/login", steps = [{ type = ["#email", "$QA_USER"] }, { type = ["#password", "$QA_PASSWORD"] }, { click = "button[type=submit]" }] })
+  replay_login = jsonencode({ path = "/api/login", body = { email = "$QA_USER", password = "$QA_PASSWORD" } })
+}
+
+# CI's bypass secret (x-roll-preview-bypass): .secret, sensitive, from the one answer that has it.
+resource "roll_preview_bypass" "ci" {
+  rotation = 1                     # change it for a new secret; the old one stops working
+}
+
+# A secret URL a CMS's publish webhook POSTs to, rebuilding the matching branches' previews: .url.
+resource "roll_preview_deploy_hook" "cms" {
+  name     = "contentful"
+  branches = ["main", "release/*"]
 }
 
 data "roll_app_service" "api" {

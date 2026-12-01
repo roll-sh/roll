@@ -68,6 +68,14 @@ enum Credential {
     Held(crate::integrations::Rotated),
 }
 
+/// Whether roll apps runs on some node of `cluster`'s fleet (its notifier's singleton lease has a
+/// record), for a node that doesn't run it and so can't ask [`Apps::services_linking`]. Blocks on
+/// the cluster's backend.
+pub fn runs_on(cluster: &roll_cluster::Cluster) -> Result<bool> {
+    let key = format!("singleton:{}", crate::notify::SINGLETON);
+    cluster.lease_record(&key).map(|r| r.is_some()).map_err(|e| Error::Internal(format!("reading the fleet's lease {key}: {e}")))
+}
+
 impl Apps {
     /// The services that link `kind` `ref` (ids), for another product rotating the resource's own
     /// credential: roll secrets rotates a Postgres link through `POST …/links/postgres/{ref}/rotate`

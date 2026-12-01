@@ -230,7 +230,7 @@ func (c *Client) send(ctx context.Context, token, method, path string, body, out
 		return err
 	}
 	defer res.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(res.Body, 16<<20))
+	data, err := readAnswer(res.Body)
 	if err != nil {
 		return err
 	}
@@ -303,6 +303,18 @@ func query(path string) string {
 		return ""
 	}
 	return "?path=" + url.QueryEscape(path)
+}
+
+// answerMax is the most of an answer the client reads.
+const answerMax = 16 << 20
+
+// readAnswer reads an answer of at most 16 MiB; a longer one is an error, never cut short.
+func readAnswer(r io.Reader) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, answerMax+1))
+	if err == nil && len(data) > answerMax {
+		return nil, errors.New("roll secrets: the answer is over 16 MiB")
+	}
+	return data, err
 }
 
 func orRoot(path string) string {
@@ -829,7 +841,7 @@ func (c *Client) revalidate(ctx context.Context, token, path string, hit cached,
 		c.keep(path, hit, noDynamic)
 		return hit.values, nil
 	}
-	data, err := io.ReadAll(io.LimitReader(res.Body, 16<<20))
+	data, err := readAnswer(res.Body)
 	if err != nil {
 		return nil, err
 	}
@@ -860,8 +872,8 @@ func (c *Client) Resolve(ctx context.Context, env, path, consumer string) (*Valu
 }
 
 // ResolveSealed is Resolve with the values sealed to key on the server and opened here: they are
-// never in the clear between the two. They open only as the project, env and consumer asked for
-// (an *Error with the code sealed_context for a box sealed for anything else).
+// never in the clear between the two. They open only as the project, env, folder and consumer asked
+// for (an *Error with the code sealed_context for a box sealed for anything else).
 func (c *Client) ResolveSealed(ctx context.Context, env, path, consumer string, key *ecdh.PrivateKey) (*Values, error) {
 	e, err := c.env(ctx, env)
 	if err != nil {
@@ -876,7 +888,7 @@ func (c *Client) ResolveSealed(ctx context.Context, env, path, consumer string, 
 		Linked   []string   `json:"linked"`
 		Followed []Followed `json:"followed"`
 	}
-	if err := c.call(ctx, http.MethodPost, e+"/resolve", map[string]any{"consumer": consumer, "path": orRoot(path), "seal_to": PublicKey(key)}, &s); err != nil {
+	if err := c.call(ctx, http.MethodPost, e+"/resolve", map[string]any{"consumer": consumer, "path": orRoot(path), "seal_to": PublicKey(key), "seal_version": 2}, &s); err != nil {
 		return nil, err
 	}
 	// Opened only as what was asked: the context the answer carries isn't trusted.
@@ -884,7 +896,7 @@ func (c *Client) ResolveSealed(ctx context.Context, env, path, consumer string, 
 	if err != nil {
 		return nil, err
 	}
-	want := sealContext(p, env, consumer)
+	want := sealContext(p, env, path, consumer)
 	if s.Context != want {
 		return nil, &Error{Status: http.StatusBadGateway, Code: "sealed_context", Message: fmt.Sprintf("the sealed values are for %s, not %s", s.Context, want)}
 	}

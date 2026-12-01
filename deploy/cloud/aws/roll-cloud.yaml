@@ -17,7 +17,7 @@ Metadata:
       - Label: { default: Alarms and scaling }
         Parameters: [ResetsPerMinute, ErrorsPerMinute, LatencyP99Ms, ConnectionsPerNode, DashboardErrorsPer5Min, DashboardStaleErrorsPer5Min]
       - Label: { default: GitHub }
-        Parameters: [GitHubRepo, GitHubOidcProviderArn]
+        Parameters: [GitHubRepo, GitHubOidcProviderArn, GitHubAppId, GitHubAppSlug, GitHubAppClientId]
       - Label: { default: Isolated work }
         Parameters: [PreviewPort, ChecksOnSpot, SandboxImage, Agent37Template]
 
@@ -205,6 +205,21 @@ Parameters:
     Type: String
     Default: ""
     Description: "ROLL_ACCOUNTS_GOOGLE_CLIENT_ID, a Google OAuth web client whose callback is https://api.<Domain>/v1/accounts/oauth/google/callback. Empty: no Google sign-in."
+  # roll code's GitHub App (docs/code/github-app.md): off until GitHubAppId is set. Put its
+  # private key and webhook secret (and the client secret, before setting GitHubAppClientId) in
+  # their Secrets Manager entries first.
+  GitHubAppId:
+    Type: String
+    Default: ""
+    Description: "ROLL_GITHUB_APP_ID, the roll GitHub App's numeric id (its webhook is https://api.<Domain>/v1/code/github/webhook). Empty: GitHub is off."
+  GitHubAppSlug:
+    Type: String
+    Default: ""
+    Description: ROLL_GITHUB_APP_SLUG, the App's URL name (github.com/apps/<slug>). Needed with GitHubAppId.
+  GitHubAppClientId:
+    Type: String
+    Default: ""
+    Description: "ROLL_GITHUB_CLIENT_ID, the App's client id (Iv…), for people's own authorization (callback https://api.<Domain>/v1/code/github/callback). Empty: only the admin imports repositories."
   EcsAmiId:
     Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
     Default: /aws/service/ecs/optimized-ami/amazon-linux-2023/arm64/recommended/image_id
@@ -221,6 +236,8 @@ Conditions:
   HasMail: !Not [!Equals [!Ref MailFrom, ""]]
   HasGitHubSignIn: !Not [!Equals [!Ref GitHubOAuthClientId, ""]]
   HasGoogleSignIn: !Not [!Equals [!Ref GoogleOAuthClientId, ""]]
+  HasGitHubApp: !Not [!Equals [!Ref GitHubAppId, ""]]
+  HasGitHubAppOAuth: !And [!Condition HasGitHubApp, !Not [!Equals [!Ref GitHubAppClientId, ""]]]
 
 Resources:
   # ── network: three public subnets, no NAT; S3 and DynamoDB through free gateway endpoints ──
@@ -588,6 +605,35 @@ Resources:
       Description: ROLL_AGENT37_API_KEY, agent37's Sandbox API key (sk_live_…). Put the real value before setting Agent37Template.
       KmsKeyId: !Ref Key
       SecretString: unset
+  # roll code's GitHub App (docs/code/github-app.md): read only when GitHubAppId is set (the
+  # client secret only when GitHubAppClientId is too).
+  GitHubAppPrivateKey:
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub ${AWS::StackName}/github-app-private-key
+      Description: ROLL_GITHUB_PRIVATE_KEY, the GitHub App's private key (PEM). Put the real value before setting GitHubAppId.
+      KmsKeyId: !Ref Key
+      SecretString: unset
+  GitHubAppWebhookSecret:
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub ${AWS::StackName}/github-app-webhook-secret
+      Description: ROLL_GITHUB_WEBHOOK_SECRET, the GitHub App's webhook secret. Put the real value before setting GitHubAppId.
+      KmsKeyId: !Ref Key
+      SecretString: unset
+  GitHubAppClientSecret:
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub ${AWS::StackName}/github-app-client-secret
+      Description: ROLL_GITHUB_CLIENT_SECRET, the GitHub App's client secret. Put the real value before setting GitHubAppClientId.
+      KmsKeyId: !Ref Key
+      SecretString: unset
   GoogleOAuthSecret:
     DeletionPolicy: Delete
     UpdateReplacePolicy: Delete
@@ -822,7 +868,7 @@ Resources:
             Statement:
               - Effect: Allow
                 Action: secretsmanager:GetSecretValue
-                Resource: [!Ref ClusterSecret, !Ref SecretKey, !Ref AdminToken, !Ref QueuesPassword, !Ref CloudflareToken, !Ref SystemDatabase, !Ref GitHubOAuthSecret, !Ref GoogleOAuthSecret, !Ref Agent37Key]
+                Resource: [!Ref ClusterSecret, !Ref SecretKey, !Ref AdminToken, !Ref QueuesPassword, !Ref CloudflareToken, !Ref SystemDatabase, !Ref GitHubOAuthSecret, !Ref GoogleOAuthSecret, !Ref Agent37Key, !Ref GitHubAppPrivateKey, !Ref GitHubAppWebhookSecret, !Ref GitHubAppClientSecret]
               - Effect: Allow
                 Action: kms:Decrypt
                 Resource: !GetAtt Key.Arn
@@ -1173,6 +1219,10 @@ Resources:
             - !If [HasMail, { Name: ROLL_ACCOUNTS_MAIL_FROM, Value: !Ref MailFrom }, !Ref AWS::NoValue]
             - !If [HasGitHubSignIn, { Name: ROLL_ACCOUNTS_GITHUB_CLIENT_ID, Value: !Ref GitHubOAuthClientId }, !Ref AWS::NoValue]
             - !If [HasGoogleSignIn, { Name: ROLL_ACCOUNTS_GOOGLE_CLIENT_ID, Value: !Ref GoogleOAuthClientId }, !Ref AWS::NoValue]
+            # roll code's GitHub App (docs/code/github-app.md): on once GitHubAppId is.
+            - !If [HasGitHubApp, { Name: ROLL_GITHUB_APP_ID, Value: !Ref GitHubAppId }, !Ref AWS::NoValue]
+            - !If [HasGitHubApp, { Name: ROLL_GITHUB_APP_SLUG, Value: !Ref GitHubAppSlug }, !Ref AWS::NoValue]
+            - !If [HasGitHubAppOAuth, { Name: ROLL_GITHUB_CLIENT_ID, Value: !Ref GitHubAppClientId }, !Ref AWS::NoValue]
           Secrets:
             - { Name: ROLL_CLUSTER_SECRET, ValueFrom: !Ref ClusterSecret }
             - { Name: ROLL_SECRET_KEY, ValueFrom: !Ref SecretKey }
@@ -1183,6 +1233,9 @@ Resources:
             - !If [HasGitHubSignIn, { Name: ROLL_ACCOUNTS_GITHUB_CLIENT_SECRET, ValueFrom: !Ref GitHubOAuthSecret }, !Ref AWS::NoValue]
             - !If [HasGoogleSignIn, { Name: ROLL_ACCOUNTS_GOOGLE_CLIENT_SECRET, ValueFrom: !Ref GoogleOAuthSecret }, !Ref AWS::NoValue]
             - !If [HasAgent37, { Name: ROLL_AGENT37_API_KEY, ValueFrom: !Ref Agent37Key }, !Ref AWS::NoValue]
+            - !If [HasGitHubApp, { Name: ROLL_GITHUB_PRIVATE_KEY, ValueFrom: !Ref GitHubAppPrivateKey }, !Ref AWS::NoValue]
+            - !If [HasGitHubApp, { Name: ROLL_GITHUB_WEBHOOK_SECRET, ValueFrom: !Ref GitHubAppWebhookSecret }, !Ref AWS::NoValue]
+            - !If [HasGitHubAppOAuth, { Name: ROLL_GITHUB_CLIENT_SECRET, ValueFrom: !Ref GitHubAppClientSecret }, !Ref AWS::NoValue]
           # A deploy's next step waits for this. Generous retries: during a DynamoDB or system
           # database blip every node is unhealthy for a few seconds, and ECS must not replace
           # them all for it.
@@ -2006,7 +2059,7 @@ Resources:
               - Sid: SecretsFilled
                 Effect: Allow
                 Action: secretsmanager:ListSecretVersionIds
-                Resource: [!Ref CloudflareToken, !Ref SystemDatabase, !Ref GitHubOAuthSecret, !Ref GoogleOAuthSecret, !Ref Agent37Key]
+                Resource: [!Ref CloudflareToken, !Ref SystemDatabase, !Ref GitHubOAuthSecret, !Ref GoogleOAuthSecret, !Ref Agent37Key, !Ref GitHubAppPrivateKey, !Ref GitHubAppWebhookSecret, !Ref GitHubAppClientSecret]
 
 Outputs:
   LoadBalancerDnsName:
@@ -2037,8 +2090,8 @@ Outputs:
     Description: The alarms a canary's bake watches (and that roll a deploy back).
     Value: !Join [",", [!Ref CapacityAlarm, !Ref ResetsAlarm, !Ref TaskFailuresAlarm, !Ref ErrorsAlarm, !Ref LatencyAlarm, !Ref HandoffFailuresAlarm, !Ref TakeoversAlarm]]
   SuppliedSecrets:
-    Description: Secrets to fill in after creation (deploy/cloud/README.md); the OAuth ones before turning their sign-in on, agent37's before naming its template.
-    Value: !Join [",", [!Ref CloudflareToken, !Ref SystemDatabase, !Ref GitHubOAuthSecret, !Ref GoogleOAuthSecret, !Ref Agent37Key]]
+    Description: Secrets to fill in after creation (deploy/cloud/README.md); the OAuth ones before turning their sign-in on, agent37's before naming its template, the GitHub App's before setting GitHubAppId (its client secret before GitHubAppClientId).
+    Value: !Join [",", [!Ref CloudflareToken, !Ref SystemDatabase, !Ref GitHubOAuthSecret, !Ref GoogleOAuthSecret, !Ref Agent37Key, !Ref GitHubAppPrivateKey, !Ref GitHubAppWebhookSecret, !Ref GitHubAppClientSecret]]
   MailDkimRecords:
     Condition: HasMail
     Description: The CNAMEs SES's Easy DKIM needs in the domain's DNS (name=value).

@@ -442,6 +442,18 @@ CREATE TABLE IF NOT EXISTS note_recordings (
     note_id TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (preview_id, token)
 );
+-- A note or a reply on a preview of no change (a branch's, main's, a Git URL service's): the
+-- preview's own, in the shape of a change's comment review (`notes::thread` reads both), gone with
+-- the preview. `outside`: a share link's guest's, or a fork's preview's page's words.
+CREATE TABLE IF NOT EXISTS own_notes (
+    preview_id TEXT NOT NULL,
+    id TEXT NOT NULL,
+    by TEXT NOT NULL,
+    body TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    outside INTEGER NOT NULL,
+    PRIMARY KEY (preview_id, id)
+);
 -- A note's draft from a team reviewer's page (`POST /__roll/draft`): what they wrote and where,
 -- sealed, kept under a token for roll's window to read and post. The note it became claims it
 -- (`note_id`), which empties `sealed`: the row then only says it was posted, until it ends.
@@ -559,6 +571,9 @@ pub const SCREENSHOT_LINK_MS: i64 = 30 * 24 * 3_600_000;
 pub fn note_id_ok(note: &str) -> bool {
     !note.is_empty() && note.len() <= 64 && note.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
+
+/// The most notes and replies a preview of no change keeps ([`Store::add_own_note`]).
+pub const OWN_NOTES_MAX: i64 = 5000;
 
 /// The largest crop of a note's element kept (a PNG).
 pub const CROP_MAX: usize = 512 << 10;
@@ -1916,7 +1931,7 @@ impl Store {
             if let Some((project, change, head)) = gone {
                 emit(c, now, "deleted", &project, id, change.as_deref(), &serde_json::json!({ "head": head }))?;
             }
-            for t in ["resources", "services", "pinned", "pinned_data", "restore_points", "shares", "guest_notes", "note_tells", "visit_tickets", "visit_sessions", "visits", "activity", "replay_writes", "screenshots", "page_shots", "visual_page_accepts", "visual_page_refusals", "mail", "resolved_notes", "note_work", "base_history", "leases", "note_crops", "own_screens", "note_requests", "note_recordings", "note_drafts", "git_pulls", "git_reports", "runtime_facts", "gone_pushes", "run_usage", "service_spend", "previews"] {
+            for t in ["resources", "services", "pinned", "pinned_data", "restore_points", "shares", "guest_notes", "note_tells", "visit_tickets", "visit_sessions", "visits", "activity", "replay_writes", "screenshots", "page_shots", "visual_page_accepts", "visual_page_refusals", "mail", "resolved_notes", "note_work", "base_history", "leases", "note_crops", "own_screens", "note_requests", "note_recordings", "note_drafts", "own_notes", "git_pulls", "git_reports", "runtime_facts", "gone_pushes", "run_usage", "service_spend", "previews"] {
                 let col = if t == "previews" { "id" } else { "preview_id" };
                 c.execute(&format!("DELETE FROM {t} WHERE {col} = ?"), [id])?;
             }
@@ -3255,6 +3270,40 @@ impl Store {
             }
         };
         Ok(rows.into_iter().map(|(p, n, c, num)| (p, n, c, num as u64)).collect())
+    }
+
+    /// A note or a reply left on a preview of no change (`body` in a comment review's shape),
+    /// kept as the preview's own: its id (`pvn_…`). At most [`OWN_NOTES_MAX`] a preview.
+    pub fn add_own_note(&self, preview: &str, body: &str, by: &str, outside: bool) -> Result<String> {
+        let now = self.now_ms()?;
+        let id = format!("pvn_{}", new_token());
+        self.db.write(|c| {
+            let n: i64 = c.query_row("SELECT COUNT(*) FROM own_notes WHERE preview_id = ?", [preview], |r| r.get(0))?;
+            if n >= OWN_NOTES_MAX {
+                return Err(Error::Conflict(format!("a preview keeps {OWN_NOTES_MAX} notes and replies at most")));
+            }
+            c.execute("INSERT INTO own_notes (preview_id, id, by, body, at, outside) VALUES (?, ?, ?, ?, ?, ?)", params![preview, id, by, body, now, outside as i64])?;
+            Ok::<_, Error>(())
+        })?;
+        Ok(id)
+    }
+
+    /// The notes and replies kept by `previews` themselves ([`Store::add_own_note`]), as comments
+    /// by preview, oldest first: 200 previews a read.
+    pub fn own_notes_of(&self, previews: &[String]) -> Result<std::collections::HashMap<String, Vec<crate::notes::Comment>>> {
+        let mut out: std::collections::HashMap<String, Vec<crate::notes::Comment>> = std::collections::HashMap::new();
+        for chunk in previews.chunks(200) {
+            let marks = vec!["?"; chunk.len()].join(", ");
+            let rows: Vec<(String, crate::notes::Comment)> = self.db.read(|c| {
+                c.query(&format!("SELECT preview_id, id, by, body, at, outside FROM own_notes WHERE preview_id IN ({marks}) ORDER BY at, id"), chunk, |r| {
+                    Ok((r.get(0)?, crate::notes::Comment { id: r.get(1)?, by: r.get(2)?, body: r.get(3)?, at: r.get(4)?, outside: r.get::<_, i64>(5)? != 0 }))
+                })
+            })?;
+            for (preview, comment) in rows {
+                out.entry(preview).or_default().push(comment);
+            }
+        }
+        Ok(out)
     }
 
     /// The notes resolved on a preview's page (their reviews' ids).

@@ -28,6 +28,7 @@ public class ClientTests
     {
         var state = new Changing<(string Digest, string Value, string Token)>(("d1", "one", "rlt_fake_workload"));
         int logins = 0;
+        long version = 1; // the sealed box's v
         using var rolld = new FakeRolld(async (r, ct) =>
         {
             if (r.Path == "/v1/secrets/login")
@@ -58,7 +59,7 @@ public class ClientTests
                     var body = r.Json();
                     using (var k = SealTests.Vector())
                     {
-                        if (body.GetProperty("consumer").GetString() != "app:web" || body.GetProperty("seal_to").GetString() != k.PublicKey)
+                        if (body.GetProperty("consumer").GetString() != "app:web" || body.GetProperty("seal_to").GetString() != k.PublicKey || body.GetProperty("seal_version").GetInt32() != 2)
                         {
                             return FakeRolld.Error(400, "bad resolve");
                         }
@@ -66,7 +67,7 @@ public class ClientTests
                     var box = SealTests.VectorBox;
                     return new(200, new Dictionary<string, object>
                     {
-                        ["sealed"] = new Dictionary<string, object> { ["v"] = 1, ["epk"] = box.Epk, ["nonce"] = box.Nonce, ["ct"] = box.Ct },
+                        ["sealed"] = new Dictionary<string, object> { ["v"] = Interlocked.Read(ref version), ["epk"] = box.Epk, ["nonce"] = box.Nonce, ["ct"] = box.Ct },
                         ["context"] = SealTests.VectorContext,
                         ["problems"] = Array.Empty<object>(),
                         ["leases"] = Array.Empty<string>(),
@@ -103,6 +104,9 @@ public class ClientTests
             Assert.Equal(new[] { "DB_URL" }, sealedValues.Linked);
             var other = await Assert.ThrowsAsync<RollSecretsException>(() => c.ResolveSealedAsync("staging", "", "app:web", key));
             Assert.Equal("sealed_context", other.Code);
+            // A version is compared whole: 4294967297 isn't 1.
+            Interlocked.Exchange(ref version, 4294967297);
+            await Assert.ThrowsAsync<RollSecretsException>(() => c.ResolveSealedAsync("production", "", "app:web", key));
         }
 
         var seen = new BlockingCollection<string>();
@@ -152,8 +156,19 @@ public class ClientTests
         using var c = Client(rolld, o => { o.Api = FakeRolld.Url; o.Token = "rlt_fake"; o.Project = "prj_a"; });
         var seen = new BlockingCollection<string>();
         var errors = new BlockingCollection<Exception>();
-        using (var w = c.Watch("production", new WatchOptions { OnChange = v => seen.Add(v["A"]), Every = TimeSpan.FromMilliseconds(20), OnError = errors.Add }))
+        int thrown = 0;
+        // The app's first OnChange throws: nothing is running yet, so the same values come again.
+        void OnChange(SecretValues v)
         {
+            if (Interlocked.Exchange(ref thrown, 1) == 0)
+            {
+                throw new InvalidOperationException("the app's own failure");
+            }
+            seen.Add(v["A"]);
+        }
+        using (var w = c.Watch("production", new WatchOptions { OnChange = OnChange, Every = TimeSpan.FromMilliseconds(20), OnError = errors.Add }))
+        {
+            Assert.IsType<InvalidOperationException>(await Next(errors));
             Assert.Equal("v1", await Next(seen));
             // A change that doesn't resolve keeps what's running and says why.
             Volatile.Write(ref digest, 2);
