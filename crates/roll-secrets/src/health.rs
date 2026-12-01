@@ -152,7 +152,6 @@ pub struct Finding {
     /// What exactly (the other environments, the reason, the date).
     pub detail: String,
     /// Who supplies the key, when a required key names them.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
     /// A `decoy_used` finding's decoy (only [`Secrets::sees_decoys`] callers get the finding): its
     /// uses and the last one's where. Never in a reminder: that lists issue, path, key and detail.
