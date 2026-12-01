@@ -715,8 +715,25 @@ async fn version_value(State(s): S, Who(c): Who, Path((project, env, key, versio
     Ok(secret_response(ok(json!({ "value": v }))))
 }
 
+/// How long `…/rotate` waits for a rotation before it answers that it's still going (a 202): well
+/// inside the edge's 100 s, as roll apps' redeploys for a Postgres link can take 15 minutes.
+const ROTATE_WAIT: std::time::Duration = std::time::Duration::from_secs(50);
+
+/// A rotation, answered within [`ROTATE_WAIT`]. One still going finishes on its own thread (a
+/// blocking task isn't cancelled), which records it; a 202 says it's pending, as does asking
+/// again meanwhile, which starts no second one.
 async fn rotate(State(s): S, Who(c): Who, Path((project, env, key)): Path<(String, String, String)>, Query(q): Q) -> crate::Result<Response> {
-    Ok(ok(blocking(s, move |s| s.rotate(&project, &env, &path_of(&q), &key, &c)).await?))
+    let path = path_of(&q);
+    let running = {
+        let (s, project, env, path, key, c) = (s.clone(), project.clone(), env.clone(), path.clone(), key.clone(), c.clone());
+        tokio::task::spawn_blocking(move || s.rotate(&project, &env, &path, &key, &c))
+    };
+    let applied = match tokio::time::timeout(ROTATE_WAIT, running).await {
+        Ok(done) => done.map_err(|e| Error::Internal(e.to_string()))??,
+        Err(_) => blocking(s, move |s| s.rotation_pending(&project, &env, &path, &key, &c)).await?,
+    };
+    let status = if applied.pending.is_some() { StatusCode::ACCEPTED } else { StatusCode::OK };
+    Ok((status, Json(applied)).into_response())
 }
 
 /// The entity tag a conditional read sent (`If-None-Match: "<digest>"`, weak or strong).

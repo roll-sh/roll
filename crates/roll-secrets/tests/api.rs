@@ -5,7 +5,7 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use http_body_util::BodyExt;
-use roll_secrets::links::{Field, Issued, Link, LinkProvider, Links, Mode, Planted};
+use roll_secrets::links::{Field, Issued, Link, LinkProvider, Links, Mode, Planted, SourceFailed};
 use roll_secrets::syncs::{Push, Resources, SyncField, SyncTarget, Syncs};
 use roll_secrets::{Keyring, Options, Secrets, Value as Secret};
 use serde_json::{Value, json};
@@ -26,6 +26,10 @@ struct Fake {
     down: std::sync::atomic::AtomicBool,
     /// Every resource it was asked to read or issue for, in order.
     asked: Mutex<Vec<String>>,
+    /// Its rotation changes the password, then fails (a 5xx after the swap).
+    rotate_fails: std::sync::atomic::AtomicBool,
+    /// Its next rotation says it started, then waits to be let go.
+    rotate_held: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
 }
 
 impl LinkProvider for Fake {
@@ -63,9 +67,17 @@ impl LinkProvider for Fake {
         self.live_keys.lock().unwrap().retain(|k| Some(k.as_str()) != handle["id"].as_str());
         Ok(())
     }
-    fn rotate_source(&self, _: &str) -> roll_secrets::Result<bool> {
+    fn rotate_source(&self, _: &str, _: &Link, _: &roll_secrets::Caller) -> Result<Option<Vec<String>>, SourceFailed> {
+        let held = self.rotate_held.lock().unwrap().take();
+        if let Some((started, go)) = held {
+            started.send(()).unwrap();
+            go.recv().unwrap();
+        }
         *self.password.lock().unwrap() += 1;
-        Ok(true)
+        if self.rotate_fails.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(SourceFailed { error: roll_secrets::Error::Link("the fake product: 500 after the swap".into()), changed: true });
+        }
+        Ok(Some(vec![]))
     }
 }
 
@@ -2707,6 +2719,30 @@ async fn links_read_live_values_issue_managed_credentials_rotate_and_lease_dynam
     api.ok(Method::POST, "/environments/production/secrets/BUCKET_URL/rotate", None).await;
     assert_eq!(api.values("production", "/").await["values"]["BUCKET_URL"], "s3://assets?pw=1");
     assert_ne!(api.ok(Method::GET, "/environments/production/digest", None).await["digest"], digest);
+    // A rotation that failed after the product changed the password is one all the same: the
+    // digest moves (syncs push the new URL), and the audit log has it.
+    let digest = api.ok(Method::GET, "/environments/production/digest", None).await["digest"].clone();
+    api.fake.rotate_fails.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(api.call(Method::POST, "/environments/production/secrets/BUCKET_URL/rotate", None).await.0, StatusCode::BAD_GATEWAY);
+    api.fake.rotate_fails.store(false, std::sync::atomic::Ordering::Relaxed);
+    assert_ne!(api.ok(Method::GET, "/environments/production/digest", None).await["digest"], digest);
+    let audit = api.ok(Method::GET, "/audit?env=production&key=BUCKET_URL", None).await;
+    assert!(audit.as_array().unwrap().iter().any(|r| r["action"] == "secrets.rotate" && r["summary"].as_str().unwrap().contains("may have changed")), "{audit}");
+    // Asked again while one runs (a client the edge cut off), it answers that one with a 202
+    // and starts none of its own.
+    let (started, go) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+    *api.fake.rotate_held.lock().unwrap() = Some((started.0, go.1));
+    let again = async {
+        while started.1.try_recv().is_err() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let answer = api.call(Method::POST, "/environments/production/secrets/BUCKET_URL/rotate", None).await;
+        go.0.send(()).unwrap();
+        answer
+    };
+    let ((first, _), (second, pending)) = tokio::join!(api.call(Method::POST, "/environments/production/secrets/BUCKET_URL/rotate", None), again);
+    assert_eq!((first, second, pending["pending"]["ref"].as_str()), (StatusCode::OK, StatusCode::ACCEPTED, Some("assets")), "{pending}");
+    assert_eq!(api.values("production", "/").await["values"]["BUCKET_URL"], "s3://assets?pw=3", "one rotation, not two");
 
     // Rotation issues a new pair as one change; the old key works until its grace ends.
     let r = api.ok(Method::POST, "/environments/production/secrets/AWS_SECRET_ACCESS_KEY/rotate", None).await;

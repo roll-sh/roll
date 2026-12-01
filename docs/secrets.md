@@ -1530,6 +1530,9 @@ pub trait LinkProvider: Send + Sync {
     fn read(&self, r#ref: &str, field: &str, opts: &Opts) -> Result<Value>;          // live
     fn issue(&self, r#ref: &str, opts: &Opts) -> Result<Issued>;                    // managed/dynamic
     fn revoke(&self, r#ref: &str, handle: &Handle) -> Result<()>;
+    // live: the resource's own credential, asked of the product as `caller`; notes for them, or
+    // None. A failure says whether the credential may have changed anyway (SourceFailed::changed).
+    fn rotate_source(&self, r#ref: &str, link: &Link, caller: &Caller) -> Result<Option<Vec<String>>, SourceFailed>;
 }
 ```
 
@@ -1537,7 +1540,30 @@ A link is `{kind, ref, field, mode, options}`:
 
 - **`live`** (a connection URL, a host, a bucket's endpoint): the value is read from the product
   when it is resolved, so it is always current. If the product rotates the password, the next read
-  has the new one. History records the link, not the value.
+  has the new one. History records the link, not the value. Rotating a live link (`…/secrets/{key}/rotate`,
+  `roll secrets rotate KEY`; an admin's, as it changes every environment that links the resource)
+  resets the resource's own credential where it has one: a Redis or NoSQL database's password, a
+  Postgres branch's own role (below). The answer's `warnings` say what else the rotation reached
+  and who still holds the old one; it's a `secrets.rotate` row like any rotation.
+  - **Asked as the caller.** Being an admin of the folder isn't being anyone on the product: the
+    product's own route is called in process through rolld's gate as whoever asked (a person as
+    their session is now, a token as its rules; the operator and roll's own work, a leak's
+    rotation, as the operator), so roll-access decides it as their own request would be (reveal
+    on the database), and the product's audit names them. Who can't be asked as (a workload
+    identity's login, a sync) gets a 403.
+  - **Recorded when it may have changed.** A product that fails after it swapped the credential
+    (a 5xx; roll apps' 409 for a redeploy that failed and kept the new password) still moves
+    every reader on: the folders' digests move, the syncs that push it check theirs, and the
+    `secrets.rotate` row says it failed and may have changed (`rotation.failed`), before the
+    error is the answer.
+  - **One at a time, answered within a minute.** A rotation claims the resource
+    (`live_rotations`) before its product is asked; asking again while it runs answers that one
+    with a 202 and `pending: {kind, ref, started_at}`, and starts none. The request waits 50 s at
+    most (the edge cuts one at 100 s): past that it's a 202 with the same `pending`, and the
+    rotation goes on and records itself as it ends. `roll secrets rotate` says it's still going.
+    A claim lapses after 20 minutes (a node that stopped midway). A leak's rotation is never
+    answered by one already running (the leaked value may be the password it set): it fails with
+    a 409, and the leak's `rotation.failed` says so.
 - **`managed`** (an access key pair, a stream API key): roll secrets asks the product to issue a
   credential, stores it as the secret's value (encrypted, versioned), and can **rotate** it, on
   demand or every `rotate_days`. Rotation issues a new credential, makes it the current version, and
@@ -1699,14 +1725,34 @@ its network. Every credential of the link is one of two roles:
   or read and write the server's files. The link asks roll Postgres for the role the first time
   one of those fields resolves on a branch that has none (the root branch included; that wakes
   the compute once), and reads the branch's `app_connection_uri` after that. `host`, `port` and
-  `database` name no role and are read as before. A leaked password is rotated at roll
-  Postgres: `POST …/app-role {"rotate": true}` (`Control::rotate_app_role`; reveal on the
-  project, as the route is) sets a new one on the compute before roll keeps it and answers the
-  new `app_connection_uri`. The old one logs in no more at once, and sessions it opened stay
-  until they end. roll apps' Postgres link hands out the same role (its `DATABASE_URL`), and its
-  link rotation calls the same function, so either side's rotation is the other's too: a
-  resolve reads the new one, and apps' running deployments keep the old one until they're
-  redeployed (apps' own rotation redeploys them, then ends the old sessions).
+  `database` name no role and are read as before. **Rotating** the live link (`roll secrets
+  rotate DATABASE_URL`, an admin's) gives the role a new password, which every environment
+  linking the branch reads at once (the old one logs in no more). Like every live rotation
+  (above), it's asked of the product as the caller:
+  - **No roll apps service links the database** (or the link names a branch other than the
+    root, whose role no service holds): roll Postgres' `POST …/app-role {"rotate": true}`
+    (`Control::rotate_app_role`; reveal on the project) sets a new one on the compute before
+    roll keeps it. Sessions the old one opened stay until they end, and the answer says that
+    anything else holding the old URL (a `roll run`, a script, a value someone exported)
+    connects again with the new one.
+  - **A roll apps service links it:** its `DATABASE_URL` is the same role, so the rotation is
+    roll apps' own, `POST /v1/apps/services/{id}/links/postgres/{ref}/rotate`. So it needs
+    `deploy` on the service as well as `admin` in the folder, and roll apps' audit log names the
+    caller. It redeploys the service's environments with the new password, then ends the old
+    one's sessions once nothing runs with it. Its answers come back as roll secrets': the
+    deployments it made and whether they're live (a 202 there, a redeploy still going or
+    waiting for an approval, is a rotation whose `warnings` say so); a 400 when several services
+    link the database (it names them: unlink it from all but one), and a 409 when a redeploy
+    failed, saying whether the old password is back.
+  - **Refused (409)** when something of roll apps' runs with the role that it wouldn't
+    redeploy: an environment with data of its own whose branch is the link's (roll apps rotates
+    a service's link, never an environment's own branch), or roll apps running on other nodes
+    of the deployment and not on the one that took the request (it can't ask which services
+    link the database: rotate it through a node that runs roll apps). A node with no roll apps
+    anywhere on its fleet goes straight to roll Postgres.
+
+  roll apps' own rotation of the link changes the same role, so a resolve reads the new one
+  either way.
 - **The issued fields** are a role made for the link (`roll_` and 12 letters and digits). It
   holds `pg_read_all_data`, so it reads every table whoever owns it. With `permission: write`
   (the default) it also holds `pg_write_all_data` and everything on the schema `public`, and
