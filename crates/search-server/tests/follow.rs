@@ -781,6 +781,7 @@ async fn a_stuck_follower_is_paused_and_unfollowed_by_dropping_what_holds_it() {
     assert_eq!((status, v["error"]["type"].as_str()), (409, Some("illegal_state_exception")), "{v}");
     let reason = v["error"]["reason"].as_str().unwrap();
     assert!(reason.contains("can't apply") && reason.contains("drop_held_operations"), "{reason}");
+    assert_eq!(call(&n, "foll", "POST", "/logs-copy/_ccr/unfollow?drop_held_operations=yes", Value::Null).await.0, 400, "a boolean, as Elasticsearch parses one");
     let v = ok(&n, "foll", "POST", "/logs-copy/_ccr/unfollow?drop_held_operations=true", Value::Null).await;
     assert_eq!((v["acknowledged"].as_bool(), v["dropped_operations"].as_i64(), v["dropped"][0]["id"].as_str()), (Some(true), Some(1), Some("tagged")), "{v}");
     ok(&n, "foll", "POST", "/logs-copy/_open", Value::Null).await;
