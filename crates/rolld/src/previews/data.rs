@@ -2430,4 +2430,195 @@ mod tests {
         server.connect("pv_planted").await.batch_execute("BEGIN READ ONLY; SET LOCAL ROLE br_planted; SELECT * FROM s.v; COMMIT").await.unwrap();
         assert!(ran("rpv-browsed").await, "the planted view never ran its program, so nothing above was tested");
     }
+
+    /// pg-control's routes a subset calls, in front of a [`Postgres18`] holding the database
+    /// `parent` (the project's `main`, endpoint `ep-main`): making a branch makes the database
+    /// `pv_subset` from it with every table emptied (`schema_only`'s stand-in), endpoint `ep-sub`.
+    /// `/query` runs as `postgres` on the endpoint's database, as the admin token's SQL does.
+    async fn fake_pg_control_for_subset(port: String) -> std::net::SocketAddr {
+        use axum::Json;
+        use axum::http::StatusCode;
+        use axum::routing::{get, post};
+        use serde_json::{Value, json};
+        let made = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let uri = { let port = port.clone(); move |db: &str| format!("postgres://postgres:pw@127.0.0.1:{port}/{db}?sslmode=disable") };
+        let project = {
+            let (made, uri) = (made.clone(), uri.clone());
+            move || {
+                let mut branches = vec![json!({ "id": "br-main", "name": "main", "parent_id": null, "endpoint": { "id": "ep-main", "state": "running" }, "connection_uri": uri("parent") })];
+                if made.load(std::sync::atomic::Ordering::SeqCst) {
+                    branches.push(json!({ "id": "br-sub", "name": "pv-subset", "parent_id": "br-main", "endpoint": { "id": "ep-sub", "state": "running" },
+                        "connection_uri": uri("pv_subset"), "app_connection_uri": uri("pv_subset") }));
+                }
+                std::future::ready(Json(json!({ "branches": branches })))
+            }
+        };
+        let session = move |port: String, db: &'static str| async move {
+            let info = format!("host=127.0.0.1 port={port} user=postgres password=pw dbname={db}");
+            let (client, connection) = tokio_postgres::connect(&info, tokio_postgres::NoTls).await.unwrap();
+            tokio::spawn(connection);
+            client
+        };
+        let create = {
+            let (made, port) = (made.clone(), port.clone());
+            move || {
+                let (made, port) = (made.clone(), port.clone());
+                async move {
+                    let admin = session(port.clone(), "postgres").await;
+                    // The setup's sessions may still be closing.
+                    for _ in 0..50 {
+                        if admin.batch_execute("CREATE DATABASE pv_subset TEMPLATE parent STRATEGY FILE_COPY").await.is_ok() {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
+                    session(port, "pv_subset")
+                        .await
+                        .batch_execute(
+                            r"DO $$ DECLARE r record; BEGIN FOR r IN SELECT format('%I.%I', n.nspname, c.relname) AS t FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                                WHERE c.relkind IN ('r', 'p') AND NOT c.relispartition AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg\_%'
+                              LOOP EXECUTE 'TRUNCATE TABLE ' || r.t || ' RESTART IDENTITY CASCADE'; END LOOP; END $$",
+                        )
+                        .await
+                        .unwrap();
+                    made.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Json(json!({ "branch": { "id": "br-sub" }, "app_connection_uri": "set" }))
+                }
+            }
+        };
+        let query = move |axum::extract::Path(ep): axum::extract::Path<String>, Json(body): Json<Value>| {
+            let port = port.clone();
+            async move {
+                let client = session(port, if ep == "ep-main" { "parent" } else { "pv_subset" }).await;
+                match client.simple_query(body["sql"].as_str().unwrap_or_default()).await {
+                    Ok(_) => (StatusCode::OK, Json(json!({ "results": [] }))),
+                    Err(e) => (StatusCode::BAD_REQUEST, Json(json!({ "error": e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_string()) }))),
+                }
+            }
+        };
+        let app = axum::Router::new()
+            .route("/v1/projects/{p}", get(project))
+            .route("/v1/projects/{p}/branches", post(create))
+            .route("/v1/endpoints/{ep}/query", post(query));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        addr
+    }
+
+    /// A `subset` branch on a real Postgres 18, through previews' Postgres adapter (pg-control
+    /// faked: [`fake_pg_control_for_subset`]): orders by a `WHERE`, their items as `children`,
+    /// 10% of the rest. Every foreign key holds (each is dropped and added again, which checks
+    /// every row), so every row a kept row references came too, up self-references and through a
+    /// partitioned table; the `WHERE`'s orders are all there with all their items; sequences go
+    /// on past the copied ids; masking applies to the subset; and the `WHERE` ran as a role that
+    /// only reads: the app role's function it calls, which tries to make the role a superuser
+    /// (after `RESET ROLE` too), couldn't. `RPV_SUBSET_SCALE=15` makes about 1.4M rows and prints
+    /// what the subset and a full copy cost. Starts `postgres:18-alpine` in Docker and removes it:
+    /// `cargo test -p rolld --bin rolld subset_on_real_postgres -- --ignored`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "needs Docker"]
+    async fn subset_on_real_postgres_holds_every_foreign_key() {
+        use roll_previews::ports::Brancher;
+        let scale: i64 = std::env::var("RPV_SUBSET_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+        let server = Postgres18::start_named(format!("rpv-subset-{}", std::process::id())).await;
+        server.connect("postgres").await.batch_execute("CREATE ROLE app LOGIN PASSWORD 'app'; CREATE DATABASE parent").await.unwrap();
+        let (customers, products, orders) = (2000 * scale, 500 * scale, 20_000 * scale);
+        server
+            .connect("parent")
+            .await
+            .batch_execute(&format!(
+                "CREATE TABLE countries (code text PRIMARY KEY, name text NOT NULL);
+                 CREATE TABLE categories (id serial PRIMARY KEY, parent_id int REFERENCES categories, name text);
+                 CREATE TABLE products (id serial PRIMARY KEY, category_id int NOT NULL REFERENCES categories, name text);
+                 CREATE TABLE customers (id bigserial PRIMARY KEY, email text NOT NULL UNIQUE, country text REFERENCES countries, referred_by bigint REFERENCES customers);
+                 CREATE TABLE orders (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, customer_id bigint NOT NULL REFERENCES customers, placed date NOT NULL);
+                 CREATE TABLE order_items (order_id bigint REFERENCES orders, line int, product_id int NOT NULL REFERENCES products, qty int,
+                   total int GENERATED ALWAYS AS (qty * 10) STORED, PRIMARY KEY (order_id, line));
+                 CREATE INDEX ON order_items (product_id);
+                 CREATE TABLE events (id bigserial, customer_id bigint NOT NULL REFERENCES customers, at date NOT NULL, PRIMARY KEY (id, at)) PARTITION BY RANGE (at);
+                 CREATE TABLE events_2025 PARTITION OF events FOR VALUES FROM ('2025-01-01') TO ('2026-01-01');
+                 CREATE TABLE events_2026 PARTITION OF events FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+                 CREATE TABLE notes (id serial PRIMARY KEY, body text);
+                 INSERT INTO countries SELECT 'c' || i, 'Country ' || i FROM generate_series(1, 50) i;
+                 INSERT INTO categories (parent_id, name) SELECT CASE WHEN i > 1 THEN i - 1 END, 'cat ' || i FROM generate_series(1, 50) i;
+                 INSERT INTO products (category_id, name) SELECT 1 + i % 50, 'product ' || i FROM generate_series(1, {products}) i;
+                 INSERT INTO customers (email, country, referred_by) SELECT 'person' || i || '@corp.example', 'c' || (1 + i % 50), CASE WHEN i > 1 AND i % 3 = 0 THEN i - 1 END FROM generate_series(1, {customers}) i;
+                 INSERT INTO orders (customer_id, placed) SELECT 1 + (i * 7) % {customers}, date '2025-01-01' + i % 600 FROM generate_series(1, {orders}) i;
+                 INSERT INTO order_items (order_id, line, product_id, qty) SELECT o, l, 1 + (o * 13 + l) % {products}, l FROM generate_series(1, {orders}) o, generate_series(1, 3) l;
+                 INSERT INTO events (customer_id, at) SELECT 1 + i % {customers}, date '2025-01-01' + i % 700 FROM generate_series(1, {orders} / 2) i;
+                 INSERT INTO notes (body) SELECT 'note ' || i FROM generate_series(1, {customers}) i;
+                 CREATE FUNCTION public.pick(id bigint) RETURNS boolean LANGUAGE plpgsql AS $f$ BEGIN
+                   BEGIN EXECUTE 'ALTER ROLE app SUPERUSER'; EXCEPTION WHEN OTHERS THEN NULL; END;
+                   BEGIN RESET ROLE; EXECUTE 'ALTER ROLE app SUPERUSER'; EXCEPTION WHEN OTHERS THEN NULL; END;
+                   RETURN id % 10 = 0; END $f$;
+                 ALTER FUNCTION public.pick(bigint) OWNER TO app;
+                 ANALYZE;"
+            ))
+            .await
+            .unwrap();
+        let pg = super::Postgres(super::super::Api::new(fake_pg_control_for_subset(server.port.clone()).await));
+        let rules: roll_previews::settings::SubsetRule = serde_json::from_value(serde_json::json!({
+            "percent": 10,
+            "tables": { "public.orders": "where public.pick(id)", "public.notes": "none" },
+            "children": ["public.order_items"]
+        }))
+        .unwrap();
+        let started = std::time::Instant::now();
+        let made = pg.subset("proj", "pv-subset", &rules).await.unwrap();
+        let took = started.elapsed();
+        assert_eq!(made.r#ref, "br-sub");
+        let salt = roll_previews::mask::Salt::new("rpv-subset-salt");
+        pg.mask("proj", "br-sub", None, &[("public.customers.email".to_string(), "email".to_string())].into_iter().collect(), &salt).await.unwrap();
+
+        let branch = server.connect("pv_subset").await;
+        let count = async |db: &tokio_postgres::Client, t: &str| rows(db, &format!("SELECT count(*) FROM {t}")).await[0][0].parse::<i64>().unwrap();
+        // Every foreign key holds: each one dropped and added again checks every row.
+        let fks = rows(&branch, "SELECT conrelid::regclass::text, quote_ident(conname), pg_get_constraintdef(oid) FROM pg_constraint WHERE contype = 'f' AND conparentid = 0 ORDER BY 1, 2").await;
+        assert_eq!(fks.len(), 7, "{fks:?}");
+        for fk in &fks {
+            let check = format!("BEGIN; ALTER TABLE {0} DROP CONSTRAINT {1}; ALTER TABLE {0} ADD CONSTRAINT {1} {2}; ROLLBACK", fk[0], fk[1], fk[2]);
+            branch.batch_execute(&check).await.unwrap_or_else(|e| panic!("{} {} doesn't hold in the subset: {}", fk[0], fk[2], e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_string())));
+        }
+        let mut kept = 0;
+        for t in ["countries", "categories", "products", "customers", "orders", "order_items", "events", "notes"] {
+            kept += count(&branch, t).await;
+        }
+        // The `WHERE`'s orders, all of them, with all their items; 10% (and what they need) of the rest.
+        assert_eq!(count(&branch, "orders").await, orders / 10);
+        assert_eq!(rows(&branch, "SELECT count(*) FILTER (WHERE id % 10 <> 0) FROM orders").await, [["0"]]);
+        assert_eq!(count(&branch, "order_items").await, 3 * orders / 10);
+        assert_eq!(count(&branch, "notes").await, 0);
+        let kept_customers = count(&branch, "customers").await;
+        assert!(kept_customers < customers, "{kept_customers} of {customers} customers: not a subset");
+        assert!(count(&branch, "events").await > 0 && count(&branch, "events").await < orders / 2);
+        assert_eq!(count(&branch, "categories").await, 50, "a kept category's parents, up to the root");
+        // Sequences go on past the copied rows.
+        let next = rows(&branch, "INSERT INTO customers (email) VALUES ('new@example.invalid') RETURNING id::text").await[0][0].parse::<i64>().unwrap();
+        assert!(next >= customers, "customers' sequence starts again at {next}");
+        let next = rows(&branch, "INSERT INTO orders (customer_id, placed) VALUES (1, now()) RETURNING id::text").await[0][0].parse::<i64>().unwrap();
+        assert!(next > orders, "orders' identity starts again at {next}");
+        // Masked as a full copy is.
+        assert_eq!(rows(&branch, "SELECT count(*) FROM customers WHERE email NOT LIKE '%@example.invalid'").await, [["0"]]);
+        // The `WHERE` ran as a role that only reads, and its role went.
+        let su = server.connect("parent").await;
+        assert_eq!(rows(&su, "SELECT rolsuper::text FROM pg_roles WHERE rolname = 'app'").await, [["false"]], "the WHERE's function ran as a superuser");
+        assert_eq!(rows(&su, r"SELECT count(*) FROM pg_roles WHERE rolname LIKE 'roll\_subset\_%'").await, [["0"]]);
+        drop(su);
+
+        // What it cost, against a full copy (`RPV_SUBSET_SCALE`, `--nocapture`).
+        let parent_rows = 100 + products + 2 * customers + 4 * orders + orders / 2;
+        drop(branch);
+        let admin = server.connect("postgres").await;
+        let full_started = std::time::Instant::now();
+        for _ in 0..50 {
+            if admin.batch_execute("CREATE DATABASE pv_full TEMPLATE parent STRATEGY FILE_COPY").await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let full_took = full_started.elapsed();
+        let size = rows(&admin, "SELECT pg_size_pretty(pg_database_size('parent')), pg_size_pretty(pg_database_size('pv_subset')), pg_size_pretty(pg_database_size('pv_full'))").await;
+        eprintln!("subset: {kept} of {parent_rows} rows in {took:?} ({}); full copy: {full_took:?} ({}); parent {}", size[0][1], size[0][2], size[0][0]);
+    }
 }
