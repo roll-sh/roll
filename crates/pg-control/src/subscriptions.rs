@@ -23,8 +23,12 @@
 //!   ([`enable_sql`]). roll never runs `ALTER SUBSCRIPTION … REFRESH PUBLICATION`, which would
 //!   take tables the check never saw: keep it that way.
 //! - **What names its password stays out of the server's records**: the session that makes it
-//!   logs no statement, an error's included (`log_statement`, `log_min_error_statement`,
-//!   `log_min_duration_statement`), and `pg_stat_statements` keeps no utility statement of it.
+//!   reports no statement in `pg_stat_activity` (`track_activities`, which any read-only grant's
+//!   `pg_read_all_stats` reads), logs none, an error's included (`log_statement`,
+//!   `log_min_error_statement`, `log_min_duration_statement`), and `pg_stat_statements` keeps no
+//!   utility statement of it. Those are [`QUIET`], sent as a batch of its own before
+//!   [`create_sql`] on the same session (`Control::query_internal_after`): a simple query is
+//!   reported and logged whole before a `SET` in it runs.
 //! - **It takes the slot the copy made** (`create_slot = false`) and copies no rows
 //!   (`copy_data = false`): the rows are the dump's, taken at the slot's exported snapshot, so
 //!   the stream starts where the dump ended.
@@ -73,9 +77,11 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// What starts each statement that names the source's password: no line of the server's log
-/// holds it, an error's neither, and `pg_stat_statements` keeps none of it.
-const QUIET: &str = "SET log_statement = 'none'; SET log_min_error_statement = 'panic'; SET log_min_duration_statement = -1; SET pg_stat_statements.track_utility = off;";
+/// What runs on the session before [`create_sql`], as a batch of its own: `pg_stat_activity`
+/// doesn't show the statement that names the source's password, no line of the server's log
+/// holds it, an error's neither, `pg_stat_statements` keeps none of it, and a source that never
+/// answers can't hold the session past a minute.
+pub const QUIET: &str = "SET track_activities = off; SET log_statement = 'none'; SET log_min_error_statement = 'panic'; SET log_min_duration_statement = -1; SET pg_stat_statements.track_utility = off; SET statement_timeout = '60s';";
 
 /// The subscription `name` to `publication`, connecting with `conninfo` ([`conninfo`]), on the
 /// slot of the same name the copy made, from where that slot's snapshot left off, disabled until
@@ -91,7 +97,7 @@ pub fn create_sql(name: &str, publication: &str, conninfo: &str) -> Result<Strin
     // string is parsed before any of it runs).
     let connection = conninfo.replace('\\', "\\\\").replace('\'', "''");
     Ok(format!(
-        "{NO_TRIGGERS} {QUIET} \
+        "{NO_TRIGGERS} \
          CREATE SUBSCRIPTION {name} CONNECTION E'{connection}' PUBLICATION {publication} \
          WITH (copy_data = false, create_slot = false, slot_name = '{name}', enabled = false, run_as_owner = false)"
     ))
@@ -200,7 +206,7 @@ mod tests {
         // An escape string of the connection string (`\` and `'` escaped): the statement's quotes
         // balance and nothing after the password is SQL, whatever standard_conforming_strings is.
         assert!(sql.contains(r"CONNECTION E'host=''db.example.com'' hostaddr=''93.184.216.34'' password=''p\\''w\\\\ x\\'' host=evil'' sslrootcert=''system''' PUBLICATION roll_copy_abc"), "{sql}");
-        assert!(sql.starts_with(NO_TRIGGERS) && sql.contains("log_min_error_statement = 'panic'") && sql.contains("track_utility = off") && sql.contains("run_as_owner = false") && sql.contains("copy_data = false"));
+        assert!(sql.starts_with(NO_TRIGGERS) && sql.contains("run_as_owner = false") && sql.contains("copy_data = false"));
         // Made disabled: it applies nothing until the check of its tables found none it mustn't write.
         assert!(sql.contains("enabled = false") && !sql.contains("enabled = true"), "{sql}");
         // A file on the server's disk, another server, a NUL: refused by the keyword's name only.
@@ -211,6 +217,20 @@ mod tests {
         for name in ["", "Roll", "pg_x", "1x", "a;drop", &"x".repeat(64)] {
             assert!(!plain_name(name) && create_sql(name, "p", "").is_err() && drop_sql(name).is_err() && state_sql(name).is_err() && refused_sql(name).is_err() && enable_sql(name).is_err(), "{name:?}");
         }
+    }
+
+    /// The settings that keep the password out of `pg_stat_activity` and the logs are a batch of
+    /// their own, sent first: in the statement's own batch they'd come too late (it's reported
+    /// and logged whole as it starts). That batch holds nothing of the source.
+    #[test]
+    fn the_quiet_settings_are_a_batch_before_the_one_with_the_password() {
+        for set in ["track_activities = off", "log_statement = 'none'", "log_min_error_statement = 'panic'", "log_min_duration_statement = -1", "track_utility = off", "statement_timeout = '60s'"] {
+            assert!(QUIET.contains(&format!("SET {set}")) || QUIET.contains(&format!("SET pg_stat_statements.{set}")), "{set}");
+        }
+        let c = conninfo(&[("host", "db.example.com"), ("password", "s3cr3t-pw")]).unwrap();
+        let sql = create_sql("roll_copy_abc", "roll_copy_abc", &c).unwrap();
+        assert!(sql.contains("s3cr3t-pw") && !QUIET.contains("s3cr3t") && !QUIET.contains("CONNECTION"));
+        assert!(!sql.contains("track_activities") && !sql.contains("log_statement"), "{sql}");
     }
 
     /// A sequence's name from the source reaches the SQL as hex only.

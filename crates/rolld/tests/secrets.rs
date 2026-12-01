@@ -591,6 +591,8 @@ async fn a_data_copy_leaves_what_it_made_to_the_owner_role_and_the_apps_role_can
 /// never write is refused, leaving nothing on either side: one it calls `pg_catalog.pg_authid`
 /// (made with `allow_system_table_mods`; 18 refuses it as the subscription is made, as 16 and 17
 /// didn't), and one the target has as the superuser's (roll's own check of the tables it took).
+/// All the while, a `pg_read_all_stats` login watching `pg_stat_activity` never sees the source's
+/// password, and neither does the compute's log.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_followed_copy_streams_new_rows_and_its_cutover_and_cancel_leave_no_slot() {
     if !std::env::var("ROLL_SECRETS_DOCKER").is_ok_and(|v| v == "1") {
@@ -700,6 +702,34 @@ async fn a_followed_copy_streams_new_rows_and_its_cutover_and_cancel_leave_no_sl
         async move { pg_rows(&url, sql).await.ok().and_then(|r| r.first().and_then(|r| r.first()).cloned()).unwrap_or_default() }
     };
 
+    // From here a login with pg_read_all_stats (what any read-only grant has) watches every
+    // session's statement on the target, as fast as it can, until the last follow is done.
+    r.post(&format!("/v1/endpoints/{endpoint}/query"), json!({ "sql": "CREATE ROLE roll_stats_watch LOGIN PASSWORD 'watch-pw-1' IN ROLE pg_read_all_stats" })).await;
+    let mut watch_url = url::Url::parse(&target_url).unwrap();
+    watch_url.set_username("roll_stats_watch").unwrap();
+    watch_url.set_password(Some("watch-pw-1")).unwrap();
+    let watching = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let watcher = {
+        let (url, watching) = (watch_url.to_string(), watching.clone());
+        tokio::spawn(async move {
+            let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await.expect("the watcher signs in");
+            tokio::spawn(conn);
+            let (mut seen, mut polls) = (Vec::new(), 0u64);
+            while watching.load(std::sync::atomic::Ordering::SeqCst) {
+                for m in client.simple_query("SELECT query FROM pg_catalog.pg_stat_activity WHERE pid <> pg_catalog.pg_backend_pid()").await.expect("the watcher reads pg_stat_activity") {
+                    if let tokio_postgres::SimpleQueryMessage::Row(row) = m
+                        && let Some(q) = row.get(0)
+                        && (q.contains("pw'") || q.contains("CONNECTION"))
+                    {
+                        seen.push(q.to_string());
+                    }
+                }
+                polls += 1;
+            }
+            (seen, polls)
+        })
+    };
+
     // The copy, then the rows written after it arrive on the target.
     let job = follow().await;
     on_source("INSERT INTO orders (note) VALUES ('after 1'), ('after 2')");
@@ -783,6 +813,14 @@ async fn a_followed_copy_streams_new_rows_and_its_cutover_and_cancel_leave_no_sl
     let log = refused("own").await;
     assert!(log.contains("the source publishes public.audit (a superuser's)") && log.contains("must never write"), "{log}");
     nothing_left(&log).await;
+
+    // Four subscriptions made (two refused, one of them failing in Postgres): the password
+    // never showed.
+    watching.store(false, std::sync::atomic::Ordering::SeqCst);
+    let (seen, polls) = watcher.await.unwrap();
+    assert!(seen.is_empty() && polls > 100, "pg_stat_activity showed the source's connection ({polls} reads): {seen:?}");
+    let (_, out, err) = docker(&["logs", &format!("roll-{endpoint}")]);
+    assert!(!out.contains("pw'") && !err.contains("pw'"), "the compute's log holds the source's connection");
 
     r.call(reqwest::Method::DELETE, &format!("/v1/apps/services/{id}"), None).await;
     r.call(reqwest::Method::DELETE, &format!("/v1/apps/services/{id}"), None).await;

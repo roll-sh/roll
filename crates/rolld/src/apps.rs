@@ -825,7 +825,9 @@ impl Resources for RollResources {
         // One a try before this left goes first: a subscription's name is the database's once.
         let gone = pg_control::subscriptions::drop_sql(name).map_err(|e| anyhow::anyhow!(e))?;
         c.query(&endpoint, &gone, pg_control::SqlAs::Internal).await.map_err(|e| anyhow::anyhow!("{e}"))?;
-        c.query(&endpoint, &make, pg_control::SqlAs::Internal).await.map_err(|e| anyhow::anyhow!("{}", scrub(e.to_string())))?;
+        // Its own batch goes first on the session: a statement is reported (pg_stat_activity) and
+        // logged whole before any SET beside it runs.
+        c.query_internal_after(&endpoint, pg_control::subscriptions::QUIET, &make).await.map_err(|e| anyhow::anyhow!("{}", scrub(e.to_string())))?;
         // Disabled until the tables it took are the app's own; whatever goes wrong from here, it goes.
         let checked = async {
             let refused = pg_control::subscriptions::refused_sql(name).map_err(|e| anyhow::anyhow!(e))?;

@@ -721,6 +721,20 @@ impl Control {
     /// superuser's ([`crate::roles::TAKE_BACK`]). They're
     /// logged here too, and follow the error of SQL that fails.
     pub async fn query_tagged(self: &Arc<Self>, endpoint_id: &str, sql: &str, as_: SqlAs, app: &str) -> Result<QueryOutput> {
+        self.query_session(endpoint_id, None, sql, as_, app).await
+    }
+
+    /// `sql` as roll's own ([`SqlAs::Internal`]), after `first` as a batch of its own on the same
+    /// session: what `first` sets is in force before `sql` is even parsed. A simple query is
+    /// reported whole as it starts (`pg_stat_activity`, which `pg_read_all_stats` reads), `SET`s
+    /// and all, and logged before a `SET` in it runs; so a statement that names a secret (a
+    /// subscription's connection) goes after `SET track_activities = off` and the logging
+    /// settings, never in their batch. `sql`'s results.
+    pub async fn query_internal_after(self: &Arc<Self>, endpoint_id: &str, first: &str, sql: &str) -> Result<Vec<QueryResult>> {
+        Ok(self.query_session(endpoint_id, Some(first), sql, SqlAs::Internal, "roll-console").await?.results)
+    }
+
+    async fn query_session(self: &Arc<Self>, endpoint_id: &str, first: Option<&str>, sql: &str, as_: SqlAs, app: &str) -> Result<QueryOutput> {
         let ep = self.endpoint_or_404(endpoint_id)?;
         let project = self.project_or_404(&ep.project_id)?;
         let addr = self.ensure_running(endpoint_id).await?;
@@ -736,12 +750,12 @@ impl Control {
             }
             _ => None,
         };
-        let (sql, password, pg_version) = (sql.to_string(), project.password.clone(), project.pg_version);
+        let (sql, first, password, pg_version) = (sql.to_string(), first.map(str::to_string), project.password.clone(), project.pg_version);
         let out = tokio::spawn(async move {
             let mut notices = Vec::new();
             let out = match login {
                 Some((role, password)) => run_as_app(addr, &role, &password, &sql, &app).await,
-                None => run_sql(addr, &password, pg_version, &sql, as_, &app, &mut notices).await,
+                None => run_sql(addr, &password, pg_version, first.as_deref(), &sql, as_, &app, &mut notices).await,
             };
             (notices, out)
         })
@@ -1086,10 +1100,14 @@ async fn run_as_app(addr: SocketAddr, role: &str, password: &str, sql: &str, app
     messages.map_err(|e| ControlError::Invalid(pg_error_text(&e)))
 }
 
+/// `first`: a batch run on the same session before `sql` ([`Control::query_internal_after`]);
+/// only roll's own SQL has one.
+#[allow(clippy::too_many_arguments)]
 async fn run_sql(
     addr: SocketAddr,
     password: &str,
     pg_version: u32,
+    first: Option<&str>,
     sql: &str,
     as_: SqlAs,
     app: &str,
@@ -1134,6 +1152,12 @@ async fn run_sql(
     {
         close(admin, admin_conn, None).await;
         return Err(ControlError::Internal(anyhow::anyhow!("pinning roll's session: {}", pg_error_text(&e))));
+    }
+    if let Some(first) = first.filter(|_| as_ == SqlAs::Internal)
+        && let Err(e) = admin.batch_execute(first).await
+    {
+        close(admin, admin_conn, Some(notices)).await;
+        return Err(ControlError::Invalid(pg_error_text(&e)));
     }
     if matches!(as_, SqlAs::Owner | SqlAs::Internal) {
         let messages = admin.simple_query(sql).await;
