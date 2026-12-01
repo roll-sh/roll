@@ -72,6 +72,8 @@ use tower::ServiceExt;
 /// approvals come back to itself.
 pub const SESSION_URL: &str = "roll-url-1.";
 pub const SESSION_PLAIN: &str = "roll-1.";
+/// What a connection's id starts with (`conn_…`, docs/mcp.md "Sessions").
+const CONNECTION: &str = "conn";
 /// JSON-RPC error asking the client to open a URL, then retry (MCP 2025-11-25).
 const URL_ELICITATION_REQUIRED: i64 = -32042;
 
@@ -227,6 +229,7 @@ async fn seen_by(State(m): State<Mcp>, axum::extract::Path(id): axum::extract::P
         tasks: false,
         ui: false,
         client: None,
+        connection: None,
         names: Default::default(),
     };
     let tools = ctx.tools();
@@ -257,7 +260,7 @@ async fn toolset_costs(State(m): State<Mcp>, ext: Extensions) -> Response {
         return unauthorized(&m.config);
     }
     let upstream = offered(&m, true, ext.get::<roll_auth::SignedIn>().map(|p| p.user.as_str())).await;
-    let ctx = Ctx { m, upstream, fronts: false, headers: HeaderMap::new(), principal: Principal::Operator, ip: None, session: None, url_elicitation: false, form_elicitation: false, links: false, modern: false, toolsets: None, readonly: false, metadata: false, search: false, lockdown: false, pick: Default::default(), tasks: false, ui: false, client: None, as_user: false, names: Default::default() };
+    let ctx = Ctx { m, upstream, fronts: false, headers: HeaderMap::new(), principal: Principal::Operator, ip: None, session: None, url_elicitation: false, form_elicitation: false, links: false, modern: false, toolsets: None, readonly: false, metadata: false, search: false, lockdown: false, pick: Default::default(), tasks: false, ui: false, client: None, connection: None, as_user: false, names: Default::default() };
     let mut by: std::collections::BTreeMap<String, (usize, usize, usize)> = Default::default();
     for t in ctx.tools() {
         let e = by.entry(t["_meta"]["roll/product"].as_str().unwrap_or("code").to_string()).or_default();
@@ -526,6 +529,11 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
     // Dates compare as text: 2025-06-18 brought `resource_link` content.
     let links = modern || header_version.as_deref().is_some_and(|v| v >= "2025-06-18");
     let session = roll_auth::SessionGrant::on(&ext).cloned();
+    // The connection, for the audit log: a new one for `initialize` (its session id carries it), the
+    // one the session id names after, else this request's own.
+    let connection: Arc<str> = (if declared.is_some() || modern { None } else { headers.get("mcp-session-id").and_then(|v| v.to_str().ok()).and_then(connection_of) })
+        .unwrap_or_else(|| roll_access::new_id(CONNECTION))
+        .into();
     // The upstream servers' tools offered now, read once for the request, and only for one that
     // lists or runs them (each upstream is asked what it lists at most every half minute). A call
     // of roll's own tool never waits on an upstream that's down.
@@ -543,7 +551,7 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
         Some(g) if opens => g.any().await,
         _ => !upstream.is_empty(),
     };
-    let ctx = Arc::new(Ctx { m, upstream, fronts, headers, principal, ip, as_user, session, url_elicitation, form_elicitation, links, modern, toolsets, readonly, metadata, search, lockdown, pick, tasks, ui, client, names: Default::default() });
+    let ctx = Arc::new(Ctx { m, upstream, fronts, headers, principal, ip, as_user, session, url_elicitation, form_elicitation, links, modern, toolsets, readonly, metadata, search, lockdown, pick, tasks, ui, client, connection: Some(connection.clone()), names: Default::default() });
     // A call that asked for progress, from a client that takes a stream: answered as one, with
     // progress until the answer (MCP's `notifications/progress`).
     // 2026-07-28's long-lived channel for list changes (SEP-2575): an open stream of its own.
@@ -605,7 +613,7 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
         use base64::Engine;
         let name = named.map(|n| format!("{}.", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(n))).unwrap_or_default();
         let flag = if ui_declared == Some(true) { ui::SESSION_FLAG } else { "" };
-        if let Ok(v) = HeaderValue::from_str(&format!("{}{flag}{name}{}", if url { SESSION_URL } else { SESSION_PLAIN }, roll_access::new_id("s"))) {
+        if let Ok(v) = HeaderValue::from_str(&format!("{}{flag}{name}{connection}", if url { SESSION_URL } else { SESSION_PLAIN })) {
             resp.headers_mut().insert("mcp-session-id", v);
         }
     }
@@ -615,6 +623,15 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
 /// What follows a session id's prefix: its flags (`~ui.`), the client's name, a random part.
 fn session_rest(id: &str) -> Option<&str> {
     id.strip_prefix(SESSION_URL).or_else(|| id.strip_prefix(SESSION_PLAIN))
+}
+
+/// The connection a session id names (`roll-1.[~ui.][<name>.]conn_<16>`): its last part, minted
+/// for `initialize`. Only that shape counts (older ids end `s_<16>`, minted the same way): a client
+/// sends any header it likes, so anything else is a request on no connection.
+fn connection_of(id: &str) -> Option<String> {
+    let last = session_rest(id)?.rsplit('.').next()?;
+    let random = last.strip_prefix(CONNECTION).or_else(|| last.strip_prefix("s"))?.strip_prefix('_')?;
+    (random.len() == 16 && random.bytes().all(|b| b.is_ascii_lowercase() || (b'2'..=b'7').contains(&b))).then(|| last.to_string())
 }
 
 /// The client name a session id carries (`roll-url-1.[~ui.]<base64>.<random>`), cleaned again.
@@ -737,6 +754,9 @@ struct Ctx {
     ui: bool,
     /// The client's name and version, as it said in `initialize`.
     client: Option<Arc<str>>,
+    /// The connection this request belongs to (`conn_…`, [`connection_of`]): on every audit row its
+    /// calls write. None for what serves no connection (a tool listing for the dashboard).
+    connection: Option<Arc<str>>,
     /// The names of the tools it's offered, worked out once per request (prompts, completions and
     /// read-only checks ask for them).
     names: std::sync::OnceLock<Vec<String>>,
@@ -767,6 +787,7 @@ impl Ctx {
             tasks: self.tasks,
             ui: self.ui,
             client: self.client.clone(),
+            connection: self.connection.clone(),
             names: Default::default(),
         }
     }
@@ -1566,6 +1587,16 @@ async fn finish_result(ctx: &Arc<Ctx>, name: &str, mut result: Value) -> Value {
     result
 }
 
+/// A call's request made on the caller's connection: the gate's row and products' events for it
+/// carry the connection ([`McpCall::connection`], [`roll_auth::McpConnection`]).
+fn on_connection(ctx: &Ctx, ext: &mut Extensions, mut call: McpCall) {
+    if let Some(c) = &ctx.connection {
+        call.connection = Some(c.clone());
+        ext.insert(roll_auth::McpConnection(c.clone()));
+    }
+    ext.insert(call);
+}
+
 /// [`call`], quiet for what looks something up on its own (a completion, `roll_find`'s lists,
 /// audited as `<quiet>:<tool>`): an `ask` is refused, never put to a person.
 async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>) -> Option<Value> {
@@ -1580,7 +1611,7 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>) -
     };
     // A lookup's answer still reaches the person or the model: the policy's `agents_ask` holds it
     // as it holds the agent's own calls, and refuses rather than asks (`unattended`).
-    ext.insert(McpCall { tool, args: Arc::new(redacted), ip: ctx.ip, elicits: ctx.url_elicitation, client: ctx.client.clone(), quiet, unattended: quiet });
+    on_connection(ctx, &mut ext, McpCall { tool, args: Arc::new(redacted), ip: ctx.ip, elicits: ctx.url_elicitation, client: ctx.client.clone(), connection: None, quiet, unattended: quiet });
     let started = std::time::Instant::now();
     // A credential headed where people and other agents read it is refused before it's sent
     // (guard.rs): a data-loss check, not a permission (the gate decides those).
@@ -1685,6 +1716,7 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>) -
             duration_ms: started.elapsed().as_millis() as i64,
             client: ctx.client.as_deref().map(str::to_string),
             user: None,
+            connection: ctx.connection.as_deref().map(str::to_string),
         };
         let access = access.clone();
         if let Some(e) = access.store.queue_audit(e) {
@@ -1786,7 +1818,7 @@ async fn guard_route(ctx: &Arc<Ctx>, method: &str, route: &str, body: Option<Val
     let mut req = req.body(body.map_or(Body::empty(), |b| Body::from(b.to_string()))).map_err(|e| e.to_string())?;
     // rolld keeps `X-Roll-Guard` on roll secrets' routes only for an in-process call carrying this
     // extension with tool "guard" (secrets' #169): keep both if this ever changes.
-    req.extensions_mut().insert(McpCall { tool: "guard".into(), args: Arc::new(json!({ "route": route })), ip: ctx.ip, elicits: false, client: ctx.client.clone(), quiet: true, unattended: false });
+    on_connection(ctx, req.extensions_mut(), McpCall { tool: "guard".into(), args: Arc::new(json!({ "route": route })), ip: ctx.ip, elicits: false, client: ctx.client.clone(), connection: None, quiet: true, unattended: false });
     let resp = match ctx.m.api.clone().oneshot(req).await {
         Ok(r) => r,
         Err(e) => match e {},
@@ -1826,6 +1858,7 @@ async fn refused_audit(ctx: &Arc<Ctx>, name: &str, found: &guard::Found, started
         duration_ms: started.elapsed().as_millis() as i64,
         client: ctx.client.as_deref().map(str::to_string),
         user: None,
+        connection: ctx.connection.as_deref().map(str::to_string),
     };
     if let Some(e) = access.store.queue_audit(e) {
         let _ = tokio::task::spawn_blocking(move || access.store.audit(&e)).await;
@@ -1854,7 +1887,7 @@ async fn read_route_as(ctx: &Arc<Ctx>, route: &str, what: &str, args: Value, una
         req = req.header(k, v);
     }
     let mut req = req.body(Body::empty()).map_err(|e| fail(e.to_string()))?;
-    req.extensions_mut().insert(McpCall { tool: what.into(), args: Arc::new(args), ip: ctx.ip, elicits: false, client: ctx.client.clone(), quiet: false, unattended });
+    on_connection(ctx, req.extensions_mut(), McpCall { tool: what.into(), args: Arc::new(args), ip: ctx.ip, elicits: false, client: ctx.client.clone(), connection: None, quiet: false, unattended });
     let resp = match ctx.m.api.clone().oneshot(req).await {
         Ok(r) => r,
         Err(e) => match e {},
