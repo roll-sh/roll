@@ -3,8 +3,9 @@
 //! `railway.toml`, and Heroku's `app.json` with its `Procfile`, or a `Procfile` alone; and a running
 //! Heroku app as its Platform API answers it ([`heroku_app_to_toml`]), running Render services
 //! as Render's API does ([`render_services_to_toml`]), a running Railway project as Railway's
-//! does ([`railway_project_to_toml`]), or a running Fly app as Fly's Machines API does
-//! ([`fly_app_to_toml`]). What maps onto roll.toml does
+//! does ([`railway_project_to_toml`]), a running Fly app as Fly's Machines API does
+//! ([`fly_app_to_toml`]), or a running Cloud Run service as its Admin API does
+//! ([`cloudrun_service_to_toml`]). What maps onto roll.toml does
 //! (services, their kind, start and pre-deploy commands, ports, health paths, instances, memory,
 //! variables, Postgres and Redis as roll's own databases linked from what uses them); the rest is
 //! a note saying what wasn't carried over. Reads text only, as [`crate::project::compose_to_toml`].
@@ -12,10 +13,12 @@
 use crate::project::ProjectError;
 use toml::{Table, Value};
 
+mod cloudrun_live;
 mod fly_live;
 mod railway_live;
 mod render_live;
 mod site_live;
+pub use cloudrun_live::{CloudRunImport, CloudRunLive, CloudRunVar, cloudrun_ingress, cloudrun_service_to_toml};
 pub use fly_live::{FLY_OWN, FlyImport, FlyImported, FlyLive, FlyMachine, fly_app_to_toml};
 pub use railway_live::{RAILWAY_OWN, RailwayDatabase, RailwayImport, RailwayImported, RailwayLive, RailwayRef, RailwayService, RailwayVar, RailwayVolume, railway_database, railway_project_to_toml};
 pub use render_live::{RENDER_OWN, RenderDatabase, RenderImport, RenderImported, RenderLive, RenderPart, RenderService, RenderVar, render_services_to_toml};
