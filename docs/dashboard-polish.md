@@ -409,8 +409,10 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **A fresh review against Linear and Vercel.** The 2026-11-30 evening review's list is done
-   (below); the next pass refreshes this list.
+1. **The rest of the 2026-12-01 review**, from the screenshots in `~/.cache/roll-polish/review-1201/`
+   (two reviewer subagents stalled; it's done inline): disabled buttons that don't say why, the
+   "New …" flows side by side, destructive buttons and toggles across products, then NoSQL's Data
+   and Schema, Redis's Data and Branches, storage's IAM and API, and a code change's page.
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):
@@ -418,6 +420,11 @@ Looked at and fixed in the 2026-12-01 review (done inline from the screenshots i
   unsaved, Reset, Save on the right), a repo's settings had a bare Save under its fields. The bar
   is one component now, `SaveBar` in components/ui.tsx (it was storage's), and a repo's General and
   Landing sections use it.
+- Secrets' link suggestions wrapped freely: a resource with five keys pushed "Link in all 3" onto a
+  second line. Each row keeps its actions on the right now. At the top folder, the folder path was a
+  lone "/" that read as a stray character; it's drawn only inside a folder (#1596).
+- A project's Members table had uppercase, letter-spaced column headings; every other table's are
+  sentence case, as `th` in queues/ui.tsx sets them.
 
 Looked at and fixed in the 2026-11-30 evening review (a fresh reviewer; shots in
 `~/.cache/roll-polish/review-1130b/`):
