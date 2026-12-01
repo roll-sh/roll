@@ -1651,7 +1651,7 @@ on the watchdog's machine; its gaps are folded in below). Work in review or fixi
   deletes refused on a follower, the follower user's `remote_indices` enforced, the grant written
   under the leader's lock, a follow checked as index creation is, and idle polling backed off and
   capped);
-- **the tools teams already have** (gap 4, replacing item 18's "Visualizations"; #TOOLS-PR): the
+- **the tools teams already have** (gap 4, replacing item 18's "Visualizations"; #1576): the
   tools matrix (`tests/search/tools/`, compatibility.md "Tools"): Kibana 9.5.5, OpenSearch
   Dashboards 3.9.0, Grafana 13.3.2's Elasticsearch data source, Filebeat 9.5.5, Logstash 9.5.5,
   Fluent Bit 5.2.1 and Vector 0.63.0 against roll, every check passing, and the five gaps it found
