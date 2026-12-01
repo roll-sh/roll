@@ -2229,6 +2229,8 @@ fn keep(mut node: BoxNode, ctx: &ExecCtx) -> Option<BoxNode> {
 pub fn collect_need(plan: &Arc<Plan>, need: Option<Vec<bool>>, ctx: &ExecCtx, mut f: impl FnMut(Row) -> Row) -> Result<Vec<Row>> {
     ctx.temp_cleanup.run(|| ctx.statement(|| {
         let mut node = nodes::open_need(plan, need, ctx)?;
+        // (Collected: read to its end.)
+        node.read_whole(ctx);
         let mut out = Vec::new();
         while let Some(r) = node.next(ctx)? {
             out.push(f(r));
