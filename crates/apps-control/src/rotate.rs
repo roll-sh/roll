@@ -76,6 +76,16 @@ impl Apps {
         self.db(move |s| s.linking(kind, &r)).await
     }
 
+    /// The environments (service, environment) with data of their own whose branch of a `kind`
+    /// resource is the resource's branch `branch_id`: roll secrets refuses to rotate a branch's
+    /// role one of them holds (its deploys hand out that role's login).
+    pub async fn environments_holding(self: &Arc<Self>, kind: &str, branch_id: &str) -> Result<Vec<(String, String)>> {
+        let kind = LinkKind::parse(kind)?;
+        let rows = self.db(move |s| s.env_branches_of(kind)).await?;
+        let holds = |kept: &str| serde_json::from_str::<Value>(kept).ok().is_some_and(|k| k["id"].as_str() == Some(branch_id));
+        Ok(rows.into_iter().filter(|(_, _, kept)| holds(kept)).map(|(service, env, _)| (service, env)).collect())
+    }
+
     /// `POST …/links/{kind}/{ref}/rotate`, on a task of its own: the request waits for it, but a
     /// dropped connection doesn't cancel it.
     pub async fn rotate_link(self: &Arc<Self>, service: &str, kind: &str, r#ref: &str, body: Value, actor: Option<String>) -> Result<Rotation> {
