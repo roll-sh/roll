@@ -47,13 +47,17 @@ jobs:
           - name: access
             packages: -p roll-auth
     name: rust (${{ matrix.name }})
+    # No debug info: nothing here prints a backtrace, and it makes the build and its cache bigger.
     env:
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
-      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: always
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      # The runner image's own stable Rust (updated weekly): installing the newest stable costs
+      # about 10 s a job whenever the image lags it. The cache key follows the version.
+      - run: rustc --version
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.name }}

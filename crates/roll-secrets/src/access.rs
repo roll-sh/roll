@@ -853,10 +853,16 @@ mod tests {
         let src = src.split("\n#[cfg(test)]\nmod tests").next().unwrap();
         let principal = regex::Regex::new(r"\bprincipal\b").unwrap();
         let mut found = vec![];
+        // Each regex is built once: built per statement, an unoptimised build took seconds.
+        let columns: Vec<(&str, regex::Regex)> = MAKER_COLUMNS.iter().map(|&c| (c, regex::Regex::new(&format!(r"\b{c}\b")).unwrap())).collect();
+        let mut lets: std::collections::HashMap<&str, regex::Regex> = Default::default();
         let statement = regex::Regex::new(r#""(?:INSERT(?: OR \w+)? INTO|UPDATE) (\w+)\b((?:[^"\\]|\\.)*)""#).unwrap();
         for m in statement.captures_iter(src) {
             let (whole, table, sql) = (m.get(0).unwrap(), &m[1], &m[2]);
-            let cols: Vec<&str> = MAKER_COLUMNS.iter().copied().filter(|c| regex::Regex::new(&format!(r"\b{c}\b")).unwrap().is_match(sql)).collect();
+            let cols: Vec<&str> = columns.iter().filter(|(_, re)| re.is_match(sql)).map(|&(c, _)| c).collect();
+            if cols.is_empty() {
+                continue;
+            }
             // Its binds: the `[…]` or `params![…]` right after it.
             let rest = &src[whole.end()..];
             let Some(open) = rest.find('[').filter(|&i| i < 200) else { continue };
@@ -871,9 +877,10 @@ mod tests {
             let binds = &rest[open + 1..close];
             let body = &src[src[..whole.start()].rfind("fn ").unwrap_or(0)..whole.start()];
             let through_let = binds.split(',').map(|b| b.trim().trim_start_matches('&')).filter(|b| !b.is_empty() && b.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')).any(|b| {
-                regex::Regex::new(&format!(r"let (?:mut )?{b}\b[^=;]*=([^;]*);")).unwrap().captures_iter(body).any(|l| principal.is_match(&l[1]))
+                let re = lets.entry(b).or_insert_with(|| regex::Regex::new(&format!(r"let (?:mut )?{b}\b[^=;]*=([^;]*);")).unwrap());
+                re.captures_iter(body).any(|l| principal.is_match(&l[1]))
             });
-            if !cols.is_empty() && (principal.is_match(binds) || through_let) {
+            if principal.is_match(binds) || through_let {
                 found.extend(cols.iter().map(|c| format!("{file}: {table}.{c}")));
             }
         }
