@@ -565,6 +565,7 @@ fn open_node(plan: &Arc<Plan>, need: Option<&[bool]>, ctx: &ExecCtx) -> Result<B
                 moves: None,
                 piped: false,
                 passed: false,
+                plain: None,
             })
         }
         Plan::ProjectSet { input, exprs, srfs } => Box::new(ProjectSetNode {
@@ -2717,6 +2718,9 @@ struct ProjectNode {
     /// The input makes its rows of the columns moved, as projected (`Node::project_columns`):
     /// they pass through.
     passed: bool,
+    /// Its plan's expressions, when the input makes its rows of the columns they read alone
+    /// (`Node::project_columns`) and `exprs` are those over such rows (`compute_below`).
+    plain: Option<Vec<Expr>>,
 }
 
 const NOT_MOVED: u32 = u32::MAX;
@@ -2936,7 +2940,7 @@ mod projection_tests {
             let mut p = ProjectNode {
                 input: Box::new(Items([Item::Part(part), Item::Row(row, 2)].into())),
                 exprs: vec![col(0), col(2)], moves: Some(vec![0, 2].into_boxed_slice()),
-                computed: None, tried: true, topk: None, piped: true, passed: false,
+                computed: None, tried: true, topk: None, piped: true, passed: false, plain: None,
             };
             match projected_item(&mut p, ctx).unwrap().unwrap() {
                 Item::Part(part) => {
@@ -2984,6 +2988,25 @@ impl ProjectNode {
             self.moves = None;
             self.passed = true;
             return Ok(());
+        }
+        // (Else the input's rows made of the columns the expressions read, the expressions
+        // over those: a join's row of every column of both sides isn't made, moved from and
+        // dropped for the two or three read. TPC-H q11's `ps_supplycost * ps_availqty` over a
+        // nested loop of nation, supplier and partsupp: 16 values a row, 3 read.)
+        if self.topk.is_none()
+            && self.plain.is_none()
+            && !ctx.instrumented()
+            && !narrow_project_off()
+            && let Some(need) = super::need::of(self.exprs.iter())
+        {
+            let cols: Box<[u32]> = (0..need.len()).filter(|&i| need[i]).map(|i| i as u32).collect();
+            let n = Narrow { cols, width: need.len() };
+            if let Some(mapped) = self.exprs.iter().map(|e| n.expr(e)).collect::<Option<Vec<_>>>()
+                && self.input.project_columns(&n.cols, ctx)
+            {
+                self.plain = Some(std::mem::replace(&mut self.exprs, mapped));
+                self.moves = project_moves(&self.exprs);
+            }
         }
         // Large bounds build worker heaps without discarding rows. Their shallow slots
         // alone must fit work_mem before enabling numeric column computation.
@@ -3136,7 +3159,10 @@ impl Node for ProjectNode {
     }
 
     fn restart(&mut self, ctx: &ExecCtx) -> Result<()> {
-        let ProjectNode { input, exprs: _, computed, tried, topk, moves, piped, passed } = self;
+        let ProjectNode { input, exprs, computed, tried, topk, moves, piped, passed, plain } = self;
+        if let Some(p) = plain.take() {
+            *exprs = p;
+        }
         *computed = None;
         *passed = false;
         *tried = false;
@@ -6062,6 +6088,12 @@ fn plan_silent(p: &Plan) -> bool {
         es.iter().any(|e| user_call(e)) || crate::sql::explain::plan_inputs(p).iter().any(|c| user_calls(c))
     }
     !crate::sql::explain::plan_observable(p) && !user_calls(p)
+}
+
+/// (TEMPORARY, a360's measuring: ROLL_NARROW_PROJECT=0 turns `ProjectNode::plain` off.)
+fn narrow_project_off() -> bool {
+    static N: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("ROLL_NARROW_PROJECT").is_ok_and(|v| v == "0"))
 }
 
 /// (TEMPORARY, a360's measuring: ROLL_ROWWISE=0 turns `Ahead::rowwise` off.)
