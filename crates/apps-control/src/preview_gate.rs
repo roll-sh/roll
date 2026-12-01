@@ -311,9 +311,11 @@ pub(crate) async fn admitted(apps: &Arc<Apps>, service: &str, env: &str, req: &m
 async fn from_elsewhere(apps: &Arc<Apps>, service: &str, env: &str, headers: &HeaderMap) -> Option<Response> {
     let said = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(|v| v.trim().to_ascii_lowercase());
     let raw_host = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("").to_ascii_lowercase();
-    // This host itself, or another of the preview's.
+    // This host itself (on roll's scheme: `http://` isn't an `https` host's own), or another of
+    // the preview's.
     let own = async |origin: &str| {
-        origin.split_once("://").is_some_and(|(_, h)| !h.is_empty() && h.eq_ignore_ascii_case(&raw_host)) || apps.preview_hosts(service, env).await.is_some_and(|h| h.owns(origin))
+        origin.split_once("://").is_some_and(|(scheme, h)| scheme.eq_ignore_ascii_case(&apps.cfg.scheme) && !h.is_empty() && h.eq_ignore_ascii_case(&raw_host))
+            || apps.preview_hosts(service, env).await.is_some_and(|h| h.owns(origin))
     };
     if let Some(origin) = headers.get(header::ORIGIN) {
         let ok = match origin.to_str() {
