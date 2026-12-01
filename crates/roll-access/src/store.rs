@@ -280,6 +280,10 @@ pub struct Grant {
     /// Narrowed to reading for this request (`scope=read-only`): never asks.
     #[serde(skip)]
     pub read_only: bool,
+    /// Narrowed so ([`Grant::read_only`]): where each of `rules` is in the stored rules, and those
+    /// rules' hash, for naming the one that decided ([`Grant::decided`]).
+    #[serde(skip)]
+    pub narrowed: Option<(Vec<usize>, String)>,
     /// Its person signed the client in themselves, on the consent screen or by approving its
     /// device code ([`roll_auth::Grant::consented`]). Written once, when the grant is made:
     /// nothing a client sends later (a refresh, a step-up, an assertion) changes it.
@@ -321,7 +325,14 @@ impl Grant {
     /// `asks_again`: a rule for a while that roll's policy now asks several people for (a gate
     /// covers it) asks again instead of allowing, so a gate added later isn't skipped.
     pub fn effective_rules(&self, now: i64, asks_again: impl Fn(&roll_auth::scope::Rule) -> bool) -> Scope {
+        self.effective(now, asks_again).0
+    }
+
+    /// [`Grant::effective_rules`], and the approval of each temporary rule after the grant's own,
+    /// in order: what [`Grant::decided`] names.
+    pub fn effective(&self, now: i64, asks_again: impl Fn(&roll_auth::scope::Rule) -> bool) -> (Scope, Vec<Option<String>>) {
         let mut s = self.rules.clone();
+        let mut approvals = Vec::new();
         s.0.extend(self.temporary.iter().filter(|t| t.until > now).filter_map(|t| {
             let mut r = t.rule.clone();
             if !t.gated && asks_again(&r) {
@@ -331,9 +342,29 @@ impl Grant {
                 }
                 r.actions.values_mut().for_each(|e| *e = roll_auth::scope::Effect::Ask);
             }
+            approvals.push(t.approval.clone());
             Some(r)
         }));
-        s
+        (s, approvals)
+    }
+
+    /// What rule `i` of `scope` is, `scope` and `temporary` being what [`Grant::effective`] made
+    /// of this grant (with rules added after it, such as a person's own, named as the session's).
+    pub fn decided(&self, scope: &Scope, temporary: &[Option<String>], i: usize) -> Option<crate::decided::Decided> {
+        use crate::decided::Decided;
+        let text = scope.0.get(i)?.clone();
+        if self.kind == "session" {
+            return Some(Decided::Session { text });
+        }
+        let own = self.rules.0.len();
+        if i < own {
+            let (index, hash) = match &self.narrowed {
+                Some((at, hash)) => (*at.get(i)?, hash.clone()),
+                None => (i, crate::decided::rules_hash(&self.rules)),
+            };
+            return Some(Decided::Rule { index, hash, text });
+        }
+        Some(Decided::Temporary { approval: temporary.get(i - own)?.clone(), text })
     }
 
     pub fn kind(&self) -> GrantKind {
@@ -353,7 +384,10 @@ impl Grant {
     /// `read`, and nothing asks. A read-only access token's grant, as the evaluator sees it.
     pub fn read_only(&mut self) {
         let narrow = |r: &mut roll_auth::scope::Rule| r.actions.retain(|a, e| *a == roll_auth::scope::Action::Read && *e == roll_auth::scope::Effect::Allow);
+        let hash = crate::decided::rules_hash(&self.rules);
         self.rules.0.iter_mut().for_each(narrow);
+        let at = self.rules.0.iter().enumerate().filter(|(_, r)| !r.actions.is_empty()).map(|(i, _)| i).collect();
+        self.narrowed = Some((at, hash));
         self.rules.0.retain(|r| !r.actions.is_empty());
         self.temporary.iter_mut().for_each(|t| narrow(&mut t.rule));
         self.temporary.retain(|t| !t.rule.actions.is_empty());
@@ -608,6 +642,10 @@ pub struct AuditEvent {
     /// credential; a row still says which token made it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connection: Option<String>,
+    /// The rule that allowed it or asked (docs/permissions.md, "Which rule decided"): a request's
+    /// allow or ask only. A denial, and every other kind of row, has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<crate::decided::Decided>,
 }
 
 /// The window [`Store::failure_jumps`] looks at, and how many server errors in it count.
@@ -709,7 +747,7 @@ fn audit_writer(db: Db, rx: std::sync::mpsc::Receiver<AuditEvent>, pending: Arc<
     }
 }
 
-const AUDIT_FIELDS: &str = "id, at, grant_id, grant_name, source, tool, method, route, product, action, resource, decision, approval, status, args, ip, duration_ms, client, user_id, connection";
+const AUDIT_FIELDS: &str = "id, at, grant_id, grant_name, source, tool, method, route, product, action, resource, decision, approval, status, args, ip, duration_ms, client, user_id, connection, rule";
 
 /// Text as a row may hold it: Postgres refuses a NUL (a path can carry `%00`).
 fn text(s: &str) -> code_sql::Value {
@@ -720,7 +758,7 @@ fn opt(s: &Option<String>) -> code_sql::Value {
     s.as_deref().map_or(code_sql::Value::Null, text)
 }
 
-fn audit_values(e: &AuditEvent) -> [code_sql::Value; 20] {
+fn audit_values(e: &AuditEvent) -> [code_sql::Value; 21] {
     use code_sql::Value::{Int, Null};
     [
         text(&e.id),
@@ -743,6 +781,7 @@ fn audit_values(e: &AuditEvent) -> [code_sql::Value; 20] {
         opt(&e.client),
         opt(&e.user),
         opt(&e.connection),
+        e.rule.as_ref().and_then(|r| serde_json::to_string(r).ok()).map_or(Null, code_sql::Value::Text),
     ]
 }
 
@@ -750,7 +789,7 @@ fn audit_values(e: &AuditEvent) -> [code_sql::Value; 20] {
 /// settling time). A batch that fails is written row by row, so one bad row loses only itself.
 fn write_audit(db: &Db, events: &[AuditEvent]) {
     let insert = |rows: &[AuditEvent]| -> std::result::Result<(), code_sql::Error> {
-        let marks = format!("({})", vec!["?"; 20].join(", "));
+        let marks = format!("({})", vec!["?"; 21].join(", "));
         let sql = format!("INSERT INTO audit ({AUDIT_FIELDS}) VALUES {}", vec![marks.as_str(); rows.len()].join(", "));
         let args: Vec<code_sql::Value> = rows.iter().flat_map(audit_values).collect();
         db.write_unsynced(|c| {
@@ -808,6 +847,7 @@ fn grant_row(r: &code_sql::Row<'_>) -> code_sql::Result<Grant> {
     };
     Ok(Grant {
         read_only: false,
+        narrowed: None,
         id: r.get(0)?,
         name: r.get(1)?,
         kind: match r.get::<_, String>(2)?.as_str() {
@@ -840,7 +880,7 @@ fn grant_row(r: &code_sql::Row<'_>) -> code_sql::Result<Grant> {
     })
 }
 
-pub(crate) const AUDIT_COLUMNS: &str = "id, at, grant_id, grant_name, source, tool, method, route, product, action, resource, decision, approval, status, args, ip, duration_ms, client, user_id, connection";
+pub(crate) const AUDIT_COLUMNS: &str = "id, at, grant_id, grant_name, source, tool, method, route, product, action, resource, decision, approval, status, args, ip, duration_ms, client, user_id, connection, rule";
 
 pub(crate) fn audit_row(r: &code_sql::Row<'_>) -> code_sql::Result<AuditEvent> {
     let a: Option<String> = r.get(14)?;
@@ -865,6 +905,8 @@ pub(crate) fn audit_row(r: &code_sql::Row<'_>) -> code_sql::Result<AuditEvent> {
         client: r.get(17)?,
         user: r.get(18)?,
         connection: r.get(19)?,
+        // A row this version can't read names no rule, rather than failing the page.
+        rule: r.get::<_, Option<String>>(20)?.and_then(|j| serde_json::from_str(&j).ok()),
     })
 }
 
@@ -1053,6 +1095,10 @@ impl Store {
             db.add_column("audit", "connection", "TEXT")?;
         }
         db.ensure_schema("CREATE INDEX IF NOT EXISTS audit_connection ON audit (connection, at) WHERE connection IS NOT NULL;")?;
+        // The rule that allowed or asked ([`crate::decided::Decided`], JSON): older rows have none.
+        if !db.has_column("audit", "rule")? {
+            db.add_column("audit", "rule", "TEXT")?;
+        }
         // What environment and path a request was about (a remembered approval keeps to them), and
         // who approved it so far (a policy can ask for several people).
         // ...and the route's own rule a lend's approval covers too (`also`).
@@ -2704,6 +2750,7 @@ impl Store {
                     client: None,
                     user: None,
                     connection: None,
+                    rule: None,
                 });
                 Err(Error::OAuth("invalid_grant", "this refresh token was just used: use the tokens that answer gave".into()))
             }
@@ -2732,6 +2779,7 @@ impl Store {
                     client: None,
                     user: None,
                     connection: None,
+                    rule: None,
                 });
                 Err(Error::OAuth("invalid_grant", "this refresh token was already used, so the connection was revoked: connect again".into()))
             }

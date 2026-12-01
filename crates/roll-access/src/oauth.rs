@@ -686,6 +686,7 @@ async fn revoke(State(a): S, Form(f): Form<HashMap<String, String>>) -> Response
                     client: None,
                     user: None,
                     connection: None,
+                    rule: None,
                 };
                 if let Some(e) = a.store.queue_audit(e) {
                     let _ = tokio::task::spawn_blocking(move || a.store.audit(&e)).await;

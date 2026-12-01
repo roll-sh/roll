@@ -1643,6 +1643,7 @@ async fn the_audit_log_keeps_changes_for_its_days_and_streams_them() {
             client: None,
             user: None,
             connection: None,
+            rule: None,
         };
         // One more than a prune's batch (store.rs `PRUNE_BATCH`), so it takes two.
         for n in 0..5_001 {
@@ -1700,6 +1701,7 @@ async fn the_audit_log_keeps_changes_for_its_days_and_streams_them() {
             client: None,
             user: None,
             connection: None,
+            rule: None,
         };
         for n in 0..3 {
             d.access.store.audit(&row(n));
@@ -2255,6 +2257,42 @@ async fn a_leaked_token_is_revoked() {
     }
 }
 
+/// Which rule decided (docs/permissions.md, "Which rule decided"): each request a token's rules
+/// allowed names the rule that did, in its audit row and in `/check`'s answer (its index, the
+/// rules' hash, the rule itself), whoever checks; a denial names none.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_rule_that_decided_is_named() {
+    let d = Daemon::new(50);
+    let rules = json!([
+        { "product": "postgres", "resources": "*", "actions": { "read": "allow" } },
+        { "product": "postgres", "resources": [{ "id": "pa" }], "actions": { "delete": "allow" } }
+    ]);
+    let (token, grant) = d.token(rules, json!({})).await;
+    let (_, stored) = d.call(OPERATOR, Method::GET, &format!("/v1/access/tokens/{grant}"), None).await;
+    assert_eq!(d.call(&token, Method::GET, "/v1/projects", None).await.0, StatusCode::OK);
+    assert_eq!(d.call(&token, Method::DELETE, "/v1/projects/pa", None).await.0, StatusCode::OK);
+    assert_eq!(d.call(&token, Method::DELETE, "/v1/projects/pb", None).await.0, StatusCode::FORBIDDEN);
+    let log = d.audit_until(&format!("/v1/access/audit?grant={grant}"), |l| l.as_array().is_some_and(|l| l.len() >= 3)).await;
+    let row = |action: &str, decision: &str| log.as_array().unwrap().iter().find(|e| e["action"] == action && e["decision"] == decision).map(|e| e["rule"].clone()).unwrap_or_else(|| panic!("{log}"));
+    let (read, delete) = (row("read", "allow"), row("delete", "allow"));
+    assert_eq!((&read["kind"], &read["index"], &read["text"]), (&json!("rule"), &json!(0), &stored["rules"][0]), "{log}");
+    assert_eq!((&delete["index"], &delete["text"]), (&json!(1), &stored["rules"][1]), "{log}");
+    assert!(read["hash"].as_str().is_some_and(|h| h.len() == 12) && read["hash"] == delete["hash"], "{log}");
+    assert!(row("delete", "deny").is_null(), "{log}");
+    // `/check` names the same, the token checking itself and the operator checking it; a denial none.
+    for (who, extra) in [(token.as_str(), json!({})), (OPERATOR, json!({ "token": grant }))] {
+        let check = |path: &str| {
+            let mut body = json!({ "method": "DELETE", "path": path });
+            body.as_object_mut().unwrap().extend(extra.as_object().cloned().unwrap_or_default());
+            d.call(who, Method::POST, "/v1/access/check", Some(body))
+        };
+        let (_, c) = check("/v1/projects/pa").await;
+        assert_eq!((&c["decision"], &c["rule"]), (&json!("allow"), &delete), "{c}");
+        let (_, c) = check("/v1/projects/pb").await;
+        assert_eq!((&c["decision"], &c["rule"]), (&json!("deny"), &Value::Null), "{c}");
+    }
+}
+
 /// Approving can also allow what's asked again (docs/permissions.md, "Remembered approvals"): the
 /// same action on the same resource for a while or for good. Another resource still asks, and a
 /// while never becomes for good through a token the token makes.
@@ -2289,6 +2327,14 @@ async fn approvals_can_be_remembered() {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
     assert_eq!((s, ran["approved"]["id"].as_str()), (StatusCode::OK, Some(hour.as_str())), "{ran}");
     assert!(until > now + 29 * 24 * 3_600_000 && until <= now + 30 * 24 * 3_600_000, "until in 30 days: {ran}");
+    // Its audit row names the rule that approval lent, not one of the token's: the token's own
+    // `ask` rule decided the approved run before it.
+    let log = d.audit_until(&format!("/v1/access/audit?grant={id}&action=delete"), |l| l.as_array().is_some_and(|l| l.iter().any(|e| e["decision"] == "allow"))).await;
+    let rule_of = |decision: &str| log.as_array().unwrap().iter().find(|e| e["decision"] == decision && e["approval"].is_string()).map(|e| e["rule"].clone());
+    let lent = rule_of("allow").unwrap_or_else(|| panic!("{log}"));
+    assert_eq!((&lent["kind"], &lent["approval"], &lent["text"]["actions"]), (&json!("temporary"), &json!(hour), &json!({ "delete": "allow" })), "{log}");
+    let asked = rule_of("ask").unwrap_or_else(|| panic!("{log}"));
+    assert_eq!((&asked["kind"], &asked["index"]), (&json!("rule"), &json!(0)), "{log}");
     let (_, pending) = ask("pb").await;
     assert_eq!(pending["code"], "approval_pending");
     // Approved once: that request alone (no until).
@@ -3583,6 +3629,9 @@ async fn a_persons_changes_are_audit_rows_and_a_products_event_is_the_requesters
         ]),
         "{log}"
     );
+    // What allowed it: the rule of what he owns, his session's.
+    let own = log.as_array().unwrap().iter().find(|e| e["decision"] == "allow" && e["user"] == "usr_bob").unwrap();
+    assert_eq!(own["rule"]["kind"], "session", "{own}");
     // Not a token's row (no grant), named by the person; and nothing of the body or the query.
     let first = log.as_array().unwrap().iter().find(|e| e["route"] == "/v1/search/clusters/{id}/keys").unwrap();
     assert_eq!((first["grant_id"].as_str(), first["grant_name"].as_str()), (None, Some("bob")), "{first}");
@@ -3695,6 +3744,7 @@ async fn an_agents_activity_and_feedback_reach_the_operator() {
                 client: None,
                 user: None,
                 connection: None,
+                rule: None,
             });
         }
         let jumps = d.access.store.failure_jumps(now, &|_| false).unwrap();

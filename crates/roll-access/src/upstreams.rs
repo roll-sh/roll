@@ -1017,6 +1017,7 @@ impl Access {
             client: None,
             user: Some(by.to_string()).filter(|b| b.starts_with("usr_")),
             connection: None,
+            rule: None,
         });
     }
 
@@ -1057,6 +1058,7 @@ impl Access {
             duration_ms: 0,
             client: None,
             connection: None,
+            rule: None,
             user: maker.filter(|m| m.starts_with("usr_")).map(str::to_string),
         });
     }
