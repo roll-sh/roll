@@ -10635,6 +10635,28 @@ and confirm on PGO:
 Agent 218's short-transaction stack (ten steps, `wip/a218`) was gated this way and landed: BENCH
 "Profile-guided build", part 2.
 
+## Size estimate of a btree: a split of a leaf of one key (agent 351)
+
+`cand/a351-5`. `sizing::btest` (the leaf summary of a btree of a table too big to model) split a
+full leaf by its bytes and gave each side that share of the leaf's distinct keys. A leaf whose
+entries all share one key (a load of a batch whose rows share `k`, past the end of an index on
+`k`) kept a tenth of a key on the right page after the first split, a hundredth after the next,
+and so on; once a deduplicated leaf of 1e-15 keys was full, `merged` took its TIDs a key as past
+`usize` and `of(k + 1)` overflowed: a panic in a debug build, a wrapped, wrong size in a release one
+(the planner's and `pg_relation_size`'s pages of that index). No UPDATE is needed: about 17
+splits of one key do it. In nbtree a key whose entries the split falls among is on both pages, so each page
+keeps at least one key of its entries (`BtEst::split`), as `vacuum` already had it; `merged`
+counts at most the leaf's TIDs a key, for summaries a build before this made durable.
+
+Test: `sizing::btest::tests::a_load_of_one_key_past_the_end_keeps_a_key_a_leaf` (overflowed
+before; PostgreSQL 18.6's index of 100 keys of 1,000 rows, then 30,000 rows of one key past its
+end, then 30 keys of 1,000: 91 / 115 / 145 pages; the estimate 91 / 116 / 142).
+`crash_bulk::kill_around_a_bulk_delete_and_its_rewrite` builds its indexes with deduplication on
+again (the case it hit). Plain dist pair, base `49561bca41` / the candidate: TPC-H SF 0.1's 22 plans
+equal to the text and the costs (`tools/bench/plancmp.py` between the two), 12.5359 / 12.5456 ->
+12.5385 / 12.5383 G, hashes equal. Quick-check (`QC_CHECKED=1`, big_tables crash_bulk
+storage_linked_gc disk_full): all ok.
+
 ## Bulk writes, round 31, second part: the compaction marks the index files by the deletion runs as they lie (agent 351)
 
 `cand/a351-4`: one code commit on origin's `626b32688f` (`cand/a351-3` landed) and this section;
@@ -10980,10 +11002,9 @@ now calls `pg_stat_force_next_flush()` first: a test fix, not an engine differen
 8. The statement's own 2.6 G: the deletion runs (0.5 G: the sort, `put_entry_deletes`; the rows'
    run is thrown away when the files go in), the filter `id % 4 = 1` (290 instructions a row),
    locks, marks and sizing: agents 321's and 344's lists stand.
-9. Found on the way, not this candidate's: `sizing::btest::BtEst::merged` overflows in a debug
-   build (`of(k + 1)`, btest.rs:291: "attempt to add with overflow") for an index too big to
-   model with `deduplicate_items` on when a load at one end follows an UPDATE's entries
-   (`crash_bulk`'s rewrite test builds its indexes with `deduplicate_items = off` for it).
+9. Found on the way: `sizing::btest::BtEst::merged` overflowed (`of(k + 1)`; a release build
+   wrapped to a wrong size). Fixed by `cand/a351-5`: "Size estimate of a btree: a split of a
+   leaf of one key" above.
 
 ## Bulk writes, round 30: TRUNCATE's background work, the unique build's tuple sizes; the count after the DELETE and the 1,000-row read's kernel time explained (agent 348)
 
