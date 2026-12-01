@@ -1213,8 +1213,7 @@ impl LinkProvider for Postgres {
                 // roll apps never rotates.
                 let held = rt.block_on(apps.environments_holding("postgres", id)).map_err(asking)?;
                 if !held.is_empty() {
-                    let envs: Vec<String> = held.iter().map(|(service, env)| format!("{service}'s {env}")).collect();
-                    return Err(Error::Conflict("conflict", format!("postgres {ref}'s branch {name} is the data of roll apps' environments {}, whose deployments log in with its role: a new password would cut their new connections, and roll apps rotates a service's link to the database, never an environment's own branch", envs.join(", "))).into());
+                    return Err(Error::Conflict("conflict", apps_control::rotate::held_by_environments_refusal(r#ref, &name, &held)).into());
                 }
                 match b["parent_id"].is_null() {
                     true => rt.block_on(apps.services_linking("postgres", r#ref)).map_err(asking)?,
@@ -1223,7 +1222,7 @@ impl LinkProvider for Postgres {
             }
             Some(AppsAt::Not(cluster)) => {
                 if apps_control::rotate::runs_on(cluster).map_err(|e| Error::Unavailable(e.to_string()))? {
-                    return Err(Error::Conflict("conflict", format!("roll apps appears to run on other nodes of this deployment (its notifier holds a lease), and not on this one, so which of its deployments log in with postgres {ref}'s credential can't be asked here: rotate it through a node that runs roll apps (ROLL_PRODUCTS with apps); if roll apps was just turned off everywhere, this clears once that lease expires")).into());
+                    return Err(Error::Conflict("conflict", apps_control::rotate::runs_elsewhere_refusal(r#ref)).into());
                 }
                 vec![]
             }
