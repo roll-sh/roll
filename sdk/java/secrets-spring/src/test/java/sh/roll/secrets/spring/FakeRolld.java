@@ -35,6 +35,8 @@ final class FakeRolld implements AutoCloseable {
     private final Map<String, String> values = new LinkedHashMap<>();
     private final Map<String, String> dynamic = new LinkedHashMap<>();
     private int digest = 1;
+    /** Long polls held now. */
+    private int holding;
     private volatile int status = 200;
 
     FakeRolld() throws IOException {
@@ -73,6 +75,20 @@ final class FakeRolld implements AutoCloseable {
 
     synchronized List<String> seen() {
         return new ArrayList<>(seen);
+    }
+
+    /** Waits until a long poll is held (the watch's request in flight, already in {@link #seen}). */
+    boolean awaitHeld(long millis) throws InterruptedException {
+        long end = System.nanoTime() + millis * 1_000_000;
+        while (System.nanoTime() < end) {
+            synchronized (this) {
+                if (holding > 0) {
+                    return true;
+                }
+            }
+            Thread.sleep(5);
+        }
+        return false;
     }
 
     private void handle(HttpExchange x) throws Exception {
@@ -119,7 +135,12 @@ final class FakeRolld implements AutoCloseable {
                 synchronized (this) {
                     String since = q.get("since");
                     if (since != null && since.equals("d" + digest)) {
-                        wait(1_200);
+                        holding++;
+                        try {
+                            wait(1_200);
+                        } finally {
+                            holding--;
+                        }
                     }
                     d = "d" + digest;
                 }

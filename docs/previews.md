@@ -1264,9 +1264,27 @@ thirty-fourth review found them in the clear.
     the same input gives the same output, in every branch and every table, so joins on a masked
     value still match. One transaction rewrites every masked column, with names and values quoted
     whatever they hold, `search_path` pinned to `pg_catalog, pg_temp`, `standard_conforming_strings`
-    on, and the masked tables' user triggers switched off and then put back exactly as they were
-    (`ALWAYS` and `REPLICA` ones included), so no audit trigger copies the old values into
-    another table and nothing fires outward. Then each masked table's `VACUUM (FULL, ANALYZE)`
+    on, and the user triggers of the masked tables and of every partition and inheritance child
+    of theirs (`pg_inherits`, which the `UPDATE` reaches; a trigger made on a partition is its
+    own) switched off and then put back exactly as they were (`ALWAYS` and `REPLICA` ones
+    included), so no audit trigger copies the old values into another table, none keeps a row's
+    old value, and nothing fires outward. The masked tables' rules are disabled the same way and
+    put back as they were: a `DO ALSO` rule would copy the old values out, and a `DO INSTEAD
+    NOTHING` one would leave every row as it was while the sheet says "masked". **Masking runs
+    none of the database's own code.** It runs as the superuser, and the tables are main's,
+    whose own role can write functions (masked bases and rehearsals are fresh branches of main).
+    So a table whose CHECK, exclusion constraint, index expression or predicate, or default or
+    generated column calls a function no superuser owns (straight or through an operator), or a
+    masked column whose domain's CHECK or a cast to or from its type does, isn't masked: the
+    masking fails (and the preview with it, retried) with an error naming the object and its
+    function (`constraint checked_email_check on table s.checked calls s.chk(text)`), read from
+    the catalog's dependencies. Make the function a superuser's, or don't mask what it guards.
+    And every row takes its rule: each table's rewrite must reach as many rows as the table
+    holds, or the masking fails with nothing rewritten. A count, not a sample: with no trigger or
+    rule on, a row the `UPDATE` reaches gets the rule's value by construction, so a real value
+    can only be left in a row the `UPDATE` didn't reach, and the count finds every one (a sample
+    could miss them), in one read the `VACUUM FULL` after pays for anyway.
+    `data.rs::masks_on_real_postgres_run_nothing_a_branch_planted`. Then each masked table's `VACUUM (FULL, ANALYZE)`
     (maintenance runs as the table's owner with a safe `search_path`), every materialized view
     refreshed (as its owner), and a checkpoint.
     - **Rules that read like the data** (Tonic's and Neosync's transformers; `mask.sql`), so a
@@ -1434,13 +1452,17 @@ thirty-fourth review found them in the clear.
       branch's schema changes are still read against the parent, past its base
       (live: the preview's activity says
       it branched from it, still masked, and no older base outlives its branches).
-    - A masked branch is never rewritten once the preview's code has run in it: a reset, or rules
-      that change, branch it again (a new endpoint, masked before any service is pointed at it).
+    - A masked branch is never rewritten once the preview's code has run in it: a reset, rules
+      that change, or a restore point's put-back that didn't finish (the branch holds the
+      preview's own data, now's or a push before's) branch it again (a new endpoint, masked
+      before any service is pointed at it).
       So nothing still connected reads the unmasked rows, and nothing the preview's code left in
       it (a trigger, a function) runs inside a superuser's rewrite.
     - Every statement roll runs as the superuser on a branch pins `search_path` to
-      `pg_catalog, pg_temp`, and the schema diff reads the branch as the branch's own role:
-      functions the preview's code planted (a `public.format`, a database-wide `search_path`)
+      `pg_catalog, pg_temp`, and the schema diff and the data browser read the branch signed in
+      as the branch's own role (pg-control's `/query` `app_role`; never `SET ROLE` in a
+      superuser's session, which a planted function's `RESET ROLE` undoes): functions the
+      preview's code planted (a `public.format`, a database-wide `search_path`, a view's function)
       never run with the superuser's rights. Measured: a planted `public.format` that would
       make the role a superuser leaves it as it was.
     - A mask that fails (a rule a column's type can't take) fails the preview and is retried;
@@ -2179,13 +2201,19 @@ and live in `scripts/preview-cost.sh` and, on roll apps, `scripts/preview-apps.s
 A data branch can be looked at from the sheet too (Neon's Tables, Supabase's table editor): a
 Postgres branch's "Tables" lists the tables its own role can read (with about how many rows), and
 one's first 50 rows, cells as text cut at 200 characters (`…/data/{kind:parent}?table=`). It's
-read as the branch's own role, in a read-only transaction of at most 5 s with only the catalog in
-its path, so it sees what the preview's code sees (masked as the preview's is), and a table is
-taken only from that list, its name quoted, never run. Only a branch that's ready and masked with
+read signed in as the branch's own role (pg-control's `/query` with `app_role`, which logs in as
+it on the compute), never as a superuser's session switched to the role: a view the preview's
+code made can call a function that does `RESET ROLE`, and in a superuser's session that's the
+superuser again, `COPY … TO PROGRAM` included (a read-only transaction doesn't stop a program).
+Signed in as the role, the function runs with the role's rights only. The read is a read-only
+transaction of at most 5 s with only the catalog in its path, so it sees what the preview's code
+sees (masked as the preview's is), and a table is taken only from that list, its name quoted,
+never run. The MCP tool `previews_tables` reads it the same way. Only a branch that's ready and masked with
 today's rules, as `connect` gives (409 otherwise); another kind's is a 409 until its product has
 a way to show it (connect to it with `roll preview connect`). It's `reveal` (copies of
 production's data). `a_previews_data_branch_is_looked_at_from_the_sheet`,
-`a_browsed_tables_name_is_quoted`.
+`a_browsed_tables_name_is_quoted`, `masks_on_real_postgres_run_nothing_a_branch_planted`
+(rolld, Docker), `rolls_own_superuser_sql_runs_nothing_of_the_owners` (pg-control).
 A page can be read through roll too (Vercel MCP's `web_fetch_vercel_url`; roll MCP's
 `previews_fetch`): `…/fetch?path=/checkout` (`roll preview fetch <preview> /checkout`) answers its
 status, the headers worth seeing (content type, location, cache control, length), and its text up

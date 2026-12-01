@@ -400,3 +400,9 @@ opt-level = 3
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# The roll cloud fleet image (deploy/cloud/Dockerfile). Release, but rolld's own crate in 16
+# codegen units: as one, its rustc outgrew the 16 GB arm64 runner and was OOM-killed (2026-12-01).
+[profile.fleet]
+inherits = "release"
+codegen-units = 16
