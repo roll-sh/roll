@@ -4,6 +4,37 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-11-30 22:10.** The fifty-second and fifty-third reviews are done. Between them they found four live bugs in roll secrets, all fixed. The other threads found two superuser escalations in Postgres, and both are fixed. Landed since 06:00, each with main's CI green:
+- #1493 (826d3bf2c): the 52nd's items 1–3 and the 51st's leftovers.
+  - A rollback restores only shared keys and the caller's own overrides. Before, it removed or brought back a colleague's override (live).
+  - A change request never opens another person's personal value (live). Personal values are no part of change requests: a personal-only change is written directly, in a protected environment too.
+  - Fingerprints show only where the caller may reveal the key: in the change view, history, request items and a commit's answer.
+  - Other people's personal writes are left out of audit reads, through `personal_of` beside the row.
+- #1489 (0df97af24): a Postgres link hands out the branch's own role, never the project's superuser. roll MCP found this, and roll apps (#1491) and previews (#1488) changed theirs.
+  - `revoke` and `renew` act only on a role `issue` makes, on the linked project's endpoint.
+  - What a revoked role made goes to `roll_owner`, which the branch role is a member of.
+- #1511 (651dfc8e5): the 51st's item 5. Audit rows name the admin's person (`Caller::did`), with `as_operator`, in a v2 canonical form used only by those rows. Old rows and every other row hash as before.
+- #1533 (674e8e3ed): the 53rd's items 1, 3 and 5.
+  - An admin's unchanged reads write one revalidate row a day, not one each time. This was live through #1511 for an hour.
+  - An older `roll` says "from a newer roll" instead of "edited".
+  - `changes.by` names the person.
+  - The CLI's audit list marks rows done as operator.
+  - A folder delete counts only what the caller sees.
+- #1523 (59b27cb5d): the Go, Python, Java, .NET and Ruby clients reach parity with `@roll/secrets`. The sealed box opens in every client, and the how-to guides follow this weekend's changes.
+- From the other threads:
+  - roll MCP's #1505 (1b089b2db): `Grant::consented`. Only a client a person signed in themselves owns their overrides.
+  - roll apps' #1509: functions run by event triggers are no longer handed to the owner role, and roll's superuser SQL fires no triggers (`NO_TRIGGERS`).
+  - roll MCP's #1525 (95e11789b): functions handed over before #1509 are taken back.
+  - roll previews' #1521 (a57f7ed33): masking fires no event triggers.
+  - roll apps' #1520 (3ad3bc6cb): the app role can be re-passworded.
+
+In flight:
+- a Postgres link's rotation: through roll apps' rotate when its services hold the role, or pg-control's `app-role {"rotate": true}` (the 53rd's item 4).
+
+Left:
+- items 7 and 8 of the 11:30 ranking (the user's call);
+- roll MCP's two questions for the user: should the hosted fleet hand tenants the superuser at all, and should each project get its own network.
+
 **State, 2026-11-30 06:00.** The fifty-first review is done. Its first two attempts died on API errors; the second left notes and a third finished it. It found three live bugs, all fixed, and roll apps found a fourth. Landed since 20:30, each with main's CI green and after a check of the merged tree:
 - #1461 (0dee0317f): item 1, live. Personal overrides were keyed by the principal, so every admin's session and the deployment's token shared one owner, `operator`: one admin's override replaced the shared value in the others' reads and the token's. A personal value is now its person's (`Caller::owner`).
   - A caller with no person reads shared values only.

@@ -28,10 +28,13 @@ pnpm dev                                # dashboard: /dashboard/search
 
 | flag (env)                                         | default           | |
 | -------------------------------------------------- | ----------------- | - |
-| `--search-http` (`ROLL_SEARCH_HTTP`)               | `127.0.0.1:59200` | Elasticsearch REST listener |
-| `--search-tls-cert`, `--search-tls-key`            |                   | serve HTTPS (PEM) |
+| `--search-http` (`ROLL_SEARCH_HTTP`)               | `127.0.0.1:59200` | Elasticsearch REST listener (HTTP/1.1), and OTLP over gRPC on the same port (HTTP/2) |
+| `--search-tls-cert`, `--search-tls-key`            |                   | serve HTTPS (PEM; ALPN `http/1.1`, then `h2` for gRPC clients) |
 | `--search-domain` (`ROLL_SEARCH_DOMAIN`)           |                   | clusters at `<name>.<domain>` (SNI / `Host` routing) |
 | `--search-idle-unload` (`ROLL_SEARCH_IDLE_UNLOAD`) | `300`             | seconds without requests before a cluster sleeps (default for new clusters) |
+| `--search-follow-poll-ms` (`ROLL_SEARCH_FOLLOW_POLL_MS`) | `1000`      | cross-cluster replication: how often a follower index looks at its leader while its looks find something |
+| `--search-follow-idle-poll` (`ROLL_SEARCH_FOLLOW_IDLE_POLL`) | `30`    | seconds an idle follower index waits between looks at most (the wait doubles after each look that finds nothing) |
+| `--search-follow-max-indices` (`ROLL_SEARCH_FOLLOW_MAX_INDICES`) | `64` | the most follower indices one cluster may have |
 | `--search-cache-bytes`                             | 10 GiB            | local disk cache for segments |
 | `--search-sync-objects`                            | off               | acknowledge writes once the WAL is in object storage (ephemeral disks) |
 | `--search-proxy-protocol`                          | off               | PROXY protocol headers (behind an NLB or HAProxy) |
@@ -2155,8 +2158,13 @@ deterministic (#396).
      enforced, as Elasticsearch and OpenSearch do, on every create (explicit, auto-create, a data
      stream's backing index, rollover), on opening closed indices, and on restore, resize and
      downsample targets, so an `otel` key can't add data streams past it.
-   - OTLP over gRPC. Traces landed in #1236 (spans into `traces-*.otel-*`, their events as log
-     lines); metrics are in review (#1265: data points grouped into `metrics-*.otel-*` time series
+   - **OTLP over gRPC** (in review, `feature/search-otlp-grpc`; logs-end-to-end.md, "gRPC"):
+     the three `Export` methods a stock Collector's `otlp` exporter calls, on the REST port over
+     HTTP/2 (h2c, or TLS with `h2`), as a transport onto the HTTP intake, so keys, limits,
+     documents and `partial_success` are the same and refusals come back as gRPC's statuses
+     (`RetryInfo` with a throttle). Left: roll cloud's hostnames, whose edge is HTTP/1.1.
+     Traces landed in #1236 (spans into `traces-*.otel-*`, their events as log
+     lines) and metrics in #1265 (data points grouped into `metrics-*.otel-*` time series
      documents as Elasticsearch 9.5.5's own `/_otlp/v1/metrics` writes them, checked
      against a fixture captured from it).
    - **`_plugins/_alerting` on OpenSearch-flavor clusters** (in review,
@@ -2631,7 +2639,17 @@ deterministic (#396).
    [cross-cluster-replication.md](cross-cluster-replication.md): the surface to match (both
    references, observed), the follower in the same store, another region's store, promotion,
    security, metering, and the slices to build, starting with a same-store, same-owner follower
-   on Elasticsearch's flavor. The design landed in #1402 after three reviews; slice 1a is next.
+   on Elasticsearch's flavor. The design landed in #1402 after three reviews.
+
+   **Slice 1a is built**: `PUT /<index>/_ccr/follow`, `POST …/_ccr/pause_follow`,
+   `GET …/_ccr/info` and `POST …/_ccr/unfollow` on Elasticsearch's flavor, between linked
+   clusters in one object store. A follower names its leader's segments and replays its WAL tail
+   (no copy); it trusts only what the leader's current owner wrote or adopted; a paused or failed
+   follower keeps what it applied in segments of its own; garbage collection lets go of a
+   follower's hold on its leader's WAL after an hour without progress. The design doc's "Slice 1a
+   as built" says what was settled and what waits. Next: slice 1b (resume, `_ccr/stats`, the
+   settings and alias sync, the leader's notification instead of polling, the retention view,
+   `forget_follower`).
 35. **A point in time for a caller that holds only an alias** (found reviewing #1354). The
    open is authorized on the alias; each search on it is authorized on the concrete indices the
    point in time holds, so a grant on the alias alone gets 403. The context keeps the

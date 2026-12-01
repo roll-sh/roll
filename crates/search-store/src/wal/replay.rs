@@ -69,6 +69,12 @@ enum Loaded {
 #[derive(Default)]
 pub(crate) struct Listings(parking_lot::Mutex<HashMap<String, Arc<NodeListing>>>);
 
+impl std::fmt::Debug for Listings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Listings({} nodes)", self.0.lock().len())
+    }
+}
+
 /// One node's WAL objects and run markers, both sorted.
 #[derive(Default)]
 pub(crate) struct NodeListing {
@@ -256,6 +262,14 @@ impl Wal {
         src.to.is_none() && src.node == self.sh.node && src.from >= self.sh.first_file
     }
 
+    /// Is this the range this process appends `cluster`'s records to right now? A commit point
+    /// may also name another cluster's range that is open on this node in this run (a follower
+    /// naming its leader's, both loaded here): that one is the other cluster's to move, close
+    /// and trim, never this shard's.
+    pub(crate) fn is_own_live(&self, src: &WalSource, cluster: &str) -> bool {
+        self.is_live(src) && src.cluster == cluster
+    }
+
     /// `node`'s WAL objects and run markers (listed once per [`Listings`]).
     async fn listed(&self, node: &str, cache: &Listings) -> anyhow::Result<Arc<NodeListing>> {
         if let Some(v) = cache.0.lock().get(node) {
@@ -279,6 +293,46 @@ impl Wal {
         // A concurrent lister may have won: keep the first, so every user of the cache sees one
         // snapshot per node.
         Ok(cache.0.lock().entry(node.to_string()).or_insert(v).clone())
+    }
+
+    /// One node's WAL objects and run markers, for a reader that picks its own files.
+    pub(crate) async fn node_listing(&self, node: &str, cache: &Listings) -> anyhow::Result<Arc<NodeListing>> {
+        self.listed(node, cache).await
+    }
+
+    /// An open range of a writer that is gone for good, closed as a new owner's freeze closes
+    /// it, wherever it was written (this node and this run included): at the newest file that
+    /// exists, never past the run that opened it, with the files missing below recorded. For a
+    /// follower finishing a lost leader's range (`Store::drain_ranges`); ship this node's WAL
+    /// first when the range is its own.
+    pub(crate) async fn freeze_at_listing(&self, src: &WalSource, listings: &Listings) -> anyhow::Result<WalSource> {
+        let listed = self.listed(&src.node, listings).await?;
+        let newest = listed.files.last().copied().unwrap_or(0);
+        let to = newest.min(listed.run_end(src.from).unwrap_or(u64::MAX)).max(src.from.saturating_sub(1));
+        let mut out = WalSource { to: Some(to), exact: true, ..src.clone() };
+        if to >= src.from {
+            out.skip.extend(gaps(src.from, to, &listed.files));
+        }
+        Ok(out)
+    }
+
+    /// The records of `shard` past `after_seq_no` in files `seqs` of `src`, from object storage
+    /// only (never this node's local files: a follower reads what any node could), with replay's
+    /// filters. `on_file` is told each file before its records.
+    pub(crate) async fn read_range(
+        &self,
+        src: &WalSource,
+        shard: &ShardId,
+        after_seq_no: i64,
+        seqs: BTreeSet<u64>,
+        on_file: &mut (dyn FnMut(u64) + Send),
+        f: &mut (dyn FnMut(&WalRecord<'_>) -> anyhow::Result<()> + Send),
+    ) -> anyhow::Result<ReplayStats> {
+        let _active = self.sh.replay_cache.begin();
+        let mut stats = ReplayStats { max_seq_no: after_seq_no, ..Default::default() };
+        let max = self.replay_source(src, shard, after_seq_no, seqs, &HashMap::new(), &mut stats, on_file, f).await?;
+        stats.max_seq_no = stats.max_seq_no.max(max);
+        Ok(stats)
     }
 
     /// Cap open-ended sources that this process doesn't write at the newest file that exists.
@@ -351,7 +405,7 @@ impl Wal {
             if src.exact {
                 check_complete(src, shard, &seqs)?;
             }
-            let max = self.replay_source(src, shard, after_seq_no, seqs, &local, &mut stats, f).await?;
+            let max = self.replay_source(src, shard, after_seq_no, seqs, &local, &mut stats, &mut |_| {}, f).await?;
             src.max_seq_no = Some(src.max_seq_no.unwrap_or(after_seq_no).max(max));
             stats.max_seq_no = stats.max_seq_no.max(max);
         }
@@ -369,6 +423,7 @@ impl Wal {
         seqs: BTreeSet<u64>,
         local: &HashMap<u64, u64>,
         stats: &mut ReplayStats,
+        on_file: &mut (dyn FnMut(u64) + Send),
         f: &mut (dyn FnMut(&WalRecord<'_>) -> anyhow::Result<()> + Send),
     ) -> anyhow::Result<i64> {
         let sh = &self.sh;
@@ -398,6 +453,7 @@ impl Wal {
         while let Some(loaded) = loads.next().await {
             let (seq, loaded) = loaded?;
             stats.files += 1;
+            on_file(seq);
             let mut visit = |r: &WalRecord<'_>| -> anyhow::Result<bool> {
                 if src.until_ms.is_some_and(|u| r.at_ms > u) {
                     // Append times only grow on a node: everything after is later too.

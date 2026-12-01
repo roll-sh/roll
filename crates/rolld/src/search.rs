@@ -57,6 +57,17 @@ pub struct SearchArgs {
     /// Unload clusters idle this long, in seconds (a cluster's own idle timeout wins).
     #[arg(long = "search-idle-unload", env = "ROLL_SEARCH_IDLE_UNLOAD", default_value_t = 300)]
     pub search_idle_unload_s: u64,
+    /// Cross-cluster replication: how often a follower index looks at its leader while its
+    /// looks find something, in milliseconds.
+    #[arg(long = "search-follow-poll-ms", env = "ROLL_SEARCH_FOLLOW_POLL_MS", default_value_t = 1000)]
+    pub search_follow_poll_ms: u64,
+    /// The longest an idle follower index waits between looks, in seconds (the wait doubles
+    /// after each look that finds nothing; its first new operation is this late at most).
+    #[arg(long = "search-follow-idle-poll", env = "ROLL_SEARCH_FOLLOW_IDLE_POLL", default_value_t = 30)]
+    pub search_follow_idle_poll_s: u64,
+    /// The most follower indices one cluster may have.
+    #[arg(long = "search-follow-max-indices", env = "ROLL_SEARCH_FOLLOW_MAX_INDICES", default_value_t = 64)]
+    pub search_follow_max_indices: usize,
     /// Local disk cache for segments, in bytes.
     #[arg(long = "search-cache-bytes", env = "ROLL_SEARCH_CACHE_BYTES", default_value_t = 10 << 30)]
     pub search_cache_bytes: u64,
@@ -330,6 +341,9 @@ impl Search {
         cfg.public_url = args.search_public_url.clone().filter(|u| !u.is_empty());
         cfg.idle_unload = Duration::from_secs(args.search_idle_unload_s.max(1));
         cfg.defaults.idle_timeout_s = args.search_idle_unload_s as i64;
+        cfg.follow.poll = Duration::from_millis(args.search_follow_poll_ms.max(100));
+        cfg.follow.idle_poll = Duration::from_secs(args.search_follow_idle_poll_s.max(1));
+        cfg.follow.max_indices = args.search_follow_max_indices;
         cfg.cache_bytes = args.search_cache_bytes;
         cfg.memory_budget = (args.search_memory_mb > 0).then_some(args.search_memory_mb << 20);
         // every cluster's script engine is made after this

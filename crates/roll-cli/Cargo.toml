@@ -101,6 +101,8 @@ windows-sys = { workspace = true, features = [
 [target.'cfg(not(windows))'.dev-dependencies]
 # `tests/apps.rs`: roll apps in process on its fake runtime.
 apps-control.workspace = true
+# `tests/apps.rs`: its one linkable database, a `Resources` of the test's own.
+async-trait.workspace = true
 roll-cluster.workspace = true
 # `tests/token.rs`: scoped tokens behind the real gate in process.
 roll-access.workspace = true

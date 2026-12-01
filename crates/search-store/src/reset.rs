@@ -50,6 +50,12 @@ struct Intent {
     tops: Vec<(String, u32, ShardVersion)>,
     /// Its shards, each copied under `reset/`.
     shards: Vec<(String, u32)>,
+    /// The history id the cluster has once the reset is carried out: a reset starts a new
+    /// history (its commit points come from copies, which would otherwise carry the source's
+    /// id), and a second load finishing it writes the same one. `None`: an intent from before
+    /// history ids, which gets one derived from `at_ms`.
+    #[serde(default)]
+    history: Option<String>,
 }
 
 /// What became of a reset ([`Store::reset_outcome`]).
@@ -181,6 +187,7 @@ impl Store {
             state: state_version,
             tops: target_tops.into_iter().map(|(s, v)| (s.index_uuid, s.shard, v)).collect(),
             shards: copies.iter().map(|(s, _)| (s.index_uuid.clone(), s.shard)).collect(),
+            history: Some(crate::follow::new_history()),
         };
         if let Err(e) = self.write_reset(target, at, copies, state, &intent).await {
             // What it wrote before failing applies to nothing.
@@ -271,19 +278,30 @@ impl Store {
     /// ([`Store::begin_reset`]): one listing of its states, which shows the reset too.
     pub async fn load_cluster(&self, cluster: &str) -> anyhow::Result<Option<ClusterState>> {
         keys::validate_cluster(cluster)?;
+        let read = self.load_cluster_versioned(cluster).await?;
+        // The history this node writes the cluster under from now on, and the state its tenure
+        // adopted (`Store::write_adoption`).
+        self.set_history(cluster, read.as_ref().and_then(|(_, s)| s.history.clone()));
+        if let Some(t) = self.inner.tenures.lock().get_mut(cluster) {
+            t.read_state(read.as_ref().map(|(v, _)| *v));
+        }
+        Ok(read.map(|(_, s)| s))
+    }
+
+    async fn load_cluster_versioned(&self, cluster: &str) -> anyhow::Result<Option<(Version, ClusterState)>> {
         let prefix = keys::state_prefix(cluster);
         let listed = self.objects().list(&prefix).await?;
         let reset = keys::reset_key(cluster);
         if listed.iter().any(|(k, _)| *k == reset) {
             self.finish_reset(cluster).await?;
-            return self.read_cluster(cluster).await;
+            return self.read_cluster_versioned(cluster).await;
         }
         let top = listed.iter().filter(|(k, _)| k.strip_prefix(&prefix).is_some_and(|f| !f.contains('/'))).filter_map(|(k, _)| keys::parse_version(k, ".json.zst")).max();
         let Some(top) = top else { return Ok(None) };
         match self.get_state(cluster, top).await? {
-            Some(s) => Ok(Some(s)),
+            Some(s) => Ok(Some((top, s))),
             // Gone since the listing: look again.
-            None => self.read_cluster(cluster).await,
+            None => self.read_cluster_versioned(cluster).await,
         }
     }
 
@@ -345,6 +363,11 @@ impl Store {
             };
             copies.push((shard.clone(), m));
         }
+        // From here on the cluster is another history: every commit point and tombstone the
+        // reset writes carries the new id, and the state, written last, makes it the cluster's.
+        // Until then a follower sees commit points of an id its trusted state doesn't have, and
+        // stays where it is.
+        self.set_history(target, Some(intent.history.clone().unwrap_or_else(|| format!("reset-{at:016x}"))));
         futures::stream::iter(copies.into_iter().map(|(shard, m)| async move {
             let shard = &shard;
             let track = self.shard_track(target, shard);

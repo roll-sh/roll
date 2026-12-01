@@ -17,6 +17,17 @@
 //!
 //! The branch becomes visible (its cluster state is written) only after all its manifests are,
 //! so a crash midway leaves no half-made cluster; a retry clears the leftovers.
+//!
+//! A branch continues its parent's history ([`crate::ShardManifest::history`]): the copy kept
+//! of a deleted cluster is the same history as the cluster was. A restore under the cluster's
+//! name is another one ([`Store::branch_with`]): what followed the cluster before must not take
+//! the restored one for a newer write of the same history.
+//!
+//! A follower shard that follows ([`crate::Follow`]) branches to the leader commit point it was
+//! based on and nothing after it: its tail lives in its leader's WAL, which garbage collection
+//! lets go of once the follower stops holding it, and a branch may wait for days to be loaded.
+//! The branch's shard is an ordinary one, marked as having stopped following. One that was
+//! stopping keeps its closed ranges, which don't lapse.
 
 use crate::keys::{self, ShardId};
 use crate::manifest::{BranchBase, ClusterState, ShardManifest, successor_cap};
@@ -32,6 +43,12 @@ impl Store {
     /// Flush the parent's shards first when it is loaded (on any node), so the branch starts
     /// from commit points rather than replaying a long WAL; this node's WAL is shipped here.
     pub async fn branch(&self, parent: &str, child: &str, at_ms: Option<u64>) -> anyhow::Result<()> {
+        self.branch_with(parent, child, at_ms, false).await
+    }
+
+    /// [`Store::branch`]; with `new_history` the child starts a history of its own (a restore
+    /// of a deleted cluster), otherwise it continues its parent's.
+    pub async fn branch_with(&self, parent: &str, child: &str, at_ms: Option<u64>, new_history: bool) -> anyhow::Result<()> {
         keys::validate_cluster(parent)?;
         keys::validate_cluster(child)?;
         anyhow::ensure!(parent != child, "a cluster can't be branched into itself");
@@ -73,6 +90,8 @@ impl Store {
             Some(_) => self.list_shards_with_history(parent).await?.into_iter().map(|s| (s, None)).collect(),
         };
         let listings = &listings;
+        let history = if new_history { Some(crate::follow::new_history()) } else { state.history.clone() };
+        let history = &history;
         // Shards are independent: write their manifests concurrently (a cluster may have
         // hundreds, and each costs a few object-store round trips).
         futures::stream::iter(shards.into_iter().map(|(shard, latest)| async move {
@@ -86,6 +105,9 @@ impl Store {
             let Some((base, sources)) = point else { return anyhow::Ok(()) };
             let mut m = self.copied_manifest(parent, base, sources, Copied { at_ms, branched_ms: now, cut, cur }, listings).await?;
             (m.generation, m.epoch) = (1, epoch);
+            if new_history {
+                m.history = history.clone();
+            }
             self.objects().put(&keys::manifest_key(child, &shard, keys::Version::fresh(epoch, 1)), Bytes::from(m.to_json())).await?;
             Ok(())
         }))
@@ -94,7 +116,7 @@ impl Store {
         .await?;
         // Snapshot contents the branch's metadata may name.
         self.copy_pins(parent, child, point).await?;
-        self.write_cluster(child, &ClusterState::new(state.json.clone())).await?;
+        self.write_cluster(child, &ClusterState::of_history(state.json.clone(), history.clone())).await?;
         self.inner.counters.branches.fetch_add(1, Relaxed);
         Ok(())
     }
@@ -114,6 +136,16 @@ impl Store {
             ..base
         };
         m.user_data.retain(|k, _| !k.starts_with(crate::manifest::INSTANCE_DATA_PREFIX));
+        if let Some(f) = &mut m.follow
+            && f.hold_lapses()
+        {
+            // The leader commit point it was based on, and nothing of the leader's WAL. (A shard
+            // that is stopping keeps its ranges: they are closed at what it applied and never
+            // lapse, so the copy finishes the stop when it loads.)
+            f.state = crate::manifest::FollowState::Stopped;
+            f.cursor.clear();
+            m.wal.clear();
+        }
         for s in &mut m.wal {
             s.until_ms = Some(s.until_ms.map_or(cut, |u| u.min(cut)));
             if s.to.is_none() && s.node == self.node() {

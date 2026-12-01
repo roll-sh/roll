@@ -100,6 +100,13 @@ pub struct Fake {
     /// runner, faked, GETs the check's URL there with the run's token, then fails if the script
     /// says `throw`, saying the rest of that line.
     pub check_pages: Mutex<Option<axum::Router>>,
+    /// A data copy's tools, faked (`crate::data_copy`): each container they were run as (the
+    /// look, then the copy), how many tables the target has (one that isn't empty is refused
+    /// unless the copy says to go on), and the source's extensions as the look says them (name,
+    /// schema, the objects of the source's own in that schema).
+    pub copies: Mutex<Vec<InstanceSpec>>,
+    pub copy_target_tables: AtomicU64,
+    pub copy_source_extensions: Mutex<Vec<(String, String, u64)>>,
     /// Each closed network's interception: whether its egress proxies have one.
     pub intercepted: Mutex<std::collections::HashMap<String, bool>>,
     /// Each `dial` to another port of an instance: the instance and the port.
@@ -548,6 +555,34 @@ impl Runtime for Fake {
             let i = m.get_mut(name).expect("exists");
             i.state = FakeState::Stopped;
             i.exited.send_replace(Some(0));
+            return Ok(None);
+        }
+        // A data copy's tools: the target's check, then two tables' rows and the totals, as the
+        // script says them.
+        if var(&spec, "ROLL_COPY_DST_HOST").is_some() {
+            let tables = self.copy_target_tables.load(Ordering::SeqCst);
+            let hex = |s: &str| s.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+            let nonce = var(&spec, "ROLL_COPY_NONCE").unwrap_or_default();
+            let code = if tables > 0 && var(&spec, "ROLL_COPY_INTO_EXISTING") != Some("1") {
+                log.line(format!("roll-copy: refused tables={tables}"));
+                64
+            } else if var(&spec, "ROLL_COPY_STEP") == Some("look") {
+                for (name, schema, shared) in self.copy_source_extensions.lock().iter() {
+                    log.line(format!("roll-copy: extension {nonce} {} {} {shared}", hex(name), hex(schema)));
+                }
+                log.line(format!("roll-copy: looked {nonce}"));
+                0
+            } else {
+                log.line("public.users: 2 rows");
+                log.line("public.orders: 5 rows");
+                log.line("roll-copy: ok tables=2 rows=7");
+                0
+            };
+            self.copies.lock().push(spec.clone());
+            let mut m = self.instances.lock();
+            let i = m.get_mut(name).expect("exists");
+            i.state = FakeState::Stopped;
+            i.exited.send_replace(Some(code));
             return Ok(None);
         }
         // A job: `FAKE_EXIT`, or a command `exit <code>` (a pre-deploy command, a cron run);

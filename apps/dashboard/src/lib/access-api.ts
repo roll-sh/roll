@@ -423,6 +423,8 @@ export interface AuditEvent {
   client?: string;
   /** The person who did it (`usr_…`), when a person did. */
   user?: string;
+  /** The MCP connection that made it (`conn_…`): one agent session's rows share it. What the client sends back, so a label, never a proof. */
+  connection?: string;
   /** The handle of the person who acted / the person it's about, when they're people (`usr_` ids). */
   actor_handle?: string;
   resource_handle?: string;
@@ -595,6 +597,8 @@ export interface AuditFilter {
   source?: string;
   /** The person who did it (`usr_…`): their sessions' requests and their own tokens'. */
   user?: string;
+  /** One MCP connection's rows (`conn_…`): an agent session end to end. */
+  connection?: string;
   before?: number;
   limit?: number;
 }
