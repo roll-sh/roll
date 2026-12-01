@@ -582,6 +582,10 @@ impl Engine {
             Some(a) if crate::visit::bypass_visit(&self.store, Some(self), &r.project_id, a.bypass_maker.as_deref(), a.bypass_checked, recheck).await => a.bypass,
             _ => None,
         };
+        // The key its services call each other with (`x-roll-preview-key`), for a backend whose own
+        // gate serves them (roll apps): its hash, the same key the runtime's services get, so one
+        // on each backend reach each other. None for a fork's under `egress_forks: "roll"`.
+        let key_sha256 = self.store.service_key(&r.id)?.map(|k| crate::store::bypass_hash(&k));
         // Its webhook URLs, for a backend whose own gate serves the service (roll apps).
         let webhooks = if access_token.is_some() || signed_in { self.store.webhook_hashes(&r.id)? } else { Vec::new() };
         // Every converge (at least every few minutes, for usage) pushes its expiry out: only a
@@ -882,6 +886,8 @@ impl Engine {
                     access_token: access_token.clone(),
                     signed_in,
                     bypass_sha256: bypass.clone(),
+                    key_sha256: key_sha256.clone(),
+                    untrusted: !r.trusted,
                     webhooks: if on_apps { hooks.clone() } else { Vec::new() },
                     feedback,
                     egress: s.egress_for(r.trusted),
@@ -1582,6 +1588,14 @@ impl Engine {
         }
         for (k, v) in urls {
             set(&mut vars, &k, v);
+        }
+        // The key its services call each other with (`x-roll-preview-key`), as the runtime's
+        // services get it (`engine/env.rs`): roll apps' too, over any of that name the repo
+        // or the rules chose, and out of what the preview shows.
+        vars.retain(|(k, _)| k != "ROLL_PREVIEW_KEY");
+        if let Some(key) = self.store.service_key(&r.id)? {
+            self.add_masks(&r.id, vec![key.clone()]);
+            set(&mut vars, "ROLL_PREVIEW_KEY", key);
         }
         Ok(vars)
     }
