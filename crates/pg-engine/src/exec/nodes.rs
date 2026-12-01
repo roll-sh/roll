@@ -5846,8 +5846,8 @@ const AHEAD_ENTRIES: usize = 4096;
 /// inner side per outer row pays the scan node's calls for every row (TPC-H q02's build
 /// side: 80 partsupp rows of each of 1,984 suppliers; q11's two joins the same). The joined
 /// rows, their order and the scans' counts are the serial join's; a batch with a row a
-/// kernel leaves to `eval` is run the serial way, its counts dropped, and the rest of the
-/// join with it.
+/// kernel leaves to `eval`, or with more index entries than a batch holds, is run the serial
+/// way, its counts dropped (three such batches running: the rest of the join too).
 struct Ahead {
     lk: Box<super::lookup::Lookup>,
     sc: super::lookup::LookupScratch,
@@ -5860,8 +5860,10 @@ struct Ahead {
     pos: Option<usize>,
     /// The next batch's outer rows.
     size: usize,
-    /// The batch's rows go to the serial join (the lookup left one to it).
+    /// The batch's rows go to the serial join (the lookup left one to it), and the batches
+    /// left so one after another (after a few: the rest of the join).
     serial: bool,
+    left: u32,
 }
 
 /// Whether running `p` shows in nothing but its rows, its errors and its scans' counts
@@ -6443,6 +6445,7 @@ impl NestLoopNode {
                 pos: None,
                 size: 1,
                 serial: false,
+                left: 0,
             }));
         }
         Ok(())
@@ -6463,8 +6466,13 @@ impl NestLoopNode {
                     a.at += 1;
                     return Ok(AheadStep::Outer(Some(std::mem::take(&mut a.ls[a.at - 1]))));
                 }
-                *ahead = None;
-                return Ok(AheadStep::Outer(left.next(ctx)?));
+                // (Left batch after batch: a join the lookup can't decide. Else on with the
+                // next batch: one key with too many rows doesn't end the batches.)
+                if a.left >= 3 {
+                    *ahead = None;
+                    return Ok(AheadStep::Outer(left.next(ctx)?));
+                }
+                a.serial = false;
             }
             while a.at < a.ls.len() {
                 let Got::Rows(from, to) = a.got[a.at] else { unreachable!("a batch with a row left is serial") };
@@ -6523,8 +6531,10 @@ impl NestLoopNode {
                 a.lk.drop_counts(&mut a.sc);
                 super::pipe::truncate_row(&mut a.rows, 0);
                 a.serial = true;
+                a.left += 1;
                 continue;
             }
+            a.left = 0;
             // (The next batch's outer rows: as many as fetch about `AHEAD_ROWS` rows, going by
             // this one's.)
             let per = (a.sc.fetched() as usize).div_ceil(a.ls.len()).max(1);

@@ -722,16 +722,17 @@ fn parallel_lookups_match_serial_inner() {
 /// keys that find nothing and an inner filter, grouped; a join condition reading the outer
 /// row; NULL keys; a hash join's build side, aggregated and with its rows in the join's
 /// order; a key that overflows at a late outer row (the batch goes to the serial join, which
-/// raises the error); a key with more rows than a batch holds (the serial join from there).
+/// raises the error); a key with more rows than a batch holds (the serial join for its batch).
 const WHOLE_QUERIES: &[(bool, &str)] = &[
     (false, "SELECT count(*), sum(c.id), min(c.v), max(c.v) FROM generate_series(100, 3000) g JOIN big2 c ON c.k = g"),
     (false, "SELECT g % 7, count(c.id), sum(c.id) FROM generate_series(149000, 151000) g LEFT JOIN big2 c ON c.k = g AND c.v LIKE 'a%' GROUP BY 1 ORDER BY 1"),
-    (false, "SELECT count(*), sum(c.id) FROM generate_series(1, 3000) g JOIN big2 c ON c.k = g AND c.id > g * 100"),
-    (false, "SELECT count(*), sum(c.id) FROM (SELECT CASE WHEN g % 3 = 0 THEN NULL ELSE g END AS k FROM generate_series(1, 900) g) o JOIN big2 c ON c.k = o.k"),
-    (true, "SELECT count(*), sum(x.g), sum(j.cid) FROM big x JOIN (SELECT c.id AS cid FROM generate_series(1, 500) g JOIN big2 c ON c.k = g) j ON j.cid = x.id"),
-    (true, "SELECT x.id, j.cid, j.v FROM big x JOIN (SELECT c.id AS cid, c.v FROM generate_series(1, 500) g JOIN big2 c ON c.k = g) j ON j.cid = x.id"),
+    (false, "SELECT count(*), sum(c.id) FROM generate_series(100, 3000) g JOIN big2 c ON c.k = g AND c.id > g * 100"),
+    (false, "SELECT count(*), sum(c.id) FROM (SELECT CASE WHEN g % 3 = 0 THEN NULL ELSE g END AS k FROM generate_series(100, 900) g) o JOIN big2 c ON c.k = o.k"),
+    (true, "SELECT count(*), sum(x.g), sum(j.cid) FROM big x JOIN (SELECT c.id AS cid FROM generate_series(100, 600) g JOIN big2 c ON c.k = g) j ON j.cid = x.id"),
+    (true, "SELECT x.id, j.cid, j.v FROM big x JOIN (SELECT c.id AS cid, c.v FROM generate_series(100, 600) g JOIN big2 c ON c.k = g) j ON j.cid = x.id"),
     (false, "SELECT count(*) FROM generate_series(214000, 215000) g JOIN big2 c ON c.k = g * 10000"),
-    (false, "SELECT count(*), sum(c.id) FROM generate_series(70, 90) g JOIN big2 c ON c.k = g"),
+    // (Key 77 has 6,000 rows more: its batch's outer rows go to the serial join, the batches go on.)
+    (false, "SELECT count(*), sum(c.id) FROM generate_series(70, 200) g JOIN big2 c ON c.k = g"),
 ];
 
 /// `WHOLE_QUERIES` as a serial nested loop read to its end runs them, its inner index scans a
@@ -777,7 +778,7 @@ fn serial_batches_match_rescans(s: &mut Session) {
             // (Left to the serial join from the batch with the failing key, and from the hot
             // key's: it rescanned from there.)
             6 => assert!(batched[0].starts_with("ERROR: integer out of range") && r1 > r0, "{batched:?}"),
-            7 => assert!(r1 > r0 + 5 && r1 < r0 + 21, "rescans: {}", r1 - r0),
+            7 => assert!(r1 > r0 + 5 && r1 < r0 + 64, "rescans: {}", r1 - r0),
             _ => assert!(r1 == r0 && !batched[0].starts_with("ERROR"), "{q}: {batched:?}, rescans {}", r1 - r0),
         }
     }
