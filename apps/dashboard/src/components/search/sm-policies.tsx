@@ -93,7 +93,7 @@ export function SmPolicies({
                             className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[12px] text-muted transition hover:text-fg disabled:opacity-40"
                             title={enabled ? "Stop the policy: no snapshot is taken or deleted until it starts again" : "Start the policy"}
                           >
-                            {busy === `toggle:${p.name}` ? <span className="shimmer">{enabled ? "Stopping…" : "Starting…"}</span> : enabled ? <><Pause className="size-3" /> Stop</> : <><Play className="size-3" /> Start</>}
+                            {busy === `toggle:${p.name}` ? <span className="shimmer">{enabled ? "Stopping…" : "Starting…"}</span> : enabled ? <><Pause className="size-3.5" /> Stop</> : <><Play className="size-3.5" /> Start</>}
                           </button>
                           <ConsoleButton text={`GET /_plugins/_sm/policies/${enc(p.name)}/_explain`} onOpenConsole={onOpenConsole} />
                           <DeleteButton label={p.name} busy={busy === `delete:${p.name}`} onDelete={() => act(`delete:${p.name}`, () => esJson(cluster.id, "DELETE", `/_plugins/_sm/policies/${enc(p.name)}`))} />

@@ -40,7 +40,7 @@ export function OverviewGrid() {
         <FolderCrumbs path={path} onPath={(p) => go({ path: p === "/" ? undefined : p })} />
         {grid.data?.folders.map((f) => (
           <button key={f} onClick={() => go({ path: f })} className="inline-flex h-6 items-center gap-1 rounded-md border border-line-2 px-1.5 text-[11.5px] text-muted transition-colors hover:border-line-3 hover:text-fg">
-            <Folder className="size-3" />
+            <Folder className="size-3.5" />
             {folderName(f)}
           </button>
         ))}

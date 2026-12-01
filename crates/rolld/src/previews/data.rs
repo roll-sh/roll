@@ -210,8 +210,9 @@ impl Brancher for Postgres {
 
     /// The parent branch's schema and this one's, from the catalog of each endpoint's `main`
     /// database (`SCHEMA_SQL`). Reading the parent's starts its compute if it sleeps. The branch is
-    /// read as its own role (its code could have planted functions a superuser's query would
-    /// call), the parent as the superuser, both with only the catalog's names in reach.
+    /// read logged in as its own role (pg-control's `app_role`: its code could have planted
+    /// functions a superuser's query would call), the parent as the superuser, both with only the
+    /// catalog's names in reach.
     async fn schema(&self, parent: &str, branch: &str) -> anyhow::Result<Option<(Vec<String>, Vec<String>)>> {
         let p = self.0.get(&format!("/v1/projects/{}", seg(parent))).await?;
         let branches = p["branches"].as_array().cloned().unwrap_or_default();
@@ -221,20 +222,20 @@ impl Brancher for Postgres {
         while from["name"].as_str().is_some_and(|n| n.starts_with(MASK_BASE_PREFIX)) {
             from = branches.iter().find(|x| x["id"] == from["parent_id"]).ok_or_else(|| anyhow::anyhow!("Postgres branch {branch}'s masked base has no parent"))?;
         }
-        // pg-control names a branch's role after the branch.
-        let role = b["app_connection_uri"].is_string().then(|| s(&b["id"])).flatten();
-        Ok(Some((pg_schema_lines(&self.0, s(&from["endpoint"]["id"]), None).await?, pg_schema_lines(&self.0, s(&b["endpoint"]["id"]), role).await?)))
+        let own = b["app_connection_uri"].is_string();
+        Ok(Some((pg_schema_lines(&self.0, s(&from["endpoint"]["id"]), false).await?, pg_schema_lines(&self.0, s(&b["endpoint"]["id"]), own).await?)))
     }
 
-    /// Its tables (as its own role sees them), or one's first rows, read-only, as its own role.
+    /// Its tables (as its own role sees them), or one's first rows, read-only, logged in as its own
+    /// role (pg-control's `app_role`), never a superuser's session: a view or function the
+    /// branch's code made runs with that role's rights only.
     async fn browse(&self, parent: &str, branch: &str, table: Option<&str>) -> anyhow::Result<Option<roll_previews::Browse>> {
         let p = self.0.get(&format!("/v1/projects/{}", seg(parent))).await?;
         let b = p["branches"].as_array().and_then(|bs| bs.iter().find(|b| b["id"] == branch).cloned()).ok_or_else(|| anyhow::anyhow!("no Postgres branch {branch}"))?;
         anyhow::ensure!(!b["parent_id"].is_null(), "{branch} isn't a branch of {parent}");
         let ep = s(&b["endpoint"]["id"]).ok_or_else(|| anyhow::anyhow!("Postgres branch {branch} has no endpoint"))?;
         anyhow::ensure!(b["app_connection_uri"].is_string(), "Postgres branch {branch} has no role of its own yet");
-        let role = s(&b["id"]).unwrap_or_default();
-        let list = pg_read_as(&self.0, &ep, &role, BROWSE_TABLES_SQL).await?;
+        let list = pg_read_as_branch(&self.0, &ep, BROWSE_TABLES_SQL).await?;
         let tables: Vec<roll_previews::BrowseTable> = list["rows"]
             .as_array()
             .into_iter()
@@ -244,7 +245,7 @@ impl Brancher for Postgres {
         let Some(table) = table else { return Ok(Some(roll_previews::Browse::Tables { tables })) };
         // Only a table it listed: a name is quoted, never run.
         anyhow::ensure!(tables.iter().any(|t| t.name == table), "no table {table} the branch's role can read");
-        let v = pg_read_as(&self.0, &ep, &role, &browse_rows_sql(table).ok_or_else(|| anyhow::anyhow!("{table} isn't schema.table"))?).await?;
+        let v = pg_read_as_branch(&self.0, &ep, &browse_rows_sql(table).ok_or_else(|| anyhow::anyhow!("{table} isn't schema.table"))?).await?;
         let cell = |c: &Value| c.as_str().map(|s| s.chars().take(200).collect::<String>());
         let mut rows: Vec<Vec<Option<String>>> = v["rows"].as_array().into_iter().flatten().map(|r| r.as_array().into_iter().flatten().map(cell).collect()).collect();
         let more = rows.len() > roll_previews::BROWSE_ROWS;
@@ -257,8 +258,7 @@ impl Brancher for Postgres {
     async fn branch_schema(&self, parent: &str, branch: &str) -> anyhow::Result<Option<Vec<String>>> {
         let p = self.0.get(&format!("/v1/projects/{}", seg(parent))).await?;
         let b = p["branches"].as_array().and_then(|bs| bs.iter().find(|b| b["id"] == branch).cloned()).ok_or_else(|| anyhow::anyhow!("no Postgres branch {branch}"))?;
-        let role = b["app_connection_uri"].is_string().then(|| s(&b["id"])).flatten();
-        Ok(Some(pg_schema_lines(&self.0, s(&b["endpoint"]["id"]), role).await?))
+        Ok(Some(pg_schema_lines(&self.0, s(&b["endpoint"]["id"]), b["app_connection_uri"].is_string()).await?))
     }
 
     /// The parent's table columns (`main`, the branch previews start from), as the superuser
@@ -1083,8 +1083,6 @@ if (!mask(ctx._source, params.path, 0, params.rule, ctx._id)) { ctx.op = 'noop';
 
 /// A `_mapping` answer as lines: each index (not the system ones, `.…`), and each field with its
 /// type, nested ones by path (`field users.address.city text`) and multi-fields too. Bounded.
-/// One Postgres endpoint's schema lines (`SCHEMA_SQL`), as `role` when given (a branch's own),
-/// with only the catalog's names in reach.
 /// The tables a branch's role can read, with about how many rows each holds, at most 200.
 const BROWSE_TABLES_SQL: &str = "SELECT n.nspname || '.' || c.relname, c.reltuples::bigint::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
      WHERE c.relkind IN ('r', 'p', 'v', 'm') AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_toast%' \
@@ -1098,22 +1096,28 @@ fn browse_rows_sql(table: &str) -> Option<String> {
     (!schema.is_empty() && !name.is_empty()).then(|| format!("SELECT * FROM {}.{} LIMIT {}", q(schema), q(name), roll_previews::BROWSE_ROWS + 1))
 }
 
-/// `sql` on endpoint `ep` as `role`, in a read-only transaction of at most 5 s, with only the
-/// catalog in its path: its result (the one before the commit's).
-async fn pg_read_as(api: &Api, ep: &str, role: &str, sql: &str) -> anyhow::Result<Value> {
-    let q = format!(
-        "BEGIN READ ONLY; SET LOCAL ROLE \"{}\"; SET LOCAL search_path = pg_catalog, pg_temp; SET LOCAL statement_timeout = '5s'; {sql}; COMMIT",
-        role.replace('"', "\"\"")
-    );
-    let v = api.post(&format!("/v1/endpoints/{}/query", seg(ep)), json!({ "sql": q })).await?;
+/// `sql` on endpoint `ep` logged in as its branch's own role (pg-control's `app_role`; never a
+/// superuser's session switched to it, which `RESET ROLE` in a view's function undoes), in a
+/// read-only transaction of at most 5 s, with only the catalog in its path: its result (the one
+/// before the commit's).
+async fn pg_read_as_branch(api: &Api, ep: &str, sql: &str) -> anyhow::Result<Value> {
+    let q = branch_read_sql(sql);
+    let v = api.post(&format!("/v1/endpoints/{}/query", seg(ep)), json!({ "sql": q, "app_role": true })).await?;
     v["results"].as_array().and_then(|r| r.iter().rev().find(|x| x["columns"].as_array().is_some_and(|c| !c.is_empty())).cloned()).ok_or_else(|| anyhow::anyhow!("the branch answered nothing"))
 }
 
-async fn pg_schema_lines(api: &Api, ep: Option<String>, role: Option<String>) -> anyhow::Result<Vec<String>> {
+/// What [`pg_read_as_branch`] sends for `sql`.
+fn branch_read_sql(sql: &str) -> String {
+    format!("BEGIN READ ONLY; SET LOCAL search_path = pg_catalog, pg_temp; SET LOCAL statement_timeout = '5s'; {sql}; COMMIT")
+}
+
+/// One endpoint's schema lines (`SCHEMA_SQL`, which only deparses the catalog), with only the
+/// catalog's names in reach: logged in as its branch's own role when `own` (pg-control's
+/// `app_role`), else as the superuser.
+async fn pg_schema_lines(api: &Api, ep: Option<String>, own: bool) -> anyhow::Result<Vec<String>> {
     let ep = ep.ok_or_else(|| anyhow::anyhow!("a Postgres branch without an endpoint"))?;
-    let set_role = role.map(|r| format!("SET ROLE \"{}\"; ", r.replace('"', "\"\""))).unwrap_or_default();
-    let sql = format!("{set_role}SET search_path = pg_catalog, pg_temp; {SCHEMA_SQL}");
-    let v = api.post(&format!("/v1/endpoints/{}/query", seg(&ep)), json!({ "sql": sql })).await?;
+    let sql = format!("SET search_path = pg_catalog, pg_temp; {SCHEMA_SQL}");
+    let v = api.post(&format!("/v1/endpoints/{}/query", seg(&ep)), json!({ "sql": sql, "app_role": own })).await?;
     let rows = v["results"].as_array().and_then(|r| r.last()).and_then(|r| r["rows"].as_array()).cloned().unwrap_or_default();
     Ok(rows.iter().filter_map(|r| r[0].as_str().map(str::to_string)).collect())
 }
@@ -2025,8 +2029,11 @@ mod tests {
 
     impl Postgres18 {
         async fn start(test: &str) -> Postgres18 {
+            Self::start_named(format!("roll-previews-masks-test-{test}-{}", std::process::id())).await
+        }
+
+        async fn start_named(container: String) -> Postgres18 {
             use std::process::Command;
-            let container = format!("roll-previews-masks-test-{test}-{}", std::process::id());
             let run = Command::new("docker").args(["run", "-d", "--rm", "--name", &container, "-e", "POSTGRES_PASSWORD=pw", "-p", "127.0.0.1::5432", "postgres:18-alpine"]).output().unwrap();
             assert!(run.status.success(), "docker run: {}", String::from_utf8_lossy(&run.stderr));
             let mut server = Postgres18 { container, port: String::new() };
@@ -2252,5 +2259,92 @@ mod tests {
         server.connect("parent").await.batch_execute("DROP EVENT TRIGGER watch; CREATE UNIQUE INDEX seats_code_number ON seats (((doc->>'code')::int))").await.unwrap();
         let Err(refused) = server.try_branch("refused", &rules, "salt-a").await else { panic!("a dense path under an index that isn't followed fails the mask") };
         assert!(refused.contains("refused a masked value") && refused.contains("seats_code_number reads doc by more than a path") && refused.contains("in one pass") && !refused.contains("salt-a"), "{refused}");
+    }
+
+    /// pg-control's routes that previews' Postgres adapter calls, in front of a [`Postgres18`]:
+    /// the project `proj`, with one branch `role` (pg-control names a branch's role after it) on
+    /// the database `db`, and that branch's endpoint `ep`'s `/query`. As pg-control's `SqlAs`
+    /// does, `/query` signs in as the branch's role for `app_role` and runs everything else as
+    /// `postgres`, because the admin token's SQL is the superuser's.
+    async fn fake_pg_control(port: String, db: &'static str, role: &'static str, password: &'static str) -> std::net::SocketAddr {
+        use axum::Json;
+        use axum::http::StatusCode;
+        use axum::routing::{get, post};
+        use serde_json::{Value, json};
+        let branch = json!({ "id": role, "name": "pv-planted", "parent_id": "br-main", "endpoint": { "id": "ep", "state": "running" },
+            "app_connection_uri": format!("postgres://{role}:{password}@127.0.0.1:{port}/{db}") });
+        let query = move |Json(body): Json<Value>| {
+            let port = port.clone();
+            async move {
+                let (user, pw) = if body["app_role"] == true { (role, password) } else { ("postgres", "pw") };
+                let info = format!("host=127.0.0.1 port={port} user={user} password={pw} dbname={db}");
+                let (client, connection) = tokio_postgres::connect(&info, tokio_postgres::NoTls).await.unwrap();
+                tokio::spawn(connection);
+                let messages = match client.simple_query(body["sql"].as_str().unwrap_or_default()).await {
+                    Ok(m) => m,
+                    Err(e) => return (StatusCode::BAD_REQUEST, Json(json!({ "error": e.as_db_error().map_or_else(|| e.to_string(), |d| d.message().to_string()) }))),
+                };
+                // pg-control's answer: one result a statement.
+                let (mut results, mut columns, mut rows) = (Vec::new(), Vec::new(), Vec::new());
+                for m in messages {
+                    match m {
+                        tokio_postgres::SimpleQueryMessage::RowDescription(c) => columns = c.iter().map(|c| c.name().to_string()).collect(),
+                        tokio_postgres::SimpleQueryMessage::Row(r) => rows.push((0..r.len()).map(|i| r.get(i).map(str::to_string)).collect::<Vec<_>>()),
+                        tokio_postgres::SimpleQueryMessage::CommandComplete(n) => results.push(json!({ "columns": std::mem::take(&mut columns), "rows": std::mem::take(&mut rows), "affected": n })),
+                        _ => {}
+                    }
+                }
+                (StatusCode::OK, Json(json!({ "results": results })))
+            }
+        };
+        let app = axum::Router::new()
+            .route("/v1/projects/{p}", get(move || std::future::ready(Json(json!({ "branches": [branch.clone()] })))))
+            .route("/v1/endpoints/{ep}/query", post(query));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        addr
+    }
+
+    /// What a branch's code can plant for previews' own SQL as the project's superuser, on a real
+    /// Postgres 18, through previews' Postgres adapter (pg-control faked: [`fake_pg_control`]).
+    /// A view whose function does `RESET ROLE` and then runs a program (`COPY … TO PROGRAM`,
+    /// which a superuser can do even in a read-only transaction): browsing the branch, its table
+    /// list and that view's rows, runs it with the branch role's rights only, so the program
+    /// never runs.
+    #[tokio::test]
+    #[ignore = "needs Docker"]
+    async fn masks_on_real_postgres_run_nothing_a_branch_planted() {
+        use roll_previews::ports::Brancher;
+        let server = Postgres18::start_named(format!("rpv-sudo-planted-{}", std::process::id())).await;
+        let su = server.connect("postgres").await;
+        su.batch_execute("CREATE ROLE br_planted LOGIN PASSWORD 'app'").await.unwrap();
+        su.batch_execute("CREATE DATABASE pv_planted OWNER br_planted").await.unwrap();
+        let info = format!("host=127.0.0.1 port={} user=br_planted password=app dbname=pv_planted", server.port);
+        let (app, connection) = tokio_postgres::connect(&info, tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+        app.batch_execute(
+            "CREATE SCHEMA s;
+             CREATE FUNCTION s.f() RETURNS int LANGUAGE plpgsql AS $f$ BEGIN
+               RESET ROLE;
+               BEGIN EXECUTE 'COPY (SELECT 1) TO PROGRAM ''touch /tmp/rpv-browsed'''; EXCEPTION WHEN OTHERS THEN NULL; END;
+               RETURN 1; END $f$;
+             CREATE VIEW s.v AS SELECT s.f() AS x;",
+        )
+        .await
+        .unwrap();
+        drop(app);
+        let ran = async |file: &str| rows(&su, &format!("SELECT ((pg_catalog.pg_stat_file('/tmp/{file}', true)).size IS NOT NULL)::text")).await == [["true"]];
+        let pg = super::Postgres(super::super::Api::new(fake_pg_control(server.port.clone(), "pv_planted", "br_planted", "app").await));
+
+        let Some(roll_previews::Browse::Tables { tables }) = pg.browse("proj", "br_planted", None).await.unwrap() else { panic!("no table list") };
+        assert!(tables.iter().any(|t| t.name == "s.v"), "{:?}", tables.iter().map(|t| &t.name).collect::<Vec<_>>());
+        let Some(roll_previews::Browse::Rows { rows: shown, .. }) = pg.browse("proj", "br_planted", Some("s.v")).await.unwrap() else { panic!("no rows") };
+        assert_eq!(shown, [[Some("1".to_string())]]);
+        assert!(!ran("rpv-browsed").await, "browsing the branch ran its view's function as the superuser");
+        // The plant works when a superuser's session switched to the role reads the view, so the
+        // browse above was tested.
+        server.connect("pv_planted").await.batch_execute("BEGIN READ ONLY; SET LOCAL ROLE br_planted; SELECT * FROM s.v; COMMIT").await.unwrap();
+        assert!(ran("rpv-browsed").await, "the planted view never ran its program, so nothing above was tested");
     }
 }

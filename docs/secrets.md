@@ -857,15 +857,16 @@ threshold of them. The key is then only in rolld's memory: never in its environm
 log.
 
 ```
-ROLL_SECRET_KEY_SEALED=3f9c0a1b2c3d4e5f:3 rolld …   # as `roll secrets key split` prints it
+ROLL_SECRET_KEY_SEALED=3f9c0a1b2c3d4e5f:3:<key check> rolld …   # as `roll secrets key split` prints it
 roll secrets unseal --status                          # sealed, 0 of 3 shares
 roll secrets unseal                                   # each holder: their share, without echo
 ```
 
 - **What runs while sealed.** Nothing but the unseal: no product starts, nothing is opened with the
   key, and every other route (health included, so load balancers keep the node out) answers 503
-  `{"sealed": true}`. `ROLL_SECRET_KEY_SEALED` is `<split id>:<threshold>`: naming the split
-  means only its shares count, whoever posts first. It can't be set beside `ROLL_SECRET_KEY`,
+  `{"sealed": true}`. `ROLL_SECRET_KEY_SEALED` is `<split id>:<threshold>:<key check>`: naming the
+  split means only its shares count, and naming the key means only its shares unseal, whoever
+  posts first. It can't be set beside `ROLL_SECRET_KEY`,
   `ROLL_SECRET_KEY_KMS` or their `_PREVIOUS`: finish a rotation (health reports `"resealed": all`)
   before starting sealed, and split the new key.
 - **Unsealing.** `POST /v1/secrets/unseal {"share": "rlks_…"}` takes one share and answers the
@@ -875,11 +876,26 @@ roll secrets unseal                                   # each holder: their share
   refused, and the others stay. A share of another split drops every share given so far, and so
   does a threshold whose shares don't combine or whose key isn't the store's: the holders start
   over, and the log says why (never with a share).
-- **The key is checked against the store.** roll secrets records the deployment key's id (the
-  12-hex-character id customer-wrapped keys already carry, which reveals nothing of the key) each
-  time it opens with a key that opens its data, and a rotation moves it on. The combined key must
-  be the one recorded, or open a project's data key. A store with nothing to check against yet (a
-  new one) takes the first key whose split `ROLL_SECRET_KEY_SEALED` names.
+- **The key is checked against the setting and the store.** The key check is the first 32 hex
+  characters of SHA-256(`roll-secrets:unseal:v1` ‖ the key), which reveals nothing of the key, and
+  the combined key must give it. roll secrets also records the deployment key's id (the
+  12-hex-character id customer-wrapped keys already carry) each time it opens with a key that
+  opens its data, and a rotation moves it on. The combined key must be the one recorded, or open a
+  project's data key. A store with nothing to check against yet (a new one) has only the setting's
+  check, and that's what it's for: shares that combine into any key at all can be made from the
+  split's id and threshold alone, both in the setting and in every share, so without it whoever
+  posted a threshold first would choose a new store's key. The check is 128 bits rather than the
+  key id because finding another key with a given 48-bit id is within reach of anyone who reads
+  the setting.
+- **A setting from before the key check.** `roll secrets key split` printed `<split id>:<threshold>`
+  until December 2026, and rolld still takes it: a store that has opened before (it recorded its
+  key id, or has projects) checks the key itself, so existing nodes unseal as they did, with the
+  same shares. On a new store it unseals nothing: the last share is answered 409, and every share
+  is dropped. To move to the new form, unseal once as before: rolld logs the full setting with the
+  check (`roll_secret_key_sealed=<split id>:<threshold>:<key check>`; the check names the key, it
+  reveals nothing of it), so set that and restart, one node at a time. Or compute it on a machine
+  where the holders combine the key: `roll secrets key combine | roll secrets key split …` gives a
+  new split and its full setting (hand out its shares, and have holders destroy the old ones).
 - **Who may unseal.** The route needs no token (it's public in rolld's gate): before the key exists
   there's nothing to authenticate against, so the shares are the credential, as in Vault. One
   address may post 10 shares a minute; a split may fail 5 times an hour (failures are kept in the
@@ -4336,12 +4352,21 @@ webhook design do.
   public repo, an outside scanner's report; it matches only values the caller may reveal). A plain
   scan (`roll secrets scan`, a pre-commit or pre-receive hook, roll MCP's guard) is text that hasn't left yet, so
   it reports values and never rotates. GitHub's secret scanning reports only roll's own token
-  formats, which roll-access revokes. A live link stores no value, so its value can't be matched in
-  text. Its resource's credential is rotated through the same route (`…/rotate`), by hand.
+  formats, which roll-access revokes.
+- **Live links.** A live link stores no value, so what's matched is its value's fingerprint as a
+  digest last read it from the product (`live_fingerprints`: written when a digest's read finds it
+  changed, at most every 10 seconds per link and node, and taken only at the resource's current
+  generation, so a value roll rotated away stops matching at once). A scan never asks a product.
+  A live link whose folder no digest has read (no `roll run --watch`, deploy, sync or `…/digest`
+  since it was linked or since its product changed it outside roll) isn't found until one does,
+  and a credential changed outside roll without telling it (`source_changed`) matches its old
+  value until the next digest reads the new one. Its resource's credential is one for every
+  environment that links it: a leak rotates it once (`…/rotate`'s live rotation, which needs
+  `admin` from a person).
 - **The event.** Each folder that leaked gets `secret.leaked` in the project that holds the value.
   It goes out once a day for the same keys and place, and also whenever a rotation starts. It
-  carries `rotatable: true` when roll can rotate one of the keys, meaning a shared managed link.
-  A person's personal value, a plain value, and a live or dynamic link are never rotatable.
+  carries `rotatable: true` when roll can rotate one of the keys, meaning a shared managed or live
+  link. A person's personal value, a plain value, and a dynamic link are never rotatable.
 - **`leaks.rotate`, a project setting** (`PATCH /v1/secrets/projects/{project}
   {leaks: {rotate}}`, an admin's, audited as `leaks.rotate`; Settings, "Leaked keys";
   `roll secrets leaks managed|off`; Terraform's `roll_secrets_project` `leak_rotate`; held at
@@ -4350,8 +4375,8 @@ webhook design do.
     `secret_leak` blocker lists where the key can be rotated (`rotate: [{environment, folder}]`),
     and the dashboard gives it a Rotate button. The button calls `…/secrets/{key}/rotate` as the
     person who clicks it, with their own rights (`write` there).
-  - **`managed`:** each leaked managed credential rotates at once, through the same rotate path as
-    `…/rotate` and the schedule, with **no grace**. The leaked value is the old one, so the old
+  - **`managed`:** each leaked managed credential, and each leaked live link's resource, rotates at
+    once, through the same rotate path as `…/rotate` and the schedule, with **no grace**. The leaked value is the old one, so the old
     credential is retired now and revoked as soon as the new one is stored. A failed revoke goes to
     the sweeper and is retried a minute later. Whatever still holds the old value stops working
     until it reads again.
@@ -4383,7 +4408,8 @@ webhook design do.
 - **Once.** A credential is claimed in `leak_rotations` (by environment and credential id, with the
   folder and key it was found by) in the same write as the event, before anything is issued. So one leak rotates it once, on one node,
   however often the change is read again. After the rotation the stored value differs, so the old
-  one no longer matches. A rotation that failed, or whose node stopped, is claimed again when the
+  one no longer matches. A live link's resource is claimed as `live:<kind>:<ref>:<generation>`:
+  its rotation moves the generation, so a request for the one before finds it already rotated. A rotation that failed, or whose node stopped, is claimed again when the
   same value is found an hour later or more. A rotation waiting in a change request isn't: its
   reviewers decide.
 - **Audit and events.** The rotation is `secrets.rotation_succeeded` by `roll:leaks`, with
@@ -7471,7 +7497,8 @@ with signed digests, so such a change shows:
   unaudited and no change fails (52–300 in 10 s, each retried once: the only retries left). What's
   left is the chain itself: one batch at a time per project, each holding the claim for about three
   round trips and a commit. At 50 resolvers or more that's within 2x of before the chain on every
-  line; few readers per node make small batches (eight nodes sharing ten readers: 0.4x). of `{project, seq, hash, start}` under a key
+  line; few readers per node make small batches (eight nodes sharing ten readers: 0.4x).
+- **The head's MAC.** The head carries an HMAC-SHA256 of `{project, seq, hash, start}` under a key
   derived from `ROLL_SECRET_KEY` (HKDF, its own label `audit:head:v1`), checked before every append
   and remade after it (two HMACs a write). Plain SHA-256 lets a database writer recompute every
   hash; the MAC means they can't move the head to match: not back over rows they cut from the end,

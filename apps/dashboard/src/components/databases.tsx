@@ -410,7 +410,7 @@ function Branches({
                   {b.name}
                   {parent && (
                     <span className="flex items-center gap-1 text-[11px] text-subtle">
-                      <GitBranch className="size-3" /> {parent}
+                      <GitBranch className="size-3.5" /> {parent}
                     </span>
                   )}
                 </p>
@@ -689,7 +689,7 @@ function SqlConsole({ branch }: { branch: Branch }) {
             </>
           ) : (
             <>
-              <Play className="size-3" /> Run <kbd className="font-mono text-[10px] opacity-60">⌘↵</kbd>
+              <Play className="size-3.5" /> Run <kbd className="font-mono text-[10px] opacity-60">⌘↵</kbd>
             </>
           )}
         </button>

@@ -138,7 +138,7 @@ export function RunAiReview({
       >
         <Sparkles className="size-3.5" />
         {active ? <span className="shimmer">roll is reviewing…</span> : busy === "ai-review" ? <span className="shimmer">Starting…</span> : "Run AI review"}
-        <ChevronDown className="size-3" />
+        <ChevronDown className="size-3.5" />
       </button>
       {open && (
         <div role="menu" className="rise absolute right-0 z-20 mt-1 w-72 rounded-xl border border-line bg-panel p-1.5 text-[12px]">

@@ -91,7 +91,7 @@ export function Activity({ env }: { env: Environment }) {
                   <ActorMark who={r.actor} asOperator={r.as_operator} />
                   {r.approval && <ApprovalMark approval={r.approval} />}
                   <span title={new Date(r.at).toLocaleString()}>{ago(r.at)}</span>
-                  {r.action.startsWith("secrets.rotate") || r.action.endsWith(".rotate") ? <RotateCw className="size-3" /> : r.action.startsWith("lease.") ? <KeyRound className="size-3" /> : null}
+                  {r.action.startsWith("secrets.rotate") || r.action.endsWith(".rotate") ? <RotateCw className="size-3.5" /> : r.action.startsWith("lease.") ? <KeyRound className="size-3.5" /> : null}
                 </span>
               </div>
             </li>
