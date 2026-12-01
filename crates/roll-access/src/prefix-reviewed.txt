@@ -176,13 +176,11 @@ POST /v1/code/threads/{id}/unresolve
 POST /v1/code/work/{id}/complete
 POST /v1/code/work/{id}/heartbeat
 POST /v1/code/work/{id}/release
-PUT /v1/previews/projects/{project}/settings
 GET /v1/previews/projects/{project}/usage
 GET /v1/previews/projects/{project}/mask-suggestions
 GET /v1/previews/projects/{project}/hooks
 GET /v1/previews/{id}/activity
 GET /v1/previews/{id}/visitors
-POST /v1/previews/{id}/keep
 GET /v1/previews/{id}/restore-points
 POST /v1/previews/{id}/restore-points
 DELETE /v1/previews/{id}/restore-points/{point}
@@ -198,7 +196,6 @@ POST /v1/previews/{id}/notes/{note}/recording
 POST /v1/previews/{id}/notes/{note}/draft
 GET /v1/previews/{id}/drafts/{draft}
 GET /v1/previews/{id}/logs
-POST /v1/previews/{id}/refresh
 GET /v1/previews/{id}/requests
 GET /v1/previews/{id}/metrics
 GET /v1/previews/{id}/errors
@@ -208,8 +205,6 @@ GET /v1/previews/{id}/shares
 DELETE /v1/previews/{id}/shares/{share}
 GET /v1/previews/{id}/webhooks
 DELETE /v1/previews/{id}/webhooks/{webhook}
-POST /v1/previews/{id}/sleep
-POST /v1/previews/{id}/wake
 DELETE /v1/queues/vhosts/{vhost}/bindings
 GET /v1/queues/vhosts/{vhost}/bindings
 POST /v1/queues/vhosts/{vhost}/bindings
