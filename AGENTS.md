@@ -158,8 +158,9 @@ The product should feel alive: dots react to the cursor and the marks "think". E
     exists. Read files from a materialized tree with `symlink_metadata` first, as `roll.toml` is.
   - Code from outside the repo (a fork's PR, `trusted: false`) never runs on its own, because
     checks and previews run with the repo's data. A writer approves one head at a time
-    (`approve-run`). GitHub installations span tenants, so listing or connecting them is
-    admin-only.
+    (`approve-run`). GitHub installations span tenants, so listing every installation stays
+    admin-only; a person lists and imports only through their own GitHub authorization
+    (`github/people.rs`: the App's user access token, sealed per owner, checked on every use).
   - On a `queue` repo, only tested trees land on the default branch. Batches are built on
     `refs/roll/queue` and land with `Store::advance` (one compare-and-swap). Any other way onto
     the default branch is an admin `bypass` and goes in the audit log. Refs under `refs/roll/`
