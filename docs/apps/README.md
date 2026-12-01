@@ -1480,7 +1480,11 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   own role (`DATABASE_URL`, read at each deploy): its password is replaced at the database
   (`Resources::rotate`; pg-control's `rotate_app_role`, the one behind `POST …/app-role
   {"rotate": true}`, set on the compute as roll's own SQL before roll keeps it), and the role can't have two, so the old one stops working for new
-  logins at once. So it rotates only when no other service links the database (400 naming
+  logins at once. That route itself, called directly, is 409 while a service links the database
+  or an environment's own data is the branch (rolld's `apps::guard_app_role_rotation`, as roll
+  secrets' rotation of the link refuses; also while roll apps runs only on other nodes), so only
+  roll apps' rotation, which redeploys them, changes it under running apps
+  (`rolld/tests/secrets.rs::links_resolve_to_working_credentials_and_follow_rotations_in_every_product`). So it rotates only when no other service links the database (400 naming
   them: their new connections would fail), and every environment that uses it is redeployed (a
   named one is 400 while others run with it). Its "revocation" ends the role's sessions that
   began before the change (`pg_terminate_backend`, on the same pass and the same rules, once
