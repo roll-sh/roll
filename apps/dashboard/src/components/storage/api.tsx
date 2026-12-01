@@ -88,7 +88,7 @@ export function StorageDevApi() {
         <Connecting />
       ) : (
         <div className="mt-6 space-y-4" key={scope}>
-          <div className="grid gap-4 lg:grid-cols-5">
+          <div className="grid items-start gap-4 lg:grid-cols-5">
             <EndpointPanel view={view} className="lg:col-span-2" />
             <QuickstartPanel view={view} className="lg:col-span-3" />
           </div>
@@ -178,7 +178,7 @@ function QuickstartPanel({ view, className }: { view: StorageApiView; className?
               <CopyButton id="snippet" text={code} copied={copied} onCopy={copy} />
             </span>
           </div>
-          <pre className="overflow-x-auto px-4 py-3 font-mono text-[12px] leading-relaxed text-muted">{code}</pre>
+          <pre className="whitespace-pre-wrap px-4 py-3 font-mono text-[12px] leading-relaxed text-muted [overflow-wrap:anywhere]">{code}</pre>
         </div>
       </div>
       <p className="mt-auto border-t border-line px-5 py-3 text-[12px] text-subtle">
