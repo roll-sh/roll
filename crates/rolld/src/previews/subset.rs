@@ -11,7 +11,7 @@
 //! that role (dropped after; stale ones past their `VALID UNTIL` with the next subset).
 //!
 //! Each table's own rows are its rule's (`all`, a share sampled with `TABLESAMPLE BERNOULLI`, a
-//! `WHERE`), and a table without one gets the default share. Then, until nothing new comes in:
+//! `WHERE`), and a table without one gets the default share (none, for one in `children`). Then, until nothing new comes in:
 //! every row a kept row references is kept (up its foreign keys to the roots), and for the
 //! tables in `children` every row that references a row kept for its own sake (a table's share,
 //! or a child of one) is kept for its own sake too. Rows are known by `(tableoid, ctid)`, which
@@ -286,6 +286,8 @@ pub async fn copy_between(reader: &Client, writer: &Client, rules: &SubsetRule) 
         let rule = match rules.tables.get(&rel.name) {
             Some(_) => rules.table(&rel.name),
             None if rel.extension => TableRule::All,
+            // A child's rows come with their parents, unless a rule gives it a share too.
+            None if children.contains(oid) => TableRule::Percent(0.0),
             None => TableRule::Percent(rules.percent),
         };
         let sql = match &rule {

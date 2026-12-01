@@ -248,7 +248,7 @@ export interface SubsetRule {
   percent?: number;
   /** `"schema.table"` → `all`, `none`, `"5%"` or `"where <condition>"`. */
   tables?: Record<string, string>;
-  /** Tables whose rows come with the kept rows they reference. */
+  /** Tables whose rows come with the kept rows they reference (without a rule: none of their own). */
   children?: string[];
 }
 

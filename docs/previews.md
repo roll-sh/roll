@@ -1261,10 +1261,10 @@ thirty-fourth review found them in the clear.
                 "public.audit_log": "none",          // only rows other kept rows need
                 "public.users": "2.5%",              // a share
                 "public.orders": "where placed > now() - interval '30 days'" },
-    "children": ["public.order_items"] } }           // rows that reference a row kept for its own sake
+    "children": ["public.order_items"] } }           // rows that reference a row kept for its own sake (and, without a rule, no share of their own)
   ```
 
-  - Each table's own rows are its rule's. Then, until nothing new comes in, every row a kept row
+  - Each table's own rows are its rule's (a table in `children` without one has none). Then, until nothing new comes in, every row a kept row
     references is kept (up every foreign key, to the roots, self-references too), and for each
     table in `children` every row that references a row kept for its own sake (its table's
     rule, or a child of one) is kept for its own sake too. A row kept only because something

@@ -184,7 +184,7 @@ pub struct SubsetRule {
     /// table's columns, run on the parent as a role that can only read).
     pub tables: BTreeMap<String, String>,
     /// `"schema.table"`s whose rows come with the rows they reference: an order's items with
-    /// the order. Followed only from rows kept for their own sake (a table's share, or a child
+    /// the order. Without a rule in `tables` such a table has no share of its own. Followed only from rows kept for their own sake (a table's share, or a child
     /// of one), never from a row kept because something references it, so one product doesn't
     /// bring every order of it.
     pub children: Vec<String>,

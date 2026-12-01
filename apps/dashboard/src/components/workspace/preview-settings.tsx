@@ -314,7 +314,7 @@ function Form({
                         spellCheck={false}
                       />
                       <p className="mt-1 text-[11px] text-subtle">
-                        Its structure, then some of its rows, every foreign key holding: one table per line, schema.table = all, none, a share (5%) or where &lt;condition&gt; (run on the parent as a role that only reads); * = the share of the rest (10%). Every row a kept row references comes too; schema.table = children also brings a table's rows that reference rows kept for their own sake.
+                        Its structure, then some of its rows, every foreign key holding: one table per line, schema.table = all, none, a share (5%) or where &lt;condition&gt; (run on the parent as a role that only reads); * = the share of the rest (10%). Every row a kept row references comes too; schema.table = children brings a table's rows with the kept rows they reference (and none of its own).
                       </p>
                     </div>
                   )}
