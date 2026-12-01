@@ -6,14 +6,24 @@
 //! record:
 //!   u32 body length | u32 crc32c(length bytes ++ body) | body
 //! body:
-//!   u64 unix ms | i64 seq_no | u32 shard (bit 31: an epoch follows) | u16 cluster length |
-//!   u16 index uuid length | [u64 epoch] | cluster | index uuid | payload (opaque operation bytes)
+//!   u64 unix ms | i64 seq_no | u32 shard (bit 31: an epoch follows; bit 30: a mapping version
+//!   follows it) | u16 cluster length | u16 index uuid length | [u64 epoch] |
+//!   [u64 mapping version] | cluster | index uuid | payload (opaque operation bytes)
 //! ```
 //!
 //! The epoch is the cluster's ownership epoch (its lease) when the record was appended: a
 //! shard's WAL range is replayed only for the epoch that opened it, so records a deposed owner
 //! appended can't become part of the history whatever their timing. Clusters without leases
 //! (epoch 0) write no epoch; records from before epochs existed read as epoch 0.
+//!
+//! The mapping version is the version of the index's mapping the operation was parsed with
+//! (0: not recorded). A follower of the index reads a WAL object as soon as it is in object
+//! storage, which can be before the leader's cluster state with that mapping is, so it holds a
+//! record until the leader's state it trusts reaches the record's version
+//! (docs/search/cross-cluster-replication.md, "Mapping changes"). Readers understand the field
+//! from the release that introduced it; writers set it only once every node that may replay the
+//! record reads it ([`encode_versioned`]): an older reader would take bit 30 for part of the
+//! shard number and drop the record.
 //!
 //! Files are always freshly created and only appended to, so whatever follows the last record
 //! that checks out is a torn tail from a crash in the middle of a group commit: readers stop
@@ -29,6 +39,8 @@ pub const RECORD_HEADER: usize = 8;
 const BODY_FIXED: usize = 8 + 8 + 4 + 2 + 2;
 /// Set in the shard field when an epoch follows the fixed part of the body.
 const EPOCH_FLAG: u32 = 1 << 31;
+/// Set in the shard field when a mapping version follows (after the epoch, when there is one).
+const MAPPING_FLAG: u32 = 1 << 30;
 /// Largest record body. Elasticsearch caps a request at `http.max_content_length` (100 MB);
 /// an operation is at most that plus framing.
 pub const MAX_RECORD: usize = 256 << 20;
@@ -41,6 +53,8 @@ pub struct WalRecord<'a> {
     pub seq_no: i64,
     /// The cluster's ownership epoch when it was appended (0: none).
     pub epoch: u64,
+    /// The version of the index's mapping the operation needs (0: not recorded).
+    pub mapping_version: u64,
     pub cluster: &'a str,
     pub index_uuid: &'a str,
     pub shard: u32,
@@ -78,22 +92,26 @@ pub fn encoded_len(cluster: &str, index_uuid: &str, payload: &[u8]) -> usize {
     RECORD_HEADER + BODY_FIXED + cluster.len() + index_uuid.len() + payload.len()
 }
 
-/// The fixed part of a body, then the epoch when there is one.
+/// The fixed part of a body, then the epoch and the mapping version when there are any.
 #[inline]
-fn fixed(buf: &mut Vec<u8>, at_ms: u64, seq_no: i64, epoch: u64, cluster: &str, index_uuid: &str, shard: u32) {
+#[allow(clippy::too_many_arguments)]
+fn fixed(buf: &mut Vec<u8>, at_ms: u64, seq_no: i64, epoch: u64, mapping_version: u64, cluster: &str, index_uuid: &str, shard: u32) {
     buf.extend_from_slice(&at_ms.to_le_bytes());
     buf.extend_from_slice(&seq_no.to_le_bytes());
-    let flags = if epoch > 0 { EPOCH_FLAG } else { 0 };
+    let flags = if epoch > 0 { EPOCH_FLAG } else { 0 } | if mapping_version > 0 { MAPPING_FLAG } else { 0 };
     buf.extend_from_slice(&(shard | flags).to_le_bytes());
     buf.extend_from_slice(&(cluster.len() as u16).to_le_bytes());
     buf.extend_from_slice(&(index_uuid.len() as u16).to_le_bytes());
     if epoch > 0 {
         buf.extend_from_slice(&epoch.to_le_bytes());
     }
+    if mapping_version > 0 {
+        buf.extend_from_slice(&mapping_version.to_le_bytes());
+    }
 }
 
 /// Append one record to `buf`. The caller has validated the lengths (see [`check_lengths`]);
-/// shard numbers are below 2^31.
+/// shard numbers are below 2^30.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub fn encode(buf: &mut Vec<u8>, at_ms: u64, seq_no: i64, epoch: u64, cluster: &str, index_uuid: &str, shard: u32, payload: &[u8]) {
@@ -102,7 +120,7 @@ pub fn encode(buf: &mut Vec<u8>, at_ms: u64, seq_no: i64, epoch: u64, cluster: &
     buf.reserve(RECORD_HEADER + body);
     buf.extend_from_slice(&(body as u32).to_le_bytes());
     buf.extend_from_slice(&[0; 4]);
-    fixed(buf, at_ms, seq_no, epoch, cluster, index_uuid, shard);
+    fixed(buf, at_ms, seq_no, epoch, 0, cluster, index_uuid, shard);
     buf.extend_from_slice(cluster.as_bytes());
     buf.extend_from_slice(index_uuid.as_bytes());
     buf.extend_from_slice(payload);
@@ -115,13 +133,21 @@ pub fn encode(buf: &mut Vec<u8>, at_ms: u64, seq_no: i64, epoch: u64, cluster: &
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub fn encode_parts(buf: &mut Vec<u8>, at_ms: u64, seq_no: i64, epoch: u64, cluster: &str, index_uuid: &str, shard: u32, parts: &[&[u8]]) {
+    encode_versioned(buf, at_ms, seq_no, epoch, 0, cluster, index_uuid, shard, parts)
+}
+
+/// [`encode_parts`] with the mapping version the operation needs (0: none, the record is then
+/// byte for byte what [`encode_parts`] writes). See the module docs for when a writer may set it.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn encode_versioned(buf: &mut Vec<u8>, at_ms: u64, seq_no: i64, epoch: u64, mapping_version: u64, cluster: &str, index_uuid: &str, shard: u32, parts: &[&[u8]]) {
     let payload: usize = parts.iter().map(|p| p.len()).sum();
-    let body = BODY_FIXED + if epoch > 0 { 8 } else { 0 } + cluster.len() + index_uuid.len() + payload;
+    let body = BODY_FIXED + if epoch > 0 { 8 } else { 0 } + if mapping_version > 0 { 8 } else { 0 } + cluster.len() + index_uuid.len() + payload;
     let start = buf.len();
     buf.reserve(RECORD_HEADER + body);
     buf.extend_from_slice(&(body as u32).to_le_bytes());
     buf.extend_from_slice(&[0; 4]);
-    fixed(buf, at_ms, seq_no, epoch, cluster, index_uuid, shard);
+    fixed(buf, at_ms, seq_no, epoch, mapping_version, cluster, index_uuid, shard);
     buf.extend_from_slice(cluster.as_bytes());
     buf.extend_from_slice(index_uuid.as_bytes());
     for p in parts {
@@ -139,8 +165,8 @@ pub fn check_lengths(cluster: &str, index_uuid: &str, payload: &[u8]) -> anyhow:
 pub fn check_payload_len(cluster: &str, index_uuid: &str, payload: usize) -> anyhow::Result<()> {
     anyhow::ensure!(cluster.len() <= u16::MAX as usize, "cluster name too long");
     anyhow::ensure!(index_uuid.len() <= u16::MAX as usize, "index uuid too long");
-    // (+ 8: the epoch, when there is one.)
-    let body = BODY_FIXED + 8 + cluster.len() + index_uuid.len() + payload;
+    // (+ 16: the epoch and the mapping version, when there are any.)
+    let body = BODY_FIXED + 16 + cluster.len() + index_uuid.len() + payload;
     anyhow::ensure!(body <= MAX_RECORD, "operation of {payload} bytes exceeds the WAL record limit of {MAX_RECORD} bytes");
     Ok(())
 }
@@ -166,12 +192,17 @@ fn parse_body(body: &[u8]) -> Option<WalRecord<'_>> {
         epoch = u64::from_le_bytes(rest.get(..8)?.try_into().unwrap());
         rest = &rest[8..];
     }
+    let mut mapping_version = 0;
+    if shard & MAPPING_FLAG != 0 {
+        mapping_version = u64::from_le_bytes(rest.get(..8)?.try_into().unwrap());
+        rest = &rest[8..];
+    }
     if rest.len() < clen + ulen {
         return None;
     }
     let cluster = std::str::from_utf8(&rest[..clen]).ok()?;
     let index_uuid = std::str::from_utf8(&rest[clen..clen + ulen]).ok()?;
-    Some(WalRecord { at_ms, seq_no, epoch, cluster, index_uuid, shard: shard & !EPOCH_FLAG, payload: &rest[clen + ulen..] })
+    Some(WalRecord { at_ms, seq_no, epoch, mapping_version, cluster, index_uuid, shard: shard & !(EPOCH_FLAG | MAPPING_FLAG), payload: &rest[clen + ulen..] })
 }
 
 /// Iterates the records of a file held in memory (header excluded), stopping at the first one
@@ -303,6 +334,8 @@ mod tests {
         encode(&mut buf, 11, 1, 0, "c2", "uuid-2", 7, b"");
         encode(&mut buf, 12, -1, 0, "c1", "u1", 0, &[0xff; 1000]);
         encode(&mut buf, 13, 2, 7, "c1", "u1", 1023, b"epoch");
+        encode_versioned(&mut buf, 14, 3, 7, 5, "c1", "u1", 1, &[b"map", b"ped"]);
+        encode_versioned(&mut buf, 15, 4, 0, 9, "c1", "u1", 1, &[b"no epoch"]);
         buf
     }
 
@@ -310,10 +343,13 @@ mod tests {
     fn round_trip() {
         let buf = sample();
         let recs: Vec<_> = Records::new(&buf).collect();
-        assert_eq!(recs.len(), 4);
-        assert_eq!(recs[0], WalRecord { at_ms: 10, seq_no: 0, epoch: 0, cluster: "c1", index_uuid: "u1", shard: 0, payload: b"first" });
-        assert_eq!(recs[1], WalRecord { at_ms: 11, seq_no: 1, epoch: 0, cluster: "c2", index_uuid: "uuid-2", shard: 7, payload: b"" });
-        assert_eq!(recs[3], WalRecord { at_ms: 13, seq_no: 2, epoch: 7, cluster: "c1", index_uuid: "u1", shard: 1023, payload: b"epoch" });
+        assert_eq!(recs.len(), 6);
+        assert_eq!(recs[0], WalRecord { at_ms: 10, seq_no: 0, epoch: 0, mapping_version: 0, cluster: "c1", index_uuid: "u1", shard: 0, payload: b"first" });
+        assert_eq!(recs[1], WalRecord { at_ms: 11, seq_no: 1, epoch: 0, mapping_version: 0, cluster: "c2", index_uuid: "uuid-2", shard: 7, payload: b"" });
+        assert_eq!(recs[3], WalRecord { at_ms: 13, seq_no: 2, epoch: 7, mapping_version: 0, cluster: "c1", index_uuid: "u1", shard: 1023, payload: b"epoch" });
+        // The mapping version an operation needs travels with it, with or without an epoch.
+        assert_eq!(recs[4], WalRecord { at_ms: 14, seq_no: 3, epoch: 7, mapping_version: 5, cluster: "c1", index_uuid: "u1", shard: 1, payload: b"mapped" });
+        assert_eq!(recs[5], WalRecord { at_ms: 15, seq_no: 4, epoch: 0, mapping_version: 9, cluster: "c1", index_uuid: "u1", shard: 1, payload: b"no epoch" });
         assert_eq!(recs[2].payload.len(), 1000);
         assert_eq!(recs[2].seq_no, -1);
         assert_eq!(encoded_len("c1", "u1", b"first"), 8 + 24 + 4 + 5);
@@ -364,7 +400,7 @@ mod tests {
             assert!(rec.cluster.starts_with('c'));
             n += 1;
         }
-        assert_eq!(n, 4);
+        assert_eq!(n, 6);
         assert!(!r.torn());
         assert_eq!(r.valid_len(), file.len() as u64);
 

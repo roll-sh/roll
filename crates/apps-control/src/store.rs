@@ -532,6 +532,12 @@ CREATE TABLE IF NOT EXISTS deploy_people (
     deployment TEXT PRIMARY KEY,
     person TEXT NOT NULL
 ) WITHOUT ROWID;
+-- Who pushed a deployment's commit, as roll's GitHub App's verified delivery said (`sender.id`):
+-- an `author` email target's account, when one linked that GitHub user.
+CREATE TABLE IF NOT EXISTS deploy_pushers (
+    deployment TEXT PRIMARY KEY,
+    github_id INTEGER NOT NULL
+) WITHOUT ROWID;
 -- Who approved putting a deployment live (an environment's `approvals`), one row a person.
 CREATE TABLE IF NOT EXISTS deploy_approvals (
     deployment TEXT NOT NULL,
@@ -663,6 +669,13 @@ CREATE TABLE IF NOT EXISTS alert_silences (
     created_at INTEGER NOT NULL
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS alert_silences_env ON alert_silences (service, env);
+-- An upload's Git checkout (`roll up`), carried by what's made from it (a redeploy, a promote,
+-- a rollback).
+CREATE TABLE IF NOT EXISTS deploy_git (
+    deployment TEXT PRIMARY KEY,
+    branch TEXT,
+    dirty INTEGER NOT NULL
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS deploy_git_tags (
     deployment TEXT PRIMARY KEY,
     tag TEXT NOT NULL
@@ -1028,6 +1041,14 @@ pub struct NewDeployment {
     /// Builds from scratch: no cached layer, base images pulled again, a new namespace for the
     /// service's cache mounts ([`Store::build_cache`]).
     pub no_cache: bool,
+    /// The Git checkout it was uploaded from, or the deployment whose it carries.
+    pub git: Option<GitOf>,
+}
+
+pub enum GitOf {
+    Upload(UploadGit),
+    /// A redeploy's, a promote's or a rollback's source.
+    From(String),
 }
 
 /// One minute of one environment's metrics.
@@ -1123,6 +1144,10 @@ pub type StatusDomainRow = (String, DomainStatus, String, Option<String>, TlsSta
 
 const SERVICE_COLS: &str = "id, project, name, source, build, run, created_at";
 /// An environment's (or any row with a `service` column's) service isn't deleted.
+/// What a hand-on ticket ([`Store::put_pass_ticket`]) holds where a dashboard's holds the SHA-256
+/// of its browser's state: never one, so neither kind is taken as the other.
+const PASS_BINDING: &str = "pass";
+
 const NOT_DELETED: &str = "service NOT IN (SELECT id FROM services WHERE deleted_at IS NOT NULL)";
 
 /// The conflict a taken name is: a live service's, or a deleted one's until it goes for good.
@@ -1454,6 +1479,7 @@ fn deploy_row(r: &code_sql::Row<'_>) -> code_sql::Result<Deployment> {
         steps: Vec::new(),
         build_steps: Vec::new(),
         approved_by: Vec::new(),
+        git: None,
         url: None,
     })
 }
@@ -1548,6 +1574,9 @@ impl Store {
         db.add_column("notify_targets", "services", "TEXT NOT NULL DEFAULT '[]'")?;
         db.add_column("notify_targets", "previews", "INTEGER NOT NULL DEFAULT 1")?;
         db.add_column("notify_targets", "escalate", "TEXT")?;
+        // An email target's recipients (`owner`, `admins`, `members`, `author`); one made before
+        // is the owner's, as it was.
+        db.add_column("notify_targets", "email_to", "TEXT")?;
         db.add_column("notify_deliveries", "escalated", "INTEGER NOT NULL DEFAULT 0")?;
         // A card's step and the press that holds it (a database made before cards were claimed).
         db.add_column("chat_cards", "share", "INTEGER")?;
@@ -1652,6 +1681,13 @@ impl Store {
         db.add_column("domains", "prove_txt", "INTEGER NOT NULL DEFAULT 0")?;
         // A preview's webhook URLs (`access.webhooks`), as JSON.
         db.add_column("env_access", "webhooks", "TEXT")?;
+        // A preview's key's SHA-256 (`access.key_sha256`), and whether its code is from outside
+        // the repo (`access.untrusted`).
+        db.add_column("env_access", "key_hash", "TEXT")?;
+        db.add_column("env_access", "untrusted", "INTEGER NOT NULL DEFAULT 0")?;
+        // A ticket that hands a session on to a preview's other host: when the session it came
+        // from ends (unix ms), which the one it opens never outlives.
+        db.add_column("visit_tickets", "session_until", "INTEGER")?;
         // A repeating silence's weekly windows (`every`), as JSON.
         db.add_column("alert_silences", "every", "TEXT")?;
         // When a held alert is looked at again (one still quiet waits, never in front of others').
@@ -2098,11 +2134,11 @@ impl Store {
                 both(format!("its {e} protection bypass token"));
             }
             let ways: Vec<String> = c.query(
-                "SELECT env FROM env_access WHERE service = ? AND (token_hash <> '' OR password_hash IS NOT NULL OR callers IS NOT NULL OR sso IS NOT NULL OR webhooks IS NOT NULL) ORDER BY env",
+                "SELECT env FROM env_access WHERE service = ? AND (token_hash <> '' OR password_hash IS NOT NULL OR callers IS NOT NULL OR sso IS NOT NULL OR webhooks IS NOT NULL OR key_hash IS NOT NULL) ORDER BY env",
                 [service],
                 |r| r.get(0),
             )?;
-            c.execute("UPDATE env_access SET token_hash = '', bypass_hash = NULL, password_hash = NULL, callers = NULL, sso = NULL, webhooks = NULL WHERE service = ?", [service])?;
+            c.execute("UPDATE env_access SET token_hash = '', bypass_hash = NULL, password_hash = NULL, callers = NULL, sso = NULL, webhooks = NULL, key_hash = NULL WHERE service = ?", [service])?;
             for e in ways {
                 both(format!("{e} visitors' ways in (its access token, password, callers, sign-in provider and webhook URLs): it stays private until it's given new ones"));
             }
@@ -2246,6 +2282,7 @@ impl Store {
             c.execute("DELETE FROM deploy_closed WHERE deployment IN (SELECT id FROM deployments WHERE service = ?)", [id])?;
             c.execute("DELETE FROM deploy_overrides WHERE deployment IN (SELECT id FROM deployments WHERE service = ?)", [id])?;
             c.execute("DELETE FROM deploy_git_tags WHERE deployment IN (SELECT id FROM deployments WHERE service = ?)", [id])?;
+            c.execute("DELETE FROM deploy_git WHERE deployment IN (SELECT id FROM deployments WHERE service = ?)", [id])?;
             c.execute("DELETE FROM state WHERE key LIKE ?", [format!("%:{id}/%")])?;
             c.execute("DELETE FROM status_days WHERE key LIKE ?", [format!("%:{id}/%")])?;
             for t in ["environments", "deployments", "deploy_keys", "fences", "env_access", "registry_auth", "git_auth", "git_github", "github_events", "trace_ingest", "runtime_config", "oidc_access", "variable_makers", "variable_runtime_only", "visit_tickets", "visit_sessions", "variable_files", "error_groups", "variables", "links", "domains", "preview_hosts", "runs", "jobs", "metrics", "usage", "form_submissions", "deploy_scans", "env_data", "env_branches", "udp_ports", "env_unscheduled", "sandboxes", "env_peering", "volume_hours", "env_deploy_tags", "alert_silences", "held_alerts", "csp_reports", "csp_directives"] {
@@ -2472,14 +2509,15 @@ impl Store {
     // ── notifications ──
 
     #[allow(clippy::too_many_arguments)]
-    pub fn add_target(&self, project: &str, kind: &str, host: &str, url: &str, secret: Option<&str>, events: &[String], filters: &TargetFilters) -> Result<NotifyTarget> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_target(&self, project: &str, kind: &str, host: &str, url: &str, secret: Option<&str>, events: &[String], filters: &TargetFilters, to: Option<EmailTo>) -> Result<NotifyTarget> {
         let id = new_id("ntf");
         let now = self.now()?;
         let url_sealed = self.sealer.seal(&format!("notify:{id}:url"), url);
         let secret_sealed = secret.map(|s| self.sealer.seal(&format!("notify:{id}:secret"), s));
         self.db.execute(
-            "INSERT INTO notify_targets (id, project, kind, host, url_sealed, secret_sealed, events, created_at, environments, services, previews, escalate) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            params![id, project, kind, host, url_sealed, secret_sealed, serde_json::to_string(events).expect("JSON"), now, to_json(&filters.environments), to_json(&filters.services), filters.previews, filters.escalate.as_ref().map(to_json)],
+            "INSERT INTO notify_targets (id, project, kind, host, url_sealed, secret_sealed, events, created_at, environments, services, previews, escalate, email_to) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![id, project, kind, host, url_sealed, secret_sealed, serde_json::to_string(events).expect("JSON"), now, to_json(&filters.environments), to_json(&filters.services), filters.previews, filters.escalate.as_ref().map(to_json), to.map(EmailTo::as_str)],
         )?;
         Ok(NotifyTarget {
             id,
@@ -2491,14 +2529,17 @@ impl Store {
             services: filters.services.clone(),
             previews: filters.previews,
             escalate: filters.escalate.clone(),
+            to,
             created_at: now,
         })
     }
 
-    pub fn update_target(&self, project: &str, id: &str, events: &[String], filters: &TargetFilters) -> Result<NotifyTarget> {
+    /// Its events and filters, and an email target's `to` (and the `host` saying it) when given
+    /// (`None`: as it was).
+    pub fn update_target(&self, project: &str, id: &str, events: &[String], filters: &TargetFilters, to: Option<EmailTo>) -> Result<NotifyTarget> {
         let n = self.db.execute(
-            "UPDATE notify_targets SET events = ?, environments = ?, services = ?, previews = ?, escalate = ? WHERE id = ? AND project = ?",
-            params![serde_json::to_string(events).expect("JSON"), to_json(&filters.environments), to_json(&filters.services), filters.previews, filters.escalate.as_ref().map(to_json), id, project],
+            "UPDATE notify_targets SET events = ?, environments = ?, services = ?, previews = ?, escalate = ?, email_to = COALESCE(?, email_to), host = COALESCE(?, host) WHERE id = ? AND project = ?",
+            params![serde_json::to_string(events).expect("JSON"), to_json(&filters.environments), to_json(&filters.services), filters.previews, filters.escalate.as_ref().map(to_json), to.map(EmailTo::as_str), to.map(EmailTo::describe), id, project],
         )?;
         if n == 0 {
             return Err(Error::NotFound(format!("no notification target {id}")));
@@ -2557,7 +2598,7 @@ impl Store {
     pub fn target_secrets(&self, id: &str) -> Result<Option<(NotifyTarget, String, Option<String>)>> {
         let row: Option<(NotifyTarget, String, Option<String>)> = self
             .db
-            .query_row(&format!("SELECT {TARGET_COLS}, url_sealed, secret_sealed FROM notify_targets WHERE id = ?"), [id], |r| Ok((target_row(r)?, r.get(10)?, r.get(11)?)))
+            .query_row(&format!("SELECT {TARGET_COLS}, url_sealed, secret_sealed FROM notify_targets WHERE id = ?"), [id], |r| Ok((target_row(r)?, r.get(11)?, r.get(12)?)))
             .optional()?;
         row.map(|(t, u, s)| {
             let url = self.sealer.open(&format!("notify:{}:url", t.id), &u)?;
@@ -2992,6 +3033,11 @@ impl Store {
             if d.no_cache {
                 c.execute("INSERT INTO deploy_no_cache (deployment) VALUES (?)", [&id])?;
             }
+            match &d.git {
+                Some(GitOf::Upload(g)) => c.execute("INSERT INTO deploy_git (deployment, branch, dirty) VALUES (?, ?, ?)", params![id, g.branch, g.dirty as i64])?,
+                Some(GitOf::From(of)) => c.execute("INSERT INTO deploy_git (deployment, branch, dirty) SELECT ?, branch, dirty FROM deploy_git WHERE deployment = ?", params![id, of])?,
+                None => 0,
+            };
             Ok(c.query_row(&format!("SELECT {DEPLOY_COLS} FROM deployments WHERE id = ?"), [&id], deploy_row)?)
         })
     }
@@ -4261,6 +4307,11 @@ impl Store {
         Ok(())
     }
 
+    /// The Git checkout an upload came from ([`GitOf`]).
+    pub fn upload_git(&self, deployment: &str) -> Result<Option<UploadGit>> {
+        Ok(self.db.query_row("SELECT branch, dirty FROM deploy_git WHERE deployment = ?", [deployment], |r| Ok(UploadGit { branch: r.get(0)?, dirty: r.get::<_, i64>(1)? != 0 })).optional()?)
+    }
+
     pub fn deploy_git_tag(&self, deployment: &str) -> Result<Option<String>> {
         Ok(self.db.query_row("SELECT tag FROM deploy_git_tags WHERE deployment = ?", [deployment], |r| r.get(0)).optional()?)
     }
@@ -5111,14 +5162,14 @@ impl Store {
     pub fn access(&self, service: &str, env: &str) -> Result<Option<Access>> {
         Ok(self
             .db
-            .query_row("SELECT token_hash, bypass_hash, signed_in, password_hash, sso, preflight, callers, webhooks FROM env_access WHERE service = ? AND env = ?", params![service, env], |r| {
+            .query_row("SELECT token_hash, bypass_hash, signed_in, password_hash, sso, preflight, callers, webhooks, key_hash, untrusted FROM env_access WHERE service = ? AND env = ?", params![service, env], |r| {
                 // No token: an empty one (the column was made required), which no digest matches.
                 let token: String = r.get(0)?;
                 let sso = r.get::<_, Option<String>>(4)?.and_then(|s| serde_json::from_str(&s).ok());
                 let preflight = r.get::<_, Option<String>>(5)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
                 let callers = r.get::<_, Option<String>>(6)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
                 let webhooks = r.get::<_, Option<String>>(7)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-                Ok(Access { token_hash: Some(token).filter(|t| !t.is_empty()), bypass_hash: r.get(1)?, signed_in: r.get::<_, i64>(2)? != 0, password_hash: r.get(3)?, sso, preflight, callers, webhooks })
+                Ok(Access { token_hash: Some(token).filter(|t| !t.is_empty()), bypass_hash: r.get(1)?, signed_in: r.get::<_, i64>(2)? != 0, password_hash: r.get(3)?, sso, preflight, callers, webhooks, key_hash: r.get(8)?, untrusted: r.get::<_, i64>(9)? != 0 })
             })
             .optional()?)
     }
@@ -5126,8 +5177,8 @@ impl Store {
     pub fn set_access(&self, service: &str, env: &str, access: Option<&Access>) -> Result<()> {
         match access {
             Some(a) => self.db.execute(
-                "INSERT INTO env_access (service, env, token_hash, bypass_hash, signed_in, password_hash, sso, preflight, callers, webhooks) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (service, env) DO UPDATE SET token_hash = excluded.token_hash, bypass_hash = excluded.bypass_hash, signed_in = excluded.signed_in, password_hash = excluded.password_hash, sso = excluded.sso, preflight = excluded.preflight, callers = excluded.callers, webhooks = excluded.webhooks",
-                params![service, env, a.token_hash.as_deref().unwrap_or(""), a.bypass_hash, a.signed_in as i64, a.password_hash, a.sso.as_ref().and_then(|s| serde_json::to_string(s).ok()), (!a.preflight.is_empty()).then(|| serde_json::to_string(&a.preflight).unwrap_or_default()), (!a.callers.is_empty()).then(|| serde_json::to_string(&a.callers).unwrap_or_default()), (!a.webhooks.is_empty()).then(|| serde_json::to_string(&a.webhooks).unwrap_or_default())],
+                "INSERT INTO env_access (service, env, token_hash, bypass_hash, signed_in, password_hash, sso, preflight, callers, webhooks, key_hash, untrusted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (service, env) DO UPDATE SET token_hash = excluded.token_hash, bypass_hash = excluded.bypass_hash, signed_in = excluded.signed_in, password_hash = excluded.password_hash, sso = excluded.sso, preflight = excluded.preflight, callers = excluded.callers, webhooks = excluded.webhooks, key_hash = excluded.key_hash, untrusted = excluded.untrusted",
+                params![service, env, a.token_hash.as_deref().unwrap_or(""), a.bypass_hash, a.signed_in as i64, a.password_hash, a.sso.as_ref().and_then(|s| serde_json::to_string(s).ok()), (!a.preflight.is_empty()).then(|| serde_json::to_string(&a.preflight).unwrap_or_default()), (!a.callers.is_empty()).then(|| serde_json::to_string(&a.callers).unwrap_or_default()), (!a.webhooks.is_empty()).then(|| serde_json::to_string(&a.webhooks).unwrap_or_default()), a.key_hash, a.untrusted as i64],
             )?,
             None => self.db.execute("DELETE FROM env_access WHERE service = ? AND env = ?", params![service, env])?,
         };
@@ -5167,6 +5218,39 @@ impl Store {
             Ok(row
                 .filter(|(rs, re, _, l, exp, bound)| *rs == s && *re == e && *exp >= now && l.is_some() && bound.as_deref().is_some_and(|x| !b.is_empty() && crate::public::same(x, &b)))
                 .map(|(_, _, u, l, _, _)| (u, l.unwrap_or_default())))
+        })
+    }
+
+    /// A ticket that hands `user`'s session (from roll login `login`, ending at `session_until`)
+    /// on to another of a preview's hosts (`/__roll/pass`): bound to no browser's state (the
+    /// browser goes there by redirect, its URL kept by nothing), and only ever taken by
+    /// [`Store::take_pass_ticket`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_pass_ticket(&self, hash: &str, service: &str, env: &str, user: &str, login: &str, expires_at: i64, session_until: i64) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO visit_tickets (hash, service, env, user_id, login, expires_at, binding, session_until) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            params![hash, service, env, user, login, expires_at, PASS_BINDING, session_until],
+        )?;
+        Ok(())
+    }
+
+    /// A hand-on ticket used: its person, their roll login, and when the session it came from
+    /// ends, if it was this environment's, one of [`Store::put_pass_ticket`]'s and still good. It
+    /// goes either way.
+    pub fn take_pass_ticket(&self, hash: &str, service: &str, env: &str, now: i64) -> Result<Option<(String, String, i64)>> {
+        let h = hash.to_string();
+        let (s, e) = (service.to_string(), env.to_string());
+        self.db.write(move |c| {
+            type Row = (String, String, String, Option<String>, i64, Option<String>, Option<i64>);
+            let row: Option<Row> = c
+                .query_row("SELECT service, env, user_id, login, expires_at, binding, session_until FROM visit_tickets WHERE hash = ?", [&h], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+                })
+                .optional()?;
+            c.execute("DELETE FROM visit_tickets WHERE hash = ? OR expires_at < ?", params![h, now])?;
+            Ok(row
+                .filter(|(rs, re, _, l, exp, bound, until)| *rs == s && *re == e && *exp >= now && l.is_some() && bound.as_deref() == Some(PASS_BINDING) && until.is_some_and(|u| u > now))
+                .map(|(_, _, u, l, _, _, until)| (u, l.unwrap_or_default(), until.unwrap_or_default())))
         })
     }
 
@@ -5996,6 +6080,16 @@ impl Store {
         Ok(self.db.query_row("SELECT person FROM deploy_people WHERE deployment = ?", [deployment], |r| r.get(0)).optional()?)
     }
 
+    /// The GitHub user (numeric id) whose push roll's GitHub App delivered for `deployment`.
+    pub fn set_deploy_pusher(&self, deployment: &str, github_id: u64) -> Result<()> {
+        self.db.execute("INSERT INTO deploy_pushers (deployment, github_id) VALUES (?, ?) ON CONFLICT (deployment) DO NOTHING", params![deployment, github_id as i64])?;
+        Ok(())
+    }
+
+    pub fn deploy_pusher(&self, deployment: &str) -> Result<Option<u64>> {
+        Ok(self.db.query_row("SELECT github_id FROM deploy_pushers WHERE deployment = ?", [deployment], |r| r.get::<_, i64>(0)).optional()?.map(|i| i as u64))
+    }
+
     pub fn approvals_of(&self, deployment: &str) -> Result<Vec<String>> {
         Ok(self.db.query("SELECT approver FROM deploy_approvals WHERE deployment = ? ORDER BY at, approver", [deployment], |r| r.get(0))?)
     }
@@ -6576,7 +6670,7 @@ impl Store {
     }
 }
 
-const TARGET_COLS: &str = "id, project, kind, host, events, created_at, environments, services, previews, escalate";
+const TARGET_COLS: &str = "id, project, kind, host, events, created_at, environments, services, previews, escalate, email_to";
 
 /// A drain's sources, filters and headers, checked. No `Debug`: its headers' values are a
 /// vendor's keys.
@@ -6729,10 +6823,13 @@ fn queue_delivery(c: &code_sql::Conn<'_>, now: i64, target: &str, event: i64, ki
 
 fn target_row(r: &code_sql::Row<'_>) -> code_sql::Result<NotifyTarget> {
     let list = |i: usize| -> code_sql::Result<Vec<String>> { Ok(serde_json::from_str(&r.get::<_, String>(i)?).unwrap_or_default()) };
+    let kind: String = r.get(2)?;
+    // An email target made before `to` was is its owner's.
+    let to = (kind == "email").then(|| r.get::<_, Option<String>>(10).ok().flatten().and_then(|t| EmailTo::parse(&t)).unwrap_or(EmailTo::Owner));
     Ok(NotifyTarget {
         id: r.get(0)?,
         project: r.get(1)?,
-        kind: r.get(2)?,
+        kind,
         host: r.get(3)?,
         events: list(4)?,
         created_at: r.get(5)?,
@@ -6740,6 +6837,7 @@ fn target_row(r: &code_sql::Row<'_>) -> code_sql::Result<NotifyTarget> {
         services: list(7)?,
         previews: r.get(8)?,
         escalate: r.get::<_, Option<String>>(9)?.and_then(|e| serde_json::from_str(&e).ok()),
+        to,
     })
 }
 

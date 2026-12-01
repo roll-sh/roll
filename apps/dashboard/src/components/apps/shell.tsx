@@ -3,7 +3,7 @@ import { useState } from "react";
 import { appsApi, followShell, type Instance } from "@/lib/apps-api";
 import { tarOf } from "@/lib/bundle";
 import { TerminalScreen } from "../terminal-screen";
-import { btn, EmptyPanel, input, Panel, primary } from "../ui";
+import { btn, EmptyPanel, enterSubmits, input, Panel, primary } from "../ui";
 import { message } from "./shared";
 
 /**
@@ -53,7 +53,7 @@ export function ShellTab({ service, env, instances = [] }: { service: string; en
               <X className="size-3.5" /> Close
             </button>
           ) : (
-            <span className="flex items-center gap-2">
+            <span className="flex items-center gap-2" onKeyDown={enterSubmits(state !== "opening", () => void open())}>
               {console_ && (
                 <input value={command} onChange={(e) => setCommand(e.target.value)} placeholder="rails console" aria-label="Command" className={`${input} !w-48 font-mono text-[12px]`} />
               )}
@@ -153,7 +153,7 @@ function FilesPanel({ service, env, instance }: { service: string; env: string; 
   return (
     <Panel title="Files">
       <div className="space-y-3 px-5 py-4 text-[13px]">
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2" onKeyDown={enterSubmits(busy === null && path.trim().startsWith("/"), () => void download())}>
           <input value={path} onChange={(e) => setPath(e.target.value)} aria-label="A path to download" placeholder="/app/report.csv" className={`${input} !w-72 font-mono text-[12px]`} />
           <button type="button" className={btn} disabled={busy !== null || !path.trim().startsWith("/")} onClick={() => void download()}>
             <Download className="size-3.5" /> {busy === "down" ? "Reading…" : "Download as a tar"}

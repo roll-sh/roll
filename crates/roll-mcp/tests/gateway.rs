@@ -128,9 +128,20 @@ impl roll_auth::Sessions for People {
     }
 }
 
+/// Their addresses, for project invites.
+struct Addresses(Arc<People>);
+
+impl roll_workspace::People for Addresses {
+    fn person(&self, user: &str) -> Option<roll_workspace::Person> {
+        let p = self.0.0.lock().unwrap().get(user).cloned()?;
+        Some(roll_workspace::Person { email: Some(format!("{user}@acme.test")), handle: p.handle, admin: p.admin })
+    }
+}
+
 struct Daemon {
     router: Router,
     people: Arc<People>,
+    workspace: Arc<roll_workspace::Workspace>,
     gateway: Arc<roll_mcp::gateway::Gateway>,
     /// Every body roll answered.
     said: Mutex<Vec<String>>,
@@ -144,6 +155,10 @@ impl Daemon {
         let access = Access::with_db(code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("access.db")), "access").unwrap(), config, Resolvers::default()).unwrap();
         let people: Arc<People> = Default::default();
         let _ = access.people.set(people.clone());
+        // Projects, whose members reach the upstreams at home in them.
+        let workspace = Arc::new(roll_workspace::Workspace::new(code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("workspace.db")), "workspace").unwrap()).unwrap());
+        workspace.set_people(Arc::new(Addresses(people.clone())));
+        let _ = access.workspace.set(workspace.clone());
         // As rolld's rules: `/v1/mcp` answers its own 401s, the registry is the operator's, and
         // people reach the list, their own sign-in and a call as themselves.
         let user = roll_auth::Access::User("people");
@@ -151,7 +166,7 @@ impl Daemon {
             roll_auth::Rule { route: "/v1/mcp", access: roll_auth::Access::Product("MCP: answers 401 itself") },
             roll_auth::Rule { route: "/v1/access", access: user },
             roll_auth::Rule { route: "/v1/mcp/upstreams", access: user },
-            roll_auth::Rule { route: "/v1/mcp/upstreams/{id}", access: roll_auth::Access::Operator },
+            roll_auth::Rule { route: "/v1/mcp/upstreams/{id}", access: user },
             roll_auth::Rule { route: "/v1/mcp/upstreams/{id}/connect", access: user },
             roll_auth::Rule { route: "/v1/mcp/upstreams/{id}/connect/client", access: roll_auth::Access::Public("a client metadata document") },
             roll_auth::Rule { route: "/v1/mcp/upstreams/{id}/connection", access: user },
@@ -165,7 +180,7 @@ impl Daemon {
         let api = roll_access::api::router(access.clone()).merge(roll_mcp::gateway::routes(gateway.clone()));
         let mcp_config = roll_mcp::Config { api_url: "http://127.0.0.1:7070".into(), web_url: "http://localhost:3000".into(), locked: true, products: Vec::new(), access: Some(access.clone()), inspector: None, gateway: Some(gateway.clone()) };
         let mcp = roll_mcp::routes(api.clone().layer(layer()), mcp_config, Vec::new());
-        Daemon { router: api.merge(mcp).layer(layer()), people, gateway, said: Default::default(), _dir: dir }
+        Daemon { router: api.merge(mcp).layer(layer()), people, workspace, gateway, said: Default::default(), _dir: dir }
     }
 
     async fn send(&self, req: axum::http::request::Builder, body: Option<Value>) -> (StatusCode, Value, HeaderMap) {
@@ -192,6 +207,12 @@ impl Daemon {
         (status, out, headers.get("location").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string())
     }
 
+    /// `user` joins `project` as `role`, by an invite the operator made.
+    fn join(&self, project: &str, user: &str, role: &str) {
+        let (_, link) = self.workspace.invite(&roll_workspace::Actor::operator(), project, &format!("{user}@acme.test"), role, None).unwrap();
+        self.workspace.accept(user, link.rsplit("token=").next().unwrap(), None).unwrap();
+    }
+
     async fn rpc(&self, token: &str, path: &str, method: &str, params: Value) -> Value {
         let (s, out) = self.http(token, Method::POST, path, Some(json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }))).await;
         assert_eq!(s, StatusCode::OK, "{out}");
@@ -215,6 +236,69 @@ impl Daemon {
         assert_eq!(s, StatusCode::CREATED, "{made}");
         made["token"].as_str().unwrap().to_string()
     }
+}
+
+/// An upstream registered in a workspace project is its members' (docs/mcp.md, "In a project"):
+/// its admin registers it with the project's credential and reviews it, a developer calls its
+/// reads and writes, a viewer its reads alone, and anyone else neither lists nor reaches it. One
+/// with no project stays the deployment's, the operator's.
+#[tokio::test]
+async fn an_upstream_in_a_project_is_its_members_by_role() {
+    let fake: Fake = Default::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route("/mcp", axum::routing::post(legacy)).with_state(fake.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let d = Daemon::new(true);
+    for user in ["usr_ada", "usr_dev", "usr_vic", "usr_eve"] {
+        d.people.add(user, false);
+    }
+    let project = d.workspace.create("usr_ada", "shop", "", None).unwrap().id;
+    d.join(&project, "usr_dev", "developer");
+    d.join(&project, "usr_vic", "viewer");
+    let upstream = |name: &str, project: Option<&str>| json!({ "name": name, "url": format!("{base}/mcp"), "credential": { "value": UPSTREAM_KEY }, "project": project });
+
+    // The deployment's: the operator's alone, as before.
+    let (s, ops) = d.http(OPERATOR, Method::POST, "/v1/mcp/upstreams", Some(upstream("ops", None))).await;
+    assert_eq!((s, &ops["project"]), (StatusCode::CREATED, &Value::Null), "{ops}");
+    assert_eq!(d.person("usr_ada", Method::POST, "/v1/mcp/upstreams", Some(upstream("mine", None))).await.0, StatusCode::FORBIDDEN);
+    // In a project: its admin's to register (with the project's credential), nobody else's.
+    assert_eq!(d.person("usr_dev", Method::POST, "/v1/mcp/upstreams", Some(upstream("tracker", Some(&project)))).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(d.person("usr_eve", Method::POST, "/v1/mcp/upstreams", Some(upstream("tracker", Some(&project)))).await.0, StatusCode::NOT_FOUND, "not their project");
+    let (s, made, _) = d.person("usr_ada", Method::POST, "/v1/mcp/upstreams", Some(upstream("tracker", Some(&project)))).await;
+    assert_eq!((s, made["project"].as_str()), (StatusCode::CREATED, Some(project.as_str())), "{made}");
+    let id = made["id"].as_str().unwrap().to_string();
+    let card = d.workspace.get(roll_workspace::Scope::All, &project).unwrap().resources.into_iter().any(|r| r.kind == roll_workspace::Kind::McpUpstream && r.r#ref == id);
+    assert!(card, "on the project's canvas, and at home there");
+    let (s, reviewed, _) = d.person("usr_ada", Method::POST, &format!("/v1/mcp/upstreams/{id}/review"), None).await;
+    assert_eq!((s, reviewed["tools"].as_array().map(Vec::len)), (StatusCode::OK, Some(2)), "{reviewed}");
+    assert!(fake.lock().unwrap().authorizations.iter().all(|a| a == &format!("Bearer {UPSTREAM_KEY}")), "the project's credential, as it was set");
+
+    // Listed to its members only; the deployment's shared one to nobody but the operator.
+    let names = |list: &Value| list.as_array().unwrap().iter().map(|u| u["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    for (user, want) in [("usr_dev", vec!["tracker"]), ("usr_vic", vec!["tracker"]), ("usr_eve", Vec::<&str>::new())] {
+        let (s, list, _) = d.person(user, Method::GET, "/v1/mcp/upstreams", None).await;
+        assert_eq!((s, names(&list)), (StatusCode::OK, want.iter().map(|w| w.to_string()).collect::<Vec<_>>()), "{user}: {list}");
+    }
+    assert_eq!(names(&d.http(OPERATOR, Method::GET, "/v1/mcp/upstreams", None).await.1), ["ops", "tracker"]);
+    assert_eq!(names(&d.http(OPERATOR, Method::GET, &format!("/v1/mcp/upstreams?project={project}"), None).await.1), ["tracker"]);
+
+    // Called by role: a developer reads and writes, a viewer reads, a stranger finds nothing.
+    let call = |tool: &str| format!("/v1/mcp/upstreams/{id}/tools/{tool}/call");
+    let called = |user: &'static str, tool: &'static str| {
+        let (d, path) = (&d, call(tool));
+        async move { d.person(user, Method::POST, &path, Some(json!({ "arguments": {} }))).await.0 }
+    };
+    assert_eq!(called("usr_dev", "search").await, StatusCode::OK);
+    assert_eq!(called("usr_dev", "create_issue").await, StatusCode::OK);
+    assert_eq!(called("usr_vic", "search").await, StatusCode::OK);
+    assert_eq!(called("usr_vic", "create_issue").await, StatusCode::FORBIDDEN, "a write-pinned tool is past a viewer");
+    assert_eq!(called("usr_eve", "search").await, StatusCode::NOT_FOUND, "a stranger's project's upstream isn't there");
+    // Managing it is its admins': a developer reads it, and reviews nothing.
+    assert_eq!(d.person("usr_dev", Method::GET, &format!("/v1/mcp/upstreams/{id}"), None).await.0, StatusCode::OK);
+    assert_eq!(d.person("usr_dev", Method::POST, &format!("/v1/mcp/upstreams/{id}/review"), None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(d.person("usr_dev", Method::GET, &format!("/v1/mcp/upstreams/{}", ops["id"].as_str().unwrap()), None).await.0, StatusCode::NOT_FOUND, "the deployment's is the operator's: no such upstream for a person");
+    assert!(!d.said.lock().unwrap().iter().any(|said| said.contains(UPSTREAM_KEY)), "the credential is never answered");
 }
 
 /// The whole of phase 1: the operator registers an upstream and reviews its tools; they're listed
@@ -991,7 +1075,7 @@ async fn a_person_signs_in_to_an_upstream_and_its_tools_run_as_them() {
     assert_eq!(d.person("usr_alice", Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "mine", "url": format!("{base}/work") }))).await.0, StatusCode::FORBIDDEN);
     assert_eq!(d.person("usr_alice", Method::DELETE, "/v1/mcp/upstreams/work", None).await.0, StatusCode::FORBIDDEN);
     assert_eq!(d.person("usr_alice", Method::GET, "/v1/mcp/upstreams/work/connections", None).await.0, StatusCode::FORBIDDEN);
-    assert_eq!(d.http(&alice, Method::POST, "/v1/mcp/upstreams/tracker/tools/search/call", Some(json!({}))).await.0, StatusCode::FORBIDDEN, "the operator's credential isn't a person's");
+    assert_eq!(d.http(&alice, Method::POST, "/v1/mcp/upstreams/tracker/tools/search/call", Some(json!({}))).await.0, StatusCode::NOT_FOUND, "the operator's credential isn't a person's: their session reaches no such upstream");
 
     // Only a person starts a sign-in, in their session, and only towards a page of roll's.
     assert_eq!(d.http(&alice, Method::POST, "/v1/mcp/upstreams/work/connect", None).await.0, StatusCode::FORBIDDEN);

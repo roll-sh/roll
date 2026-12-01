@@ -67,6 +67,7 @@ pub mod otlp;
 pub mod pprof;
 pub mod profiles;
 pub mod public;
+pub mod preview_gate;
 pub mod push;
 pub mod resp_cache;
 pub mod rotate;
@@ -465,6 +466,9 @@ pub struct Apps {
     /// `hosts_gen`, and the answer.
     hosts: Mutex<HashMap<String, HostAnswer>>,
     hosts_gen: std::sync::atomic::AtomicU64,
+    /// A `pv-` environment's hosts across its project's services, as last read
+    /// ([`Apps::preview_hosts`]): when, at which `hosts_gen`, and the answer.
+    preview_hosts_seen: Mutex<HashMap<String, preview_gate::Seen>>,
     /// Job containers this node runs at once, whatever jobs they belong to ([`jobs`]).
     job_slots: Arc<tokio::sync::Semaphore>,
     /// Services whose project reached its spend limit this month (`spend`), as last read.
@@ -927,6 +931,7 @@ impl Apps {
             running_runs: Mutex::default(),
             hosts: Mutex::default(),
             hosts_gen: Default::default(),
+            preview_hosts_seen: Mutex::default(),
             job_slots: Arc::new(tokio::sync::Semaphore::new(jobs::MAX_CONTAINERS)),
             capped: Mutex::new(Default::default()),
             capped_refresh: tokio::sync::Mutex::new(()),
@@ -1498,7 +1503,8 @@ impl Apps {
         }
         let pr = &p["pull_request"];
         let kept = match event {
-            "push" => json!({ "ref": p["ref"], "after": p["after"], "head_commit": { "message": p["head_commit"]["message"] } }),
+            // `sender.id`: who pushed, by GitHub's id (an `author` email's person).
+            "push" => json!({ "ref": p["ref"], "after": p["after"], "head_commit": { "message": p["head_commit"]["message"] }, "sender": { "id": p["sender"]["id"] } }),
             "pull_request" => json!({ "action": p["action"], "number": p["number"], "pull_request": {
                 "number": pr["number"], "title": pr["title"],
                 "head": { "ref": pr["head"]["ref"], "sha": pr["head"]["sha"], "repo": { "id": pr["head"]["repo"]["id"] } },
@@ -1536,7 +1542,8 @@ impl Apps {
             let sid = service.clone();
             let Ok(svc) = self.db(move |s| s.service(&sid)).await else { continue };
             let Ok(body) = serde_json::from_str::<Value>(&body) else { continue };
-            let w = hooks::Webhook { body, event: Some(event) };
+            let sender = body["sender"]["id"].as_u64();
+            let w = hooks::Webhook { body, event: Some(event), sender };
             match self.git_event(&service, &svc, &w, None, "github app").await {
                 Ok(hooks::HookOutcome::Ignored(why)) => self.logs.sink(format!("env:{service}/production"), crate::logs::Stream::System).line(format!("GitHub: {why}")),
                 Ok(_) => {}
@@ -2750,7 +2757,7 @@ impl Apps {
             None => None,
             Some(Value::Null) => Some(None),
             Some(Value::Object(a)) => {
-                if let Some(k) = a.keys().find(|k| !["token", "bypass_sha256", "signed_in", "password", "sso", "callers", "webhooks"].contains(&k.as_str())) {
+                if let Some(k) = a.keys().find(|k| !["token", "bypass_sha256", "signed_in", "password", "sso", "callers", "webhooks", "key_sha256", "untrusted"].contains(&k.as_str())) {
                     return Err(Error::BadRequest(format!("access.{k} isn't a field")));
                 }
                 let signed_in = match a.get("signed_in") {
@@ -2820,9 +2827,27 @@ impl Apps {
                     (Some(p), Some(h)) if crate::password::verify(p, h).await => Some(h.to_string()),
                     (Some(p), _) => Some(crate::password::hash(p).await.map_err(Error::Internal)?),
                 };
+                // A preview's key (`ROLL_PREVIEW_KEY`, its services calling each other) and whether
+                // its code is from outside the repo: roll previews' (the API lets only the operator
+                // send them), a `pv-` environment's only. Left out, what it had stays (a client
+                // sending the rest of `access` again never drops them); null clears the key.
+                if !env.starts_with("pv-") && (a.contains_key("key_sha256") || a.contains_key("untrusted")) {
+                    return Err(Error::BadRequest("access.key_sha256 and access.untrusted are a preview's (a pv- environment roll previews makes)".into()));
+                }
+                let key_hash = match a.get("key_sha256") {
+                    None => stored.as_ref().and_then(|a| a.key_hash.clone()),
+                    Some(Value::Null) => None,
+                    Some(Value::String(h)) if h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()) => Some(h.to_ascii_lowercase()),
+                    Some(_) => return Err(Error::BadRequest("access.key_sha256 is a SHA-256 in hex".into())),
+                };
+                let untrusted = match a.get("untrusted") {
+                    None => stored.as_ref().is_some_and(|a| a.untrusted),
+                    Some(Value::Bool(b)) => *b,
+                    Some(_) => return Err(Error::BadRequest("access.untrusted is a boolean".into())),
+                };
                 // A new way in keeps the paths whose preflights pass (`preflight`, set on its own).
                 let preflight = stored.map(|a| a.preflight).unwrap_or_default();
-                Some(Some(Access { token_hash: token.map(crate::public::token_hash), bypass_hash: bypass, signed_in, password_hash, sso, preflight, callers, webhooks }))
+                Some(Some(Access { token_hash: token.map(crate::public::token_hash), bypass_hash: bypass, signed_in, password_hash, sso, preflight, callers, webhooks, key_hash, untrusted }))
             }
             Some(_) => return Err(Error::BadRequest("access is {token?, signed_in?, password?, sso?, callers?, bypass_sha256?} or null".into())),
         };
@@ -3700,6 +3725,24 @@ impl Apps {
                 }
             }
             vars.insert("ROLL_GIT_URL".into(), (url.clone(), "roll"));
+        }
+        // An upload from a Git checkout (`roll up`; Vercel's `VERCEL_GIT_COMMIT_SHA` on a CLI
+        // deploy): its commit and branch as a Git source's, and `ROLL_GIT_DIRTY=1` when its tree
+        // had local changes. Never a remote URL: one can carry a credential.
+        if matches!(svc.source, Source::Upload) && !deployment.is_empty() {
+            let d = deployment.to_string();
+            if let Ok((dep, git)) = self.db(move |s| Ok((s.deployment(&d)?, s.upload_git(&d)?))).await {
+                if let Some(sha) = dep.revision {
+                    vars.insert("ROLL_GIT_COMMIT".into(), (sha, "roll"));
+                }
+                let git = git.unwrap_or_default();
+                if let Some(b) = git.branch {
+                    vars.insert("ROLL_GIT_BRANCH".into(), (b, "roll"));
+                }
+                if git.dirty {
+                    vars.insert("ROLL_GIT_DIRTY".into(), ("1".into(), "roll"));
+                }
+            }
         }
         // Traces turned on: the OpenTelemetry SDK's own variables, to this environment's address.
         let mut trace_endpoint = false;
@@ -5045,29 +5088,13 @@ impl Apps {
 
     /// A fork's preview's Content-Security-Policy (roll previews' own proxy's, `fork_policy` in
     /// roll-previews): its own origins are the same preview environment's across the project's
-    /// services (generated hosts and custom domains); inline scripts, eval, `data:` and `blob:`
-    /// stay allowed, so pages run as before, but nothing loads from or is sent to another site.
+    /// services ([`Apps::preview_hosts`]: generated hosts, labels under the project's preview
+    /// domain and custom domains); inline scripts, eval, `data:` and `blob:` stay allowed, so
+    /// pages run as before, but nothing loads from or is sent to another site.
     async fn fork_policy(self: &Arc<Self>, service: &str, env: &str) -> Option<axum::http::HeaderValue> {
-        let sid = service.to_string();
-        let project = self.db(move |s| s.service(&sid)).await.ok()?.project;
-        let e = env.to_string();
-        let (slugs, domains) = self
-            .db(move |s| {
-                let (mut slugs, mut domains) = (Vec::new(), Vec::new());
-                for svc in s.services(Some(&project))? {
-                    if let Ok(row) = s.environment(&svc.id, &e) {
-                        slugs.push(row.slug.clone());
-                        domains.extend(s.domains(&svc.id, &e)?.into_iter().map(|d| d.hostname));
-                    }
-                }
-                Ok((slugs, domains))
-            })
-            .await
-            .ok()?;
-        // Each as a host source (the generated ones with the apps domain and its port), never a
-        // scheme: the page's own applies.
-        let generated = slugs.iter().map(|slug| self.url(slug)).map(|u| u.split_once("://").map_or(u.clone(), |(_, rest)| rest.to_string()));
-        let mut own: Vec<String> = generated.chain(domains).collect();
+        let hosts = self.preview_hosts(service, env).await?;
+        // Each as a host source (with its port), never a scheme: the page's own applies.
+        let mut own: Vec<String> = hosts.origins().map(|o| o.split_once("://").map_or(o, |(_, rest)| rest).to_string()).collect();
         own.sort();
         own.dedup();
         let own = own.join(" ");
@@ -5659,7 +5686,7 @@ impl ResolvedVars {
             .iter()
             // `ROLL_AWAKE_URL` is roll's own on every web service: its arrival isn't a change of
             // the service's to deploy (each deployment gets it).
-            .filter(|(k, _)| !matches!(k.as_str(), "ROLL_DEPLOYMENT" | "ROLL_GIT_COMMIT" | "ROLL_GIT_BRANCH" | "ROLL_GIT_TAG" | "ROLL_AWAKE_URL"))
+            .filter(|(k, _)| !matches!(k.as_str(), "ROLL_DEPLOYMENT" | "ROLL_GIT_COMMIT" | "ROLL_GIT_BRANCH" | "ROLL_GIT_TAG" | "ROLL_GIT_DIRTY" | "ROLL_AWAKE_URL"))
             // roll's `WEB_CONCURRENCY` follows `cpu` and `memory_mb`, settings a deploy already says;
             // the service's own value is a change like any.
             .filter(|(k, _)| !(k == "WEB_CONCURRENCY" && self.sources.get(k.as_str()).copied() == Some("roll")))

@@ -680,7 +680,12 @@ and **environment** where the product says (a secrets environment, an app enviro
   functions are `queue:<name>`, `topic:<name>`, `schedule:<id>` and `function:<id>`, so a rule for
   a queue never matches a topic of the same name. An upstream MCP server (product `mcp`) named by
   its name is checked under its id (`mcpu_…`): removed and registered again under the same name,
-  it's a new resource that no old rule reaches.
+  it's a new resource that no old rule reaches. One registered in a workspace project is in the
+  project it's at home in (never one whose canvas it was only dropped on), so a rule on that
+  project reaches it: a member's role (`mcp` is a member product: viewer `read`, developer also
+  `write`, admin and owner everything), or a token confined to the project. A registration
+  naming `project` in its body is decided by that project (`admin` there); one naming none needs
+  a rule on every upstream, as before (docs/mcp.md, "In a project").
 
 Moving a resource into or out of a workspace project changes which tokens reach it, so the
 workspace's membership routes (`PUT`/`DELETE …/projects/{id}/resources/{kind}/{ref}`) need
@@ -1226,8 +1231,28 @@ type AuditEvent = {
                                        // (from initialize, carried in the session id), else its
                                        // User-Agent; one line, at most 120 characters
   user?: string;                       // the person who did it (usr_…), when a person did
+  connection?: string;                 // the MCP connection that made it (conn_…), on MCP calls
 };
 ```
+
+- **One agent session's rows** (`connection`, as Cloudflare's MCP portal logs and Kong's MCP
+  traces group calls per client session): every row an MCP connection's calls write carries
+  its id, so "what did this agent do in that session" is `?connection=conn_…` (the audit page:
+  a row's "this session's actions"; `access_audit_log`'s `connection`; `roll mcp audit
+  --connection`). That covers the gate's row for each tool call (an upstream server's tool's
+  through the gateway too), the operator's calls, a refused credential, products' own events
+  for those calls (`roll_auth::Actor::connection`) and MCP Events subscriptions. Two sessions of
+  one token have two ids, and a person's dashboard changes (`session` rows) have none, so their
+  agent's calls stand apart from them.
+  - **Where it comes from:** `initialize` mints it into the `Mcp-Session-Id` it answers
+    (docs/mcp.md, "Sessions"), and each later request on that session carries it back. A
+    request on no session (a 2026-07-28 request, which the protocol gives none, or a client that
+    keeps none) gets one of its own: its rows are one group.
+  - **What it is:** a random label (`conn_` and 16 base-32 characters), not a secret and never a
+    token: knowing it lets nobody do anything. The client sends it back, so, like `client`, it's
+    what the client says: an agent could send another connection's id. A row still names its
+    token, and the audit page's link filters by both.
+  - Rows from before it existed have none (the column is added empty, as `user` was).
 
 - **A person's requests** (`source: "session"`): "who changed this?" has an answer for people as
   it has for tokens. Every request a signed-in person makes with a method other than GET, HEAD or
@@ -1319,7 +1344,7 @@ type AuditEvent = {
   (PagerDuty's integration key on an apps notification) and is redacted.
 - The log is kept for 90 days (`ROLL_ACCESS_AUDIT_DAYS`; older rows are deleted 5,000 at a time,
   so a large prune never holds the database's write lock) and read through `/v1/access/audit`,
-  filtered by grant, person, product, decision, source and time. A person reading it sees their
+  filtered by grant, person, connection, product, decision, source and time. A person reading it sees their
   own tokens' rows and what they did themselves.
 - An OAuth connection (each `roll login`, each MCP client's) that ended as long ago as the log
   keeps is forgotten with its secrets, networks and approvals, and so is a kept client no grant
@@ -1820,7 +1845,7 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | `GET /v1/access/approvals/decided` | any grant (its own), a person (their tokens'), the operator (all) | `{events, next}`: approvals decided after `?after=` (each decision's `seq`, given in the deciding write, so none is missed), oldest first, `?limit=` (at most 500); `?latest=1` answers only the newest place (not with `after`). Each says its `id`, `state`, `product`, `action`, `resource`, `tool`, `summary`, `decided_by` and `reason`, never the request's arguments. MCP Events' `access.approval` reads it |
 | `POST /v1/access/approvals/{id}/approve` | operator | `{remember?: "1h" \| "8h" \| "1d" \| "7d" \| "30d" \| "always"}`: also allow the same action on the same resource ("Remembered approvals") |
 | `POST /v1/access/approvals/{id}/deny` | operator | `{reason?}` |
-| `GET /v1/access/audit` | access read | `?grant=&user=&product=&action=&decision=&source=&resource=&before=&limit=`; `user` is who did it (a person's `usr_…`: their sessions' requests and their own tokens'); `resource` is who touched it: that resource or anything under it (`cl_1` finds `cl_1/logs-a`); `&format=jsonl` answers one event per line and `&format=csv` a row each (UTC times, every cell quoted; a formula character is defused with `'` at a cell's start and after a `;`, tab or `|` inside it, which some spreadsheets split on), as a download (the audit page and `roll mcp audit --format csv` or `jsonl`). Rows that name people (`usr_` ids: an account event's actor, a change's `by`, a resource) carry `actor_handle` and `resource_handle`, disabled and deleted people too, looked up for each answer; the CSV has them, then `user`, as its last columns |
+| `GET /v1/access/audit` | access read | `?grant=&user=&connection=&product=&action=&decision=&source=&resource=&before=&limit=`; `user` is who did it (a person's `usr_…`: their sessions' requests and their own tokens'); `connection` is one MCP connection's rows (`conn_…`, "Audit"); `resource` is who touched it: that resource or anything under it (`cl_1` finds `cl_1/logs-a`); `&format=jsonl` answers one event per line and `&format=csv` a row each (UTC times, every cell quoted; a formula character is defused with `'` at a cell's start and after a `;`, tab or `|` inside it, which some spreadsheets split on), as a download (the audit page and `roll mcp audit --format csv` or `jsonl`). Rows that name people (`usr_` ids: an account event's actor, a change's `by`, a resource) carry `actor_handle` and `resource_handle`, disabled and deleted people too, looked up for each answer; the CSV has them, then `user`, then `connection`, as its last columns |
 | `POST /v1/access/leaks/github` | public (GitHub's signature) | GitHub secret scanning reports: `[{token, type, url, source}]` → `[{token_hash, token_type, label}]`; live tokens are revoked |
 | `GET /v1/access/audit/sinks` | operator | where the log streams: `Sink[]` (`{id, url, status, error, cursor_at, delivered_at, created_at, created_by}`) |
 | `POST /v1/access/audit/sinks` | operator | `{url, from_start?}` → 201 `{sink, secret}`; the secret is shown this once |

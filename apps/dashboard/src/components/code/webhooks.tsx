@@ -341,7 +341,7 @@ export function CiStatusesPanel({ repo }: { repo: Repo }) {
           </Field>
         </div>
         <div className="relative rounded-lg border border-line bg-bg">
-          <pre className="overflow-x-auto px-3 py-2 pr-9 font-mono text-[11px] leading-5">{script}</pre>
+          <pre className="whitespace-pre-wrap [overflow-wrap:anywhere] px-3 py-2 pr-9 font-mono text-[11px] leading-5">{script}</pre>
           <span className="absolute top-1.5 right-1.5">
             <CopyButton id="ci" text={script} copied={copied} onCopy={copy} />
           </span>

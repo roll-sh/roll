@@ -283,6 +283,22 @@ pub fn owner_key(cluster: &str, epoch: u64) -> String {
     format!("{CLUSTER_PREFIX}{cluster}/owner/{epoch:020}")
 }
 
+/// Where a cluster's tenures say what they adopted (`crate::Adoption`): one record per
+/// ownership epoch of a followed cluster.
+pub fn adopted_prefix(cluster: &str) -> String {
+    format!("{CLUSTER_PREFIX}{cluster}/adopted/")
+}
+
+pub fn adopted_key(cluster: &str, epoch: u64) -> String {
+    format!("{CLUSTER_PREFIX}{cluster}/adopted/{epoch:020}.json")
+}
+
+/// The epoch of an adoption record's key.
+pub fn parse_adopted_key(key: &str) -> Option<u64> {
+    let file = key.rsplit('/').next()?.strip_suffix(".json")?;
+    (file.len() == 20 && file.bytes().all(|b| b.is_ascii_digit())).then(|| file.parse().ok()).flatten()
+}
+
 pub fn state_prefix(cluster: &str) -> String {
     format!("{CLUSTER_PREFIX}{cluster}/state/")
 }
@@ -615,6 +631,11 @@ mod tests {
             assert_eq!(parse_cluster_key(bad), None, "{bad}");
         }
         assert_eq!(parse_cluster_key("search/c/c1/other"), None);
+        // An adoption record is nothing the collector or a branch reads.
+        assert_eq!(adopted_key("c1", 7), "search/c/c1/adopted/00000000000000000007.json");
+        assert_eq!(parse_adopted_key(&adopted_key("c1", 7)), Some(7));
+        assert_eq!(parse_adopted_key("search/c/c1/adopted/7.json"), None);
+        assert_eq!(parse_cluster_key(&adopted_key("c1", 7)), None);
         let pin = ShardId::new("snap.u1.i2", 4);
         assert_eq!(pin_key("c1", &pin), "search/c/c1/p/snap.u1.i2/4.json");
         assert_eq!(parse_cluster_key(&pin_key("c1", &pin)), Some(ClusterObject::Pin { cluster: "c1", name: "snap.u1.i2", shard: 4 }));

@@ -72,7 +72,7 @@ export function AppShell({ crumb, actions, bleed = false, wide = false, children
               <button
                 onClick={() => setDrawer(true)}
                 aria-label="Menu"
-                className="grid size-7 place-items-center rounded-md text-muted hover:bg-white/[0.05] hover:text-fg md:hidden"
+                className="grid size-7 place-items-center rounded-md text-muted hover:bg-fg/[0.05] hover:text-fg md:hidden"
               >
                 <Menu className="size-4" />
               </button>

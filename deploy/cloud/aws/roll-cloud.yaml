@@ -19,7 +19,7 @@ Metadata:
       - Label: { default: GitHub }
         Parameters: [GitHubRepo, GitHubOidcProviderArn]
       - Label: { default: Isolated work }
-        Parameters: [PreviewPort, ChecksOnSpot, SandboxImage]
+        Parameters: [PreviewPort, ChecksOnSpot, SandboxImage, Agent37Template]
 
 Parameters:
   ImageTag:
@@ -181,7 +181,14 @@ Parameters:
     Default: ""
     Description: >-
       The agent sandbox image (deploy/agent/Dockerfile, arm64) for sandboxes as Fargate tasks.
-      Empty: no sandboxes on the fleet.
+      Empty: no sandboxes on the fleet (unless Agent37Template is set).
+  Agent37Template:
+    Type: String
+    Default: ""
+    Description: >-
+      ROLL_AGENT37_TEMPLATE, the agent37 workspace template made from deploy/agent/Dockerfile
+      (amd64; e.g. roll-agent-sandbox): agent sandboxes run as agent37 instances, not Fargate
+      tasks. Put the API key in its Secrets Manager entry first. Empty: agent37 is off.
   # Accounts and sign-in (docs/accounts.md). Each is off until set; put a provider's client
   # secret in its Secrets Manager entry before setting its client id.
   MailFrom:
@@ -208,6 +215,7 @@ Conditions:
   HasType3: !Not [!Equals [!Ref InstanceType3, ""]]
   UseEips: !Equals [!Ref UseElasticIps, "true"]
   HasSandboxes: !Not [!Equals [!Ref SandboxImage, ""]]
+  HasAgent37: !Not [!Equals [!Ref Agent37Template, ""]]
   ChecksSpot: !Equals [!Ref ChecksOnSpot, "true"]
   CreateOidc: !Equals [!Ref GitHubOidcProviderArn, ""]
   HasMail: !Not [!Equals [!Ref MailFrom, ""]]
@@ -570,6 +578,16 @@ Resources:
       Description: ROLL_ACCOUNTS_GITHUB_CLIENT_SECRET, the GitHub OAuth app's client secret. Put the real value before setting GitHubOAuthClientId.
       KmsKeyId: !Ref Key
       SecretString: unset
+  # agent37's API key (docs/code/agents.md, "Sandboxes"): read only when Agent37Template is set.
+  Agent37Key:
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub ${AWS::StackName}/agent37-api-key
+      Description: ROLL_AGENT37_API_KEY, agent37's Sandbox API key (sk_live_…). Put the real value before setting Agent37Template.
+      KmsKeyId: !Ref Key
+      SecretString: unset
   GoogleOAuthSecret:
     DeletionPolicy: Delete
     UpdateReplacePolicy: Delete
@@ -804,7 +822,7 @@ Resources:
             Statement:
               - Effect: Allow
                 Action: secretsmanager:GetSecretValue
-                Resource: [!Ref ClusterSecret, !Ref SecretKey, !Ref AdminToken, !Ref QueuesPassword, !Ref CloudflareToken, !Ref SystemDatabase, !Ref GitHubOAuthSecret, !Ref GoogleOAuthSecret]
+                Resource: [!Ref ClusterSecret, !Ref SecretKey, !Ref AdminToken, !Ref QueuesPassword, !Ref CloudflareToken, !Ref SystemDatabase, !Ref GitHubOAuthSecret, !Ref GoogleOAuthSecret, !Ref Agent37Key]
               - Effect: Allow
                 Action: kms:Decrypt
                 Resource: !GetAtt Key.Arn
@@ -1138,7 +1156,10 @@ Resources:
             - { Name: ROLL_CODE_FARGATE_CHECK_TASK, Value: !Sub "${AWS::StackName}-check" }
             - { Name: ROLL_CODE_FARGATE_PREVIEW_TASK, Value: !Sub "${AWS::StackName}-preview" }
             - !If [HasSandboxes, { Name: ROLL_CODE_FARGATE_SANDBOX_TASK, Value: !Sub "${AWS::StackName}-sandbox" }, !Ref AWS::NoValue]
-            - { Name: ROLL_SANDBOX_BACKEND, Value: !If [HasSandboxes, fargate, none] }
+            # agent37 when its template is named (its instances keep their disk across a sleep),
+            # else Fargate tasks when there's a sandbox image.
+            - { Name: ROLL_SANDBOX_BACKEND, Value: !If [HasAgent37, agent37, !If [HasSandboxes, fargate, none]] }
+            - !If [HasAgent37, { Name: ROLL_AGENT37_TEMPLATE, Value: !Ref Agent37Template }, !Ref AWS::NoValue]
             # No NAT: a public IP is a task's only way to the internet (nothing reaches it: the
             # security group admits nodes only).
             - { Name: ROLL_CODE_FARGATE_PUBLIC_IP, Value: "1" }
@@ -1161,6 +1182,7 @@ Resources:
             - { Name: ROLL_SYSTEM_DATABASE, ValueFrom: !Ref SystemDatabase }
             - !If [HasGitHubSignIn, { Name: ROLL_ACCOUNTS_GITHUB_CLIENT_SECRET, ValueFrom: !Ref GitHubOAuthSecret }, !Ref AWS::NoValue]
             - !If [HasGoogleSignIn, { Name: ROLL_ACCOUNTS_GOOGLE_CLIENT_SECRET, ValueFrom: !Ref GoogleOAuthSecret }, !Ref AWS::NoValue]
+            - !If [HasAgent37, { Name: ROLL_AGENT37_API_KEY, ValueFrom: !Ref Agent37Key }, !Ref AWS::NoValue]
           # A deploy's next step waits for this. Generous retries: during a DynamoDB or system
           # database blip every node is unhealthy for a few seconds, and ECS must not replace
           # them all for it.
@@ -1984,7 +2006,7 @@ Resources:
               - Sid: SecretsFilled
                 Effect: Allow
                 Action: secretsmanager:ListSecretVersionIds
-                Resource: [!Ref CloudflareToken, !Ref SystemDatabase, !Ref GitHubOAuthSecret, !Ref GoogleOAuthSecret]
+                Resource: [!Ref CloudflareToken, !Ref SystemDatabase, !Ref GitHubOAuthSecret, !Ref GoogleOAuthSecret, !Ref Agent37Key]
 
 Outputs:
   LoadBalancerDnsName:
@@ -2015,8 +2037,8 @@ Outputs:
     Description: The alarms a canary's bake watches (and that roll a deploy back).
     Value: !Join [",", [!Ref CapacityAlarm, !Ref ResetsAlarm, !Ref TaskFailuresAlarm, !Ref ErrorsAlarm, !Ref LatencyAlarm, !Ref HandoffFailuresAlarm, !Ref TakeoversAlarm]]
   SuppliedSecrets:
-    Description: Secrets to fill in after creation (deploy/cloud/README.md); the OAuth ones before turning their sign-in on.
-    Value: !Join [",", [!Ref CloudflareToken, !Ref SystemDatabase, !Ref GitHubOAuthSecret, !Ref GoogleOAuthSecret]]
+    Description: Secrets to fill in after creation (deploy/cloud/README.md); the OAuth ones before turning their sign-in on, agent37's before naming its template.
+    Value: !Join [",", [!Ref CloudflareToken, !Ref SystemDatabase, !Ref GitHubOAuthSecret, !Ref GoogleOAuthSecret, !Ref Agent37Key]]
   MailDkimRecords:
     Condition: HasMail
     Description: The CNAMEs SES's Easy DKIM needs in the domain's DNS (name=value).

@@ -10,7 +10,8 @@
 //! snapshot only costs the reads it would have saved.
 //!
 //! Format: `"RSGM"`, a format version byte, the CRC32C of the rest, then a zstd frame of
-//! `count` entries, each `key, written_ms, head?, segments[(id, live?)], wal sources`, with
+//! `count` entries, each `key, written_ms, head?, held_at?, stopping_since?, segments[(id, live?)], wal sources`
+//! (the two follower times since format 2; a collector that only knows format 1 reads the manifests again), with
 //! unsigned LEB128 varints for counts and numbers and length-prefixed strings. Decoding never
 //! sizes an allocation from a count it read beyond what the bytes present can hold.
 
@@ -21,7 +22,9 @@ use crate::wal::WalSource;
 use std::sync::Arc;
 
 const MAGIC: &[u8; 4] = b"RSGM";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
+/// The format before followers' holds (`held_at`): still read.
+const VERSION_1: u8 = 1;
 const HEADER: usize = 4 + 1 + 4;
 
 fn put_varint(out: &mut Vec<u8>, mut v: u64) {
@@ -61,6 +64,8 @@ pub(crate) fn encode(entries: &[(String, Arc<Marks>)], level: i32) -> anyhow::Re
             }
             None => body.push(0),
         }
+        put_opt(&mut body, m.held_at);
+        put_opt(&mut body, m.stopping_since);
         put_varint(&mut body, m.segments.len() as u64);
         for (id, live) in m.segments.iter() {
             body.extend_from_slice(&id.0);
@@ -155,16 +160,17 @@ impl<'a> Reader<'a> {
 /// Parse a snapshot. Errors describe what is wrong; callers fall back to reading manifests.
 pub(crate) fn decode(data: &[u8]) -> anyhow::Result<Vec<(String, Arc<Marks>)>> {
     anyhow::ensure!(data.len() >= HEADER && &data[..4] == MAGIC, "not a marks snapshot");
-    anyhow::ensure!(data[4] == VERSION, "marks snapshot format {} is not supported", data[4]);
+    anyhow::ensure!(data[4] == VERSION || data[4] == VERSION_1, "marks snapshot format {} is not supported", data[4]);
+    let version = data[4];
     let crc = u32::from_le_bytes(data[5..9].try_into().expect("4 bytes"));
     let packed = &data[HEADER..];
     anyhow::ensure!(crc32c::crc32c(packed) == crc, "marks snapshot checksum mismatch");
     // Streaming: the buffer grows with the data actually decompressed, not a declared size.
     let body = zstd::stream::decode_all(packed)?;
-    parse_body(&body).ok_or_else(|| anyhow::anyhow!("marks snapshot is malformed"))
+    parse_body(&body, version).ok_or_else(|| anyhow::anyhow!("marks snapshot is malformed"))
 }
 
-fn parse_body(body: &[u8]) -> Option<Vec<(String, Arc<Marks>)>> {
+fn parse_body(body: &[u8], version: u8) -> Option<Vec<(String, Arc<Marks>)>> {
     let mut r = Reader { buf: body, pos: 0 };
     // key len + written_ms + head flag + 2 counts: at least 5 bytes an entry.
     let n = r.count(5)?;
@@ -177,6 +183,7 @@ fn parse_body(body: &[u8]) -> Option<Vec<(String, Arc<Marks>)>> {
             1 => Some(WalHead { node: r.str()?.to_string(), file: r.varint()? }),
             _ => return None,
         };
+        let (held_at, stopping_since) = if version >= VERSION { (r.opt()?, r.opt()?) } else { (None, None) };
         let nseg = r.count(17)?;
         let mut segments = Vec::with_capacity(nseg);
         for _ in 0..nseg {
@@ -208,9 +215,9 @@ fn parse_body(body: &[u8]) -> Option<Vec<(String, Arc<Marks>)>> {
             }
             // `exact`, `since_ms` and `epoch` only matter to replay, which reads manifests, not
             // this snapshot.
-            wal.push(WalSource { node, cluster, from, to, until_ms, since_ms: None, max_seq_no, skip, exact: false, epoch: None });
+            wal.push(WalSource { node, cluster, from, to, until_ms, since_ms: None, max_seq_no, skip, exact: false, epoch: None, shipped: false });
         }
-        out.push((key, Arc::new(Marks { segments: segments.into_boxed_slice(), wal: wal.into_boxed_slice(), head, written_ms })));
+        out.push((key, Arc::new(Marks { segments: segments.into_boxed_slice(), wal: wal.into_boxed_slice(), head, written_ms, held_at, stopping_since })));
     }
     (r.remaining() == 0).then_some(out)
 }
@@ -230,15 +237,17 @@ mod tests {
             .into_boxed_slice(),
             head: Some(WalHead { node: "node-a".into(), file: 13 }),
             written_ms: 1_700_000_000_123,
+            held_at: Some(1_700_000_000_456),
+            stopping_since: None,
         };
-        let b = Marks { segments: Box::new([]), wal: Box::new([]), head: None, written_ms: 0 };
+        let b = Marks { segments: Box::new([]), wal: Box::new([]), head: None, written_ms: 0, held_at: None, stopping_since: Some(77) };
         vec![("search/c/c1/i/u/0/a.json".into(), Arc::new(a)), ("search/c/c2/i/é/3/b.json".into(), Arc::new(b))]
     }
 
     fn same(a: &[(String, Arc<Marks>)], b: &[(String, Arc<Marks>)]) -> bool {
         a.len() == b.len()
             && a.iter().zip(b).all(|((ka, ma), (kb, mb))| {
-                ka == kb && ma.segments == mb.segments && ma.wal == mb.wal && ma.head == mb.head && ma.written_ms == mb.written_ms
+                ka == kb && ma.segments == mb.segments && ma.wal == mb.wal && ma.head == mb.head && ma.written_ms == mb.written_ms && ma.held_at == mb.held_at && ma.stopping_since == mb.stopping_since
             })
     }
 
@@ -248,6 +257,21 @@ mod tests {
         let data = encode(&entries, 3).unwrap();
         assert!(same(&decode(&data).unwrap(), &entries));
         assert!(decode(&encode(&[], 1).unwrap()).unwrap().is_empty());
+        // A snapshot from before followers' holds reads as one without any.
+        let mut old = Vec::new();
+        put_varint(&mut old, 1);
+        put_str(&mut old, "search/c/c1/i/u/0/a.json");
+        put_varint(&mut old, 77);
+        old.push(0);
+        put_varint(&mut old, 0);
+        put_varint(&mut old, 0);
+        let packed = zstd::bulk::compress(&old, 1).unwrap();
+        let mut v1 = MAGIC.to_vec();
+        v1.push(VERSION_1);
+        v1.extend_from_slice(&crc32c::crc32c(&packed).to_le_bytes());
+        v1.extend_from_slice(&packed);
+        let read = decode(&v1).unwrap();
+        assert_eq!((read.len(), read[0].1.written_ms, read[0].1.held_at), (1, 77, None));
     }
 
     #[test]
@@ -269,17 +293,17 @@ mod tests {
         // A body claiming 2^60 entries, or a string of 2^60 bytes, is refused before allocating.
         let mut body = Vec::new();
         put_varint(&mut body, 1 << 60);
-        assert!(parse_body(&body).is_none());
+        assert!(parse_body(&body, VERSION).is_none());
         let mut body = Vec::new();
         put_varint(&mut body, 1);
         put_varint(&mut body, 1 << 60);
         body.extend_from_slice(&[0; 8]);
-        assert!(parse_body(&body).is_none());
+        assert!(parse_body(&body, VERSION).is_none());
         // Trailing bytes and overlong varints are malformed too.
         let mut body = Vec::new();
         put_varint(&mut body, 0);
         body.push(0);
-        assert!(parse_body(&body).is_none());
-        assert!(parse_body(&[0xff; 11]).is_none());
+        assert!(parse_body(&body, VERSION).is_none());
+        assert!(parse_body(&[0xff; 11], VERSION).is_none());
     }
 }

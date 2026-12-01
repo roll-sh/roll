@@ -86,6 +86,7 @@ impl Access {
             duration_ms: 0,
             client: None,
             user: None,
+            connection: None,
         });
     }
 }

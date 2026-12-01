@@ -62,7 +62,7 @@ export function ConnectAgent({
           Lockdown: what people who can't push to a repo wrote (issues anyone opened, pull requests from forks, their comments) never reaches the agent
         </label>
         <div className="relative rounded-lg border border-line bg-bg">
-          <pre className="overflow-x-auto px-3 py-2 pr-9 font-mono text-[11px] leading-5">{snippet}</pre>
+          <pre className="whitespace-pre-wrap [overflow-wrap:anywhere] px-3 py-2 pr-9 font-mono text-[11px] leading-5">{snippet}</pre>
           <span className="absolute top-1.5 right-1.5">
             <CopyButton id="mcp" text={snippet} copied={copied} onCopy={copy} />
           </span>
