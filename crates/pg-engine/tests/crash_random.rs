@@ -1477,11 +1477,7 @@ fn full_disk_at_every_point(name: &'static str, cols: bool) {
     assert!(space > 100, "only {space} operations that take space");
     let with_cols: u64 = out.lines().find_map(|l| l.strip_prefix("cols ")?.parse().ok()).unwrap();
     assert_eq!(with_cols > 0, cols, "{with_cols} table files hold column blocks");
-    // (351's table rewrite is off where the store writes column blocks: `Store::rewrite_rows`.)
-    match cols {
-        false => assert!(out.lines().any(|l| l.ends_with("rewrote 1 1")), "the table's rewrite didn't go in with the disk not full: {out}"),
-        true => assert!(out.lines().any(|l| l.ends_with("rewrote 0 0")), "no rewrite where the store writes column blocks: {out}"),
-    }
+    assert!(out.lines().any(|l| l.ends_with("rewrote 1 1")), "the table's rewrite didn't go in with the disk not full: {out}");
     // (Each run is a process of its own with its own directory: several at a time. Every
     // point is run, whatever the ones before it showed.)
     let next = std::sync::atomic::AtomicU64::new(1);
@@ -1534,14 +1530,44 @@ fn full_disk_at_every_point(name: &'static str, cols: bool) {
 #[cfg(feature = "powerloss")]
 #[test]
 fn power_cut_after_a_full_disk_in_an_l0_merge() {
+    full_disk_in_an_l0_merge("power_cut_after_a_full_disk_in_an_l0_merge", false);
+}
+
+/// `power_cut_after_a_full_disk_in_an_l0_merge` in a store writing column blocks (storage
+/// format 5), its keys and values a table's rows: L0's files stay plain blocks, the table's L1
+/// files hold column blocks (checked), and every read after a step and a power cut goes
+/// through both.
+#[cfg(feature = "powerloss")]
+#[test]
+fn power_cut_after_a_full_disk_in_an_l0_merge_with_column_blocks() {
+    full_disk_in_an_l0_merge("power_cut_after_a_full_disk_in_an_l0_merge_with_column_blocks", true);
+}
+
+/// `power_cut_after_a_full_disk_in_an_l0_merge`'s runs (`name`: the test, for its children),
+/// of a store's own keys and values or (`cols`) of table rows in a store writing column blocks.
+#[cfg(feature = "powerloss")]
+fn full_disk_in_an_l0_merge(name: &'static str, cols: bool) {
     use pg_engine::storage::{Store, StoreOptions, powerloss};
     const KEYS: u64 = 2000;
-    let opts = || StoreOptions { background: false, target_file_bytes: 64 << 10, ..Default::default() };
-    let key = |i: u64| format!("tabl0001{i:06}").into_bytes();
+    let opts = || StoreOptions { background: false, target_file_bytes: 64 << 10, colblocks: cols, ..Default::default() };
+    let key = |i: u64| match cols {
+        true => [&[0u8, 0, 0, 9, 0, 0, 0, 0][..], &i.to_be_bytes()[..]].concat(),
+        false => format!("tabl0001{i:06}").into_bytes(),
+    };
     // (Values that don't compress away: the table's L1 files are big beside L0's.)
     let val = |i: u64, g: u64| {
         let x = (i + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(g as u32 * 7 + 1);
-        bytes::Bytes::from(format!("v{g}-{i}-{x:016x}{:016x}", x.rotate_left(29)))
+        let text = format!("v{g}-{i}-{x:016x}{:016x}", x.rotate_left(29));
+        match cols {
+            true => {
+                use pg_engine::types::Value;
+                let mut b = vec![pg_engine::storage::row::ROW_HEADER];
+                pg_engine::storage::sst::put_varint(&mut b, 100 + i);
+                b.extend(pg_engine::storage::row::encode_row(&[Value::Int8(i as i64), Value::Text(text.into()), Value::Int4(g as i32)]));
+                bytes::Bytes::from(b)
+            }
+            false => bytes::Bytes::from(text),
+        }
     };
     // Round g (1..=3) writes a new version of every 13th key and, the second, deletes every
     // 97th: what key i holds after them.
@@ -1586,6 +1612,9 @@ fn power_cut_after_a_full_disk_in_an_l0_merge() {
         }
         let (l0, l1) = files(&db, "before the merge");
         assert_eq!(l0, 3, "L0 files before the merge");
+        let m: serde_json::Value = serde_json::from_slice(&std::fs::read(db.join("MANIFEST")).unwrap()).unwrap();
+        let with_cols = m["l1"].as_array().unwrap().iter().filter(|f| f["cols"].as_bool() == Some(true)).count();
+        assert_eq!(with_cols > 0, cols, "{with_cols} of the table's {} L1 files hold column blocks", l1.len());
         println!("before {}", powerloss::space_ops().0);
         let refused = powerloss::space_ops().1;
         let r = s.maybe_compact();
@@ -1621,7 +1650,7 @@ fn power_cut_after_a_full_disk_in_an_l0_merge() {
         let tmp = if Path::new("/dev/shm").is_dir() { tempfile::tempdir_in("/dev/shm") } else { tempfile::tempdir() }.unwrap();
         let (data, shadow) = (tmp.path().join("data"), tmp.path().join("shadow"));
         let mut c = std::process::Command::new(std::env::current_exe().unwrap());
-        c.args(["--exact", "power_cut_after_a_full_disk_in_an_l0_merge", "--nocapture"])
+        c.args(["--exact", name, "--nocapture"])
             .env("L0_MERGE_CHILD", &data)
             .env("L0_MERGE_MODE", mode)
             .env("ROLL_POWERLOSS", format!("{}:{}", data.display(), shadow.display()));
@@ -1659,7 +1688,7 @@ fn power_cut_after_a_full_disk_in_an_l0_merge() {
         }
     }
     assert_eq!(refused, 2 * (after - before), "runs whose merge the full disk refused, of {} operations", after - before);
-    eprintln!("power_cut_after_a_full_disk_in_an_l0_merge: the merge takes space in {} operations", after - before);
+    eprintln!("{name}: the merge takes space in {} operations", after - before);
 }
 
 /// Group commit keeps a prefix through a power cut: 8 threads commit at once, each commit

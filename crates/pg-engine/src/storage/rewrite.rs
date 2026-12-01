@@ -444,7 +444,7 @@ impl Store {
     /// with enough rows that deleting them makes a compaction due (`per_row`: the deletions
     /// a deleted row makes, its own and its index entries').
     pub fn rewrite_rows(&self, start: &[u8], end: &[u8], snap: u64, per_row: u64) -> Result<Option<Rewrite>> {
-        if !self.opts.scan_rewrite || self.opts.format < 2 || self.opts.colblocks || self.closed.load(Ordering::Acquire) {
+        if !self.opts.scan_rewrite || self.opts.format < 2 || self.closed.load(Ordering::Acquire) {
             return Ok(None);
         }
         let mut view = self.view();
