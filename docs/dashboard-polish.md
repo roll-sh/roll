@@ -425,6 +425,14 @@ Looked at and fixed in the 2026-12-01 review (done inline from the screenshots i
   lone "/" that read as a stray character; it's drawn only inside a folder (#1596).
 - A project's Members table had uppercase, letter-spaced column headings; every other table's are
   sentence case, as `th` in queues/ui.tsx sets them.
+- The "New …" flows side by side: Code's inline form opened with "New repository", Redis's,
+  NoSQL's, storage's and search's with a bare name field. They open with "New database", "New
+  bucket" or "New cluster" now. Also: a change's "no checks" was at the panel title's size; storage's
+  IAM and API headers printed the account id twice; the Branches tabs stretched an empty list to the
+  New branch panel's height (#1613). Empty Create buttons stay disabled until there's a name, as
+  Linear's do.
+- A project's Logs and Metrics with no services had no heading and their card pinned to the top
+  left; they use the project tabs' layout (Members, Previews): the tab's name, a centred column.
 
 Looked at and fixed in the 2026-11-30 evening review (a fresh reviewer; shots in
 `~/.cache/roll-polish/review-1130b/`):
