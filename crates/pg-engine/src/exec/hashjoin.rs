@@ -93,7 +93,7 @@ struct Lead {
 impl Lead {
     /// `put_tagged_row` of `row`.
     fn put(&mut self, buf: &mut Vec<u8>, tag: [u32; 2], row: &[Value]) {
-        if self.started && self.vals.is_empty() || lead_off() {
+        if self.started && self.vals.is_empty() {
             return put_tagged_row(buf, tag, row);
         }
         buf.extend_from_slice(&tag[0].to_le_bytes());
@@ -149,12 +149,6 @@ impl Lead {
             }
         }
     }
-}
-
-/// (TEMPORARY, a360's measuring: ROLL_LEAD=0 turns `Lead` and `OrderLen` off.)
-pub(super) fn lead_off() -> bool {
-    static N: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("ROLL_LEAD").is_ok_and(|v| v == "0"))
 }
 
 impl Files {
@@ -744,4 +738,53 @@ fn chunk_walk(lens: &[u32]) -> Vec<usize> {
         }
     }
     list.iter().rev().flat_map(|(ts, _)| ts.iter().map(|&i| i as usize)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// `Lead::put` writes what `put_tagged_row` writes, whatever the rows share: runs of rows
+    /// with the same leading values (the same allocations), a run's values changing, a place
+    /// that differs row after row, rows sharing nothing, a NULL, a value `same_value` doesn't
+    /// compare, a shorter row.
+    #[test]
+    fn lead_rows_are_put_tagged_rows() {
+        let text = |s: &str| Value::Text(Arc::from(s));
+        let num = |i: i64| Value::Numeric(Arc::new(crate::types::numeric::Numeric::from_i64(i)));
+        let mut rows: Vec<Vec<Value>> = Vec::new();
+        for outer in 0..6 {
+            let (a, b, c) = (text(&format!("supplier {outer}")), num(outer * 1000 + 7), text("a comment of some length"));
+            for inner in 0..5 {
+                let lead = if outer == 3 { Value::Null } else { a.clone() };
+                rows.push(vec![lead, b.clone(), Value::Int4(outer as i32), c.clone(), Value::Int4(inner), num(inner)]);
+            }
+        }
+        // (Equal strings of other allocations, a float in the lead, a shorter row.)
+        for i in 0..4 {
+            rows.push(vec![text("same"), Value::Float8(1.5), Value::Int4(i), text("same"), Value::Int4(i), num(1)]);
+        }
+        rows.push(vec![text("short"), Value::Int4(1)]);
+        rows.push(vec![text("short"), Value::Int4(1)]);
+        for start in [0, 7, 30] {
+            let mut lead = Lead::default();
+            for (i, r) in rows[start..].iter().enumerate() {
+                let (mut a, mut b) = (Vec::new(), Vec::new());
+                lead.put(&mut a, [i as u32, 40], r);
+                put_tagged_row(&mut b, [i as u32, 40], r);
+                assert_eq!(a, b, "row {} from {start}", start + i);
+            }
+        }
+        // (Rows that share nothing: every row whole from the third on.)
+        let mut lead = Lead::default();
+        for i in 0..5 {
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            let r = vec![Value::Int4(i), text("x")];
+            lead.put(&mut a, [1, 2], &r);
+            put_tagged_row(&mut b, [1, 2], &r);
+            assert_eq!(a, b);
+        }
+        assert!(lead.started && lead.vals.is_empty());
+    }
 }

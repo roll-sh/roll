@@ -101,7 +101,7 @@ pub struct OrderLen {
 
 impl OrderLen {
     pub fn of(&mut self, row: &[Value], types: &[DataType], order: &[usize], ctx: &super::ExecCtx) -> i64 {
-        if self.started && self.vals.is_empty() || super::hashjoin::lead_off() {
+        if self.started && self.vals.is_empty() {
             return minimal_tuple_len_order(row, types, order, ctx);
         }
         if !self.started {
