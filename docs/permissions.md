@@ -524,8 +524,34 @@ first, so they can't hide what runs, and anything that makes or changes credenti
     made. roll no longer hands an owner role a function a trigger or rule (a view's too) calls on a
     relation that stays a superuser's, and a relation the project's superuser made is the app
     role's after the next deploy.
+  - An owner can set what every session on the database starts with, the superuser's too:
+    `ALTER DATABASE main SET role = <itself>` makes each new session of the superuser's that
+    role (`RESET ROLE` goes back to it), under the row-level security it forced on its own
+    tables, so roll's SQL as the superuser would run with the owner's rights and skip the rows a
+    policy hides (roll previews' masking left a real email in a preview this way). So:
+    - Every session roll opens for its own SQL as the superuser starts as it, checked: `role=none`
+      and `row_security=off` at connect (`roles::catalog_only`, with the pinned path), then
+      `roles::NO_TRIGGERS` first, which runs `SET ROLE NONE` (the session's own user; `RESET
+      ROLE` would go back to the database's `role`) and `SET row_security = off`, and refuses
+      to go on unless `current_user` is a superuser. With row security off a superuser sees
+      every row, and a session that isn't one gets an error, never a filtered answer. rolld's
+      SQL through the `/query` route (roll secrets' links) starts with `NO_TRIGGERS` too. A
+      database's `session_authorization` never applies: the login's outranks it.
+    - In the same places as the take-back above, roll resets the database's settings that change
+      who a session runs as or what it sees, on the database and for a superuser in it (`ALTER
+      DATABASE … RESET`, `ALTER ROLE … IN DATABASE … RESET`): `role`, `session_authorization`,
+      `row_security`, `search_path` and `default_transaction_read_only` (which would make roll's
+      own writes fail). Each reset is in the query's `notices` and rolld's log. The operator's
+      own settings look the same, so only those names are reset, and the notice says how to keep
+      one on a role of your own (`ALTER ROLE … IN DATABASE main SET …`): a role's own settings
+      apply to its sessions alone, and roll leaves them. Others (`work_mem`, a timeout) are
+      left: a timeout can fail roll's SQL, never run it as anyone else.
+    `a_databases_role_setting_never_makes_rolls_superuser_sql_the_owners` sets `role` from a
+    branch's app role and from a writer through `roll_owner`, with a policy that hides a row,
+    and checks every kind of roll's SQL runs as the superuser and sees it.
   - The operator's own SQL and an `admin` grant's is theirs, so it keeps the database's
-    `search_path` (`SELECT * FROM users` has to work) and its triggers. Where the app's role or
+    settings, `role` included (a session of roll's own resets the hazardous ones just before
+    it), `search_path` (`SELECT * FROM users` has to work) and its triggers. Where the app's role or
     a write-only grant
     could have planted something, qualify what you call (`pg_catalog.format(…)`, `public.users`)
     or start with `SET search_path = pg_catalog, pg_temp`, or send the SQL with a grant that may
