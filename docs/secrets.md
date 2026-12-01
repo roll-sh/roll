@@ -917,7 +917,7 @@ roll secrets unseal                                   # each holder: their share
   and in every share, so without it whoever posted a threshold first would choose the key.
 - **A setting from before the key check.** `roll secrets key split` printed `<split id>:<threshold>`
   until December 2026, and rolld still takes it where the store can check the key itself: it
-  recorded the key's check (every store does the first time it opens after December 2026), or a
+  recorded the key's check (every store does each time it opens, from this version on), or a
   project's data key opens with it. Existing nodes unseal as they did, with the same shares. Where
   it can't (a new store, or one that recorded only the key's id, from before checks were recorded,
   and has no data key sealed by the deployment key), it unseals nothing: the last share is
