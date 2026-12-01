@@ -1543,13 +1543,16 @@ search on 10,000 documents (of 356-376 µs, 205-228 charged). Requests used to b
 $0.005 a million (2,000 small requests a vCPU-second, 500 µs each): a cheap request now costs
 less than that, a heavy one what it used.
 
-What measuring costs: two reads of the thread's CPU clock per region, about 0.22 µs each on this
-server (a system call: the thread clock has no vDSO path), and a region per poll, blocking section
-or pool slice (by the code, 1-2 for `GET /` and 3-5 for a `term` search): an estimated 0.5-1 µs of a
-ping's 75 µs and 1-2 µs of a search's 340 µs, under 1%.
-Three alternating rounds before and after (the same build settings, the server's own CPU per
-request) read 73-78 µs against 74-87 µs for `GET /` and 318-361 µs against 356-376 µs for the
-search, a difference inside each side's own spread on a server under other builds' load.
+What measuring costs: two reads of the thread's CPU clock per region (a poll, a blocking section, a
+pool slice), about 0.22 µs each on this server (a system call: the thread clock has no vDSO path).
+Counted with `perf stat` over 5,000 requests, three alternating rounds before and after (the same
+build settings): `GET /` makes 2 of those calls (one region) and a `term` search 8 (four); user
+instructions per request don't move (70.1k-76.1k before, 70.3k-70.4k after for `GET /`;
+561.6k-566.1k before, 562.9k-564.0k after for the search), and the kernel's grow by about the
+calls (some 13k instructions for the search's eight). That is about 0.45 µs of a ping's 75 µs and
+1.8 µs of a search's 340 µs, about 0.5%. The server's CPU time per request (three rounds of 10,000,
+from `/proc`) read 73-78 µs against 74-87 µs for `GET /` and 318-361 µs against 356-376 µs for the
+search: inside each side's own spread, on a server under other builds' load.
 
 **Usage across clusters.** `GET /v1/search/usage?days=30` (`roll search usage`, the MCP tool
 `search_usage_all`, the Search page's usage panel) sums the clusters the caller reaches (a person's own and their projects' as
