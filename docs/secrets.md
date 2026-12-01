@@ -904,24 +904,30 @@ roll secrets unseal                                   # each holder: their share
   over, and the log says why (never with a share).
 - **The key is checked against the setting and the store.** The key check is the first 32 hex
   characters of SHA-256(`roll-secrets:unseal:v1` ‖ the key), which reveals nothing of the key, and
-  the combined key must give it. roll secrets also records the deployment key's id (the
-  12-hex-character id customer-wrapped keys already carry) each time it opens with a key that
-  opens its data, and a rotation moves it on. The combined key must be the one recorded, or open a
-  project's data key. A store with nothing to check against yet (a new one) has only the setting's
-  check, and that's what it's for: shares that combine into any key at all can be made from the
-  split's id and threshold alone, both in the setting and in every share, so without it whoever
-  posted a threshold first would choose a new store's key. The check is 128 bits rather than the
-  key id because finding another key with a given 48-bit id is within reach of anyone who reads
-  the setting.
+  the combined key must give it. roll secrets also records the key's check in the store (with its
+  12-hex-character id, the one customer-wrapped keys already carry) each time it opens with a key
+  that opens its data, and a rotation moves it on. The combined key must have the check recorded,
+  or open a project's data key, whatever form the setting has. An id alone is never enough: the
+  id is 48 bits, and finding another key with a given id is within reach of anyone who reads it
+  (from the store, a backup or a customer-wrapped key), so shares forged for such a key would
+  otherwise unseal the node with a key of their maker's choosing. A store with nothing else to
+  check against (a new one, or one that recorded only an id and whose data keys are all
+  customer-wrapped) has only the setting's check, and that's what it's for: shares that combine
+  into any key at all can be made from the split's id and threshold alone, both in the setting
+  and in every share, so without it whoever posted a threshold first would choose the key.
 - **A setting from before the key check.** `roll secrets key split` printed `<split id>:<threshold>`
-  until December 2026, and rolld still takes it: a store that has opened before (it recorded its
-  key id, or has projects) checks the key itself, so existing nodes unseal as they did, with the
-  same shares. On a new store it unseals nothing: the last share is answered 409, and every share
-  is dropped. To move to the new form, unseal once as before: rolld logs the full setting with the
-  check (`roll_secret_key_sealed=<split id>:<threshold>:<key check>`; the check names the key, it
-  reveals nothing of it), so set that and restart, one node at a time. Or compute it on a machine
-  where the holders combine the key: `roll secrets key combine | roll secrets key split …` gives a
-  new split and its full setting (hand out its shares, and have holders destroy the old ones).
+  until December 2026, and rolld still takes it where the store can check the key itself: it
+  recorded the key's check (every store does each time it opens, from this version on), or a
+  project's data key opens with it. Existing nodes unseal as they did, with the same shares. Where
+  it can't (a new store, or one that recorded only the key's id, from before checks were recorded,
+  and has no data key sealed by the deployment key), it unseals nothing: the last share is
+  answered 409, every share is dropped, and it isn't counted as a failure. To move to the new form,
+  unseal once as before: rolld logs the full setting with the check
+  (`roll_secret_key_sealed=<split id>:<threshold>:<key check>`; the check names the key, it reveals
+  nothing of it), so set that and restart, one node at a time. Or compute it on a machine where
+  the holders combine the key: `roll secrets key combine | roll secrets key split …` gives a new
+  split and its full setting (hand out its shares, and have holders destroy the old ones). A store
+  answering 409 needs one of those, or one start with `ROLL_SECRET_KEY`, which records the check.
 - **Who may unseal.** The route needs no token (it's public in rolld's gate): before the key exists
   there's nothing to authenticate against, so the shares are the credential, as in Vault. One
   address may post 10 shares a minute; a split may fail 5 times an hour (failures are kept in the
