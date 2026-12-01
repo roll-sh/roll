@@ -344,7 +344,9 @@ impl LazyRows {
     }
 
     /// A row of the column block of buffer `buf` (`buf_of`) into `batch`, unmade: `len`
-    /// bytes, its block's row `row`.
+    /// bytes, its block's row `row`. (`len` sizes the buffer it is made into; a reader of some
+    /// columns alone, which makes its rows of those, may give any length but 0: an index's
+    /// fetch by key has none to give, `IndexChunk::fetch_in`.)
     pub fn push(&mut self, batch: &mut RowBatch, key: &[u8], buf: u32, len: usize, row: u32) {
         batch.push_ent(key, buf, 0, len);
         self.note(batch, 1, row);

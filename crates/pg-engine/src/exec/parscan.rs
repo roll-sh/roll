@@ -2144,14 +2144,23 @@ impl IndexChunk {
                             }
                         }
                     }
-                    // (Rows of column blocks made of the reader's columns alone.)
-                    Ok(None) if L && let Some(m) = mask.as_deref() => {
-                        let got = store.get_sorted_cols(&keys, *ts, true, m).inspect_err(|_| *done = true)?;
+                    // (Rows of column blocks left unmade, the reader's columns decoded from their
+                    // blocks (`Pre::decode_lazy`), or made of those alone: the reader reads some
+                    // columns only (`mask`), so an unmade row's length isn't asked for but to
+                    // size its buffer: 1 stands for it.)
+                    Ok(None) if L && mask.is_some() && lazy.is_some() => {
+                        let lazy = lazy.as_deref_mut().expect("lazy rows");
+                        let got = store.point_reader(*ts, false).get_sorted_found(&keys).inspect_err(|_| *done = true)?;
                         for (e, d) in ds.iter().enumerate() {
-                            if let Ok(j) = place(e, d)
-                                && let Some(v) = &got[j]
-                            {
-                                b.push(d, v.clone());
+                            if let Ok(j) = place(e, d) {
+                                match &got[j] {
+                                    Some(crate::storage::point::Found::Col(blk, row)) => {
+                                        let buf = lazy.buf_of(b, blk);
+                                        lazy.push(b, d, buf, 1, *row);
+                                    }
+                                    Some(crate::storage::point::Found::Bytes(v)) => b.push(d, v.clone()),
+                                    None => {}
+                                }
                             }
                         }
                     }
