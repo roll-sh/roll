@@ -234,7 +234,7 @@ impl Control {
             "{}DO $roll$ BEGIN EXECUTE format('ALTER ROLE %I PASSWORD %L', {}::text, {}::text); END $roll$;",
             crate::roles::NO_TRIGGERS,
             quote(&branch.id),
-            quote(to)
+            quote(&crate::roles::scram_verifier(to))
         );
         self.query(&ep.id, &sql, SqlAs::Internal).await?;
         self.store.set_app_password(&branch.id, to)?;

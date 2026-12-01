@@ -771,7 +771,7 @@ impl Postgres {
         // The SCRAM verifier, not the password: a statement that fails is logged by the compute.
         let sql = format!(
             "CREATE ROLE {role} LOGIN PASSWORD '{}' VALID UNTIL '{until}'; GRANT pg_read_all_data, pg_write_all_data TO {role}; GRANT ALL ON SCHEMA public TO {role}; GRANT CREATE ON DATABASE \"{}\" TO {role};",
-            scram_verifier(&password),
+            pg_control::roles::scram_verifier(&password),
             db.replace('"', "\"\""),
         );
         Ok((endpoint, sql, url))
@@ -1046,7 +1046,7 @@ impl LinkProvider for Postgres {
         .replace("{r}", &role);
         let url = role_url(&b, &role, &password)?;
         // The SCRAM verifier, not the password: a statement that fails is logged by the compute.
-        let sql = format!("{CATALOG_ONLY} CREATE ROLE {role} LOGIN PASSWORD '{}' {until}; {grants}", scram_verifier(&password));
+        let sql = format!("{CATALOG_ONLY} CREATE ROLE {role} LOGIN PASSWORD '{}' {until}; {grants}", pg_control::roles::scram_verifier(&password));
         self.0.call(Method::POST, &format!("/v1/endpoints/{}/query", enc(&endpoint)), Some(json!({ "sql": sql })))?;
         let parts = BTreeMap::from([
             ("role_url".to_string(), Value::new(url)),
@@ -1114,29 +1114,6 @@ const OWNER_ROLE: &str = "IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 
      EXECUTE COALESCE((SELECT format('GRANT roll_owner TO %I', o.rolname) FROM pg_database d JOIN pg_roles o ON o.oid = d.datdba \
        WHERE d.datname = current_database() AND o.rolname <> 'roll_owner' AND o.rolname NOT LIKE 'pg\\_%' \
          AND NOT (o.rolsuper OR o.rolcreaterole OR o.rolcreatedb OR o.rolreplication OR o.rolbypassrls)), 'SELECT 1');";
-
-/// A SCRAM-SHA-256 verifier (RFC 5802/7677, as Postgres stores it): Postgres takes it as a
-/// role's password, so the password itself never reaches the database.
-fn scram_verifier(password: &str) -> String {
-    use base64::Engine as _;
-    use hmac::{Hmac, Mac};
-    use sha2::{Digest, Sha256};
-    const ITERATIONS: u32 = 4096;
-    let mut salt = [0u8; 16];
-    getrandom::fill(&mut salt).expect("system randomness");
-    let mut salted = [0u8; 32];
-    pbkdf2::pbkdf2::<Hmac<Sha256>>(password.as_bytes(), &salt, ITERATIONS, &mut salted).expect("a valid output length");
-    let mac = |key: &[u8], msg: &[u8]| {
-        let mut m = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("any key length");
-        m.update(msg);
-        m.finalize().into_bytes()
-    };
-    let client = mac(&salted, b"Client Key");
-    let stored = Sha256::digest(client);
-    let server = mac(&salted, b"Server Key");
-    let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
-    format!("SCRAM-SHA-256${ITERATIONS}:{}${}:{}", b64(&salt), b64(&stored), b64(&server))
-}
 
 /// Redis: the database's URLs and token (live); rotating resets its password.
 struct Redis(Api);

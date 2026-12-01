@@ -223,7 +223,7 @@ impl roll_secrets::outside::OutsideDb for Engine {
             return Ok(());
         }
         // Checked by roll-secrets (lowercase letters, digits, _), quoted anyway.
-        let sql = format!("ALTER ROLE {} PASSWORD '{}'", ident(role), postgres_protocol::password::scram_sha_256(password.as_bytes()));
+        let sql = format!("ALTER ROLE {} PASSWORD '{}'", ident(role), pg_control::roles::scram_verifier(password));
         self.run(url, ca, move |c| Box::pin(async move { c.batch_execute(&sql).await.map_err(db_error) }))
     }
 
@@ -253,7 +253,7 @@ impl roll_secrets::outside::OutsideDb for Engine {
         if let Some(u) = self.cql(url)? {
             return self.cq(u, ca, async move |c| cql::create_login(c, name, password, group).await);
         }
-        let sql = format!("CREATE ROLE {} LOGIN PASSWORD '{}' VALID UNTIL '{}' IN ROLE {}", ident(name), postgres_protocol::password::scram_sha_256(password.as_bytes()), stamp(until)?, ident(group));
+        let sql = format!("CREATE ROLE {} LOGIN PASSWORD '{}' VALID UNTIL '{}' IN ROLE {}", ident(name), pg_control::roles::scram_verifier(password), stamp(until)?, ident(group));
         self.run(url, ca, move |c| Box::pin(async move { c.batch_execute(&sql).await.map_err(db_error) }))
     }
 
@@ -347,7 +347,7 @@ impl roll_secrets::outside::OutsideDb for Engine {
         if !(url.starts_with("postgres://") || url.starts_with("postgresql://")) {
             return Err(unrotatable(url));
         }
-        let sql = format!("ALTER ROLE CURRENT_USER PASSWORD '{}'", postgres_protocol::password::scram_sha_256(password.as_bytes()));
+        let sql = format!("ALTER ROLE CURRENT_USER PASSWORD '{}'", pg_control::roles::scram_verifier(password));
         self.run(url, ca, move |c| Box::pin(async move { c.batch_execute(&sql).await.map_err(db_error) }))
     }
 }

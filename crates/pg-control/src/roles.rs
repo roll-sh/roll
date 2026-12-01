@@ -147,9 +147,9 @@ pub const TOOK_BACK: &str = "01R0L";
 
 /// Makes (or re-passwords) the role and gives it the app's objects: what the superuser owns,
 /// and what the roles of the project's other branches (`{others}`: an array literal) own in
-/// this branch's copy. `{role}` and `{password}` are quoted literals. Extension members, the
-/// system schemas, and sequences owned by a column (they follow their table) are left as they
-/// are. Only the catalog's names resolve, and no trigger fires. Changing an owner locks the
+/// this branch's copy. `{role}` and `{password}` (a SCRAM verifier) are quoted literals.
+/// Extension members, the system schemas, and sequences owned by a column (they follow their
+/// table) are left as they are. Only the catalog's names resolve, and no trigger fires. Changing an owner locks the
 /// object: on a database in use (the root branch's, an app connected) it waits 10 s at most for
 /// each, then fails with nothing changed, never queueing the app's queries behind a long
 /// transaction. It starts by taking back what an older one handed over: event triggers'
@@ -296,9 +296,38 @@ pub fn catalog_only(pg_version: u32) -> &'static str {
 }
 
 /// `ROLE_SQL` for `role` with `password`, taking what `others` (the roles of the project's
-/// other branches) own here too.
+/// other branches) own here too. The role gets the password's [`scram_verifier`], never the
+/// password itself.
 pub fn role_sql(role: &str, password: &str, others: &[String]) -> String {
     let quote = |v: &str| format!("'{}'", v.replace('\'', "''"));
     let others = format!("ARRAY[{}]::text[]", others.iter().map(|o| quote(o)).collect::<Vec<_>>().join(", "));
-    ROLE_SQL.replace("{role}", &quote(role)).replace("{password}", &quote(password)).replace("{others}", &others)
+    ROLE_SQL.replace("{role}", &quote(role)).replace("{password}", &quote(&scram_verifier(password))).replace("{others}", &others)
+}
+
+/// A SCRAM-SHA-256 verifier for `password` (RFC 5802/7677:
+/// `SCRAM-SHA-256$4096:<salt>$<StoredKey>:<ServerKey>`, as Postgres stores it). Postgres takes
+/// it as a role's password, so the password itself never reaches the database: a statement
+/// that fails is logged by the compute with its text.
+pub fn scram_verifier(password: &str) -> String {
+    postgres_protocol::password::scram_sha_256(password.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_roles_password_goes_to_postgres_as_a_verifier() {
+        let password = crate::ids::new_password();
+        let sql = super::role_sql("br_1", &password, &[]);
+        assert!(!sql.contains(&password));
+        let verifier = sql.split("pw text := '").nth(1).and_then(|v| v.split('\'').next()).unwrap();
+        let (head, keys) = verifier.split_once('$').and_then(|(m, rest)| Some((m, rest.split_once('$')?))).unwrap();
+        assert_eq!(head, "SCRAM-SHA-256");
+        let (iterations, salt) = keys.0.split_once(':').unwrap();
+        assert_eq!(iterations, "4096");
+        use base64::Engine as _;
+        let b64 = |v: &str| base64::engine::general_purpose::STANDARD.decode(v).unwrap().len();
+        assert_eq!(b64(salt), 16);
+        let (stored, server) = keys.1.split_once(':').unwrap();
+        assert_eq!((b64(stored), b64(server)), (32, 32));
+    }
 }
