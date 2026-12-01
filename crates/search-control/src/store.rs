@@ -904,7 +904,7 @@ impl Store {
             x.execute(
                 "UPDATE search_clusters SET flavor = ?2, password = ?3, idle_timeout_s = ?4, max_in_flight = ?5, max_body_mb = ?6,
                  destructive_requires_name = ?7, password_rotated_at = ?8, ip_allowlist = ?9, cors = ?10, browser_per_minute = ?11, reindex_whitelist = ?12, protected = ?13,
-                 spend_cap_usd = ?14, spend_capped_at = ?15 WHERE id = ?1",
+                 spend_cap_usd = ?14 WHERE id = ?1",
                 params![
                     c.id,
                     c.flavor,
@@ -919,8 +919,7 @@ impl Store {
                     c.browser_per_minute,
                     whitelist_json(&c.reindex_whitelist),
                     c.protected,
-                    c.spend_cap_usd,
-                    c.spend_capped_at
+                    c.spend_cap_usd
                 ],
             )?;
             Ok::<_, code_sql::Error>(Ok(()))

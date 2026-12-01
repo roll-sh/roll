@@ -100,41 +100,44 @@ impl Control {
         self.call(c, req).await
     }
 
-    /// When `c` is at its cap now, after its cap became `cap` (`PATCH`): lifted at once by a cap
-    /// above this month's cost, set at once by one below it.
-    pub(crate) async fn capped_with(&self, c: &SearchCluster, cap: Option<f64>) -> Result<Option<i64>> {
-        if cap.is_none() {
-            return Ok(None);
-        }
-        let now_s = now();
-        Ok(capped_at(c, cap, self.month_cost(c, now_s).await?, now_s))
+    /// Compares `c`'s month so far with its cap now (a `PATCH` that set it: lifted at once by a
+    /// cap above this month's cost, reached at once by one below) and applies what changed.
+    pub(crate) async fn recheck_spend_cap(&self, c: SearchCluster) -> Result<SearchCluster> {
+        Ok(self.judge_spend_cap(c, now()).await?)
     }
 
     /// Every capped cluster's month against its cap (the metering pass's, after its usage is in
-    /// the catalog; every node of a fleet runs it, and their writes agree). A cluster that just
-    /// reached it gets its new description on this node and is unloaded if always on; one whose
-    /// cap went up or whose month ended is open again.
+    /// the catalog; every node of a fleet runs it, and their writes agree).
     pub(crate) async fn enforce_spend_caps(&self) -> anyhow::Result<()> {
         let now_s = now();
         for c in self.store.spend_capped().await? {
-            let at = capped_at(&c, c.spend_cap_usd, self.month_cost(&c, now_s).await?, now_s);
-            let changed = at.is_some() != c.spend_capped_at.is_some() && self.store.set_spend_capped(&c.id, c.spend_capped_at, at).await?;
-            // Another node may have written it: what's loaded here follows the catalog.
-            let loaded = self.node.get_loaded(&c.name);
-            if changed || loaded.as_ref().is_some_and(|l| l.spec().spend_capped.is_some() != at.is_some()) {
-                self.apply_spec_now(&c.name).await;
-            }
-            if at.is_some() && loaded.is_some() && c.idle_timeout_s == 0 {
-                self.node.unload(&c.name).await;
-            }
-            if changed {
-                tracing::info!(cluster = c.name, capped = at.is_some(), cap = c.spend_cap_usd, "search cluster spend cap");
-            }
-            if at.is_none() && changed {
-                self.open_always_on(&SearchCluster { spend_capped_at: None, ..c }).await;
-            }
+            self.judge_spend_cap(c, now_s).await?;
         }
         Ok(())
+    }
+
+    /// Records whether `c` is at its cap (a compare-and-swap on what it was: a settings change
+    /// never writes it, so none undoes this). A cluster that just reached it gets its new
+    /// description on this node and is unloaded if always on; one whose cap went up or whose month
+    /// ended is open again. What's loaded here follows the catalog, whichever node wrote it.
+    async fn judge_spend_cap(&self, c: SearchCluster, now_s: i64) -> anyhow::Result<SearchCluster> {
+        let at = capped_at(&c, c.spend_cap_usd, self.month_cost(&c, now_s).await?, now_s);
+        let changed = at.is_some() != c.spend_capped_at.is_some() && self.store.set_spend_capped(&c.id, c.spend_capped_at, at).await?;
+        let c = if changed { SearchCluster { spend_capped_at: at, ..c } } else { c };
+        let loaded = self.node.get_loaded(&c.name);
+        if changed || loaded.as_ref().is_some_and(|l| l.spec().spend_capped.is_some() != c.spend_capped_at.is_some()) {
+            self.apply_spec_now(&c.name).await;
+        }
+        if c.spend_capped_at.is_some() && loaded.is_some() && c.idle_timeout_s == 0 {
+            self.node.unload(&c.name).await;
+        }
+        if changed {
+            tracing::info!(cluster = c.name, capped = at.is_some(), cap = c.spend_cap_usd, "search cluster spend cap");
+            if at.is_none() {
+                self.open_always_on(&c).await;
+            }
+        }
+        Ok(c)
     }
 
     /// Usage over the last `days` of `clusters` (a person's, as the route narrows them), each with

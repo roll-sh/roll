@@ -1846,23 +1846,22 @@ impl Control {
     /// request runs, or as soon as none does; until then it keeps its current ones. Making the
     /// cluster always-on past the owner's `caps.always_on` is refused (409).
     pub async fn update(&self, id: &str, o: ClusterOptions, caps: Caps) -> Result<SearchCluster> {
+        let new_cap = o.spend_cap_usd.is_some();
+        let c = self
+            .update_with(id, caps, move |c| {
+                // A branch is never protected (one from before the mark may be: it can be opened).
+                if c.parent_id.is_some() && o.protected == Some(true) {
+                    return Err(ControlError::Invalid(format!("protected: {} is a branch, and a branch is never protected", c.name)));
+                }
+                *c = Self::apply(c.clone(), o)?;
+                Ok(())
+            })
+            .await?;
+        if !new_cap {
+            return Ok(c);
+        }
         // A new cap applies at once: lifted by one above this month's cost, reached by one below.
-        let capped = match o.spend_cap_usd {
-            Some(cap) => Some(self.capped_with(&self.get(id).await?, crate::spend::check_cap(cap)?).await?),
-            None => None,
-        };
-        self.update_with(id, caps, move |c| {
-            // A branch is never protected (one from before the mark may be: it can be opened).
-            if c.parent_id.is_some() && o.protected == Some(true) {
-                return Err(ControlError::Invalid(format!("protected: {} is a branch, and a branch is never protected", c.name)));
-            }
-            *c = Self::apply(c.clone(), o)?;
-            if let Some(at) = capped {
-                c.spend_capped_at = at;
-            }
-            Ok(())
-        })
-        .await
+        self.recheck_spend_cap(c).await
     }
 
     /// Changes cluster `id` with `f`, which reads and writes the row as it stands under the
