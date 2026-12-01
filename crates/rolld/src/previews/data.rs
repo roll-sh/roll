@@ -2397,8 +2397,8 @@ mod tests {
         for email in shown("SELECT email FROM s.people UNION ALL SELECT email FROM s.visits").await {
             assert!(email[0].starts_with("user-") && email[0].ends_with("@example.invalid"), "a real value is still served: {email:?}");
         }
-        let kept = "SELECT (SELECT string_agg(rulename || ev_enabled, ' ' ORDER BY rulename) FROM pg_rewrite WHERE ev_class = 's.people'::regclass) || ' ' || \
-                    (SELECT string_agg(tgrelid::regclass || '.' || tgname || tgenabled, ' ' ORDER BY tgrelid::regclass::text, tgname) FROM pg_trigger WHERE NOT tgisinternal)";
+        let kept = "SELECT (SELECT string_agg(rulename::text || ev_enabled::text, ' ' ORDER BY rulename) FROM pg_rewrite WHERE ev_class = 's.people'::regclass) || ' ' || \
+                    (SELECT string_agg(tgrelid::regclass::text || '.' || tgname::text || tgenabled::text, ' ' ORDER BY tgrelid::regclass::text, tgname) FROM pg_trigger WHERE NOT tgisinternal)";
         assert_eq!(shown(kept).await, [["copyO keepO s.visits.copy_oldO s.visits_2024.copy_oldO s.visits_2024.keep_oldO"]], "rules and triggers back as they were");
         // The plants are live: an ordinary update as the superuser runs them.
         server.connect("pv_planted").await.batch_execute("UPDATE s.people SET email = 'x'").await.unwrap();
