@@ -98,6 +98,9 @@ class Rolld(BaseHTTPRequestHandler):
             if (b.get("consumer"), b.get("seal_to")) != ("app:web", roll_secrets.public_key(KEY)):
                 return self.answer(400)
             return self.answer(200, {"sealed": BOX, "context": CONTEXT, "problems": [], "leases": [], "dynamic": [], "linked": ["DB_URL"]})
+        if self.path == "/v1/secrets/projects/prj_a/environments/staging/resolve":
+            # Something in between answers staging's resolve with production's box.
+            return self.answer(200, {"sealed": BOX, "context": CONTEXT, "problems": [], "leases": [], "dynamic": [], "linked": []})
         self.answer(404)
 
     def do_GET(self):
@@ -129,6 +132,9 @@ class AWorkload(unittest.TestCase):
 
         sealed = c.resolve_sealed("production", "app:web", KEY)
         self.assertEqual((sealed.values, sealed.linked), ({"DB_URL": "postgres://db/shop"}, ["DB_URL"]))
+        with self.assertRaises(roll_secrets.SecretsError) as e:
+            c.resolve_sealed("staging", "app:web", KEY)
+        self.assertEqual(e.exception.code, "sealed_context", "production's box opened as staging")
 
         seen, stop = [], threading.Event()
         first, changed = threading.Event(), threading.Event()
@@ -537,3 +543,72 @@ class AWatchDelta(unittest.TestCase):
         s["values"]["A"], s["versions"]["A"] = "9", 2
         self.assertTrue(got[2].wait(5))
         self.assertEqual((seen[2], s["full"]), ({"A": "9", "B": "3"}, 1), "a 404 reads in full")
+
+
+class Limited(BaseHTTPRequestHandler):
+    """A rolld whose values reads answer 429 with ``Retry-After: 1`` while ``limited``."""
+
+    state = {"digest": "d1", "limited": False, "refused": 0.0, "digests": [], "reads": []}
+
+    def log_message(self, *_):
+        pass
+
+    def answer(self, code, body, headers=()):
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        for h in headers:
+            self.send_header(*h)
+        self.end_headers()
+        self.wfile.write(json.dumps(body).encode())
+
+    def values(self):
+        s = Limited.state
+        s["reads"].append(time.monotonic())
+        if s["limited"]:
+            s["refused"] = s["refused"] or time.monotonic()
+            return self.answer(429, {"error": "too many reads", "code": "rate_limited"}, [("Retry-After", "1")])
+        self.answer(200, {"values": {"A": s["digest"]}, "problems": [], "leases": [], "dynamic": [], "linked": []})
+
+    def do_GET(self):
+        if urllib.parse.urlsplit(self.path).path.endswith("/digest"):
+            Limited.state["digests"].append(time.monotonic())
+            return self.answer(200, {"digest": Limited.state["digest"]})
+        self.values()
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.values()
+
+
+class AWatchAfterAFailedRead(unittest.TestCase):
+    def test_waits_before_asking_again(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Limited)
+        threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
+        self.addCleanup(server.shutdown)
+        c = roll_secrets.Client(f"http://127.0.0.1:{server.server_address[1]}", "rlt_x", project="prj_1")
+        s, seen, errors, stop = Limited.state, [], [], threading.Event()
+        got = [threading.Event() for _ in range(2)]
+        failed = threading.Event()
+
+        def on_change(v):
+            seen.append(v.values["A"])
+            got[len(seen) - 1].set()
+
+        def on_error(e):
+            errors.append(e)
+            failed.set()
+
+        watching = threading.Thread(target=c.watch, args=("production", on_change), kwargs={"every": 0.005, "stop": stop, "on_error": on_error})
+        watching.start()
+        self.addCleanup(watching.join)
+        self.addCleanup(stop.set)
+        self.assertTrue(got[0].wait(5))
+        s.update(digest="d2", limited=True)
+        self.assertTrue(failed.wait(5))
+        self.assertEqual((errors[0].status, errors[0].retry_after), (429, 1))
+        time.sleep(0.6)
+        # The digest still differs from what the watch holds, but nothing was asked meanwhile.
+        self.assertEqual([t for t in s["digests"] if t > s["refused"]], [], "asked again before Retry-After")
+        s["limited"] = False
+        self.assertTrue(got[1].wait(5))
+        self.assertGreaterEqual(s["reads"][-1] - s["refused"], 0.95)
