@@ -610,6 +610,45 @@ function query(q: object): string {
   return s ? `?${s}` : "";
 }
 
+/** One principal that can do it (`GET /v1/access/reach`; docs/permissions.md, "Who can do X"). */
+export interface ReachLine {
+  kind: "operator" | "admin" | "person" | "everyone" | "token" | "oauth" | "machine_client" | "enterprise_app" | "workload";
+  id: string;
+  name: string;
+  user?: string;
+  handle?: string;
+  /** `ask`: a person approves each request. */
+  outcome: "allow" | "ask";
+  /** The first of its rules with that effect. */
+  rule?: Rule;
+  /** A person's: the project and role that give it, or their own resource. */
+  role?: { project: string; role: string } | { own: true };
+  ask_otherwise?: boolean;
+  expires_at?: number;
+  last_used_at?: number;
+}
+
+export interface Reach {
+  product: string;
+  resource: string | null;
+  action: Action;
+  lines: ReachLine[];
+  total: number;
+  /** The id to ask `after` for the next page. */
+  next: string | null;
+  /** Set when the product decides people's own reach itself: they aren't listed. */
+  people?: string;
+}
+
+/** What gives a principal its reach, in words. */
+export function reachWhy(l: ReachLine): string {
+  if (l.role && "role" in l.role) return `${l.role.role} in ${l.role.project}`;
+  if (l.role) return "their own";
+  if (l.rule) return describeRule(l.rule);
+  if (l.ask_otherwise) return "asks for anything else";
+  return "everything";
+}
+
 /** Where the audit log streams to (a SIEM): signed batches of new rows, in order. */
 export interface AuditSink {
   id: string;
@@ -886,6 +925,9 @@ export const accessApi = {
   revoke: (id: string) => call<Grant>("DELETE", token(id)),
   /** The live tokens that need attention, each with its findings and their fixes. */
   checkup: () => call<Checkup[]>("GET", "/v1/access/checkup"),
+  /** Who can do one action on one resource, a page by id (an admin's; a person gets their own lines). */
+  whoCan: (q: { product: string; resource?: string; action: Action; environment?: string; index?: string; limit?: number; after?: string }) =>
+    call<Reach>("GET", `/v1/access/reach${query(q)}`),
   activity: (days = 7) => call<Activity>("GET", `/v1/access/activity?days=${days}`),
   /** The caller's newest `n` alerts, newest first (`?last=`: a person's are their own). */
   latestAlerts: async (n = 20) => (await call<{ events: Alert[] }>("GET", `/v1/access/alerts?last=${n}`)).events.slice().reverse(),

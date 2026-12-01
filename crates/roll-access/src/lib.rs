@@ -21,6 +21,7 @@ pub mod members;
 pub mod event_subs;
 pub mod oauth;
 pub mod rate;
+pub mod reach;
 pub mod sinks;
 pub mod client_credentials;
 pub mod enterprise;
@@ -385,6 +386,9 @@ pub struct Resolvers {
     /// Per product: the ids of the resources a person owns themselves (search: their clusters),
     /// for a product whose owner stays a source of trust beside projects (docs/members.md).
     pub owned: HashMap<&'static str, OwnedFn>,
+    /// Per product of [`Resolvers::owned`]: the person who owns resource `id` themselves (`usr_…`),
+    /// for "who can" (`crate::reach`), which lists them beside its projects' members.
+    pub owner: HashMap<&'static str, OwnerFn>,
     /// Per product whose resources have no environments (search's clusters): whether resource
     /// `id` is protected as a whole. An `unprotected` rule, a developer's default (docs/members.md,
     /// D3), reaches one only when this says `Some(false)`.
@@ -404,6 +408,9 @@ pub struct TrustMemo(HashMap<String, Option<roll_workspace::TrustBasis>>);
 
 /// The ids of `product`'s resources the person `user` (`usr_…`) owns.
 pub type OwnedFn = Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>;
+
+/// The person (`usr_…`) who owns `product`'s resource `id` (`None`: nobody, or not known).
+pub type OwnerFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 /// Whether environment `env` of resource `id` is protected (`None`: not known).
 pub type ProtectedFn = Arc<dyn Fn(&str, &str) -> Option<bool> + Send + Sync>;
@@ -455,6 +462,12 @@ impl Resolvers {
     /// own did before members (docs/members.md, "search").
     pub fn owned_fn(&mut self, product: &'static str, f: impl Fn(&str) -> Vec<String> + Send + Sync + 'static) {
         self.owned.insert(product, Arc::new(f));
+    }
+
+    /// Register who owns `product`'s resource `id` themselves: `f(id)`, the other way round from
+    /// [`Resolvers::owned_fn`].
+    pub fn owner_fn(&mut self, product: &'static str, f: impl Fn(&str) -> Option<String> + Send + Sync + 'static) {
+        self.owner.insert(product, Arc::new(f));
     }
 
     /// Register whether `product`'s resources, which have no environments, are protected:
@@ -800,20 +813,7 @@ impl Access {
     /// policy's `max_idle_days`, and its OAuth client still one the policy lets connect. The one
     /// test of a grant's standing: the gate's, and the one for what a grant set up that acts later.
     pub fn standing(&self, g: &store::Grant, now: i64) -> Standing {
-        if !g.usable(now) {
-            return Standing::Unusable;
-        }
-        if g.decoy {
-            return Standing::Decoy;
-        }
-        let policy = self.policy_now();
-        if policy.idle(g, now) {
-            Standing::Idle
-        } else if !policy.allows_grant(g) {
-            Standing::ClientNotAllowed
-        } else {
-            Standing::Honoured
-        }
+        standing_with(g, now, || self.policy_now())
     }
 
     /// Whether grant `grant` (an operator's scoped token: no person behind it), as it is now, may
@@ -1606,6 +1606,26 @@ impl Access {
             }
             Err(e) => Err(e.to_string()),
         }
+    }
+}
+
+/// [`Access::standing`] with the policy read only if it's needed (`policy`: read once for a whole
+/// list of grants, `crate::reach`).
+pub(crate) fn standing_with<P: std::borrow::Borrow<Policy>>(g: &store::Grant, now: i64, policy: impl FnOnce() -> P) -> Standing {
+    if !g.usable(now) {
+        return Standing::Unusable;
+    }
+    if g.decoy {
+        return Standing::Decoy;
+    }
+    let policy = policy();
+    let policy = policy.borrow();
+    if policy.idle(g, now) {
+        Standing::Idle
+    } else if !policy.allows_grant(g) {
+        Standing::ClientNotAllowed
+    } else {
+        Standing::Honoured
     }
 }
 

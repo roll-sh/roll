@@ -1261,6 +1261,9 @@ static ROWS: &[Row] = &[
     // How many tools each product has and their context cost: counts only, for the connect panel.
     row("GET", "/v1/mcp/toolsets", "access", R, Tgt::AnyGrant),
     row("GET", "/v1/access/checkup", "access", R, Tgt::Product),
+    // Who can do X on a resource: it names every principal that can, so it's admin, as secrets'
+    // own reach is (a person who isn't an admin sees only their own lines; docs/permissions.md).
+    row("GET", "/v1/access/reach", "access", ADMIN, Tgt::Product),
     row("POST", "/v1/access/tokens/{id}/tighten", "access", ADMIN, Tgt::Product),
     row("DELETE", "/v1/access/tokens/{id}/temporary/{approval}", "access", ADMIN, Tgt::Product),
     // A token asks for more for itself (a person decides): any grant may ask, as it may ask whoami.

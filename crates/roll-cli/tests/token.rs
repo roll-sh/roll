@@ -57,6 +57,10 @@ async fn a_token_from_the_cli_is_held_to_its_rules() {
     let ids = |args: &[&str]| json_of(&roll(&api, "", args)).as_array().unwrap().iter().map(|g| g["id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
     assert_eq!(ids(&["--json", "token", "list", "--product", "postgres"]), vec![id.clone()]);
     assert!(ids(&["--json", "token", "list", "--product", "postgres", "--resource", "prj_a"]).is_empty());
+    // Who can delete prj_a: the operator, and this token once a person approves.
+    let who = json_of(&roll(&api, "", &["--json", "token", "who-can", "postgres", "prj_a", "delete"]));
+    let lines: Vec<(String, String)> = who["lines"].as_array().unwrap().iter().map(|l| (l["id"].as_str().unwrap().to_string(), l["outcome"].as_str().unwrap().to_string())).collect();
+    assert_eq!(lines, vec![("operator".to_string(), "allow".to_string()), (id.clone(), "ask".to_string())]);
 
     // ROLL_TOKEN wins over ROLL_ADMIN_TOKEN: the scoped token is what's used.
     let me = json_of(&roll(&api, &token, &["--json", "token", "whoami"]));
