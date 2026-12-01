@@ -133,6 +133,23 @@ pub struct Planted {
 }
 
 /// One kind of linkable resource. Calls block (they run on the store's blocking threads).
+/// A rotation of a resource's own credential that failed ([`LinkProvider::rotate_source`]).
+#[derive(Debug)]
+pub struct SourceFailed {
+    pub error: Error,
+    /// The credential may have changed anyway: the product answered after it swapped it (a 5xx,
+    /// a redeploy that failed and kept the new one). Every reader moves on to what the product
+    /// holds now, and the rotation is recorded, before the error is returned.
+    pub changed: bool,
+}
+
+/// Failed before the product changed anything.
+impl From<Error> for SourceFailed {
+    fn from(error: Error) -> SourceFailed {
+        SourceFailed { error, changed: false }
+    }
+}
+
 pub trait LinkProvider: Send + Sync {
     fn kind(&self) -> &str;
     fn fields(&self) -> &[Field];
@@ -217,12 +234,13 @@ pub trait LinkProvider: Send + Sync {
         Ok(())
     }
     /// Rotate the resource's own credential (a database password), which `link`'s `live` fields
-    /// then read. `caller` asked for it, and roll secrets checked that they're an admin of the
-    /// folder: a product that rotates it through someone else's route (roll apps redeploying the
-    /// services that hold it) asks that route as them. `Ok(None)`: this kind has nothing to
-    /// rotate. `Ok(Some(notes))`: rotated, with what the caller should know (who still holds the
-    /// old one, what was redeployed), names only, never a value.
-    fn rotate_source(&self, r#ref: &str, link: &Link, caller: &crate::Caller) -> Result<Option<Vec<String>>> {
+    /// then read. `caller` asked for it, and roll secrets checked only that they're an admin of
+    /// the folder: the product's route is asked as them, so it decides whether they may (an
+    /// admin of a folder isn't thereby anyone on the product). `Ok(None)`: this kind has nothing
+    /// to rotate. `Ok(Some(notes))`: rotated, with what the caller should know (who still holds
+    /// the old one, what was redeployed), names only, never a value. An error says whether the
+    /// credential may have changed anyway ([`SourceFailed::changed`]).
+    fn rotate_source(&self, r#ref: &str, link: &Link, caller: &crate::Caller) -> std::result::Result<Option<Vec<String>>, SourceFailed> {
         let _ = (r#ref, link, caller);
         Ok(None)
     }

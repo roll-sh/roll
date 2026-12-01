@@ -7,7 +7,7 @@
 
 use crate::access::{Action, Caller, Scope};
 use crate::envs;
-use crate::links::{Link, Mode};
+use crate::links::{Link, Mode, SourceFailed};
 use crate::write::{Applied, Item, ItemAction, retire, seal_parts};
 use crate::{Error, Result, Secrets, names};
 use code_sql::{OptionalExtension, params};
@@ -75,6 +75,30 @@ fn lease_row(r: &code_sql::Row<'_>) -> code_sql::Result<Lease> {
 const LEASE_LIFE_MAX: i64 = 30 * 86_400_000;
 /// Who runs scheduled rotations.
 const ROTATION: &str = "roll:rotation";
+
+/// How long a live rotation's claim holds off another ([`Secrets::claim_live_rotation`]): longer
+/// than roll apps follows the redeploys of a Postgres link's rotation (15 minutes).
+const LIVE_ROTATION_HELD_MS: i64 = 20 * 60_000;
+
+/// A live link's rotation still running: a request that asks again (or stopped waiting) gets it,
+/// as a 202, instead of a second rotation.
+#[derive(Clone, Debug, Serialize)]
+pub struct Pending {
+    pub kind: String,
+    pub r#ref: String,
+    pub started_at: i64,
+}
+
+impl Applied {
+    fn pending(p: Pending) -> Applied {
+        let what = format!("{} {}", p.kind, p.r#ref);
+        let warnings = vec![format!(
+            "the rotation of {what}'s credential that started at {} is still going (roll apps redeploys what runs with it, 15 minutes at most), so this started none of its own: its `secrets.rotate` audit row and a rotation.succeeded or rotation.failed event say how it ends",
+            chrono::DateTime::from_timestamp_millis(p.started_at).map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)).unwrap_or_default()
+        )];
+        Applied { change: None, items: vec![], warnings, request: None, pending: Some(p) }
+    }
+}
 
 /// What one sweep did.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -369,6 +393,52 @@ impl Secrets {
         }
     }
 
+    /// Claim `link`'s resource for a rotation of its own credential, in one write: when it
+    /// started (what [`Secrets::release_live_rotation`] names), or the one already running. A
+    /// claim older than [`LIVE_ROTATION_HELD_MS`] is a node's that stopped midway, and is taken over.
+    fn claim_live_rotation(&self, link: &Link, caller: &Caller) -> Result<std::result::Result<i64, Pending>> {
+        let now = self.db.now_ms()?;
+        self.db.write(|c| {
+            let held: Option<i64> = c.query_row("SELECT started_at FROM live_rotations WHERE kind = ? AND ref = ?", params![link.kind, link.r#ref], |r| r.get(0)).optional()?;
+            if let Some(started_at) = held.filter(|at| *at > now - LIVE_ROTATION_HELD_MS) {
+                return Ok(Err(Pending { kind: link.kind.clone(), r#ref: link.r#ref.clone(), started_at }));
+            }
+            c.execute(
+                "INSERT INTO live_rotations (kind, ref, by, started_at) VALUES (?, ?, ?, ?) ON CONFLICT (kind, ref) DO UPDATE SET by = excluded.by, started_at = excluded.started_at",
+                params![link.kind, link.r#ref, caller.did(), now],
+            )?;
+            Ok::<_, Error>(Ok(now))
+        })
+    }
+
+    /// The claim [`Secrets::claim_live_rotation`] made at `started`, let go (a newer one stays).
+    fn release_live_rotation(&self, link: &Link, started: i64) {
+        let done = self.db.write(|c| c.execute("DELETE FROM live_rotations WHERE kind = ? AND ref = ? AND started_at = ?", params![link.kind, link.r#ref, started]).map_err(Error::from));
+        if let Err(e) = done {
+            tracing::warn!(kind = %link.kind, "a live rotation's claim wasn't let go (it lapses): {e}");
+        }
+    }
+
+    /// The live rotation of `key`'s resource still running, for a request that stopped waiting
+    /// for it (`…/rotate` answers within a minute): it goes on, and so does its record.
+    pub fn rotation_pending(&self, project: &str, slug: &str, path: &str, key: &str, caller: &Caller) -> Result<Applied> {
+        let path = names::path(path)?;
+        caller.need(Action::Write, &Scope::at(project, slug, &path).key(key))?;
+        let now = self.db.now_ms()?;
+        let pending = self.db.read(|c| {
+            let env = envs::by_slug(c, project, slug)?;
+            let link: Option<String> = c.query_row("SELECT link FROM secrets WHERE env_id = ? AND path = ? AND key = ? AND owner = ''", [&env.id, &path, key], |r| r.get(0)).optional()?.flatten();
+            let Some(link) = link.and_then(|l| serde_json::from_str::<Link>(&l).ok()).filter(|l| l.mode == Mode::Live) else { return Ok::<_, Error>(None) };
+            let at: Option<i64> = c.query_row("SELECT started_at FROM live_rotations WHERE kind = ? AND ref = ?", params![link.kind, link.r#ref], |r| r.get(0)).optional()?;
+            Ok(at.filter(|at| *at > now - LIVE_ROTATION_HELD_MS).map(|started_at| Pending { kind: link.kind, r#ref: link.r#ref, started_at }))
+        })?;
+        Ok(match pending {
+            Some(p) => Applied::pending(p),
+            // Done since (its row says how), or not a live link's (still being issued).
+            None => Applied { change: None, items: vec![], warnings: vec![format!("{key}'s rotation is still going, or finished just now: its `secrets.rotate` audit row and a rotation.succeeded or rotation.failed event say how it ended")], request: None, pending: None },
+        })
+    }
+
     /// A key linked to a public certificate takes the certificate its registration now holds
     /// (public_certs.rs: the background job, once it renewed).
     pub(crate) fn rotate_stored(&self, project: &str, slug: &str, path: &str, key: &str) -> Result<Applied> {
@@ -403,18 +473,45 @@ impl Secrets {
             Mode::Live => {
                 // Resetting the resource's own credential affects every environment that links it.
                 caller.need(Action::Admin, &Scope::at(project, slug, &path))?;
-                let Some(notes) = provider.rotate_source(&link.r#ref, &link, caller)? else {
-                    return Err(Error::BadRequest(format!("{} {} has no credential to rotate", link.kind, link.r#ref)));
+                // One rotation of a resource at a time, claimed before its product is asked: a
+                // retry while one runs (a client the edge cut off) answers that one.
+                let started = match self.claim_live_rotation(&link, caller)? {
+                    Ok(started) => started,
+                    Err(pending) => return Ok(Applied::pending(pending)),
                 };
-                // Every folder that links it live reads a new value now: their digests move.
-                self.source_changed(&link.kind, &link.r#ref)?;
+                let out = provider.rotate_source(&link.r#ref, &link, caller);
+                self.release_live_rotation(&link, started);
+                let (notes, failed) = match out {
+                    Ok(Some(notes)) => (notes, None),
+                    Ok(None) => return Err(Error::BadRequest(format!("{} {} has no credential to rotate", link.kind, link.r#ref))),
+                    Err(SourceFailed { error, changed: false }) => return Err(error),
+                    // The product may have swapped it before it failed: readers move on and the
+                    // rotation is recorded all the same, then the error is the answer.
+                    Err(SourceFailed { error, changed: true }) => (vec![], Some(error)),
+                };
+                // Every folder that links it live reads a new value now: their digests move, and
+                // the syncs that push it check theirs.
+                match (self.source_changed(&link.kind, &link.r#ref), &failed) {
+                    (Err(e), None) => return Err(e),
+                    (Err(e), Some(_)) => tracing::warn!(kind = %link.kind, "a failed rotation that may have changed the credential didn't move its readers: {e}"),
+                    (Ok(()), _) => {}
+                }
                 let mut data = serde_json::json!({ "mode": "live", "scheduled": caller.principal == ROTATION });
                 if leak {
                     data["via"] = serde_json::json!("leak");
                 }
-                let event = crate::events::Event::new(crate::events::Kind::RotationSucceeded, data);
-                self.audit_now_event(project, caller, "secrets.rotate", Some(slug), Some(&path), &[key.to_string()], &format!("rotated {} {}'s credential", link.kind, link.r#ref), Some(event));
-                Ok(Applied { change: None, items: vec![], warnings: notes, request: None })
+                let Some(error) = failed else {
+                    let event = crate::events::Event::new(crate::events::Kind::RotationSucceeded, data);
+                    self.audit_now_event(project, caller, "secrets.rotate", Some(slug), Some(&path), &[key.to_string()], &format!("rotated {} {}'s credential", link.kind, link.r#ref), Some(event));
+                    return Ok(Applied { change: None, items: vec![], warnings: notes, request: None, pending: None });
+                };
+                let why: String = error.to_string().chars().take(300).collect();
+                // A leak's and a scheduled run's failures are their callers' events
+                // (`note_rotation`); a person's is this one.
+                data["reason"] = serde_json::json!(why);
+                let event = (!leak && caller.principal != ROTATION).then(|| crate::events::Event::new(crate::events::Kind::RotationFailed, data));
+                self.audit_now_event(project, caller, "secrets.rotate", Some(slug), Some(&path), &[key.to_string()], &format!("rotating {} {}'s credential failed, and it may have changed: {why}", link.kind, link.r#ref), event);
+                Err(error)
             }
             Mode::Dynamic => Err(Error::BadRequest(format!("{key} is dynamic: every resolve issues a fresh credential"))),
             Mode::Managed if link.kind == crate::public_certs::KIND && !stored => {
@@ -440,7 +537,7 @@ impl Secrets {
                     return Err(e);
                 }
                 warnings.push(format!("roll is ordering a new certificate for {name}: {key} gets it once the CA issues it (rotation.succeeded), within minutes"));
-                Ok(Applied { change: None, items: vec![], warnings, request: None })
+                Ok(Applied { change: None, items: vec![], warnings, request: None, pending: None })
             }
             Mode::Managed => {
                 let cred = self.links.credential(&link).unwrap_or("default").to_string();
@@ -553,7 +650,7 @@ impl Secrets {
                         }
                         // The other keys it rewrote are named (with fingerprints) only to a reader.
                         items.retain(|d| (d.path == path && d.key == key) || caller.allows(Action::Read, &Scope::at(project, slug, &d.path).key(&d.key)));
-                        Ok(Applied { change: Some(change), items, warnings: vec![], request: None })
+                        Ok(Applied { change: Some(change), items, warnings: vec![], request: None, pending: None })
                     }
                     Err(e) => {
                         let _ = provider.revoke(&link.r#ref, &handle);

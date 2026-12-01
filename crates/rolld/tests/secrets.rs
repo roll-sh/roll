@@ -307,6 +307,13 @@ async fn links_resolve_to_working_credentials_and_follow_rotations_in_every_prod
     assert_ne!(rotated, url);
     assert_eq!(redis_auth(&rotated).await, "+OK", "the new password logs in");
     assert_ne!(redis_auth(&url).await, "+OK", "the old one doesn't");
+    // The rotation is asked of roll Redis as whoever asks: a token that administers every
+    // folder and nothing on Redis gets a 403, and the password stays.
+    let rules = json!([{ "product": "secrets", "resources": "*", "actions": { "read": "allow", "write": "allow", "reveal": "allow", "admin": "allow" } }]);
+    let token = r.post("/v1/access/tokens", json!({ "name": "folder-admin", "rules": rules })).await["token"].as_str().unwrap().to_string();
+    let a = r.http.post(format!("{}/v1/secrets/projects/{}/environments/production/secrets/REDIS_URL/rotate", r.api, p.id)).bearer_auth(&token).json(&json!({})).send().await.unwrap();
+    assert_eq!(a.status().as_u16(), 403, "{}", a.text().await.unwrap());
+    assert_eq!(p.value("REDIS_URL").await, rotated, "a refused rotation keeps the password");
 
     if !docker {
         eprintln!("postgres: skipped (its computes run in Docker; ROLL_SECRETS_DOCKER=1 links it)");

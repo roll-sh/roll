@@ -12,7 +12,7 @@
 use axum::body::Body;
 use axum::http::{Method, Request};
 use http_body_util::BodyExt;
-use roll_secrets::links::{Field, Issued, Link, LinkProvider, Links, Mode, Planted};
+use roll_secrets::links::{Field, Issued, Link, LinkProvider, Links, Mode, Planted, SourceFailed};
 use roll_secrets::{Error, KeySource, Keyring, Secrets, Value};
 use serde_json::{Value as Json, json};
 use std::collections::BTreeMap;
@@ -75,6 +75,32 @@ impl Acting {
         }
         did.strip_prefix("token:").map(|id| Acting::Grant(id.to_string()))
     }
+
+    /// Who a rotation of `what`'s own credential is asked as: the product's route decides it
+    /// through rolld's gate, as it would the caller's own request (an admin of a roll secrets
+    /// folder isn't thereby anyone on the product).
+    fn rotating(c: &roll_secrets::Caller, what: &str) -> roll_secrets::Result<Acting> {
+        Acting::of(c).ok_or_else(|| Error::Forbidden(format!("rotating {what}'s credential is asked of its product as whoever asks, and {} isn't someone roll can ask as: a person or their token is", c.did())))
+    }
+}
+
+/// A product's answer to rotating a resource's own credential: its JSON, or what failed.
+/// `swapped`: the statuses the product may answer after the credential changed (a 5xx, and roll
+/// apps' 409 for a redeploy that failed), which roll secrets records as a rotation.
+fn rotation_answer((status, v): (axum::http::StatusCode, Json), what: &str, swapped: impl Fn(u16) -> bool) -> Result<Json, SourceFailed> {
+    if status.is_success() {
+        return Ok(v);
+    }
+    // Products' errors name resources, never a credential.
+    let why = format!("{what}: {}", v["error"].as_str().unwrap_or(status.as_str()));
+    let error = match status.as_u16() {
+        400 => Error::BadRequest(why),
+        403 => Error::Forbidden(why),
+        404 => Error::NotFound(why),
+        409 => Error::Conflict("conflict", why),
+        s => Error::Link(format!("{why} ({s})")),
+    };
+    Err(SourceFailed { error, changed: swapped(status.as_u16()) })
 }
 
 impl Api {
@@ -479,7 +505,7 @@ pub fn store(args: &crate::Args, home: &Path) -> anyhow::Result<(code_sql::Targe
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Workspace>, open: bool, api: Api, access: Arc<roll_access::Access>, people: People, gateways: Arc<gateway::Gateways>, apps: Option<Arc<apps_control::Apps>>) -> anyhow::Result<Arc<Secrets>> {
+pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Workspace>, open: bool, api: Api, access: Arc<roll_access::Access>, people: People, gateways: Arc<gateway::Gateways>, apps: AppsAt) -> anyhow::Result<Arc<Secrets>> {
     let (target, pg) = store(args, home)?;
     let (keyring, key_source) = keyring(args, home, matches!(target, code_sql::Target::Postgres { .. }));
     if let Err(why) = &keyring {
@@ -490,7 +516,7 @@ pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Work
     // Syncs' webhooks go to private addresses only where roll code's may (local development).
     let allow_private = args.code_webhook_allow_private.unwrap_or(open);
     let guard = people.search.clone().map(|search| Arc::new(SearchGuard { workspace: workspace.clone(), search }));
-    let opts = roll_secrets::Options { keyring, key_source, links: links(api.clone(), guard, apps), syncs: syncs::kinds(api.clone(), allow_private), open, trust_forwarded_for: args.code_trust_forwarded_for, web_url, deliver: Some(Arc::new(syncs::AuditDeliver::new(allow_private, api))),
+    let opts = roll_secrets::Options { keyring, key_source, links: links(api.clone(), guard, Some(apps)), syncs: syncs::kinds(api.clone(), allow_private), open, trust_forwarded_for: args.code_trust_forwarded_for, web_url, deliver: Some(Arc::new(syncs::AuditDeliver::new(allow_private, api))),
         // Grants are looked up when a sync made by one pushes; identities' logins mint workload tokens.
         grants: Some(access.clone() as Arc<dyn roll_auth::Grants>),
         workloads: Some(Arc::new(Workloads(access.clone()))),
@@ -710,9 +736,19 @@ pub fn link_provider(api: &Api, kind: &str, search: Option<Arc<SearchGuard>>) ->
     }
 }
 
-/// The link providers of every product rolld serves. `apps`: roll apps on this node, whose
-/// services may hold a Postgres link's credential ([`Postgres`]'s rotation).
-fn links(api: Api, search: Option<Arc<SearchGuard>>, apps: Option<Arc<apps_control::Apps>>) -> Links {
+/// Where roll apps runs, whose deployments may log in with a Postgres link's credential
+/// ([`Postgres`]'s rotation).
+#[derive(Clone)]
+pub enum AppsAt {
+    /// On this node: it says which services link a database, and which environments run with a
+    /// branch of it.
+    Here(Arc<apps_control::Apps>),
+    /// Not on this node: the fleet says whether another node runs it ([`apps_control::rotate::runs_on`]).
+    Not(Arc<roll_cluster::Cluster>),
+}
+
+/// The link providers of every product rolld serves.
+fn links(api: Api, search: Option<Arc<SearchGuard>>, apps: Option<AppsAt>) -> Links {
     let mut l = Links::default();
     l.register(Arc::new(Postgres(api.clone(), apps)));
     l.register(Arc::new(Redis(api.clone())));
@@ -771,8 +807,9 @@ const fn issued(field: &'static str, label: &'static str, secret: bool, suggest:
 /// (pg-control's app role: it owns the app's database and objects, isn't a superuser and holds
 /// none of the roles that run programs or read the server's files) or a role made for the link.
 /// Rotating a live link re-passwords the branch's role ([`LinkProvider::rotate_source`]), through
-/// roll apps when one of its services holds it. `.1`: roll apps on this node.
-struct Postgres(Api, Option<Arc<apps_control::Apps>>);
+/// roll apps when one of its services holds it. `.1`: where roll apps runs (`None`: a provider
+/// that never rotates, a data copy's).
+struct Postgres(Api, Option<AppsAt>);
 
 impl Postgres {
     fn branch(&self, project: &str, link: &Link) -> roll_secrets::Result<Json> {
@@ -1150,39 +1187,55 @@ impl LinkProvider for Postgres {
         self.0.call(Method::POST, &format!("/v1/endpoints/{}/query", enc(endpoint)), Some(json!({ "sql": sql }))).map(|_| ())
     }
     /// A new password for the link's branch's own role, which `url`, `user` and `password` then
-    /// read. The root branch's role is also every roll apps service's that links the database
-    /// (one role, one password, which stops working for new logins at once): with one, the
-    /// rotation is roll apps' own (`…/links/postgres/{ref}/rotate`), asked as the caller, so it
-    /// redeploys the service with the new password before it ends the old one's sessions, and
-    /// the person needs deploy on the service as well. With none, pg-control's
-    /// `app-role {"rotate": true}`, which ends no session.
-    fn rotate_source(&self, r#ref: &str, link: &Link, caller: &roll_secrets::Caller) -> roll_secrets::Result<Option<Vec<String>>> {
+    /// read, asked as the caller (roll-access decides it on the product, as their own request).
+    /// The root branch's role is also every roll apps service's that links the database (one
+    /// role, one password, which stops working for new logins at once): with one, the rotation is
+    /// roll apps' own (`…/links/postgres/{ref}/rotate`), so it redeploys the service with the new
+    /// password before it ends the old one's sessions, and the person needs deploy on the service
+    /// as well. With none, pg-control's `app-role {"rotate": true}` (reveal on the project), which
+    /// ends no session. Refused when something of roll apps' runs with the role and it can't
+    /// redeploy it: an environment with data of its own on the branch, or roll apps on other
+    /// nodes only (this one can't ask which services link it).
+    fn rotate_source(&self, r#ref: &str, link: &Link, caller: &roll_secrets::Caller) -> Result<Option<Vec<String>>, SourceFailed> {
+        let who = Acting::rotating(caller, &format!("postgres {ref}"))?;
         let b = self.branch(r#ref, link)?;
         let name = b["name"].as_str().unwrap_or_default().to_string();
-        let services = match (&self.1, b["parent_id"].is_null()) {
-            (Some(apps), true) => tokio::runtime::Handle::current().block_on(apps.services_linking("postgres", r#ref)).map_err(|e| Error::Link(format!("asking roll apps which services link postgres {ref}: {e}")))?,
-            _ => vec![],
+        let id = b["id"].as_str().ok_or_else(|| Error::Link(format!("postgres {ref}'s branch has no id")))?;
+        let services = match &self.1 {
+            Some(AppsAt::Here(apps)) => {
+                let rt = tokio::runtime::Handle::current();
+                let asking = |e: apps_control::Error| Error::Link(format!("asking roll apps what runs with postgres {ref}: {e}"));
+                let held = rt.block_on(apps.env_branches_of("postgres", r#ref)).map_err(asking)?;
+                if let Some((service, env, _)) = held.iter().find(|(_, _, kept)| serde_json::from_str::<Json>(kept).is_ok_and(|k| k["id"] == id)) {
+                    return Err(Error::Conflict("conflict", format!("postgres {ref}'s branch {name} is the data of roll apps' service {service}'s environment {env}, whose deployments log in with its role: a new password would cut their new connections, and roll apps rotates a service's link to the database, never an environment's own branch")).into());
+                }
+                match b["parent_id"].is_null() {
+                    true => rt.block_on(apps.services_linking("postgres", r#ref)).map_err(asking)?,
+                    false => vec![],
+                }
+            }
+            Some(AppsAt::Not(cluster)) => {
+                if apps_control::rotate::runs_on(cluster).map_err(|e| Error::Unavailable(e.to_string()))? {
+                    return Err(Error::Conflict("conflict", format!("roll apps runs on other nodes of this deployment and not on this one, so which of its deployments log in with postgres {ref}'s credential can't be asked here: rotate it through a node that runs roll apps (ROLL_PRODUCTS with apps)")).into());
+                }
+                vec![]
+            }
+            None => vec![],
         };
         let Some(service) = services.first() else {
+            let path = format!("/v1/projects/{}/branches/{}/app-role", enc(r#ref), enc(id));
+            let what = format!("rotating postgres {ref}'s branch {name}'s role");
             // A branch that has no role of its own yet gets one first (nobody holds its password).
-            self.app_uri(r#ref, &b, false)?;
-            let id = b["id"].as_str().ok_or_else(|| Error::Link(format!("postgres {ref}'s branch has no id")))?;
-            self.0.call(Method::POST, &format!("/v1/projects/{}/branches/{}/app-role", enc(r#ref), enc(id)), Some(json!({ "rotate": true })))?;
+            if b["app_connection_uri"].as_str().is_none() {
+                rotation_answer(self.0.call_acting(Method::POST, &path, Some(json!({})), &who)?, &what, |_| false)?;
+            }
+            rotation_answer(self.0.call_acting(Method::POST, &path, Some(json!({ "rotate": true })), &who)?, &what, |s| s >= 500)?;
             return Ok(Some(vec![format!("postgres {ref}'s branch {name} has a new password for its own role, and no roll apps service links it: anything else {RECONNECT}; sessions open with the old one stay until they disconnect")]));
         };
-        let who = Acting::of(caller).ok_or_else(|| Error::Forbidden(format!("roll apps' service {service} holds postgres {ref}'s credential, so rotating it redeploys the service, which {} can't ask for: a person or their token does", caller.did())))?;
-        let (status, v) = self.0.call_acting(Method::POST, &format!("/v1/apps/services/{}/links/postgres/{}/rotate", enc(service), enc(r#ref)), Some(json!({})), &who)?;
-        // roll apps' errors name services, environments and deployments, never a credential.
-        let why = v["error"].as_str().unwrap_or(status.as_str());
+        // roll apps answers a 409 for a redeploy that failed, which may keep the new password.
         let through = format!("rotating postgres {ref}'s credential through roll apps' service {service}");
-        match status.as_u16() {
-            200 | 202 => Ok(Some(rotated_through_apps(service, &v))),
-            400 => Err(Error::BadRequest(format!("{through}: {why}"))),
-            403 => Err(Error::Forbidden(format!("{through}: {why}"))),
-            404 => Err(Error::NotFound(format!("{through}: {why}"))),
-            409 => Err(Error::Conflict("conflict", format!("{through}: {why}"))),
-            s => Err(Error::Link(format!("{through}: {s} {why}"))),
-        }
+        let v = rotation_answer(self.0.call_acting(Method::POST, &format!("/v1/apps/services/{}/links/postgres/{}/rotate", enc(service), enc(r#ref)), Some(json!({})), &who)?, &through, |s| s == 409 || s >= 500)?;
+        Ok(Some(rotated_through_apps(service, &v)))
     }
 }
 
@@ -1281,8 +1334,11 @@ impl LinkProvider for Redis {
             f => Err(Error::BadRequest(format!("redis has no field {f}"))),
         }
     }
-    fn rotate_source(&self, r#ref: &str, _: &Link, _: &roll_secrets::Caller) -> roll_secrets::Result<Option<Vec<String>>> {
-        self.0.call(Method::POST, &format!("/v1/redis/databases/{}/password", enc(r#ref)), Some(json!({}))).map(|_| Some(vec![]))
+    /// A new password, asked as the caller (reveal on the database).
+    fn rotate_source(&self, r#ref: &str, _: &Link, caller: &roll_secrets::Caller) -> Result<Option<Vec<String>>, SourceFailed> {
+        let who = Acting::rotating(caller, &format!("redis {ref}"))?;
+        rotation_answer(self.0.call_acting(Method::POST, &format!("/v1/redis/databases/{}/password", enc(r#ref)), Some(json!({})), &who)?, &format!("rotating redis {ref}'s password"), |s| s >= 500)?;
+        Ok(Some(vec![]))
     }
 }
 
@@ -1406,8 +1462,11 @@ impl LinkProvider for Nosql {
         };
         text(&d, pointer)
     }
-    fn rotate_source(&self, r#ref: &str, _: &Link, _: &roll_secrets::Caller) -> roll_secrets::Result<Option<Vec<String>>> {
-        self.0.call(Method::POST, &format!("/v1/nosql/databases/{}/password", enc(r#ref)), Some(json!({}))).map(|_| Some(vec![]))
+    /// A new password, asked as the caller (reveal on the database).
+    fn rotate_source(&self, r#ref: &str, _: &Link, caller: &roll_secrets::Caller) -> Result<Option<Vec<String>>, SourceFailed> {
+        let who = Acting::rotating(caller, &format!("nosql {ref}"))?;
+        rotation_answer(self.0.call_acting(Method::POST, &format!("/v1/nosql/databases/{}/password", enc(r#ref)), Some(json!({})), &who)?, &format!("rotating nosql {ref}'s password"), |s| s >= 500)?;
+        Ok(Some(vec![]))
     }
 }
 

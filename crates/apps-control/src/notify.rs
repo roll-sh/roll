@@ -95,6 +95,10 @@ const MAX_ALERTS: usize = 100;
 
 /// Targets per project.
 pub(crate) const MAX_TARGETS: usize = 20;
+
+/// The notifier's singleton: one node follows the event log (and its lease record says roll apps
+/// runs on the fleet, [`crate::rotate::runs_on`]).
+pub(crate) const SINGLETON: &str = "apps:notify";
 /// After the first try: the waits before the next ones.
 const RETRY_S: [i64; 5] = [30, 120, 600, 1800, 3600];
 
@@ -331,7 +335,7 @@ impl Apps {
     /// The notifier: queue a page of events' deliveries with the cursor, then try what's due.
     pub(crate) async fn notifier(self: Arc<Self>) {
         loop {
-            if self.deps.cluster.singleton("apps:notify") {
+            if self.deps.cluster.singleton(SINGLETON) {
                 self.queue_page().await;
                 self.release_held().await;
                 self.escalate_due(code_sql::now_ms()).await;
