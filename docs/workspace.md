@@ -63,6 +63,17 @@ roll code's secret lookups and roll previews all ask `trusts`.
 - With the system database (`ROLL_SYSTEM_DATABASE`), the data is Postgres, in the schema `workspace`.
   Nodes share it without leases, because every read-then-write is one `code_sql` write transaction.
 
+### Repositories
+
+A repository is part of its project, like a database: the dashboard has no page where one is made
+on its own. The New project dialog and the canvas's **Add → Repository** share one picker
+(`components/workspace/repo-picker.tsx`) and one way of making the pick real
+(`lib/project-repos.ts`): a repository roll code already has is placed as it is; one roll's GitHub
+App can see is connected first (roll code imports and mirrors it); a new one is made empty. A
+project takes as many as it has. `/dashboard/code` only lists every repository with its project
+(and puts a loose one in a project); a repository's own pages lead back to the project in their
+crumb.
+
 ## Tables
 
 ```sql

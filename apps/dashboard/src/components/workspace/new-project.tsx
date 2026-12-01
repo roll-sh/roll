@@ -1,12 +1,14 @@
-import { Check } from "lucide-react";
+import { Check, Lock, Plus, X } from "lucide-react";
 import { useNavigate } from "@tanstack/react-router";
 import { useState, useSyncExternalStore } from "react";
-import { DESCRIPTION_MAX, PROJECT_NAME, type ResourceKind, type WorkspaceIcon } from "@/lib/workspace-api";
-import { CREATABLE, KIND_BLURB, KIND_LABEL, resourceKey, suggestName } from "@/lib/workspace-resources";
+import { addRepo, needsOwner, pickKey, type RepoPick } from "@/lib/project-repos";
+import { DESCRIPTION_MAX, PROJECT_NAME, type ResourceKind, type WorkspaceIcon, type WorkspaceProject } from "@/lib/workspace-api";
+import { CREATABLE, freeSpot, KIND_BLURB, KIND_LABEL, suggestName } from "@/lib/workspace-resources";
 import { useWorkspace, workspace } from "@/lib/workspace-store";
 import { Dialog } from "../agents/ui/dialog";
 import { KindTile } from "./kind";
 import { IconEditor } from "./project-icon";
+import { OwnerField, RepoMark, RepoPicker, useRepoOwner, type RepoOwner } from "./repo-picker";
 
 // Whether the dialog is open, from anywhere (the sidebar's +, Home, an empty sidebar).
 let open = false;
@@ -23,7 +25,10 @@ const useOpen = () =>
     () => false,
   );
 
-/** "New project": a name, how it looks, and what it starts with (staged on its canvas, made on Deploy). */
+/**
+ * "New project": a name, how it looks, the repositories it's built from (connected from GitHub or
+ * made on roll as the project is) and what it starts with (staged on its canvas, made on Deploy).
+ */
 export function NewProjectDialog() {
   const shown = useOpen();
   const [key, setKey] = useState(0);
@@ -55,25 +60,38 @@ function Form({ onDone }: { onDone: () => void }) {
   const [description, setDescription] = useState("");
   const [icon, setIcon] = useState<WorkspaceIcon | null>(null);
   const [kinds, setKinds] = useState<Set<ResourceKind>>(new Set());
-  const [repo, setRepo] = useState("");
+  const [picks, setPicks] = useState<RepoPick[]>([]);
+  const [picking, setPicking] = useState(false);
+  const at = useRepoOwner();
+  // The project, once it's made: a repository that failed after it is tried again, not the project.
+  const [made, setMade] = useState<WorkspaceProject | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const placed = new Set(ws.projects.flatMap((p) => p.resources.map(resourceKey)));
-  const repos = [...ws.inventory.values()].filter((v) => v.kind === "repo" && !placed.has(resourceKey(v)));
   const offered = CREATABLE.filter((k) => ws.kinds.has(k));
   const clean = name.replace(/-+$/, "");
   const valid = PROJECT_NAME.test(clean);
-  const taken = ws.projects.some((p) => p.name === clean);
+  const taken = !made && ws.projects.some((p) => p.name === clean);
+  const making = picks.some(needsOwner);
+  const ready = valid && !taken && !busy && (!making || at.ready);
 
   const submit = async () => {
-    if (!valid || taken || busy) return;
+    if (!ready) return;
     setBusy(true);
     setError(null);
     try {
-      const p = await workspace.createProject(clean, { description: description.trim() || undefined, icon });
+      const p = made ?? (await workspace.createProject(clean, { description: description.trim() || undefined, icon }));
+      setMade(p);
+      const owner = making ? await at.ensure() : "";
+      const spots: { x: number; y: number }[] = [];
+      for (const pick of picks) {
+        const spot = freeSpot(spots);
+        spots.push(spot);
+        await addRepo(p.id, pick, owner, spot);
+        // On the canvas: a retry after a later one fails leaves it alone.
+        setPicks((l) => l.filter((x) => pickKey(x) !== pickKey(pick)));
+      }
       const names = new Set([...ws.inventory.values()].map((v) => v.name));
-      if (repo) await workspace.place(p.id, "repo", repo, 48, 48);
       for (const k of offered.filter((k) => kinds.has(k))) names.add(workspace.stage(p.id, k, suggestName(k, p.name, names)).name);
       onDone();
       navigate({ href: `/dashboard/projects/${p.id}` });
@@ -98,6 +116,7 @@ function Form({ onDone }: { onDone: () => void }) {
         <input
           autoFocus
           value={name}
+          disabled={!!made}
           onChange={(e) => setName(slug(e.target.value))}
           placeholder="my-app"
           className="h-9 w-full rounded-lg border border-line-2 bg-canvas px-3 font-mono text-[13px] outline-none transition-colors focus:border-accent/60"
@@ -118,6 +137,56 @@ function Form({ onDone }: { onDone: () => void }) {
           className="w-full resize-none rounded-lg border border-line-2 bg-canvas px-3 py-2 text-[12.5px] outline-none transition-colors focus:border-accent/60"
         />
       </label>
+
+      {ws.kinds.has("repo") && (
+        <div>
+          <span className="mb-1.5 block text-[11.5px] font-medium text-subtle">Repositories</span>
+          <div className="overflow-hidden rounded-lg border border-line-2 bg-raised inset-shadow-highlight">
+            {picks.map((p) => (
+              <Picked
+                key={pickKey(p)}
+                pick={p}
+                owner={at.name}
+                onVisibility={(visibility) => setPicks((l) => l.map((x) => (x === p && x.type === "new" ? { ...x, visibility } : x)))}
+                onRemove={() => setPicks((l) => l.filter((x) => x !== p))}
+              />
+            ))}
+            {picking ? (
+              // Escape closes the list, not the dialog under it.
+              <div
+                className={`rise ${picks.length ? "border-t border-line" : ""}`}
+                onKeyDown={(e) => {
+                  if (e.key !== "Escape") return;
+                  e.stopPropagation();
+                  setPicking(false);
+                }}
+              >
+                <RepoPicker
+                  suggest={clean || "my-app"}
+                  taken={new Set(picks.map(pickKey))}
+                  autoFocus
+                  className="h-[232px] bg-canvas"
+                  onPick={(p) => {
+                    setPicks((l) => (l.some((x) => pickKey(x) === pickKey(p)) ? l : [...l, p]));
+                    setPicking(false);
+                  }}
+                />
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setPicking(true)}
+                className={`flex h-9 w-full items-center gap-2 px-2.5 text-left text-[12.5px] text-muted transition-colors hover:bg-fg/[0.03] hover:text-fg ${picks.length ? "border-t border-line" : ""}`}
+              >
+                <Plus className="size-3.5" />
+                {picks.length ? "Add another" : "Connect a GitHub repository, or start a new one"}
+              </button>
+            )}
+          </div>
+          {making && <Under at={at} />}
+          <p className="mt-1.5 text-[11px] text-subtle">Agents work in them and services deploy from them. One on GitHub stays there: roll mirrors it.</p>
+        </div>
+      )}
 
       {offered.length > 0 && (
         <div>
@@ -149,25 +218,6 @@ function Form({ onDone }: { onDone: () => void }) {
         </div>
       )}
 
-      {repos.length > 0 && (
-        <label className="block">
-          <span className="mb-1.5 block text-[11.5px] font-medium text-subtle">Repository</span>
-          <select
-            value={repo}
-            onChange={(e) => setRepo(e.target.value)}
-            className="h-9 w-full rounded-lg border border-line-2 bg-canvas px-2.5 text-[12.5px] outline-none focus:border-accent/60"
-          >
-            <option value="">None for now</option>
-            {repos.map((r) => (
-              <option key={r.ref} value={r.ref}>
-                {r.ref}
-              </option>
-            ))}
-          </select>
-          <span className="mt-1 block text-[11px] text-subtle">Agents working in it show up in this project.</span>
-        </label>
-      )}
-
       {error && <p className="rounded-lg border border-danger/40 bg-danger/10 px-3 py-2 text-[12px] text-danger">{error}</p>}
 
       <div className="flex justify-end gap-2 border-t border-line pt-3">
@@ -176,12 +226,67 @@ function Form({ onDone }: { onDone: () => void }) {
         </button>
         <button
           type="submit"
-          disabled={!valid || taken || busy}
+          disabled={!ready}
           className="h-8 rounded-lg bg-fg px-3.5 text-[12.5px] font-medium text-bg transition-opacity hover:opacity-90 disabled:opacity-40"
         >
-          {busy ? "Creating…" : "Create project"}
+          {busy ? "Creating…" : made ? "Try again" : "Create project"}
         </button>
       </div>
     </form>
+  );
+}
+
+/** A repository picked for the project: where it's from, what roll will call it, and a way to take it back. */
+function Picked({ pick, owner, onVisibility, onRemove }: { pick: RepoPick; owner: string; onVisibility: (v: "public" | "private") => void; onRemove: () => void }) {
+  const github = pick.type === "github" || (pick.type === "existing" && pick.repo.source === "github");
+  const locked = pick.type === "github" ? pick.repo.private : pick.type === "existing" ? pick.repo.visibility === "private" : false;
+  return (
+    <div className="flex items-center gap-2.5 border-t border-line px-2.5 py-1.5 first:border-t-0">
+      <RepoMark github={github} size={22} />
+      <span className="min-w-0 flex-1 leading-tight">
+        <span className="flex items-center gap-1.5 text-[12.5px] font-medium">
+          <span className="truncate">
+            {pick.type === "new" ? (
+              <>
+                {owner && <span className="text-muted">{owner}/</span>}
+                {pick.name}
+              </>
+            ) : (
+              pick.repo.full_name
+            )}
+          </span>
+          {locked && <Lock className="size-3 shrink-0 text-subtle" aria-label="private" />}
+        </span>
+        <span className="block truncate text-[10.5px] text-subtle">
+          {pick.type === "new" ? "New, on roll" : pick.type === "github" ? `Imported from GitHub · ${pick.repo.default_branch}` : `On roll · ${pick.repo.default_branch}`}
+        </span>
+      </span>
+      {pick.type === "new" && (
+        <button
+          type="button"
+          onClick={() => onVisibility(pick.visibility === "private" ? "public" : "private")}
+          title={pick.visibility === "private" ? "Only the project's people and tokens read it. Press to make it public." : "Anyone can read it on roll.sh. Press to make it private."}
+          className="flex h-6 items-center gap-1 rounded-md border border-line-2 px-1.5 text-[11px] text-muted transition-colors hover:border-line-3 hover:text-fg"
+        >
+          {pick.visibility === "private" && <Lock className="size-3" />}
+          {pick.visibility}
+        </button>
+      )}
+      <button type="button" onClick={onRemove} aria-label={`Remove ${pick.type === "new" ? pick.name : pick.repo.full_name}`} className="grid size-6 shrink-0 place-items-center rounded-md text-muted hover:bg-fg/[0.06] hover:text-fg">
+        <X className="size-3.5" />
+      </button>
+    </div>
+  );
+}
+
+/** Who the repositories roll makes are under: asked only when one is being made. */
+function Under({ at }: { at: RepoOwner }) {
+  return (
+    <div className="mt-2 flex items-start gap-2.5">
+      <span className="flex h-8 w-28 shrink-0 items-center text-[11.5px] text-subtle">{at.first ? "Your name on roll" : "Made under"}</span>
+      <span className="min-w-0 flex-1">
+        <OwnerField at={at} />
+      </span>
+    </div>
   );
 }
