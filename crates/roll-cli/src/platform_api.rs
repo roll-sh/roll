@@ -1,6 +1,6 @@
 //! Another platform's API read from this machine with the user's own token for it, for
-//! `roll apps import --from heroku` ([`crate::heroku`]), `--from render` ([`crate::render`]) and
-//! `--from railway` ([`crate::railway`]): the token goes to the platform's host only and never
+//! `roll apps import --from heroku` ([`crate::heroku`]), `--from fly` ([`crate::fly`]), `--from
+//! render` ([`crate::render`]) and `--from railway` ([`crate::railway`]): the token goes to the platform's host only and never
 //! reaches rolld.
 //!
 //! One client for all of them: a fixed host (or the tests' fake on a loopback address), no

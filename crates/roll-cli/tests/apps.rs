@@ -823,6 +823,97 @@ async fn a_running_cloud_run_service_is_imported_through_its_api() {
     assert!(code != Some(0) && err.contains("401") && err.contains("gcloud auth print-access-token") && !err.contains("ya29.") && !out.contains("ya29."), "{err}\n{out}");
 }
 
+/// `roll apps import --from fly --app NAME`: a running Fly app read through Fly's Machines API (a
+/// fake one here) with a macaroon token, each process group a service with its machines' size,
+/// count, port, check and volume, the certificates as domain notes, the secrets by name only, and
+/// a `.env` file per service of its machines' variables. The token is never printed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_fly_app_is_imported_through_its_api() {
+    use axum::http::{HeaderMap, StatusCode};
+    use serde_json::json;
+    const TOKEN: &str = "FlyV1 fm2_fake-macaroon,fm2_second-part";
+    async fn answer(headers: HeaderMap, uri: axum::http::Uri) -> (StatusCode, axum::Json<Value>) {
+        let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+        if auth != TOKEN {
+            return (StatusCode::UNAUTHORIZED, axum::Json(json!({ "error": format!("unauthorized: {auth}") })));
+        }
+        let web = |id: &str, region: &str| json!({ "id": id, "state": "started", "region": region, "updated_at": "2026-11-30T10:00:00Z", "config": {
+            "image": "registry.fly.io/shop:deployment-01JABC", "init": { "cmd": ["node", "server.js"] },
+            "env": { "LOG": "info", "FLY_PROCESS_GROUP": "app", "PRIMARY_REGION": "ams" },
+            "guest": { "cpu_kind": "shared", "cpus": 1, "memory_mb": 1024 },
+            "metadata": { "fly_process_group": "app" },
+            "mounts": [{ "volume": format!("vol_{region}"), "path": "/data", "name": "data" }],
+            "services": [{ "protocol": "tcp", "internal_port": 8080, "autostop": "stop", "autostart": true, "min_machines_running": 1,
+                "ports": [{ "port": 443, "handlers": ["tls", "http"] }], "checks": [{ "type": "http", "path": "/healthz", "interval": "15s", "timeout": "2s" }] }],
+        } });
+        let body = match uri.path() {
+            "/apps/shop/machines" => json!([
+                web("m-web1", "ams"),
+                web("m-web2", "iad"),
+                { "id": "m-worker", "state": "stopped", "region": "ams", "config": {
+                    "image": "ghcr.io/acme/shop-worker:7", "init": { "cmd": ["node", "worker.js"] },
+                    "env": { "LOG": "debug", "QUEUE": "jobs-value-777" },
+                    "guest": { "cpu_kind": "performance", "cpus": 2, "memory_mb": 4096 },
+                    "metadata": { "fly_process_group": "worker" }, "restart": { "policy": "on-failure", "max_retries": 3 },
+                } },
+                // The release command's machine: Fly's, not the app's.
+                { "id": "m-release", "state": "stopped", "region": "ams", "config": { "image": "registry.fly.io/shop:x", "metadata": { "fly_process_group": "fly_app_release_command" } } },
+            ]),
+            "/apps/shop/volumes" => json!([{ "id": "vol_ams", "name": "data", "size_gb": 3, "region": "ams" }, { "id": "vol_iad", "name": "data", "size_gb": 3, "region": "iad" }]),
+            "/apps/shop/secrets" => json!({ "secrets": [{ "name": "DATABASE_URL", "digest": "digest-of-db-888" }, { "name": "STRIPE_KEY", "digest": "digest-of-stripe-999" }] }),
+            "/apps/shop/certificates" => json!({ "certificates": [{ "hostname": "shop.example", "configured": true }] }),
+            _ => return (StatusCode::NOT_FOUND, axum::Json(json!({ "error": "not found" }))),
+        };
+        (StatusCode::OK, axum::Json(body))
+    }
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fly = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, axum::Router::new().fallback(answer)).await.unwrap() });
+    let work = tempfile::tempdir().unwrap();
+    // fly.toml's release command is the web service's pre-deploy: no machine says it.
+    std::fs::write(work.path().join("fly.toml"), "app = \"shop\"\n[deploy]\nrelease_command = \"npm run migrate\"\n").unwrap();
+    let run = |args: &'static [&'static str], token: Option<&'static str>| {
+        let mut c = tokio::process::Command::new(env!("CARGO_BIN_EXE_roll"));
+        c.args(["apps", "import", "--from", "fly", "--app", "shop"]).args(args).current_dir(work.path()).env("HOME", work.path()).env("ROLL_FLY_API", &fly).env_remove("ROLL_API_KEY").env_remove("FLY_API_TOKEN").stdin(Stdio::null());
+        if let Some(t) = token {
+            c.env("FLY_API_TOKEN", t);
+        }
+        async move {
+            let out = c.output().await.unwrap();
+            (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+        }
+    };
+    let (code, out, err) = run(&["--write", "--vars-out", "old.env"], Some(TOKEN)).await;
+    assert_eq!(code, Some(0), "{err}\n{out}");
+    let text = std::fs::read_to_string(work.path().join("roll.toml")).unwrap();
+    let toml: toml::Table = text.parse().unwrap();
+    assert_eq!(toml["apps"].as_table().unwrap().keys().collect::<Vec<_>>(), ["shop-app", "shop-worker"], "{text}");
+    // The web group: built from the checkout (Fly's registry is Fly's), its command, port and
+    // check, its guest, its volume at the volume's size, autostop's one machine kept running.
+    let (web, worker) = (&toml["apps"]["shop-app"], &toml["apps"]["shop-worker"]);
+    assert_eq!((web["type"].as_str(), web["root"].as_str(), web["start"].as_str(), web["port"].as_integer(), web["run"]["health_path"].as_str(), web["run"]["health_every_s"].as_integer(), web["run"]["pre_deploy"].as_str()), (Some("web"), Some("."), Some("node server.js"), Some(8080), Some("/healthz"), Some(15), Some("npm run migrate")), "{text}");
+    assert_eq!((web["run"]["memory_mb"].as_integer(), web["run"]["cpu"].as_float(), web["run"]["volume"]["mount"].as_str(), web["run"]["volume"]["size_gb"].as_integer(), web["run"]["min_instances"].as_integer()), (Some(1024), Some(1.0), Some("/data"), Some(3), Some(1)), "{text}");
+    assert_eq!((worker["type"].as_str(), worker["image"].as_str(), worker["run"]["restart"].as_str(), worker["run"]["restart_tries"].as_integer(), worker["run"]["memory_mb"].as_integer(), worker["run"]["min_instances"].as_integer()), (Some("worker"), Some("ghcr.io/acme/shop-worker:7"), Some("on_failure"), Some(3), Some(4096), Some(1)), "{text}");
+    let note = |has: &[&str]| err.lines().any(|l| l.starts_with("# ") && has.iter().all(|h| l.contains(h)));
+    assert!(note(&["shop-app: 2 machines on Fly (1 in ams, 1 in iad)"]) && note(&["shop-app: its volume data (3 GB at /data)", "don't move", "roll apps cp"]) && note(&["roll domains add shop.example -s shop-app"]), "{err}");
+    assert!(note(&["DATABASE_URL, STRIPE_KEY: Fly's secrets, by name", "--from-file"]) && note(&["shop-app: FLY_PROCESS_GROUP", "Fly's own"]), "{err}");
+    // The variables: a file per service, without Fly's own; the secrets aren't in them.
+    let vars = |file: &str| std::fs::read_to_string(work.path().join(file)).unwrap();
+    let (web_env, worker_env) = (vars("old.shop-app.env"), vars("old.shop-worker.env"));
+    assert_eq!(web_env.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>(), ["LOG=info"], "{web_env}");
+    assert_eq!(worker_env.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>(), ["LOG=debug", "QUEUE=jobs-value-777"], "{worker_env}");
+    // Nothing printed holds the token, a variable's value or a secret's digest; no file the token.
+    for (what, shown) in [("stdout", &out), ("stderr", &err), ("roll.toml", &text), ("web env", &web_env), ("worker env", &worker_env)] {
+        assert!(!shown.contains("fm2_") && !shown.contains("digest-of"), "{what}: {shown}");
+    }
+    assert!(!out.contains("jobs-value-777") && !err.contains("jobs-value-777") && !text.contains("jobs-value-777"), "{err}");
+    // A token Fly refuses (its answer echoes it here): what to check, never the token. None: how to get one.
+    let (code, out, err) = run(&[], Some("FlyV1 fm2_wrong-token")).await;
+    assert!(code != Some(0) && err.contains("401") && err.contains("FLY_API_TOKEN") && !err.contains("fm2_") && !out.contains("fm2_"), "{err}\n{out}");
+    let (code, _, err) = run(&[], None).await;
+    assert!(code != Some(0) && err.contains("no Fly API token") && err.contains("fly tokens create readonly"), "{err}");
+}
+
 /// `roll apps import --from railway`: a Railway project's environment read through Railway's
 /// GraphQL API (a fake one here, paging as Relay does) with an account's token or a project's,
 /// each in its own header, as roll.toml, notes, and a `.env` file per service that only the user

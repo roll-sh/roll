@@ -1385,7 +1385,7 @@ pub enum AppsCmd {
         from: Option<String>,
         #[arg(long)]
         write: bool,
-        /// With `--from heroku`: the running Heroku app to read, by its name.
+        /// With `--from heroku` or `--from fly`: the running Heroku or Fly app to read, by its name.
         #[arg(long, value_name = "NAME", conflicts_with = "file")]
         app: Option<String>,
         /// With `--from render`: the running Render service to read, by its name or its id
@@ -1416,10 +1416,11 @@ pub enum AppsCmd {
         #[arg(long, value_name = "NAME", requires = "project")]
         environment: Option<String>,
         /// With `--app`, `--site`, `--from render`, `--from railway`, `--from vercel` or `--from
-        /// cloudrun`: write the variables (Heroku's config vars; a Cloud Run service's plain ones,
-        /// never its Secret Manager ones; a Render service's own and its env groups'; a Railway
-        /// service's own and the shared ones it references; a Vercel project's or a Netlify
-        /// site's for `--target`) to this `.env` file, which only you can read (0600),
+        /// cloudrun`: write the variables (Heroku's config vars; a Fly process group's machine
+        /// variables, never its secrets, which Fly doesn't answer; a Cloud Run service's plain
+        /// ones, never its Secret Manager ones; a Render service's own and its env groups'; a
+        /// Railway service's own and the shared ones it references; a Vercel project's or a
+        /// Netlify site's for `--target`) to this `.env` file, which only you can read (0600),
         /// for `roll apps vars --from-file`. Several services get a file each, the service's
         /// name before the extension (`old.env`: `old.api.env`). The values are never printed
         /// and never in roll.toml; a database's and the platform's own are left out.
@@ -2651,7 +2652,7 @@ fn write_vars_out(file: &Path, force: bool, header: &str, vars: &[(String, Strin
     Ok(())
 }
 
-/// What `roll apps import` does with running services read from `platform` (Render, Railway, Vercel, Netlify):
+/// What `roll apps import` does with running services read from `platform` (Fly, Render, Railway, Vercel, Netlify):
 /// the notes, roll.toml written or printed, and each service's variables in a file of its own
 /// (`--vars-out`'s when there's one service), whose header says what was `left_out`. `None` when
 /// it's all been printed; else the JSON to print.
@@ -5765,8 +5766,17 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             }
             v
         }
+        AppsCmd::Import { from, write, app: Some(app), vars_out, force, .. } if from.as_deref() == Some("fly") => {
+            // fly.toml's release command, if it's here: no machine says it.
+            let release = std::fs::read_to_string("fly.toml").ok().and_then(|t| t.parse::<toml::Table>().ok()).and_then(|t| Some(t.get("deploy")?.get("release_command")?.as_str()?.to_string()));
+            let live = crate::fly::read(&app, release.as_deref()).await?;
+            match imported_services("Fly", "Fly's own", live, vars_out.as_deref(), force, write, json_out)? {
+                Some(v) => v,
+                None => return Ok(()),
+            }
+        }
         AppsCmd::Import { from, write, app: Some(app), vars_out, force, .. } => {
-            anyhow::ensure!(from.as_deref() == Some("heroku"), "--app reads a running Heroku app: say `--from heroku --app {app}`");
+            anyhow::ensure!(from.as_deref() == Some("heroku"), "--app reads a running Heroku or Fly app: say `--from heroku --app {app}` or `--from fly --app {app}`");
             // Before Heroku is asked anything: a file that's there is kept.
             if let Some(f) = vars_out.as_deref().filter(|f| !force && f.symlink_metadata().is_ok()) {
                 bail!("{} is there already: name another file, or replace it with --force", f.display());
@@ -5865,7 +5875,7 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
             }
         }
         AppsCmd::Import { file, from, write, vars_out, .. } => {
-            anyhow::ensure!(vars_out.is_none(), "--vars-out goes with a running app: `--from heroku --app NAME`, `--from render --service NAME`, `--from railway --project NAME`, `--from vercel --project NAME`, `--from netlify --site NAME`, or `--from cloudrun --service NAME --region R`");
+            anyhow::ensure!(vars_out.is_none(), "--vars-out goes with a running app: `--from heroku --app NAME`, `--from fly --app NAME`, `--from render --service NAME`, `--from railway --project NAME`, `--from vercel --project NAME`, `--from netlify --site NAME`, or `--from cloudrun --service NAME --region R`");
             anyhow::ensure!(from.as_deref() != Some("cloudrun"), "--from cloudrun reads a running service, not a file: `--from cloudrun --service NAME --region REGION`");
             if let Some(k) = from.as_deref().filter(|k| matches!(*k, "vercel" | "netlify")) {
                 bail!("--from {k} reads a running {}, not a file: `--from {k} {}` (its vercel.json or netlify.toml here is read with it)", if k == "vercel" { "project" } else { "site" }, if k == "vercel" { "--project NAME" } else { "--site NAME" });
