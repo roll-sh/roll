@@ -93,10 +93,12 @@ pub trait KeyWords: Send + Sync {
 }
 
 /// A reader's wanted keys (`LazyRows::want`) and the first of their words not below the last
-/// block passed by them.
+/// block passed by them; `skip`: the rows between two wanted keys may go unread and
+/// uncounted (`LazyRows::want_skipping`).
 pub struct Want {
     pub keys: Arc<dyn KeyWords>,
     pub at: usize,
+    pub skip: bool,
 }
 
 impl FillRows for super::Scan {
@@ -208,7 +210,14 @@ impl LazyRows {
     /// Its reader wants only the rows of `keys` (a fill that is `FillRows::keyed`): the scan
     /// may pass over any other row (it need not: the reader still tells them apart).
     pub fn want(&mut self, keys: Arc<dyn KeyWords>) {
-        self.want = Some(Want { keys, at: 0 });
+        self.want = Some(Want { keys, at: 0, skip: false });
+    }
+
+    /// `want`, of a reader that doesn't count the rows its scan reads (a bitmap heap scan's,
+    /// `exec::parscan::KeyedFill`): past a block passed by the keys, the scan may seek to the
+    /// next wanted key, the blocks between neither read nor counted (`Scan::pass_keys`).
+    pub fn want_skipping(&mut self, keys: Arc<dyn KeyWords>) {
+        self.want = Some(Want { keys, at: 0, skip: true });
     }
 
     /// Whether its reader wants the rows of some keys alone (`want`).
@@ -331,13 +340,38 @@ impl LazyRows {
                 _ => left.push(ColRun { at, n: n as u32, buf: run.buf, row }),
             }
         }
-        let mut left = Vec::with_capacity(self.runs.len());
-        let (mut at, mut rows, mut ends) = (Vec::new(), Vec::new(), Vec::new());
-        for run in std::mem::take(&mut self.runs) {
-            let (a, n) = (run.at as usize, run.n as usize);
+        // (The kept rows of consecutive runs of one block (`group`), made together: a column
+        // at a time, into one buffer. A scan passing rows by their keys, `Scan::pass_keys`,
+        // pushes a block's wanted rows as runs of a few rows each.)
+        fn make(blk: &super::sst::Block, batch: &mut RowBatch, at: &mut Vec<usize>, rows: &mut Vec<u32>, ends: &mut Vec<usize>, mask: Option<&[bool]>) {
+            ends.clear();
+            let mut buf = Vec::with_capacity(at.iter().map(|&i| batch.ents[i].len as usize).sum());
+            blk.rows_into(rows, mask, &mut buf, ends);
+            let b = batch.bufs.len() as u32;
+            batch.bufs.push(Bytes::from(buf));
+            let mut o = 0;
+            for (&i, &end) in at.iter().zip(ends.iter()) {
+                let e = &mut batch.ents[i];
+                // (Its length as made: shorter than the stored row's with `mask`.)
+                debug_assert!(mask.is_some() || end - o == e.len as usize);
+                e.buf = b;
+                e.off = o as u32;
+                e.len = (end - o) as u32;
+                o = end;
+            }
             at.clear();
             rows.clear();
-            ends.clear();
+        }
+        let mut left = Vec::with_capacity(self.runs.len());
+        let (mut at, mut rows, mut ends) = (Vec::new(), Vec::new(), Vec::new());
+        let mut group = None;
+        for run in std::mem::take(&mut self.runs) {
+            if group.is_some_and(|g| g != run.buf) && !at.is_empty() {
+                let g = group.expect("a group");
+                make(self.block(g), batch, &mut at, &mut rows, &mut ends, mask);
+            }
+            group = Some(run.buf);
+            let (a, n) = (run.at as usize, run.n as usize);
             // (The first row of the stretch left unmade that the next kept row ends.)
             let mut j0 = 0;
             for j in a.max(from) - a..n {
@@ -354,25 +388,9 @@ impl LazyRows {
             if n > j0 {
                 stay(&mut left, &run, j0, n - j0);
             }
-            if at.is_empty() {
-                continue;
-            }
-            let blk = self.block(run.buf).clone();
-            // (The run's rows made a column at a time, into one buffer.)
-            let mut buf = Vec::with_capacity(at.iter().map(|&i| batch.ents[i].len as usize).sum());
-            blk.rows_into(&rows, mask, &mut buf, &mut ends);
-            let b = batch.bufs.len() as u32;
-            batch.bufs.push(Bytes::from(buf));
-            let mut o = 0;
-            for (&i, &end) in at.iter().zip(&ends) {
-                let e = &mut batch.ents[i];
-                // (Its length as made: shorter than the stored row's with `mask`.)
-                debug_assert!(mask.is_some() || end - o == e.len as usize);
-                e.buf = b;
-                e.off = o as u32;
-                e.len = (end - o) as u32;
-                o = end;
-            }
+        }
+        if let (Some(g), false) = (group, at.is_empty()) {
+            make(self.block(g), batch, &mut at, &mut rows, &mut ends, mask);
         }
         self.runs = left;
         if self.runs.is_empty() {
