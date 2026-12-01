@@ -3237,6 +3237,35 @@ mod tests {
         }
     }
 
+    /// The displaced rows kept for a heap (`keep_displaced`) are its answer while nothing
+    /// `inserted_in_heap_order` reads has changed: gone with a row inserted, a row deleted,
+    /// and again once VACUUM has removed the deleted row's version.
+    #[test]
+    fn kept_displaced_rows_go_with_a_change() {
+        let xids = Xids::new(10, |_| {});
+        let mut h = Heap::new(100);
+        let mut mode = InsertMode::single();
+        for k in [b"a", b"b", b"c"] {
+            h.insert(k, 100, 0, 0, &mut mode);
+        }
+        assert!(h.displaced_kept().is_none());
+        let rows = std::sync::Arc::new(vec![(b"b".to_vec(), 1u64, Some(b"c".to_vec()))]);
+        h.keep_displaced(Some(rows.clone()));
+        assert_eq!(h.displaced_kept(), Some(Some(rows.clone())));
+        h.insert(b"d", 100, 0, 0, &mut mode);
+        assert!(h.displaced_kept().is_none(), "after an insert");
+        h.keep_displaced(None);
+        assert_eq!(h.displaced_kept(), Some(None));
+        let xid = xids.assign();
+        h.delete(b"b", xid, &Vis::new(&xids));
+        assert!(h.displaced_kept().is_none(), "after a delete");
+        h.keep_displaced(None);
+        xids.finish(xid, true);
+        h.vacuum(&Vis::new(&xids), 1, false, Skip::None, false);
+        assert!(h.displaced_kept().is_none(), "after VACUUM");
+        assert!(h.inserted_in_heap_order().is_some());
+    }
+
     /// Rows updated HOT again and again on one page, pruned between: each row's chain root
     /// stays the line pointer its index entries name (its first, a redirect once pruned), as
     /// in PostgreSQL, though the line pointers its pruned versions had are taken by later

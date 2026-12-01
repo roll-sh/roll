@@ -6575,7 +6575,6 @@ pub fn displaced_inserts(t: &Table, ctx: &ExecCtx) -> Option<Arc<heapsim::Displa
             }
         }
         out.reverse();
-        tracing::warn!("a360 TEMPORARY displaced {} of {}", out.len(), keys.len());
         Arc::new(out)
     });
     h.keep_displaced(out.clone());

@@ -419,13 +419,6 @@ impl FillRows for ListFill {
     }
 }
 
-/// (TEMPORARY, a360's measuring: ROLL_DISPLACED_SLOW=1 turns `DisplacedFill::fill`'s whole
-/// batches off.)
-fn displaced_slow() -> bool {
-    static N: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("ROLL_DISPLACED_SLOW").is_ok_and(|v| v == "1"))
-}
-
 /// Rows `DisplacedFill` put in their places (tests distinguish this source).
 pub static DISPLACED_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -554,10 +547,11 @@ impl<F: FillRows> FillRows for DisplacedFill<F> {
 
     fn fill(&mut self, b: &mut RowBatch, max: usize) -> Result<()> {
         // (The source's next rows straight into an empty `b`: when none of them is passed over
-        // and no displaced row comes before one of them, they are `b`'s as they are; a table's
-        // displaced rows are few, and every row of every batch was compared and pushed again.
-        // Else they are taken one at a time, below.)
-        if b.is_empty() && self.batch.remaining() == 0 && !self.done && !displaced_slow() {
+        // and no displaced row comes before one of them, they are `b`'s as they are. A table's
+        // displaced rows are few (TPC-H part: 84 of 200,000), and every row of every batch
+        // was compared with the next of them and pushed again. Else they are taken one at a
+        // time, below.)
+        if b.is_empty() && self.batch.remaining() == 0 && !self.done {
             self.inner.fill(b, max)?;
             let (Some(first), Some(last)) = ((!b.is_empty()).then(|| b.key(0)), b.last_key()) else {
                 self.done = true;
