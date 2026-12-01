@@ -907,6 +907,8 @@ pub struct CiWait {
     pub sha: String,
     pub message: String,
     pub author: Option<String>,
+    /// Who pushed, by their GitHub id, when roll's GitHub App said (an `author` email's person).
+    pub pusher: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1700,6 +1702,7 @@ impl Store {
         db.add_column("alert_silences", "every", "TEXT")?;
         // When a held alert is looked at again (one still quiet waits, never in front of others').
         db.add_column("held_alerts", "after_ms", "INTEGER NOT NULL DEFAULT 0")?;
+        db.add_column("ci_waits", "pusher", "INTEGER")?;
         let store = Store { db, sealer };
         store.mark_references()?;
         store.quote_log_patterns()?;
@@ -6257,16 +6260,17 @@ impl Store {
         self.db.write(|c| {
             c.execute("DELETE FROM ci_waits WHERE service = ? AND env = ?", params![w.service, w.env])?;
             c.execute(
-                "INSERT INTO ci_waits (service, env, landing, sha, message, author, since) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                params![w.service, w.env, w.landing, w.sha, w.message, w.author, now],
+                "INSERT INTO ci_waits (service, env, landing, sha, message, author, since, pusher) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                params![w.service, w.env, w.landing, w.sha, w.message, w.author, now, w.pusher.map(|p| p as i64)],
             )?;
             Ok(())
         })
     }
 
     pub fn ci_waits(&self) -> Result<Vec<(CiWait, i64)>> {
-        Ok(self.db.query("SELECT service, env, landing, sha, message, author, since FROM ci_waits ORDER BY since", (), |r| {
-            Ok((CiWait { service: r.get(0)?, env: r.get(1)?, landing: r.get(2)?, sha: r.get(3)?, message: r.get(4)?, author: r.get(5)? }, r.get(6)?))
+        Ok(self.db.query("SELECT service, env, landing, sha, message, author, since, pusher FROM ci_waits ORDER BY since", (), |r| {
+            let pusher = r.get::<_, Option<i64>>(7)?.map(|p| p as u64);
+            Ok((CiWait { service: r.get(0)?, env: r.get(1)?, landing: r.get(2)?, sha: r.get(3)?, message: r.get(4)?, author: r.get(5)?, pusher }, r.get(6)?))
         })?)
     }
 

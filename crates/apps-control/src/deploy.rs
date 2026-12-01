@@ -3212,8 +3212,8 @@ impl Apps {
     /// A Git URL push to an environment that waits for CI: it waits (its checks are read until
     /// they pass, fail or an hour goes by; GitHub's may not exist yet when the push arrives, so
     /// none is waited on for a minute too).
-    pub(crate) async fn wait_for_git_ci(self: &Arc<Self>, svc: &ServiceRow, env: &str, sha: &str, message: &str, actor: &str) -> Result<()> {
-        let w = crate::store::CiWait { service: svc.id.clone(), env: env.to_string(), landing: 0, sha: sha.to_string(), message: message.to_string(), author: Some(actor.to_string()) };
+    pub(crate) async fn wait_for_git_ci(self: &Arc<Self>, svc: &ServiceRow, env: &str, sha: &str, message: &str, actor: &str, pusher: Option<u64>) -> Result<()> {
+        let w = crate::store::CiWait { service: svc.id.clone(), env: env.to_string(), landing: 0, sha: sha.to_string(), message: message.to_string(), author: Some(actor.to_string()), pusher };
         self.db(move |s| s.wait_for_ci(&w)).await?;
         self.logs.sink(format!("env:{}/{env}", svc.id), Stream::System).line(format!("push {} waits for its checks", &sha[..sha.len().min(12)]));
         Ok(())
@@ -3266,7 +3266,16 @@ impl Apps {
                     let body = hold.body(serde_json::json!({ "revision": w.sha, "message": w.message }));
                     let by = By { trigger: Trigger::Push, actor: w.author.as_ref().map(|a| if git { a.clone() } else { format!("git:{a}") }) };
                     let key = if git { format!("git:{}:{}", w.env, w.sha) } else { format!("landing:{}", w.landing) };
-                    self.deploy(&w.service, &w.env, body, by, None, Some(&key)).await.is_ok()
+                    match self.deploy(&w.service, &w.env, body, by, None, Some(&key)).await {
+                        Ok(d) => {
+                            // Who pushed it, as a deploy made in the webhook's call notes.
+                            if let Some(id) = w.pusher {
+                                let _ = self.db(move |s| s.set_deploy_pusher(&d.id, id)).await;
+                            }
+                            true
+                        }
+                        Err(_) => false,
+                    }
                 }
             };
             if done {
@@ -3383,7 +3392,7 @@ impl Apps {
                     let sources = self.deps.sources.clone().ok_or_else(|| Error::Internal("roll code isn't on this node".into()))?;
                     match sources.ci(repo, &l.revision.sha).await {
                         Ok(crate::integrations::Ci::Pending) => {
-                            let w = crate::store::CiWait { service: svc.id.clone(), env: e.name.clone(), landing: l.seq, sha: l.revision.sha.clone(), message: l.revision.message.lines().next().unwrap_or("").to_string(), author: l.author.clone() };
+                            let w = crate::store::CiWait { service: svc.id.clone(), env: e.name.clone(), landing: l.seq, sha: l.revision.sha.clone(), message: l.revision.message.lines().next().unwrap_or("").to_string(), author: l.author.clone(), pusher: None };
                             self.db(move |s| s.wait_for_ci(&w)).await?;
                             self.logs.sink(format!("env:{}/{}", svc.id, e.name), Stream::System).line(format!("push {} waits for its checks", &l.revision.sha[..l.revision.sha.len().min(12)]));
                             continue;
