@@ -14615,6 +14615,12 @@
      "null"
     ]
    },
+   "protected": {
+    "type": [
+     "boolean",
+     "null"
+    ]
+   },
    "region": {
     "type": [
      "string",
@@ -14627,6 +14633,8 @@
      "null"
     ]
    },
+   "spend_cap_usd": {},
+   "spend_capped_at": {},
    "status": {
     "properties": {
      "state": {
@@ -14801,6 +14809,12 @@
      "null"
     ]
    },
+   "protected": {
+    "type": [
+     "boolean",
+     "null"
+    ]
+   },
    "region": {
     "type": [
      "string",
@@ -14813,6 +14827,8 @@
      "null"
     ]
    },
+   "spend_cap_usd": {},
+   "spend_capped_at": {},
    "status": {
     "properties": {
      "cluster_uuid": {
@@ -15086,6 +15102,26 @@
      "null"
     ]
    },
+   "caps": {
+    "properties": {
+     "always_on": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "clusters": {
+      "type": [
+       "number",
+       "null"
+      ]
+     }
+    },
+    "type": [
+     "object",
+     "null"
+    ]
+   },
    "defaults": {
     "properties": {
      "destructive_requires_name": {
@@ -15175,6 +15211,31 @@
        "null"
       ]
      },
+     "elastic_serverless_examples": {
+      "items": {
+       "items": {},
+       "type": [
+        "array",
+        "null"
+       ]
+      },
+      "type": [
+       "array",
+       "null"
+      ]
+     },
+     "elastic_serverless_usd_per_vcu_hour": {
+      "items": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "type": [
+       "array",
+       "null"
+      ]
+     },
      "opensearch_gp3_usd_per_gb_month": {
       "type": [
        "number",
@@ -15188,6 +15249,12 @@
       ]
      },
      "opensearch_min_storage_gb": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "opensearch_serverless_active_ocu": {
       "type": [
        "number",
        "null"
@@ -15224,6 +15291,12 @@
       ]
      },
      "usd_per_million_requests": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "usd_per_vcpu_hour": {
       "type": [
        "number",
        "null"
@@ -15597,6 +15670,12 @@
      "null"
     ]
    },
+   "protected": {
+    "type": [
+     "boolean",
+     "null"
+    ]
+   },
    "region": {
     "type": [
      "string",
@@ -15609,6 +15688,8 @@
      "null"
     ]
    },
+   "spend_cap_usd": {},
+   "spend_capped_at": {},
    "status": {
     "properties": {
      "cluster_uuid": {
@@ -15684,6 +15765,18 @@
        "null"
       ]
      },
+     "elastic_serverless_usd": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "inference_usd": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
      "memory_usd": {
       "type": [
        "number",
@@ -15697,6 +15790,12 @@
       ]
      },
      "opensearch_service_usd": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "request_cpu_usd": {
       "type": [
        "number",
        "null"
@@ -15738,6 +15837,18 @@
      "null"
     ]
    },
+   "inference_cpu_seconds": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "input_tokens": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
    "loaded_gib_hours": {
     "type": [
      "number",
@@ -15750,7 +15861,25 @@
      "null"
     ]
    },
+   "month_usd": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "output_tokens": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
    "peak_loaded_bytes": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "request_cpu_seconds": {
     "type": [
      "number",
      "null"
@@ -15771,6 +15900,185 @@
    "stored_gib_months": {
     "type": [
      "number",
+     "null"
+    ]
+   }
+  },
+  "type": "object"
+ },
+ "search_usage_all": {
+  "properties": {
+   "clusters": {
+    "items": {
+     "properties": {
+      "cluster_id": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "cost": {
+       "properties": {
+        "elastic_cloud_usd": {},
+        "elastic_serverless_usd": {},
+        "inference_usd": {},
+        "memory_usd": {},
+        "opensearch_serverless_usd": {},
+        "opensearch_service_usd": {},
+        "request_cpu_usd": {},
+        "requests_usd": {},
+        "storage_usd": {},
+        "total_usd": {}
+       },
+       "type": [
+        "object",
+        "null"
+       ]
+      },
+      "inference_cpu_seconds": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "input_tokens": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "loaded_gib_hours": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "loaded_seconds": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "month_usd": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "name": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "output_tokens": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "peak_loaded_bytes": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "request_cpu_seconds": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "requests": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "spend_cap_usd": {},
+      "spend_capped_at": {},
+      "stored_bytes": {
+       "type": [
+        "number",
+        "null"
+       ]
+      },
+      "stored_gib_months": {
+       "type": [
+        "number",
+        "null"
+       ]
+      }
+     },
+     "type": [
+      "object",
+      "null"
+     ]
+    },
+    "type": [
+     "array",
+     "null"
+    ]
+   },
+   "days": {
+    "type": [
+     "number",
+     "null"
+    ]
+   },
+   "total": {
+    "properties": {
+     "cost_usd": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "inference_cpu_seconds": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "loaded_gib_hours": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "month_usd": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "request_cpu_seconds": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "requests": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "stored_bytes": {
+      "type": [
+       "number",
+       "null"
+      ]
+     },
+     "stored_gib_months": {
+      "type": [
+       "number",
+       "null"
+      ]
+     }
+    },
+    "type": [
+     "object",
      "null"
     ]
    }
