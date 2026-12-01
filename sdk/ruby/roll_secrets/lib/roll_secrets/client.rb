@@ -150,13 +150,13 @@ module RollSecrets
     end
 
     # +resolve+ with the values sealed to +key+ (RollSecrets.generate_key) on the server and opened
-    # here: they are never in the clear between the two. They open only as the project, +env+ and
-    # +consumer+ asked for (a SecretsError with the code +sealed_context+ for a box sealed for
+    # here: they are never in the clear between the two. They open only as the project, +env+,
+    # +path+ and +consumer+ asked for (a SecretsError with the code +sealed_context+ for a box sealed for
     # anything else).
     def resolve_sealed(env, consumer, key, path: "")
-      r = call("POST", env_path(env) + "/resolve", { "consumer" => consumer, "path" => or_root(path), "seal_to" => RollSecrets.public_key(key) })
+      r = call("POST", env_path(env) + "/resolve", { "consumer" => consumer, "path" => or_root(path), "seal_to" => RollSecrets.public_key(key), "seal_version" => 2 })
       # Opened only as what was asked: the context the answer carries isn't trusted.
-      want = RollSecrets.seal_context(project_id, env, consumer)
+      want = RollSecrets.seal_context(project_id, env, path, consumer)
       raise SecretsError.new("the sealed values are for #{r["context"]}, not #{want}", 502, "sealed_context") unless r["context"] == want
       plain = begin
         RollSecrets.open_sealed(r["sealed"], key, want)
@@ -247,7 +247,15 @@ module RollSecrets
               raise SecretsError.new("#{env} doesn't resolve: " + v.problems.map { |p| "#{p.key}: #{p.problem}" }.join("; "), 409, "unresolved")
             end
             leases = v.leases
-            on_change.call(v)
+            begin
+              on_change.call(v)
+            rescue StandardError
+              if before.nil? # nothing running yet: try again after +every+
+                last = nil
+                again = false
+              end
+              raise
+            end
           end
         rescue StandardError => e # the watch goes on, as documented
           fail_with.call(e)

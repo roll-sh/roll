@@ -82,8 +82,15 @@ function watchBackoff(error: unknown, failures: number, every: number): number {
   return backoff;
 }
 
-/** The associated data rolld seals a resolve's values with (crates/roll-secrets/src/api.rs, `resolve`). */
-const sealContext = (project: string, environment: string, consumer: string) => `roll-secrets:${project}:${environment}:${consumer.trim()}`;
+/**
+ * The associated data rolld seals a resolve's values with when asked for `seal_version` 2
+ * (crates/roll-secrets/src/api.rs, `resolve`): the folder in its one spelling, so a box for another
+ * folder of the environment doesn't open as this one.
+ */
+const sealContext = (project: string, environment: string, path: string | undefined, consumer: string) => {
+  const folder = path || "/";
+  return `roll-secrets:v2:${project}:${environment}:${folder.length > 1 && folder.endsWith("/") ? folder.slice(0, -1) : folder}:${consumer.trim()}`;
+};
 
 /** Where a workload's OIDC token comes from: called again for each login (a file replaced on disk, a fresh CI token). */
 export type TokenSource = () => string | Promise<string>;
@@ -425,7 +432,8 @@ function makeClient(options: ClientOptions, login?: ReturnType<typeof relogin>) 
   function resolve(environment: string, o: { consumer: string; path?: string; sealTo?: undefined }): Promise<Values>;
   function resolve(environment: string, o: { consumer: string; path?: string; sealTo: string }): Promise<SealedValues>;
   async function resolve(environment: string, o: { consumer: string; path?: string; sealTo?: string }): Promise<Values | SealedValues> {
-    return (await call("POST", `${await env(environment)}/resolve`, { consumer: o.consumer, path: o.path, seal_to: o.sealTo })) as Values | SealedValues;
+    const sealed = o.sealTo === undefined ? {} : { seal_to: o.sealTo, seal_version: 2 };
+    return (await call("POST", `${await env(environment)}/resolve`, { consumer: o.consumer, path: o.path, ...sealed })) as Values | SealedValues;
   }
 
   /** A TOTP key's current code (docs/secrets.md, "TOTP keys"): needs reveal, audited without the code. */
@@ -539,12 +547,12 @@ function makeClient(options: ClientOptions, login?: ReturnType<typeof relogin>) 
 
   /**
    * A sealed resolve's values, opened with the key pair whose public key was `sealTo`, only as what
-   * was asked: the box must be sealed for this project, `environment` and `consumer` (the context
-   * the answer carries isn't trusted). Throws `SecretsError` (code `sealed_context`) for an answer
+   * was asked: the box must be sealed for this project, `environment`, folder (`path`, the root by
+   * default) and `consumer` (the context the answer carries isn't trusted). Throws `SecretsError` (code `sealed_context`) for an answer
    * sealed for anything else.
    */
-  async function open(r: SealedValues, secretKey: Uint8Array, asked: { environment: string; consumer: string }): Promise<Record<string, string>> {
-    const context = sealContext(await projectId(), asked.environment, asked.consumer);
+  async function open(r: SealedValues, secretKey: Uint8Array, asked: { environment: string; consumer: string; path?: string }): Promise<Record<string, string>> {
+    const context = sealContext(await projectId(), asked.environment, asked.path, asked.consumer);
     if (r.context !== context) throw new SecretsError(`the sealed values are for ${r.context}, not ${context}`, 502, "sealed_context");
     let plain: Uint8Array;
     try {
@@ -565,11 +573,11 @@ function makeClient(options: ClientOptions, login?: ReturnType<typeof relogin>) 
   /**
    * `resolve` with the values sealed to `secretKey`'s public key on the server and opened here (they
    * are never in the clear between the two), as the other clients' `resolveSealed`: opened only
-   * as the project, environment and consumer asked for.
+   * as the project, environment, folder and consumer asked for.
    */
   async function resolveSealed(environment: string, o: { consumer: string; path?: string; secretKey: Uint8Array }): Promise<Values> {
     const r = await resolve(environment, { consumer: o.consumer, path: o.path, sealTo: publicKey(o.secretKey) });
-    const values = await open(r, o.secretKey, { environment, consumer: o.consumer });
+    const values = await open(r, o.secretKey, { environment, consumer: o.consumer, path: o.path });
     const { sealed: _sealed, context: _context, ...rest } = r;
     return { ...rest, values };
   }

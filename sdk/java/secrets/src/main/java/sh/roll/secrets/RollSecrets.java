@@ -397,9 +397,17 @@ public final class RollSecrets {
         return "/v1/secrets/projects/" + seg(projectId()) + "/environments/" + seg(env);
     }
 
-    /** The associated data rolld seals a resolve's values with (crates/roll-secrets/src/api.rs, {@code resolve}). */
-    static String sealContext(String project, String env, String consumer) {
-        return "roll-secrets:" + project + ":" + env + ":" + consumer.strip();
+    /**
+     * The associated data rolld seals a resolve's values with when asked for {@code seal_version} 2
+     * (crates/roll-secrets/src/api.rs, {@code resolve}): the folder in its one spelling, so a box for
+     * another folder of {@code env} doesn't open as this one.
+     */
+    static String sealContext(String project, String env, String path, String consumer) {
+        String folder = orRoot(path);
+        if (folder.length() > 1 && folder.endsWith("/")) {
+            folder = folder.substring(0, folder.length() - 1);
+        }
+        return "roll-secrets:v2:" + project + ":" + env + ":" + folder + ":" + consumer.strip();
     }
 
     // Reading.
@@ -755,17 +763,18 @@ public final class RollSecrets {
 
     /**
      * {@link #resolve} with the values sealed to {@code key} on the server and opened here: they
-     * are never in the clear between the two. They open only as the project, {@code env} and
-     * {@code consumer} asked for (code {@code sealed_context} for a box sealed for anything else).
+     * are never in the clear between the two. They open only as the project, {@code env},
+     * {@code path} and {@code consumer} asked for (code {@code sealed_context} for a box sealed for anything else).
      */
     public Values resolveSealed(String env, String path, String consumer, SealKey key) {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("consumer", consumer);
         body.put("path", orRoot(path));
         body.put("seal_to", key.publicKey());
+        body.put("seal_version", 2);
         Map<String, Object> a = call("POST", env(env) + "/resolve", body);
         // Opened only as what was asked: the context the answer carries isn't trusted.
-        String want = sealContext(projectId(), env, consumer);
+        String want = sealContext(projectId(), env, path, consumer);
         String context = Json.str(a, "context");
         if (!want.equals(context)) {
             throw new RollSecretsException(502, "sealed_context", "the sealed values are for " + context + ", not " + want);

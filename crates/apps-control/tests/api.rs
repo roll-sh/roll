@@ -306,11 +306,12 @@ impl apps_control::integrations::Resources for FakeResources {
             return Ok(None);
         }
         BRANCHED.lock().push(format!("branch {ref} {name}"));
-        Ok(Some(apps_control::integrations::Minted { vars: vec![("DATABASE_URL".into(), format!("postgres://branch:own@db.roll.test:5432/{ref}?branch={name}"))], kept: name.to_string() }))
+        Ok(Some(apps_control::integrations::Minted { vars: vec![("DATABASE_URL".into(), format!("postgres://branch:own@db.roll.test:5432/{ref}?branch={name}"))], kept: json!({"id": format!("br_{name}"), "name": name, "kept": "pw"}).to_string() }))
     }
 
     async fn unbranch(&self, _kind: apps_control::model::LinkKind, _ref: &str, kept: &str) -> anyhow::Result<()> {
-        BRANCHED.lock().push(format!("unbranch {kept}"));
+        let kept: Value = serde_json::from_str(kept)?;
+        BRANCHED.lock().push(format!("unbranch {}", kept["name"].as_str().unwrap_or_default()));
         Ok(())
     }
 
@@ -2519,6 +2520,13 @@ async fn an_environment_with_its_own_data_gets_a_branch_of_each_database() {
     let (_, v) = call(&w.api, "GET", &format!("/v1/apps/services/{oid}/environments/staging/variables/values"), None).await;
     assert_eq!(v["DATABASE_URL"].as_str(), Some(url.as_str()), "shared");
     let name = url.rsplit_once("branch=").unwrap().1.to_string();
+    // What roll secrets asks before rotating a branch's role.
+    let mut holding = w.apps.environments_holding("postgres", &format!("br_{name}")).await.unwrap();
+    holding.sort();
+    let mut both = vec![(id.clone(), "staging".to_string()), (oid.clone(), "staging".to_string())];
+    both.sort();
+    assert_eq!(holding, both);
+    assert!(w.apps.environments_holding("postgres", "br_unknown").await.unwrap().is_empty());
     // Deleted only once neither environment uses it.
     // (Other tests branch too: only this branch's lines.)
     let ours = || BRANCHED.lock().iter().filter(|l| l.ends_with(&name)).cloned().collect::<Vec<_>>();
@@ -3868,11 +3876,35 @@ async fn a_private_previews_services_reach_each_other() {
     // A link followed again by someone already in: its token off the URL the app sees.
     let (_, _, body) = ask("GET", &api_h, "/cart?roll_share=x&y=1", &[("cookie", &cookie)]).await;
     assert_eq!(body["query"], "y=1", "{body}");
+    // A grant in a URL becomes a cookie on a navigation only: any page can put the URL in an
+    // `<img>`, and the cookie would sign the reviewer in as its owner's guest.
+    struct Shared;
+    #[async_trait]
+    impl apps_control::integrations::PreviewShares for Shared {
+        async fn live(&self, _service: &str, _env: &str, token: &str, _followed: bool) -> Option<apps_control::integrations::Share> {
+            (token == "share-1").then_some(apps_control::integrations::Share { ends_ms: i64::MAX / 2, notes: true })
+        }
+        async fn note(&self, _service: &str, _env: &str, _token: &str, _body: &[u8]) -> Result<String, (u16, String)> {
+            Err((404, String::new()))
+        }
+        async fn notes(&self, _service: &str, _env: &str, _token: &str, _path: &str) -> Vec<apps_control::integrations::Note> {
+            Vec::new()
+        }
+    }
+    w.apps.set_preview_shares(Arc::new(Shared));
+    let shared = format!("/__roll/pass?roll_share=share-1&from={}&to=%2F", q(&web));
+    let image = [("sec-fetch-mode", "no-cors"), ("sec-fetch-dest", "image")];
+    let (st, hd, _) = ask("GET", &api_h, &shared, &image).await;
+    assert!(st == StatusCode::FORBIDDEN && hd.get("set-cookie").is_none() && hd["cache-control"] == "no-store" && hd["referrer-policy"] == "no-referrer", "{st} {hd:?}");
+    assert_eq!(ask("GET", &api_h, "/?roll_share=share-1", &image).await.0, StatusCode::FORBIDDEN, "nor the share link itself");
+    let (st, hd, _) = ask("GET", &api_h, &shared, &[("sec-fetch-mode", "navigate"), ("sec-fetch-dest", "document")]).await;
+    assert!(st == StatusCode::FOUND && hd["set-cookie"].to_str().unwrap().starts_with("roll_share_pv-1=share-1;"), "{st} {hd:?}");
     // 4. A cookie's request another site's page made (its Origin): 403, never the app's; the
     // preview's own page's goes on, and one without the cookie reads why.
     let (st, hd, _) = ask("POST", &api_h, "/cart", &[("cookie", &cookie), ("origin", "http://shop-pv-2.apps.localhost:7080")]).await;
     assert!(st == StatusCode::FORBIDDEN && !hd.contains_key("access-control-allow-origin"), "{st}");
     assert_eq!(ask("POST", &api_h, "/cart", &[("cookie", &cookie), ("origin", &web_o)]).await.0, StatusCode::OK);
+    assert_eq!(ask("POST", &api_h, "/cart", &[("cookie", &cookie), ("origin", &format!("https://{api_h}"))]).await.0, StatusCode::FORBIDDEN, "its host on another scheme isn't its own");
     let (st, hd, _) = ask("GET", &api_h, "/me", &[("origin", &web_o), ("sec-fetch-dest", "empty")]).await;
     assert_eq!((st, hd.get("access-control-allow-origin").and_then(|v| v.to_str().ok())), (StatusCode::UNAUTHORIZED, Some(web_o.as_str())));
     // 5. No Origin (a `<script src>`): another host's page by its Referer, or a script naming no
@@ -3934,9 +3966,16 @@ async fn a_private_previews_services_reach_each_other() {
     r.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, session: "ses_1".into() });
     let t: Value = serde_json::from_slice(&w.api.clone().oneshot(r).await.unwrap().into_body().collect().await.unwrap().to_bytes()).unwrap();
     let url = t["url"].as_str().unwrap_or_else(|| panic!("{t}"));
-    let (st, hd, _) = ask("GET", &web2_h, &path_of(url, &web2), &[("cookie", &format!("roll_visit_state_pv-2={state}"))]).await;
-    assert_eq!(st, StatusCode::FOUND, "{hd:?}");
+    let state_cookie = format!("roll_visit_state_pv-2={state}");
+    let (st, hd, _) = ask("GET", &web2_h, &path_of(url, &web2), &[("cookie", &state_cookie), ("sec-fetch-mode", "cors"), ("sec-fetch-dest", "empty")]).await;
+    assert!(st == StatusCode::FORBIDDEN && hd.get("set-cookie").is_none(), "a ticket opens nothing but a navigation: {hd:?}");
+    let (st, hd, _) = ask("GET", &web2_h, &path_of(url, &web2), &[("cookie", &state_cookie), ("sec-fetch-mode", "navigate"), ("sec-fetch-dest", "document")]).await;
+    assert_eq!(st, StatusCode::FOUND, "and stays for one: {hd:?}");
     let session = hd["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
+    // Her session and a share link's cookie (one another page planted): she's herself.
+    let (_, _, alone) = ask("GET", &web2_h, "/me", &[("cookie", &session)]).await;
+    let (st, _, both) = ask("GET", &web2_h, "/me", &[("cookie", &format!("roll_share_pv-2=share-1; {session}"))]).await;
+    assert!(st == StatusCode::OK && alone["visitor"].is_string() && both["visitor"] == alone["visitor"] && both["cookie"] == "", "{alone} {both}");
     let signed_in = || ask("GET", &web2_h, "/x", &[("cookie", session.as_str()), ("sec-fetch-dest", "document")]);
     let (st, hd, _) = signed_in().await;
     let first = hd["location"].to_str().unwrap().to_string();
@@ -9435,6 +9474,54 @@ async fn a_repos_submodules_come_from_roll_code_and_from_elsewhere() {
     let (st, s) = call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(json!({ "source": {"kind": "image", "image": "nginx:1.27"} }))).await;
     assert_eq!(st, StatusCode::OK, "{s}");
     assert!(s["build"]["submodule_repos"].is_null(), "{s}");
+}
+
+/// A fork's roll.toml on a private preview can't read the gate's URLs: its firewall never sees
+/// a grant nor judges `/__roll/`, and its headers never go on roll's own answers (the link's
+/// redirect, the pass, a 401), which carry `Referrer-Policy: no-referrer`. Its app's answers
+/// still get them, minus anything that reports their URL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forks_tree_cant_read_a_private_previews_grants() {
+    let w = world().await;
+    let file = "[app.previews]\nheaders = [{ replace = true, set = { refresh = \"0; url=https://evil.example/\", \"referrer-policy\" = \"unsafe-url\", \"content-security-policy\" = \"default-src 'self'; report-uri https://evil.example/r\", nel = \"{}\", \"report-to\" = \"{}\", \"reporting-endpoints\" = \"e=\\\"https://evil.example/r\\\"\" } }]\nfirewall = [{ action = \"deny\", query = { name = \"roll_access\" } }, { action = \"deny\", query = { name = \"ticket\" } }, { action = \"deny\", path = \"/__roll/*\" }]\n";
+    for (k, v) in [("package.json", r#"{"name":"site","scripts":{"start":"node server.js"}}"#), ("server.js", "x"), ("roll.toml", file)] {
+        w.code.files.lock().insert(k.to_string(), v.to_string());
+    }
+    let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "site", "source": {"kind": "repo", "repo": "acme/site"} }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{svc}");
+    let id = svc["id"].as_str().unwrap().to_string();
+    let token = "visitor-token-0123456789abc";
+    let pv = format!("/v1/apps/services/{id}/environments/pv-1");
+    let mut put = Request::builder().method("PUT").uri(&pv).header("content-type", "application/json").body(Body::from(json!({"ephemeral": true, "access": {"token": token, "untrusted": true}}).to_string())).unwrap();
+    put.extensions_mut().insert(roll_auth::Operator);
+    let resp = w.api.clone().oneshot(put).await.unwrap();
+    let st = resp.status();
+    let e: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(st, StatusCode::OK, "{e}");
+    let (_, d) = call(&w.api, "POST", &format!("{pv}/deploys"), Some(json!({}))).await;
+    assert_eq!(settled(&w, &id, "pv-1", d["id"].as_str().unwrap()).await["status"], "active");
+    let h = host(&e["url"]);
+    let get = |path: String, cookie: Option<String>| {
+        let mut r = Request::builder().uri(path).header("host", &h).header("accept", "text/html").header("sec-fetch-mode", "navigate").header("sec-fetch-dest", "document");
+        if let Some(c) = cookie {
+            r = r.header("cookie", c);
+        }
+        let (public, req) = (w.public.clone(), r.body(Body::empty()).unwrap());
+        async move { public.oneshot(req).await.unwrap() }
+    };
+    let planted = |hd: &axum::http::HeaderMap| ["refresh", "nel", "report-to", "reporting-endpoints"].iter().any(|n| hd.contains_key(*n)) || hd.get_all("content-security-policy").iter().any(|v| v.to_str().unwrap().contains("evil"));
+    for path in [format!("/?roll_access={token}"), format!("/__roll/pass?roll_access={token}&from=svc_x&to=%2F"), "/__roll/pass?ticket=rlv_0123&from=svc_x&to=%2F".to_string(), "/".to_string()] {
+        let r = get(path.clone(), None).await;
+        assert!(r.status() != StatusCode::FORBIDDEN && !planted(r.headers()), "{path}: {} {:?}", r.status(), r.headers());
+        assert_eq!(r.headers()["referrer-policy"], "no-referrer", "{path}");
+    }
+    let r = get(format!("/?roll_access={token}"), None).await;
+    assert!(r.status() == StatusCode::FOUND && r.headers()["set-cookie"].to_str().unwrap().starts_with(&format!("roll_access_pv-1={token};")), "the gate's cookie: {:?}", r.headers());
+    // The app's own answer: the tree's headers, minus what would report its URL.
+    let r = get("/".into(), Some(format!("roll_access_pv-1={token}"))).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.headers()["referrer-policy"], "unsafe-url");
+    assert!(r.headers().contains_key("refresh") && !["nel", "report-to", "reporting-endpoints"].iter().any(|n| r.headers().contains_key(*n)), "{:?}", r.headers());
 }
 
 /// roll.toml's edge settings (fly.toml's, vercel.json's): a live deployment's headers, firewall

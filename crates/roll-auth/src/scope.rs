@@ -653,12 +653,24 @@ pub struct Scope(pub Vec<Rule>);
 impl Scope {
     /// The most permissive outcome among the rules about `target` that name `action`.
     pub fn outcome(&self, target: &Target, action: Action) -> Outcome {
-        self.0
-            .iter()
-            .filter(|r| r.matches(target))
-            .filter_map(|r| r.actions.get(&action).copied().map(Outcome::from))
-            .max()
-            .unwrap_or(Outcome::Deny)
+        self.decide(target, action).0
+    }
+
+    /// [`Scope::outcome`], and which rule gave it: the first rule (its index here) whose effect is
+    /// that outcome. `None` for a denial, which no rule gives.
+    pub fn decide(&self, target: &Target, action: Action) -> (Outcome, Option<usize>) {
+        let mut out = (Outcome::Deny, None);
+        for (i, r) in self.0.iter().enumerate() {
+            let Some(e) = r.actions.get(&action) else { continue };
+            let o = Outcome::from(*e);
+            if o > out.0 && r.matches(target) {
+                out = (o, Some(i));
+                if o == Outcome::Allow {
+                    break;
+                }
+            }
+        }
+        out
     }
 
     /// What of resource `r` this scope reaches for `action`, for a route that names none of its
