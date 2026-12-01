@@ -26,6 +26,7 @@ pub mod sinks;
 pub mod client_credentials;
 pub mod enterprise;
 pub mod exchange;
+pub mod guardrails;
 mod clients_api;
 pub mod redact;
 pub mod store;
@@ -1690,6 +1691,15 @@ pub struct Policy {
     /// subscription) needs longer than someone watching. An approval rule covering it can say its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_wait_minutes: Option<u32>,
+    /// Guardrails (docs/permissions.md, "Guardrails"): what nobody may do, whatever their grant or
+    /// role allows. Checked after the grant's rules on every request the gate decides, admins'
+    /// sessions and tokens included; only the operator's own token passes, as break-glass.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub never: Vec<guardrails::Never>,
+    /// Admins (their sessions and their tokens) pass `never` too, as the operator's token does.
+    /// Off: guardrails bind admins (decided 2026-12-01, reversible).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exempt_admins: bool,
 }
 
 /// The longest a request waits for its people: a day.
@@ -1923,8 +1933,8 @@ impl Policy {
         if self.approval_wait_minutes.is_some_and(|m| !(1..=MAX_WAIT_MINUTES).contains(&m)) {
             return Some(format!("approval_wait_minutes is 1 to {MAX_WAIT_MINUTES}"));
         }
-        if self.approval_rules.len() > 50 || self.agents_ask.len() > 50 || self.oauth_clients.len() > 50 {
-            return Some("at most 50 approval rules, 50 agent rules and 50 OAuth clients".into());
+        if self.approval_rules.len() > 50 || self.agents_ask.len() > 50 || self.oauth_clients.len() > 50 || self.never.len() > 50 {
+            return Some("at most 50 approval rules, 50 agent rules, 50 OAuth clients and 50 guardrails".into());
         }
         if let Some((e, why)) = self.oauth_clients.iter().find_map(|e| client_entry_problem(e).map(|w| (e, w))) {
             return Some(format!("oauth_clients: {e:?}: {why}"));
@@ -1934,6 +1944,14 @@ impl Policy {
             .enumerate()
             .find_map(|(i, r)| r.problems(&format!("approval_rules[{i}]")))
             .or_else(|| self.agents_ask.iter().enumerate().find_map(|(i, r)| r.problems(&format!("agents_ask[{i}]"))))
+            .or_else(|| self.never.iter().enumerate().find_map(|(i, n)| n.problems(&format!("never[{i}]"))))
+    }
+
+    /// Whether `self` loosens `was`'s guardrails: an entry of `was` is gone or changed, or admins
+    /// newly pass them. Only the operator's own token may (an admin, or whoever holds their session,
+    /// can add guardrails, never take one away).
+    pub fn loosens_guardrails(&self, was: &Policy) -> bool {
+        (self.exempt_admins && !was.exempt_admins) || was.never.iter().any(|n| !self.never.contains(n))
     }
 
     /// The approval rules covering a request: each is a gate its approvers must pass.

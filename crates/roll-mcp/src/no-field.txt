@@ -74,3 +74,4 @@ PUT /v1/secrets/projects/{project}/environments/{env} branches an ephemeral envi
 POST /v1/search/clusters/{id}/chat/{profile} stream                             server-sent events as the answer comes: a tool answers once, with the whole answer
 POST /v1/access/check rules                                                       rules nobody holds yet, for a file of tests or a Terraform plan (roll token test, data.roll_access_check): the tool checks this connection's own
 POST /v1/access/check ask_otherwise                                               goes with rules (above)
+POST /v1/access/check agent                                                       the tool's own call is an agent's: the check meets the agents-only guardrails already
