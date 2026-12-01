@@ -2833,6 +2833,51 @@ send a key off the machine.
 `roll-cli/tests/apps.rs::running_render_services_are_imported_through_its_api` runs the CLI
 against a fake API that pages as Render's does.
 
+**A running Fly app**: `roll apps import --from fly --app NAME [--write] [--vars-out FILE [--force]]`
+reads the app through Fly's Machines API (`https://api.machines.dev/v1`), from the CLI only
+(`roll-cli/src/fly.rs`, on the shared client). The token is `FLY_API_TOKEN` and nothing else: a
+macaroon (`FlyV1 fm2_…`, what `fly tokens create` prints) goes as it is in `Authorization`, any
+other as a bearer token; without one the command says how to get one (`fly tokens create
+readonly`, or `fly auth token`). It reads `/apps/{app}/machines`, `/volumes`, `/certificates`
+(following `next_cursor`) and `/secrets` (names only: Fly never answers a value), and fly.toml
+here for its `[deploy] release_command`, which no machine says. A 404 on the certificates or the
+secrets is a note that they weren't read; any other refusal fails the import.
+`apps_build::imports::fly_app_to_toml` builds what the `fly.toml` importer builds, and is given the
+variables' and the secrets' names only, so no value can reach roll.toml or a note:
+
+- each process group (`config.metadata.fly_process_group`; Fly's own `fly_app_*` groups left
+  out) is a service named as fly.toml's are (`<app>` for one, `<app>-<group>`), read from its
+  newest machine: web when it answers on a port, `cron` with a `schedule` (hourly, daily, weekly,
+  monthly as a cron line in UTC, with a note), a worker otherwise;
+- `start` is its `init.cmd`; `image` its image unless Fly built it (`registry.fly.io/…`: `root`,
+  with a note, since only Fly's registry has it);
+- `port` is the internal port of the service that answers HTTP (else the first; `run.tcp` for a
+  raw TCP one, `run.udp` for UDP), and an HTTP check with a path (the service's, else the
+  machine's) `run.health_path` with its interval as `run.health_every_s`;
+- the largest guest of its machines is `run.memory_mb` and `run.cpu` (over an instance's most,
+  the most and a note; machines of several sizes, a note);
+- the machine count is `run.min_instances` (and `max_instances` past 3); with autostop it's
+  `min_machines_running`, the count the most. A note gives the count per region: roll runs in
+  one;
+- its first mount is `run.volume` at its path, of the volume's `size_gb`; one instance writes it,
+  so it keeps one (with autostop, `min_machines_running`), and a note says Fly's machines each
+  had their own;
+- `config.metrics` is `run.metrics`, a worker's restart policy `run.restart` (`on-failure` with
+  `max_retries` as `restart_tries`), a stop timeout other than 30 s `run.drain_s`;
+- each certificate is a note with its `roll domains add <host> -s <web service>`; the secrets are
+  one note naming them for `roll apps vars --from-file` (and `DATABASE_URL`, a Postgres attach's,
+  says how a roll database replaces it); statics, files, an entrypoint and GPUs are notes;
+- Fly's own variables (`PORT`, `PRIMARY_REGION`, `FLY_*`; `imports::FLY_OWN` has each one's
+  `ROLL_*`) are notes, and stay out of the variables.
+
+`--vars-out FILE` writes each service's machine variables (`config.env`) through
+`apps.rs::imported_services`, as Render's: a new 0600 file per service, refused if it exists
+unless `--force`, written last. `ROLL_FLY_API` points the CLI at another API for roll's own tests,
+and only takes plain http on a loopback address. Nothing here was run against Fly itself: the
+calls were written from the Machines API reference, and
+`roll-cli/tests/apps.rs::a_running_fly_app_is_imported_through_its_api` runs the CLI against a
+fake API.
+
 **A running Railway project**: `roll apps import --from railway --project NAME_OR_ID [--environment NAME] [--write] [--vars-out FILE [--force]]`
 reads one environment of a project (`production` when none is named) through Railway's public
 GraphQL API (`https://backboard.railway.com/graphql/v2`), from the CLI only

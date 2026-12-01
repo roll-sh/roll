@@ -15,10 +15,11 @@ file"](README.md#a-project-in-one-file) for `roll.toml` and
    you start".
 2. Open a checkout of the app's repository. Every command below runs there.
 3. Sign in to the old platform's own CLI the way you already do. rolld never reads the old
-   platform: you export from it on your machine. For Heroku, Railway, Render, Vercel and Netlify,
-   the `roll` CLI can also read what runs there with your token for that platform, which stays on
-   your machine. See ["From the running app"](#from-the-running-app) for Heroku, ["From the
-   running project"](#from-the-running-project) for Railway, ["From the running
+   platform: you export from it on your machine. For every platform, the `roll` CLI can also
+   read what runs there with your token for that platform, which stays on your machine. See
+   ["From the running app"](#from-the-running-app) for Heroku, ["From the running
+   project"](#from-the-running-project) for Railway, ["From the running
+   app"](#from-the-running-app-1) for Fly.io, ["From the running
    service"](#from-the-running-service) for Render, ["From the running
    project"](#from-the-running-project-1) for Vercel and ["From the running
    site"](#from-the-running-site) for Netlify.
@@ -36,7 +37,7 @@ Every move has the same five parts:
 5. **The platform's own variables.** Code that reads `HEROKU_APP_NAME` or `VERCEL_URL` reads a
    `ROLL_*` variable instead. Each platform's section has the table.
 
-Fly.io's import reads a file only; the others can also read what runs. `roll apps import` moves no data. A database or a volume
+Each import reads a file or what runs. `roll apps import` moves no data. A database or a volume
 that the import declares is new and empty. Move a Postgres database's rows with
 `roll apps data copy`, and a volume's files with `roll apps cp`, before you change the DNS records.
 See ["Move the data"](#move-the-data). Move a Redis database with its own tools: roll does not
@@ -934,9 +935,97 @@ address.
 Not carried over, and said in a note: a second mount of a process (a service has one volume),
 `[[statics]]` (a static site is a service of its own) and `[checks]` (set `run.health_path`).
 
+### From the running app
+
+`roll apps import --from fly --app <name>` reads the app that runs on Fly.io instead of
+`fly.toml`. It reads the machines, their volumes, the certificates and the secrets' names
+through Fly's Machines API.
+
+The `roll` CLI calls Fly's API from your machine. Your Fly token is sent to `api.machines.dev`
+only. It never reaches rolld, and it is never printed.
+
+1. Make a token that only reads, and give it to the CLI in `FLY_API_TOKEN`. The CLI reads the
+   token from there only:
+
+   ```sh
+   export FLY_API_TOKEN="$(fly tokens create readonly)"
+   ```
+
+   Revoke the token when the move is done (`fly tokens revoke`).
+
+2. Print what the import makes of the app. Nothing is written:
+
+   ```sh
+   roll apps import --from fly --app <name>
+   ```
+
+   Run it in the app's checkout. If `fly.toml` is there, its `[deploy] release_command` becomes
+   the web service's `run.pre_deploy`: Fly runs it in a machine that is gone afterwards, so the
+   API does not say it.
+
+3. Write the entries to `./roll.toml` and the machines' variables to a file:
+
+   ```sh
+   roll apps import --from fly --app <name> --write --vars-out old.env
+   ```
+
+   `old.env` is a new file that only you can read (mode 0600), as Render's is. For several
+   process groups, each service gets a file of its own: `old.<app>-app.env` and
+   `old.<app>-worker.env`.
+
+4. Add the secrets. Fly never returns a secret's value, so the file holds only the machines'
+   variables (`[env]`). A note names each secret: add its value to the file from where you keep
+   it, or read it from a running machine with `fly ssh console -C printenv`. Then set the
+   variables on each service and delete the files:
+
+   ```sh
+   roll apps vars --from-file old.env -s <name>
+   rm old.env
+   ```
+
+| On Fly.io | In roll.toml |
+| --- | --- |
+| a process group | a service: `<app>` for one group, `<app>-<group>` for several. A group whose machines answer on a port is a web service, and the others are workers |
+| a group of scheduled machines (`hourly`, `daily`, `weekly`, `monthly`) | a service of type `cron`, with the schedule at the start of the hour, day, week or month, in UTC |
+| the machines' command (`init.cmd`) | `start` |
+| an image that Fly did not build | `image`. An image in Fly's registry (`registry.fly.io`) is built again from the checkout |
+| the internal port of the service that answers HTTP | `port`. A TCP service sets `run.tcp`, and a UDP one `run.udp` |
+| an HTTP check with a path | `run.health_path`, and its interval as `run.health_every_s` |
+| the machines' CPUs and memory | `run.cpu` and `run.memory_mb`, from the largest machine of the group |
+| the machine count | `run.min_instances`, and `run.max_instances` when it is over 3 |
+| autostop with `min_machines_running` | `run.min_instances` from `min_machines_running`, and `run.max_instances` from the machine count |
+| a mount | `run.volume`, at the mount's path, with the volume's size. A service with a volume keeps one instance |
+| `metrics` | `run.metrics` |
+| a worker's restart policy | `run.restart`, and `max_retries` as `run.restart_tries` |
+| a stop timeout | `run.drain_s`, when it is not 30 seconds |
+
+On Fly, each machine of a group has a volume of its own. A roll service has one volume, which one
+instance writes, and a note says so. The volume is new and empty: see ["A volume's
+files"](#a-volumes-files).
+
+Not carried over, and said in a note:
+
+- **The regions.** A note gives each group's machines per region. A roll service runs in one.
+- **Each certificate.** The note has the `roll domains add` command for its hostname. See ["Move
+  a domain"](#move-a-domain).
+- **The secrets.** One note names them. If `DATABASE_URL` is a secret that a Fly Postgres attach
+  set, link a roll Postgres database instead, and move its rows with `roll apps data copy`.
+- **Statics, files, an entrypoint and GPUs.**
+- **Fly's own variables**: `PORT`, `PRIMARY_REGION` and every `FLY_*`. `--vars-out` leaves them
+  out of the file. Read the `ROLL_*` variable from the table below instead.
+
+If Fly refuses the token, the command says what to check:
+
+| Fly answers | Check |
+| --- | --- |
+| 401 | the token: `fly tokens create readonly` makes a new one |
+| 403 | that the token belongs to the organization that owns the app |
+| 404 | the app's name (`fly apps list`), and the token's organization |
+
 ### The variables by hand
 
-Fly never shows a secret's value again. Take the values from where you keep them, or read them
+Without `--vars-out`, the import of `fly.toml` carries its `[env]` as variables. Fly never shows a
+secret's value again. Take the values from where you keep them, or read them
 from a running machine:
 
 ```sh
