@@ -231,7 +231,8 @@ impl std::fmt::Debug for Conn {
 
 impl Conn {
     /// A `postgres://` URL's parts. `what` names the side in an error, which never holds any of
-    /// the URL but a query parameter's name.
+    /// the URL (an unknown parameter's name can be a slice of a password with a `?` in it). A
+    /// parameter given twice is refused: what's checked and what connects read the same one.
     fn parse(url: &url::Url, what: &str) -> Result<Conn> {
         let bad = |why: &str| Error::BadRequest(format!("{what} {why}"));
         if !matches!(url.scheme(), "postgres" | "postgresql") {
@@ -250,13 +251,17 @@ impl Conn {
         let mut c = Conn { host, hostaddr: String::new(), port: url.port().unwrap_or(5432), password: url.password().map(dec).transpose()?.unwrap_or_default(), user, database, sslmode: "prefer".into(), channel_binding: "prefer".into(), options: String::new() };
         // What the tools read from their environment. Anything else (a `host` or `hostaddr` that
         // would name another server, a file on the container's disk) is refused by its name.
+        let mut seen = std::collections::HashSet::new();
         for (k, v) in url.query_pairs() {
+            if !seen.insert(k.clone()) {
+                return Err(bad("has a parameter more than once"));
+            }
             let one_of = |allowed: &[&str]| allowed.contains(&v.as_ref()).then(|| v.to_string()).ok_or_else(|| bad(&format!("has a {k} that isn't one of {}", allowed.join(", "))));
             match k.as_ref() {
                 "sslmode" => c.sslmode = one_of(&["disable", "allow", "prefer", "require", "verify-ca", "verify-full"])?,
                 "channel_binding" => c.channel_binding = one_of(&["disable", "prefer", "require"])?,
                 "options" => c.options = v.into_owned(),
-                other => return Err(bad(&format!("has a parameter a copy doesn't take ({other}): sslmode, channel_binding and options are"))),
+                _ => return Err(bad("has a parameter a copy doesn't take: sslmode, channel_binding and options are")),
             }
         }
         if [&c.host, &c.user, &c.password, &c.database, &c.options].iter().any(|p| p.contains('\0') || p.contains('\n')) {
@@ -739,6 +744,9 @@ mod tests {
             let e = conn(bad).unwrap_err().to_string();
             assert!(!e.contains("u:p") && !e.contains("10.0.0.1"), "{e}");
         }
+        // One database checked and another connected to; a name that may be a password's slice.
+        assert!(conn("postgres://u:p@h/d?options=endpoint%3Dmine&options=endpoint%3Dtheirs").unwrap_err().to_string().contains("more than once"));
+        assert!(!conn("postgres://u@h/d?s3cr3t-tail").unwrap_err().to_string().contains("s3cr3t"));
         assert_eq!(format!("{c:?}"), "Conn(<redacted>)");
     }
 
