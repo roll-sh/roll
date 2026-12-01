@@ -1287,8 +1287,7 @@ thirty-fourth review found them in the clear.
     And a table whose CHECK, exclusion constraint, index expression or predicate, partition key,
     or default or generated column calls a function no superuser owns (straight or through an
     operator), or a rewritten column whose domain's CHECK or a cast to or from its type does,
-    isn't masked: the
-    masking fails (and the preview with it, retried) with an error naming the object and its
+    isn't masked: the masking fails (and the preview with it, retried) with an error naming the object and its
     function (`constraint checked_email_check on table s.checked calls s.chk(text)`), read from
     the catalog's dependencies. Make the function a superuser's, or don't mask what it guards.
     And every row takes its rule: each table's rewrite must reach as many rows as the table
@@ -1337,7 +1336,7 @@ thirty-fourth review found them in the clear.
         and never in the write-ahead log), and the statement turns off the server's logging of
         itself on failure and of its duration. Not a setting: any code that runs in the session
         reads those whoever it runs as, and could keep the salt in a table that stays in the
-        masked base; the table only the superuser reads. None of the database's code should run
+        masked base, where only the superuser reads the table. None of the database's code should run
         during the rewrite (above); this holds if something still does. The masking runs as the
         superuser and fires no event trigger: each is a superuser's, but its function may be the
         branch's role's to rewrite (one an older pg-control handed it), and it would run as the
