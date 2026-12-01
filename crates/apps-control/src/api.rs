@@ -997,6 +997,16 @@ async fn put_env(State(apps): S, Path((id, env)): Path<(String, String)>, ext: E
     if put.get("closed_by").is_some() && !operator {
         return Err(Error::Forbidden("closed_by is the operator's to set (roll previews names its rules' maker)".into()));
     }
+    // A preview's key and its trust are roll previews' (it holds the key, and knows whose code it
+    // runs): anyone else's would open the preview to whoever holds a key of their own choosing,
+    // or let a fork's code register a service worker.
+    if put.get("access").is_some_and(|a| a.get("key_sha256").is_some() || a.get("untrusted").is_some()) && !operator {
+        return Err(Error::Forbidden("access.key_sha256 and access.untrusted are the operator's to set (roll previews sets them on its pv- environments)".into()));
+    }
+    // Nor does anyone else's `access: null` drop them (a later write would find neither to keep).
+    if put.get("access").is_some_and(Value::is_null) && !operator && apps.access(&id, &env).await?.is_some_and(|a| a.key_hash.is_some() || a.untrusted) {
+        return Err(Error::Forbidden("this preview's access holds its key and trust, which are roll previews' to drop: change its way in instead".into()));
+    }
     // A `pv-<id>` environment is roll previews' preview `pv_<id>` (its share links, notes and
     // snapshots find it by that name): only roll previews (the operator, in process) makes one,
     // so no tenant can name an environment after another's preview. A token's or a person's
@@ -1077,7 +1087,10 @@ async fn create_deploy(State(apps): S, Path((id, env)): Path<(String, String)>, 
         let no_cache = headers.get("x-roll-no-cache").is_some_and(|v| v == "1");
         // Built and checked at its own URL, not put live (`roll up --no-traffic`).
         let no_traffic = headers.get("x-roll-no-traffic").is_some_and(|v| v == "1");
-        apps.deploy(&id, &env, json!({ "message": message, "revision": revision, "no_cache": no_cache, "no_traffic": no_traffic, "override": over }), By { trigger: Trigger::Upload, actor }, Some(b), key).await?
+        // The checkout's branch (percent-encoded, as the message) and whether its tree had local changes.
+        let branch = headers.get("x-roll-branch").and_then(|v| v.to_str().ok()).map(|b| percent_encoding::percent_decode_str(b).decode_utf8_lossy().into_owned()).filter(|b| (1..=255).contains(&b.len()) && !b.chars().any(char::is_control));
+        let dirty = headers.get("x-roll-dirty").is_some_and(|v| v == "1");
+        apps.deploy(&id, &env, json!({ "message": message, "revision": revision, "branch": branch, "dirty": dirty, "no_cache": no_cache, "no_traffic": no_traffic, "override": over }), By { trigger: Trigger::Upload, actor }, Some(b), key).await?
     } else if ct.starts_with("application/x-docker-image") {
         // An image built elsewhere (`docker save`'s archive, `roll apps deploy --image-file`).
         let message = headers.get("x-roll-message").and_then(|v| v.to_str().ok()).map(|m| percent_encoding::percent_decode_str(m).decode_utf8_lossy().into_owned()).unwrap_or_default();
@@ -1629,8 +1642,8 @@ async fn run_hook(State(apps): S, Path((id, env, token)): Path<(String, String, 
         serde_json::from_slice::<Value>(&b).ok()
     };
     let payload = match (json.filter(Value::is_object), event) {
-        (Some(body), event) => Some(crate::hooks::Webhook { body, event }),
-        (None, Some(event)) => Some(crate::hooks::Webhook { body: json!({ "event": event }), event: Some(event) }),
+        (Some(body), event) => Some(crate::hooks::Webhook { body, event, sender: None }),
+        (None, Some(event)) => Some(crate::hooks::Webhook { body: json!({ "event": event }), event: Some(event), sender: None }),
         (None, None) => None,
     };
     let d = match apps.run_hook(&id, &env, &token, q.image, payload).await? {

@@ -49,6 +49,7 @@ pub mod wal;
 
 mod audit;
 mod branch;
+mod follow;
 mod gc;
 mod pins;
 mod reset;
@@ -56,10 +57,11 @@ mod reset;
 pub use audit::AuditObject;
 pub use cache::{CacheStats, SegmentData, SegmentFetch, Verifier};
 pub use error::{Fenced, Refused, WalFull};
+pub use follow::{Adoption, FollowBatch, FollowOp, LeaderShard, LeaderView, TailProgress, close_at_cursor};
 pub use gc::GcStats;
 pub use keys::{LiveGen, SegmentId, SegmentKey, ShardId, ShardVersion, Version};
 pub use reset::{ResetOutcome, ResetTicket};
-pub use manifest::{BranchBase, ClusterState, INSTANCE_DATA_PREFIX, NO_OPS_PERFORMED, SegmentRef, ShardManifest, WalHead};
+pub use manifest::{BranchBase, ClusterState, FOLLOW_HOLD_MS, Follow, Reached, FollowState, INSTANCE_DATA_PREFIX, NO_OPS_PERFORMED, SegmentRef, ShardManifest, WalHead};
 pub use pg_storage::{Objects, StorageConfig};
 pub use wal::{ClusterWalStats, Lsn, PinningShard, ReplayStats, ShardWalStats, Wal, WalConfig, WalRecord, WalShard, WalSource, WalStats};
 
@@ -328,6 +330,10 @@ struct Inner {
     shards: Mutex<HashMap<ShardKey, Arc<tokio::sync::Mutex<ShardTrack>>>>,
     states: Mutex<HashMap<String, StateTrack>>,
     epochs: Mutex<HashMap<String, u64>>,
+    /// The history id of clusters loaded here ([`Store::history`]).
+    histories: Mutex<HashMap<String, Option<String>>>,
+    /// What this node read of a cluster after claiming it ([`follow::Tenure`]).
+    tenures: Mutex<HashMap<String, follow::Tenure>>,
     gc: Mutex<gc::Memo>,
     counters: StoreCounters,
     _lock: std::fs::File,
@@ -412,6 +418,8 @@ impl Store {
                 shards: Mutex::new(HashMap::new()),
                 states: Mutex::new(HashMap::new()),
                 epochs: Mutex::new(HashMap::new()),
+                histories: Mutex::new(HashMap::new()),
+                tenures: Mutex::new(HashMap::new()),
                 gc: Mutex::new(gc::Memo::default()),
                 counters: StoreCounters::default(),
                 _lock: lock,
@@ -587,10 +595,17 @@ impl Store {
         let epoch = self.epoch(cluster);
         anyhow::ensure!(epoch > 0, "claiming cluster [{cluster}] needs an epoch (set_epoch)");
         self.inner.objects.put(&keys::owner_key(cluster, epoch), Bytes::new()).await?;
+        // What this tenure reads from here on is what it adopts ([`Store::write_adoption`]).
+        self.inner.tenures.lock().insert(cluster.to_string(), follow::Tenure::new(epoch));
         let markers = self.owner_markers(cluster).await?;
         self.fence_check(cluster, markers.last().copied())?;
-        // Only the newest marker matters (it's the one every check compares with).
-        let old: Vec<String> = markers.into_iter().filter(|&e| e < epoch).map(|e| keys::owner_key(cluster, e)).collect();
+        // Only the newest marker matters (it's the one every check compares with), and only its
+        // tenure's adoption record (a follower never consults an older one).
+        let mut old: Vec<String> = markers.into_iter().filter(|&e| e < epoch).map(|e| keys::owner_key(cluster, e)).collect();
+        match self.inner.objects.list(&keys::adopted_prefix(cluster)).await {
+            Ok(records) => old.extend(records.into_iter().map(|(k, _)| k).filter(|k| keys::parse_adopted_key(k).is_some_and(|e| e < epoch))),
+            Err(e) => tracing::debug!(error = %e, cluster, "listing old adoption records failed"),
+        }
         for r in futures::future::join_all(old.iter().map(|k| self.inner.objects.delete(k))).await {
             if let Err(e) = r {
                 tracing::debug!(error = %e, cluster, "deleting an old ownership marker failed");
@@ -627,7 +642,7 @@ impl Store {
     }
 
     /// Epochs of the cluster's ownership markers, ascending.
-    async fn owner_markers(&self, cluster: &str) -> anyhow::Result<Vec<u64>> {
+    pub(crate) async fn owner_markers(&self, cluster: &str) -> anyhow::Result<Vec<u64>> {
         let prefix = keys::owner_prefix(cluster);
         let mut v: Vec<u64> = self
             .inner
@@ -661,7 +676,7 @@ impl Store {
     }
 
     /// Versions under `prefix` (direct children ending in `suffix`), oldest first.
-    async fn list_versions(&self, prefix: &str, suffix: &str) -> anyhow::Result<Vec<Version>> {
+    pub(crate) async fn list_versions(&self, prefix: &str, suffix: &str) -> anyhow::Result<Vec<Version>> {
         let mut out: Vec<Version> = self
             .inner
             .objects
@@ -676,7 +691,7 @@ impl Store {
     }
 
     /// Generations of a shard's history (commit points and tombstones), oldest first.
-    async fn list_shard_versions(&self, cluster: &str, shard: &ShardId) -> anyhow::Result<Vec<ShardVersion>> {
+    pub(crate) async fn list_shard_versions(&self, cluster: &str, shard: &ShardId) -> anyhow::Result<Vec<ShardVersion>> {
         let prefix = keys::manifest_prefix(cluster, shard);
         let mut out: Vec<ShardVersion> = self
             .inner
@@ -709,7 +724,7 @@ impl Store {
 
     /// A generation's manifest (a tombstone reads as an empty one). `None` if it is gone.
     /// Unreadable or damaged is an error: never silently a different generation.
-    async fn get_manifest(&self, cluster: &str, shard: &ShardId, v: ShardVersion) -> anyhow::Result<Option<ShardManifest>> {
+    pub(crate) async fn get_manifest(&self, cluster: &str, shard: &ShardId, v: ShardVersion) -> anyhow::Result<Option<ShardManifest>> {
         let key = keys::shard_version_key(cluster, shard, v);
         let raw = self.inner.objects.get(&key).await.with_context(|| format!("reading shard manifest {key}"))?;
         match raw {
@@ -774,6 +789,12 @@ impl Store {
     /// listing and concurrent reads (rather than a listing per shard). Fails, as
     /// [`Store::read_manifest`] does, when a latest generation can't be read.
     pub async fn read_latest_manifests(&self, cluster: &str) -> anyhow::Result<Vec<(ShardId, ShardManifest)>> {
+        Ok(self.read_latest_versioned(cluster).await?.into_iter().map(|(s, _, m)| (s, m)).collect())
+    }
+
+    /// [`Store::read_latest_manifests`] with the version each was read at (`None` for one that
+    /// was gone since the listing and read again by itself).
+    async fn read_latest_versioned(&self, cluster: &str) -> anyhow::Result<Vec<(ShardId, Option<ShardVersion>, ShardManifest)>> {
         keys::validate_cluster(cluster)?;
         let histories = self.list_shard_histories(cluster).await?;
         let reads = histories.into_iter().filter_map(|(shard, vs)| {
@@ -782,12 +803,13 @@ impl Store {
         });
         let reads = reads.map(|(shard, top)| async move {
             match self.get_manifest(cluster, &shard, top).await? {
-                Some(m) => Ok(Some((shard, m))),
+                Some(m) => Ok(Some((shard, Some(top), m))),
                 // Gone since the listing: look at the shard again.
-                None => self.read_manifest(cluster, &shard).await.map(|m| m.map(|m| (shard, m))),
+                None => self.read_manifest(cluster, &shard).await.map(|m| m.map(|m| (shard, None, m))),
             }
         });
-        let fetched: Vec<anyhow::Result<Option<(ShardId, ShardManifest)>>> = futures::stream::iter(reads).buffered(16).collect().await;
+        type Read = anyhow::Result<Option<(ShardId, Option<ShardVersion>, ShardManifest)>>;
+        let fetched: Vec<Read> = futures::stream::iter(reads).buffered(16).collect().await;
         let mut out = Vec::with_capacity(fetched.len());
         for r in fetched {
             out.extend(r?);
@@ -822,11 +844,15 @@ impl Store {
         let wal = &self.inner.wal;
         let mut sources = t.wal.clone().unwrap_or_else(|| m.wal.clone());
         // Ranges whose operations the new commit point covers are no longer needed.
-        sources.retain(|s| wal.is_live(s) || !(s.to.is_some_and(|to| to < s.from) || s.max_seq_no.is_some_and(|x| x <= m.local_checkpoint)));
-        for s in sources.iter_mut().filter(|s| wal.is_live(s)) {
+        sources.retain(|s| wal.is_own_live(s, cluster) || !(s.to.is_some_and(|to| to < s.from) || s.max_seq_no.is_some_and(|x| x <= m.local_checkpoint)));
+        for s in sources.iter_mut().filter(|s| wal.is_own_live(s, cluster)) {
             s.from = wal.replay_from(cluster, shard, m.local_checkpoint).max(s.from);
         }
         m.wal = sources.clone();
+        // An ordinary commit point: whatever followed is in its segments now.
+        if let Some(f) = &mut m.follow {
+            f.state = manifest::FollowState::Stopped;
+        }
         let written = self.put_manifest(&mut t, cluster, shard, m, Put::Next).await?;
         if t.wal.is_some() {
             t.wal = Some(sources);
@@ -856,6 +882,9 @@ impl Store {
         }
         m.generation = next_generation(versions.iter().map(|v| v.version.generation))?;
         m.written_ms = now_ms();
+        if let Some(h) = self.inner.histories.lock().get(cluster) {
+            m.history = h.clone();
+        }
         m.wal_head = Some(WalHead { node: self.inner.cfg.node.clone(), file: self.inner.wal.current_file() });
         let v = ShardVersion { version: Version::fresh(m.epoch, m.generation), deleted: tombstone };
         self.inner.objects.put(&keys::shard_version_key(cluster, shard, v), Bytes::from(m.to_json())).await?;
@@ -952,17 +981,34 @@ impl Store {
     /// Start opening every shard of a cluster that has a commit point (waking it): one listing
     /// and concurrent reads instead of [`Store::recover_shard`] per shard.
     pub async fn recover_shards(&self, cluster: &str) -> anyhow::Result<Vec<ShardRecovery>> {
-        let latest = self.read_latest_manifests(cluster).await?;
+        let latest = self.read_latest_versioned(cluster).await?;
         let mut out = Vec::with_capacity(latest.len());
-        for (shard, manifest) in latest {
+        let mut adopted = Vec::with_capacity(latest.len());
+        for (shard, version, manifest) in latest {
             if self.inner.wal.is_attached(cluster, &shard) {
                 bail!("shard {shard} of cluster [{cluster}] is already open on this node");
             }
             self.fence_check(cluster, Some(manifest.epoch))?;
+            // A shard read again by itself has no version to name: its adoption stays unsaid,
+            // which a follower reads as "not trusted yet", the safe side.
+            adopted.extend(version.map(|v| (shard.clone(), v)));
             let sources = manifest.wal.clone();
             out.push(ShardRecovery { cluster: cluster.to_string(), shard, manifest: Some(manifest), sources, replayed: false, stats: ReplayStats::default() });
         }
+        // The one read of the cluster's shards after its claim: what this tenure adopted.
+        if let Some(t) = self.inner.tenures.lock().get_mut(cluster) {
+            t.read_shards(adopted);
+        }
         Ok(out)
+    }
+
+    /// A shard this node holds open at commit point `manifest` without having attached it: what
+    /// [`Store::recover_shard`] would answer for it now, when `manifest` is the shard's latest
+    /// and its WAL ranges were replayed (a follower shard that stopped following: its first
+    /// write attaches it, as an idle shard's does).
+    pub fn recovered(&self, cluster: &str, shard: &ShardId, manifest: ShardManifest) -> ShardRecovery {
+        let sources = manifest.wal.clone();
+        ShardRecovery { cluster: cluster.to_string(), shard: shard.clone(), manifest: Some(manifest), sources, replayed: true, stats: ReplayStats::default() }
     }
 
     /// Hand the shard's operations past its checkpoint to `f`, in log order. Operations between
@@ -974,7 +1020,9 @@ impl Store {
         f: &mut (dyn FnMut(&WalRecord<'_>) -> anyhow::Result<()> + Send),
     ) -> anyhow::Result<ReplayStats> {
         let after = rec.checkpoint();
-        let stats = self.inner.wal.replay(&mut rec.sources, &rec.shard, after, f).await?;
+        // A follower shard finishing a stop replays its leader's records (another index uuid).
+        let leader = rec.manifest.as_ref().and_then(|m| m.follow.as_ref()).filter(|f| f.holds_wal()).map(|f| f.shard.clone());
+        let stats = self.inner.wal.replay(&mut rec.sources, leader.as_ref().unwrap_or(&rec.shard), after, f).await?;
         rec.replayed = true;
         rec.stats = stats;
         Ok(stats)
@@ -996,15 +1044,17 @@ impl Store {
         let handle = wal.shard_at(&rec.cluster, &rec.shard, self.epoch(&rec.cluster))?;
         let checkpoint = rec.checkpoint();
         let mut sources = std::mem::take(&mut rec.sources);
-        if sources.iter().any(|s| wal.is_live(s)) {
+        let cluster = rec.cluster.as_str();
+        if sources.iter().any(|s| wal.is_own_live(s, cluster)) {
             // An earlier attachment in this process that never detached (the cluster was
             // dropped): seal the file its records may share with the new range's, so its range
             // can end before the new one starts.
             wal.sync_remote().await?;
         }
         let cur = wal.current_file();
-        for s in sources.iter_mut().filter(|s| wal.is_live(s)) {
+        for s in sources.iter_mut().filter(|s| wal.is_own_live(s, cluster)) {
             s.to = Some(cur - 1);
+            s.shipped = true;
         }
         sources.retain(|s| s.to.is_none_or(|to| to >= s.from) && s.max_seq_no.is_none_or(|x| x > checkpoint));
         // The new range starts now. Every operation of the shard this node appended earlier is
@@ -1034,19 +1084,20 @@ impl Store {
         let track = self.shard_track(&cluster, &shard);
         let mut t = track.lock().await;
         let Some(mut sources) = t.wal.take() else { return Ok(()) };
-        if !sources.iter().any(|s| w.is_live(s)) {
+        if !sources.iter().any(|s| w.is_own_live(s, &cluster)) {
             return Ok(());
         }
         if uncommitted > 0 {
             w.sync_remote().await?;
             let cur = w.current_file();
-            for s in sources.iter_mut().filter(|s| w.is_live(s)) {
+            for s in sources.iter_mut().filter(|s| w.is_own_live(s, &cluster)) {
                 s.to = Some(cur - 1);
+                s.shipped = true;
             }
             // Shipped and named by the commit point: local copies need not wait for a flush.
             w.forget_shard(&cluster, &shard);
         } else {
-            sources.retain(|s| !w.is_live(s));
+            sources.retain(|s| !w.is_own_live(s, &cluster));
         }
         // Writing the next generation lists the shard's manifests anyway, which is what notices
         // a newer owner: the copy kept from this node's last write is as good as reading it.
@@ -1071,12 +1122,17 @@ impl Store {
     /// the newest generation: an unreadable or damaged one is an error, never silently an older
     /// state (the next write would build on it and lose the newer one for good).
     pub async fn read_cluster(&self, cluster: &str) -> anyhow::Result<Option<ClusterState>> {
+        Ok(self.read_cluster_versioned(cluster).await?.map(|(_, s)| s))
+    }
+
+    /// [`Store::read_cluster`] with the version it read.
+    pub(crate) async fn read_cluster_versioned(&self, cluster: &str) -> anyhow::Result<Option<(Version, ClusterState)>> {
         keys::validate_cluster(cluster)?;
         for _ in 0..READ_ATTEMPTS {
             let versions = self.list_versions(&keys::state_prefix(cluster), ".json.zst").await?;
             let Some(&top) = versions.last() else { return Ok(None) };
             match self.get_state(cluster, top).await? {
-                Some(s) => return Ok(Some(s)),
+                Some(s) => return Ok(Some((top, s))),
                 // Retention never deletes the newest: the cluster is being deleted. Look again.
                 None => continue,
             }
@@ -1108,7 +1164,7 @@ impl Store {
         Ok(out)
     }
 
-    async fn get_state(&self, cluster: &str, v: Version) -> anyhow::Result<Option<ClusterState>> {
+    pub(crate) async fn get_state(&self, cluster: &str, v: Version) -> anyhow::Result<Option<ClusterState>> {
         let key = keys::state_key(cluster, v);
         match self.inner.objects.get(&key).await.with_context(|| format!("reading cluster state {key}"))? {
             Some(raw) => {
@@ -1118,6 +1174,29 @@ impl Store {
             }
             None => Ok(None),
         }
+    }
+
+    /// The history id this node writes `cluster` under: its state's when it loaded
+    /// ([`Store::load_cluster`]), or the one given it since ([`Store::roll_history`]). `None`:
+    /// the cluster has none yet (it was made before history ids), or isn't loaded here.
+    pub fn history(&self, cluster: &str) -> Option<String> {
+        self.inner.histories.lock().get(cluster).cloned().flatten()
+    }
+
+    /// Give `cluster` a new history id from now on: every commit point and state this node
+    /// writes for it carries it. The caller writes the cluster's state next, which is what
+    /// makes the new history its history for readers (a follower changes history only once the
+    /// state it trusts carries the new id). Returns the id.
+    pub fn roll_history(&self, cluster: &str) -> String {
+        let id = follow::new_history();
+        self.inner.histories.lock().insert(cluster.to_string(), Some(id.clone()));
+        id
+    }
+
+    /// [`Store::roll_history`] with a given id (a reset names its own, so a reset finished by a
+    /// second load writes the same one).
+    pub(crate) fn set_history(&self, cluster: &str, id: Option<String>) {
+        self.inner.histories.lock().insert(cluster.to_string(), id);
     }
 
     /// Write a new generation of a cluster's metadata under this node's epoch. Returns the
@@ -1133,6 +1212,9 @@ impl Store {
         s.epoch = self.fence_check(cluster, versions.last().map(|v| v.epoch).max(claimed?))?;
         s.generation = next_generation(versions.iter().map(|v| v.generation))?;
         s.written_ms = now_ms();
+        if s.history.is_none() {
+            s.history = self.history(cluster);
+        }
         let data = s.encode(3)?;
         let v = Version::fresh(s.epoch, s.generation);
         self.inner.objects.put(&keys::state_key(cluster, v), Bytes::from(data)).await?;
@@ -1195,6 +1277,8 @@ impl Store {
         self.inner.shards.lock().retain(|(c, _), _| c != cluster);
         self.inner.states.lock().remove(cluster);
         self.inner.epochs.lock().remove(cluster);
+        self.inner.histories.lock().remove(cluster);
+        self.inner.tenures.lock().remove(cluster);
         self.inner.wal.unfence_cluster(cluster, u64::MAX);
     }
 

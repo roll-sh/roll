@@ -791,7 +791,8 @@ pub enum Mcp {
         #[command(subcommand)]
         what: Option<SinkCmd>,
     },
-    /// Every request made with a token and every MCP tool call, newest first.
+    /// Every request made with a token and every MCP tool call, newest first (--connection: one
+    /// agent session's).
     Audit {
         /// csv or jsonl: the matching events as that, for a spreadsheet or a log tool.
         #[arg(long)]
@@ -799,6 +800,15 @@ pub enum Mcp {
         /// Only this token (tok_…).
         #[arg(long)]
         token: Option<String>,
+        /// Only this MCP connection (conn_…): one agent session's calls.
+        #[arg(long)]
+        connection: Option<String>,
+        /// Only what this person did (usr_…).
+        #[arg(long)]
+        user: Option<String>,
+        /// mcp, api, session, product, access, accounts or gateway.
+        #[arg(long)]
+        source: Option<String>,
         #[arg(long)]
         product: Option<String>,
         /// allow, deny or ask.
@@ -1646,10 +1656,10 @@ pub async fn mcp(api: &Api, json_out: bool, cmd: Mcp) -> anyhow::Result<()> {
                 println!("approvals are also posted to {} in {}; decided there by {}", s(&v["chat"]["channel"]), s(&v["chat"]["install"]), who.join(", "));
             }
         }
-        Mcp::Audit { format, token, product, decision, resource, action, limit } => {
+        Mcp::Audit { format, token, connection, user, source, product, decision, resource, action, limit } => {
             let mut q = url::form_urlencoded::Serializer::new(String::new());
             q.append_pair("limit", &limit.to_string());
-            for (k, v) in [("grant", token), ("product", product), ("decision", decision), ("resource", resource), ("action", action), ("format", format.clone())] {
+            for (k, v) in [("grant", token), ("connection", connection), ("user", user), ("source", source), ("product", product), ("decision", decision), ("resource", resource), ("action", action), ("format", format.clone())] {
                 if let Some(v) = v {
                     q.append_pair(k, &v);
                 }
@@ -1667,7 +1677,8 @@ pub async fn mcp(api: &Api, json_out: bool, cmd: Mcp) -> anyhow::Result<()> {
                 let who = e["grant_name"].as_str().unwrap_or("operator");
                 let what = e["tool"].as_str().map(str::to_string).unwrap_or_else(|| format!("{} {}", s(&e["method"]), s(&e["route"])));
                 let res = e["resource"].as_str().map(|r| format!(" {r}")).unwrap_or_default();
-                println!("{:<8} {:<5} {}  {who}: {what}{res}  ({})", when(&e["at"]), s(&e["decision"]), s(&e["status"]), s(&e["action"]));
+                let conn = e["connection"].as_str().map(|c| format!(" {c}")).unwrap_or_default();
+                println!("{:<8} {:<5} {}  {who}: {what}{res}  ({}){conn}", when(&e["at"]), s(&e["decision"]), s(&e["status"]), s(&e["action"]));
             }
         }
     }

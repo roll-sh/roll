@@ -141,6 +141,7 @@ async fn audit_changes(State(a): S, req: axum::extract::Request, next: axum::mid
             approval: None,
             status,
             user: Some(by.clone()).filter(|b| b.starts_with("usr_")),
+            connection: None,
             args: Some(json!({ "by": by })),
             ip,
             duration_ms: 0,
@@ -975,6 +976,7 @@ impl Access {
                 duration_ms: 0,
                 client: None,
                 user: None,
+                connection: None,
             });
         }
         Ok(revoked)
@@ -1739,8 +1741,9 @@ async fn people_named(a: &Arc<Access>, events: &[crate::store::AuditEvent]) -> s
 /// a tab or a carriage return) is prefixed with `'`, as OWASP's CSV injection advice says.
 ///
 /// The last columns name the people a row is about by handle (`names`: who acted, and the
-/// resource when it's a person), then the person who did it by id (`user`), each after every older
-/// column so a spreadsheet's positions hold.
+/// resource when it's a person), then the person who did it by id (`user`), then the MCP
+/// connection that made it (`connection`), each after every older column so a spreadsheet's
+/// positions hold.
 pub fn audit_csv(events: &[crate::store::AuditEvent], names: &std::collections::HashMap<String, String>) -> String {
     // Every cell quoted; a formula character is defused at the start and after anything a
     // spreadsheet may split a cell on (`;` in many locales, a tab, `|`), past any spaces.
@@ -1760,7 +1763,7 @@ pub fn audit_csv(events: &[crate::store::AuditEvent], names: &std::collections::
         }
         format!("\"{}\"", out.replace('"', "\"\""))
     }
-    let mut out = String::from("at,token,token_name,source,tool,method,route,product,action,resource,decision,approval,status,ip,duration_ms,client,actor_handle,resource_handle,user\n");
+    let mut out = String::from("at,token,token_name,source,tool,method,route,product,action,resource,decision,approval,status,ip,duration_ms,client,actor_handle,resource_handle,user,connection\n");
     let name = |id: Option<&str>| id.and_then(|id| names.get(id)).cloned().unwrap_or_default();
     for e in events {
         let at = chrono::DateTime::from_timestamp_millis(e.at).map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)).unwrap_or_default();
@@ -1784,6 +1787,7 @@ pub fn audit_csv(events: &[crate::store::AuditEvent], names: &std::collections::
             name(actor_of(e)),
             name(e.resource.as_deref()),
             e.user.clone().unwrap_or_default(),
+            e.connection.clone().unwrap_or_default(),
         ];
         out.push_str(&row.iter().map(|c| cell(c)).collect::<Vec<_>>().join(","));
         out.push('\n');
@@ -1850,11 +1854,12 @@ mod csv_tests {
             duration_ms: 3,
             client: Some("@evil".into()),
             user: None,
+            connection: None,
         };
         let csv = super::audit_csv(std::slice::from_ref(&e), &Default::default());
         let row = csv.lines().nth(1).unwrap();
         assert!(row.starts_with("\"1970-01-01T00:00:00Z\",\"tok_1\",\"'=HYPERLINK(\"\"https://x.example\"\",\"\"click\"\")\""), "{row}");
-        assert!(row.contains(",\"a,b\",") && row.ends_with(",\"'@evil\",\"\",\"\",\"\""), "{row}");
+        assert!(row.contains(",\"a,b\",") && row.ends_with(",\"'@evil\",\"\",\"\",\"\",\"\""), "{row}");
         // A separator inside a cell starts another cell in some spreadsheets: defused there too.
         let e2 = crate::store::AuditEvent { grant_name: Some("x; =HYPERLINK(1)|@a".into()), ..e };
         let row2 = super::audit_csv(&[e2], &Default::default());

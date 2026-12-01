@@ -802,7 +802,23 @@ static TOOLS: &[Tool] = &[
         ],
     ),
     t("access_list_approvals", "List approvals", "Approvals, newest first: pending ones wait for the operator.", "access", "GET", "/v1/access/approvals", &[q("state", Ty::Choice(&["pending", "approved", "denied", "expired", "used"]), "Only approvals in this state"), q("grant", Ty::Str, "Only this token's or connection's approvals (its id)"), q("limit", Ty::Int, "At most this many, newest first (default 100, up to 500)")]),
-    t("access_audit_log", "Audit log", "Every request made with a token and every MCP tool call, newest first.", "access", "GET", "/v1/access/audit", &[q("grant", Ty::Str, "Only this token (tok_…)"), q("product", Ty::Str, "Only this product"), q("decision", Ty::Str, "allow, deny or ask"), q("limit", Ty::Int, "At most (default 100)")]),
+    t(
+        "access_audit_log",
+        "Audit log",
+        "Every request made with a token, every MCP tool call and every change a person made signed in, newest first. Each MCP call's row names its connection (conn_…): pass it as connection for one agent session's actions end to end.",
+        "access",
+        "GET",
+        "/v1/access/audit",
+        &[
+            q("grant", Ty::Str, "Only this token (tok_…)"),
+            q("connection", Ty::Str, "Only this MCP connection (conn_…, a row's connection): one agent session's calls"),
+            q("user", Ty::Str, "Only what this person did (usr_…): their sessions' changes and their own tokens' requests"),
+            q("source", Ty::Str, "Only rows of this kind: mcp (tool calls), api (token requests), session (people's changes), product (products' events), access (changes to tokens), accounts (sign-ins), gateway (sign-ins to MCP servers)"),
+            q("product", Ty::Str, "Only this product"),
+            q("decision", Ty::Str, "allow, deny or ask"),
+            q("limit", Ty::Int, "At most (default 100)"),
+        ],
+    ),
     t("access_activity", "Agent activity: tools, connections, days", "How agents used roll's MCP server lately (default 7 days, up to 30): per tool its calls, refused and failed calls, average, median, 95th percentile and longest duration and last call; per connection; per day. Answers \"which tools fail\" and \"which agent is busiest\". A person's are their own connections'.", "access", "GET", "/v1/access/activity", &[q("days", Ty::Int, "Days back, 1-30 (default 7)")]),
     t(
         "access_send_feedback",
@@ -1540,7 +1556,7 @@ static TOOLS: &[Tool] = &[
         b("name", Ty::Str, "New name"),
         b("source", Ty::Obj, "Where it's built from (repo or image), as apps_get_service shows it"),
         b("build", Ty::Obj, "Build settings to change"),
-        b("run", Ty::Obj, "Run settings to change (instances, memory, start command, h2c, alerts {memory_pct, error_pct, p95_ms}; schedules [{name, schedule (cron or @daily), command, timezone?, timeout_s?}] runs commands as jobs of the live deployment, replacing the list; health checks health_path, health_every_s, health_failures, or a worker's health_command; rollout {steps, step_s, error_pct, manual?} for gradual rollouts (manual waits for apps_rollout); rebuild_on_base rebuilds the same revision when a base image moves; only size, scale, health checks, timers, alerts, rollout and restarts are write; any other run setting needs deploy, as source and build do; a worker's scale {stream, group, per_instance} needs read on that stream)"),
+        b("run", Ty::Obj, "Run settings to change (instances, memory, start command, h2c, alerts {memory_pct, error_pct, p95_ms}; schedules [{name, schedule (cron or @daily), command, timezone?, timeout_s?}] runs commands as jobs of the live deployment, replacing the list; health checks health_path, health_every_s, health_failures, or a worker's health_command; rollout {steps, step_s, error_pct, manual?} for gradual rollouts (manual waits for apps_rollout); rebuild_on_base rebuilds the same revision when a base image moves; only size, scale, health checks, timers, alerts, rollout and restarts are write; any other run setting needs deploy, as source and build do; a worker's scale {stream, group, per_instance} needs read on that stream, {vhost, queue, per_instance} (a queue's depth) read on that queue)"),
     ]),
     t(
         "apps_deploy",
@@ -1778,13 +1794,13 @@ static TOOLS: &[Tool] = &[
     t(
         "apps_add_notification",
         "Notify Slack, Discord, email or a webhook",
-        "Notify a webhook, Slack, Discord, Microsoft Teams, Google Chat, the project's owner by email, PagerDuty or Opsgenie of a project's events (a URL or key is stored sealed and never shown again).",
+        "Notify a webhook, Slack, Discord, Microsoft Teams, Google Chat, the project's people by email (its owners, admins, members or who started the deploy), PagerDuty or Opsgenie of a project's events (a URL or key is stored sealed and never shown again).",
         "apps",
         "POST",
         "/v1/apps/projects/{project}/notifications",
-        &[req("project", "Workspace project"), b("kind", Ty::Choice(&["webhook", "slack", "discord", "teams", "googlechat", "email", "pagerduty", "opsgenie"]), "Where it goes (default webhook; email goes to the project's owner)"), b("url", Ty::Str, "Where to send, for a webhook, Slack or Discord (email, pagerduty and opsgenie take none)"), b("routing_key", Ty::Str, "pagerduty: its integration's routing key"), b("api_key", Ty::Str, "opsgenie: its API key"), b("region", Ty::Choice(&["us", "eu"]), "pagerduty or opsgenie: their region (default us)"), b("events", Ty::Arr, "Which events (default: deploys and crashes)"), b("environments", Ty::Arr, "Only these environments"), b("services", Ty::Arr, "Only these services"), b("previews", Ty::Bool, "Previews' events too"), b("escalate", Ty::Obj, "{after_min (5–1440), to (another target's id)}: an alert it was sent, still open and unacknowledged that long, goes there once")],
+        &[req("project", "Workspace project"), b("kind", Ty::Choice(&["webhook", "slack", "discord", "teams", "googlechat", "email", "pagerduty", "opsgenie"]), "Where it goes (default webhook; email goes to the project's people `to` names)"), b("to", Ty::Choice(&["owner", "admins", "members", "author"]), "email: who of the project it mails, looked up at each send (default owner; author: who started the deploy)"), b("url", Ty::Str, "Where to send, for a webhook, Slack or Discord (email, pagerduty and opsgenie take none)"), b("routing_key", Ty::Str, "pagerduty: its integration's routing key"), b("api_key", Ty::Str, "opsgenie: its API key"), b("region", Ty::Choice(&["us", "eu"]), "pagerduty or opsgenie: their region (default us)"), b("events", Ty::Arr, "Which events (default: deploys and crashes)"), b("environments", Ty::Arr, "Only these environments"), b("services", Ty::Arr, "Only these services"), b("previews", Ty::Bool, "Previews' events too"), b("escalate", Ty::Obj, "{after_min (5–1440), to (another target's id)}: an alert it was sent, still open and unacknowledged that long, goes there once")],
     ).open_world(),
-    t("apps_update_notification", "Change a notification", "Change which events, environments and services a notification gets, and where its unacknowledged alerts escalate: given ones replace.", "apps", "PATCH", "/v1/apps/projects/{project}/notifications/{nid}", &[req("project", "Workspace project"), req("nid", "Notification id"), b("events", Ty::Arr, "Events"), b("environments", Ty::Arr, "Environments"), b("services", Ty::Arr, "Services"), b("previews", Ty::Bool, "Previews' events too"), bnull("escalate", Ty::Obj, "{after_min (5–1440), to (another target's id)}: an alert it was sent, still open and unacknowledged that long, goes there once (null: no escalation)")]),
+    t("apps_update_notification", "Change a notification", "Change which events, environments and services a notification gets, where its unacknowledged alerts escalate, and who an email one mails: given ones replace.", "apps", "PATCH", "/v1/apps/projects/{project}/notifications/{nid}", &[req("project", "Workspace project"), req("nid", "Notification id"), b("events", Ty::Arr, "Events"), b("environments", Ty::Arr, "Environments"), b("services", Ty::Arr, "Services"), b("previews", Ty::Bool, "Previews' events too"), bnull("escalate", Ty::Obj, "{after_min (5–1440), to (another target's id)}: an alert it was sent, still open and unacknowledged that long, goes there once (null: no escalation)"), b("to", Ty::Choice(&["owner", "admins", "members", "author"]), "An email target's: who of the project it mails")]),
     t("apps_list_alerts", "List alerts", "A project's alerts, newest first, 100 at a time: the open ones, or with state its history (closed ones are kept 30 days). What each is about, when it opened and closed, who acknowledged it, whether it was escalated.", "apps", "GET", "/v1/apps/projects/{project}/alerts", &[
         req("project", "Workspace project"),
         q("state", Ty::Choice(&["open", "closed", "all"]), "Which alerts: open (the default), closed (the history) or all"),
@@ -2149,6 +2165,7 @@ mod tests {
             let flavors = keys(between(include_str!("../../search-control/src/control.rs"), "pub fn dialect(flavor: &str)", "\n}\n"));
             let status_page = include_str!("../../apps-control/src/status_page.rs");
             let (new_incident, incident_update) = (list(between(status_page, "const NEW_STATES", "];")), list(between(status_page, "const UPDATE_STATES", "];")));
+            let email_to = after(between(include_str!("../../apps-control/src/model.rs"), "impl EmailTo {", "pub fn parse"), "=> \"");
             let more: Vec<(&str, &str, Vec<String>)> = vec![
                 ("access_request_access", "for", keys(between(include_str!("../../roll-access/src/api.rs"), "fn request_duration(", "\n}\n"))),
                 ("access_list_approvals", "state", roll_access::store::APPROVAL_STATES.iter().map(|s| s.to_string()).collect()),
@@ -2183,6 +2200,8 @@ mod tests {
                 ("apps_list_alerts", "state", after(between(include_str!("../../apps-control/src/store.rs"), "impl AlertState {", "\n}\n"), "Some(\"")),
                 ("apps_add_notification", "kind", notification_kinds),
                 ("apps_add_notification", "region", after(notify, "(\"pagerduty\", \"")),
+                ("apps_add_notification", "to", email_to.clone()),
+                ("apps_update_notification", "to", email_to),
                 ("apps_deploy_vulnerabilities", "severity", severity),
                 ("storage_presign", "method", after(between(include_str!("../../s3-control/src/control.rs"), "pub fn presign(", "\n    }\n"), "!= \"")),
                 ("previews_screenshot", "diff", list(between(include_str!("../../roll-previews/src/api.rs"), "Some(d @ (", "))"))),

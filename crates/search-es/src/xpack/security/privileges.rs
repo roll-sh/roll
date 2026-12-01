@@ -184,6 +184,12 @@ pub fn cluster_grants(privilege: &str, action: &str) -> bool {
 }
 
 pub fn index_grants(privilege: &str, action: &str) -> bool {
+    // Following a leader index (roll's own action, `crate::xpack::ccr::FOLLOW_ACTION`): what
+    // `cross_cluster_replication` is for, on a cross-cluster key and in a user's
+    // `remote_indices`. (`all` grants it too, as it grants every index action.)
+    if privilege == "cross_cluster_replication" {
+        return action == crate::xpack::ccr::FOLLOW_ACTION;
+    }
     if let Some(n) = INDEX.iter().find(|n| n.name == privilege) {
         return named_matches(n, action);
     }
