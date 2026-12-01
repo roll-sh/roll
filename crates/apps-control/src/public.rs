@@ -310,13 +310,8 @@ async fn runtime_config(apps: Arc<Apps>, req: Request) -> Response {
     let has = req.headers().get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).map(|v| v.trim_start_matches("W/").trim_matches('"').to_string());
     let wait = req.uri().query().and_then(|q| url::form_urlencoded::parse(q.as_bytes()).find(|(k, _)| k == "wait")).and_then(|(_, v)| v.parse::<u64>().ok()).unwrap_or(0).min(25);
     // At most CONFIG_WAITERS long polls an environment on a node; past that, an answer at once.
-    let key = crate::env_key(id, env);
-    let waiting = wait > 0 && {
-        let mut w = apps.config_waiters.lock();
-        let n = w.entry(key.clone()).or_default();
-        (*n < CONFIG_WAITERS).then(|| *n += 1).is_some()
-    };
-    let _left = Waiting(waiting.then(|| (apps.clone(), key)));
+    let place = if wait > 0 { Place::take(&apps, |a| &a.config_waiters, crate::env_key(id, env), CONFIG_WAITERS) } else { None };
+    let waiting = place.is_some();
     let until = Instant::now() + std::time::Duration::from_secs(if waiting { wait } else { 0 });
     loop {
         let (sid, e) = (id.clone(), env.clone());
@@ -337,22 +332,42 @@ async fn runtime_config(apps: Arc<Apps>, req: Request) -> Response {
 /// Long polls of one environment's runtime config a node holds at once.
 const CONFIG_WAITERS: usize = 64;
 
-/// A long poll's place, given back when it answers.
-struct Waiting(Option<(Arc<Apps>, String)>);
+/// Where a node counts each environment's places of one kind.
+type Counts = fn(&Apps) -> &parking_lot::Mutex<std::collections::HashMap<String, usize>>;
 
-impl Drop for Waiting {
+/// One of an environment's places in a count a node keeps per environment (a long poll's, an
+/// OTLP export's), given back when dropped.
+struct Place {
+    apps: Arc<Apps>,
+    counts: Counts,
+    key: String,
+}
+
+impl Place {
+    /// A place in `counts` for `key`, unless it holds `cap` already.
+    fn take(apps: &Arc<Apps>, counts: Counts, key: String, cap: usize) -> Option<Place> {
+        let mut c = counts(apps).lock();
+        let n = c.entry(key.clone()).or_default();
+        (*n < cap).then(|| *n += 1)?;
+        drop(c);
+        Some(Place { apps: apps.clone(), counts, key })
+    }
+}
+
+impl Drop for Place {
     fn drop(&mut self) {
-        if let Some((apps, key)) = self.0.take() {
-            let mut w = apps.config_waiters.lock();
-            if let Some(n) = w.get_mut(&key) {
-                *n = n.saturating_sub(1);
-                if *n == 0 {
-                    w.remove(&key);
-                }
+        let mut c = (self.counts)(&self.apps).lock();
+        if let Some(n) = c.get_mut(&self.key) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                c.remove(&self.key);
             }
         }
     }
 }
+
+/// OTLP exports one environment unpacks and reads at once on a node, of [`otlp_reads`].
+const OTLP_ENV_READS: usize = 2;
 
 /// OTLP exports a node unpacks and reads at once: twice its CPUs, at most 16. Each holds up to
 /// 8 MiB as sent, 8 MiB unpacked and what's kept of it.
@@ -362,8 +377,8 @@ pub(crate) fn otlp_reads() -> usize {
 
 /// OTLP/HTTP from an environment's instances, on the service's owner: the token in the path is
 /// the credential (anything else is the same 404). Answered as OTLP expects: an empty export
-/// response; 503 with `Retry-After` while the node reads as many as it reads at once (an SDK
-/// sends it again).
+/// response; 503 with `Retry-After` while the node, or the environment on it, reads as many as
+/// it reads at once (an SDK sends it again).
 async fn otlp(apps: Arc<Apps>, req: Request) -> Response {
     let parts: Vec<String> = req.uri().path()[OTLP.len()..].split('/').map(|s| percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned()).collect();
     let [id, env, token, v1, signal] = parts.as_slice() else { return (StatusCode::NOT_FOUND, "").into_response() };
@@ -387,9 +402,9 @@ async fn otlp(apps: Arc<Apps>, req: Request) -> Response {
             };
             // Taken once the body is here: unpacking and reading it is what costs (a slow sender
             // holds no place).
-            let Ok(_reading) = apps.otlp_reads.try_acquire() else {
-                return (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "1")], "too many exports at once; send it again").into_response();
-            };
+            let busy = || (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "1")], "too many exports at once; send it again").into_response();
+            let Some(_its) = Place::take(&apps, |a| &a.otlp_env_reads, crate::env_key(&id, &env), OTLP_ENV_READS) else { return busy() };
+            let Ok(_reading) = apps.otlp_reads.try_acquire() else { return busy() };
             match apps.ingest_otlp(&id, &env, &token, signal, json, gzip, &body).await {
                 Ok(_) if json => (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], "{}").into_response(),
                 Ok(_) => (StatusCode::OK, [(header::CONTENT_TYPE, "application/x-protobuf")], bytes::Bytes::new()).into_response(),
