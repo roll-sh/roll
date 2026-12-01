@@ -730,7 +730,7 @@ const WHOLE_QUERIES: &[(bool, &str)] = &[
     (false, "SELECT count(*), sum(c.id) FROM (SELECT CASE WHEN g % 3 = 0 THEN NULL ELSE g END AS k FROM generate_series(100, 900) g) o JOIN big2 c ON c.k = o.k"),
     (true, "SELECT count(*), sum(x.g), sum(j.cid) FROM big x JOIN (SELECT c.id AS cid FROM generate_series(100, 600) g JOIN big2 c ON c.k = g) j ON j.cid = x.id"),
     (true, "SELECT x.id, j.cid, j.v FROM big x JOIN (SELECT c.id AS cid, c.v FROM generate_series(100, 600) g JOIN big2 c ON c.k = g) j ON j.cid = x.id"),
-    (false, "SELECT count(*) FROM generate_series(214000, 215000) g JOIN big2 c ON c.k = g * 10000"),
+    (false, "SELECT count(c.v) FROM generate_series(214000, 215000) g JOIN big2 c ON c.k = g * 10000"),
     // (Key 77 has 6,000 rows more: its batch's outer rows go to the serial join, the batches go on.)
     (false, "SELECT count(*), sum(c.id) FROM generate_series(70, 200) g JOIN big2 c ON c.k = g"),
 ];
