@@ -39,15 +39,9 @@ jobs:
           # `Debug` (roll-secrets, rolld, roll-edge, apps-control).
           - name: secrets
             packages: -p roll-secrets -p roll-debug-scan
-          - name: secrets-cgu32
+          - name: secrets-ab
             cache: secrets
-            packages: -p roll-secrets -p roll-debug-scan --config profile.test.package.roll-secrets.codegen-units=32
-          - name: secrets-cgu256
-            cache: secrets
-            packages: -p roll-secrets -p roll-debug-scan --config profile.test.package.roll-secrets.codegen-units=256
-          - name: secrets-cgu8
-            cache: secrets
-            packages: -p roll-secrets -p roll-debug-scan --config profile.test.package.roll-secrets.codegen-units=8
+            packages: -p roll-secrets -p roll-debug-scan
           # roll search's segment format (doc values, points, postings, live docs); the rest of
           # search runs in `pnpm test:search` and the on-demand `search` workflow.
           - name: search
@@ -65,19 +59,42 @@ jobs:
       CARGO_PROFILE_TEST_CODEGEN_UNITS: '16'
       CARGO_TERM_COLOR: always
     steps:
-      # The runner image's own stable Rust (updated weekly): installing the newest stable costs
-      # about 10 s a job whenever the image lags it. The cache key follows the version. Its files
-      # are cold on the image's disk, and the first rustc processes spend about 5 s paging them in:
-      # read them in the background while the checkout and the cache restore run.
-      - run: (cd ~/.rustup/toolchains/stable-* && cat bin/* lib/*.so* lib/rustlib/x86_64-unknown-linux-gnu/lib/*) > /dev/null 2>&1 < /dev/null &
+      # The newest stable Rust, installed in the background while the checkout runs: the image's
+      # own lags it for weeks at a time, and two image versions can be in rotation (the cache key
+      # follows the exact version). Only rustc, cargo and the standard library, not the image's
+      # rustfmt and clippy. Then its files are read in, in case it was already there: cold on the
+      # image's disk, the first rustc processes spend about 5 s paging them in.
+      - name: Install Rust (in the background)
+        run: |
+          (
+            (set -e
+             rustup component remove rustfmt clippy || true
+             rustup toolchain install stable --profile minimal --no-self-update
+             rustup default stable) > /tmp/rustup.log 2>&1
+            echo $? > /tmp/rustup.rc.tmp && mv /tmp/rustup.rc.tmp /tmp/rustup.rc
+            cd ~/.rustup/toolchains/stable-x86_64-unknown-linux-gnu && cat bin/* lib/*.so* lib/rustlib/x86_64-unknown-linux-gnu/lib/* > /dev/null
+          ) > /dev/null 2>&1 < /dev/null &
       - uses: actions/checkout@v5
-      - run: rustc --version
+      - name: Wait for Rust
+        run: |
+          until [ -e /tmp/rustup.rc ]; do sleep 0.2; done
+          cat /tmp/rustup.log
+          rustc --version
+          exit "$(cat /tmp/rustup.rc)"
       - uses: Swatinem/rust-cache@v2
         with:
           key: ${{ matrix.cache || matrix.name }}
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' || (github.head_ref == 'secrets-ci-time' && matrix.name == 'secrets') }}
       - run: cargo test --locked ${{ matrix.packages }} --lib --timings
+      - if: matrix.name == 'secrets-ab'
+        run: |
+          for c in 256 16 8 32 64 16 256 8 32 64 16 256; do
+            touch crates/roll-secrets/src/lib.rs
+            s=$(date +%s%N)
+            cargo test --locked -p roll-secrets --lib --no-run -q --config profile.test.package.roll-secrets.codegen-units=$c 2>/dev/null
+            echo "AB cgu=$c $(( ($(date +%s%N)-s)/1000000 )) ms"
+          done
       - uses: actions/upload-artifact@v4
         if: startsWith(matrix.name, 'secrets')
         with:
