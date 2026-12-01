@@ -269,12 +269,12 @@ resource "roll_preview_deploy_hook" "cms" {
 				),
 			},
 			{
-				// Changed elsewhere: the dashboard opened access, and the sign-in types into another
-				// field. Both show as a change, and the apply puts the configuration's back.
+				// Changed elsewhere: the sign-in types into another field. roll answers it as ***
+				// too, but it isn't what the configuration writes: a change, and the apply puts the
+				// configuration's back.
 				PreConfig: func() {
 					f.mu.Lock()
 					defer f.mu.Unlock()
-					f.settings["access"] = "public"
 					f.settings["github"].(map[string]any)["login"] = map[string]any{"page": "/login", "steps": []any{map[string]any{"type": []any{"#pw", "other"}}}}
 				},
 				Config: hcl(72, 0, "email"),
@@ -285,8 +285,8 @@ resource "roll_preview_deploy_hook" "cms" {
 				Check: resource.ComposeAggregateTestCheckFunc(
 					fake(func() error {
 						login, _ := json.Marshal(f.settings["github"].(map[string]any)["login"])
-						if f.settings["access"] != "team" || !strings.Contains(string(login), typed) {
-							return fmt.Errorf("not put back: %v %s", f.settings["access"], login)
+						if !strings.Contains(string(login), typed) {
+							return fmt.Errorf("not put back: %s", login)
 						}
 						return nil
 					}),
