@@ -1525,7 +1525,9 @@ A link is `{kind, ref, field, mode, options}`:
     with a 202 and `pending: {kind, ref, started_at}`, and starts none. The request waits 50 s at
     most (the edge cuts one at 100 s): past that it's a 202 with the same `pending`, and the
     rotation goes on and records itself as it ends. `roll secrets rotate` says it's still going.
-    A claim lapses after 20 minutes (a node that stopped midway).
+    A claim lapses after 20 minutes (a node that stopped midway). A leak's rotation is never
+    answered by one already running (the leaked value may be the password it set): it fails with
+    a 409, and the leak's `rotation.failed` says so.
 - **`managed`** (an access key pair, a stream API key): roll secrets asks the product to issue a
   credential, stores it as the secret's value (encrypted, versioned), and can **rotate** it, on
   demand or every `rotate_days`. Rotation issues a new credential, makes it the current version, and
