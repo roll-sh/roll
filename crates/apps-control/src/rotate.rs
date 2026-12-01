@@ -66,6 +66,14 @@ enum Credential {
     Held(crate::integrations::Rotated),
 }
 
+/// Whether roll apps runs on some node of `cluster`'s fleet (its notifier's singleton lease has a
+/// record), for a node that doesn't run it and so can't ask [`Apps::services_linking`]. Blocks on
+/// the cluster's backend.
+pub fn runs_on(cluster: &roll_cluster::Cluster) -> Result<bool> {
+    let key = format!("singleton:{}", crate::notify::SINGLETON);
+    cluster.lease_record(&key).map(|r| r.is_some()).map_err(|e| Error::Internal(format!("reading the fleet's lease {key}: {e}")))
+}
+
 impl Apps {
     /// The services that link `kind` `ref` (ids), for another product rotating the resource's own
     /// credential: roll secrets rotates a Postgres link through `POST …/links/postgres/{ref}/rotate`
@@ -74,6 +82,16 @@ impl Apps {
         let kind = LinkKind::parse(kind)?;
         let r = r#ref.to_string();
         self.db(move |s| s.linking(kind, &r)).await
+    }
+
+    /// The environments (service, environment) with data of their own whose branch of a `kind`
+    /// resource is the resource's branch `branch_id`: roll secrets refuses to rotate a branch's
+    /// role one of them holds (its deploys hand out that role's login).
+    pub async fn environments_holding(self: &Arc<Self>, kind: &str, branch_id: &str) -> Result<Vec<(String, String)>> {
+        let kind = LinkKind::parse(kind)?;
+        let rows = self.db(move |s| s.env_branches_of(kind)).await?;
+        let holds = |kept: &str| serde_json::from_str::<Value>(kept).ok().is_some_and(|k| k["id"].as_str() == Some(branch_id));
+        Ok(rows.into_iter().filter(|(_, _, kept)| holds(kept)).map(|(service, env, _)| (service, env)).collect())
     }
 
     /// `POST …/links/{kind}/{ref}/rotate`, on a task of its own: the request waits for it, but a

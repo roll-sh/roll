@@ -718,6 +718,202 @@ async fn running_render_services_are_imported_through_its_api() {
     assert!(code != Some(0) && err.contains("no Render API key") && err.contains("RENDER_API_KEY") && err.contains("Account Settings → API Keys"), "{err}");
 }
 
+/// `roll apps import --from cloudrun`: a Cloud Run service read through the Admin API (a fake one
+/// here) with the user's own Google access token, from `GOOGLE_OAUTH_ACCESS_TOKEN` or from
+/// `gcloud auth print-access-token`, as roll.toml, notes and a `.env` file only the user can
+/// read. The token is never printed, and a Secret Manager variable is only ever named.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_cloud_run_service_is_imported_through_its_api() {
+    use axum::http::{HeaderMap, StatusCode};
+    use serde_json::json;
+    const TOKEN: &str = "ya29.fake-token-7d1e";
+    const FROM_GCLOUD: &str = "ya29.from-gcloud-3c9a";
+    async fn answer(headers: HeaderMap, uri: axum::http::Uri) -> (StatusCode, axum::Json<Value>) {
+        let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+        if auth != format!("Bearer {TOKEN}") && auth != format!("Bearer {FROM_GCLOUD}") {
+            return (StatusCode::UNAUTHORIZED, axum::Json(json!({ "error": { "message": format!("bad token {auth}") } })));
+        }
+        let body = match uri.path() {
+            "/v2/projects/shop-prod/locations/europe-west1/services/api" => json!({
+                "name": "projects/shop-prod/locations/europe-west1/services/api", "uri": "https://api-abc123-ew.a.run.app", "ingress": "INGRESS_TRAFFIC_ALL",
+                "template": {
+                    "serviceAccount": "api-runner@shop-prod.iam.gserviceaccount.com", "scaling": { "minInstanceCount": 1, "maxInstanceCount": 10 }, "maxInstanceRequestConcurrency": 40, "timeout": "600s",
+                    "volumes": [{ "name": "cloudsql", "cloudSqlInstance": { "instances": ["shop-prod:europe-west1:main"] } }],
+                    "containers": [{
+                        "name": "api", "image": "europe-west1-docker.pkg.dev/shop-prod/images/api:v3", "command": ["node"], "args": ["server.js", "--mode", "prod"],
+                        "ports": [{ "name": "http1", "containerPort": 3000 }],
+                        "env": [
+                            { "name": "LOG_LEVEL", "value": "info" },
+                            { "name": "SESSION_SECRET", "value": "sess-val-123" },
+                            { "name": "DB_SOCKET", "value": "/cloudsql/shop-prod:europe-west1:main" },
+                            { "name": "STRIPE_KEY", "valueSource": { "secretKeyRef": { "secret": "projects/123/secrets/stripe-key", "version": "latest" } } },
+                        ],
+                        "resources": { "limits": { "cpu": "2", "memory": "1Gi" }, "cpuIdle": true },
+                        "volumeMounts": [{ "name": "cloudsql", "mountPath": "/cloudsql" }],
+                        "startupProbe": { "httpGet": { "path": "/ready", "port": 3000 }, "periodSeconds": 5, "failureThreshold": 24 },
+                    }],
+                },
+            }),
+            // Invoked only by another service's account: not public.
+            "/v2/projects/shop-prod/locations/europe-west1/services/api:getIamPolicy" => json!({ "bindings": [{ "role": "roles/run.invoker", "members": ["serviceAccount:web@shop-prod.iam.gserviceaccount.com"] }], "etag": "BwX" }),
+            "/apis/domains.cloudrun.com/v1/namespaces/shop-prod/domainmappings" => json!({ "items": [
+                { "metadata": { "name": "api.shop.example" }, "spec": { "routeName": "api" } },
+                { "metadata": { "name": "admin.shop.example" }, "spec": { "routeName": "admin" } },
+            ], "metadata": {} }),
+            _ => return (StatusCode::NOT_FOUND, axum::Json(json!({ "error": { "message": "not found" } }))),
+        };
+        (StatusCode::OK, axum::Json(body))
+    }
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, axum::Router::new().fallback(answer)).await.unwrap() });
+    let work = tempfile::tempdir().unwrap();
+    // A gcloud of its own: the token and the project as the real one prints them.
+    let bin = work.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    std::fs::write(bin.join("gcloud"), format!("#!/bin/sh\ncase \"$1 $2\" in\n  'auth print-access-token') echo {FROM_GCLOUD} ;;\n  'config get-value') echo shop-prod ;;\n  *) exit 1 ;;\nesac\n")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(bin.join("gcloud"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let run = |args: &'static [&'static str], token: Option<&'static str>| {
+        let mut c = tokio::process::Command::new(env!("CARGO_BIN_EXE_roll"));
+        c.args(["apps", "import", "--from", "cloudrun", "--service", "api", "--region", "europe-west1"]).args(args).current_dir(work.path()).env("HOME", work.path()).env("PATH", &path).env("ROLL_CLOUDRUN_API", &api).env_remove("ROLL_API_KEY").env_remove("GOOGLE_OAUTH_ACCESS_TOKEN").stdin(Stdio::null());
+        if let Some(t) = token {
+            c.env("GOOGLE_OAUTH_ACCESS_TOKEN", t);
+        }
+        async move {
+            let out = c.output().await.unwrap();
+            (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+        }
+    };
+    let (code, out, err) = run(&["--project", "shop-prod", "--write", "--vars-out", "old.env"], Some(TOKEN)).await;
+    assert_eq!(code, Some(0), "{err}\n{out}");
+    let text = std::fs::read_to_string(work.path().join("roll.toml")).unwrap();
+    let toml: toml::Table = text.parse().unwrap();
+    let (svc, run_) = (&toml["apps"]["api"], &toml["apps"]["api"]["run"]);
+    assert_eq!((svc["type"].as_str(), svc["image"].as_str(), svc["port"].as_integer(), svc["start"].as_str()), (Some("web"), Some("europe-west1-docker.pkg.dev/shop-prod/images/api:v3"), Some(3000), Some("node server.js --mode prod")), "{text}");
+    assert_eq!((run_["cpu"].as_float(), run_["memory_mb"].as_integer(), run_["min_instances"].as_integer(), run_["max_instances"].as_integer(), run_["concurrency"].as_integer(), run_["timeout_s"].as_integer()), (Some(2.0), Some(1024), Some(1), Some(10), Some(40), Some(600)), "{text}");
+    assert_eq!((run_["health_path"].as_str(), run_["health_timeout_s"].as_integer()), (Some("/ready"), Some(120)), "{text}");
+    // The notes: the secret by name, Cloud SQL, the socket variable, access, the registry, the
+    // service account, its own domain mapping only.
+    let note = |has: &[&str]| err.lines().any(|l| l.starts_with("# ") && has.iter().all(|h| l.contains(h)));
+    assert!(note(&["api: STRIPE_KEY is the Secret Manager secret stripe-key", "roll secrets import --from gcp --source shop-prod/stripe-key"]), "{err}");
+    assert!(note(&["Cloud SQL instance shop-prod:europe-west1:main", "roll apps data copy"]) && note(&["api: DB_SOCKET names a Cloud SQL socket", "left out"]), "{err}");
+    assert!(note(&["no allUsers invoker", "run.public = false"]) && note(&["Google's registry", "roll apps registry -s api"]) && note(&["api-runner@shop-prod", "run.oidc_audiences"]), "{err}");
+    assert!(note(&["roll domains add api.shop.example -s api"]) && !err.contains("admin.shop.example"), "{err}");
+    // The variables: the plain ones only, in a file only this user can read.
+    let env = std::fs::read_to_string(work.path().join("old.env")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(work.path().join("old.env")).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    assert_eq!(env.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>(), ["LOG_LEVEL=info", "SESSION_SECRET=sess-val-123"], "{env}");
+    for (what, shown) in [("stdout", &out), ("stderr", &err), ("roll.toml", &text), ("old.env", &env)] {
+        assert!(!shown.contains("ya29.") && (what == "old.env" || !shown.contains("sess-val-123")), "{what}: {shown}");
+    }
+    // No token and no project given: gcloud's are used, and its token isn't printed either.
+    let (code, out, err) = run(&[], None).await;
+    assert!(code == Some(0) && out.contains("[apps.api]") && err.contains("the variables weren't written") && !out.contains("ya29.") && !err.contains("ya29."), "{err}\n{out}");
+    // A token Google refuses (its answer echoes it here): what to check, and never the token.
+    let (code, out, err) = run(&["--project", "shop-prod"], Some("ya29.wrong-1f")).await;
+    assert!(code != Some(0) && err.contains("401") && err.contains("gcloud auth print-access-token") && !err.contains("ya29.") && !out.contains("ya29."), "{err}\n{out}");
+}
+
+/// `roll apps import --from fly --app NAME`: a running Fly app read through Fly's Machines API (a
+/// fake one here) with a macaroon token, each process group a service with its machines' size,
+/// count, port, check and volume, the certificates as domain notes, the secrets by name only, and
+/// a `.env` file per service of its machines' variables. The token is never printed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_fly_app_is_imported_through_its_api() {
+    use axum::http::{HeaderMap, StatusCode};
+    use serde_json::json;
+    const TOKEN: &str = "FlyV1 fm2_fake-macaroon,fm2_second-part";
+    async fn answer(headers: HeaderMap, uri: axum::http::Uri) -> (StatusCode, axum::Json<Value>) {
+        let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+        if auth != TOKEN {
+            return (StatusCode::UNAUTHORIZED, axum::Json(json!({ "error": format!("unauthorized: {auth}") })));
+        }
+        let web = |id: &str, region: &str| json!({ "id": id, "state": "started", "region": region, "updated_at": "2026-11-30T10:00:00Z", "config": {
+            "image": "registry.fly.io/shop:deployment-01JABC", "init": { "cmd": ["node", "server.js"] },
+            "env": { "LOG": "info", "FLY_PROCESS_GROUP": "app", "PRIMARY_REGION": "ams" },
+            "guest": { "cpu_kind": "shared", "cpus": 1, "memory_mb": 1024 },
+            "metadata": { "fly_process_group": "app" },
+            "mounts": [{ "volume": format!("vol_{region}"), "path": "/data", "name": "data" }],
+            "services": [{ "protocol": "tcp", "internal_port": 8080, "autostop": "stop", "autostart": true, "min_machines_running": 1,
+                "ports": [{ "port": 443, "handlers": ["tls", "http"] }], "checks": [{ "type": "http", "path": "/healthz", "interval": "15s", "timeout": "2s" }] }],
+        } });
+        let body = match uri.path() {
+            "/apps/shop/machines" => json!([
+                web("m-web1", "ams"),
+                web("m-web2", "iad"),
+                { "id": "m-worker", "state": "stopped", "region": "ams", "config": {
+                    "image": "ghcr.io/acme/shop-worker:7", "init": { "cmd": ["node", "worker.js"] },
+                    "env": { "LOG": "debug", "QUEUE": "jobs-value-777" },
+                    "guest": { "cpu_kind": "performance", "cpus": 2, "memory_mb": 4096 },
+                    "metadata": { "fly_process_group": "worker" }, "restart": { "policy": "on-failure", "max_retries": 3 },
+                } },
+                // The release command's machine: Fly's, not the app's.
+                { "id": "m-release", "state": "stopped", "region": "ams", "config": { "image": "registry.fly.io/shop:x", "metadata": { "fly_process_group": "fly_app_release_command" } } },
+            ]),
+            "/apps/shop/volumes" => json!([{ "id": "vol_ams", "name": "data", "size_gb": 3, "region": "ams" }, { "id": "vol_iad", "name": "data", "size_gb": 3, "region": "iad" }]),
+            "/apps/shop/secrets" => json!({ "secrets": [{ "name": "DATABASE_URL", "digest": "digest-of-db-888" }, { "name": "STRIPE_KEY", "digest": "digest-of-stripe-999" }] }),
+            "/apps/shop/certificates" => json!({ "certificates": [{ "hostname": "shop.example", "configured": true }] }),
+            _ => return (StatusCode::NOT_FOUND, axum::Json(json!({ "error": "not found" }))),
+        };
+        (StatusCode::OK, axum::Json(body))
+    }
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fly = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, axum::Router::new().fallback(answer)).await.unwrap() });
+    let work = tempfile::tempdir().unwrap();
+    // fly.toml's release command is the web service's pre-deploy: no machine says it.
+    std::fs::write(work.path().join("fly.toml"), "app = \"shop\"\n[deploy]\nrelease_command = \"npm run migrate\"\n").unwrap();
+    let run = |args: &'static [&'static str], token: Option<&'static str>| {
+        let mut c = tokio::process::Command::new(env!("CARGO_BIN_EXE_roll"));
+        c.args(["apps", "import", "--from", "fly", "--app", "shop"]).args(args).current_dir(work.path()).env("HOME", work.path()).env("ROLL_FLY_API", &fly).env_remove("ROLL_API_KEY").env_remove("FLY_API_TOKEN").stdin(Stdio::null());
+        if let Some(t) = token {
+            c.env("FLY_API_TOKEN", t);
+        }
+        async move {
+            let out = c.output().await.unwrap();
+            (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+        }
+    };
+    let (code, out, err) = run(&["--write", "--vars-out", "old.env"], Some(TOKEN)).await;
+    assert_eq!(code, Some(0), "{err}\n{out}");
+    let text = std::fs::read_to_string(work.path().join("roll.toml")).unwrap();
+    let toml: toml::Table = text.parse().unwrap();
+    assert_eq!(toml["apps"].as_table().unwrap().keys().collect::<Vec<_>>(), ["shop-app", "shop-worker"], "{text}");
+    // The web group: built from the checkout (Fly's registry is Fly's), its command, port and
+    // check, its guest, its volume at the volume's size, autostop's one machine kept running.
+    let (web, worker) = (&toml["apps"]["shop-app"], &toml["apps"]["shop-worker"]);
+    assert_eq!((web["type"].as_str(), web["root"].as_str(), web["start"].as_str(), web["port"].as_integer(), web["run"]["health_path"].as_str(), web["run"]["health_every_s"].as_integer(), web["run"]["pre_deploy"].as_str()), (Some("web"), Some("."), Some("node server.js"), Some(8080), Some("/healthz"), Some(15), Some("npm run migrate")), "{text}");
+    assert_eq!((web["run"]["memory_mb"].as_integer(), web["run"]["cpu"].as_float(), web["run"]["volume"]["mount"].as_str(), web["run"]["volume"]["size_gb"].as_integer(), web["run"]["min_instances"].as_integer()), (Some(1024), Some(1.0), Some("/data"), Some(3), Some(1)), "{text}");
+    assert_eq!((worker["type"].as_str(), worker["image"].as_str(), worker["run"]["restart"].as_str(), worker["run"]["restart_tries"].as_integer(), worker["run"]["memory_mb"].as_integer(), worker["run"]["min_instances"].as_integer()), (Some("worker"), Some("ghcr.io/acme/shop-worker:7"), Some("on_failure"), Some(3), Some(4096), Some(1)), "{text}");
+    let note = |has: &[&str]| err.lines().any(|l| l.starts_with("# ") && has.iter().all(|h| l.contains(h)));
+    assert!(note(&["shop-app: 2 machines on Fly (1 in ams, 1 in iad)"]) && note(&["shop-app: its volume data (3 GB at /data)", "don't move", "roll apps cp"]) && note(&["roll domains add shop.example -s shop-app"]), "{err}");
+    assert!(note(&["DATABASE_URL, STRIPE_KEY: Fly's secrets, by name", "--from-file"]) && note(&["shop-app: FLY_PROCESS_GROUP", "Fly's own"]), "{err}");
+    // The variables: a file per service, without Fly's own; the secrets aren't in them.
+    let vars = |file: &str| std::fs::read_to_string(work.path().join(file)).unwrap();
+    let (web_env, worker_env) = (vars("old.shop-app.env"), vars("old.shop-worker.env"));
+    assert_eq!(web_env.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>(), ["LOG=info"], "{web_env}");
+    assert_eq!(worker_env.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>(), ["LOG=debug", "QUEUE=jobs-value-777"], "{worker_env}");
+    // Nothing printed holds the token, a variable's value or a secret's digest; no file the token.
+    for (what, shown) in [("stdout", &out), ("stderr", &err), ("roll.toml", &text), ("web env", &web_env), ("worker env", &worker_env)] {
+        assert!(!shown.contains("fm2_") && !shown.contains("digest-of"), "{what}: {shown}");
+    }
+    assert!(!out.contains("jobs-value-777") && !err.contains("jobs-value-777") && !text.contains("jobs-value-777"), "{err}");
+    // A token Fly refuses (its answer echoes it here): what to check, never the token. None: how to get one.
+    let (code, out, err) = run(&[], Some("FlyV1 fm2_wrong-token")).await;
+    assert!(code != Some(0) && err.contains("401") && err.contains("FLY_API_TOKEN") && !err.contains("fm2_") && !out.contains("fm2_"), "{err}\n{out}");
+    let (code, _, err) = run(&[], None).await;
+    assert!(code != Some(0) && err.contains("no Fly API token") && err.contains("fly tokens create readonly"), "{err}");
+}
+
 /// `roll apps import --from railway`: a Railway project's environment read through Railway's
 /// GraphQL API (a fake one here, paging as Relay does) with an account's token or a project's,
 /// each in its own header, as roll.toml, notes, and a `.env` file per service that only the user

@@ -252,7 +252,55 @@ pub struct NotifyTarget {
     /// Where an alert it was sent goes when no one acknowledges it in time (one hop).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub escalate: Option<Escalation>,
+    /// An email target's recipients: a rule over the project's people, resolved at each send
+    /// (never an address).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to: Option<EmailTo>,
     pub created_at: i64,
+}
+
+/// Who an email target mails, looked up in the project's memberships at each send (Render's,
+/// Railway's and Heroku's mail to the team; Vercel's and Netlify's to who pushed): each a roll
+/// account, mailed at its own address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EmailTo {
+    /// The project's owners.
+    Owner,
+    /// Its admins and owners.
+    Admins,
+    /// Everyone with a role on it.
+    Members,
+    /// Who started the deploy the event is about, when roll knows their account and they're a
+    /// member now.
+    Author,
+}
+
+impl EmailTo {
+    pub const ALL: [EmailTo; 4] = [EmailTo::Owner, EmailTo::Admins, EmailTo::Members, EmailTo::Author];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EmailTo::Owner => "owner",
+            EmailTo::Admins => "admins",
+            EmailTo::Members => "members",
+            EmailTo::Author => "author",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<EmailTo> {
+        EmailTo::ALL.into_iter().find(|t| t.as_str() == s)
+    }
+
+    /// What a target's `host` says it reaches.
+    pub fn describe(self) -> &'static str {
+        match self {
+            EmailTo::Owner => "the project's owners",
+            EmailTo::Admins => "the project's admins",
+            EmailTo::Members => "the project's members",
+            EmailTo::Author => "who started the deploy",
+        }
+    }
 }
 
 /// A target's escalation (Better Stack's escalation policies): an alert it was sent that's still

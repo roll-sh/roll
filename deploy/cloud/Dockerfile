@@ -36,8 +36,9 @@ COPY vendor vendor
 RUN cargo chef prepare --recipe-path recipe.json
 
 FROM chef AS rolld
-# `dev` builds faster for a local smoke test; images the fleet runs use `release`.
-ARG PROFILE=release
+# `dev` builds faster for a local smoke test; images the fleet runs use `fleet` (release with
+# more codegen units, so the build fits the CI runner's memory: Cargo.toml).
+ARG PROFILE=fleet
 # Unset: every core. CI and shared machines pass a number.
 ARG CARGO_BUILD_JOBS
 ENV CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_INCREMENTAL=0
@@ -47,7 +48,9 @@ COPY vendor vendor
 RUN cargo chef cook --profile "$PROFILE" --recipe-path recipe.json -p rolld
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
+# The build's peak memory goes in the log: the runner has 16 GB (and swap, deploy.yml).
 RUN cargo build --profile "$PROFILE" -p rolld --bin rolld -p roll-fetch --bin roll-fetch \
+ && { echo "peak memory: $(( $(cat /sys/fs/cgroup/memory.peak 2>/dev/null || echo 0) / 1048576 )) MiB"; } \
  && dir=$([ "$PROFILE" = dev ] && echo debug || echo "$PROFILE") \
  && cp "target/$dir/rolld" "target/$dir/roll-fetch" /usr/local/bin/ \
  && strip --strip-debug /usr/local/bin/rolld /usr/local/bin/roll-fetch

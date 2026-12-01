@@ -44,9 +44,10 @@ The guides show the steps and link here for the rules.
 ## Clients
 
 A service reads its environment from code with `@roll/secrets` (`packages/secrets`) and the same
-token `roll run` uses (a roll token, or a workload identity's login). `resolve` with `sealTo`
-returns the values sealed to a key only that process holds, and `watch` follows the digest and
-renews dynamic credentials' leases, as `roll run --watch` does:
+token `roll run` uses (a roll token, or a workload identity's login). `resolveSealed` has the
+values sealed to a key only that process holds (`resolve` with `sealTo`, then `open`, for an answer
+carried elsewhere), and `watch` follows the digest and renews dynamic credentials' leases, as `roll
+run --watch` does:
 
 ```ts
 import { createClient, generateKeyPair, loginWithIdentity } from "@roll/secrets";
@@ -54,7 +55,7 @@ import { createClient, generateKeyPair, loginWithIdentity } from "@roll/secrets"
 const secrets = createClient({ api: process.env.ROLL_API_URL!, token: process.env.ROLL_TOKEN! });
 const { values } = await secrets.values("staging");
 const keys = generateKeyPair();
-const env = secrets.open(await secrets.resolve("staging", { consumer: "app:web", sealTo: keys.publicKey }), keys.secretKey);
+const { values: env } = await secrets.resolveSealed("staging", { consumer: "app:web", secretKey: keys.secretKey });
 const stop = secrets.watch("staging", { onChange: (v) => reconfigure(v.values) });
 
 // A process that reads values per request keeps them a while: within the TTL from memory,
@@ -90,7 +91,26 @@ const ct = await cards.encrypt(cardNumber, `order:${id}`);
 const index = await cards.hmac(email); // a lookup column over encrypted emails
 ```
 
-All six runtime clients (TypeScript, Go, Python, Java, .NET and Ruby) have this surface:
+All six runtime clients (TypeScript, Go, Python, Java, .NET and Ruby) have this surface, and
+behave alike in two places:
+
+- **A sealed resolve opens only as what was asked.** The client builds the box's associated data
+  (`roll-secrets:<project>:<env>:<consumer>`, below in "Over HTTP") from the project, environment
+  and consumer it asked for, never from the `context` the answer carries, and refuses an answer
+  sealed for anything else with the code `sealed_context`. Something between the two that holds a
+  box sealed to the same key for staging, or for another consumer, can't pass it off as production.
+  The folder isn't in the associated data, so a box for another folder of the same environment
+  would still open.
+- **A watch waits after a read that fails.** The digest still differs from what the watch holds,
+  so asking at once would loop as fast as the round trip allows (a token that lost `reveal`, or a
+  429, from every running app). It waits 1 s, doubling with each failure in a row, with jitter,
+  never more than its interval; at least a 429's `Retry-After` (at most an hour); and the whole
+  interval after a 401 or 403, since asking again soon won't change it. It never stops by itself:
+  each failure goes to its error callback (each client's error carries a 429's `retryAfter`), and a
+  token given `reveal` back recovers without a restart. Closing Java's watch (and so a Spring
+  context with `roll.secrets.refresh`) starts no request once it has begun, cancels the one in
+  flight, and waits (5 s at most) for the watch's thread to end.
+
 
 - **Go:** `Values(…, secrets.WithoutDynamic(), secrets.Unresolved())`, `Export`, `Set`, `Delete`,
   `Secret` (a `*SecretInfo`, nil when missing), `StoredValue` and
@@ -857,15 +877,16 @@ threshold of them. The key is then only in rolld's memory: never in its environm
 log.
 
 ```
-ROLL_SECRET_KEY_SEALED=3f9c0a1b2c3d4e5f:3 rolld …   # as `roll secrets key split` prints it
+ROLL_SECRET_KEY_SEALED=3f9c0a1b2c3d4e5f:3:<key check> rolld …   # as `roll secrets key split` prints it
 roll secrets unseal --status                          # sealed, 0 of 3 shares
 roll secrets unseal                                   # each holder: their share, without echo
 ```
 
 - **What runs while sealed.** Nothing but the unseal: no product starts, nothing is opened with the
   key, and every other route (health included, so load balancers keep the node out) answers 503
-  `{"sealed": true}`. `ROLL_SECRET_KEY_SEALED` is `<split id>:<threshold>`: naming the split
-  means only its shares count, whoever posts first. It can't be set beside `ROLL_SECRET_KEY`,
+  `{"sealed": true}`. `ROLL_SECRET_KEY_SEALED` is `<split id>:<threshold>:<key check>`: naming the
+  split means only its shares count, and naming the key means only its shares unseal, whoever
+  posts first. It can't be set beside `ROLL_SECRET_KEY`,
   `ROLL_SECRET_KEY_KMS` or their `_PREVIOUS`: finish a rotation (health reports `"resealed": all`)
   before starting sealed, and split the new key.
 - **Unsealing.** `POST /v1/secrets/unseal {"share": "rlks_…"}` takes one share and answers the
@@ -875,11 +896,26 @@ roll secrets unseal                                   # each holder: their share
   refused, and the others stay. A share of another split drops every share given so far, and so
   does a threshold whose shares don't combine or whose key isn't the store's: the holders start
   over, and the log says why (never with a share).
-- **The key is checked against the store.** roll secrets records the deployment key's id (the
-  12-hex-character id customer-wrapped keys already carry, which reveals nothing of the key) each
-  time it opens with a key that opens its data, and a rotation moves it on. The combined key must
-  be the one recorded, or open a project's data key. A store with nothing to check against yet (a
-  new one) takes the first key whose split `ROLL_SECRET_KEY_SEALED` names.
+- **The key is checked against the setting and the store.** The key check is the first 32 hex
+  characters of SHA-256(`roll-secrets:unseal:v1` ‖ the key), which reveals nothing of the key, and
+  the combined key must give it. roll secrets also records the deployment key's id (the
+  12-hex-character id customer-wrapped keys already carry) each time it opens with a key that
+  opens its data, and a rotation moves it on. The combined key must be the one recorded, or open a
+  project's data key. A store with nothing to check against yet (a new one) has only the setting's
+  check, and that's what it's for: shares that combine into any key at all can be made from the
+  split's id and threshold alone, both in the setting and in every share, so without it whoever
+  posted a threshold first would choose a new store's key. The check is 128 bits rather than the
+  key id because finding another key with a given 48-bit id is within reach of anyone who reads
+  the setting.
+- **A setting from before the key check.** `roll secrets key split` printed `<split id>:<threshold>`
+  until December 2026, and rolld still takes it: a store that has opened before (it recorded its
+  key id, or has projects) checks the key itself, so existing nodes unseal as they did, with the
+  same shares. On a new store it unseals nothing: the last share is answered 409, and every share
+  is dropped. To move to the new form, unseal once as before: rolld logs the full setting with the
+  check (`roll_secret_key_sealed=<split id>:<threshold>:<key check>`; the check names the key, it
+  reveals nothing of it), so set that and restart, one node at a time. Or compute it on a machine
+  where the holders combine the key: `roll secrets key combine | roll secrets key split …` gives a
+  new split and its full setting (hand out its shares, and have holders destroy the old ones).
 - **Who may unseal.** The route needs no token (it's public in rolld's gate): before the key exists
   there's nothing to authenticate against, so the shares are the credential, as in Vault. One
   address may post 10 shares a minute; a split may fail 5 times an hour (failures are kept in the
@@ -1494,6 +1530,9 @@ pub trait LinkProvider: Send + Sync {
     fn read(&self, r#ref: &str, field: &str, opts: &Opts) -> Result<Value>;          // live
     fn issue(&self, r#ref: &str, opts: &Opts) -> Result<Issued>;                    // managed/dynamic
     fn revoke(&self, r#ref: &str, handle: &Handle) -> Result<()>;
+    // live: the resource's own credential, asked of the product as `caller`; notes for them, or
+    // None. A failure says whether the credential may have changed anyway (SourceFailed::changed).
+    fn rotate_source(&self, r#ref: &str, link: &Link, caller: &Caller) -> Result<Option<Vec<String>>, SourceFailed>;
 }
 ```
 
@@ -1501,7 +1540,30 @@ A link is `{kind, ref, field, mode, options}`:
 
 - **`live`** (a connection URL, a host, a bucket's endpoint): the value is read from the product
   when it is resolved, so it is always current. If the product rotates the password, the next read
-  has the new one. History records the link, not the value.
+  has the new one. History records the link, not the value. Rotating a live link (`…/secrets/{key}/rotate`,
+  `roll secrets rotate KEY`; an admin's, as it changes every environment that links the resource)
+  resets the resource's own credential where it has one: a Redis or NoSQL database's password, a
+  Postgres branch's own role (below). The answer's `warnings` say what else the rotation reached
+  and who still holds the old one; it's a `secrets.rotate` row like any rotation.
+  - **Asked as the caller.** Being an admin of the folder isn't being anyone on the product: the
+    product's own route is called in process through rolld's gate as whoever asked (a person as
+    their session is now, a token as its rules; the operator and roll's own work, a leak's
+    rotation, as the operator), so roll-access decides it as their own request would be (reveal
+    on the database), and the product's audit names them. Who can't be asked as (a workload
+    identity's login, a sync) gets a 403.
+  - **Recorded when it may have changed.** A product that fails after it swapped the credential
+    (a 5xx; roll apps' 409 for a redeploy that failed and kept the new password) still moves
+    every reader on: the folders' digests move, the syncs that push it check theirs, and the
+    `secrets.rotate` row says it failed and may have changed (`rotation.failed`), before the
+    error is the answer.
+  - **One at a time, answered within a minute.** A rotation claims the resource
+    (`live_rotations`) before its product is asked; asking again while it runs answers that one
+    with a 202 and `pending: {kind, ref, started_at}`, and starts none. The request waits 50 s at
+    most (the edge cuts one at 100 s): past that it's a 202 with the same `pending`, and the
+    rotation goes on and records itself as it ends. `roll secrets rotate` says it's still going.
+    A claim lapses after 20 minutes (a node that stopped midway). A leak's rotation is never
+    answered by one already running (the leaked value may be the password it set): it fails with
+    a 409, and the leak's `rotation.failed` says so.
 - **`managed`** (an access key pair, a stream API key): roll secrets asks the product to issue a
   credential, stores it as the secret's value (encrypted, versioned), and can **rotate** it, on
   demand or every `rotate_days`. Rotation issues a new credential, makes it the current version, and
@@ -1663,14 +1725,34 @@ its network. Every credential of the link is one of two roles:
   or read and write the server's files. The link asks roll Postgres for the role the first time
   one of those fields resolves on a branch that has none (the root branch included; that wakes
   the compute once), and reads the branch's `app_connection_uri` after that. `host`, `port` and
-  `database` name no role and are read as before. A leaked password is rotated at roll
-  Postgres: `POST …/app-role {"rotate": true}` (`Control::rotate_app_role`; reveal on the
-  project, as the route is) sets a new one on the compute before roll keeps it and answers the
-  new `app_connection_uri`. The old one logs in no more at once, and sessions it opened stay
-  until they end. roll apps' Postgres link hands out the same role (its `DATABASE_URL`), and its
-  link rotation calls the same function, so either side's rotation is the other's too: a
-  resolve reads the new one, and apps' running deployments keep the old one until they're
-  redeployed (apps' own rotation redeploys them, then ends the old sessions).
+  `database` name no role and are read as before. **Rotating** the live link (`roll secrets
+  rotate DATABASE_URL`, an admin's) gives the role a new password, which every environment
+  linking the branch reads at once (the old one logs in no more). Like every live rotation
+  (above), it's asked of the product as the caller:
+  - **No roll apps service links the database** (or the link names a branch other than the
+    root, whose role no service holds): roll Postgres' `POST …/app-role {"rotate": true}`
+    (`Control::rotate_app_role`; reveal on the project) sets a new one on the compute before
+    roll keeps it. Sessions the old one opened stay until they end, and the answer says that
+    anything else holding the old URL (a `roll run`, a script, a value someone exported)
+    connects again with the new one.
+  - **A roll apps service links it:** its `DATABASE_URL` is the same role, so the rotation is
+    roll apps' own, `POST /v1/apps/services/{id}/links/postgres/{ref}/rotate`. So it needs
+    `deploy` on the service as well as `admin` in the folder, and roll apps' audit log names the
+    caller. It redeploys the service's environments with the new password, then ends the old
+    one's sessions once nothing runs with it. Its answers come back as roll secrets': the
+    deployments it made and whether they're live (a 202 there, a redeploy still going or
+    waiting for an approval, is a rotation whose `warnings` say so); a 400 when several services
+    link the database (it names them: unlink it from all but one), and a 409 when a redeploy
+    failed, saying whether the old password is back.
+  - **Refused (409)** when something of roll apps' runs with the role that it wouldn't
+    redeploy: an environment with data of its own whose branch is the link's (roll apps rotates
+    a service's link, never an environment's own branch), or roll apps running on other nodes
+    of the deployment and not on the one that took the request (it can't ask which services
+    link the database: rotate it through a node that runs roll apps). A node with no roll apps
+    anywhere on its fleet goes straight to roll Postgres.
+
+  roll apps' own rotation of the link changes the same role, so a resolve reads the new one
+  either way.
 - **The issued fields** are a role made for the link (`roll_` and 12 letters and digits). It
   holds `pg_read_all_data`, so it reads every table whoever owns it. With `permission: write`
   (the default) it also holds `pg_write_all_data` and everything on the schema `public`, and
@@ -4336,12 +4418,21 @@ webhook design do.
   public repo, an outside scanner's report; it matches only values the caller may reveal). A plain
   scan (`roll secrets scan`, a pre-commit or pre-receive hook, roll MCP's guard) is text that hasn't left yet, so
   it reports values and never rotates. GitHub's secret scanning reports only roll's own token
-  formats, which roll-access revokes. A live link stores no value, so its value can't be matched in
-  text. Its resource's credential is rotated through the same route (`…/rotate`), by hand.
+  formats, which roll-access revokes.
+- **Live links.** A live link stores no value, so what's matched is its value's fingerprint as a
+  digest last read it from the product (`live_fingerprints`: written when a digest's read finds it
+  changed, at most every 10 seconds per link and node, and taken only at the resource's current
+  generation, so a value roll rotated away stops matching at once). A scan never asks a product.
+  A live link whose folder no digest has read (no `roll run --watch`, deploy, sync or `…/digest`
+  since it was linked or since its product changed it outside roll) isn't found until one does,
+  and a credential changed outside roll without telling it (`source_changed`) matches its old
+  value until the next digest reads the new one. Its resource's credential is one for every
+  environment that links it: a leak rotates it once (`…/rotate`'s live rotation, which needs
+  `admin` from a person).
 - **The event.** Each folder that leaked gets `secret.leaked` in the project that holds the value.
   It goes out once a day for the same keys and place, and also whenever a rotation starts. It
-  carries `rotatable: true` when roll can rotate one of the keys, meaning a shared managed link.
-  A person's personal value, a plain value, and a live or dynamic link are never rotatable.
+  carries `rotatable: true` when roll can rotate one of the keys, meaning a shared managed or live
+  link. A person's personal value, a plain value, and a dynamic link are never rotatable.
 - **`leaks.rotate`, a project setting** (`PATCH /v1/secrets/projects/{project}
   {leaks: {rotate}}`, an admin's, audited as `leaks.rotate`; Settings, "Leaked keys";
   `roll secrets leaks managed|off`; Terraform's `roll_secrets_project` `leak_rotate`; held at
@@ -4350,8 +4441,8 @@ webhook design do.
     `secret_leak` blocker lists where the key can be rotated (`rotate: [{environment, folder}]`),
     and the dashboard gives it a Rotate button. The button calls `…/secrets/{key}/rotate` as the
     person who clicks it, with their own rights (`write` there).
-  - **`managed`:** each leaked managed credential rotates at once, through the same rotate path as
-    `…/rotate` and the schedule, with **no grace**. The leaked value is the old one, so the old
+  - **`managed`:** each leaked managed credential, and each leaked live link's resource, rotates at
+    once, through the same rotate path as `…/rotate` and the schedule, with **no grace**. The leaked value is the old one, so the old
     credential is retired now and revoked as soon as the new one is stored. A failed revoke goes to
     the sweeper and is retried a minute later. Whatever still holds the old value stops working
     until it reads again.
@@ -4383,7 +4474,8 @@ webhook design do.
 - **Once.** A credential is claimed in `leak_rotations` (by environment and credential id, with the
   folder and key it was found by) in the same write as the event, before anything is issued. So one leak rotates it once, on one node,
   however often the change is read again. After the rotation the stored value differs, so the old
-  one no longer matches. A rotation that failed, or whose node stopped, is claimed again when the
+  one no longer matches. A live link's resource is claimed as `live:<kind>:<ref>:<generation>`:
+  its rotation moves the generation, so a request for the one before finds it already rotated. A rotation that failed, or whose node stopped, is claimed again when the
   same value is found an hour later or more. A rotation waiting in a change request isn't: its
   reviewers decide.
 - **Audit and events.** The rotation is `secrets.rotation_succeeded` by `roll:leaks`, with
@@ -5559,6 +5651,7 @@ Agent's templates do).
   "Upstreams"). They're bound on `gateway.configure`, read as the host machine
   (`agent:<machine>`), and sent the same way. A refusal leaves the upstream with no key and bars
   its provider, so no other key of it is tried.
+  roll's MCP gateway takes one as a project upstream's credential (docs/mcp.md, "The credential").
 - **Who reads it.** The product asks rolld in process (`resolve_as` or `resolve_for`), naming the workspace resource that needs the value: a replication target
   resolves for the source bucket that replicates through it. The project is the one whose canvas
   holds that resource *and* that stands for it (`Workspace::trusts`): a person's canvas only
@@ -7470,7 +7563,8 @@ with signed digests, so such a change shows:
   unaudited and no change fails (52–300 in 10 s, each retried once: the only retries left). What's
   left is the chain itself: one batch at a time per project, each holding the claim for about three
   round trips and a commit. At 50 resolvers or more that's within 2x of before the chain on every
-  line; few readers per node make small batches (eight nodes sharing ten readers: 0.4x). of `{project, seq, hash, start}` under a key
+  line; few readers per node make small batches (eight nodes sharing ten readers: 0.4x).
+- **The head's MAC.** The head carries an HMAC-SHA256 of `{project, seq, hash, start}` under a key
   derived from `ROLL_SECRET_KEY` (HKDF, its own label `audit:head:v1`), checked before every append
   and remade after it (two HMACs a write). Plain SHA-256 lets a database writer recompute every
   hash; the MAC means they can't move the head to match: not back over rows they cut from the end,

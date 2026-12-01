@@ -112,7 +112,7 @@ pub use issuer::Subject;
 pub use required::Required;
 pub use shares::{NewShare, Peek, Share};
 pub use value_requests::{Answer, NewValueRequest, ValuePeek, ValueRequest};
-pub use sweep::{Lease, Swept};
+pub use sweep::{Lease, Pending, Swept};
 pub use sinks::{Deliver, NewSink, Sink};
 pub use notifications::{Channel, NewNotification, Notification, Notifier};
 pub use syncs::{NewSync, Push, SecretSync, SyncField, SyncKind, SyncTarget, Syncs};
@@ -241,6 +241,28 @@ CREATE TABLE IF NOT EXISTS source_generations (
     ref TEXT NOT NULL,
     generation INTEGER NOT NULL,
     PRIMARY KEY (kind, ref)
+) WITHOUT ROWID;
+-- A live link's rotation of its resource's own credential running now, one per resource: claimed
+-- before the product is asked, so asking again meanwhile answers it instead of rotating twice.
+CREATE TABLE IF NOT EXISTS live_rotations (
+    kind TEXT NOT NULL,
+    ref TEXT NOT NULL,
+    by TEXT NOT NULL,
+    started_at INTEGER NOT NULL,
+    PRIMARY KEY (kind, ref)
+) WITHOUT ROWID;
+-- A live link's value's fingerprint as a digest last read it from its product, with the resource's
+-- generation then: a live link stores no value, so this is what leak matching compares text with.
+-- Written only when it changes, and taken only at the resource's current generation.
+CREATE TABLE IF NOT EXISTS live_fingerprints (
+    project_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    ref TEXT NOT NULL,
+    field TEXT NOT NULL,
+    options TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    fp TEXT NOT NULL,
+    PRIMARY KEY (project_id, kind, ref, field, options)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS leases (
     id TEXT PRIMARY KEY,

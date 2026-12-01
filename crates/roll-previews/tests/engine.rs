@@ -234,6 +234,9 @@ async fn a_fork_waits_for_approval_and_a_failed_step_is_retried() {
 
 /// A webhook URL of a service roll apps serves reaches roll apps' own gate: made, the service is
 /// deployed again with its path and its token's SHA-256 (never the token); revoked, without it.
+/// So does the key a private preview's services call each other with: its environment gets
+/// `ROLL_PREVIEW_KEY`, the one the runtime's services get, and its gate the key's SHA-256
+/// (never the key) with whether the code is a fork's; a rebuild's new key deploys it again.
 #[tokio::test]
 async fn a_webhook_url_reaches_roll_apps_gate() {
     let e = env(json!({ "enabled": true, "access": "link" }));
@@ -241,6 +244,20 @@ async fn a_webhook_url_reaches_roll_apps_gate() {
     e.code.open(change("chg_wh", 1));
     e.engine.pass().await.unwrap();
     let p = e.engine.store.row_by_change("chg_wh").unwrap().unwrap();
+    let web = (p.id.clone(), "web".to_string());
+    let key = e.engine.store.service_key(&p.id).unwrap().expect("a trusted preview's key");
+    let given = |k: &str| e.apps.vars.lock()[&web].iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+    assert_eq!(given("ROLL_PREVIEW_KEY").as_deref(), Some(key.as_str()), "the key the runtime's services get");
+    let access = e.apps.access.lock()[&web].clone().expect("private: roll apps' gate");
+    assert_eq!((&access["key_sha256"], &access["untrusted"]), (&json!(roll_previews::store::bypass_hash(&key)), &json!(false)), "{access}");
+    assert!(!access.to_string().contains(&key), "its hash, never the key: {access}");
+    let before = e.engine.store.service_config(&p.id, "web").unwrap();
+    e.engine.store.add_rebuild(&p.id).unwrap();
+    e.engine.pass().await.unwrap();
+    let rebuilt = e.engine.store.service_key(&p.id).unwrap().unwrap();
+    assert!(rebuilt != key && given("ROLL_PREVIEW_KEY") == Some(rebuilt.clone()), "a rebuild's new key");
+    assert_eq!(e.apps.access.lock()[&web].as_ref().unwrap()["key_sha256"], json!(roll_previews::store::bypass_hash(&rebuilt)));
+    assert_ne!(e.engine.store.service_config(&p.id, "web").unwrap(), before, "deployed again with it");
     let (hook, url) = e.engine.webhook(&p.id, "/api/stripe", "ada", None, "Stripe").await.unwrap();
     let token = url.split("roll_hook=").nth(1).unwrap().to_string();
     e.engine.pass().await.unwrap();
@@ -1273,8 +1290,20 @@ async fn a_restore_point_puts_the_data_back_without_seeding_again() {
     assert!(seeds > 0);
     e.engine.restore(&p.id, &point.id, "ana").unwrap();
     e.engine.pass().await.unwrap();
-    assert_eq!(*e.pg.restored.lock(), [(live, copy.clone())], "the preview's branch put back in place");
+    assert_eq!(*e.pg.restored.lock(), [(live.clone(), copy.clone())], "the preview's branch put back in place");
     assert_eq!(e.apps.seeds.lock().len(), seeds, "the point holds what the seed made: it isn't run again");
+    assert_eq!(e.engine.store.row(&p.id).unwrap().state, State::Ready);
+    // A put-back that doesn't finish leaves the masked branch with the preview's own data in it:
+    // it's branched again (and masked), never masked again in place, where a superuser's rewrite
+    // would run what the preview's code left there.
+    e.pg.fail_restores.store(1, Ordering::SeqCst);
+    e.engine.restore(&p.id, &point.id, "ana").unwrap();
+    e.engine.pass().await.unwrap();
+    let (made, masks) = (e.pg.made.load(Ordering::SeqCst), e.pg.masks.lock().len());
+    e.engine.store.update(&p.id, |r| r.next_at = 0).unwrap();
+    e.engine.pass().await.unwrap();
+    assert_eq!(e.pg.made.load(Ordering::SeqCst), made + 1, "branched again");
+    assert_eq!(e.pg.masks.lock()[masks..].iter().map(|(b, _)| b.as_str()).collect::<Vec<_>>(), [live.as_str()], "the new branch is masked");
     assert_eq!(e.engine.store.row(&p.id).unwrap().state, State::Ready);
     // A Redis reset is a new database: the point's Redis part, put back from the old one's
     // history, goes (its Postgres part stays: pg-control resets a branch from any copy).

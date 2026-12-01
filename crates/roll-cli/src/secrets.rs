@@ -3408,7 +3408,17 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
             if json_out {
                 return print(&v);
             }
-            println!("Rotated {key}");
+            // A rotation still going (roll apps redeploying what runs with a Postgres link's
+            // credential) answers as pending; asking again meanwhile starts no second one.
+            match v["pending"].is_object() {
+                true => println!("{key}'s rotation of {} {} is still going", s(&v["pending"]["kind"]), s(&v["pending"]["ref"])),
+                false => println!("Rotated {key}"),
+            }
+            // What the rotation reached (a Postgres link: the services roll apps redeployed, and
+            // who else holds the old URL), or what's still to come (a certificate's order).
+            for note in v["warnings"].as_array().into_iter().flatten() {
+                println!("  {}", s(note));
+            }
         }
         Secrets::Bind { key, hosts, header, query, untrusted } => {
             let (place, at) = match query {
@@ -5695,9 +5705,11 @@ fn key_shares(cmd: KeyCmd) -> anyhow::Result<()> {
                     eprintln!("{shares} shares, any {threshold} recover the key: give each to a different holder.");
                 }
             }
-            // What a sealed start names, should this be the deployment key: the split, not a share.
+            // What a sealed start names, should this be the deployment key: the split and the key's
+            // check, never a share or the key.
             let set: String = keyshares::Share::parse(1, &parts[0])?.set.iter().map(|b| format!("{b:02x}")).collect();
-            eprintln!("For a deployment key, start rolld sealed with ROLL_SECRET_KEY_SEALED={set}:{threshold} (docs/secrets.md, \"Starting sealed\").");
+            let check = keyshares::deployment_key_check(key);
+            eprintln!("For a deployment key, start rolld sealed with ROLL_SECRET_KEY_SEALED={set}:{threshold}:{check} (docs/secrets.md, \"Starting sealed\").");
         }
         KeyCmd::Combine { out } => {
             let mut given: Vec<zeroize::Zeroizing<String>> = Vec::new();

@@ -409,31 +409,30 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **A review against Linear and Vercel, 2026-11-30 evening** (a fresh reviewer; shots in
-   `~/.cache/roll-polish/review-1130b/`), ranked:
-   1. Light mode: the sidebar's current page and every hover were white on white (`bg-white/[…]`,
-      71 uses in 23 files). Fixed: they're `bg-fg/[…]`, the foreground colour, so they show in
-      both themes and dark mode reads as before.
-   2. The repo's "Connect an agent": "Claude Code" wraps inside its segmented pill, and the
-      `claude mcp add …` and curl lines clip under the copy button (`redis/shared.tsx:176`,
-      `code/connect-agent.tsx:65`).
-   3. Two-column panels stretched to one height leave 200–430 px of blank (the repo's Landing,
-      the queues' Vhosts, Redis' Quickstart, NoSQL's Drivers).
-   4. MCP and access's token policy is a run-on sentence of nine controls with no heading, and it
-      saves with no sign that it did.
-   5. Page titles differ between pages of a kind: Home's is 20 px, products' 24 px; access and
-      Account have none; a bucket's name is mono where Redis's is sans; the queues hero line is
-      bigger than its title.
-   6. Home shows the month's spend four times.
-   7. "View on roll.sh" and "on roll.sh" in roll code (`code/repo.tsx:104`, `owner.tsx:94`): the
-      brand never uses roll.sh as a name.
-   8. Canvas cards' state words differ from their pages' ("Idle" vs "scaled to zero"), and a
-      bucket's "Private" wears the green health dot.
-   9. Internal details where people read first: "async durability" under Clients, a server path
-      in queues' Stored, `file:///…` on the list pages, "no ROLL_ADMIN_TOKEN", a vhost named "/".
-   10. Word values in the figures ("scaled to zero") are 20 px semibold mono, the loudest text.
-   11. A project icon's letters show uppercase but save as typed.
-   12. 122 lucide icons outside the agents surface are 12 px (`size-3`).
+1. **A fresh review against Linear and Vercel.** The 2026-11-30 evening review's list is done
+   (below); the next pass refreshes this list.
+
+Looked at and fixed in the 2026-11-30 evening review (a fresh reviewer; shots in
+`~/.cache/roll-polish/review-1130b/`):
+- Light mode: the sidebar's current page and every hover were white on white (`bg-white/[…]`, 70
+  uses in 22 files); they're `bg-fg/[…]` now (#1527).
+- Segmented labels wrapped ("Claude Code" on two lines), and command blocks cut off under their
+  copy button; labels stay on one line and commands wrap. Side-by-side panels stretched to one
+  height left 200–430 px of blank; they size to their content (#1528).
+- Framed pages' titles used four sizes; they use the dashboard's one (#1529).
+- Redis's card said "Idle" where every other card and its own page say "scaled to zero"; its
+  Clients figure said "async durability"; the queues' Stored line printed a server path; the
+  default vhost was a lone "/" (#1530).
+- Word figures ("scaled to zero") were 20 px semibold mono; they're in the UI face. A project's
+  icon letters showed capitals but saved as typed (#1531).
+- Home listed each project's spend twice (its card and the month panel) (#1532).
+- MCP and access's token policy was a run-on sentence of nine controls; it's a titled panel, one
+  setting a row, that says "Saved" (#1538).
+- 142 lucide icons were 12 px; they're 14 px (#1541).
+
+Looked at and left: "View on roll.sh" in roll code (the rule covers the logo, lockups and titles;
+this names where the link goes). A bucket's name in mono (an identifier). Pages outside the frame
+(sign-in, consent, shares) keep their own title sizes.
 
 Looked at and fixed in the 2026-11-30 review (the pages the earlier sweeps skipped: Deploy,
 Invites, Testers, agents' Connect and Shares, a token's page, queues' tabs, code's owner and repo

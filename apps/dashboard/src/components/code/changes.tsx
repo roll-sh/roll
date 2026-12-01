@@ -794,7 +794,7 @@ function PreviewPanel({ change, busy, run }: { change: Change; busy: string | nu
         <div className="space-y-3 px-5 py-4 text-[13px]">
           {p.url && (
             <a href={p.url} target="_blank" rel="noreferrer" className="flex items-center gap-1.5 truncate font-mono text-[12px] text-accent hover:underline">
-              {p.url.replace(/^https?:\/\//, "")} <ExternalLink className="size-3 shrink-0" />
+              {p.url.replace(/^https?:\/\//, "")} <ExternalLink className="size-3.5 shrink-0" />
             </a>
           )}
           {p.state === "creating" && (
