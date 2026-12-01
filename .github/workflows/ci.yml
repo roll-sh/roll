@@ -74,7 +74,10 @@ jobs:
       - if: matrix.name == 'secrets-ab'
         run: |
           touch crates/roll-secrets/src/lib.rs
-          RUSTC_BOOTSTRAP=1 cargo rustc --locked -p roll-secrets --lib --profile test -- --test -Ztime-passes 2>&1 | grep -E "^time: " | sort -t: -k2 -rn | awk '$2+0 >= 0.25' | head -40
+          RUSTC_BOOTSTRAP=1 cargo rustc --locked -p roll-secrets --lib --profile test -- -Ztime-passes > /tmp/tp.log 2>&1 || true
+          sed 's/\x1b\[[0-9;]*m//g' /tmp/tp.log | grep -v "^ *Compiling" | head -5
+          sed 's/\x1b\[[0-9;]*m//g' /tmp/tp.log | grep "time:" | sort -t: -k2 -rn | head -40
+          tail -3 /tmp/tp.log
       - uses: actions/upload-artifact@v4
         if: startsWith(matrix.name, 'secrets')
         with:
