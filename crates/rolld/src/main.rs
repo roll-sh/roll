@@ -308,8 +308,8 @@ struct Args {
     #[arg(long, env = "ROLL_LOG_FORMAT", value_enum, default_value_t = logs::LogFormat::Text)]
     log_format: logs::LogFormat,
     /// Start sealed: nothing runs until a threshold of the deployment key's shares are posted to
-    /// `/v1/secrets/unseal` (`roll secrets unseal`). `<set id>:<threshold>`, as `roll secrets key
-    /// split` prints it; replaces ROLL_SECRET_KEY (docs/secrets.md, "Starting sealed").
+    /// `/v1/secrets/unseal` (`roll secrets unseal`). `<set id>:<threshold>:<key check>`, as `roll
+    /// secrets key split` prints it; replaces ROLL_SECRET_KEY (docs/secrets.md, "Starting sealed").
     #[arg(long, env = "ROLL_SECRET_KEY_SEALED")]
     secret_key_sealed: Option<String>,
     /// The deployment key a sealed start's shares gave: in memory only, never the environment.
