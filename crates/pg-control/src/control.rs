@@ -234,7 +234,7 @@ impl Control {
             "{}DO $roll$ BEGIN EXECUTE format('ALTER ROLE %I PASSWORD %L', {}::text, {}::text); END $roll$;",
             crate::roles::NO_TRIGGERS,
             quote(&branch.id),
-            quote(to)
+            quote(&crate::roles::scram_verifier(to))
         );
         self.query(&ep.id, &sql, SqlAs::Internal).await?;
         self.store.set_app_password(&branch.id, to)?;
@@ -1149,6 +1149,9 @@ async fn run_sql(
         }));
     }
     let pw = crate::ids::random_string(32);
+    // Sent as its SCRAM verifier, never the password: a statement that fails is logged with its
+    // text, and this one would be a live login for ten minutes.
+    let verifier = crate::roles::scram_verifier(&pw);
     let until = chrono_like_in(600);
     let role = match as_ {
         SqlAs::ReadOnly => {
@@ -1156,7 +1159,7 @@ async fn run_sql(
             admin
                 .batch_execute(&format!(
                     "CREATE ROLE {role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 1 \
-                     PASSWORD '{pw}' VALID UNTIL '{until}' IN ROLE pg_read_all_data, pg_read_all_stats; \
+                     PASSWORD '{verifier}' VALID UNTIL '{until}' IN ROLE pg_read_all_data, pg_read_all_stats; \
                      ALTER ROLE {role} SET default_transaction_read_only = on; \
                      ALTER ROLE {role} SET statement_timeout = '60s'"
                 ))
@@ -1174,7 +1177,7 @@ async fn run_sql(
                 let v16 = admin.query_one("SELECT current_setting('server_version_num')::int >= 160000", &[]).await?.get::<_, bool>(0);
                 let mut sql = format!(
                     "CREATE ROLE {role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 1 \
-                     PASSWORD '{pw}' VALID UNTIL '{until}' IN ROLE pg_read_all_data, pg_write_all_data;"
+                     PASSWORD '{verifier}' VALID UNTIL '{until}' IN ROLE pg_read_all_data, pg_write_all_data;"
                 );
                 for o in &owners {
                     let quoted = format!("\"{}\"", o.replace('"', "\"\""));

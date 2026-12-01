@@ -25,7 +25,7 @@ import {
   type ThreadId,
   type WorkItemRef,
 } from "./agents-api";
-import { ApiError, codeApi, type Repo } from "./code-api";
+import { ApiError, codeApi, type GithubMe, type GithubRepoChoice, type GithubRepoList, type Repo, type RepoImport } from "./code-api";
 import { checkEndpoint, ENDPOINT_LIMITS } from "./agents-endpoints";
 import type { AutomationsApi } from "./automations-api";
 import type { GatewayApi } from "./agents-gateway";
@@ -36,6 +36,24 @@ import { sandboxesApi, type SandboxesApi } from "./sandboxes-api";
 
 /** A repo to clone onto a machine (only what the picker shows). */
 export type RepoChoice = Pick<Repo, "owner" | "name" | "full_name" | "description" | "visibility" | "updated_at">;
+
+/**
+ * A person's own GitHub, for picking a repo to work on (docs/code/http-api.md, "GitHub"): the
+ * repositories their authorization of roll's GitHub App reaches, imported as a roll code repo of
+ * the owner's before they're cloned.
+ */
+export interface GithubServices {
+  me(owner: string): Promise<GithubMe>;
+  /** GitHub's page to authorize roll on; it comes back to `returnTo` (a dashboard path). */
+  connect(owner: string, returnTo: string): Promise<{ url: string }>;
+  disconnect(owner: string): Promise<void>;
+  repos(owner: string, q?: string): Promise<GithubRepoList>;
+  /**
+   * Imports `r` as the owner's roll code repo of the same name, answering once its history is in
+   * (the import goes on in the background after the create: `progress` hears it).
+   */
+  import(owner: string, r: GithubRepoChoice, progress?: (p: RepoImport) => void): Promise<RepoChoice>;
+}
 
 /**
  * A document roll keeps per owner, opaque here: `load` is `null` before the first save; `save`
@@ -58,6 +76,8 @@ export interface AgentsServices {
   };
   /** The owner's roll code repos, most recently updated first. */
   repos(owner: string): Promise<RepoChoice[]>;
+  /** The person's GitHub repos; unset where there's no GitHub (the demo). */
+  github?: GithubServices;
   /** Create a roll code repo and clone it onto the machine as a project. */
   createProject(owner: string, machine: MachineId, req: NewRepoProject): Promise<Reply>;
   /** The thread takes a work item; `null` when there's none to claim. */
@@ -188,6 +208,9 @@ export function memorySettings(): OwnerDoc {
   return memoryDoc("settings", MAX_SETTINGS, (s) => new SettingsConflict({ settings: s.doc, revision: s.revision, updated_at: s.updated_at } satisfies SavedSettings));
 }
 
+/** How often an import from GitHub is checked on while it runs. */
+const IMPORT_POLL_MS = 1000;
+
 export function httpServices(
   api: AgentsApi = agentsApi,
   sandboxes: SandboxesApi = sandboxesApi,
@@ -201,6 +224,28 @@ export function httpServices(
         .filter((r) => r.owner === owner)
         .sort((a, b) => b.updated_at - a.updated_at),
     createProject: api.createProject,
+    github: {
+      me: codeApi.githubMe,
+      connect: codeApi.githubAuthorize,
+      disconnect: codeApi.githubDisconnect,
+      repos: codeApi.githubRepos,
+      import: async (owner, r, progress) => {
+        let repo = await codeApi.createRepo({
+          owner,
+          name: r.name,
+          visibility: r.private ? "private" : "public",
+          source: { github: { installation_id: r.installation_id, owner: r.owner, repo: r.name } },
+        });
+        // A clone before the history is in would be of an empty repo.
+        while (repo.import && repo.import.state === "importing") {
+          progress?.(repo.import);
+          await new Promise((done) => setTimeout(done, IMPORT_POLL_MS));
+          repo = await codeApi.repo(repo.full_name);
+        }
+        if (repo.import?.state === "error") throw new Error(repo.import.error ?? `Importing ${r.full_name} failed.`);
+        return repo;
+      },
+    },
     takeWork: api.takeWork,
     releaseWork: api.releaseWork,
     machines: { rename: api.renameMachine, style: api.styleMachine, remove: api.removeMachine },

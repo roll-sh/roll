@@ -62,7 +62,6 @@ object_store.workspace = true
 pg-control.workspace = true
 pg-proxy.workspace = true
 pg-storage.workspace = true
-postgres-protocol.workspace = true
 redis-control.workspace = true
 code-sql.workspace = true
 redis-server.workspace = true

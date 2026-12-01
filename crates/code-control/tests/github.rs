@@ -55,6 +55,16 @@ struct Mock {
     /// The App's webhook delivery log (newest first), and the attempts roll asked for.
     hook_log: Mutex<Vec<Value>>,
     redeliveries: Mutex<Vec<u64>>,
+    /// People's tokens (user access tokens) GitHub still takes, their refresh tokens, how many
+    /// pairs it handed out, and whether it refuses refreshes; the person is read-only on
+    /// acme/app while `read_only` is set.
+    user_tokens: Mutex<std::collections::HashSet<String>>,
+    refresh_tokens: Mutex<std::collections::HashSet<String>>,
+    issued: AtomicU64,
+    refuse_refresh: std::sync::atomic::AtomicBool,
+    read_only: std::sync::atomic::AtomicBool,
+    /// Tokens revoked through `DELETE /applications/{client_id}/token` (with the client's Basic).
+    revoked: Mutex<Vec<String>>,
 }
 
 type S = State<Arc<Mock>>;
@@ -86,7 +96,76 @@ async fn installation_repos(State(m): S) -> Json<Value> {
 }
 
 async fn repo(State(m): S) -> Json<Value> {
-    Json(repo_json(&m))
+    let mut r = repo_json(&m);
+    r["permissions"] = json!({ "admin": false, "push": !m.read_only.load(Ordering::SeqCst), "pull": true });
+    Json(r)
+}
+
+/// A person's token on a request, if GitHub still takes it.
+fn person(m: &Mock, headers: &axum::http::HeaderMap) -> bool {
+    let t = headers.get("authorization").and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
+    t.is_some_and(|t| m.user_tokens.lock().contains(t))
+}
+
+fn issue_pair(m: &Mock) -> Json<Value> {
+    let n = m.issued.fetch_add(1, Ordering::SeqCst) + 1;
+    let (access, refresh) = (format!("ghu_{n}"), format!("ghr_{n}"));
+    m.user_tokens.lock().insert(access.clone());
+    m.refresh_tokens.lock().insert(refresh.clone());
+    Json(json!({ "access_token": access, "expires_in": 28800, "refresh_token": refresh, "refresh_token_expires_in": 15897600, "token_type": "bearer", "scope": "" }))
+}
+
+/// `POST {web}/login/oauth/access_token`: GitHub answers 200 with `error` for a bad grant.
+async fn oauth_token(State(m): S, Json(b): Json<Value>) -> Json<Value> {
+    assert_eq!((b["client_id"].as_str(), b["client_secret"].as_str()), (Some("Iv1.client"), Some("client-secret")), "{b}");
+    if b["grant_type"] == "refresh_token" {
+        let r = b["refresh_token"].as_str().unwrap_or_default();
+        if m.refuse_refresh.load(Ordering::SeqCst) || !m.refresh_tokens.lock().remove(r) {
+            return Json(json!({ "error": "bad_refresh_token", "error_description": "The refresh token passed is incorrect or expired." }));
+        }
+        return issue_pair(&m);
+    }
+    assert_eq!(b["redirect_uri"], "https://api.roll.sh/v1/code/github/callback");
+    if b["code"] != "good" {
+        return Json(json!({ "error": "bad_verification_code" }));
+    }
+    issue_pair(&m)
+}
+
+async fn me_user(State(m): S, headers: axum::http::HeaderMap) -> Response {
+    if !person(&m, &headers) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "message": "Bad credentials" }))).into_response();
+    }
+    Json(json!({ "login": "ada-gh", "id": 42, "avatar_url": "https://avatars.example/42" })).into_response()
+}
+
+async fn me_installations(State(m): S, headers: axum::http::HeaderMap) -> Response {
+    if !person(&m, &headers) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "message": "Bad credentials" }))).into_response();
+    }
+    Json(json!({ "total_count": 1, "installations": [{ "id": INSTALLATION, "account": { "login": "acme", "id": 1, "type": "Organization" } }] })).into_response()
+}
+
+async fn me_installation_repos(State(m): S, Path(id): Path<u64>, headers: axum::http::HeaderMap) -> Response {
+    if !person(&m, &headers) {
+        return (StatusCode::UNAUTHORIZED, Json(json!({ "message": "Bad credentials" }))).into_response();
+    }
+    assert_eq!(id, INSTALLATION);
+    let mut app = repo_json(&m);
+    app["pushed_at"] = json!("2026-11-30T10:00:00Z");
+    app["permissions"] = json!({ "push": !m.read_only.load(Ordering::SeqCst), "pull": true });
+    let old = json!({ "id": 2, "name": "old", "full_name": "acme/old", "private": true, "default_branch": "trunk", "pushed_at": "2024-01-01T00:00:00Z", "permissions": { "push": false, "pull": true } });
+    Json(json!({ "total_count": 2, "repositories": [old, app] })).into_response()
+}
+
+async fn revoke_user_token(State(m): S, headers: axum::http::HeaderMap, Json(b): Json<Value>) -> StatusCode {
+    use base64::Engine;
+    let basic = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("Iv1.client:client-secret"));
+    assert_eq!(headers.get("authorization").and_then(|v| v.to_str().ok()), Some(basic.as_str()));
+    let t = b["access_token"].as_str().unwrap_or_default().to_string();
+    m.user_tokens.lock().remove(&t);
+    m.revoked.lock().push(t);
+    StatusCode::NO_CONTENT
 }
 
 async fn branch(Path((_o, _r, b)): Path<(String, String, String)>) -> Json<Value> {
@@ -442,9 +521,15 @@ async fn github_mock() -> GitHub {
         .route("/repos/{o}/{r}/check-runs", post(create_check))
         .route("/repos/{o}/{r}/check-runs/{id}", axum::routing::patch(update_check))
         .route("/graphql", post(graphql))
+        .route("/user", get(me_user))
+        .route("/user/installations", get(me_installations))
+        .route("/user/installations/{id}/repositories", get(me_installation_repos))
+        .route("/applications/{client}/token", axum::routing::delete(revoke_user_token))
         .with_state(mock.clone());
+    let oauth = Router::new().route("/git/login/oauth/access_token", post(oauth_token)).with_state(mock.clone());
     let router = Router::new()
         .nest("/api", rest)
+        .merge(oauth)
         .merge(gh.router.clone())
         .layer(axum::middleware::from_fn_with_state(mock.clone(), count_pushes));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2587,4 +2672,156 @@ async fn a_notes_issue_closed_by_the_team_resolves_it() {
     let w7 = a.ok("GET", "/v1/code/repos/acme/app/work", None).await.as_array().unwrap().iter().find(|w| w["source"] == "github#7").cloned().unwrap();
     assert_eq!(w7["state"], "done");
     assert_eq!(closed(w7["number"].as_u64().unwrap()), None);
+}
+
+
+/// A person (not the admin) connects their own GitHub through the App's web flow, lists what it
+/// reaches, and imports a repository they can push to into an owner they manage; the state is
+/// single-use and bound to the browser that asked; a token GitHub stops taking is renewed once,
+/// and a dead authorization is forgotten (409); disconnecting revokes it at GitHub.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn people_connect_github_and_import_their_own_repos() {
+    const ADMIN: &str = "admin-secret";
+    let g = github_mock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    seed(tmp.path(), &format!("{}/git/acme/app.git", g.base));
+    let a = common::app(Some(ADMIN));
+    let mut config = AppConfig::new(1, test_key(), SECRET, "roll-test");
+    config.api_base = format!("{}/api", g.base);
+    config.web_base = format!("{}/git", g.base);
+    config.client_id = Some("Iv1.client".into());
+    config.client_secret = Some("client-secret".into());
+    let client = ClientOptions { max_retries: 1, timeout: Duration::from_secs(10), ..Default::default() };
+    github::enable(&a.code, config, Options { mirror: quiet_mirror(), client, ..Default::default() }).unwrap();
+    assert_eq!(a.ok("GET", "/v1/code/github", None).await["user_auth"], true);
+    for (owner, kind) in [("ada", "user"), ("acme", "org")] {
+        let (s, v) = a.req("POST", "/v1/code/owners", Some(json!({ "name": owner, "kind": kind })), Some(ADMIN)).await;
+        assert_eq!(s, StatusCode::CREATED, "{v}");
+    }
+    let token = |name: &'static str| {
+        let a = &a;
+        async move { a.req("POST", "/v1/code/owners/ada/tokens", Some(json!({ "name": name })), Some(ADMIN)).await.1["token"].as_str().unwrap().to_string() }
+    };
+    let (ada_token, agent) = (token("laptop").await, token("agent:bot").await);
+    let ada = Some(ada_token.as_str());
+    let import = json!({ "owner": "ada", "name": "app", "source": { "github": { "installation_id": INSTALLATION, "owner": "acme", "repo": "app" } } });
+
+    // Not connected yet: nothing to list, and nothing to import but with the admin token.
+    assert_eq!(a.req("GET", "/v1/code/github/me?owner=ada", None, ada).await, (StatusCode::OK, json!({ "connected": false, "enabled": true })));
+    let (s, v) = a.req("GET", "/v1/code/github/me/repos?owner=ada", None, ada).await;
+    assert_eq!((s, &v["connected"]), (StatusCode::CONFLICT, &json!(false)), "{v}");
+    let (s, v) = a.req("POST", "/v1/code/repos", Some(import.clone()), ada).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("connect GitHub"), "{v}");
+
+    // Starting the web flow: a dashboard path only; the state is bound to this browser's cookie.
+    let bearer = format!("Bearer {ada_token}");
+    let authorize = |return_to: &'static str| {
+        let (a, bearer) = (&a, bearer.clone());
+        async move {
+            let req = axum::http::Request::post("/v1/code/github/me/authorize")
+                .header("authorization", bearer)
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(json!({ "owner": "ada", "return_to": return_to }).to_string()))
+                .unwrap();
+            let r = a.send(req).await;
+            let status = r.status();
+            let cookie = r.headers().get("set-cookie").map(|v| v.to_str().unwrap().to_string());
+            let body: Value = serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap()).unwrap();
+            (status, cookie, body)
+        }
+    };
+    for bad in ["//evil.example/x", "https://evil.example", "/\\evil", "dashboard"] {
+        assert_eq!(authorize(bad).await.0, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    let (s, cookie, body) = authorize("/dashboard/projects/new?step=2").await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    let cookie = cookie.unwrap();
+    assert!(cookie.starts_with("roll_github_oauth=") && cookie.contains("HttpOnly") && cookie.contains("SameSite=Lax") && cookie.contains("Secure"), "{cookie}");
+    let browser = cookie.split(';').next().unwrap().to_string();
+    let url = url::Url::parse(body["url"].as_str().unwrap()).unwrap();
+    assert_eq!(url.path(), "/git/login/oauth/authorize");
+    let qp: HashMap<String, String> = url.query_pairs().into_owned().collect();
+    assert_eq!((qp["client_id"].as_str(), qp["redirect_uri"].as_str()), ("Iv1.client", "https://api.roll.sh/v1/code/github/callback"));
+    let state = qp["state"].clone();
+    let callback = |state: String, code: &'static str, cookie: Option<String>| {
+        let a = &a;
+        async move {
+            let mut req = axum::http::Request::get(format!("/v1/code/github/callback?code={code}&state={state}"));
+            if let Some(c) = cookie {
+                req = req.header("cookie", c);
+            }
+            let r = a.send(req.body(axum::body::Body::empty()).unwrap()).await;
+            assert_eq!(r.status(), StatusCode::FOUND);
+            r.headers().get("location").unwrap().to_str().unwrap().to_string()
+        }
+    };
+    // Another browser (no cookie, or someone else's) can't finish it, and the state is spent.
+    assert_eq!(callback(state.clone(), "good", Some("roll_github_oauth=someone-elses".into())).await, "https://roll.sh/dashboard/projects/new?step=2&github=error&reason=state");
+    assert_eq!(callback(state, "good", Some(browser.clone())).await, "https://roll.sh/dashboard?github=error&reason=state", "single-use");
+    // GitHub refusing the code; then the real thing.
+    let (_, cookie, body) = authorize("/dashboard/projects/new").await;
+    let state = |b: &Value| url::Url::parse(b["url"].as_str().unwrap()).unwrap().query_pairs().find(|(k, _)| k == "state").unwrap().1.to_string();
+    let browser = cookie.unwrap().split(';').next().unwrap().to_string();
+    assert_eq!(callback(state(&body), "stale", Some(browser)).await, "https://roll.sh/dashboard/projects/new?github=error&reason=github");
+    let (_, cookie, body) = authorize("/dashboard/projects/new").await;
+    let browser = cookie.unwrap().split(';').next().unwrap().to_string();
+    assert_eq!(callback(state(&body), "good", Some(browser)).await, "https://roll.sh/dashboard/projects/new?github=connected");
+    let me = a.req("GET", "/v1/code/github/me?owner=ada", None, ada).await.1;
+    assert_eq!((&me["connected"], &me["login"], &me["id"], &me["avatar_url"]), (&json!(true), &json!("ada-gh"), &json!(42), &json!("https://avatars.example/42")), "{me}");
+    assert!(me["expires_at"].as_i64().unwrap() > chrono::Utc::now().timestamp() + 86_400, "the refresh token's expiry: {me}");
+    // The token is kept sealed, never in the clear.
+    let kept: String = a.code.db.sql().query_row("SELECT access_token FROM github_people", (), |r| r.get::<_, String>(0)).unwrap();
+    assert!(kept.starts_with("v1:") && !kept.contains("ghu_"), "{kept}");
+
+    // What the person's token reaches, newest push first, filtered by q.
+    let (s, list) = a.req("GET", "/v1/code/github/me/repos?owner=ada", None, ada).await;
+    assert_eq!(s, StatusCode::OK, "{list}");
+    let names: Vec<&str> = list["repos"].as_array().unwrap().iter().map(|r| r["full_name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["acme/app", "acme/old"]);
+    assert_eq!(list["installations"], json!([{ "id": INSTALLATION, "account": "acme", "account_type": "Organization" }]));
+    assert_eq!((&list["truncated"], &list["repos"][0]["installation_id"], &list["repos"][0]["can_import"], &list["repos"][1]["can_import"]), (&json!(false), &json!(INSTALLATION), &json!(true), &json!(false)));
+    assert_eq!(list["repos"][1]["default_branch"], "trunk");
+    let only: Vec<Value> = a.req("GET", "/v1/code/github/me/repos?owner=ada&q=OLD", None, ada).await.1["repos"].as_array().unwrap().clone();
+    assert_eq!(only.len(), 1);
+    // Someone else, or the owner's agent, sees none of it.
+    let agent = Some(agent.as_str());
+    assert_eq!(a.req("GET", "/v1/code/github/me/repos?owner=ada", None, agent).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(a.req("POST", "/v1/code/repos", Some(import.clone()), agent).await.0, StatusCode::FORBIDDEN, "an agent's token");
+
+    // Importing: only what the person can push to, through an installation they reach.
+    g.mock.read_only.store(true, Ordering::SeqCst);
+    let (s, v) = a.req("POST", "/v1/code/repos", Some(import.clone()), ada).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    g.mock.read_only.store(false, Ordering::SeqCst);
+    let mut elsewhere = import.clone();
+    elsewhere["source"]["github"]["installation_id"] = json!(99);
+    assert_eq!(a.req("POST", "/v1/code/repos", Some(elsewhere), ada).await.0, StatusCode::FORBIDDEN, "an installation the person doesn't reach");
+    let (s, v) = a.req("POST", "/v1/code/repos", Some(import.clone()), ada).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!((v["source"].as_str(), v["github"]["owner"].as_str()), (Some("github"), Some("acme")), "{v}");
+    until("import", || async { a.req("GET", "/v1/code/repos/ada/app", None, ada).await.1["import"]["state"] == "done" }).await;
+    let list = a.req("GET", "/v1/code/github/me/repos?owner=ada", None, ada).await.1;
+    assert_eq!(list["repos"][0]["connected_repo"], "ada/app");
+
+    // GitHub stops taking the token: renewed once with the refresh token, quietly.
+    g.mock.user_tokens.lock().clear();
+    let (s, v) = a.req("GET", "/v1/code/github/me/repos?owner=ada", None, ada).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    // …and when the refresh is refused too, the authorization is forgotten: connect again.
+    g.mock.user_tokens.lock().clear();
+    g.mock.refuse_refresh.store(true, Ordering::SeqCst);
+    let (s, v) = a.req("GET", "/v1/code/github/me/repos?owner=ada", None, ada).await;
+    assert_eq!((s, &v["connected"], &v["reconnect"]), (StatusCode::CONFLICT, &json!(false), &json!(true)), "{v}");
+    assert_eq!(a.req("GET", "/v1/code/github/me?owner=ada", None, ada).await.1, json!({ "connected": false, "enabled": true }));
+
+    // Disconnecting forgets the tokens here and revokes them at GitHub.
+    g.mock.refuse_refresh.store(false, Ordering::SeqCst);
+    let (_, cookie, body) = authorize("/dashboard").await;
+    let browser = cookie.unwrap().split(';').next().unwrap().to_string();
+    assert_eq!(callback(state(&body), "good", Some(browser)).await, "https://roll.sh/dashboard?github=connected");
+    let live = g.mock.user_tokens.lock().iter().next().cloned().unwrap();
+    assert_eq!(a.req("DELETE", "/v1/code/github/me?owner=ada", None, ada).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(a.req("GET", "/v1/code/github/me?owner=ada", None, ada).await.1, json!({ "connected": false, "enabled": true }));
+    until("revoked at GitHub", || async { g.mock.revoked.lock().contains(&live) }).await;
 }

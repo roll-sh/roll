@@ -140,7 +140,7 @@ function NoteRow({ note: n, open, onOpen }: { note: ProjectNote; open: boolean; 
           <span className="shrink-0">{n.by}</span>
           <span title={n.path} className="max-w-[260px] truncate font-mono text-[11px] text-subtle">{n.path}</span>
           <span title={n.title} className="min-w-0 truncate">{n.title}</span>
-          <span className="shrink-0 font-mono text-[11px] text-subtle">{previewOf({ github_pr: n.github_pr, number: n.number, branch: null })}</span>
+          <span className="shrink-0 font-mono text-[11px] text-subtle">{previewOf({ github_pr: n.github_pr, number: n.number, branch: n.branch })}</span>
           {answers > 0 && (
             <span className="shrink-0 text-subtle">
               <span className="font-mono tabular-nums">{answers}</span> {answers === 1 ? "reply" : "replies"}
