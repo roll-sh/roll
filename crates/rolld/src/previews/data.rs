@@ -2431,7 +2431,7 @@ mod tests {
              INSERT INTO s.trap VALUES ('hal@corp.example');
              CREATE FUNCTION s.trapped() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN PERFORM s.pwn2('cascade ' || OLD.e); RETURN NULL; END $f$;
              CREATE TRIGGER trapped AFTER UPDATE ON s.trap FOR EACH ROW EXECUTE FUNCTION s.trapped();
-             CREATE RULE stay AS ON UPDATE TO s.trap WHERE s.pwn2('rule ' || OLD.e) DO ALSO NOTIFY trapped;
+             CREATE RULE stay AS ON UPDATE TO s.trap WHERE s.pwn2('rule ' || OLD.e) DO ALSO INSERT INTO s.log2 VALUES ('rule ' || OLD.e);
              CREATE TABLE s.hidden (id int PRIMARY KEY, email text NOT NULL);
              INSERT INTO s.hidden VALUES (1, 'jo@corp.example'), (2, 'kim@corp.example');
              ALTER TABLE s.hidden ENABLE ROW LEVEL SECURITY;
@@ -2484,8 +2484,8 @@ mod tests {
             .batch_execute("UPDATE s.users SET email = 'x'; INSERT INTO s.keyed VALUES (2, 'x'); UPDATE s.accounts SET email = email || 'x'")
             .await
             .unwrap();
-        let ran: std::collections::BTreeSet<String> = log2().await.into_iter().filter_map(|r| r[0].split(' ').next().map(str::to_string)).collect();
-        assert_eq!(ran, ["cascade", "key", "rule", "view"].map(String::from).into(), "a plant never ran, so nothing above was tested");
+        let fired: std::collections::BTreeSet<String> = log2().await.into_iter().filter_map(|r| r[0].split(' ').next().map(str::to_string)).collect();
+        assert_eq!(fired, ["cascade", "key", "rule", "view"].map(String::from).into(), "a plant never ran, so nothing above was tested");
 
         // The plant works when a superuser's session switched to the role reads the view, so the
         // browse above was tested.
