@@ -31,11 +31,13 @@ use serde::{Deserialize, Serialize};
 /// (<https://aws.amazon.com/ec2/pricing/on-demand/>).
 pub const USD_PER_VCPU_HOUR: f64 = 0.03625;
 
-/// The CPU a request costs that the per-request measurement doesn't see: TLS, reading and
-/// parsing the HTTP request, authentication and admission, writing and compressing the answer,
-/// and the front proxy's share. Measured on `search-dev` (docs/search/README.md, "Cost"): the
-/// node's process CPU over a run of small requests, less what was charged to them.
-pub const UNMEASURED_CPU_SECONDS_PER_REQUEST: f64 = 50e-6;
+/// The CPU a request costs that the per-request measurement doesn't see: reading and parsing the
+/// HTTP request, authentication and admission, the runtime's wake-ups and thread hand-offs,
+/// writing the answer (TLS and the front proxy come on top). Measured on `search-dev` over one
+/// keep-alive connection (2026-12-01; docs/search/README.md, "Metering and pricing"): the process's
+/// CPU less what was charged to the requests was 53-75 µs for `GET /` and 133-151 µs for a `term`
+/// search; 100 µs is about their middle, so the flat part is about $0.001 a million.
+pub const UNMEASURED_CPU_SECONDS_PER_REQUEST: f64 = 100e-6;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Pricing {

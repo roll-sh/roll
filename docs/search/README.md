@@ -1535,10 +1535,21 @@ counter per cluster instance (one `Arc<AtomicU64>`) and nothing per request; the
 of the thread clock per poll or pool job. A small flat part per request remains,
 `usd_per_million_requests`, for what the measurement doesn't see (TLS, reading and parsing the
 request, authentication and admission, writing the answer, the front proxy):
-`UNMEASURED_CPU_SECONDS_PER_REQUEST` of a vCPU each, measured on `search-dev` as the node's process
-CPU over a run of small requests less what was charged to them. Requests used to be billed flat at
-$0.005 a million (2,000 small requests a vCPU-second); a cheap request now costs less than that,
-a heavy one what it used.
+`UNMEASURED_CPU_SECONDS_PER_REQUEST`, 100 µs of a vCPU each (about $0.001 a million). It was
+measured on `search-dev` (release, one keep-alive connection, 10,000 requests a round, 2026-12-01;
+`SIGUSR1` makes it log the requests and the CPU charged to them since the last one): the process's
+CPU less what was charged was 53-75 µs for `GET /` (of 74-87 µs) and 133-151 µs for a `term`
+search on 10,000 documents (of 356-376 µs, 205-228 charged). Requests used to be billed flat at
+$0.005 a million (2,000 small requests a vCPU-second, 500 µs each): a cheap request now costs
+less than that, a heavy one what it used.
+
+What measuring costs: two reads of the thread's CPU clock per region, about 0.22 µs each on this
+server (a system call: the thread clock has no vDSO path), and a region per poll, blocking section
+or pool slice (by the code, 1-2 for `GET /` and 3-5 for a `term` search): an estimated 0.5-1 µs of a
+ping's 75 µs and 1-2 µs of a search's 340 µs, under 1%.
+Three alternating rounds before and after (the same build settings, the server's own CPU per
+request) read 73-78 µs against 74-87 µs for `GET /` and 318-361 µs against 356-376 µs for the
+search, a difference inside each side's own spread on a server under other builds' load.
 
 **Usage across clusters.** `GET /v1/search/usage?days=30` (`roll search usage`, the MCP tool
 `search_usage_all`, the Search page's usage panel) sums the clusters the caller reaches (a person's own and their projects' as
