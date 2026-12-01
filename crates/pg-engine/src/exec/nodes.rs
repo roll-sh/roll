@@ -6432,6 +6432,7 @@ impl NestLoopNode {
         if let Some(lk) = lk.filter(|l| l.batches() && table_wide) {
             let mut sc = super::lookup::LookupScratch::default();
             sc.bound(AHEAD_ENTRIES);
+            super::lookup::note_serial();
             self.ahead = Some(Box::new(Ahead {
                 lk: Box::new(lk),
                 sc,

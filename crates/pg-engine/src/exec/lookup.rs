@@ -39,6 +39,20 @@ pub fn note_started() {
     STARTED.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Serial nested loops whose inner scans ran a batch of outer rows at a time
+/// (`NestLoopNode::ahead`; tests check they did).
+static SERIAL: AtomicU64 = AtomicU64::new(0);
+
+/// How many serial nested loops have read their inner scans in batches.
+pub fn serial_started() -> u64 {
+    SERIAL.load(Ordering::Relaxed)
+}
+
+/// A serial nested loop reads its inner scans in batches.
+pub fn note_serial() {
+    SERIAL.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Fetched rows not made because the hash join after their lookup had no candidate for them
 /// (`Lookup::take_ahead`; tests check it ran).
 static TURNED_AWAY: AtomicU64 = AtomicU64::new(0);
