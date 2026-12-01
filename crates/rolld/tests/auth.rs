@@ -543,7 +543,7 @@ async fn every_control_plane_route_needs_the_operator_token() {
         ("/v1/code/chat/links", "a person's chat links (GET, POST): their own session (one that proved who it is lately, to make one), never a token"),
         ("/v1/code/chat/links/{id}", "unlinking one of a person's chat links: their own session, never a token"),
         ("/v1/code/chat/link-codes/{code}", "what a chat link would tie to the account: the person's own session, never a token"),
-        ("/v1/code/github", "the GitHub App: signed webhooks and the installation flow"),
+        ("/v1/code/github", "the GitHub App: signed webhooks, the installation flow, and a person's authorization callback (its state and cookie)"),
         ("/v1/code/linear", "Linear: signed webhooks and OAuth"),
         ("/v1/code/agents/connect", "machines' relay link: machine tokens"),
         ("/v1/code/agents/login", "device login: its own codes"),

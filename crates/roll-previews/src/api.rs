@@ -38,7 +38,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .route("/v1/previews/{id}/screenshot", get(screenshot))
         .route("/v1/previews/{id}/qr.png", get(qr))
         .route("/v1/previews/{id}/connect", get(connect))
-        .route("/v1/previews/{id}/notes", get(notes))
+        .route("/v1/previews/{id}/notes", get(notes).post(post_note))
         .route("/v1/previews/{id}/notes/{note}/resolve", post(resolve_note))
         .route("/v1/previews/{id}/notes/{note}/work", post(note_work))
         .route("/v1/previews/{id}/notes/{note}/crop", get(note_crop))
@@ -732,6 +732,26 @@ async fn notes(AxState(e): S, Path(id): Path<String>) -> crate::Result<Json<serd
             .collect();
     }
     Ok(Json(v))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PostNote {
+    body: String,
+}
+
+/// A note or a reply posted by roll's window on a preview of no change (a branch's, main's, a Git
+/// URL service's), which keeps it itself, as the caller: `{body}` in a comment review's shape. A
+/// change's preview's go on the change (409 here). `{id}`, to attach the page's draft and the rest.
+async fn post_note(AxState(e): S, Path(id): Path<String>, who: Option<axum::Extension<roll_auth::SignedIn>>, grant: Option<axum::Extension<roll_auth::Grant>>, Json(body): Json<PostNote>) -> crate::Result<Response> {
+    check_id(&id)?;
+    let by = match (who, grant) {
+        (Some(axum::Extension(u)), None) => u.handle,
+        (_, Some(axum::Extension(g))) => format!("token:{}", g.name),
+        (None, None) => "operator".into(),
+    };
+    let note = e.post_note(&id, &body.body, &by).await?;
+    Ok((StatusCode::CREATED, Json(serde_json::json!({ "id": note }))).into_response())
 }
 
 /// A note's picture: its element as a screenshot run cropped it from the page, or the one its

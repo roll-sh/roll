@@ -1,6 +1,7 @@
 package secrets
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdh"
 	"encoding/json"
@@ -15,13 +16,14 @@ import (
 	"time"
 )
 
-// A box sealed by @roll/secrets' sealTo (the same box as the server's seal_to), with a fixed key.
+// A box sealed by rolld's seal_to with a fixed key, as a seal_version 2 resolve of prj_a's
+// production root for app:web is.
 const (
 	vectorKey     = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA"
-	vectorContext = "roll-secrets:prj_a:production:app:web"
+	vectorContext = "roll-secrets:v2:prj_a:production:/:app:web"
 )
 
-var vectorBox = Sealed{V: 1, EPK: "aAGjVaESpknkSH_uG48K1a_unnp97Gh4uRwOYWrjHkk", Nonce: "yct4_uAUdnUKxskR", CT: "-UbR7dzvRmoXgBHnbyoW00qyGY07tIB_0vx6VrXQhPPRNns7PU3irIJq5M5Xjto"}
+var vectorBox = Sealed{V: 1, EPK: "4VGo4G8Cos9YLaeRaeO2xuzOOYy2BYe7w9MvFEJjp3Y", Nonce: "ULZjxqgWrPvCD7rT", CT: "eiOEoWgfJ3dsUzohRzqbLtxVLfxr63k6nxqE-c28sVf68sWmj_IIV0rLvi8YHEM"}
 
 func vectorPrivateKey(t *testing.T) *ecdh.PrivateKey {
 	raw, err := b64.DecodeString(vectorKey)
@@ -39,6 +41,9 @@ func vectorPrivateKey(t *testing.T) *ecdh.PrivateKey {
 // (crates/roll-secrets/src/crypto.rs seal_to, through POST …/resolve with seal_to) to the same key.
 var fromRust = Sealed{V: 1, EPK: "9PO9fuY7QZoMBtaL5PMjpi6H10M9S1AwI39B8G0vFwU", Nonce: "ksbfrm7uIhUUg1Fd", CT: "ynCWA9hcEEbY57aJSraE_2EF7dVVVHEZcQKs45UeXnOWMVc3Fg6lLgCp2YO8kBSphzOUGSYDPA1XdwZl6A7UrOU"}
 
+// Its seal_version 2 vector: the same values, sealed for the folder /api.
+var fromRustV2 = Sealed{V: 1, EPK: "tlPdavb3YZY1q4NDLlEHzoaXY9yfJfyqjs_-8xU0Zlc", Nonce: "pFQ_N3bty1ao5Qsw", CT: "Jyma6EjgodjfWNIok_lLow6nn_Bi4GMlvkaulkA91qcagBdp_6M_yIqi_we2qtxN7Q4Psl1UY2lCe07qr8M5VXw"}
+
 func TestABoxSealedByRollOpensOnlyForItsContext(t *testing.T) {
 	k := vectorPrivateKey(t)
 	if PublicKey(k) != "B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9_AsrhtHHw" {
@@ -49,6 +54,12 @@ func TestABoxSealedByRollOpensOnlyForItsContext(t *testing.T) {
 	}
 	if _, err := Open(fromRust, k, "roll-secrets:prj_fzuo337olof3:sdk-vector:app:api"); err == nil {
 		t.Fatal("opened for another purpose")
+	}
+	if plain, err := Open(fromRustV2, k, sealContext("prj_fzuo337olof3", "sdk-vector", "/api/", " app:web")); err != nil || string(plain) != `{"DATABASE_URL":"postgres://app:hunter2@db/main"}` {
+		t.Fatalf("%q %v", plain, err)
+	}
+	if _, err := Open(fromRustV2, k, sealContext("prj_fzuo337olof3", "sdk-vector", "", "app:web")); err == nil {
+		t.Fatal("opened as another folder")
 	}
 	plain, err := Open(vectorBox, k, vectorContext)
 	if err != nil || string(plain) != `{"DB_URL":"postgres://db/shop"}` {
@@ -103,9 +114,9 @@ func TestAWorkloadLogsInReadsSealedValuesAndWatchesForChanges(t *testing.T) {
 		case r.URL.Path == "/v1/secrets/projects/prj_a/environments/production/values":
 			write(map[string]any{"values": map[string]string{"A": value}, "problems": []any{}, "leases": []string{}})
 		case r.URL.Path == "/v1/secrets/projects/prj_a/environments/production/resolve":
-			var b map[string]string
+			var b map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&b)
-			if b["consumer"] != "app:web" || b["seal_to"] != PublicKey(vectorPrivateKey(t)) {
+			if b["consumer"] != "app:web" || b["seal_to"] != PublicKey(vectorPrivateKey(t)) || b["seal_version"] != 2.0 {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
@@ -401,7 +412,10 @@ func TestAnswersExportsAndRefusalsAsRolldGivesThem(t *testing.T) {
 		env := "/v1/secrets/projects/prj_1/environments/"
 		switch r.URL.Path {
 		case env + "production/values":
-			if f := r.URL.Query().Get("format"); f != "" {
+			if f := r.URL.Query().Get("format"); f == "json" {
+				_, _ = w.Write(bytes.Repeat([]byte(" "), answerMax+1))
+				return
+			} else if f != "" {
 				_, _ = fmt.Fprintf(w, "# %s resolve=%s\nA='fake'\n", f, r.URL.Query().Get("resolve"))
 				return
 			}
@@ -434,6 +448,10 @@ func TestAnswersExportsAndRefusalsAsRolldGivesThem(t *testing.T) {
 	}
 	if text, err := c.Export(ctx, "production", "", "dotenv", Unresolved()); err != nil || text != "# dotenv resolve=false\nA='fake'\n" {
 		t.Fatalf("%q %v", text, err)
+	}
+	// Past 16 MiB is an error, never a file cut short.
+	if text, err := c.Export(ctx, "production", "", "json"); err == nil || text != "" {
+		t.Fatalf("%d bytes %v", len(text), err)
 	}
 	cached := &Client{API: srv.URL, Token: "rlt_x", Project: "prj_1", CacheTTL: time.Hour}
 	if v, err := cached.Values(ctx, "production", "", Unresolved()); err != nil || v.Values["A"] != "${development.FAKE}" {

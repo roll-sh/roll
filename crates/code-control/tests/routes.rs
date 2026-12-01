@@ -1169,3 +1169,53 @@ async fn github_lookups_follow_the_auth_matrix() {
         }
     }
 }
+
+/// A person's own GitHub authorization (`/v1/code/github/me…`, `…/callback`): the owner's own
+/// tokens (and the admin), never an agent's, a review app's or another owner's; 404 without the
+/// App's client id and secret; the callback looks at no caller and always goes back to the
+/// dashboard. The flow itself is `github.rs::people_connect_github_and_import_their_own_repos`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn github_people_routes_follow_the_auth_matrix() {
+    use rsa::pkcs1::EncodeRsaPrivateKey;
+    let w = world().await;
+    let a = &w.a;
+    let (acme, agent, other, app_in) = (Some(w.acme.as_str()), Some(w.agent.as_str()), Some(w.other.as_str()), Some(w.app_in.as_str()));
+    let authorize = json!({ "owner": "acme", "return_to": "/dashboard/projects/new" });
+    // GitHub isn't configured: reading says so (`enabled: false`), the rest are 404.
+    assert_eq!(a.req("GET", "/v1/code/github/me?owner=acme", None, acme).await, (OK, json!({ "connected": false, "enabled": false })));
+    for (method, path, body) in [("POST", "/v1/code/github/me/authorize", Some(&authorize)), ("GET", "/v1/code/github/me/repos?owner=acme", None), ("DELETE", "/v1/code/github/me?owner=acme", None)] {
+        assert_eq!(call(a, method, path, body, acme).await, NOT_FOUND, "{method} {path}");
+    }
+    assert_eq!(a.ok("GET", "/v1/code/github", None).await["user_auth"], false);
+    let key = rsa::RsaPrivateKey::new(&mut rand::thread_rng(), 2048).unwrap().to_pkcs1_pem(rsa::pkcs8::LineEnding::LF).unwrap().to_string();
+    let mut config = code_github::AppConfig::new(1, key, "webhook-secret", "roll-test");
+    config.api_base = "http://127.0.0.1:9/api".into();
+    config.web_base = "http://127.0.0.1:9/git".into();
+    config.client_id = Some("Iv1.client".into());
+    config.client_secret = Some("client-secret".into());
+    code_control::github::enable(&a.code, config, code_control::github::Options::default()).unwrap();
+    assert_eq!(a.ok("GET", "/v1/code/github", None).await["user_auth"], true);
+    for (who, token, want) in [("admin", Some(ADMIN), OK), ("owner", acme, OK), ("agent", agent, FORBIDDEN), ("review app", app_in, FORBIDDEN), ("another owner", other, FORBIDDEN), ("anonymous", None, UNAUTHORIZED)] {
+        assert_eq!(call(a, "GET", "/v1/code/github/me?owner=acme", None, token).await, want, "{who} reads");
+        assert_eq!(call(a, "POST", "/v1/code/github/me/authorize", Some(&authorize), token).await, want, "{who} authorizes");
+        let listed = if want == OK { StatusCode::CONFLICT } else { want };
+        assert_eq!(call(a, "GET", "/v1/code/github/me/repos?owner=acme", None, token).await, listed, "{who} lists (409: not connected)");
+        let gone = if want == OK { StatusCode::NO_CONTENT } else { want };
+        assert_eq!(call(a, "DELETE", "/v1/code/github/me?owner=acme", None, token).await, gone, "{who} disconnects");
+    }
+    assert_eq!(call(a, "GET", "/v1/code/github/me?owner=nobody", None, Some(ADMIN)).await, NOT_FOUND);
+    assert_eq!(call(a, "GET", "/v1/code/github/me", None, acme).await, StatusCode::BAD_REQUEST, "no owner");
+    for bad in [json!({ "owner": "acme" }), json!({ "owner": "acme", "return_to": "//evil.example" }), json!({ "owner": "acme", "return_to": "https://evil.example/" })] {
+        assert_eq!(call(a, "POST", "/v1/code/github/me/authorize", Some(&bad), acme).await, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    // A GitHub source for a non-admin who hasn't connected GitHub: 403.
+    let import = json!({ "owner": "acme", "name": "gh", "source": { "github": { "installation_id": 7, "owner": "acme", "repo": "app" } } });
+    for (who, token, want) in [("owner", acme, FORBIDDEN), ("agent", agent, FORBIDDEN), ("another owner", other, FORBIDDEN), ("anonymous", None, UNAUTHORIZED)] {
+        assert_eq!(call(a, "POST", "/v1/code/repos", Some(&import), token).await, want, "{who} imports");
+    }
+    // The callback: no caller, a bad token is no 401; an unknown state goes back with an error.
+    for token in [None, Some("hunter2")] {
+        let (s, _) = a.raw("GET", "/v1/code/github/callback?code=x&state=unknown", None, token).await;
+        assert_eq!(s, StatusCode::FOUND);
+    }
+}

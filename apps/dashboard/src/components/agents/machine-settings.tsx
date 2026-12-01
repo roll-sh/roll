@@ -38,7 +38,7 @@ import { ProviderLogo } from "./provider-logo";
 import { UsageLimitBars } from "./usage-limits";
 import { SandboxPanel } from "./sandbox";
 import { field, Note, SaveState, SettingRow, SettingsPage, SettingsSection, TextField, useSearching, useShown, type Setting, type SettingsElsewhere } from "./settings-ui";
-import { loginCommand } from "./shared";
+import { SignInPanel, startSignIn, useSignIn } from "./sign-in";
 import { ColorPicker, KindPicker, MachineIcon } from "./identity";
 import { machineColor, machineKind } from "@/lib/agents-identity";
 import { cn, Segmented, Select, Switch } from "./ui";
@@ -524,13 +524,13 @@ function ProviderCard({ ctx, base, info }: { ctx: Ctx; base: ProviderBase; info:
   const headShown = useShown([S.provider(base).id]);
   const expanded = searching ? detailsShown : open;
   const [busy, setBusy] = useState(false);
+  const signIn = useSignIn(ctx.machine.id, base.id);
   if (!headShown && !detailsShown) return null;
   const login = async () => {
     if (!info) return;
     setBusy(true);
     try {
-      const r = await client.run<{ type: "created"; id: string }>(ctx.machine.id, { type: "terminal.open", command: loginCommand(info, !!ctx.machine.sandbox), cols: 100, rows: 26 }, "created");
-      focus(`x:${r.id}`);
+      await startSignIn(client, ctx.machine, info);
     } finally {
       setBusy(false);
     }
@@ -555,9 +555,9 @@ function ProviderCard({ ctx, base, info }: { ctx: Ctx; base: ProviderBase; info:
           </div>
           <p className="truncate text-[12px] text-subtle">{p.enabled && info?.checking ? <span className="shimmer">Checking…</span> : providerStatus(p.enabled, info)}</p>
         </div>
-        {p.enabled && info?.installed && info.auth === "missing" && (
+        {p.enabled && info?.installed && info.auth === "missing" && !signIn && (
           <button type="button" disabled={!reachable(ctx.machine) || busy} onClick={login} className="flex h-7 items-center gap-1.5 rounded-md border border-line-2 px-2 text-[12px] hover:bg-fg/[0.06] disabled:opacity-50">
-            <LogIn className="size-3.5" /> {busy ? <span className="shimmer">Opening…</span> : "Log in"}
+            <LogIn className="size-3.5" /> {busy ? <span className="shimmer">Starting…</span> : "Sign in"}
           </button>
         )}
         <Switch checked={p.enabled} disabled={!ctx.editable} onCheckedChange={(on) => void ctx.save(withProvider(ctx.set, base.id, { enabled: on }))} aria-label={`Offer ${base.name}`} />
@@ -571,6 +571,11 @@ function ProviderCard({ ctx, base, info }: { ctx: Ctx; base: ProviderBase; info:
           <ChevronRight className={cn("size-4 transition-transform duration-200 motion-reduce:transition-none", expanded && "rotate-90")} />
         </button>
       </div>
+      {signIn && (
+        <div className="pb-3 pl-[50px] pr-3.5">
+          <SignInPanel s={signIn} client={client} focus={focus} />
+        </div>
+      )}
       {p.enabled && info && <UsageLimitBars info={info} className="pb-3 pl-[50px] pr-[86px]" />}
       {p.enabled && via?.kind === "gateway" && (
         <div className="pb-3 pl-[50px] pr-3.5">
