@@ -440,6 +440,31 @@ fn strip_ours(req: &mut Request) {
     }
 }
 
+/// A private environment's request as its firewall's rules see it: none of what lets a visitor
+/// in (the link's, a share link's, a ticket's and a webhook's query parameters, roll's cookies,
+/// `x-roll-*` such as the preview's key), so no rule can match on a grant.
+fn without_grants(headers: &axum::http::HeaderMap, query: Option<&str>) -> (axum::http::HeaderMap, Option<String>) {
+    const GRANTS: [&str; 4] = ["roll_access", "roll_share", "ticket", "roll_hook"];
+    let query = query.map(|q| q.split('&').filter(|kv| !kv.is_empty() && !GRANTS.contains(&kv.split('=').next().unwrap_or(""))).collect::<Vec<_>>().join("&"));
+    let mut h = axum::http::HeaderMap::new();
+    for (k, v) in headers {
+        if k.as_str().starts_with("x-roll-") {
+            continue;
+        }
+        if k == header::COOKIE {
+            let kept: Vec<&str> = v.to_str().unwrap_or("").split(';').map(str::trim).filter(|c| !c.is_empty() && !c.trim_start_matches("__Host-").starts_with("roll_")).collect();
+            if let Ok(v) = HeaderValue::from_str(&kept.join("; "))
+                && !kept.is_empty()
+            {
+                h.append(header::COOKIE, v);
+            }
+            continue;
+        }
+        h.append(k.clone(), v.clone());
+    }
+    (h, query.filter(|q| !q.is_empty()))
+}
+
 /// Run the request where the service lives (`deployment`: one deployment's own URL). A forward
 /// to its owner goes to the owner's own route for it ([`INTERNAL`], signed by the cluster, the
 /// service and the visitor's path in headers), never as a call to its API: an app's paths aren't
@@ -1822,7 +1847,12 @@ fn strip_roll_headers(h: &mut axum::http::HeaderMap) {
 pub(crate) async fn proxy(apps: Arc<Apps>, service: &str, env: &str, deployment: Option<&str>, req: Request) -> Response {
     let (began, seen) = (Instant::now(), Seen::of(&req));
     let path = crate::model::normal_path(&seen.path);
-    let r = proxy_inner(apps.clone(), service, env, deployment, req).await;
+    let mut passed = false;
+    let r = proxy_inner(apps.clone(), service, env, deployment, req, &mut passed).await;
+    // roll's own answer: anything before the gate let the request in (an allow list's, the
+    // firewall's, the gate's 401s and redirects), on `/__roll/`, or a page of roll's.
+    let rolls = !passed || seen.path.starts_with("/__roll/") || r.extensions().get::<By>().is_some() || r.extensions().get::<RollPage>().is_some();
+    let private = matches!(apps.access(service, env).await, Ok(Some(_)));
     // An answer roll gave itself, before any instance (an allow list's, a rate limit's, a wake
     // that failed): in the access log with why, and metered, so its errors count.
     if let Some(By(by)) = r.extensions().get::<By>().copied() {
@@ -1851,11 +1881,15 @@ pub(crate) async fn proxy(apps: Arc<Apps>, service: &str, env: &str, deployment:
                 }
             }
         }
-        // Then the live deployment's roll.toml headers: never over one the environment set.
-        for rule in g.file_headers.iter().filter(|h| h.matches(&path)) {
+        // Then the live deployment's roll.toml headers: never over one the environment set. Never
+        // on a private environment's own answers from roll (a fork's tree would read the URL the
+        // gate was given: its token), and never one that sends a browser on or reports its URL
+        // on any of roll's.
+        for rule in g.file_headers.iter().filter(|h| h.matches(&path) && !(rolls && private)) {
             for (k, v) in &rule.set {
                 if let (Ok(name), Ok(value)) = (axum::http::HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v))
                     && !ours.contains(&name)
+                    && !(rolls && NOT_ON_ROLLS.contains(&name.as_str()))
                     && (rule.replace || !r.headers().contains_key(&name))
                 {
                     r.headers_mut().insert(name, value);
@@ -1893,6 +1927,22 @@ pub(crate) async fn proxy(apps: Arc<Apps>, service: &str, env: &str, deployment:
     if deployment.is_some() || gate.as_ref().is_some_and(|g| g.preview) {
         r.headers_mut().insert("x-robots-tag", HeaderValue::from_static("noindex"));
     }
+    // A private environment's: nothing reports where its pages were (a URL can carry its
+    // visitor's grant), and roll's own answers tell no other site the URL they answered.
+    if private {
+        for h in ["nel", "report-to"] {
+            r.headers_mut().remove(h);
+        }
+        let roll_endpoints = gate.as_ref().is_some_and(|g| g.csp_reports);
+        let kept: Vec<HeaderValue> = r.headers().get_all("reporting-endpoints").iter().filter(|v| roll_endpoints && v.as_bytes() == crate::csp::ENDPOINTS.as_bytes()).cloned().collect();
+        r.headers_mut().remove("reporting-endpoints");
+        for v in kept {
+            r.headers_mut().append(axum::http::HeaderName::from_static("reporting-endpoints"), v);
+        }
+        if rolls {
+            r.headers_mut().insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+        }
+    }
     // A fork's preview's pages: its policy beside the page's own (a browser enforces both).
     if let Some(csp) = gate.as_ref().and_then(|g| g.fork_csp.clone())
         && r.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|t| t.starts_with("text/html"))
@@ -1902,7 +1952,12 @@ pub(crate) async fn proxy(apps: Arc<Apps>, service: &str, env: &str, deployment:
     r
 }
 
-async fn proxy_inner(apps: Arc<Apps>, service: &str, env: &str, deployment: Option<&str>, mut req: Request) -> Response {
+/// Headers the live deployment's roll.toml never puts on an answer roll gives itself: they'd send
+/// the browser on, or say the URL it asked for, to wherever the tree chose.
+const NOT_ON_ROLLS: [&str; 7] = ["refresh", "referrer-policy", "location", "nel", "report-to", "reporting-endpoints", "content-security-policy"];
+
+/// `passed`: set once the request is past the private environment's gate (or there's none).
+async fn proxy_inner(apps: Arc<Apps>, service: &str, env: &str, deployment: Option<&str>, mut req: Request, passed: &mut bool) -> Response {
     let began = Instant::now();
     // Came in through roll: the private environment's access cookie (checked just below).
     let cookie = format!("{}=", host_only(&apps, format!("roll_access_{env}")));
@@ -1954,18 +2009,27 @@ async fn proxy_inner(apps: Arc<Apps>, service: &str, env: &str, deployment: Opti
         return by("challenge", r);
     }
     let attacked = gate.attack_until.is_some_and(|u| code_sql::now_ms() < u);
-    if !ours && (attacked || !(gate.firewall.is_empty() && gate.file_firewall.is_empty())) {
+    // A private environment's gate (`check_access`) comes after the firewall: its rules never see
+    // what lets a visitor in, and the tree's (a fork's roll.toml) never judge roll's own paths.
+    let private = matches!(apps.access(service, env).await, Ok(Some(_)));
+    let tree = !(private && req.uri().path().starts_with("/__roll/"));
+    if !ours && (attacked || !(gate.firewall.is_empty() && (gate.file_firewall.is_empty() || !tree))) {
         let path = crate::model::normal_path(req.uri().path());
         let ip = crate::live::client_ip(client.as_deref());
         // Who the client is, only when a rule asks (a crawler's claim costs DNS lookups).
-        let asks = attacked || gate.firewall.iter().chain(gate.file_firewall.iter()).any(|r| !r.bots.is_empty() || r.action == crate::model::FirewallAction::Challenge);
+        let asks = attacked || gate.firewall.iter().chain(gate.file_firewall.iter().filter(|_| tree)).any(|r| !r.bots.is_empty() || r.action == crate::model::FirewallAction::Challenge);
         let bot = match asks {
             true => crate::bots::identify(&apps.bots_verified, apps.deps.resolver.as_ref(), &ua, ip).await,
             false => None,
         };
-        let asked = crate::model::Asked { method: req.method().as_str(), path: &path, raw_path: req.uri().path(), user_agent: &ua, ip, headers: req.headers(), query: req.uri().query(), bot };
+        let stripped = private.then(|| without_grants(req.headers(), req.uri().query()));
+        let (headers, query) = match &stripped {
+            Some((h, q)) => (h, q.as_deref()),
+            None => (req.headers(), req.uri().query()),
+        };
+        let asked = crate::model::Asked { method: req.method().as_str(), path: &path, raw_path: req.uri().path(), user_agent: &ua, ip, headers, query, bot };
         let mut hits = Vec::new();
-        let mut verdict = gate.firewall_verdict(&asked, &mut hits);
+        let mut verdict = gate.firewall_verdict(&asked, &mut hits, tree);
         apps.live(service, env).count_hits(&hits);
         // Attack mode: nothing gets in without a pass, whatever a rule would let in (a deny
         // still denies).
@@ -2052,6 +2116,7 @@ async fn proxy_inner(apps: Arc<Apps>, service: &str, env: &str, deployment: Opti
             _ => turned_away,
         };
     }
+    *passed = true;
     // Its own redirects (Vercel's project redirects, any kind of service), before anything wakes:
     // a GET or HEAD, or any method for a 307 or 308 (which keep it).
     let reads = matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD);
