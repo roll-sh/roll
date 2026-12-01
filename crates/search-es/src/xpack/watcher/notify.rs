@@ -486,8 +486,8 @@ impl Run<'_> {
             cc: list("cc"),
             bcc: list("bcc"),
             subject: message.get("subject").map(Value::to_es_string).unwrap_or_default(),
-            text: message.pointer(&["body", "text"]).map(Value::to_es_string),
-            html: message.pointer(&["body", "html"]).map(Value::to_es_string),
+            text: message.get("body").and_then(|b| b.get("text")).map(Value::to_es_string),
+            html: message.get("body").and_then(|b| b.get("html")).map(Value::to_es_string),
             priority,
             id: message.get("id").map(Value::to_es_string).unwrap_or_default(),
             attachments: Vec::new(),
@@ -610,10 +610,10 @@ mod tests {
         )
     }
 
-    const WATCH: &str = r#"{"trigger":{"schedule":{"interval":"1h"}},"input":{"simple":{"count":3,"host":"db-1"}},"actions":{
+    const WATCH: &str = r##"{"trigger":{"schedule":{"interval":"1h"}},"input":{"simple":{"count":3,"host":"db-1"}},"actions":{
         "chat":{"slack":{"account":"ops","message":{"to":["#ops","@alice"],"text":"{{ctx.watch_id}}: {{ctx.payload.count}} errors on {{ctx.payload.host}}","attachments":[{"title":"Errors","text":"count {{ctx.payload.count}}","color":"danger"}]}}},
         "page":{"pagerduty":{"account":"pd","description":"{{ctx.payload.count}} errors","incident_key":"errs-{{ctx.payload.host}}","attach_payload":true,"contexts":[{"type":"link","href":"https://example.com/d","text":"dash"}]}},
-        "mail":{"email":{"account":"mail","to":["ops@example.com","Bob <bob@example.com>"],"cc":"carol@example.com","subject":"{{ctx.watch_id}} fired","body":{"text":"{{ctx.payload.count}} errors","html":"<b>{{ctx.payload.count}}</b> errors<script>x()</script>"},"priority":"high"}}}}"#;
+        "mail":{"email":{"account":"mail","to":["ops@example.com","Bob <bob@example.com>"],"cc":"carol@example.com","subject":"{{ctx.watch_id}} fired","body":{"text":"{{ctx.payload.count}} errors","html":"<b>{{ctx.payload.count}}</b> errors<script>x()</script>"},"priority":"high"}}}}"##;
 
     /// One watch with a slack, a pagerduty and an email action, each sent through its account to
     /// a fake receiver, in the shapes Elasticsearch 9.5.5 sent and recorded (captured against the

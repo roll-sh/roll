@@ -6,11 +6,10 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWrite
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio_rustls::rustls;
 
-/// One request the HTTP fake took: its request line, headers (lower-case names) and body.
+/// One request the HTTP fake took: its request line and body.
 #[derive(Debug)]
 pub struct Request {
     pub line: String,
-    pub headers: Vec<(String, String)>,
     pub body: String,
 }
 
@@ -49,7 +48,7 @@ pub async fn http() -> (u16, UnboundedReceiver<Request>) {
                 } else {
                     b"HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok"
                 };
-                let _ = tx.send(Request { line, headers, body: String::from_utf8(body).unwrap() });
+                let _ = tx.send(Request { line, body: String::from_utf8(body).unwrap() });
                 let _ = r.get_mut().write_all(resp).await;
             });
         }
@@ -154,8 +153,9 @@ async fn dialog<S: AsyncRead + AsyncWrite + Unpin>(r: &mut BufReader<S>, tls: bo
             }
             "250 queued".into()
         } else if u == "QUIT" {
-            let _ = r.get_mut().write_all(b"221 bye\r\n").await;
+            // Recorded before the reply, so a client that has its `221` finds the session.
             let _ = tx.send(std::mem::take(s));
+            let _ = r.get_mut().write_all(b"221 bye\r\n").await;
             return false;
         } else {
             "250 ok".into()

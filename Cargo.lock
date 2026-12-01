@@ -8672,6 +8672,7 @@ dependencies = [
  "psl",
  "quick-xml",
  "rand 0.8.8",
+ "rcgen",
  "regex",
  "regex-automata",
  "regex-syntax",

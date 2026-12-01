@@ -72,7 +72,7 @@ impl TokenSink for Sink {
         let mut st = self.0.borrow_mut();
         match token {
             Token::TagToken(tag) => {
-                let name = tag.name.to_ascii_lowercase();
+                let name = tag.name.to_string().to_ascii_lowercase();
                 if let Some((dropped, depth)) = st.dropping.as_mut() {
                     if *dropped == name {
                         match tag.kind {
@@ -104,7 +104,7 @@ impl TokenSink for Sink {
                     TagKind::StartTag => {
                         let mut s = format!("<{name}");
                         for a in &tag.attrs {
-                            let an = a.name.local.to_ascii_lowercase();
+                            let an = a.name.local.to_string().to_ascii_lowercase();
                             if attribute(&name, &an, &a.value) {
                                 s.push(' ');
                                 s.push_str(&an);
