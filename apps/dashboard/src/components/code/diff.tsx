@@ -100,7 +100,7 @@ function NumCell({ n, side, ctx, className = "" }: { n: number | null; side: Thr
         title="Comment on this line (shift-click for a range)"
         aria-label={`Comment on ${side === "old" ? "old " : ""}line ${n}`}
       >
-        <MessageSquare className="absolute top-1/2 left-0.5 size-3 -translate-y-1/2 opacity-0 transition-opacity group-hover/num:opacity-100" />
+        <MessageSquare className="absolute top-1/2 left-0.5 size-3.5 -translate-y-1/2 opacity-0 transition-opacity group-hover/num:opacity-100" />
         {n}
       </button>
     </td>
@@ -459,7 +459,7 @@ export function FileDiffView({
         </span>
         {threads.length > 0 && (
           <span className={`inline-flex items-center gap-1 font-mono text-[11px] ${unresolved ? "text-accent" : "text-subtle"}`} title="threads">
-            <MessageSquare className="size-3" /> {unresolved || threads.length}
+            <MessageSquare className="size-3.5" /> {unresolved || threads.length}
           </span>
         )}
         {file.old_mode && file.mode && file.old_mode !== file.mode && (

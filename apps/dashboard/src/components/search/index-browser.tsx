@@ -648,8 +648,8 @@ function Documents({
                           title={active === "desc" ? `${c}: sorted descending (click for relevance)` : active === "asc" ? `${c}: sorted ascending` : `Sort by ${field}`}
                         >
                           <span className="truncate">{c}</span>
-                          {active === "asc" && <ArrowUp className="size-3 shrink-0" strokeWidth={1.5} />}
-                          {active === "desc" && <ArrowDown className="size-3 shrink-0" strokeWidth={1.5} />}
+                          {active === "asc" && <ArrowUp className="size-3.5 shrink-0" strokeWidth={1.5} />}
+                          {active === "desc" && <ArrowDown className="size-3.5 shrink-0" strokeWidth={1.5} />}
                         </button>
                       ) : (
                         <span className="block truncate" title={fields?.length ? `${c} (not sortable)` : c}>
@@ -974,7 +974,7 @@ export function TimeHistogram({
         </div>
         {"gte" in range && (
           <button type="button" onClick={() => onRange({ last: null })} className={btn} title="Back to all time">
-            {when(range.gte, { day: true, seconds: range.lt - range.gte < 60_000 }, zone)} – {when(range.lt, { day: false, seconds: range.lt - range.gte < 60_000 }, zone)} <X className="size-3" />
+            {when(range.gte, { day: true, seconds: range.lt - range.gte < 60_000 }, zone)} – {when(range.lt, { day: false, seconds: range.lt - range.gte < 60_000 }, zone)} <X className="size-3.5" />
           </button>
         )}
         <span className="ml-auto font-mono text-[11px] text-subtle">

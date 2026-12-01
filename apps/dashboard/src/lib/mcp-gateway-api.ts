@@ -114,8 +114,9 @@ export interface Upstream {
   /** Scheme, host and port: a path can hold a key, so it's never answered. */
   origin: string;
   auth: UpstreamAuth;
-  /** Where a `shared` upstream's credential goes; never its value. */
-  credential: { header: string; scheme: string | null } | null;
+  /** Where a `shared` upstream's credential goes, and the `roll://` reference it reads when it's
+   * one (an upstream in a project); never its value. */
+  credential: { header: string; scheme: string | null; ref?: string } | null;
   oauth: { issuer: string | null; client_id: string | null; client: string | null; scopes: string | null } | null;
   protocol: string | null;
   reviewed_at: number | null;

@@ -123,7 +123,7 @@ export function Policies({
                             className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[12px] text-muted transition hover:text-fg disabled:opacity-40"
                             title="Take the policy's snapshot now"
                           >
-                            {busy === `run:${p.id}` ? <span className="shimmer">Running…</span> : <><Play className="size-3" /> Run now</>}
+                            {busy === `run:${p.id}` ? <span className="shimmer">Running…</span> : <><Play className="size-3.5" /> Run now</>}
                           </button>
                           <ConsoleButton text={`GET /_slm/policy/${enc(p.id)}?human`} onOpenConsole={onOpenConsole} />
                           <DeleteButton label={p.id} busy={busy === `delete:${p.id}`} onDelete={() => act(`delete:${p.id}`, () => esJson(cluster.id, "DELETE", `/_slm/policy/${enc(p.id)}`))} />

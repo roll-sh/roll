@@ -221,7 +221,7 @@ function Aside({ repo, change: c, status, checks }: { repo: string; change: Chan
             </p>
             {p.url && (
               <a href={p.url} target="_blank" rel="noreferrer" className="flex items-center gap-1.5 truncate font-mono text-[12px] text-accent hover:underline">
-                {p.url.replace(/^https?:\/\//, "")} <ExternalLink className="size-3 shrink-0" />
+                {p.url.replace(/^https?:\/\//, "")} <ExternalLink className="size-3.5 shrink-0" />
               </a>
             )}
             {p.postgres && (

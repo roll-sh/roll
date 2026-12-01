@@ -42,7 +42,7 @@ export function FolderPolicyChip({ env, path }: { env: Environment; path: string
         aria-label={covering ? `Changes to ${path} need approval` : `Require approval for ${path}`}
         className={`inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11.5px] transition-colors hover:bg-fg/[0.05] ${covering ? "text-fg" : "text-muted hover:text-fg"} ${error ? "text-danger" : ""}`}
       >
-        {covering ? <Lock className="size-3" /> : <LockOpen className="size-3" />}
+        {covering ? <Lock className="size-3.5" /> : <LockOpen className="size-3.5" />}
         {covering ? "Needs approval" : "Require approval"}
       </button>
     </span>

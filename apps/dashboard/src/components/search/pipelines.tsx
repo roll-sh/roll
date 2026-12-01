@@ -750,7 +750,7 @@ function DefaultPipeline({ cluster, id, indices, users, onDone }: { cluster: Sea
                 <span className="font-sans text-[11px] text-subtle">final</span>
               ) : (
                 <button onClick={() => set(u.index, null)} disabled={busy !== null} className="text-subtle transition hover:text-danger disabled:opacity-40" aria-label={`Stop ${u.index} using ${id}`} title="Stop using it by default">
-                  <X className="size-3" />
+                  <X className="size-3.5" />
                 </button>
               )}
             </li>

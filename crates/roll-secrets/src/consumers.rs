@@ -145,6 +145,7 @@ impl ResourceRef {
             Kind::Queue => "queues",
             Kind::Repo => "code",
             Kind::Service => "apps",
+            Kind::McpUpstream => "mcp",
             k => k.as_str(),
         };
         let untrusted = if self.untrusted { " (untrusted)" } else { "" };

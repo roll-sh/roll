@@ -263,13 +263,28 @@ impl Auth {
 
     /// `router` behind the gate, without listing its routes (the MCP server's view of the API).
     pub fn layer(&self, router: axum::Router) -> axum::Router {
-        router.layer(axum::middleware::from_fn_with_state(self.gate.clone(), roll_auth::check))
+        // Inside the gate: whatever a product forwards to another node (`Cluster::dispatch`)
+        // carries the client's address as the gate read it (`roll_auth::ClientIp`, a trusted
+        // proxy's header or the signed `Forwarded`), not this node's TCP peer.
+        router.layer(axum::middleware::from_fn(carry_client_addr)).layer(axum::middleware::from_fn_with_state(self.gate.clone(), roll_auth::check))
     }
 
     /// `router` answering the dashboard's origins (CORS), preflights included.
     pub fn cors(&self, router: axum::Router) -> axum::Router {
         router.layer(roll_auth::cors(&self.origins))
     }
+}
+
+/// The gate's client address as roll-cluster's, unless the request already names one (a product
+/// that knows better, or roll-access deciding a grant): a forward to the owner then logs and
+/// limits the client, never the node that sent it on.
+async fn carry_client_addr(mut req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    if req.extensions().get::<roll_cluster::ClientAddr>().is_none()
+        && let Some(ip) = req.extensions().get::<roll_auth::ClientIp>().map(|c| c.0)
+    {
+        req.extensions_mut().insert(roll_cluster::ClientAddr(ip.to_string()));
+    }
+    next.run(req).await
 }
 
 /// Whether rolld serves the internet through its edge (`ROLL_EDGE=1`): the public listeners reach
