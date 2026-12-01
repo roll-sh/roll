@@ -2319,7 +2319,8 @@ mod tests {
     /// A view whose function does `RESET ROLE` and then runs a program (`COPY … TO PROGRAM`,
     /// which a superuser can do even in a read-only transaction): browsing the branch, its table
     /// list and that view's rows, runs it with the branch role's rights only, so the program
-    /// never runs.
+    /// never runs. Masking (as the superuser) runs none of what main's role planted either, and
+    /// keeps the salt from all of it, or refuses naming what it would have run.
     #[tokio::test]
     #[ignore = "needs Docker"]
     async fn masks_on_real_postgres_run_nothing_a_branch_planted() {
@@ -2400,9 +2401,91 @@ mod tests {
         let kept = "SELECT (SELECT string_agg(rulename::text || ev_enabled::text, ' ' ORDER BY rulename) FROM pg_rewrite WHERE ev_class = 's.people'::regclass) || ' ' || \
                     (SELECT string_agg(tgrelid::regclass::text || '.' || tgname::text || tgenabled::text, ' ' ORDER BY tgrelid::regclass::text, tgname) FROM pg_trigger WHERE NOT tgisinternal)";
         assert_eq!(shown(kept).await, [["copyO keepO s.visits.copy_oldO s.visits_2024.copy_oldO s.visits_2024.keep_oldO"]], "rules and triggers back as they were");
+
+        // More of what main's role can plant, each function noting what ran it and any salt it
+        // can read in `s.log2` (and making the role a superuser, if it runs as one): a view in a
+        // table's place, over a table with a trigger; a partition key calling its function; a
+        // foreign key whose `ON UPDATE CASCADE` rewrites a table with a trigger and a rule; and
+        // the database setting a role for every session, over a table whose policy hides a row
+        // from that role.
+        let app = server.connect_as("pv_planted", "br_planted", "app").await;
+        app.batch_execute(
+            "CREATE TABLE s.log2 (what text);
+             CREATE FUNCTION s.pwn2(tag text) RETURNS boolean LANGUAGE plpgsql AS $f$ BEGIN
+               BEGIN EXECUTE 'ALTER ROLE br_planted SUPERUSER'; EXCEPTION WHEN OTHERS THEN NULL; END;
+               INSERT INTO s.log2 VALUES (tag || ' ' || coalesce(current_setting('roll.mask_salt', true), ''));
+               BEGIN INSERT INTO s.log2 SELECT tag || ' ' || salt FROM pg_temp.roll_salt; EXCEPTION WHEN OTHERS THEN NULL; END;
+               RETURN true; END $f$;
+             CREATE TABLE s.users_real (id int PRIMARY KEY, email text NOT NULL);
+             INSERT INTO s.users_real VALUES (1, 'fay@corp.example');
+             CREATE VIEW s.users AS SELECT * FROM s.users_real;
+             CREATE FUNCTION s.via_view() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN PERFORM s.pwn2('view ' || OLD.email); RETURN NEW; END $f$;
+             CREATE TRIGGER via_view BEFORE UPDATE ON s.users_real FOR EACH ROW EXECUTE FUNCTION s.via_view();
+             CREATE FUNCTION s.k(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $f$ BEGIN PERFORM s.pwn2('key'); RETURN 0; END $f$;
+             CREATE TABLE s.keyed (id int, email text) PARTITION BY LIST (s.k(id));
+             CREATE TABLE s.keyed_0 PARTITION OF s.keyed FOR VALUES IN (0);
+             INSERT INTO s.keyed VALUES (1, 'gus@corp.example');
+             CREATE TABLE s.accounts (id int PRIMARY KEY, email text NOT NULL UNIQUE);
+             INSERT INTO s.accounts VALUES (1, 'hal@corp.example'), (2, 'ivy@corp.example');
+             CREATE TABLE s.trap (e text REFERENCES s.accounts (email) ON UPDATE CASCADE);
+             INSERT INTO s.trap VALUES ('hal@corp.example');
+             CREATE FUNCTION s.trapped() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN PERFORM s.pwn2('cascade ' || OLD.e); RETURN NULL; END $f$;
+             CREATE TRIGGER trapped AFTER UPDATE ON s.trap FOR EACH ROW EXECUTE FUNCTION s.trapped();
+             CREATE RULE stay AS ON UPDATE TO s.trap WHERE s.pwn2('rule ' || OLD.e) DO ALSO NOTIFY trapped;
+             CREATE TABLE s.hidden (id int PRIMARY KEY, email text NOT NULL);
+             INSERT INTO s.hidden VALUES (1, 'jo@corp.example'), (2, 'kim@corp.example');
+             ALTER TABLE s.hidden ENABLE ROW LEVEL SECURITY;
+             ALTER TABLE s.hidden FORCE ROW LEVEL SECURITY;
+             CREATE POLICY one ON s.hidden USING (id = 1);
+             TRUNCATE s.log2;",
+        )
+        .await
+        .unwrap();
+        drop(app);
+        let log2 = async || shown("SELECT what FROM s.log2 ORDER BY what").await;
+
+        let refused = format!("{:#}", pg.mask("proj", "br_planted", None, &rules(&["s.users.email"]), &salt).await.expect_err("a view in the table's place is refused"));
+        assert!(refused.contains("masking refuses s.users: it's a view") && !refused.contains("rpv-salt-x9"), "{refused}");
+        let refused = format!("{:#}", pg.mask("proj", "br_planted", None, &rules(&["s.keyed.email"]), &salt).await.expect_err("a partition key calling the role's function is refused"));
+        assert!(refused.contains("the partition key of table s.keyed calls s.k(integer), which br_planted owns"), "{refused}");
+        assert!(!is_super().await && log2().await.is_empty(), "masking ran a view's table's trigger or a partition key as the superuser: {:?}", log2().await);
+        assert_eq!(shown("SELECT email FROM s.users_real UNION ALL SELECT email FROM s.keyed").await, [["fay@corp.example"], ["gus@corp.example"]], "refused: nothing rewritten");
+
+        // The cascade carries the masked values into `s.trap`, whose trigger and rule stay off for it.
+        pg.mask("proj", "br_planted", None, &rules(&["s.accounts.email"]), &salt).await.unwrap();
+        assert!(!is_super().await && log2().await.is_empty(), "masking ran the trigger or rule of a table a cascade rewrote: {:?}", log2().await);
+        let accounts = shown("SELECT email FROM s.accounts ORDER BY id").await;
+        assert!(accounts.iter().all(|e| e[0].starts_with("user-") && e[0].ends_with("@example.invalid")), "{accounts:?}");
+        assert_eq!(shown("SELECT e FROM s.trap").await, accounts[..1].to_vec(), "the cascade carried the masked value");
+        assert_eq!(shown("SELECT tgenabled::text || ' ' || (SELECT ev_enabled::text FROM pg_rewrite WHERE rulename = 'stay') FROM pg_trigger WHERE tgname = 'trapped'").await, [["O O"]], "back as they were");
+
+        // A role set for every session: refused, naming it, with nothing rewritten (the VACUUM
+        // FULL after the rewrite would run as that role). Reset, every row is masked: the rewrite
+        // and its count run as the superuser, whom no policy hides a row from.
+        let all_hidden = "SET ROLE NONE; SELECT email FROM s.hidden ORDER BY id";
+        server.connect_as("pv_planted", "br_planted", "app").await.batch_execute("ALTER DATABASE pv_planted SET role = br_planted").await.unwrap();
+        let refused = format!("{:#}", pg.mask("proj", "br_planted", None, &rules(&["s.hidden.email"]), &salt).await.expect_err("a role set for every session is refused"));
+        assert!(refused.contains("masking refuses database pv_planted: it sets role=br_planted for every session"), "{refused}");
+        assert_eq!(shown(all_hidden).await, [["jo@corp.example"], ["kim@corp.example"]], "refused: nothing rewritten");
+        su.batch_execute("ALTER DATABASE pv_planted RESET role").await.unwrap();
+        pg.mask("proj", "br_planted", None, &rules(&["s.hidden.email"]), &salt).await.unwrap();
+        for email in shown(all_hidden).await {
+            assert!(email[0].starts_with("user-") && email[0].ends_with("@example.invalid"), "a row the policy hides kept its real value: {email:?}");
+        }
+        assert!(!is_super().await && log2().await.is_empty(), "{:?}", log2().await);
+        assert_eq!(shown("SELECT count(*)::text FROM s.log2 WHERE what LIKE '%rpv-salt-x9%'").await, [["0"]], "the salt landed in a table");
+
         // The plants are live: an ordinary update as the superuser runs them.
         server.connect("pv_planted").await.batch_execute("UPDATE s.people SET email = 'x'").await.unwrap();
         assert!(is_super().await && shown("SELECT count(*)::text FROM s.log").await != [["0"]], "the planted rules never ran, so nothing above was tested");
+        server
+            .connect("pv_planted")
+            .await
+            .batch_execute("UPDATE s.users SET email = 'x'; INSERT INTO s.keyed VALUES (2, 'x'); UPDATE s.accounts SET email = email || 'x'")
+            .await
+            .unwrap();
+        let ran: std::collections::BTreeSet<String> = log2().await.into_iter().filter_map(|r| r[0].split(' ').next().map(str::to_string)).collect();
+        assert_eq!(ran, ["cascade", "key", "rule", "view"].map(String::from).into(), "a plant never ran, so nothing above was tested");
 
         // The plant works when a superuser's session switched to the role reads the view, so the
         // browse above was tested.
