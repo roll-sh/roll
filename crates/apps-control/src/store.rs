@@ -491,6 +491,27 @@ CREATE TABLE IF NOT EXISTS copy_logins (
     at INTEGER NOT NULL,
     PRIMARY KEY (kind, ref, kept)
 ) WITHOUT ROWID;
+-- Data copies that follow their source (`data_follow`): made before anything is made on either
+-- side, forgotten once the subscription and the source's slot are both gone. `source` is the
+-- source's URL sealed; `slot`: the source's slot (and the publication, when the copy made it) may
+-- be there; `subscribed`: the target's subscription may be there.
+CREATE TABLE IF NOT EXISTS copy_follows (
+    id TEXT PRIMARY KEY,
+    service TEXT NOT NULL,
+    env TEXT NOT NULL,
+    ref TEXT NOT NULL,
+    name TEXT NOT NULL,
+    publication TEXT NOT NULL,
+    made_publication INTEGER NOT NULL DEFAULT 0,
+    source TEXT NOT NULL,
+    state TEXT NOT NULL,
+    slot INTEGER NOT NULL DEFAULT 0,
+    subscribed INTEGER NOT NULL DEFAULT 0,
+    started INTEGER NOT NULL,
+    following_since INTEGER,
+    warned INTEGER NOT NULL DEFAULT 0,
+    said TEXT
+);
 -- Environments whose schedules don't run (scheduled: false): a cron's and run.schedules.
 CREATE TABLE IF NOT EXISTS env_unscheduled (
     service TEXT NOT NULL,
@@ -886,6 +907,88 @@ impl Sealer {
         let pt = self.0.decrypt(Nonce::from_slice(nonce), Payload { msg: ct, aad: aad.as_bytes() }).map_err(|_| bad())?;
         String::from_utf8(pt).map_err(|_| bad())
     }
+}
+
+/// Where a followed copy is (`copy_follows.state`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FollowState {
+    /// The first copy runs (or the process that ran it stopped).
+    Copying,
+    /// The subscription streams the source's changes.
+    Following,
+    /// A cutover runs.
+    CuttingOver,
+    /// Its subscription and the source's slot are being dropped (a cancel, a cutover's end, a
+    /// copy that failed, an abandoned follow), tried again each minute until both are gone.
+    Ending,
+}
+
+impl FollowState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FollowState::Copying => "copying",
+            FollowState::Following => "following",
+            FollowState::CuttingOver => "cutting_over",
+            FollowState::Ending => "ending",
+        }
+    }
+
+    fn parse(s: &str) -> Result<FollowState> {
+        Ok(match s {
+            "copying" => FollowState::Copying,
+            "following" => FollowState::Following,
+            "cutting_over" => FollowState::CuttingOver,
+            "ending" => FollowState::Ending,
+            other => return Err(Error::Internal(format!("a followed copy in state {other}"))),
+        })
+    }
+}
+
+/// A row of `copy_follows` (its sealed source apart: [`Store::copy_follow_source`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CopyFollow {
+    /// The copy's job.
+    pub id: String,
+    pub service: String,
+    pub env: String,
+    /// The linked Postgres database it copies into.
+    pub target_ref: String,
+    /// The subscription's and the source's slot's name (`roll_copy_…`).
+    pub name: String,
+    pub publication: String,
+    /// The copy made the publication (and so drops it).
+    pub made_publication: bool,
+    pub state: FollowState,
+    pub slot: bool,
+    pub subscribed: bool,
+    pub started: i64,
+    pub following_since: Option<i64>,
+    pub warned: bool,
+    pub said: Option<String>,
+}
+
+const FOLLOW_COLS: &str = "id, service, env, ref, name, publication, made_publication, state, slot, subscribed, started, following_since, warned, said";
+
+fn follow_row(r: &code_sql::Row<'_>) -> code_sql::Result<Result<CopyFollow>> {
+    let state: String = r.get(7)?;
+    let row = CopyFollow {
+        id: r.get(0)?,
+        service: r.get(1)?,
+        env: r.get(2)?,
+        target_ref: r.get(3)?,
+        name: r.get(4)?,
+        publication: r.get(5)?,
+        made_publication: r.get::<_, i64>(6)? != 0,
+        state: FollowState::Copying,
+        slot: r.get::<_, i64>(8)? != 0,
+        subscribed: r.get::<_, i64>(9)? != 0,
+        started: r.get(10)?,
+        following_since: r.get(11)?,
+        warned: r.get::<_, i64>(12)? != 0,
+        said: r.get(13)?,
+    };
+    Ok(FollowState::parse(&state).map(|state| CopyFollow { state, ..row }))
 }
 
 /// A row of `environments`.
@@ -5966,6 +6069,75 @@ impl Store {
 
     pub fn forget_copy_login(&self, kind: LinkKind, r#ref: &str, kept: &str) -> Result<()> {
         self.db.execute("DELETE FROM copy_logins WHERE kind = ? AND ref = ? AND kept = ?", params![kind.as_str(), r#ref, kept])?;
+        Ok(())
+    }
+
+    /// A followed copy's record, made before anything is made for it (`source`: its source's
+    /// URL and how it's dialed, sealed to this row).
+    pub fn add_copy_follow(&self, f: &CopyFollow, source: &str) -> Result<()> {
+        let sealed = self.sealer.seal(&format!("copy-follow:{}", f.id), source);
+        self.db.execute(
+            "INSERT INTO copy_follows (id, service, env, ref, name, publication, made_publication, source, state, slot, subscribed, started) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)",
+            params![f.id, f.service, f.env, f.target_ref, f.name, f.publication, f.made_publication as i64, sealed, f.state.as_str(), self.now()?],
+        )?;
+        Ok(())
+    }
+
+    /// Every followed copy's record, oldest first.
+    pub fn copy_follows(&self) -> Result<Vec<CopyFollow>> {
+        let rows = self.db.query(&format!("SELECT {FOLLOW_COLS} FROM copy_follows ORDER BY started"), [], follow_row)?;
+        rows.into_iter().collect()
+    }
+
+    pub fn copy_follow(&self, id: &str) -> Result<Option<CopyFollow>> {
+        self.db.query_row(&format!("SELECT {FOLLOW_COLS} FROM copy_follows WHERE id = ?"), [id], follow_row).optional()?.transpose()
+    }
+
+    /// A followed copy's source, opened.
+    pub fn copy_follow_source(&self, id: &str) -> Result<String> {
+        let sealed: String = self.db.query_row("SELECT source FROM copy_follows WHERE id = ?", [id], |r| r.get(0)).optional()?.ok_or_else(|| Error::NotFound(format!("copy {id}")))?;
+        self.sealer.open(&format!("copy-follow:{id}"), &sealed)
+    }
+
+    /// Its state moved to `to` if it's one of `from` now (one compare-and-swap): whether it moved.
+    pub fn move_copy_follow(&self, id: &str, from: &[FollowState], to: FollowState) -> Result<bool> {
+        let from: Vec<String> = from.iter().map(|s| format!("'{}'", s.as_str())).collect();
+        let n = self.db.execute(&format!("UPDATE copy_follows SET state = ? WHERE id = ? AND state IN ({})", from.join(", ")), params![to.as_str(), id])?;
+        Ok(n > 0)
+    }
+
+    /// What may be there now: the source's slot (and the publication the copy made), the
+    /// target's subscription.
+    pub fn mark_copy_follow(&self, id: &str, slot: Option<bool>, subscribed: Option<bool>) -> Result<()> {
+        if let Some(on) = slot {
+            self.db.execute("UPDATE copy_follows SET slot = ? WHERE id = ?", params![on as i64, id])?;
+        }
+        if let Some(on) = subscribed {
+            self.db.execute("UPDATE copy_follows SET subscribed = ? WHERE id = ?", params![on as i64, id])?;
+        }
+        Ok(())
+    }
+
+    /// It follows from now on.
+    pub fn copy_follow_following(&self, id: &str) -> Result<()> {
+        self.db.execute("UPDATE copy_follows SET state = 'following', following_since = ? WHERE id = ? AND state = 'copying'", params![self.now()?, id])?;
+        Ok(())
+    }
+
+    /// Its warning before an abandoned follow is ended went out.
+    pub fn copy_follow_warned(&self, id: &str) -> Result<()> {
+        self.db.execute("UPDATE copy_follows SET warned = 1 WHERE id = ?", [id])?;
+        Ok(())
+    }
+
+    /// What's left to do by hand, when ending it couldn't (none: nothing).
+    pub fn copy_follow_said(&self, id: &str, said: Option<&str>) -> Result<()> {
+        self.db.execute("UPDATE copy_follows SET said = ? WHERE id = ?", params![said, id])?;
+        Ok(())
+    }
+
+    pub fn forget_copy_follow(&self, id: &str) -> Result<()> {
+        self.db.execute("DELETE FROM copy_follows WHERE id = ?", [id])?;
         Ok(())
     }
 

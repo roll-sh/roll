@@ -2186,6 +2186,12 @@ static ROWS: &[Row] = &[
     // A data copy writes the linked database from a source the caller only names (a variable,
     // a reference read as them): deploy on production, write elsewhere, as a deploy there is.
     row("POST", "/v1/apps/services/{id}/environments/{env}/data/copy", "apps", Act::ProductionIf("env"), one(PG, "service")).env(EnvFrom::Param("env")),
+    // A copy that follows its source: reading how far behind it is is read; a cutover redeploys
+    // the environment onto the database it followed into (deploy); a cancel drops the
+    // subscription and the source's slot (write).
+    row("GET", "/v1/apps/services/{id}/environments/{env}/data/copy/{copy}", "apps", R, one(PG, "service")).env(EnvFrom::Param("env")),
+    row("DELETE", "/v1/apps/services/{id}/environments/{env}/data/copy/{copy}", "apps", W, one(PG, "service")).env(EnvFrom::Param("env")),
+    row("POST", "/v1/apps/services/{id}/environments/{env}/data/copy/{copy}/cutover", "apps", DEPLOY, one(PG, "service")).env(EnvFrom::Param("env")),
     row("GET", "/v1/apps/services/{id}/environments/{env}/sandboxes", "apps", R, one(PG, "service")).env(EnvFrom::Param("env")),
     row("POST", "/v1/apps/services/{id}/environments/{env}/sandboxes", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")),
     row("GET", "/v1/apps/services/{id}/environments/{env}/sandboxes/{sbx}", "apps", R, one(PG, "service")).env(EnvFrom::Param("env")),

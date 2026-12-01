@@ -66,8 +66,15 @@ const EXIT_RESTORE: i32 = 67;
 const EXIT_DUMP: i32 = 68;
 const EXIT_EXTENSION: i32 = 69;
 const EXIT_TOOLS: i32 = 70;
+/// A source that can't be followed (`follow`): its `wal_level`, its version, a table with no
+/// replica identity, a publication it couldn't make or that isn't there, a slot it couldn't make.
+pub(crate) const EXIT_FOLLOW: i32 = 71;
+/// A cutover's wait for the target to catch up ran out, or the source's slot is gone.
+pub(crate) const EXIT_LAG: i32 = 72;
+/// The source's slot or publication couldn't be dropped.
+pub(crate) const EXIT_DROP: i32 = 73;
 /// What starts the script's own result lines.
-const MARK: &str = "roll-copy:";
+pub(crate) const MARK: &str = "roll-copy:";
 /// The most extensions of a source a copy makes.
 const MAX_EXTENSIONS: usize = 64;
 
@@ -81,6 +88,35 @@ const EXTENSIONS_SQL: &str = "select encode(convert_to(e.extname, 'UTF8'), 'hex'
 + (select count(*) from pg_catalog.pg_type t where t.typnamespace = n.oid and t.typtype in ('b', 'd', 'e', 'r') and not exists (select 1 from pg_catalog.pg_type el where el.typarray = t.oid) and not exists (select 1 from pg_catalog.pg_depend d where d.classid = 'pg_catalog.pg_type'::regclass and d.objid = t.oid and d.deptype = 'e')) \
 + (select count(*) from pg_catalog.pg_operator o where o.oprnamespace = n.oid and not exists (select 1 from pg_catalog.pg_depend d where d.classid = 'pg_catalog.pg_operator'::regclass and d.objid = o.oid and d.deptype = 'e')) \
 from pg_catalog.pg_extension e join pg_catalog.pg_namespace n on n.oid = e.extnamespace where e.extname <> 'plpgsql' order by 1 limit 65";
+
+/// A followed copy's tables that `UPDATE` and `DELETE` would fail on once a publication for all
+/// tables names them: ordinary, logged and not an extension's, with no replica identity (none
+/// set, or the default with no primary key).
+macro_rules! no_identity {
+    () => {
+        "c.relkind = 'r' and c.relpersistence = 'p' and n.nspname not in ('pg_catalog', 'information_schema') and n.nspname !~ '^pg_' \
+and not exists (select 1 from pg_catalog.pg_depend d where d.classid = 'pg_catalog.pg_class'::regclass and d.objid = c.oid and d.deptype = 'e') \
+and (c.relreplident = 'n' or (c.relreplident = 'd' and not exists (select 1 from pg_catalog.pg_index i where i.indrelid = c.oid and i.indisprimary)))"
+    };
+}
+
+/// What a follow's look reads from the source, one line: its `wal_level`, its version, whether
+/// the publication it was given is there (`-` when none was), how many tables have no replica
+/// identity, and up to three of their names (hex, `,` between; `-` for none). The publication's
+/// name is a plain one rolld checked, in the script's variable.
+const FOLLOW_SQL: &str = concat!(
+    "select current_setting('wal_level'), current_setting('server_version_num'), \
+case when '$ROLL_COPY_PUBLICATION' = '' then '-' when exists (select 1 from pg_catalog.pg_publication where pubname = '$ROLL_COPY_PUBLICATION') then 'yes' else 'no' end, \
+(select count(*) from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace where ",
+    no_identity!(),
+    "), coalesce((select string_agg(encode(convert_to(x, 'UTF8'), 'hex'), ',') from (select n.nspname || '.' || c.relname as x from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace where ",
+    no_identity!(),
+    " order by 1 limit 3) s), '-')"
+);
+
+/// The source's sequences that were ever used, with their `last_value` (names as hex), for a
+/// cutover to set in the target. One the source's role can't read has no `last_value` here.
+const SEQUENCES_SQL: &str = "select encode(convert_to(schemaname, 'UTF8'), 'hex'), encode(convert_to(sequencename, 'UTF8'), 'hex'), last_value from pg_catalog.pg_sequences where last_value is not null order by 1, 2 limit 10001";
 
 /// What the containers run (`{extensions}`: [`EXTENSIONS_SQL`]). Each side's connection is in
 /// its environment (`src`, `dst`: exported in a subshell, so nothing of it is ever an argument).
@@ -97,6 +133,18 @@ from pg_catalog.pg_extension e join pg_catalog.pg_namespace n on n.oid = e.extna
 /// `psql -e` echoes each statement and prints its tag; the filter keeps a line a table (`COPY n`
 /// after its `COPY … FROM stdin`) and the totals. A restore that failed is said before a dump
 /// that did: `pg_dump` dies of the closed pipe then.
+///
+/// A copy that follows its source (`ROLL_COPY_FOLLOW=1`, `crate::data_follow`):
+/// - the look also reads [`FOLLOW_SQL`];
+/// - the copy makes the publication (`ROLL_COPY_MAKE_PUBLICATION=1`), then the slot over a
+///   replication connection with its snapshot exported, and keeps that connection open and idle
+///   while `pg_dump --snapshot` reads at it: the dump has every change before the slot's start,
+///   and the slot every one after;
+/// - `ROLL_COPY_STEP=drain` (a cutover's; no target) waits until the slot has confirmed the
+///   source's position as it was when the step began (`ROLL_COPY_WAIT` seconds at most), then
+///   says the source's sequences ([`SEQUENCES_SQL`]);
+/// - `ROLL_COPY_STEP=drop` (no target) drops the slot (ending its sender first) and the
+///   publication the copy made.
 const SCRIPT: &str = r#"set -u
 side() (
   p=$1; shift
@@ -108,6 +156,46 @@ side() (
 src() { side SRC "$@"; }
 dst() { side DST "$@"; }
 export PGCONNECT_TIMEOUT=20 PGAPPNAME=roll-data-copy
+if [ "$ROLL_COPY_STEP" = drain ]; then
+  l=$(src psql -X -At -v ON_ERROR_STOP=1 -c "select pg_catalog.pg_current_wal_lsn()") || { echo "roll-copy: failed at=source"; exit 66; }
+  case "$l" in ''|*[!0-9A-F/]*) echo "roll-copy: failed at=source"; exit 66 ;; esac
+  i=0
+  while :; do
+    c=$(src psql -X -At -v ON_ERROR_STOP=1 -c "select (confirmed_flush_lsn >= '$l')::text from pg_catalog.pg_replication_slots where slot_name = '$ROLL_COPY_SLOT'") || { echo "roll-copy: failed at=source"; exit 66; }
+    if [ "$c" = true ]; then break; fi
+    if [ -z "$c" ]; then echo "roll-copy: failed at=noslot"; exit 72; fi
+    i=$((i + 1))
+    if [ "$i" -gt "$ROLL_COPY_WAIT" ]; then echo "roll-copy: failed at=lag"; exit 72; fi
+    sleep 1
+  done
+  echo "roll-copy: caught $ROLL_COPY_NONCE $l $i"
+  q=$(mktemp)
+  src psql -X -At -F ' ' -v ON_ERROR_STOP=1 -c "{sequences}" > "$q" || { echo "roll-copy: failed at=source"; exit 66; }
+  while read -r s n v; do echo "roll-copy: seq $ROLL_COPY_NONCE $s $n $v"; done < "$q"
+  echo "roll-copy: drained $ROLL_COPY_NONCE"
+  exit 0
+fi
+if [ "$ROLL_COPY_STEP" = drop ]; then
+  i=0
+  while :; do
+    a=$(src psql -X -At -v ON_ERROR_STOP=1 -c "select coalesce((select coalesce(active_pid::text, 'idle') from pg_catalog.pg_replication_slots where slot_name = '$ROLL_COPY_SLOT'), 'gone')") || { echo "roll-copy: failed at=source"; exit 66; }
+    case "$a" in
+      gone) break ;;
+      idle) src psql -X -q -c "select pg_catalog.pg_drop_replication_slot('$ROLL_COPY_SLOT')" > /dev/null ;;
+      *[!0-9]*) echo "roll-copy: failed at=source"; exit 66 ;;
+      *) src psql -X -q -c "select pg_catalog.pg_terminate_backend($a)" > /dev/null ;;
+    esac
+    i=$((i + 1))
+    if [ "$i" -gt 30 ]; then echo "roll-copy: failed at=slot"; exit 73; fi
+    sleep 1
+  done
+  echo "roll-copy: dropped $ROLL_COPY_NONCE slot"
+  if [ "$ROLL_COPY_MAKE_PUBLICATION" = 1 ]; then
+    src psql -X -q -v ON_ERROR_STOP=1 -c "drop publication if exists $ROLL_COPY_PUBLICATION" || { echo "roll-copy: failed at=publication"; exit 73; }
+    echo "roll-copy: dropped $ROLL_COPY_NONCE publication"
+  fi
+  exit 0
+fi
 n=$(dst psql -X -At -v ON_ERROR_STOP=1 -c "select count(*) from pg_catalog.pg_class c join pg_catalog.pg_namespace n on n.oid = c.relnamespace where c.relkind in ('r', 'p') and n.nspname not in ('pg_catalog', 'information_schema') and n.nspname !~ '^pg_(toast|temp)' and not exists (select 1 from pg_catalog.pg_depend d where d.classid = 'pg_catalog.pg_class'::regclass and d.objid = c.oid and d.deptype = 'e')") || { echo "roll-copy: failed at=target"; exit 65; }
 if [ "$n" != 0 ] && [ "$ROLL_COPY_INTO_EXISTING" != 1 ]; then echo "roll-copy: refused tables=$n"; exit 64; fi
 if [ "$ROLL_COPY_STEP" = look ]; then
@@ -115,6 +203,10 @@ if [ "$ROLL_COPY_STEP" = look ]; then
   printf '%s\n' "$x" | while read -r e s o; do
     if [ -n "$e" ]; then echo "roll-copy: extension $ROLL_COPY_NONCE $e $s $o"; fi
   done
+  if [ "$ROLL_COPY_FOLLOW" = 1 ]; then
+    f=$(src psql -X -At -F ' ' -v ON_ERROR_STOP=1 -c "{follow}") || { echo "roll-copy: failed at=source"; exit 66; }
+    echo "roll-copy: follow $ROLL_COPY_NONCE $f"
+  fi
   echo "roll-copy: looked $ROLL_COPY_NONCE"
   exit 0
 fi
@@ -134,9 +226,24 @@ k=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
 set --
 for s in $ROLL_COPY_SKIP_SCHEMAS; do set -- "$@" "--exclude-schema=\"$s\""; done
 t=$(mktemp -d)
+if [ "$ROLL_COPY_FOLLOW" = 1 ]; then
+  if [ "$ROLL_COPY_MAKE_PUBLICATION" = 1 ]; then
+    src psql -X -q -v ON_ERROR_STOP=1 -c "create publication $ROLL_COPY_PUBLICATION for all tables" || { echo "roll-copy: failed at=publication"; exit 71; }
+  fi
+  mkfifo "$t/repl"
+  src psql "replication=database" -X -At -v ON_ERROR_STOP=1 < "$t/repl" > "$t/slot" &
+  rp=$!
+  exec 3> "$t/repl"
+  echo "CREATE_REPLICATION_SLOT $ROLL_COPY_SLOT LOGICAL pgoutput EXPORT_SNAPSHOT;" >&3
+  while [ ! -s "$t/slot" ] && kill -0 "$rp" 2> /dev/null; do sleep 0.2; done
+  snap=$(cut -d '|' -f 3 "$t/slot")
+  case "$snap" in ''|*[!0-9A-F-]*) echo "roll-copy: failed at=slot"; exit 71 ;; esac
+  echo "roll-copy: slot $ROLL_COPY_NONCE $(cut -d '|' -f 2 "$t/slot")"
+  set -- "$@" "--snapshot=$snap"
+fi
 {
   echo "BEGIN;"
-  src pg_dump --no-owner --no-acl --no-subscriptions "$x" --restrict-key="$k" "$@"
+  src pg_dump --no-owner --no-acl --no-subscriptions --no-publications "$x" --restrict-key="$k" "$@"
   s=$?
   echo "$s" > "$t/dump"
   if [ "$s" = 0 ]; then echo "COMMIT;"; fi
@@ -148,12 +255,18 @@ t=$(mktemp -d)
   /^COPY [0-9]+$/ { if (table != "") { printf "%s: %d rows\n", table, $2; fflush(); tables++; rows += $2; table = "" } next }
   END { printf "tables=%d rows=%d\n", tables, rows > out }
 '
+if [ "$ROLL_COPY_FOLLOW" = 1 ]; then exec 3>&-; wait "$rp"; fi
 d=$(cat "$t/dump" 2> /dev/null || echo 1)
 r=$(cat "$t/restore" 2> /dev/null || echo 1)
 if [ "$r" != 0 ]; then echo "roll-copy: failed at=restore"; exit 67; fi
 if [ "$d" != 0 ]; then echo "roll-copy: failed at=dump"; exit 68; fi
 echo "roll-copy: ok $(cat "$t/total")"
 "#;
+
+/// The containers' script, its SQL in place.
+pub(crate) fn script() -> String {
+    SCRIPT.replace("{extensions}", EXTENSIONS_SQL).replace("{follow}", FOLLOW_SQL).replace("{sequences}", SEQUENCES_SQL)
+}
 
 /// One of the source's extensions, as the look said it.
 #[derive(Debug, PartialEq)]
@@ -209,14 +322,14 @@ impl Drop for Slot {
 
 /// One side's connection, as libpq's variables take it. Its `Debug` shows no part of it.
 #[derive(Clone, PartialEq)]
-struct Conn {
+pub(crate) struct Conn {
     host: String,
     /// The address to dial instead of resolving `host` (which stays the name TLS and the
     /// server see).
-    hostaddr: String,
+    pub(crate) hostaddr: String,
     port: u16,
     user: String,
-    password: String,
+    pub(crate) password: String,
     database: String,
     sslmode: String,
     channel_binding: String,
@@ -232,7 +345,7 @@ impl std::fmt::Debug for Conn {
 impl Conn {
     /// A `postgres://` URL's parts. `what` names the side in an error, which never holds any of
     /// the URL but a query parameter's name.
-    fn parse(url: &url::Url, what: &str) -> Result<Conn> {
+    pub(crate) fn parse(url: &url::Url, what: &str) -> Result<Conn> {
         let bad = |why: &str| Error::BadRequest(format!("{what} {why}"));
         if !matches!(url.scheme(), "postgres" | "postgresql") {
             return Err(bad("isn't a postgres:// URL"));
@@ -268,7 +381,22 @@ impl Conn {
     /// As the container's variables, under `ROLL_COPY_<side>_`. `ADDRESS` is the host and port
     /// in one (nothing reads it in the container): where the runtime sees which of this node's
     /// link relays the container needs on its network (`runtime::links::ports`).
-    fn vars(&self, side: &str) -> Vec<(String, String)> {
+    /// As a followed copy's subscription dials it, from the target's server.
+    pub(crate) fn follow_source(&self) -> crate::integrations::FollowSource {
+        crate::integrations::FollowSource {
+            host: self.host.clone(),
+            hostaddr: self.hostaddr.clone(),
+            port: self.port,
+            user: self.user.clone(),
+            password: self.password.clone(),
+            database: self.database.clone(),
+            sslmode: self.sslmode.clone(),
+            channel_binding: self.channel_binding.clone(),
+            options: self.options.clone(),
+        }
+    }
+
+    pub(crate) fn vars(&self, side: &str) -> Vec<(String, String)> {
         [
             ("ADDRESS", format!("{}:{}", self.host, self.port)),
             ("HOST", self.host.clone()),
@@ -297,7 +425,7 @@ impl Apps {
     /// `POST …/environments/{env}/data/copy`: the copy started, as the job it runs as.
     pub async fn start_data_copy(self: &Arc<Self>, service: &str, env: &str, body: Value, who: Asker<'_>, grants: [Option<&roll_auth::Grant>; 2]) -> Result<Job> {
         let o = body.as_object().cloned().unwrap_or_default();
-        crate::only_fields(&o, &["from_var", "from_secret_ref", "into_existing", "link"])?;
+        crate::only_fields(&o, &["from_var", "from_secret_ref", "into_existing", "link", "follow", "publication"])?;
         let text = |k: &str| match o.get(k) {
             None | Some(Value::Null) => Ok(None),
             Some(Value::String(s)) if !s.trim().is_empty() && s.len() <= 512 => Ok(Some(s.trim().to_string())),
@@ -309,11 +437,19 @@ impl Apps {
             (None, Some(_)) => return Err(Error::BadRequest("from_secret_ref is a roll:// reference (roll://production/OLD_DATABASE_URL)".into())),
             _ => return Err(Error::BadRequest("one of from_var (a variable of this environment that holds the source's URL) and from_secret_ref (a roll:// reference to it)".into())),
         };
-        let into_existing = match o.get("into_existing") {
-            None | Some(Value::Null) => false,
-            Some(Value::Bool(b)) => *b,
-            Some(_) => return Err(Error::BadRequest("into_existing is a boolean".into())),
+        let flag = |k: &str| match o.get(k) {
+            None | Some(Value::Null) => Ok(false),
+            Some(Value::Bool(b)) => Ok(*b),
+            Some(_) => Err(Error::BadRequest(format!("{k} is a boolean"))),
         };
+        let (into_existing, follow) = (flag("into_existing")?, flag("follow")?);
+        // A publication of the user's own on the source (one the source's role may not make).
+        let publication = text("publication")?;
+        match (&publication, follow) {
+            (Some(_), false) => return Err(Error::BadRequest("publication is for a copy that follows its source (follow)".into())),
+            (Some(p), true) if !crate::data_follow::plain_name(p) => return Err(Error::BadRequest("publication is a publication's name: lowercase letters, digits and _".into())),
+            _ => {}
+        }
         self.refuse_capped(service)?;
         self.refuse_paused(service, env).await?;
         let (svc, row) = self.service_env(service, env).await?;
@@ -343,6 +479,8 @@ impl Apps {
         // The source's URL, read where it's kept; from here on it's only ever a `Conn`.
         let (url, vars) = self.copy_source(&svc, &row, &from, who).await?;
         let mut source = Conn::parse(&url, "the source")?;
+        // How a follow's subscription dials it (the target's server, not a container).
+        let mut dial = source.clone();
         let roll_db = self.deps.resources.roll_database(&url).await;
         if let Some(db) = &roll_db {
             if *db == target_ref {
@@ -350,18 +488,32 @@ impl Apps {
             }
             self.may_read_database(&svc.project, db, grants)?;
         }
-        if roll_db.is_some() || self.cfg.allow_private {
+        let reach = roll_db.is_some() || self.cfg.allow_private;
+        if reach {
             // One of roll's own, or the operator allows private addresses (local development):
             // a database on this host's loopback is reached as a link's is.
             let reached = url::Url::parse(&self.deps.runtime.reach(url.as_str())).map_err(|_| Error::Internal("the source's address couldn't be rewritten for the container".into()))?;
             source = Conn::parse(&reached, "the source")?;
         } else {
             source.hostaddr = public_address(&url).await?;
+            dial.hostaddr = source.hostaddr.clone();
         }
         let branch = branches.into_iter().find(|(k, r, _)| *k == LinkKind::Postgres && *r == target_ref).map(|(_, _, m)| m);
         if own_data && branch.is_none() {
             return Err(Error::Refused(Code::NotDeployed, format!("{env} has data of its own and no branch of {target_ref} yet: deploy it first")));
         }
+        if follow && own_data {
+            return Err(Error::BadRequest(format!("{env} has data of its own: a copy that follows its source copies into the linked database itself, from another environment")));
+        }
+        // A follow holds the environment's copy until it's cut over or canceled.
+        if let Some(id) = self.follows_in(service, env).await? {
+            return Err(Error::Refused(Code::LimitReached, format!("copy {id} follows its source in {env}: cut it over or cancel it first (roll apps data copy --cutover {id}, --cancel {id})")));
+        }
+        let follow = follow.then(|| {
+            let name = format!("roll_copy_{}", crate::model::random(12));
+            let kept = crate::data_follow::Kept { url: url.to_string(), hostaddr: dial.hostaddr.clone(), reach };
+            crate::data_follow::FollowPlan { publication: publication.clone().unwrap_or_else(|| name.clone()), make: publication.is_none(), name, kept: serde_json::to_string(&kept).expect("JSON"), dial: dial.follow_source() }
+        });
 
         // One copy at a time: its slot, taken under the lock that counts the environment's jobs,
         // before anything is made for it (a second request makes no role to refuse with).
@@ -418,7 +570,7 @@ impl Apps {
             }
         };
         let kept = login.as_ref().map(|l| l.kept.clone());
-        let started = self.copy_job(&svc, &row, &live, &tpl.deployment, &from, &target_ref, source, login, branch, minted, into_existing, slot).await;
+        let started = self.copy_job(&svc, &row, &live, &tpl.deployment, &from, &target_ref, source, login, branch, minted, into_existing, follow, slot).await;
         if started.is_err()
             && let Some(kept) = &kept
         {
@@ -481,6 +633,7 @@ impl Apps {
         branch: Option<crate::integrations::Minted>,
         minted: Option<crate::integrations::Minted>,
         into_existing: bool,
+        follow: Option<crate::data_follow::FollowPlan>,
         slot: Slot,
     ) -> Result<Job> {
         let (service, env) = (svc.id.as_str(), row.name.as_str());
@@ -499,13 +652,23 @@ impl Apps {
         vars.extend(target.vars("DST"));
         vars.push(("ROLL_COPY_INTO_EXISTING".into(), if into_existing { "1" } else { "0" }.into()));
         vars.push(("ROLL_COPY_NONCE".into(), nonce.clone()));
+        vars.extend(crate::data_follow::FollowPlan::vars(follow.as_ref()));
 
         let what = match from {
             Source::Var(v) => format!("data copy: {v} into postgres {target_ref}"),
             Source::Ref(r) => format!("data copy: {r} into postgres {target_ref}"),
         };
+        let what = if follow.is_some() { format!("{what}, following") } else { what };
         let (sid, e, dep) = (service.to_string(), env.to_string(), deployment.to_string());
         let job = self.db(move |s| s.add_job(&sid, &e, &dep, &what, 1, 0, 1)).await?;
+        // What a follow makes is recorded before any of it is made.
+        if let Some(plan) = &follow
+            && let Err(e) = self.follow_record(&job.id, service, env, target_ref, plan).await
+        {
+            let id = job.id.clone();
+            let _ = self.db(move |s| s.finish_job(&id, RunStatus::Failed, None)).await;
+            return Err(e);
+        }
         {
             let mut running = self.running_jobs.lock();
             running.insert(job.id.clone(), crate::env_key(service, env));
@@ -528,6 +691,7 @@ impl Apps {
         let cancel = CancellationToken::new();
         self.cancels.lock().insert(job.id.clone(), cancel.clone());
         let (this, live, id, sid, target_ref) = (self.clone(), live.clone(), job.id.clone(), service.to_string(), target_ref.to_string());
+        let host = source.host.clone();
         tokio::spawn(async move {
             let began = std::time::Instant::now();
             let sys = log.stream(Stream::System);
@@ -548,8 +712,8 @@ impl Apps {
                 v.extend(more);
                 v
             };
-            let script = SCRIPT.replace("{extensions}", EXTENSIONS_SQL);
-            let (status, code) = match this.job_slots.clone().acquire_owned().await {
+            let script = script();
+            let (mut status, mut code) = match this.job_slots.clone().acquire_owned().await {
                 Err(_) => ended(Err(anyhow::anyhow!("this node is shutting down"))),
                 Ok(_slot) => 'copy: {
                     // The look: the target's tables, the source's extensions.
@@ -596,6 +760,15 @@ impl Apps {
                         sys.line(format!("refused: postgres {target_ref} can't have {} the source uses: {}. Drop {} on the source, or copy without {}. Nothing was copied", if said.len() == 1 { "an extension" } else { "extensions" }, said.join("; "), if said.len() == 1 { "it" } else { "them" }, if said.len() == 1 { "it" } else { "them" }));
                         break 'copy (RunStatus::Failed, Some(EXIT_EXTENSION));
                     }
+                    if let Some(plan) = &follow {
+                        match crate::data_follow::read_look(&lines, &nonce).map(|look| crate::data_follow::refusal(&look, &host, plan)) {
+                            Ok(None) => {}
+                            Ok(Some(why)) | Err(why) => {
+                                sys.line(format!("refused: {why}. Nothing was copied"));
+                                break 'copy (RunStatus::Failed, Some(EXIT_FOLLOW));
+                            }
+                        }
+                    }
                     if !wanted.is_empty() {
                         sys.line(format!("the source's extensions, made first: {}", wanted.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")));
                     }
@@ -606,6 +779,9 @@ impl Apps {
                         Some(_) => String::new(),
                         None => wanted.iter().map(|(n, s)| format!("{n} {s}\n")).collect(),
                     };
+                    if follow.is_some() {
+                        this.follow_slot_soon(&id).await;
+                    }
                     ended(live.run_tool(&image, &script, step("copy", vec![("ROLL_COPY_EXTENSIONS".into(), own), ("ROLL_COPY_SKIP_SCHEMAS".into(), skip.join(" "))]), SIZE, TIMEOUT, log.clone(), cancel).await)
                 }
             };
@@ -630,12 +806,37 @@ impl Apps {
                     }
                 }
                 (RunStatus::Failed, Some(EXIT_TOOLS)) => sys.line("failed: the tools' image has no pg_dump --restrict-key, which a copy doesn't run without. Nothing was copied"),
+                // Said where it was refused, when rolld refused it (the look).
+                (RunStatus::Failed, Some(EXIT_FOLLOW)) => {
+                    if let (Some(at), Some(plan)) = (word("at"), &follow)
+                        && let Some(why) = crate::data_follow::failed_at(&at, plan)
+                    {
+                        sys.line(format!("failed: {why}"));
+                    }
+                }
                 (RunStatus::Failed, c) => sys.line(format!("failed ({}): the transaction was rolled back, postgres {target_ref}'s tables are as they were", c.map_or("no exit code".into(), |c| format!("exit {c}")))),
                 (s, _) => sys.line(format!("{}: the transaction was rolled back, postgres {target_ref}'s tables are as they were", s.as_str())),
             }
-            // The copy's own role goes; what it made is the database's owner role's.
+            // The copy's own role goes; what it made is the database's owner role's (whose tables
+            // a follow's subscription then applies as).
             if let Some(kept) = kept {
                 this.end_copy_login(&sid, &target_ref, &kept).await;
+            }
+            let mut following = false;
+            if let Some(plan) = &follow {
+                if status == RunStatus::Succeeded {
+                    match this.follow_subscribe(&id, &target_ref, plan).await {
+                        Ok(said) => {
+                            following = true;
+                            sys.line(said);
+                        }
+                        Err(why) => {
+                            sys.line(format!("failed: {why}. The copied rows stay; the source's slot and publication are dropped"));
+                            (status, code) = (RunStatus::Failed, Some(EXIT_FOLLOW));
+                        }
+                    }
+                }
+                this.follow_job_ended(&id, status, following);
             }
             this.cancels.lock().remove(&id);
             this.running_jobs.lock().remove(&id);

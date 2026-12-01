@@ -107,6 +107,8 @@ pub struct Fake {
     pub copies: Mutex<Vec<InstanceSpec>>,
     pub copy_target_tables: AtomicU64,
     pub copy_source_extensions: Mutex<Vec<(String, String, u64)>>,
+    /// A followed copy's source: its `wal_level` (empty: `logical`).
+    pub copy_source_wal: Mutex<String>,
     /// Each closed network's interception: whether its egress proxies have one.
     pub intercepted: Mutex<std::collections::HashMap<String, bool>>,
     /// Each `dial` to another port of an instance: the instance and the port.
@@ -558,21 +560,42 @@ impl Runtime for Fake {
             return Ok(None);
         }
         // A data copy's tools: the target's check, then two tables' rows and the totals, as the
-        // script says them.
-        if var(&spec, "ROLL_COPY_DST_HOST").is_some() {
+        // script says them; a follow's steps on the source alone (a cutover's catching up, with
+        // one sequence, and the slot's drop).
+        if var(&spec, "ROLL_COPY_SRC_HOST").is_some() {
             let tables = self.copy_target_tables.load(Ordering::SeqCst);
             let hex = |s: &str| s.bytes().map(|b| format!("{b:02x}")).collect::<String>();
             let nonce = var(&spec, "ROLL_COPY_NONCE").unwrap_or_default();
-            let code = if tables > 0 && var(&spec, "ROLL_COPY_INTO_EXISTING") != Some("1") {
+            let step = var(&spec, "ROLL_COPY_STEP").unwrap_or_default();
+            let code = if step == "drain" {
+                log.line(format!("roll-copy: caught {nonce} 0/16B3F48 1"));
+                log.line(format!("roll-copy: seq {nonce} {} {} 42", hex("public"), hex("users_id_seq")));
+                log.line(format!("roll-copy: drained {nonce}"));
+                0
+            } else if step == "drop" {
+                log.line(format!("roll-copy: dropped {nonce} slot"));
+                if var(&spec, "ROLL_COPY_MAKE_PUBLICATION") == Some("1") {
+                    log.line(format!("roll-copy: dropped {nonce} publication"));
+                }
+                0
+            } else if tables > 0 && var(&spec, "ROLL_COPY_INTO_EXISTING") != Some("1") {
                 log.line(format!("roll-copy: refused tables={tables}"));
                 64
             } else if var(&spec, "ROLL_COPY_STEP") == Some("look") {
                 for (name, schema, shared) in self.copy_source_extensions.lock().iter() {
                     log.line(format!("roll-copy: extension {nonce} {} {} {shared}", hex(name), hex(schema)));
                 }
+                if var(&spec, "ROLL_COPY_FOLLOW") == Some("1") {
+                    let wal = Some(self.copy_source_wal.lock().clone()).filter(|w| !w.is_empty()).unwrap_or_else(|| "logical".into());
+                    let made = if var(&spec, "ROLL_COPY_MAKE_PUBLICATION") == Some("1") { "no" } else { "yes" };
+                    log.line(format!("roll-copy: follow {nonce} {wal} 180001 {made} 0 -"));
+                }
                 log.line(format!("roll-copy: looked {nonce}"));
                 0
             } else {
+                if var(&spec, "ROLL_COPY_FOLLOW") == Some("1") {
+                    log.line(format!("roll-copy: slot {nonce} 0/16B3F00"));
+                }
                 log.line("public.users: 2 rows");
                 log.line("public.orders: 5 rows");
                 log.line("roll-copy: ok tables=2 rows=7");

@@ -1,0 +1,864 @@
+//! A copy that follows its source (`roll apps data copy --follow`, `follow: true` on
+//! `POST …/data/copy`; Neon's logical-replication import, Heroku's follower then promote, AWS
+//! DMS): the copy as `crate::data_copy` makes it, then the source's changes streamed into the
+//! target until a cutover, so moving a large database takes minutes of downtime, not the hour
+//! its dump takes.
+//!
+//! - **Lined up.** The copy makes a publication for all tables on the source (or takes the one
+//!   it's given), then a logical replication slot with its snapshot exported, and dumps at that
+//!   snapshot; after the restore the target subscribes on that slot copying no rows
+//!   (`copy_data = false`). Every change is in exactly one of the two.
+//! - **The subscription is roll's**: made as the target's superuser through pg-control
+//!   ([`Resources::copy_subscribe`](crate::integrations::Resources::copy_subscribe)), so the app's
+//!   role can neither read its connection (the source's password, `pg_subscription.subconninfo`)
+//!   nor change it, and it applies as each table's owner. The source is dialed at the address
+//!   the copy checked, as the copy's containers dial it.
+//! - **Recorded first** (`copy_follows`, the source's URL sealed): whatever stops, what was made
+//!   on either side is dropped by a cancel, a cutover, the copy's own failure, or the minute's
+//!   pass (an abandoned follow after [`Config::copy_follow_max`](crate::Config), a day after
+//!   its warning event). A slot left on the source keeps its WAL until its disk fills.
+//! - **The source's side runs in containers** on the environment's network, as the copy's do
+//!   (`ROLL_COPY_STEP=drain`, `drop`): rolld never dials a tenant's database itself.
+//! - **A cutover**: the environment in maintenance (a worker or a cron, which has none, paused),
+//!   the target caught up with the source, its sequences set from the source's, the subscription,
+//!   slot and publication dropped, the environment redeployed with the linked database's
+//!   `DATABASE_URL` (its own variable of that name, the old database's, removed) and served
+//!   again. Each step's outcome is the answer.
+
+use crate::data_copy::{Conn, DEFAULT_IMAGE, EXIT_DROP, EXIT_FOLLOW, EXIT_LAG, MARK};
+use crate::integrations::{FollowSource, Subscription};
+use crate::logs::Stream;
+use crate::model::{DeployStatus, LinkKind, RunStatus, RunType};
+use crate::store::{CopyFollow, FollowState};
+use crate::{Apps, Error, Result};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The source's steps' container: small, they only run `psql`.
+const STEP_SIZE: (f64, u32) = (0.25, 256);
+/// How long a cutover waits for the target to catch up, unless it says.
+const CATCH_UP: u64 = 60;
+/// How long a cutover's redeploy has to go live.
+const REDEPLOY: Duration = Duration::from_secs(15 * 60);
+/// How long after a failed end the minute's pass tries again.
+const RETRY_MS: i64 = 10 * 60_000;
+/// The message an environment shows while its database moves.
+const MAINTENANCE: &str = "Moving the database: back in a moment.";
+
+/// What a follow starts with ([`crate::data_copy`] makes it before its job).
+pub(crate) struct FollowPlan {
+    /// The slot's and the subscription's name (`roll_copy_…`).
+    pub name: String,
+    pub publication: String,
+    /// The copy makes the publication (none was given).
+    pub make: bool,
+    /// [`Kept`] as JSON, sealed in the record.
+    pub kept: String,
+    /// The source as the target's server dials it.
+    pub dial: FollowSource,
+}
+
+impl FollowPlan {
+    /// The script's variables for it (none of it: a copy that doesn't follow).
+    pub(crate) fn vars(plan: Option<&FollowPlan>) -> Vec<(String, String)> {
+        let (on, slot, publication, make) = match plan {
+            Some(p) => ("1", p.name.as_str(), p.publication.as_str(), if p.make { "1" } else { "0" }),
+            None => ("0", "", "", "0"),
+        };
+        [("ROLL_COPY_FOLLOW", on), ("ROLL_COPY_SLOT", slot), ("ROLL_COPY_PUBLICATION", publication), ("ROLL_COPY_MAKE_PUBLICATION", make)].into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+}
+
+/// The source as a follow keeps it (sealed): its URL as given, the address it was checked at
+/// (empty when it isn't pinned), and whether containers reach it through the runtime (one of
+/// roll's own databases, or private addresses allowed), as the copy reached it.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct Kept {
+    pub url: String,
+    pub hostaddr: String,
+    pub reach: bool,
+}
+
+/// A name a slot, a publication and a subscription all take unquoted (pg-control's
+/// `subscriptions::plain_name`).
+pub(crate) fn plain_name(name: &str) -> bool {
+    let b = name.as_bytes();
+    !b.is_empty() && b.len() <= 63 && !b[0].is_ascii_digit() && !name.starts_with("pg_") && b.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
+}
+
+/// What a follow's look said about the source.
+#[derive(Debug, PartialEq)]
+pub(crate) struct Look {
+    pub wal_level: String,
+    pub version: u32,
+    /// Whether the publication it was given is there (None: it was given none).
+    pub publication: Option<bool>,
+    /// Tables `UPDATE` and `DELETE` would fail on under a publication for all tables, and up to
+    /// three of their names.
+    pub no_identity: u64,
+    pub names: Vec<String>,
+}
+
+/// The look's follow line, read (only the run's own word counts). A name that isn't plain
+/// enough to show is left out of `names`.
+pub(crate) fn read_look(lines: &[String], nonce: &str) -> std::result::Result<Look, String> {
+    let line = lines.iter().find_map(|l| l.strip_prefix(MARK)?.trim().strip_prefix("follow ")?.strip_prefix(nonce).map(str::trim)).ok_or("the source's settings couldn't be read")?;
+    let w: Vec<&str> = line.split_whitespace().collect();
+    let [wal, version, publication, count, names] = w.as_slice() else { return Err("the source's settings couldn't be read".into()) };
+    let unhex = |h: &str| hex::decode(h).ok().and_then(|b| String::from_utf8(b).ok());
+    Ok(Look {
+        wal_level: wal.chars().filter(|c| c.is_ascii_alphanumeric()).take(16).collect(),
+        version: version.parse().map_err(|_| "the source's version couldn't be read")?,
+        publication: match *publication {
+            "-" => None,
+            p => Some(p == "yes"),
+        },
+        no_identity: count.parse().map_err(|_| "the source's tables couldn't be read")?,
+        names: names.split(',').filter(|n| *n != "-").filter_map(unhex).filter(|n| n.len() <= 127 && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')).collect(),
+    })
+}
+
+/// Where a source is, by its host, for what to say when it can't be followed.
+#[derive(Debug, PartialEq)]
+enum Platform {
+    Heroku,
+    Rds,
+    Neon,
+    Supabase,
+    CloudSql,
+    Elsewhere,
+}
+
+fn platform(host: &str) -> Platform {
+    let h = host.trim_end_matches('.').to_ascii_lowercase();
+    if h.ends_with(".compute-1.amazonaws.com") || h.ends_with(".compute.amazonaws.com") {
+        Platform::Heroku
+    } else if h.ends_with(".rds.amazonaws.com") {
+        Platform::Rds
+    } else if h.ends_with(".neon.tech") {
+        Platform::Neon
+    } else if h.ends_with(".supabase.co") || h.ends_with(".supabase.com") {
+        Platform::Supabase
+    } else if h.ends_with(".cloudsql.goog") || h.ends_with(".sql.goog") {
+        Platform::CloudSql
+    } else {
+        Platform::Elsewhere
+    }
+}
+
+/// Why a source can't be followed, from its look; None: it can.
+pub(crate) fn refusal(look: &Look, host: &str, plan: &FollowPlan) -> Option<String> {
+    if look.version < 100_000 {
+        return Some("the source is a Postgres older than 10, which has no logical replication: copy once instead (without --follow)".into());
+    }
+    if look.wal_level != "logical" {
+        let how = match platform(host) {
+            Platform::Heroku => "Heroku Postgres doesn't replicate to a server outside Heroku, so it can't be followed: copy once instead (without --follow), with the old app in maintenance",
+            Platform::Rds => "on RDS, set rds.logical_replication = 1 in the instance's parameter group (Aurora: the cluster's), then reboot it",
+            Platform::Neon => "on Neon, turn on logical replication in the project's settings (it restarts the project's computes)",
+            Platform::Supabase => "Supabase's projects have it on: use the database's direct connection (db.<project>.supabase.co, port 5432), not the pooler",
+            Platform::CloudSql => "on Cloud SQL, set the cloudsql.logical_decoding flag on, which restarts the instance",
+            Platform::Elsewhere => "set wal_level = logical on the source's server (ALTER SYSTEM SET wal_level = logical, or its platform's setting) and restart it",
+        };
+        return Some(format!("the source's wal_level is {}, and following it needs logical: {how}", if look.wal_level.is_empty() { "unknown" } else { &look.wal_level }));
+    }
+    if !plan.make && look.publication != Some(true) {
+        return Some(format!("the source has no publication {}: make it there (CREATE PUBLICATION {} FOR ALL TABLES), or leave publication out for the copy to make one", plan.publication, plan.publication));
+    }
+    if plan.make && look.no_identity > 0 {
+        let named = if look.names.is_empty() { String::new() } else { format!(" ({}{})", look.names.join(", "), if look.no_identity as usize > look.names.len() { ", …" } else { "" }) };
+        return Some(format!(
+            "the source has {} {} with no primary key or replica identity{named}: under a publication for all tables, an UPDATE or DELETE on one fails on the source. Give each a primary key, or ALTER TABLE … REPLICA IDENTITY FULL, and copy again",
+            look.no_identity,
+            if look.no_identity == 1 { "table" } else { "tables" }
+        ));
+    }
+    None
+}
+
+/// What a script's failure in a follow's own steps means (`at=`); None: one the copy says.
+pub(crate) fn failed_at(at: &str, plan: &FollowPlan) -> Option<String> {
+    Some(match at {
+        "publication" => format!(
+            "the source's role may not make a publication for all tables (that's a superuser's; rds_superuser's on RDS). Make it there as one (CREATE PUBLICATION roll_copy FOR ALL TABLES), then copy again with --publication roll_copy (publication). Nothing was copied ({} wasn't made)",
+            plan.publication
+        ),
+        "slot" => "the source's role couldn't make a replication slot (psql's line above says why): it needs the REPLICATION attribute (ALTER ROLE … WITH REPLICATION; GRANT rds_replication on RDS), and the server a free slot (max_replication_slots). Nothing was copied".to_string(),
+        _ => return None,
+    })
+}
+
+/// What the minute's pass does with a follow that has followed since `since` (ms), `max` at
+/// most.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Due {
+    Keep,
+    /// Its warning event, once: it ends a day (a seventh of `max`, when shorter) from now.
+    Warn,
+    /// Abandoned: ended.
+    End,
+}
+
+pub(crate) fn due(since: i64, now: i64, max: Duration, warned: bool) -> Due {
+    let max = max.as_millis() as i64;
+    let before = (max / 7).min(86_400_000);
+    if now >= since + max {
+        Due::End
+    } else if !warned && now >= since + max - before {
+        Due::Warn
+    } else {
+        Due::Keep
+    }
+}
+
+/// How ending a follow went, each side.
+pub(crate) struct Ended {
+    pub subscription: std::result::Result<(), String>,
+    pub source: std::result::Result<(), String>,
+}
+
+impl Ended {
+    fn ok(&self) -> bool {
+        self.subscription.is_ok() && self.source.is_ok()
+    }
+}
+
+impl Apps {
+    /// A followed copy of this environment's, or 404.
+    async fn follow_of(self: &Arc<Self>, service: &str, env: &str, id: &str) -> Result<CopyFollow> {
+        let i = id.to_string();
+        match self.db(move |s| s.copy_follow(&i)).await? {
+            Some(f) if f.service == service && f.env == env => Ok(f),
+            _ => Err(Error::NotFound(format!("no copy {id} follows a source in {env}"))),
+        }
+    }
+
+    /// Whether a copy follows its source in this environment now (one at a time).
+    pub(crate) async fn follows_in(self: &Arc<Self>, service: &str, env: &str) -> Result<Option<String>> {
+        let rows = self.db(|s| s.copy_follows()).await?;
+        Ok(rows.into_iter().find(|f| f.service == service && f.env == env).map(|f| f.id))
+    }
+
+    /// `GET …/data/copy/{id}`: where a followed copy is, and how far behind its source the
+    /// target is, as the target's subscription reads it now.
+    pub async fn data_copy(self: &Arc<Self>, service: &str, env: &str, id: &str) -> Result<Value> {
+        let f = self.follow_of(service, env, id).await?;
+        let lag = match f.state {
+            FollowState::Following | FollowState::CuttingOver => self.deps.resources.copy_subscription(LinkKind::Postgres, &f.target_ref, &f.name).await.ok().flatten(),
+            _ => None,
+        };
+        Ok(self.follow_json(&f, lag))
+    }
+
+    fn follow_json(&self, f: &CopyFollow, lag: Option<Subscription>) -> Value {
+        json!({
+            "id": f.id,
+            "database": f.target_ref,
+            "state": f.state,
+            "subscription": f.name,
+            "publication": f.publication,
+            "made_publication": f.made_publication,
+            "started_at": f.started,
+            "following_since": f.following_since,
+            "ends_at": f.following_since.map(|s| s + self.cfg.copy_follow_max.as_millis() as i64),
+            "lag": lag,
+            "said": f.said,
+        })
+    }
+
+    /// The source's side of a follow: a step of the script (`drain`, `drop`) in a container on
+    /// the environment's network, with the source as the copy reached it. Its result lines (the
+    /// run's own word), or why it failed with the tool's last line (passwords taken out).
+    async fn source_step(self: &Arc<Self>, f: &CopyFollow, step: &str, more: Vec<(String, String)>, timeout: Duration) -> std::result::Result<Vec<String>, String> {
+        let (sid, en) = (f.service.clone(), f.env.clone());
+        let live = self.load_live(&sid, &en).await.map_err(|e| format!("{en} can't run the source's step: {e}"))?;
+        if live.template().is_none() {
+            return Err(format!("nothing is deployed in {en} to reach the source from"));
+        }
+        let i = f.id.clone();
+        let kept: Kept = self.db(move |s| s.copy_follow_source(&i)).await.ok().and_then(|k| serde_json::from_str(&k).ok()).ok_or("the source's URL couldn't be read")?;
+        let src = self.container_conn(&kept).map_err(|e| e.to_string())?;
+        let nonce = crate::model::random(16);
+        let mut vars = src.vars("SRC");
+        vars.extend(FollowPlan::vars(Some(&FollowPlan { name: f.name.clone(), publication: f.publication.clone(), make: f.made_publication, kept: String::new(), dial: src.follow_source() })));
+        vars.push(("ROLL_COPY_STEP".into(), step.to_string()));
+        vars.push(("ROLL_COPY_NONCE".into(), nonce.clone()));
+        vars.extend(more);
+        let key = format!("copy-step:{}:{}", f.id, crate::model::random(6));
+        let enc = |s: &str| percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string();
+        let dep = live.template().map(|t| t.deployment.clone()).unwrap_or_default();
+        self.logs.redact(&key, &dep, [src.password.clone(), enc(&src.password), kept.url.clone()].into_iter().filter(|s| s.len() >= 4).collect());
+        let log = self.logs.sink(key.clone(), Stream::Stdout);
+        let ran = live.run_tool(DEFAULT_IMAGE, &crate::data_copy::script(), vars, STEP_SIZE, timeout, log, tokio_util::sync::CancellationToken::new()).await;
+        self.logs.flush().await;
+        let lines: Vec<String> = self.logs.tail(&key, 10_100, None).await.into_iter().map(|l| l.text).collect();
+        self.logs.retire(&key);
+        let last = || lines.iter().rev().find(|l| !l.starts_with(MARK)).map(|l| format!(": {}", l.chars().take(300).collect::<String>())).unwrap_or_default();
+        let at = lines.iter().rev().find_map(|l| l.strip_prefix(MARK)?.trim().strip_prefix("failed at=").map(str::to_string));
+        match ran {
+            // `roll-copy: <word> <nonce> …`, as `<word> …`: only the run's own lines.
+            Ok(e) if e.code == Some(0) => Ok(lines
+                .iter()
+                .filter_map(|l| {
+                    let (word, rest) = l.strip_prefix(MARK)?.trim().split_once(' ')?;
+                    let rest = rest.strip_prefix(nonce.as_str())?;
+                    Some(format!("{word}{rest}"))
+                })
+                .collect()),
+            Ok(e) if e.timed_out => Err(format!("the source's step ran out of time{}", last())),
+            Ok(e) => Err(match (e.code, at.as_deref()) {
+                (Some(EXIT_LAG), Some("lag")) => "the target didn't catch up with the source in time: something still writes to the source (another app, a worker, a cron), or the subscription can't keep up".to_string(),
+                (Some(EXIT_LAG), _) => format!("the source has no slot {}: the follow can't catch up (cancel it and copy again)", f.name),
+                (Some(EXIT_DROP), _) | (Some(66), _) => format!("the source couldn't be reached or changed{}", last()),
+                (c, _) => format!("the source's step failed ({}){}", c.map_or("no exit code".into(), |c| format!("exit {c}")), last()),
+            }),
+            Err(e) => Err(format!("the source's step didn't start: {e:#}")),
+        }
+    }
+
+    /// The source as a container reaches it, from what the follow kept.
+    fn container_conn(&self, kept: &Kept) -> Result<Conn> {
+        let url = url::Url::parse(&kept.url).map_err(|_| Error::Internal("the source's URL doesn't parse".into()))?;
+        if kept.reach {
+            let reached = url::Url::parse(&self.deps.runtime.reach(url.as_str())).map_err(|_| Error::Internal("the source's address couldn't be rewritten for the container".into()))?;
+            return Conn::parse(&reached, "the source");
+        }
+        let mut c = Conn::parse(&url, "the source")?;
+        c.hostaddr = kept.hostaddr.clone();
+        Ok(c)
+    }
+
+    /// Both sides of a follow dropped: the target's subscription first (which ends its sender on
+    /// the source), then the source's slot and the publication the copy made. A side that's
+    /// done stays done; once both are, the record is forgotten. One that fails is recorded with
+    /// what to do by hand, and tried again by the minute's pass. Works with the target gone.
+    pub(crate) async fn end_follow(self: &Arc<Self>, id: &str) -> Ended {
+        let i = id.to_string();
+        let Ok(Some(f)) = self.db(move |s| s.copy_follow(&i)).await else { return Ended { subscription: Ok(()), source: Ok(()) } };
+        let subscription = match f.subscribed {
+            false => Ok(()),
+            true => match self.deps.resources.copy_unsubscribe(LinkKind::Postgres, &f.target_ref, &f.name).await {
+                Ok(()) => {
+                    let i = f.id.clone();
+                    let _ = self.db(move |s| s.mark_copy_follow(&i, None, Some(false))).await;
+                    Ok(())
+                }
+                Err(e) => Err(format!("postgres {}'s subscription {} couldn't be dropped: {e:#}", f.target_ref, f.name)),
+            },
+        };
+        let source = match f.slot {
+            false => Ok(()),
+            true => match self.source_step(&f, "drop", vec![], Duration::from_secs(120)).await {
+                Ok(_) => {
+                    let i = f.id.clone();
+                    let _ = self.db(move |s| s.mark_copy_follow(&i, Some(false), None)).await;
+                    Ok(())
+                }
+                Err(why) => Err(why),
+            },
+        };
+        let ended = Ended { subscription, source };
+        let i = f.id.clone();
+        if ended.ok() {
+            let _ = self.db(move |s| s.forget_copy_follow(&i)).await;
+            self.follow_retry_at.lock().retain(|k, _| !k.ends_with(&f.id));
+        } else {
+            let mut by_hand = Vec::new();
+            if let Err(why) = &ended.subscription {
+                by_hand.push(format!("{why} (roll tries again every 10 minutes)"));
+            }
+            if let Err(why) = &ended.source {
+                by_hand.push(format!(
+                    "the source's slot couldn't be dropped from here ({why}): until it is, the source keeps its WAL. roll tries again every 10 minutes; to do it yourself, run on the source: SELECT pg_drop_replication_slot('{}');{}",
+                    f.name,
+                    if f.made_publication { format!(" DROP PUBLICATION {};", f.publication) } else { String::new() }
+                ));
+            }
+            let said = by_hand.join(" ");
+            let _ = self.db(move |s| s.copy_follow_said(&i, Some(&said))).await;
+            self.follow_retry_at.lock().insert(format!("retry:{}", f.id), self.store.now().unwrap_or(0) + RETRY_MS);
+        }
+        ended
+    }
+
+    /// `DELETE …/data/copy/{id}`: a followed copy canceled. A copy still copying is canceled as
+    /// its job is, and its end drops what it made; otherwise the subscription and the source's
+    /// slot (and the publication the copy made) are dropped now, each side's outcome answered.
+    pub async fn cancel_data_copy(self: &Arc<Self>, service: &str, env: &str, id: &str) -> Result<Value> {
+        let f = self.follow_of(service, env, id).await?;
+        match f.state {
+            FollowState::CuttingOver => return Err(Error::Conflict(format!("copy {id} is being cut over"))),
+            FollowState::Copying if self.copies.lock().contains(id) => {
+                if let Some(c) = self.cancels.lock().get(id) {
+                    c.cancel();
+                }
+                return Ok(json!({ "id": id, "ended": false, "said": "the copy is canceled: what it made on the source and the target is dropped as it ends" }));
+            }
+            _ => {}
+        }
+        let i = id.to_string();
+        if !self.db(move |s| s.move_copy_follow(&i, &[FollowState::Copying, FollowState::Following, FollowState::Ending], FollowState::Ending)).await? {
+            return Err(Error::Conflict(format!("copy {id} is being cut over")));
+        }
+        if !self.follows_busy.lock().insert(id.to_string()) {
+            return Err(Error::Conflict(format!("copy {id} is ending already")));
+        }
+        let ended = self.end_follow(id).await;
+        self.follows_busy.lock().remove(id);
+        self.logs.sink(format!("env:{service}/{env}"), Stream::System).line(format!("data copy {id}: canceled, it no longer follows its source"));
+        Ok(json!({
+            "id": id,
+            "ended": ended.ok(),
+            "subscription": ended.subscription.as_ref().map_or_else(|e| e.clone(), |_| "dropped".to_string()),
+            "source": ended.source.as_ref().map_or_else(|e| e.clone(), |_| if f.made_publication { "slot and publication dropped".to_string() } else { "slot dropped".to_string() }),
+        }))
+    }
+
+    /// `POST …/data/copy/{id}/cutover`: the environment moved onto the database it followed
+    /// into (see the module). Each step's outcome, in order; it stops at the first that fails,
+    /// and before the follow is ended a failure puts the environment back as it was.
+    pub async fn cut_over(self: &Arc<Self>, service: &str, env: &str, id: &str, body: Value, actor: Option<String>) -> Result<Value> {
+        let o = body.as_object().cloned().unwrap_or_default();
+        crate::only_fields(&o, &["timeout_s"])?;
+        let wait = match o.get("timeout_s") {
+            None | Some(Value::Null) => CATCH_UP,
+            Some(v) => v.as_u64().filter(|t| (1..=600).contains(t)).ok_or_else(|| Error::BadRequest("timeout_s is 1–600 seconds".into()))?,
+        };
+        let f = self.follow_of(service, env, id).await?;
+        if f.state != FollowState::Following {
+            return Err(Error::Conflict(format!("copy {id} is {}: only a copy that follows its source is cut over", f.state.as_str().replace('_', " "))));
+        }
+        let i = id.to_string();
+        if !self.db(move |s| s.move_copy_follow(&i, &[FollowState::Following], FollowState::CuttingOver)).await? || !self.follows_busy.lock().insert(id.to_string()) {
+            return Err(Error::Conflict(format!("copy {id} is being cut over or canceled")));
+        }
+        let steps = self.cut_over_steps(&f, wait, actor).await;
+        self.follows_busy.lock().remove(id);
+        let ok = steps.iter().all(|s| s["ok"] == true);
+        let log = self.logs.sink(format!("env:{service}/{env}"), Stream::System);
+        log.line(format!("data copy {id}: cut over to postgres {}{}", f.target_ref, if ok { "" } else { " stopped (its answer says at which step)" }));
+        Ok(json!({ "id": id, "ok": ok, "steps": steps }))
+    }
+
+    async fn cut_over_steps(self: &Arc<Self>, f: &CopyFollow, wait: u64, actor: Option<String>) -> Vec<Value> {
+        let (service, env) = (f.service.as_str(), f.env.as_str());
+        let mut steps: Vec<Value> = Vec::new();
+        let said = |steps: &mut Vec<Value>, step: &str, ok: bool, said: String| steps.push(json!({ "step": step, "ok": ok, "said": said }));
+        let (sid, e) = (service.to_string(), env.to_string());
+        let (svc, row) = match self.db(move |s| Ok((s.service(&sid)?, s.environment(&sid, &e)?))).await {
+            Ok(r) => r,
+            Err(e) => {
+                said(&mut steps, "maintenance", false, format!("{e}"));
+                self.back_to_following(&f.id).await;
+                return steps;
+            }
+        };
+        // 1. Nothing writes to the source from here: the environment's own traffic stopped.
+        let web = svc.run.kind == RunType::Web;
+        let undo = match (web, row.maintenance.is_some(), row.paused) {
+            (true, false, _) => {
+                let (sid, e) = (service.to_string(), env.to_string());
+                match self.db(move |s| s.set_maintenance(&sid, &e, Some(MAINTENANCE))).await {
+                    Ok(()) => {
+                        self.live(service, env).forget_gate();
+                        self.changed(service);
+                        said(&mut steps, "maintenance", true, "on: its public names answer roll's 503 page".into());
+                        Some(true)
+                    }
+                    Err(e) => {
+                        said(&mut steps, "maintenance", false, format!("couldn't be turned on: {e}"));
+                        self.back_to_following(&f.id).await;
+                        return steps;
+                    }
+                }
+            }
+            (true, true, _) => {
+                said(&mut steps, "maintenance", true, "on already: it's left on until you lift it".into());
+                None
+            }
+            (false, _, false) => match self.set_env_paused(service, env, true).await {
+                Ok(()) => {
+                    said(&mut steps, "maintenance", true, format!("a {} has no maintenance: paused (scaled to zero) instead", if svc.run.kind == RunType::Cron { "cron service" } else { "worker" }));
+                    Some(false)
+                }
+                Err(e) => {
+                    said(&mut steps, "maintenance", false, format!("couldn't be paused: {e}"));
+                    self.back_to_following(&f.id).await;
+                    return steps;
+                }
+            },
+            (false, _, true) => {
+                said(&mut steps, "maintenance", true, "paused already: it's left paused until you resume it".into());
+                None
+            }
+        };
+        // Put back as it was, while the follow is still on.
+        let put_back = async |steps: &mut Vec<Value>| {
+            match undo {
+                Some(true) => {
+                    let (sid, e) = (service.to_string(), env.to_string());
+                    if self.db(move |s| s.set_maintenance(&sid, &e, None)).await.is_ok() {
+                        self.live(service, env).forget_gate();
+                        self.changed(service);
+                    }
+                }
+                Some(false) => {
+                    let _ = self.set_env_paused(service, env, false).await;
+                }
+                None => {}
+            }
+            if undo.is_some() {
+                said(steps, "put_back", true, "maintenance lifted: the environment serves from the source again, which it still follows".into());
+            }
+            self.back_to_following(&f.id).await;
+        };
+        // 2. The target has everything the source had when it stopped.
+        let began = std::time::Instant::now();
+        let lines = match self.source_step(f, "drain", vec![("ROLL_COPY_WAIT".into(), wait.to_string())], Duration::from_secs(wait + 120)).await {
+            Ok(lines) => lines,
+            Err(why) => {
+                said(&mut steps, "caught_up", false, why);
+                put_back(&mut steps).await;
+                return steps;
+            }
+        };
+        let at = lines.iter().find_map(|l| l.strip_prefix("caught ")?.split_whitespace().next().map(str::to_string)).unwrap_or_default();
+        said(&mut steps, "caught_up", true, format!("the target has the source's changes up to {at} ({:.1} s)", began.elapsed().as_secs_f64()));
+        // 3. The source's sequences, where the rows left them.
+        let seqs = sequences(&lines);
+        if !lines.iter().any(|l| l == "drained") || seqs.len() > 10_000 {
+            said(&mut steps, "sequences", false, "the source's sequences couldn't be read (more than 10,000, or the step stopped)".into());
+            put_back(&mut steps).await;
+            return steps;
+        }
+        match self.deps.resources.copy_sequences(LinkKind::Postgres, &f.target_ref, &seqs).await {
+            Ok(n) => {
+                let missing = seqs.len() as u64 - n.min(seqs.len() as u64);
+                said(&mut steps, "sequences", true, format!("{n} of the source's sequences set to its values{}", if missing > 0 { format!(" ({missing} not in the target)") } else { String::new() }));
+            }
+            Err(e) => {
+                said(&mut steps, "sequences", false, format!("postgres {}'s sequences couldn't be set: {e:#}", f.target_ref));
+                put_back(&mut steps).await;
+                return steps;
+            }
+        }
+        // 4. The follow ends: from here the target is the database.
+        let i = f.id.clone();
+        let _ = self.db(move |s| s.move_copy_follow(&i, &[FollowState::CuttingOver], FollowState::Ending)).await;
+        let ended = self.end_follow(&f.id).await;
+        match (&ended.subscription, &ended.source) {
+            (Ok(()), Ok(())) => said(&mut steps, "ended", true, format!("the subscription dropped; the source's slot{} dropped", if f.made_publication { " and publication" } else { "" })),
+            (Ok(()), Err(why)) => said(&mut steps, "ended", true, format!("the subscription dropped; the source's slot wasn't ({why}): roll tries again every 10 minutes")),
+            (Err(why), _) => {
+                // Still subscribed, the target would take what the source gets next.
+                said(&mut steps, "ended", false, format!("{why}: roll tries again every 10 minutes; maintenance stays on until it's gone and you redeploy"));
+                return steps;
+            }
+        }
+        // 5. Redeployed on the linked database's URL: the environment's own variable of that
+        //    name (the old database's) goes, so the link's is the one it gets.
+        let (redeployed, removed) = self.redeploy_on_target(f, &svc, undo == Some(false), actor).await;
+        match redeployed {
+            Ok(d) => said(&mut steps, "redeployed", true, format!("{d} is live with postgres {}'s DATABASE_URL{}", f.target_ref, removed.map_or(String::new(), |n| format!(" (the environment's own {n}, the old database's, removed)")))),
+            Err(why) => {
+                said(&mut steps, "redeployed", false, format!("{why}{}; maintenance stays on: lift it once it's live (roll apps env --serve)", removed.map_or(String::new(), |n| format!(" (the environment's own {n} was removed)"))));
+                return steps;
+            }
+        }
+        // 6. Served again.
+        match undo {
+            Some(true) => {
+                let (sid, e) = (service.to_string(), env.to_string());
+                match self.db(move |s| s.set_maintenance(&sid, &e, None)).await {
+                    Ok(()) => {
+                        self.live(service, env).forget_gate();
+                        self.changed(service);
+                        said(&mut steps, "serving", true, "maintenance lifted".into());
+                    }
+                    Err(e) => said(&mut steps, "serving", false, format!("maintenance couldn't be lifted: {e}")),
+                }
+            }
+            Some(false) => said(&mut steps, "serving", true, "resumed".into()),
+            None => said(&mut steps, "serving", true, "left as it was (in maintenance or paused before the cutover)".into()),
+        }
+        steps
+    }
+
+    async fn back_to_following(self: &Arc<Self>, id: &str) {
+        let i = id.to_string();
+        let _ = self.db(move |s| s.move_copy_follow(&i, &[FollowState::CuttingOver], FollowState::Following)).await;
+    }
+
+    /// The environment redeployed with the linked database's URL, followed until it's live:
+    /// its id, and the variable of its own removed (if any). `resume`: it was paused for the
+    /// cutover, and resumes with a template that has the new URL already.
+    async fn redeploy_on_target(self: &Arc<Self>, f: &CopyFollow, svc: &crate::store::ServiceRow, resume: bool, actor: Option<String>) -> (std::result::Result<String, String>, Option<String>) {
+        let (service, env) = (f.service.as_str(), f.env.as_str());
+        let sid = service.to_string();
+        let prefix = self.db(move |s| s.links_minted(&sid)).await.ok().and_then(|ls| ls.into_iter().find(|l| l.0 == LinkKind::Postgres && l.1 == f.target_ref).map(|l| l.2)).unwrap_or_default();
+        let name = format!("{prefix}DATABASE_URL");
+        let (sid, e) = (service.to_string(), env.to_string());
+        let own = self.db(move |s| s.variables(&sid, &e)).await.ok().and_then(|v| v.get(&name).cloned());
+        let mut removed = None;
+        if let Some(v) = own {
+            // Unless it's this database already (a pooled URL of it, say).
+            let here = match url::Url::parse(v.trim()) {
+                Ok(u) => self.deps.resources.roll_database(&u).await.as_deref() == Some(f.target_ref.as_str()),
+                Err(_) => false,
+            };
+            if !here {
+                if let Err(e) = self.change_variables(service, env, json!({ "unset": [name] }), None).await {
+                    return (Err(format!("the environment's own {name} couldn't be removed: {e}")), None);
+                }
+                removed = Some(name.clone());
+            }
+        }
+        if resume {
+            // Its next start reads the variables as they are now, not as the paused template had them.
+            let (sid, e) = (service.to_string(), env.to_string());
+            if let Ok(row) = self.db(move |s| s.environment(&sid, &e)).await
+                && let Some(active) = row.active.clone()
+                && let Ok(dep) = self.db(move |s| s.deployment(&active)).await
+                && let Ok(t) = self.template(svc, &row, &dep).await
+            {
+                self.live(service, env).set_template(Arc::new(t));
+            }
+            if let Err(e) = self.set_env_paused(service, env, false).await {
+                return (Err(format!("it couldn't be resumed to redeploy: {e}")), removed);
+            }
+        }
+        let message = format!("data copy {}: cut over to postgres {}", f.id, f.target_ref);
+        let d = match self.redeploy(service, env, json!({ "message": message }), actor, None).await {
+            Ok(d) => d,
+            Err(e) => return (Err(format!("the redeploy didn't start: {e}")), removed),
+        };
+        let began = std::time::Instant::now();
+        loop {
+            match self.deployment(service, env, &d.id).await.map(|d| d.status) {
+                Ok(DeployStatus::Active) => return (Ok(d.id), removed),
+                Ok(DeployStatus::Ready) => return (Err(format!("{} waits for an approval", d.id)), removed),
+                Ok(DeployStatus::Failed | DeployStatus::Canceled | DeployStatus::Superseded | DeployStatus::Removed | DeployStatus::Inactive) => return (Err(format!("{} didn't go live", d.id)), removed),
+                Ok(_) if began.elapsed() < REDEPLOY => tokio::time::sleep(Duration::from_millis(250)).await,
+                Ok(_) => return (Err(format!("{} isn't live after {} minutes", d.id, REDEPLOY.as_secs() / 60)), removed),
+                Err(e) => return (Err(format!("{}: {e}", d.id)), removed),
+            }
+        }
+    }
+
+    /// A service's follows ended (it's being deleted): a slot must never outlive what could
+    /// drop it.
+    pub(crate) async fn end_service_follows(self: &Arc<Self>, service: &str) {
+        let Ok(rows) = self.db(|s| s.copy_follows()).await else { return };
+        for f in rows.into_iter().filter(|f| f.service == service && f.state != FollowState::CuttingOver) {
+            if let Some(c) = self.cancels.lock().get(&f.id) {
+                c.cancel();
+            }
+            let i = f.id.clone();
+            let _ = self.db(move |s| s.move_copy_follow(&i, &[FollowState::Copying, FollowState::Following, FollowState::Ending], FollowState::Ending)).await;
+            if self.follows_busy.lock().insert(f.id.clone()) {
+                self.end_follow(&f.id).await;
+                self.follows_busy.lock().remove(&f.id);
+            }
+        }
+    }
+
+    /// The minute's pass over follows of the services this node has (or of one that's gone): a
+    /// copy whose process stopped is ended, a cutover whose process stopped follows again, an
+    /// end that failed is tried again (every 10 minutes), an abandoned follow is warned of and
+    /// then ended, and a subscription whose worker stopped is said in the environment's log.
+    pub(crate) async fn follow_pass(self: &Arc<Self>, now: i64) {
+        let Ok(rows) = self.db(|s| s.copy_follows()).await else { return };
+        for f in rows {
+            if self.follows_busy.lock().contains(&f.id) || self.copies.lock().contains(&f.id) {
+                continue;
+            }
+            let sid = f.service.clone();
+            let gone = matches!(self.db(move |s| s.service(&sid)).await, Err(Error::NotFound(_)));
+            if !gone && !self.owns(&f.service) {
+                continue;
+            }
+            let log = self.logs.sink(format!("env:{}/{}", f.service, f.env), Stream::System);
+            let end = async |why: &str| {
+                if self.follow_retry_at.lock().get(&format!("retry:{}", f.id)).is_some_and(|t| now < *t) {
+                    return;
+                }
+                let i = f.id.clone();
+                let _ = self.db(move |s| s.move_copy_follow(&i, &[FollowState::Copying, FollowState::Following, FollowState::Ending], FollowState::Ending)).await;
+                if !why.is_empty() {
+                    log.line(format!("data copy {}: {why}", f.id));
+                }
+                if self.follows_busy.lock().insert(f.id.clone()) {
+                    self.end_follow(&f.id).await;
+                    self.follows_busy.lock().remove(&f.id);
+                }
+            };
+            match f.state {
+                FollowState::Copying => end("its copy stopped with the process that ran it: what it made on the source and the target is dropped").await,
+                FollowState::Ending => end("").await,
+                FollowState::CuttingOver => {
+                    self.back_to_following(&f.id).await;
+                    log.line(format!("data copy {}: its cutover stopped with the process that ran it; it follows its source again (maintenance is as that cutover left it)", f.id));
+                }
+                FollowState::Following => match due(f.following_since.unwrap_or(f.started), now, self.cfg.copy_follow_max, f.warned) {
+                    Due::End => end(&format!("abandoned: it followed its source for {} days without a cutover, so it's ended (its subscription and the source's slot dropped)", self.cfg.copy_follow_max.as_secs() / 86_400)).await,
+                    Due::Warn => {
+                        let ends_at = f.following_since.unwrap_or(f.started) + self.cfg.copy_follow_max.as_millis() as i64;
+                        let (i, s, e, r) = (f.id.clone(), f.service.clone(), f.env.clone(), f.target_ref.clone());
+                        let _ = self.db(move |st| {
+                            st.add_event("data.copy_expiring", &s, &e, None, &json!({ "copy": i, "database": r, "ends_at": ends_at }))?;
+                            st.copy_follow_warned(&i)
+                        }).await;
+                        log.line(format!("data copy {}: it has followed its source for a long time; it's ended (as abandoned) at {ends_at} unless you cut over (roll apps data copy --cutover {}) or cancel it", f.id, f.id));
+                    }
+                    Due::Keep if !gone => self.note_lag(&f, now, &log).await,
+                    Due::Keep => {}
+                },
+            }
+        }
+    }
+
+    /// A line in the environment's log when the subscription's worker stops or starts again, and
+    /// once an hour how far behind it is.
+    async fn note_lag(self: &Arc<Self>, f: &CopyFollow, now: i64, log: &crate::logs::LogSink) {
+        let Ok(lag) = self.deps.resources.copy_subscription(LinkKind::Postgres, &f.target_ref, &f.name).await else { return };
+        let running = lag.as_ref().is_some_and(|l| l.worker && l.enabled);
+        let (down, hourly) = (format!("down:{}", f.id), format!("lag:{}", f.id));
+        let was_down = self.follow_retry_at.lock().contains_key(&down);
+        if !running && !was_down {
+            self.follow_retry_at.lock().insert(down, now);
+            log.line(format!("data copy {}: postgres {}'s subscription isn't receiving the source's changes{} (roll apps data copy --status {})", f.id, f.target_ref, lag.as_ref().filter(|l| l.apply_errors > 0).map_or(String::new(), |l| format!(": {} apply errors", l.apply_errors)), f.id));
+        } else if running && was_down {
+            self.follow_retry_at.lock().remove(&down);
+            log.line(format!("data copy {}: postgres {}'s subscription receives the source's changes again", f.id, f.target_ref));
+        }
+        let last = self.follow_retry_at.lock().get(&hourly).copied().unwrap_or(0);
+        if running && now - last >= 3_600_000 {
+            self.follow_retry_at.lock().insert(hourly, now);
+            log.line(format!("data copy {}: follows its source, {} bytes behind", f.id, lag.and_then(|l| l.behind_bytes).unwrap_or(0)));
+        }
+    }
+
+    /// After a follow's copy: its own login ended (what it made is the owner role's, whose tables
+    /// the subscription then applies as), then the subscription made. Its line for the job's
+    /// log, or why it failed.
+    pub(crate) async fn follow_subscribe(self: &Arc<Self>, id: &str, target_ref: &str, plan: &FollowPlan) -> std::result::Result<String, String> {
+        let i = id.to_string();
+        self.db(move |s| s.mark_copy_follow(&i, None, Some(true))).await.map_err(|e| e.to_string())?;
+        self.deps.resources.copy_subscribe(LinkKind::Postgres, target_ref, &plan.name, &plan.publication, &plan.dial).await.map_err(|e| format!("postgres {target_ref} couldn't subscribe to the source: {e:#}"))?;
+        let i = id.to_string();
+        self.db(move |s| s.copy_follow_following(&i)).await.map_err(|e| e.to_string())?;
+        Ok(format!(
+            "following: postgres {target_ref} takes the source's changes as they happen (subscription {}, publication {}). See how far behind it is with roll apps data copy --status {id}; cut over with --cutover {id}, or stop with --cancel {id}",
+            plan.name, plan.publication
+        ))
+    }
+
+    /// A follow's record, made before its job's containers start. `slot`: from here the source
+    /// may have its slot (the copy's step makes it).
+    pub(crate) async fn follow_record(self: &Arc<Self>, id: &str, service: &str, env: &str, target_ref: &str, plan: &FollowPlan) -> Result<()> {
+        let f = CopyFollow {
+            id: id.to_string(),
+            service: service.to_string(),
+            env: env.to_string(),
+            target_ref: target_ref.to_string(),
+            name: plan.name.clone(),
+            publication: plan.publication.clone(),
+            made_publication: plan.make,
+            state: FollowState::Copying,
+            slot: false,
+            subscribed: false,
+            started: 0,
+            following_since: None,
+            warned: false,
+            said: None,
+        };
+        let kept = plan.kept.clone();
+        self.db(move |s| s.add_copy_follow(&f, &kept)).await
+    }
+
+    /// The job's copy step is about to make the source's slot.
+    pub(crate) async fn follow_slot_soon(self: &Arc<Self>, id: &str) {
+        let i = id.to_string();
+        let _ = self.db(move |s| s.mark_copy_follow(&i, Some(true), None)).await;
+    }
+
+    /// What a run status means for a follow whose copy ended that way: anything but following
+    /// drops what it made.
+    pub(crate) fn follow_job_ended(self: &Arc<Self>, id: &str, status: RunStatus, following: bool) {
+        if status == RunStatus::Succeeded && following {
+            return;
+        }
+        let (this, id) = (self.clone(), id.to_string());
+        tokio::spawn(async move {
+            let i = id.clone();
+            let _ = this.db(move |s| s.move_copy_follow(&i, &[FollowState::Copying], FollowState::Ending)).await;
+            if this.follows_busy.lock().insert(id.clone()) {
+                this.end_follow(&id).await;
+                this.follows_busy.lock().remove(&id);
+            }
+        });
+    }
+}
+
+/// The source's sequences from a drain's lines (`seq <nonce> <schema hex> <name hex> <value>`).
+fn sequences(lines: &[String]) -> Vec<(String, String, i64)> {
+    let unhex = |h: &str| hex::decode(h).ok().and_then(|b| String::from_utf8(b).ok());
+    lines
+        .iter()
+        .filter_map(|l| {
+            let mut w = l.strip_prefix("seq ")?.split_whitespace();
+            Some((unhex(w.next()?)?, unhex(w.next()?)?, w.next()?.parse().ok()?))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plan(make: bool) -> FollowPlan {
+        FollowPlan { name: "roll_copy_x".into(), publication: if make { "roll_copy_x".into() } else { "mine".into() }, make, kept: String::new(), dial: FollowSource { host: String::new(), hostaddr: String::new(), port: 5432, user: String::new(), password: String::new(), database: String::new(), sslmode: String::new(), channel_binding: String::new(), options: String::new() } }
+    }
+
+    /// Each platform's source with the wrong wal_level is told what that platform needs, and a
+    /// table an UPDATE would break on is named.
+    #[test]
+    fn a_source_that_cant_be_followed_is_told_what_its_platform_needs() {
+        let hex = |s: &str| s.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+        let lines = |rest: &str| vec![format!("roll-copy: follow n0nce {rest}"), "roll-copy: follow guess logical 180000 - 0 -".to_string()];
+        let look = read_look(&lines("replica 170004 - 0 -"), "n0nce").unwrap();
+        assert_eq!((look.wal_level.as_str(), look.version, look.publication), ("replica", 170004, None));
+        for (host, says) in [
+            ("ec2-1-2-3-4.compute-1.amazonaws.com", "copy once instead"),
+            ("db.abc.us-east-1.rds.amazonaws.com", "rds.logical_replication = 1"),
+            ("ep-x.eu-central-1.aws.neon.tech", "logical replication in the project's settings"),
+            ("db.abcd.supabase.co", "direct connection"),
+            ("db.example.com", "ALTER SYSTEM SET wal_level = logical"),
+        ] {
+            let why = refusal(&look, host, &plan(true)).unwrap();
+            assert!(why.contains("wal_level is replica") && why.contains(says), "{host}: {why}");
+        }
+        let look = read_look(&lines(&format!("logical 180001 no 4 {},{}", hex("public.events"), hex("x\"; drop"))), "n0nce").unwrap();
+        let why = refusal(&look, "db.example.com", &plan(true)).unwrap();
+        assert!(why.contains("4 tables with no primary key") && why.contains("(public.events, …)") && !why.contains("drop"), "{why}");
+        // A publication of the user's own is taken as it is, and must be there.
+        assert!(refusal(&look, "db.example.com", &plan(false)).unwrap().contains("no publication mine"));
+        let look = read_look(&lines("logical 180001 yes 0 -"), "n0nce").unwrap();
+        assert_eq!(refusal(&look, "db.example.com", &plan(false)), None);
+        assert!(read_look(&["roll-copy: follow other logical 1 - 0 -".to_string()], "n0nce").is_err(), "only the run's own word counts");
+    }
+
+    /// An abandoned follow is warned of a day before it's ended (a seventh of a shorter limit).
+    #[test]
+    fn an_abandoned_follow_is_warned_of_then_ended() {
+        let week = Duration::from_secs(7 * 86_400);
+        let day = 86_400_000;
+        assert_eq!(due(0, 5 * day, week, false), Due::Keep);
+        assert_eq!(due(0, 6 * day, week, false), Due::Warn);
+        assert_eq!(due(0, 6 * day, week, true), Due::Keep);
+        assert_eq!(due(0, 7 * day, week, true), Due::End);
+        assert_eq!(due(0, 7 * day, week, false), Due::End, "late is ended, warned or not");
+        assert_eq!(due(0, 600, Duration::from_millis(700), false), Due::Warn);
+    }
+}

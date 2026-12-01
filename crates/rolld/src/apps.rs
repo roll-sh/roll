@@ -465,6 +465,20 @@ impl RollResources {
         .await
     }
 
+    /// A followed copy's target: the project's main endpoint and its server's major version.
+    /// None: the project, its main branch or its endpoint is gone.
+    async fn follow_target(&self, r#ref: &str) -> anyhow::Result<Option<(Arc<pg_control::Control>, String, u32)>> {
+        let c = self.postgres.clone().ok_or_else(|| anyhow::anyhow!("roll postgres isn't on this node"))?;
+        let r = r#ref.to_string();
+        blocking(move || {
+            let Some(project) = c.store.project(&r)? else { return Ok(None) };
+            let Some(main) = c.store.branches(&project.id)?.into_iter().find(|b| b.parent_id.is_none()) else { return Ok(None) };
+            let Some(ep) = c.store.endpoints(&project.id)?.into_iter().find(|e| e.branch_id == main.id && e.is_primary()) else { return Ok(None) };
+            Ok(Some((c, ep.id, project.pg_version)))
+        })
+        .await
+    }
+
     /// roll previews' branch adapter for a link's kind: its own role for a Postgres branch (never
     /// the project's superuser), a parent check before adopting or deleting a name, the product's
     /// owner reached through the API.
@@ -767,6 +781,87 @@ impl Resources for RollResources {
         let c = self.postgres.clone().ok_or_else(|| anyhow::anyhow!("roll postgres isn't on this node"))?;
         let (internal, handle) = (copy_sql(c), serde_json::from_str::<serde_json::Value>(kept)?);
         blocking(move || crate::secrets::postgres_end_copy_role(&internal, &handle).map_err(|e| anyhow::anyhow!("{e}"))).await
+    }
+
+    /// A followed copy's subscription (roll apps' `data copy --follow`): made as the project's
+    /// superuser through pg-control's internal path (`SqlAs::Internal`, its SQL starting with
+    /// `NO_TRIGGERS`), so it's roll's, never the app's role's: that role can't read its
+    /// connection (the source's password: `pg_subscription.subconninfo` is a superuser's to read
+    /// on 16, 17 and 18) or alter it. The source is dialed where the copy checked it
+    /// (`hostaddr`); a source on this host's loopback (private addresses allowed, local
+    /// development) is the computes' `host.docker.internal`. Nothing here logs the connection,
+    /// and an error never holds the password.
+    async fn copy_subscribe(&self, kind: LinkKind, r#ref: &str, name: &str, publication: &str, source: &apps_control::integrations::FollowSource) -> anyhow::Result<()> {
+        anyhow::ensure!(kind == LinkKind::Postgres, "{} follows no source", kind.as_str());
+        let (c, endpoint, version) = self.follow_target(r#ref).await?.ok_or_else(|| anyhow::anyhow!("postgres {ref} is gone"))?;
+        anyhow::ensure!(version >= 16, "postgres {ref} runs Postgres {version}: a subscription applies as each table's owner (never its own superuser) from 16 on");
+        let host = match source.host.as_str() {
+            "localhost" | "127.0.0.1" | "::1" if source.hostaddr.is_empty() => "host.docker.internal",
+            h => h,
+        };
+        let port = source.port.to_string();
+        let mut parts = vec![("host", host), ("port", port.as_str()), ("user", source.user.as_str()), ("password", source.password.as_str()), ("dbname", source.database.as_str()), ("sslmode", source.sslmode.as_str()), ("channel_binding", source.channel_binding.as_str()), ("application_name", "roll-data-copy")];
+        if !source.hostaddr.is_empty() {
+            parts.push(("hostaddr", source.hostaddr.as_str()));
+        }
+        if !source.options.is_empty() {
+            parts.push(("options", source.options.as_str()));
+        }
+        // Verified against the server's own roots: there's no file of the tenant's on it.
+        if matches!(source.sslmode.as_str(), "verify-ca" | "verify-full") {
+            parts.push(("sslrootcert", "system"));
+        }
+        let scrub = |e: String| if source.password.len() >= 4 { e.replace(&source.password, "<redacted>") } else { e };
+        let conninfo = pg_control::subscriptions::conninfo(&parts).map_err(|e| anyhow::anyhow!(e))?;
+        let make = pg_control::subscriptions::create_sql(name, publication, &conninfo).map_err(|e| anyhow::anyhow!(e))?;
+        // One a try before this left goes first: a subscription's name is the database's once.
+        let gone = pg_control::subscriptions::drop_sql(name).map_err(|e| anyhow::anyhow!(e))?;
+        c.query(&endpoint, &gone, pg_control::SqlAs::Internal).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+        c.query(&endpoint, &make, pg_control::SqlAs::Internal).await.map(drop).map_err(|e| anyhow::anyhow!("{}", scrub(e.to_string())))
+    }
+
+    async fn copy_unsubscribe(&self, kind: LinkKind, r#ref: &str, name: &str) -> anyhow::Result<()> {
+        if kind != LinkKind::Postgres || self.postgres.is_none() {
+            return Ok(());
+        }
+        // A database that's gone took its subscription with it.
+        let Some((c, endpoint, _)) = self.follow_target(r#ref).await? else { return Ok(()) };
+        let sql = pg_control::subscriptions::drop_sql(name).map_err(|e| anyhow::anyhow!(e))?;
+        match c.query(&endpoint, &sql, pg_control::SqlAs::Internal).await {
+            Ok(_) | Err(pg_control::control::ControlError::NotFound(_)) => Ok(()),
+            Err(e) => Err(anyhow::anyhow!("{e}")),
+        }
+    }
+
+    async fn copy_subscription(&self, kind: LinkKind, r#ref: &str, name: &str) -> anyhow::Result<Option<apps_control::integrations::Subscription>> {
+        if kind != LinkKind::Postgres || self.postgres.is_none() {
+            return Ok(None);
+        }
+        let Some((c, endpoint, _)) = self.follow_target(r#ref).await? else { return Ok(None) };
+        let sql = pg_control::subscriptions::state_sql(name).map_err(|e| anyhow::anyhow!(e))?;
+        let rows: Vec<Vec<Option<String>>> = match c.query(&endpoint, &sql, pg_control::SqlAs::Internal).await {
+            Ok(results) => results.into_iter().flat_map(|r| r.rows).collect(),
+            Err(pg_control::control::ControlError::NotFound(_)) => return Ok(None),
+            Err(e) => anyhow::bail!("{e}"),
+        };
+        let Some(row) = rows.into_iter().find(|r| r.len() == 7) else { return Ok(None) };
+        let int = |i: usize| row[i].as_deref().and_then(|v| v.parse::<i64>().ok());
+        Ok(Some(apps_control::integrations::Subscription {
+            enabled: row[0].as_deref() == Some("true"),
+            worker: row[1].as_deref() == Some("true"),
+            received_lsn: row[2].clone(),
+            applied_lsn: row[3].clone(),
+            behind_bytes: int(4),
+            last_message_at: int(5).map(|s| s * 1000),
+            apply_errors: int(6).unwrap_or(0),
+        }))
+    }
+
+    async fn copy_sequences(&self, kind: LinkKind, r#ref: &str, values: &[(String, String, i64)]) -> anyhow::Result<u64> {
+        anyhow::ensure!(kind == LinkKind::Postgres, "{} follows no source", kind.as_str());
+        let (c, endpoint, _) = self.follow_target(r#ref).await?.ok_or_else(|| anyhow::anyhow!("postgres {ref} is gone"))?;
+        let results = c.query(&endpoint, &pg_control::subscriptions::setval_sql(values), pg_control::SqlAs::Internal).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok(results.into_iter().flat_map(|r| r.rows).filter_map(|r| r.first().cloned().flatten()).filter_map(|v| v.parse::<u64>().ok()).last().unwrap_or(0))
     }
 
     /// A URL that connects to one of this deployment's own endpoints, as `connection_uri` writes

@@ -776,6 +776,29 @@ pub trait Resources: Send + Sync {
     async fn roll_database(&self, _url: &url::Url) -> Option<String> {
         None
     }
+    /// A logical-replication subscription `name` on the linked database (its main branch) to
+    /// `publication` on a copy's `source`, on the source's slot of the same name, copying no rows
+    /// (`crate::data_follow`): roll's own, so the app's role can't read its connection (the
+    /// source's password) or change it, and applying as each table's owner. The password is in
+    /// no log, error or record of roll's. A product that follows no source refuses.
+    async fn copy_subscribe(&self, kind: LinkKind, _ref: &str, _name: &str, _publication: &str, _source: &FollowSource) -> anyhow::Result<()> {
+        anyhow::bail!("{} follows no source", kind.as_str())
+    }
+    /// The subscription [`Resources::copy_subscribe`] made, dropped without the source (its slot
+    /// is the copy's to drop there). One that isn't there, or a database that's gone, is done.
+    async fn copy_unsubscribe(&self, _kind: LinkKind, _ref: &str, _name: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    /// How the subscription `name` is doing, as the linked database sees it. None: it isn't
+    /// there (or the database is gone).
+    async fn copy_subscription(&self, _kind: LinkKind, _ref: &str, _name: &str) -> anyhow::Result<Option<Subscription>> {
+        Ok(None)
+    }
+    /// Each sequence (schema, name, the source's `last_value`) set in the linked database where
+    /// it has one of that name: a cutover's. How many were set.
+    async fn copy_sequences(&self, kind: LinkKind, _ref: &str, _values: &[(String, String, i64)]) -> anyhow::Result<u64> {
+        anyhow::bail!("{} follows no source", kind.as_str())
+    }
     /// How far `group` is behind on `stream` (messages, every partition): what a worker with
     /// `run.scale` follows.
     async fn backlog(&self, _stream: &str, _group: &str) -> anyhow::Result<u64> {
@@ -823,6 +846,47 @@ pub struct StreamRecord {
 pub struct Minted {
     pub vars: Vec<(String, String)>,
     pub kept: String,
+}
+
+/// A followed copy's source as the linked database's server dials it
+/// ([`Resources::copy_subscribe`]): libpq's parts, the password among them. `hostaddr` is the
+/// address roll checked (empty for one of roll's own databases, or where the operator allows
+/// private ones). Its `Debug` shows none of it.
+#[derive(Clone, PartialEq)]
+pub struct FollowSource {
+    pub host: String,
+    pub hostaddr: String,
+    pub port: u16,
+    pub user: String,
+    pub password: String,
+    pub database: String,
+    pub sslmode: String,
+    pub channel_binding: String,
+    pub options: String,
+}
+
+impl std::fmt::Debug for FollowSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FollowSource(<redacted>)")
+    }
+}
+
+/// A followed copy's subscription as the linked database reads it ([`Resources::copy_subscription`]).
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+pub struct Subscription {
+    pub enabled: bool,
+    /// Its apply worker runs (it's connected to the source, or trying to).
+    pub worker: bool,
+    /// The last position it received from the source (keepalives carry the source's position).
+    pub received_lsn: Option<String>,
+    /// The last position it applied and told the source about.
+    pub applied_lsn: Option<String>,
+    /// The bytes between the two.
+    pub behind_bytes: Option<i64>,
+    /// When it last heard from the source (Unix ms).
+    pub last_message_at: Option<i64>,
+    /// Errors applying a change (a row that broke a constraint, a table it doesn't have).
+    pub apply_errors: i64,
 }
 
 /// A data copy's own login ([`Resources::copy_login`]). Its `Debug` never shows the URL.
