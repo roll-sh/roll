@@ -723,6 +723,7 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
             run: Default::default(),
             pending: None,
             one_run: false,
+            distinct: false,
             blocks: Default::default(),
             prune_next: 0,
             nblocks: None,
@@ -830,6 +831,7 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
             run: Default::default(),
             pending: None,
             one_run: false,
+            distinct: false,
             blocks: Default::default(),
             prune_next: 0,
             nblocks: None,
@@ -927,6 +929,7 @@ pub fn open_scan(s: &ScanPlan, shared: Option<&Arc<crate::sql::plan::Plan>>, nee
             run: Default::default(),
             pending: None,
             one_run: false,
+            distinct: false,
             blocks: Default::default(),
             prune_next: 0,
             nblocks: None,
@@ -1104,6 +1107,7 @@ fn open_scan_as(
         am: None,
         keyset: None,
         one_run: collation_equal_run(s),
+        distinct: distinct_entries(s),
     }))
 }
 
@@ -2387,6 +2391,7 @@ fn dense_bitmap_scan(
         run: Default::default(),
         pending: None,
         one_run: false,
+        distinct: false,
         blocks: Default::default(),
         prune_next: 0,
         nblocks: None,
@@ -2636,6 +2641,27 @@ fn tid_keys(s: &ScanPlan, quals: &[crate::sql::expr::Expr], ctx: &ExecCtx) -> Re
         }
     }
     Ok(Some(keys))
+}
+
+/// An index scan whose entries have no key twice where they're read at a statement's snapshot
+/// (`next_secondary_ref`): a valid btree index that a non-deferrable constraint (or none) keeps
+/// unique, on NOT NULL columns, not under a row mark. (Each entry is a row's value at the
+/// snapshot, and those are unique: `unique_point`'s reason.)
+fn distinct_entries(s: &ScanPlan) -> bool {
+    use crate::catalog::{ConstraintKind, IndexKey};
+    let (Some((ix, _)), Access::Index { only: false, .. }) = (&s.index, &s.access) else {
+        return false;
+    };
+    ix.method == "btree"
+        && ix.unique
+        && ix.valid
+        && !ix.not_ready
+        && s.mark.is_none()
+        && !s.sys
+        && ix.columns.iter().all(|c| matches!(c.key, IndexKey::Column(col) if s.table.columns.get(col).is_some_and(|c| c.not_null)))
+        && !s.table.constraints.iter().any(|c| {
+            c.deferrable && matches!(c.kind, ConstraintKind::PrimaryKey { index } | ConstraintKind::Unique { index } if index == ix.oid)
+        })
 }
 
 /// An index scan with an equality on its first column under that column's nondeterministic
@@ -2949,6 +2975,9 @@ struct ScanNode {
     /// An equality on the index's first column under its nondeterministic collation: the
     /// rows it keeps are one run of equal keys (their bytes differ), in heap order.
     one_run: bool,
+    /// No two entries the scan reads at a snapshot have one key (`distinct_entries`): a run of
+    /// equal keys is never looked for.
+    distinct: bool,
     /// A sequential scan: each sorted row's heap block, the next page to prune and the
     /// table's pages when the scan started.
     blocks: std::collections::VecDeque<Option<u32>>,
@@ -3988,6 +4017,8 @@ impl ScanNode {
                 self.one = self.next_raw(ctx)?;
                 return Ok(self.one.is_some());
             }
+            // (The new batch's entries from its first.)
+            self.epos = 0;
         }
         let j = self.epos;
         self.epos += 1;
@@ -4001,19 +4032,23 @@ impl ScanNode {
         // (The entries after it with its key: in this batch, and when it ends them, the
         // next batches'.)
         let (n, mut i) = (self.erow.len(), self.epos);
+        // (Entries known to be of distinct keys at the snapshot: none compared.)
+        let distinct = self.distinct && !self.one_run && ctx.snapshot().is_some();
         let same = |s: &Self, i: usize, j: usize| s.one_run || entry_prefix(&s.erb, i) == entry_prefix(&s.erb, j);
         let mut more = Vec::new();
-        loop {
-            while i < n && self.erow[i] == NO_ROW {
+        if !distinct {
+            loop {
+                while i < n && self.erow[i] == NO_ROW {
+                    i += 1;
+                }
+                if i == n || !same(self, i, j) {
+                    break;
+                }
+                more.push(i);
                 i += 1;
             }
-            if i == n || !same(self, i, j) {
-                break;
-            }
-            more.push(i);
-            i += 1;
         }
-        let continues = i == n && (self.iter.is_some() || self.cur_range < self.ranges.len());
+        let continues = !distinct && i == n && (self.iter.is_some() || self.cur_range < self.ranges.len());
         if more.is_empty() && !continues {
             self.rb.set_pos(self.erow[j] as usize);
             if let Some(k) = &mut self.kills {
@@ -4089,7 +4124,25 @@ impl ScanNode {
         let (ents, rb, erow) = (&self.erb, &mut self.rb, &mut self.erow);
         let n = ents.len();
         let key = |i: usize| ents.get(i).1;
-        if !dense_keys(n, key, true) {
+        // (`dense_keys`' test in one pass, each key's value read once as a number: every key
+        // one integer after the first's 8-byte prefix, ascending, mostly the rows between.)
+        use crate::storage::keys::int_key_tail;
+        if n < 4 {
+            return Ok(false);
+        }
+        let head = |k: &[u8]| <[u8; 8]>::try_from(&k[..8]).ok();
+        let p0 = head(key(0));
+        let tail = |i: usize| int_key_tail(key(i)).expect("checked: an integer key");
+        let mut last = None;
+        for i in 0..n {
+            let k = key(i);
+            let Some(v) = int_key_tail(k) else { return Ok(false) };
+            if head(k) != p0 || last.is_some_and(|l| l >= v) {
+                return Ok(false);
+            }
+            last = Some(v);
+        }
+        if last.unwrap_or(0) - tail(0) >= 2 * n as u64 {
             return Ok(false);
         }
         let (first, end) = (key(0), prefix_end(key(n - 1)));
@@ -4104,6 +4157,8 @@ impl ScanNode {
             it.read_cols(read_mask(&self.plan, self.need.as_deref(), self.proj.as_deref(), self.am.is_some() || self.ios_cols.is_some()));
         }
         let mut external = false;
+        // (The rows matched to the keys by their values: the next key's, `want`.)
+        let mut want = tail(0);
         'fill: while erow.len() < n {
             let had = rb.len();
             it.fill_batch(rb, n - erow.len())?;
@@ -4112,16 +4167,28 @@ impl ScanNode {
             }
             for i in had..rb.len() {
                 let (k, v) = rb.get(i);
-                while erow.len() < n && key(erow.len()) < k {
+                // (A row key of another shape in the range: the keys go `fetch_stored`'s way.)
+                let Some(r) = int_key_tail(k).filter(|_| head(k) == p0) else {
+                    external = true;
+                    break 'fill;
+                };
+                while want < r {
                     erow.push(NO_ROW);
+                    if erow.len() == n {
+                        break;
+                    }
+                    want = tail(erow.len());
                 }
-                if erow.len() < n && key(erow.len()) == k {
+                if erow.len() < n && want == r {
                     // (A row with values stored out of line: they're put back after all.)
                     if crate::storage::toast::has_external(v) {
                         external = true;
                         break 'fill;
                     }
                     erow.push(i as u32);
+                    if erow.len() < n {
+                        want = tail(erow.len());
+                    }
                 }
                 if erow.len() == n {
                     break;
@@ -6734,6 +6801,7 @@ impl Node for ScanNode {
             run,
             pending,
             one_run: _,
+            distinct: _,
             blocks,
             prune_next,
             nblocks,
@@ -8260,6 +8328,7 @@ fn keyed_scan(s: &ScanPlan, plan: ScanPlan, ix: &Index, keys: Keys, ctx: &ExecCt
         run: Default::default(),
         pending: None,
         one_run: false,
+        distinct: false,
         blocks: Default::default(),
         prune_next: 0,
         nblocks: None,
