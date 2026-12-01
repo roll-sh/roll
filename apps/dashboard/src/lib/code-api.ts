@@ -1280,6 +1280,49 @@ export interface GithubApp {
   app_slug: string | null;
   /** Where to install the App on an account or organization. */
   install_url: string | null;
+  /** People can authorize the App as themselves here (its client id and secret are set). */
+  user_auth: boolean;
+}
+
+/**
+ * A roll owner's own GitHub authorization (`GET /v1/code/github/me`). `enabled` is false when
+ * people can't authorize here (no App, no client secret, or no `ROLL_SECRET_KEY`).
+ */
+export type GithubMe =
+  | { connected: false; enabled: boolean }
+  | {
+      connected: true;
+      enabled: true;
+      login: string;
+      id: number;
+      avatar_url: string | null;
+      /** Unix seconds when it lapses unless used (the refresh token's expiry); null: never. */
+      expires_at: number | null;
+    };
+
+/** A repository the person's own GitHub authorization reaches, to import. */
+export interface GithubRepoChoice {
+  owner: string;
+  name: string;
+  full_name: string;
+  private: boolean;
+  default_branch: string;
+  /** Unix seconds of the last push. */
+  pushed_at: number | null;
+  installation_id: number;
+  /** The person can push to it on GitHub: importing needs that. */
+  can_import: boolean;
+  /** `owner/name` of the roll repo it's already connected to. */
+  connected_repo: string | null;
+}
+
+export interface GithubRepoList {
+  installations: { id: number; account: string; account_type: "User" | "Organization" }[];
+  /** Newest push first. */
+  repos: GithubRepoChoice[];
+  install_url: string | null;
+  /** More installations or repositories than one listing reads (10 × 300). */
+  truncated: boolean;
 }
 
 export interface GithubRepo {
@@ -1605,6 +1648,19 @@ export function createCodeApi(
 
     github: () => call<GithubApp>("GET", "/v1/code/github"),
     installations: () => call<GithubInstallation[]>("GET", "/v1/code/github/installations"),
+    githubMe: (owner: string) => call<GithubMe>("GET", `/v1/code/github/me${qs({ owner })}`),
+    /**
+     * Where to send the browser to authorize the App; the answer also sets the cookie the
+     * callback checks (sent with credentials). GitHub comes back to `returnTo` (a dashboard path)
+     * with `github=connected`, or `github=error&reason=state|denied|github|sealing`.
+     */
+    githubAuthorize: (owner: string, returnTo: string) =>
+      call<{ url: string }>("POST", "/v1/code/github/me/authorize", { owner, return_to: returnTo }),
+    githubDisconnect: async (owner: string): Promise<void> => {
+      await call<null>("DELETE", `/v1/code/github/me${qs({ owner })}`);
+    },
+    /** 409 with `{connected: false, reconnect}` when the owner isn't connected or must connect again. */
+    githubRepos: (owner: string, q?: string) => call<GithubRepoList>("GET", `/v1/code/github/me/repos${qs({ owner, q })}`),
 
     /** The repo's API base, for snippets agents can copy. */
     url: (repo: string) => `${base}${rp(repo)}`,

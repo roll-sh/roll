@@ -187,6 +187,7 @@ GET /v1/previews/{id}/restore-points
 POST /v1/previews/{id}/restore-points
 DELETE /v1/previews/{id}/restore-points/{point}
 GET /v1/previews/{id}/notes
+POST /v1/previews/{id}/notes
 POST /v1/previews/{id}/notes/{note}/resolve
 POST /v1/previews/{id}/notes/{note}/work
 GET /v1/previews/{id}/notes/{note}/crop

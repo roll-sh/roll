@@ -151,6 +151,10 @@ pub fn router(code: Arc<Code>) -> Router {
         .route("/v1/code/work/{id}/complete", post(complete))
         .route("/v1/code/github", get(github))
         .route("/v1/code/github/installations", get(github_installations))
+        .route("/v1/code/github/me", get(github_me).delete(github_disconnect))
+        .route("/v1/code/github/me/authorize", post(github_authorize))
+        .route("/v1/code/github/me/repos", get(github_my_repos))
+        .route("/v1/code/github/callback", get(github_callback))
         // GitHub sends payloads up to 25 MB (a push with many commits); axum's default is 2 MB.
         .route("/v1/code/github/webhook", post(github_webhook).layer(axum::extract::DefaultBodyLimit::max(25 << 20)))
         .route("/v1/code/github/setup", get(github_setup))
@@ -1034,6 +1038,36 @@ async fn github_installations(State(code): S, caller: Caller) -> Result<Json<Vec
         }
     }
     Ok(Json(crate::github::installations(&code).await?))
+}
+
+#[derive(Deserialize)]
+struct GitHubMeQuery {
+    owner: Option<String>,
+    q: Option<String>,
+}
+
+/// A person's own GitHub authorization (`github::people`).
+async fn github_me(State(code): S, caller: Caller, Q(q): Q<GitHubMeQuery>) -> Result<Json<Value>> {
+    Ok(Json(crate::github::people::me(&code, &caller, q.owner.as_deref()).await?))
+}
+
+async fn github_authorize(State(code): S, caller: Caller, Body(b): Body) -> Result<Response> {
+    crate::github::people::authorize(&code, &caller, &b).await
+}
+
+async fn github_disconnect(State(code): S, caller: Caller, Q(q): Q<GitHubMeQuery>) -> Result<StatusCode> {
+    crate::github::people::disconnect(&code, &caller, q.owner.as_deref()).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn github_my_repos(State(code): S, caller: Caller, Q(q): Q<GitHubMeQuery>) -> Result<Json<Value>> {
+    Ok(Json(crate::github::people::repos(&code, &caller, q.owner.as_deref(), q.q.as_deref()).await?))
+}
+
+/// GitHub's redirect after a person authorized the App: no caller (the state and the browser's
+/// cookie are the credential).
+async fn github_callback(State(code): S, Q(q): Q<crate::github::people::Callback>, headers: axum::http::HeaderMap) -> Result<Response> {
+    crate::github::people::callback(&code, q, &headers).await
 }
 
 async fn github_webhook(State(code): S, headers: axum::http::HeaderMap, body: axum::body::Bytes) -> Result<StatusCode> {

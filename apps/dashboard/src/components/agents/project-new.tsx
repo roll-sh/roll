@@ -2,9 +2,12 @@
  * Adding a project (docs/code/agents.md, "Projects"): one dialog wherever it starts (a machine
  * card's +, a machine's folded projects, ⌘K, the launcher, the empty states), T3's add-project
  * feel (`CommandPaletteAddProject.tsx`, `AddProjectToMachineDialog.tsx`): it grows out of what
- * opened it, picks the machine when there's a choice, and adds a project three ways: a directory
- * already there (`fs.list`), a clone of one of the owner's roll code repos (`project.add` with
- * `clone`), or a new roll code repo started as a project (`POST …/machines/{machine}/projects`).
+ * opened it, picks the machine when there's a choice, and puts everything in one searchable list:
+ * the owner's roll code repos (cloned: `project.add` with `clone`), the person's own GitHub repos
+ * (through their authorization of roll's GitHub App, docs/code/http-api.md "GitHub": imported as a
+ * roll repo, then cloned), a new roll code repo by the name typed (`POST
+ * …/machines/{machine}/projects`), and a folder already on the machine (`fs.list`; not on a
+ * sandbox, where nothing is but what roll cloned).
  * What's slow shows its steps with their time; it ends on the project, with "Start an agent" and
  * "Open settings".
  *
@@ -12,27 +15,21 @@
  * on its default branch, off for a folder that is someone's working checkout.
  */
 
-import { Check, ChevronRight, Folder, FolderOpen, Lock, Plus, Search } from "lucide-react";
+import { BookMarked, Check, ChevronLeft, ChevronRight, Folder, FolderOpen, Lock, Plus, Search } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { commandId, expectOk, NO_SETTINGS, reachable, type FsEntry, type Machine, type Project } from "@/lib/agents-api";
 import { setAgentsView } from "@/lib/agents-surface";
 import type { RepoChoice } from "@/lib/agents-services";
+import { ApiError, type GithubRepoChoice, type GithubRepoList } from "@/lib/code-api";
+import { GitHubMark } from "../code/shared";
 import { btn, input, primary } from "../ui";
 import { MachineIcon, ProjectIcon } from "./identity";
 import { Steps } from "./project-actions";
 import { shortPath } from "./shared";
-import { Segmented, Select, Switch } from "./ui";
+import { Select, Switch } from "./ui";
 import { SlidePages } from "./slide-pages";
 import { Dialog } from "./ui/dialog";
 import { useAgents } from "./use-agents";
-
-type Tab = "folder" | "clone" | "new";
-
-const TABS: { value: Tab; label: string }[] = [
-  { value: "folder", label: "Folder" },
-  { value: "clone", label: "Clone a repo" },
-  { value: "new", label: "New repo" },
-];
 
 /** A roll code repo name: what the server takes (letters, digits, `.`, `_`, `-`; not starting with a dot). */
 export function repoNameProblem(name: string): string | null {
@@ -73,7 +70,7 @@ export function AddProjectDialog({ open, onExited, machine, onClose }: { open: b
       onExited={onExited}
       onClose={onClose}
       title={project ? "Project added" : "Add a project"}
-      lead={project ? undefined : m ? `Agents work in a project: a folder on ${m.name}, a clone of one of your roll repos, or a new one.` : undefined}
+      lead={project ? undefined : m ? `Agents work in a project: one of your repos (on roll or GitHub) cloned onto ${m.name}, a new repo${m.sandbox ? "" : ", or a folder already there"}.` : undefined}
     >
       {/* The form gives way to where it ended (and back, for another), sliding; the dialog eases to fit. */}
       <SlidePages page={project && m ? "added" : m ? "form" : "none"} direction={project ? 1 : -1}>
@@ -151,15 +148,14 @@ function Added({ project, machine, onClose, onAnother }: { project: Project; mac
   );
 }
 
-/** The three ways in, on one machine; `onAdded` gets the project's id (an existing one too). */
+type Page = { at: "pick" } | { at: "folder" } | { at: "new"; name: string };
+
+/** One picker on one machine (a folder and a new repo a page each); `onAdded` gets the project's id (an existing one too). */
 function AddProjectForm({ machine, onAdded }: { machine: Machine; onAdded: (project: string) => void }) {
   const { client, services } = useAgents();
-  const [tab, setTab] = useState<Tab>("folder");
-  // "Clone it instead" from New repo: the clone tab, narrowed to that repo.
-  const [cloneFilter, setCloneFilter] = useState("");
+  const [page, setPage] = useState<Page>(services ? { at: "pick" } : { at: "folder" });
   const [pull, setPull] = useState<boolean | null>(null);
-  const autoPull = pull ?? tab !== "folder";
-  const tabs = services ? TABS : TABS.slice(0, 1);
+  const autoPull = pull ?? page.at !== "folder";
   // The project exists once added; turning auto-pull on is best effort (its settings say).
   const added = async (id: string) => {
     const existing = client.data.projects.get(id)?.value.settings;
@@ -168,21 +164,28 @@ function AddProjectForm({ machine, onAdded }: { machine: Machine; onAdded: (proj
     }
     onAdded(id);
   };
+  const back = services && (
+    <button type="button" onClick={() => setPage({ at: "pick" })} className="-ml-1 inline-flex items-center gap-1 rounded-md px-1 py-0.5 text-[12px] text-subtle transition-colors hover:text-fg">
+      <ChevronLeft className="size-3.5" /> All repos
+    </button>
+  );
   return (
     <div className="space-y-3">
-      {tabs.length > 1 && <Segmented label="Add a project from" value={tab} onChange={setTab} className="w-full [&>button]:flex-1" options={tabs} />}
-      {tab === "folder" && <DirBrowser machine={machine} onAdded={added} onExisting={onAdded} />}
-      {tab === "clone" && <CloneRepo machine={machine} onAdded={added} onExisting={onAdded} initialFilter={cloneFilter} />}
-      {tab === "new" && (
-        <NewRepo
-          machine={machine}
-          onAdded={added}
-          onCloneInstead={(name) => {
-            setCloneFilter(name);
-            setTab("clone");
-          }}
-        />
-      )}
+      <SlidePages page={page.at} direction={page.at === "pick" ? -1 : 1}>
+        {page.at === "pick" ? (
+          <Picker machine={machine} onAdded={added} onExisting={onAdded} onFolder={machine.sandbox ? undefined : () => setPage({ at: "folder" })} onNew={(name) => setPage({ at: "new", name })} />
+        ) : page.at === "folder" ? (
+          <div className="space-y-2">
+            {back}
+            <DirBrowser machine={machine} onAdded={added} onExisting={onAdded} />
+          </div>
+        ) : (
+          <div className="space-y-2">
+            {back}
+            <NewRepo machine={machine} onAdded={added} initialName={page.name} onCloneInstead={() => setPage({ at: "pick" })} />
+          </div>
+        )}
+      </SlidePages>
       <label className="flex items-start gap-2 border-t border-line pt-3 text-[12.5px] text-muted" title="You can change it later in the project's settings">
         <Switch size="sm" className="mt-0.5" checked={autoPull} onCheckedChange={setPull} aria-label="Pull merged changes" />
         <span>
@@ -362,13 +365,111 @@ export function DirBrowser({ machine, onAdded, onExisting }: Step) {
   );
 }
 
-/** Clone one of the owner's roll code repos onto the machine (into its clone dir, `~/roll/<owner>/<repo>`). */
-function CloneRepo({ machine, onAdded, onExisting, initialFilter = "" }: Step & { initialFilter?: string }) {
+/** Where a GitHub authorization comes back to, and the machine whose dialog it reopens. */
+const RETURN_TO = "/dashboard/agents";
+const REOPEN_KEY = "roll:agents:add-project";
+
+const GITHUB_ERRORS: Record<string, string> = {
+  denied: "GitHub wasn't authorized.",
+  state: "That GitHub sign-in expired or was started in another browser: connect again.",
+  github: "GitHub didn't answer: try again.",
+  sealing: "roll couldn't keep the authorization: try again.",
+};
+/** Why the last GitHub connection didn't happen, shown once by the reopened dialog. */
+let githubProblem: string | null = null;
+
+/**
+ * After connecting GitHub (it comes back with `github=connected`, or `github=error&reason=…`):
+ * the dialog that sent the person there, open again on its machine, and the address tidied.
+ */
+export function reopenAfterGithub(open: (machine: string | null) => void) {
+  try {
+    const url = new URL(window.location.href);
+    const outcome = url.searchParams.get("github");
+    if (outcome) {
+      if (outcome === "error") githubProblem = GITHUB_ERRORS[url.searchParams.get("reason") ?? ""] ?? "Connecting GitHub didn't finish.";
+      url.searchParams.delete("github");
+      url.searchParams.delete("reason");
+      window.history.replaceState(window.history.state, "", url);
+    }
+    const machine = sessionStorage.getItem(REOPEN_KEY);
+    if (machine === null) return;
+    sessionStorage.removeItem(REOPEN_KEY);
+    open(machine || null);
+  } catch {
+    // No storage (a private window): nothing to reopen.
+  }
+}
+
+type Github =
+  | { at: "none" }
+  | { at: "loading" }
+  | { at: "disconnected" }
+  | { at: "connected"; login: string; list: GithubRepoList | null; error: string | null };
+
+/** The person's GitHub: whether it's connected, and the repos it reaches matching `q` (asked again as it's typed). */
+function useGithub(owner: string, q: string): [Github, () => void] {
+  const { services } = useAgents();
+  const github = services?.github;
+  const [state, setState] = useState<Github>(github ? { at: "loading" } : { at: "none" });
+  const [tick, setTick] = useState(0);
+  useEffect(() => {
+    if (!github) return;
+    let live = true;
+    github.me(owner).then(
+      (me) => live && setState(me.enabled === false ? { at: "none" } : me.connected ? { at: "connected", login: me.login, list: null, error: null } : { at: "disconnected" }),
+      () => live && setState({ at: "none" }),
+    );
+    return () => {
+      live = false;
+    };
+  }, [github, owner, tick]);
+  const login = state.at === "connected" ? state.login : null;
+  useEffect(() => {
+    if (!github || !login) return;
+    let live = true;
+    const t = setTimeout(
+      () =>
+        github.repos(owner, q.trim() || undefined).then(
+          (list) => live && setState((s) => (s.at === "connected" ? { ...s, list, error: null } : s)),
+          (e: unknown) => {
+            if (!live) return;
+            // Expired or revoked on GitHub: connect again.
+            if (e instanceof ApiError && e.status === 409) setState({ at: "disconnected" });
+            else setState((s) => (s.at === "connected" ? { ...s, error: e instanceof Error ? e.message : String(e) } : s));
+          },
+        ),
+      q ? 250 : 0,
+    );
+    return () => {
+      live = false;
+      clearTimeout(t);
+    };
+  }, [github, owner, login, q, tick]);
+  return [state, () => setTick((n) => n + 1)];
+}
+
+type Progress = { steps: string[]; now: number; since: number; note?: string };
+
+/**
+ * One list of everything that can become a project: the owner's roll code repos, then the
+ * person's GitHub repos (imported as a roll repo, then cloned), then a new repo by the name typed,
+ * or a folder already on the machine (not on a sandbox: nothing is there but what roll cloned).
+ */
+function Picker({ machine, onAdded, onExisting, onFolder, onNew }: Step & { onFolder?: () => void; onNew: (name: string) => void }) {
   const { client, owner, services } = useAgents();
-  const { busy, error, act } = useAct();
+  const { error, act } = useAct();
+  const [progress, setProgress] = useState<Progress | null>(null);
+  const [query, setQuery] = useState("");
   const [repos, setRepos] = useState<RepoChoice[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [filter, setFilter] = useState(initialFilter);
+  const [github, recheck] = useGithub(owner, query);
+  const [connecting, setConnecting] = useState(false);
+  const [problem] = useState(() => {
+    const p = githubProblem;
+    githubProblem = null;
+    return p;
+  });
   // One id per repo picked: a retry of the same clone gets the daemon's receipt.
   const [ids] = useState(() => new Map<string, string>());
   useEffect(() => {
@@ -381,81 +482,231 @@ function CloneRepo({ machine, onAdded, onExisting, initialFilter = "" }: Step & 
       live = false;
     };
   }, [services, owner]);
-  const words = filter.trim().toLowerCase();
-  const shown = (repos ?? []).filter((r) => r.name.toLowerCase().includes(words));
-  const here = (r: RepoChoice) => [...client.data.projects.values()].find((p) => p.machine === machine.id && p.value.repo?.owner === r.owner && p.value.repo.repo === r.name)?.value;
 
-  if (busy)
+  const words = query.trim().toLowerCase();
+  const mine = (repos ?? []).filter((r) => r.name.toLowerCase().includes(words));
+  const names = new Set((repos ?? []).map((r) => r.full_name.toLowerCase()));
+  // A GitHub repo already imported as one of the owner's shows once: as that roll repo.
+  const fromGithub =
+    github.at === "connected" ? (github.list?.repos ?? []).filter((r) => !(r.connected_repo && names.has(r.connected_repo.toLowerCase())) && r.full_name.toLowerCase().includes(words)) : [];
+  const typedName = query.trim();
+  const canCreate = typedName.length > 0 && !repoNameProblem(typedName) && !names.has(`${owner}/${typedName}`.toLowerCase());
+  const here = (o: string, name: string) => [...client.data.projects.values()].find((p) => p.machine === machine.id && p.value.repo?.owner === o && p.value.repo.repo === name)?.value;
+
+  const clone = async (o: string, name: string) => {
+    const key = `${o}/${name}`;
+    if (!ids.has(key)) ids.set(key, commandId());
+    const reply = await client.send(machine.id, { type: "project.add", path: "", clone: { owner: o, repo: name } }, ids.get(key));
+    await onAdded(expectOk<{ type: "created"; id: string }>(reply, "created").id);
+  };
+  const pickRepo = (r: RepoChoice) => {
+    const there = here(r.owner, r.name);
+    if (there) return onExisting?.(there.id);
+    setProgress({ steps: [`Clone ${r.full_name} onto ${machine.name}`, "Add it as a project"], now: 0, since: Date.now() });
+    void act(r.full_name, () => clone(r.owner, r.name)).finally(() => setProgress(null));
+  };
+  const pickGithub = (r: GithubRepoChoice) => {
+    const gh = services?.github;
+    if (!gh) return;
+    setProgress({ steps: [`Import ${r.full_name} from GitHub as ${owner}/${r.name}`, `Clone it onto ${machine.name}`, "Add it as a project"], now: 0, since: Date.now() });
+    void act(r.full_name, async () => {
+      const repo = await gh.import(owner, r, (p) =>
+        setProgress((was) => was && { ...was, note: p.total ? `${p.commits.toLocaleString()} of ${p.total.toLocaleString()} commits` : `${p.commits.toLocaleString()} commits so far` }),
+      );
+      setRepos((list) => [repo, ...(list ?? []).filter((x) => x.full_name !== repo.full_name)]);
+      setProgress((p) => p && { ...p, now: 1, since: Date.now(), note: undefined });
+      await clone(repo.owner, repo.name);
+    }).finally(() => setProgress(null));
+  };
+  const connect = () => {
+    const gh = services?.github;
+    if (!gh) return;
+    setConnecting(true);
+    void act("connect", async () => {
+      const { url } = await gh.connect(owner, RETURN_TO);
+      try {
+        sessionStorage.setItem(REOPEN_KEY, machine.id);
+      } catch {
+        // No storage: the person opens the dialog again themselves.
+      }
+      window.location.assign(url);
+    }).finally(() => setConnecting(false));
+  };
+  // Enter takes the first thing listed.
+  const first = (): (() => void) | null => {
+    if (mine[0]) return () => pickRepo(mine[0]);
+    const g = fromGithub.find((r) => r.can_import);
+    if (g) return () => pickGithub(g);
+    if (canCreate) return () => onNew(typedName);
+    return null;
+  };
+
+  if (progress)
     return (
       <div className="space-y-3 py-1">
         <Steps
-          steps={[
-            { label: `Clone ${busy.key} onto ${machine.name}`, state: "now", since: busy.since },
-            { label: "Add it as a project", state: "next" },
-          ]}
+          steps={progress.steps.map((label, i) => ({
+            label: i === progress.now && progress.note ? `${label} (${progress.note})` : label,
+            state: i < progress.now ? "done" : i === progress.now ? "now" : "next",
+            since: i === progress.now ? progress.since : undefined,
+          }))}
         />
         <p className="font-mono text-[11px] text-subtle">into {shortPath(`${machine.info?.home ?? "~"}/roll/${owner}/…`, machine.info?.home)}</p>
       </div>
     );
+
+  const row = "flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-fg/[0.05] focus-visible:bg-fg/[0.05] focus-visible:outline-none disabled:opacity-45 disabled:hover:bg-transparent";
+  const heading = "px-2 pt-2.5 pb-1 text-[11px] font-medium text-subtle first:pt-1";
   return (
     <div className="space-y-2">
-      <label className="flex items-center gap-1.5 rounded-lg border border-line bg-bg px-2 py-1.5 focus-within:border-accent/50">
-        <Search className="size-3.5 text-subtle" />
-        <input autoFocus value={filter} onChange={(e) => setFilter(e.target.value)} placeholder="Find a repo" aria-label="Find a repo" className="min-w-0 flex-1 bg-transparent text-[12.5px] outline-none" />
-      </label>
-      <ul className="h-48 overflow-auto rounded-lg border border-line bg-bg p-1 text-[12.5px]" data-scroll aria-label="Repos">
+      <form
+        onSubmit={(e) => {
+          e.preventDefault();
+          first()?.();
+        }}
+      >
+        <label className="flex items-center gap-2 rounded-lg border border-line-2 bg-bg px-2.5 py-2 transition-colors focus-within:border-accent/50">
+          <Search className="size-3.5 shrink-0 text-subtle" />
+          <input
+            autoFocus
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder={github.at === "connected" ? "Search your roll and GitHub repos, or name a new one" : "Search your repos, or name a new one"}
+            aria-label="Find a repo"
+            spellCheck={false}
+            className="min-w-0 flex-1 bg-transparent text-[13px] outline-none placeholder:text-subtle"
+          />
+        </label>
+      </form>
+      <ul className="h-64 overflow-auto rounded-lg border border-line bg-bg p-1 text-[12.5px]" data-scroll aria-label="Repos">
+        <li role="presentation" className={heading}>
+          {owner} on roll
+        </li>
         {loadError ? (
           <li className="px-2 py-1 text-danger">{loadError}</li>
         ) : repos === null ? (
-          <li className="px-2 py-1 text-subtle">
+          <li className="px-2 py-1.5 text-subtle">
             <span className="shimmer">Loading repos…</span>
           </li>
-        ) : repos.length === 0 ? (
-          <li className="px-2 py-1 text-subtle">No repos yet. Start one under &ldquo;New repo&rdquo;.</li>
-        ) : shown.length === 0 ? (
-          <li className="px-2 py-1 text-subtle">No repo matches &ldquo;{filter}&rdquo;.</li>
+        ) : mine.length === 0 ? (
+          <li className="px-2 py-1.5 text-subtle">{repos.length === 0 ? "No repos yet." : `No repo matches “${query}”.`}</li>
         ) : (
-          shown.map((r) => {
-            const there = here(r);
+          mine.map((r) => {
+            const there = here(r.owner, r.name);
             return (
               <li key={r.full_name}>
-                <button
-                  type="button"
-                  onClick={() =>
-                    there
-                      ? onExisting?.(there.id)
-                      : act(r.full_name, async () => {
-                          if (!ids.has(r.full_name)) ids.set(r.full_name, commandId());
-                          const reply = await client.send(machine.id, { type: "project.add", path: "", clone: { owner: r.owner, repo: r.name } }, ids.get(r.full_name));
-                          const created = expectOk<{ type: "created"; id: string }>(reply, "created");
-                          await onAdded(created.id);
-                        })
-                  }
-                  className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left hover:bg-fg/[0.05]"
-                >
-                  {r.visibility === "private" ? <Lock className="size-3.5 shrink-0 text-subtle" /> : <Folder className="size-3.5 shrink-0 text-subtle" />}
+                <button type="button" onClick={() => pickRepo(r)} className={row}>
+                  {r.visibility === "private" ? <Lock className="size-3.5 shrink-0 text-subtle" /> : <BookMarked className="size-3.5 shrink-0 text-subtle" />}
                   <span className="min-w-0 flex-1">
                     <span className="block truncate">{r.name}</span>
                     {r.description && <span className="block truncate text-[11px] text-subtle">{r.description}</span>}
                   </span>
-                  {there && <span className="shrink-0 text-[11px] text-subtle">On {machine.name}</span>}
+                  <span className="shrink-0 text-[11px] text-subtle">{there ? `On ${machine.name}` : "Clone"}</span>
                 </button>
               </li>
             );
           })
         )}
+        {github.at !== "none" && (
+          <li role="presentation" className={`${heading} flex items-center gap-1.5`}>
+            <GitHubMark className="size-3" />
+            <span className="flex-1">{github.at === "connected" ? `GitHub · ${github.login}` : "GitHub"}</span>
+            {github.at === "connected" && github.list?.install_url && (
+              <a href={github.list.install_url} target="_blank" rel="noopener noreferrer" className="font-normal text-subtle underline-offset-2 hover:text-fg hover:underline">
+                Choose repos
+              </a>
+            )}
+          </li>
+        )}
+        {github.at === "loading" ? (
+          <li className="px-2 py-1.5 text-subtle">
+            <span className="shimmer">Checking GitHub…</span>
+          </li>
+        ) : github.at === "disconnected" ? (
+          <li>
+            <button type="button" onClick={connect} disabled={connecting} className={row}>
+              <GitHubMark className="size-3.5 shrink-0" />
+              <span className="min-w-0 flex-1">
+                <span className="block">{connecting ? <span className="shimmer">Opening GitHub…</span> : "Connect GitHub"}</span>
+                <span className={`block truncate text-[11px] ${problem ? "text-danger" : "text-subtle"}`}>{problem ?? "Pick from your own repos and your organizations'."}</span>
+              </span>
+              <ChevronRight className="size-3.5 shrink-0 text-subtle" />
+            </button>
+          </li>
+        ) : github.at === "connected" ? (
+          github.error ? (
+            <li className="flex items-center gap-2 px-2 py-1.5 text-danger">
+              <span className="min-w-0 flex-1">{github.error}</span>
+              <button type="button" onClick={recheck} className="shrink-0 text-[11.5px] text-muted hover:text-fg">
+                Try again
+              </button>
+            </li>
+          ) : github.list === null ? (
+            <li className="px-2 py-1.5 text-subtle">
+              <span className="shimmer">Loading GitHub repos…</span>
+            </li>
+          ) : github.list.installations.length === 0 ? (
+            <li className="px-2 py-1.5 text-subtle">
+              roll isn&apos;t on any of your GitHub accounts yet.{" "}
+              {github.list.install_url && (
+                <a href={github.list.install_url} target="_blank" rel="noopener noreferrer" className="text-accent hover:underline">
+                  Install it
+                </a>
+              )}
+            </li>
+          ) : fromGithub.length === 0 ? (
+            <li className="px-2 py-1.5 text-subtle">{words ? `No GitHub repo matches “${query}”.` : "Every GitHub repo it reaches is here already."}</li>
+          ) : (
+            fromGithub.map((r) => (
+              <li key={r.full_name}>
+                <button type="button" onClick={() => pickGithub(r)} disabled={!r.can_import} className={row} title={r.can_import ? undefined : "You can't push to it on GitHub, so roll can't keep it in step"}>
+                  {r.private ? <Lock className="size-3.5 shrink-0 text-subtle" /> : <BookMarked className="size-3.5 shrink-0 text-subtle" />}
+                  <span className="min-w-0 flex-1 truncate">
+                    <span className="text-subtle">{r.owner}/</span>
+                    {r.name}
+                  </span>
+                  <span className="shrink-0 text-[11px] text-subtle">{r.can_import ? "Import" : "Read only"}</span>
+                </button>
+              </li>
+            ))
+          )
+        ) : null}
+        {github.at === "connected" && github.list?.truncated && <li className="px-2 py-1 text-[11px] text-subtle">Showing the most recently pushed. Search to find the rest.</li>}
+        <li role="presentation" className="mx-1 my-1 border-t border-line" />
+        <li>
+          <button type="button" onClick={() => onNew(canCreate ? typedName : "")} className={row}>
+            <Plus className="size-3.5 shrink-0 text-subtle" />
+            <span className="min-w-0 flex-1 truncate">
+              {canCreate ? (
+                <>
+                  New repo <span className="font-mono text-fg">{owner}/{typedName}</span>
+                </>
+              ) : (
+                "Start a new repo"
+              )}
+            </span>
+          </button>
+        </li>
+        {onFolder && (
+          <li>
+            <button type="button" onClick={onFolder} className={row}>
+              <FolderOpen className="size-3.5 shrink-0 text-subtle" />
+              <span className="min-w-0 flex-1 truncate">A folder on {machine.name}</span>
+              <ChevronRight className="size-3.5 shrink-0 text-subtle" />
+            </button>
+          </li>
+        )}
       </ul>
-      <p className="font-mono text-[11px] text-subtle">into {shortPath(`${machine.info?.home ?? "~"}/roll/${owner}/…`, machine.info?.home)}</p>
       {error && <Problem>{error}</Problem>}
     </div>
   );
 }
 
 /** Start a new roll code repo and clone it onto the machine as a project, in one step. */
-function NewRepo({ machine, onAdded, onCloneInstead }: Step & { onCloneInstead: (name: string) => void }) {
+function NewRepo({ machine, onAdded, onCloneInstead, initialName = "" }: Step & { onCloneInstead: () => void; initialName?: string }) {
   const { owner, services, demo } = useAgents();
   const { busy, error, act } = useAct();
-  const [name, setName] = useState("");
+  const [name, setName] = useState(initialName);
   const [description, setDescription] = useState("");
   const [priv, setPriv] = useState(true);
   // The idempotency key of this form's create: a retry after a timeout answers the same.
@@ -487,7 +738,7 @@ function NewRepo({ machine, onAdded, onCloneInstead }: Step & { onCloneInstead: 
     );
   return (
     <form
-      className="space-y-2"
+      className="space-y-2.5"
       onSubmit={(e) => {
         e.preventDefault();
         if (!services || !valid) return;
@@ -502,8 +753,12 @@ function NewRepo({ machine, onAdded, onCloneInstead }: Step & { onCloneInstead: 
         });
       }}
     >
-      <div className="flex items-center gap-1 font-mono text-[12.5px]">
-        <span className="text-subtle">{owner}/</span>
+      {/* GitHub's owner / name: the owner is the handle repos belong to on roll. */}
+      <div className={`flex items-stretch overflow-hidden rounded-lg border bg-bg font-mono text-[13px] focus-within:border-accent/50 ${problem || exists ? "border-danger/50" : "border-line-2"}`}>
+        <span className="flex shrink-0 items-center border-r border-line bg-fg/[0.03] px-2.5 text-muted" title="Repos belong to your roll handle">
+          {owner}
+        </span>
+        <span className="flex items-center px-1.5 text-subtle">/</span>
         <input
           autoFocus
           value={name}
@@ -512,26 +767,28 @@ function NewRepo({ machine, onAdded, onCloneInstead }: Step & { onCloneInstead: 
           aria-label="Repo name"
           aria-invalid={!!problem || exists}
           spellCheck={false}
-          className={`${input} min-w-0 flex-1 font-mono text-[12.5px] aria-invalid:border-danger/50`}
+          className="min-w-0 flex-1 bg-transparent py-2 pr-2.5 outline-none placeholder:text-subtle"
         />
       </div>
       {problem && <p className="text-[11.5px] text-danger">{problem}</p>}
       {!problem && exists && (
         <p className="flex flex-wrap items-center gap-x-2 text-[11.5px] text-danger">
           {owner}/{name.trim()} already exists.
-          <button type="button" onClick={() => onCloneInstead(name.trim())} className="font-medium text-accent hover:underline">
+          <button type="button" onClick={onCloneInstead} className="font-medium text-accent hover:underline">
             Clone it instead
           </button>
         </p>
       )}
       <input value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Description (optional)" aria-label="Description" className={`${input} w-full text-[12.5px]`} />
-      <label className="flex items-center gap-1.5 text-[12.5px] text-muted">
-        <Switch size="sm" checked={priv} onCheckedChange={setPriv} aria-label="Private" /> Private
-      </label>
-      <button type="submit" disabled={!valid} className={primary}>
-        Create and clone
-      </button>
-      {!demo && <p className="text-[11.5px] text-subtle">A roll code repo, cloned onto {machine.name}. Threads publish to it as changes.</p>}
+      <div className="flex items-center gap-3">
+        <label className="flex items-center gap-1.5 text-[12.5px] text-muted">
+          <Switch size="sm" checked={priv} onCheckedChange={setPriv} aria-label="Private" /> Private
+        </label>
+        <button type="submit" disabled={!valid} className={`${primary} ml-auto`}>
+          Create and clone
+        </button>
+      </div>
+      {!demo && <p className="text-[11.5px] text-subtle">An empty roll code repo, cloned onto {machine.name}. Agents publish their work to it as changes.</p>}
       {error && <Problem>{error}</Problem>}
     </form>
   );

@@ -186,7 +186,7 @@ async fn open_mode_makes_everyone_admin() {
     assert_eq!(owners[0]["name"], "acme");
     assert_eq!(owners[0]["repos_count"], 1);
     // Without a GitHub App: GitHub isn't configured, and connecting a GitHub repo is refused.
-    assert_eq!(a.ok("GET", "/v1/code/github", None).await, json!({ "configured": false, "app_slug": null, "install_url": null }));
+    assert_eq!(a.ok("GET", "/v1/code/github", None).await, json!({ "configured": false, "app_slug": null, "install_url": null, "user_auth": false }));
     let (s, v) = a
         .req("POST", "/v1/code/repos", Some(json!({ "owner": "acme", "name": "gh", "source": { "github": { "installation_id": 1, "owner": "o", "repo": "r" } } })), None)
         .await;

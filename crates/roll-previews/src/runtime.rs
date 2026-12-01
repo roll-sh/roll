@@ -885,10 +885,6 @@ impl Runtime {
         r
     }
 
-    /// Where a visitor's feedback goes (the preview in roll's dashboard), when they get the button:
-    /// they came in through roll ([`ThroughRoll`]: the link's cookie, or a team session), the
-    /// preview is a change's, the rules have `feedback` on and roll's dashboard is known. The
-    /// note is posted there, by whoever is signed in to roll, as them.
     /// The project's flags a reviewer may set (`flags`).
     fn flags_of(&self, preview: &str) -> Vec<crate::settings::FlagRule> {
         self.store.row(preview).ok().and_then(|r| self.store.settings(&r.project_id).ok()).map(|s| s.flags).unwrap_or_default()
@@ -899,9 +895,13 @@ impl Runtime {
         crate::settings::flags_header(&self.flags_of(preview), cookie)
     }
 
+    /// Where a visitor's feedback goes (the preview in roll's dashboard), when they get the button:
+    /// they came in through roll ([`ThroughRoll`]: the link's cookie, or a team session), the
+    /// rules have `feedback` on and roll's dashboard is known. The note is posted there, by
+    /// whoever is signed in to roll, as them: on the change, or kept by a preview of no change
+    /// (a branch's, main's, a Git URL service's) itself.
     fn feedback_target(&self, preview: &str, req: &Request) -> Option<Feedback> {
         let row = self.store.row(preview).ok()?;
-        row.change_id.as_ref()?;
         if !self.store.settings(&row.project_id).ok()?.feedback {
             return None;
         }
