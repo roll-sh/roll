@@ -32,9 +32,12 @@ pub mod browser;
 pub mod derived;
 pub mod audit;
 pub mod dls;
+pub mod jwt;
+pub mod mapping;
 pub mod opensearch;
 pub mod privileges;
 pub mod query;
+pub mod realms;
 pub mod tokens;
 pub mod users;
 
@@ -110,7 +113,7 @@ pub struct Principal {
     pub full_name: Value,
     pub email: Value,
     pub metadata: Value,
-    pub realm_name: &'static str,
+    pub realm_name: std::borrow::Cow<'static, str>,
     pub realm_type: &'static str,
     pub kind: AuthKind,
     /// The user that authenticated, when this principal is the user it runs as
@@ -128,7 +131,7 @@ impl Principal {
             full_name: Value::Null,
             email: Value::Null,
             metadata: obj! { "_reserved" => true },
-            realm_name: "reserved",
+            realm_name: std::borrow::Cow::Borrowed("reserved"),
             realm_type: "reserved",
             authenticating: None,
             kind: AuthKind::Realm,
@@ -189,9 +192,9 @@ impl Principal {
         let (name, ty) = match &self.kind {
             AuthKind::ApiKey(_) => ("_es_api_key", "_es_api_key"),
             AuthKind::ServiceAccount { .. } => ("_service_account", "_service_account"),
-            _ => (self.realm_name, self.realm_type),
+            _ => (&*self.realm_name, self.realm_type),
         };
-        let (auth_name, auth_ty) = self.authenticating.as_ref().map_or((name, ty), |a| (a.realm_name, a.realm_type));
+        let (auth_name, auth_ty) = self.authenticating.as_ref().map_or((name, ty), |a| (&*a.realm_name, a.realm_type));
         m.insert("authentication_realm".into(), obj! { "name" => auth_name, "type" => auth_ty });
         m.insert("lookup_realm".into(), obj! { "name" => name, "type" => ty });
         let auth_type = match &self.kind {
@@ -222,8 +225,8 @@ impl Principal {
             "email" => self.email.clone(),
             "metadata" => self.metadata.clone(),
             "enabled" => true,
-            "authentication_realm" => self.authenticating.as_ref().map_or_else(|| obj! { "name" => self.realm_name, "type" => self.realm_type }, |a| obj! { "name" => a.realm_name, "type" => a.realm_type }),
-            "lookup_realm" => obj! { "name" => self.realm_name, "type" => self.realm_type },
+            "authentication_realm" => self.authenticating.as_ref().map_or_else(|| obj! { "name" => &*self.realm_name, "type" => self.realm_type }, |a| obj! { "name" => &*a.realm_name, "type" => a.realm_type }),
+            "lookup_realm" => obj! { "name" => &*self.realm_name, "type" => self.realm_type },
             "authentication_type" => "realm",
         }
     }
@@ -337,7 +340,7 @@ pub fn authenticate(ctx: &Ctx) -> EsResult<()> {
         Some(crate::rest::Verified::Derived(k)) => Some(derived::verified(ctx.cluster, k)?),
         Some(crate::rest::Verified::ClusterUser(_)) => req.header(INDEX_SCOPE_HEADER).map(|s| Principal::owner_scoped(&scope_names(ctx, s))),
         None => match req.header("authorization") {
-            Some(h) => Some(authenticate_header(ctx.cluster, h, &req.uri)?),
+            Some(h) => Some(authenticate_header(ctx.cluster, h, req.header(jwt::CLIENT_AUTH_HEADER), &req.uri)?),
             None => None,
         },
     };
@@ -386,7 +389,8 @@ pub(crate) fn run_as_denied(authn: &Principal, action: &str, target: &str) -> Es
 }
 
 /// Authenticates an `Authorization` header value (`uri`: for error messages).
-pub fn authenticate_header(cluster: &Cluster, header: &str, uri: &str) -> EsResult<Principal> {
+/// `client_auth`: the `ES-Client-Authentication` header, for the `jwt` realms ([`jwt`]).
+pub fn authenticate_header(cluster: &Cluster, header: &str, client_auth: Option<&str>, uri: &str) -> EsResult<Principal> {
     let h = header.trim();
     let scheme_end = h.find(' ').unwrap_or(h.len());
     let (scheme, value) = (&h[..scheme_end], h[scheme_end..].trim());
@@ -414,6 +418,9 @@ pub fn authenticate_header(cluster: &Cluster, header: &str, uri: &str) -> EsResu
             return Err(opensearch::unauthorized());
         }
         if scheme.eq_ignore_ascii_case("bearer") {
+            if let Some(jwt) = jwt::authenticate(cluster, value, client_auth, uri) {
+                return jwt;
+            }
             return tokens::authenticate_bearer(cluster, value);
         }
         if derived::is_derived(value) {
@@ -447,7 +454,8 @@ fn es_credentials(cluster: &Cluster) -> bool {
 /// keys, access tokens and service account tokens. Unlike [`authenticate_header`] it never
 /// falls back to the owner: no credentials, unknown schemes and a reserved user without a
 /// password of its own (which a dev cluster accepts with any password) are `None`.
-pub fn authenticate_native(cluster: &Cluster, header: &str) -> Option<Principal> {
+/// `client_auth`: the `ES-Client-Authentication` header, for the `jwt` realms ([`jwt`]).
+pub fn authenticate_native(cluster: &Cluster, header: &str, client_auth: Option<&str>) -> Option<Principal> {
     let h = header.trim();
     let (scheme, value) = h.split_once(' ')?;
     let value = value.trim();
@@ -473,6 +481,9 @@ pub fn authenticate_native(cluster: &Cluster, header: &str) -> Option<Principal>
         return api_keys::authenticate(cluster, value).ok();
     }
     if scheme.eq_ignore_ascii_case("bearer") && es_credentials(cluster) {
+        if let Some(jwt) = jwt::authenticate(cluster, value, client_auth, "") {
+            return jwt.ok();
+        }
         return tokens::authenticate_bearer(cluster, value).ok();
     }
     None
@@ -1870,7 +1881,7 @@ pub fn ingest_user(cluster: &Cluster, p: &Principal, properties: &[String]) -> c
             }),
             "realm" => Some(match &key {
                 Some((_, k)) => obj! { "name" => k.get("realm").cloned().unwrap_or(Value::Null), "type" => k.get("realm_type").cloned().unwrap_or(Value::Null) },
-                None => obj! { "name" => p.realm_name, "type" => p.realm_type },
+                None => obj! { "name" => &*p.realm_name, "type" => p.realm_type },
             }),
             "authentication_type" => Some(Value::from(match p.kind {
                 AuthKind::Realm | AuthKind::OpenSearch(_) => "REALM",

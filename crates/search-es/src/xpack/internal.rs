@@ -75,7 +75,7 @@ pub fn stored_user(p: &crate::xpack::security::Principal) -> Option<Value> {
     let mut m = Map::new();
     m.insert("username".into(), p.username.clone().into());
     m.insert("roles".into(), Value::Arr(p.roles.iter().map(Value::from).collect()));
-    m.insert("realm_name".into(), p.realm_name.into());
+    m.insert("realm_name".into(), (&*p.realm_name).into());
     m.insert("realm_type".into(), p.realm_type.into());
     if let crate::xpack::security::AuthKind::ApiKey(a) = &p.kind {
         let mut k = crate::obj! { "id" => a.id.clone(), "name" => a.name.clone(), "role_descriptors" => a.role_descriptors.clone(), "limited_by" => a.limited_by.clone(), "cross_cluster" => a.cross_cluster };
@@ -121,7 +121,7 @@ pub fn principal_of(u: &Value) -> Option<crate::xpack::security::Principal> {
     p.full_name = Value::Null;
     p.email = Value::Null;
     p.metadata = Value::object();
-    p.realm_name = known(u.get("realm_name").and_then(Value::as_str), "default_native");
+    p.realm_name = known(u.get("realm_name").and_then(Value::as_str), "default_native").into();
     p.realm_type = known(u.get("realm_type").and_then(Value::as_str), "native");
     p.kind = kind;
     Some(p)
@@ -427,10 +427,10 @@ mod tests {
         let mut p = Principal::owner();
         p.username = "watcher_manager".into();
         p.roles = vec!["watcher_manager".into()];
-        p.realm_name = "default_file";
+        p.realm_name = "default_file".into();
         p.realm_type = "file";
         let back = principal_of(&stored_user(&p).unwrap()).unwrap();
-        assert_eq!((back.username.as_str(), back.roles.clone(), back.realm_name, back.kind), ("watcher_manager", p.roles.clone(), "default_file", AuthKind::Realm));
+        assert_eq!((back.username.as_str(), back.roles.clone(), &*back.realm_name, back.kind), ("watcher_manager", p.roles.clone(), "default_file", AuthKind::Realm));
         // A superuser's job runs with the cluster's authority.
         assert!(stored_user(&Principal::owner()).is_none());
     }

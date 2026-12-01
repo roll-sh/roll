@@ -62,6 +62,8 @@ pub struct Runtime {
     /// Verified credentials (SHA-256 of user, password and stored hash), so a password is
     /// hashed once per cluster load, not per request.
     pub verified: parking_lot::Mutex<HashSet<[u8; 32]>>,
+    /// The `jwt` realms' fetched public keys ([`security::jwt`]).
+    pub jwks: security::jwt::KeyCache,
     /// Results of async searches, ES|QL / SQL / EQL async queries and SQL cursors.
     pub results: async_results::Results,
     /// Trained model deployments.
@@ -176,6 +178,9 @@ handlers! { ctx;
     SecurityPutRoleMapping => security::users::put_role_mapping(ctx).await,
     SecurityGetRoleMapping => security::users::get_role_mapping(ctx),
     SecurityDeleteRoleMapping => security::users::delete_role_mapping(ctx).await,
+    RollSecurityPutRealm => security::realms::put(ctx).await,
+    RollSecurityGetRealm => security::realms::get(ctx),
+    RollSecurityDeleteRealm => security::realms::delete(ctx).await,
     SecurityPutPrivileges => security::users::put_privileges(ctx).await,
     SecurityGetPrivileges => security::users::get_privileges(ctx),
     SecurityDeletePrivileges => security::users::delete_privileges(ctx).await,

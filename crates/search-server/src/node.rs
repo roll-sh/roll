@@ -2455,7 +2455,7 @@ impl Node {
                         None
                     }
                 },
-                (None, _) => search_es::xpack::security::authenticate_native(&loaded.cluster, h),
+                (None, _) => search_es::xpack::security::authenticate_native(&loaded.cluster, h, req.header(search_es::xpack::security::jwt::CLIENT_AUTH_HEADER)),
             })
         };
         // Fast path: a loaded cluster checks against its shared description, no catalog read.
@@ -2470,6 +2470,8 @@ impl Node {
             if let Some(c) = &claim
                 && !auth::verify(&spec, c)
             {
+                // A `jwt` realm's keys, fetched first if due (authentication never fetches).
+                search_es::xpack::security::jwt::prepare(&loaded.cluster, native.as_deref()).await;
                 let k = match native_principal(&loaded).map(|p| browser_key(&loaded, &p, req)) {
                     Some(Ok(k)) => k,
                     refused => {
@@ -2533,6 +2535,7 @@ impl Node {
             })?;
             let mut key_limit = None;
             if via_native {
+                search_es::xpack::security::jwt::prepare(&loaded.cluster, native.as_deref()).await;
                 let k = match native_principal(&loaded).map(|p| browser_key(&loaded, &p, req)) {
                     Some(Ok(k)) => k,
                     refused => {

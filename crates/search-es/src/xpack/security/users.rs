@@ -87,7 +87,7 @@ fn principal_of(user: &Value, realm_name: &'static str, realm_type: &'static str
         full_name: user.get("full_name").cloned().unwrap_or(Value::Null),
         email: user.get("email").cloned().unwrap_or(Value::Null),
         metadata: user.get("metadata").cloned().unwrap_or_else(Value::object),
-        realm_name,
+        realm_name: realm_name.into(),
         realm_type,
         authenticating: None,
         kind: super::AuthKind::Realm,
@@ -819,6 +819,18 @@ pub fn query_role(ctx: &Ctx) -> EsResult<Reply> {
 
 // --- role mappings ---------------------------------------------------------------------------
 
+/// Line and column of the first `"<key>"` after the body's `"rules"` (where a rule failed to
+/// parse), else of `"rules"` itself.
+fn key_location(raw: &[u8], key: Option<&str>) -> (usize, usize) {
+    let text = String::from_utf8_lossy(raw);
+    let rules = text.find("\"rules\"").unwrap_or(0);
+    let at = key.and_then(|k| text[rules..].find(&format!("\"{k}\"")).map(|i| rules + i)).unwrap_or(rules);
+    let before = &text[..at];
+    let line = before.matches('\n').count() + 1;
+    let col = at - before.rfind('\n').map_or(0, |i| i + 1) + 1;
+    (line, col)
+}
+
 /// Line and column just past the end of a JSON body (where a missing field is reported).
 fn end_location(raw: &[u8]) -> (usize, usize) {
     let trimmed = raw.iter().rposition(|b| !b.is_ascii_whitespace()).map_or(0, |p| p + 1);
@@ -853,15 +865,21 @@ pub async fn put_role_mapping(ctx: &Ctx<'_>) -> EsResult<Reply> {
     if m.get("roles").is_none() && m.get("role_templates").is_none() {
         return Err(missing("roles"));
     }
+    let Some(enabled) = m.get("enabled") else { return Err(missing("enabled")) };
+    if let Err((why, at)) = super::mapping::validate(rules) {
+        let raw = ctx.raw_json().unwrap_or(b"{}");
+        let (line, col) = key_location(raw, at.as_deref());
+        let reason = format!("[{line}:{col}] [role-mapping] failed to parse field [rules]");
+        return Err(EsError::parsing(line, col, reason.clone()).caused_by(EsError::new(400, "x_content_parse_exception", reason).caused_by(EsError::parse(why))));
+    }
     let mut out = Map::new();
-    out.insert("enabled".into(), m.get("enabled").and_then(Value::as_bool).unwrap_or(true).into());
+    out.insert("enabled".into(), enabled.as_bool().unwrap_or(true).into());
     if let Some(r) = m.get("roles") {
         out.insert("roles".into(), Value::Arr(strs(Some(r)).into_iter().map(Value::from).collect()));
-    } else {
-        out.insert("roles".into(), Value::Arr(Vec::new()));
     }
     if let Some(t) = m.get("role_templates") {
-        out.insert("role_templates".into(), t.clone());
+        let Some(list) = t.as_array() else { return Err(EsError::parse(format!("failed to parse role-mapping [{name}]. [role_templates] is a list"))) };
+        out.insert("role_templates".into(), Value::Arr(list.iter().map(super::mapping::stored_template).collect::<EsResult<Vec<_>>>()?));
     }
     out.insert("rules".into(), rules.clone());
     out.insert("metadata".into(), m.get("metadata").cloned().unwrap_or_else(Value::object));

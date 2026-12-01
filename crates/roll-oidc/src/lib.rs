@@ -341,6 +341,8 @@ pub struct Policy<'a> {
     pub max_lifetime_s: Option<i64>,
     /// `iat` must be there, a number, and not in the future.
     pub require_iat: bool,
+    /// The claim the audiences are read from: `aud`, or an access token's fallback (`scope`).
+    pub audience_claim: &'a str,
 }
 
 /// Checks `jwt` against `keys` and `policy` at `now_s` (Unix seconds): its algorithm first, then
@@ -407,7 +409,7 @@ fn check_claims(jwt: &Jwt<'_>, policy: &Policy<'_>, now_s: i64) -> Result<()> {
             return Err(invalid("the identity token was issued in the future"));
         }
     }
-    let have = jwt.audiences();
+    let have = jwt.list(policy.audience_claim);
     if !policy.audiences.iter().any(|a| have.contains(a)) {
         return Err(invalid(format!("the identity token isn't for audience {}", policy.audiences.join(" or "))));
     }
@@ -511,7 +513,12 @@ impl<'a> Jwt<'a> {
 
     /// `aud` as a list (a string is one).
     pub fn audiences(&self) -> Vec<&str> {
-        match self.claims.get("aud") {
+        self.list("aud")
+    }
+
+    /// A claim's strings as a list (a string is one; other values are none).
+    pub fn list(&self, name: &str) -> Vec<&str> {
+        match self.claims.get(name) {
             Some(Json::String(s)) => vec![s.as_str()],
             Some(Json::Array(a)) => a.iter().filter_map(Json::as_str).collect(),
             _ => Vec::new(),
@@ -596,7 +603,7 @@ impl Keys {
     /// issuer's published keys, or with `pinned` (a JWKS) when the identity carries its own: the
     /// workload policy (RS256 or ES256, one audience, 60 s of leeway, a day's lifetime at most).
     pub fn verify(&self, get: Option<&dyn Fetch>, pinned: Option<&str>, jwt: &Jwt<'_>, issuer: &str, audience: &str, now_s: i64) -> Result<()> {
-        let policy = Policy { issuer, audiences: &[audience], algs: &[Alg::Rs256, Alg::Es256], leeway_s: LEEWAY_S, max_lifetime_s: Some(LIFETIME_MAX_S), require_iat: false };
+        let policy = Policy { issuer, audiences: &[audience], algs: &[Alg::Rs256, Alg::Es256], leeway_s: LEEWAY_S, max_lifetime_s: Some(LIFETIME_MAX_S), require_iat: false, audience_claim: "aud" };
         // Identities keep their issuer without a trailing `/`; Entra's v1 tokens (an Azure VM's
         // managed identity, `https://sts.windows.net/<tenant>/`) carry one. Checked before any
         // fetch, so a token from elsewhere never makes roll reach an issuer.
@@ -813,7 +820,7 @@ mod tests {
         let claims = json!({ "iss": "https://idp.example", "aud": ["a", "b"], "exp": now + 600, "iat": now - 5, "sub": "s" });
         let es = |c: &Json, kid: &str| signed(json!({ "alg": "ES256", "kid": kid }), c.clone(), |m| pair.sign(&rng, m).unwrap().as_ref().to_vec());
         let hs = |c: &Json, key: &[u8]| signed(json!({ "alg": "HS256" }), c.clone(), |m| ring::hmac::sign(&ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key), m).as_ref().to_vec());
-        let policy = Policy { issuer: "https://idp.example/", audiences: &["b"], algs: &[Alg::Es256, Alg::Hs256], leeway_s: 60, max_lifetime_s: None, require_iat: true };
+        let policy = Policy { issuer: "https://idp.example/", audiences: &["b"], algs: &[Alg::Es256, Alg::Hs256], leeway_s: 60, max_lifetime_s: None, require_iat: true, audience_claim: "aud" };
         let ok = |t: &str, keys: Keyring| check(&Jwt::parse(t).unwrap(), keys, &policy, now);
         let secret = [7u8; 32];
         assert!(ok(&es(&claims, "k1"), Keyring::Jwks(&set)).is_ok());

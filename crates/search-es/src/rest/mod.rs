@@ -690,6 +690,10 @@ async fn handle_inner(cluster: &Cluster, req: &EsRequest, admitted: Option<Admit
     // Authentication comes first (Elasticsearch's security REST filter), authorization after
     // the request was parsed (its transport action).
     let charged = in_flight.as_ref().map(|_| ()).map_err(Clone::clone);
+    // A `jwt` realm's keys from its URL, fetched now if due: authentication never fetches.
+    if req.verified.is_none() && charged.is_ok() {
+        crate::xpack::security::jwt::prepare(cluster, req.header("authorization")).await;
+    }
     let authenticated = charged.and_then(|_| crate::xpack::security::authenticate(&ctx)).inspect_err(|e| {
         if e.status == 401
             && let Some(a) = &audit

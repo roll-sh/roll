@@ -299,6 +299,10 @@ pub fn action_of(api: &str) -> (Scope, String) {
         // caller; managing profiles checks its cluster privileges in the handler.
         "roll.chat.answer" | "roll.chat.completions" | "roll.chat.models" => Some((Any, "indices:data/read/roll/chat")),
         "roll.chat.put_profile" | "roll.chat.get_profile" | "roll.chat.delete_profile" => Some((Any, "cluster:admin/roll/chat/profile")),
+        // roll's realms (`security::realms`): Elasticsearch's node settings, so `manage_security`.
+        "roll.security.put_realm" => Some((Cluster, "cluster:admin/xpack/security/realm/put")),
+        "roll.security.get_realm" => Some((Cluster, "cluster:admin/xpack/security/realm/get")),
+        "roll.security.delete_realm" => Some((Cluster, "cluster:admin/xpack/security/realm/delete")),
         // roll's A/B tests (`crate::xpack::entsearch::experiments`): promoting a variant writes
         // the search application, as its `PUT` does.
         "roll.search_application.promote_experiment" => Some((Cluster, "cluster:admin/xpack/application/search_application/put")),
