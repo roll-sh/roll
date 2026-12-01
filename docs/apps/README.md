@@ -5183,6 +5183,9 @@ instance goes, and an idle worker costs nothing (only running instances are mete
 read that finds a lag (within ten seconds) starts one. A deploy still starts one, so it's seen
 to boot, and it goes once the worker is caught up. While the lag can't be read (an error, or the
 stream not followable) it keeps one, so nothing it can't see leaves its work undone. A worker
+whose stream or queue can't be read keeps its last reading for a minute (six failed reads), then
+runs one instance until a read works again (at once when the read answers 404: it's gone), so it
+never stays scaled out on a reading it can no longer check; the log says so once. A worker
 that follows its own gauge keeps at least one: stopped, it reports nothing.
 `api.rs::a_worker_follows_its_streams_backlog`.
 A deploy starts a scaled-out worker at the instances it wants, not back at its floor; a note
