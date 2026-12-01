@@ -1,6 +1,8 @@
 import { ArrowDown, ArrowUp, Bell, GripVertical, KeyRound, Lock, Pencil, Plus, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { ENV_SLUG, KEY_TYPES, LABEL_PART, SECRET_KEY, secretsHealth, type Environment, type EnvironmentBreak, type EnvironmentDeletion, type KeyType, type PasswordClass, type Required } from "@/lib/secrets-api";
+import { Picker, type PickerOption } from "../agents/ui/picker";
+import { actorOptions, usePeople } from "./people";
 import { Select } from "../agents/ui/select";
 import { Dialog } from "../agents/ui/dialog";
 import { Switch } from "../agents/ui/switch";
@@ -116,14 +118,20 @@ export function EnvironmentsView() {
   );
 }
 
+/** Approvers by role in the project (`role:<role>`, docs/members.md). */
+const ROLE_APPROVERS: PickerOption[] = [
+  { id: "role:admin", label: "Admins", hint: "role:admin", group: "Roles" },
+  { id: "role:owner", label: "Owners", hint: "role:owner", group: "Roles" },
+];
+
 function EnvRow({ env: e, first, last, onMove, onDelete, onError }: { env: Environment; first: boolean; last: boolean; onMove: (by: number) => void; onDelete: () => void; onError: (e: string) => void }) {
   const { api, reloadEnvs } = useSecrets();
   const [renaming, setRenaming] = useState(false);
   const [approvals, setApprovals] = useState(String(Math.max(1, e.approvals)));
-  const [approvers, setApprovers] = useState(e.approvers.join(", "));
+  const [list, setApprovers] = useState<string[]>(e.approvers);
+  const { dir, me } = usePeople();
   const policy = (p: { protected: boolean; approvals?: number; approvers?: string[] }) => api.policy(e.slug, p).then(reloadEnvs, (err) => onError(errorText(err)));
   const n = Number(approvals);
-  const list = approvers.split(/[\s,]+/).filter(Boolean);
   const policyChanged = e.protected && (n !== Math.max(1, e.approvals) || list.join(",") !== e.approvers.join(","));
   return (
     <div className="px-3 py-2.5">
@@ -167,10 +175,10 @@ function EnvRow({ env: e, first, last, onMove, onDelete, onError }: { env: Envir
             <span className={label}>Approvals</span>
             <input value={approvals} onChange={(ev) => setApprovals(ev.target.value)} inputMode="numeric" className={`${sized} h-7 w-16 font-mono`} />
           </label>
-          <label className="min-w-48 flex-1">
+          <div className="min-w-48 flex-1">
             <span className={label}>Approvers (empty: anyone with admin)</span>
-            <input value={approvers} onChange={(ev) => setApprovers(ev.target.value)} placeholder="operator, token:tok_…" className={`${field} h-7 font-mono text-[12px]`} />
-          </label>
+            <Picker label="Approvers" placeholder="Anyone with admin" searchPlaceholder="A person, a role, a token…" multiple value={list} onChange={setApprovers} options={[...ROLE_APPROVERS, ...actorOptions(dir, me)]} custom />
+          </div>
           <button className={button} disabled={!policyChanged || !Number.isInteger(n) || n < 1} onClick={() => policy({ protected: true, approvals: n, approvers: list })}>
             Save policy
           </button>

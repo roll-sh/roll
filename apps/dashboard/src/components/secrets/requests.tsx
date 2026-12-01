@@ -224,7 +224,7 @@ function RequestCard({ env, request: r, onChanged }: { env: Environment; request
         <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
           {r.state === "open" && (
             <>
-              <input value={comment} onChange={(e) => setComment(e.target.value)} placeholder="Comment (optional)" className={`${field} h-7 max-w-xs flex-1`} />
+              <input value={comment} onChange={(e) => setComment(e.target.value)} placeholder="Comment (optional)" className={`${field} h-7 flex-1 max-sm:basis-full sm:max-w-xs`} />
               <button disabled={busy} className={button} onClick={() => act(() => api.review(env.slug, r.id, "approve", comment || undefined))}>
                 <Check className="size-3.5" /> Approve
               </button>

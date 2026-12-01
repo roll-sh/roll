@@ -23,6 +23,7 @@ import { EventsView } from "./events";
 import { FindKey } from "./find";
 import { HealthView } from "./health";
 import { OverviewGrid } from "./grid";
+import { PeopleScope } from "./people";
 import { CredentialsView, KeysView } from "./panels";
 import { SyncsView } from "./syncs";
 import { button, ErrorNote, useLoad } from "./ui";
@@ -144,6 +145,7 @@ function Surface({ project, search }: { project: WorkspaceProject; search: Searc
 
   return (
     <SecretsCtx.Provider value={ctx}>
+      <PeopleScope project={project.id}>
       <AppShell
         bleed
         crumb={
@@ -171,6 +173,7 @@ function Surface({ project, search }: { project: WorkspaceProject; search: Searc
           <div className={`relative min-h-0 flex-1 overflow-y-auto ${overview.data ? "arrive" : ""}`}>{body}</div>
         </div>
       </AppShell>
+      </PeopleScope>
     </SecretsCtx.Provider>
   );
 }

@@ -100,10 +100,11 @@ export function CompareView() {
                 onChange={(e) => setPicked(new Set(e.target.checked ? promotable.map((r) => r.key) : []))}
                 className="accent-[var(--accent)]"
               />
-              <span className="flex-1">Key</span>
-              <span className="w-20 text-right">{from}</span>
-              <span className="w-20 text-right">{to}</span>
-              <span className="w-36 text-right">Status</span>
+              <span className="min-w-28 flex-1">Key</span>
+              {/* A phone keeps the key and the status; the versions say little there. */}
+              <span className="w-20 text-right max-sm:hidden">{from}</span>
+              <span className="w-20 text-right max-sm:hidden">{to}</span>
+              <span className="w-36 text-right max-sm:w-auto">Status</span>
             </div>
             {shown.length === 0 && <p className="px-3 py-6 text-center text-[12px] text-subtle">{rows.length ? "Every key matches." : "Neither environment has keys here."}</p>}
             {shown.map((r) => {
@@ -122,10 +123,10 @@ export function CompareView() {
                     })}
                     className="accent-[var(--accent)] disabled:opacity-30"
                   />
-                  <span title={r.key} className="min-w-0 flex-1 truncate font-mono text-[12px]">{r.key}</span>
-                  <span className="w-20 text-right font-mono text-[11px] text-muted">{r.from === null ? "—" : `v${r.from}`}</span>
-                  <span className="w-20 text-right font-mono text-[11px] text-muted">{r.to === null ? "—" : `v${r.to}`}</span>
-                  <span className={`w-36 text-right text-[11.5px] whitespace-nowrap ${s.tone}`}>{r.status === "only_from" ? `only in ${from}` : r.status === "only_to" ? `only in ${to}` : s.label}</span>
+                  <span title={r.key} className="min-w-28 flex-1 truncate font-mono text-[12px]">{r.key}</span>
+                  <span className="w-20 text-right font-mono text-[11px] text-muted max-sm:hidden">{r.from === null ? "—" : `v${r.from}`}</span>
+                  <span className="w-20 text-right font-mono text-[11px] text-muted max-sm:hidden">{r.to === null ? "—" : `v${r.to}`}</span>
+                  <span className={`w-36 shrink-0 text-right text-[11.5px] whitespace-nowrap max-sm:w-auto ${s.tone}`}>{r.status === "only_from" ? `only in ${from}` : r.status === "only_to" ? `only in ${to}` : s.label}</span>
                 </label>
               );
             })}

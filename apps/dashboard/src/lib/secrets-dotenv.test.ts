@@ -34,8 +34,8 @@ describe("the .env bulk paste", () => {
       "EMPTY=",
       "DATABASE_URL=again",
     ].join("\r\n");
-    const { entries, error } = parseDotenv(text);
-    expect(error).toBeNull();
+    const { entries, errors } = parseDotenv(text);
+    expect(errors).toEqual([]);
     expect(entries.map((e) => [e.key, e.value, e.comment])).toEqual([
       ["DATABASE_URL", "again", ""],
       ["SINGLE", "literal \\n ${X}", ""],
@@ -43,9 +43,11 @@ describe("the .env bulk paste", () => {
       ["EMPTY", "", ""],
     ]);
     expect(parseDotenv("# db\nA=1").entries[0].comment).toBe("db");
-    expect(parseDotenv("OK=1\n1BAD=2").error).toMatch(/^line 2: a key/);
-    expect(parseDotenv('A="open').error).toBe("line 1: the double quote isn't closed");
-    expect(parseDotenv("A=1\nnot a pair").error).toBe("line 2: expected KEY=value");
+    expect(parseDotenv("OK=1\n1BAD=2").errors[0]).toMatch(/^line 2: a key/);
+    expect(parseDotenv('A="open').errors).toEqual(["line 1: the double quote isn't closed"]);
+    // A bad line is skipped, not fatal: the lines after it are read, and the text imported leaves it out.
+    const skipped = parseDotenv('A=1\r\nBAD LINE\r\nMULTI="one\r\ntwo"\r\n');
+    expect([skipped.errors, skipped.entries.map((e) => e.key), skipped.dotenv]).toEqual([["line 2: expected KEY=value"], ["A", "MULTI"], 'A=1\r\nMULTI="one\r\ntwo"\r\n']);
 
     const current = [secret("A"), secret("SHARED", { kind: "import", environment: "staging", path: "/common" })];
     const pasted = parseDotenv("A=1\nB=2\nSHARED=3").entries;
@@ -59,8 +61,8 @@ describe("the .env bulk paste", () => {
 
   it("reads back every writer's quoting (crates/roll-secrets/src/dotenv-cases.json, the server's table)", () => {
     for (const c of cases) {
-      const { entries, error } = parseDotenv(`A=1\nK=${c.quoted}\nZ=2\n`);
-      expect(error, c.case).toBeNull();
+      const { entries, errors } = parseDotenv(`A=1\nK=${c.quoted}\nZ=2\n`);
+      expect(errors, c.case).toEqual([]);
       expect(entries.map((e) => [e.key, e.value]), c.case).toEqual([["A", "1"], ["K", c.value], ["Z", "2"]]);
     }
   });

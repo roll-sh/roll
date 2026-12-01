@@ -8,6 +8,7 @@ import type { AuditEntry, Cell, Link, Problem, Secret, Totp } from "@/lib/secret
 import { KIND_ICON } from "../workspace/kind";
 import type { ResourceKind } from "@/lib/workspace-api";
 import { useInstallLine } from "@/lib/install-line";
+import { useActorLabel } from "./people";
 
 /** The Secrets surface's controls, on the dashboard frame's tokens (docs/code/agents-design.md). */
 export const button =
@@ -228,18 +229,29 @@ export function ExpiryMark({ at, now = Date.now() }: { at: number; now?: number 
   );
 }
 
-/** Who did something. `asOperator`: an admin account's session, acting with the operator's rights (an audit row's `as_operator`). */
-export const ActorMark = ({ who, asOperator }: { who: string; asOperator?: boolean }) => (
-  <span className="inline-flex min-w-0 items-center gap-1 truncate">
-    <AtSign className="size-3.5 shrink-0 text-faint" />
-    <span className="truncate">{who}</span>
-    {asOperator && (
-      <span className="shrink-0 text-[10.5px] text-subtle" title="An admin account's session, acting with the operator's rights">
+/**
+ * Who did something, by name (`usr_…` and `token:…` looked up in the project's people; the id on
+ * hover). `asOperator`: an admin account's session, acting with the operator's rights (an audit
+ * row's `as_operator`), said on its own line so it never runs into the next column.
+ */
+export function ActorMark({ who, asOperator }: { who: string; asOperator?: boolean }) {
+  const { text, title } = useActorLabel(who);
+  const name = (
+    <span className="inline-flex min-w-0 items-center gap-1" title={title}>
+      {who.startsWith("usr_") ? <User className="size-3.5 shrink-0 text-faint" /> : <AtSign className="size-3.5 shrink-0 text-faint" />}
+      <span className="truncate">{text}</span>
+    </span>
+  );
+  if (!asOperator) return name;
+  return (
+    <span className="inline-flex min-w-0 flex-col">
+      {name}
+      <span className="pl-[18px] text-[10.5px] text-subtle" title="An admin account's session, acting with the operator's rights">
         as operator
       </span>
-    )}
-  </span>
-);
+    </span>
+  );
+}
 
 /** The approval that let a request through roll-access's gate (an `ask` approved, or a rule remembered for a while). */
 export function ApprovalMark({ approval }: { approval: NonNullable<AuditEntry["approval"]> }) {
