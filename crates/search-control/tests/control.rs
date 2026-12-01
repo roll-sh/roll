@@ -3376,8 +3376,11 @@ async fn the_audit_log_names_who_did_what_through_roll() {
     assert_eq!(s, 200, "{k}");
     let key_id = k["id"].as_str().unwrap();
     assert_eq!(e.call_from("ana", OFFICE, Method::DELETE, &format!("{path}/keys/{key_id}"), None).await.0, 204);
-    let (s, v) = e.call_from("ana", OFFICE, Method::PATCH, &path, Some(json!({"ip_allowlist": ["203.0.113.0/24"], "max_in_flight": 8}))).await;
+    // The office's network given twice is kept once.
+    let (s, v) = e.call_from("ana", OFFICE, Method::PATCH, &path, Some(json!({"ip_allowlist": ["203.0.113.0/24", "203.0.113.9/24"], "max_in_flight": 8}))).await;
     assert_eq!(s, 200, "{v}");
+    // A path roll serves, with a method it doesn't take: 405, and nothing recorded.
+    assert_eq!(e.call_from("ana", OFFICE, Method::PUT, &format!("{path}/password"), None).await.0, 405);
     let console = json!({"method": "put", "path": "/orders?wait_for_active_shards=1", "body": {"settings": {"number_of_replicas": 0}}});
     let (s, r) = e.call_from("ana", OFFICE, Method::POST, &format!("{path}/request"), Some(console.clone())).await;
     assert_eq!((s, &r["status"]), (200, &json!(200)), "{r}");
@@ -3429,6 +3432,7 @@ async fn the_audit_log_names_who_did_what_through_roll() {
     }
     assert_eq!(did("cluster.key.delete", "success")["entry"]["roll.detail"], json!({"key": key_id}));
     assert_eq!(did("cluster.allowlist.set", "success")["entry"]["roll.detail"], json!({"ip_allowlist": ["203.0.113.0/24"]}));
+    assert!(!all.iter().any(|x| x["entry"]["event.action"] == "cluster.unknown"), "a 405 isn't an action");
     assert_eq!(did("cluster.settings.set", "success")["entry"]["roll.detail"], json!({"settings": ["max_in_flight"]}));
     assert_eq!(did("cluster.console.request", "success")["entry"]["roll.detail"], json!({"method": "PUT", "path": "/orders", "answered": 200}));
     // The cluster's own entry of the revoked key names her too: the owner ran for her.

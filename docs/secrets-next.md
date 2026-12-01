@@ -4,6 +4,33 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-12-01 15:15.** The fifty-fourth review is done. It found three live bugs: two in an open PR (#1543) and one on main. Landed since 22:10, each with main's CI green:
+- #1564 (df3382976): items 8 and 9.
+  - A sealed start refuses a key split forged from the public set id. `ROLL_SECRET_KEY_SEALED` gains a 128-bit key check. The old two-part setting still works on a store that can check its own key, and logs its new form.
+  - The leak scan matches a leaked live credential (a link's `DATABASE_URL`) against `live_fingerprints`, current rotation only, and rotates it with `leaks.rotate = managed`.
+  - The spliced head-MAC bullet is restored.
+- #1567 (f7261fb5a): items 3, 6 and 7 in all six clients.
+  - Watches back off after a failed read, honouring `Retry-After` (live on main: a lost `reveal` or a 429 made every app hammer rolld).
+  - A sealed box opens only as the environment and consumer asked for.
+  - TOTP codes, AWS credentials and Go's `Values`/`Client` redact themselves.
+  - Java's Spring watch stops for good on close, which fixes a flaky CI test.
+- From the other threads, for the review:
+  - roll apps' #1566 (dbf1721f0): `Apps::environments_holding`, and pg-control sends SCRAM verifiers everywhere. No cleartext password reaches a compute: the app role, its rotation, and the per-query roles.
+
+In flight:
+- #1543: rotating a Postgres link's app role. Before it lands, it gets the review's items 1, 2, 4 and 5:
+  - pg-control is called as the caller (Redis and NoSQL rotations too);
+  - a rotation is recorded whenever the credential may have changed;
+  - it refuses when roll apps can't be seen, or when an environment branch holds the role;
+  - it answers 202 instead of waiting past the proxy's 100 s.
+- A v2 sealed context that names the folder (so a box for one folder no longer opens as another), and the review's remaining SDK leftovers.
+
+Ranked next:
+1. #1543, then the sealed context: the two in flight.
+2. The fifty-fifth review, once both have landed.
+3. Items 7 and 8 of the 11:30 ranking (the user's call).
+4. roll MCP's two questions for the user: should the hosted fleet hand tenants the superuser at all, and should each project get its own network.
+
 **State, 2026-11-30 22:10.** The fifty-second and fifty-third reviews are done. Between them they found four live bugs in roll secrets, all fixed. The other threads found two superuser escalations in Postgres, and both are fixed. Landed since 06:00, each with main's CI green:
 - #1493 (826d3bf2c): the 52nd's items 1–3 and the 51st's leftovers.
   - A rollback restores only shared keys and the caller's own overrides. Before, it removed or brought back a colleague's override (live).

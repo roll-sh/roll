@@ -295,27 +295,30 @@ async fn audited(c: &Control, d: &SearchCluster, req: Request, next: Next) -> Re
     // No route matched: axum's 404, nothing done.
     let Some(route) = req.extensions().get::<MatchedPath>().map(|m| m.as_str().to_string()) else { return next.run(req).await };
     let (method, path) = (req.method().clone(), req.uri().path().to_string());
-    let action = match crate::audit::does(&method, &route) {
+    let listed = crate::audit::does(&method, &route);
+    let unlisted = listed.is_none() && !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS);
+    let mut action = match listed {
         Some(Does::Action(a)) => Some(a),
-        Some(Does::Reads) => None,
-        None if matches!(method, Method::GET | Method::HEAD | Method::OPTIONS) => None,
-        // A route that changes something and nobody listed: recorded anyway, by its pattern.
-        None => {
-            debug_assert!(false, "{method} {route} has no row in search_control::audit::ROUTES");
-            Some(crate::audit::UNKNOWN)
-        }
+        Some(Does::Reads) | None => None,
     };
     let via = Arc::new(Via::of(req.extensions(), crate::audit::relayed(&route)));
-    let finished = |outcome, status| Finished { method: method.as_str(), route: &route, path: &path, action, outcome, status };
     if !via.admitted(d) {
         let resp = filtered(&via, d).into_response();
-        crate::audit::record(c, &via, Kept::Live(d), finished(Outcome::Refused, resp.status().as_u16())).await;
+        let finished = Finished { method: method.as_str(), route: &route, path: &path, action, outcome: Outcome::Refused, status: resp.status().as_u16() };
+        crate::audit::record(c, &via, Kept::Live(d), finished).await;
         return resp;
     }
     let resp = crate::audit::scope(via.clone(), next.run(req)).await;
+    // A method nobody listed: on a path that doesn't take it, axum's 405 and nothing done;
+    // otherwise a route that changes something and has no row, recorded anyway by its pattern.
+    if unlisted && resp.status() != StatusCode::METHOD_NOT_ALLOWED {
+        debug_assert!(false, "{method} {route} has no row in search_control::audit::ROUTES");
+        action = Some(crate::audit::UNKNOWN);
+    }
     if action.is_none() {
         return resp;
     }
+    let finished = |outcome, status| Finished { method: method.as_str(), route: &route, path: &path, action, outcome, status };
     let status = resp.status().as_u16();
     let outcome = if status < 400 { Outcome::Success } else { Outcome::Failure };
     // Where its entries are kept now: a delete moved them with its storage, a restore back (a

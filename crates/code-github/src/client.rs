@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 use tracing::{debug, warn};
 
-const API_VERSION: &str = "2022-11-28";
+pub(crate) const API_VERSION: &str = "2022-11-28";
 
 tokio::task_local! {
     static IMPATIENT: bool;
@@ -152,10 +152,10 @@ pub const PAGE_BYTES: usize = 2 << 20;
 pub const MAX_PAGE: u32 = 1000;
 
 pub struct GitHub {
-    config: AppConfig,
+    pub(crate) config: AppConfig,
     auth: AppAuth,
-    http: reqwest::Client,
-    opts: ClientOptions,
+    pub(crate) http: reqwest::Client,
+    pub(crate) opts: ClientOptions,
     rates: Mutex<HashMap<Who, RateLimit>>,
 }
 
@@ -1422,11 +1422,11 @@ impl GitHub {
     }
 }
 
-fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T> {
+pub(crate) fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T> {
     serde_json::from_slice(body).map_err(|e| Error::Decode(e.to_string()))
 }
 
-fn error_message(body: &[u8]) -> String {
+pub(crate) fn error_message(body: &[u8]) -> String {
     serde_json::from_slice::<Value>(body)
         .ok()
         .and_then(|v| v["message"].as_str().map(str::to_owned))
@@ -1490,7 +1490,7 @@ fn encode_ref(name: &str) -> String {
 
 /// A response's body, refused past `cap` bytes (whatever its `content-length` says: the buffer
 /// grows with the bytes that arrived).
-async fn read_capped(mut res: reqwest::Response, cap: usize) -> Result<bytes::Bytes> {
+pub(crate) async fn read_capped(mut res: reqwest::Response, cap: usize) -> Result<bytes::Bytes> {
     if res.content_length().is_some_and(|n| n > cap as u64) {
         return Err(Error::Decode(format!("response over {cap} bytes")));
     }

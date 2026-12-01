@@ -13,15 +13,17 @@ from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 import roll_secrets
 from roll_secrets import _unb64
 
-# A box sealed by @roll/secrets' sealTo (the same box as the server's seal_to), with a fixed key:
-# the same vector as sdk/go/secrets.
+# A box sealed by rolld's seal_to with a fixed key, as a seal_version 2 resolve of prj_a's
+# production root for app:web is: the same vector as sdk/go/secrets.
 KEY = X25519PrivateKey.from_private_bytes(_unb64("AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA"))
-CONTEXT = "roll-secrets:prj_a:production:app:web"
-BOX = {"v": 1, "epk": "aAGjVaESpknkSH_uG48K1a_unnp97Gh4uRwOYWrjHkk", "nonce": "yct4_uAUdnUKxskR", "ct": "-UbR7dzvRmoXgBHnbyoW00qyGY07tIB_0vx6VrXQhPPRNns7PU3irIJq5M5Xjto"}
+CONTEXT = "roll-secrets:v2:prj_a:production:/:app:web"
+BOX = {"v": 1, "epk": "4VGo4G8Cos9YLaeRaeO2xuzOOYy2BYe7w9MvFEJjp3Y", "nonce": "ULZjxqgWrPvCD7rT", "ct": "eiOEoWgfJ3dsUzohRzqbLtxVLfxr63k6nxqE-c28sVf68sWmj_IIV0rLvi8YHEM"}
 # @roll/secrets' own vector (packages/secrets/test/seal.test.ts): sealed by rolld
 # (crates/roll-secrets/src/crypto.rs seal_to, through POST …/resolve with seal_to) to the same key.
 FROM_RUST_CONTEXT = "roll-secrets:prj_fzuo337olof3:sdk-vector:app:web"
 FROM_RUST = {"v": 1, "epk": "9PO9fuY7QZoMBtaL5PMjpi6H10M9S1AwI39B8G0vFwU", "nonce": "ksbfrm7uIhUUg1Fd", "ct": "ynCWA9hcEEbY57aJSraE_2EF7dVVVHEZcQKs45UeXnOWMVc3Fg6lLgCp2YO8kBSphzOUGSYDPA1XdwZl6A7UrOU"}
+# Its seal_version 2 vector: the same values, sealed for the folder /api.
+FROM_RUST_V2 = {"v": 1, "epk": "tlPdavb3YZY1q4NDLlEHzoaXY9yfJfyqjs_-8xU0Zlc", "nonce": "pFQ_N3bty1ao5Qsw", "ct": "Jyma6EjgodjfWNIok_lLow6nn_Bi4GMlvkaulkA91qcagBdp_6M_yIqi_we2qtxN7Q4Psl1UY2lCe07qr8M5VXw"}
 
 
 class Printing(unittest.TestCase):
@@ -40,6 +42,10 @@ class SealedBoxes(unittest.TestCase):
         self.assertEqual(roll_secrets.open_sealed(FROM_RUST, KEY, FROM_RUST_CONTEXT), b'{"DATABASE_URL":"postgres://app:hunter2@db/main"}')
         with self.assertRaises(ValueError):
             roll_secrets.open_sealed(FROM_RUST, KEY, "roll-secrets:prj_fzuo337olof3:sdk-vector:app:api")
+        v2 = roll_secrets._seal_context("prj_fzuo337olof3", "sdk-vector", "/api/", " app:web")
+        self.assertEqual(roll_secrets.open_sealed(FROM_RUST_V2, KEY, v2), b'{"DATABASE_URL":"postgres://app:hunter2@db/main"}')
+        with self.assertRaises(ValueError):
+            roll_secrets.open_sealed(FROM_RUST_V2, KEY, roll_secrets._seal_context("prj_fzuo337olof3", "sdk-vector", "", "app:web"))
         self.assertEqual(roll_secrets.open_sealed(BOX, KEY, CONTEXT), b'{"DB_URL":"postgres://db/shop"}')
         with self.assertRaises(ValueError):
             roll_secrets.open_sealed(BOX, KEY, "roll-secrets:prj_a:staging:app:web")
@@ -58,6 +64,8 @@ class Totp(unittest.TestCase):
                 self.assertEqual(roll_secrets.totp_at(uri, at).code, codes[i], f"{alg} at {at}")
         # Bare base32: SHA1, 6 digits, 30 s.
         self.assertEqual(roll_secrets.totp_at("gezd gnbv gy3t qojq gezd gnbv gy3t qojq", 59), roll_secrets.Totp("287082", 60_000, 30))
+        # Any length the server takes: a 17th character's bits are dropped, as rolld drops them.
+        self.assertEqual(roll_secrets.totp_at("GEZDGNBVGY3TQOJQA", 59), roll_secrets.totp_at("GEZDGNBVGY3TQOJQ", 59))
         with self.assertRaises(ValueError) as e:
             roll_secrets.totp_at("otpauth://totp/x?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=9")
         self.assertNotIn("GEZD", str(e.exception))
@@ -95,7 +103,7 @@ class Rolld(BaseHTTPRequestHandler):
             return self.answer(401)
         if self.path == env + "/resolve":
             b = self.body()
-            if (b.get("consumer"), b.get("seal_to")) != ("app:web", roll_secrets.public_key(KEY)):
+            if (b.get("consumer"), b.get("seal_to"), b.get("seal_version")) != ("app:web", roll_secrets.public_key(KEY), 2):
                 return self.answer(400)
             return self.answer(200, {"sealed": BOX, "context": CONTEXT, "problems": [], "leases": [], "dynamic": [], "linked": ["DB_URL"]})
         if self.path == "/v1/secrets/projects/prj_a/environments/staging/resolve":
@@ -282,7 +290,10 @@ class ATransitKey(unittest.TestCase):
 
 
 class Answers(BaseHTTPRequestHandler):
-    """An answer's lists as rolld gives them, an export as text, and refusals."""
+    """An answer's lists as rolld gives them, an export as text, refusals, an answer past 16 MiB,
+    and redirects."""
+
+    auth = []
 
     def log_message(self, *_):
         pass
@@ -298,6 +309,15 @@ class Answers(BaseHTTPRequestHandler):
         env = "/v1/secrets/projects/prj_1/environments/"
         u = urllib.parse.urlsplit(self.path)
         q = dict(urllib.parse.parse_qsl(u.query))
+        if u.path == env + "production/values":
+            Answers.auth.append(self.headers.get("Authorization"))
+        if u.path in (env + "here/values", env + "away/values"):
+            host = "127.0.0.1" if "here" in u.path else "localhost"
+            self.send_response(307)
+            self.send_header("Location", f"http://{host}:{self.server.server_address[1]}{env}production/values")
+            return self.end_headers()
+        if u.path == env + "production/values" and q.get("format") == "json":
+            return self.answer(200, b" " * ((16 << 20) + 1), "application/json")
         if u.path == env + "production/values" and q.get("format"):
             return self.answer(200, f"# {q['format']} resolve={q.get('resolve')}\nA='fake'\n".encode(), "text/plain")
         if u.path == env + "production/values" and q.get("resolve") == "false":
@@ -328,6 +348,13 @@ class AnswersAndRefusals(unittest.TestCase):
         self.assertEqual(v.links[0], roll_secrets.Link("DB_HOST", "postgres", "pg_1"))
         self.assertEqual((v.plain, v.sensitive, v.withheld), (["DB_HOST"], ["DB_PASSWORD"], ["SIGNING_KEY"]))
         self.assertEqual(c.export("production", "dotenv", resolve=False), "# dotenv resolve=false\nA='fake'\n")
+        with self.assertRaises(roll_secrets.SecretsError):
+            c.export("production", "json")  # past 16 MiB: an error, never a file cut short
+        # The token follows a redirect to the same origin only.
+        Answers.auth.clear()
+        c.values("here")
+        c.values("away")
+        self.assertEqual(Answers.auth, ["Bearer rlt_x", None])
         cached = roll_secrets.Client(c.api, "rlt_x", project="prj_1", cache_ttl=3600)
         self.assertEqual(cached.values("production", resolve=False).values, {"A": "${development.FAKE}"}, "a kept resolve=false read")
         for env, want in {"previews": (403, "maker_unreachable", "whoever chose the reference can no longer reveal there"), "gone": (410, "gone", "the project was deleted"), "down": (502, None, "502 Bad Gateway")}.items():

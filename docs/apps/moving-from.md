@@ -1,6 +1,6 @@
 # Moving to roll apps from another platform
 
-This guide moves an app to roll apps from Heroku, Railway, Render, Fly.io, Vercel or Netlify. For each
+This guide moves an app to roll apps from Heroku, Railway, Render, Fly.io, Vercel, Netlify or Cloud Run. For each
 platform it says what `roll apps import` reads from the platform's files, how the variables and
 the domains move, which of the platform's own variables to replace, and what has no equivalent
 yet.
@@ -15,13 +15,15 @@ file"](README.md#a-project-in-one-file) for `roll.toml` and
    you start".
 2. Open a checkout of the app's repository. Every command below runs there.
 3. Sign in to the old platform's own CLI the way you already do. rolld never reads the old
-   platform: you export from it on your machine. For Heroku, Railway, Render, Vercel and Netlify,
-   the `roll` CLI can also read what runs there with your token for that platform, which stays on
-   your machine. See ["From the running app"](#from-the-running-app) for Heroku, ["From the
-   running project"](#from-the-running-project) for Railway, ["From the running
+   platform: you export from it on your machine. For every platform, the `roll` CLI can also
+   read what runs there with your token for that platform, which stays on your machine. See
+   ["From the running app"](#from-the-running-app) for Heroku, ["From the running
+   project"](#from-the-running-project) for Railway, ["From the running
+   app"](#from-the-running-app-1) for Fly.io, ["From the running
    service"](#from-the-running-service) for Render, ["From the running
-   project"](#from-the-running-project-1) for Vercel and ["From the running
-   site"](#from-the-running-site) for Netlify.
+   project"](#from-the-running-project-1) for Vercel, ["From the running
+   site"](#from-the-running-site) for Netlify and ["From the running Cloud Run
+   service"](#from-the-running-cloud-run-service) for Cloud Run.
 
 Every move has the same five parts:
 
@@ -36,10 +38,11 @@ Every move has the same five parts:
 5. **The platform's own variables.** Code that reads `HEROKU_APP_NAME` or `VERCEL_URL` reads a
    `ROLL_*` variable instead. Each platform's section has the table.
 
-Fly.io's import reads a file only; the others can also read what runs. `roll apps import` moves no data. A database that the import declares is a new, empty roll
-database. Move a Postgres database's rows with `roll apps data copy` before you change the DNS
-records. See ["Move the data"](#move-the-data). Move a Redis database or a volume with its own
-tools: roll copies neither yet.
+Each import reads a file or what runs. `roll apps import` moves no data. A database or a volume
+that the import declares is new and empty. Move a Postgres database's rows with
+`roll apps data copy`, and a volume's files with `roll apps cp`, before you change the DNS records.
+See ["Move the data"](#move-the-data). Move a Redis database with its own tools: roll does not
+copy it yet.
 
 ## Move the services
 
@@ -136,6 +139,34 @@ database's data in"](README.md#moving-a-databases-data-in).
 - The roll database must be empty. `--into-existing` copies into one that has tables. If the dump
   makes a name that is already there, the copy fails and changes nothing.
 - Add `-e staging` to copy into another environment's database.
+
+### A volume's files
+
+A volume that the import declares (`run.volume`) is new and empty, and roll has no command that
+takes a volume's files in whole. Copy them as a tar through an instance of the service:
+
+1. Deploy the service (`roll up --all`), so an instance mounts the volume.
+2. Stop writes on the old platform, and make a tar of the files there. On Fly.io, for a volume
+   at `/data`:
+
+   ```sh
+   fly ssh console -C "tar -cf /tmp/data.tar -C /data ."
+   fly ssh sftp get /tmp/data.tar
+   ```
+
+3. Put the tar on the volume. `roll apps cp` copies up to 100 MiB at a time: split a bigger tar
+   (`split -b 100M data.tar data.tar.`) and copy each part.
+
+   ```sh
+   roll apps cp data.tar :/data/ -s web
+   ```
+
+4. Open a shell in the instance, unpack the tar, and remove it:
+
+   ```sh
+   roll apps ssh -s web
+   tar -xf /data/data.tar -C /data && rm /data/data.tar
+   ```
 
 ## Move a domain
 
@@ -686,14 +717,14 @@ database's page. The internal one only answers inside Render.
 | `generateValue: true` | a value that roll generates |
 | `sync: false` | a value that roll asks for when the service is made |
 | `fromDatabase`, or `fromService` that names a Redis service | a link to that database, which sets its URL |
+| `disk` | `run.volume`, with its `mountPath` and its `sizeGB` (10 when it is not set), and `run.min_instances = 1`. The volume is new and empty: see ["A volume's files"](#a-volumes-files) |
 
 Not carried over, and said in a note:
 
 - `buildCommand`. roll detects the build, and `build` in `roll.toml` `[app]` sets one.
 - An environment group (`fromGroup`). Put shared values in the project's roll secrets.
 - `fromService` that names another app. Link the service, and its URL is set.
-- `disk`, `domains`, `scaling`, `autoDeploy` and `buildFilter`. Set each in the service's
-  settings.
+- `domains`, `scaling`, `autoDeploy` and `buildFilter`. Set each in the service's settings.
 
 ### From the running service
 
@@ -900,11 +931,102 @@ address.
 | `[deploy] release_command` | `run.pre_deploy` |
 | `[[vm]] memory`, `cpus` | `run.memory_mb`, `run.cpu` |
 | `[metrics]` | `run.metrics`: roll scrapes that port and path |
+| `[mounts]` | `run.volume` of each process that the mount names (every process when it names none), with the `destination` as its mount path and `initial_size` in GB, rounded up (1 when it is not set). The volume is new and empty: see ["A volume's files"](#a-volumes-files) |
 
-Not carried over, and said in a note: `[mounts]` (give the service a volume in its settings),
+Not carried over, and said in a note: a second mount of a process (a service has one volume),
 `[[statics]]` (a static site is a service of its own) and `[checks]` (set `run.health_path`).
 
-Fly never shows a secret's value again. Take the values from where you keep them, or read them
+### From the running app
+
+`roll apps import --from fly --app <name>` reads the app that runs on Fly.io instead of
+`fly.toml`. It reads the machines, their volumes, the certificates and the secrets' names
+through Fly's Machines API.
+
+The `roll` CLI calls Fly's API from your machine. Your Fly token is sent to `api.machines.dev`
+only. It never reaches rolld, and it is never printed.
+
+1. Make a token that only reads, and give it to the CLI in `FLY_API_TOKEN`. The CLI reads the
+   token from there only:
+
+   ```sh
+   export FLY_API_TOKEN="$(fly tokens create readonly)"
+   ```
+
+   Revoke the token when the move is done (`fly tokens revoke`).
+
+2. Print what the import makes of the app. Nothing is written:
+
+   ```sh
+   roll apps import --from fly --app <name>
+   ```
+
+   Run it in the app's checkout. If `fly.toml` is there, its `[deploy] release_command` becomes
+   the web service's `run.pre_deploy`: Fly runs it in a machine that is gone afterwards, so the
+   API does not say it.
+
+3. Write the entries to `./roll.toml` and the machines' variables to a file:
+
+   ```sh
+   roll apps import --from fly --app <name> --write --vars-out old.env
+   ```
+
+   `old.env` is a new file that only you can read (mode 0600), as Render's is. For several
+   process groups, each service gets a file of its own: `old.<app>-app.env` and
+   `old.<app>-worker.env`.
+
+4. Add the secrets. Fly never returns a secret's value, so the file holds only the machines'
+   variables (`[env]`). A note names each secret: add its value to the file from where you keep
+   it, or read it from a running machine with `fly ssh console -C printenv`. Then set the
+   variables on each service and delete the files:
+
+   ```sh
+   roll apps vars --from-file old.env -s <name>
+   rm old.env
+   ```
+
+| On Fly.io | In roll.toml |
+| --- | --- |
+| a process group | a service: `<app>` for one group, `<app>-<group>` for several. A group whose machines answer on a port is a web service, and the others are workers |
+| a group of scheduled machines (`hourly`, `daily`, `weekly`, `monthly`) | a service of type `cron`, with the schedule at the start of the hour, day, week or month, in UTC |
+| the machines' command (`init.cmd`) | `start` |
+| an image that Fly did not build | `image`. An image in Fly's registry (`registry.fly.io`) is built again from the checkout |
+| the internal port of the service that answers HTTP | `port`. A TCP service sets `run.tcp`, and a UDP one `run.udp` |
+| an HTTP check with a path | `run.health_path`, and its interval as `run.health_every_s` |
+| the machines' CPUs and memory | `run.cpu` and `run.memory_mb`, from the largest machine of the group |
+| the machine count | `run.min_instances`, and `run.max_instances` when it is over 3 |
+| autostop with `min_machines_running` | `run.min_instances` from `min_machines_running`, and `run.max_instances` from the machine count |
+| a mount | `run.volume`, at the mount's path, with the volume's size. A service with a volume keeps one instance |
+| `metrics` | `run.metrics` |
+| a worker's restart policy | `run.restart`, and `max_retries` as `run.restart_tries` |
+| a stop timeout | `run.drain_s`, when it is not 30 seconds |
+
+On Fly, each machine of a group has a volume of its own. A roll service has one volume, which one
+instance writes, and a note says so. The volume is new and empty: see ["A volume's
+files"](#a-volumes-files).
+
+Not carried over, and said in a note:
+
+- **The regions.** A note gives each group's machines per region. A roll service runs in one.
+- **Each certificate.** The note has the `roll domains add` command for its hostname. See ["Move
+  a domain"](#move-a-domain).
+- **The secrets.** One note names them. If `DATABASE_URL` is a secret that a Fly Postgres attach
+  set, link a roll Postgres database instead, and move its rows with `roll apps data copy`.
+- **Statics, files, an entrypoint and GPUs.**
+- **Fly's own variables**: `PORT`, `PRIMARY_REGION` and every `FLY_*`. `--vars-out` leaves them
+  out of the file. Read the `ROLL_*` variable from the table below instead.
+
+If Fly refuses the token, the command says what to check:
+
+| Fly answers | Check |
+| --- | --- |
+| 401 | the token: `fly tokens create readonly` makes a new one |
+| 403 | that the token belongs to the organization that owns the app |
+| 404 | the app's name (`fly apps list`), and the token's organization |
+
+### The variables by hand
+
+Without `--vars-out`, the import of `fly.toml` carries its `[env]` as variables. Fly never shows a
+secret's value again. Take the values from where you keep them, or read them
 from a running machine:
 
 ```sh
@@ -1229,3 +1351,140 @@ Then switch over:
 | `netlify env:list` | `roll apps vars` |
 | `netlify dev` | `roll apps dev -- <command>` |
 | `netlify logs` | `roll logs -f` |
+
+## Cloud Run
+
+A Cloud Run service keeps its settings in Google Cloud, not in the repository, so `roll apps
+import` reads no Cloud Run file. Read the running service instead (["From the running Cloud Run
+service"](#from-the-running-cloud-run-service)).
+
+For ["Move the data"](#move-the-data), the Cloud SQL instance needs an address that the internet
+can reach: its public IP address, with roll's addresses in its authorized networks, or the Cloud
+SQL Auth Proxy that runs on a machine that roll can reach. The `/cloudsql/…` socket only answers
+on Cloud Run.
+
+### From the running Cloud Run service
+
+`roll apps import --from cloudrun` reads one service through the Cloud Run Admin API: its
+container, its limits, its scaling, its probes, who can reach it, and its domain mappings.
+
+The `roll` CLI calls Google's API from your machine with your own Google login. The access token
+is sent to `run.googleapis.com` and the region's `<region>-run.googleapis.com` only. It never
+reaches rolld, and it is never printed.
+
+1. Sign in to `gcloud` with an account that has the **Cloud Run Viewer** role
+   (`roles/run.viewer`) on the project:
+
+   ```sh
+   gcloud auth login
+   ```
+
+   The CLI runs `gcloud auth print-access-token` for a token. To use another token, set
+   `GOOGLE_OAUTH_ACCESS_TOKEN` instead. A token lasts an hour.
+
+2. In the service's checkout, print what the import makes of it. Nothing is written. Name the
+   service and its region, as `gcloud run services list` shows them:
+
+   ```sh
+   roll apps import --from cloudrun --service <name> --region <region>
+   ```
+
+   The project is `gcloud config get-value project`. `--project <id>` reads another one.
+
+3. Write the entry to `./roll.toml` and the variables to a file:
+
+   ```sh
+   roll apps import --from cloudrun --service <name> --region <region> --write --vars-out old.env
+   ```
+
+   `old.env` is a new file that only you can read (mode 0600). If the file exists, the command
+   stops. `--force` replaces the file.
+
+4. Set the variables on the service, as the command's last lines show, then delete the file:
+
+   ```sh
+   roll apps vars --from-file old.env -s <name>
+   rm old.env
+   ```
+
+| On Cloud Run | In roll.toml |
+| --- | --- |
+| the service | a web service with the service's name |
+| the container's image | `image` |
+| an image that Cloud Run built from source (`gcloud run deploy --source`, a function) | `root = "."`: roll builds the checkout. A note says so |
+| the container port, when it is not 8080 | `port` |
+| an `h2c` port (end-to-end HTTP/2) | `run.h2c` |
+| the command, with its arguments | `start` |
+| the CPU limit | `run.cpu` (0.25–8) |
+| the memory limit | `run.memory_mb` (256–16384) |
+| the minimum and maximum instances | `run.min_instances` and `run.max_instances` (at most 100). Manual scaling is the same number for both |
+| the maximum concurrent requests per instance | `run.concurrency` |
+| the request timeout, when it is not 300 seconds | `run.timeout_s` |
+| session affinity | `run.affinity` |
+| the startup or liveness probe's HTTP path | `run.health_path` |
+| a gRPC probe, with an `h2c` port | `run.health_grpc` |
+| the startup probe's delay, period and failure threshold | `run.health_timeout_s`: the longest that an instance has to start |
+| the liveness probe's period and failure threshold | `run.health_every_s` and `run.health_failures` |
+| internal ingress | `run.public = false`: only the project's private network reaches it |
+
+Not carried over, and said in a note:
+
+- **A variable from Secret Manager.** The note names the variable and the secret. The import never
+  reads the secret. Put it in the project's roll secrets with `roll secrets import --from gcp
+  --source <project>/<secret>`, or set it with `roll apps vars`.
+- **A Secret Manager secret mounted as a file.** Keep it as a file with `roll apps vars --as-file`.
+- **A Cloud SQL connection.** The note has the database to declare and the `roll apps data copy`
+  command. Cloud SQL can be Postgres, MySQL or SQL Server, so the import declares no database. A
+  variable whose value names the `/cloudsql/` socket is left out of the file, and the link's
+  `DATABASE_URL` replaces it.
+- **Who can invoke it.** A roll web service answers everyone at its URLs. If the `allUsers`
+  principal can't invoke the service, a note says how to close it: `run.public = false` when only
+  your other services call it, or `roll apps env --sso google:@<your domain>` or `--signed-in`
+  for people. The note also says when the IAM policy couldn't be read.
+- **Ingress through a Google load balancer only.** Its Cloud Armor and IAP rules stay there.
+- **Each domain mapping**, with the `roll domains add` command for it. The `run.app` URL doesn't
+  move. See ["Move a domain"](#move-a-domain).
+- **An image in Artifact Registry or Container Registry.** Only the project's accounts can pull it.
+  Give roll a login with `roll apps registry`, or push the image to a registry that roll can pull
+  from.
+- **The service account.** Google's client libraries take its credentials from the metadata
+  server, which roll doesn't have. Use workload identity federation with roll's OIDC tokens
+  (`run.oidc_audiences`), so the app holds no key.
+- **Arguments without a command, a working directory, CPU that is always allocated, a GPU, a
+  sidecar, a Cloud Storage, NFS or in-memory volume, a VPC connection, traffic split between
+  revisions, and the region.**
+
+The plain variables go only to the `--vars-out` file, never to `roll.toml` or the output.
+
+Cloud Run jobs aren't read. Make a job's command a service of type `cron` with its `schedule`
+(the one in Cloud Scheduler), or run it once with `roll apps run -- <command>`.
+
+Cloud Run sets `PORT`, `K_SERVICE`, `K_REVISION` and `K_CONFIGURATION`, and a service can't set
+them itself. Replace them:
+
+| Cloud Run | roll |
+| --- | --- |
+| `PORT` | `PORT`, which roll sets. It is 8080 unless the service sets `port` |
+| `K_SERVICE` | `ROLL_SERVICE` |
+| `K_REVISION` | `ROLL_DEPLOYMENT` |
+| `K_CONFIGURATION` | none |
+
+If Google refuses the request, the command says what to check:
+
+| Google answers | Check |
+| --- | --- |
+| 401 | the token: it lasts an hour. Run `gcloud auth login`, or set a fresh `GOOGLE_OAUTH_ACCESS_TOKEN` |
+| 403 | that the account has Cloud Run Viewer on the project, and that the Cloud Run Admin API is on there |
+| 404 | the service's name and its region: `gcloud run services list` |
+
+Then switch over:
+
+| Cloud Run | roll |
+| --- | --- |
+| `gcloud run deploy --source .` | `roll up` |
+| `gcloud run deploy --image <image>` | `roll deploy --local-image <image>` |
+| `gcloud run services update --update-env-vars K=v` | `roll apps vars K=v --deploy` |
+| `gcloud run services update-traffic` | `roll apps rollback` |
+| `gcloud beta run services logs tail` | `roll logs -f` |
+
+No equivalent yet: regions. A service runs in one region.
