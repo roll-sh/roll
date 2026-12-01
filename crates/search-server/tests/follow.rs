@@ -865,6 +865,48 @@ async fn a_follower_reads_what_its_leader_ships_when_told() {
     n.shutdown(Duration::from_secs(30)).await.unwrap();
 }
 
+/// Not a test (`--ignored`): how many looks a follower index takes at its leader, with the
+/// leader's notifications (slice 1b) and without them (slice 1a's polling), while the leader is
+/// idle and while it takes a write a second. Scaled by ten: a poll of 100 ms and an idle poll of
+/// 3 s stand for rolld's 1 s and 30 s, and each 30 s window for five minutes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn probe_follow_looks() {
+    let objects = search_store::test_objects("server-follow-probe-looks");
+    let world = Arc::new(World::default());
+    let leases = MemoryLeases::new();
+    let (n, _store) = node(&objects, "n1", &world, &leases).await;
+    ok(&n, "lead", "PUT", "/logs", json!({ "settings": { "number_of_shards": 1, "number_of_replicas": 0 } })).await;
+    index(&n, "d0", json!({ "n": 0 })).await;
+    link(&world, &n, &n).await;
+    let foll = n.get_loaded("foll").unwrap();
+    let data = foll.data.as_ref().unwrap().clone();
+    data.set_follow_config(FollowConfig { poll: Duration::from_millis(100), idle_poll: Duration::from_secs(3), checkpoint: Duration::ZERO, check_ttl: Duration::ZERO, ..FollowConfig::default() });
+    ok(&n, "foll", "PUT", "/logs-copy/_ccr/follow?wait_for_active_shards=1", json!({ "remote_cluster": "leader", "leader_index": "logs" })).await;
+    let window = Duration::from_secs(30);
+    let mut next = 1;
+    for (mode, silent) in [("polling (1a)", true), ("notified (1b)", false)] {
+        world.silent.store(silent, Ordering::Relaxed);
+        for writes in [false, true] {
+            // Settle into the mode first: an idle poll's worth of quiet.
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            let before = data.follow_looks.load(Ordering::Relaxed);
+            let start = std::time::Instant::now();
+            while start.elapsed() < window {
+                if writes {
+                    index(&n, &format!("w{next}"), json!({ "n": next })).await;
+                    next += 1;
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            let looks = data.follow_looks.load(Ordering::Relaxed) - before;
+            eprintln!("PROBE looks {mode}, {}: {looks} in {window:?} (scaled: {looks} looks per 5 min)", if writes { "a write a second" } else { "idle leader" });
+        }
+    }
+    assert_eq!(docs(&n, "foll", "logs-copy").await, docs(&n, "lead", "logs").await);
+    n.shutdown(Duration::from_secs(30)).await.unwrap();
+}
+
 /// The leader's owner is deposed while it authorizes a follow (another node claims the leader
 /// just before the grant is recorded, so it read the leader's grants without this one and would
 /// never revoke it): the grant is given back and nothing follows.
