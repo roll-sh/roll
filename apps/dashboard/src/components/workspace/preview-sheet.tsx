@@ -167,7 +167,7 @@ export function PreviewSheet({
               rel="noreferrer"
               className="flex h-6 items-center gap-1 rounded-md border border-line-2 bg-raised px-2 text-[11px] text-muted inset-shadow-highlight hover:border-line-3 hover:text-fg"
             >
-              Open <ExternalLink className="size-3" />
+              Open <ExternalLink className="size-3.5" />
             </a>
           )
         }
@@ -263,7 +263,7 @@ export function PreviewSheet({
                     <div className="mt-0.5 flex items-center gap-2">
                       <a href={openUrl(s)} target="_blank" rel="noreferrer" className="flex min-w-0 items-center gap-1 font-mono text-[11px] text-accent hover:underline">
                         <span className="truncate">{host(s.url)}</span>
-                        <ExternalLink className="size-3 shrink-0" />
+                        <ExternalLink className="size-3.5 shrink-0" />
                       </a>
                       <button
                         type="button"
@@ -348,7 +348,7 @@ export function PreviewSheet({
                       )}
                       <a href={openUrl(x)} target="_blank" rel="noreferrer" className="ml-auto flex min-w-0 items-center gap-1 font-mono text-[11px] text-accent hover:underline" title={x.own_data?.length ? "On its own copy of the data, asleep until opened" : "On the preview's data, asleep until opened"}>
                         <span className="truncate">{host(x.url)}</span>
-                        <ExternalLink className="size-3 shrink-0" />
+                        <ExternalLink className="size-3.5 shrink-0" />
                       </a>
                     </li>
                   ))}

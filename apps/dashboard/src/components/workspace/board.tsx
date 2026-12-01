@@ -197,7 +197,7 @@ function Node({ card, selected, onSelect, onMove, flow = false }: { card: Card; 
           {staged ? (
             staged.phase === "creating" ? (
               <>
-                <LoaderCircle className="size-3 animate-spin text-accent motion-reduce:animate-none" />
+                <LoaderCircle className="size-3.5 animate-spin text-accent motion-reduce:animate-none" />
                 Creating
               </>
             ) : staged.phase === "failed" ? (
@@ -226,7 +226,7 @@ function Node({ card, selected, onSelect, onMove, flow = false }: { card: Card; 
       </div>
       {view?.attached && (
         <div className="mx-3 flex items-center gap-1.5 rounded-b-lg border border-t-0 border-line-2 bg-canvas px-2 py-1 font-mono text-[10px] text-muted">
-          <HardDrive className="size-3" />
+          <HardDrive className="size-3.5" />
           <span className="truncate">{view.attached}</span>
         </div>
       )}
