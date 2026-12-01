@@ -1058,23 +1058,24 @@ async fn no_previews_answer_shows_a_credential_to_a_grant_that_cant_reveal() {
         assert!(status < 300, "{status} {body}");
         serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default()
     };
-    // A repo with a commit on main, on a project's canvas; the project's previews on, with a
-    // variable; a preview of main.
+    // A repo with a commit on main (its `roll.toml` names the service `web`, on an image nobody
+    // can pull, so converging keeps that service and its deploy fails), on a project's canvas; the
+    // project's previews on, with a variable; a preview of main.
     ok(call(TOKEN, "POST", "/v1/code/owners".into(), Some(serde_json::json!({ "name": "pv" }))).await);
     ok(call(TOKEN, "POST", "/v1/code/repos".into(), Some(serde_json::json!({ "owner": "pv", "name": "app" }))).await);
-    ok(call(TOKEN, "POST", "/v1/code/repos/pv/app/land".into(), Some(serde_json::json!({ "message": "first", "files": { "README.md": { "content": "app\n" } } }))).await);
+    ok(call(TOKEN, "POST", "/v1/code/repos/pv/app/land".into(), Some(serde_json::json!({ "message": "first", "files": { "README.md": { "content": "app\n" }, "roll.toml": { "content": "[preview]\nname = \"web\"\nimage = \"roll-test.invalid/none:0\"\nport = 80\n" } } }))).await);
     let project = ok(call(TOKEN, "POST", "/v1/workspace/projects".into(), Some(serde_json::json!({ "name": "shop" }))).await)["id"].as_str().unwrap().to_string();
     ok(call(TOKEN, "PUT", format!("/v1/workspace/projects/{project}/resources/repo/pv%2Fapp"), Some(serde_json::json!({ "x": 0, "y": 0 }))).await);
     const VALUE: &str = "sk-preview-variable-0123456789";
     ok(call(TOKEN, "PUT", format!("/v1/previews/projects/{project}/settings"), Some(serde_json::json!({ "enabled": true, "env": { "API_KEY": VALUE } }))).await);
     let create = serde_json::json!({ "project": project, "repo": "pv/app", "branch": "main" });
     let id = ok(call(TOKEN, "POST", "/v1/previews".into(), Some(create.clone())).await)["id"].as_str().unwrap().to_string();
-    // A service of its (its deploy needs Docker, which a test doesn't have): its link carries the
+    // Its service, as converging makes it (here before the engine gets to it): its link carries the
     // preview's access token.
     let db = rusqlite::Connection::open(home.path().join("previews.db")).unwrap();
     db.busy_timeout(Duration::from_secs(10)).unwrap();
     db.execute(
-        "INSERT INTO services (preview_id, name, repo, host, url, revision, deployed, state, error, memory_mb, active_ms, updated_at) VALUES (?1, 'web', 'pv/app', 'web-pv', 'http://web-pv.preview.localhost', NULL, NULL, 'pending', NULL, 512, 0, 0)",
+        "INSERT OR IGNORE INTO services (preview_id, name, repo, host, url, revision, deployed, state, error, memory_mb, active_ms, updated_at) VALUES (?1, 'web', 'pv/app', 'web-pv', 'http://web-pv.preview.localhost', NULL, NULL, 'pending', NULL, 512, 0, 0)",
         [&id],
     )
     .unwrap();
@@ -1100,7 +1101,7 @@ async fn no_previews_answer_shows_a_credential_to_a_grant_that_cant_reveal() {
     }
     calls.sort_by_key(|(m, r)| (m == "DELETE", r == "/v1/previews/{id}", r.clone()));
     assert!(calls.len() > 50 && calls.iter().any(|(m, r)| m == "POST" && r == "/v1/previews/{id}/keep"), "rolld lists previews' routes: {calls:?}");
-    let mut hidden = Vec::new();
+    let (mut hidden, mut statuses) = (Vec::new(), Vec::new());
     for (m, route) in &calls {
         let path = route.split('/').map(|seg| match seg {
             "{id}" => id.as_str(),
@@ -1115,6 +1116,7 @@ async fn no_previews_answer_shows_a_credential_to_a_grant_that_cant_reveal() {
             _ => Some(serde_json::json!({})),
         };
         let (status, answer) = call(&bearer, m, path, body).await;
+        statuses.push(format!("{status} {m} {route}"));
         assert!(!answer.contains(&token) && !answer.contains(VALUE), "{m} {route} ({status}) answers a credential to a grant that can't reveal: {answer}");
         if status < 300 && (answer.contains("\"share_url\":\"[redacted]\"") || answer.contains("\"env\":\"[redacted]\"")) {
             hidden.push(format!("{m} {route}"));
@@ -1122,7 +1124,7 @@ async fn no_previews_answer_shows_a_credential_to_a_grant_that_cant_reveal() {
     }
     // Answered, with what was hidden in them: the reads, the writes and admin's.
     for answered in ["GET /v1/previews/{id}", "POST /v1/previews", "POST /v1/previews/{id}/keep", "POST /v1/previews/{id}/refresh", "PUT /v1/previews/projects/{project}/settings", "DELETE /v1/previews/{id}"] {
-        assert!(hidden.iter().any(|h| h == answered), "{answered} answered nothing hidden: {hidden:?}");
+        assert!(hidden.iter().any(|h| h == answered), "{answered} answered nothing hidden: {hidden:?}, every call: {statuses:#?}");
     }
 }
 
