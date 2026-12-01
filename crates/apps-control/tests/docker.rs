@@ -702,7 +702,8 @@ async fn deploy_container(w: &World, name: &str) -> (String, String) {
 /// (`io.containerd.runc.v2`: runc by the name the daemon lists beside `runc`, so it shows in
 /// `HostConfig.Runtime` where the default wouldn't), and
 /// `GET /v1/apps` shows it with the metadata probe's answer: on this server nothing answers at
-/// 169.254.169.254. The probe's container and network are gone after it.
+/// 169.254.169.254. The probe's container and network are gone after it, and so are those a
+/// process that stopped mid-probe left (#1526).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_configured_runtime_runs_customer_containers_and_the_metadata_probe_cleans_up() {
     use apps_control::runtime::Runtime;
@@ -714,7 +715,16 @@ async fn the_configured_runtime_runs_customer_containers_and_the_metadata_probe_
     let e = format!("{:#}", missing.check_node().await.unwrap_err());
     assert!(e.contains("ROLL_APPS_DOCKER_RUNTIME=roll-apps-no-such-runtime") && e.contains("runc"), "{e}");
 
+    // What a rolld stopped mid-probe leaves: its labelled network and container.
+    let left = format!("roll-apps-probe-lefttest-{}", std::process::id());
+    docker(&["network", "create", "--label", "sh.roll.apps=probe", &left]).await.unwrap();
+    docker(&["create", "--name", &left, "--label", "sh.roll.apps=probe", "--network", &left, "busybox:1.37", "true"]).await.unwrap();
     w.apps.deps.runtime.check_node().await.unwrap();
+    let still = |kind: &'static str| {
+        let left = left.clone();
+        async move { docker(&[kind, "inspect", &left]).await.is_ok() }
+    };
+    assert!(!still("container").await && !still("network").await, "the last probe's leftovers went first");
     let mut node = Value::Null;
     for _ in 0..600 {
         node = call(&w.api, "GET", "/v1/apps", None, "application/json", None).await.1["node"].clone();

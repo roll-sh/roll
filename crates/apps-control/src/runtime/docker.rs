@@ -761,6 +761,11 @@ impl Runtime for Docker {
     }
 
     async fn check_node(&self) -> anyhow::Result<()> {
+        // A probe a stopped process left (its container, then its network), unless one of this
+        // process's is still running.
+        if *self.metadata.lock() != MetadataEndpoint::Checking {
+            remove_probes().await;
+        }
         if let Some(want) = &self.oci_runtime {
             // `GET /info`'s `Runtimes`: the names the daemon was configured with.
             match docker(&["info", "--format", "{{json .Runtimes}}"]).await {
@@ -1953,12 +1958,13 @@ wait"#;
 /// Whether the cloud's metadata endpoint gives data to a container on an instances' network:
 /// [`METADATA_PROBE`] in a container under the instances' runtime, on a network made as an open
 /// environment's is. Both are named `roll-apps-probe-<random>`, labelled `sh.roll.apps=probe`,
-/// and removed whatever happened.
+/// and removed whatever happened: the container by Docker as it exits (`--rm`), and what a
+/// process that stopped mid-probe left by the next [`Runtime::check_node`] ([`remove_probes`]).
 async fn metadata_probe(runtime: Option<&str>) -> anyhow::Result<bool> {
     let name = format!("{}probe-{}", super::PREFIX, crate::model::random(10));
     let label = format!("{LABEL}=probe");
     docker(&["network", "create", "--label", &label, &name]).await.context("the probe's network")?;
-    let mut args = vec!["run", "--name", &name, "--label", &label, "--network", &name, "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only", "--memory", "32m", "--pids-limit", "64"];
+    let mut args = vec!["run", "--rm", "--name", &name, "--label", &label, "--network", &name, "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only", "--memory", "32m", "--pids-limit", "64"];
     let runtime_args: Vec<&str> = runtime.iter().flat_map(|r| ["--runtime", *r]).collect();
     args.extend(runtime_args);
     args.extend([VOLUME_IMAGE, "sh", "-c", METADATA_PROBE]);
@@ -1967,6 +1973,21 @@ async fn metadata_probe(runtime: Option<&str>) -> anyhow::Result<bool> {
     let _ = docker(&["rm", "-f", &name]).await;
     let _ = docker(&["network", "rm", &name]).await;
     Ok(ran.context("the probe's container")?.lines().any(|l| l.trim() == "answered"))
+}
+
+/// Every metadata probe's container, then network (labelled `sh.roll.apps=probe`).
+async fn remove_probes() {
+    let label = format!("label={LABEL}=probe");
+    if let Ok(ids) = docker(&["ps", "-aq", "--filter", &label]).await {
+        for id in ids.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let _ = docker(&["rm", "-f", id]).await;
+        }
+    }
+    if let Ok(ids) = docker(&["network", "ls", "-q", "--filter", &label]).await {
+        for id in ids.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let _ = docker(&["network", "rm", id]).await;
+        }
+    }
 }
 
 /// A probe's outcome as the node shows it, logged: an error when instances could read the host's
