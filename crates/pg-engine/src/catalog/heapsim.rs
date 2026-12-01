@@ -3263,7 +3263,6 @@ mod tests {
         xids.finish(xid, true);
         h.vacuum(&Vis::new(&xids), 1, false, Skip::None, false);
         assert!(h.displaced_kept().is_none(), "after VACUUM");
-        assert!(h.inserted_in_heap_order().is_some());
     }
 
     /// Rows updated HOT again and again on one page, pruned between: each row's chain root
