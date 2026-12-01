@@ -3409,6 +3409,9 @@ impl AggNode {
                 && self.partial_run(&mut input, &colls, hash_order, false, ctx)?;
             if parts {
                 spill = None;
+            } else {
+                // (Every row of the input is read before a group goes out.)
+                input.read_whole(ctx);
             }
             // (A batch of spilled rows being aggregated.)
             let mut batch: Option<super::hashspill::Batch> = None;

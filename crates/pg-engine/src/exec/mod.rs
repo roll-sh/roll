@@ -307,6 +307,12 @@ pub trait Node {
         false
     }
 
+    /// Before its first row: every row of this node will be read, by a reader that stops for
+    /// nothing but an error (a hash join's build): a node that can may read ahead of the rows
+    /// it gives, where that shows in nothing (a nested loop its outer rows, a batch's inner
+    /// index scans read together: `NestLoopNode::ahead`).
+    fn read_whole(&mut self, _ctx: &ExecCtx) {}
+
     /// A projection's expressions, before its first row: an aggregation above may read its
     /// rows through them (`pipeline_projected`).
     fn projection(&self) -> Option<&[Expr]> {

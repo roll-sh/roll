@@ -87,6 +87,25 @@ pub struct LookupScratch {
     /// `Lookup::ahead` of the stage after this one, made at the worker's first batch (the
     /// outer None: not yet).
     ahead: Option<Option<Ahead>>,
+    /// The index entries a batch may read (`bound`; 0: any number).
+    max: usize,
+}
+
+impl LookupScratch {
+    /// `Lookup::batch` reads at most about `entries` index entries from now on: a batch with
+    /// more gives every outer row back (`Got::Left`), no row fetched and nothing counted. For
+    /// a caller that must not hold a key's every row at once, as a scan reading its rows a
+    /// few at a time doesn't (a serial nested loop, `NestLoopNode::ahead`; a parallel scan's
+    /// worker holds what its chunk's outer rows find).
+    pub fn bound(&mut self, entries: usize) {
+        self.max = entries;
+    }
+
+    /// `max` as a count no batch reaches when there is none.
+    #[inline]
+    fn cap(&self) -> usize {
+        if self.max == 0 { usize::MAX } else { self.max }
+    }
 }
 
 /// What a lookup stage followed by a hash join's probe reads of a fetched row before making
@@ -1145,6 +1164,13 @@ impl Lookup {
                 }
             }
         }
+        // (More entries than the caller holds rows of: `LookupScratch::bound`.)
+        if espans.len() >= sc.cap() {
+            got.extend(ls.iter().map(|_| Got::Left));
+            sc.batch = b;
+            sc.ahead = Some(ahead);
+            return;
+        }
         // Every entry's row, by one multi-get.
         let mut rows: Vec<Option<bytes::Bytes>> = Vec::new();
         if ok && !espans.is_empty() {
@@ -1442,6 +1468,13 @@ impl Lookup {
                     break;
                 }
             }
+        }
+        // (More entries than the caller holds rows of: `LookupScratch::bound`.)
+        if espans.len() >= sc.cap() {
+            got.extend(ls.iter().map(|_| Got::Left));
+            sc.batch = b;
+            sc.ahead = Some(ahead);
+            return;
         }
         // Every entry's row, by one multi-get.
         let mut rows: Vec<Option<Found>> = Vec::new();
@@ -1774,6 +1807,16 @@ impl Lookup {
         Some(true)
     }
 
+    /// A worker's counts and the stage's dropped, uncounted: the scans of outer rows the
+    /// caller runs again itself (a serial nested loop's batch with a row left to `eval`:
+    /// `NestLoopNode::ahead`).
+    pub fn drop_counts(&self, sc: &mut LookupScratch) {
+        sc.loops = 0;
+        sc.fetched = 0;
+        self.loops.store(0, Ordering::Relaxed);
+        self.fetched.store(0, Ordering::Relaxed);
+    }
+
     /// A worker's counts, into the stage's (`flush` counts them).
     pub fn take_counts(&self, sc: &mut LookupScratch) {
         self.loops.fetch_add(std::mem::take(&mut sc.loops), Ordering::Relaxed);
@@ -1902,12 +1945,14 @@ fn entry_spans(
     prefix_end_into(start, &mut end);
     // (A key not unique, its entries where the last level alone holds them: read there,
     // `EntryWalk`, with no merging scan.)
+    let cap = sc.cap();
     if !unique {
         let walked = sc.walk.get_or_insert_with(|| store.entry_walk(ts)).range(start, &end, &mut |k| {
             let at = ekeys.len() as u32;
             ekeys.extend_from_slice(k);
             espans.push((at, ekeys.len() as u32));
-            true
+            // (Enough at the caller's bound: the batch is given up, `Lookup::batch`.)
+            espans.len() < cap
         });
         if !matches!(walked, Ok(false)) {
             sc.end = end;
@@ -1938,9 +1983,16 @@ fn entry_spans_to(store: &Arc<Store>, ts: u64, unique: bool, start: &[u8], end: 
     if !sc.entries.as_mut().is_some_and(|s| s.reseek(start, end, ts)) {
         sc.entries = Some(store.scan(start, end, ts));
     }
+    // (The key's entries up to the caller's bound, `LookupScratch::bound`: 0, none, is never
+    // the count read.)
+    let (max, mut n) = (sc.max, 0usize);
     let it = sc.entries.as_mut().expect("made above");
     while let Some(r) = it.next_value(&mut *push) {
         r.ok()?;
+        n += 1;
+        if n == max {
+            break;
+        }
     }
     Some(false)
 }
@@ -1955,6 +2007,8 @@ fn entry_spans_c(
     ekeys: &mut Vec<u8>,
     espans: &mut Vec<(u32, u32)>,
 ) -> Option<bool> {
+    // (The batch's entries so far, against the caller's bound: `LookupScratch::bound`.)
+    let (cap, mut n) = (sc.cap(), espans.len());
     let mut push = |k: &[u8]| {
         let at = ekeys.len() as u32;
         ekeys.extend_from_slice(k);
@@ -1968,7 +2022,8 @@ fn entry_spans_c(
     if !unique {
         let walked = sc.walk.get_or_insert_with(|| store.entry_walk(ts)).range(start, &end, &mut |k| {
             push(k);
-            true
+            n += 1;
+            n < cap
         });
         if !matches!(walked, Ok(false)) {
             sc.end = end;
@@ -2000,9 +2055,14 @@ fn entry_spans_to_c(store: &Arc<Store>, ts: u64, unique: bool, start: &[u8], end
     if !sc.entries.as_mut().is_some_and(|s| s.reseek(start, end, ts)) {
         sc.entries = Some(store.scan(start, end, ts));
     }
+    let (max, mut n) = (sc.max, 0usize);
     let it = sc.entries.as_mut().expect("made above");
     while let Some(r) = it.next_value(|k: &[u8]| push(k)) {
         r.ok()?;
+        n += 1;
+        if n == max {
+            break;
+        }
     }
     Some(false)
 }
