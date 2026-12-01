@@ -87,6 +87,7 @@ impl Access {
             client: None,
             user: None,
             connection: None,
+            rule: None,
         });
     }
 }

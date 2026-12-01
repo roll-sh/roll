@@ -120,9 +120,17 @@ async fn a_token_from_the_cli_is_held_to_its_rules() {
     let del = roll(&api, &token, &["db", "delete", "prj_a"]);
     assert!(del.status.success() && started.elapsed() < std::time::Duration::from_secs(10), "{del:?}");
 
-    // Revoked: the next command fails.
+    // Narrowed for a sub-agent (`roll token narrow`): the child alone on stdout, held to its
+    // rules, and ended by its parent's revoke below.
+    let narrowed = roll(&api, &token, &["token", "narrow", "--rules", r#"[{"product":"postgres","resources":"*","actions":{"read":"allow"}}]"#, "--minutes", "5"]);
+    let child = String::from_utf8(narrowed.stdout.clone()).unwrap().trim_end().to_string();
+    assert!(narrowed.status.success() && child.starts_with("rlt_") && !child.contains('\n'), "{narrowed:?}");
+    assert!(roll(&api, &child, &["db", "list"]).status.success());
+
+    // Revoked: the next command fails, its child's too.
     assert!(roll(&api, "", &["token", "revoke", &id]).status.success());
     assert!(!roll(&api, &token, &["db", "list"]).status.success());
+    assert!(!roll(&api, &child, &["db", "list"]).status.success());
     let audit = json_of(&roll(&api, "", &["--json", "mcp", "audit", "--token", &id]));
     // And as CSV, for a spreadsheet: a header, then a row an event.
     let csv = String::from_utf8(roll(&api, "", &["mcp", "audit", "--token", &id, "--format", "csv"]).stdout).unwrap();

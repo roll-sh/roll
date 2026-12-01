@@ -10,8 +10,8 @@ import {
   type PublicAccessBlock,
   type StorageInfo,
 } from "@/lib/storage-api";
-import { btn, ErrorNote, input, Panel } from "../ui";
-import { Check, SaveBar, useAction } from "./shared";
+import { btn, ErrorNote, input, Panel, SaveBar } from "../ui";
+import { Check, useAction } from "./shared";
 
 const BLOCKS: { key: keyof PublicAccessBlock; label: string; hint: string }[] = [
   { key: "block_public_acls", label: "Block public ACLs", hint: "refuse new ACLs that grant access to everyone" },
