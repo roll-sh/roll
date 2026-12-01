@@ -1059,6 +1059,8 @@ impl Secrets {
         let reveal = caller.sees(project, &e.env, &e.row.path, &e.row.tags);
         let fp = if reveal { e.row.fp.clone() } else { String::new() };
         let references = e.row.references(dek, project);
+        // Configuration (`names::PLAIN`) is never weak.
+        let plain = names::plain(&e.row.tags);
         Secret {
             id: e.row.id,
             key: e.row.key,
@@ -1075,7 +1077,7 @@ impl Secrets {
             source: e.source,
             overridden: e.overridden,
             expires_at: e.row.expires_at,
-            weak: if reveal && !names::plain(&e.row.tags) { e.row.weak } else { None },
+            weak: if reveal && !plain { e.row.weak } else { None },
             decoy: None,
             hosts: None,
         }
