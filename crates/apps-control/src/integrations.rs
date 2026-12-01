@@ -575,6 +575,12 @@ pub trait Mailbox: Send + Sync {
     fn on(&self) -> bool;
     /// Mail `user` (`usr_…`) at their own account's address.
     async fn send(&self, user: &str, subject: &str, text: &str) -> anyhow::Result<()>;
+    /// The account (`usr_…`) that linked GitHub user `github_id` (GitHub's numeric id, which a
+    /// rename doesn't change) to sign in, when it can sign in: an `author` email's person.
+    async fn github_account(&self, github_id: u64) -> Option<String> {
+        let _ = github_id;
+        None
+    }
 }
 
 /// A closed environment's secrets ([`SecretSource::resolve_closed`]), and why some were withheld.

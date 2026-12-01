@@ -1574,10 +1574,16 @@ pub enum AppsCmd {
         /// delivered or failed one; not an on-call page resolved since).
         #[arg(long, value_name = "DELIVERY", requires = "deliveries")]
         redeliver: Option<String>,
-        /// Email the project's owner (at their account's address; a project's first service
-        /// adds this once, so it's for one removed before).
+        /// Email the project's people (each at their own account's address): its owner by
+        /// default (a project's first service adds that once, so it's for one removed before), or
+        /// whoever `--to` names.
         #[arg(long, conflicts_with_all = ["add", "remove", "edit", "test", "deliveries"])]
         email: bool,
+        /// With `--email` or `--edit` (an email target's): who of the project it mails, looked up
+        /// at each send: `owner`, `admins` (and owners), `members` (everyone with a role) or
+        /// `author` (who started the deploy, when roll knows their account).
+        #[arg(long, value_name = "WHO", value_parser = ["owner", "admins", "members", "author"])]
+        to: Option<String>,
         /// With `--add`, `--email` or `--edit`: an alert it was sent that's still open and not
         /// acknowledged this many minutes on (5–1440) goes to `--escalate-to`, once.
         #[arg(long, value_name = "MIN", requires = "escalate_to")]
@@ -6123,9 +6129,12 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 v
             }
         }
-        AppsCmd::Notifications { target, chat, channel, add, kind, region, events, only_env, only_service, previews, every_env, every_service, remove, test, edit, deliveries, redeliver, email, escalate_after, escalate_to, no_escalate } => {
+        AppsCmd::Notifications { target, chat, channel, add, kind, region, events, only_env, only_service, previews, every_env, every_service, remove, test, edit, deliveries, redeliver, email, to, escalate_after, escalate_to, no_escalate } => {
             if add.is_none() && edit.is_none() && !email && chat.is_none() && (events.is_some() || !only_env.is_empty() || !only_service.is_empty() || previews.is_some() || escalate_after.is_some()) {
                 bail!("--events, --only-env, --only-service, --previews and --escalate-after go with --add, --chat, --email or --edit");
+            }
+            if to.is_some() && !email && edit.is_none() && kind != "email" {
+                bail!("--to goes with --email or --edit (an email target's)");
             }
             let escalate = escalate_after.zip(escalate_to).map(|(after_min, to)| json!({ "after_min": after_min, "to": to }));
             let (add, kind) = if email { (Some(String::new()), "email".to_string()) } else { (add, kind) };
@@ -6173,8 +6182,11 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 if no_escalate {
                     body.insert("escalate".into(), Value::Null);
                 }
+                if let Some(t) = &to {
+                    body.insert("to".into(), json!(t));
+                }
                 if body.is_empty() {
-                    bail!("nothing to change: --events, --only-env, --only-service, --previews or --escalate-after");
+                    bail!("nothing to change: --events, --only-env, --only-service, --previews, --escalate-after or --to");
                 }
                 let t = api.call(reqwest::Method::PATCH, &format!("{path}/{}", enc(&id)), Some(Value::Object(body))).await?;
                 if !json_out {
@@ -6199,7 +6211,11 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                     }
                 }
                 if kind == "email" {
-                    body.as_object_mut().expect("object").remove("url");
+                    let o = body.as_object_mut().expect("object");
+                    o.remove("url");
+                    if let Some(t) = &to {
+                        o.insert("to".into(), json!(t));
+                    }
                 }
                 if let Some(e) = events {
                     body["events"] = json!(e);
