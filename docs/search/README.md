@@ -1650,13 +1650,7 @@ on the watchdog's machine; its gaps are folded in below). Work in review or fixi
   leader gone, the mapping never older than the operations, `held_at` only on progress; by-query
   deletes refused on a follower, the follower user's `remote_indices` enforced, the grant written
   under the leader's lock, a follow checked as index creation is, and idle polling backed off and
-  capped);
-- **the tools teams already have** (gap 4, replacing item 18's "Visualizations"; #1576): the
-  tools matrix (`tests/search/tools/`, compatibility.md "Tools"): Kibana 9.5.5, OpenSearch
-  Dashboards 3.9.0, Grafana 13.3.2's Elasticsearch data source, Filebeat 9.5.5, Logstash 9.5.5,
-  Fluent Bit 5.2.1 and Vector 0.63.0 against roll, every check passing, and the five gaps it found
-  fixed. Left from it: ES|QL `JSON_EXTRACT` (Kibana's alerting v2 preview dispatches with it) and
-  OpenSearch Dashboards' multitenancy.
+  capped).
 
 In progress:
 - **who did what** (the review's gap 2): every state-changing control-plane action on a cluster
@@ -1676,6 +1670,10 @@ Then:
   rather than a flat price per million, usage across a person's clusters, a hard spend cap, and
   the comparison bars brought up to date (OpenSearch Serverless's NextGen collections scale to
   zero; Elastic Serverless is missing). The price itself is the user's call;
+- **the tools teams already have** (gap 4, replacing item 18's "Visualizations"): Kibana 9.5.5,
+  OpenSearch Dashboards 3.9 and Grafana's Elasticsearch data source against roll, and Filebeat,
+  Fluent Bit, Vector and Logstash shipping to it, as a Docker matrix beside the client matrix, and
+  fixing what it finds;
 - item 34's slice 1b (resume, stats, metadata sync, and notification in place of slice 1a's
   polling);
 - **the size ceiling, measured** (gap 5's measuring half, above item 6): one cluster's largest
@@ -2168,8 +2166,7 @@ deterministic (#396).
      Chime, Teams) through the egress check. Left: workflows (composite monitors),
      cluster-metrics and PPL monitors, findings and comments, email/SNS channels, and the legacy
      destinations API.
-   - Visualizations: replaced by the tools teams already have (gap 4 above): Kibana, OpenSearch
-     Dashboards and Grafana against roll (compatibility.md, "Tools").
+   - Visualizations.
 19. **Vector search's footprint** (docs/benchmarks/search.md, "Vector search": 1M × 384 against
    Elasticsearch 9.5.5 and OpenSearch 3.9). Roll leads on indexing (4,735 docs/s against 3,585
    and 2,978 at 8 clients), merged `knn` (1.9 ms CPU against 6.1 and 4.9), `rrf` (3.2 against 13.8
