@@ -43,6 +43,7 @@ approves it, the request then running as sent) and one evaluator shared by the A
 | operator token | (any) | `ROLL_ADMIN_TOKEN`: everything. The person who runs roll. |
 | scoped token | `rlt_` | created by the operator (or a token allowed to manage access) with the builder |
 | OAuth access token | `rlo_` | issued to an MCP client after the consent screen; one hour |
+| exchanged child | `rlt_` | a token's own narrower child for a sub-agent (RFC 8693 token exchange): at most an hour, revoked with its parent ("Narrowing a token for a sub-agent") |
 | OAuth refresh token | `rlf_` | rotates on every use; 30 days since its last use; a spent one used again revokes the connection |
 | product credentials | `rlc_`, `rla_`, keys… | roll code owner tokens, storage IAM, stream and tasks keys: unchanged, checked by their product |
 
@@ -1665,6 +1666,86 @@ and Google mail a sign-in from somewhere new): a leaked token is used from somew
 - Names in these messages, and in the daily expiry list, are plain text: markup a person or an
   OAuth client put in a name (Slack's `<!channel>`, Discord's `[label](url)`) is dropped, and Slack
   text is escaped.
+
+## Narrowing a token for a sub-agent
+
+An agent that hands work to a sub-agent gives it a **child** of its own token: rules within its
+own, for an hour at most, revoked with it. Making a token through `POST /v1/access/tokens` needs
+`admin` on `access`, which an agent never has; this needs nothing but the token itself, as AWS STS
+session policies, GCP's downscoped tokens and GitHub App installation tokens let a holder mint a
+narrower credential. It's RFC 8693 token exchange at the token endpoint, the form MCP's drafts
+point to for delegation.
+
+```sh
+curl -s https://api.roll.sh/v1/access/oauth/token \
+  -d grant_type=urn:ietf:params:oauth:grant-type:token-exchange \
+  -d subject_token="$ROLL_TOKEN" \
+  -d subject_token_type=urn:ietf:params:oauth:token-type:access_token \
+  --data-urlencode 'rules=[{"product":"code","resources":[{"id":"acme/site"}],"actions":{"read":"allow"}}]' \
+  -d expires_in=1200
+# {"access_token":"rlt_…","issued_token_type":"urn:ietf:params:oauth:token-type:access_token",
+#  "token_type":"Bearer","expires_in":1200,"grant_id":"tok_…"}
+
+SUB=$(roll token narrow --rules rules.json --minutes 20)   # the same, with ROLL_TOKEN or `roll login`
+```
+
+- **The request.** `subject_token` is the caller's own `rlt_` or `rlo_` token. `rules` is the
+  child's rules as JSON (a token's own rules when left out); `scope=read-only` keeps only their
+  reads, and any other scope is `invalid_scope`. `expires_in` is 1 to 3600 seconds (3600 when left
+  out). `resource` (or `audience`) is roll's API or its MCP server; the MCP server's makes the
+  child for that server only, as is the child of a token that is. `name` names it (default: the
+  parent's, "(narrowed)"). `ask_otherwise=true` asks a person for what its rules don't allow, only
+  when the parent does. `actor_token` is refused: a child acts as its parent's person, one token
+  for one person, so there's no second party to name. No client authenticates: the subject token
+  is the credential.
+- **The answer** is RFC 8693's (`access_token`, `issued_token_type`, `token_type: Bearer`,
+  `expires_in`) and the child's `grant_id`, with no refresh token: a sub-agent that needs more time
+  asks its parent for another child. Refusals are OAuth errors: rules wider than the parent's
+  `invalid_scope`; a subject token that isn't live, is a rotated secret in its grace, is a
+  workload's, is used from an address its allowlist doesn't hold or belongs to a person who's gone
+  `invalid_grant` (a decoy also tells its owner, as any use does).
+- **The child** is a scoped token (`rlt_`) of its own:
+  - its rules are within the parent's own (`Scope::covers`, never what an approval allowed the
+    parent for a while), as a token that makes tokens is held ("Managing grants");
+  - it never asks for anything else unless its parent does;
+  - it ends after an hour at most, and never after its parent. An hour is an OAuth access token's
+    life: long enough for a sub-agent's task, short enough that a lost child is gone without anyone
+    revoking it, and a longer task exchanges again;
+  - it acts as the parent's person (`user`), within their session as the parent does, with the
+    parent's addresses and request limit;
+  - it isn't consented (only a person's own sign-in is), and `created_by` is
+    `exchange:<parent grant id>`;
+  - it meets the token policy and each product's cap (`meets_policy`, `within_cap`), and doesn't
+    wait for an admin: the policy's `approve_people` approved its parent, and it does no more;
+  - it counts toward the person's 100 live tokens (and everyone's 10,000) while it lives, an ended
+    child freeing its place at once (it's never revoked by hand, so it would hold one for good), and
+    a token holds at most 20 live children: a fan-out of sub-agents, never the person's whole room.
+    A token exchanges at most 60 times a minute per node.
+  - Each child has its parent's request limit of its own: 20 children of a token limited to 60 a
+    minute may make 60 each.
+- **Its lineage.** A child of a child is allowed, two exchanges deep at most (an orchestrator, its
+  workers, a worker's tool); one more is `invalid_grant`. Deeper chains add nothing a wider fan-out
+  can't, and each lookup of a child walks its ancestors.
+- **Revoking.** Revoking a parent revokes its children, and theirs, in the same write: by the
+  operator or a person, in a bulk cut-off, as a leaked secret, or by its client (a refresh token's
+  RFC 7009 revoke, or one used again). The child's own token revoked at
+  `POST /v1/access/oauth/revoke` (RFC 7009) revokes it and its children, so a parent ends a
+  sub-agent's token when the sub-agent is done. Beyond that, a child is honoured only while each of
+  its ancestors is (live, started, approved, not a decoy) and still covers its rules: a parent
+  narrowed, expired or stopped any other way stops its children on their next request. Children of
+  a machine client's or connection's grant follow the grant, not the access token they were
+  exchanged with: revoking one access token ends only it.
+- **Audit.** The exchange is a row on the parent's grant (`decision: exchange`, the child as its
+  `resource`, `args: {child, created_by, rules, expires_at, depth}`, never a token); the child's own
+  requests are rows on the child's grant, whose `created_by` names its parent. Ended children are
+  pruned with the audit log's days, as OAuth connections are.
+- **MCP.** There's no tool for it. Its answer is a credential, and a tool's answer goes into the
+  model's context and transcript, where a token mustn't be; the sub-agent's harness gets it through
+  the CLI or the HTTP route above and passes it on as an environment variable, the way a token
+  reaches an agent today.
+- **Tests:** `roll-access/tests/access.rs::a_token_narrows_itself_for_a_sub_agent` (narrower and
+  held to it, wider refused, never past its parent, two deep at most, revoked with its parent);
+  `roll-cli/tests/token.rs::a_token_from_the_cli_is_held_to_its_rules` (`roll token narrow`).
 
 ## Testing access as code
 
