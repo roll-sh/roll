@@ -2203,7 +2203,7 @@ impl Block {
                 false => {
                     if r < wi || r >> self.rlog != wi >> self.rlog {
                         wi = (r >> self.rlog) << self.rlog;
-                        wp = self.restart(r >> self.rlog) as usize;
+                        wp = self.restart(r >> self.rlog) as u32 as usize;
                     }
                     loop {
                         let (_, us, vf) = head(d, &mut wp);
