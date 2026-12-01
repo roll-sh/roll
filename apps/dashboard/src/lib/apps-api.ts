@@ -1686,6 +1686,8 @@ export type NotifyEvent =
   | "domain.tls_failed"
   | "volume.backup_failed"
   | "volume.full"
+  /** A copy that follows its source is a day from being ended as abandoned. */
+  | "data.copy_expiring"
   | "check.down"
   | "check.slow"
   | "heartbeat.missed"
@@ -1696,6 +1698,40 @@ export type NotifyEvent =
   | "link.revoke_failed"
   /** Every `audit.*` entry: who changed what (never paged). */
   | "audit";
+
+/** A copy that follows its source (docs/apps/http-api.md, `CopyFollow`). */
+export type CopyFollow = {
+  /** The copy's job. */
+  id: string;
+  database: string;
+  state: "copying" | "following" | "cutting_over" | "ending";
+  /** The subscription's and the source's slot's name. */
+  subscription: string;
+  publication: string;
+  made_publication: boolean;
+  started_at: number;
+  following_since: number | null;
+  /** When it's ended as abandoned unless it's cut over or canceled. */
+  ends_at: number | null;
+  lag: {
+    enabled: boolean;
+    worker: boolean;
+    received_lsn: string | null;
+    applied_lsn: string | null;
+    behind_bytes: number | null;
+    last_message_at: number | null;
+    apply_errors: number;
+  } | null;
+  /** What ending it couldn't do, with the SQL to run on the source. */
+  said: string | null;
+};
+
+/** A cutover's answer: each step's outcome, in order, up to the first that failed. */
+export type CopyCutover = {
+  id: string;
+  ok: boolean;
+  steps: { step: "maintenance" | "caught_up" | "sequences" | "ended" | "redeployed" | "serving" | "put_back"; ok: boolean; said: string }[];
+};
 
 /** HTML of an environment's own the proxy puts in every page (Netlify's snippet injection). */
 export interface Snippet {
@@ -2213,7 +2249,13 @@ export const appsApi = {
   setPrivateNetwork: (id: string, e: string, body: { secret: string; routes: { name: string; target: string }[]; kind?: "wireguard" | "tailscale"; login_server?: string }) => call<PrivateNetwork>("PUT", `${env(id, e)}/private-network`, body),
   deletePrivateNetwork: (id: string, e: string) => call<void>("DELETE", `${env(id, e)}/private-network`),
   /** Copy a Postgres database into the linked one; the answer is the job it runs as (docs/apps/http-api.md, `…/data/copy`). */
-  dataCopy: (id: string, e: string, body: ({ from_var: string } | { from_secret_ref: string }) & { into_existing?: boolean; link?: string }) => call<Job>("POST", `${env(id, e)}/data/copy`, body),
+  dataCopy: (id: string, e: string, body: ({ from_var: string } | { from_secret_ref: string }) & { into_existing?: boolean; link?: string; follow?: boolean; publication?: string }) => call<Job>("POST", `${env(id, e)}/data/copy`, body),
+  /** A copy that follows its source, and how far behind it the target is (`…/data/copy/{copy}`). */
+  dataCopyFollow: (id: string, e: string, copy: string) => call<CopyFollow>("GET", `${env(id, e)}/data/copy/${encodeURIComponent(copy)}`),
+  /** Move the environment onto the database the copy followed into; each step's outcome. */
+  dataCopyCutover: (id: string, e: string, copy: string, body: { timeout_s?: number } = {}) => call<CopyCutover>("POST", `${env(id, e)}/data/copy/${encodeURIComponent(copy)}/cutover`, body),
+  /** Stop a copy that follows its source: its subscription and the source's slot dropped. */
+  dataCopyCancel: (id: string, e: string, copy: string) => call<{ id: string; ended: boolean; subscription?: string; source?: string; said?: string }>("DELETE", `${env(id, e)}/data/copy/${encodeURIComponent(copy)}`),
   sandboxes: (id: string, e: string) => call<Sandbox[]>("GET", `${env(id, e)}/sandboxes`),
   createSandbox: (id: string, e: string, body: { image?: string; ttl_s?: number; cpu?: number; memory_mb?: number; variables?: boolean; network?: "none" | "environment" }) => call<Sandbox>("POST", `${env(id, e)}/sandboxes`, body),
   sandboxExec: (id: string, e: string, s: string, body: { command: string; timeout_s?: number }) => call<SandboxRun>("POST", `${env(id, e)}/sandboxes/${encodeURIComponent(s)}/exec`, body),

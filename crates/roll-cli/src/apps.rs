@@ -3936,6 +3936,10 @@ pub enum DataCmd {
     /// stdin (`--from-url < url.txt`: kept as a sealed variable first, never an argument).
     /// Refused when the target has tables, unless `--into-existing`. Prints each table's rows,
     /// then the totals; exits as the copy did.
+    ///
+    /// `--follow` keeps the target following the source (logical replication) after the copy,
+    /// until `--cutover <copy>` moves the environment onto it with minutes of downtime, or
+    /// `--cancel <copy>` stops it; `--status <copy>` says how far behind it is.
     Copy {
         #[command(flatten)]
         target: Target,
@@ -3959,16 +3963,104 @@ pub enum DataCmd {
         /// Which linked Postgres database, when the service is linked to several.
         #[arg(long, value_name = "DATABASE")]
         link: Option<String>,
+        /// Keep following the source after the copy (its `wal_level` must be `logical`): its
+        /// changes stream into the target until `--cutover`.
+        #[arg(long)]
+        follow: bool,
+        /// With `--follow`: a publication of the source's own to follow (`CREATE PUBLICATION …
+        /// FOR ALL TABLES` there), when the source's role may not make one.
+        #[arg(long, value_name = "NAME", requires = "follow")]
+        publication: Option<String>,
+        /// How a copy that follows its source is doing (its id: the copy's job).
+        #[arg(long, value_name = "COPY", conflicts_with_all = ["cutover", "cancel", "follow"])]
+        status: Option<String>,
+        /// Move the environment onto the database a copy followed into: maintenance on, wait for
+        /// the target to catch up, sequences set, the follow ended, redeployed with the linked
+        /// database's DATABASE_URL, maintenance off. Prints each step.
+        #[arg(long, value_name = "COPY", conflicts_with_all = ["cancel", "follow"])]
+        cutover: Option<String>,
+        /// With `--cutover`: seconds to wait for the target to catch up (1–600; default 60).
+        #[arg(long, value_name = "SECONDS", requires = "cutover")]
+        timeout: Option<u32>,
+        /// Stop a copy that follows its source: its subscription and the source's slot dropped.
+        #[arg(long, value_name = "COPY", conflicts_with = "follow")]
+        cancel: Option<String>,
     },
 }
 
 async fn data(api: &Api, json_out: bool, cmd: DataCmd) -> anyhow::Result<()> {
-    let DataCmd::Copy { target, from_var, from_url, from_secret, into_existing, link } = cmd;
+    let DataCmd::Copy { target, from_var, from_url, from_secret, into_existing, link, follow, publication, status, cutover, timeout, cancel } = cmd;
     let svc = service(api, &target).await?;
     let env = env_path(&svc, &target.env);
+    // A copy that follows its source: how it is, its cutover, its cancel.
+    let said = |v: &Value| v.as_str().map(str::to_string).unwrap_or_default();
+    if let Some(id) = status {
+        let f = api.get(&format!("{env}/data/copy/{}", enc(&id))).await?;
+        if json_out {
+            println!("{}", serde_json::to_string_pretty(&f)?);
+            return Ok(());
+        }
+        println!("{}: {} into postgres {} (subscription {}, publication {})", id, s(&f["state"]).replace('_', " "), s(&f["database"]), s(&f["subscription"]), s(&f["publication"]));
+        match f["lag"].as_object() {
+            Some(l) if l["worker"] == true => println!("receiving the source's changes: {} bytes behind (received {}, applied {})", l["behind_bytes"].as_i64().unwrap_or(0), s(&l["received_lsn"]), s(&l["applied_lsn"])),
+            Some(l) => println!("not receiving the source's changes{}", if l["apply_errors"].as_i64().unwrap_or(0) > 0 { format!(" ({} apply errors)", l["apply_errors"]) } else { String::new() }),
+            None => {}
+        }
+        if let Some(t) = f["ends_at"].as_i64() {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+            let hours = (t - now).max(0) / 3_600_000;
+            println!("ended as abandoned in {} unless you cut over (--cutover {id}) or cancel it (--cancel {id})", if hours >= 48 { format!("{} days", hours / 24) } else { format!("{hours} hours") });
+        }
+        if let Some(w) = f["said"].as_str() {
+            println!("{w}");
+        }
+        return Ok(());
+    }
+    if let Some(id) = cutover {
+        let mut body = json!({});
+        if let Some(t) = timeout {
+            body["timeout_s"] = json!(t);
+        }
+        let out = api.post(&format!("{env}/data/copy/{}/cutover", enc(&id)), body).await?;
+        if json_out {
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        } else {
+            for step in out["steps"].as_array().into_iter().flatten() {
+                println!("{} {}: {}", if step["ok"] == true { "ok    " } else { "failed" }, s(&step["step"]).replace('_', " "), said(&step["said"]));
+            }
+        }
+        if out["ok"] != true {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    if let Some(id) = cancel {
+        let out = api.call(reqwest::Method::DELETE, &format!("{env}/data/copy/{}", enc(&id)), None).await?;
+        if json_out {
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        } else if out["ended"] == true {
+            println!("{id} no longer follows its source: subscription dropped, the source's {}", said(&out["source"]));
+        } else {
+            for k in ["said", "subscription", "source"] {
+                if let Some(v) = out[k].as_str().filter(|v| *v != "dropped") {
+                    eprintln!("{v}");
+                }
+            }
+        }
+        if out["ended"] != true && out["said"].is_null() {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     let mut body = json!({ "into_existing": into_existing });
     if let Some(l) = link {
         body["link"] = json!(l);
+    }
+    if follow {
+        body["follow"] = json!(true);
+    }
+    if let Some(p) = publication {
+        body["publication"] = json!(p);
     }
     match (from_url, from_var, from_secret) {
         (true, name, _) => {
