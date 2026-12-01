@@ -188,11 +188,24 @@ pub(crate) async fn release_idle(control: Weak<crate::Control>) {
 /// Runs a `/v1/search/clusters/{id}/…` call about cluster `name` on its owner (a cluster's
 /// settings, credentials, indices and console reach it where it's loaded); here off a fleet. The
 /// API resolves the cluster and checks the caller first (`crate::api`).
-pub(crate) async fn on_owner(c: &crate::Control, name: &str, req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
-    let Some(cluster) = c.cluster_leases().map(|l| l.cluster().clone()) else { return next.run(req).await };
+pub(crate) async fn on_owner<F, Fut>(c: &crate::Control, name: &str, mut req: axum::extract::Request, run: F) -> axum::response::Response
+where
+    F: FnOnce(axum::extract::Request) -> Fut,
+    Fut: std::future::Future<Output = axum::response::Response>,
+{
+    let Some(cluster) = c.cluster_leases().map(|l| l.cluster().clone()) else { return run(req).await };
+    // The owner hears the address rolld's gate decided here (a trusted proxy's header, when the
+    // operator names one), signed with the forward: its audit entries and the cluster's IP
+    // allowlist go by it.
+    if req.extensions().get::<roll_cluster::Forwarded>().is_none()
+        && req.extensions().get::<roll_cluster::ClientAddr>().is_none()
+        && let Some(ip) = req.extensions().get::<roll_auth::ClientIp>().map(|c| c.0)
+    {
+        req.extensions_mut().insert(roll_cluster::ClientAddr(ip.to_string()));
+    }
     cluster
         .dispatch(&key(name), req, |req, guard| async move {
-            let r = next.run(req).await;
+            let r = run(req).await;
             drop(guard);
             r
         })

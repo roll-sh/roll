@@ -19,6 +19,9 @@
 //!   wrong key. The check is inside the shared secret, so fewer than `threshold` holders learn
 //!   nothing from it either.
 //!
+//! A deployment key's split is also named by [`deployment_key_check`], which a sealed rolld
+//! compares the combined key with.
+//!
 //! The field is GF(2^8) with AES's polynomial (x^8 + x^4 + x^3 + x + 1), multiplied without
 //! tables or branches on secret bytes. Written in-tree (about 100 lines, with the vectors below)
 //! rather than taken from a crate: the workspace has no audited Shamir crate, and the maintained
@@ -187,6 +190,17 @@ pub fn combine<S: AsRef<str>>(shares: &[S]) -> Result<Zeroizing<Vec<u8>>, KeySha
     }
     secret.truncate(key_len);
     Ok(secret)
+}
+
+/// What `ROLL_SECRET_KEY_SEALED` names a deployment key by (its third part, docs/secrets.md
+/// "Starting sealed"): 32 hex characters of SHA-256(`roll-secrets:unseal:v1` ‖ the key without
+/// surrounding whitespace, as rolld reads it). A sealed node takes only the key it names, so
+/// shares forged for another key don't unseal a store that has nothing else to check against.
+/// 128 bits, not the store's 12-character key id: finding another key with a given 48-bit id is
+/// within reach of anyone who reads the environment.
+pub fn deployment_key_check(key: &str) -> String {
+    let d = Sha256::new().chain_update(b"roll-secrets:unseal:v1").chain_update(key.trim()).finalize();
+    d[..16].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Multiplication in GF(2^8) modulo x^8 + x^4 + x^3 + x + 1, in constant time.

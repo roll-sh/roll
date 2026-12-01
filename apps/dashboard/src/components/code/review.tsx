@@ -162,9 +162,9 @@ export function ReviewStatusView({
             {owners.map((o) => (
               <li key={o.pattern} className="flex items-start gap-2 text-[12px]">
                 {o.satisfied ? (
-                  <CircleCheck className="mt-0.5 size-3 shrink-0 text-ok" />
+                  <CircleCheck className="mt-0.5 size-3.5 shrink-0 text-ok" />
                 ) : (
-                  <CircleDashed className="mt-0.5 size-3 shrink-0 text-subtle" />
+                  <CircleDashed className="mt-0.5 size-3.5 shrink-0 text-subtle" />
                 )}
                 <span className="min-w-0">
                   <span className="font-mono">{o.pattern}</span>{" "}
@@ -193,7 +193,7 @@ export function ReviewStatusView({
           <ul className="mt-1 space-y-1">
             {(pending.length ? pending.map((r) => ({ name: requestName(r.reviewer), required: r.required })) : status!.pending.map((r) => ({ name: reviewerName(r), required: true }))).map((r) => (
               <li key={r.name} className="flex items-center gap-2 text-[12px]">
-                <CircleDashed className="size-3 shrink-0 animate-pulse text-accent motion-reduce:animate-none" />
+                <CircleDashed className="size-3.5 shrink-0 animate-pulse text-accent motion-reduce:animate-none" />
                 <span className="font-mono">{r.name}</span>
                 {r.required && <span className="text-[10px] text-subtle">required</span>}
               </li>
@@ -417,7 +417,7 @@ function MarkdownField({
               (t === "preview") === preview ? "bg-panel-2 text-fg" : "text-subtle hover:text-fg"
             }`}
           >
-            {t === "write" ? <Pencil className="size-3" /> : <Eye className="size-3" />}
+            {t === "write" ? <Pencil className="size-3.5" /> : <Eye className="size-3.5" />}
             {t}
           </button>
         ))}
@@ -540,10 +540,10 @@ export function DraftCard({
         <span className="font-mono">{selectionLabel({ start: draft.start_line ?? draft.line, end: draft.line })}</span>
         <span className="ml-auto flex items-center gap-1">
           <button type="button" onClick={() => setEditing((e) => !e)} className="p-1 hover:text-fg" aria-label="Edit pending comment">
-            <Pencil className="size-3" />
+            <Pencil className="size-3.5" />
           </button>
           <button type="button" onClick={onRemove} className="p-1 hover:text-fg" aria-label="Remove pending comment">
-            <Trash2 className="size-3" />
+            <Trash2 className="size-3.5" />
           </button>
         </span>
       </p>

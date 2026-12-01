@@ -38,7 +38,7 @@ export function WebsitePanel({ bucket, info, onChanged }: { bucket: Bucket; info
               {on ? "Served at " : "Once on, served at "}
               {on ? (
                 <a href={url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 font-mono text-[12px] text-accent hover:underline">
-                  {url} <ExternalLink className="size-3" />
+                  {url} <ExternalLink className="size-3.5" />
                 </a>
               ) : (
                 <span className="font-mono text-[12px] text-fg">{url}</span>

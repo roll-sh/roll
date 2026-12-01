@@ -31,6 +31,7 @@ type mcpUpstreamModel struct {
 	URL                 types.String `tfsdk:"url"`
 	Origin              types.String `tfsdk:"origin"`
 	Auth                types.String `tfsdk:"auth"`
+	Project             types.String `tfsdk:"project"`
 	CredentialWO        types.String `tfsdk:"credential_wo"`
 	CredentialWOVersion types.Int64  `tfsdk:"credential_wo_version"`
 	CredentialHeader    types.String `tfsdk:"credential_header"`
@@ -76,7 +77,7 @@ func (r *mcpUpstreamResource) Schema(_ context.Context, _ resource.SchemaRequest
 		return schema.Int64Attribute{Optional: true, Description: desc, Validators: []validator.Int64{int64validator.Between(1, 100000)}}
 	}
 	resp.Schema = schema.Schema{
-		Description: "Another MCP server behind roll's gateway (docs/mcp.md): agents connected to roll list its pinned tools beside roll's, and roll decides, records and limits every call. Registered with the operator's token (a token with admin on mcp registers one without a credential). Its limits change in place; a new name, URL, auth or credential registers it again, and its pins go with the old one. Registering offers nothing yet: a person reviews what it lists and pins it (the dashboard, or roll mcp upstream review), and how each pinned tool is offered (its curation) is theirs too. Neither is in Terraform yet.",
+		Description: "Another MCP server behind roll's gateway (docs/mcp.md): agents connected to roll list its pinned tools beside roll's, and roll decides, records and limits every call. Registered with the operator's token (a token with admin on mcp registers one without a credential), or in a project with a token of one of its admins. Its limits change in place; a new name, URL, auth, project or credential registers it again, and its pins go with the old one. Registering offers nothing yet: a person reviews what it lists and pins it (the dashboard, or roll mcp upstream review), and how each pinned tool is offered (its curation) is theirs too. Neither is in Terraform yet.",
 		Attributes: map[string]schema.Attribute{
 			"id":     schema.StringAttribute{Computed: true, Description: "The upstream's id (mcpu_…), what a rule names.", PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
 			"name":   schema.StringAttribute{Required: true, PlanModifiers: replace, Description: "1 to 32 lowercase letters, digits and -: its tools are listed as <name>__<tool>."},
@@ -84,6 +85,8 @@ func (r *mcpUpstreamResource) Schema(_ context.Context, _ resource.SchemaRequest
 			"origin": schema.StringAttribute{Computed: true, Description: "The URL's scheme, host and port, as roll answers it.", PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
 			"auth": schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("shared"), PlanModifiers: replace, Validators: []validator.String{stringvalidator.OneOf("shared", "oauth")},
 				Description: "shared (the default): one credential of the operator's, or none. oauth: each person signs in there with their own account (roll finds its authorization server and registers itself; a client registered by hand isn't in Terraform yet)."},
+			"project": schema.StringAttribute{Optional: true, PlanModifiers: replace,
+				Description: "The workspace project it's at home in (prj_…): the project's members reach it as their roles there allow, and its admins review and manage it. Left out, it's the whole deployment's. roll doesn't move an upstream between projects, so a new project registers it again."},
 			"credential_wo": writeOnly("credential_wo", "What roll sends it as the credential (an API key, a token): write-only (Terraform 1.11+), sealed by roll, never read back, never in the plan or the state. The operator's token only. Not with auth = \"oauth\"."),
 			"credential_wo_version": schema.Int64Attribute{Optional: true, PlanModifiers: []planmodifier.Int64{int64planmodifier.RequiresReplace()},
 				Description: "Bump it to register the upstream again with a new credential_wo (roll has no way to change one in place, so its pins are reviewed again)."},
@@ -122,10 +125,11 @@ func (r *mcpUpstreamResource) ImportState(ctx context.Context, req resource.Impo
 
 // The upstream as roll answers it: never its URL's path, never a credential's value.
 type upstreamJSON struct {
-	ID         string `json:"id"`
-	Name       string `json:"name"`
-	Origin     string `json:"origin"`
-	Auth       string `json:"auth"`
+	ID         string  `json:"id"`
+	Name       string  `json:"name"`
+	Origin     string  `json:"origin"`
+	Auth       string  `json:"auth"`
+	Project    *string `json:"project"`
 	Credential *struct {
 		Header string  `json:"header"`
 		Scheme *string `json:"scheme"`
@@ -148,9 +152,14 @@ func (m *mcpUpstreamModel) fill(u *upstreamJSON) {
 	}
 	m.CallsPerMinute, m.PerCallerPerMinute = types.Int64PointerValue(u.Limits.CallsPerMinute), types.Int64PointerValue(u.Limits.PerCallerPerMinute)
 	m.CredentialWO = types.StringNull()
+	// roll answers none while its project is deleted (restorable): it stays the state's then, so
+	// the plan doesn't register it again elsewhere. Another project (its home moved) replaces it.
+	if u.Project != nil || m.Project.IsUnknown() {
+		m.Project = types.StringPointerValue(u.Project)
+	}
 }
 
-const upstreamOwner = "upstreams are registered with the operator's token (ROLL_TOKEN) or one with admin on mcp, and a credential and limits are the operator's alone"
+const upstreamOwner = "upstreams are registered with the operator's token (ROLL_TOKEN) or one with admin on mcp (in a project: one of its admins'), and a credential is set only with the operator's token"
 
 func limitsBody(m *mcpUpstreamModel) map[string]any {
 	return map[string]any{"calls_per_minute": int64OrNil(m.CallsPerMinute), "per_caller_per_minute": int64OrNil(m.PerCallerPerMinute)}
@@ -166,6 +175,9 @@ func (r *mcpUpstreamResource) Create(ctx context.Context, req resource.CreateReq
 		return
 	}
 	body := map[string]any{"name": m.Name.ValueString(), "url": m.URL.ValueString(), "auth": m.Auth.ValueString()}
+	if !m.Project.IsNull() {
+		body["project"] = m.Project.ValueString()
+	}
 	if !credential.IsNull() {
 		c := map[string]any{"value": credential.ValueString()}
 		if !m.CredentialHeader.IsNull() && !m.CredentialHeader.IsUnknown() {

@@ -242,7 +242,7 @@ export function ObjectBrowser({ bucket, onChanged }: { bucket: Bucket; onChanged
               const p = `${crumbs.slice(0, i + 1).join("/")}/`;
               return (
                 <span key={p} className="flex items-center gap-0.5">
-                  <ChevronRight className="size-3 text-subtle" />
+                  <ChevronRight className="size-3.5 text-subtle" />
                   <button
                     onClick={() => setPrefix(p)}
                     className={`rounded px-1.5 py-0.5 hover:bg-panel-2 ${i === crumbs.length - 1 ? "text-fg" : "text-muted"}`}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -109,6 +110,9 @@ func TestAWorkloadLogsInReadsSealedValuesAndWatchesForChanges(t *testing.T) {
 				return
 			}
 			write(map[string]any{"sealed": vectorBox, "context": vectorContext, "problems": []any{}, "leases": []string{}, "dynamic": []string{}, "linked": []string{"DB_URL"}})
+		case r.URL.Path == "/v1/secrets/projects/prj_a/environments/staging/resolve":
+			// Something in between answers staging's resolve with production's box.
+			write(map[string]any{"sealed": vectorBox, "context": vectorContext, "problems": []any{}, "leases": []string{}, "dynamic": []string{}, "linked": []string{}})
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -132,6 +136,9 @@ func TestAWorkloadLogsInReadsSealedValuesAndWatchesForChanges(t *testing.T) {
 	sealed, err := c.ResolveSealed(ctx, "production", "", "app:web", vectorPrivateKey(t))
 	if err != nil || sealed.Values["DB_URL"] != "postgres://db/shop" || len(sealed.Linked) != 1 {
 		t.Fatalf("%+v %v", sealed, err)
+	}
+	if v, err := c.ResolveSealed(ctx, "staging", "", "app:web", vectorPrivateKey(t)); err == nil || err.(*Error).Code != "sealed_context" {
+		t.Fatalf("production's box opened as staging: %+v %v", v, err)
 	}
 
 	seen := make(chan string, 4)
@@ -445,12 +452,24 @@ func TestAnswersExportsAndRefusalsAsRolldGivesThem(t *testing.T) {
 	}
 }
 
-// A Values or a Client printed or logged shows no value and no token.
+// A Values, a Client, a TOTP code or AWS credentials printed or logged show no value, token,
+// code or key.
 func TestPrintingNeverShowsAValueOrTheToken(t *testing.T) {
 	v := Values{Values: map[string]string{"DB_PASSWORD": "fake-pw-not-real"}}
 	c := &Client{API: "https://api.roll.example", Token: "rlt_fake_token_not_real", Project: "prj_1"}
-	for _, s := range []string{fmt.Sprintf("%v", v), fmt.Sprintf("%+v", v), fmt.Sprintf("%#v", v), fmt.Sprintf("%v", c), fmt.Sprintf("%+v", c), fmt.Sprintf("%#v", c)} {
-		if strings.Contains(s, "fake-pw-not-real") || strings.Contains(s, "rlt_fake_token_not_real") {
+	code := TOTP{Code: "fake-code-not-real", ExpiresAt: 60_000, Period: 30}
+	aws := AWSCredentials{AccessKeyID: "fake-id", SecretAccessKey: "fake-secret-not-real", SessionToken: "fake-session-not-real"}
+	var logged strings.Builder
+	log := slog.New(slog.NewJSONHandler(&logged, nil))
+	log.Info("x", "values", v, "code", code, "aws", aws, "p", &code)
+	printed := []string{logged.String()}
+	for _, x := range []any{v, &v, c, code, &code, aws, &aws} {
+		for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%d", "%q"} {
+			printed = append(printed, fmt.Sprintf(verb, x))
+		}
+	}
+	for _, s := range printed {
+		if strings.Contains(s, "not-real") {
 			t.Fatalf("printed a secret: %s", s)
 		}
 	}
@@ -539,5 +558,78 @@ func TestAKeysRecordAndStoredValueAfterALoginFromATokenSource(t *testing.T) {
 	var e *Error
 	if _, err := c.StoredValue(ctx, "staging", "/api", "NOPE"); !errors.As(err, &e) || e.Status != 404 {
 		t.Fatalf("%v", err)
+	}
+}
+
+// A watch whose values read fails after the digest moved waits before asking again (here a 429's
+// Retry-After), rather than going digest, values, failure as fast as the round trip allows.
+func TestAWatchWaitsAfterAFailedRead(t *testing.T) {
+	var mu sync.Mutex
+	digest, limited := "d1", false
+	var digests, reads []time.Time
+	var refused time.Time // the first 429
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/digest"):
+			digests = append(digests, time.Now())
+			_ = json.NewEncoder(w).Encode(map[string]string{"digest": digest})
+		case strings.HasSuffix(r.URL.Path, "/values/delta"), strings.HasSuffix(r.URL.Path, "/values"):
+			reads = append(reads, time.Now())
+			if limited {
+				if refused.IsZero() {
+					refused = time.Now()
+				}
+				w.Header().Set("Retry-After", "1")
+				w.WriteHeader(http.StatusTooManyRequests)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "too many reads", "code": "rate_limited"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"delta": false, "digest": digest, "values": map[string]string{"A": digest}, "problems": []any{}, "leases": []string{}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	c := &Client{API: srv.URL, Token: "rlt_test", Project: "prj_1"}
+	seen := make(chan string, 4)
+	errs := make(chan error, 4)
+	go func() {
+		_ = c.Watch(ctx, "staging", Watch{Every: 5 * time.Millisecond, OnChange: func(v *Values) error { seen <- v.Values["A"]; return nil }, OnError: func(err error) {
+			select {
+			case errs <- err:
+			default:
+			}
+		}})
+	}()
+	if got := <-seen; got != "d1" {
+		t.Fatalf("first %q", got)
+	}
+	mu.Lock()
+	digest, limited = "d2", true
+	mu.Unlock()
+	if err := <-errs; err.(*Error).Status != http.StatusTooManyRequests || err.(*Error).RetryAfter != time.Second {
+		t.Fatalf("%#v", err)
+	}
+	time.Sleep(600 * time.Millisecond)
+	mu.Lock()
+	for _, at := range digests {
+		if at.After(refused) {
+			mu.Unlock()
+			t.Fatal("asked again before Retry-After")
+		}
+	}
+	limited = false
+	mu.Unlock()
+	if got := <-seen; got != "d2" {
+		t.Fatalf("after the wait %q", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if waited := reads[len(reads)-1].Sub(refused); waited < 950*time.Millisecond {
+		t.Fatalf("read again after %v", waited)
 	}
 }

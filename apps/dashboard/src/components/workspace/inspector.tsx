@@ -128,7 +128,7 @@ export function ResourceSheet({
               href={view.href}
               className="flex h-6 items-center gap-1 rounded-md border border-line-2 bg-raised px-2 text-[11px] text-muted inset-shadow-highlight hover:border-line-3 hover:text-fg"
             >
-              Open <ExternalLink className="size-3" />
+              Open <ExternalLink className="size-3.5" />
             </Link>
           )
         }

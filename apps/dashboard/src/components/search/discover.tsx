@@ -625,7 +625,7 @@ function ZoneToggle({ zone, onToggle }: { zone: string; onToggle: () => void }) 
   if (own === "UTC") return <span className="font-mono text-[11px] text-subtle">UTC</span>;
   return (
     <button type="button" onClick={onToggle} className={`${btn} py-0.5 font-mono text-[11px]`} aria-label={`Times in ${zone}: show them in ${zone === "UTC" ? own : "UTC"}`} title={`Show times in ${zone === "UTC" ? `your zone (${own})` : "UTC"}`}>
-      <Globe className="size-3" strokeWidth={1.5} /> {zone}
+      <Globe className="size-3.5" strokeWidth={1.5} /> {zone}
     </button>
   );
 }
@@ -643,10 +643,10 @@ function FilterPills({ filters, onChange }: { filters: DiscoverFilter[]; onChang
             {f.field}: {String(f.value)}
           </span>
           <button type="button" onClick={() => onChange(filters.map((x, j) => (j === i ? { ...x, negate: !x.negate } : x)))} className="rounded p-1 text-subtle transition hover:text-fg" aria-label={`Invert ${text(f)}`} title={f.negate ? "Keep these instead" : "Leave these out instead"}>
-            <ArrowLeftRight className="size-3" strokeWidth={1.5} />
+            <ArrowLeftRight className="size-3.5" strokeWidth={1.5} />
           </button>
           <button type="button" onClick={() => onChange(filters.filter((_, j) => j !== i))} className="rounded p-1 text-subtle transition hover:text-fg" aria-label={`Remove ${text(f)}`}>
-            <X className="size-3" strokeWidth={1.5} />
+            <X className="size-3.5" strokeWidth={1.5} />
           </button>
         </li>
       ))}
@@ -671,7 +671,7 @@ function RangeOnly({ state, zone, extra, onRange }: { state: DiscoverState; zone
       </div>
       {"gte" in r && (
         <button type="button" onClick={() => onRange({ last: null })} className={btn} title="Back to all time">
-          {localTime(r.gte, zone).slice(0, 19)} – {localTime(r.lt, zone).slice(0, 19)} <X className="size-3" strokeWidth={1.5} />
+          {localTime(r.gte, zone).slice(0, 19)} – {localTime(r.lt, zone).slice(0, 19)} <X className="size-3.5" strokeWidth={1.5} />
         </button>
       )}
       <span className="ml-auto font-mono text-[11px] text-subtle">by {state.timeField}</span>
@@ -804,7 +804,7 @@ function TopValues({
         </span>
         {chartable && (
           <button type="button" onClick={() => onVisualize(field)} className={`flex items-center gap-1 rounded px-1 py-0.5 transition hover:text-fg ${charted ? "text-accent" : ""}`} aria-pressed={charted} title="Draw it over the whole range">
-            <ChartColumn className="size-3" strokeWidth={1.5} /> Visualize
+            <ChartColumn className="size-3.5" strokeWidth={1.5} /> Visualize
           </button>
         )}
       </p>
@@ -817,10 +817,10 @@ function TopValues({
             </span>
             <span className="font-mono text-subtle tabular-nums">{values.sampled ? `${Math.round((100 * v.count) / values.sampled)}%` : formatCount(v.count)}</span>
             <button type="button" onClick={() => onFilter(on, v.value, false)} className="rounded p-0.5 text-subtle transition hover:text-fg" aria-label={`Filter for ${field}: ${v.value}`}>
-              <Plus className="size-3" strokeWidth={1.5} />
+              <Plus className="size-3.5" strokeWidth={1.5} />
             </button>
             <button type="button" onClick={() => onFilter(on, v.value, true)} className="rounded p-0.5 text-subtle transition hover:text-fg" aria-label={`Filter out ${field}: ${v.value}`}>
-              <Minus className="size-3" strokeWidth={1.5} />
+              <Minus className="size-3.5" strokeWidth={1.5} />
             </button>
           </li>
         ))}
@@ -894,7 +894,7 @@ function Documents({
                     )}
                     {onRemoveColumn && (
                       <button type="button" onClick={() => onRemoveColumn(c)} className="rounded text-subtle transition hover:text-fg" aria-label={`Remove column ${c}`}>
-                        <X className="size-3" strokeWidth={1.5} />
+                        <X className="size-3.5" strokeWidth={1.5} />
                       </button>
                     )}
                   </span>

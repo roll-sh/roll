@@ -44,7 +44,7 @@ export function DialectBadge({ dialect }: { dialect: Dialect }) {
 export function ReadOnlyBadge() {
   return (
     <span className="inline-flex shrink-0 items-center gap-1 text-[11px] text-subtle" title="Writes are refused">
-      <Lock className="size-3" /> read-only
+      <Lock className="size-3.5" /> read-only
     </span>
   );
 }
@@ -67,7 +67,7 @@ export function Expiry({ at, compact = false }: { at: number; compact?: boolean 
       className="inline-flex shrink-0 items-center gap-1 font-mono text-[11px] text-subtle tabular-nums"
       title={`Deleted at ${new Date(at * 1000).toLocaleString()}`}
     >
-      <Clock className="size-3" />
+      <Clock className="size-3.5" />
       {left ? (compact ? left : `expires in ${left}`) : "expiring…"}
     </span>
   );

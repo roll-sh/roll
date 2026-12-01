@@ -80,19 +80,19 @@ export function NameHint({ status, available = "available" }: { status: NameStat
   if (state === "checking")
     return (
       <span className="flex h-4 items-center gap-1 text-[11px] text-subtle">
-        <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" /> checking
+        <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" /> checking
       </span>
     );
   if (state === "available")
     return (
       <span className="flex h-4 items-center gap-1 text-[11px] text-ok">
-        <Check className="size-3" /> {available}
+        <Check className="size-3.5" /> {available}
       </span>
     );
   if (state === "unknown") return <span className="block h-4 text-[11px] text-subtle">{message}</span>;
   return (
     <span className="flex h-4 items-center gap-1 text-[11px] text-danger">
-      <X className="size-3" />
+      <X className="size-3.5" />
       <span className="font-medium">{state}</span>
       {message && <span className="truncate text-muted">— {message}</span>}
     </span>
