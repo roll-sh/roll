@@ -26217,75 +26217,189 @@ Measuring notes for whoever repeats it:
 
 ## Storage format 5 against format 4: where the default flip stands (kept current by each step, agent 311)
 
-One binary (the current step's plain dist build), two data directories: one made without column
-blocks (format 4), one with `ROLL_COLBLOCKS=1` (format 5), each TPC-H SF1 loaded by that binary
-and closed cleanly; user instructions of the engine's cgroup, one run of each form on lane C (A
-and B for point and range reads), 3 runs a query after a warm-up of the 22 (`~/.cache/a311/
-ftable.sh`, `ftsum.py`). The switch is off by default and stays so until every row here is level
-or better. Now (agent 356, `cand/a356-2` on `4764eb3cbf`, binary `r11`, its format 5 paths those of
-`r12`, the candidate; one run of each form, lane A for TPC-H and C for the bulk steps, B for the
-reads, two pairs at 8 clients; the load and its peak are `r5`'s, whose encoder this is; the keyed
-fetch is still `r30`'s, q02's form by `~/.cache/a311/keyed/keyed.sh`):
+One binary, two data directories: one made without column blocks (format 4), one with
+`ROLL_COLBLOCKS=1` (format 5), each TPC-H SF1 loaded by an earlier build and closed cleanly; user
+instructions of the engine's cgroup. **Read on the shipped build** (the coordinator's rule after
+`cand/a356`, where plain dist and PGO disagreed): now (agent 356, 2026-12-01) binary **pm3**, the
+merged-profile PGO build of `cand/a356-2`'s code (`8935d308ac` on `a3b709109b`) trained with the
+switch off and on (`tools/dist-pgo.sh --profdata` of a training each way), two alternating runs of
+each form: TPC-H on lane A (3 runs a query after a warm-up of the 22), the bulk steps on C, the
+reads on B (8 clients), the OLTP cells, TPC-B-like (333's split measure, `tpcb.sh`) and the idle
+sessions with agent 344's harness (`~/.cache/a356/s344`), the load by `~/.cache/a356/tpch/
+load2.sh`. Foreign load 1-7 cores on the lanes: instructions decide; S8 / S32's format 4 runs
+differ by 15%, so those two rows are only roughly measured.
 
 | | format 4 | format 5 | |
 |---|---|---|---|
-| TPC-H q01 (G) | 7.392 | 5.215 | -29.5% |
-| TPC-H q02 (G) | 2.187 | 2.153 | -1.5% |
-| TPC-H q03 (G) | 4.022 | 4.112 | +2.2% |
-| TPC-H q04 (G) | 1.109 | 1.141 | +2.9% |
-| TPC-H q05 (G) | 2.141 | 2.335 | +9.0% |
-| TPC-H q06 (G) | 3.304 | 2.803 | -15.1% |
-| TPC-H q07 (G) | 2.896 | 2.721 | -6.1% |
-| TPC-H q08 (G) | 1.260 | 1.202 | -4.6% |
-| TPC-H q09 (G) | 7.511 | 7.171 | -4.5% |
-| TPC-H q10 (G) | 4.923 | 5.317 | +8.0% |
-| TPC-H q11 (G) | 0.738 | 0.730 | -1.0% |
-| TPC-H q12 (G) | 5.921 | 3.762 | -36.5% |
-| TPC-H q13 (G) | 3.855 | 3.782 | -1.9% |
-| TPC-H q14 (G) | 1.337 | 1.469 | +9.9% |
-| TPC-H q15 (G) | 1.169 | 1.148 | -1.8% |
-| TPC-H q16 (G) | 2.172 | 2.172 | -0.0% |
-| TPC-H q17 (G) | 1.634 | 0.598 | -63.4% |
-| TPC-H q18 (G) | 15.036 | 15.370 | +2.2% |
-| TPC-H q19 (G) | 0.468 | 0.413 | -11.7% |
-| TPC-H q20 (G) | 0.836 | 0.852 | +2.0% |
-| TPC-H q21 (G) | 5.183 | 4.928 | -4.9% |
-| TPC-H q22 (G) | 0.618 | 0.601 | -2.8% |
-| TPC-H, the 22 (G) | 75.71 | 70.00 | -7.5% |
-| VmHWM over the 22 (MB) | 1,644 | 1,418 | -13.8% |
-| TPC-H SF1 load (user G) | 684.1 | 732.9 | +7.1% |
-| load VmHWM (MB) | 1,397 | 1,393 | -0.3% |
-| store on disk (MB) | 583.0 | 551.8 | -5.4% |
-| bulk copy_in (G) | 6.325 | 6.325 | -0.0% |
-| bulk create_index (G) | 3.584 | 3.581 | -0.1% |
-| bulk create_unique_index (G) | 2.525 | 2.524 | -0.1% |
-| bulk copy_out (G) | 2.267 | 2.267 | -0.0% |
-| bulk insert_select (G) | 4.415 | 4.431 | +0.4% |
-| bulk update_half (G) | 12.336 | 12.342 | +0.0% |
-| bulk delete_quarter (G) | 6.671 | 7.511 | +12.6% |
-| bulk vacuum (G) | 1.702 | 1.778 | +4.4% |
-| bulk analyze (G) | 0.427 | 0.458 | +7.2% |
-| bulk count_after (G) | 0.363 | 0.295 | -18.8% |
-| bulk seq_count (G) | 0.174 | 0.176 | +1.2% |
-| bulk seq_sum (G) | 0.326 | 0.274 | -15.9% |
-| bulk count_star (G) | 0.174 | 0.176 | +1.3% |
-| bulk sum_a (G) | 0.326 | 0.274 | -15.9% |
-| range read, 100 rows (instructions / read, 8 clients; 2 pairs) | 539,267 | 456,208 | -15.4% |
-| range read, 1,000 rows (instructions / read, 8 clients; 2 pairs, one format 4 run of 1,141,960 left out) | 4,236,955 | 3,461,582 | -18.3% |
-| point select (instructions / select, 8 clients; 2 pairs) | 43,723 | 41,414 | -5.3% |
-| keyed fetch, q02's form (instructions / key; `r30`) | 2,413 | 2,179 | -9.7% |
+| TPC-H q01 (G) | 7.388 | 5.573 | -24.6% |
+| TPC-H q02 (G) | 1.901 | 1.879 | -1.2% |
+| TPC-H q03 (G) | 3.242 | 3.422 | +5.5% |
+| TPC-H q04 (G) | 0.868 | 0.945 | +8.8% |
+| TPC-H q05 (G) | 1.708 | 2.019 | +18.2% |
+| TPC-H q06 (G) | 2.720 | 2.827 | +3.9% |
+| TPC-H q07 (G) | 2.182 | 2.049 | -6.1% |
+| TPC-H q08 (G) | 1.082 | 1.049 | -3.1% |
+| TPC-H q09 (G) | 6.505 | 6.261 | -3.8% |
+| TPC-H q10 (G) | 4.418 | 4.938 | +11.8% |
+| TPC-H q11 (G) | 0.640 | 0.632 | -1.2% |
+| TPC-H q12 (G) | 5.880 | 3.923 | -33.3% |
+| TPC-H q13 (G) | 3.375 | 3.351 | -0.7% |
+| TPC-H q14 (G) | 1.164 | 1.309 | +12.5% |
+| TPC-H q15 (G) | 1.047 | 1.147 | +9.5% |
+| TPC-H q16 (G) | 1.828 | 1.834 | +0.3% |
+| TPC-H q17 (G) | 1.624 | 0.552 | -66.0% |
+| TPC-H q18 (G) | 13.511 | 13.734 | +1.6% |
+| TPC-H q19 (G) | 0.424 | 0.398 | -6.2% |
+| TPC-H q20 (G) | 0.730 | 0.755 | +3.4% |
+| TPC-H q21 (G) | 4.499 | 4.624 | +2.8% |
+| TPC-H q22 (G) | 0.516 | 0.525 | +1.8% |
+| TPC-H, the 22 (G) | 67.255 | 63.745 | -5.2% |
+| VmHWM over the 22 (MB) | 1,639 | 1,414 | -13.7% |
+| TPC-H SF1 load (user G; two runs each) | 589.0 | 635.0 | +7.8% |
+| load VmHWM (MB) | 1,383 | 1,374 | -0.6% |
+| store on disk after the load (MB) | 583.3 | 552.0 | -5.4% |
+| bulk copy_in (G) | 5.807 | 5.807 | +0.0% |
+| bulk create_index (G) | 3.301 | 3.299 | -0.1% |
+| bulk create_unique_index (G) | 2.232 | 2.229 | -0.1% |
+| bulk copy_out (G) | 1.806 | 1.806 | -0.0% |
+| bulk insert_select (G) | 3.949 | 3.963 | +0.4% |
+| bulk update_half (G) | 10.419 | 10.421 | +0.0% |
+| bulk delete_quarter (G) | 5.402 | 6.685 | +23.8% |
+| bulk vacuum (G) | 1.283 | 1.439 | +12.1% |
+| bulk analyze (G) | 0.405 | 0.440 | +8.6% |
+| bulk count_after (G) | 0.349 | 0.294 | -15.9% |
+| bulk seq_count (G) | 0.170 | 0.181 | +6.6% |
+| bulk seq_sum (G) | 0.315 | 0.276 | -12.4% |
+| bulk count_star (G) | 0.169 | 0.181 | +6.7% |
+| bulk sum_a (G) | 0.315 | 0.276 | -12.4% |
+| range read, 100 rows (instructions / read, 8 clients) | 456,118 | 399,128 | -12.5% |
+| range read, 1,000 rows (instructions / read, 8 clients) | 3,611,238 | 3,065,908 | -15.1% |
+| point select (instructions / read, 8 clients) | 34,590 | 32,859 | -5.0% |
+| OLTP idle100 (MB anon+shmem) | 38.600 | 38.500 | -0.3% |
+| OLTP idle1000 (MB anon+shmem) | 289 | 289 | -0.1% |
+| OLTP S8 (user instructions / txn) | 29,756 | 30,722 | +3.2% |
+| OLTP S32 (user instructions / txn) | 30,126 | 31,903 | +5.9% |
+| TPC-B-like, 8 clients (user instructions / txn, 333's measure) | 245,965 | 248,508 | +1.0% |
+| TPC-B-like, 32 clients (user instructions / txn, 333's measure) | 250,372 | 253,614 | +1.3% |
 
 **Against the coordinator's rule** (step 3 once the 22 are at or under format 4's total and no
-query is more than ~10% worse): the 22 are **7.5% under** format 4's total (75.71 -> 70.00 G),
-peak memory -13.8%, the store -5.4%, range reads -15.4% / -18.3% and point selects -5.3%; no query
-more than 10% worse. **Worse than format 4, every row: q14 +9.9%, q05 +9.0%, q10 +8.0%, q04 +2.9%,
-q03 +2.2%, q18 +2.2%, q20 +2.0%; DELETE +12.6%, ANALYZE +7.2%, VACUUM +4.4%, INSERT ... SELECT
-+0.4%, the `count(*)` steps +1.2 / +1.3%; the load +7.1%.** On the shipped build (`cand/a356`'s
-code, below) format 5 was +0.2% on the 22 where plain dist read -2.9%: the flip table must be read
-on the shipped build. The flip rule stands: nothing measured may be worse than format 4 first.
+query is more than ~10% worse): the 22 are **5.2% under** format 4's total on the shipped build
+(67.26 -> 63.75 G; plain dist on `40ee287624`, binary `r14`: -7.1%, 72.84 -> 67.70 G), peak memory
+-13.7%, the store -5.4%, range reads -12.5% / -15.1%, point selects -5.0%, idle sessions level.
+**Worse than format 4 on the shipped build, every row: q05 +18.2%, q14 +12.5%, q10 +11.8%, q15
++9.5%, q04 +8.8%, q03 +5.5%, q06 +3.9%, q20 +3.4%, q21 +2.8%, q22 +1.8%, q18 +1.6%, q16 +0.3%;
+DELETE +23.8%, VACUUM +12.1%, ANALYZE +8.6%, the `count(*)` steps +6.6 / +6.7%, INSERT ... SELECT
++0.4%; the load +7.8%; OLTP S8 +3.2% and S32 +5.9% (rough), TPC-B-like +1.0 / +1.3%.** Three
+queries are past 10%: the flip rule stands. PGO widens the gaps the plain build shows (plain `r14`:
+q05 +13.9%, q10 +9.2%, q14 +8.9%, q04 +6.1%, q15 +3.4%, q03 +2.2%, q18 +2.3%, q20 +2.2%): format 4
+moved since the last table (q05 2.141 -> 1.894 G, q04 1.109 -> 0.958 G, q06 3.304 -> 2.906 G on
+plain dist, with 352's `Block::run_wanted` and 358's files passed by their relations; both are
+format 4's alone), format 5 not.
 
-What is left, by cause: `cand/a356-2`'s section ("Left") has each row's cause and what is
-planned for it (`cand/a356-3`: q14, q10; the encoder for the load, DELETE, VACUUM, ANALYZE).
+`cand/a356-3` (below) moves these rows of format 5 (plain dist, `r15` against `h4`, both pairs):
+DELETE -8.9%, VACUUM -2.5%, ANALYZE -2.0%, the `count(*)` steps -5.2%, `count_after` -3.1%, the
+other reads after the DELETE -3.4%; the load -0.8%. What is left, by cause, is in its section
+("Left").
+
+## Storage format 5: a bulk DELETE's rewrite with column blocks; compactions copy column blocks' clean blocks; the encoder's numeric check (`cand/a356-3`, agent 356)
+
+Measured on origin's `40ee287624` (`cand/a358-2` in); handed in rebased onto `6e6562be33` (a btree
+estimate's split and its `crash_bulk` test: no file in common but that test, run again after the
+rebase with the switch off and on). Builds, plain dist: **h4** that head, **r15** this
+candidate on it (**r14** the same but for the rewrite's buffer count in format 4's path, below).
+BENCH "Storage format 5, cand/a356-3" has every cell. Format 5's paths only; format 4's code as it
+was (switch off below).
+
+- **351's bulk DELETE rewrite where the store writes column blocks.** `Store::rewrite_rows` was off
+  there. A scan's rows made from column blocks lie in one buffer of the batch's a run
+  (`LazyRows::make_cols_with`), held by a reference as a block is, so the rewrite takes them as it
+  takes format 4's. What kept it from starting was its count of what it holds: a batch of column
+  blocks' rows names the L0 file's block again after each row of theirs (an UPDATE's versions
+  between them), and carries the column blocks its rows were made from, and `Held::add_rows`
+  counted every buffer of a batch once per mention: 4.8 MB for 2,228 rows of 120 bytes
+  (`big_tables::bulk_delete_rewrites_the_table` with `ROLL_COLBLOCKS=1`: "the table's rows are
+  more than a statement holds"). `Held::add_rows_cols`, format 5's own copy chosen once a batch
+  (`Held::cols`, the store's switch), holds and counts only the buffers the kept rows' values lie
+  in, each once a batch (sorted, deduplicated) and once across two batches as before; the others'
+  places stay empty. Format 4's `add_rows` keeps its text (with the count in it, r14: switch off
+  `delete_quarter` +0.10% in both pairs; r15: +0.05 / +0.04%, the branch a batch). The stop now says
+  what it held (`rewrite::last_why`); the test's assertion prints it.
+  Format 5, r15 against h4, both pairs: `delete_quarter` -8.9% (7.495 -> 6.829 G), and the table
+  read afterwards from the files the rewrite wrote: `vacuum` -2.5%, `analyze` -2.0%, `count_after`
+  -3.1%, `seq_count` / `count_star` -5.2%, `seq_sum` / `sum_a` -3.4%.
+- **A compaction copies the clean blocks of files with column blocks too** (`Copies::new`: a file
+  written with column blocks and the store writing them, the dictionary form alike;
+  `SstWriter::adopt` notes the file's `cols`). Before, a file with column blocks was never copied
+  from: its format (5) isn't the output's. Test `copied_blocks_compact_as_a_full_rewrite` over a table's rows with
+  column blocks (`copied_blocks_compact_with(.., true)`: the files hold column blocks after).
+- **The encoder's numeric shortest-form check by the value's bits** (`colblock::num_parts`: the
+  bytes the value needs with its sign, as `decint::i128_signed_le` gives them, without making the
+  i128 bytes; test `numeric_parts_take_the_shortest_form`), and its split of a row's values by
+  `skip_value_fast`. The TPC-H SF1 load with the switch on: 708.3 -> 702.4 G (-0.8%, two runs of
+  each, the store the same 552 MB).
+- **Tests.** `crash_random::power_cut_after_a_full_disk_in_an_l0_merge_with_column_blocks`
+  (`full_disk_in_an_l0_merge` shared with the plain one): the L0 merge's full disk and power cut
+  over a table whose L1 files hold column blocks (checked: L0's files are plain blocks, as
+  `l0_writer` writes them); `power_cut_after_a_full_disk_at_every_point_with_column_blocks`
+  asserts the table's rewrite goes in, as the plain one does.
+
+**Dropped** (patch `~/.cache/a356/patches/bitmap-dense-cols-a356-3.patch`): a dense bitmap heap
+scan read in the table's order from a 256th of its rows on where the store writes column blocks
+(`BITMAP_DENSE_COLS`), for q14. Format 5's q14 went +0.60 / +0.36% (q19, q20, q22 +0.1 to +0.2%),
+and `parallel_scan::parallel_fetches_match_serial` failed with the switch on ("the scans ran in
+the workers").
+
+**Switch off** (r15 against h4, two alternating pairs, lanes A and C, B for the reads): the 22 and
+the bulk steps within their spread, `delete_quarter` +0.05 / +0.04%, q13 +0.05 / +0.77% (its
+spread), q11 +0.48 / -0.38%, **q14 +0.18 / +0.18%** (also in r14's and r13's gates). Not code: an
+Intel PT trace of one q14 run each (exact user instructions, `~/.cache/a356/pt/ptq.sh`) has r15
+0.87% *under* h4, every symbol that differs the hash join's build, `Narrow::shrink`,
+`ScanNode::next_par` or mimalloc (how a run's parallel work falls), none on a path this candidate
+changes. Format 5, r15 against h4: the 22 +0.00 / -0.02% (r14), the bulk steps as above,
+`update_half` +0.23 / +0.01% (its spread: r14 had +0.19 / +0.26%, r13 +0.01 / -0.06%).
+
+**Checks** on `6911953631` (this code on `40ee287624`): quick-check (`QC_CHECKED=1`)
+switch off: 450 tests in 22 binaries, verify-checked, regress 51148/51150 (0 newly differing),
+isolation 1647/1648, pg_dump 14609, crash seeds 1-3 x 2; switch on (`ROLL_COLBLOCKS=1
+ROLL_MEMTABLE_BYTES=1048576`, the diagnostic commit counting column blocks: 2,671 of 7,171 blocks
+written in regress, 32 of 332 in isolation): the same. `disk_full`, the full-disk power cut with
+column blocks and the L0 merge's with column blocks, switch on: pass, column blocks counted.
+`tools/crash-binary.py` seeds 1-5 and `--power drop` seeds 1-5 on r15 with `ROLL_COLBLOCKS=1`: all
+pass (the kept directories' manifests are format 5, 5 and 8 files of column blocks).
+`big_tables` / `crash_bulk` rewrite tests and `parallel_scan` with the switch off and on, the
+storage unit tests both ways: pass. Clippy: nothing in the files changed (origin's own warnings
+under rustc 1.99's clippy, in binder, math, json and others, untouched).
+
+**One run lost overnight**: the first gate (r13, with the dropped commit) stalled for six hours in
+format 5's q10 and the point reads, and the test run beside it made no progress, all from about
+01:05 while the machine was at a load of 95; a user-units stop at 07:25 ended them. Not
+reproduced: the same query and reads on r13 finished at once afterwards (a warm pass of the 22
+and q10 three times), and r14 / r15 ran every gate through.
+
+**The flip's prerequisites** (coordinator, 2026-11-30), where they stand:
+- *Format 4 directories*: the switch is a directory's, written into its manifest at creation; a
+  format 4 directory stays format 4 under a build with the switch on, its new files format 4. No
+  upgrade path writes format 5 into one (none needed for the default: new directories would be
+  format 5; a dump and restore moves one).
+- *Downgrade*: builds since 2026-11-14 refuse a format 5 manifest by name; the 2026-11-08 build
+  fails on the first file with "sst ... has a bad footer". Tested (`cand/a356-2`).
+- *Crash and power-cut seeds with the switch on*: seeds 1-5 and power drop 1-5 pass (above).
+- *351's table rewrite with column blocks*: on (this candidate).
+- *352's L0 merge with column blocks*: L0's files never hold column blocks; the merge's full
+  disk and power cut over L1 files of column blocks is tested (above), and a TPC-B-like run on r15
+  with the switch on logs `merged L0 files=3`.
+
+**Left**, by cause:
+- *q05, q10, q04, q14 (and q03, q15)*: format 4's keyed scans walk a block to the wanted keys
+  (352's `run_wanted`) and pass files above the last level by their relations (358); format 5's
+  key pass (`Scan::pass_keys`) runs for aggregating scans alone, because a scan whose rows go out
+  one at a time counts each with the rows dropped before it and the rows a pass skips are one total
+  a batch. Next: record each pass at its place in the batch (`LazyRows`), add it to the next row's
+  `read` in the workers' loops, and pass for every keyed scan; and 358's relations pass for format
+  5's sources.
+- *DELETE, VACUUM, ANALYZE, the count steps*: what is left after the rewrite is the reads of the
+  rewritten files' rows (VACUUM's and ANALYZE's per-row costs on column blocks, 311's c13).
+- *The load* (+7.8% shipped): the encoder (`encode_in`, the check `rows_into` makes).
 
 ## Storage format 5: a scan passes rows over by the blocks' key columns; lookups and index-only scans read ahead of a probe; ANALYZE, VACUUM, the encoder's checks (`cand/a356-2`, agent 356)
 
