@@ -582,26 +582,33 @@ fn general_value(col: &mut Col, r: usize, own: &mut Vec<u8>, data: &[u8], p: usi
     Ok(true)
 }
 
-/// Rows `brow..brow + m` of column `c` of a column block (`dir`, its buffer `d`, the batch's
-/// buffer `bi`) into `col`'s slots `r0..r0 + m` (format 5): what the walk or the general path
-/// writes from the rows' bytes, a value at a time from its place. Whether it kept odd values.
+/// For each span `(r0, m, brow)` of `spans`, rows `brow..brow + m` of column `c` of a column
+/// block (`dir`, its buffer `d`, the batch's buffer `bi`) into `col`'s slots `r0..r0 + m`
+/// (format 5): what the walk or the general path writes from the rows' bytes, a value at a time
+/// from its place. The column's layout is matched (and a dictionary's spans looked up) once
+/// for all the spans: a scan passing rows by their keys gives a block's rows as many runs of a
+/// few rows each (`Scan::pass_keys`). Whether it kept odd values.
 #[allow(clippy::too_many_arguments)]
-fn gather(col: &mut Col, dir: &ColDir, d: &[u8], c: usize, (r0, m, brow): (usize, usize, usize), bi: u32, own: &mut Vec<u8>, missing: &Value, scratch: &mut Vec<u8>) -> Result<bool> {
+fn gather(col: &mut Col, dir: &ColDir, d: &[u8], c: usize, spans: &[(usize, usize, usize)], bi: u32, own: &mut Vec<u8>, missing: &Value, scratch: &mut Vec<u8>) -> Result<bool> {
     use super::colblock::{Kind, is_null, sint};
     if c >= dir.ncols as usize {
-        for r in r0..r0 + m {
-            col.nulls[r] = missing.is_null();
-            col.data.set_default(r);
-            col.odd.push((r as u32, missing.clone()));
+        for &(r0, m, _) in spans {
+            for r in r0..r0 + m {
+                col.nulls[r] = missing.is_null();
+                col.data.set_default(r);
+                col.odd.push((r as u32, missing.clone()));
+            }
         }
         return Ok(true);
     }
     let k = dir.cols[c];
     let at = k.at as usize;
     if k.kind == Kind::Null {
-        for r in r0..r0 + m {
-            col.nulls[r] = true;
-            col.data.set_default(r);
+        for &(r0, m, _) in spans {
+            for r in r0..r0 + m {
+                col.nulls[r] = true;
+                col.data.set_default(r);
+            }
         }
         return Ok(false);
     }
@@ -609,11 +616,13 @@ fn gather(col: &mut Col, dir: &ColDir, d: &[u8], c: usize, (r0, m, brow): (usize
     // (Each row's slot and NULL flag written: a NULL's slot its default.)
     macro_rules! each {
         ($v:expr, $def:expr, |$b:ident| $x:expr) => {{
-            for j in 0..m {
-                let ($b, r) = (brow + j, r0 + j);
-                let n = is_null(d, k.nulls, $b);
-                $v[r] = if n { $def } else { $x };
-                nulls[r] = n;
+            for &(r0, m, brow) in spans {
+                for j in 0..m {
+                    let ($b, r) = (brow + j, r0 + j);
+                    let n = is_null(d, k.nulls, $b);
+                    $v[r] = if n { $def } else { $x };
+                    nulls[r] = n;
+                }
             }
             return Ok(false);
         }};
@@ -623,10 +632,12 @@ fn gather(col: &mut Col, dir: &ColDir, d: &[u8], c: usize, (r0, m, brow): (usize
     if k.nulls == u32::MAX {
         macro_rules! plain {
             ($v:expr, $w:expr, |$c:ident| $x:expr) => {{
-                nulls[r0..r0 + m].fill(false);
-                let src = &d[at + brow * $w..at + (brow + m) * $w];
-                for (dst, $c) in $v[r0..r0 + m].iter_mut().zip(src.chunks_exact($w)) {
-                    *dst = $x;
+                for &(r0, m, brow) in spans {
+                    nulls[r0..r0 + m].fill(false);
+                    let src = &d[at + brow * $w..at + (brow + m) * $w];
+                    for (dst, $c) in $v[r0..r0 + m].iter_mut().zip(src.chunks_exact($w)) {
+                        *dst = $x;
+                    }
                 }
                 return Ok(false);
             }};
@@ -641,14 +652,18 @@ fn gather(col: &mut Col, dir: &ColDir, d: &[u8], c: usize, (r0, m, brow): (usize
             (ColData::Num(v), Kind::Num { scale, w: 4 }) => plain!(v, 4, |c| (i32::from_le_bytes(c.try_into().unwrap()) as i128, scale)),
             (ColData::Num(v), Kind::Num { scale, w: 8 }) => plain!(v, 8, |c| (i64::from_le_bytes(c.try_into().unwrap()) as i128, scale)),
             (ColData::Bytes(v), Kind::Dict { tag: tag::TEXT | tag::BYTEA, k: nk }) => {
-                // (The dictionary's spans looked up once a run.)
-                let spans: Vec<(u32, u32, u32)> = (0..nk).map(|x| {
-                    let (s, e) = dir.dict_span(d, c, x as u8);
-                    (bi, s as u32, e as u32)
-                }).collect();
-                nulls[r0..r0 + m].fill(false);
-                for (dst, code) in v[r0..r0 + m].iter_mut().zip(&d[at + brow..at + brow + m]) {
-                    *dst = spans[*code as usize];
+                // (The dictionary's spans looked up once for the spans.)
+                let dict: smallvec::SmallVec<[(u32, u32, u32); 16]> = (0..nk)
+                    .map(|x| {
+                        let (s, e) = dir.dict_span(d, c, x as u8);
+                        (bi, s as u32, e as u32)
+                    })
+                    .collect();
+                for &(r0, m, brow) in spans {
+                    nulls[r0..r0 + m].fill(false);
+                    for (dst, code) in v[r0..r0 + m].iter_mut().zip(&d[at + brow..at + brow + m]) {
+                        *dst = dict[*code as usize];
+                    }
                 }
                 return Ok(false);
             }
@@ -676,23 +691,25 @@ fn gather(col: &mut Col, dir: &ColDir, d: &[u8], c: usize, (r0, m, brow): (usize
     // (Any other: each value as the general path takes it, from its bytes in the block (a raw
     // column) or made.)
     let mut odd = false;
-    for j in 0..m {
-        let (b, r) = (brow + j, r0 + j);
-        odd |= match k.kind {
-            Kind::Raw { .. } => general_value(col, r, own, d, dir.str_span(d, c, b).0, Some((bi, 0)))?,
-            _ => {
-                scratch.clear();
-                dir.value(d, c, b, scratch);
-                general_value(col, r, own, scratch, 0, None)?
-            }
-        };
+    for &(r0, m, brow) in spans {
+        for j in 0..m {
+            let (b, r) = (brow + j, r0 + j);
+            odd |= match k.kind {
+                Kind::Raw { .. } => general_value(col, r, own, d, dir.str_span(d, c, b).0, Some((bi, 0)))?,
+                _ => {
+                    scratch.clear();
+                    dir.value(d, c, b, scratch);
+                    general_value(col, r, own, scratch, 0, None)?
+                }
+            };
+        }
     }
     Ok(odd)
 }
 
-/// `decode_cols`' rows of column blocks (format 5): each run's needed columns copied from its
-/// block (`gather`), the rows it took marked in `covered`. Whether some column kept odd values
-/// out of row order.
+/// `decode_cols`' rows of column blocks (format 5): the needed columns of consecutive runs of
+/// one block copied from it together (`gather`), the rows taken marked in `covered`. Whether
+/// some column kept odd values out of row order.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn gather_runs(lazy: &LazyRows, rows: &std::ops::Range<usize>, only: Option<&[u32]>, len: usize, cols: &mut [Option<Col>], bufs: &mut Vec<Bytes>, own: &mut Vec<u8>, missing: &[Value], covered: &mut Vec<bool>) -> Result<bool> {
@@ -701,6 +718,33 @@ fn gather_runs(lazy: &LazyRows, rows: &std::ops::Range<usize>, only: Option<&[u3
     covered.clear();
     covered.resize(len, false);
     let null = Value::Null;
+    // (The spans gathered for the block of the runs before: slot, rows, the block's first row.)
+    let mut spans: smallvec::SmallVec<[(usize, usize, usize); 16]> = smallvec::SmallVec::new();
+    let mut group: Option<u32> = None;
+    let mut flush = |g: u32, spans: &mut smallvec::SmallVec<[(usize, usize, usize); 16]>, bufs: &mut Vec<Bytes>, own: &mut Vec<u8>, covered: &mut Vec<bool>| -> Result<bool> {
+        if spans.is_empty() {
+            return Ok(false);
+        }
+        let blk = lazy.block(g);
+        let dir = blk.col_dir().expect("a column block");
+        let d = &blk.data()[..];
+        let last = bufs.last().unwrap();
+        if bufs.len() == 1 || last.as_ptr() != d.as_ptr() || last.len() != d.len() {
+            bufs.push(blk.data().clone());
+        }
+        let bi = (bufs.len() - 1) as u32;
+        let mut odd = false;
+        for (c, slot) in cols.iter_mut().enumerate() {
+            if let Some(col) = slot {
+                odd |= gather(col, dir, d, c, spans, bi, own, missing.get(c).unwrap_or(&null), &mut scratch)?;
+            }
+        }
+        for &(x, m, _) in spans.iter() {
+            covered[x..x + m].fill(true);
+        }
+        spans.clear();
+        Ok(odd)
+    };
     // (The runs in batch order: from the first one reaching `rows`, to the last one in it.)
     let runs = lazy.runs();
     let first = runs.partition_point(|r| (r.at + r.n) as usize <= rows.start);
@@ -709,40 +753,38 @@ fn gather_runs(lazy: &LazyRows, rows: &std::ops::Range<usize>, only: Option<&[u3
         if a >= b {
             continue;
         }
-        let blk = lazy.block(run.buf);
-        let dir = blk.col_dir().expect("a column block");
-        let d = &blk.data()[..];
-        let last = bufs.last().unwrap();
-        if bufs.len() == 1 || last.as_ptr() != d.as_ptr() || last.len() != d.len() {
-            bufs.push(blk.data().clone());
+        if let Some(g) = group.filter(|g| *g != run.buf) {
+            sort_odd |= flush(g, &mut spans, bufs, own, covered)?;
         }
-        let bi = (bufs.len() - 1) as u32;
+        group = Some(run.buf);
         let (lo, hi) = ((a - rows.start) as u32, (b - rows.start) as u32);
         // (The spans of the run gathered: all of it, or `only`'s places in it, consecutive
         // ones together.)
-        let mut spans: smallvec::SmallVec<[(u32, u32); 8]> = smallvec::SmallVec::new();
+        let span = |x: u32, y: u32| (x as usize, (y - x) as usize, run.row as usize + (x as usize + rows.start - run.at as usize));
         match only {
-            None => spans.push((lo, hi)),
+            None => spans.push(span(lo, hi)),
             Some(o) => {
                 let from = o.partition_point(|&r| r < lo);
+                let mut cur: Option<(u32, u32)> = None;
                 for &r in o[from..].iter().take_while(|&&r| r < hi) {
-                    match spans.last_mut() {
+                    match &mut cur {
                         Some((_, e)) if *e == r => *e += 1,
-                        _ => spans.push((r, r + 1)),
+                        _ => {
+                            if let Some((x, y)) = cur {
+                                spans.push(span(x, y));
+                            }
+                            cur = Some((r, r + 1));
+                        }
                     }
                 }
-            }
-        }
-        for &(x, y) in &spans {
-            let (x, y) = (x as usize, y as usize);
-            let span = (x, y - x, run.row as usize + (x + rows.start - run.at as usize));
-            for (c, slot) in cols.iter_mut().enumerate() {
-                if let Some(col) = slot {
-                    sort_odd |= gather(col, dir, d, c, span, bi, own, missing.get(c).unwrap_or(&null), &mut scratch)?;
+                if let Some((x, y)) = cur {
+                    spans.push(span(x, y));
                 }
             }
-            covered[x..y].fill(true);
         }
+    }
+    if let Some(g) = group {
+        sort_odd |= flush(g, &mut spans, bufs, own, covered)?;
     }
     Ok(sort_odd)
 }

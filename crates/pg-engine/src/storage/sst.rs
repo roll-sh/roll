@@ -2181,6 +2181,47 @@ impl Block {
         }
     }
 
+    /// `push_col` of a column block's rows `rows` (ascending, none before `pos`'s), for a scan
+    /// passing rows by their keys (`Scan::pass_keys`): each row's user key made from the key
+    /// column (`ColDir::user_key_into`), its stored length read from its entry's header alone
+    /// (no entry's key made), on from the row before where it is in the same restart interval,
+    /// else from the restart before it. False, nothing done: no key column of that form.
+    #[inline(never)]
+    pub fn push_cols(&self, rows: &[u32], pos: &BlockPos, buf: u32, batch: &mut super::batch::RowBatch, lazy: &mut super::batch::LazyRows, key: &mut Vec<u8>) -> bool {
+        let Some(c) = self.cols.as_deref() else { return false };
+        let d = &self.data[..];
+        if rows.first().is_some_and(|&r| !c.dir.user_key_into(d, r as usize, key)) {
+            return false;
+        }
+        // (The next entry whose header is read, and where it starts.)
+        let (mut wi, mut wp) = (pos.i + 1, pos.next as usize);
+        for &r in rows {
+            let r = r as usize;
+            debug_assert!(r >= pos.i && r < self.len, "a wanted row before the scan's or past the block");
+            let len = match r == pos.i {
+                true => pos.val_len,
+                false => {
+                    if r < wi || r >> self.rlog != wi >> self.rlog {
+                        wi = (r >> self.rlog) << self.rlog;
+                        wp = self.restart(r >> self.rlog) as usize;
+                    }
+                    loop {
+                        let (_, us, vf) = head(d, &mut wp);
+                        wp += us >> 2;
+                        wi += 1;
+                        if wi > r {
+                            debug_assert!(vf > 0 && us & F_DERIVED == 0, "a column block's row");
+                            break (vf - 1) as u32;
+                        }
+                    }
+                }
+            };
+            c.dir.user_key_into(d, r, key);
+            lazy.push(batch, key, buf, len as usize, r as u32);
+        }
+        true
+    }
+
     /// `push_value` of a column block's row, not made (`buf`: the batch's buffer of the
     /// block, `LazyRows::buf_of`).
     pub fn push_col(&self, pos: &BlockPos, key: &[u8], buf: u32, batch: &mut super::batch::RowBatch, lazy: &mut super::batch::LazyRows) {
