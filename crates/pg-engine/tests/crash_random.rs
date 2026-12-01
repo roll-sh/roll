@@ -1477,11 +1477,7 @@ fn full_disk_at_every_point(name: &'static str, cols: bool) {
     assert!(space > 100, "only {space} operations that take space");
     let with_cols: u64 = out.lines().find_map(|l| l.strip_prefix("cols ")?.parse().ok()).unwrap();
     assert_eq!(with_cols > 0, cols, "{with_cols} table files hold column blocks");
-    // (351's table rewrite is off where the store writes column blocks: `Store::rewrite_rows`.)
-    match cols {
-        false => assert!(out.lines().any(|l| l.ends_with("rewrote 1 1")), "the table's rewrite didn't go in with the disk not full: {out}"),
-        true => assert!(out.lines().any(|l| l.ends_with("rewrote 0 0")), "no rewrite where the store writes column blocks: {out}"),
-    }
+    assert!(out.lines().any(|l| l.ends_with("rewrote 1 1")), "the table's rewrite didn't go in with the disk not full: {out}");
     // (Each run is a process of its own with its own directory: several at a time. Every
     // point is run, whatever the ones before it showed.)
     let next = std::sync::atomic::AtomicU64::new(1);
