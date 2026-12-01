@@ -1,10 +1,11 @@
 //! Workers that follow their work (docs/apps/README.md, "Workers that follow their work"): a
 //! worker with `run.scale` runs one instance per `per_instance` messages its stream consumer
-//! group is behind, or its queue holds, within `min_instances`–`max_instances`. Every ten
-//! seconds the service's owner reads the lag or the depth (only for a stream or queue on the
-//! service's own project: another tenant's is never read) and sets the worker's target; the
-//! reaper starts instances at once and stops one only after fewer were wanted for
-//! `scale_down_after`.
+//! group is behind, or its queue holds (a roll queue, or a list in a roll Redis: Sidekiq's,
+//! BullMQ's, Celery's), within `min_instances`–`max_instances`. Every ten seconds the service's
+//! owner reads the lag or the depth (only for a stream, queue or Redis on the service's own
+//! project: another tenant's is never read) and sets the worker's target; the reaper starts
+//! instances at once and stops one only after fewer were wanted for `scale_down_after`. A Redis
+//! queue that can't be read [`UNREAD_LIMIT`] times in a row leaves one instance running.
 //!
 //! With `metric` instead, the worker follows a gauge of its own: the newest point of each of its
 //! series from the last minute (its Prometheus endpoint's, [`crate::prom`], or its SDK's OTLP
@@ -14,6 +15,10 @@
 use crate::Apps;
 use crate::model::RunType;
 use std::sync::Arc;
+
+/// Failed reads of a Redis queue in a row (a minute of them) after which what it last wanted
+/// goes, and one instance runs until a read works again.
+pub const UNREAD_LIMIT: u32 = 6;
 
 impl Apps {
     /// One pass over the scaling workers this node owns.
@@ -45,6 +50,29 @@ impl Apps {
             }
             let sid = l.service.clone();
             let Ok(svc) = self.db(move |s| s.service(&sid)).await else { continue };
+            if sc.follows_redis() {
+                if let Err(why) = self.followable(&svc.project, roll_workspace::Kind::Redis, &sc.redis, "redis") {
+                    l.note_scale(&format!("scaling on a Redis queue is off: {why}"));
+                    l.set_wanted(0, None);
+                    continue;
+                }
+                let mut depth = Ok(0u64);
+                for what in sc.redis_reads() {
+                    let Ok(sum) = depth else { break };
+                    depth = self.deps.resources.redis_length(&sc.redis, &what).await.map(|n| sum.saturating_add(n));
+                }
+                match depth {
+                    Ok(depth) => {
+                        l.note_scale("");
+                        l.set_wanted(sc.instances(depth, run.min_instances, run.max_instances), Some(depth));
+                    }
+                    Err(e) => {
+                        l.backlog_unread(UNREAD_LIMIT);
+                        l.note_scale(&format!("scale: reading redis {}'s queue: {e:#}", sc.redis));
+                    }
+                }
+                continue;
+            }
             if !sc.vhost.is_empty() {
                 if let Err(why) = self.queue_followable(&svc.project, &sc.vhost) {
                     l.note_scale(&format!("scaling on a queue is off: {why}"));
@@ -89,13 +117,19 @@ impl Apps {
     /// and the project stands for it (`Workspace::trusts`: the operator's project, or one whose
     /// owner roll can tell it's theirs). Another tenant's queue is never read.
     pub(crate) fn queue_followable(&self, project: &str, vhost: &str) -> std::result::Result<(), String> {
+        self.followable(project, roll_workspace::Kind::Queue, vhost, "queue")
+    }
+
+    /// Whether a service of `project` may read resource `r#ref` of `kind` (`noun` in what's
+    /// said): on the project's canvas, and one the project stands for.
+    pub(crate) fn followable(&self, project: &str, kind: roll_workspace::Kind, r#ref: &str, noun: &str) -> std::result::Result<(), String> {
         let ws = self.deps.workspace.as_ref().ok_or("no workspace on this node")?;
         let p = ws.get(roll_workspace::Scope::All, project).map_err(|e| format!("its project: {e}"))?;
-        if !p.resources.iter().any(|r| r.kind == roll_workspace::Kind::Queue && r.r#ref == vhost) {
-            return Err(format!("queue {vhost} isn't on this service's project"));
+        if !p.resources.iter().any(|r| r.kind == kind && r.r#ref == r#ref) {
+            return Err(format!("{noun} {ref} isn't on this service's project"));
         }
-        if !ws.trusts(&p, roll_workspace::Kind::Queue, vhost) {
-            return Err(format!("queue {vhost} is on this project's canvas, but roll can't tell it's the project's"));
+        if !ws.trusts(&p, kind, r#ref) {
+            return Err(format!("{noun} {ref} is on this project's canvas, but roll can't tell it's the project's"));
         }
         Ok(())
     }

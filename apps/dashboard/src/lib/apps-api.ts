@@ -258,8 +258,8 @@ export interface Run {
   block_on?: Exclude<Severity, "unknown">;
   /** A worker follows `group`'s lag on `stream` (a roll stream of its project): one instance per `per_instance` behind. */
   /** A worker follows a stream group's lag, or a gauge of its own (`metric`: the largest series, or their `sum`). */
-  /** A worker's: a stream group's lag, a queue's depth (`vhost` a queue resource on the project, `queue` its name), or its own gauge. */
-  scale?: { stream?: string; group?: string; vhost?: string; queue?: string; metric?: string; sum?: boolean; per_instance?: number };
+  /** A worker's: a stream group's lag, a queue's depth (`vhost` a queue resource on the project, `queue` its name), a Redis queue's length (`redis` a Redis on the project, with one of `list` a key, `sidekiq`/`bullmq`/`celery` a queue's name; `due` Sidekiq's due scheduled and retried jobs too), or its own gauge. */
+  scale?: { stream?: string; group?: string; vhost?: string; queue?: string; redis?: string; list?: string; sidekiq?: string; bullmq?: string; celery?: string; due?: boolean; metric?: string; sum?: boolean; per_instance?: number };
   /** Commands on a schedule, each a job of the live deployment at its due times (Heroku Scheduler); at most 20. */
   schedules?: Scheduled[];
   /** A web service's: a roll stream's records POSTed to `path` as they arrive, the group's offset committed on a 2xx (Cloud Run's Pub/Sub push); at most 4. */

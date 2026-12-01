@@ -667,6 +667,8 @@ pub struct EnvLive {
     wanted: AtomicU32,
     /// The backlog it last read (`u64::MAX`: not read yet).
     backlog: AtomicU64,
+    /// Reads of its backlog that failed in a row ([`EnvLive::backlog_unread`]).
+    unread: AtomicU32,
     /// What scaling last said in the log (said again only when it changes).
     scale_note: Mutex<String>,
     /// Since when it has wanted fewer than run (a scale-in waits `scale_down_after`).
@@ -760,6 +762,7 @@ impl EnvLive {
             held: AtomicBool::new(false),
             wanted: AtomicU32::new(0),
             backlog: AtomicU64::new(u64::MAX),
+            unread: AtomicU32::new(0),
             scale_note: Mutex::new(String::new()),
             fewer_since: Mutex::new(None),
             canary: Mutex::new(None),
@@ -2007,7 +2010,18 @@ impl EnvLive {
         self.backlog.store(u64::MAX, Ordering::SeqCst);
     }
 
+    /// Its backlog couldn't be read again: like [`Self::forget_backlog`] at first, and after
+    /// `limit` in a row what it wanted goes too, so one instance runs (or its floor) until a read
+    /// works again, never the many a backlog wanted long ago.
+    pub fn backlog_unread(&self, limit: u32) {
+        if self.unread.fetch_add(1, Ordering::SeqCst).saturating_add(1) >= limit {
+            self.wanted.store(0, Ordering::SeqCst);
+        }
+        self.forget_backlog();
+    }
+
     pub fn set_wanted(&self, n: u32, backlog: Option<u64>) {
+        self.unread.store(0, Ordering::SeqCst);
         self.wanted.store(n, Ordering::SeqCst);
         self.backlog.store(backlog.unwrap_or(u64::MAX), Ordering::SeqCst);
     }

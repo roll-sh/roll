@@ -419,10 +419,14 @@ type Run = {
   /** A worker only: its instances follow `group`'s lag on `stream` (a roll stream on the
    *  service's project; another's is never read), or the depth of `queue` in `vhost` (a roll
    *  queues vhost on the service's project that the project stands for, `Workspace::trusts`;
-   *  its ready and unacknowledged messages), one per `per_instance` (default 1000), within
-   *  min_instances–max_instances; read every 10 s on the owner, scaled in one at a time. Setting
-   *  one needs read on that stream or queue (roll-access). */
-  scale?: { stream: string; group: string; per_instance?: number } | { vhost: string; queue: string /* ≤255 bytes each, no control characters */; per_instance?: number } | { metric: string /* a gauge of its own, by name */; sum?: boolean /* their sum; default the largest series */; per_instance?: number }; // a worker's: a stream group's lag, a queue's depth, or its own gauge (min_instances ≥ 1 for that: a stopped worker reports nothing)
+   *  its ready and unacknowledged messages), or a queue's length in `redis` (a roll Redis on the
+   *  service's project that the project stands for: a list's `LLEN`, `sidekiq`'s
+   *  `queue:<name>`, `bullmq`'s `bull:<name>:wait`, `celery`'s list; with `due` also Sidekiq's
+   *  `schedule` and `retry` jobs whose time has come; after six failed reads in a row, one
+   *  instance), one per `per_instance` (default 1000), within min_instances–max_instances; read
+   *  every 10 s on the owner, scaled in one at a time. Setting one needs read on that stream,
+   *  queue or Redis (roll-access); a roll.toml can't set a Redis one. */
+  scale?: { stream: string; group: string; per_instance?: number } | { vhost: string; queue: string /* ≤255 bytes each, no control characters */; per_instance?: number } | { redis: string /* ≤255 bytes */; list?: string; sidekiq?: string; bullmq?: string; celery?: string /* exactly one, ≤1024 bytes, no control characters */; due?: boolean /* sidekiq only */; per_instance?: number } | { metric: string /* a gauge of its own, by name */; sum?: boolean /* their sum; default the largest series */; per_instance?: number }; // a worker's: a stream group's lag, a queue's depth, or its own gauge (min_instances ≥ 1 for that: a stopped worker reports nothing)
   /** false: no public URL (its up.roll.site names, its deployments' and its custom domains are
    *  404s like an unknown address, at once); the private `<svc>.<env>.internal` still answers.
    *  Default true. Environment.url is null while it's false. */

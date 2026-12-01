@@ -5317,6 +5317,25 @@ own API; on a fleet a queue another node runs is counted from its owner's stats.
 "Or follow a queue" picks the vhost from the project's own, with the queue's name (`roll apps
 set --scale-queue <vhost>:<queue>[:<per instance>]`). `api.rs::a_worker_follows_its_queues_depth`,
 rolld's `a_queues_depth_is_read_from_roll_queues`.
+**A Redis queue** (Heroku's Judoscale and HireFire, KEDA's Redis scaler): `run.scale: { redis,
+list | sidekiq | bullmq | celery, per_instance }` runs one instance per `per_instance` jobs
+waiting in a list of a roll Redis: `list` a key's length, `sidekiq` the length of
+`queue:<name>`, `bullmq` of `bull:<name>:wait`, `celery` of the queue's own list. With `sidekiq`,
+`due: true` counts the jobs in Sidekiq's `schedule` and `retry` sets whose time has come too
+(`ZCOUNT … -inf <now>`): due, they're about to be queued. Everything above holds: read every ten
+seconds on the service's owner, down to zero and back, `scale.out`/`scale.in` "its backlog". The
+Redis is a `redis` resource on the service's own project that the project stands for
+(`Workspace::trusts`), as a queue's vhost is: another project's Redis is never read, and
+roll-access wants read on the Redis to set it. A roll.toml can't set it (who names a Redis needs
+read on it, and only the API's gate asks). A key of another type (a sorted set named as a list)
+is an error, never a length of 0. A Redis that can't be read keeps what it wanted for a minute
+(six reads in a row), then one instance runs (or `min_instances`) until a read works again: a
+backlog seen long ago doesn't hold many instances up. rolld sends only `LLEN` and `ZCOUNT`,
+through roll Redis' own `POST /v1/redis/databases/{id}/command` on its API, which on a fleet
+forwards to the database's owner. Settings' "Or follow a Redis queue" picks the Redis from the
+project's own, then the queue's kind and name (`roll apps set --scale-redis
+<redis>:<list|sidekiq|bullmq|celery>:<name>[:<per instance>]`, `--scale-due`).
+`api.rs::a_worker_follows_a_redis_queue`, rolld's `a_redis_queues_length_is_read_from_roll_redis`.
 
 
 A deployment that crash-loops soon after it went live can undo itself (`run.rollback_on_crash`,

@@ -326,6 +326,18 @@ impl apps_control::integrations::Resources for FakeResources {
         anyhow::ensure!(queue == "jobs", "no queue {queue}");
         Ok(DEPTH.load(Ordering::SeqCst))
     }
+
+    /// A Sidekiq queue's list holds `REDIS_DEPTH`; each of its due sets one job.
+    async fn redis_length(&self, redis: &str, what: &apps_control::model::RedisLength) -> anyhow::Result<u64> {
+        use apps_control::model::RedisLength;
+        REDIS_READ.lock().push(format!("{redis} {what:?}"));
+        anyhow::ensure!(!REDIS_DOWN.load(Ordering::SeqCst), "connection refused");
+        Ok(match what {
+            RedisLength::List(k) if k == "queue:default" => REDIS_DEPTH.load(Ordering::SeqCst),
+            RedisLength::Due(_) => 1,
+            RedisLength::List(_) => 0,
+        })
+    }
 }
 
 fn orders_pw() -> String {
@@ -337,6 +349,10 @@ static BACKLOG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 static DEPTH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// The vhosts whose depth was read.
 static DEPTH_READ: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// The fake Redis queue's length, what was read there, and whether it answers.
+static REDIS_DEPTH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REDIS_READ: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static REDIS_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 struct World {
     apps: Arc<Apps>,
@@ -6844,6 +6860,75 @@ async fn a_worker_follows_its_queues_depth() {
     let (_, logs) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production/logs"), None).await;
     assert!(logs.to_string().contains("queue billing isn't on this service's project"), "{logs}");
     assert_eq!(call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(json!({"run": {"scale": {"vhost": "orders", "queue": "jobs", "stream": "st_ag2345678abc"}}}))).await.0, StatusCode::BAD_REQUEST, "a queue or a stream, not both");
+}
+
+/// A worker follows a Sidekiq queue in its project's roll Redis (its list, and with `due` the
+/// scheduled and retried jobs whose time has come): out with it and down to zero; a Redis that
+/// can't be read leaves one instance after a minute of failed reads; another project's Redis is
+/// never read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_follows_a_redis_queue() {
+    let w = world_with(|c| c.live.scale_down_after = Duration::ZERO).await;
+    let ws = w.apps.deps.workspace.clone().unwrap();
+    ws.place(roll_workspace::Scope::All, &w.project, roll_workspace::Kind::Redis, "rd_jobs", 0.0, 0.0).unwrap();
+    let run = json!({"type": "worker", "min_instances": 0, "max_instances": 4, "scale": {"redis": "rd_jobs", "sidekiq": "default", "due": true, "per_instance": 10}});
+    let (svc, d) = image_service(&w, "sidekiq", run).await;
+    assert_eq!(d["status"], "active", "{d}");
+    let id = svc["id"].as_str().unwrap().to_string();
+    let live = w.apps.live(&id, "production");
+    let up = |w: &World| w.fake.instances(&id).iter().filter(|(_, _, st)| *st == FakeState::Running).count();
+    let settle = |want: usize| {
+        let (w, live) = (&w, live.clone());
+        async move {
+            for _ in 0..300 {
+                w.apps.scale_workers().await;
+                live.tick().await;
+                if up(w) == want {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(up(w), want, "{} queued at 10 each", REDIS_DEPTH.load(Ordering::SeqCst));
+        }
+    };
+    // 23 queued and one due in each of schedule and retry: 25, three instances.
+    REDIS_DEPTH.store(23, Ordering::SeqCst);
+    settle(3).await;
+    let (_, env) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production"), None).await;
+    assert_eq!(env["scaling"], json!({"backlog": 25, "wanted": 3}), "{env}");
+    assert!(["List(\"queue:default\")", "Due(\"schedule\")", "Due(\"retry\")"].iter().all(|k| REDIS_READ.lock().contains(&format!("rd_jobs {k}"))), "{:?}", REDIS_READ.lock());
+    // The Redis stops answering: what it wanted stays a while, then one instance runs.
+    REDIS_DOWN.store(true, Ordering::SeqCst);
+    for _ in 0..apps_control::scale::UNREAD_LIMIT - 1 {
+        w.apps.scale_workers().await;
+    }
+    live.tick().await;
+    assert_eq!(up(&w), 3, "a few failed reads keep what it wanted");
+    settle(1).await;
+    // Answering again and drained: down to none.
+    REDIS_DOWN.store(false, Ordering::SeqCst);
+    REDIS_DEPTH.store(0, Ordering::SeqCst);
+    let run = json!({"run": {"scale": {"redis": "rd_jobs", "sidekiq": "default", "per_instance": 10}}});
+    assert_eq!(call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(run)).await.0, StatusCode::OK);
+    let (_, r) = call(&w.api, "POST", &format!("/v1/apps/services/{id}/environments/production/redeploy"), Some(json!({}))).await;
+    assert_eq!(settled(&w, &id, "production", r["id"].as_str().unwrap()).await["status"], "active");
+    settle(0).await;
+    // A Redis on another project's canvas only: never read.
+    let other = ws.create("", "elsewhere", "", None).unwrap().id;
+    ws.place(roll_workspace::Scope::All, &other, roll_workspace::Kind::Redis, "rd_theirs", 0.0, 0.0).unwrap();
+    let theirs = json!({"run": {"scale": {"redis": "rd_theirs", "list": "jobs"}}});
+    assert_eq!(call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(theirs)).await.0, StatusCode::OK);
+    let (_, r) = call(&w.api, "POST", &format!("/v1/apps/services/{id}/environments/production/redeploy"), Some(json!({}))).await;
+    assert_eq!(settled(&w, &id, "production", r["id"].as_str().unwrap()).await["status"], "active");
+    for _ in 0..3 {
+        w.apps.scale_workers().await;
+    }
+    assert!(!REDIS_READ.lock().iter().any(|r| r.starts_with("rd_theirs")), "another project's Redis isn't read");
+    let (_, logs) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production/logs"), None).await;
+    assert!(logs.to_string().contains("redis rd_theirs isn't on this service's project"), "{logs}");
+    for bad in [json!({"redis": "rd_jobs"}), json!({"redis": "rd_jobs", "list": "a", "celery": "b"}), json!({"redis": "rd_jobs", "list": "a", "due": true}), json!({"redis": "rd_jobs", "bullmq": "q", "vhost": "orders", "queue": "jobs"})] {
+        assert_eq!(call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(json!({"run": {"scale": bad.clone()}}))).await.0, StatusCode::BAD_REQUEST, "{bad}");
+    }
 }
 
 /// A rollback brings back the variables of the deployment it returns to (in the activity), or
