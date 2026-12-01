@@ -174,15 +174,18 @@ struct Held {
     chunks: Vec<Vec<u8>>,
     /// The batches' buffers, in the order met.
     bufs: Vec<Bytes>,
-    /// The batch before's buffers (where they lie, ascending): a block met again in the next
-    /// batch is counted once in `bytes`. And the batch being added's (where, how long; kept).
+    /// The batch before's buffers (where they lie; ascending, `add_rows_cols`'): a block met
+    /// again in the next batch is counted once in `bytes`. And the batch being added's (where,
+    /// how long; kept: `add_rows_cols`).
     seen: Vec<usize>,
     met: Vec<(usize, usize)>,
     /// The tails and the places of the batch being added, and which of its buffers its kept
-    /// rows' values lie in (kept: no allocation a batch).
+    /// rows' values lie in (`add_rows_cols`; kept: no allocation a batch).
     tails: Vec<u8>,
     places: Vec<u8>,
     used: Vec<bool>,
+    /// The store writes column blocks: batches go `add_rows_cols`.
+    cols: bool,
     /// What it holds, about: the chunks and the buffers (blocks the cache may have let go).
     bytes: usize,
 }
@@ -210,6 +213,84 @@ impl Held {
     /// its rows are in key order (`Scan::fill_batch`), so every key between two that share
     /// their first bytes shares them too.
     fn add_rows(&mut self, batch: &RowBatch, left: &[u32]) {
+        let (Some(&first), Some(&last)) = (left.first(), left.last()) else { return };
+        let theirs = batch.bufs();
+        let (base, nb) = (self.bufs.len(), theirs.len());
+        for b in theirs {
+            if !self.seen.contains(&(b.as_ptr() as usize)) {
+                self.bytes += b.len();
+            }
+        }
+        self.seen.clear();
+        self.seen.extend(theirs.iter().map(|b| b.as_ptr() as usize));
+        self.bufs.extend(theirs.iter().cloned());
+        let (a, z) = (batch.key(first as usize), batch.key(last as usize));
+        let klen = a.len();
+        let share = sst::common_prefix(a, z);
+        let tail = klen - share;
+        let (mut tails, mut places) = (std::mem::take(&mut self.tails), std::mem::take(&mut self.places));
+        let mut fits = klen >= 8 && tail <= 8 && klen <= u16::MAX as usize && nb < 255 && left.len() <= u32::MAX as usize;
+        // (A value of the batch's own bytes, `OWN_BUF`: they are one more buffer, a copy.)
+        let mut own = false;
+        if fits {
+            tails.clear();
+            places.clear();
+            tails.reserve(left.len() * tail + 8);
+            places.reserve(left.len() * PLACE + 8);
+            // (A key's last 8 bytes with its tail first: 8 bytes stored, `tail` of them kept.)
+            let shift = ((8 - tail) * 8) as u32;
+            for &i in left {
+                let key = batch.key(i as usize);
+                if key.len() != klen {
+                    fits = false;
+                    break;
+                }
+                debug_assert!(key[..share] == a[..share], "a batch's keys out of order");
+                let end = u64::from_be_bytes(key[klen - 8..].try_into().expect("8 bytes"));
+                let n = tails.len();
+                tails.extend_from_slice(&end.wrapping_shl(shift).to_be_bytes());
+                tails.truncate(n + tail);
+                let (buf, off, len) = batch.place(i as usize);
+                fits &= off < (1 << 24) && len < (1 << 16);
+                own |= buf == batch::OWN_BUF;
+                let place = buf.min(nb as u32) as u64 | (off as u64) << 8 | (len as u64) << 32;
+                let n = places.len();
+                places.extend_from_slice(&place.to_le_bytes());
+                places.truncate(n + PLACE);
+            }
+        }
+        if !fits {
+            own = left.iter().any(|&i| batch.place(i as usize).0 == batch::OWN_BUF);
+        }
+        if own {
+            self.bufs.push(Bytes::copy_from_slice(batch.own()));
+            self.bytes += batch.own().len();
+        }
+        let bufs = nb + own as usize;
+        if fits {
+            let c = self.chunk(HEAD + share + tails.len() + places.len());
+            Self::head(c, TAILS, tail, klen, left.len(), base, bufs);
+            c.extend_from_slice(&a[..share]);
+            c.extend_from_slice(&tails);
+            c.extend_from_slice(&places);
+        } else {
+            let need = HEAD + left.iter().map(|&i| 16 + batch.key(i as usize).len()).sum::<usize>();
+            let c = self.chunk(need);
+            Self::head(c, WHOLE, 0, 0, left.len(), base, bufs);
+            for &i in left {
+                let (buf, off, len) = batch.place(i as usize);
+                Self::whole(c, batch.key(i as usize), buf.min(nb as u32), off, len);
+            }
+        }
+        (self.tails, self.places) = (tails, places);
+    }
+
+    /// `add_rows` where the store writes column blocks (format 5's own: format 4's as it was).
+    /// A batch of column blocks' rows names an L0 file's block again after each of theirs, and
+    /// carries the column blocks its rows were made from, which hold no value of the kept rows':
+    /// only the buffers the kept rows' values lie in are held and counted, each once.
+    #[inline(never)]
+    fn add_rows_cols(&mut self, batch: &RowBatch, left: &[u32]) {
         let (Some(&first), Some(&last)) = (left.first(), left.last()) else { return };
         let theirs = batch.bufs();
         let (base, nb) = (self.bufs.len(), theirs.len());
@@ -564,7 +645,7 @@ impl Store {
             kept: 0,
             gone: 0,
             seen: (0, 0),
-            held: Held::default(),
+            held: Held { cols: self.opts.colblocks, ..Held::default() },
             hold: self.hold_limit(),
             look_at: window,
             version: (!snap).to_be_bytes(),
@@ -618,7 +699,10 @@ impl Rewrite {
         if !self.on() {
             return;
         }
-        self.held.add_rows(batch, left);
+        match self.held.cols {
+            true => self.held.add_rows_cols(batch, left),
+            false => self.held.add_rows(batch, left),
+        }
         self.kept += left.len() as u64;
         self.full();
     }
