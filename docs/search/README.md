@@ -2653,4 +2653,16 @@ deterministic (#396).
    and denials at the endpoint); `POST /v1/search/clusters/{id}/inference/secrets` (rolld's secrets glue,
    outside search's router) writes no entry of its own, only those of the search routes it
    calls; and a migration's copies run later as roll's own work (its start is the person's
-   entry).
+   entry). From #1539's review:
+   - *Refused reads aren't coalesced.* Each writes a cluster-log entry, a rolld line and a
+     roll-access product row (kept 90 days, sent to the sinks), and on a cluster that isn't loaded
+     each entry is an object of its own. Coalesce per cluster, actor and address per minute (or
+     keep refused reads out of roll-access), and let the 5 s flusher batch `write_now`.
+   - *rolld's in-process calls are recorded as `operator` and skip the allowlist*: previews'
+     branch, password and delete calls, secrets' link providers, and
+     `POST …/inference/secrets` through `…/request` carry `Operator` and no address. They should
+     carry the person's `SignedIn` and `ClientIp` (as `call_status_as` can), or be named `roll`.
+   - *A failed forward records nothing.* `api::forward` marks a request as run elsewhere before
+     it is sent, so a forward that can't connect or answers 502 (a create with a `parent` or a
+     branch while the parent moves) leaves no entry on either node. Mark it only when the answer
+     isn't a forward failure.
