@@ -1399,6 +1399,8 @@ impl ClusterData {
 #[async_trait::async_trait]
 impl FollowStorage for ClusterData {
     async fn make_followable(&self, cluster: &Cluster) -> EsResult<Option<String>> {
+        // (Every load of a followed leader asks this: its first write already tells them.)
+        self.refresh_followed(cluster);
         self.followable(cluster).await.map_err(|e| self.classify(e).to_es(&self.cluster))
     }
 
