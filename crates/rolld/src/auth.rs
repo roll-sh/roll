@@ -47,6 +47,9 @@ pub const RULES: &[Rule] = &[
     Rule { route: "/v1/mcp/upstreams/{id}/connect/client", access: Access::Public("the MCP gateway's client metadata document, which an upstream's authorization server fetches: who roll is and where a code may be sent") },
     Rule { route: "/v1/mcp/upstreams/{id}/connection", access: Access::User("the MCP gateway: a person ends their own connection to an upstream") },
     Rule { route: "/v1/mcp/upstreams/{id}/tools/{tool}/call", access: Access::User("the MCP gateway: a call of an upstream's tool, as the person it acts for") },
+    Rule { route: "/v1/mcp/upstreams/{id}/prompts/{prompt}/get", access: Access::User("the MCP gateway: an upstream's prompt, read as the person it acts for") },
+    Rule { route: "/v1/mcp/upstreams/{id}/prompts/{prompt}/complete", access: Access::User("the MCP gateway: completing an upstream's prompt's argument, as the person it acts for") },
+    Rule { route: "/v1/mcp/upstreams/{id}/resources/{resource}/read", access: Access::User("the MCP gateway: an upstream's resource, read as the person it acts for") },
     Rule { route: "/v1/mcp/server-card", access: Access::Public("MCP's server card: who roll's MCP server is and where to connect, before connecting") },
     // Scoped tokens: the operator's, and each signed-in user's own (the routes check which).
     Rule { route: "/v1/access", access: Access::User("access: a user's own tokens, approvals and audit") },
