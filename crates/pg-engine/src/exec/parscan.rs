@@ -870,7 +870,7 @@ impl<F: FillRows> KeyedFill<F> {
         // (A store scan passes a column block's rows of other keys over by its key column,
         // `Scan::pass_keys`: those never come here.)
         if !lz.wants() && inner.keyed() {
-            lz.want(set.clone());
+            lz.want_skipping(set.clone());
         }
         let set = &**set;
         let target = b.len() + max;
