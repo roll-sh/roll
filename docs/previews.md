@@ -4227,26 +4227,24 @@ Ranked again on 2026-12-01, after an eighteenth product review (against Vercel, 
 Railway, Neon, Tonic and Neosync, Chromatic, Jam, Signadot). Its first two are security bugs of the
 class #1521 began: roll's superuser SQL running the owner's code.
 
-1. **A data branch browsed as its own role** (security, critical), in review in its own pull
-   request: the sheet's Data view and `previews_tables` read as the superuser with `SET LOCAL
-   ROLE`, which a planted view's function undoes (`RESET ROLE`, then `COPY … TO PROGRAM`).
-2. **Masking that runs none of the owner's code** (security), in review in its own pull request:
-   the owner's rules (a `DO INSTEAD NOTHING` leaves rows unmasked), a partition's triggers and a
-   CHECK's function still run as the superuser during the rewrite; disabled or refused, and the
-   rewrite checked to have left no real value.
-3. **One end-to-end test that plants for previews' superuser SQL**, as pg-control's `planted()`
-   does for its own: a `RESET ROLE` view, rules, a partition trigger, a CHECK (with 1 and 2).
-4. **The trace intake bounded** (security), previews' cap in review in its own pull request: an 8 MiB OTLP/JSON body becomes ~190 MiB of
-   `serde_json::Value` before its span limit applies (roll apps' `otlp.rs`, told), with no cap on
-   requests at once; previews caps its own calls.
-5. **Notes, drafts and replays on every preview**, not a change's only: a Git URL service's branch
+Landed from it: a data branch browsed as its own role, signed in through pg-control's `/query`
+`app_role`, never a superuser's session switched to it (#1553); masking that runs none of the
+owner's code: rules and every partition's and child's triggers off, a table whose CHECK, index,
+default, domain or cast calls a function no superuser owns refused, and a rewrite that reached
+fewer rows than the table holds failed (#1562); one end-to-end test that plants for both
+(`data.rs::masks_on_real_postgres_run_nothing_a_branch_planted`); the trace intake bounded, four
+bodies parsed at once on a node (#1546) by roll apps' parser that builds no tree (#1557); and a
+private preview's services reaching each other on roll apps too (#1540, on roll apps' #1547).
+
+1. **Notes, drafts and replays on every preview**, not a change's only (in review in its own pull
+   request): a Git URL service's branch
    previews, main's and hand-made ones show no toolbar button (Vercel's comments work on branch
    deploys).
-6. **Previews' settings as code**: the Terraform provider manages none of a project's preview
+2. **Previews' settings as code**: the Terraform provider manages none of a project's preview
    rules (masks, access, egress, TTL, budget), its bypass secret or its deploy hooks.
-7. **Subsetting**: a referentially intact percentage or `WHERE` per table (Tonic, Neosync), so a
+3. **Subsetting**: a referentially intact percentage or `WHERE` per table (Tonic, Neosync), so a
    large database is previewable on ext4 and masks proportionally faster.
-8. **A mirrored branch that moved with no change on it** waking its preview, not the sweep: roll
+4. **A mirrored branch that moved with no change on it** waking its preview, not the sweep: roll
    code publishes no event for it (a `push` event from the mirror is a change to its contract).
 
 Blocked on other threads or unowned:
@@ -4254,17 +4252,13 @@ Blocked on other threads or unowned:
 1. **The masks' salt kept out of a server that logs every statement** (pg-control): with
    `log_statement = all` the masking statement is logged with its salt; pg-control's internal
    session for it would turn that logging off.
-2. **A private preview's services reaching each other on roll apps**: roll apps is building its
-   `pv-` gate's half (`roll-apps/pv-gate`: the key, own-origin preflights, the hand-off and the
-   hardening of #1451 and #1502); previews' half (the key's hash and the fork flag in the deploy,
-   `ROLL_PREVIEW_KEY` in its variables) follows it onto main.
-3. **The event feed waiting for your own events in roll MCP's follower too**: its feeds follow
+2. **The event feed waiting for your own events in roll MCP's follower too**: its feeds follow
    `GET /v1/previews/events`.
-4. **Restore points for buckets**: buckets need a put-back on roll storage's side (roll storage
+3. **Restore points for buckets**: buckets need a put-back on roll storage's side (roll storage
    refuses to delete a bucket that has branches). Search's landed, on roll search's reset from a
    copy (#1149).
-5. **Writes replayed on roll apps services** (their proxy keeps no bodies yet).
-6. **Previews for the members thread's next products**: search is a member product (#808).
+4. **Writes replayed on roll apps services** (their proxy keeps no bodies yet).
+5. **Previews for the members thread's next products**: search is a member product (#808).
     Checked on 2026-11-27: a member's previews of a project with a cluster keep their role (the
     data sheet is `reveal`, and a search branch answers 409 there; mask suggestions read only
     clusters the project trusts, which every member role reads; the columns are read as the
@@ -4282,7 +4276,7 @@ Blocked on other threads or unowned:
     That isn't worth it while previews' own routes cover what members need.
 
     roll apps follows once its routes become member routes.
-7. **Watches on pg-control**: the data step's Postgres compute start; cheap branches on ext4
+6. **Watches on pg-control**: the data step's Postgres compute start; cheap branches on ext4
     through overlay volumes; recovery to a time seconds old (unowned).
 
 Not to build: more lab checks on the first page (each adds noise to every pull request), or a
