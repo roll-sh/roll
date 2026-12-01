@@ -589,7 +589,7 @@ fn general_value(col: &mut Col, r: usize, own: &mut Vec<u8>, data: &[u8], p: usi
 /// for all the spans: a scan passing rows by their keys gives a block's rows as many runs of a
 /// few rows each (`Scan::pass_keys`). Whether it kept odd values.
 #[allow(clippy::too_many_arguments)]
-fn gather(col: &mut Col, dir: &ColDir, d: &[u8], c: usize, spans: &[(usize, usize, usize)], bi: u32, own: &mut Vec<u8>, missing: &Value, scratch: &mut Vec<u8>) -> Result<bool> {
+fn gather(col: &mut Col, dir: &ColDir, d: &[u8], c: usize, spans: &[(usize, usize, usize)], bi: u32, own: &mut Vec<u8>, missing: &Value, scratch: &mut Vec<u8>, dict: &mut Vec<(u32, u32, u32)>) -> Result<bool> {
     use super::colblock::{Kind, is_null, sint};
     if c >= dir.ncols as usize {
         for &(r0, m, _) in spans {
@@ -652,13 +652,12 @@ fn gather(col: &mut Col, dir: &ColDir, d: &[u8], c: usize, spans: &[(usize, usiz
             (ColData::Num(v), Kind::Num { scale, w: 4 }) => plain!(v, 4, |c| (i32::from_le_bytes(c.try_into().unwrap()) as i128, scale)),
             (ColData::Num(v), Kind::Num { scale, w: 8 }) => plain!(v, 8, |c| (i64::from_le_bytes(c.try_into().unwrap()) as i128, scale)),
             (ColData::Bytes(v), Kind::Dict { tag: tag::TEXT | tag::BYTEA, k: nk }) => {
-                // (The dictionary's spans looked up once for the spans.)
-                let dict: smallvec::SmallVec<[(u32, u32, u32); 16]> = (0..nk)
-                    .map(|x| {
-                        let (s, e) = dir.dict_span(d, c, x as u8);
-                        (bi, s as u32, e as u32)
-                    })
-                    .collect();
+                // (The dictionary's spans looked up once for the spans, into a buffer kept.)
+                dict.clear();
+                dict.extend((0..nk).map(|x| {
+                    let (s, e) = dir.dict_span(d, c, x as u8);
+                    (bi, s as u32, e as u32)
+                }));
                 for &(r0, m, brow) in spans {
                     nulls[r0..r0 + m].fill(false);
                     for (dst, code) in v[r0..r0 + m].iter_mut().zip(&d[at + brow..at + brow + m]) {
@@ -714,7 +713,7 @@ fn gather(col: &mut Col, dir: &ColDir, d: &[u8], c: usize, spans: &[(usize, usiz
 #[allow(clippy::too_many_arguments)]
 fn gather_runs(lazy: &LazyRows, rows: &std::ops::Range<usize>, only: Option<&[u32]>, len: usize, cols: &mut [Option<Col>], bufs: &mut Vec<Bytes>, own: &mut Vec<u8>, missing: &[Value], covered: &mut Vec<bool>) -> Result<bool> {
     let mut sort_odd = false;
-    let mut scratch = Vec::new();
+    let (mut scratch, mut dict) = (Vec::new(), Vec::new());
     covered.clear();
     covered.resize(len, false);
     let null = Value::Null;
@@ -736,7 +735,7 @@ fn gather_runs(lazy: &LazyRows, rows: &std::ops::Range<usize>, only: Option<&[u3
         let mut odd = false;
         for (c, slot) in cols.iter_mut().enumerate() {
             if let Some(col) = slot {
-                odd |= gather(col, dir, d, c, spans, bi, own, missing.get(c).unwrap_or(&null), &mut scratch)?;
+                odd |= gather(col, dir, d, c, spans, bi, own, missing.get(c).unwrap_or(&null), &mut scratch, &mut dict)?;
             }
         }
         for &(x, m, _) in spans.iter() {
