@@ -250,6 +250,14 @@ CREATE TABLE IF NOT EXISTS notify_deliveries (
     at INTEGER NOT NULL
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS notify_due ON notify_deliveries (status, next_at);
+-- The people a project's email notifications went to in each hour (unix ms / 3,600,000): its
+-- send budget, kept across restarts and nodes.
+CREATE TABLE IF NOT EXISTS notify_mail (
+    project TEXT NOT NULL,
+    hour INTEGER NOT NULL,
+    sent INTEGER NOT NULL,
+    PRIMARY KEY (project, hour)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS ci_waits (
     service TEXT NOT NULL,
     env TEXT NOT NULL,
@@ -6091,6 +6099,23 @@ impl Store {
     }
 
     /// The GitHub user (numeric id) whose push roll's GitHub App delivered for `deployment`.
+    /// Takes up to `want` of `project`'s email recipients for `hour` (unix ms / 3,600,000), of
+    /// `per_hour`: how many it may mail now. Hours before the last are forgotten.
+    pub fn take_mail(&self, project: &str, hour: i64, want: usize, per_hour: usize) -> Result<usize> {
+        self.db.write(|c| {
+            c.execute("DELETE FROM notify_mail WHERE hour < ?", params![hour - 1])?;
+            let sent: i64 = c.query_row("SELECT sent FROM notify_mail WHERE project = ? AND hour = ?", params![project, hour], |r| r.get(0)).optional()?.unwrap_or(0);
+            let take = (per_hour as i64 - sent).clamp(0, want as i64);
+            if take > 0 {
+                c.execute(
+                    "INSERT INTO notify_mail (project, hour, sent) VALUES (?, ?, ?) ON CONFLICT (project, hour) DO UPDATE SET sent = notify_mail.sent + excluded.sent",
+                    params![project, hour, take],
+                )?;
+            }
+            Ok(take as usize)
+        })
+    }
+
     pub fn set_deploy_pusher(&self, deployment: &str, github_id: u64) -> Result<()> {
         self.db.execute("INSERT INTO deploy_pushers (deployment, github_id) VALUES (?, ?) ON CONFLICT (deployment) DO NOTHING", params![deployment, github_id as i64])?;
         Ok(())

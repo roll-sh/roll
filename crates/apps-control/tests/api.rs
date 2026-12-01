@@ -9212,9 +9212,13 @@ async fn a_failed_deploy_emails_the_projects_people_as_they_are_now() {
     }
     assert!(!call(&w.api, "GET", &base, None).await.1.to_string().contains('@'), "rules, never addresses");
     assert_eq!(call(&w.api, "POST", &base, Some(json!({"kind": "email", "to": "ops@example.com"}))).await.0, StatusCode::BAD_REQUEST);
-    // An event with no deploy has no author: said in the answer (and a delivery's log), mailed to no one.
+    // A test never mails the whole project: only who asks, or the owner when no one does.
     let (_, test) = call(&w.api, "POST", &format!("{base}/{}/test", targets[2]), None).await;
-    assert!(test["ok"] == false && test["error"].as_str().is_some_and(|e| e.contains("no one to mail")), "{test}");
+    assert_eq!(test["ok"], true, "{test}");
+    let mut req = Request::builder().method("POST").uri(format!("{base}/{}/test", targets[0])).body(Body::empty()).unwrap();
+    req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_cy".into(), handle: "cy".into(), admin: false, code_owner: None, session: "ses_2".into() });
+    assert_eq!(w.api.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(mail.0.lock().iter().map(|(u, ..)| u.as_str()).collect::<Vec<_>>(), ["usr_ada", "usr_cy"], "the owner, then only the caller");
     // dee leaves before anything fails; bob's own deploy fails its health check.
     w.ws.remove_member(&roll_workspace::Actor::operator(), &project, "usr_dee").unwrap();
     let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": project, "name": "web", "source": {"kind": "image", "image": "nginx:1.27"}, "run": {"port": 80, "health_path": "/healthz", "health_timeout_s": 1} }))).await;

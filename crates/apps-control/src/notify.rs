@@ -102,6 +102,10 @@ const RETRY_S: [i64; 5] = [30, 120, 600, 1800, 3600];
 /// People one event's email goes to at most (the highest roles first).
 const MAX_RECIPIENTS: usize = 50;
 
+/// How many people a project's email notifications go to in an hour, tests included: what's
+/// over it isn't mailed, and is logged.
+const MAIL_PER_HOUR: usize = 200;
+
 /// One try: the status code, why it didn't work, and whether another try could.
 struct Tried {
     code: Option<u16>,
@@ -359,12 +363,15 @@ impl Apps {
     }
 
     /// `POST …/{id}/test`: a message sent now, its outcome answered (not queued, not retried).
-    pub async fn test_target(self: &Arc<Self>, project: &str, id: &str) -> Result<Value> {
+    /// An email one that goes to more than the owner mails only `caller` (the person asking,
+    /// `usr_…`), or the owner when no member asks: a test never mails the whole project.
+    pub async fn test_target(self: &Arc<Self>, project: &str, id: &str, caller: Option<String>) -> Result<Value> {
         let i = id.to_string();
         let Some((t, url, secret)) = self.db(move |s| s.target_secrets(&i)).await?.filter(|(t, _, _)| t.project == project) else {
             return Err(Error::NotFound(format!("no notification target {id}")));
         };
-        let e = Event { seq: 0, at: code_sql::now_ms(), kind: "test".into(), service: String::new(), environment: String::new(), deployment: None, data: json!({}) };
+        let data = if t.kind == "email" { json!({ "caller": caller }) } else { json!({}) };
+        let e = Event { seq: 0, at: code_sql::now_ms(), kind: "test".into(), service: String::new(), environment: String::new(), deployment: None, data };
         let delivery = format!("test_{}", crate::model::random(12));
         let Tried { code, error, .. } = self.send(&t, &url, secret.as_deref(), &delivery, &e, "test", "this is a test from roll apps", false).await;
         Ok(json!({ "ok": error.is_none(), "code": code, "error": error }))
@@ -946,11 +953,27 @@ impl Apps {
         use futures::StreamExt;
         let Some(mail) = self.mailbox() else { return (None, Some("email isn't set up on this node".to_string())).into() };
         let to = t.to.unwrap_or(EmailTo::Owner);
-        let people = match self.recipients(to, &t.project, e).await {
+        let test = e.kind == "test" && to != EmailTo::Owner;
+        let people = match if test { self.test_recipient(&t.project, e).await } else { self.recipients(to, &t.project, e).await } {
             Ok(p) => p,
             Err(tried) => return tried,
         };
+        // The project's budget: what's over it isn't mailed (and isn't tried again).
+        let (p, n, hour) = (t.project.clone(), people.len(), code_sql::now_ms() / 3_600_000);
+        let allowed = match self.db(move |s| s.take_mail(&p, hour, n, MAIL_PER_HOUR)).await {
+            Ok(a) => a,
+            Err(err) => return (None, Some(format!("reading the project's email budget: {err}"))).into(),
+        };
+        let mut people = people;
+        if allowed < people.len() {
+            tracing::warn!(project = %t.project, target_id = %t.id, people = people.len(), mailed = allowed, per_hour = MAIL_PER_HOUR, "apps: a project's email notifications reached their hourly budget");
+            if allowed == 0 {
+                return Tried::nothing(format!("not sent: the project's email notifications already went to {MAIL_PER_HOUR} people this hour, as many as an hour sends"));
+            }
+            people.truncate(allowed);
+        }
         let why = match to {
+            _ if test => "you asked for a test of this email",
             EmailTo::Owner => "you own the project",
             EmailTo::Admins => "the project's admins and owners get it",
             EmailTo::Members => "you're a member of the project",
@@ -972,6 +995,20 @@ impl Apps {
                 (None, None).into()
             }
         }
+    }
+
+    /// Who a test of an email target goes to: the person asking (the event's `caller`) when
+    /// they're a member of the project, else its owners.
+    async fn test_recipient(self: &Arc<Self>, project: &str, e: &Event) -> std::result::Result<Vec<String>, Tried> {
+        if let (Some(caller), Some(ws)) = (e.data["caller"].as_str().filter(|c| c.starts_with("usr_")), self.deps.workspace.clone()) {
+            let p = project.to_string();
+            if let Ok(Ok(people)) = tokio::task::spawn_blocking(move || ws.roles_in(&p)).await
+                && people.iter().any(|(u, _)| u == caller)
+            {
+                return Ok(vec![caller.to_string()]);
+            }
+        }
+        self.recipients(EmailTo::Owner, project, e).await
     }
 
     /// Who an email target's event goes to now: roll accounts (`usr_…`) with a role on the
