@@ -1355,7 +1355,9 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/projects/{id}/branches", "postgres", W, one(PG, "postgres-project")).reveals(PG_SECRETS),
     row("DELETE", "/v1/projects/{id}/branches/{branch}", "postgres", D, one(PG, "postgres-project")),
     // A branch's own app role (feature/roll-previews): its answer has the role's password.
-    row("POST", "/v1/projects/{id}/branches/{branch}/app-role", "postgres", REVEAL, one(PG, "postgres-project")),
+    // Answers the branch's own role's connection string (reveal). Rotating its password (`rotate`)
+    // changes it under the apps and environments that hold it: admin.
+    row("POST", "/v1/projects/{id}/branches/{branch}/app-role", "postgres", REVEAL, one(PG, "postgres-project")).admin_if_field(&["rotate"]),
     row("GET", "/v1/projects/{id}/branches/{branch}/history", "postgres", R, one(PG, "postgres-project")),
     // Rewinds the branch in place (the old state is kept as a branch, but clients see it gone).
     row("POST", "/v1/projects/{id}/branches/{branch}/restore", "postgres", D, one(PG, "postgres-project")),
@@ -2501,6 +2503,9 @@ mod tests {
         // A branch's app role answers its password: reveal, never the branch prefix's write.
         let f = find("POST", "/v1/projects/{id}/branches/{branch}/app-role", "x").unwrap();
         assert_eq!(f.row.action("POST", &[], None), Action::Reveal);
+        // Rotating its password under the apps that hold it is admin.
+        let rotate = serde_json::json!({ "rotate": true });
+        assert_eq!(f.row.action_with("POST", &[], Some(&rotate), &axum::http::HeaderMap::new()), Action::Admin);
         // A whole project's values out (a backup) or in (a restore) is admin, never the prefix's write.
         for r in ["backup", "restore"] {
             let f = find("POST", &format!("/v1/secrets/projects/{{project}}/{r}"), "x").unwrap();
