@@ -1437,7 +1437,7 @@ fn bulk_delete_rewrites_the_table() {
             }
             std::thread::sleep(Duration::from_millis(25));
         }
-        assert_eq!(INSTALLED.load(Ordering::Relaxed), installed + 1);
+        assert_eq!(INSTALLED.load(Ordering::Relaxed), installed + 1, "{}", pg_engine::storage::rewrite::last_why());
         assert_eq!(rows(&mut s, Q), state(&m));
         by_index(&mut s, &m);
         run(&mut s, "SELECT pg_stat_force_next_flush()");
