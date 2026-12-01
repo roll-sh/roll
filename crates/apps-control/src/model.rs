@@ -342,6 +342,13 @@ pub struct Access {
     /// A preview's webhook URLs (roll previews': a provider that can't send a header, Stripe's,
     /// GitHub's): one exact path each, in with `?roll_hook=<token>`, the token's SHA-256 only.
     pub webhooks: Vec<HookUrl>,
+    /// A preview's key (roll previews' `ROLL_PREVIEW_KEY`, its services calling each other): a
+    /// request whose `x-roll-preview-key` hashes to it goes in. Its SHA-256 only, a `pv-`
+    /// environment's only, set only by the operator (roll previews in process).
+    pub key_hash: Option<String>,
+    /// A preview of code from outside the repo (a fork's), as roll previews says: it registers no
+    /// service worker. The operator's to set, a `pv-` environment's only.
+    pub untrusted: bool,
 }
 
 /// Whether each secret's digest is set, never the digest: the password's is guessable offline.
@@ -357,6 +364,8 @@ impl std::fmt::Debug for Access {
             .field("preflight", &self.preflight)
             .field("callers", &self.callers)
             .field("webhooks", &self.webhooks)
+            .field("key_hash", &set(&self.key_hash))
+            .field("untrusted", &self.untrusted)
             .finish()
     }
 }

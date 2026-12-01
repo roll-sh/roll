@@ -1138,6 +1138,10 @@ pub type StatusDomainRow = (String, DomainStatus, String, Option<String>, TlsSta
 
 const SERVICE_COLS: &str = "id, project, name, source, build, run, created_at";
 /// An environment's (or any row with a `service` column's) service isn't deleted.
+/// What a hand-on ticket ([`Store::put_pass_ticket`]) holds where a dashboard's holds the SHA-256
+/// of its browser's state: never one, so neither kind is taken as the other.
+const PASS_BINDING: &str = "pass";
+
 const NOT_DELETED: &str = "service NOT IN (SELECT id FROM services WHERE deleted_at IS NOT NULL)";
 
 /// The conflict a taken name is: a live service's, or a deleted one's until it goes for good.
@@ -1668,6 +1672,13 @@ impl Store {
         db.add_column("domains", "prove_txt", "INTEGER NOT NULL DEFAULT 0")?;
         // A preview's webhook URLs (`access.webhooks`), as JSON.
         db.add_column("env_access", "webhooks", "TEXT")?;
+        // A preview's key's SHA-256 (`access.key_sha256`), and whether its code is from outside
+        // the repo (`access.untrusted`).
+        db.add_column("env_access", "key_hash", "TEXT")?;
+        db.add_column("env_access", "untrusted", "INTEGER NOT NULL DEFAULT 0")?;
+        // A ticket that hands a session on to a preview's other host: when the session it came
+        // from ends (unix ms), which the one it opens never outlives.
+        db.add_column("visit_tickets", "session_until", "INTEGER")?;
         // A repeating silence's weekly windows (`every`), as JSON.
         db.add_column("alert_silences", "every", "TEXT")?;
         // When a held alert is looked at again (one still quiet waits, never in front of others').
@@ -2114,11 +2125,11 @@ impl Store {
                 both(format!("its {e} protection bypass token"));
             }
             let ways: Vec<String> = c.query(
-                "SELECT env FROM env_access WHERE service = ? AND (token_hash <> '' OR password_hash IS NOT NULL OR callers IS NOT NULL OR sso IS NOT NULL OR webhooks IS NOT NULL) ORDER BY env",
+                "SELECT env FROM env_access WHERE service = ? AND (token_hash <> '' OR password_hash IS NOT NULL OR callers IS NOT NULL OR sso IS NOT NULL OR webhooks IS NOT NULL OR key_hash IS NOT NULL) ORDER BY env",
                 [service],
                 |r| r.get(0),
             )?;
-            c.execute("UPDATE env_access SET token_hash = '', bypass_hash = NULL, password_hash = NULL, callers = NULL, sso = NULL, webhooks = NULL WHERE service = ?", [service])?;
+            c.execute("UPDATE env_access SET token_hash = '', bypass_hash = NULL, password_hash = NULL, callers = NULL, sso = NULL, webhooks = NULL, key_hash = NULL WHERE service = ?", [service])?;
             for e in ways {
                 both(format!("{e} visitors' ways in (its access token, password, callers, sign-in provider and webhook URLs): it stays private until it's given new ones"));
             }
@@ -5138,14 +5149,14 @@ impl Store {
     pub fn access(&self, service: &str, env: &str) -> Result<Option<Access>> {
         Ok(self
             .db
-            .query_row("SELECT token_hash, bypass_hash, signed_in, password_hash, sso, preflight, callers, webhooks FROM env_access WHERE service = ? AND env = ?", params![service, env], |r| {
+            .query_row("SELECT token_hash, bypass_hash, signed_in, password_hash, sso, preflight, callers, webhooks, key_hash, untrusted FROM env_access WHERE service = ? AND env = ?", params![service, env], |r| {
                 // No token: an empty one (the column was made required), which no digest matches.
                 let token: String = r.get(0)?;
                 let sso = r.get::<_, Option<String>>(4)?.and_then(|s| serde_json::from_str(&s).ok());
                 let preflight = r.get::<_, Option<String>>(5)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
                 let callers = r.get::<_, Option<String>>(6)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
                 let webhooks = r.get::<_, Option<String>>(7)?.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-                Ok(Access { token_hash: Some(token).filter(|t| !t.is_empty()), bypass_hash: r.get(1)?, signed_in: r.get::<_, i64>(2)? != 0, password_hash: r.get(3)?, sso, preflight, callers, webhooks })
+                Ok(Access { token_hash: Some(token).filter(|t| !t.is_empty()), bypass_hash: r.get(1)?, signed_in: r.get::<_, i64>(2)? != 0, password_hash: r.get(3)?, sso, preflight, callers, webhooks, key_hash: r.get(8)?, untrusted: r.get::<_, i64>(9)? != 0 })
             })
             .optional()?)
     }
@@ -5153,8 +5164,8 @@ impl Store {
     pub fn set_access(&self, service: &str, env: &str, access: Option<&Access>) -> Result<()> {
         match access {
             Some(a) => self.db.execute(
-                "INSERT INTO env_access (service, env, token_hash, bypass_hash, signed_in, password_hash, sso, preflight, callers, webhooks) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (service, env) DO UPDATE SET token_hash = excluded.token_hash, bypass_hash = excluded.bypass_hash, signed_in = excluded.signed_in, password_hash = excluded.password_hash, sso = excluded.sso, preflight = excluded.preflight, callers = excluded.callers, webhooks = excluded.webhooks",
-                params![service, env, a.token_hash.as_deref().unwrap_or(""), a.bypass_hash, a.signed_in as i64, a.password_hash, a.sso.as_ref().and_then(|s| serde_json::to_string(s).ok()), (!a.preflight.is_empty()).then(|| serde_json::to_string(&a.preflight).unwrap_or_default()), (!a.callers.is_empty()).then(|| serde_json::to_string(&a.callers).unwrap_or_default()), (!a.webhooks.is_empty()).then(|| serde_json::to_string(&a.webhooks).unwrap_or_default())],
+                "INSERT INTO env_access (service, env, token_hash, bypass_hash, signed_in, password_hash, sso, preflight, callers, webhooks, key_hash, untrusted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (service, env) DO UPDATE SET token_hash = excluded.token_hash, bypass_hash = excluded.bypass_hash, signed_in = excluded.signed_in, password_hash = excluded.password_hash, sso = excluded.sso, preflight = excluded.preflight, callers = excluded.callers, webhooks = excluded.webhooks, key_hash = excluded.key_hash, untrusted = excluded.untrusted",
+                params![service, env, a.token_hash.as_deref().unwrap_or(""), a.bypass_hash, a.signed_in as i64, a.password_hash, a.sso.as_ref().and_then(|s| serde_json::to_string(s).ok()), (!a.preflight.is_empty()).then(|| serde_json::to_string(&a.preflight).unwrap_or_default()), (!a.callers.is_empty()).then(|| serde_json::to_string(&a.callers).unwrap_or_default()), (!a.webhooks.is_empty()).then(|| serde_json::to_string(&a.webhooks).unwrap_or_default()), a.key_hash, a.untrusted as i64],
             )?,
             None => self.db.execute("DELETE FROM env_access WHERE service = ? AND env = ?", params![service, env])?,
         };
@@ -5194,6 +5205,39 @@ impl Store {
             Ok(row
                 .filter(|(rs, re, _, l, exp, bound)| *rs == s && *re == e && *exp >= now && l.is_some() && bound.as_deref().is_some_and(|x| !b.is_empty() && crate::public::same(x, &b)))
                 .map(|(_, _, u, l, _, _)| (u, l.unwrap_or_default())))
+        })
+    }
+
+    /// A ticket that hands `user`'s session (from roll login `login`, ending at `session_until`)
+    /// on to another of a preview's hosts (`/__roll/pass`): bound to no browser's state (the
+    /// browser goes there by redirect, its URL kept by nothing), and only ever taken by
+    /// [`Store::take_pass_ticket`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_pass_ticket(&self, hash: &str, service: &str, env: &str, user: &str, login: &str, expires_at: i64, session_until: i64) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO visit_tickets (hash, service, env, user_id, login, expires_at, binding, session_until) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            params![hash, service, env, user, login, expires_at, PASS_BINDING, session_until],
+        )?;
+        Ok(())
+    }
+
+    /// A hand-on ticket used: its person, their roll login, and when the session it came from
+    /// ends, if it was this environment's, one of [`Store::put_pass_ticket`]'s and still good. It
+    /// goes either way.
+    pub fn take_pass_ticket(&self, hash: &str, service: &str, env: &str, now: i64) -> Result<Option<(String, String, i64)>> {
+        let h = hash.to_string();
+        let (s, e) = (service.to_string(), env.to_string());
+        self.db.write(move |c| {
+            type Row = (String, String, String, Option<String>, i64, Option<String>, Option<i64>);
+            let row: Option<Row> = c
+                .query_row("SELECT service, env, user_id, login, expires_at, binding, session_until FROM visit_tickets WHERE hash = ?", [&h], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+                })
+                .optional()?;
+            c.execute("DELETE FROM visit_tickets WHERE hash = ? OR expires_at < ?", params![h, now])?;
+            Ok(row
+                .filter(|(rs, re, _, l, exp, bound, until)| *rs == s && *re == e && *exp >= now && l.is_some() && bound.as_deref() == Some(PASS_BINDING) && until.is_some_and(|u| u > now))
+                .map(|(_, _, u, l, _, _, until)| (u, l.unwrap_or_default(), until.unwrap_or_default())))
         })
     }
 
