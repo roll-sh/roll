@@ -14,7 +14,7 @@ import { openProjectDialog } from "@/lib/agents-project-dialogs";
 import { PullLine } from "./project-settings";
 import { PendingRequest } from "./pending-request";
 import { SandboxPanel } from "./sandbox";
-import { ago, DeliveredText, loginCommand, modelName, providerName, shortPath, StatusDot, ThreadChanges, threadStatusLabel, usageLine } from "./shared";
+import { ago, DeliveredText, modelName, providerName, shortPath, StatusDot, ThreadChanges, threadStatusLabel, usageLine } from "./shared";
 import { orchestration, OrchestratorChip, StatusPill, threadDone, threadPill } from "./thread-status";
 import { useCanvasFolds } from "./canvas-folds";
 import { MachineIcon, ProjectIcon, tint as tintStyle } from "./identity";
@@ -23,6 +23,7 @@ import { useAgents } from "./use-agents";
 import { MoreProjects } from "./machine-projects";
 import { useProjectActions } from "./project-actions";
 import { openMachineSettings, ProviderSetup } from "./provider-setup";
+import { SignInPanel, startSignIn, useSignIns } from "./sign-in";
 import { canRunAgents, notReadyReason, readiness } from "@/lib/agents-setup";
 import { cn } from "./ui/cn";
 import { fitWords, unbroken } from "./fit-words";
@@ -196,11 +197,9 @@ export function MachineNode({ machine }: { machine: Machine }) {
   // Can't run an agent yet (no provider installed, or none logged in): the next step comes first.
   const ready = readiness(machine);
   const setup = machine.online && (ready.state === "none" || ready.state === "login");
-  const login = (p: ProviderInfo) =>
-    run(`login:${p.id}`, async () => {
-      const r = await client.run<{ type: "created"; id: string }>(machine.id, { type: "terminal.open", command: loginCommand(p, !!sandbox), cols: 100, rows: 26 }, "created");
-      focus(`x:${r.id}`);
-    });
+  const login = (p: ProviderInfo) => run(`login:${p.id}`, () => startSignIn(client, machine, p));
+  // A sign-in started from a chip (another provider on a machine that can already run agents).
+  const signIns = useSignIns().filter((s) => s.machine === machine.id);
   const openTerminal = () =>
     run("term", async () => {
       const r = await client.run<{ type: "created"; id: string }>(machine.id, { type: "terminal.open", cols: 100, rows: 26 }, "created");
@@ -272,7 +271,7 @@ export function MachineNode({ machine }: { machine: Machine }) {
                       disabled={!machine.online || busy !== null}
                       onClick={() => login(p)}
                       className="inline-flex items-center gap-1 rounded-md border border-dashed border-line-2 px-1.5 py-0.5 text-[11px] text-muted hover:border-subtle hover:text-fg disabled:opacity-40"
-                      title={p.detail ?? `Log in to ${p.name}`}
+                      title={p.detail ?? `Sign in to ${p.name}`}
                     >
                       <LogIn className="size-3" /> {p.name}
                     </button>
@@ -304,6 +303,7 @@ export function MachineNode({ machine }: { machine: Machine }) {
             </ul>
           )
         )}
+        {!setup && signIns.map((s) => <SignInPanel key={s.key} s={s} client={client} focus={focus} />)}
         <MoreProjects machine={machine} onAdd={add} />
         {machine.online && projects === 0 && (
           <button data-nodrag onClick={add} className={`${btn} w-full justify-center`}>

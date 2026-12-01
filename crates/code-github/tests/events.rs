@@ -241,6 +241,24 @@ fn app_config_errors() {
     assert_eq!(c.web_base, "https://ghe.example");
     assert_eq!(c.api_base, "https://api.github.com");
     assert_eq!(c.install_url(None), "https://ghe.example/apps/roll/installations/new");
+    // People's own authorization: both the client id and secret, or neither.
+    assert!(!c.user_auth() && c.authorize_url("s", "https://api.roll.sh/cb").is_none());
+    let oauth = |k: &str| match k {
+        "ROLL_GITHUB_CLIENT_ID" => Some("Iv1.abc".into()),
+        "ROLL_GITHUB_CLIENT_SECRET" => Some("shh".into()),
+        k => full(k),
+    };
+    let c = AppConfig::from_lookup(oauth).unwrap().unwrap();
+    assert!(c.user_auth());
+    assert_eq!(
+        c.authorize_url("a/b", "https://api.roll.sh/v1/code/github/callback").unwrap(),
+        "https://ghe.example/login/oauth/authorize?client_id=Iv1.abc&state=a%2Fb&redirect_uri=https%3A%2F%2Fapi.roll.sh%2Fv1%2Fcode%2Fgithub%2Fcallback"
+    );
+    assert!(!format!("{c:?}").contains("shh"), "Debug never shows the client secret");
+    for only in ["ROLL_GITHUB_CLIENT_ID", "ROLL_GITHUB_CLIENT_SECRET"] {
+        let err = AppConfig::from_lookup(|k| if k.starts_with("ROLL_GITHUB_CLIENT_") && k != only { None } else { oauth(k) }).unwrap_err().to_string();
+        assert!(err.contains("ROLL_GITHUB_CLIENT_ID and ROLL_GITHUB_CLIENT_SECRET"), "{only}: {err}");
+    }
     for missing in ["ROLL_GITHUB_PRIVATE_KEY", "ROLL_GITHUB_WEBHOOK_SECRET", "ROLL_GITHUB_APP_SLUG"] {
         let err = AppConfig::from_lookup(|k| if k == missing { None } else { full(k) }).unwrap_err().to_string();
         assert!(err.contains(missing.trim_end_matches("_PATH")), "{missing}: {err}");
