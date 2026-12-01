@@ -94,11 +94,13 @@ pub trait KeyWords: Send + Sync {
 
 /// A reader's wanted keys (`LazyRows::want`) and the first of their words not below the last
 /// block passed by them; `skip`: the rows between two wanted keys may go unread and
-/// uncounted (`LazyRows::want_skipping`).
+/// uncounted (`LazyRows::want_skipping`); `placed`: the rows passed are counted where they lie
+/// (`LazyRows::want_placed`).
 pub struct Want {
     pub keys: Arc<dyn KeyWords>,
     pub at: usize,
     pub skip: bool,
+    pub placed: bool,
 }
 
 impl FillRows for super::Scan {
@@ -168,6 +170,11 @@ pub struct LazyRows {
     /// batch to batch (`clear` leaves both).
     want: Option<Want>,
     passed: u64,
+    /// With `Want::placed`: the rows passed over before batch row `.0` (`.0` the batch's
+    /// length: after its last row), `.1` of them, in batch order; and the first of them its
+    /// reader hasn't counted yet (`passed_through`). Cleared with the batch.
+    gaps: Vec<(u32, u32)>,
+    gi: usize,
     /// `Scan::pass_keys`' rows of a block (a buffer kept).
     pub(super) found: Vec<u32>,
 }
@@ -205,19 +212,64 @@ impl LazyRows {
     pub fn clear(&mut self) {
         self.blocks.clear();
         self.runs.clear();
+        self.gaps.clear();
+        self.gi = 0;
     }
 
     /// Its reader wants only the rows of `keys` (a fill that is `FillRows::keyed`): the scan
     /// may pass over any other row (it need not: the reader still tells them apart).
     pub fn want(&mut self, keys: Arc<dyn KeyWords>) {
-        self.want = Some(Want { keys, at: 0, skip: false });
+        self.want = Some(Want { keys, at: 0, skip: false, placed: false });
+    }
+
+    /// `want`, of a reader that counts each row read with the rows dropped before it (a scan
+    /// whose rows go on one at a time, as far as its consumer takes them: a LIMIT): the rows
+    /// passed over are noted where they lie (`gap`), each counted as its reader reaches its
+    /// place (`passed_through`); `take_passed`'s total (statistics) not told to the keys' set.
+    pub fn want_placed(&mut self, keys: Arc<dyn KeyWords>) {
+        self.want = Some(Want { keys, at: 0, skip: false, placed: true });
+    }
+
+    /// Whether its reader counts the rows passed over where they lie (`want_placed`).
+    #[inline]
+    pub fn placed(&self) -> bool {
+        self.want.as_ref().is_some_and(|w| w.placed)
+    }
+
+    /// `n` rows passed over just before batch row `at` (the batch's length: after its last).
+    pub(super) fn gap(&mut self, at: usize, n: usize) {
+        self.passed += n as u64;
+        match self.gaps.last_mut() {
+            Some((a, m)) if *a as usize == at => *m += n as u32,
+            _ => self.gaps.push((at as u32, n as u32)),
+        }
+    }
+
+    /// Whether rows passed over are left to count (`passed_through`).
+    #[inline]
+    pub fn gaps_left(&self) -> bool {
+        self.gi < self.gaps.len()
+    }
+
+    /// The rows passed over before batch rows up to `i` (inclusive) not counted yet: counted
+    /// now (`want_placed`).
+    #[inline]
+    pub fn passed_through(&mut self, i: usize) -> u32 {
+        let mut n = 0u32;
+        while let Some(&(a, m)) = self.gaps.get(self.gi)
+            && a as usize <= i
+        {
+            n = n.saturating_add(m);
+            self.gi += 1;
+        }
+        n
     }
 
     /// `want`, of a reader that doesn't count the rows its scan reads (a bitmap heap scan's,
     /// `exec::parscan::KeyedFill`): past a block passed by the keys, the scan may seek to the
     /// next wanted key, the blocks between neither read nor counted (`Scan::pass_keys`).
     pub fn want_skipping(&mut self, keys: Arc<dyn KeyWords>) {
-        self.want = Some(Want { keys, at: 0, skip: true });
+        self.want = Some(Want { keys, at: 0, skip: true, placed: false });
     }
 
     /// Whether its reader wants the rows of some keys alone (`want`).

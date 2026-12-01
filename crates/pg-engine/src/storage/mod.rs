@@ -5680,6 +5680,7 @@ impl Scan {
             None => false,
         };
         if ok {
+            let first = batch.len();
             let mut key = std::mem::take(&mut self.keyed);
             if !rows.is_empty() && !b.push_cols(&rows, pos, lazy.buf_of(batch, b), batch, lazy, &mut key) {
                 let buf = lazy.buf_of(batch, b);
@@ -5694,7 +5695,23 @@ impl Scan {
                 }
             }
             self.keyed = key;
-            lazy.pass((b.len() - from - rows.len()) as u64);
+            match lazy.placed() {
+                false => lazy.pass((b.len() - from - rows.len()) as u64),
+                // (Each run of rows passed noted before the wanted row after it, the last one
+                // after the batch's last row.)
+                true => {
+                    let mut prev = from;
+                    for (j, &r) in rows.iter().enumerate() {
+                        if r as usize > prev {
+                            lazy.gap(first + j, r as usize - prev);
+                        }
+                        prev = r as usize + 1;
+                    }
+                    if b.len() > prev {
+                        lazy.gap(batch.len(), b.len() - prev);
+                    }
+                }
+            }
             // (As after a run to the block's end: its last key decided, so another version of
             // it at the next block's head is passed.)
             let d = self.decided.get_or_insert_with(Vec::new);

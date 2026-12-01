@@ -1716,6 +1716,9 @@ struct Reader<'c> {
     /// Rows the fill passed, not handed, before the rows read so far (`credit`): the chunk's
     /// loop reads it while a row borrows the reader.
     passed: std::rc::Rc<std::cell::Cell<u64>>,
+    /// The batch has rows passed over by their keys not counted yet (`LazyRows::want_placed`):
+    /// counted as the rows after them are (`counted_through`).
+    gaps: bool,
 }
 
 impl Drop for Reader<'_> {
@@ -1742,7 +1745,11 @@ fn fill_lazy(f: &mut Box<dyn FillRows>, batch: &mut RowBatch, lazy: &mut LazyRow
     // (Rows of other keys the fill passed over, `fill_wants`: told to the key set now, before
     // the chunk's end is, so the scan's end finds them all.)
     if lazy.wants() {
-        let n = lazy.report_passed();
+        // (Counted where they lie: `Reader::next_row_with`.)
+        let n = match lazy.placed() {
+            true => lazy.take_passed(),
+            false => lazy.report_passed(),
+        };
         KEYED_PASSED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
         KEYED_BLOCK_PASSED.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
     }
@@ -1766,21 +1773,42 @@ fn fill_reads(src: &mut Source, mask: &Option<Arc<[bool]>>) {
 /// keyed`) tells its fill it wants the rows of those keys alone, where the fill can pass the
 /// others over (`FillRows::keyed`: a store scan of column blocks, by their key columns). The
 /// rows it passes over are the ones `Pre::keyed_whole` drops: read all the same, told to the
-/// key set at each fill (`fill_lazy`) and counted at the scan's end (`ParScan::trailing`).
-/// Only where every row of the scan is read whatever is above it (an aggregate's input,
-/// `Decode::spec`): a scan whose rows go on one by one is read as far as its consumer takes
-/// them (a LIMIT), each row counted with those dropped before it, and the rows passed over in
-/// a block aren't told apart by where they lie.
+/// key set at each fill (`fill_lazy`) and counted at the scan's end (`ParScan::trailing`),
+/// where every row of the scan is read whatever is above it (an aggregate's input,
+/// `Decode::spec`). A scan whose rows go on one by one is read as far as its consumer takes
+/// them (a LIMIT), each row counted with those dropped before it: its fill notes the rows it
+/// passes over where they lie (`LazyRows::want_placed`), and `Reader::next_row_with` counts
+/// them so as it reaches them; a worker's chunk's reader only (an inline slice's reader is
+/// dropped with its batch's rows left, an index-only scan's reader counts no row dropped).
 #[cold]
 #[inline(never)]
 fn fill_wants(scan: &mut Reader<'_>, d: &Decode) {
+    let whole = scan.left == usize::MAX;
     let Some(lazy) = &mut scan.lazy else { return };
     if !lazy.wants()
-        && let (Source::Fill(f), Some(set), Some(_)) = (&*scan.src, &d.keyed, &d.spec)
+        && let (Source::Fill(f), Some(set)) = (&*scan.src, &d.keyed)
         && f.keyed()
     {
-        lazy.want(set.clone());
+        match (&d.spec, whole && d.ios.is_none() && d.ahead.is_none()) {
+            (Some(_), _) => lazy.want(set.clone()),
+            (None, true) => lazy.want_placed(set.clone()),
+            (None, false) => {}
+        }
     }
+}
+
+/// The rows passed over by their keys before batch row `i` (inclusive) not counted yet
+/// (`LazyRows::passed_through`); `gaps` cleared once none is left.
+#[cold]
+#[inline(never)]
+fn counted_through(lazy: &mut Option<Box<LazyRows>>, i: usize, gaps: &mut bool) -> u32 {
+    let Some(l) = lazy else {
+        *gaps = false;
+        return 0;
+    };
+    let n = l.passed_through(i);
+    *gaps = l.gaps_left();
+    n
 }
 
 /// After `Pre::mark` of the rows from `from` on: those it doesn't drop made (all of them
@@ -1797,7 +1825,7 @@ impl<'c> Reader<'c> {
             Source::Fill(f) if f.lazy() => Some(Box::default()),
             _ => None,
         };
-        Reader { src, batch, cur: None, left, done: false, skip: Vec::new(), skip_from: 0, lazy, mask: None, want: None, passed: Default::default() }
+        Reader { src, batch, cur: None, left, done: false, skip: Vec::new(), skip_from: 0, lazy, mask: None, want: None, passed: Default::default(), gaps: false }
     }
 
     /// The reader of `d`'s rows: rows of column blocks it leaves unmade are made of the columns
@@ -1900,12 +1928,16 @@ impl<'c> Reader<'c> {
             Source::Fill(f) => loop {
                 if self.batch.remaining() == 0 {
                     Self::credit(&mut self.want, &self.passed, None);
+                    if self.gaps {
+                        *skipped += counted_through(&mut self.lazy, usize::MAX, &mut self.gaps);
+                    }
                     self.batch.clear();
                     self.skip.clear();
                     let r = match &mut self.lazy {
                         None => Self::fill_one(f, self.batch, &mut self.want),
                         Some(l) => {
                             let r = fill_lazy(f, self.batch, l, self.mask.as_deref());
+                            self.gaps = l.placed() && l.gaps_left();
                             // (Without `Pre` every row is read by index.)
                             if pre.is_none() && !l.is_empty() {
                                 l.make_cols(self.batch, 0, &|_| true, self.mask.as_deref());
@@ -1917,6 +1949,9 @@ impl<'c> Reader<'c> {
                         return Some(Err(e));
                     }
                     if self.batch.is_empty() {
+                        if self.gaps {
+                            *skipped += counted_through(&mut self.lazy, usize::MAX, &mut self.gaps);
+                        }
                         self.done = true;
                         return None;
                     }
@@ -1942,6 +1977,9 @@ impl<'c> Reader<'c> {
                         Self::credit(&mut self.want, &self.passed, Some(i + k - 1));
                         self.left -= k;
                         *skipped += k as u32;
+                        if self.gaps {
+                            *skipped += counted_through(&mut self.lazy, i + k - 1, &mut self.gaps);
+                        }
                         if self.left == 0 {
                             return None;
                         }
@@ -1949,6 +1987,9 @@ impl<'c> Reader<'c> {
                     }
                 }
                 Self::credit(&mut self.want, &self.passed, Some(i));
+                if self.gaps {
+                    *skipped += counted_through(&mut self.lazy, i, &mut self.gaps);
+                }
                 self.left -= 1;
                 self.batch.advance();
                 return Some(Ok(self.batch.get(i)));
