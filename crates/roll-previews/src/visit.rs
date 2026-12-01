@@ -451,7 +451,7 @@ mod tests {
         rt.pretend_running(&id, "api", up);
         // (a browser's navigation, or a page's own request)
         let at = |host: &'static str, path: &str, navigation: bool, cookie: Option<&str>| {
-            let mut b = Request::get(path).header(header::HOST, host).header("sec-fetch-dest", if navigation { "document" } else { "empty" });
+            let mut b = Request::get(path).header(header::HOST, host).header("sec-fetch-dest", if navigation { "document" } else { "empty" }).header("sec-fetch-mode", if navigation { "navigate" } else { "cors" });
             if let Some(c) = cookie {
                 b = b.header(header::COOKIE, c);
             }
@@ -934,6 +934,7 @@ mod tests {
         let (status, _, body) = upload_as("cccccccccccccccccccccccc", &own, recording.clone()).await;
         assert_eq!(status, 429, "{body}");
         assert!(store.claim_recording(&id, &theirs, "team", "rev_3").unwrap(), "another visit's replay still waits");
+        store.drop_recording(&id, "rev_3").unwrap();
         let nobody = send(Request::post(crate::runtime::RECORDING_PATH).header(header::HOST, host).header(header::ORIGIN, &own).header(header::COOKIE, format!("roll_access_{id}={}", store.access(&id).unwrap().unwrap().token)).body(axum::body::Body::from(recording.clone())).unwrap()).await;
         assert_eq!(nobody.0, 403, "{}", nobody.2);
         // Resolved, the note keeps none; the preview's teardown takes one that still waits.
