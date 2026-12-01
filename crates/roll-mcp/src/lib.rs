@@ -1641,14 +1641,14 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>) -
     }
     let mut narrowing = None;
     // What the answer marks the grant with for the flow guard (`mark_flow`), from where it came.
-    let mut from = From::Fronted;
+    let mut from = AnswerFrom::Fronted;
     let (mut result, route) = if let Some(t) = tools::all().iter().find(|t| t.name == name) {
         outside = t.outside;
         narrowing = t.narrowing();
-        from = From::Roll(t);
+        from = AnswerFrom::Roll(t);
         (run(ctx, t, &args, ext).await, format!("{} {}", t.method, t.path))
     } else if let Some(o) = ctx.upstream.iter().find(|o| o.name == name) {
-        from = From::Upstream(o);
+        from = AnswerFrom::Upstream(o);
         (run_upstream(ctx, o, &args, ext).await, "POST /v1/mcp/upstreams/{id}/tools/{tool}/call".to_string())
     } else {
         let set = ctx.m.sets.iter().find(|s| s.tools().iter().any(|t| t["name"] == name))?;
@@ -1734,7 +1734,7 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>) -
 
 /// Where a tool comes from, for the flow guard's marks.
 #[derive(Clone, Copy)]
-enum From<'a> {
+enum AnswerFrom<'a> {
     Roll(&'a tools::Tool),
     Upstream(&'a gateway::Offered),
     /// A fronted set's (roll code's): its definition says what it reads.
@@ -1756,7 +1756,7 @@ fn egress(ctx: &Ctx, name: &str) -> bool {
 /// unless lockdown keeps it from the model) and data that isn't public (a product's data, a
 /// revealed value, a read of an upstream that roll signs in to). A person's session is a person,
 /// and the operator holds no grant: neither is marked. Refusals mark nothing.
-async fn mark_flow(ctx: &Ctx, name: &str, result: &Value, outside: &[&str], from: From<'_>) {
+async fn mark_flow(ctx: &Ctx, name: &str, result: &Value, outside: &[&str], from: AnswerFrom<'_>) {
     let (Principal::Grant(g), Some(access)) = (&ctx.principal, &ctx.m.config.access) else { return };
     if g.kind == roll_auth::GrantKind::Session || result["isError"] == true || result["structuredContent"]["status"] == "approval_pending" {
         return;
@@ -1764,17 +1764,17 @@ async fn mark_flow(ctx: &Ctx, name: &str, result: &Value, outside: &[&str], from
     let s = &result["structuredContent"];
     let untrusted = !ctx.lockdown
         && match from {
-            From::Upstream(_) => true,
+            AnswerFrom::Upstream(_) => true,
             _ => outside_record(s) || (!outside.is_empty() && has_field(s, outside)),
         };
     let private = match from {
-        From::Roll(t) => t.private(),
-        From::Upstream(o) => o.private && o.action == roll_auth::scope::Action::Read,
-        From::Fronted => tools::reads_data(name),
+        AnswerFrom::Roll(t) => t.private(),
+        AnswerFrom::Upstream(o) => o.private && o.action == roll_auth::scope::Action::Read,
+        AnswerFrom::Fronted => tools::reads_data(name),
     };
     if untrusted {
         let what = match from {
-            From::Upstream(_) => format!("{name}, an upstream MCP server's answer"),
+            AnswerFrom::Upstream(_) => format!("{name}, an upstream MCP server's answer"),
             _ => format!("{name}, text by someone outside"),
         };
         access.mark(&g.id, roll_access::flow::Mark::Untrusted, &what).await;

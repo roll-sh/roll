@@ -691,9 +691,9 @@ impl Code {
 
     /// Whether a repo (`owner/name`) is public: what's written to it, anyone reads (roll-access's
     /// flow guard counts a write there as sending data out).
-    pub fn is_public(&self, full_name: &str) -> bool {
+    pub fn repo_is_public(&self, full_name: &str) -> bool {
         let Some((owner, name)) = full_name.split_once('/') else { return false };
-        self.find_repo(owner, name.trim_end_matches(".git")).is_ok_and(|r| r.visibility == crate::model::Visibility::Public)
+        self.find_repo(owner, name).is_ok_and(|r| Self::is_public(&r))
     }
 
     pub fn change_or_404(&self, id: &str) -> Result<Change> {
