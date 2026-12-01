@@ -183,7 +183,7 @@ pub fn router(s: Arc<Secrets>) -> Router {
         .route(&format!("{P}/gateways"), get(gateways).post(add_gateway))
         .route(&format!("{P}/gateways/{{id}}"), axum::routing::delete(delete_gateway))
         .route(&format!("{P}/kubernetes"), get(kubernetes_clusters).post(add_kubernetes_cluster))
-        .route(&format!("{P}/kubernetes/{{id}}"), axum::routing::delete(delete_kubernetes_cluster))
+        .route(&format!("{P}/kubernetes/{{id}}"), axum::routing::patch(update_kubernetes_cluster).delete(delete_kubernetes_cluster))
         .route(&format!("{P}/required"), get(required).put(set_required))
         .route(&format!("{P}/shares"), get(shares).post(create_share))
         .route(&format!("{P}/shares/{{id}}"), axum::routing::delete(revoke_share))
@@ -1794,6 +1794,11 @@ async fn kubernetes_clusters(State(s): S, Who(c): Who, Path(project): Path<Strin
 async fn add_kubernetes_cluster(State(s): S, Who(c): Who, Path(project): Path<String>, b: Bytes) -> crate::Result<Response> {
     let n: crate::kubernetes::NewKubernetesCluster = body(&b)?;
     Ok(created(blocking(s, move |s| s.add_kubernetes_cluster(&project, n, &c)).await?))
+}
+
+async fn update_kubernetes_cluster(State(s): S, Who(c): Who, Path((project, id)): Path<(String, String)>, b: Bytes) -> crate::Result<Response> {
+    let ch: crate::kubernetes::KubernetesClusterChange = body(&b)?;
+    Ok(ok(blocking(s, move |s| s.update_kubernetes_cluster(&project, &id, ch, &c)).await?))
 }
 
 async fn delete_kubernetes_cluster(State(s): S, Who(c): Who, Path((project, id)): Path<(String, String)>) -> crate::Result<StatusCode> {

@@ -4989,9 +4989,9 @@ async fn a_database_outside_roll_hands_out_logins_in_turn_and_per_lease() {
 #[tokio::test]
 async fn a_kubernetes_cluster_issues_short_lived_service_account_tokens() {
     let api = Api::new().await;
-    let (s, _) = api.call(Method::POST, "/kubernetes", Some(json!({ "name": "prod", "api_url": KUBE, "token": "not-the-admin-token" }))).await;
+    let (s, _) = api.call(Method::POST, "/kubernetes", Some(json!({ "name": "prod", "api_url": KUBE, "token": "not-the-admin-token", "namespaces": ["ci"] }))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "the API server must take the admin token");
-    let k = api.ok(Method::POST, "/kubernetes", Some(json!({ "name": "prod", "api_url": format!("{KUBE}/"), "ca_pem": KUBE_CA, "token": "fake-admin-token" }))).await;
+    let k = api.ok(Method::POST, "/kubernetes", Some(json!({ "name": "prod", "api_url": format!("{KUBE}/"), "ca_pem": KUBE_CA, "token": "fake-admin-token", "namespaces": ["ci"] }))).await;
     assert_eq!((k["api_url"].as_str(), k["has_ca"].as_bool()), (Some(KUBE), Some(true)), "{k}");
 
     // Dynamic only, naming the service account; a token that can't be revoked has a short lease.
@@ -5031,7 +5031,7 @@ async fn a_kubernetes_cluster_issues_short_lived_service_account_tokens() {
 #[tokio::test]
 async fn a_kubernetes_link_with_role_rules_makes_a_service_account_per_lease_and_deletes_it() {
     let api = Api::new().await;
-    let k = api.ok(Method::POST, "/kubernetes", Some(json!({ "name": "prod", "api_url": KUBE, "token": "fake-admin-token" }))).await;
+    let k = api.ok(Method::POST, "/kubernetes", Some(json!({ "name": "prod", "api_url": KUBE, "token": "fake-admin-token", "namespaces": ["ci", "flaky"], "cluster_wide": true }))).await;
     let rules = json!([{ "apiGroups": [""], "resources": ["pods", "pods/log"], "verbs": ["get", "list"] }, { "apiGroups": ["apps"], "resources": ["deployments"], "verbs": ["patch"], "resourceNames": ["web"] }]);
     let link = |options: Value| json!({ "link": { "kind": "kubernetes", "ref": k["id"], "field": "token", "mode": "dynamic", "options": options } });
 
@@ -5042,6 +5042,7 @@ async fn a_kubernetes_link_with_role_rules_makes_a_service_account_per_lease_and
         (json!({ "namespace": "ci", "role_rules": [{ "apiGroups": [""], "resources": ["pods"], "verbs": ["GET"] }] }), "verbs are lowercase"),
         (json!({ "namespace": "ci", "role_rules": [{ "apiGroups": [""], "resources": ["pods"], "verbs": ["get"], "nonResourceURLs": ["/healthz"] }] }), "only the four fields"),
         (json!({ "namespace": "ci", "role_rules": [] }), "at least one rule"),
+        (json!({ "namespace": "prod", "role_rules": rules }), "a namespace the cluster doesn't allow"),
     ] {
         let (s, e) = api.call(Method::PUT, "/environments/staging/secrets/KUBE_TOKEN", Some(link(options))).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{why}: {e}");
@@ -5091,6 +5092,16 @@ async fn a_kubernetes_link_with_role_rules_makes_a_service_account_per_lease_and
     assert!(kube_objects(&kept).is_empty(), "the account and the role are deleted again");
     assert_eq!(kept.iter().filter(|b| b["kube_obj"]["delete"].as_str().is_some_and(|p| p.contains("/namespaces/flaky/"))).count(), 2);
     assert_eq!(kept.iter().filter(|b| b.get("kube").is_some()).count(), tokens_before, "no token asked for");
+    drop(kept);
+
+    // A project admin narrows the cluster: a link outside it is refused at its next issue.
+    api.ok(Method::PATCH, &format!("/kubernetes/{}", k["id"].as_str().unwrap()), Some(json!({ "namespaces": ["ci"] }))).await;
+    let r = api.ok(Method::POST, "/environments/staging/resolve", Some(json!({ "consumer": "job:deploy" }))).await;
+    assert!(r["problems"][0]["problem"].as_str().unwrap().contains("doesn't allow namespace flaky"), "{r}");
+    // One registered before allowlists reaches anywhere: health says so.
+    api.db.write(|c| c.execute("UPDATE kubernetes_clusters SET namespaces = NULL", ())).unwrap();
+    let health = api.ok(Method::GET, "/health", None).await;
+    assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "kubernetes_unscoped" && f["key"] == "prod"), "{health}");
 }
 
 #[tokio::test]
