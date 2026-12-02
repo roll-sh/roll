@@ -2389,7 +2389,7 @@ async fn plain_ssh_rsync_and_scp_reach_a_real_instance() {
     std::fs::write(local.join("top.bin"), (0..=255u8).cycle().take(300_000).collect::<Vec<u8>>()).unwrap();
     let synced = sh(format!("rsync -a -e 'ssh {ssh_opts}' {}/ {user}@127.0.0.1:/tmp/site/", local.display()));
     assert_eq!(synced.0, Some(0), "{synced:?}");
-    assert_eq!(ssh("cat /tmp/site/a/b/deep.txt; md5sum /tmp/site/top.bin | cut -c1-32").1.lines().collect::<Vec<_>>()[0], "deep");
+    assert_eq!(ssh("cat /tmp/site/a/b/deep.txt").1, "deep");
     let md5 = sh(format!("md5sum {}/top.bin | cut -c1-32", local.display())).1;
     assert!(ssh("md5sum /tmp/site/top.bin").1.starts_with(md5.trim()), "rsync carried the bytes as they are");
 
