@@ -3,6 +3,8 @@
 # tool's argument nor here (map it, or say why not), and on a line whose field a tool takes now.
 POST /v1/secrets/projects/{project}/environments/{env}/rollback bypass           an admin landing past a protected environment's approvals: a person's call
 POST /v1/secrets/projects/{project}/environments/{env}/requests/{id}/apply bypass   an admin landing past a protected environment's approvals: a person's call
+POST /v1/secrets/projects/{project}/environments/{env}/requests/{id}/apply reason   goes with bypass: a person's call
+POST /v1/secrets/projects/{project}/environments/{env}/rollback reason           goes with bypass: a person's call
 POST /v1/secrets/projects/{project}/environments/{env}/requests confirm         a change request takes no confirm: its reviewers' approval is the person's call (Batch's field, read only by a direct write)
 POST /v1/secrets/projects/{project}/leaks leaked                                 a report that the text was published: it can rotate the project's managed keys, a person's or a scanner's call (the tool checks what it would write)
 POST /v1/secrets/projects/{project}/transit key                                  key material brought in: a credential in a tool's arguments (roll makes one instead)
@@ -74,3 +76,4 @@ PUT /v1/secrets/projects/{project}/environments/{env} branches an ephemeral envi
 POST /v1/search/clusters/{id}/chat/{profile} stream                             server-sent events as the answer comes: a tool answers once, with the whole answer
 POST /v1/access/check rules                                                       rules nobody holds yet, for a file of tests or a Terraform plan (roll token test, data.roll_access_check): the tool checks this connection's own
 POST /v1/access/check ask_otherwise                                               goes with rules (above)
+POST /v1/access/check agent                                                       the tool's own call is an agent's: the check meets the agents-only guardrails already

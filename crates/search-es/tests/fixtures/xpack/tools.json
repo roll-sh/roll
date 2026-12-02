@@ -1,0 +1,916 @@
+{
+  "description": "what Kibana, Logstash and Beats send on start (tests/search/tools): an application's privileges when it has none, `_monitoring/bulk` with collection off, ES|QL sources that start with a dot, and ES|QL views authorized by their own names: each concrete name in a list checked, wildcards (and `_all` or nothing alone) narrowed to the views a role may use, `_all` in a list a name, exclusions, a role without view privileges refused (Kibana's alerting makes `$.alert-*` views as kibana_system)",
+  "steps": [
+    {
+      "req": "GET /_security/privilege/compat-xpack-app",
+      "status": 200,
+      "response": {}
+    },
+    {
+      "req": "GET /_security/privilege/compat-xpack-app/read",
+      "status": 404,
+      "response": {}
+    },
+    {
+      "req": "POST /_monitoring/bulk?system_id=kibana&system_api_version=7&interval=10000ms",
+      "raw": "{\"index\":{\"_type\":\"kibana_stats\"}}\n{\"kibana\":{\"name\":\"compat-xpack-kibana\",\"status\":\"green\"}}\n",
+      "status": 200,
+      "response": {
+        "took": 0,
+        "ignored": true,
+        "errors": false
+      }
+    },
+    {
+      "req": "POST /_monitoring/bulk?system_id=logstash&system_api_version=6&interval=10s",
+      "raw": "{\"index\":{\"_type\":\"kibana_stats\"}}\n{\"kibana\":{\"name\":\"compat-xpack-kibana\",\"status\":\"green\"}}\n",
+      "status": 200,
+      "response": {
+        "took": 0,
+        "ignored": true,
+        "errors": false
+      }
+    },
+    {
+      "req": "POST /_monitoring/bulk?system_api_version=7&interval=10s",
+      "raw": "{\"index\":{\"_type\":\"kibana_stats\"}}\n{\"kibana\":{\"name\":\"compat-xpack-kibana\",\"status\":\"green\"}}\n",
+      "status": 400,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "illegal_argument_exception",
+              "reason": "no [system_id] for monitoring bulk request"
+            }
+          ],
+          "type": "illegal_argument_exception",
+          "reason": "no [system_id] for monitoring bulk request"
+        },
+        "status": 400
+      }
+    },
+    {
+      "req": "POST /_monitoring/bulk?system_id=kibana&interval=10s",
+      "raw": "{\"index\":{\"_type\":\"kibana_stats\"}}\n{\"kibana\":{\"name\":\"compat-xpack-kibana\",\"status\":\"green\"}}\n",
+      "status": 400,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "illegal_argument_exception",
+              "reason": "no [system_api_version] for monitoring bulk request"
+            }
+          ],
+          "type": "illegal_argument_exception",
+          "reason": "no [system_api_version] for monitoring bulk request"
+        },
+        "status": 400
+      }
+    },
+    {
+      "req": "POST /_monitoring/bulk?system_id=kibana&system_api_version=7",
+      "raw": "{\"index\":{\"_type\":\"kibana_stats\"}}\n{\"kibana\":{\"name\":\"compat-xpack-kibana\",\"status\":\"green\"}}\n",
+      "status": 400,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "illegal_argument_exception",
+              "reason": "no [interval] for monitoring bulk request"
+            }
+          ],
+          "type": "illegal_argument_exception",
+          "reason": "no [interval] for monitoring bulk request"
+        },
+        "status": 400
+      }
+    },
+    {
+      "req": "POST /_monitoring/bulk?system_id=es&system_api_version=7&interval=10s",
+      "raw": "{\"index\":{\"_type\":\"kibana_stats\"}}\n{\"kibana\":{\"name\":\"compat-xpack-kibana\",\"status\":\"green\"}}\n",
+      "status": 400,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "illegal_argument_exception",
+              "reason": "system_api_version [7] is not supported by system_id [es]"
+            }
+          ],
+          "type": "illegal_argument_exception",
+          "reason": "system_api_version [7] is not supported by system_id [es]"
+        },
+        "status": 400
+      }
+    },
+    {
+      "req": "POST /_monitoring/bulk?system_id=kibana&system_api_version=7&interval=zz",
+      "raw": "{\"index\":{\"_type\":\"kibana_stats\"}}\n{\"kibana\":{\"name\":\"compat-xpack-kibana\",\"status\":\"green\"}}\n",
+      "status": 400,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "illegal_argument_exception",
+              "reason": "failed to parse setting [interval] with value [zz] as a time value: unit is missing or unrecognized"
+            }
+          ],
+          "type": "illegal_argument_exception",
+          "reason": "failed to parse setting [interval] with value [zz] as a time value: unit is missing or unrecognized"
+        },
+        "status": 400
+      }
+    },
+    {
+      "req": "POST /_monitoring/bulk?system_id=kibana&system_api_version=7&interval=10000ms",
+      "raw": "",
+      "status": 400,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "parse_exception",
+              "reason": "no body content for monitoring bulk request"
+            }
+          ],
+          "type": "parse_exception",
+          "reason": "no body content for monitoring bulk request"
+        },
+        "status": 400
+      }
+    },
+    {
+      "req": "POST /_query",
+      "body": {
+        "query": "FROM .compat-xpack-none, compat-xpack-none2 | LIMIT 0"
+      },
+      "status": 400,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "verification_exception",
+              "reason": "Unknown index [.compat-xpack-none,compat-xpack-none2]"
+            }
+          ],
+          "type": "verification_exception",
+          "reason": "Unknown index [.compat-xpack-none,compat-xpack-none2]"
+        },
+        "status": 400
+      }
+    },
+    {
+      "req": "PUT /compat-xpack-v0",
+      "status": 200,
+      "response": {
+        "acknowledged": true,
+        "shards_acknowledged": true,
+        "index": "compat-xpack-v0"
+      }
+    },
+    {
+      "req": "PUT /_security/role/compat-xpack-cv",
+      "body": {
+        "indices": [
+          {
+            "names": [
+              "compat-xpack-v*"
+            ],
+            "privileges": [
+              "create_view"
+            ]
+          },
+          {
+            "names": [
+              "compat-xpack-v0"
+            ],
+            "privileges": [
+              "read"
+            ]
+          }
+        ]
+      },
+      "status": 200,
+      "response": {
+        "role": {
+          "created": true
+        }
+      }
+    },
+    {
+      "req": "PUT /_security/user/compat-xpack-ucv",
+      "body": {
+        "password": "compat-pass-1",
+        "roles": [
+          "compat-xpack-cv"
+        ]
+      },
+      "status": 200,
+      "response": {
+        "created": true
+      }
+    },
+    {
+      "req": "PUT /_security/role/compat-xpack-rv",
+      "body": {
+        "indices": [
+          {
+            "names": [
+              "compat-xpack-v*"
+            ],
+            "privileges": [
+              "read_view_metadata"
+            ]
+          },
+          {
+            "names": [
+              "compat-xpack-v0"
+            ],
+            "privileges": [
+              "read"
+            ]
+          }
+        ]
+      },
+      "status": 200,
+      "response": {
+        "role": {
+          "created": true
+        }
+      }
+    },
+    {
+      "req": "PUT /_security/user/compat-xpack-urv",
+      "body": {
+        "password": "compat-pass-1",
+        "roles": [
+          "compat-xpack-rv"
+        ]
+      },
+      "status": 200,
+      "response": {
+        "created": true
+      }
+    },
+    {
+      "req": "PUT /_security/role/compat-xpack-dv",
+      "body": {
+        "indices": [
+          {
+            "names": [
+              "compat-xpack-v*"
+            ],
+            "privileges": [
+              "delete_view"
+            ]
+          },
+          {
+            "names": [
+              "compat-xpack-v0"
+            ],
+            "privileges": [
+              "read"
+            ]
+          }
+        ]
+      },
+      "status": 200,
+      "response": {
+        "role": {
+          "created": true
+        }
+      }
+    },
+    {
+      "req": "PUT /_security/user/compat-xpack-udv",
+      "body": {
+        "password": "compat-pass-1",
+        "roles": [
+          "compat-xpack-dv"
+        ]
+      },
+      "status": 200,
+      "response": {
+        "created": true
+      }
+    },
+    {
+      "req": "PUT /_security/role/compat-xpack-ro",
+      "body": {
+        "indices": [
+          {
+            "names": [
+              "compat-xpack-v*"
+            ],
+            "privileges": [
+              "read"
+            ]
+          },
+          {
+            "names": [
+              "compat-xpack-v0"
+            ],
+            "privileges": [
+              "read"
+            ]
+          }
+        ]
+      },
+      "status": 200,
+      "response": {
+        "role": {
+          "created": true
+        }
+      }
+    },
+    {
+      "req": "PUT /_security/user/compat-xpack-uro",
+      "body": {
+        "password": "compat-pass-1",
+        "roles": [
+          "compat-xpack-ro"
+        ]
+      },
+      "status": 200,
+      "response": {
+        "created": true
+      }
+    },
+    {
+      "req": "PUT /_query/view/compat-xpack-v1",
+      "headers": {
+        "Authorization": "Basic Y29tcGF0LXhwYWNrLXVjdjpjb21wYXQtcGFzcy0x"
+      },
+      "body": {
+        "query": "FROM compat-xpack-v0"
+      },
+      "status": 200,
+      "response": {
+        "acknowledged": true
+      }
+    },
+    {
+      "req": "PUT /_query/view/compat-xpack-w1",
+      "headers": {
+        "Authorization": "Basic Y29tcGF0LXhwYWNrLXVjdjpjb21wYXQtcGFzcy0x"
+      },
+      "body": {
+        "query": "FROM compat-xpack-v0"
+      },
+      "status": 403,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "security_exception",
+              "reason": "action [indices:admin/esql/view/put] is unauthorized for user [compat-xpack-ucv] with effective roles [compat-xpack-cv] on indices [compat-xpack-w1], this action is granted by the index privileges [create_view,manage_view,manage,all]"
+            }
+          ],
+          "type": "security_exception",
+          "reason": "action [indices:admin/esql/view/put] is unauthorized for user [compat-xpack-ucv] with effective roles [compat-xpack-cv] on indices [compat-xpack-w1], this action is granted by the index privileges [create_view,manage_view,manage,all]"
+        },
+        "status": 403
+      }
+    },
+    {
+      "req": "PUT /_query/view/compat-xpack-v2",
+      "body": {
+        "query": "FROM compat-xpack-v0"
+      },
+      "status": 200,
+      "response": {
+        "acknowledged": true
+      }
+    },
+    {
+      "req": "PUT /_query/view/compat-xpack-w1",
+      "body": {
+        "query": "FROM compat-xpack-v0"
+      },
+      "status": 200,
+      "response": {
+        "acknowledged": true
+      }
+    },
+    {
+      "req": "GET /_query/view",
+      "headers": {
+        "Authorization": "Basic Y29tcGF0LXhwYWNrLXVydjpjb21wYXQtcGFzcy0x"
+      },
+      "status": 200,
+      "response": {
+        "views": [
+          {
+            "name": "compat-xpack-v1",
+            "query": "FROM compat-xpack-v0"
+          },
+          {
+            "name": "compat-xpack-v2",
+            "query": "FROM compat-xpack-v0"
+          }
+        ]
+      }
+    },
+    {
+      "req": "GET /_query/view/compat-xpack-v*",
+      "headers": {
+        "Authorization": "Basic Y29tcGF0LXhwYWNrLXVydjpjb21wYXQtcGFzcy0x"
+      },
+      "status": 200,
+      "response": {
+        "views": [
+          {
+            "name": "compat-xpack-v1",
+            "query": "FROM compat-xpack-v0"
+          },
+          {
+            "name": "compat-xpack-v2",
+            "query": "FROM compat-xpack-v0"
+          }
+        ]
+      }
+    },
+    {
+      "req": "GET /_query/view/_all",
+      "headers": {
+        "Authorization": "Basic Y29tcGF0LXhwYWNrLXVydjpjb21wYXQtcGFzcy0x"
+      },
+      "status": 200,
+      "response": {
+        "views": [
+          {
+            "name": "compat-xpack-v1",
+            "query": "FROM compat-xpack-v0"
+          },
+          {
+            "name": "compat-xpack-v2",
+            "query": "FROM compat-xpack-v0"
+          }
+        ]
+      }
+    },
+    {
+      "req": "GET /_query/view/compat-xpack-w*",
+      "headers": {
+        "Authorization": "Basic Y29tcGF0LXhwYWNrLXVydjpjb21wYXQtcGFzcy0x"
+      },
+      "status": 200,
+      "response": {
+        "views": []
+      }
+    },
+    {
+      "req": "GET /_query/view/compat-xpack-v1,compat-xpack-w1",
+      "headers": {
+        "Authorization": "Basic Y29tcGF0LXhwYWNrLXVydjpjb21wYXQtcGFzcy0x"
+      },
+      "status": 403,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "security_exception",
+              "reason": "action [indices:admin/esql/view/get] is unauthorized for user [compat-xpack-urv] with effective roles [compat-xpack-rv] on indices [compat-xpack-w1], this action is granted by the index privileges [read_view_metadata,manage_view,manage,all]"
+            }
+          ],
+          "type": "security_exception",
+          "reason": "action [indices:admin/esql/view/get] is unauthorized for user [compat-xpack-urv] with effective roles [compat-xpack-rv] on indices [compat-xpack-w1], this action is granted by the index privileges [read_view_metadata,manage_view,manage,all]"
+        },
+        "status": 403
+      }
+    },
+    {
+      "req": "GET /_query/view/compat-xpack-v1,*",
+      "headers": {
+        "Authorization": "Basic Y29tcGF0LXhwYWNrLXVydjpjb21wYXQtcGFzcy0x"
+      },
+      "status": 200,
+      "response": {
+        "views": [
+          {
+            "name": "compat-xpack-v1",
+            "query": "FROM compat-xpack-v0"
+          },
+          {
+            "name": "compat-xpack-v1",
+            "query": "FROM compat-xpack-v0"
+          },
+          {
+            "name": "compat-xpack-v2",
+            "query": "FROM compat-xpack-v0"
+          }
+        ]
+      }
+    },
+    {
+      "req": "GET /_query/view/compat-xpack-v1,_all",
+      "headers": {
+        "Authorization": "Basic Y29tcGF0LXhwYWNrLXVydjpjb21wYXQtcGFzcy0x"
+      },
+      "status": 403,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "security_exception",
+              "reason": "action [indices:admin/esql/view/get] is unauthorized for user [compat-xpack-urv] with effective roles [compat-xpack-rv] on indices [_all], this action is granted by the index privileges [read_view_metadata,manage_view,manage,all]"
+            }
+          ],
+          "type": "security_exception",
+          "reason": "action [indices:admin/esql/view/get] is unauthorized for user [compat-xpack-urv] with effective roles [compat-xpack-rv] on indices [_all], this action is granted by the index privileges [read_view_metadata,manage_view,manage,all]"
+        },
+        "status": 403
+      }
+    },
+    {
+      "req": "GET /_query/view/*,-compat-xpack-v1",
+      "headers": {
+        "Authorization": "Basic Y29tcGF0LXhwYWNrLXVydjpjb21wYXQtcGFzcy0x"
+      },
+      "status": 200,
+      "response": {
+        "views": [
+          {
+            "name": "compat-xpack-v2",
+            "query": "FROM compat-xpack-v0"
+          }
+        ]
+      }
+    },
+    {
+      "req": "GET /_query/view/compat-xpack-vnope",
+      "headers": {
+        "Authorization": "Basic Y29tcGF0LXhwYWNrLXVydjpjb21wYXQtcGFzcy0x"
+      },
+      "status": 404,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "resource_not_found_exception",
+              "reason": "view [compat-xpack-vnope] not found"
+            }
+          ],
+          "type": "resource_not_found_exception",
+          "reason": "view [compat-xpack-vnope] not found"
+        },
+        "status": 404
+      }
+    },
+    {
+      "req": "GET /_query/view/compat-xpack-v1,compat-xpack-nope",
+      "headers": {
+        "Authorization": "Basic Y29tcGF0LXhwYWNrLXVydjpjb21wYXQtcGFzcy0x"
+      },
+      "status": 403,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "security_exception",
+              "reason": "action [indices:admin/esql/view/get] is unauthorized for user [compat-xpack-urv] with effective roles [compat-xpack-rv] on indices [compat-xpack-nope], this action is granted by the index privileges [read_view_metadata,manage_view,manage,all]"
+            }
+          ],
+          "type": "security_exception",
+          "reason": "action [indices:admin/esql/view/get] is unauthorized for user [compat-xpack-urv] with effective roles [compat-xpack-rv] on indices [compat-xpack-nope], this action is granted by the index privileges [read_view_metadata,manage_view,manage,all]"
+        },
+        "status": 403
+      }
+    },
+    {
+      "req": "GET /_query/view/compat-xpack-v1,_all",
+      "status": 404,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "resource_not_found_exception",
+              "reason": "view [_all] not found"
+            }
+          ],
+          "type": "resource_not_found_exception",
+          "reason": "view [_all] not found"
+        },
+        "status": 404
+      }
+    },
+    {
+      "req": "GET /_query/view/-compat-xpack-v1",
+      "status": 200,
+      "response": {
+        "views": []
+      }
+    },
+    {
+      "req": "GET /_query/view/compat-xpack-v1",
+      "headers": {
+        "Authorization": "Basic Y29tcGF0LXhwYWNrLXVybzpjb21wYXQtcGFzcy0x"
+      },
+      "status": 403,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "security_exception",
+              "reason": "action [indices:admin/esql/view/get] is unauthorized for user [compat-xpack-uro] with effective roles [compat-xpack-ro] on indices [compat-xpack-v1], this action is granted by the index privileges [read_view_metadata,manage_view,manage,all]"
+            }
+          ],
+          "type": "security_exception",
+          "reason": "action [indices:admin/esql/view/get] is unauthorized for user [compat-xpack-uro] with effective roles [compat-xpack-ro] on indices [compat-xpack-v1], this action is granted by the index privileges [read_view_metadata,manage_view,manage,all]"
+        },
+        "status": 403
+      }
+    },
+    {
+      "req": "GET /_query/view",
+      "headers": {
+        "Authorization": "Basic Y29tcGF0LXhwYWNrLXVybzpjb21wYXQtcGFzcy0x"
+      },
+      "status": 403,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "security_exception",
+              "reason": "action [indices:admin/esql/view/get] is unauthorized for user [compat-xpack-uro] with effective roles [compat-xpack-ro] on indices [*], this action is granted by the index privileges [read_view_metadata,manage_view,manage,all]"
+            }
+          ],
+          "type": "security_exception",
+          "reason": "action [indices:admin/esql/view/get] is unauthorized for user [compat-xpack-uro] with effective roles [compat-xpack-ro] on indices [*], this action is granted by the index privileges [read_view_metadata,manage_view,manage,all]"
+        },
+        "status": 403
+      }
+    },
+    {
+      "req": "PUT /_query/view/compat-xpack-v9",
+      "headers": {
+        "Authorization": "Basic Y29tcGF0LXhwYWNrLXVybzpjb21wYXQtcGFzcy0x"
+      },
+      "body": {
+        "query": "FROM compat-xpack-v0"
+      },
+      "status": 403,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "security_exception",
+              "reason": "action [indices:admin/esql/view/put] is unauthorized for user [compat-xpack-uro] with effective roles [compat-xpack-ro] on indices [compat-xpack-v9], this action is granted by the index privileges [create_view,manage_view,manage,all]"
+            }
+          ],
+          "type": "security_exception",
+          "reason": "action [indices:admin/esql/view/put] is unauthorized for user [compat-xpack-uro] with effective roles [compat-xpack-ro] on indices [compat-xpack-v9], this action is granted by the index privileges [create_view,manage_view,manage,all]"
+        },
+        "status": 403
+      }
+    },
+    {
+      "req": "DELETE /_query/view/compat-xpack-v1",
+      "headers": {
+        "Authorization": "Basic Y29tcGF0LXhwYWNrLXVybzpjb21wYXQtcGFzcy0x"
+      },
+      "status": 403,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "security_exception",
+              "reason": "action [indices:admin/esql/view/delete] is unauthorized for user [compat-xpack-uro] with effective roles [compat-xpack-ro] on indices [compat-xpack-v1], this action is granted by the index privileges [delete_view,manage_view,manage,all]"
+            }
+          ],
+          "type": "security_exception",
+          "reason": "action [indices:admin/esql/view/delete] is unauthorized for user [compat-xpack-uro] with effective roles [compat-xpack-ro] on indices [compat-xpack-v1], this action is granted by the index privileges [delete_view,manage_view,manage,all]"
+        },
+        "status": 403
+      }
+    },
+    {
+      "req": "DELETE /_query/view/compat-xpack-v1,compat-xpack-w1",
+      "headers": {
+        "Authorization": "Basic Y29tcGF0LXhwYWNrLXVkdjpjb21wYXQtcGFzcy0x"
+      },
+      "status": 403,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "security_exception",
+              "reason": "action [indices:admin/esql/view/delete] is unauthorized for user [compat-xpack-udv] with effective roles [compat-xpack-dv] on indices [compat-xpack-w1], this action is granted by the index privileges [delete_view,manage_view,manage,all]"
+            }
+          ],
+          "type": "security_exception",
+          "reason": "action [indices:admin/esql/view/delete] is unauthorized for user [compat-xpack-udv] with effective roles [compat-xpack-dv] on indices [compat-xpack-w1], this action is granted by the index privileges [delete_view,manage_view,manage,all]"
+        },
+        "status": 403
+      }
+    },
+    {
+      "req": "DELETE /_query/view/compat-xpack-v1,_all",
+      "headers": {
+        "Authorization": "Basic Y29tcGF0LXhwYWNrLXVkdjpjb21wYXQtcGFzcy0x"
+      },
+      "status": 403,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "security_exception",
+              "reason": "action [indices:admin/esql/view/delete] is unauthorized for user [compat-xpack-udv] with effective roles [compat-xpack-dv] on indices [_all], this action is granted by the index privileges [delete_view,manage_view,manage,all]"
+            }
+          ],
+          "type": "security_exception",
+          "reason": "action [indices:admin/esql/view/delete] is unauthorized for user [compat-xpack-udv] with effective roles [compat-xpack-dv] on indices [_all], this action is granted by the index privileges [delete_view,manage_view,manage,all]"
+        },
+        "status": 403
+      }
+    },
+    {
+      "req": "DELETE /_query/view/compat-xpack-w*",
+      "headers": {
+        "Authorization": "Basic Y29tcGF0LXhwYWNrLXVkdjpjb21wYXQtcGFzcy0x"
+      },
+      "status": 200,
+      "response": {
+        "acknowledged": true
+      }
+    },
+    {
+      "req": "GET /_query/view",
+      "status": 200,
+      "response": {
+        "views": [
+          {
+            "name": "compat-xpack-v1",
+            "query": "FROM compat-xpack-v0"
+          },
+          {
+            "name": "compat-xpack-v2",
+            "query": "FROM compat-xpack-v0"
+          },
+          {
+            "name": "compat-xpack-w1",
+            "query": "FROM compat-xpack-v0"
+          }
+        ]
+      }
+    },
+    {
+      "req": "DELETE /_query/view/compat-xpack-v1,*",
+      "headers": {
+        "Authorization": "Basic Y29tcGF0LXhwYWNrLXVkdjpjb21wYXQtcGFzcy0x"
+      },
+      "status": 200,
+      "response": {
+        "acknowledged": true
+      }
+    },
+    {
+      "req": "GET /_query/view",
+      "status": 200,
+      "response": {
+        "views": [
+          {
+            "name": "compat-xpack-w1",
+            "query": "FROM compat-xpack-v0"
+          }
+        ]
+      }
+    },
+    {
+      "req": "PUT /_query/view/compat-xpack-v1",
+      "body": {
+        "query": "FROM compat-xpack-v0"
+      },
+      "status": 200,
+      "response": {
+        "acknowledged": true
+      }
+    },
+    {
+      "req": "PUT /_query/view/compat-xpack-v2",
+      "body": {
+        "query": "FROM compat-xpack-v0"
+      },
+      "status": 200,
+      "response": {
+        "acknowledged": true
+      }
+    },
+    {
+      "req": "DELETE /_query/view/*,-compat-xpack-v1",
+      "headers": {
+        "Authorization": "Basic Y29tcGF0LXhwYWNrLXVkdjpjb21wYXQtcGFzcy0x"
+      },
+      "status": 200,
+      "response": {
+        "acknowledged": true
+      }
+    },
+    {
+      "req": "GET /_query/view",
+      "status": 200,
+      "response": {
+        "views": [
+          {
+            "name": "compat-xpack-v1",
+            "query": "FROM compat-xpack-v0"
+          },
+          {
+            "name": "compat-xpack-w1",
+            "query": "FROM compat-xpack-v0"
+          }
+        ]
+      }
+    },
+    {
+      "req": "DELETE /_query/view/compat-xpack-vnope",
+      "headers": {
+        "Authorization": "Basic Y29tcGF0LXhwYWNrLXVkdjpjb21wYXQtcGFzcy0x"
+      },
+      "status": 404,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "resource_not_found_exception",
+              "reason": "view [compat-xpack-vnope] not found"
+            }
+          ],
+          "type": "resource_not_found_exception",
+          "reason": "view [compat-xpack-vnope] not found"
+        },
+        "status": 404
+      }
+    },
+    {
+      "req": "DELETE /_query/view/compat-xpack-v1,compat-xpack-w1",
+      "status": 200,
+      "response": {
+        "acknowledged": true
+      }
+    },
+    {
+      "req": "DELETE /_security/user/compat-xpack-ucv",
+      "status": 200,
+      "response": {
+        "found": true
+      }
+    },
+    {
+      "req": "DELETE /_security/role/compat-xpack-cv",
+      "status": 200,
+      "response": {
+        "found": true
+      }
+    },
+    {
+      "req": "DELETE /_security/user/compat-xpack-urv",
+      "status": 200,
+      "response": {
+        "found": true
+      }
+    },
+    {
+      "req": "DELETE /_security/role/compat-xpack-rv",
+      "status": 200,
+      "response": {
+        "found": true
+      }
+    },
+    {
+      "req": "DELETE /_security/user/compat-xpack-udv",
+      "status": 200,
+      "response": {
+        "found": true
+      }
+    },
+    {
+      "req": "DELETE /_security/role/compat-xpack-dv",
+      "status": 200,
+      "response": {
+        "found": true
+      }
+    },
+    {
+      "req": "DELETE /_security/user/compat-xpack-uro",
+      "status": 200,
+      "response": {
+        "found": true
+      }
+    },
+    {
+      "req": "DELETE /_security/role/compat-xpack-ro",
+      "status": 200,
+      "response": {
+        "found": true
+      }
+    },
+    {
+      "req": "DELETE /compat-xpack-v0",
+      "status": 200,
+      "response": {
+        "acknowledged": true
+      }
+    }
+  ]
+}

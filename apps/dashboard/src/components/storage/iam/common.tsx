@@ -660,7 +660,7 @@ export function DetailHeader({
         <p className="truncate font-mono text-[11px] text-subtle" title={arn}>
           {arn}
         </p>
-        {meta && <div className="text-[12px] text-muted">{meta}</div>}
+        {meta != null && meta !== false && <div className="text-[12px] text-muted">{meta}</div>}
       </div>
       {onDelete && (
         <span title={deleteHint}>

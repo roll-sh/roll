@@ -186,11 +186,12 @@ function Rollback({ env, seq, open, onClose, onDone }: { env: Environment; seq: 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [protectedErr, setProtectedErr] = useState(false);
+  const [reason, setReason] = useState("");
   const run = async (bypass: boolean) => {
     setBusy(true);
     setError(null);
     try {
-      await api.rollback(env.slug, { to: seq, message: message || undefined, bypass: bypass || undefined });
+      await api.rollback(env.slug, { to: seq, message: message || undefined, ...(bypass ? { bypass, reason: reason.trim() } : {}) });
       onDone();
     } catch (e) {
       if (needsApproval(e)) setProtectedErr(true);
@@ -212,7 +213,7 @@ function Rollback({ env, seq, open, onClose, onDone }: { env: Environment; seq: 
             Cancel
           </button>
           {protectedErr ? (
-            <button className={primary} disabled={busy} onClick={() => run(true)} title="Admins only; recorded in the audit log">
+            <button className={dangerButton} disabled={busy || !reason.trim()} onClick={() => run(true)} title="Admins only; the reason is recorded in the audit log">
               Roll back without approval
             </button>
           ) : (
@@ -225,7 +226,12 @@ function Rollback({ env, seq, open, onClose, onDone }: { env: Environment; seq: 
     >
       <input value={message} onChange={(e) => setMessage(e.target.value)} placeholder={`rolled back to #${seq}`} className={field} aria-label="Message" />
       <ErrorNote error={error} className="mt-2" />
-      {protectedErr && <p className="mt-2 text-[11.5px] text-muted">{env.name} is protected. An admin can roll back without approval; it's recorded in the audit log.</p>}
+      {protectedErr && (
+        <label className="mt-2 block text-[12px]">
+          <span className="mb-1 block text-muted">{env.name} is protected. An admin can roll back without approval: say why, and it goes in the audit log with your name.</span>
+          <textarea value={reason} onChange={(e) => setReason(e.target.value)} rows={2} maxLength={500} className={`${field} h-auto w-full py-1.5`} placeholder="Why can't this wait for an approval?" aria-label="Reason" />
+        </label>
+      )}
     </Dialog>
   );
 }

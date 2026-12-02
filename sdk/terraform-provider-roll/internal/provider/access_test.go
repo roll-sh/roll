@@ -60,6 +60,7 @@ resource "roll_access_policy" "tokens" {
   require_expiry = true
   approve_people = ["reveal", "admin"]
   approval_rules = jsonencode([{ product = "secrets", actions = ["reveal"], environments = ["production"], approvals = 2 }])
+  never          = jsonencode([{ product = "postgres", actions = ["delete"], environments = ["production"] }])
 }
 resource "roll_mcp_upstream" "docs" {
   name                  = "docs"
@@ -105,7 +106,7 @@ resource "roll_mcp_upstream" "docs" {
 						if string(rules) != `[{"actions":{"delete":"ask","read":"allow"},"product":"postgres","resources":"*"}]` || token["expires_at"] != float64(1893456000000) {
 							return fmt.Errorf("token made: %v", token)
 						}
-						if policy["max_days"] != float64(90) || policy["require_expiry"] != true || policy["a_newer_setting"] != true || fmt.Sprint(policy["approval_rules"]) != "[map[actions:[reveal] approvals:2 environments:[production] product:secrets]]" {
+						if policy["max_days"] != float64(90) || policy["require_expiry"] != true || policy["a_newer_setting"] != true || fmt.Sprint(policy["approval_rules"]) != "[map[actions:[reveal] approvals:2 environments:[production] product:secrets]]" || fmt.Sprint(policy["never"]) != "[map[actions:[delete] environments:[production] product:postgres]]" || policy["exempt_admins"] != false {
 							return fmt.Errorf("policy sent: %v", policy)
 						}
 						if fmt.Sprint(upstream["limits"]) != "map[calls_per_minute:60 per_caller_per_minute:<nil>]" || !slices.Contains(f.received, "upstream-key-1") {
