@@ -24,7 +24,7 @@ const tabs = [
 function Tabs() {
   const pathname = useLocation({ select: (l) => l.pathname });
   return (
-    <nav className="-mx-1 mt-5 flex gap-1 overflow-x-auto border-b border-line" aria-label="Queues sections">
+    <nav className="-mx-1 mt-5 flex gap-1 overflow-x-auto scroll-fade-x border-b border-line" aria-label="Queues sections">
       {tabs.map((t) => {
         const active = t.href === "/dashboard/queues" ? pathname === t.href : pathname.startsWith(t.href);
         return (

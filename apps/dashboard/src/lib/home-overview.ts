@@ -131,7 +131,7 @@ export function nextSteps(projects: WorkspaceProject[], inventory: Inventory, ag
   return [
     { key: "project", title: "Make a project", detail: "A canvas for one app and everything it needs.", done: projects.length > 0 },
     { key: "resource", title: "Add what it runs", detail: "A service from your code, a database, a cache or a bucket. Idle ones cost nothing.", done: projects.some((p) => p.resources.length > 0) },
-    { key: "repo", title: "Bring your code", detail: "Push a repository to roll or connect one from GitHub.", done: repos },
+    { key: "repo", title: "Bring your code", detail: "Connect a repository from GitHub, or start one on roll, in its project.", done: repos },
     { key: "agent", title: "Put an agent to work", detail: "Connect a computer with `roll agent up`, then say what to get done.", done: agents === true },
   ];
 }

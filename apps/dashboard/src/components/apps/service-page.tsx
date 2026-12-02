@@ -687,7 +687,7 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
         </div>
       )}
 
-      <nav className="mt-6 flex gap-1 overflow-x-auto border-b border-line [scrollbar-width:none]" aria-label="Service">
+      <nav className="mt-6 flex gap-1 overflow-x-auto scroll-fade-x border-b border-line [scrollbar-width:none]" aria-label="Service">
         {SERVICE_TABS.map((t) => (
           <button
             key={t}

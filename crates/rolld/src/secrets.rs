@@ -25,7 +25,7 @@ mod directory;
 pub mod gateway;
 mod github;
 
-mod outside;
+pub(crate) mod outside;
 mod public_ca;
 mod relay;
 mod syncs;
