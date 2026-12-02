@@ -79,8 +79,10 @@ Actions, GitLab, Google, Entra, Azure DevOps…) must name one of that issuer's 
 optional. It also knows every spelling of such an issuer: a trailing `/`, and Google's
 scheme-less `accounts.google.com`.
 
-A realm matches `iss` **byte for byte**, as Elasticsearch's `allowed_issuer` does, and it refuses
-an `allowed_issuer` with spaces in it. Workload identities keep roll-oidc's tolerance of a
+A realm matches `iss` **byte for byte**, as Elasticsearch's `allowed_issuer` does. It takes an
+`allowed_issuer` only in OpenID Connect's one form: an `https://` URL with its host in lower
+case, and no spaces, query or fragment. A trailing `/` stays, because Auth0's and Entra v1's
+`iss` carry one, and exact matching needs it as tokens carry it. Workload identities keep roll-oidc's tolerance of a
 trailing `/` (`Policy::exact_issuer` off), because Entra v1 tokens carry one.
 
 ### Where keys come from

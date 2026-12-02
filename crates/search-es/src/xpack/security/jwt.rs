@@ -168,9 +168,11 @@ impl Config {
         let get = |k: &str| settings.get(k);
         let text = |k: &str| get(k).map(Value::to_es_string).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         let issuer = text("allowed_issuer").ok_or_else(|| bad(format!("realm [{name}]: [allowed_issuer] is required")))?;
-        // Matched byte for byte, as Elasticsearch does: kept exactly as a token carries it.
-        if get("allowed_issuer").and_then(Value::as_str) != Some(issuer.as_str()) || issuer.chars().any(char::is_whitespace) {
-            return Err(bad(format!("realm [{name}]: [allowed_issuer] is the issuer exactly as its tokens' iss carries it, without spaces")));
+        // Matched byte for byte, as Elasticsearch does, so it's stored as tokens carry it, in the
+        // one form an issuer has (OpenID Connect's: an https URL, its host in lower case). A
+        // trailing `/` stays: Auth0's and Entra v1's `iss` carry one.
+        if !normalized_issuer(&issuer) || get("allowed_issuer").and_then(Value::as_str) != Some(issuer.as_str()) {
+            return Err(bad(format!("realm [{name}]: [allowed_issuer] is the issuer exactly as its tokens' iss carries it: an https URL with its host in lower case, no spaces")));
         }
         let audiences = get("allowed_audiences").map(list).unwrap_or_default();
         if audiences.is_empty() {
@@ -292,6 +294,14 @@ impl Config {
             populate_metadata,
         })
     }
+}
+
+/// Whether `issuer` is an OpenID Connect issuer in its one form: `https://`, a lower-case host,
+/// no spaces, query or fragment.
+fn normalized_issuer(issuer: &str) -> bool {
+    let Some(rest) = issuer.strip_prefix("https://") else { return false };
+    let host = rest.split('/').next().unwrap_or_default();
+    !host.is_empty() && host == host.to_ascii_lowercase() && !issuer.chars().any(|c| c.is_whitespace() || c == '?' || c == '#')
 }
 
 /// Members of a JWK that hold secret or private key material.
@@ -705,6 +715,8 @@ mod tests {
             ("GitHub's issuer with a slash", serde_json::json!({ "allowed_issuer": "https://token.actions.githubusercontent.com/" })),
             ("Google's scheme-less issuer", serde_json::json!({ "allowed_issuer": "accounts.google.com" })),
             ("a padded issuer", serde_json::json!({ "allowed_issuer": " https://idp.test" })),
+            ("an issuer in another case", serde_json::json!({ "allowed_issuer": "https://IdP.test" })),
+            ("an issuer over http", serde_json::json!({ "allowed_issuer": "http://idp.test" })),
             ("an oct key in the public keys", with(&es256, serde_json::json!({ "pkc_jwkset": r#"{"keys":[{"kty":"oct","k":"c2VjcmV0"}]}"# }))),
             ("a key-set URL over http", with(&es256, serde_json::json!({ "pkc_jwkset_path": "http://idp.test/jwks" }))),
             ("a private key-set URL", with(&es256, serde_json::json!({ "pkc_jwkset_path": "https://169.254.169.254/jwks" }))),
