@@ -749,6 +749,7 @@ async fn limit(State(g): G, Path(id): Path<String>, ext: Extensions, body: axum:
     let a = g.access.clone();
     let mut up = blocking(move || a.upstream(&id)?.ok_or_else(|| Error::NotFound(format!("no upstream {id}")))).await?;
     if let Some(server) = server {
+        stdio::may_deploy(&ext, up.project.as_deref().unwrap_or_default())?;
         up = g.stdio_update(&up, server).await?;
         tracing::info!(upstream = %up.id, name = %up.name, by = %by(&ext), "a stdio MCP server's run was changed and deployed again");
     }
@@ -1611,6 +1612,9 @@ impl Gateway {
             return Err(Error::BadRequest("a stdio server runs on roll apps, in a project: register it in one (project); the deployment's upstreams are remote".into()));
         }
         self.settings.stdio.as_ref().ok_or_else(|| Error::BadRequest("stdio servers run on roll apps, which isn't on this server".into()))?;
+        if let Some(p) = project {
+            stdio::may_deploy(ext, p)?;
+        }
         let Some(c) = fields.get("credential").filter(|c| !c.is_null()) else { return Ok(None) };
         let c = c.as_object().ok_or_else(|| Error::BadRequest("credential is an object: {value}".into()))?;
         if let Some(k) = c.keys().find(|k| k.as_str() != "value") {

@@ -1278,7 +1278,6 @@ impl AppsNode {
     }
 }
 
-/// roll apps' email to a project's people: roll-accounts' mailer, to each account's own address.
 /// roll apps for the MCP gateway's stdio servers (docs/mcp.md, "stdio servers"): apps' own routes
 /// in process as the operator (the gate decided who may register the upstream in its project),
 /// and its waking proxy, which reaches a closed instance through apps' ingress.
@@ -1306,6 +1305,7 @@ impl roll_mcp::gateway::stdio::Apps for ForMcp {
     }
 }
 
+/// roll apps' email to a project's people: roll-accounts' mailer, to each account's own address.
 pub struct AccountsMail(pub Arc<roll_accounts::Accounts>);
 
 #[async_trait::async_trait]

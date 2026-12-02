@@ -136,6 +136,19 @@ pub(super) fn service_of(url: &str) -> Option<(&str, &str)> {
     url.strip_prefix(STDIO_SCHEME)?.split_once('/').filter(|(s, e)| !s.is_empty() && !e.is_empty())
 }
 
+/// Whether the caller may also run code in `project`'s production, as a stdio server is: apps'
+/// routes are called as the operator, so a grant that reaches only `mcp` (a token's, a person's
+/// session's) never deploys a service through the gateway. No grant: the operator.
+pub(super) fn may_deploy(ext: &axum::http::Extensions, project: &str) -> Result<(), Error> {
+    use roll_auth::scope::{Action, Outcome, Resource};
+    let there = Resource { product: "apps".into(), project: Some(project.to_string()), environment: Some(ENV.into()), protected: Some(true), ..Default::default() };
+    let grants = [roll_auth::Grant::on(ext), roll_auth::SessionGrant::on(ext)];
+    if grants.into_iter().flatten().all(|g| g.allows(&there, Action::Deploy) == Outcome::Allow) {
+        return Ok(());
+    }
+    Err(Error::Forbidden(format!("a stdio server runs as a roll apps service in project {project}: it takes deploy on apps' production there too")))
+}
+
 impl Gateway {
     fn apps(&self) -> Result<&dyn Apps, Error> {
         self.settings.stdio.as_deref().ok_or_else(|| Error::BadRequest("stdio servers run on roll apps, which isn't on this server".into()))

@@ -1622,6 +1622,10 @@ async fn a_stdio_server_is_pinned_shared_and_in_a_project() {
         assert_eq!(s, StatusCode::BAD_REQUEST, "{why}: {out}");
         assert!(out["error"].as_str().unwrap_or_default().contains(why), "{why}: {out}");
     }
+    // A token that may manage upstreams but not deploy on apps there never runs code through one.
+    let mcp_only = d.token(json!([{ "product": "mcp", "resources": "*", "actions": { "read": "allow", "admin": "allow" } }])).await;
+    let (s, out) = d.http(&mcp_only, Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": "t", "stdio": pinned, "project": project }))).await;
+    assert!(s == StatusCode::FORBIDDEN && out["error"].as_str().unwrap_or_default().contains("deploy on apps"), "{s}: {out}");
     let with_ref = json!({ "name": "t", "stdio": { "env": "TOKEN", "image": pinned["image"], "args": pinned["args"] }, "project": project, "credential": { "value": "roll://production/TOKEN" } });
     let (s, out, _) = d.person("usr_ada", Method::POST, "/v1/mcp/upstreams", Some(with_ref)).await;
     assert!(s == StatusCode::BAD_REQUEST && out["error"].as_str().unwrap().contains("roll:// reference"), "{out}");
