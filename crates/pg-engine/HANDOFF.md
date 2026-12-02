@@ -25567,6 +25567,47 @@ prefix. (3) Storage's ~80 instructions a row in each of the two range reads (`ru
 `fill_batch_rows`): the index's entries are made into rows of a batch only for `fetch_dense_ref` to read their data
 keys back.
 
+## Analytic CPU, round 23, third part: a reordered heap's displaced rows kept between scans, its batches passed whole (agent 360)
+
+BENCH "Analytic CPU, round 23, third part" has the tables. The brief's item 3: the sequential scan of part costs 860
+instructions a row where lineitem's cost about 450; 359's profile had `DisplacedFill::fill`,
+`sizing::displaced_inserts` and `Heap::inserted_in_heap_order` at 7% of q20. part is under the heap model's size
+and a COPY put 84 of its 200,000 rows in an earlier page's free space, so every scan of it (q02, q14, q16, q17, q19,
+q20) reads its keys in heap order with those rows moved to their places. Measured on origin's `02ea0b529c`; handed in as `cand/a360-4`, rebased onto `994a7bb2b5` (`cand/a360-3` holds the same code on `02ea0b529c`).
+
+**What changed** (`catalog/heapsim.rs`, `exec/sizing.rs`, `exec/parscan.rs`, a line of `exec/scan.rs`).
+
+- **The displaced rows are kept in the heap model** (`Heap::displaced_kept`, `keep_displaced`,
+  `sizing::displaced_inserts`). Each scan listed every key of the table in heap order
+  (`inserted_in_heap_order`: 200,000 keys through the pages' line pointers) and found the longest rising run
+  again (`heaporder::displaced`). The answer, the displaced rows' keys with their places and anchors, is kept
+  beside the heap with what `inserted_in_heap_order` reads of it as numbers (`displaced_sig`: the count of
+  versions written and rows deleted or rekeyed, the versions held, the keys, the rows, the pending updates, the
+  pages), and is the next scan's while those hold; "the model can't name them" is kept the same way. Unit test
+  `kept_displaced_rows_go_with_a_change`. The list is shared (`Arc`), 84 keys for part.
+- **`DisplacedFill::fill` passes a batch through whole** when none of its rows is passed over and no displaced
+  row comes before one of them: the source fills the caller's batch directly. Before, every row of every batch
+  was compared with the next key to pass over and the next anchor and pushed again into the caller's batch. A
+  batch that has such a row is taken a row at a time as before.
+
+**Measured** (BENCH has the tables; plain dist b3 = origin's `02ea0b529c` against n3). The 22, two passes each:
+q22 -18.99%, q19 -17.07%, q20 -9.43%, q08 -6.63%, q02 -4.53%, q07 -2.50%, q10 -1.22%, the rest within +-0.24%, the 22
+71.882 -> 71.347 G (-0.74%), hashes equal, peak memory level. q22's and q08's gains are the same path over the other
+tables the model keeps reordered (only part's and supplier's counts were looked at). q02, q07, q08, q10, q11, q14,
+q16, q17, q19, q20 and q22: pg_stat rows and EXPLAIN ANALYZE as the base's at the default work_mem, 256 kB and 64 kB;
+one pg_statio heap-block count of q17's parallel lineitem scan moves by one block, as it does between two runs of the
+base. Point select and range reads level. `crash-binary.py` ok; `quick-check.sh` with `QC_CHECKED=1` on
+the code on `02ea0b529c` (`2a5aceb4a5`) and again rebased onto `994a7bb2b5` (`dd73da0d12`): all ok, 442 tests in 12 binaries in both builds, regress 51,148 / 51,150 with none newly
+differing, isolation 1,647 / 1,648, pg_dump 14,609.
+
+**Left.** The rows passed over (`skip`) and the displaced rows' own reads (one `scan_snap` each, 84 for part) are
+still made by each scan. q11's joined wide row (the brief's last item): a projection over a nested loop asking for
+only the columns it reads (`Node::project_columns` at the first row, the expressions remapped) left q11 at 0.635 G
+either way (plain dist, one binary with a run-time switch, one run each; lane C at 4.7 foreign cores). Not looked
+into further: on cand/a360 the nested loop under q11's aggregate is read through `Ahead`, whose rows are made from
+the outer row and the batch's values, which may be where the saving went. Dropped, not handed in (`wip/a360-work`, commit "a projection's input
+rows of the columns it reads").
+
 ## Analytic CPU, round 23, second part: a hash join's batch files and tuple lengths over a run's shared leading values (agent 360)
 
 BENCH "Analytic CPU, round 23, second part" has the tables. The brief's item 2 for q02: the hash build's rows carry

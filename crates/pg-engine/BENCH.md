@@ -2985,6 +2985,66 @@ resolve under 5% at this load.
 
 The plans are PostgreSQL's in all three. b1 planned none of them (more than eight items: the tree as written).
 
+## Analytic CPU, round 23, third part: a reordered heap's displaced rows kept between scans, its batches passed whole (2026-12-02, agent 360)
+
+HANDOFF "Analytic CPU, round 23, third part" has what it means. Plain dist builds: **b3** = origin's `02ea0b529c`,
+**n3** = this change on it. Harness as the first part's (`~/.cache/a360/bench`); the machine at load 60-115, lanes at
+4.6-7.3 foreign cores.
+
+### TPC-H SF1, the 22 (lane C, two passes each, b3 / n3 / n3 / b3; hashes equal in every pass)
+
+| | plain b3 -> n3 |
+|---|---|
+| q01 | 7.3954 -> 7.3953 (-0.00%) |
+| q02 | 1.8164 -> 1.7340 (-4.53%) |
+| q03 | 3.4635 -> 3.4644 (+0.03%) |
+| q04 | 0.9590 -> 0.9595 (+0.05%) |
+| q05 | 1.8938 -> 1.8938 (-0.00%) |
+| q06 | 2.9034 -> 2.9036 (+0.01%) |
+| q07 | 2.3635 -> 2.3043 (-2.50%) |
+| q08 | 1.1860 -> 1.1074 (-6.63%) |
+| q09 | 7.2029 -> 7.2040 (+0.02%) |
+| q10 | 4.5788 -> 4.5232 (-1.22%) |
+| q11 | 0.6333 -> 0.6324 (-0.15%) |
+| q12 | 5.9274 -> 5.9269 (-0.01%) |
+| q13 | 3.8526 -> 3.8620 (+0.24%) |
+| q14 | 1.3421 -> 1.3438 (+0.12%) |
+| q15 | 1.1220 -> 1.1224 (+0.03%) |
+| q16 | 2.1721 -> 2.1684 (-0.17%) |
+| q17 | 1.3689 -> 1.3686 (-0.03%) |
+| q18 | 14.9868 -> 14.9869 (+0.00%) |
+| q19 | 0.4591 -> 0.3807 (-17.07%) |
+| q20 | 0.8266 -> 0.7486 (-9.43%) |
+| q21 | 4.8434 -> 4.8432 (-0.00%) |
+| q22 | 0.5850 -> 0.4739 (-18.99%) |
+| the 22 | 71.882 -> 71.347 (-0.74%) |
+
+The tables the heap model keeps whose rows the load's COPY put out of key order are scanned through `DisplacedFill`
+(part: 84 of 200,000 rows displaced, supplier: 12 of 10,000, from a temporary log line in the first form; the others
+not itemized). q22, q19, q20, q08, q02, q07 and q10 move together; the rest within +-0.24%.
+
+### Scan counts and EXPLAIN ANALYZE (`st.sh`, b3 against n3)
+
+q02, q07, q08, q10, q11, q14, q16, q17, q19, q20 and q22 at the default work_mem, 256 kB and 64 kB: the results,
+every pg_stat row and the EXPLAIN ANALYZE output the same line for line. One pg_statio line differs, by one block:
+q17's `lineitem` heap blocks (1,318-1,322 in the runs of either binary; b3 against b3 again differs there the same
+way: a parallel scan's workers' chunk ends).
+
+### Point select and range reads (`oltp.sh`, user instructions a read; lanes A and B at 5.2-6.4 foreign cores)
+
+| | b3 | n3 |
+|---|---|---|
+| point select, b3 then n3 | 36,682 | 37,472 |
+| point select, n3 then b3 | 36,881 | 39,382 |
+| 100 rows, b3 then n3 | 307,208 | 328,008 |
+| 100 rows, n3 then b3 | 310,776 | 300,569 |
+| 1,000 rows, three pairs | 1,783,849 / 1,952,520 / 2,004,982 | 1,955,401 / 1,987,325 / 1,987,042 |
+
+Level within the lanes' load (the pairs cross; b3's first 1,000-row cell is the outlier). Neither path reads a
+reordered heap through a sequential scan.
+
+`tools/crash-binary.py` on n3 (seed 1, 7 rounds): ok.
+
 ## Analytic CPU, round 23, second part: a hash join's batch files and tuple lengths over a run's shared leading values (2026-12-02, agent 360)
 
 HANDOFF "Analytic CPU, round 23, second part" has what it means. Plain dist builds: **c1** = cand/a360's code on
