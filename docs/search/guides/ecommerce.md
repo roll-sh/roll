@@ -4,6 +4,11 @@ Product search for a shop: a mapping that serves both full-text search and filte
 counts, sorting, popular products first, merchandising rules that pin or hide products, and click
 analytics. About fifteen minutes.
 
+To start with no mapping to write, read [App search in five minutes](app-search.md) first:
+`roll search index create shop products --preset app` takes any product JSON and gives a page one
+call with typos, prefixes, highlights and facets. This guide designs the mapping and queries by
+hand, for the control that comes after.
+
 ## Before you start
 
 You need a cluster, its URL and a key, as in [the first query](README.md#the-first-query-in-a-minute).

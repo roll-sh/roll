@@ -7,8 +7,8 @@
 //!
 //! - the index's dynamic templates: a string is `text` with a `keyword` subfield (facets, filters
 //!   and sorting) and a `search_as_you_type` one (`prefix`: prefixes as you type, from the index,
-//!   not a query-time expansion); a number or a boolean keeps its type and gets a `keyword` too,
-//!   so every field facets the same way; a date stays a `date`;
+//!   not a query-time expansion); a number, a boolean or a date keeps its type (ranges and sorts
+//!   work on it) and gets a `keyword` too, so every field facets the same way;
 //! - the application's template: every word typo-tolerant (`fuzziness: AUTO:4,8`, Algolia's 4 and
 //!   8 letters for one and two typos, the first letter exact), the last word also a prefix
 //!   (`bool_prefix` on the `prefix` subfields), highlights on every text field (a prefix match
@@ -51,6 +51,7 @@ pub fn index_body() -> Value {
                 { "longs": typed("long") },
                 { "doubles": typed("double") },
                 { "booleans": typed("boolean") },
+                { "dates": typed("date") },
             ]
         }
     })
@@ -167,16 +168,37 @@ fn refused(status: u16, body: &[u8]) -> ControlError {
 mod tests {
     use super::*;
 
+    /// The REST fixture checked against Elasticsearch 9.5.5 (`search-es/tests/fixtures/xpack/
+    /// app_preset.json`) puts what the preset puts: the same mappings, and a template that renders
+    /// the same search body for every search the fixture makes.
     #[test]
-    fn the_template_renders_to_a_search_body() {
-        let t = search_painless::mustache::Template::compile(&template_source(), &[]).expect("compiles");
-        let params = json!({ "q": "lap", "from": 0, "size": 10, "facets": ["brand", "price"], "filters": { "term": { "brand.keyword": "Acme" } }, "sort": [{ "price": "desc" }] });
-        let out = t.render_json(&params).expect("renders");
-        let body: Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"));
-        assert_eq!(body["aggs"]["price"]["terms"]["field"], "price.keyword");
-        assert_eq!(body["query"]["bool"]["filter"][0]["term"]["brand.keyword"], "Acme");
-        assert_eq!(body["sort"][0]["price"], "desc");
-        let empty: Value = serde_json::from_str(&t.render_json(&json!({ "q": "", "from": 0, "size": 10 })).unwrap()).unwrap();
-        assert_eq!(empty["query"]["bool"]["must"][0], json!({ "match_all": {} }));
+    fn the_fixture_checked_against_elasticsearch_is_the_preset() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../search-es/tests/fixtures/xpack/app_preset.json");
+        let fx: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let steps = fx["steps"].as_array().unwrap();
+        let step = |prefix: &str| steps.iter().find(|s| s["req"].as_str().unwrap().starts_with(prefix)).unwrap_or_else(|| panic!("{prefix}"));
+        assert_eq!(step("PUT /compat-xpack-products")["body"], index_body());
+        let put = &step("PUT /_application/search_application/")["body"];
+        let index = put["indices"][0].as_str().unwrap();
+        let mut ours = application_body(index);
+        let render = |src: &str, params: &Value| -> Value {
+            let t = search_painless::mustache::Template::compile(src, &[]).expect("compiles");
+            let out = t.render_json(params).expect("renders");
+            serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"))
+        };
+        let theirs = put["template"]["script"]["source"].as_str().unwrap().to_string();
+        let mine = ours["template"]["script"]["source"].as_str().unwrap().to_string();
+        let mut searched = 0;
+        for s in steps.iter().filter(|s| s["req"].as_str().unwrap().ends_with("/_search") && s["status"] == 200) {
+            let mut params = put["template"]["script"]["params"].clone();
+            for (k, v) in s["body"]["params"].as_object().unwrap() {
+                params[k] = v.clone();
+            }
+            assert_eq!(render(&mine, &params), render(&theirs, &params), "{params}");
+            searched += 1;
+        }
+        assert!(searched >= 5);
+        ours["template"]["script"]["source"] = put["template"]["script"]["source"].clone();
+        assert_eq!(&ours, put);
     }
 }

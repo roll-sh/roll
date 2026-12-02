@@ -64,6 +64,19 @@
                   }
                 }
               }
+            },
+            {
+              "dates": {
+                "match_mapping_type": "date",
+                "mapping": {
+                  "type": "date",
+                  "fields": {
+                    "keyword": {
+                      "type": "keyword"
+                    }
+                  }
+                }
+              }
             }
           ]
         }
@@ -201,6 +214,19 @@
                     "type": "boolean"
                   }
                 }
+              },
+              {
+                "dates": {
+                  "match_mapping_type": "date",
+                  "mapping": {
+                    "fields": {
+                      "keyword": {
+                        "type": "keyword"
+                      }
+                    },
+                    "type": "date"
+                  }
+                }
               }
             ],
             "properties": {
@@ -263,7 +289,12 @@
                 }
               },
               "released": {
-                "type": "date"
+                "type": "date",
+                "fields": {
+                  "keyword": {
+                    "type": "keyword"
+                  }
+                }
               },
               "stock": {
                 "type": "long",
@@ -287,7 +318,7 @@
       },
       "status": 200,
       "response": {
-        "took": 247,
+        "took": 25,
         "timed_out": false,
         "_shards": {
           "total": 1,
@@ -372,7 +403,7 @@
       },
       "status": 200,
       "response": {
-        "took": 50,
+        "took": 41,
         "timed_out": false,
         "_shards": {
           "total": 1,
@@ -438,7 +469,7 @@
       },
       "status": 200,
       "response": {
-        "took": 196,
+        "took": 178,
         "timed_out": false,
         "_shards": {
           "total": 1,
@@ -489,7 +520,7 @@
       },
       "status": 200,
       "response": {
-        "took": 104,
+        "took": 41,
         "timed_out": false,
         "_shards": {
           "total": 1,
@@ -575,7 +606,7 @@
       },
       "status": 200,
       "response": {
-        "took": 49,
+        "took": 15,
         "timed_out": false,
         "_shards": {
           "total": 1,
@@ -687,7 +718,7 @@
       },
       "status": 200,
       "response": {
-        "took": 38,
+        "took": 36,
         "timed_out": false,
         "_shards": {
           "total": 1,
@@ -722,6 +753,98 @@
               }
             }
           ]
+        }
+      }
+    },
+    {
+      "req": "POST /_application/search_application/compat-xpack-products-search/_search",
+      "body": {
+        "params": {
+          "facets": [
+            "released"
+          ],
+          "filters": {
+            "range": {
+              "released": {
+                "gte": "2025-01-01"
+              }
+            }
+          },
+          "sort": [
+            {
+              "released": "desc"
+            }
+          ]
+        }
+      },
+      "status": 200,
+      "response": {
+        "took": 18,
+        "timed_out": false,
+        "_shards": {
+          "total": 1,
+          "successful": 1,
+          "skipped": 0,
+          "failed": 0
+        },
+        "hits": {
+          "total": {
+            "value": 2,
+            "relation": "eq"
+          },
+          "max_score": null,
+          "hits": [
+            {
+              "_index": "compat-xpack-products",
+              "_id": "3",
+              "_score": null,
+              "_source": {
+                "name": "Mechanical keyboard",
+                "brand": "Acme",
+                "category": "accessories",
+                "price": 89.0,
+                "stock": 40,
+                "in_stock": true,
+                "released": "2025-06-11"
+              },
+              "sort": [
+                1749600000000
+              ]
+            },
+            {
+              "_index": "compat-xpack-products",
+              "_id": "1",
+              "_score": null,
+              "_source": {
+                "name": "Laptop Pro 14",
+                "brand": "Acme",
+                "category": "computers",
+                "price": 1299.0,
+                "stock": 12,
+                "in_stock": true,
+                "released": "2025-03-01"
+              },
+              "sort": [
+                1740787200000
+              ]
+            }
+          ]
+        },
+        "aggregations": {
+          "released": {
+            "doc_count_error_upper_bound": 0,
+            "sum_other_doc_count": 0,
+            "buckets": [
+              {
+                "key": "2025-03-01",
+                "doc_count": 1
+              },
+              {
+                "key": "2025-06-11",
+                "doc_count": 1
+              }
+            ]
+          }
         }
       }
     },

@@ -290,6 +290,29 @@ allowlists". `crates/search-control/tests/control.rs` `ip_allowlists_turn_addres
 `the_audit_log_names_who_did_what_through_roll` and `tests/cluster.rs`
 `a_forward_carries_the_clients_address_to_the_owner` cover it.
 
+**App search with no mapping** (the `app` preset; Algolia's, Typesense's and Meilisearch's first
+ten minutes; guides/app-search.md). `roll search index create <cluster> <index> --preset app`, the
+new-index editor's **Start from: app search**, or `POST …/indices/{index}/preset` with
+`{"preset": "app"}` (MCP `search_create_app_index`) makes the index with dynamic templates (a
+string is `text` with `keyword` and `search_as_you_type` (`prefix`) subfields; a number, boolean or
+date keeps its type with a `keyword` subfield) and the search application `<index>-search` over it.
+Its template takes `{"params": {"q", "filters", "facets", "sort", "from", "size"}}` (its dictionary
+refuses anything else): every word typo-tolerant (`fuzziness: AUTO:4,8`, `prefix_length: 1`), the
+last a prefix (`bool_prefix` on the `prefix` subfields), highlights on every text field (prefix
+matches too, through a `highlight_query`), no `q` for every document, `filters` as one query, and
+up to 20 `facets` as `terms` aggregations on `<field>.keyword` named after the field (rendered by
+position: Mustache can't tell a list's last item). A browser key made for the application
+(`roll search browser-keys create <cluster> <name> --application <index>-search`) runs only that
+search. Both are Elasticsearch's own objects, so a stock client calls them and the owner can edit
+them. The preset refuses an index or an `<index>-search` name that exists (409: putting the
+application would move an alias of that name), and OpenSearch-flavor clusters (400: no search
+applications); the index is deleted again if the application can't be put. `roll-access` classes
+the route as a write of the index. `search-es/tests/fixtures/xpack/app_preset.json` holds what
+Elasticsearch 9.5.5 answers for the preset's index and searches (and `app_preset.rs`'s unit test
+checks the fixture is the preset); `crates/search-control/tests/control.rs`
+`an_app_preset_index_searches_pushed_json_from_the_browser` and roll-cli's
+`an_app_preset_index_is_searchable_from_a_browser_key` cover the flow.
+
 **Search from the browser** (Algolia's search-only and secured API keys, Typesense's scoped keys,
 Meilisearch's tenant tokens, Elastic Cloud's per-deployment `http.cors.*` and Elastic's search
 applications). A web page calls a cluster directly, with no backend of its own in front:
@@ -1009,6 +1032,7 @@ origins (browser search), once they're on main.
 | POST | `/v1/search/clusters/{id}/migrate/inspect` | list another Elasticsearch, OpenSearch, Algolia, Typesense or Meilisearch's indices for a migration ("Migrating into roll" above) |
 | POST | `/v1/search/clusters/{id}/migrate` | copy (or, `dry_run`, plan) picked indices' definitions and start their copy tasks (above) |
 | GET, PUT, DELETE | `/v1/search/clusters/{id}/indices/{index}` | Elasticsearch's `GET`/`PUT`/`DELETE /<index>`: mappings, settings and aliases; create (body: `mappings`, `settings`); delete |
+| POST | `/v1/search/clusters/{id}/indices/{index}/preset` | `{"preset": "app"}`: the index with the app preset's dynamic templates and its search application `<index>-search` ("App search with no mapping" above) → `{preset, index, application, search}`; 409 when the index or `<index>-search` exists, 400 on an OpenSearch-flavor cluster |
 | GET, PUT | `/v1/search/clusters/{id}/indices/{index}/mapping` | `GET`/`PUT /<index>/_mapping` |
 | GET, PUT | `/v1/search/clusters/{id}/indices/{index}/settings` | `GET`/`PUT /<index>/_settings`. A write names one index; the engine refuses private, internal and managed settings to it as to any client (`can not update private setting`). Turns on `index.roll.analytics.enabled` and `index.roll.suggestions.*`. A body naming a lifecycle (`index.lifecycle.*`, OpenSearch ISM's `index_state_management`) is `delete` in roll's permissions, not `write`: its policy can delete the index |
 | POST | `/v1/search/clusters/{id}/indices/{index}/explain/{doc}` | `POST /<index>/_explain/<id>` (a body with `query`, or `?q=`; a read) |
@@ -1782,7 +1806,10 @@ Then:
 - item 15: judgment-list routes classified by the list's index;
 - item 16 (cold start at size): the lazy-sections build rerun under one load before deciding;
 - item 11: `roll search chat` on a TTY prints a visible break if a terminal deletes U+2060;
-- the review's other gaps, in its order: app search without a designed mapping (8); a live tail
+- **app search without a designed mapping** (gap 8, in progress on `feature/search-app-preset`: the
+  `app` preset in the CLI, the new-index editor, `/v1/search` and MCP, a search application a
+  browser key calls once, guides/app-search.md);
+- the review's other gaps, in its order: a live tail
   and export in Discover, and an app's logs one click from the app (9); dashboard component tests
   and a search coverage map (10); a path from roll streams into search (11); region, uptime and a
   status page (12); a version policy, with Elasticsearch 9.6 out (13); a cluster's metrics, slow
