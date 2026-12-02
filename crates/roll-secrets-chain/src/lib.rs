@@ -427,12 +427,18 @@ pub fn link(prev: &str, project: &str, e: &AuditEntry) -> String {
 /// The hash of a row whose canonical bytes are `canonical` after `prev`, hex: [`link`] for a chain
 /// whose rows have a canonical form of their own (labelled, so neither's bytes pass as the other's).
 pub fn link_bytes(prev: &str, canonical: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut h = Sha256::new();
-    let mut p = Vec::with_capacity(prev.len() + 8);
-    put(&mut p, prev);
-    h.update(&p);
+    h.update((prev.len() as u64).to_be_bytes());
+    h.update(prev.as_bytes());
     h.update(canonical);
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    // Hex without a `format!` a byte: the audit writer links every row on its one thread.
+    let mut out = String::with_capacity(64);
+    for b in h.finalize() {
+        out.push(HEX[usize::from(b >> 4)] as char);
+        out.push(HEX[usize::from(b & 15)] as char);
+    }
+    out
 }
 
 /// What a walk reads of a row of another chain ([`Walk::push_linked`]): its place, its stored hash,

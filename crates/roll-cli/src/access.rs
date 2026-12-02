@@ -1910,7 +1910,7 @@ pub async fn mcp(api: &Api, json_out: bool, cmd: Mcp) -> anyhow::Result<()> {
                 println!("approvals are also posted to {} in {}; decided there by {}", s(&v["chat"]["channel"]), s(&v["chat"]["install"]), who.join(", "));
             }
         }
-        Mcp::Audit { what: Some(AuditCmd::Verify { since, file, jwks, save }), .. } => return verify_audit(&api, json_out, since, file, jwks, save).await,
+        Mcp::Audit { what: Some(AuditCmd::Verify { since, file, jwks, save }), .. } => return verify_audit(api, json_out, since, file, jwks, save).await,
         Mcp::Audit { what: Some(AuditCmd::Digests { limit }), .. } => {
             let d = api.get(&format!("/v1/access/audit/digests?limit={limit}")).await?;
             if json_out {

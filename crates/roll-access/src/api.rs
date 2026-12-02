@@ -1592,7 +1592,7 @@ struct DigestsQuery {
 /// with. The whole log's, so not a person's who isn't an admin.
 async fn audit_digests(State(a): S, ext: Extensions, Query(q): Query<DigestsQuery>) -> crate::Result<Json<Value>> {
     if let Who::User(_) = who(&a, &ext)? {
-        return Err(Error::Forbidden("the audit log's digests are the whole log's: an admin's".into()));
+        return Err(Error::NotFound("the audit log's digests are the whole log's, an admin's: there's none of a person's own".into()));
     }
     Ok(Json(blocking(a, move |a| a.store.audit_digests(q.limit.unwrap_or(100))).await?))
 }
@@ -1783,9 +1783,10 @@ async fn audit(State(a): S, ext: Extensions, Query(mut q): Query<AuditQuery>) ->
         let headers = [(axum::http::header::CONTENT_TYPE, "text/csv; charset=utf-8"), (axum::http::header::CONTENT_DISPOSITION, "attachment; filename=\"roll-audit.csv\"")];
         return Ok((headers, audit_csv(&events, &names)).into_response());
     }
-    // Each row with its place in the chain (docs/permissions.md, "Tamper evidence").
+    // An export's rows with their place in the chain (docs/permissions.md, "Tamper evidence"); a
+    // page's without it (an agent reading the log has no use for hashes).
     let rows = chained.iter().map(|r| {
-        let (e, mut v) = (&r.event, r.to_json());
+        let (e, mut v) = (&r.event, if jsonl { r.to_json() } else { json!(r.event) });
         for (field, id) in [("actor_handle", actor_of(e)), ("resource_handle", e.resource.as_deref())] {
             if let Some(h) = id.and_then(|id| names.get(id)) {
                 v[field] = json!(h);
