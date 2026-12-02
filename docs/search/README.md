@@ -1767,9 +1767,9 @@ Then:
 - the size ceiling's follow-ups (gap 5; measured in docs/benchmarks/search.md, "Size ceiling":
   one shard to 65.9M documents / 9.7 GiB on 4 cores, nothing broke; segments pile up past ~20,000
   docs/s a shard):
-  - persistent shards merging on more than one thread, with a fleet fairness rule
-    (`persist/mod.rs` `merge_threads: 1`; 4 threads held 21–172 segments where 1 reached 2,100
-    at 4 GiB);
+  - persistent shards merging on more than one thread, with a fleet fairness rule: in review
+    (feature/search-merge-threads: a node pool of `cores / 2` extra threads beside each merging
+    shard's own, split by owner, cluster and shard; docs/search/architecture.md, "Write path");
   - searches ahead of bulk work on a busy node (a top-10 match: 91 ms at 20,000 docs/s, 2.4 ms
     idle);
   - `search-dev`'s node budget from the cgroup's `memory.max`;
