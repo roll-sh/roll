@@ -1608,9 +1608,10 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/search/clusters/{id}/password", "search", ADMIN, one(PG, "cluster")).capable(&[Action::Reveal]).lends(Lend::Each(search_secret_write)),
     // A deleted cluster back (its id still resolves while it is kept): a write, like a create.
     row("POST", "/v1/search/clusters/{id}/restore", "search", W, one(PG, "cluster")),
-    // A branch's indices back to a copy of it (roll previews' restore points): it discards what
+    // A cluster's indices back in place, to a moment inside its history (`at`, keeping an undo
+    // copy) or to a copy of it (`from`: previews' restore points, an undo copy): it discards what
     // was written since, so a delete, as every reset is; the copy named in the body is one the
-    // caller may write (search checks it).
+    // caller may write, and whose IP allowlist admits it (search checks both).
     row("POST", "/v1/search/clusters/{id}/reset", "search", D, one(PG, "cluster")),
     // Any request as the cluster's owner. One that answers or sets a credential (decided by
     // search on the API the cluster routes it to) needs reveal too: the gate says whether the
