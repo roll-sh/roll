@@ -4361,3 +4361,41 @@ async fn who_can_do_x_on_a_resource() {
     assert_eq!(lines(&mine), vec![("usr_cy".to_string(), "person allow".to_string())]);
     assert_eq!(lines(&d.as_user("usr_eve", Method::GET, &path, None).await.1), vec![]);
 }
+
+/// A rule's time window (docs/permissions.md, "Time windows"): a deploy rule with hours allows only
+/// inside its window, asked at a time through `/check`'s `at`, and a malformed window is refused at
+/// creation; an `agents_ask` entry with hours holds an agent's call only inside its own window.
+#[tokio::test]
+async fn a_rule_holds_only_during_its_hours() {
+    use chrono::Timelike;
+    let d = Daemon::new(0);
+    let work = json!({ "days": ["mon", "tue", "wed", "thu", "fri"], "from": "09:00", "to": "18:00", "tz": "Europe/Berlin" });
+    let (token, _) = d.token(json!([{ "product": "apps", "resources": "*", "hours": work, "actions": { "deploy": "allow" } }]), json!({})).await;
+    let check = |at: &str| json!({ "method": "POST", "path": "/v1/apps/services/svc_a/environments/production/deploys", "body": {}, "at": at });
+    // 2026-12-07 is a Monday: inside at 10:00 in Berlin, outside at 19:00 and on Saturday.
+    for (at, decision) in [("2026-12-07T09:00:00Z", "allow"), ("2026-12-07T19:00:00+01:00", "deny"), ("2026-12-12T10:00:00+01:00", "deny")] {
+        let (s, c) = d.call(&token, Method::POST, "/v1/access/check", Some(check(at))).await;
+        assert_eq!((s, c["decision"].as_str()), (StatusCode::OK, Some(decision)), "{at}: {c}");
+    }
+    assert_eq!(d.call(&token, Method::POST, "/v1/access/check", Some(check("monday"))).await.0, StatusCode::BAD_REQUEST);
+    let bad = json!({ "name": "x", "rules": [{ "product": "apps", "resources": "*", "hours": { "from": "09:00", "to": "18:00", "tz": "Mars/Olympus" }, "actions": { "deploy": "allow" } }] });
+    let (s, e) = d.call(OPERATOR, Method::POST, "/v1/access/tokens", Some(bad)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
+
+    // An agent's delete asks a person only inside the `agents_ask` entry's window (around now, or
+    // hours away from it).
+    let (pg, _) = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "read": "allow", "delete": "allow" } }]), json!({})).await;
+    let h = chrono::Utc::now().hour() as i64;
+    let window = |from: i64, to: i64| json!({ "from": format!("{:02}:00", from.rem_euclid(24)), "to": format!("{:02}:00", to.rem_euclid(24)), "tz": "UTC" });
+    for (hours, held) in [(window(h - 1, h + 2), true), (window(h + 3, h + 5), false)] {
+        let policy = json!({ "agents_ask": [{ "product": "postgres", "actions": ["delete"], "hours": hours }] });
+        let (s, e) = d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(policy)).await;
+        assert_eq!(s, StatusCode::OK, "{e}");
+        let (s, out) = d.via_mcp_body(&pg, Method::DELETE, "/v1/projects/pa").await;
+        if held {
+            assert_eq!((s, out["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "{hours}: {out}");
+        } else {
+            assert_ne!(s, StatusCode::FORBIDDEN, "{hours}: {out}");
+        }
+    }
+}
