@@ -59,6 +59,7 @@ use axum::routing::post;
 use axum::{Json, Router};
 use futures::StreamExt;
 use roll_access::evaluate::McpCall;
+use roll_access::upstreams::ItemKind;
 use roll_auth::scope::Action;
 use serde_json::{Value, json};
 use std::future::Future;
@@ -206,10 +207,11 @@ async fn seen_by(State(m): State<Mcp>, axum::extract::Path(id): axum::extract::P
         }
         _ => None,
     };
-    let upstream = offered(&m, true, grant.user.as_deref()).await;
+    let (upstream, items) = offered(&m, true, grant.user.as_deref()).await;
     let ctx = Ctx {
         m,
         upstream,
+        items,
         fronts: false,
         headers: HeaderMap::new(),
         principal: Principal::Grant(grant),
@@ -259,8 +261,8 @@ async fn toolset_costs(State(m): State<Mcp>, ext: Extensions) -> Response {
     if !caller {
         return unauthorized(&m.config);
     }
-    let upstream = offered(&m, true, ext.get::<roll_auth::SignedIn>().map(|p| p.user.as_str())).await;
-    let ctx = Ctx { m, upstream, fronts: false, headers: HeaderMap::new(), principal: Principal::Operator, ip: None, session: None, url_elicitation: false, form_elicitation: false, links: false, modern: false, toolsets: None, readonly: false, metadata: false, search: false, lockdown: false, pick: Default::default(), tasks: false, ui: false, client: None, connection: None, as_user: false, names: Default::default() };
+    let (upstream, items) = offered(&m, true, ext.get::<roll_auth::SignedIn>().map(|p| p.user.as_str())).await;
+    let ctx = Ctx { m, upstream, items, fronts: false, headers: HeaderMap::new(), principal: Principal::Operator, ip: None, session: None, url_elicitation: false, form_elicitation: false, links: false, modern: false, toolsets: None, readonly: false, metadata: false, search: false, lockdown: false, pick: Default::default(), tasks: false, ui: false, client: None, connection: None, as_user: false, names: Default::default() };
     let mut by: std::collections::BTreeMap<String, (usize, usize, usize)> = Default::default();
     for t in ctx.tools() {
         let e = by.entry(t["_meta"]["roll/product"].as_str().unwrap_or("code").to_string()).or_default();
@@ -537,21 +539,26 @@ async fn handle(State(m): State<Mcp>, uri: axum::http::Uri, ext: Extensions, hea
     // The upstream servers' tools offered now, read once for the request, and only for one that
     // lists or runs them (each upstream is asked what it lists at most every half minute). A call
     // of roll's own tool never waits on an upstream that's down.
+    // Their prompts and resources likewise, for a request that lists or reads one.
+    let upstream_named = |n: Option<&str>| n.is_some_and(|n| n.contains(roll_access::upstreams::SEPARATOR));
     let wants_tools = messages.iter().any(|m| match m["method"].as_str() {
-        Some("tools/list" | "subscriptions/listen") => true,
+        Some("tools/list" | "subscriptions/listen" | "prompts/list" | "resources/list" | "resources/templates/list") => true,
         Some("tools/call") => m["params"]["name"].as_str().is_some_and(|n| n.contains(roll_access::upstreams::SEPARATOR) || [search::FIND, search::RUN, search::RUN_READ].contains(&n)),
+        Some("prompts/get") => upstream_named(m["params"]["name"].as_str()),
+        Some("completion/complete") => upstream_named(m["params"]["ref"]["name"].as_str()),
+        Some("resources/read") => m["params"]["uri"].as_str().is_some_and(|u| u.starts_with(gateway::URI_PREFIX)),
         _ => false,
     });
     // An upstream that takes each person's own sign-in lists to the person this request acts
     // for (the gate signed them in: their token's person), once they've connected.
-    let upstream = offered(&m, wants_tools, ext.get::<roll_auth::SignedIn>().map(|p| p.user.as_str())).await;
+    let (upstream, items) = offered(&m, wants_tools, ext.get::<roll_auth::SignedIn>().map(|p| p.user.as_str())).await;
     // Whether to tell the model about them: asked of the registry alone as a connection opens.
     let opens = messages.iter().any(|m| matches!(m["method"].as_str(), Some("initialize" | "server/discover")));
     let fronts = match &m.config.gateway {
         Some(g) if opens => g.any().await,
         _ => !upstream.is_empty(),
     };
-    let ctx = Arc::new(Ctx { m, upstream, fronts, headers, principal, ip, as_user, session, url_elicitation, form_elicitation, links, modern, toolsets, readonly, metadata, search, lockdown, pick, tasks, ui, client, connection: Some(connection.clone()), names: Default::default() });
+    let ctx = Arc::new(Ctx { m, upstream, items, fronts, headers, principal, ip, as_user, session, url_elicitation, form_elicitation, links, modern, toolsets, readonly, metadata, search, lockdown, pick, tasks, ui, client, connection: Some(connection.clone()), names: Default::default() });
     // A call that asked for progress, from a client that takes a stream: answered as one, with
     // progress until the answer (MCP's `notifications/progress`).
     // 2026-07-28's long-lived channel for list changes (SEP-2575): an open stream of its own.
@@ -703,11 +710,14 @@ fn progress_stream(work: Work, token: Option<Value>, every: std::time::Duration)
     })
 }
 
-/// The gateway's tools offered now to `person` (none without a gateway, or for a request that
-/// needs none).
-async fn offered(m: &Mcp, wanted: bool, person: Option<&str>) -> Arc<Vec<gateway::Offered>> {
+/// The gateway's tools, and its prompts and resources, offered now to `person` (none without a
+/// gateway, or for a request that needs none).
+async fn offered(m: &Mcp, wanted: bool, person: Option<&str>) -> (Arc<Vec<gateway::Offered>>, Arc<Vec<gateway::OfferedItem>>) {
     match &m.config.gateway {
-        Some(g) if wanted => Arc::new(g.offered(person).await),
+        Some(g) if wanted => {
+            let offer = g.offered(person).await;
+            (Arc::new(offer.tools), Arc::new(offer.items))
+        }
         _ => Default::default(),
     }
 }
@@ -717,6 +727,8 @@ struct Ctx {
     /// The upstream MCP servers' tools the gateway offers now ([`gateway::Gateway::offered`]):
     /// what the caller may use of them is decided per tool, as for roll's own.
     upstream: Arc<Vec<gateway::Offered>>,
+    /// Their prompts and resources offered now: each a read of its upstream, decided per item.
+    items: Arc<Vec<gateway::OfferedItem>>,
     /// The gateway fronts at least one reviewed upstream: the instructions say what its tools are.
     fronts: bool,
     headers: HeaderMap,
@@ -768,6 +780,7 @@ impl Ctx {
         Ctx {
             m: self.m.clone(),
             upstream: self.upstream.clone(),
+            items: self.items.clone(),
             fronts: self.fronts,
             headers: self.headers.clone(),
             principal: Principal::Grant(g),
@@ -914,6 +927,22 @@ impl Ctx {
         let reach = |g: &roll_auth::Grant| gateway::reaches_tool(g, &o.upstream, o.project.as_deref(), &o.tool, o.action, o.resource_arg.is_some());
         let person = !self.as_user || if o.deployment_wide { o.oauth } else { o.project.is_some() && self.session.as_ref().is_none_or(reach) };
         self.on("mcp") && self.reaches("mcp") && person && self.pick.keeps(&o.name) && match &self.principal {
+            Principal::Operator => true,
+            Principal::Grant(g) => reach(g),
+        }
+    }
+
+    /// The upstreams' prompts or resources this caller may read: each a read of its upstream by
+    /// its own name (as a tool's rule names it), for a person as their session reaches it too. A
+    /// metadata-only connection reads none (what they answer is an upstream's data).
+    fn upstream_items(&self, kind: roll_access::upstreams::ItemKind) -> impl Iterator<Item = &gateway::OfferedItem> {
+        self.items.iter().filter(move |o| o.kind == kind && self.reaches_item(o))
+    }
+
+    fn reaches_item(&self, o: &gateway::OfferedItem) -> bool {
+        let reach = |g: &roll_auth::Grant| gateway::reaches_tool(g, &o.upstream, o.project.as_deref(), &o.item, Action::Read, false);
+        let person = !self.as_user || if o.deployment_wide { o.oauth } else { o.project.is_some() && self.session.as_ref().is_none_or(reach) };
+        !self.metadata && self.on("mcp") && self.reaches("mcp") && person && match &self.principal {
             Principal::Operator => true,
             Principal::Grant(g) => reach(g),
         }
@@ -1085,6 +1114,17 @@ async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
                                 denials::on_error(approval_elicitation(id, &r), &r, true)
                             }
                         }
+                        // An upstream asking the person to open a page first, for a client that
+                        // declared it opens them (run_upstream fails the call for any other).
+                        Ok(Some(r)) if r["structuredContent"]["status"] == "upstream_elicitation" && ctx.upstream.iter().any(|o| o.name == name) => {
+                            let pages = r["structuredContent"]["elicitations"].as_array().cloned().unwrap_or_default();
+                            if ctx.modern {
+                                let asked: serde_json::Map<String, Value> = pages.into_iter().enumerate().map(|(i, p)| (format!("upstream_{i}"), json!({ "method": "elicitation/create", "params": p }))).collect();
+                                rpc_result(id, json!({ "resultType": "input_required", "inputRequests": asked }))
+                            } else {
+                                json!({ "jsonrpc": "2.0", "id": id, "error": { "code": URL_ELICITATION_REQUIRED, "message": "an upstream MCP server asks the person to open a page first", "data": { "elicitations": pages } } })
+                            }
+                        }
                         Ok(Some(r)) => rpc_result(id, denials::on_result(r, false)),
                         Ok(None) => rpc_result(id, unknown_tool(ctx, &name)),
                     }
@@ -1105,6 +1145,8 @@ async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
                     all.push(ui::resource());
                 }
                 all.extend(skills::resources(&tool_names(ctx)));
+                // The upstreams' pinned resources this caller may read, at their roll URIs.
+                all.extend(ctx.upstream_items(ItemKind::Resource).filter(|o| !o.template()).map(|o| o.definition.clone()));
                 rpc_result(id, json!({ "resources": all }))
             }
             "resources/read" => match params.get("uri").and_then(Value::as_str) {
@@ -1139,6 +1181,11 @@ async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
                         None => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32002, "message": format!("resource not found: {uri}"), "data": { "uri": uri } } }),
                     }
                 }
+                // An upstream's resource: its route, as the caller (the gate decides, the audit log has it).
+                Some(uri) if uri.starts_with(gateway::URI_PREFIX) => match read_upstream_resource(ctx, uri).await {
+                    Ok(v) => rpc_result(id, v),
+                    Err(e) => json!({ "jsonrpc": "2.0", "id": id, "error": e }),
+                },
                 Some(uri) if uri.starts_with("skill://") => match skills::read(uri, &tool_names(ctx)) {
                     Some(v) => rpc_result(id, v),
                     // The Skills extension's answer for a file roll doesn't serve.
@@ -1152,8 +1199,30 @@ async fn process(ctx: &Arc<Ctx>, messages: Vec<Value>) -> Vec<Value> {
                 Ok(v) => rpc_result(id, v),
                 Err(e) => rpc_error(id, -32602, e),
             },
-            "resources/templates/list" => rpc_result(id, json!({ "resourceTemplates": resources::templates(&tool_names(ctx)) })),
-            "prompts/list" => rpc_result(id, prompts::list(&tool_names(ctx))),
+            "resources/templates/list" => {
+                let mut templates = resources::templates(&tool_names(ctx));
+                if let Some(t) = templates.as_array_mut() {
+                    t.extend(ctx.upstream_items(ItemKind::Resource).filter(|o| o.template()).map(|o| o.definition.clone()));
+                }
+                rpc_result(id, json!({ "resourceTemplates": templates }))
+            }
+            "prompts/list" => {
+                let mut listed = prompts::list(&tool_names(ctx));
+                if let Some(p) = listed["prompts"].as_array_mut() {
+                    p.extend(ctx.upstream_items(ItemKind::Prompt).map(|o| o.definition.clone()));
+                }
+                rpc_result(id, listed)
+            }
+            "prompts/get" if ctx.upstream_items(ItemKind::Prompt).any(|o| params["name"] == o.name.as_str()) => {
+                let o = ctx.upstream_items(ItemKind::Prompt).find(|o| params["name"] == o.name.as_str()).cloned();
+                match o {
+                    Some(o) => match get_upstream_prompt(ctx, &o, params.get("arguments").unwrap_or(&Value::Null)).await {
+                        Ok(v) => rpc_result(id, v),
+                        Err(e) => json!({ "jsonrpc": "2.0", "id": id, "error": e }),
+                    },
+                    None => rpc_error(id, -32602, "unknown prompt"),
+                }
+            }
             "completion/complete" => match complete(ctx, &params).await {
                 Ok(v) => rpc_result(id, v),
                 Err(e) => rpc_error(id, -32602, e),
@@ -1180,6 +1249,14 @@ async fn complete(ctx: &Arc<Ctx>, params: &Value) -> Result<Value, String> {
     let src = match kind {
         "ref/prompt" => {
             let prompt = params["ref"]["name"].as_str().unwrap_or("");
+            // An upstream's prompt: what the upstream suggests, through its route, quietly.
+            if let Some(o) = ctx.upstream_items(ItemKind::Prompt).find(|o| o.name == prompt) {
+                let path = format!("/v1/mcp/upstreams/{}/prompts/{}/complete", segment(&o.upstream), segment(&o.item));
+                let body = json!({ "argument": { "name": arg, "value": typed }, "context": { "arguments": params["context"]["arguments"] } });
+                let Ok(envelope) = upstream_read(ctx, &format!("completion/complete:{}", o.name), ("POST /v1/mcp/upstreams/{id}/prompts/{prompt}/complete", path), body, true).await else { return empty };
+                let (values, more) = gateway::completion_values(&envelope, ctx.lockdown);
+                return Ok(json!({ "completion": { "values": values, "hasMore": more } }));
+            }
             if !prompts::offered_to(prompt, &tools) {
                 return Err(format!("unknown prompt {prompt:?}"));
             }
@@ -1694,8 +1771,15 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>) -
         result = finish_result(ctx, name, result).await;
     }
     // The operator's calls don't pass the evaluator: the audit row is written here.
+    let status = result["structuredContent"]["http_status"].as_u64().unwrap_or(if result["isError"] == true { 400 } else { 200 }) as u16;
+    operator_audit(ctx, name, &route, status, roll_access::redact::value(&args, tool_product(name)), started).await;
+    Some(result)
+}
+
+/// The audit row of an MCP request the operator made: the gate decides (and audits) every
+/// request a grant makes, and the operator's don't pass it.
+async fn operator_audit(ctx: &Arc<Ctx>, name: &str, route: &str, status: u16, args: Value, started: std::time::Instant) {
     if let (Principal::Operator, Some(access)) = (&ctx.principal, &ctx.m.config.access) {
-        let status = result["structuredContent"]["http_status"].as_u64().unwrap_or(if result["isError"] == true { 400 } else { 200 }) as u16;
         let e = roll_access::store::AuditEvent {
             id: roll_access::new_id("aud"),
             at: code_sql_now(),
@@ -1704,26 +1788,26 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>) -
             source: "mcp".into(),
             tool: Some(name.to_string()),
             method: "POST".into(),
-            route,
+            route: route.to_string(),
             product: Some(tool_product(name).to_string()),
             action: None,
             resource: None,
             decision: "allow".into(),
             approval: None,
             status,
-            args: Some(roll_access::redact::value(&args, tool_product(name))),
+            args: Some(args),
             ip: ctx.ip.map(|i| i.to_string()),
             duration_ms: started.elapsed().as_millis() as i64,
             client: ctx.client.as_deref().map(str::to_string),
             user: None,
             connection: ctx.connection.as_deref().map(str::to_string),
+            rule: None,
         };
         let access = access.clone();
         if let Some(e) = access.store.queue_audit(e) {
             let _ = tokio::task::spawn_blocking(move || access.store.audit(&e)).await;
         }
     }
-    Some(result)
 }
 
 /// A tool's product, and whether it writes (a built-in tool's method, a fronted set's
@@ -1859,6 +1943,7 @@ async fn refused_audit(ctx: &Arc<Ctx>, name: &str, found: &guard::Found, started
         client: ctx.client.as_deref().map(str::to_string),
         user: None,
         connection: ctx.connection.as_deref().map(str::to_string),
+        rule: None,
     };
     if let Some(e) = access.store.queue_audit(e) {
         let _ = tokio::task::spawn_blocking(move || access.store.audit(&e)).await;
@@ -2005,7 +2090,6 @@ async fn run_upstream(ctx: &Arc<Ctx>, o: &gateway::Offered, args: &Value, ext: E
     if o.roll_approval && let Some(a) = arguments.as_object_mut() {
         a.remove("approval");
     }
-    let segment = |s: &str| percent_encoding::utf8_percent_encode(s, tools::SEGMENT).to_string();
     let mut req = Request::builder().method("POST").uri(format!("/v1/mcp/upstreams/{}/tools/{}/call", segment(&o.upstream), segment(&o.tool))).header(header::CONTENT_TYPE, "application/json");
     for (k, v) in forward_headers(&ctx.headers, if o.roll_approval { args } else { &Value::Null }).iter() {
         req = req.header(k, v);
@@ -2024,9 +2108,84 @@ async fn run_upstream(ctx: &Arc<Ctx>, o: &gateway::Offered, args: &Value, ext: E
     }
     let bytes = axum::body::to_bytes(resp.into_body(), MAX_ANSWER).await.unwrap_or_default();
     match serde_json::from_slice::<Value>(&bytes) {
-        Ok(envelope) if envelope["outside"] == true => gateway::result(envelope, ctx.lockdown),
+        Ok(envelope) if envelope["outside"] == true => match gateway::elicitation_pages(&envelope, ctx.lockdown) {
+            None => gateway::result(envelope, ctx.lockdown),
+            // A page for the person to open first: passed on only to a client that said it opens
+            // them (URL elicitation); for any other the call fails, saying why.
+            Some(_) if !ctx.url_elicitation => tool_error(
+                format!("{} asks the person to open a page before this tool can go on (URL elicitation), and this client didn't declare that it opens pages for elicitation: use a client that does (its elicitation capability includes url)", o.name.split(roll_access::upstreams::SEPARATOR).next().unwrap_or("the upstream")),
+                json!({ "upstream": o.upstream, "tool": o.tool, "elicitation": "unsupported" }),
+            ),
+            Some(pages) => json!({
+                "content": [{ "type": "text", "text": "an upstream MCP server asks the person to open a page before this tool can go on: open it, then call the tool again" }],
+                "structuredContent": { "upstream": o.upstream, "tool": o.tool, "outside": true, "status": "upstream_elicitation", "elicitations": pages },
+                "isError": true,
+            }),
+        },
         _ => tool_error("the gateway's route answered something else".into(), json!({})),
     }
+}
+
+/// A path segment as a route's parameter takes it.
+fn segment(s: &str) -> String {
+    percent_encoding::utf8_percent_encode(s, tools::SEGMENT).to_string()
+}
+
+/// One of an upstream's prompts (`prompts/get`), through its route as the caller. What it sends
+/// leaves roll, so a credential in its arguments isn't sent (as a tool's call's isn't).
+async fn get_upstream_prompt(ctx: &Arc<Ctx>, o: &gateway::OfferedItem, args: &Value) -> Result<Value, Value> {
+    if let Some(found) = guard::check("mcp", true, args) {
+        return Err(json!({ "code": -32602, "message": format!("not sent: {} holds what looks like {}. A credential sent to another server leaks: keep it in roll secrets.", found.at, found.kind) }));
+    }
+    let path = format!("/v1/mcp/upstreams/{}/prompts/{}/get", segment(&o.upstream), segment(&o.item));
+    let envelope = upstream_read(ctx, &o.name, ("POST /v1/mcp/upstreams/{id}/prompts/{prompt}/get", path), json!({ "arguments": args }), false).await?;
+    Ok(gateway::prompt_result(envelope, &o.server, ctx.lockdown))
+}
+
+/// One of an upstream's resources at its roll URI (`resources/read`), through its route as the
+/// caller: read at the URI after the prefix, which the route checks is the pinned resource's own
+/// or one its template stands for.
+async fn read_upstream_resource(ctx: &Arc<Ctx>, uri: &str) -> Result<Value, Value> {
+    let not_found = || json!({ "code": -32002, "message": format!("resource not found: {uri}"), "data": { "uri": uri } });
+    let (server, item, own) = gateway::upstream_uri(uri).ok_or_else(not_found)?;
+    let o = ctx.upstream_items(ItemKind::Resource).find(|o| o.server == server && o.item == item).cloned().ok_or_else(not_found)?;
+    let path = format!("/v1/mcp/upstreams/{}/resources/{}/read", segment(&o.upstream), segment(&o.item));
+    let envelope = upstream_read(ctx, &o.name, ("POST /v1/mcp/upstreams/{id}/resources/{resource}/read", path), json!({ "uri": own }), false).await?;
+    Ok(gateway::resource_result(envelope, uri, ctx.lockdown))
+}
+
+/// A read of an upstream's prompt or resource, or a completion of a prompt's argument: its route
+/// through the gated router as the caller (the gate decides it and writes its audit row, as for a
+/// call; the operator's is written here), audited as `label`. The route's envelope, or the
+/// JSON-RPC error that says why not (what the upstream said in it withheld under lockdown).
+async fn upstream_read(ctx: &Arc<Ctx>, label: &str, (route, path): (&str, String), body: Value, quiet: bool) -> Result<Value, Value> {
+    let started = std::time::Instant::now();
+    let fail = |e: String| json!({ "code": -32603, "message": e });
+    let mut req = Request::builder().method("POST").uri(&path).header(header::CONTENT_TYPE, "application/json");
+    for (k, v) in forward_headers(&ctx.headers, &Value::Null).iter() {
+        req = req.header(k, v);
+    }
+    let mut req = req.body(Body::from(body.to_string())).map_err(|e| fail(e.to_string()))?;
+    let redacted = roll_access::redact::value(&body, "mcp");
+    on_connection(ctx, req.extensions_mut(), McpCall { tool: label.into(), args: Arc::new(redacted.clone()), ip: ctx.ip, elicits: false, client: ctx.client.clone(), connection: None, quiet, unattended: quiet });
+    let resp = match ctx.m.api.clone().oneshot(req).await {
+        Ok(r) => r,
+        Err(e) => match e {},
+    };
+    let status = resp.status();
+    operator_audit(ctx, label, route, status.as_u16(), redacted, started).await;
+    if !status.is_success() {
+        let r = outcome(label, None, resp).await;
+        let mut data = r["structuredContent"].clone();
+        if ctx.lockdown {
+            lockdown::withhold(&mut data);
+        }
+        let message: String = r["content"][0]["text"].as_str().unwrap_or("refused").chars().take(500).collect();
+        let code = if status == StatusCode::NOT_FOUND { -32002 } else { -32603 };
+        return Err(json!({ "code": code, "message": message, "data": data }));
+    }
+    let bytes = axum::body::to_bytes(resp.into_body(), MAX_ANSWER).await.map_err(|e| fail(e.to_string()))?;
+    serde_json::from_slice::<Value>(&bytes).ok().filter(|e| e["outside"] == true).ok_or_else(|| fail("the gateway's route answered something else".into()))
 }
 
 /// The approval a call waits on, when roll's gate answered it so ([`outcome`]: a refusal with

@@ -1,6 +1,6 @@
 import { ChevronRight, X } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
-import { accessApi, ACTIONS, auditWhat, auditWho, productName, type AuditEvent, type AuditFilter } from "@/lib/access-api";
+import { accessApi, ACTIONS, auditWhat, auditWho, decidedByText, productName, type AuditEvent, type AuditFilter } from "@/lib/access-api";
 import { btn, Connecting, EmptyPanel, ErrorNote, input } from "../ui";
 import { AccessShell, relative } from "./shell";
 import { Sinks } from "./sinks";
@@ -147,7 +147,7 @@ function Row({ e, onResource, onConnection }: { e: AuditEvent; onResource: (reso
       <button onClick={() => setOpen((o) => !o)} aria-expanded={open} className="flex w-full items-center gap-3 px-4 py-2 text-left text-[12px] hover:bg-fg/[0.02]">
         <ChevronRight className={`size-3.5 shrink-0 text-subtle transition-transform duration-150 ${open ? "rotate-90" : ""}`} />
         <span className="w-16 shrink-0 text-subtle">{relative(e.at)}</span>
-        <span className={`w-24 shrink-0 truncate ${DECISION[e.decision] ?? "text-subtle"}`} title={e.decision}>{e.decision}</span>
+        <span className={`w-24 shrink-0 truncate ${DECISION[e.decision] ?? "text-subtle"}`} title={e.decision}>{e.rule?.kind === "never" ? "deny (policy)" : e.decision}</span>
         <span className="w-28 shrink-0 truncate">{auditWho(e)}</span>
         <span className="min-w-0 flex-1 truncate font-mono text-[11px]">{what}</span>
         <span className="hidden w-40 shrink-0 truncate text-muted sm:block">
@@ -183,6 +183,11 @@ function Row({ e, onResource, onConnection }: { e: AuditEvent; onResource: (reso
               </>
             )}
           </p>
+          {e.rule && (
+            <p title={e.rule.kind === "rule" ? `index ${e.rule.index} · rules ${e.rule.hash}` : undefined}>
+              {decidedByText(e.rule)}
+            </p>
+          )}
           {e.args !== null && e.args !== undefined && (
             <pre className="max-h-48 overflow-auto rounded-lg border border-line bg-bg p-2.5 font-mono text-[11px]">{JSON.stringify(e.args, null, 2)}</pre>
           )}
