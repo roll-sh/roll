@@ -52,6 +52,7 @@ it("hovers and selections use the foreground colour, which shows in light mode t
   expect(found, "`bg-white/[…]` is white on white in light mode: use `bg-fg/[…]` (the same alpha reads the same in dark).").toEqual([]);
 });
 
+// The first test to parse every component (about 2 s alone) passed 5 s when the whole suite ran.
 it("lucide icons are 14-16 px, never 12", () => {
   const found: string[] = [];
   for (const f of files) {
@@ -69,7 +70,7 @@ it("lucide icons are 14-16 px, never 12", () => {
     });
   }
   expect(found, "AGENTS.md: icons are 14-16 px. Use `size-3.5` (or `size-4`).").toEqual([]);
-});
+}, 20_000);
 
 /**
  * Elements a click does something on but a keyboard can't reach. These are on purpose: the
@@ -94,4 +95,4 @@ it("rows and cells that open something on a click take the keyboard too", () => 
     });
   }
   expect(found, "Spread `{...pressable(() => open())}` from components/ui.tsx in place of `onClick`: it takes Tab, Enter and Space.").toEqual([]);
-});
+}, 20_000);
