@@ -317,7 +317,7 @@ the agents' header pieces counted above, and the products' clients that Home's r
 ## Keys (`components/go-keys.tsx`)
 
 Linear's "G then H", in every page's frame:
-- `G` then `H`, `C` or `A` goes to Home, Code, or MCP and access.
+- `G` then `H`, `C` or `A` goes to Home, the list of repositories, or MCP and access.
 - In a project, `G` then `P`, `S`, `V`, `L` or `M` goes to its canvas, secrets, previews, logs or
   metrics.
 - `?` lists them, with ⌘K and ⌘J.

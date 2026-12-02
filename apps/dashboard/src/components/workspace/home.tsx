@@ -100,7 +100,7 @@ export function Home() {
               act={{
                 project: { label: "New project", run: openNewProject },
                 resource: emptiest ? { label: `Open ${emptiest.name}`, href: `/dashboard/projects/${emptiest.id}` } : { label: "New project", run: openNewProject },
-                repo: { label: "Open Code", href: "/dashboard/code" },
+                repo: emptiest ? { label: `Add one to ${emptiest.name}`, href: `/dashboard/projects/${emptiest.id}?add=repo` } : { label: "New project", run: openNewProject },
                 agent: { label: "Open agents", run: () => showAgents({ kind: "canvas" }) },
               }}
             />

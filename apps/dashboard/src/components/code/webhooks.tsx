@@ -12,9 +12,9 @@ import {
   webhookForm,
   type WebhookForm,
 } from "@/lib/ci";
-import { btn, Confirm, CopyButton, input, Panel, primary, useCopy } from "../ui";
+import { btn, Confirm, CopyButton, input, primary, useCopy } from "../ui";
 import { DeliveryLog } from "./deliveries";
-import { Field, Segmented, type Run } from "./shared";
+import { Field, Segmented, Sheet, type Run } from "./shared";
 
 type Act = <T>(key: string, fn: () => Promise<T>) => Promise<T | undefined>;
 
@@ -53,7 +53,7 @@ export function WebhooksPanel({ repo, writer, busy, run }: { repo: Repo; writer:
 
   return (
     <section id="webhooks" className="scroll-mt-24">
-      <Panel
+      <Sheet
         title="Webhooks"
         aside={
           writer &&
@@ -97,7 +97,7 @@ export function WebhooksPanel({ repo, writer, busy, run }: { repo: Repo; writer:
             ))}
           </ul>
         )}
-      </Panel>
+      </Sheet>
     </section>
   );
 }
@@ -323,7 +323,7 @@ export function CiStatusesPanel({ repo }: { repo: Repo }) {
   const ci = CI_SYSTEMS.find((c) => c.name === system) ?? CI_SYSTEMS[0];
   const script = statusScript(codeApi.url(repo.full_name), ci, context.trim() || "ci");
   return (
-    <Panel title="CI statuses">
+    <Sheet title="CI statuses">
       <div className="space-y-4 px-5 py-4">
         <p className="max-w-2xl text-[12px] text-subtle">
           External CI posts a status for the commit it built; roll turns it into a check named after its context on every open change at
@@ -348,6 +348,6 @@ export function CiStatusesPanel({ repo }: { repo: Repo }) {
         </div>
         <p className="text-[11px] text-subtle">{ci.note}.</p>
       </div>
-    </Panel>
+    </Sheet>
   );
 }
