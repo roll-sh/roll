@@ -27,14 +27,11 @@ use crate::store::{AUDIT_COLUMNS, AuditEvent, audit_row};
 use crate::{Error, Result};
 use base64::Engine as _;
 use code_sql::{Conn, Db, OptionalExtension, params};
-use roll_secrets_chain::{self as chain, Digest, Gap, Keys, Linked, Verification, Walk};
+use roll_secrets_chain::{self as chain, Digest, Gap, Keys, Verification, Walk, access};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
-/// The chain's name: what its digests sign as their `project`.
-pub const CHAIN: &str = "access";
-/// What a digest row's `source` is: no request writes it.
-pub const DIGEST_SOURCE: &str = "audit";
+pub use roll_secrets_chain::access::{CHAIN, DIGEST_SOURCE, check_head};
 /// How old the newest digest may be before `verify` calls the log `stale` (as roll secrets').
 pub const STALE_MS: i64 = 2 * chain::DIGEST_EVERY_MS;
 /// Days between scheduled rotations of the digest key: roll secrets' schedule
@@ -154,137 +151,52 @@ fn head_msg(seq: i64, hash: &str, start: i64) -> Vec<u8> {
     out
 }
 
-/// JSON as one text whatever order its objects were built or parsed in: keys sorted, at every
-/// level, so a row's `args` and `rule` hash the same from the writer, the database and an export.
-pub fn canon_json(v: &Value) -> String {
-    fn write(v: &Value, out: &mut String) {
-        match v {
-            Value::Object(m) => {
-                let mut keys: Vec<&String> = m.keys().collect();
-                keys.sort();
-                out.push('{');
-                for (i, k) in keys.into_iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    out.push_str(&Value::String(k.clone()).to_string());
-                    out.push(':');
-                    write(&m[k], out);
-                }
-                out.push('}');
-            }
-            Value::Array(a) => {
-                out.push('[');
-                for (i, x) in a.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    write(x, out);
-                }
-                out.push(']');
-            }
-            scalar => out.push_str(&scalar.to_string()),
-        }
+/// A row as the chain hashes it (`roll_secrets_chain::access::canonical`), with its rule as JSON.
+fn as_row<'a>(e: &'a AuditEvent, rule: Option<&'a Value>) -> access::Row<'a> {
+    access::Row {
+        id: &e.id,
+        at: e.at,
+        grant_id: e.grant_id.as_deref(),
+        grant_name: e.grant_name.as_deref(),
+        source: &e.source,
+        tool: e.tool.as_deref(),
+        method: &e.method,
+        route: &e.route,
+        product: e.product.as_deref(),
+        action: e.action.as_deref(),
+        resource: e.resource.as_deref(),
+        decision: &e.decision,
+        approval: e.approval.as_deref(),
+        status: i64::from(e.status),
+        args: e.args.as_ref(),
+        ip: e.ip.as_deref(),
+        duration_ms: e.duration_ms,
+        client: e.client.as_deref(),
+        user: e.user.as_deref(),
+        connection: e.connection.as_deref(),
+        rule,
     }
-    let mut out = String::new();
-    write(v, &mut out);
-    out
 }
 
-/// Text as the row holds it: Postgres refuses a NUL, so the writer drops them (store.rs `text`).
-fn clean(s: &str) -> std::borrow::Cow<'_, str> {
-    if s.contains('\0') { s.replace('\0', "").into() } else { s.into() }
-}
-
-/// The bytes a row's hash covers: every field the API shows, as stored, each length-prefixed
-/// (`roll_secrets_chain::put`), under the label `roll-access:audit:v1`, so neither chain's rows
-/// pass as the other's. `rule` is the row's rule as JSON (an export's as it reads, so a newer
-/// roll's rule hashes as written).
-pub fn canonical(e: &AuditEvent, rule: Option<&Value>, seq: i64, digest: Option<&str>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(512);
-    let s = |out: &mut Vec<u8>, v: &str| chain::put(out, &clean(v));
-    let o = |out: &mut Vec<u8>, v: Option<&str>| chain::put_opt(out, v.map(clean).as_deref());
-    chain::put(&mut out, "roll-access:audit:v1");
-    out.extend_from_slice(&seq.to_be_bytes());
-    out.extend_from_slice(&e.at.to_be_bytes());
-    s(&mut out, &e.id);
-    o(&mut out, e.grant_id.as_deref());
-    o(&mut out, e.grant_name.as_deref());
-    s(&mut out, &e.source);
-    o(&mut out, e.tool.as_deref());
-    s(&mut out, &e.method);
-    s(&mut out, &e.route);
-    o(&mut out, e.product.as_deref());
-    o(&mut out, e.action.as_deref());
-    o(&mut out, e.resource.as_deref());
-    s(&mut out, &e.decision);
-    o(&mut out, e.approval.as_deref());
-    out.extend_from_slice(&i64::from(e.status).to_be_bytes());
-    chain::put_opt(&mut out, e.args.as_ref().map(canon_json).as_deref());
-    o(&mut out, e.ip.as_deref());
-    out.extend_from_slice(&e.duration_ms.to_be_bytes());
-    o(&mut out, e.client.as_deref());
-    o(&mut out, e.user.as_deref());
-    o(&mut out, e.connection.as_deref());
-    chain::put_opt(&mut out, rule.map(canon_json).as_deref());
-    chain::put_opt(&mut out, digest);
-    out
-}
-
-/// A row's rule as JSON, as the writer hashes it.
-fn rule_json(e: &AuditEvent) -> Option<Value> {
-    e.rule.as_ref().and_then(|r| serde_json::to_value(r).ok())
-}
-
-/// A row with its place in the chain, as the chain reads it: from the database, or one line of an
-/// export (`GET /v1/access/audit?format=jsonl`).
+/// A row with its place in the chain, as the database has it.
 #[derive(Clone, Debug)]
 pub struct ChainRow {
     pub event: AuditEvent,
-    /// The rule as JSON, as stored (or as the export has it).
+    /// The rule as JSON, as stored: hashed as written, even when this version can't read it.
     pub rule: Option<Value>,
     pub seq: Option<i64>,
     pub hash: Option<String>,
     pub digest: Option<String>,
 }
 
-/// Every field an export's row has: [`ChainRow::from_export`] refuses a row with any other.
-const FIELDS: &[&str] = &[
-    "id", "at", "grant_id", "grant_name", "source", "tool", "method", "route", "product", "action", "resource", "decision", "approval", "status", "args", "ip", "duration_ms", "client", "user", "connection", "rule", "seq",
-    "hash", "digest", "actor_handle", "resource_handle",
-];
-
 impl ChainRow {
-    /// One line of an export, for checking offline. A field this version doesn't know is refused,
-    /// never hashed without it: a newer roll may hash it, and leaving it out would call an honest
-    /// row `edited`.
-    pub fn from_export(line: &str) -> std::result::Result<ChainRow, String> {
-        let mut v: Value = serde_json::from_str(line).map_err(|e| format!("not an audit row: {e}"))?;
-        let Some(o) = v.as_object_mut() else { return Err("not an audit row".into()) };
-        if let Some(k) = o.keys().find(|k| !FIELDS.contains(&k.as_str())) {
-            return Err(format!("it has a field this roll doesn't know (`{k}`): the export is from a newer roll, so verify it with an up-to-date roll"));
-        }
-        let rule = o.remove("rule").filter(|r| !r.is_null());
-        let seq = o.get("seq").and_then(Value::as_i64);
-        let hash = o.get("hash").and_then(Value::as_str).map(String::from);
-        let digest = o.get("digest").and_then(Value::as_str).map(String::from);
-        let event: AuditEvent = serde_json::from_value(v).map_err(|e| format!("not an audit row: {e}"))?;
-        Ok(ChainRow { event, rule, seq, hash, digest })
-    }
-
-    /// Whether it's a digest row: only roll writes the source.
-    pub fn is_digest(&self) -> bool {
-        self.event.source == DIGEST_SOURCE
-    }
-
     /// Walk it: `false` once the walk is broken.
     pub fn push(&self, walk: &mut Walk<'_>, keys: &Keys) -> bool {
-        let row = Linked { seq: self.seq, hash: self.hash.as_deref(), is_digest: self.is_digest(), digest: self.digest.as_deref() };
-        let seq = self.seq.unwrap_or(0);
-        walk.push_linked(row, |prev| chain::link_bytes(prev, &canonical(&self.event, self.rule.as_ref(), seq, self.digest.as_deref())), keys)
+        access::push(walk, &as_row(&self.event, self.rule.as_ref()), self.seq, self.hash.as_deref(), self.digest.as_deref(), keys)
     }
 
-    /// As an export's line has it: the row as the API shows it, with its place in the chain.
+    /// As an export's line has it (`GET /v1/access/audit`, sinks): the row as the API shows it,
+    /// with its place in the chain.
     pub fn to_json(&self) -> Value {
         let mut v = json!(self.event);
         if let Some(seq) = self.seq {
@@ -339,7 +251,8 @@ pub(crate) fn append(c: &Conn<'_>, key: &AuditKey, rows: &[(&AuditEvent, Option<
     let mut hash = prev;
     let mut args: Vec<code_sql::Value> = Vec::with_capacity(rows.len() * 24);
     for ((e, digest), seq) in rows.iter().zip(first..) {
-        hash = chain::link_bytes(&hash, &canonical(e, rule_json(e).as_ref(), seq, *digest));
+        let rule = e.rule.as_ref().and_then(|r| serde_json::to_value(r).ok());
+        hash = chain::link_bytes(&hash, &access::canonical(&as_row(e, rule.as_ref()), seq, *digest));
         args.extend(crate::store::audit_values(e));
         args.extend([code_sql::Value::Int(seq), code_sql::Value::Text(hash.clone()), digest.map_or(code_sql::Value::Null, |d| code_sql::Value::Text(d.into()))]);
     }
@@ -614,16 +527,5 @@ impl crate::Store {
             walk.broken(None, "stale", format!("roll last signed the log {} hours ago (it signs hourly): what's after #{} isn't vouched for", (now - at) / 3_600_000, walk.v.through.unwrap_or(0)));
         }
         Ok(walk.finish())
-    }
-}
-
-/// After a walk to the head: rows gone from the end (the head still counts them), or a chain
-/// that doesn't end in the head's hash.
-pub fn check_head(walk: &mut Walk<'_>, seq: i64, hash: &str) {
-    let walked = walk.v.head.unwrap_or(0);
-    if walked < seq {
-        walk.broken(Some(walked + 1), "truncated", format!("rows #{}–#{seq} are missing from the end", walked + 1));
-    } else if walked == seq && walk.last_hash() != Some(hash) {
-        walk.broken(Some(seq), "rewritten", format!("the log through #{seq} isn't the one roll wrote"));
     }
 }

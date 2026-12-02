@@ -1290,6 +1290,8 @@ static ROWS: &[Row] = &[
     // A grant waits on its own approvals (the handler checks it's its own, or access read).
     row("GET", "/v1/access/approvals/{id}", "access", R, Tgt::AnyGrant),
     row("GET", "/v1/access/audit", "access", R, Tgt::Product),
+    // The audit chain's head, digest keys and digests: hashes and public keys, never a row.
+    row("GET", "/v1/access/audit/digests", "access", R, Tgt::Product),
     row("GET", "/v1/access/activity", "access", R, Tgt::Product),
     row("GET", "/v1/access/alerts", "access", R, Tgt::Product),
     // Any connection may tell the operator what was hard (it changes nothing; capped an hour).

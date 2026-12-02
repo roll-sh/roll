@@ -31,6 +31,8 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
+pub mod access;
+
 /// One audit row as the API and an export show it.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AuditEntry {
