@@ -121,6 +121,9 @@ async fn an_upstream_is_registered_reviewed_and_removed_from_the_cli() {
     // A credential on the command line is refused, registers nothing, and isn't repeated.
     let said = refused(&roll(&api, &["mcp", "upstream", "add", "tracker", &upstream, "--credential", UPSTREAM_KEY], None));
     assert!(said.contains("--credential-stdin") && !said.contains(UPSTREAM_KEY), "{said}");
+    // A stdio server's too: its credential is read from stdin into the variable --env names.
+    let said = refused(&roll(&api, &["mcp", "upstream", "add", "files", "--stdio", "--package", "npm:@acme/files-mcp@1.0.0", "--project", "prj_x", "--env", "FILES_TOKEN", "--credential", UPSTREAM_KEY], None));
+    assert!(said.contains("--credential-stdin") && !said.contains(UPSTREAM_KEY), "{said}");
     assert_eq!(listed(&["--json", "mcp", "upstream", "list"]), json!([]));
 
     // From stdin it's registered, where it goes is answered, and its value never is.

@@ -101,10 +101,29 @@ pub enum Auth {
 pub struct Add {
     /// 1 to 32 lowercase letters, digits and `-`: its tools are listed as `<name>__<tool>`.
     name: String,
-    /// Its MCP endpoint (https).
-    url: String,
+    /// Its MCP endpoint (https); none with --stdio.
+    #[arg(required_unless_present = "stdio")]
+    url: Option<String>,
     #[arg(long, value_enum, default_value = "shared")]
     auth: Auth,
+    /// A stdio server roll runs on roll apps, in --project: --image or --package says what runs.
+    #[arg(long, requires = "project", conflicts_with_all = ["url", "header", "scheme", "credential_ref", "issuer", "client_id", "client_secret_stdin", "scopes"])]
+    stdio: bool,
+    /// With --stdio: a container image pinned by digest (name@sha256:…); --arg is its whole command.
+    #[arg(long, requires = "stdio", conflicts_with = "package")]
+    image: Option<String>,
+    /// With --stdio: a package at an exact version, npm:<name>@<version> (npx) or pypi:<name>==<version> (uvx).
+    #[arg(long, requires = "stdio")]
+    package: Option<String>,
+    /// With --stdio: one argument of the server's (repeat it, in order).
+    #[arg(long = "arg", value_name = "ARG", requires = "stdio", allow_hyphen_values = true)]
+    args: Vec<String>,
+    /// With --stdio: the environment variable its credential goes in (--credential-stdin).
+    #[arg(long, value_name = "NAME", requires = "stdio")]
+    env: Option<String>,
+    /// With --stdio: a host it may reach (repeat it; `*.` for subdomains). It reaches nothing else.
+    #[arg(long = "host", value_name = "HOST", requires = "stdio")]
+    hosts: Vec<String>,
     /// The header the shared credential goes in (default: Authorization).
     #[arg(long)]
     header: Option<String>,
@@ -508,10 +527,34 @@ fn new_upstream(a: Add) -> anyhow::Result<Value> {
         let flag = if a.credential.is_some() { "--credential-stdin" } else { "--client-secret-stdin" };
         bail!("a secret never goes on the command line (it stays in your shell's history and shows in the process list): pass {flag} and pipe it in. Nothing was registered; treat what you typed as seen");
     }
-    let mut body = json!({ "name": a.name, "url": a.url });
+    let mut body = json!({ "name": a.name });
     if let Some(p) = a.project {
         body["project"] = json!(p);
     }
+    // A stdio server: what runs, and its credential as the variable it names.
+    if a.stdio {
+        if a.auth == Auth::Oauth {
+            bail!("a stdio server is one process holding one credential: it's shared, never each person's own sign-in");
+        }
+        let mut stdio = json!({ "args": a.args, "hosts": a.hosts });
+        match (a.image, a.package) {
+            (Some(i), None) => stdio["image"] = json!(i),
+            (None, Some(p)) => stdio["package"] = json!(p),
+            _ => bail!("--stdio runs --image (pinned by digest) or --package (npm:<name>@<version>, pypi:<name>==<version>)"),
+        }
+        if let Some(e) = a.env {
+            stdio["env"] = json!(e);
+        }
+        if a.credential_stdin {
+            if stdio.get("env").is_none() {
+                bail!("--credential-stdin with --stdio goes in an environment variable: name it with --env");
+            }
+            body["credential"] = json!({ "value": from_stdin("the server's credential")? });
+        }
+        body["stdio"] = stdio;
+        return Ok(body);
+    }
+    body["url"] = json!(a.url);
     match a.auth {
         Auth::Shared => {
             if a.issuer.is_some() || a.client_id.is_some() || a.scopes.is_some() {
@@ -623,6 +666,9 @@ pub async fn upstream(api: &Api, json_out: bool, cmd: Upstream) -> anyhow::Resul
             println!("registered {name} ({}) at {}", cell(&up["id"]), cell(&up["origin"]));
             if let Some(p) = up["project"].as_str() {
                 println!("it's project {}'s: its members reach it as their roles there allow", line(p));
+            }
+            if let Some(svc) = up["stdio"]["service"].as_str() {
+                println!("it runs on roll apps as service {} (mcp-{name}), closed to all but its hosts: its first build is under way, and it sleeps when it isn't called", line(svc));
             }
             match up["auth"].as_str() {
                 Some("oauth") => println!("it takes each person's own sign-in: connect to it yourself ({}), then pin its tools with `roll mcp upstream review {name}` as yourself", dashboard(api)),
