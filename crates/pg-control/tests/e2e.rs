@@ -1529,6 +1529,16 @@ async fn a_compute_reaches_out_only_through_its_relay_to_one_address() {
     assert!(docker_out(&["ps", "-aq", "--filter", &format!("name=^{}$", other.host)]).await.is_empty(), "B's relay went with B");
     let exists = |net: String| async move { tokio::process::Command::new("docker").args(["network", "inspect", &net]).output().await.unwrap().status.success() };
     assert!(!exists(project_network(&b.project.id)).await, "B's network is gone");
+    assert!(relay.starts_with("roll-pgout-"), "not roll apps' egress proxies' prefix: {relay}");
+    // A container of a relay's name that isn't this daemon's (no labels) is never removed: the
+    // relay's open fails instead.
+    let squatter = Gone(relay.clone());
+    assert!(docker_ok(&["create", "--name", &squatter.0, image]).await);
+    h.control.close_egress(&id).await.unwrap();
+    assert_eq!(h.control.sweep_egress(&|_: &str| false).await.unwrap(), 0);
+    assert!(h.control.open_egress(&a.project.id, &id, to, true).await.is_err(), "a foreign container of the name is never replaced");
+    assert!(!docker_out(&["ps", "-aq", "--filter", &format!("name=^{relay}$")]).await.is_empty(), "the foreign container stays");
+    drop(squatter);
 }
 
 // ── history: point-in-time restore, restore in place, eviction, host loss ──

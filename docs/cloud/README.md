@@ -385,20 +385,22 @@ So a compute needs its project's other computes and the WAL route, and nothing e
 - **No way out.** Computes reach no address outside their project: no host, no other project, no
   internet. `postgres_fdw`, `dblink` and logical replication subscriptions to servers outside roll
   don't connect (a change from before), except through a relay roll made (below).
-- **A relay out per subscription roll makes**, `roll-egress-<id>` (roll apps' `data copy
+- **A relay out per subscription roll makes**, `roll-pgout-<id>` (roll apps' `data copy
   --follow`; `Control::open_egress`, `close_egress`): the fronts' pinned `socat`, as the home's
   owner, read-only, every capability dropped, 32 processes and 64 MiB at most, labelled
   `roll.home`, `roll.project` and `roll.egress=<id>`. It's on the project's network under its own
-  name, and on `roll-egress`, the one network with a route out (inter-container traffic off, like
+  name, and on `roll-pgout`, the one network with a route out (inter-container traffic off, like
   `roll-edge`, which it isn't: the fronts publish there). It listens on 5432 and forwards to one IP
   literal and port, the address the caller's SSRF guard checked, checked again with `roll_net`
   (a private one only where the operator allows them, this host's loopback never), so nothing in
-  it resolves a name. The subscription dials `host=roll-egress-<id>`, or, for a source named by a
+  it resolves a name. The subscription dials `host=roll-pgout-<id>`, or, for a source named by a
   host name over TLS, that name at the relay's address (`hostaddr`), so the certificate is checked
   and SNI names the real server. It goes with its subscription (a cancel, a cutover's end, a
   refused or failed subscribe, the minute's pass ending an abandoned follow), with its project's
   last compute (`drop_network` counts it as nothing left), and at rolld's start if no follow holds
-  its id (`sweep_egress`). One project's computes can't reach another's relay, and relays can't
+  its id (`sweep_egress`). Removing one finds it by its labels (this home's, `roll.egress=<id>`),
+  never by name: `roll-egress-…` is roll apps' egress proxies' prefix, and a container of that name
+  that isn't this daemon's relay is never touched. One project's computes can't reach another's relay, and relays can't
   reach each other.
 - **A front per compute**, `roll-front-<endpoint>` (`socat`, pinned; roll's own code, never a
   tenant's): it runs as the home's owner, read-only, with every capability dropped. It's on the
