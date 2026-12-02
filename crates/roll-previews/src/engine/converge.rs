@@ -223,6 +223,11 @@ impl Engine {
                 let from_base = based.is_some();
                 let made = match past.or(based) {
                     Some(m) => m,
+                    // Its structure, then the rows its rules choose (masked below, as a full copy is).
+                    None if res.mode == Mode::Subset => {
+                        let rules = s.subset.get(&key).cloned().unwrap_or_default();
+                        b.subset(&res.parent, name, &rules).await.map_err(|e| anyhow::anyhow!("making {key}'s subset: {e:#}"))?
+                    }
                     None => b.branch(&res.parent, name, res.mode).await.map_err(|e| anyhow::anyhow!("branching {key}: {e:#}"))?,
                 };
                 // Recorded at once (a crash mustn't lose it), Ready only once it's masked.
@@ -237,7 +242,7 @@ impl Engine {
                 self.store.set_seed_needed(&r.id, true)?;
                 if from_base {
                     // Its base was masked by these rules: nothing to rewrite here.
-                    self.store.set_mask_digest(&r.id, res.kind, &res.parent, &mask_digest_of(s.masking.get(&key)))?;
+                    self.store.set_mask_digest(&r.id, res.kind, &res.parent, &rules_digest(s, &key))?;
                 } else {
                     self.mask(&r.id, &b, &key, &made.r#ref, s).await?;
                 }
@@ -416,7 +421,8 @@ impl Engine {
         let mut reset_any = false;
         let mut problems: Vec<String> = Vec::new();
         let reset_of = |x: &ResourceRow| x.r#ref.is_some() && (reset_due || asked.iter().any(|a| a == "*" || *a == format!("{}:{}", x.kind.as_str(), x.parent)));
-        // A masked Postgres resource is reset, or masked with changed rules, by branching it again
+        // A masked Postgres resource (or a subset: `rules_digest`) is reset, or masked with changed
+        // rules, by branching it again
         // (a new endpoint, masked before any service is pointed at it), never rewritten in place:
         // anything still connected would read the unmasked rows until the mask commits, and the
         // preview's code may have left triggers or functions in it that a superuser's rewrite runs.
@@ -439,7 +445,8 @@ impl Engine {
                 self.drop_pinned_data(&r.id, |d| d.kind == res.kind && d.parent == res.parent).await?;
                 self.delete_branch(&r.id, &res, &name).await?;
                 self.store.drop_resource(&r.id, res.kind, &res.parent)?;
-                self.store.log(&r.id, &format!("postgres:{} is masked: branched again", res.parent))?;
+                let what = if res.mode == Mode::Subset { "a subset" } else { "masked" };
+                self.store.log(&r.id, &format!("postgres:{} is {what}: branched again", res.parent))?;
                 reset_any = true;
                 remask = true;
             } else if rules_moved {
@@ -1861,7 +1868,7 @@ impl Engine {
     pub(super) async fn mask(&self, id: &str, b: &Arc<dyn Brancher>, key: &str, branch: &str, s: &Settings) -> anyhow::Result<()> {
         let (kind, parent) = key.split_once(':').unwrap_or((key, ""));
         let kind = Kind::parse(kind)?;
-        let digest = mask_digest_of(s.masking.get(key));
+        let digest = rules_digest(s, key);
         if let Some(rules) = s.masking.get(key).filter(|c| !c.is_empty()) {
             let kept = self.store.resources(id)?.into_iter().find(|x| x.kind == kind && x.parent == parent).and_then(|x| x.kept);
             let (cols, by_default) = self.effective_masks(b, kind, parent, (branch, kept.as_deref()), rules).await?;

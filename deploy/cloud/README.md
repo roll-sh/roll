@@ -61,6 +61,11 @@
   is now time-boxed at 75 minutes, so a stuck or swapping build fails and opens the issue instead
   of holding the queue (#1599). A merge that waits long is usually queued behind another
   deploy's alarm waits, not building.
+  Twice a build was reported stuck that wasn't (72eec6ae8 on 2026-12-01, 3d4b7dcb1 on
+  2026-12-02: 40 minutes, done 10:30 UTC, no swap): the step's start is UTC in the job's API, and
+  reading it against a UTC+1 clock adds an hour. Check the age with
+  `gh api repos/roll-sh/roll/actions/jobs/<job> -q '.steps[]|select(.name=="Build and push").started_at'`
+  against `date -u` before cancelling one.
 - **Still failing some deploys (2026-12-01):** after f6f73a274's roll an instance stayed without a
   node behind the load balancer for over an hour (ECS's zone rebalancing left us-east-1b empty), so
   the old tcp-resets alarm stayed in ALARM and 7f218311c gave up after its 60-minute wait. Waiting

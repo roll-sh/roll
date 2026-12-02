@@ -120,6 +120,12 @@ impl Kind {
         matches!(self, Kind::Postgres | Kind::Nosql | Kind::Stream | Kind::Queue | Kind::Tasks)
     }
 
+    /// Whether a branch of this kind can hold a referentially intact subset of the rows
+    /// (`Mode::Subset`): Postgres only.
+    pub fn has_subset_mode(self) -> bool {
+        self == Kind::Postgres
+    }
+
     /// The data kind of a workspace resource (`None` for a repo).
     pub fn of_workspace(k: roll_workspace::Kind) -> Option<Kind> {
         Kind::parse(k.as_str()).ok()
@@ -134,6 +140,9 @@ pub enum Mode {
     Branch,
     /// The parent's structure (schema, topics, queues), no rows or messages.
     Schema,
+    /// The parent's structure and some of its rows, every foreign key holding
+    /// (`settings::SubsetRule`). Postgres only.
+    Subset,
 }
 
 impl Mode {
@@ -141,11 +150,16 @@ impl Mode {
         match self {
             Mode::Branch => "branch",
             Mode::Schema => "schema",
+            Mode::Subset => "subset",
         }
     }
 
     fn parse(s: &str) -> Mode {
-        if s == "schema" { Mode::Schema } else { Mode::Branch }
+        match s {
+            "schema" => Mode::Schema,
+            "subset" => Mode::Subset,
+            _ => Mode::Branch,
+        }
     }
 }
 
@@ -910,7 +924,8 @@ impl PageA11y {
 /// event feeds): `created`, `ready` (up after a push or its first deploy; never a sleeping one
 /// waking), `failed`, `visual_change` (a visual change waits for review, once a head),
 /// `browser_checks_passed` or `browser_checks_failed` (production's browser checks have all run on
-/// the head, once a head) or `deleted`. Ids and kinds only: `data` holds the head.
+/// the head, once a head), `note` (a note or a reply said on it: [`notes::NoteEvent`]) or
+/// `deleted`. Ids and kinds only, but for a note's: `data` holds the head.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Event {
     pub seq: i64,

@@ -4,8 +4,8 @@ import { Link } from "@/components/link";
 import { formatCount } from "@/lib/redis-api";
 import { codeApi, shortId, type CodeInfo, type Queue, type QueueEntry, type Repo } from "@/lib/code-api";
 import { batchSegments, canWrite, formatWait, queueBusy, queueHeadline, queueLanes, waitSeconds } from "@/lib/queue";
-import { ago, btn, Connecting, panel, Panel, Stats } from "../ui";
-import { CheckIcon, ChecksSummary, POLL_MS, useNow, type Run } from "./shared";
+import { ago, btn, Connecting, panel, Stats } from "../ui";
+import { CheckIcon, ChecksSummary, POLL_MS, Sheet, useNow, type Run } from "./shared";
 
 /**
  * The merge queue: the batch being tested, the two waiting lanes and what left recently. Refetched
@@ -107,7 +107,7 @@ export function QueueTab({ repo, info, tick, busy, run }: { repo: Repo; info: Co
 
       {q.batch && <BatchPanel queue={q} batch={lanes.batch} repo={repo} />}
 
-      <Panel
+      <Sheet
         title="Waiting"
         aside={<span className="font-mono text-[11px] text-subtle">urgent first · then in order</span>}
       >
@@ -127,9 +127,9 @@ export function QueueTab({ repo, info, tick, busy, run }: { repo: Repo; info: Co
             )}
           </div>
         )}
-      </Panel>
+      </Sheet>
 
-      <Panel
+      <Sheet
         title="Recently"
         aside={
           q.last_green && (
@@ -148,7 +148,7 @@ export function QueueTab({ repo, info, tick, busy, run }: { repo: Repo; info: Co
             ))}
           </ul>
         )}
-      </Panel>
+      </Sheet>
     </div>
   );
 }
@@ -158,7 +158,7 @@ function BatchPanel({ queue, batch, repo }: { queue: Queue; batch: QueueEntry[];
   const b = queue.batch!;
   const { segments, split } = batchSegments(b, batch);
   return (
-    <Panel
+    <Sheet
       title="In flight"
       aside={
         <span className="flex items-center gap-3 font-mono text-[11px] text-subtle">
@@ -206,7 +206,7 @@ function BatchPanel({ queue, batch, repo }: { queue: Queue; batch: QueueEntry[];
           </ul>
         )}
       </div>
-    </Panel>
+    </Sheet>
   );
 }
 

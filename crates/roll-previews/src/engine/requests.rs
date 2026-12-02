@@ -169,17 +169,22 @@ impl Engine {
     }
 
     /// `body` (a note or a reply, in a comment review's shape) said on a preview by `by`: a review
-    /// on its change, or kept as the preview's own when it previews none (a reply's or a
-    /// resolve's mail to the note's author queued as roll code's review would queue it). Its id;
-    /// `None` when the change takes none. `outside`: a share link's guest's words.
+    /// on its change, or kept as the preview's own when it previews none, with its `note` event,
+    /// and its mail queued as roll code's review would queue it: a new note to the branch's last
+    /// pusher (or the preview's maker), a reply or a resolve to the note's author. Its id; `None`
+    /// when the change takes none. `outside`: a share link's guest's words.
     async fn say_on(&self, r: &Row, body: &str, by: &str, outside: bool) -> anyhow::Result<Option<String>> {
         let Some(change) = r.change_id.as_deref() else {
-            let review = self.store.add_own_note(&r.id, body, by, outside)?;
-            let note_author = match crate::notes::parse_reply(body) {
-                Some((to, _)) => self.notes_on(r).await?.into_iter().find(|n| n.id == to).map(|n| n.by),
+            let note = match crate::notes::parse_reply(body) {
+                Some((to, _)) => self.notes_on(r).await?.into_iter().find(|n| n.id == to),
                 None => None,
             };
-            if let Err(e) = self.tell(r, &review, by, body, None, note_author.as_deref()) {
+            let event = crate::notes::NoteEvent::of(r, body, by, outside, note.as_ref().map(|n| n.path.as_str()));
+            let event = event.ok_or_else(|| Error::BadRequest("expected a note or a reply".into()))?;
+            let review = self.store.add_own_note(&r.id, body, by, outside, &event)?;
+            let note_author = note.map(|n| n.by);
+            let told = self.branch_person(r);
+            if let Err(e) = self.tell(r, &review, by, body, told.as_deref(), note_author.as_deref()) {
                 tracing::warn!(preview = %r.id, error = %e, "previews: queueing the mail about a note");
             }
             return Ok(Some(review));
@@ -1020,9 +1025,9 @@ impl Engine {
     /// (`bytes`, through `service`), cleaned ([`crate::recording::clean`]: masked again, nothing
     /// active kept) and kept sealed until their note claims it (the token it answers). `None`
     /// where nothing can be kept sealed. A share link's guest's within their link's notes an
-    /// hour, as a picture is. A fork's preview's too: what's kept is read as untrusted data
-    /// wherever it's read.
-    pub async fn keep_recording(&self, id: &str, guest: Option<&crate::store::LiveShare>, service: &str, bytes: Vec<u8>) -> Result<Option<String>> {
+    /// hour, as a picture is. `visitor`: whose visit sent it ([`Engine::take_upload`]). A fork's
+    /// preview's too: what's kept is read as untrusted data wherever it's read.
+    pub async fn keep_recording(&self, id: &str, guest: Option<&crate::store::LiveShare>, visitor: &str, service: &str, bytes: Vec<u8>) -> Result<Option<String>> {
         self.store.row(id)?;
         if !self.store.keeps_recordings() {
             return Ok(None);
@@ -1036,11 +1041,12 @@ impl Engine {
                 return Err(Error::Conflict(format!("{} notes an hour through one share link: try again later", crate::notes::GUEST_PER_HOUR)));
             }
         }
+        self.take_upload(id, guest, visitor)?;
         let owner = guest.map_or_else(|| "team".to_string(), |s| format!("share:{}", s.id));
-        let (store, id, service) = (self.store.clone(), id.to_string(), service.to_string());
+        let (store, id, service, visitor) = (self.store.clone(), id.to_string(), service.to_string(), visitor.to_string());
         tokio::task::spawn_blocking(move || {
             let json = crate::recording::clean(&bytes).map_err(Error::BadRequest)?;
-            store.keep_recording(&id, &owner, &service, &json)
+            store.keep_recording(&id, &owner, &visitor, &service, &json)
         })
         .await
         .map_err(|e| Error::Internal(format!("reading a recording: {e}")))?
@@ -1082,13 +1088,25 @@ impl Engine {
     /// so the note itself never rides in that window's address. `None` where nothing can be
     /// kept sealed. A fork's preview's too: a draft is read as untrusted data wherever it's read,
     /// and posts nothing by itself.
-    pub fn keep_draft(&self, id: &str, bytes: &[u8]) -> Result<Option<String>> {
+    pub fn keep_draft(&self, id: &str, visitor: &str, bytes: &[u8]) -> Result<Option<String>> {
         self.store.row(id)?;
         if !self.store.keeps_drafts() {
             return Ok(None);
         }
+        self.take_upload(id, None, visitor)?;
         let draft = crate::notes::Draft::read(bytes).map_err(Error::BadRequest)?;
-        self.store.keep_draft(id, &draft)
+        self.store.keep_draft(id, visitor, &draft)
+    }
+
+    /// One upload from a page of preview `id`, before it's read: counted against a share link's
+    /// guests all together (`guest`), or the team visit that sent it (`visitor`: its hashed id),
+    /// [`crate::notes::UPLOADS_PER_HOUR`] an hour each. A [`Error::Conflict`] past that.
+    fn take_upload(&self, id: &str, guest: Option<&crate::store::LiveShare>, visitor: &str) -> Result<()> {
+        let counted = guest.map_or_else(|| format!("visit:{visitor}"), |s| format!("share:{}", s.id));
+        if !self.store.take_upload(id, &counted, crate::notes::UPLOADS_PER_HOUR)? {
+            return Err(Error::Conflict(format!("{} uploads an hour from a preview's pages: try again later", crate::notes::UPLOADS_PER_HOUR)));
+        }
+        Ok(())
     }
 
     /// `GET …/drafts/{draft}`: a waiting draft, for roll's window to show and post.
@@ -1114,7 +1132,7 @@ impl Engine {
     /// answers), at most [`crate::notes::NOTE_REQUESTS`], their paths masked as the preview's
     /// request log is. `None` when there are none. A share link's guest's within their link's
     /// notes an hour, as a picture is.
-    pub async fn keep_requests(&self, id: &str, guest: Option<&crate::store::LiveShare>, lines: Vec<crate::RequestLine>) -> Result<Option<String>> {
+    pub async fn keep_requests(&self, id: &str, guest: Option<&crate::store::LiveShare>, visitor: &str, lines: Vec<crate::RequestLine>) -> Result<Option<String>> {
         self.store.row(id)?;
         if let Some(share) = guest {
             if !share.notes {
@@ -1129,12 +1147,13 @@ impl Engine {
         if lines.is_empty() {
             return Ok(None);
         }
+        self.take_upload(id, guest, visitor)?;
         let paths = self.masked(id, lines.iter().map(|l| l.path.clone()).collect()).await?;
         for (l, p) in lines.iter_mut().zip(paths) {
             l.path = p;
         }
         let owner = guest.map_or_else(|| "team".to_string(), |s| format!("share:{}", s.id));
-        Ok(Some(self.store.keep_requests(id, &owner, &lines)?))
+        Ok(Some(self.store.keep_requests(id, &owner, visitor, &lines)?))
     }
 
     /// `POST …/notes/{note}/requests`: its reviewer's own requests through roll (their token, from
@@ -1185,7 +1204,7 @@ impl Engine {
     /// ([`crate::notes::screen_ok`]) and kept until their note claims it (the token it answers):
     /// a share link's guest's within their link's notes an hour, the team's for whoever posts
     /// the note in roll ([`Engine::attach_screen`]). Never a fork's preview's ([`OWN_SCREEN_FORK`]).
-    pub async fn keep_screen(&self, id: &str, guest: Option<&crate::store::LiveShare>, image: Vec<u8>) -> Result<String> {
+    pub async fn keep_screen(&self, id: &str, guest: Option<&crate::store::LiveShare>, visitor: &str, image: Vec<u8>) -> Result<String> {
         if !self.store.row(id)?.trusted {
             return Err(Error::Forbidden(OWN_SCREEN_FORK.into()));
         }
@@ -1198,11 +1217,12 @@ impl Engine {
                 return Err(Error::Conflict(format!("{} notes an hour through one share link: try again later", crate::notes::GUEST_PER_HOUR)));
             }
         }
+        self.take_upload(id, guest, visitor)?;
         let owner = guest.map_or_else(|| "team".to_string(), |s| format!("share:{}", s.id));
-        let (store, id) = (self.store.clone(), id.to_string());
+        let (store, id, visitor) = (self.store.clone(), id.to_string(), visitor.to_string());
         tokio::task::spawn_blocking(move || {
             let mime = crate::notes::screen_ok(&image).map_err(Error::BadRequest)?;
-            store.keep_screen(&id, &owner, &image, mime)
+            store.keep_screen(&id, &owner, &visitor, &image, mime)
         })
         .await
         .map_err(|e| Error::Internal(format!("checking a picture: {e}")))?
@@ -1224,6 +1244,26 @@ impl Engine {
         Ok(())
     }
 
+    /// Who a new note on preview `r` of no change tells: the branch's last pusher, as roll code
+    /// said, or else the person who made the preview (roll's own previews, main's baseline and
+    /// discovered ones, have no maker to tell).
+    fn branch_person(&self, r: &Row) -> Option<String> {
+        let pusher = r.branch.as_deref().and_then(|b| self.store.branch_pusher(&r.repo, b).ok().flatten());
+        pusher.or_else(|| (r.created_by != crate::store::BASELINE_BY && !r.created_by.contains(':')).then(|| r.created_by.clone()))
+    }
+
+    /// The `note` event of review `review` just made on `change` by `by` (`body`; a reply's note
+    /// on `note_path`), when it's a note or a reply on the change's preview: roll code keeps the
+    /// note and says it to the repo's webhooks and automations; previews' feed says it to its own
+    /// followers (roll MCP's events and webhooks).
+    pub fn heard_review(&self, change: &str, review: &str, by: &str, body: &str, note_path: Option<&str>, outside: bool) -> Result<()> {
+        let Some(r) = self.store.row_by_change(change)? else { return Ok(()) };
+        match crate::notes::NoteEvent::of(&r, body, by, outside, note_path) {
+            Some(event) => self.store.emit_note(&r.id, review, &event),
+            None => Ok(()),
+        }
+    }
+
     /// A review just made on `change` by `by` (`body`): a note tells `change_author`, a reply
     /// tells `note_author` (the note's), "Resolved." saying who resolved it (Vercel's comment
     /// notifications). Not to a guest (no account), nor to whoever wrote it, nor when the
@@ -1239,8 +1279,8 @@ impl Engine {
         self.tell(&r, review, by, body, Some(change_author), note_author)
     }
 
-    /// [`Engine::tell_on_review`] on preview `r`: a new note tells `author` (the change's; a
-    /// preview of no change has nobody to tell of one), a reply or a resolve `note_author`.
+    /// [`Engine::tell_on_review`] on preview `r`: a new note tells `author` (the change's; on a
+    /// preview of no change, [`Engine::branch_person`]), a reply or a resolve `note_author`.
     fn tell(&self, r: &Row, review: &str, by: &str, body: &str, author: Option<&str>, note_author: Option<&str>) -> Result<()> {
         use code_control::review::preview_note;
         if !self.store.settings(&r.project_id)?.note_mail {
@@ -1249,7 +1289,12 @@ impl Engine {
         let page = |path: &str| format!("{}{path}", self.store.services(&r.id).ok().and_then(|s| s.into_iter().next()).map(|s| s.url).unwrap_or_default().trim_end_matches('/'));
         let (to, subject, text) = if let Some((path, _, note)) = preview_note::parse(body) {
             let Some(author) = author else { return Ok(()) };
-            (author.to_string(), format!("{by} left a note on {}'s preview", r.repo), format!("{by} left a note on {} of your change's preview:\n\n{note}\n\nAnswer it in roll, on the change, or on the page itself.", page(&path)))
+            let (of, answer) = match (&r.change_id, &r.branch) {
+                (Some(_), _) => ("your change's preview".to_string(), "in roll, on the change, or on the page itself"),
+                (None, Some(b)) => (format!("the preview of {b}"), "in roll or on the page itself"),
+                (None, None) => ("its preview".to_string(), "in roll or on the page itself"),
+            };
+            (author.to_string(), format!("{by} left a note on {}'s preview", r.repo), format!("{by} left a note on {} of {of}:\n\n{note}\n\nAnswer it {answer}.", page(&path)))
         } else if let Some((_, reply)) = preview_note::parse_reply(body) {
             let Some(author) = note_author else { return Ok(()) };
             let what = if reply == crate::notes::RESOLVED { format!("{by} resolved your note") } else { format!("{by} replied to your note") };

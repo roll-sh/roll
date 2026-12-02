@@ -630,6 +630,10 @@ impl Engine {
         // The repos roll code's events named since the last pass: their projects are wanted.
         let changed = self.source.repos_changed();
         let mut unheard = changed.missed;
+        // Who pushed which branch: whom a new note on its preview tells (best effort).
+        if let Err(e) = self.store.note_pushes(&changed.pushes) {
+            warn!(error = %e, "previews: keeping who pushed a branch");
+        }
         for repo in &changed.repos {
             match self.workspace.projects_of(roll_workspace::Kind::Repo.as_str(), repo) {
                 Ok(projects) => self.discover_wanted.lock().extend(projects),
@@ -1138,7 +1142,20 @@ const SECRETS_ENV_MARGIN_MS: i64 = 24 * 3_600_000;
 /// What a resource is masked with under `s` (empty: nothing): a branch masked with other rules is
 /// masked again.
 pub(super) fn mask_digest(s: &Settings, res: &ResourceRow) -> String {
-    mask_digest_of(s.masking.get(&format!("{}:{}", res.kind.as_str(), res.parent)))
+    rules_digest(s, &format!("{}:{}", res.kind.as_str(), res.parent))
+}
+
+/// The rules a branch's data was made by (`kind:parent`'s): its masks, and where the project's
+/// rules make the Postgres resource a subset, the subset's rules too. A branch whose rules moved
+/// is made again, and one with a subset's rules is never reset in place: its rows are chosen anew.
+pub(super) fn rules_digest(s: &Settings, key: &str) -> String {
+    let subset = key.strip_prefix("postgres:").is_some_and(|parent| s.mode_of(Kind::Postgres, parent) == Some(Mode::Subset));
+    if !subset {
+        return mask_digest_of(s.masking.get(key));
+    }
+    let mut all = s.masking.get(key).cloned().unwrap_or_default();
+    all.insert("\0subset".into(), serde_json::to_string(&s.subset.get(key).cloned().unwrap_or_default()).unwrap_or_default());
+    mask_digest_of(Some(&all))
 }
 
 pub(super) fn mask_digest_of(cols: Option<&BTreeMap<String, String>>) -> String {
