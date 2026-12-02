@@ -2,7 +2,7 @@ import { HorizonMark } from "@roll/brand";
 import { Check, Copy, X } from "lucide-react";
 import type { ReactNode } from "react";
 import { useCopy } from "./hooks";
-import { Connecting } from "../ui";
+import { Connecting, Switch } from "../ui";
 
 export const btn =
   "inline-flex items-center gap-1.5 rounded-lg border border-line px-2.5 py-1.5 text-[12px] text-muted transition hover:border-line-2 hover:text-fg disabled:pointer-events-none disabled:opacity-40";
@@ -205,20 +205,7 @@ export function Toggle({
 }) {
   return (
     <label className={`inline-flex cursor-pointer items-center gap-2 text-[12px] text-muted select-none ${disabled ? "opacity-40" : ""}`}>
-      <button
-        type="button"
-        role="switch"
-        aria-checked={checked}
-        disabled={disabled}
-        onClick={() => onChange(!checked)}
-        className={`relative h-4 w-7 shrink-0 rounded-full border transition ${checked ? "border-fg bg-fg" : "border-line-2 bg-panel-2"}`}
-      >
-        <span
-          className={`absolute top-1/2 size-2.5 -translate-y-1/2 rounded-full transition-[left] duration-200 ease-out ${
-            checked ? "left-[13px] bg-bg" : "left-[2px] bg-subtle"
-          }`}
-        />
-      </button>
+      <Switch checked={checked} onChange={onChange} disabled={disabled} />
       {label}
     </label>
   );
