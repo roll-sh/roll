@@ -92,7 +92,10 @@ struct Level {
 /// A level whose deciding rule has no quota ends it: a rule within another limits at least as much
 /// as it does ([`Rule::covers`]), so an unlimited rule's ancestors reach it unlimited too. A spent
 /// quota's rule asks, and the level's other rules decide again.
-fn settle(levels: &mut [Level], target: &Target, actions: &[Action], used: &mut dyn FnMut(&str, &str, Action) -> Result<u64>) -> Result<(Vec<(String, String, Action)>, Option<Over>)> {
+/// A counter: a grant, a rule's key ([`rule_key`]) and an action.
+type Counter = (String, String, Action);
+
+fn settle(levels: &mut [Level], target: &Target, actions: &[Action], used: &mut dyn FnMut(&str, &str, Action) -> Result<u64>) -> Result<(Vec<Counter>, Option<Over>)> {
     let mut counters = Vec::new();
     for &action in actions {
         'levels: for (li, level) in levels.iter_mut().enumerate() {
