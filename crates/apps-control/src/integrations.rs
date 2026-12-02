@@ -795,8 +795,8 @@ pub trait Resources: Send + Sync {
         Ok(None)
     }
     /// Each sequence (schema, name, the source's `last_value`) set in the linked database where
-    /// it has one of that name: a cutover's. How many were set.
-    async fn copy_sequences(&self, kind: LinkKind, _ref: &str, _values: &[(String, String, i64)]) -> anyhow::Result<u64> {
+    /// it has one of that name that no superuser owns: a cutover's.
+    async fn copy_sequences(&self, kind: LinkKind, _ref: &str, _values: &[(String, String, i64)]) -> anyhow::Result<SequencesSet> {
         anyhow::bail!("{} follows no source", kind.as_str())
     }
     /// How far `group` is behind on `stream` (messages, every partition): what a worker with
@@ -869,6 +869,16 @@ impl std::fmt::Debug for FollowSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("FollowSource(<redacted>)")
     }
+}
+
+/// What a cutover's sequences came to ([`Resources::copy_sequences`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SequencesSet {
+    pub set: u64,
+    /// Those of that name a superuser owns, left as they are.
+    pub skipped: u64,
+    /// Up to three of them (`schema.name`).
+    pub skipped_names: Vec<String>,
 }
 
 /// A followed copy's subscription as the linked database reads it ([`Resources::copy_subscription`]).

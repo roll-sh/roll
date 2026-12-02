@@ -569,9 +569,19 @@ impl Apps {
             return steps;
         }
         match self.deps.resources.copy_sequences(LinkKind::Postgres, &f.target_ref, &seqs).await {
-            Ok(n) => {
-                let missing = seqs.len() as u64 - n.min(seqs.len() as u64);
-                said(&mut steps, "sequences", true, format!("{n} of the source's sequences set to its values{}", if missing > 0 { format!(" ({missing} not in the target)") } else { String::new() }));
+            Ok(done) => {
+                let n = done.set;
+                let missing = (seqs.len() as u64).saturating_sub(n + done.skipped);
+                let mut notes = Vec::new();
+                if missing > 0 {
+                    notes.push(format!("{missing} not in the target"));
+                }
+                if done.skipped > 0 {
+                    // The target's own names, shown only as far as they're plain.
+                    let named: Vec<String> = done.skipped_names.iter().map(|n| n.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.')).take(127).collect()).collect();
+                    notes.push(format!("{} a superuser's, left as {}: {}{}", done.skipped, if done.skipped == 1 { "it is" } else { "they are" }, named.join(", "), if done.skipped as usize > named.len() { ", …" } else { "" }));
+                }
+                said(&mut steps, "sequences", true, format!("{n} of the source's sequences set to its values{}", if notes.is_empty() { String::new() } else { format!(" ({})", notes.join("; ")) }));
             }
             Err(e) => {
                 said(&mut steps, "sequences", false, format!("postgres {}'s sequences couldn't be set: {e:#}", f.target_ref));
