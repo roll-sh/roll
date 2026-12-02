@@ -6480,18 +6480,28 @@ impl Node for ScanNode {
         // (Where in the store's batch they are: `rest` is shown the batch once its last row
         // is read, before the scan fills it again, and no row is copied for it.)
         let mut left: Vec<u32> = Vec::new();
+        // (The rows read, counted for the statistics a batch at a time.)
+        let mut read = 0u32;
         loop {
-            ctx.check()?;
-            if let Some(r) = &mut rest
-                && self.held
-                && self.rb.remaining() <= 1
-                && !left.is_empty()
-            {
-                r.batch(&self.rb, &left);
-                left.clear();
+            if let Err(e) = ctx.check() {
+                self.count_rows(ctx, read);
+                return Err(e);
             }
-            if !self.next_raw_ref(ctx)? {
-                return Ok(Some(()));
+            if self.held && self.rb.remaining() <= 1 {
+                self.count_rows(ctx, std::mem::take(&mut read));
+                if let Some(r) = &mut rest
+                    && !left.is_empty()
+                {
+                    r.batch(&self.rb, &left);
+                    left.clear();
+                }
+            }
+            match self.next_raw_ref(ctx) {
+                Ok(true) => {}
+                r => {
+                    self.count_rows(ctx, read);
+                    return r.map(|_| Some(()));
+                }
             }
             // (The row borrowed from the batch while `f` reads it, as `next` makes its rows.)
             let (rb, one) = (std::mem::take(&mut self.rb), self.one.take());
@@ -6517,7 +6527,7 @@ impl Node for ScanNode {
             };
             let r = match pass {
                 Some(pass) => {
-                    self.count_row(ctx);
+                    read += 1;
                     if !pass {
                         ctx.filtered(self.key);
                         leave(&mut rest);
@@ -6537,7 +6547,10 @@ impl Node for ScanNode {
                 },
             };
             self.rb = rb;
-            r?;
+            if let Err(e) = r {
+                self.count_rows(ctx, read);
+                return Err(e);
+            }
         }
     }
 

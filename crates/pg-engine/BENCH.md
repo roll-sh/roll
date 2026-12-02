@@ -2062,6 +2062,46 @@ client, (I30 s - I10 s) / (ops30 - ops10) of the server's cgroup): 54,633 -> 54,
 <- 56,440 (n3 first), 55,969 -> 53,588: +0.4%, +1.1%, -4.3%, foreign load 2.2-3.6 cores; b0 alone
 ranges 54.6-56.0 k. Noise: no aggregate runs in a point select.
 
+## Bulk writes, round 32: a stored row's integer comparisons in an i64 (2026-12-01, agent 351)
+
+HANDOFF "Bulk writes, round 32" has what changed and why. Lane C, `~/.cache/a351/bench`: `dpair.sh`
+(the bulk script through the count after the DELETE), `wpair.sh` (the whole script), `tpch01.sh`
+(TPC-H SF 0.1's 22 once in one window after a warm pass), `tpchq.sh` (each query alone, three runs
+in one window), `tplans.sh` (`tools/bench/plancmp.py` between two builds), `rpair.sh` (the bench
+client's OLTP table, one client, 40,000 operations a case a run). G user instructions of the
+server's cgroup. Plain dist: **b9** origin's `6e6562be33` (sha256 `b5a42007...`), **n25** the
+candidate (sha256 `298d3235...`; the commit handed in differs by a doc comment); shipped (`tools/dist-pgo.sh`,
+both arms from the base's and the candidate's trainings merged): **pb9** / **pn9** (sha256
+`dc06046e...` / `94b29f64...`).
+
+| measure | b9 | n25 | % | pb9 | pn9 | % |
+|---|---:|---:|---:|---:|---:|---:|
+| UPDATE half | 12.291 | 12.150 | -1.15 | 10.394 | 10.335 | -0.57 |
+| DELETE a quarter, with its compaction | 6.069 | 5.901 | -2.77 | 5.348 | 5.262 | -1.61 |
+| count after | 0.347 | 0.347 | 0.00 | 0.342 | 0.342 | 0.00 |
+| the whole script | 69.823 | 69.514 | -0.44 | | | |
+| TPC-H's 22 once (two runs, both orders) | 12.5382 / 12.5412 | 12.5390 / 12.5399 | +0.00 | 11.2883 / 11.2878 | 11.2956 / 11.2912 | +0.05 |
+| TPC-H, each query alone, the 22 summed | 38.0226 | 38.0212 | -0.00 | 34.2517 | 34.2561 | +0.01 |
+| range_scan_100, an operation (mean) | 333.8k | 333.8k | 0.00 | 276.4k | 280.2k | +1.4 |
+| secondary_lookup, an operation | 232.1k | 231.6k | -0.2 | 196.4k | 195.7k | -0.3 |
+| point_select, an operation | 42.5k | 42.5k | 0.0 | 34.7k | 35.3k | +1.6 (one run of three: 36.8k; the others 34.5k / 34.6k) |
+
+The bulk steps repeat to the instruction (two pairs in both orders an arm). TPC-H's plans: 22 / 22
+equal to the text and the costs between b9 and n25. Each query alone, plain: every query of the
+candidate inside the base's range over eight runs (four windows an arm). Shipped (three windows
+an arm): q03 -0.21%, q21 -0.18%; q17 +0.29%, q08 +0.20%, q16 +0.20%, q05 +0.14%, q02 +0.09%,
+q10 +0.06% past the base's range; no filter of those queries is of the integer form, and the
+layout diff lists 5 of the 300 hottest functions (0.94% of the counts). Result hashes equal on
+every run. range_scan_100 (seven pairs shipped, seven plain): plain 329.6k-337.4k on both;
+shipped 273.0k-282.5k (pb9) and 276.9k-287.0k (pn9), the first three pairs +3%, the next four
+level; the profile of the first difference is block decompression and memcpy. Foreign load
+0.4-7.4 cores; instruction counts decide.
+
+Offline, item 3 of the plan (`~/.cache/a351/zck`, a C program against zstd 1.5.7): the rewrite's
+5,230 blocks compressed again: with the dictionary loaded into the context once (roll's way)
+11,699,039 bytes, 1.688 G a pass; the dictionary copied into the context 12,127,098 bytes, 1.881 G;
+no dictionary 12,149,579 bytes, 1.419 G.
+
 ## Bulk writes, round 31: the bulk DELETE's scan keeps the rows it leaves, the background writes them; statement times, memory, the step by thread (2026-11-30, agent 351)
 
 HANDOFF "Bulk writes, round 31" has what changed and why. Lane C, agent 344's harness copied to

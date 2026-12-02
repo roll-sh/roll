@@ -2078,6 +2078,17 @@ impl Engine {
         self.opened_databases().iter().any(|db| db.store.background_running())
     }
 
+    /// Every open database's store flushed and compacted into L1 (tests that need the files
+    /// in a known state: nothing above the last level).
+    #[doc(hidden)]
+    pub fn compact_for_test(&self) -> crate::error::Result<()> {
+        for db in self.opened_databases() {
+            db.store.flush_all()?;
+            db.store.compact()?;
+        }
+        Ok(())
+    }
+
     /// pgss_shmem_shutdown, the postmaster's exit callback: pg_stat_statements' file, with
     /// pg_stat_statements.save (sighup) as the server has it now, the command line's or the
     /// configuration files'. At a clean shutdown and at an immediate one (the postmaster

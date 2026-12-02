@@ -341,6 +341,9 @@ pub struct StoredCmps {
     upto: usize,
     /// A comparison of two of the row's columns: the walk keeps the columns' places.
     pairs: bool,
+    /// Every comparison is of an integer (through an integer operator) with an integer
+    /// constant: `passes_ints` compares the row.
+    ints: bool,
     /// No integer operator: no comparison can raise an error, so the first false one
     /// decides the row.
     exact: bool,
@@ -357,6 +360,73 @@ struct StoredCmp {
     test: fn(std::cmp::Ordering) -> bool,
     /// Whether the column is the comparison's first argument.
     col_first: bool,
+    /// An integer column (through an integer operator with an integer constant) compared
+    /// with an integer constant: read and computed as an i64 (`passes_ints`).
+    int: Option<IntCmp>,
+}
+
+/// `StoredCmp::int`: the constant compared with, and the operator: its constant operand,
+/// whether the column is its first operand, the result type's range.
+#[derive(Clone, Copy)]
+struct IntCmp {
+    y: i64,
+    op: Option<(IntOp, i64, bool, (i64, i64))>,
+}
+
+/// The stored integer at `pos` (Some(None): NULL; None: another value).
+#[inline]
+fn stored_int(data: &[u8], pos: usize) -> Option<Option<i64>> {
+    use crate::storage::row::tag;
+    let le = |n: usize| data.get(pos + 1..pos + 1 + n);
+    Some(Some(match *data.get(pos)? {
+        tag::INT4 => i32::from_le_bytes(le(4)?.try_into().ok()?) as i64,
+        tag::INT8 => i64::from_le_bytes(le(8)?.try_into().ok()?),
+        tag::INT2 => i16::from_le_bytes(le(2)?.try_into().ok()?) as i64,
+        tag::NULL => return Some(None),
+        _ => return None,
+    }))
+}
+
+impl IntCmp {
+    fn of(op: &Option<(IntOp, (i128, u32), bool, DataType)>, other: &Other) -> Option<IntCmp> {
+        let Other::Const(Against::Num((y, 0))) = other else { return None };
+        let y = i64::try_from(*y).ok()?;
+        let op = match op {
+            None => None,
+            Some((op, (k, 0), first, ret)) => {
+                let range = match ret {
+                    DataType::Int2 => (i16::MIN as i64, i16::MAX as i64),
+                    DataType::Int4 => (i32::MIN as i64, i32::MAX as i64),
+                    DataType::Int8 => (i64::MIN, i64::MAX),
+                    _ => return None,
+                };
+                Some((*op, i64::try_from(*k).ok()?, *first, range))
+            }
+            Some(_) => return None,
+        };
+        Some(IntCmp { y, op })
+    }
+
+    /// The stored integer `v` through the operator, compared with the constant (None: an
+    /// error the operator raises, left to the kernel: `IntOp::apply`'s rules in an i64, whose
+    /// operands and results these are).
+    #[inline]
+    fn cmp(self, mut v: i64) -> Option<std::cmp::Ordering> {
+        if let Some((op, k, first, (lo, hi))) = self.op {
+            let (a, b) = if first { (v, k) } else { (k, v) };
+            v = match op {
+                IntOp::Add => a.checked_add(b)?,
+                IntOp::Sub => a.checked_sub(b)?,
+                IntOp::Mul => a.checked_mul(b)?,
+                IntOp::Mod if b == 0 => return None,
+                IntOp::Mod => a.wrapping_rem(b),
+            };
+            if v < lo || v > hi {
+                return None;
+            }
+        }
+        Some(v.cmp(&self.y))
+    }
 }
 
 /// How a comparison's operands compare.
@@ -561,7 +631,8 @@ impl StoredCmps {
             if op.is_some() && !matches!(how, How::Num) || op.is_some() && matches!(other, Other::Col(_)) {
                 return None;
             }
-            Some(StoredCmp { col, op, how, other, test, col_first })
+            let int = IntCmp::of(&op, &other);
+            Some(StoredCmp { col, op, how, other, test, col_first, int })
         };
         let mut cmps: Vec<StoredCmp> = ks.iter().map_while(|k| one(k)).collect();
         let used = cmps.len();
@@ -580,7 +651,8 @@ impl StoredCmps {
         }
         let pairs = cmps.iter().any(|c| matches!(c.other, Other::Col(_)));
         let exact = cmps.iter().all(|c| c.op.is_none());
-        Some((StoredCmps { cmps, upto, pairs, exact }, used))
+        let ints = cmps.iter().all(|c| c.int.is_some());
+        Some((StoredCmps { cmps, upto, pairs, exact, ints }, used))
     }
 
     /// Whether none of its comparisons can raise an error (no integer operator in one): a
@@ -611,6 +683,50 @@ impl StoredCmps {
 
     /// `passes` with outer row `outer` (`of_joined`'s).
     pub fn passes_with(&self, data: &[u8], outer: &[Value]) -> Option<bool> {
+        // (The general comparisons in the caller, as before; the integer ones out of line.)
+        if self.ints {
+            return self.passes_ints(data, outer);
+        }
+        self.passes_any(data, outer)
+    }
+
+    /// `passes_with` of comparisons all of an integer column (through an integer operator
+    /// with an integer constant) with an integer constant: each read and computed as an i64
+    /// (`IntCmp`). A row with another value in one of the columns (a numeric: a column whose
+    /// type changed) goes `passes_any`'s way.
+    #[inline(never)]
+    fn passes_ints(&self, data: &[u8], outer: &[Value]) -> Option<bool> {
+        use crate::storage::{cols::skip, sst::get_varint};
+        let mut pos = 0;
+        let n = get_varint(data, &mut pos).ok()? as usize;
+        if n < self.upto {
+            return None;
+        }
+        let (mut col, mut pass) = (0, true);
+        for c in &self.cmps {
+            if !pass && self.exact {
+                return Some(false);
+            }
+            while col < c.col {
+                skip(data, &mut pos).ok()?;
+                col += 1;
+            }
+            let ic = c.int?;
+            match stored_int(data, pos) {
+                Some(Some(v)) => {
+                    let o = ic.cmp(v)?;
+                    pass &= (c.test)(if c.col_first { o } else { o.reverse() });
+                }
+                Some(None) => pass = false,
+                None => return self.passes_any(data, outer),
+            }
+        }
+        Some(pass)
+    }
+
+    /// `passes_with` of any comparisons it makes.
+    #[inline(always)]
+    fn passes_any(&self, data: &[u8], outer: &[Value]) -> Option<bool> {
         use crate::storage::{cols::skip, row::{Dt, peek_dt, peek_num, peek_text}, sst::get_varint};
         let mut pos = 0;
         let n = get_varint(data, &mut pos).ok()? as usize;

@@ -10635,6 +10635,78 @@ and confirm on PGO:
 Agent 218's short-transaction stack (ten steps, `wip/a218`) was gated this way and landed: BENCH
 "Profile-guided build", part 2.
 
+## Bulk writes, round 32: a stored row's integer comparisons in an i64; the bulk DELETE's gap that is left (agent 351)
+
+`cand/a351-6`: one code commit on origin's `cf831a2d92` and this section, measured on
+`6e6562be33` (nothing between them touches the changed files); BENCH "Bulk writes, round 32" has
+the tables. The coordinator chose item 2 of the plan for the bulk DELETE's remaining gap
+(below) and an offline check of item 3.
+
+**Where the step goes** (plain dist, `prof4.sh`: `perf report --sort comm,sym`, G user
+instructions, 6.061 in all on `49561bca41`): the statement's thread 2.68 (reading 1M rows from
+the table's L1 file and the UPDATE's L0 file 0.85, `zip_rows` 0.43 of it; the filter `id % 4 = 1`
+0.40; the 750,000 deletion entries 0.67; row locks 0.14; the rest small), the background 3.38
+(writing the 750,000 rows kept 2.2, zstd 1.62 of it; marking the two index files 0.8).
+pgrust's 1.536 G is one in-place read of each row, `xmax` set under the page lock and one WAL
+record, no index entry touched and nothing rewritten; its UPDATE wrote the new versions in place
+(22.97 G against roll's 10.38), which is what roll pays for at the DELETE (the two sources, the
+rows' one compressed write: about 2.6 G).
+
+**Built** (`exec::kernel`): `StoredCmps` (a filter run over a stored row's bytes) chooses once a
+scan how a row is compared. When every comparison is of an integer column, or of an integer
+operator over one and an integer constant, with an integer constant (`id % 4 = 1`, `a + 1 > 5`,
+`x = 7`), `passes_ints` reads each stored int2 / int4 / int8 in place and applies the operator in
+an i64 (`IntCmp`) by `IntOp::apply`'s rules: a result past the operator's type or a zero divisor
+leaves the row to the kernel, which raises the error, as before. A row with another value there (a
+numeric: a column whose type changed since it was stored) goes the general way. Otherwise
+`passes_any`, the general body as it was. (A first cut checked for the integer form inside the
+general body: TPC-H q03 and q07, whose date comparisons don't take it, read +0.12-0.19% from the
+branch; chosen once a scan, no other comparison pays for it.) `ScanNode::each_keyed`, a bulk
+DELETE's scan, counts the rows it reads for the statistics a batch at a time.
+
+**Results** (plain dist, lane C; b9 = origin's `6e6562be33`, n25 = the candidate):
+- The bulk script: the UPDATE 12.291 -> 12.150 (-1.15%), the DELETE with its compaction 6.069 ->
+  5.901 (-2.77%), every other step level; the whole script 69.823 -> 69.514 (-0.44%); rows, sums,
+  ctid hashes equal, the script's peak memory level (257.2 / 257.0 MB).
+- TPC-H SF 0.1: the 22 plans equal to the text and the costs (`tools/bench/plancmp.py` between the
+  two builds); the 22 once 12.5382 / 12.5412 -> 12.5390 / 12.5399, both orders; each query
+  alone, three runs in one window, four windows an arm against eight of the base: every query
+  inside the base's range, the 22 38.0226 -> 38.0212; result hashes equal.
+- Range reads (the bench client's OLTP table, one client, 40,000 operations a run): range_scan_100
+  333.8k / 333.8k instructions an operation (mean of four, both orders; 329.6k-337.4k on both);
+  secondary_lookup and point_select level.
+- The shipped build, both arms from two trainings merged (my own training of the base and of the
+  candidate; staleness 0.00% on both; `tools/pgo-layout.py diff`: 5 of the 300 hottest functions
+  differ, 0.94% of the counts: `ScanNode::next_raw_ref` 72,589 -> 63,497 bytes,
+  `StoredCmps::passes_with` now inlined): the UPDATE 10.394 -> 10.335 (-0.6%), the DELETE 5.348 ->
+  5.262 (-1.6%), the count after level, two pairs in both orders. TPC-H's 22 once 11.2883 /
+  11.2878 -> 11.2956 / 11.2912 (+0.05%), hashes equal; each query alone (three windows an arm) the
+  22 34.2517 -> 34.2561 (+0.01%), q03 -0.21% and q21 -0.18% down, q17 +0.29%, q08 +0.20%, q16
+  +0.20%, q05 +0.14% up past the base's own range: the layout's moves: none of these queries' filters is of
+  the integer form, and the plain pair has every query inside the base's range.
+  range_scan_100 in seven pairs: 273.0k-282.5k (base) and 276.9k-287.0k instructions an
+  operation, means 276.4k / 280.2k (+1.4%): the first three pairs +3%, the next four (candidate
+  first) level (277.6k / 277.1k); a profile of the first difference shows block decompression
+  and memcpy, not the scan's code. secondary_lookup and point_select level.
+
+Verification: `tools/quick-check.sh` with `QC_CHECKED=1` and `QC_TESTS="big_tables crash_bulk
+storage_linked_gc disk_full"` on the candidate on `cf831a2d92`: 434 tests in 13 binaries
+(`stored_filters`, which covers integer operators, their errors, NULLs and int2 / int8 columns,
+among them), regress 51,148 / 51,150, isolation 1,647 / 1,648, pg_dump_tap 14,609: all ok.
+
+**Item 3, offline** (no build; `~/.cache/a351/zck`): the rewrite's 5,230 blocks (the 750,000 rows
+kept, `cand/a351-3`'s file) decompressed and compressed again by a C program against the same zstd
+1.5.7 as roll's: the dictionary loaded once into the context as `zstd::bulk::Compressor::
+with_dictionary` does reproduces roll's 11,699,039 bytes and 1.688 G a pass; copied into the
+context (`ZSTD_c_forceAttachDict` = `ZSTD_dictForceCopy`) 12,127,098 bytes (+3.7%) and 1.881 G
+(+11%: the dictionary's tables are copied for every block, each a frame of its own); no
+dictionary 12,149,579 bytes (+3.9%) and 1.419 G. So option A is worse on both counts: not built.
+
+**Left** (the coordinator decides the next): item 1 of the plan, a bulk DELETE's index entries
+left for VACUUM as PostgreSQL does (about -1.1 G of the step), as a design first; the rest of the
+statement's per-row overhead (the scan's two sources and batch handling 0.85 G, the deletion
+entries 0.67 G).
+
 ## Size estimate of a btree: a split of a leaf of one key (agent 351)
 
 `cand/a351-5`. `sizing::btest` (the leaf summary of a btree of a table too big to model) split a
