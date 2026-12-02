@@ -197,11 +197,15 @@ where
     // The owner hears the address rolld's gate decided here (a trusted proxy's header, when the
     // operator names one), signed with the forward: its audit entries and the cluster's IP
     // allowlist go by it.
-    if req.extensions().get::<roll_cluster::Forwarded>().is_none()
-        && req.extensions().get::<roll_cluster::ClientAddr>().is_none()
-        && let Some(ip) = req.extensions().get::<roll_auth::ClientIp>().map(|c| c.0)
-    {
-        req.extensions_mut().insert(roll_cluster::ClientAddr(ip.to_string()));
+    // rolld's own call in process goes as roll's (`crate::audit::InProcess`).
+    if req.extensions().get::<roll_cluster::Forwarded>().is_none() && req.extensions().get::<roll_cluster::ClientAddr>().is_none() {
+        let client = match req.extensions().get::<roll_auth::ClientIp>() {
+            Some(ip) => Some(ip.0.to_string()),
+            None => req.extensions().get::<crate::audit::InProcess>().map(|_| INTERNAL_CLIENT.to_string()),
+        };
+        if let Some(client) = client {
+            req.extensions_mut().insert(roll_cluster::ClientAddr(client));
+        }
     }
     cluster
         .dispatch(&key(name), req, |req, guard| async move {
@@ -247,95 +251,26 @@ pub fn origin_of(ext: &axum::http::Extensions) -> Origin {
     ext.get::<ConnectInfo<SocketAddr>>().map_or(Origin::Unknown, |c| Origin::Client(c.0.ip()))
 }
 
-/// The address [`FrontListener`] took a connection's requests from: the socket's peer, or the
-/// PROXY header's source.
-#[derive(Clone, Copy, Debug)]
-struct Peer(SocketAddr);
-
-/// A fleet node's REST port as an axum listener: each connection's PROXY header (when the
-/// listener expects one) is read on a task of its own, so a slow one holds up nobody else.
-struct FrontListener {
-    local: SocketAddr,
-    ready: tokio::sync::mpsc::Receiver<(tokio::net::TcpStream, Peer)>,
-}
-
-impl FrontListener {
-    fn new(listener: tokio::net::TcpListener, proxy_protocol: bool) -> std::io::Result<FrontListener> {
-        let local = listener.local_addr()?;
-        let (tx, ready) = tokio::sync::mpsc::channel(256);
-        tokio::spawn(async move {
-            loop {
-                let (mut sock, addr) = tokio::select! {
-                    a = listener.accept() => match a {
-                        Ok(a) => a,
-                        Err(e) => {
-                            tracing::warn!(error = %e, "accept failed");
-                            tokio::time::sleep(Duration::from_millis(50)).await;
-                            continue;
-                        }
-                    },
-                    _ = tx.closed() => return,
-                };
-                let _ = sock.set_nodelay(true);
-                let tx = tx.clone();
-                tokio::spawn(async move {
-                    if let Some(ip) = search_server::http::connection_peer(&mut sock, addr.ip(), proxy_protocol).await {
-                        let _ = tx.send((sock, Peer(SocketAddr::new(ip, addr.port())))).await;
-                    }
-                });
-            }
-        });
-        Ok(FrontListener { local, ready })
-    }
-}
-
-impl axum::serve::Listener for FrontListener {
-    type Io = tokio::net::TcpStream;
-    type Addr = Peer;
-
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        match self.ready.recv().await {
-            Some(c) => c,
-            // The accept task only ends once this listener is gone.
-            None => std::future::pending().await,
-        }
-    }
-
-    fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        Ok(Peer(self.local))
-    }
-}
-
-impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, FrontListener>> for Peer {
-    fn connect_info(stream: axum::serve::IncomingStream<'_, FrontListener>) -> Peer {
-        *stream.remote_addr()
-    }
-}
-
-/// Serves a fleet node's Elasticsearch REST port until `stop` resolves: [`rest_router`] with
-/// each request's client address decided as the node's own listener decides it (the PROXY
-/// header's source with `opts.proxy_protocol`, a trusted proxy's header per `opts.client`), so
-/// a forward carries it to the cluster's owner.
-pub async fn serve_front(listener: tokio::net::TcpListener, control: Arc<crate::Control>, opts: &search_server::ListenOptions, stop: impl std::future::Future<Output = ()> + Send + 'static) -> std::io::Result<()> {
-    let client = opts.client.clone();
-    let front = rest_router(control).layer(axum::middleware::from_fn(move |mut req: axum::extract::Request, next: axum::middleware::Next| {
-        let client = client.clone();
+/// Serves a fleet node's Elasticsearch REST port until `stop` triggers: [`rest_router`] behind
+/// the node's own listener ([`search_server::http::serve_with`]), so the front decides each
+/// request's client address as a node alone does (the PROXY header's source with
+/// `opts.proxy_protocol`, a trusted proxy's header per `opts.client`) and a forward carries it
+/// to the cluster's owner, and holds a connection to the same HTTP/1.1 and HTTP/2 limits and
+/// timeouts. As on a node alone, HTTP/2 carries OTLP over gRPC only.
+pub async fn serve_front(listener: tokio::net::TcpListener, control: Arc<crate::Control>, opts: &search_server::ListenOptions, stop: search_server::Shutdown) -> anyhow::Result<()> {
+    use tower::ServiceExt;
+    let front = rest_router(control.clone());
+    let handler = move |mut req: axum::http::Request<hyper::body::Incoming>, from: search_server::http::Peer| {
+        let front = front.clone();
         async move {
-            match req.extensions().get::<ConnectInfo<Peer>>().map(|c| c.0.0) {
-                Some(peer) => {
-                    let ip = client.client(peer.ip(), req.headers());
-                    req.extensions_mut().insert(ConnectInfo(SocketAddr::new(ip, peer.port())));
-                }
-                // Not from this listener: vouch for nobody.
-                None => {
-                    req.extensions_mut().remove::<ConnectInfo<SocketAddr>>();
-                }
+            if req.version() == axum::http::Version::HTTP_2 && !search_server::grpc::is_call(&req) {
+                return Ok::<_, std::convert::Infallible>(search_server::grpc::not_a_call().map(axum::body::Body::new));
             }
-            next.run(req).await
+            req.extensions_mut().insert(ConnectInfo(from.client));
+            front.oneshot(req).await
         }
-    }));
-    let listener = FrontListener::new(listener, opts.proxy_protocol)?;
-    axum::serve(listener, front.into_make_service_with_connect_info::<Peer>()).with_graceful_shutdown(stop).await
+    };
+    search_server::http::serve_with(listener, control.node.clone(), opts.clone(), stop, handler).await
 }
 
 /// A REST port's request: an OTLP gRPC call (HTTP/2, [`search_server::grpc`]) as the OTLP/HTTP
@@ -369,9 +304,10 @@ async fn rest_http(c: Arc<crate::Control>, req: axum::extract::Request) -> axum:
         None => !parts.headers.contains_key(axum::http::header::TRANSFER_ENCODING),
     };
     let body = match small {
-        true => match axum::body::to_bytes(body, REPLAY_BYTES).await {
+        // Read as a node alone reads a body, within its timeouts.
+        true => match search_server::http::read_whole(body, REPLAY_BYTES).await {
             Ok(b) => Some(b),
-            Err(_) => return axum::http::StatusCode::BAD_REQUEST.into_response(),
+            Err(status) => return status.into_response(),
         },
         false => {
             let req = axum::http::Request::from_parts(parts, body);

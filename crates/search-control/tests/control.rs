@@ -101,6 +101,11 @@ async fn as_person(mut req: axum::extract::Request, next: axum::middleware::Next
             req.extensions_mut().insert(roll_auth::IndexScope(reach));
         }
     }
+    // `x-test-roll`: a call rolld makes in process for roll's own work (`rolld::secrets::Api`).
+    if req.headers().contains_key("x-test-roll") {
+        req.extensions_mut().insert(roll_auth::Operator);
+        req.extensions_mut().insert(search_control::audit::InProcess);
+    }
     // `x-test-from`: the client address the gate decided (`roll_auth::ClientIp`). Without it the
     // request is one roll makes in process, which has nobody's address.
     if let Some(ip) = req.headers().get("x-test-from").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()) {
@@ -3390,10 +3395,15 @@ async fn the_audit_log_names_who_did_what_through_roll() {
     let (s, refused) = e.call_from("ana", ELSEWHERE, Method::POST, &format!("{path}/request"), Some(console)).await;
     assert_eq!(s, 403, "{refused}");
     assert!(refused["error"].as_str().unwrap().starts_with("Forbidden due to traffic filtering: 198.51.100.9"), "{refused}");
-    assert_eq!(e.call_from("ana", ELSEWHERE, Method::GET, &format!("{path}/indices"), None).await.0, 403);
+    // A tab polling from there is one refused read a minute in the logs, not one a poll.
+    for _ in 0..2 {
+        assert_eq!(e.call_from("ana", ELSEWHERE, Method::GET, &format!("{path}/indices"), None).await.0, 403);
+    }
     assert_eq!(e.call_from("ana", ELSEWHERE, Method::GET, &path, None).await.0, 200);
-    // roll's own request (a job: nobody's address) isn't asked.
-    let own = e.post(&format!("{path}/request"), json!({"method": "GET", "path": "/orders"})).await;
+    // rolld's own call in process (a preview's, a link provider's: the operator, nobody's
+    // address) is roll's, and isn't asked.
+    let own = e.http.post(format!("{}{path}/request", e.api)).header("x-test-roll", "1").json(&json!({"method": "GET", "path": "/orders"})).send().await.unwrap();
+    let own: Value = own.json().await.unwrap();
     assert_eq!(own["status"], 200, "{own}");
     // A branch is a copy of the data: a developer (write, not admin) can't make one from outside
     // the list, by either route, nor one from inside with a list of its own (an open one).
@@ -3443,6 +3453,7 @@ async fn the_audit_log_names_who_did_what_through_roll() {
         let en = did(action, "refused")["entry"].clone();
         assert_eq!((&en["user.name"], &en["origin.address"], &en["http.response.status_code"]), (&json!("usr_ana"), &json!(ELSEWHERE), &json!(403)), "{en}");
     }
+    assert_eq!(all.iter().filter(|x| x["entry"]["event.action"] == "cluster.read").count(), 1, "{all:?}");
     // roll's own: named so, with no address, and found (or left out) by who did it.
     let by = |actor: &str| all.iter().filter(|x| x["actor"] == actor).count();
     let hers = audit_entries(&e, "who", "?actor=usr_ana&size=1000").await;

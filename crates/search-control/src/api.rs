@@ -455,12 +455,20 @@ async fn forward(c: &Control, name: &str, method: Method, path: &str, headers: &
         r = r.header(k, v);
     }
     let mut req = r.body(Body::from(body)).ok()?;
-    // The owner decides and records it as this caller's, from the address they came from.
+    // The owner decides and records it as this caller's, from the address they came from (roll's
+    // own, signed as such).
     if let Some(ip) = crate::audit::address() {
         req.extensions_mut().insert(roll_cluster::ClientAddr(ip.to_string()));
+    } else if crate::audit::is_roll() {
+        req.extensions_mut().insert(roll_cluster::ClientAddr(crate::cluster::INTERNAL_CLIENT.into()));
     }
-    crate::audit::ran_elsewhere();
-    Some(cluster.forward(&node, req, 0).await)
+    let r = cluster.forward(&node, req, 0).await;
+    // The owner ran it and recorded it; a forward that failed may never have reached it, so it's
+    // recorded here, as it ended.
+    if !r.headers().contains_key(roll_cluster::FORWARD_FAILED) {
+        crate::audit::ran_elsewhere();
+    }
+    Some(r)
 }
 
 /// The node's versions, endpoint, defaults and pricing, and for the operator where its data is

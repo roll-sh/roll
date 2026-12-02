@@ -60,16 +60,23 @@ impl Target {
 }
 
 /// An Elasticsearch request on cluster `cluster` (its id: a restore under another name keeps it,
-/// and no name can be one), through `/v1/search/clusters/{id}/request` as the operator (on a
-/// fleet that route runs it on the cluster's owner; the control plane, so the cluster's IP
-/// allowlist doesn't apply): its status and JSON body. A deleted cluster, kept for restoring or
-/// not, is no cluster: the push fails and the sync shows it until a restore.
-fn es(api: &Api, cluster: &str, method: &str, path: &str, body: Option<Json>) -> Result<(u16, Json)> {
+/// and no name can be one), through `/v1/search/clusters/{id}/request` (on a fleet that route
+/// runs it on the cluster's owner): its status and JSON body. As roll's own work (a push), or
+/// with `person` as that person's, from their address ([`as_person`]): in the cluster's audit
+/// log as theirs, and decided by the cluster's IP allowlist as their request to the endpoint
+/// would be. A deleted cluster, kept for restoring or not, is no cluster: the push fails and the
+/// sync shows it until a restore.
+fn es(api: &Api, cluster: &str, method: &str, path: &str, body: Option<Json>, person: Option<&Parts>) -> Result<(u16, Json)> {
     let mut req = json!({ "method": method, "path": path });
     if let Some(b) = body {
         req["body"] = b;
     }
-    let v = match api.call_status(Method::POST, &format!("/v1/search/clusters/{}/request", seg(cluster)), Some(req))? {
+    let route = format!("/v1/search/clusters/{}/request", seg(cluster));
+    let answer = match person {
+        Some(parts) => api.call_status_as(Method::POST, &route, Some(req), as_person(parts))?,
+        None => api.call_status(Method::POST, &route, Some(req))?,
+    };
+    let v = match answer {
         (s, v) if s.is_success() => v,
         (StatusCode::NOT_FOUND, _) => return Err(Error::Link(format!("search {cluster}: no such cluster: deleted (the key is pushed once it's restored) or gone (delete this sync)"))),
         (s, v) => return Err(Error::Link(format!("search {cluster}: {} {}", s.as_u16(), v.get("error").and_then(Json::as_str).unwrap_or(s.as_str())))),
@@ -77,6 +84,31 @@ fn es(api: &Api, cluster: &str, method: &str, path: &str, body: Option<Json>) ->
     let status = v["status"].as_u64().unwrap_or(0) as u16;
     let body = v["body"].as_str().and_then(|b| serde_json::from_str(b).ok()).unwrap_or(Json::Null);
     Ok((status, body))
+}
+
+/// What a person's request (`parts`) puts on a call rolld makes in process for them: who they are
+/// as rolld's gate decided it (the operator, a signed-in person and their reach), their address
+/// and roll's own audit log. Not their grant: this route's own row decided it, and the secret's
+/// `reveal` was asked of them here.
+fn as_person(parts: &Parts) -> impl FnOnce(&mut axum::http::Extensions) + '_ {
+    move |e| {
+        let from = &parts.extensions;
+        if let Some(o) = from.get::<roll_auth::Operator>() {
+            e.insert(*o);
+        }
+        if let Some(s) = from.get::<roll_auth::SignedIn>() {
+            e.insert(s.clone());
+        }
+        if let Some(r) = from.get::<roll_auth::Reach>() {
+            e.insert(r.clone());
+        }
+        if let Some(ip) = from.get::<roll_auth::ClientIp>() {
+            e.insert(*ip);
+        }
+        if let Some(a) = from.get::<roll_auth::AuditTo>() {
+            e.insert(a.clone());
+        }
+    }
 }
 
 /// Service settings that don't pick where a request goes: the key itself and how much is sent.
@@ -170,7 +202,7 @@ impl SyncTarget for InferenceKeys {
         // One key per sync; a removed key leaves the endpoint with its last one (an endpoint
         // can't be without a key).
         let Some(value) = p.changed.iter().find_map(|n| p.values.get(n)) else { return Ok(()) };
-        let (status, v) = es(&self.0, &t.cluster, "GET", &format!("/_inference/{}", seg(&t.endpoint)), None)?;
+        let (status, v) = es(&self.0, &t.cluster, "GET", &format!("/_inference/{}", seg(&t.endpoint)), None, None)?;
         if status == 404 {
             return Err(t.fail("the endpoint is gone: delete this sync, or create the endpoint again from the cluster's Inference tab"));
         }
@@ -187,7 +219,7 @@ impl SyncTarget for InferenceKeys {
         // An update names the task type (the path's, or the body's).
         let task = e["task_type"].as_str().ok_or_else(|| t.fail("roll search answered no task type"))?;
         let body = json!({ "service_settings": { "api_key": value.expose() } });
-        let (status, v) = es(&self.0, &t.cluster, "PUT", &format!("/_inference/{}/{}/_update", seg(task), seg(&t.endpoint)), Some(body))?;
+        let (status, v) = es(&self.0, &t.cluster, "PUT", &format!("/_inference/{}/{}/_update", seg(task), seg(&t.endpoint)), Some(body), None)?;
         if !(200..300).contains(&status) {
             return Err(t.fail(es_error(status, &v)));
         }
@@ -382,7 +414,7 @@ async fn create(State(x): State<Ctx>, Path(id): Path<String>, parts: Parts, body
             Some(t) => format!("/_inference/{}/{}", seg(t), seg(&n.inference_id)),
             None => format!("/_inference/{}", seg(&n.inference_id)),
         };
-        let (status, mut made) = es(&x.api, &cluster, "PUT", &es_path, Some(Json::Object(config)))?;
+        let (status, mut made) = es(&x.api, &cluster, "PUT", &es_path, Some(Json::Object(config)), Some(&parts))?;
         // Never the key in the answer, whatever the cluster or the provider quotes back: so the
         // route answers no credential (an agent's tool may call it) and the value stays in roll
         // secrets.
@@ -403,7 +435,7 @@ async fn create(State(x): State<Ctx>, Path(id): Path<String>, parts: Parts, body
             Ok(m) => m,
             Err(e) => {
                 // No endpoint whose key nothing follows.
-                if let Err(d) = es(&x.api, &cluster, "DELETE", &format!("/_inference/{}", seg(&n.inference_id)), None) {
+                if let Err(d) = es(&x.api, &cluster, "DELETE", &format!("/_inference/{}", seg(&n.inference_id)), None, Some(&parts)) {
                     tracing::warn!(%cluster, endpoint = %n.inference_id, "deleting an inference endpoint whose sync wasn't made failed: {d}");
                 }
                 return Err(e);

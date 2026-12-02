@@ -44,6 +44,24 @@
 //! Every connection sends its first request head within [`IDLE_TIMEOUT`] of being accepted
 //! (a graceful stop closes one that hasn't yet), an HTTP/1.1 one each next head within as long
 //! of the last answer, and an HTTP/2 one is closed once no call has been open for as long.
+//!
+//! What one connection can make the listener hold, before any request is authenticated:
+//! - HTTP/1.1: a request head within [`IDLE_TIMEOUT`], at most 1 MiB buffered (`max_buf_size`;
+//!   the head itself is held to [`MAX_INITIAL_LINE`] and [`MAX_HEADER_SIZE`]), one request at a
+//!   time (pipelined ones wait in that buffer).
+//! - HTTP/2 (`h2_builder`): [`H2_MAX_STREAMS`] calls at once; [`MAX_HEADER_SIZE`] of decoded
+//!   headers a call (a larger list is refused, and a header block that runs on past it in
+//!   CONTINUATION frames closes the connection with `ENHANCE_YOUR_CALM`, CVE-2024-27316's
+//!   flood); an HPACK table of [`H2_HEADER_TABLE`] bytes; frames of [`H2_MAX_FRAME`] bytes; a
+//!   flow-control window of [`H2_WINDOW`] for the connection and for each call (not adaptive),
+//!   so unread request bodies are bounded by it; [`H2_PENDING_RESETS`] calls reset by the client
+//!   before they're accepted (Rapid Reset, CVE-2023-44487) and [`H2_ERROR_RESETS`] reset over
+//!   the client's protocol errors before the connection is closed with `ENHANCE_YOUR_CALM`;
+//!   [`H2_SEND_BUFFER`] of an answer buffered a call; a ping every 30 s that has to be answered
+//!   within 20 s; and closed once idle as above.
+//!
+//! A fleet node's front (`search_control::cluster::serve_front`) serves its connections through
+//! [`serve_with`], so it has the same limits.
 
 use crate::allow::{ClientAddresses, Origin};
 use crate::net::read_proxy_header;
@@ -155,6 +173,50 @@ impl Drop for ConnGuard {
 /// Accepts connections until `shutdown` triggers, then waits for the open ones to finish
 /// their requests and close.
 pub async fn serve_until(listener: TcpListener, node: Arc<Node>, opts: ListenOptions, shutdown: Shutdown) -> anyhow::Result<()> {
+    let timeouts = opts.body_timeouts.unwrap_or((BODY_IDLE_TIMEOUT, BODY_TIMEOUT));
+    let answer = node.clone();
+    serve_with(listener, node, opts, shutdown, move |req: Request<Incoming>, from: Peer| {
+        let node = answer.clone();
+        async move {
+            let origin = Origin::Client(from.client.ip());
+            if req.version() != hyper::Version::HTTP_2 {
+                return respond(node, req, from.sni.as_deref(), origin, timeouts).await;
+            }
+            if !crate::grpc::is_call(&req) {
+                return Ok(crate::grpc::not_a_call());
+            }
+            Ok(crate::grpc::call(req, timeouts.0, |req| async move { respond(node, req, from.sni.as_deref(), origin, timeouts).await.ok() }).await)
+        }
+    })
+    .await
+}
+
+/// Who sent a request, as the listener that took it decided.
+#[derive(Clone, Debug)]
+pub struct Peer {
+    /// The client: the connection's peer (the PROXY header's source with
+    /// [`ListenOptions::proxy_protocol`]), or the address a trusted proxy's header names
+    /// ([`ListenOptions::client`]); the port is the connection's.
+    pub client: SocketAddr,
+    /// The server name the client asked for over TLS.
+    pub sni: Option<Arc<str>>,
+}
+
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// [`serve_until`] with each request answered by `handler`: the same listener (TLS, PROXY
+/// protocol, client addresses, the HTTP/1.1 and HTTP/2 limits and timeouts in the module docs,
+/// the graceful stop, whose drain cancels `node`'s tasks). An `Err` from `handler` closes the
+/// connection without an answer.
+pub async fn serve_with<H, F, B, E>(listener: TcpListener, node: Arc<Node>, opts: ListenOptions, shutdown: Shutdown, handler: H) -> anyhow::Result<()>
+where
+    H: Fn(Request<Incoming>, Peer) -> F + Clone + Send + Sync + 'static,
+    F: std::future::Future<Output = Result<Response<B>, E>> + Send + 'static,
+    B: hyper::body::Body + Send + 'static,
+    B::Data: Send,
+    B::Error: Into<BoxError>,
+    E: Into<BoxError>,
+{
     let conns = Arc::new(Conns { open: Default::default(), idle: tokio::sync::Notify::new() });
     let mut stop = shutdown.subscribe();
     loop {
@@ -176,22 +238,22 @@ pub async fn serve_until(listener: TcpListener, node: Arc<Node>, opts: ListenOpt
             }
         };
         let _ = sock.set_nodelay(true);
-        let node = node.clone();
+        let handler = handler.clone();
         let opts = opts.clone();
         conns.open.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let guard = ConnGuard(conns.clone());
         let stop = shutdown.subscribe();
         tokio::spawn(async move {
             let _guard = guard;
-            let Some(peer) = connection_peer(&mut sock, peer.ip(), opts.proxy_protocol).await else { return };
-            let conn = Conn { peer, client: opts.client.clone(), body_timeouts: opts.body_timeouts, idle: opts.idle_timeout.unwrap_or(IDLE_TIMEOUT) };
+            let Some(ip) = connection_peer(&mut sock, peer.ip(), opts.proxy_protocol).await else { return };
+            let conn = Conn { peer: SocketAddr::new(ip, peer.port()), client: opts.client.clone(), idle: opts.idle_timeout.unwrap_or(IDLE_TIMEOUT) };
             match opts.tls {
                 Some(acceptor) => {
                     let Ok(Ok(tls)) = tokio::time::timeout(Duration::from_secs(10), acceptor.accept(sock)).await else { return };
-                    let sni = tls.get_ref().1.server_name().map(str::to_string);
-                    serve_connection(tls, node, sni, conn, stop).await;
+                    let sni = tls.get_ref().1.server_name().map(Arc::<str>::from);
+                    serve_connection(tls, sni, conn, stop, handler).await;
                 }
-                None => serve_connection(sock, node, None, conn, stop).await,
+                None => serve_connection(sock, None, conn, stop, handler).await,
             }
         });
     }
@@ -225,11 +287,18 @@ pub async fn connection_peer<R: AsyncRead + Unpin>(sock: &mut R, peer: IpAddr, p
 /// What a connection's requests share.
 #[derive(Clone)]
 struct Conn {
-    peer: IpAddr,
+    /// The socket's peer, or the PROXY header's source (with the socket's port).
+    peer: SocketAddr,
     client: ClientAddresses,
-    body_timeouts: Option<(Duration, Duration)>,
     /// [`IDLE_TIMEOUT`], or the listener's override.
     idle: Duration,
+}
+
+impl Conn {
+    /// Who sent `req`, on this connection.
+    fn peer_of<B>(&self, req: &Request<B>, sni: &Option<Arc<str>>) -> Peer {
+        Peer { client: SocketAddr::new(self.client.client(self.peer.ip(), req.headers()), self.peer.port()), sni: sni.clone() }
+    }
 }
 
 /// Waits until every connection has closed, at most `timeout`; whether they all did.
@@ -326,7 +395,47 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Rewound<S> {
 }
 
 /// The most calls one HTTP/2 connection runs at once (a Collector sends a few batches at a time).
-const H2_MAX_STREAMS: u32 = 64;
+pub const H2_MAX_STREAMS: u32 = 64;
+/// The HPACK dynamic table a client may make a connection keep, in bytes (RFC 9113's default).
+pub const H2_HEADER_TABLE: u32 = 4096;
+/// The largest HTTP/2 frame a client may send (RFC 9113's default and least maximum).
+pub const H2_MAX_FRAME: u32 = 16 * 1024;
+/// HTTP/2 flow-control window, for the connection and for each call: request body a client may
+/// send ahead of what the server has read.
+pub const H2_WINDOW: u32 = 1 << 20;
+/// Calls a client may reset before the server accepts them (Rapid Reset, CVE-2023-44487)
+/// before the connection is closed with `ENHANCE_YOUR_CALM`.
+pub const H2_PENDING_RESETS: usize = 20;
+/// Calls the server may reset over a client's protocol errors before the connection is closed
+/// with `ENHANCE_YOUR_CALM`.
+pub const H2_ERROR_RESETS: usize = 64;
+/// Answer bytes buffered for each call before the server waits for the client to read them.
+pub const H2_SEND_BUFFER: usize = 400 * 1024;
+
+/// HTTP/2's settings for every connection a search listener serves (the module docs list what
+/// they bound), each set here rather than left to hyper's defaults.
+fn h2_builder() -> hyper::server::conn::http2::Builder<hyper_util::rt::TokioExecutor> {
+    let mut builder = hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new());
+    builder
+        .timer(hyper_util::rt::TokioTimer::new())
+        .max_concurrent_streams(H2_MAX_STREAMS)
+        // h2 also closes the connection on a header block that runs on past this in
+        // CONTINUATION frames, before buffering it.
+        .max_header_list_size(MAX_HEADER_SIZE as u32)
+        .header_table_size(H2_HEADER_TABLE)
+        .max_frame_size(H2_MAX_FRAME)
+        .initial_stream_window_size(H2_WINDOW)
+        .initial_connection_window_size(H2_WINDOW)
+        .adaptive_window(false)
+        .max_pending_accept_reset_streams(H2_PENDING_RESETS)
+        .max_local_error_reset_streams(H2_ERROR_RESETS)
+        .max_send_buf_size(H2_SEND_BUFFER)
+        .auto_date_header(false)
+        // A peer that went away without closing is found by a ping, not kept forever.
+        .keep_alive_interval(Duration::from_secs(30))
+        .keep_alive_timeout(Duration::from_secs(20));
+    builder
+}
 
 /// One open call on an HTTP/2 connection, counted for as long as hyper holds its future (until
 /// it answers, or the client resets the stream).
@@ -365,38 +474,30 @@ async fn idle_for(mut calls: tokio::sync::watch::Receiver<usize>, idle: Duration
     }
 }
 
-/// Serves an HTTP/2 connection: OTLP over gRPC ([`crate::grpc`]), each call through the same
-/// path as an HTTP/1.1 request, and nothing else.
-async fn serve_h2<S>(io: S, node: Arc<Node>, sni: Option<Arc<str>>, conn: Conn, mut stop: tokio::sync::watch::Receiver<bool>)
+/// Serves an HTTP/2 connection, each request (stream) through `handler`.
+async fn serve_h2<S, H, F, B, E>(io: S, sni: Option<Arc<str>>, conn: Conn, mut stop: tokio::sync::watch::Receiver<bool>, handler: H)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    H: Fn(Request<Incoming>, Peer) -> F + Clone + Send + Sync + 'static,
+    F: std::future::Future<Output = Result<Response<B>, E>> + Send + 'static,
+    B: hyper::body::Body + Send + 'static,
+    B::Data: Send,
+    B::Error: Into<BoxError>,
+    E: Into<BoxError>,
 {
     let idle = conn.idle;
     let calls = Arc::new(tokio::sync::watch::Sender::new(0usize));
     let open = calls.subscribe();
     let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
         let busy = Busy::new(&calls);
-        let node = node.clone();
-        let sni = sni.clone();
-        let timeouts = conn.body_timeouts.unwrap_or((BODY_IDLE_TIMEOUT, BODY_TIMEOUT));
-        let origin = Origin::Client(conn.client.client(conn.peer, req.headers()));
+        let from = conn.peer_of(&req, &sni);
+        let answer = handler(req, from);
         async move {
             let _busy = busy;
-            if !crate::grpc::is_call(&req) {
-                return Ok::<_, DropConnection>(crate::grpc::not_a_call());
-            }
-            Ok(crate::grpc::call(req, timeouts.0, |req| async move { respond(node, req, sni.as_deref(), origin, timeouts).await.ok() }).await)
+            answer.await
         }
     });
-    let mut builder = hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new());
-    builder
-        .timer(hyper_util::rt::TokioTimer::new())
-        .max_concurrent_streams(H2_MAX_STREAMS)
-        .max_header_list_size(MAX_HEADER_SIZE as u32)
-        .auto_date_header(false)
-        // A peer that went away without closing is found by a ping, not kept forever.
-        .keep_alive_interval(Duration::from_secs(30))
-        .keep_alive_timeout(Duration::from_secs(20));
+    let builder = h2_builder();
     let conn = builder.serve_connection(TokioIo::new(io), svc);
     tokio::pin!(conn);
     let stopped = *stop.borrow();
@@ -424,11 +525,16 @@ where
     }
 }
 
-async fn serve_connection<S>(mut io: S, node: Arc<Node>, sni: Option<String>, conn: Conn, mut stop: tokio::sync::watch::Receiver<bool>)
+async fn serve_connection<S, H, F, B, E>(mut io: S, sni: Option<Arc<str>>, conn: Conn, mut stop: tokio::sync::watch::Receiver<bool>, handler: H)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    H: Fn(Request<Incoming>, Peer) -> F + Clone + Send + Sync + 'static,
+    F: std::future::Future<Output = Result<Response<B>, E>> + Send + 'static,
+    B: hyper::body::Body + Send + 'static,
+    B::Data: Send,
+    B::Error: Into<BoxError>,
+    E: Into<BoxError>,
 {
-    let sni = sni.map(Arc::<str>::from);
     // The first request head, whichever protocol, comes within the idle bound of the accept;
     // a stop closes a connection that hasn't sent it yet.
     let first_head = tokio::time::Instant::now() + conn.idle;
@@ -444,15 +550,12 @@ where
     };
     let io = Rewound { head, at: 0, io };
     if h2 {
-        return serve_h2(io, node, sni, conn, stop).await;
+        return serve_h2(io, sni, conn, stop, handler).await;
     }
     let idle = conn.idle;
     let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
-        let node = node.clone();
-        let sni = sni.clone();
-        let timeouts = conn.body_timeouts.unwrap_or((BODY_IDLE_TIMEOUT, BODY_TIMEOUT));
-        let origin = Origin::Client(conn.client.client(conn.peer, req.headers()));
-        async move { respond(node, req, sni.as_deref(), origin, timeouts).await }
+        let from = conn.peer_of(&req, &sni);
+        handler(req, from)
     });
     let mut builder = hyper::server::conn::http1::Builder::new();
     // A client gets the idle bound to send each request's headers (slowloris protection), the
@@ -649,6 +752,18 @@ async fn read_body<B: RequestBody>(
 /// allowlist checks it). `Err`: close the connection without answering.
 pub async fn serve_request<B: RequestBody>(node: Arc<Node>, req: Request<B>, origin: Origin) -> Result<Response<RestBody>, DropConnection> {
     respond(node, req, None, origin, (BODY_IDLE_TIMEOUT, BODY_TIMEOUT)).await
+}
+
+/// Reads a whole request body of at most `max` bytes as this node's REST port reads one: within
+/// [`BODY_IDLE_TIMEOUT`] between chunks and [`BODY_TIMEOUT`] overall (a fleet node's front,
+/// before it forwards a request it may have to send again). `Err`: the status to answer with,
+/// 408 if the client was too slow, else 400.
+pub async fn read_whole<B: RequestBody>(body: B, max: usize) -> Result<Bytes, StatusCode> {
+    let declared = body.size_hint().exact();
+    read_body(body, max, (BODY_IDLE_TIMEOUT, BODY_TIMEOUT), declared, &mut |_| Ok(())).await.map_err(|e| match e {
+        BodyError::TimedOut => StatusCode::REQUEST_TIMEOUT,
+        BodyError::TooLong | BodyError::Broken | BodyError::OverBudget(_) => StatusCode::BAD_REQUEST,
+    })
 }
 
 /// The answer to a request a cluster's IP allowlist refuses: Elastic Cloud's traffic filter's

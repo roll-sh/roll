@@ -39,6 +39,9 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 thiserror.workspace = true
 tokio.workspace = true
+# The fleet front serves the REST router on search-server's listener (`cluster::serve_front`).
+hyper.workspace = true
+tower.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
 
@@ -55,8 +58,9 @@ tracing-subscriber.workspace = true
 tempfile.workspace = true
 futures-util.workspace = true
 # The OTLP gRPC flow test's HTTP/2 client (cleartext, prior knowledge).
-hyper.workspace = true
 hyper-util.workspace = true
+# The fleet front's HTTP/2 limits test: a client that floods resets and headers.
+h2.workspace = true
 rusqlite.workspace = true
 # `inspect`'s send deadline, on a paused clock.
 tokio = { workspace = true, features = ["test-util"] }

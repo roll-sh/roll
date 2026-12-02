@@ -70,7 +70,7 @@ async fn node_with(id: &str, leases: &MemoryStore, objects: &search_store::Objec
     // "load balancer") names the client.
     let opts = search_server::ListenOptions { client: search_server::ClientAddresses::new(Some("x-test-client"), Some("127.0.0.0/8")).unwrap(), ..Default::default() };
     let front = control.clone();
-    tokio::spawn(async move { search_control::cluster::serve_front(rest_listener, front, &opts, std::future::pending()).await });
+    tokio::spawn(async move { search_control::cluster::serve_front(rest_listener, front, &opts, search_server::Shutdown::new()).await });
     Node { control, cluster, api, rest, events, _home: home }
 }
 
@@ -928,4 +928,66 @@ async fn a_follower_follows_a_leader_on_another_node_and_moves_with_its_cluster(
     assert!(lead_node.cluster.owns(&search_control::cluster::key(&copy)), "the follower's cluster moved");
     let (s, v) = call(&http, reqwest::Method::GET, format!("{}/logs-copy/_ccr/info", lead_node.rest), auth, None).await;
     assert_eq!((s, v["follower_indices"][0]["status"].as_str()), (200, Some("active")), "{v}");
+}
+
+/// A fleet node's front holds an HTTP/2 client to the node listener's limits
+/// (`search_server::http`'s module docs): a header list over 16 KiB is refused and the
+/// connection goes on; one that runs on in CONTINUATION frames, and calls reset as soon as
+/// they're opened (Rapid Reset, CVE-2023-44487), end the connection with ENHANCE_YOUR_CALM long
+/// before the client is through them, so the front never holds what they send.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_front_cuts_off_http2_floods() {
+    let leases = MemoryStore::new();
+    let objects = search_store::test_objects("fleet-h2");
+    let catalog = Arc::new(search_control::store::Store::memory().unwrap());
+    let a = node("a", &leases, &objects, &catalog).await;
+    let addr = a.rest.trim_start_matches("http://").to_string();
+    let connect = || async {
+        let io = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        let (send, conn) = h2::client::handshake::<_, bytes::Bytes>(io).await.unwrap();
+        (send, tokio::spawn(conn))
+    };
+    let get = |header: usize| {
+        let mut r = axum::http::Request::get(format!("http://{addr}/"));
+        if header > 0 {
+            r = r.header("x-big", "a".repeat(header));
+        }
+        r.body(()).unwrap()
+    };
+
+    let (send, conn) = connect().await;
+    let mut send = send.ready().await.unwrap();
+    let (refused, _) = send.send_request(get(20 << 10), true).unwrap();
+    match refused.await {
+        Ok(r) => assert_eq!(r.status(), 431),
+        Err(e) => assert_eq!(e.reason(), Some(h2::Reason::REFUSED_STREAM), "{e}"),
+    }
+    let mut send = send.ready().await.unwrap();
+    let (next, _) = send.send_request(get(0), true).unwrap();
+    assert_eq!(next.await.unwrap().status(), 415, "the connection goes on, and HTTP/2 carries gRPC only");
+    let (flood, _) = send.ready().await.unwrap().send_request(get(1 << 20), true).unwrap();
+    assert!(flood.await.is_err());
+    let e = tokio::time::timeout(Duration::from_secs(10), conn).await.unwrap().unwrap().unwrap_err();
+    assert_eq!(e.reason(), Some(h2::Reason::ENHANCE_YOUR_CALM), "{e}");
+
+    let (mut send, conn) = connect().await;
+    let mut opened = 0;
+    while opened < 10_000 {
+        send = match send.ready().await {
+            Ok(s) => s,
+            Err(_) => break,
+        };
+        // The answer and the stream dropped at once: RST_STREAM right behind the HEADERS.
+        match send.send_request(get(0), true) {
+            Ok(_) => opened += 1,
+            Err(_) => break,
+        }
+    }
+    let e = tokio::time::timeout(Duration::from_secs(10), conn).await.unwrap().unwrap().unwrap_err();
+    assert_eq!(e.reason(), Some(h2::Reason::ENHANCE_YOUR_CALM), "{e}");
+    assert!(opened < 10_000, "a client got through 10,000 resets");
+
+    // Anyone else is served as before.
+    let r = reqwest::get(format!("{}/", a.rest)).await.unwrap();
+    assert_eq!(r.status().as_u16(), 401);
 }

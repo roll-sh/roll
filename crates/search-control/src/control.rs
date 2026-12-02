@@ -1030,6 +1030,8 @@ pub struct Control {
     pub(crate) alerts: crate::alerts::Alerts,
     /// When each loaded cluster's figures were last read from storage (ms), by catalog id.
     refreshed: Mutex<HashMap<String, i64>>,
+    /// Refused reads being coalesced into one audit entry a minute ([`crate::audit::record`]).
+    pub(crate) refusals: crate::audit::Refusals,
     /// The roll-cluster fleet this node serves clusters in ([`Control::join`]).
     leases: OnceLock<Arc<crate::cluster::ClusterLeases>>,
     /// Resolves snapshot repositories' credential references ([`Control::set_secrets`]).
@@ -1161,6 +1163,7 @@ impl Control {
             me: OnceLock::new(),
             alerts,
             refreshed: Mutex::new(HashMap::new()),
+            refusals: Default::default(),
             leases: OnceLock::new(),
             secret_refs,
             on_branch: OnceLock::new(),

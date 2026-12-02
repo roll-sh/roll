@@ -95,19 +95,24 @@ rather than `prost`, one record at a time, off the reactor.
     preface is HTTP/2, in the clear with prior knowledge (a Collector's `tls.insecure: true`)
     or over TLS with the `h2` ALPN. The listener offers `http/1.1` before `h2` and the server's
     order decides, so a client that offers both (curl, a browser) keeps HTTP/1.1 and only one
-    that offers `h2` alone, as gRPC clients do, gets it. On a node alone HTTP/2 carries gRPC
-    and nothing else (another request gets gRPC's 415): the REST API stays HTTP/1.1, with its
-    Netty-exact edges. On a node alone, one connection runs at most 64 calls at once, takes
-    16 KiB of headers a call, is pinged every 30 s so a peer that vanished doesn't hold it, and
-    is closed (GOAWAY) once it has had no call open for 30 s, the bound an idle HTTP/1.1
-    connection has, since answering pings costs a client nothing. Every connection sends its
-    first request head within 30 s of being accepted, whichever protocol it speaks, and a
-    graceful stop closes one that hasn't yet. On a fleet the REST port is the front's axum
-    server, with hyper's defaults; giving it the node listener's limits is a follow-up.
+    that offers `h2` alone, as gRPC clients do, gets it. HTTP/2 carries gRPC and nothing else
+    (another request gets gRPC's 415): the REST API stays HTTP/1.1, with its Netty-exact edges.
+    One connection runs at most 64 calls at once, takes 16 KiB of headers a call (a header
+    block that runs on past that in CONTINUATION frames closes the connection), keeps a
+    4 KiB HPACK table, takes 16 KiB frames and a 1 MiB flow-control window, may reset 20 calls
+    before they're accepted (Rapid Reset) and cause 64 resets by protocol errors before it's
+    closed with `ENHANCE_YOUR_CALM`, is pinged every 30 s so a peer that vanished doesn't hold
+    it, and is closed (GOAWAY) once it has had no call open for 30 s, the bound an idle
+    HTTP/1.1 connection has, since answering pings costs a client nothing. Every connection
+    sends its first request head within 30 s of being accepted, whichever protocol it speaks,
+    and a graceful stop closes one that hasn't yet. A fleet node's front serves its port
+    through the same listener (`search_server::http::serve_with`), so all of this holds there
+    too.
   - **Auth** is the HTTP intake's `Authorization` header (`ApiKey …`, `Bearer …`, Basic), which
     gRPC sends as metadata, checked by the same `Node::enter` before any of the message is
-    read on a node alone. The key names its cluster (`<key id>@<cluster>`), so the call's
-    `:authority` needn't.
+    read on a node alone. On a fleet the owner checks it, after the front has read the message
+    (at most 4 MiB, within the body's idle and total timeouts, as a node alone reads a body).
+    The key names its cluster (`<key id>@<cluster>`), so the call's `:authority` needn't.
   - **On a fleet** the front turns the call into the HTTP request before it routes it
     (`search_control::cluster::rest`), so it's forwarded to the cluster's owner, signed, with
     the client's address, exactly as OTLP/HTTP is, and the owner sees nothing of gRPC. The
