@@ -1,5 +1,5 @@
-import { Clock, Copy, Dices, Download, Folder, FolderPlus, Globe, History, Import as ImportIcon, Inbox, Link2, Lock, MoreHorizontal, Pencil, Plus, RotateCw, Search, Send, ShieldAlert, Trash2, Upload, User, Users } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Clock, Copy, CornerDownRight, Dices, Download, Folder, FolderPlus, Globe, History, Import as ImportIcon, Inbox, Link2, Lock, MoreHorizontal, Pencil, Plus, RotateCw, Search, Send, ShieldAlert, Trash2, Upload, User, Users } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { canRotate, needsApproval, SECRET_KEY, TAG, type Batch, type Environment, type ExportFormat, type Import, type KeyInsight, type Op, type Secret, type SecretType } from "@/lib/secrets-api";
 import { decoyUse } from "@/lib/secrets-decoy";
@@ -45,8 +45,9 @@ export function EnvView({ env }: { env: Environment }) {
   /** The imports panel, open with one import picked out (an imported key's source was clicked). */
   const [importsOpen, setImportsOpen] = useState<{ highlight: Import | null } | null>(null);
   const [query, setQuery] = useState("");
-  const [adding, setAdding] = useState(false);
-  const [importing, setImporting] = useState(false);
+  // `?add=secret` / `?add=paste`: an empty project's buttons open the form or the paste dialog here.
+  const [adding, setAdding] = useState(search.add === "secret");
+  const [importing, setImporting] = useState(search.add === "paste");
   const [reaching, setReaching] = useState<string | null>(null);
   const [binding, setBinding] = useState<string | null>(null);
   const [pulling, setPulling] = useState(false);
@@ -62,9 +63,15 @@ export function EnvView({ env }: { env: Environment }) {
   /** A write a 409 `confirm_required` held back: linking a public certificate whose key a protected environment shares. */
   const [confirming, setConfirming] = useState<Pending | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [note, setNote] = useState<{ text: string; warnings: string[] } | null>(null);
+  /** What the last action did; `seq`: the change it made, a click away in the history. */
+  const [note, setNote] = useState<{ text: string; warnings: string[]; seq?: number } | null>(null);
   const filter = useRef<HTMLInputElement>(null);
   useSlashFocus(filter);
+
+  // Opened once: a reload doesn't open it again.
+  useEffect(() => {
+    if (search.add) go({ ...search, add: undefined }, true);
+  }, []);
 
   // `n` adds a secret, `h` opens the history (not while typing).
   useEffect(() => {
@@ -85,10 +92,17 @@ export function EnvView({ env }: { env: Environment }) {
   const keys = useMemo(() => new Set(secrets.map((s) => s.key)), [secrets]);
   const refSource = useRefSource(env.slug, keys);
   const words = query.toLowerCase().split(/\s+/).filter(Boolean);
-  const isUnread = (s: Secret) => insightOf.get(s.key)?.last_read_at === null;
+  const isUnread = (s: Secret) => {
+    const k = insightOf.get(s.key);
+    return !!k && unread90(k);
+  };
   const unreadCount = secrets.filter(isUnread).length;
-  const shown = secrets.filter((s) => (!unread || isUnread(s)) && words.every((w) => s.key.toLowerCase().includes(w) || s.comment.toLowerCase().includes(w) || s.tags.some((t) => t.includes(w))));
+  // A key's shared row and your override under it show together: either one matching shows both.
+  const hits = new Set(secrets.filter((s) => words.every((w) => s.key.toLowerCase().includes(w) || s.comment.toLowerCase().includes(w) || s.tags.some((t) => t.includes(w)))).map((s) => s.key));
+  const shown = secrets.filter((s) => (!unread || isUnread(s)) && hits.has(s.key));
   const childFolders = folders.data?.folders ?? [];
+  /** Keys whose shared row the list answers above the caller's override. */
+  const overridden = useMemo(() => new Set(secrets.filter((s) => s.overridden).map((s) => s.key)), [secrets]);
   const rowId = (s: Secret) => `${s.key}:${s.type}`;
   const selectable = shown.filter((s) => s.source.kind === "own");
   const picked = secrets.filter((s) => selected.has(rowId(s)));
@@ -122,7 +136,7 @@ export function EnvView({ env }: { env: Environment }) {
     setError(null);
     try {
       const r = await run();
-      setNote({ text: r.change ? `${done} · change #${r.change.seq}` : `${done} · nothing changed`, warnings: r.warnings ?? [] });
+      setNote(r.change ? { text: done, warnings: r.warnings ?? [], seq: r.change.seq } : { text: `${done} · nothing changed`, warnings: r.warnings ?? [] });
       refresh();
       return true;
     } catch (e) {
@@ -164,9 +178,7 @@ export function EnvView({ env }: { env: Environment }) {
                 <span className="flex items-center gap-1">
                   <Lock className="size-3.5" /> Protected: writes open a change request ({Math.max(1, env.approvals)} {env.approvals === 1 ? "approval" : "approvals"})
                 </span>
-              ) : (
-                <span>Writes apply at once, each one a change you can roll back.</span>
-              )}
+              ) : null}
             </p>
           </div>
           <span className="ml-auto flex flex-wrap items-center gap-1.5">
@@ -306,6 +318,14 @@ export function EnvView({ env }: { env: Environment }) {
             <div className="fade-in flex items-start gap-2 text-[12px] text-muted" role="status">
               <span className="min-w-0 flex-1">
                 {note.text}
+                {note.seq !== undefined && (
+                  <>
+                    {" · "}
+                    <button className="text-accent hover:underline" onClick={() => setDrawer({ kind: "change", seq: note.seq! })}>
+                      change #{note.seq}
+                    </button>
+                  </>
+                )}
                 <Warnings items={note.warnings} className="mt-1.5" />
               </span>
               <button onClick={() => setNote(null)} className="text-subtle hover:text-fg" aria-label="Dismiss">
@@ -356,7 +376,7 @@ export function EnvView({ env }: { env: Environment }) {
                 cli={[`roll secrets set -p ${project.name} -e ${env.slug} KEY=value`, `roll run -p ${project.name} --env ${env.slug} -- <cmd>`]}
                 install
               >
-                Add one, paste a .env file, or link a resource so its connection string and credentials stay correct when it changes.
+                Add one, paste a .env file, or link a resource so its connection string and credentials stay correct when it changes. Writes here apply at once, each one a change you can roll back.
                 {standard.length > 1 && " Compare promotes keys from another environment."} From the CLI:
               </Teach>
             ) : (
@@ -410,6 +430,8 @@ export function EnvView({ env }: { env: Environment }) {
                     onReach={() => setReaching(s.key)}
                     onBind={() => setBinding(s.key)}
                     onCopied={(text) => setNote({ text, warnings: [] })}
+                    sub={s.type === "personal" && overridden.has(s.key)}
+                    credential={s.link ? secrets.filter((x) => x.type === "shared" && x.link?.kind === s.link!.kind && x.link.ref === s.link!.ref && x.link.mode === s.link!.mode).map((x) => x.key) : []}
                     onSource={(src) => (src.kind === "import" ? setImportsOpen({ highlight: { ...(src.project && { project: src.project }), environment: src.environment, path: src.path } }) : go({ env: src.environment, path: p, key: s.key }))}
                   />
                 ))}
@@ -432,6 +454,12 @@ export function EnvView({ env }: { env: Environment }) {
     </div>
   );
 }
+
+const DAY_MS = 86_400_000;
+/** Added (still its first version) inside the 90 days reads are counted over: unread, but not unused. */
+const addedLately = (k: KeyInsight, now = Date.now()) => k.version === 1 && now - k.updated_at < 90 * DAY_MS;
+/** Nobody read it in 90 days, and it's older than that: a candidate to clean up. */
+const unread90 = (k: KeyInsight) => k.last_read_at === null && !addedLately(k);
 
 function NewFolder({ path, onCreate }: { path: string; onCreate: (path: string) => void }) {
   const [name, setName] = useState<string | null>(null);
@@ -478,6 +506,7 @@ function AddSecret({ path, keys, refs, onAdd, onCancel }: { path: string; keys: 
   const [tags, setTags] = useState("");
   const [personal, setPersonal] = useState(false);
   const [busy, setBusy] = useState(false);
+  const valueRef = useRef<HTMLTextAreaElement>(null);
   const keyOk = SECRET_KEY.test(key);
   const tagList = parseTags(tags);
   const tagsOk = tagList.every((t) => TAG.test(t));
@@ -507,15 +536,46 @@ function AddSecret({ path, keys, refs, onAdd, onCancel }: { path: string; keys: 
       <div className="grid gap-2 sm:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
         <label>
           <span className={label}>Key</span>
-          <input autoFocus value={key} onChange={(e) => setKey(e.target.value.replace(/[\s-]/g, "_"))} placeholder="DATABASE_URL" spellCheck={false} className={`${field} font-mono`} />
+          <input
+            autoFocus
+            value={key}
+            onChange={(e) => setKey(e.target.value.replace(/[\s-]/g, "_"))}
+            // Enter goes on to the value, as Tab does: the form isn't done yet.
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.metaKey && !e.ctrlKey) {
+                e.preventDefault();
+                valueRef.current?.focus();
+              }
+            }}
+            placeholder="DATABASE_URL"
+            spellCheck={false}
+            className={`${field} font-mono`}
+          />
           {key && !keyOk && <span className="mt-1 block text-[11px] text-danger">A letter or _ then letters, digits and _.</span>}
+          {keyOk && key !== key.toUpperCase() && !keys.has(key) && (
+            // Out of the tab order: Tab from the key goes to the value.
+            <button type="button" tabIndex={-1} onClick={() => setKey(key.toUpperCase())} className="mt-1 block text-[11px] text-muted transition-colors hover:text-fg">
+              Use <span className="font-mono text-accent">{key.toUpperCase()}</span>?
+            </button>
+          )}
           {exists && <span className="mt-1 block text-[11px] text-muted">{key} exists: this writes a new version.</span>}
         </label>
-        <div>
-          <ValueHead onGenerate={() => setValue(generateValue(48, rule?.password))} />
-          <RefInput aria-label="Value" value={value} onValue={setValue} source={refs} rows={value.includes("\n") ? 4 : 1} placeholder="value, or ${OTHER_KEY}, ${production.KEY}" spellCheck={false} autoComplete="off" className={`${textareaField} min-h-8 resize-y font-mono`} />
+        <ValueField onGenerate={() => setValue(generateValue(48, rule?.password))}>
+          <RefInput
+            ref={valueRef}
+            aria-label="Value"
+            value={value}
+            onValue={setValue}
+            source={refs}
+            rows={value.includes("\n") ? 4 : 1}
+            onKeyDown={enterAdds(value, submit)}
+            placeholder="value, or ${OTHER_KEY}, ${production.KEY}"
+            spellCheck={false}
+            autoComplete="off"
+            className={`${textareaField} min-h-8 resize-y font-mono`}
+          />
           {unfit && value && <span className="mt-1 block text-[11px] text-danger">{unfit}</span>}
-        </div>
+        </ValueField>
         <label>
           <span className={label}>Comment</span>
           <input value={comment} onChange={(e) => setComment(e.target.value)} maxLength={1000} placeholder="What it's for" className={field} />
@@ -533,7 +593,7 @@ function AddSecret({ path, keys, refs, onAdd, onCancel }: { path: string; keys: 
           <User className="size-3.5" /> Personal override
         </label>
         {!mayOwn && <span className="text-[11px] text-subtle">Needs a signed-in person</span>}
-        <span className="ml-auto text-[11px] text-subtle max-sm:hidden">⌘↵ to add · Esc to close</span>
+        <span className="ml-auto text-[11px] text-subtle max-sm:hidden">↵ to add · ⇧↵ new line · Esc to close</span>
         <button type="button" onClick={onCancel} className={ghost}>
           Cancel
         </button>
@@ -567,6 +627,8 @@ function SecretRow({
   onReach,
   onBind,
   onCopied,
+  sub = false,
+  credential,
 }: {
   env: Environment;
   secret: Secret;
@@ -589,10 +651,16 @@ function SecretRow({
   onBind: () => void;
   /** Says what was copied. */
   onCopied: (text: string) => void;
+  /** The caller's override, drawn under the shared row it replaces. */
+  sub?: boolean;
+  /** The keys here linked to the same resource as this one: a rotation rewrites them all. */
+  credential: string[];
 }) {
   const { api, project, resourceName, required, personal: mayOwn } = useSecrets();
   const [editing, setEditing] = useState<null | EditMode>(null);
   const [confirming, setConfirming] = useState(false);
+  /** A rotation waiting for its confirm (AWS Secrets Manager's "Rotate secret immediately"). */
+  const [rotating, setRotating] = useState(false);
   const row = useRef<HTMLDivElement>(null);
   const totp = required.some((r) => r.key === s.key && r.path === s.path && r.type === "totp");
   const own = s.source.kind === "own";
@@ -604,10 +672,11 @@ function SecretRow({
 
   const del = () =>
     onWrite(() => api.remove(env.slug, s.key, path, personal ? "personal" : undefined), { path, ops: [{ op: "delete", key: s.key, type: personal ? "personal" : undefined }], message: `deleted ${s.key}` }, `Deleted ${s.key}${personal ? " (your override)" : ""}`).then(() => setConfirming(false));
-  const rotate = () => onWrite(() => api.rotate(env.slug, s.key, path), { path, ops: [] }, `Rotated ${s.key}`);
+  const rotate = () => onWrite(() => api.rotate(env.slug, s.key, path), { path, ops: [] }, `Rotated ${credential.length > 1 ? credential.join(", ") : s.key}`).then(() => setRotating(false));
+  const grace = Number(s.link?.options?.grace_minutes ?? 60);
 
   return (
-    <div ref={row} role="row" aria-selected={onSelect ? selected : undefined} className={`group/row border-t border-line first:border-t-0 ${selected ? "bg-accent/[0.06]" : focus ? "bg-accent/[0.05]" : ""}`}>
+    <div ref={row} role="row" aria-selected={onSelect ? selected : undefined} className={`group/row ${sub ? "" : "border-t border-line first:border-t-0"} ${selected ? "bg-accent/[0.06]" : focus ? "bg-accent/[0.05]" : ""}`}>
       <div className="grid min-h-9 grid-cols-[minmax(0,1.1fr)_minmax(0,1.6fr)_minmax(0,1fr)_minmax(6.5rem,auto)] items-center gap-3 px-2 py-1 @max-4xl:grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)_minmax(6.5rem,auto)] @max-xl:grid-cols-[minmax(0,1fr)_minmax(6.5rem,auto)] @max-xl:gap-y-0.5">
         <div role="cell" className="flex min-w-0 items-center gap-1.5">
           <input
@@ -620,14 +689,26 @@ function SecretRow({
             title={onSelect ? undefined : "Read-only here: it comes from elsewhere"}
             className={`shrink-0 accent-[var(--accent)] transition-opacity ${selected ? "" : "opacity-40 group-hover/row:opacity-100 focus-visible:opacity-100"} disabled:opacity-0`}
           />
-          <span className={`max-w-[70%] shrink-0 truncate font-mono text-[12px] ${own ? "text-fg" : "text-muted"}`} title={s.key}>
-            {s.key}
-          </span>
-          {personal && <PersonalMark title="Your personal value: only you see it" />}
+          {sub ? (
+            // Your override, under the shared row it replaces (Infisical's personal-override view).
+            <span className="flex min-w-0 items-center gap-1 pl-3 text-[11.5px] text-muted" title={`Your own value of ${s.key}: only you see it, and you read it in place of the shared one`}>
+              <CornerDownRight className="size-3.5 shrink-0 text-faint" />
+              <PersonalMark title="Your personal value: only you see it" />
+              <span className="truncate">your value · only you ·</span>
+              <button type="button" onClick={() => setConfirming(true)} className="shrink-0 text-subtle transition-colors hover:text-fg">
+                Remove
+              </button>
+            </span>
+          ) : (
+            <span className={`max-w-[70%] shrink-0 truncate font-mono text-[12px] ${own ? "text-fg" : "text-muted"}`} title={s.key}>
+              {s.key}
+            </span>
+          )}
+          {personal && !sub && <PersonalMark title="Your personal value: only you see it" />}
           {s.decoy && <DecoyMark decoy={s.decoy} />}
           {s.overridden && !personal && (
-            <span className="text-[10.5px] text-subtle" title="Your personal override replaces this for you">
-              overridden for you
+            <span className="shrink-0 text-[10.5px] text-subtle" title="Your personal value below replaces this one when you read the environment; everyone else reads this one">
+              shared · overridden for you
             </span>
           )}
           {insight?.stale && own && (
@@ -653,7 +734,8 @@ function SecretRow({
             </span>
           ) : (
             <>
-              <Reveal className="flex-1" load={() => api.value(env.slug, s.key, path)} />
+              {/* The shared value under your override: its stored text (a reveal of the key would answer yours). */}
+              <Reveal className="flex-1" load={s.overridden ? () => api.versionValue(env.slug, s.key, s.version, path, "shared") : () => api.value(env.slug, s.key, path)} />
               {totp && <TotpCode load={() => api.totp(env.slug, s.key, path)} />}
             </>
           )}
@@ -684,9 +766,9 @@ function SecretRow({
           {insight && (
             <span
               className={`ml-auto shrink-0 pl-2 text-[11px] ${insight.last_read_at ? "text-faint" : "text-subtle"}`}
-              title={insight.last_read_at ? `Last read by ${insight.last_read_by ?? "?"} · ${insight.reads_30d} ${insight.reads_30d === 1 ? "read" : "reads"} in 30 days` : "Nobody revealed, exported, resolved or synced it in 90 days"}
+              title={insight.last_read_at ? `Last read by ${insight.last_read_by ?? "?"} · ${insight.reads_30d} ${insight.reads_30d === 1 ? "read" : "reads"} in 30 days` : addedLately(insight) ? `Added ${ago(insight.updated_at)}; nobody has read it yet` : "Nobody revealed, exported, resolved or synced it in 90 days"}
             >
-              {insight.last_read_at ? `read ${ago(insight.last_read_at)}` : "never in 90 days"}
+              {insight.last_read_at ? `read ${ago(insight.last_read_at)}` : addedLately(insight) ? "not read since added" : "never in 90 days"}
             </span>
           )}
         </div>
@@ -716,7 +798,7 @@ function SecretRow({
                   <MoreHorizontal className="size-3.5" />
                 </MenuTrigger>
                 <MenuPopup align="end" className="w-56">
-                  {!personal && mayOwn && (
+                  {!personal && !s.overridden && mayOwn && (
                     <MenuItem onClick={() => setEditing("personal")}>
                       <User className="size-3.5" /> Override for me
                     </MenuItem>
@@ -757,13 +839,13 @@ function SecretRow({
                     </MenuItem>
                   )}
                   {s.link && canRotate(s.link) && own && (
-                    <MenuItem onClick={rotate}>
-                      <RotateCw className="size-3.5" /> Rotate {s.link.mode === "managed" ? "credential" : "the resource's password"}
+                    <MenuItem onClick={() => setRotating(true)}>
+                      <RotateCw className="size-3.5" /> Rotate {s.link.mode === "managed" ? "credential" : "the resource's password"}…
                     </MenuItem>
                   )}
                   {own && (
                     <MenuItem variant="destructive" onClick={() => setConfirming(true)}>
-                      <Trash2 className="size-3.5" /> Delete{personal ? " my override" : ""}
+                      <Trash2 className="size-3.5" /> {personal ? "Remove my override" : "Delete"}
                     </MenuItem>
                   )}
                 </MenuPopup>
@@ -772,6 +854,21 @@ function SecretRow({
           )}
         </div>
       </div>
+      {rotating && (
+        <div className="fade-in mx-2 mb-2 flex flex-wrap items-center gap-2 rounded-lg border border-line-2 bg-panel px-3 py-2 text-[12px] inset-shadow-highlight" role="alertdialog" aria-label={`Rotate ${s.key}`}>
+          <RotateCw className="size-3.5 shrink-0 text-muted" />
+          <span className="min-w-0 flex-1 text-muted">
+            {credential.length > 1 ? `Rotates ${credential.join(" and ")}: they share one credential.` : `Rotates ${s.key}.`}{" "}
+            {s.link?.mode === "managed" ? `The old credential keeps working for ${grace} minutes, so running services can read the new one.` : "The resource's old password stops working now."}
+          </span>
+          <button onClick={() => setRotating(false)} className={ghost}>
+            Keep
+          </button>
+          <button autoFocus onClick={rotate} className={dangerButton}>
+            Rotate
+          </button>
+        </div>
+      )}
       {editing && (
         <Editor
           secret={s}
@@ -859,8 +956,7 @@ function Editor({
         </p>
       )}
       <div className="grid gap-2 sm:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
-        <div>
-          <ValueHead onGenerate={linked ? undefined : () => (setValue(generateValue(48, rule?.password)), setTouched(true))} />
+        <ValueField onGenerate={linked ? undefined : () => (setValue(generateValue(48, rule?.password)), setTouched(true))}>
           {linked ? (
             <div className="flex h-8 items-center gap-2 text-[11.5px] text-muted">
               The value comes from the link.
@@ -879,6 +975,7 @@ function Editor({
                 setTouched(true);
               }}
               rows={value.includes("\n") ? 4 : 1}
+              onKeyDown={enterAdds(value, save)}
               placeholder={fresh ? "value" : "unchanged: type a new value to replace it"}
               spellCheck={false}
               autoComplete="off"
@@ -886,7 +983,7 @@ function Editor({
             />
           )}
           {unfit && <span className="mt-1 block text-[11px] text-danger">{unfit}</span>}
-        </div>
+        </ValueField>
         <div className="grid grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto] gap-2">
           <label>
             <span className={label}>Comment</span>
@@ -905,7 +1002,7 @@ function Editor({
       {!tagsOk && <p className="mt-1 text-[11px] text-danger">Tags are a-z, 0-9 and -, up to 32 characters.</p>}
       <Warnings items={warn} className="mt-2" />
       <div className="mt-2 flex items-center justify-end gap-2">
-        <span className="mr-auto text-[11px] text-subtle max-sm:hidden">⌘↵ to save · Esc to cancel</span>
+        <span className="mr-auto text-[11px] text-subtle max-sm:hidden">↵ to save · ⇧↵ new line · Esc to cancel</span>
         <button type="button" onClick={onCancel} className={ghost}>
           Cancel
         </button>
@@ -917,19 +1014,32 @@ function Editor({
   );
 }
 
-/** A form's "Value" label, with a button that fills in a random value (48 letters and digits). */
-function ValueHead({ onGenerate }: { onGenerate?: () => void }) {
+/**
+ * A form's value: its "Value" label, the field, and a button in the label's corner that fills in a
+ * random value (48 letters and digits). The button comes after the field in the tab order, so Tab
+ * from the key lands in the value and Enter never generates over what was typed.
+ */
+function ValueField({ onGenerate, children }: { onGenerate?: () => void; children: ReactNode }) {
   return (
-    <span className={`${label} flex items-center justify-between`}>
-      Value
+    <div className="relative">
+      <span className={label}>Value</span>
+      {children}
       {onGenerate && (
-        <button type="button" onClick={onGenerate} className="flex items-center gap-1 text-[11px] font-normal text-muted transition-colors hover:text-accent" title="A random value made here in the browser: 48 letters and digits, or what the key's password policy asks">
+        <button type="button" onClick={onGenerate} className="absolute top-0 right-0 flex items-center gap-1 text-[11px] font-normal text-muted transition-colors hover:text-accent" title="A random value made here in the browser: 48 letters and digits, or what the key's password policy asks">
           <Dices className="size-3.5" /> Generate
         </button>
       )}
-    </span>
+    </div>
   );
 }
+
+/** Enter in a one-line value submits (Shift+Enter starts a new line); a multi-line value keeps Enter for lines. */
+const enterAdds = (value: string, submit: () => unknown) => (e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
+  if (e.key === "Enter" && !e.shiftKey && !e.metaKey && !e.ctrlKey && !value.includes("\n")) {
+    e.preventDefault();
+    void submit();
+  }
+};
 
 /**
  * A decoy key (docs/secrets.md, "Decoys"), shown to the project's admins in a session only: the API leaves it out for
