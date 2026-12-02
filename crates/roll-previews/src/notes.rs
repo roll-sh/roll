@@ -286,6 +286,11 @@ pub const GUEST_PER_HOUR: usize = 10;
 /// guests together: a note's worth of each for each of a share link's [`GUEST_PER_HOUR`] notes.
 pub const UPLOADS_PER_HOUR: usize = 4 * GUEST_PER_HOUR;
 
+/// What all of one preview's pages may send roll in an hour, every visit and share link together:
+/// a visit is only the id its own cookie names, so a page that sends a new one each time gets a
+/// new [`UPLOADS_PER_HOUR`], and this is what bounds what's kept for a preview's notes.
+pub const PREVIEW_UPLOADS_PER_HOUR: usize = 5 * UPLOADS_PER_HOUR;
+
 /// A note a guest sent from the page's button (`POST /__roll/notes`), as the page said it.
 #[derive(Clone, Debug, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
