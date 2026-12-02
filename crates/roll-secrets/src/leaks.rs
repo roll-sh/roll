@@ -13,7 +13,11 @@
 //! its product may take minutes (roll apps redeploys), and whatever found the leak (a change's
 //! read, the merge queue, a land) never waits for it. A key rotates for a leak at
 //! most once an hour, whatever found it, and a caller's report (`leaked: true`) rotates only what
-//! the caller could rotate itself: reading a value is never the power to cut it.
+//! the caller could rotate itself through `…/rotate` (`admin` for a live link's resource), checked
+//! again, as the reporter is then, when the sweeper takes the rotation: reading a value is never
+//! the power to cut it. A claimed rotation whose node stopped goes back to the queue
+//! ([`Secrets::requeue_lapsed_leaks`]), and a queued one whose key moved off the leaked credential
+//! meanwhile rotates nothing.
 
 use crate::access::{Action, Caller, Scope};
 use crate::events::{Event, Kind};
@@ -34,6 +38,19 @@ CREATE TABLE IF NOT EXISTS leak_rotations (
     PRIMARY KEY (env_id, credential)
 ) WITHOUT ROWID;
 ";
+
+/// How many times a queued leak rotation is claimed before it's failed for good (each claim whose
+/// node stopped midway goes back to the queue).
+const LEAK_ATTEMPTS: i64 = 3;
+/// Why a report rotated nothing it otherwise would have (the event's `reason`).
+const NOT_THEIRS: &str = "the reporter may not rotate it";
+/// A queued leak rotation whose key moved off the leaked credential before it ran (`outcome`).
+const SUPERSEDED: &str = "already rotated (on another credential since the leak): nothing rotated";
+/// A queued leak rotation whose reporter may no longer rotate it when it ran (`outcome`, and the
+/// key's failing rotation on health).
+const REPORTER_GONE: &str = "the reporter may no longer rotate it (admin at its folder, as …/rotate asks): rotate it yourself";
+/// A claimed leak rotation whose node stopped midway every time it was claimed.
+const ATTEMPTS_SPENT: &str = "its rotation was claimed 3 times and never finished (each node stopped midway): rotate it yourself";
 
 /// How long a leak rotation that failed, or whose node stopped mid-way, waits before the same
 /// leak found again claims it anew.
@@ -482,6 +499,10 @@ pub struct Found {
     pub index: usize,
     #[serde(flatten)]
     pub leak: Leak,
+    /// A report's (`leaked: true`) key that `leaks.rotate = managed` would rotate but the reporter
+    /// may not: why (`…/rotate`'s right there), so it's left to someone who may.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_rotated: Option<String>,
 }
 
 impl Secrets {
@@ -513,7 +534,7 @@ impl Secrets {
             .into_iter()
             .filter(|m| !m.leak.environment.contains('/') && caller.allows(Action::Reveal, &Scope::at(project, &m.leak.environment, &m.leak.path)))
             .collect();
-        let found: Vec<Found> = matched.iter().map(|m| Found { index: m.index, leak: m.leak.clone() }).collect();
+        let mut found: Vec<Found> = matched.iter().map(|m| Found { index: m.index, leak: m.leak.clone(), not_rotated: None }).collect();
         let action = if guard { "secrets.guard" } else { "secrets.scan" };
         let summary = format!("scanned {} candidates: {} matched", candidates.len(), found.len());
         if found.is_empty() {
@@ -532,7 +553,11 @@ impl Secrets {
             self.audit_now_event(project, caller, action, Some(env), Some(path), &keys, &summary, Some(event));
         }
         if leaked {
-            self.respond(&matched, &Whence::Report { by: caller.clone() });
+            // What the reporter may not rotate is reported all the same, and the answer says why.
+            let (_, refused) = self.respond(&matched, &Whence::Report { by: caller.clone() });
+            for f in &mut found {
+                f.not_rotated = refused.get(&(project.to_string(), f.leak.environment.clone(), f.leak.path.clone(), f.leak.key.clone())).cloned();
+            }
         }
         Ok(found)
     }
@@ -575,7 +600,7 @@ impl Secrets {
     pub fn scan_pushed(&self, project: &str, repo: &str, principal: &str, candidates: &[String], push: &Push) -> Result<Vec<(usize, Leak, bool)>> {
         let caller = Caller::acting(principal.to_string(), std::sync::Arc::new(ScanOnly(project.to_string())));
         let found = self.scanned(project, candidates, &caller, push)?;
-        let settings = self.respond(&found, &Whence::Code { repo: repo.to_string(), project: project.to_string() });
+        let (settings, _) = self.respond(&found, &Whence::Code { repo: repo.to_string(), project: project.to_string() });
         Ok(found
             .into_iter()
             .map(|m| {
@@ -819,7 +844,7 @@ impl Secrets {
     /// rotate it from the leak's notice: a managed key of a project that doesn't rotate on its own.
     pub fn leaks_in_code(&self, project: &str, candidates: &[String], repo: &str) -> Result<Vec<(usize, Leak, bool)>> {
         let found = self.matches(project, candidates, None, true)?;
-        let settings = self.respond(&found, &Whence::Code { repo: repo.to_string(), project: project.to_string() });
+        let (settings, _) = self.respond(&found, &Whence::Code { repo: repo.to_string(), project: project.to_string() });
         Ok(found
             .into_iter()
             .map(|m| {
@@ -857,14 +882,18 @@ impl Secrets {
     /// and place) saying whether roll can rotate them, and, under `leaks.rotate = managed`, each
     /// leaked credential claimed in the same write, then rotated outside it, or, where the
     /// environment or folder needs approvals, a change request for its rotation opened instead.
-    /// A caller's report claims only in folders where it may write, and no key whose credential
+    /// A caller's report claims only what it may rotate itself through `…/rotate` (`write` there, and
+    /// `admin` for a live link's resource), and keeps who reported it for the sweeper to ask again;
+    /// the rest is refused, each with why (the second map, by project, environment, folder and
+    /// key). No key whose credential
     /// rotated for a leak within the hour is claimed again, nor a public certificate's key whose
     /// renewal the cap holds (`already rotated`: nothing revoked; the event says so instead).
     /// The holding projects' settings, as read.
-    fn respond(&self, found: &[Match], whence: &Whence) -> HashMap<String, LeakRotate> {
+    fn respond(&self, found: &[Match], whence: &Whence) -> (HashMap<String, LeakRotate>, Refused) {
         let mut settings: HashMap<String, LeakRotate> = HashMap::new();
+        let mut refused = Refused::new();
         if found.is_empty() {
-            return settings;
+            return (settings, refused);
         }
         let (mac, now) = match (self.keys(), self.db.now_ms()) {
             (Ok(k), Ok(n)) => (k, n),
@@ -889,6 +918,13 @@ impl Secrets {
             }
         };
         let leaks = Caller::consumer(LEAKS);
+        // Who the sweeper asks again before it rotates a live link's resource: the reporter as
+        // `Caller::made_by` names them (the person behind a person's token or an admin's session,
+        // never a token secret); none for roll code's own finds.
+        let reporter: Option<&str> = match whence {
+            Whence::Code { .. } => None,
+            Whence::Report { by } | Whence::Breakglass { by, .. } => Some(by.made_by()),
+        };
         // (project, environment, its id, folder, key, credential), each claimed.
         let mut rotate: Vec<(String, String, String, String, String, String)> = vec![];
         for ((holder, env, path), (keys, creds)) in at {
@@ -918,22 +954,30 @@ impl Secrets {
             data["rotatable"] = json!(!creds.is_empty());
             // A report is the reporter's say-so, and so is break glass (its pusher and the push
             // itself are what the hook's call says): each rotates only what the caller could rotate
-            // through `…/rotate` (`write` there). Otherwise it's answered as `off` would be, and the
-            // leak waits on Health for a writer. Only roll code's own landings rotate on their own.
-            let may_rotate = match whence {
-                Whence::Code { .. } => true,
-                Whence::Report { by } | Whence::Breakglass { by, .. } => by.allows(Action::Write, &Scope::at(holder, env, path)),
+            // through `…/rotate`: `write` there, and `admin` for a live link's resource, which every
+            // environment linking it shares. Otherwise that key is answered as `off` would be, and
+            // the leak waits on Health for someone who may. Only roll code's own landings rotate on
+            // their own.
+            let (may_write, may_admin) = match whence {
+                Whence::Code { .. } => (true, true),
+                Whence::Report { by } | Whence::Breakglass { by, .. } => (by.allows(Action::Write, &Scope::at(holder, env, path)), by.allows(Action::Admin, &Scope::at(holder, env, path))),
             };
+            let may_rotate = |cred: &str| if cred.starts_with("live:") { may_admin } else { may_write };
             let res = self.db.write(|c| {
                 // Claims first, so the event says what happens next.
                 let mut now_rotating: Vec<(String, String, String)> = vec![];
                 let mut requested: Vec<String> = vec![];
                 let mut capped: Vec<String> = vec![];
                 let mut held: Vec<String> = vec![];
-                if setting == LeakRotate::Managed && may_rotate && !creds.is_empty() {
+                let mut not_theirs: Vec<(String, &str)> = vec![];
+                if setting == LeakRotate::Managed && !creds.is_empty() {
                     let e = envs::by_slug(c, holder, env)?;
                     let approvals = e.needs_request() || !crate::folder_policy::covering(c, &e.id, &[path])?.is_empty();
                     for (&cred, &key) in &creds {
+                        if !may_rotate(cred) {
+                            not_theirs.push((key.to_string(), if cred.starts_with("live:") { "admin" } else { "write" }));
+                            continue;
+                        }
                         if rotated_lately(c, &e.id, cred, path, key, now)? {
                             capped.push(key.to_string());
                             continue;
@@ -942,7 +986,7 @@ impl Secrets {
                             held.push(format!("{key}: {}", crate::public_certs::leak_held_why(&name, next)));
                             continue;
                         }
-                        if !claim(c, holder, &e.id, cred, path, key, now)? {
+                        if !claim(c, holder, &e.id, cred, path, key, reporter, now)? {
                             continue;
                         }
                         if approvals {
@@ -995,16 +1039,32 @@ impl Secrets {
                     }
                     summary = format!("{summary}; {ALREADY_ROTATED}: {}", held.join("; "));
                 }
+                if !not_theirs.is_empty() {
+                    if now_rotating.is_empty() {
+                        data["rotating"] = json!(false);
+                    }
+                    if capped.is_empty() && held.is_empty() {
+                        data["reason"] = json!(NOT_THEIRS);
+                    }
+                    let named: Vec<String> = not_theirs.iter().map(|(k, needs)| format!("{k} (needs {needs})")).collect();
+                    summary = format!("{summary}; {} {NOT_THEIRS}: {}, as …/rotate asks", by.principal, named.join(", "));
+                }
                 // The event once a day; a claim (above) whenever there's a credential to rotate,
                 // and a held one each time (whoever keeps reporting it hears why).
                 if crate::events::fresh(c, holder, &mark, now)? || !now_rotating.is_empty() || !requested.is_empty() || !capped.is_empty() || !held.is_empty() {
                     crate::audit::record_event(c, mac, holder, &by, "secrets.leaked", Some(env), Some(path), &keys, &summary, now, Event::new(Kind::SecretLeaked, data))?;
                 }
-                Ok::<_, Error>(now_rotating)
+                Ok::<_, Error>((now_rotating, not_theirs))
             });
             match res {
                 // A live link's resource is the sweeper's (queued above).
-                Ok(claimed) => rotate.extend(claimed.into_iter().filter(|(_, cred, _)| !cred.starts_with("live:")).map(|(env_id, cred, key)| (holder.to_string(), env.to_string(), env_id, path.to_string(), key, cred))),
+                Ok((claimed, not_theirs)) => {
+                    for (key, needs) in not_theirs {
+                        let why = format!("{NOT_THEIRS}: rotating it needs `{needs}` in {env}:{path}, as …/rotate asks, so it's reported and left for someone who may");
+                        refused.insert((holder.to_string(), env.to_string(), path.to_string(), key), why);
+                    }
+                    rotate.extend(claimed.into_iter().filter(|(_, cred, _)| !cred.starts_with("live:")).map(|(env_id, cred, key)| (holder.to_string(), env.to_string(), env_id, path.to_string(), key, cred)))
+                }
                 Err(e) => tracing::warn!(project = holder, "recording a leak failed: {e}"),
             }
         }
@@ -1020,60 +1080,170 @@ impl Secrets {
                 tracing::warn!(project = %holder, env = %env, %key, "rotating a leaked key failed: {e}");
             }
         }
-        settings
+        (settings, refused)
     }
 
-    /// Leaked live links' resources queued by [`Secrets::respond`], rotated (the sweeper's): each
-    /// claimed in a write first, so one node rotates it, once however many environments link it,
-    /// and every claim told how it went. How many rotated, and failed.
+    /// Leaked live links' resources queued by [`Secrets::respond`], rotated (the sweeper's), oldest
+    /// first, until none is left that can start: how many rotated, and failed. rolld runs a few
+    /// of these side by side on each node, and a project has at most one in flight across the
+    /// fleet, so one project's slow product (roll apps' redeploys) holds up no other's.
     pub(crate) fn rotate_queued_leaks(&self) -> Result<(usize, usize)> {
-        let creds: Vec<String> = self.db.read(|c| c.query("SELECT DISTINCT credential FROM leak_rotations WHERE state = 'queued' LIMIT 20", (), |r| r.get(0)))?;
-        let leaks = Caller::consumer(LEAKS);
         let (mut rotated, mut failed) = (0, 0);
-        for cred in creds {
-            // (project, environment's slug, folder, key, environment id): every claim taken here.
-            type Queued = (String, Option<String>, Option<String>, Option<String>, String);
-            let now = self.db.now_ms()?;
-            let claimed: Vec<Queued> = self.db.write(|c| {
-                let rows: Vec<Queued> = c.query(
-                    "SELECT l.project_id, e.slug, l.path, l.key, l.env_id FROM leak_rotations l LEFT JOIN environments e ON e.id = l.env_id AND e.forgotten_at IS NULL WHERE l.credential = ? AND l.state = 'queued'",
-                    [&cred],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-                )?;
-                let mut mine = vec![];
-                for row in rows {
-                    if c.execute("UPDATE leak_rotations SET state = 'claimed', at = ? WHERE env_id = ? AND credential = ? AND state = 'queued'", params![now, row.4, cred])? == 1 {
-                        mine.push(row);
-                    }
-                }
-                Ok::<_, Error>(mine)
-            })?;
-            if claimed.is_empty() {
-                continue;
-            }
-            let outcome = match claimed.iter().find_map(|(p, slug, path, key, _)| Some((p, slug.as_ref()?, path.as_ref()?, key.as_ref()?))) {
-                Some((project, slug, path, key)) => self.rotate_leaked(project, slug, path, key, &leaks).map(|_| ()),
-                None => Err(Error::NotFound("the leaked key's environment is gone".into())),
-            };
-            if let Err(e) = &outcome {
-                tracing::warn!(project = %claimed[0].0, "rotating a leaked live link's resource failed: {e}");
-                failed += 1;
-            } else {
-                rotated += 1;
-            }
-            let state = if outcome.is_ok() { "rotated" } else { "failed" };
-            let now = self.db.now_ms()?;
-            let kept = self.db.write(|c| {
-                for (.., env_id) in &claimed {
-                    c.execute("UPDATE leak_rotations SET state = ?, at = ? WHERE env_id = ? AND credential = ?", params![state, now, env_id, cred])?;
-                }
-                Ok::<_, Error>(())
-            });
-            if let Err(e) = kept {
-                tracing::warn!(project = %claimed[0].0, "keeping a leak rotation's outcome failed: {e}");
+        for _ in 0..20 {
+            match self.rotate_next_leak()? {
+                Next::Empty => break,
+                Next::Rotated => rotated += 1,
+                Next::Failed => failed += 1,
+                Next::Superseded | Next::Lost => {}
             }
         }
         Ok((rotated, failed))
+    }
+
+    /// The oldest queued leak rotation of a project with none in flight: claimed in a write first,
+    /// so one node rotates it, once however many environments link it, and every claim told how it
+    /// went. Before the claim, each reporter is asked again as they are now (`admin` at the
+    /// folder, as `…/rotate` asks; roll code's own finds need nobody's say-so). In the claim, the
+    /// key must still hold the leaked credential: one rotated or relinked since rotates nothing.
+    fn rotate_next_leak(&self) -> Result<Next> {
+        // The queued rows of a credential: project, environment's slug, folder, key, environment
+        // id, reporter.
+        type Queued = (String, Option<String>, Option<String>, Option<String>, String, Option<String>);
+        const ROWS: &str = "SELECT l.project_id, e.slug, l.path, l.key, l.env_id, l.by FROM leak_rotations l LEFT JOIN environments e ON e.id = l.env_id AND e.forgotten_at IS NULL WHERE l.credential = ? AND l.state = 'queued'";
+        // In flight: a live rotation claimed and not yet told how it went (one whose node stopped
+        // goes back to the queue, `requeue_lapsed_leaks`).
+        const NEXT: &str = "SELECT l.credential FROM leak_rotations l WHERE l.state = 'queued'
+             AND NOT EXISTS (SELECT 1 FROM leak_rotations b WHERE b.project_id = l.project_id AND b.state = 'claimed' AND b.credential LIKE 'live:%')
+             ORDER BY l.at LIMIT 1";
+        let row = |r: &code_sql::Row<'_>| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?));
+        let Some(cred) = self.db.read(|c| c.query_row(NEXT, (), |r| r.get::<_, String>(0)).optional())? else { return Ok(Next::Empty) };
+        let rows: Vec<Queued> = self.db.read(|c| c.query(ROWS, [&cred], row))?;
+        // Asked outside the write (it looks grants up): the environments whose reporter still may.
+        let mut may: BTreeSet<String> = BTreeSet::new();
+        for (project, slug, path, _, env_id, by) in &rows {
+            let ok = match (by, slug, path) {
+                (None, ..) => true,
+                (Some(by), Some(slug), Some(path)) => self.maker_reaches(by, &[(Action::Admin, Scope::at(project, slug, path))])?,
+                _ => false,
+            };
+            if ok {
+                may.insert(env_id.clone());
+            }
+        }
+        let now = self.db.now_ms()?;
+        let (claimed, rows, outcome) = self.db.write(|c| {
+            let rows: Vec<Queued> = c.query(ROWS, [&cred], row)?;
+            let Some(first) = rows.first() else { return Ok((None, rows, None)) };
+            let busy = c.query_row("SELECT 1 FROM leak_rotations WHERE project_id = ? AND state = 'claimed' AND credential LIKE 'live:%' LIMIT 1", [&first.0], |r| r.get::<_, i64>(0)).optional()?;
+            if busy.is_some() {
+                return Ok((None, vec![], None));
+            }
+            // The place to rotate from: one whose reporter may, whose key still holds the leaked
+            // credential.
+            let mut place: Option<(String, String, String, String)> = None;
+            let mut moved = false;
+            for (project, slug, path, key, env_id, _) in rows.iter().filter(|r| may.contains(&r.4)) {
+                let (Some(slug), Some(path), Some(key)) = (slug, path, key) else { continue };
+                let now_row: Option<(Option<String>, Option<String>)> = c.query_row("SELECT link, link_state FROM secrets WHERE env_id = ? AND path = ? AND key = ? AND owner = ''", [env_id, path, key], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+                let Some((link, state)) = now_row else { continue };
+                let now_cred = credential_of("", link.as_deref(), state.as_deref(), path, key, |l| crate::read::generation(c, l))?;
+                if now_cred.as_deref() == Some(cred.as_str()) {
+                    place = Some((project.clone(), slug.clone(), path.clone(), key.clone()));
+                    break;
+                }
+                moved = true;
+            }
+            let (state, outcome) = match &place {
+                Some(_) => ("claimed", None),
+                None if moved => ("rotated", Some(SUPERSEDED)),
+                None if may.is_empty() => ("failed", Some(REPORTER_GONE)),
+                None => ("failed", Some("the leaked key is gone, or doesn't link it any more")),
+            };
+            let mut mine = vec![];
+            for r in rows {
+                if c.execute("UPDATE leak_rotations SET state = ?, outcome = ?, at = ? WHERE env_id = ? AND credential = ? AND state = 'queued'", params![state, outcome, now, r.4, cred])? == 1 {
+                    mine.push(r);
+                }
+            }
+            Ok::<_, Error>((place, mine, outcome))
+        })?;
+        if rows.is_empty() {
+            return Ok(Next::Lost);
+        }
+        let Some((project, slug, path, key)) = claimed else {
+            return Ok(match outcome {
+                Some(SUPERSEDED) => Next::Superseded,
+                why => {
+                    // Kept on each key for health (`rotation_failing`) and the feed, as a failed
+                    // leak rotation is, until someone rotates it.
+                    for (project, slug, path, key, ..) in &rows {
+                        if let (Some(slug), Some(path), Some(key)) = (slug, path, key) {
+                            self.note_rotation(project, slug, path, key, why, true);
+                        }
+                    }
+                    Next::Failed
+                }
+            });
+        };
+        let outcome = self.rotate_leaked(&project, &slug, &path, &key, &Caller::consumer(LEAKS)).map(|_| ());
+        if let Err(e) = &outcome {
+            tracing::warn!(%project, "rotating a leaked live link's resource failed: {e}");
+        }
+        let state = if outcome.is_ok() { "rotated" } else { "failed" };
+        let done = self.db.now_ms()?;
+        let kept = self.db.write(|c| {
+            for (.., env_id, _) in &rows {
+                c.execute("UPDATE leak_rotations SET state = ?, at = ? WHERE env_id = ? AND credential = ? AND state = 'claimed' AND at = ?", params![state, done, env_id, cred, now])?;
+            }
+            Ok::<_, Error>(())
+        });
+        if let Err(e) = kept {
+            tracing::warn!(%project, "keeping a leak rotation's outcome failed: {e}");
+        }
+        Ok(if outcome.is_ok() { Next::Rotated } else { Next::Failed })
+    }
+
+    /// Leak rotations claimed longer ago than a live rotation's claim holds, with no live rotation
+    /// of their resource still running: their node stopped midway. Each goes back to the queue,
+    /// where the claim asks again whether the key still holds the leaked credential (one that
+    /// rotated, or may have, before the node stopped moved it on: nothing rotates twice); after
+    /// [`LEAK_ATTEMPTS`] claims it's failed, kept on the key for health. How many.
+    pub(crate) fn requeue_lapsed_leaks(&self) -> Result<usize> {
+        let now = self.db.now_ms()?;
+        let lapsed = now - crate::sweep::LIVE_ROTATION_HELD_MS;
+        let (n, spent): (usize, Vec<(String, Option<String>, Option<String>, Option<String>)>) = self.db.write(|c| {
+            let rows: Vec<(String, String, i64, i64, String, Option<String>, Option<String>, Option<String>)> = c.query(
+                "SELECT l.env_id, l.credential, l.at, COALESCE(l.attempts, 0), l.project_id, e.slug, l.path, l.key FROM leak_rotations l LEFT JOIN environments e ON e.id = l.env_id AND e.forgotten_at IS NULL
+                 WHERE l.state = 'claimed' AND l.credential LIKE 'live:%' AND l.at <= ? LIMIT 100",
+                [lapsed],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+            )?;
+            let (mut n, mut spent) = (0, vec![]);
+            for (env_id, cred, at, attempts, project, slug, path, key) in rows {
+                // Its resource's rotation is still claimed (running, or lapsed and not recorded
+                // yet): that one settles first, and moves the generation if it may have rotated.
+                let resource = cred.strip_prefix("live:").and_then(|r| r.rsplit_once(':')).and_then(|(r, _)| r.split_once(':'));
+                if let Some((kind, r#ref)) = resource
+                    && c.query_row("SELECT 1 FROM live_rotations WHERE kind = ? AND ref = ?", [kind, r#ref], |r| r.get::<_, i64>(0)).optional()?.is_some()
+                {
+                    continue;
+                }
+                let (state, outcome, attempts) = if attempts + 1 >= LEAK_ATTEMPTS { ("failed", Some(ATTEMPTS_SPENT), attempts) } else { ("queued", None, attempts + 1) };
+                if c.execute("UPDATE leak_rotations SET state = ?, outcome = ?, attempts = ?, at = ? WHERE env_id = ? AND credential = ? AND state = 'claimed' AND at = ?", params![state, outcome, attempts, now, env_id, cred, at])? == 1 {
+                    n += 1;
+                    if state == "failed" {
+                        spent.push((project, slug, path, key));
+                    }
+                }
+            }
+            Ok::<_, Error>((n, spent))
+        })?;
+        for (project, slug, path, key) in &spent {
+            if let (Some(slug), Some(path), Some(key)) = (slug, path, key) {
+                self.note_rotation(project, slug, path, key, Some(ATTEMPTS_SPENT), true);
+            }
+        }
+        Ok(n)
     }
 
     /// The matches, among personal values only `owner`'s when one is given (a person,
@@ -1211,15 +1381,17 @@ pub(crate) fn breakglass_ok(who: &[String]) -> bool {
     who.len() <= BREAKGLASS_MAX && who.iter().all(|w| Entry::parse(w).is_some())
 }
 
-/// Claim a leaked credential's rotation (in the leak's write), found by `path`/`key`: new, or
-/// one that failed or whose node stopped more than [`RETRY_MS`] ago. A rotation waiting in a
-/// change request is never claimed again: whoever reviews it decides.
-fn claim(c: &Conn<'_>, project: &str, env_id: &str, credential: &str, path: &str, key: &str, now: i64) -> Result<bool> {
+/// Claim a leaked credential's rotation (in the leak's write), found by `path`/`key` and reported
+/// by `by` (none: roll code's own find): new, or one that failed or whose node stopped more than
+/// [`RETRY_MS`] ago. A rotation waiting in a change request is never claimed again: whoever
+/// reviews it decides.
+#[allow(clippy::too_many_arguments)]
+fn claim(c: &Conn<'_>, project: &str, env_id: &str, credential: &str, path: &str, key: &str, by: Option<&str>, now: i64) -> Result<bool> {
     Ok(c.execute(
-        "INSERT INTO leak_rotations (project_id, env_id, credential, state, request_id, at, path, key) VALUES (?, ?, ?, 'claimed', NULL, ?, ?, ?)
-         ON CONFLICT (env_id, credential) DO UPDATE SET state = 'claimed', at = excluded.at, path = excluded.path, key = excluded.key
+        "INSERT INTO leak_rotations (project_id, env_id, credential, state, request_id, at, path, key, by, attempts, outcome) VALUES (?, ?, ?, 'claimed', NULL, ?, ?, ?, ?, 0, NULL)
+         ON CONFLICT (env_id, credential) DO UPDATE SET state = 'claimed', at = excluded.at, path = excluded.path, key = excluded.key, by = excluded.by, attempts = 0, outcome = NULL
          WHERE leak_rotations.state IN ('claimed', 'failed') AND leak_rotations.at < ?",
-        params![project, env_id, credential, now, path, key, now - RETRY_MS],
+        params![project, env_id, credential, now, path, key, by, now - RETRY_MS],
     )? == 1)
 }
 
@@ -1250,9 +1422,25 @@ fn rotated_lately(c: &Conn<'_>, env_id: &str, credential: &str, path: &str, key:
 /// A folder's leaked keys, and its leaked credentials, each with a key it was found by.
 type Leaked<'a> = (BTreeSet<String>, BTreeMap<&'a str, &'a str>);
 
-fn warn_unrecorded(e: Error) -> HashMap<String, LeakRotate> {
+/// What one claim of a queued leak rotation did.
+enum Next {
+    /// Nothing queued that can start now.
+    Empty,
+    Rotated,
+    Failed,
+    /// The key moved off the leaked credential first: nothing to rotate.
+    Superseded,
+    /// Another claimant (a sweeper beside this one, another node's) took it, or its project's
+    /// other rotation, first: try the next.
+    Lost,
+}
+
+/// Keys a report found but may not rotate, by project, environment, folder and key: why.
+type Refused = HashMap<(String, String, String, String), String>;
+
+fn warn_unrecorded(e: Error) -> (HashMap<String, LeakRotate>, Refused) {
     tracing::warn!("recording a leak failed: {e}");
-    HashMap::new()
+    (HashMap::new(), Refused::new())
 }
 
 /// A shared managed link's credential, from its row (`owner`, `link`, `link_state`): what a leak

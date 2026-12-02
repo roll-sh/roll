@@ -597,9 +597,14 @@ pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Work
     sweeper(secrets.clone(), "local", Secrets::sweep_local);
     sweeper(secrets.clone(), "outbound", Secrets::sweep_outbound);
     // Rotations that wait on a product (a leaked live link's: roll apps may redeploy for 15
-    // minutes), and live ones whose node stopped midway: a task of their own, so neither of the
-    // others waits for them, and often, so a leak's rotation starts within seconds.
-    sweeper_every(secrets.clone(), "rotations", Secrets::sweep_rotations, 5);
+    // minutes): tasks of their own, so neither of the others waits for them, and often, so a
+    // leak's rotation starts within seconds. Rotations whose node stopped midway are recorded and
+    // put back by one that never waits on a product; leaks' rotations run on a few side by side,
+    // each project at most one at a time, so one slow project holds up no other.
+    sweeper_every(secrets.clone(), "rotations", Secrets::sweep_lapsed_rotations, 5);
+    for _ in 0..LEAK_ROTATIONS_PER_NODE {
+        sweeper_every(secrets.clone(), "leak rotations", Secrets::sweep_leak_rotations, 5);
+    }
     // Public certificates' orders wait on DNS and the CA (minutes): a task of their own, often, so a
     // new one or a renewal asked for starts within seconds.
     sweeper_every(secrets.clone(), "public-certs", Secrets::sweep_public_certs, 5);
@@ -699,6 +704,9 @@ fn issuer_url(args: &crate::Args) -> String {
     let api = args.code_public_url.clone().unwrap_or_else(|| format!("http://{}:{}", args.public_host, args.api.port()));
     format!("{}/v1/secrets/oidc", api.trim_end_matches('/'))
 }
+
+/// How many leaked live links' rotations one node runs at once (each waits on its product).
+const LEAK_ROTATIONS_PER_NODE: usize = 4;
 
 fn sweeper(s: Arc<Secrets>, what: &'static str, pass: fn(&Secrets) -> roll_secrets::Result<roll_secrets::Swept>) {
     sweeper_every(s, what, pass, 30)
