@@ -227,6 +227,13 @@ pub async fn federated(a: Arc<Access>, f: &HashMap<String, String>, ip: Option<s
         let fetch = a.oidc_fetch.get().map(|f| f.as_ref() as &dyn roll_oidc::Fetch);
         let mut why = String::new();
         for i in &identities {
+            // The shared-issuer rule again, at every sign-in: an identity stored before roll-oidc
+            // knew a spelling of a shared issuer (#1650), or a new shared issuer, never lets
+            // another tenant's runs in.
+            if let Err(e) = roll_oidc::check_identity(&i.issuer, &i.subject, &i.claims) {
+                why = format!("this client's trusted identity no longer passes roll's rules ({e}); an admin saves it again");
+                continue;
+            }
             match a.oidc_keys.verify(fetch, i.jwks.as_deref(), &jwt, &i.issuer, &i.audience, now_s) {
                 Ok(()) => {}
                 // The issuer's keys couldn't be had: say so, it's not the token's fault.
