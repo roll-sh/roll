@@ -134,11 +134,11 @@ impl OrderLen {
     /// The tracked values from place `m` on become `row`'s.
     fn track(&mut self, m: usize, row: &[Value], types: &[DataType], order: &[usize], ctx: &super::ExecCtx) {
         let mut off = if m == 0 { 0 } else { self.offs[m - 1] };
-        for j in m..self.vals.len() {
-            let i = order[j];
-            self.vals[j] = row[i].clone();
+        let n = self.vals.len();
+        for ((v, o), &i) in self.vals[m..].iter_mut().zip(&mut self.offs[m..]).zip(&order[m..n]) {
+            *v = row[i].clone();
             off = data_len_from(off, std::iter::once((&row[i], &types[i])), ctx);
-            self.offs[j] = off;
+            *o = off;
         }
     }
 }
