@@ -60,12 +60,16 @@ pub fn tighten(rules: &Scope, used: &[Used]) -> Scope {
                 };
             }
             narrow.retain(|a, _| !wide.contains_key(a));
-            let base = Rule { product: p.to_string(), resources: r.resources.clone(), environments: r.environments.clone(), paths: r.paths.clone(), unprotected: r.unprotected, keys: r.keys.clone(), hours: r.hours.clone(), actions: BTreeMap::new() };
+            let base = Rule { product: p.to_string(), resources: r.resources.clone(), environments: r.environments.clone(), paths: r.paths.clone(), unprotected: r.unprotected, keys: r.keys.clone(), hours: r.hours.clone(), quota: None, actions: BTreeMap::new() };
+            // A quota stays on what it limits, never on an action the narrower rule doesn't have.
+            let quota = |actions: &BTreeMap<roll_auth::scope::Action, roll_auth::scope::Effect>| {
+                r.quota.as_ref().map(|q| roll_auth::scope::Quota::new(q.per_day.iter().filter(|(a, _)| actions.get(*a) == Some(&roll_auth::scope::Effect::Allow)).map(|(a, n)| (*a, *n)))).filter(|q| !q.per_day.is_empty())
+            };
             if !wide.is_empty() {
-                out.push(Rule { actions: wide, ..base.clone() });
+                out.push(Rule { quota: quota(&wide), actions: wide, ..base.clone() });
             }
             if !narrow.is_empty() {
-                let mut rule = Rule { actions: narrow, ..base };
+                let mut rule = Rule { quota: quota(&narrow), actions: narrow, ..base };
                 // Two expressions can name one selector (`logs-*` and `logs-*,-logs-old`).
                 let mut selectors: Vec<Selector> = Vec::new();
                 for s in ids.iter().map(|id| selector(p, id)) {

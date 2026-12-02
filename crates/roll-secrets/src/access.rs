@@ -341,6 +341,7 @@ pub fn rule(project: &str, environments: Option<Vec<String>>, paths: Option<Vec<
         unprotected: false,
         keys: None,
         hours: None,
+        quota: None,
         actions: actions.iter().map(|a| (action(*a), scope::Effect::Allow)).collect(),
     }
 }
