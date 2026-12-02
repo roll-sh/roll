@@ -490,7 +490,7 @@ function Keys({ cluster }: { cluster: SearchCluster }) {
             <CopyButton id="browser-snippet" text={copyText} copied={copied} onCopy={copy} />
           </span>
         </div>
-        <div className="flex gap-1 overflow-x-auto px-4 py-2">
+        <div className="flex gap-1 overflow-x-auto scroll-fade-x px-4 py-2">
           {SNIPPETS.map((s) => (
             <button
               key={s.value}

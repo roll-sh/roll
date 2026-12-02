@@ -1688,8 +1688,7 @@ pub async fn guard_app_role_rotation(axum::extract::State(g): axum::extract::Sta
                 Err(e) => return asking(e),
             };
             if !held.is_empty() {
-                let envs: Vec<String> = held.iter().map(|(service, env)| format!("{service}'s {env}")).collect();
-                return refused(axum::http::StatusCode::CONFLICT, "conflict", format!("postgres {project}'s branch {} is the data of roll apps' environments {}, whose deployments log in with its role: a new password would cut their new connections, and roll apps rotates a service's link to the database, never an environment's own branch", b.name, envs.join(", ")));
+                return refused(axum::http::StatusCode::CONFLICT, "conflict", apps_control::rotate::held_by_environments_refusal(&project, &b.name, &held));
             }
             // The root branch's role is what a service's link hands out.
             let services = match b.parent_id.is_none() {
@@ -1708,7 +1707,7 @@ pub async fn guard_app_role_rotation(axum::extract::State(g): axum::extract::Sta
             match tokio::task::spawn_blocking(move || apps_control::rotate::runs_on(&cluster)).await {
                 Ok(Ok(false)) => {}
                 Ok(Ok(true)) => {
-                    return refused(axum::http::StatusCode::CONFLICT, "conflict", format!("roll apps runs on other nodes of this deployment and not on this one, so which of its deployments log in with postgres {project}'s credential can't be asked here: rotate it through a node that runs roll apps (ROLL_PRODUCTS with apps)"));
+                    return refused(axum::http::StatusCode::CONFLICT, "conflict", apps_control::rotate::runs_elsewhere_refusal(&project));
                 }
                 Ok(Err(e)) => return refused(axum::http::StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),
                 Err(e) => return refused(axum::http::StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),

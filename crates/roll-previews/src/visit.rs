@@ -477,7 +477,7 @@ mod tests {
         rt.pretend_running(&id, "api", up);
         // (a browser's navigation, or a page's own request)
         let at = |host: &'static str, path: &str, navigation: bool, cookie: Option<&str>| {
-            let mut b = Request::get(path).header(header::HOST, host).header("sec-fetch-dest", if navigation { "document" } else { "empty" });
+            let mut b = Request::get(path).header(header::HOST, host).header("sec-fetch-dest", if navigation { "document" } else { "empty" }).header("sec-fetch-mode", if navigation { "navigate" } else { "cors" });
             if let Some(c) = cookie {
                 b = b.header(header::COOKIE, c);
             }
@@ -718,7 +718,8 @@ mod tests {
                 (status, outside, String::from_utf8_lossy(&axum::body::to_bytes(r.into_body(), 4 << 20).await.unwrap()).to_string())
             }
         };
-        let cookie = |preview: &str| format!("roll_access_{preview}={}", store.access(preview).unwrap().unwrap().token);
+        // In through `preview`'s link, on a page that started a visit of its own (its cookie).
+        let cookie = |preview: &str| format!("roll_access_{preview}={}; roll_own_{preview}=abcdefghijklmnopqrstuvwx", store.access(preview).unwrap().unwrap().token);
         let keep = |origin: &str, cookie: Option<String>, body: Vec<u8>| {
             let mut b = Request::post(crate::runtime::DRAFT_PATH).header(header::HOST, host).header(header::ORIGIN, origin).header(header::CONTENT_TYPE, "application/json");
             if let Some(c) = cookie {
@@ -828,9 +829,14 @@ mod tests {
                 (status, outside, String::from_utf8_lossy(&axum::body::to_bytes(r.into_body(), 4 << 20).await.unwrap()).to_string())
             }
         };
-        // In through `preview`'s link (its cookie): the page's own script, sending from its origin.
-        let cookie = |preview: &str| format!("roll_access_{preview}={}", store.access(preview).unwrap().unwrap().token);
-        let upload = |origin: &str, body: Vec<u8>| send(Request::post(crate::runtime::RECORDING_PATH).header(header::HOST, host).header(header::ORIGIN, origin).header(header::COOKIE, cookie(&id)).body(axum::body::Body::from(body)).unwrap());
+        // In through `preview`'s link (its cookie), on a page that started a visit (`visit`'s): the
+        // page's own script, sending from its origin.
+        let cookie = |preview: &str| format!("roll_access_{preview}={}; roll_own_{preview}=aaaaaaaaaaaaaaaaaaaaaaaa", store.access(preview).unwrap().unwrap().token);
+        let upload_as = |visit: &str, origin: &str, body: Vec<u8>| {
+            let cookie = format!("roll_access_{id}={}; roll_own_{id}={visit}", store.access(&id).unwrap().unwrap().token);
+            send(Request::post(crate::runtime::RECORDING_PATH).header(header::HOST, host).header(header::ORIGIN, origin).header(header::COOKIE, cookie).body(axum::body::Body::from(body)).unwrap())
+        };
+        let upload = |origin: &str, body: Vec<u8>| upload_as("aaaaaaaaaaaaaaaaaaaaaaaa", origin, body);
         let own = format!("http://{host}");
         // What a recorder that masked nothing would send: a typed value, a password, a textarea's
         // and an editable region's words, a card number the page marked, a script, a handler, a
@@ -942,6 +948,21 @@ mod tests {
         assert_eq!(from_host(host, Some(cookie(&other))).await.0, 401, "nor another preview's visitor");
         assert_eq!(read(&other, "rev_1").await.0, 404);
         assert_eq!(read(&id, "rev_2").await.0, 404, "a note that isn't the change's");
+        // What a page sends is counted per visit and waits per visitor: one visit's uploads,
+        // however many, never push out another's replay before its note takes it, and past
+        // `UPLOADS_PER_HOUR` an hour they're refused before they're read. A page with no visit
+        // sends none.
+        let token_of = |body: &str| serde_json::from_str::<serde_json::Value>(body).unwrap()["recording"].as_str().unwrap_or_else(|| panic!("{body}")).to_string();
+        let theirs = token_of(&upload_as("bbbbbbbbbbbbbbbbbbbbbbbb", &own, recording.clone()).await.2);
+        for n in 0..crate::notes::UPLOADS_PER_HOUR {
+            assert_eq!(upload_as("cccccccccccccccccccccccc", &own, recording.clone()).await.0, 201, "upload {n}");
+        }
+        let (status, _, body) = upload_as("cccccccccccccccccccccccc", &own, recording.clone()).await;
+        assert_eq!(status, 429, "{body}");
+        assert!(store.claim_recording(&id, &theirs, "team", "rev_3").unwrap(), "another visit's replay still waits");
+        store.drop_recording(&id, "rev_3").unwrap();
+        let nobody = send(Request::post(crate::runtime::RECORDING_PATH).header(header::HOST, host).header(header::ORIGIN, &own).header(header::COOKIE, format!("roll_access_{id}={}", store.access(&id).unwrap().unwrap().token)).body(axum::body::Body::from(recording.clone())).unwrap()).await;
+        assert_eq!(nobody.0, 403, "{}", nobody.2);
         // Resolved, the note keeps none; the preview's teardown takes one that still waits.
         engine.resolve_note(&id, "rev_1", "ada").await.unwrap();
         assert_eq!(read(&id, "rev_1").await.0, 404);
