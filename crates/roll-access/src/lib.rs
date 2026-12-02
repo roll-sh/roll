@@ -826,7 +826,8 @@ impl Access {
     /// once. Blocking; never cached.
     pub fn grant_reaches(&self, grant: &str, product: &str, kind: &str, id: &str, action: Action) -> bool {
         let Ok(g) = self.store.get(grant) else { return false };
-        g.user.is_none() && self.standing(&g, code_sql::now_ms()) == Standing::Honoured && g.rules.outcome(&roll_auth::scope::Target::One(self.resource_as(false, product, kind, id)), action) == roll_auth::scope::Outcome::Allow
+        let now = code_sql::now_ms();
+        g.user.is_none() && self.standing(&g, now) == Standing::Honoured && g.rules.at(now).outcome(&roll_auth::scope::Target::One(self.resource_as(false, product, kind, id)), action) == roll_auth::scope::Outcome::Allow
     }
 
     /// The rule a person's grant gets for what they own of `product` (`Resolvers::owned_fn`):
@@ -1768,13 +1769,19 @@ pub struct AskRule {
     pub actions: Actions,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environments: Option<Vec<String>>,
+    /// Only during this window, as a rule's ([`roll_auth::scope::Hours`]): "ask agents outside
+    /// working hours" is the window of the night.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hours: Option<roll_auth::scope::Hours>,
 }
 
 impl AskRule {
-    /// Whether it covers a request: this product, action and environment.
-    pub fn covers(&self, product: &str, action: Action, environment: Option<&str>) -> bool {
+    /// Whether it covers a request: this product, action and environment, at `now` (`None`: at
+    /// some time, its hours aside).
+    pub fn covers(&self, product: &str, action: Action, environment: Option<&str>, now: Option<i64>) -> bool {
         (self.product == "*" || self.product == product)
             && (self.actions.is_empty() || self.actions.has(action))
+            && self.hours.as_ref().zip(now).is_none_or(|(h, now)| h.holds(now))
             && match (&self.environments, environment) {
                 (Some(list), Some(env)) => list.iter().any(|p| roll_auth::scope::env_covers(p, env)),
                 _ => true,
@@ -1787,7 +1794,7 @@ impl AskRule {
         } else if self.environments.as_ref().is_some_and(|l| l.is_empty() || l.len() > 20 || l.iter().any(|s| s.trim().is_empty() || s.len() > 100)) {
             Some(format!("{at}: environments are 1 to 20 names (or left out)"))
         } else {
-            None
+            self.hours.as_ref().and_then(|h| h.problem()).map(|why| format!("{at}: {why}"))
         }
     }
 }
@@ -1961,9 +1968,10 @@ impl Policy {
         self.approval_rules.iter().filter(|r| r.covers(a)).cloned().collect()
     }
 
-    /// Whether an agent's request about this product, action and environment asks a person first.
-    pub fn agent_asks(&self, product: &str, action: Action, environment: Option<&str>) -> bool {
-        self.agents_ask.iter().any(|r| r.covers(product, action, environment))
+    /// Whether an agent's request about this product, action and environment asks a person first,
+    /// at `now` (`None`: at some time).
+    pub fn agent_asks(&self, product: &str, action: Action, environment: Option<&str>, now: Option<i64>) -> bool {
+        self.agents_ask.iter().any(|r| r.covers(product, action, environment, now))
     }
 
     /// Whether a person's token with these rules waits for an admin.

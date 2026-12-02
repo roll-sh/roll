@@ -327,8 +327,9 @@ pub struct TempRule {
 }
 
 impl Grant {
-    /// What it may do now: its rules, and the temporary ones still live. Decisions use this; making
-    /// tokens (`check_within`) uses `rules` alone, so a while never becomes for good.
+    /// What it may do at `now`: its rules, and the temporary ones still live, each rule's hours
+    /// decided for `now` ([`Scope::at`]). Decisions use this; making tokens (`check_within`) uses
+    /// `rules` alone, so a while never becomes for good, nor a window all day.
     ///
     /// `asks_again`: a rule for a while that roll's policy now asks several people for (a gate
     /// covers it) asks again instead of allowing, so a gate added later isn't skipped.
@@ -353,14 +354,15 @@ impl Grant {
             approvals.push(t.approval.clone());
             Some(r)
         }));
-        (s, approvals)
+        (s.at(now), approvals)
     }
 
     /// What rule `i` of `scope` is, `scope` and `temporary` being what [`Grant::effective`] made
     /// of this grant (with rules added after it, such as a person's own, named as the session's).
     pub fn decided(&self, scope: &Scope, temporary: &[Option<String>], i: usize) -> Option<crate::decided::Decided> {
         use crate::decided::Decided;
-        let text = scope.0.get(i)?.clone();
+        // An own rule as stored (its hours decided for nobody).
+        let text = self.rules.0.get(i).filter(|_| self.kind != "session").unwrap_or(scope.0.get(i)?).clone();
         if self.kind == "session" {
             return Some(Decided::Session { text });
         }
