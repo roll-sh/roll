@@ -630,6 +630,10 @@ impl Engine {
         // The repos roll code's events named since the last pass: their projects are wanted.
         let changed = self.source.repos_changed();
         let mut unheard = changed.missed;
+        // Who pushed which branch: whom a new note on its preview tells (best effort).
+        if let Err(e) = self.store.note_pushes(&changed.pushes) {
+            warn!(error = %e, "previews: keeping who pushed a branch");
+        }
         for repo in &changed.repos {
             match self.workspace.projects_of(roll_workspace::Kind::Repo.as_str(), repo) {
                 Ok(projects) => self.discover_wanted.lock().extend(projects),

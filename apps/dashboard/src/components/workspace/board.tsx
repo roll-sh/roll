@@ -1,4 +1,4 @@
-import { HardDrive, LoaderCircle } from "lucide-react";
+import { GitPullRequest, HardDrive, LoaderCircle } from "lucide-react";
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import type { ResourceKind } from "@/lib/workspace-api";
 import { CARD_H, CARD_W, KIND_BLURB, KIND_LABEL, type ResourceView } from "@/lib/workspace-resources";
@@ -226,7 +226,7 @@ function Node({ card, selected, onSelect, onMove, flow = false }: { card: Card; 
       </div>
       {view?.attached && (
         <div className="mx-3 flex items-center gap-1.5 rounded-b-lg border border-t-0 border-line-2 bg-canvas px-2 py-1 font-mono text-[10px] text-muted">
-          <HardDrive className="size-3.5" />
+          {view.kind === "repo" ? <GitPullRequest className="size-3.5" /> : <HardDrive className="size-3.5" />}
           <span className="truncate">{view.attached}</span>
         </div>
       )}

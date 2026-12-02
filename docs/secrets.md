@@ -7328,6 +7328,21 @@ that aren't met is audited. Backups carry folder policies, and a restore sets th
 may change what is per folder: reading (untrusted readers, exposure in health) stays the
 environment's.
 
+**Time-boxed elevation for people (decided 2026-12-02, not built yet).** This is the design in
+docs/members-v1-1.md, with option (a) of each of its open decisions:
+- **D13, off by default:** a project admin enables an elevation policy per project.
+- **D14, approvals:** 1, or 2 when the elevation reaches a protected environment, as change
+  requests count them.
+- **D15, admin accounts:** they may approve, as the operator anywhere.
+- **D16, what an elevation counts for:** doing the work only, never deciding for others (reviews,
+  accepts, `approve-run`, approvers, members, tokens, decoys).
+- **D17, length:** 8 hours by default, at most a day.
+
+Why: least privilege until someone asks for more, the same approval count as change requests, and
+no way for an elevation to approve its own escalations. These are Infisical's access requests',
+Akeyless's and Vault's control groups' defaults, or stricter. Each one can be loosened later
+without a migration.
+
 ### Guardrails
 
 Every floor above is a project's own, and each project's admin can lower it. **Guardrails** are
@@ -7409,21 +7424,6 @@ approved it (in order: two people when a policy asks for two), and until when a 
 allows it. The dashboard's audit log and an environment's
 activity show it as "approved by …". This is how roll secrets does access requests (a time-boxed
 `reveal` an approver grants, as Infisical's and 1Password's): a token that asks for `reveal`.
-
-**Time-boxed elevation for people (decided 2026-12-02, not built yet).** This is the design in
-docs/members-v1-1.md, with option (a) of each of its open decisions:
-- **D13, off by default:** a project admin enables an elevation policy per project.
-- **D14, approvals:** 1, or 2 when the elevation reaches a protected environment, as change
-  requests count them.
-- **D15, admin accounts:** they may approve, as the operator anywhere.
-- **D16, what an elevation counts for:** doing the work only, never deciding for others (reviews,
-  accepts, `approve-run`, approvers, members, tokens, decoys).
-- **D17, length:** 8 hours by default, at most a day.
-
-Why: least privilege until someone asks for more, the same approval count as change requests, and
-no way for an elevation to approve its own escalations. These are Infisical's access requests',
-Akeyless's and Vault's control groups' defaults, or stricter. Each one can be loosened later
-without a migration.
 Listing metadata isn't audited. Revealing, exporting, resolving and every write are.
 
 **An admin account's session** acts with the operator's rights but is recorded as its person:

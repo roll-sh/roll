@@ -74,13 +74,13 @@ const FEEDS: &[Feed] = &[
     },
     Feed {
         name: "previews.event",
-        description: "Something happened to a preview: created, ready (up after a push, never a sleeping one waking), failed, a visual change waiting for review, production's browser checks passed or failed on its head, or deleted. Filter by kinds and project; only your projects' previews.",
+        description: "Something happened to a preview: created, ready (up after a push, never a sleeping one waking), failed, a visual change waiting for review, production's browser checks passed or failed on its head, a note or a reply on its pages (note: where, who and the first 280 characters; a guest's or a fork's marked outside), or deleted. Filter by kinds and project; only your projects' previews.",
         tool: "previews_list",
         product: "previews",
         path: &[],
         after: "/v1/previews/events?limit=100&after=",
         latest: "/v1/previews/events?latest=1",
-        filters: &[("kinds", "kind", "Only these kinds (ready, failed, visual_change, browser_checks_passed, browser_checks_failed, created, deleted); all when left out"), ("project", "project", "Only this workspace project's")],
+        filters: &[("kinds", "kind", "Only these kinds (ready, failed, visual_change, browser_checks_passed, browser_checks_failed, note, created, deleted); all when left out"), ("project", "project", "Only this workspace project's")],
         payload: || {
             json!({ "type": "object", "properties": {
                 "seq": { "type": "integer" },
@@ -89,7 +89,7 @@ const FEEDS: &[Feed] = &[
                 "project": { "type": "string" },
                 "preview": { "type": "string", "description": "The preview's id: previews_get has its issues and URLs" },
                 "change": { "type": ["string", "null"] },
-                "data": { "type": "object", "description": "head: the commit it was built from" },
+                "data": { "type": "object", "description": "head: the commit it was built from; a note's also id, reply_to (the note a reply answers), path, branch, by, outside and note (its first 280 characters)" },
             } })
         },
         waits: true,
