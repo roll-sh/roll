@@ -1,6 +1,6 @@
 import { ArrowUpRight, FolderInput, Tag, Trash2, X } from "lucide-react";
 import { useState } from "react";
-import { FOLDER_PATH, TAG, type Applied, type Batch, type Environment, type Op, type Secret } from "@/lib/secrets-api";
+import { FOLDER_PATH, TAG, type Batch, type Environment, type Op, type Secret } from "@/lib/secrets-api";
 import { Select } from "../agents/ui/select";
 import { useSecrets } from "./secrets-page";
 import { button, dangerButton, errorText, ghost, iconButton, primary, sized } from "./ui";
@@ -18,7 +18,7 @@ const owner = (s: Secret) => (s.type === "personal" ? ("personal" as const) : un
  * another folder, or promote to another environment. Each is one change with every operation.
  */
 export function BulkBar({ env, path, picked, onWrite, onDone, onClear, onNote }: { env: Environment; path: string; picked: Secret[]; onWrite: BulkWrite; onDone: () => void; onClear: () => void; onNote: (text: string) => void }) {
-  const { api, standard } = useSecrets();
+  const { api, standard, go } = useSecrets();
   const [mode, setMode] = useState<Mode>(null);
   const [tags, setTags] = useState("");
   const [to, setTo] = useState("");
@@ -94,20 +94,11 @@ export function BulkBar({ env, path, picked, onWrite, onDone, onClear, onNote }:
       return ok;
     });
 
-  const promote = () =>
-    run(async () => {
-      if (!promoteTo) return false;
-      const keys = shared.map((s) => s.key);
-      const r: Applied = await api.promote(promoteTo, env.slug, { path, keys, message: `promoted ${plural(keys.length, "key")} from ${env.slug}` });
-      const skipped = personal ? ` (${plural(personal, "personal override")} skipped)` : "";
-      onNote(
-        r.request
-          ? `${promoteTo} is protected: opened change request ${r.request.id} with ${plural(keys.length, "key")}${skipped}`
-          : r.change
-            ? `Promoted ${plural(keys.length, "key")} to ${promoteTo} · change #${r.change.seq}${skipped}`
-            : `${promoteTo} already has these values${skipped}`,
-      );
-    });
+  // Promoting goes through Compare's review: what it adds and overwrites there, then a confirm.
+  const promote = () => {
+    if (!promoteTo) return;
+    go({ view: "compare", from: env.slug, to: promoteTo, path: path === "/" ? undefined : path, keys: shared.map((s) => s.key).join(",") });
+  };
 
   return (
     <div role="toolbar" aria-label="Selected secrets" className="fade-in sticky top-0 z-10 mb-2 rounded-lg border border-line-2 bg-panel/95 px-2 py-1.5 backdrop-blur inset-shadow-highlight">
@@ -194,9 +185,11 @@ export function BulkBar({ env, path, picked, onWrite, onDone, onClear, onNote }:
               <span className="text-muted">Copy {plural(shared.length, "value")} to</span>
               <Select label="Promote to" value={promoteTo} onChange={setTarget} options={targets.map((e) => ({ value: e.slug, label: e.name }))} className="h-7 w-40" />
               <button className={primary} disabled={!promoteTo || busy} onClick={promote}>
-                {busy ? "Promoting…" : `Promote ${shared.length}`}
+                Review {shared.length}
               </button>
-              <span className="text-[11px] text-subtle">At {path}, as one change there; a protected environment gets a change request.</span>
+              <span className="text-[11px] text-subtle">
+                At {path}: shows what it adds and overwrites there first{personal ? ` (${plural(personal, "personal override")} stay${personal === 1 ? "s" : ""} here)` : ""}.
+              </span>
             </>
           )}
           {error && (

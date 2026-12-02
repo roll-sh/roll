@@ -2666,8 +2666,13 @@ code's tools through `/v1/mcp?toolsets=code`, where their session decides throug
    could have replaced its body, and says so in the query's `notices` and on the trigger's
    comment; the same for a trigger's or rule's function on a superuser's table, which runs as
    the operator whose `INSERT` fires it (a `SECURITY DEFINER` one made `SECURITY INVOKER`, since
-   its owner could drop that at any time): docs/permissions.md, "SQL as the superuser runs in a
-   database it doesn't own");
+   its owner could drop that at any time); and an owner's `ALTER DATABASE main SET role =
+   <itself>` would make every new session of the superuser's the owner's, under row-level
+   security it forced, so roll's own sessions start as the superuser, checked (`role=none` and
+   `row_security=off` at connect, then `roles::NO_TRIGGERS`: `SET ROLE NONE`, and no superuser
+   no SQL), and the take-back resets the database's `role`, `session_authorization`,
+   `row_security`, `search_path` and `default_transaction_read_only` and says so in
+   `notices`: docs/permissions.md, "SQL as the superuser runs in a database it doesn't own");
    `what_needs_me` (#597); query parameters and body fields held to their routes by tests
    (#589, #594), apps' S3 and bucket drains and `apps_import` (#584, #592), a PagerDuty key
    redacted outside queues (#586); `previews_wait` (#555), 2026-07-28's resource-not-found
