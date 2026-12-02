@@ -571,6 +571,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
                 streams: streams.is_some(),
                 queues: queues.is_some(),
                 tasks: tasks.is_some(),
+                routes: products_api.routes(),
             };
             let p = previews::start(&args, &home, c, workspace.clone(), cluster.clone(), on_products, apps.as_ref().map(|a| a.apps.clone()))?;
             router = router.merge(roll_previews::api::router(p.engine.clone()));

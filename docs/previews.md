@@ -533,7 +533,11 @@ Branch names are `pv-<preview id>` (a bucket's is `<parent>-pv-<preview id>`, si
 are global). Branch adapters live in `crates/rolld/src/previews.rs` and implement
 `roll_previews::ports::Brancher`. They call this node's own API over loopback with the operator
 token, like `roll` does, so each request runs where the product keeps the resource (a Redis
-database's or a stream's lease, storage's metadata owner) wherever the reconciler runs.
+database's or a stream's lease, storage's metadata owner) wherever the reconciler runs. roll
+search's routes are called in process instead, through rolld's product routes, as roll's own
+work (the operator, marked `search_control::audit::InProcess`, which no request from the wire
+carries): search audits them as `roll`, and no cluster's IP allowlist has to let loopback
+through for them (`data.rs::search_is_called_in_process_as_roll`).
 
 | Kind | Branch | Reset | Sleeping cost | Notes |
 | --- | --- | --- | --- | --- |

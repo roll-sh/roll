@@ -4,7 +4,9 @@
 //! The adapters talk to this node's own API over loopback with the operator token, exactly as
 //! `roll` and the dashboard do. That keeps one path for every product, and it's right in a
 //! cluster: each route already runs on the node that owns the resource (a Redis database's or
-//! a stream's lease, storage's metadata owner), whichever node the engine runs on.
+//! a stream's lease, storage's metadata owner), whichever node the engine runs on. roll search's
+//! routes are called in process instead ([`Api::in_process`]), as roll's own work: search audits
+//! them as `roll` and no cluster's IP allowlist asks them, which loopback can't prove.
 
 use reqwest::{Method, StatusCode};
 
@@ -33,6 +35,8 @@ pub struct Products {
     pub streams: bool,
     pub queues: bool,
     pub tasks: bool,
+    /// rolld's product routes (no gate), set once built: roll search's are called through them.
+    pub routes: Arc<std::sync::OnceLock<axum::Router>>,
 }
 
 pub struct Running {
@@ -140,7 +144,7 @@ pub fn start(
             Err(e) => tracing::warn!(error = %e, "previews: a preview's own variables aren't sealed"),
         }
     }
-    let api = Api::new(args.api);
+    let api = Api::new(args.api).in_process(on.routes.clone());
     let mut branchers: Vec<Arc<dyn Brancher>> = Vec::new();
     if on.postgres {
         branchers.push(Arc::new(Postgres(api.clone())));
@@ -292,6 +296,9 @@ pub struct Api {
     base: String,
     token: Option<String>,
     http: reqwest::Client,
+    /// rolld's product routes (no gate), set once it has built them: roll search's are called
+    /// through them ([`Api::in_process`]).
+    routes: Option<Arc<std::sync::OnceLock<axum::Router>>>,
 }
 
 /// An answer that isn't a 2xx: its status and the API's `error`.
@@ -327,7 +334,16 @@ impl Api {
         let base = format!("http://{}", std::net::SocketAddr::new(ip, listen.port()));
         let token = std::env::var("ROLL_ADMIN_TOKEN").ok().filter(|t| !t.trim().is_empty());
         let http = reqwest::Client::builder().timeout(Duration::from_secs(600)).no_proxy().build().expect("an HTTP client");
-        Api { base, token, http }
+        Api { base, token, http, routes: None }
+    }
+
+    /// The same API, with roll search's routes (`/v1/search/…`) called through `routes` (rolld's
+    /// product routes, no gate, once set) as roll's own work rather than over loopback with the
+    /// operator's token: the operator, marked `search_control::audit::InProcess`, which nothing
+    /// on the wire can carry, so search audits it as `roll` and no cluster's IP allowlist asks it.
+    pub fn in_process(mut self, routes: Arc<std::sync::OnceLock<axum::Router>>) -> Api {
+        self.routes = Some(routes);
+        self
     }
 
     async fn call(&self, method: Method, path: &str, body: Option<Value>) -> anyhow::Result<Value> {
@@ -345,19 +361,39 @@ impl Api {
     }
 
     async fn call_as(&self, method: Method, path: &str, body: Option<Value>, key: Option<&str>, token: Option<&str>) -> anyhow::Result<Value> {
-        let mut req = self.http.request(method.clone(), format!("{}{path}", self.base));
-        if let Some(k) = key {
-            req = req.header("idempotency-key", k);
-        }
-        if let Some(t) = token {
-            req = req.bearer_auth(t);
-        }
-        if let Some(b) = body {
-            req = req.json(&b);
-        }
-        let resp = req.send().await.map_err(|e| anyhow::anyhow!("{method} {path}: {e}"))?;
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let own = token == self.token.as_deref();
+        let (status, text) = match self.routes.as_ref().and_then(|r| r.get()) {
+            Some(routes) if own && path.starts_with("/v1/search/") => {
+                use http_body_util::BodyExt;
+                use tower::ServiceExt;
+                let mut req = axum::http::Request::builder().method(method.as_str()).uri(path).header("content-type", "application/json");
+                if let Some(k) = key {
+                    req = req.header("idempotency-key", k);
+                }
+                let mut req = req.body(body.map_or(axum::body::Body::empty(), |b| axum::body::Body::from(b.to_string())))?;
+                req.extensions_mut().insert(roll_auth::Operator);
+                req.extensions_mut().insert(search_control::audit::InProcess);
+                let resp = routes.clone().oneshot(req).await.map_err(|e| anyhow::anyhow!("{method} {path}: {e}"))?;
+                let status = StatusCode::from_u16(resp.status().as_u16())?;
+                let bytes = resp.into_body().collect().await.map_err(|e| anyhow::anyhow!("{method} {path}: {e}"))?.to_bytes();
+                (status, String::from_utf8_lossy(&bytes).into_owned())
+            }
+            _ => {
+                let mut req = self.http.request(method.clone(), format!("{}{path}", self.base));
+                if let Some(k) = key {
+                    req = req.header("idempotency-key", k);
+                }
+                if let Some(t) = token {
+                    req = req.bearer_auth(t);
+                }
+                if let Some(b) = body {
+                    req = req.json(&b);
+                }
+                let resp = req.send().await.map_err(|e| anyhow::anyhow!("{method} {path}: {e}"))?;
+                let status = resp.status();
+                (status, resp.text().await.unwrap_or_default())
+            }
+        };
         let v: Value = if text.trim().is_empty() { Value::Null } else { serde_json::from_str(&text).unwrap_or(Value::String(text)) };
         if !status.is_success() {
             let error = v["error"].as_str().map(str::to_string).unwrap_or_else(|| v.to_string());

@@ -1820,6 +1820,27 @@ mod tests {
     }
 
     /// A real roll search in process: its control and its `/v1/search` API's address.
+    /// roll search's routes are called in process as roll's own work (the operator, marked
+    /// `InProcess`), never over loopback, where search could only see the operator's token from
+    /// 127.0.0.1 and a cluster's IP allowlist would have to let loopback through.
+    #[tokio::test]
+    async fn search_is_called_in_process_as_roll() {
+        let routes = std::sync::Arc::new(std::sync::OnceLock::new());
+        let seen = |req: axum::extract::Request| async move {
+            let e = req.extensions();
+            axum::Json(serde_json::json!({ "operator": e.get::<roll_auth::Operator>().is_some(), "roll": e.get::<search_control::audit::InProcess>().is_some() }))
+        };
+        let _ = routes.set(axum::Router::new().route("/v1/search/clusters/{c}", axum::routing::get(seen)));
+        // Nothing listens on loopback here: an HTTP call would fail.
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead = l.local_addr().unwrap();
+        drop(l);
+        let api = super::super::Api::new(dead).in_process(routes);
+        let v = api.get("/v1/search/clusters/srch_b").await.unwrap();
+        assert_eq!(v, serde_json::json!({ "operator": true, "roll": true }));
+        assert!(api.get("/v1/projects/prj_x").await.is_err(), "other products still go over loopback");
+    }
+
     async fn search_node(home: &std::path::Path, objects: &str) -> (std::sync::Arc<search_control::Control>, std::net::SocketAddr) {
         let mut cfg = search_control::SearchConfig::local(home.to_path_buf());
         cfg.gc_interval = None;

@@ -116,6 +116,11 @@ impl Api {
         let _ = self.0.set(router);
     }
 
+    /// Where every product's routes (no gate) will be, for another of rolld's callers.
+    pub fn routes(&self) -> Arc<OnceLock<axum::Router>> {
+        self.0.clone()
+    }
+
     /// The same routes behind rolld's gate, set once rolld has built it.
     pub fn set_gated(&self, router: axum::Router) {
         let _ = self.1.set(router);
