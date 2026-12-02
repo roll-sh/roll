@@ -61,7 +61,8 @@ struct Args {
     /// Host written into connection strings.
     #[arg(long, env = "ROLL_PUBLIC_HOST", default_value = "127.0.0.1")]
     public_host: String,
-    /// How computes reach this daemon (default: host.docker.internal on the API port).
+    /// How Postgres computes' fronts reach this daemon's WAL route over TCP (`http://host:port`).
+    /// Default: a unix socket under the Postgres home (macOS: host.docker.internal on the API port).
     #[arg(long, env = "ROLL_INTERNAL_URL")]
     internal_url: Option<String>,
     /// Memory per compute unit, in MiB (AWS sizing is 4096).
@@ -1094,7 +1095,11 @@ async fn start_postgres(args: &Args, home: &std::path::Path, storage: &StorageCo
     config.public_port = args.proxy.port();
     config.mem_mb_per_cu = args.mem_per_cu;
     config.evict_after_s = args.evict_after;
-    config.internal_url = args.internal_url.clone().unwrap_or_else(|| format!("http://host.docker.internal:{}", args.api.port()));
+    // A unix socket where Docker can mount one into a container; Docker Desktop can't.
+    config.internal_url = args.internal_url.clone().unwrap_or_else(|| match cfg!(target_os = "macos") {
+        true => format!("http://host.docker.internal:{}", args.api.port()),
+        false => String::new(),
+    });
     config.storage = storage.clone();
     // Behind the edge, connection strings name the endpoint's public hostname.
     if let Some(p) = edge::Public::of(args) {
