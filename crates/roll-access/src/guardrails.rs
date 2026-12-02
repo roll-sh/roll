@@ -54,6 +54,7 @@ impl Never {
             unprotected: false,
             keys: self.keys.clone(),
             hours: None,
+            quota: None,
             actions: self.actions.iter().map(|a| (*a, Effect::Allow)).collect(),
         }
     }

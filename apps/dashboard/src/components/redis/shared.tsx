@@ -150,7 +150,8 @@ export function Field({ label, hint, children }: { label: string; hint?: string;
     <label className="block min-w-0 space-y-1">
       <span className="block text-[11px] text-subtle">{label}</span>
       {children}
-      {hint && <span className="block truncate text-[11px] text-subtle">{hint}</span>}
+      {/* What to type, in a sentence: it wraps (cut off, the end of the guidance was lost). */}
+      {hint && <span className="block text-[11px] leading-snug text-pretty text-subtle">{hint}</span>}
     </label>
   );
 }

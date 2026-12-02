@@ -10,12 +10,18 @@ use std::sync::Arc;
 const OPERATOR: &str = "operator-token-0123456789abcdef-0123";
 
 async fn serve() -> (String, tempfile::TempDir) {
+    let (api, dir, _) = serve_access().await;
+    (api, dir)
+}
+
+/// [`serve`], with roll-access itself (its audit chain is signed by its sweeper, run by hand).
+async fn serve_access() -> (String, tempfile::TempDir, Arc<roll_access::Access>) {
     let dir = tempfile::tempdir().unwrap();
     let ws = code_sql::Db::open_or_test(&code_sql::Target::Sqlite(dir.path().join("workspace.db")), "workspace").unwrap();
     let workspace = Arc::new(roll_workspace::Workspace::new(ws).unwrap());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api = format!("http://{}", listener.local_addr().unwrap());
-    let config = roll_access::Config { locked: true, approval_wait: std::time::Duration::from_secs(2), api_url: api.clone(), device_interval: std::time::Duration::from_secs(1), ..Default::default() };
+    let config = roll_access::Config { locked: true, approval_wait: std::time::Duration::from_secs(2), api_url: api.clone(), device_interval: std::time::Duration::from_secs(1), audit_key: roll_access::audit_chain::AuditKey::new(OPERATOR), ..Default::default() };
     let access = roll_access::Access::open(&code_sql::Target::Sqlite(dir.path().join("access.db")), Default::default(), config, Default::default()).unwrap();
     let gate = roll_auth::Gate::new(Some(roll_auth::AdminToken::new(OPERATOR).unwrap()), Vec::new());
     gate.set_authorizer(Arc::new(roll_access::evaluate::Evaluator(access.clone())));
@@ -28,9 +34,9 @@ async fn serve() -> (String, tempfile::TempDir) {
         .merge(roll_access::api::router(access.clone()))
         .layer(axum::middleware::from_fn_with_state(gate, roll_auth::check))
         // Discovery, registration, token and revocation sit in front of the gate, as in rolld.
-        .merge(roll_access::oauth::public_router(access));
+        .merge(roll_access::oauth::public_router(access.clone()));
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    (api, dir)
+    (api, dir, access)
 }
 
 fn roll(api: &str, token: &str, args: &[&str]) -> Output {
@@ -140,6 +146,35 @@ async fn a_token_from_the_cli_is_held_to_its_rules() {
     let csv = String::from_utf8(roll(&api, "", &["mcp", "audit", "--token", &id, "--format", "csv"]).stdout).unwrap();
     assert!(csv.starts_with("at,token,token_name,") && csv.lines().count() > 1, "{csv}");
     assert!(audit.as_array().unwrap().iter().any(|e| e["decision"] == "ask"), "{audit}");
+}
+
+/// `roll mcp audit verify` walks the audit log's chain and checks roll's digests: it holds as
+/// written, and an export with one row changed fails, naming it.
+#[tokio::test(flavor = "multi_thread")]
+async fn roll_mcp_audit_verify_checks_the_chain() {
+    let (api, dir, access) = serve_access().await;
+    for name in ["a", "b"] {
+        json_of(&roll(&api, "", &["--json", "token", "create", name, "--product", "postgres", "--allow", "read", "--expires", "7d"]));
+    }
+    // Each change's row is written just after its answer.
+    for _ in 0..50 {
+        if access.store.audit_log(&Default::default()).unwrap().len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(access.store.flush_audit(std::time::Duration::from_secs(5)));
+    assert!(access.store.sweep_audit_chain(90, 90).unwrap(), "a first digest");
+    let (export, keys) = (dir.path().join("audit.jsonl"), dir.path().join("keys.json"));
+    let ok = roll(&api, "", &["mcp", "audit", "verify", "--save", export.to_str().unwrap()]);
+    assert!(ok.status.success(), "{}{}", String::from_utf8_lossy(&ok.stdout), String::from_utf8_lossy(&ok.stderr));
+    std::fs::write(&keys, roll(&api, "", &["--json", "mcp", "audit", "digests"]).stdout).unwrap();
+    let text = std::fs::read_to_string(&export).unwrap();
+    assert!(text.contains("\"seq\":3") && text.contains("\"digest\":"), "{text}");
+    std::fs::write(&export, text.replacen("\"grant_name\":\"b\"", "\"grant_name\":\"c\"", 1)).unwrap();
+    let bad = roll(&api, "", &["mcp", "audit", "verify", "--file", export.to_str().unwrap(), "--jwks", keys.to_str().unwrap()]);
+    let err = String::from_utf8_lossy(&bad.stderr);
+    assert!(!bad.status.success() && err.contains("edited") && err.contains("doesn't match its hash"), "{err}");
 }
 
 /// `roll token test <file>` runs a file of assertions through the evaluator: a token by its id,
