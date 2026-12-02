@@ -27,15 +27,30 @@ import { Sidebar } from "./workspace/sidebar";
  * page an inset panel with its top bar (the crumb, the page's buttons, the agents, sign-in), and
  * the ⌘K "Ask roll" palette. `bleed` gives the page the whole panel under the top bar (the
  * project canvas) instead of the centred column; `wide` gives the column the room a page of
- * side-by-side panels needs (Home).
+ * side-by-side panels needs (Home); `full` gives it the panel's whole width, gutters kept
+ * (repositories: file lists, READMEs and diffs read better with the room).
  */
-export function AppShell({ crumb, actions, bleed = false, wide = false, children }: { crumb: ReactNode; actions?: ReactNode; bleed?: boolean; wide?: boolean; children: ReactNode }) {
+export function AppShell({
+  crumb,
+  actions,
+  bleed = false,
+  wide = false,
+  full = false,
+  children,
+}: {
+  crumb: ReactNode;
+  actions?: ReactNode;
+  bleed?: boolean;
+  wide?: boolean;
+  full?: boolean;
+  children: ReactNode;
+}) {
   const { state } = useMarkState();
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [drawer, setDrawer] = useState(false);
   const pathname = useLocation({ select: (l) => l.pathname });
   // The page's column: its top bar and its content share it.
-  const column = wide ? "max-w-[1480px]" : "max-w-6xl";
+  const column = full ? "" : wide ? "max-w-[1480px]" : "max-w-6xl";
 
   useEffect(() => setDrawer(false), [pathname]);
 
