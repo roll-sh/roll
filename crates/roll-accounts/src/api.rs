@@ -69,6 +69,8 @@ pub fn router(accounts: Arc<Accounts>) -> Router {
         .route("/v1/accounts/me/reauth/passkey/options", post(reauth_passkey_options))
         .route("/v1/accounts/me/passkeys/options", post(passkey_options))
         .route("/v1/accounts/me/passkeys/{id}", axum::routing::patch(rename_passkey).delete(remove_passkey))
+        .route("/v1/accounts/me/ssh-keys", get(my_ssh_keys).post(add_ssh_key))
+        .route("/v1/accounts/me/ssh-keys/{id}", delete(remove_ssh_key))
         .route("/v1/accounts/invites", get(list_invites).post(create_invite))
         .route("/v1/accounts/invites/peek", post(peek_invite))
         .route("/v1/accounts/invites/{id}", delete(revoke_invite))
@@ -1048,6 +1050,34 @@ async fn remove_passkey(State(a): S, me: Me, Path(id): Path<String>) -> Result<S
     let u = signed_in(me)?;
     sudo(&a, &u).await?;
     blocking(&a, move |a| a.passkey_remove(&u.user, &id)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ── SSH keys (docs/accounts.md, "SSH keys": roll apps' SSH listener) ──
+
+async fn my_ssh_keys(State(a): S, me: Me) -> Result<Json<Value>> {
+    let u = signed_in(me)?;
+    Ok(Json(json!({ "ssh_keys": blocking(&a, move |a| a.ssh_keys(&u.user)).await? })))
+}
+
+#[derive(Deserialize)]
+struct NewSshKey {
+    public_key: String,
+    name: Option<String>,
+}
+
+/// A key signs its person in to instances: a fresh session, as a passkey needs.
+async fn add_ssh_key(State(a): S, me: Me, b: Bytes) -> Result<(StatusCode, Json<Value>)> {
+    let u = signed_in(me)?;
+    sudo(&a, &u).await?;
+    let NewSshKey { public_key, name } = body(&b)?;
+    let made = blocking(&a, move |a| a.ssh_key_add(&u.user, name.as_deref(), &public_key)).await?;
+    Ok((StatusCode::CREATED, Json(json!(made))))
+}
+
+async fn remove_ssh_key(State(a): S, me: Me, Path(id): Path<String>) -> Result<StatusCode> {
+    let u = signed_in(me)?;
+    blocking(&a, move |a| a.ssh_key_remove(&u.user, &id)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

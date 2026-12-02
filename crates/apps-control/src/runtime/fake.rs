@@ -96,6 +96,8 @@ pub struct Fake {
     pub commands_made: Mutex<Vec<(String, f64, u32)>>,
     /// Each command run in a container without a terminal (`exec_output`): the container, the command.
     pub commands_run: Mutex<Vec<(String, String)>>,
+    /// Streamed commands' exit codes ([`Runtime::exec`]), by exec id, once they've exited.
+    exits: Arc<Mutex<HashMap<String, i32>>>,
     /// Where a browser check's page is loaded (the apps listener's router; `crate::browser`): its
     /// runner, faked, GETs the check's URL there with the run's token, then fails if the script
     /// says `throw`, saying the rest of that line.
@@ -953,6 +955,46 @@ impl Runtime for Fake {
             }
         });
         Ok(super::Shell { id: format!("exec-{name}"), io: Box::new(ours) })
+    }
+
+    /// A command as a shell would take the ones the tests use: `echo <words>` (its stdout),
+    /// `cat` (its stdin back, to its end), `exit <n>`; anything else isn't found (127, on stderr).
+    async fn exec(&self, name: &str, command: &str) -> anyhow::Result<super::Exec> {
+        anyhow::ensure!(self.state(name) == Some(FakeState::Running), "{name} isn't running");
+        self.commands_run.lock().push((name.to_string(), command.to_string()));
+        let id = format!("exec-{name}-{}", self.commands_run.lock().len());
+        let (stdin, mut theirs) = tokio::io::duplex(64 << 10);
+        let (tx, output) = tokio::sync::mpsc::channel(16);
+        let (exits, eid, command) = (self.exits.clone(), id.clone(), command.to_string());
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let code = match command.split_once(' ').unwrap_or((command.as_str(), "")) {
+                ("echo", words) => {
+                    let _ = tx.send((1, bytes::Bytes::from(format!("{words}\n")))).await;
+                    0
+                }
+                ("cat", "") => {
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = theirs.read(&mut buf).await {
+                        if n == 0 || tx.send((1, bytes::Bytes::copy_from_slice(&buf[..n]))).await.is_err() {
+                            break;
+                        }
+                    }
+                    0
+                }
+                ("exit", n) => n.trim().parse().unwrap_or(1),
+                (other, _) => {
+                    let _ = tx.send((2, bytes::Bytes::from(format!("sh: {other}: not found\n")))).await;
+                    127
+                }
+            };
+            exits.lock().insert(eid, code);
+        });
+        Ok(super::Exec { id, stdin: Box::new(stdin), output })
+    }
+
+    async fn exec_exit(&self, id: &str) -> Option<i32> {
+        self.exits.lock().get(id).copied()
     }
 }
 

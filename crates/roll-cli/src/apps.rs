@@ -882,7 +882,14 @@ pub enum AppsCmd {
         /// The instance (default: one that's running, or a woken one).
         #[arg(long)]
         instance: Option<String>,
+        /// Print the plain `ssh` command for it instead (roll's SSH listener, signed in with an
+        /// SSH key on your roll account): scp, sftp and `rsync -e ssh` take the same address.
+        #[arg(long)]
+        native: bool,
     },
+    /// The SSH listener's host key as a `known_hosts` line, to pin before the first `ssh`:
+    /// `roll apps ssh-keyscan >> ~/.ssh/known_hosts`.
+    SshKeyscan,
     /// Run a one-off command in a fresh container of the live deployment, with its variables
     /// and on its network (no port, no volume): `roll apps run -- npx prisma db seed`. Its output
     /// streams here; the CLI exits with the command's exit code. `-i` makes it a console
@@ -5209,7 +5216,26 @@ pub async fn run(api: &Api, json_out: bool, cmd: AppsCmd) -> anyhow::Result<()> 
                 v
             }
         }
-        AppsCmd::Ssh { target, instance } => {
+        AppsCmd::Ssh { target, instance, native: true } => {
+            let svc = service(api, &target).await?;
+            let info = api.get("/v1/apps/ssh").await?;
+            let (Some(host), Some(port)) = (info["host"].as_str(), info["port"].as_u64()) else {
+                bail!("this roll has no SSH listener (ROLL_APPS_SSH_LISTEN): `roll apps ssh` opens a shell through the API instead");
+            };
+            // The service's id and the environment: a name that never changes (a slug does).
+            let user = [Some(s(&svc["id"])), Some(target.env.clone()), instance].into_iter().flatten().collect::<Vec<_>>().join(".");
+            let port = if port == 22 { String::new() } else { format!("-p {port} ") };
+            println!("ssh {port}{user}@{host}");
+            eprintln!("Its host key is {} (`roll apps ssh-keyscan >> ~/.ssh/known_hosts` pins it); add your public key on your account page first.", s(&info["fingerprint"]));
+            return Ok(());
+        }
+        AppsCmd::SshKeyscan => {
+            let info = api.get("/v1/apps/ssh").await?;
+            let Some(line) = info["known_hosts"].as_str() else { bail!("this roll has no SSH listener (ROLL_APPS_SSH_LISTEN)") };
+            println!("{line}");
+            return Ok(());
+        }
+        AppsCmd::Ssh { target, instance, native: false } => {
             let svc = service(api, &target).await?;
             let query = instance.map(|i| format!("&instance={}", enc(&i))).unwrap_or_default();
             return ssh(api, &env_path(&svc, &target.env), &query).await;

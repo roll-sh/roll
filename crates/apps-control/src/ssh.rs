@@ -1,0 +1,532 @@
+//! Plain SSH to an instance (docs/apps/README.md, "Plain SSH, scp and rsync"), as Render's SSH and
+//! Fly's `fly ssh console` and sftp are: a person's own `ssh`, `scp`, `sftp` and `rsync -e ssh`,
+//! signed in with an SSH key on their roll account.
+//!
+//! - **Who.** Public keys only, looked up in roll accounts by fingerprint on every connection
+//!   ([`crate::integrations::SshKeys`]). A key that isn't someone's, or a username that names
+//!   nothing, counts against the address in the accounts' durable throttle; past it every key is
+//!   refused.
+//! - **Where.** The username names the environment: its hostname's label (`<slug>`), or
+//!   `svc_….<env>`; `.<instance>` picks one of its running instances, else it's the one a shell
+//!   would get (a web service woken and held). A name that matches nothing reads exactly as one
+//!   the person can't reach.
+//! - **May they.** Nothing is decided here. Each channel is a WebSocket to `GET …/exec` through the
+//!   host's gated API ([`Apps::set_gated`]) as the person ([`roll_auth::ActAsPerson`], their
+//!   address as [`roll_auth::ClientIp`]): the gate decides it as their session would be, now
+//!   (admin, as a shell is; their company's sign-in policy too), the route runs on the service's
+//!   owner (`Cluster::dispatch`, an upgrade forwarded there), checks roll secrets' reveal rule,
+//!   takes one of the environment's shell places and audits the session. A refusal is the gate's
+//!   own words on stderr.
+//! - **What.** A shell (with a terminal when asked: `ssh` alone), a command (`ssh host cmd`, and
+//!   so `scp -O`'s `scp -t` and `rsync --server`, which the image must have), and the `sftp`
+//!   subsystem (the image's own `sftp-server`, which OpenSSH 9's `scp` uses too). Never port
+//!   forwarding, agent forwarding, X11 or the client's environment.
+//! - **Limits.** Connections per address and per person, sessions per connection, a deadline to
+//!   sign in, keepalives, and SSH's own flow control: what a client sends waits in bounded
+//!   buffers. The exec ends after ten idle minutes or eight hours, as `…/exec` says.
+
+use crate::{Apps, Result};
+use futures::{SinkExt, StreamExt};
+use parking_lot::Mutex;
+use russh::keys::{HashAlg, PrivateKey};
+use russh::server::{Auth, Msg, Session};
+use russh::{Channel, ChannelId, ChannelMsg, ChannelOpenFailure};
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tokio_tungstenite::tungstenite::Message;
+
+/// Connections from one address at once (signed in or not), on one node.
+const PER_ADDRESS: usize = 16;
+/// Signed-in connections of one person at once, on one node.
+const PER_PERSON: usize = 10;
+/// Connections at once, on one node.
+const PER_NODE: usize = 1024;
+/// Sessions (shells, commands, sftp) one connection keeps open at once (OpenSSH's MaxSessions).
+const PER_CONNECTION: usize = 10;
+/// How long a connection has to sign in.
+const SIGN_IN: Duration = Duration::from_secs(30);
+/// The longest a connection stays, however busy.
+const CONNECTION_MAX: Duration = crate::shell::EXEC_MAX;
+
+/// What the `sftp` subsystem runs: the image's own `sftp-server`, wherever its distribution puts
+/// it, or a clear refusal.
+const SFTP: &str = r#"for p in /usr/lib/openssh/sftp-server /usr/libexec/openssh/sftp-server /usr/lib/ssh/sftp-server /usr/libexec/ssh/sftp-server /usr/libexec/sftp-server /usr/lib/sftp-server /usr/sbin/sftp-server; do if [ -x "$p" ]; then exec "$p"; fi; done; if command -v sftp-server >/dev/null 2>&1; then exec sftp-server; fi; echo "roll: this image has no sftp-server (install openssh-sftp-server; or use scp -O, or rsync, with scp or rsync in the image)" >&2; exit 127"#;
+
+/// Where a username points: a service's environment, and maybe one of its instances.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Dest {
+    /// `<slug>[.<instance>]`: an environment by its hostname's label.
+    Slug(String, Option<String>),
+    /// `svc_….<env>[.<instance>]`.
+    Service(String, String, Option<String>),
+}
+
+impl Dest {
+    /// A username read: at most 200 characters of `a-z`, `0-9`, `-`, `_` and `.`, in two or three
+    /// parts for a service's id.
+    pub fn parse(user: &str) -> Option<Dest> {
+        if user.is_empty() || user.len() > 200 || !user.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.')) {
+            return None;
+        }
+        let parts: Vec<&str> = user.split('.').collect();
+        if parts.iter().any(|p| p.is_empty()) {
+            return None;
+        }
+        let inst = |p: Option<&&str>| p.map(|s| s.to_string());
+        match parts.as_slice() {
+            [svc, env, rest @ ..] if svc.starts_with("svc_") && rest.len() <= 1 => Some(Dest::Service(svc.to_string(), env.to_string(), inst(rest.first()))),
+            [svc, ..] if svc.starts_with("svc_") => None,
+            [slug, rest @ ..] if rest.len() <= 1 && !slug.contains('_') => Some(Dest::Slug(slug.to_string(), inst(rest.first()))),
+            _ => None,
+        }
+    }
+}
+
+/// What `GET /v1/apps/ssh` answers: where the listener is and its host key, to pin.
+pub fn info(apps: &Apps, key: &PrivateKey) -> serde_json::Value {
+    let public = key.public_key();
+    let line = public.to_openssh().unwrap_or_default();
+    let (host, port) = apps.cfg.ssh.clone().unzip();
+    let known = host.as_ref().map(|h| match port {
+        Some(22) | None => format!("{h} {line}"),
+        Some(p) => format!("[{h}]:{p} {line}"),
+    });
+    serde_json::json!({
+        "listening": host.is_some(),
+        "host": host,
+        "port": port,
+        "host_key": line,
+        "fingerprint": public.fingerprint(HashAlg::Sha256).to_string(),
+        "known_hosts": known,
+    })
+}
+
+impl Apps {
+    /// The SSH listener's host key, the same on every node.
+    pub async fn ssh_host_key(self: &Arc<Self>) -> Result<PrivateKey> {
+        let seed = self.db(|s| s.ssh_host_seed()).await?;
+        Ok(PrivateKey::from(russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&seed)))
+    }
+
+    /// Serve SSH on `listener` until it fails (`ROLL_APPS_SSH_LISTEN`).
+    pub async fn serve_ssh(self: Arc<Self>, listener: tokio::net::TcpListener) -> anyhow::Result<()> {
+        let key = self.ssh_host_key().await.map_err(|e| anyhow::anyhow!("the SSH host key: {e}"))?;
+        let config = Arc::new(russh::server::Config {
+            server_id: russh::SshId::Standard("SSH-2.0-roll".into()),
+            methods: russh::MethodSet::from(&[russh::MethodKind::PublicKey][..]),
+            auth_rejection_time: Duration::from_millis(500),
+            auth_rejection_time_initial: Some(Duration::ZERO),
+            keys: vec![key],
+            max_auth_attempts: 6,
+            inactivity_timeout: Some(Duration::from_secs(1800)),
+            keepalive_interval: Some(Duration::from_secs(30)),
+            keepalive_max: 4,
+            nodelay: true,
+            ..Default::default()
+        });
+        let limits = Arc::new(Limits::default());
+        loop {
+            let (socket, peer) = match listener.accept().await {
+                Ok(c) => c,
+                Err(e) => {
+                    // Out of descriptors, say: a moment, then on.
+                    tracing::warn!(error = %e, "apps ssh: accept failed");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            };
+            let ip = peer.ip().to_canonical();
+            let Some(place) = limits.connect(ip) else { continue };
+            let (apps, config, limits) = (self.clone(), config.clone(), limits.clone());
+            tokio::spawn(async move {
+                let signed_in = Arc::new(AtomicBool::new(false));
+                let conn = Conn { apps, limits, ip, signed_in: signed_in.clone(), person: None, dest: None, waiting: HashMap::new(), sessions: 0, _place: place };
+                let running = match tokio::time::timeout(SIGN_IN, russh::server::run_stream(config, socket, conn)).await {
+                    Ok(Ok(r)) => r,
+                    _ => return,
+                };
+                let handle = running.handle();
+                let deadline = async {
+                    tokio::time::sleep(SIGN_IN).await;
+                    if signed_in.load(Ordering::SeqCst) {
+                        tokio::time::sleep(CONNECTION_MAX.saturating_sub(SIGN_IN)).await;
+                    }
+                };
+                tokio::select! {
+                    r = running => if let Err(e) = r {
+                        tracing::debug!(error = %e, "apps ssh: connection ended");
+                    },
+                    _ = deadline => {
+                        let _ = handle.disconnect(russh::Disconnect::ByApplication, "roll: time's up".into(), "en".into()).await;
+                    }
+                }
+            });
+        }
+    }
+}
+
+/// Connections counted by address and by person, on this node.
+#[derive(Default)]
+struct Limits {
+    by_address: Mutex<HashMap<IpAddr, usize>>,
+    by_person: Mutex<HashMap<String, usize>>,
+}
+
+impl Limits {
+    fn connect(self: &Arc<Self>, ip: IpAddr) -> Option<Place> {
+        let mut m = self.by_address.lock();
+        let total: usize = m.values().sum();
+        let n = m.entry(ip).or_default();
+        if *n >= PER_ADDRESS || total >= PER_NODE {
+            return None;
+        }
+        *n += 1;
+        Some(Place { limits: self.clone(), key: Counted::Address(ip) })
+    }
+
+    fn sign_in(self: &Arc<Self>, person: &str) -> Option<Place> {
+        let mut m = self.by_person.lock();
+        let n = m.entry(person.to_string()).or_default();
+        if *n >= PER_PERSON {
+            return None;
+        }
+        *n += 1;
+        Some(Place { limits: self.clone(), key: Counted::Person(person.to_string()) })
+    }
+}
+
+enum Counted {
+    Address(IpAddr),
+    Person(String),
+}
+
+/// One connection's place in its [`Limits`], given back when dropped.
+struct Place {
+    limits: Arc<Limits>,
+    key: Counted,
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        fn give_back<K: std::hash::Hash + Eq>(m: &mut HashMap<K, usize>, k: &K) {
+            if let Some(n) = m.get_mut(k) {
+                *n -= 1;
+                if *n == 0 {
+                    m.remove(k);
+                }
+            }
+        }
+        match &self.key {
+            Counted::Address(ip) => give_back(&mut self.limits.by_address.lock(), ip),
+            Counted::Person(p) => give_back(&mut self.limits.by_person.lock(), p),
+        }
+    }
+}
+
+/// A session channel opened and not started yet: its terminal, if one was asked for.
+struct Waiting {
+    channel: Channel<Msg>,
+    pty: Option<(u32, u32)>,
+}
+
+/// One connection.
+struct Conn {
+    apps: Arc<Apps>,
+    limits: Arc<Limits>,
+    ip: IpAddr,
+    signed_in: Arc<AtomicBool>,
+    /// Who signed in, and their place in [`PER_PERSON`].
+    person: Option<(String, Place)>,
+    dest: Option<Dest>,
+    waiting: HashMap<ChannelId, Waiting>,
+    /// Session channels opened so far that haven't closed.
+    sessions: usize,
+    _place: Place,
+}
+
+impl Conn {
+    /// A key offered for `user`: whose it is, if the username names something and the address
+    /// isn't throttled. What's refused counts against the address.
+    async fn who(&mut self, user: &str, key: &russh::keys::PublicKey, used: bool) -> Option<(String, Dest)> {
+        let keys = self.apps.ssh_keys()?;
+        if !keys.allowed(self.ip).await {
+            return None;
+        }
+        let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
+        let found = match Dest::parse(user) {
+            Some(d) => keys.person(&fingerprint, used).await.ok().flatten().map(|p| (p, d)),
+            None => None,
+        };
+        if found.is_none() {
+            keys.failed(self.ip).await;
+        }
+        found
+    }
+
+    /// Start a session channel: `command` (none: a login shell) through the gated exec route,
+    /// on its own task.
+    fn start(&mut self, id: ChannelId, command: Option<String>, session: &mut Session) -> std::result::Result<(), russh::Error> {
+        let (Some(w), Some((person, _)), Some(dest)) = (self.waiting.remove(&id), self.person.as_ref(), self.dest.clone()) else {
+            return session.channel_failure(id);
+        };
+        session.channel_success(id)?;
+        let (apps, person, ip) = (self.apps.clone(), person.clone(), self.ip);
+        tokio::spawn(async move { bridge(apps, person, ip, dest, w, command).await });
+        Ok(())
+    }
+}
+
+impl russh::server::Handler for Conn {
+    type Error = russh::Error;
+
+    async fn auth_none(&mut self, _user: &str) -> std::result::Result<Auth, Self::Error> {
+        Ok(Auth::Reject { proceed_with_methods: Some(russh::MethodSet::from(&[russh::MethodKind::PublicKey][..])), partial_success: false })
+    }
+
+    async fn auth_publickey_offered(&mut self, user: &str, offer: russh::server::PublicKeyOffer<'_>) -> std::result::Result<Auth, Self::Error> {
+        Ok(if self.who(user, offer.public_key, false).await.is_some() { Auth::Accept } else { Auth::reject() })
+    }
+
+    async fn auth_publickey(&mut self, user: &str, key: russh::server::VerifiedPublicKey<'_>) -> std::result::Result<Auth, Self::Error> {
+        let Some((person, dest)) = self.who(user, key.public_key, true).await else { return Ok(Auth::reject()) };
+        // Their other connections count here only: it isn't a failed sign-in.
+        let Some(place) = self.limits.sign_in(&person) else { return Ok(Auth::reject()) };
+        self.person = Some((person, place));
+        self.dest = Some(dest);
+        self.signed_in.store(true, Ordering::SeqCst);
+        Ok(Auth::Accept)
+    }
+
+    async fn channel_open_session(&mut self, channel: Channel<Msg>, reply: russh::server::ChannelOpenHandle, _session: &mut Session) -> std::result::Result<(), Self::Error> {
+        if self.person.is_none() || self.sessions >= PER_CONNECTION {
+            reply.reject(ChannelOpenFailure::ResourceShortage).await;
+            return Ok(());
+        }
+        self.sessions += 1;
+        self.waiting.insert(channel.id(), Waiting { channel, pty: None });
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn channel_close(&mut self, id: ChannelId, _session: &mut Session) -> std::result::Result<(), Self::Error> {
+        self.waiting.remove(&id);
+        self.sessions = self.sessions.saturating_sub(1);
+        Ok(())
+    }
+
+    // Port forwarding (either way), sockets, X11 and the agent: never.
+    async fn channel_open_direct_tcpip(&mut self, _: Channel<Msg>, _: &str, _: u32, _: &str, _: u32, reply: russh::server::ChannelOpenHandle, _: &mut Session) -> std::result::Result<(), Self::Error> {
+        reply.reject(ChannelOpenFailure::AdministrativelyProhibited).await;
+        Ok(())
+    }
+
+    async fn channel_open_direct_streamlocal(&mut self, _: Channel<Msg>, _: &str, reply: russh::server::ChannelOpenHandle, _: &mut Session) -> std::result::Result<(), Self::Error> {
+        reply.reject(ChannelOpenFailure::AdministrativelyProhibited).await;
+        Ok(())
+    }
+
+    async fn channel_open_x11(&mut self, _: Channel<Msg>, _: &str, _: u32, reply: russh::server::ChannelOpenHandle, _: &mut Session) -> std::result::Result<(), Self::Error> {
+        reply.reject(ChannelOpenFailure::AdministrativelyProhibited).await;
+        Ok(())
+    }
+
+    async fn x11_request(&mut self, id: ChannelId, _: bool, _: &str, _: &str, _: u32, session: &mut Session) -> std::result::Result<(), Self::Error> {
+        session.channel_failure(id)
+    }
+
+    async fn env_request(&mut self, id: ChannelId, _: &str, _: &str, session: &mut Session) -> std::result::Result<(), Self::Error> {
+        session.channel_failure(id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn pty_request(&mut self, id: ChannelId, _term: &str, cols: u32, rows: u32, _: u32, _: u32, _: &[(russh::Pty, u32)], session: &mut Session) -> std::result::Result<(), Self::Error> {
+        match self.waiting.get_mut(&id) {
+            Some(w) => {
+                w.pty = Some((cols, rows));
+                session.channel_success(id)
+            }
+            None => session.channel_failure(id),
+        }
+    }
+
+    async fn shell_request(&mut self, id: ChannelId, session: &mut Session) -> std::result::Result<(), Self::Error> {
+        self.start(id, None, session)
+    }
+
+    async fn exec_request(&mut self, id: ChannelId, data: &[u8], session: &mut Session) -> std::result::Result<(), Self::Error> {
+        match std::str::from_utf8(data) {
+            Ok(c) if !c.trim().is_empty() => self.start(id, Some(c.to_string()), session),
+            _ => session.channel_failure(id),
+        }
+    }
+
+    async fn subsystem_request(&mut self, id: ChannelId, name: &str, session: &mut Session) -> std::result::Result<(), Self::Error> {
+        if name != "sftp" {
+            return session.channel_failure(id);
+        }
+        // Binary both ways: never on a terminal, whatever was asked.
+        if let Some(w) = self.waiting.get_mut(&id) {
+            w.pty = None;
+        }
+        self.start(id, Some(SFTP.to_string()), session)
+    }
+}
+
+/// An SSH username's environment as `(service, environment)`: a slug looked up (none: no such
+/// environment, which reads as one the person can't reach).
+async fn resolve(apps: &Arc<Apps>, dest: &Dest) -> Option<(String, String, Option<String>)> {
+    match dest {
+        Dest::Service(svc, env, inst) => Some((svc.clone(), env.clone(), inst.clone())),
+        Dest::Slug(slug, inst) => {
+            let s = slug.clone();
+            let row = apps.db(move |st| st.environment_by_slug(&s)).await.ok().flatten()?;
+            Some((row.service, row.name, inst.clone()))
+        }
+    }
+}
+
+/// The gated exec route as `person`, over an in-memory HTTP connection (the WebSocket upgrade
+/// needs one): its socket, or the refusal's words.
+async fn open_exec(apps: &Arc<Apps>, person: &str, ip: IpAddr, path: &str) -> std::result::Result<tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>, String> {
+    let api = apps.gated().ok_or_else(|| "roll apps can't reach its API on this node".to_string())?;
+    let (ours, theirs) = tokio::io::duplex(256 << 10);
+    let who = roll_auth::ActAsPerson(person.into());
+    let service = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+        let mut req = req.map(axum::body::Body::new);
+        // Who, for the gate (looked up now, as their session would be) and for the hop to the
+        // service's owner, which signs it and looks them up again there.
+        req.extensions_mut().insert(roll_cluster::Acting(who.hop()));
+        req.extensions_mut().insert(who.clone());
+        req.extensions_mut().insert(roll_auth::ClientIp(ip));
+        tower::ServiceExt::oneshot(api.clone(), req)
+    });
+    tokio::spawn(async move {
+        let conn = hyper::server::conn::http1::Builder::new().serve_connection(hyper_util::rt::TokioIo::new(theirs), service).with_upgrades();
+        if let Err(e) = conn.await {
+            tracing::debug!(error = %e, "apps ssh: the exec's connection ended");
+        }
+    });
+    let cfg = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default().max_message_size(Some(1 << 20)).max_frame_size(Some(1 << 20));
+    match tokio_tungstenite::client_async_with_config(format!("ws://localhost{path}"), ours, Some(cfg)).await {
+        Ok((ws, _)) => Ok(ws),
+        Err(tokio_tungstenite::tungstenite::Error::Http(res)) => {
+            let status = res.status();
+            let said = res.body().as_deref().and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok()).and_then(|v| v["error"].as_str().map(str::to_string));
+            Err(match (status.as_u16(), said) {
+                // A stranger's service reads as a missing one: never its id.
+                (404, _) => String::new(),
+                (_, Some(s)) => s,
+                (s, None) => format!("roll answered {s}"),
+            })
+        }
+        Err(e) => Err(format!("the exec didn't open: {e}")),
+    }
+}
+
+/// One session channel, to its end: the exec route's socket and the channel copied both ways,
+/// then the command's exit status.
+async fn bridge(apps: Arc<Apps>, person: String, ip: IpAddr, dest: Dest, w: Waiting, command: Option<String>) {
+    let Waiting { channel, pty } = w;
+    let user = match &dest {
+        Dest::Slug(s, i) => [Some(s.as_str()), i.as_deref()].into_iter().flatten().collect::<Vec<_>>().join("."),
+        Dest::Service(s, e, i) => [Some(s.as_str()), Some(e.as_str()), i.as_deref()].into_iter().flatten().collect::<Vec<_>>().join("."),
+    };
+    let refuse = |why: String| async move {
+        let why = if why.is_empty() { format!("no environment {user} that you can reach (a slug, or svc_<id>.<environment>, with .<instance> to pick one)") } else { why };
+        let _ = channel.extended_data_bytes(1, bytes::Bytes::from(format!("roll: {why}\r\n"))).await;
+        let _ = channel.exit_status(1).await;
+        let _ = channel.eof().await;
+        let _ = channel.close().await;
+    };
+    let Some((svc, env, inst)) = resolve(&apps, &dest).await else { return refuse(String::new()).await };
+    let mut path = format!("/v1/apps/services/{svc}/environments/{env}/exec");
+    if let Some(i) = &inst {
+        path.push_str(&format!("?instance={i}"));
+    }
+    let ws = match open_exec(&apps, &person, ip, &path).await {
+        Ok(ws) => ws,
+        Err(why) => return refuse(why).await,
+    };
+    let (mut ws_tx, mut ws_rx) = ws.split();
+    let (cols, rows) = pty.map_or((None, None), |(c, r)| (Some(c.clamp(10, 1000)), Some(r.clamp(2, 500))));
+    let start = serde_json::json!({ "command": command, "tty": pty.is_some(), "cols": cols, "rows": rows });
+    if ws_tx.send(Message::Text(start.to_string().into())).await.is_err() {
+        return refuse("the exec closed before it started".into()).await;
+    }
+    let (mut from_client, to_client) = channel.split();
+    // The client's side: its bytes, its end of input, its terminal's size. Ends when it closes.
+    let up = async {
+        while let Some(m) = from_client.wait().await {
+            let sent = match m {
+                ChannelMsg::Data { data } => ws_tx.send(Message::Binary(data)).await,
+                ChannelMsg::Eof => ws_tx.send(Message::Text(r#"{"eof":true}"#.into())).await,
+                ChannelMsg::WindowChange { col_width, row_height, .. } => ws_tx.send(Message::Text(serde_json::json!({ "resize": [col_width.clamp(10, 1000), row_height.clamp(2, 500)] }).to_string().into())).await,
+                ChannelMsg::Close => break,
+                _ => Ok(()),
+            };
+            if sent.is_err() {
+                break;
+            }
+        }
+        let _ = ws_tx.send(Message::Close(None)).await;
+    };
+    // The instance's side: what the command writes, then how it ended.
+    let down = async {
+        let mut exit = None;
+        while let Some(Ok(m)) = ws_rx.next().await {
+            match m {
+                Message::Binary(b) if !b.is_empty() => {
+                    let sent = match b[0] {
+                        2 => to_client.extended_data_bytes(1, b.slice(1..)).await,
+                        _ => to_client.data_bytes(b.slice(1..)).await,
+                    };
+                    if sent.is_err() {
+                        return None;
+                    }
+                }
+                Message::Text(t) => {
+                    let v: serde_json::Value = serde_json::from_str(&t).unwrap_or_default();
+                    if let Some(why) = v["error"].as_str() {
+                        let _ = to_client.extended_data_bytes(1, bytes::Bytes::from(format!("roll: {why}\r\n"))).await;
+                        exit = Some(1);
+                    } else if let Some(code) = v["exit"].as_i64() {
+                        exit = Some(code);
+                    }
+                }
+                Message::Close(_) => break,
+                _ => {}
+            }
+        }
+        Some(exit)
+    };
+    let ended = tokio::select! {
+        _ = up => None,
+        e = down => e,
+    };
+    if let Some(exit) = ended {
+        if let Some(code) = exit {
+            let _ = to_client.exit_status(u32::try_from(code).ok().filter(|c| *c <= 255).unwrap_or(255)).await;
+        }
+        let _ = to_client.eof().await;
+    }
+    let _ = to_client.close().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Dest;
+
+    #[test]
+    fn usernames_name_an_environment_and_maybe_an_instance() {
+        assert_eq!(Dest::parse("shop-prod"), Some(Dest::Slug("shop-prod".into(), None)));
+        assert_eq!(Dest::parse("shop-prod.roll-apps-x-production-abc123-1"), Some(Dest::Slug("shop-prod".into(), Some("roll-apps-x-production-abc123-1".into()))));
+        assert_eq!(Dest::parse("svc_ab12.staging"), Some(Dest::Service("svc_ab12".into(), "staging".into(), None)));
+        assert_eq!(Dest::parse("svc_ab12.staging.i-1"), Some(Dest::Service("svc_ab12".into(), "staging".into(), Some("i-1".into()))));
+        for bad in ["", "svc_ab12", "a..b", "Shop", "a.b.c", "svc_a.b.c.d", "a/b", "root@x", "a_b"] {
+            assert_eq!(Dest::parse(bad), None, "{bad}");
+        }
+    }
+}

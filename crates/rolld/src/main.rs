@@ -587,6 +587,8 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     if let Some(a) = &apps {
         a.apps.set_mailbox(std::sync::Arc::new(apps::AccountsMail(accounts.clone())));
         a.apps.set_visitors(std::sync::Arc::new(apps::AccountsVisitors(accounts.clone())));
+        // The SSH listener's people: their keys on their accounts.
+        a.apps.set_ssh_keys(std::sync::Arc::new(apps::AccountsSsh(accounts.clone())));
         // Visitors a provider vouches for (`access.sso`): roll-accounts signs them in as a
         // visit only, and roll apps lets them in.
         a.apps.set_visitor_sign_in(std::sync::Arc::new(apps::AccountsSignIn(accounts.clone())));

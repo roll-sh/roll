@@ -26,6 +26,7 @@ mod places;
 pub mod policy;
 pub mod recovery;
 mod sudo;
+pub mod ssh_keys;
 pub mod scim;
 pub mod scim_groups;
 pub mod sso;
@@ -142,6 +143,16 @@ CREATE TABLE IF NOT EXISTS passkeys (
     created_at INTEGER NOT NULL,
     last_used_at INTEGER
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS ssh_keys (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    fingerprint TEXT NOT NULL UNIQUE,
+    public_key TEXT NOT NULL,
+    name TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    last_used_at INTEGER
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS ssh_keys_user ON ssh_keys (user_id);
 CREATE TABLE IF NOT EXISTS reset_requests (
     id TEXT PRIMARY KEY,
     user_id TEXT NOT NULL,

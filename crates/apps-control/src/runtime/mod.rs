@@ -444,6 +444,27 @@ pub trait Runtime: Send + Sync {
     async fn resize_shell(&self, _shell: &str, _cols: u16, _rows: u16) -> anyhow::Result<()> {
         Ok(())
     }
+    /// `sh -c <command>` in instance `name` without a terminal, streamed: what's written is its
+    /// stdin (shut down: its end of input), its stdout and stderr come apart. What `ssh host cmd`,
+    /// `scp` and `rsync -e ssh` run (roll apps' SSH listener).
+    async fn exec(&self, _name: &str, _command: &str) -> anyhow::Result<Exec> {
+        anyhow::bail!("this runtime can't run a command in a container")
+    }
+    /// The exit code of a [`Runtime::shell`]'s or an [`Runtime::exec`]'s command (its `id`),
+    /// once it has exited.
+    async fn exec_exit(&self, _id: &str) -> Option<i32> {
+        None
+    }
+}
+
+/// A command running in an instance without a terminal ([`Runtime::exec`]).
+pub struct Exec {
+    /// What [`Runtime::exec_exit`] takes.
+    pub id: String,
+    pub stdin: Box<dyn tokio::io::AsyncWrite + Unpin + Send>,
+    /// What it writes, in order, as (1: stdout, 2: stderr; the bytes); it ends when the command
+    /// does.
+    pub output: tokio::sync::mpsc::Receiver<(u8, bytes::Bytes)>,
 }
 
 /// A shell's terminal stream.

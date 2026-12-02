@@ -6655,6 +6655,22 @@ impl Store {
         self.db.read(|c| Ok(c.query_row("SELECT value FROM state WHERE key = ?", [key], |r| r.get::<_, String>(0)).optional()?))
     }
 
+    /// The SSH listener's host key (an Ed25519 seed): made once, the one write that wins on any
+    /// node kept, so every node shows people the same key; sealed at rest.
+    pub fn ssh_host_seed(&self) -> Result<zeroize::Zeroizing<[u8; 32]>> {
+        const KEY: &str = "ssh_host_key";
+        if self.state(KEY)?.is_none() {
+            let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+            getrandom::fill(&mut seed[..]).map_err(|e| Error::Internal(format!("system randomness: {e}")))?;
+            self.claim_state(KEY, &self.sealer.seal("ssh:host_key", &hex::encode(&seed[..])))?;
+        }
+        let sealed = self.state(KEY)?.ok_or_else(|| Error::Internal("the SSH host key wasn't kept".into()))?;
+        let hex_seed = zeroize::Zeroizing::new(self.sealer.open("ssh:host_key", &sealed)?);
+        let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+        hex::decode_to_slice(hex_seed.as_bytes(), &mut seed[..]).map_err(|_| Error::Internal("the SSH host key doesn't read".into()))?;
+        Ok(seed)
+    }
+
     /// `key` removed: whether it was there (one caller gets true, on any node).
     pub fn take_state(&self, key: &str) -> Result<bool> {
         Ok(self.db.write(|c| c.execute("DELETE FROM state WHERE key = ?", [key]))? > 0)

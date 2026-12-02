@@ -2133,6 +2133,8 @@ static ROWS: &[Row] = &[
     // admin in every environment, as an agent's shell is: its WebSocket, and all of a session
     // (opening, keys, screen, resizing, closing: what may close an admin's shell is admin too).
     row("GET", "/v1/apps/services/{id}/environments/{env}/shell", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")),
+    // A command streamed in an instance (the SSH listener's ssh, scp, sftp and rsync): a shell.
+    row("GET", "/v1/apps/services/{id}/environments/{env}/exec", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")),
     // A tunnel reaches the service's port past its allow list, access token and maintenance
     // (a private service's admin page, say): admin, as a shell is.
     row("GET", "/v1/apps/services/{id}/environments/{env}/tunnel", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")),
@@ -2171,6 +2173,8 @@ static ROWS: &[Row] = &[
     // A plan or an import of a roll code repo reads it: read there too.
     row("POST", "/v1/apps/plan", "apps", R, Tgt::AnyGrant).lends(Lend::Each(apps_repo)),
     row("POST", "/v1/apps/quote", "apps", R, Tgt::AnyGrant),
+    // The SSH listener's address and host key: public, for anyone's known_hosts.
+    row("GET", "/v1/apps/ssh", "apps", R, Tgt::AnyGrant),
     row("POST", "/v1/apps/import", "apps", R, Tgt::AnyGrant).lends(Lend::Each(apps_repo)),
     row("GET", "/v1/apps/projects/{project}/services", "apps", R, one(&["project"], "project")),
     row("GET", "/v1/apps/services/{id}/environments/{env}/variables/values", "apps", REVEAL, one(PG, "service")).env(EnvFrom::Param("env")),

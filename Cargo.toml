@@ -136,6 +136,9 @@ fe2o3-amqp = "0.18"
 serde_amqp = "0.18"
 rabbitmq-stream-client = "0.11"
 tokio-tungstenite = "0.30"
+# roll apps' SSH listener (plain ssh, scp, sftp and rsync to an instance): server and, in tests, client.
+# aws-lc-rs as the crypto backend (already in the tree for rustls); no zlib compression.
+russh = { version = "0.65", default-features = false, features = ["aws-lc-rs", "rsa"] }
 percent-encoding = "2"
 urlencoding = "2"
 tempfile = "3"

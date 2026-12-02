@@ -1,6 +1,6 @@
 //! A person deletes their own account (GitHub's "Delete your account", docs/accounts.md "Deleting
 //! your account"): from a fresh session (sudo mode), typing their handle. In one write, every way
-//! in and everything personal goes (sessions, links, second factors, passkeys, pending codes,
+//! in and everything personal goes (sessions, links, second factors, passkeys, SSH keys, pending codes,
 //! sign-in places, reset requests), and the row stays as a tombstone: no address (it can be
 //! invited again), no name, disabled for good, `deleted_at` set. Ids in the audit log and the
 //! handle (their roll code owner keeps it) still name it; nothing brings it back. Their tokens
@@ -12,7 +12,7 @@ use crate::{Accounts, Error, Mail, Result};
 use code_sql::{OptionalExtension, params};
 
 /// What a deleted account's rows hold about the person: everything keyed by them.
-const THEIRS: [&str; 11] = ["sessions", "identities", "email_codes", "email_changes", "oauth_states", "totp", "recovery_codes", "passkeys", "passkey_challenges", "reset_requests", "sign_in_places"];
+const THEIRS: [&str; 12] = ["sessions", "identities", "email_codes", "email_changes", "oauth_states", "totp", "recovery_codes", "passkeys", "passkey_challenges", "reset_requests", "sign_in_places", "ssh_keys"];
 
 /// Acts on a deleted account (`usr_…`) after its deletion's write. An error leaves it to be tried
 /// again ([`Accounts::run_deletions`]).

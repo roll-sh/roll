@@ -11206,3 +11206,134 @@ async fn a_forks_preview_pages_load_only_from_the_preview() {
     let of = |env: &str| ev["events"].as_array().unwrap().iter().filter(|e| e["service"] == id.as_str() && e["environment"] == env).map(|e| e["outside"] == true).collect::<Vec<_>>();
     assert!(!of("pv-7").is_empty() && of("pv-7").iter().all(|o| *o) && of("production").iter().all(|o| !o), "{ev}");
 }
+
+/// Plain SSH (docs/apps/README.md, "Plain SSH, scp and rsync"): a person's own SSH client, signed
+/// in with a key on their account and naming the environment by its slug, runs a command in its
+/// instance (stdout, stdin to its end, stderr and the exit status), through the gate as that
+/// person. A key that's nobody's doesn't sign in; someone the gate doesn't let open a shell is
+/// told so and runs nothing; port forwarding is refused either way. Each session is audited,
+/// never with its command.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
+    use russh::ChannelMsg;
+    use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg};
+    struct People;
+    impl roll_auth::Sessions for People {
+        fn cookie(&self) -> &str {
+            "roll_session"
+        }
+        fn resolve<'a>(&'a self, _: &'a str) -> roll_auth::BoxFuture<'a, Result<Option<roll_auth::Session>, String>> {
+            Box::pin(async { Ok(None) })
+        }
+        // Ada may use roll apps (an admin); Mallory may not.
+        fn person<'a>(&'a self, user: &'a str) -> roll_auth::BoxFuture<'a, Result<Option<roll_auth::SignedIn>, String>> {
+            let p = |admin| roll_auth::SignedIn { user: user.into(), handle: user.into(), admin, code_owner: None, session: String::new() };
+            Box::pin(async move { Ok(match user { "usr_ada" => Some(p(true)), "usr_mallory" => Some(p(false)), _ => None }) })
+        }
+    }
+    /// Keys on people's accounts by fingerprint, and the failed sign-ins counted.
+    struct Keys(BTreeMap<String, String>, Mutex<u32>);
+    #[async_trait]
+    impl apps_control::integrations::SshKeys for Keys {
+        async fn person(&self, fingerprint: &str, _used: bool) -> anyhow::Result<Option<String>> {
+            Ok(self.0.get(fingerprint).cloned())
+        }
+        async fn failed(&self, _ip: std::net::IpAddr) -> bool {
+            *self.1.lock() += 1;
+            true
+        }
+        async fn allowed(&self, _ip: std::net::IpAddr) -> bool {
+            true
+        }
+    }
+    struct Client;
+    impl russh::client::Handler for Client {
+        type Error = russh::Error;
+        async fn check_server_key(&mut self, _: &russh::keys::PublicKeyOrCertificate) -> Result<bool, Self::Error> {
+            Ok(true)
+        }
+    }
+    let key = |n: u8| Arc::new(PrivateKey::from(russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[n; 32])));
+    let (ada, mallory, nobody) = (key(1), key(2), key(3));
+    let fp = |k: &PrivateKey| k.public_key().fingerprint(HashAlg::Sha256).to_string();
+    let keys = Arc::new(Keys(BTreeMap::from([(fp(&ada), "usr_ada".to_string()), (fp(&mallory), "usr_mallory".to_string())]), Mutex::new(0)));
+
+    let w = world().await;
+    let gate = roll_auth::Gate::with_sessions(Some(roll_auth::AdminToken::new("an-operator-token-of-32-characters").unwrap()), Vec::new(), Arc::new(People), roll_auth::Origins::List(Vec::new()), "http://127.0.0.1:1");
+    w.apps.set_gated(w.api.clone().layer(axum::middleware::from_fn_with_state(gate, roll_auth::check)));
+    w.apps.set_ssh_keys(keys.clone());
+    let (svc, _) = image_service(&w, "web", json!({"port": 80})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let slug = host(&svc["environments"][0]["url"]).split('.').next().unwrap().to_string();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(w.apps.clone().serve_ssh(listener));
+    // The host key it serves is the one `GET /v1/apps/ssh` shows to pin.
+    let (_, info) = call(&w.api, "GET", "/v1/apps/ssh", None).await;
+    assert!(info["host_key"].as_str().is_some_and(|k| k.starts_with("ssh-ed25519 ")) && info["fingerprint"].as_str().is_some_and(|f| f.starts_with("SHA256:")), "{info}");
+
+    let connect = |k: Arc<PrivateKey>, user: String| async move {
+        let mut h = russh::client::connect(Arc::new(russh::client::Config::default()), addr, Client).await.unwrap();
+        let ok = h.authenticate_publickey(user, PrivateKeyWithHashAlg::new(k, None)).await.unwrap().success();
+        (h, ok)
+    };
+    let run = |h: &russh::client::Handle<Client>, command: &'static str, stdin: Option<&'static [u8]>| {
+        let ch = h.channel_open_session();
+        async move {
+            let mut ch = ch.await.unwrap();
+            ch.exec(true, command).await.unwrap();
+            if let Some(input) = stdin {
+                ch.data(input).await.unwrap();
+                ch.eof().await.unwrap();
+            }
+            let (mut out, mut err, mut code) = (Vec::new(), Vec::new(), None);
+            while let Some(m) = tokio::time::timeout(Duration::from_secs(20), ch.wait()).await.expect("the session went quiet") {
+                match m {
+                    ChannelMsg::Data { data } => out.extend_from_slice(&data),
+                    ChannelMsg::ExtendedData { data, ext: 1 } => err.extend_from_slice(&data),
+                    ChannelMsg::ExitStatus { exit_status } => code = Some(exit_status),
+                    ChannelMsg::Close => break,
+                    _ => {}
+                }
+            }
+            (String::from_utf8_lossy(&out).to_string(), String::from_utf8_lossy(&err).to_string(), code)
+        }
+    };
+
+    // Ada: a command, one reading its stdin to the end, one that fails.
+    let (h, ok) = connect(ada.clone(), slug.clone()).await;
+    assert!(ok, "a registered key signs in");
+    assert_eq!(run(&h, "echo hello there", None).await, ("hello there\n".to_string(), String::new(), Some(0)));
+    assert_eq!(run(&h, "cat", Some(b"bytes in, bytes out")).await, ("bytes in, bytes out".to_string(), String::new(), Some(0)));
+    let (out, err, code) = run(&h, "nosuch", None).await;
+    assert_eq!((out.as_str(), code), ("", Some(127)), "{err}");
+    assert!(err.contains("nosuch: not found"), "{err}");
+    // Never port forwarding, either way.
+    assert!(h.channel_open_direct_tcpip("127.0.0.1", 80, "127.0.0.1", 40000).await.is_err());
+    assert!(h.tcpip_forward("127.0.0.1", 0).await.is_err());
+
+    // A key that's nobody's doesn't sign in, and counts against the address.
+    let (_, ok) = connect(nobody, slug.clone()).await;
+    assert!(!ok);
+    assert!(*keys.1.lock() >= 1);
+
+    // Mallory signs in with her key, but the gate doesn't let her open a shell: told, nothing runs.
+    let (h, ok) = connect(mallory, format!("{id}.production")).await;
+    assert!(ok);
+    let before = w.fake.commands_run.lock().len();
+    let (out, err, code) = run(&h, "echo mine now", None).await;
+    assert_eq!((out.as_str(), code), ("", Some(1)), "{err}");
+    assert!(err.starts_with("roll: "), "{err}");
+    assert_eq!(w.fake.commands_run.lock().len(), before);
+    // A name that's nothing reads as one she can't reach.
+    let (h, _) = connect(ada, "no-such-slug".into()).await;
+    let (_, err, code) = run(&h, "echo hi", None).await;
+    assert!(err.contains("no environment no-such-slug that you can reach") && code == Some(1), "{err}");
+
+    // Ada's sessions are in the service's trail: who, the instance, the bytes; never the command.
+    let trail = get_until(&w.api, &format!("/v1/apps/services/{id}/activity"), |a| a.as_array().is_some_and(|a| a.iter().filter(|e| e["kind"] == "audit.exec.session").count() >= 3)).await;
+    let ran: Vec<&Value> = trail.as_array().unwrap().iter().filter(|e| e["kind"] == "audit.exec.session").collect();
+    assert!(ran.iter().all(|e| e["data"]["actor"] == "usr_ada" && e["data"]["instance"].as_str().is_some_and(|i| i.starts_with("roll-apps-"))), "{trail}");
+    assert!(ran.iter().any(|e| e["data"]["bytes_in"] == 19 && e["data"]["bytes_out"] == 19 && e["data"]["exit"] == 0), "{trail}");
+    assert!(!trail.to_string().contains("hello there") && !trail.to_string().contains("nosuch"), "{trail}");
+}

@@ -135,18 +135,71 @@ impl Engine {
     /// An exec of `cmd` with a TTY in a running container, its terminal stream (Docker hijacks
     /// the connection: `Upgrade: tcp`), and the exec's id for [`Engine::resize`].
     pub async fn exec_tty(&self, name: &str, cmd: &[&str], env: &[&str], cols: u16, rows: u16) -> anyhow::Result<(String, hyper::upgrade::Upgraded)> {
+        self.exec_hijacked(name, cmd, env, Some((cols, rows))).await
+    }
+
+    /// An exec of `cmd` without a terminal: its stdin, its stdout and stderr apart (as
+    /// [`super::Exec`] has them), and its id for [`Engine::exec_exit`]. Closing stdin half-closes
+    /// the connection, which Docker passes on as the command's end of input.
+    pub async fn exec_piped(&self, name: &str, cmd: &[&str]) -> anyhow::Result<super::Exec> {
+        let (id, io) = self.exec_hijacked(name, cmd, &[], None).await?;
+        let (mut out, stdin) = tokio::io::split(TokioIo::new(io));
+        let (tx, output) = tokio::sync::mpsc::channel(16);
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            // Docker's stream without a TTY: frames of an 8-byte header (stream, 0, 0, 0, length
+            // big-endian) and that many bytes, read in pieces of at most 32 KiB however long a
+            // frame says it is.
+            let mut header = [0u8; 8];
+            while out.read_exact(&mut header).await.is_ok() {
+                let stream = if header[0] == 2 { 2 } else { 1 };
+                let mut left = u32::from_be_bytes([header[4], header[5], header[6], header[7]]) as usize;
+                while left > 0 {
+                    let mut buf = vec![0u8; left.min(32 << 10)];
+                    if out.read_exact(&mut buf).await.is_err() {
+                        return;
+                    }
+                    left -= buf.len();
+                    if tx.send((stream, Bytes::from(buf))).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        Ok(super::Exec { id, stdin: Box::new(stdin), output })
+    }
+
+    /// An exec's exit code, once it has exited (`GET /exec/{id}/json`).
+    pub async fn exec_exit(&self, exec: &str) -> Option<i32> {
+        #[derive(Deserialize)]
+        struct State {
+            #[serde(rename = "Running")]
+            running: bool,
+            #[serde(rename = "ExitCode")]
+            exit_code: Option<i32>,
+        }
+        let (_, body) = self.call(Method::GET, &format!("/exec/{}/json", utf8_percent_encode(exec, NAME))).await.ok()?;
+        let s: State = serde_json::from_slice(&body).ok()?;
+        s.exit_code.filter(|_| !s.running)
+    }
+
+    async fn exec_hijacked(&self, name: &str, cmd: &[&str], env: &[&str], tty: Option<(u16, u16)>) -> anyhow::Result<(String, hyper::upgrade::Upgraded)> {
         #[derive(Deserialize)]
         struct Created {
             #[serde(rename = "Id")]
             id: String,
         }
-        let config = serde_json::json!({ "AttachStdin": true, "AttachStdout": true, "AttachStderr": true, "Tty": true, "Cmd": cmd, "Env": env, "ConsoleSize": [rows, cols] });
+        let mut config = serde_json::json!({ "AttachStdin": true, "AttachStdout": true, "AttachStderr": true, "Tty": tty.is_some(), "Cmd": cmd, "Env": env });
+        let mut start = serde_json::json!({ "Detach": false, "Tty": tty.is_some() });
+        if let Some((cols, rows)) = tty {
+            config["ConsoleSize"] = serde_json::json!([rows, cols]);
+            start["ConsoleSize"] = serde_json::json!([rows, cols]);
+        }
         let (_, body) = self.call_within(Method::POST, &Self::container(name, "exec"), Some(Bytes::from(serde_json::to_vec(&config)?)), Some(QUICK)).await?;
         let id = serde_json::from_slice::<Created>(&body)?.id;
         let stream = UnixStream::connect(&self.socket).await.with_context(|| format!("connecting to {}", self.socket.display()))?;
         let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
         tokio::spawn(conn.with_upgrades());
-        let start = serde_json::json!({ "Detach": false, "Tty": true, "ConsoleSize": [rows, cols] });
         let req = Request::builder()
             .method(Method::POST)
             .uri(format!("/exec/{}/start", utf8_percent_encode(&id, NAME)))
@@ -159,7 +212,7 @@ impl Engine {
         if res.status() != StatusCode::SWITCHING_PROTOCOLS {
             let status = res.status();
             let body = Limited::new(res.into_body(), ANSWER_MAX).collect().await.map(|b| b.to_bytes()).unwrap_or_default();
-            bail!("starting the shell: {status} {}", String::from_utf8_lossy(&body).trim());
+            bail!("starting the command: {status} {}", String::from_utf8_lossy(&body).trim());
         }
         Ok((id, hyper::upgrade::on(res).await?))
     }

@@ -2075,3 +2075,114 @@ async fn a_closed_environments_build_has_no_way_out_but_the_proxy() {
     assert!(docker(&["network", "inspect", &net]).await.is_err(), "and its network, with the proxy's relay");
 }
 
+
+/// Plain SSH on real Docker, with this host's own OpenSSH and rsync: `ssh` runs a command,
+/// `rsync -e ssh` copies a tree in (its `rsync --server` in the image), `scp` (SFTP since OpenSSH
+/// 9) and `sftp` go through the image's `sftp-server`. Skipped without `ssh`, `rsync`, `scp` and
+/// `sftp` here.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plain_ssh_rsync_and_scp_reach_a_real_instance() {
+    use async_trait::async_trait;
+    let Some(w) = docker_world().await else { return };
+    let have = |bin: &str| std::process::Command::new(bin).arg("-V").output().is_ok() || std::process::Command::new(bin).arg("--version").output().is_ok();
+    if !["ssh", "rsync", "scp", "sftp"].iter().all(|b| have(b)) {
+        eprintln!("skipped: no ssh, rsync, scp or sftp on this host");
+        return;
+    }
+    struct People;
+    impl roll_auth::Sessions for People {
+        fn cookie(&self) -> &str {
+            "roll_session"
+        }
+        fn resolve<'a>(&'a self, _: &'a str) -> roll_auth::BoxFuture<'a, Result<Option<roll_auth::Session>, String>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn person<'a>(&'a self, user: &'a str) -> roll_auth::BoxFuture<'a, Result<Option<roll_auth::SignedIn>, String>> {
+            Box::pin(async move { Ok((user == "usr_ada").then(|| roll_auth::SignedIn { user: user.into(), handle: "ada".into(), admin: true, code_owner: None, session: String::new() })) })
+        }
+    }
+    struct Keys(String);
+    #[async_trait]
+    impl apps_control::integrations::SshKeys for Keys {
+        async fn person(&self, fingerprint: &str, _: bool) -> anyhow::Result<Option<String>> {
+            Ok((fingerprint == self.0).then(|| "usr_ada".to_string()))
+        }
+        async fn failed(&self, _: std::net::IpAddr) -> bool {
+            true
+        }
+        async fn allowed(&self, _: std::net::IpAddr) -> bool {
+            true
+        }
+    }
+    // Ada's key, as `ssh-keygen` would have written it.
+    let key = russh::keys::PrivateKey::from(russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[7; 32]));
+    let dir = tempfile::tempdir().unwrap();
+    let key_path = dir.path().join("id_ed25519");
+    std::fs::write(&key_path, key.to_openssh(russh::keys::ssh_key::LineEnding::LF).unwrap().as_bytes()).unwrap();
+    std::fs::set_permissions(&key_path, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    let gate = roll_auth::Gate::with_sessions(Some(roll_auth::AdminToken::new("an-operator-token-of-32-characters").unwrap()), Vec::new(), Arc::new(People), roll_auth::Origins::List(Vec::new()), "http://127.0.0.1:1");
+    w.apps.set_gated(w.api.clone().layer(axum::middleware::from_fn_with_state(gate, roll_auth::check)));
+    w.apps.set_ssh_keys(Arc::new(Keys(key.public_key().fingerprint(russh::keys::HashAlg::Sha256).to_string())));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    tokio::spawn(w.apps.clone().serve_ssh(listener));
+
+    // A worker whose image has rsync and sftp-server (and no SSH server of its own).
+    let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "files", "source": {"kind": "upload"}, "run": {"type": "worker", "memory_mb": 256, "cpu": 0.5} })), "application/json", None).await;
+    assert_eq!(st, StatusCode::CREATED, "{svc}");
+    let id = svc["id"].as_str().unwrap().to_string();
+    let tree = tempfile::tempdir().unwrap();
+    std::fs::write(tree.path().join("Dockerfile"), "FROM alpine:3.20\nRUN apk add --no-cache rsync openssh-sftp-server\nCMD [\"sleep\", \"86400\"]\n").unwrap();
+    let mut bundle = Vec::new();
+    roll_fetch::pack(&mut bundle, &Default::default(), Some(tree.path()), roll_fetch::Limits::default()).unwrap();
+    let (st, d) = call(&w.api, "POST", &format!("/v1/apps/services/{id}/environments/production/deploys"), None, "application/gzip", Some(bundle)).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{d}");
+    let dep = d["id"].as_str().unwrap().to_string();
+    for _ in 0..3000 {
+        let (_, x) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production/deploys/{dep}"), None, "application/json", None).await;
+        if x["status"] == "active" {
+            break;
+        }
+        assert!(!["failed", "canceled"].contains(&x["status"].as_str().unwrap_or("")), "{x}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let user = format!("{id}.production");
+    let ssh_opts = format!("-p {port} -i {} -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR", key_path.display());
+    let sh = |line: String| {
+        let out = std::process::Command::new("sh").arg("-c").arg(&line).output().unwrap();
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).to_string(), String::from_utf8_lossy(&out.stderr).to_string())
+    };
+    let ssh = |cmd: &str| sh(format!("ssh {ssh_opts} {user}@127.0.0.1 '{cmd}'"));
+    // A worker's running instance takes a moment after its deploy goes live.
+    let mut said = (None, String::new(), String::new());
+    for _ in 0..100 {
+        said = ssh("echo hi from $(hostname); exit 3");
+        if said.0 == Some(3) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(said.0 == Some(3) && said.1.starts_with("hi from "), "{said:?}");
+
+    // rsync in, then read back over ssh.
+    let local = dir.path().join("site");
+    std::fs::create_dir_all(local.join("a/b")).unwrap();
+    std::fs::write(local.join("a/b/deep.txt"), "deep").unwrap();
+    std::fs::write(local.join("top.bin"), (0..=255u8).cycle().take(300_000).collect::<Vec<u8>>()).unwrap();
+    let synced = sh(format!("rsync -a -e 'ssh {ssh_opts}' {}/ {user}@127.0.0.1:/tmp/site/", local.display()));
+    assert_eq!(synced.0, Some(0), "{synced:?}");
+    assert_eq!(ssh("cat /tmp/site/a/b/deep.txt; md5sum /tmp/site/top.bin | cut -c1-32").1.lines().collect::<Vec<_>>()[0], "deep");
+    let md5 = sh(format!("md5sum {}/top.bin | cut -c1-32", local.display())).1;
+    assert!(ssh("md5sum /tmp/site/top.bin").1.starts_with(md5.trim()), "rsync carried the bytes as they are");
+
+    // scp (over SFTP) and sftp, through the image's sftp-server.
+    let copied = sh(format!("scp {} {}/a/b/deep.txt {user}@127.0.0.1:/tmp/scp.txt", ssh_opts.replace("-p ", "-P "), local.display()));
+    assert_eq!(copied.0, Some(0), "{copied:?}");
+    assert_eq!(ssh("cat /tmp/scp.txt").1, "deep");
+    std::fs::write(dir.path().join("batch"), "get /tmp/scp.txt fetched.txt\n").unwrap();
+    let fetched = sh(format!("cd {} && sftp {} -b batch {user}@127.0.0.1", dir.path().display(), ssh_opts.replace("-p ", "-P ")));
+    assert_eq!(fetched.0, Some(0), "{fetched:?}");
+    assert_eq!(std::fs::read_to_string(dir.path().join("fetched.txt")).unwrap(), "deep");
+
+    delete_for_good(&w.api, &id).await;
+}

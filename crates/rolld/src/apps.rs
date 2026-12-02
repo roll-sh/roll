@@ -58,6 +58,15 @@ pub struct AppsArgs {
     /// Custom domains' certificates (docs/apps/README.md, "Networking").
     #[arg(id = "apps_tls", long = "apps-tls", env = "ROLL_APPS_TLS", value_enum, default_value_t = AppsTls::None)]
     pub tls: AppsTls,
+    /// Plain SSH to instances: people's own `ssh`, `scp`, `sftp` and `rsync -e ssh`, signed in
+    /// with an SSH key on their roll account (docs/apps/README.md, "Plain SSH, scp and rsync").
+    /// Off unless set (`0.0.0.0:2222`).
+    #[arg(id = "apps_ssh_listen", long = "apps-ssh-listen", env = "ROLL_APPS_SSH_LISTEN")]
+    pub ssh_listen: Option<SocketAddr>,
+    /// Where people reach it, `host[:port]`, when that isn't `ROLL_PUBLIC_HOST` and the
+    /// listener's own port (a load balancer in front).
+    #[arg(id = "apps_ssh_public", long = "apps-ssh-public", env = "ROLL_APPS_SSH_PUBLIC")]
+    pub ssh_public: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
@@ -1003,6 +1012,7 @@ impl Resources for RollResources {
 pub struct AppsNode {
     pub apps: Arc<Apps>,
     listen: SocketAddr,
+    ssh_listen: Option<SocketAddr>,
     ports_host: std::net::IpAddr,
 }
 
@@ -1114,6 +1124,15 @@ pub async fn start(
         cfg.udp_ports = Some((lo, hi));
         cfg.tcp_host = args.public_host.clone();
     }
+    if let Some(l) = a.ssh_listen {
+        cfg.ssh = Some(match a.ssh_public.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+            Some(p) => match p.rsplit_once(':').filter(|(h, _)| !h.contains(':') || h.ends_with(']')) {
+                Some((h, port)) => (h.trim_matches(['[', ']']).to_string(), port.parse().map_err(|_| anyhow::anyhow!("ROLL_APPS_SSH_PUBLIC: {p:?} is host or host:port"))?),
+                None => (p.trim_matches(['[', ']']).to_string(), l.port()),
+            },
+            None => (args.public_host.clone(), l.port()),
+        });
+    }
     let objects = match storage {
         // A local directory is this node's alone: logs stay with it.
         pg_storage::StorageConfig::Local(_) if !single => None,
@@ -1175,7 +1194,7 @@ pub async fn start(
         warn!("apps: docker isn't reachable, so services can't build or run on this node");
     }
     info!(domain = %apps.cfg.domain, listen = %a.listen, "apps: services answer on <slug>.{}", apps.cfg.domain);
-    Ok(AppsNode { apps, listen: a.listen, ports_host: a.ports_host.unwrap_or(a.listen.ip()) })
+    Ok(AppsNode { apps, listen: a.listen, ssh_listen: a.ssh_listen, ports_host: a.ports_host.unwrap_or(a.listen.ip()) })
 }
 
 impl AppsNode {
@@ -1201,9 +1220,19 @@ impl AppsNode {
         let ports = self.serve_ports();
         tokio::spawn(self.apps.clone().serve_tcp_ports(self.listen.ip()));
         tokio::spawn(self.apps.clone().serve_udp_ports(self.listen.ip()));
+        let ssh = async {
+            match self.ssh_listen {
+                Some(addr) => {
+                    info!(listen = %addr, "apps: plain SSH to instances on {addr}");
+                    self.apps.clone().serve_ssh(crate::listen::bind(addr)?).await
+                }
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             r = main => Ok(r?),
             r = ports => r,
+            r = ssh => r,
         }
     }
 
@@ -1243,6 +1272,29 @@ impl AppsNode {
     pub async fn shutdown(&self) {
         self.apps.shutdown().await;
         self.apps.flush_meters(true).await;
+    }
+}
+
+/// People's SSH keys, for roll apps' SSH listener: roll-accounts' keys (a person who can't sign
+/// in has none) and its durable sign-in throttle.
+pub struct AccountsSsh(pub Arc<roll_accounts::Accounts>);
+
+#[async_trait]
+impl apps_control::integrations::SshKeys for AccountsSsh {
+    async fn person(&self, fingerprint: &str, used: bool) -> anyhow::Result<Option<String>> {
+        let (a, f) = (self.0.clone(), fingerprint.to_string());
+        Ok(tokio::task::spawn_blocking(move || a.ssh_key_person(&f, used)).await??)
+    }
+
+    async fn failed(&self, ip: std::net::IpAddr) -> bool {
+        let a = self.0.clone();
+        tokio::task::spawn_blocking(move || a.ssh_failed(ip)).await.ok().and_then(Result::ok).unwrap_or(false)
+    }
+
+    // Not known (the database didn't answer): refused.
+    async fn allowed(&self, ip: std::net::IpAddr) -> bool {
+        let a = self.0.clone();
+        tokio::task::spawn_blocking(move || a.ssh_allowed(ip)).await.ok().and_then(Result::ok).unwrap_or(false)
     }
 }
 

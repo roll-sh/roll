@@ -563,7 +563,9 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
   service has none (a job does that). It needs Docker on a local socket. The dashboard's Shell
   tab is the same shell over HTTP sessions (a browser can't send the token on a WebSocket): the
   screen over SSE with its scrollback, keys and resizes as POSTs, at most 8 open per
-  environment, closed on leaving the page or after 10 idle minutes.
+  environment, closed on leaving the page or after 10 idle minutes. Plain `ssh`, `scp`, `sftp`
+  and `rsync -e ssh` with a key on the person's account are the same shell ("Plain SSH, scp and
+  rsync").
 - **Sidecars** (`run.sidecars`, roll.toml's `[[app.run.sidecars]]`, Settings → Sidecars), as Cloud
   Run's sidecars and Fly's multi-container machines: up to four containers beside each instance
   of a web service or a worker (a database proxy, an agent, a collector), in its network
@@ -5139,6 +5141,76 @@ capability, gone with the connection) connects to it on the instance's loopback,
 it's on, a closed one too. Admin, as the tunnel is; the port is in `tunnel.opened`
 (`api.rs::a_tunnel_reaches_a_private_services_port`, `docker.rs::a_tcp_service_and_a_tunnel_reach_a_sleeping_port`).
 
+## Plain SSH, scp and rsync
+
+With `ROLL_APPS_SSH_LISTEN` (`0.0.0.0:2222`; off unless set) rolld also speaks SSH (Render's SSH,
+Fly's `fly ssh console` and sftp), so a person's own `ssh`, `scp`, `sftp` and `rsync -e ssh` reach
+an instance, signed in with an SSH key on their roll account. It's the same shell as
+`roll apps ssh`, decided and audited the same way; nothing about it is decided by the listener.
+
+```sh
+roll apps ssh-keyscan >> ~/.ssh/known_hosts          # pin the host key first
+roll apps ssh --native                               # ssh -p 2222 svc_ab12.production@roll.example.com
+ssh -p 2222 shop-prod@roll.example.com               # a shell; or `… 'rails db:migrate:status'`
+rsync -a -e 'ssh -p 2222' ./seed/ shop-prod@roll.example.com:/data/seed/
+scp -P 2222 dump.sql shop-prod@roll.example.com:/tmp/  # sftp's protocol (OpenSSH 9); -O for scp's
+```
+
+- **Keys.** A person adds public keys on their account page (`POST /v1/accounts/me/ssh-keys`,
+  from a fresh session, as a passkey; docs/accounts.md, "SSH keys"): Ed25519, ECDSA, their `sk-`
+  hardware forms and RSA of 2048 bits or more, at most 20, each on one account only (a key on two
+  couldn't say who signed in). The listener finds the key by its SHA-256 fingerprint on every
+  connection; a person who can't sign in any more (disabled, deleted, outside the allowed
+  domains) has none. Public keys only: no passwords, no keyboard-interactive, no certificates.
+- **The host key** is one Ed25519 key made once in apps' store, sealed with `ROLL_SECRET_KEY`
+  (one write wins, so every node serves the same key). `GET /v1/apps/ssh` (any caller: it's
+  public) answers the listener's host, port, key, fingerprint and `known_hosts` line; the
+  service's Shell tab shows them with the `ssh` command, and `roll apps ssh-keyscan` prints the
+  line. The host is `ROLL_PUBLIC_HOST` and the listener's port, or `ROLL_APPS_SSH_PUBLIC`
+  (`host:port`) behind a load balancer.
+- **The username is the address.** An environment's hostname label (`shop-prod`, the
+  `<slug>` of `<slug>.<ROLL_APPS_DOMAIN>`), or `svc_<id>.<environment>` (a private service has no
+  hostname; `--native` prints this form, which never changes), with `.<instance>` to pick a running
+  instance (`roll apps instances`), else the one a shell would get: a web service asleep is woken
+  and held while the session lasts, a worker's running instance. A name that matches nothing
+  says exactly what one the person can't reach says.
+- **Authorized as the shell, every time.** Each SSH session (a shell, a command, sftp) is a
+  WebSocket to `GET …/environments/{env}/exec` through rolld's gated API, made in process as the
+  key's person (`roll_auth::ActAsPerson`, as a press in chat is) with the client's address:
+  roll-access decides it as their session would be, now (`admin` on the service in that
+  environment, as `…/shell` is; their company's second-factor, passkey and network policies
+  too), never cached. On a fleet the route runs on the service's owner (`Cluster::dispatch`
+  forwards the upgrade there), whichever node took the SSH connection. The route checks roll
+  secrets' reveal rule (a shell reads every variable), takes one of the environment's 8 shell
+  places (shared with `roll apps ssh` and the Shell tab), and runs the command through the
+  runtime's exec in the instance: Docker's Engine API, the command in the exec's config, never a
+  shell on the host. A refusal is the gate's words on stderr (`roll: your role in project … can't
+  admin apps there…`) and exit status 1.
+- **What runs.** `ssh host` with a terminal is a login shell (`bash -l`, else `sh -l`), resized
+  with the window; `ssh host cmd` runs `sh -c cmd` without one, its stdout and stderr apart and its
+  exit status passed back, so `rsync` (`rsync --server`) and `scp -O` (`scp -t`/`-f`) work when
+  the image has `rsync` or `scp`. The `sftp` subsystem (and OpenSSH 9's `scp`, which speaks it)
+  runs the image's own `sftp-server` from wherever its distribution keeps it
+  (`openssh-sftp-server` on Debian and Alpine), else stderr says to install it and exits 127.
+  The client's environment (`SendEnv`) isn't passed.
+- **Refused:** port forwarding both ways (`ssh -L`/`-R`/`-D`, streamlocal), agent forwarding,
+  X11, other subsystems, and every auth method but public keys.
+- **Audit.** Every session is `audit.exec.session` in the service's activity once it ends: who,
+  the instance, the client's address, start and end, bytes each way, terminal or not, the exit
+  code, and whether a command was given, never the command (it can hold a credential). The gate
+  writes roll-access's own row for the request too.
+- **Limits.** 16 connections per address and 1024 per node, 10 signed-in connections per person
+  and 10 sessions per connection (OpenSSH's MaxSessions); 30 s to sign in, 6 tries a connection,
+  rejections taking 500 ms; a key that's nobody's or a username that can't be one counts in
+  roll accounts' durable throttle (30 per address in 10 minutes, on every node), past which every
+  key is refused there. Keepalives every 30 s (four unanswered end it); a session ends after 10
+  minutes with no byte either way and after 8 hours whatever it does, a connection after 8 hours.
+  SSH's own windows (2 MiB a channel, 32 KiB packets) and a 1 MiB WebSocket message bound what
+  waits in memory.
+- `api.rs::plain_ssh_runs_commands_in_an_instance_as_the_person` (a real SSH client, the gate,
+  the fake runtime), `docker.rs::plain_ssh_rsync_and_scp_reach_a_real_instance` (this host's
+  OpenSSH and rsync against an Alpine worker).
+
 ## Local development
 
 `roll apps dev [service] [-e env] [--no-tunnels] [--allow NAME]… -- <command>` (`railway run`,
@@ -6277,6 +6349,10 @@ so the next step (a Dockerfile, the root directory) is plain.
 
 ## Not done yet
 
+- Plain SSH runs on Docker only: the Fargate runtime has no streamed exec (`Runtime::exec`; ECS
+  Exec is the way), so a session there says the command didn't start. roll cloud's edge doesn't
+  carry the SSH port yet either: on the fleet each node's `ROLL_APPS_SSH_LISTEN` needs a load
+  balancer of its own (`ROLL_APPS_SSH_PUBLIC` names it).
 - The Fargate runtime and the CodeBuild builder are built and tested against fake AWS APIs
   (`crates/apps-control/tests/fargate.rs`: a web service built, health-checked as a task, woken
   and put to sleep; a failed build; a cron run's exit code; no variable in any `RunTask` or

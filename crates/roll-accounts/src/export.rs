@@ -11,13 +11,14 @@ const LOG_LINES: usize = 1000;
 
 impl Accounts {
     /// Everything about `user` (their session `session` marked current): their account and sign-in
-    /// methods, sessions, passkeys (never a key), the places they signed in from (when, not where:
+    /// methods, sessions, passkeys (never a key), SSH public keys, the places they signed in from (when, not where:
     /// only a hash is kept), second-factor resets they asked for, their security log, and their
     /// roll tokens (names, rules, dates; never a secret).
     pub fn export(&self, user: &str, session: &str) -> Result<Value> {
         let account = self.user(user)?;
         let sessions = self.sessions_of(user, session)?;
         let passkeys = self.passkeys(user)?;
+        let ssh_keys = self.ssh_keys(user)?;
         let places: Vec<Value> = self.db.read(|c| {
             c.query("SELECT first_at, last_at FROM sign_in_places WHERE user_id = ? ORDER BY last_at DESC", params![user], |r| {
                 Ok(json!({ "first_at": r.get::<_, i64>(0)?, "last_at": r.get::<_, i64>(1)? }))
@@ -34,6 +35,7 @@ impl Accounts {
             "account": account,
             "sessions": sessions,
             "passkeys": passkeys,
+            "ssh_keys": ssh_keys,
             "sign_in_places": places,
             "second_factor_resets": resets,
             "security_log": log,

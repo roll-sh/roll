@@ -1619,6 +1619,18 @@ impl Runtime for Docker {
             None => Ok(()),
         }
     }
+
+    async fn exec(&self, name: &str, command: &str) -> anyhow::Result<super::Exec> {
+        let Some(engine) = &self.engine else { bail!("running a command needs Docker on a local socket") };
+        anyhow::ensure!(name.starts_with(super::PREFIX), "{name} isn't a roll apps instance");
+        // Through the Engine API: the command is in the exec's config, never a process's argv
+        // on this host.
+        engine.exec_piped(name, &["sh", "-c", command]).await
+    }
+
+    async fn exec_exit(&self, id: &str) -> Option<i32> {
+        self.engine.as_ref()?.exec_exit(id).await
+    }
 }
 
 /// A start's CPU: 4× the limit, at least 1 and at most 4 cores (Cloud Run's startup CPU boost):

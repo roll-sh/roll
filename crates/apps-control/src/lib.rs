@@ -76,6 +76,7 @@ pub mod sandboxes;
 pub mod peering;
 pub mod signing;
 pub mod shell;
+pub mod ssh;
 pub mod spend;
 pub mod store;
 pub mod traces;
@@ -333,6 +334,9 @@ pub struct AppsConfig {
     /// UDP services' ports (`run.udp`), at `tcp_host` too (one node only).
     pub udp_ports: Option<(u16, u16)>,
     pub tcp_host: String,
+    /// Where people reach the SSH listener (`ROLL_APPS_SSH_LISTEN`): its host and port, as
+    /// `GET /v1/apps/ssh` shows them. None: no SSH listener.
+    pub ssh: Option<(String, u16)>,
     /// Domains users can't add as custom domains (roll's own).
     pub reserved: Vec<String>,
     /// What custom domains point a CNAME at (default: the environment's own hostname).
@@ -401,6 +405,7 @@ impl AppsConfig {
             tcp_ports: None,
             udp_ports: None,
             tcp_host: "127.0.0.1".into(),
+            ssh: None,
             reserved: Vec::new(),
             cname_target: None,
             build_timeout: Duration::from_secs(30 * 60),
@@ -493,6 +498,8 @@ pub struct Apps {
     mail: std::sync::OnceLock<Arc<dyn integrations::Mailbox>>,
     /// roll code's chat ops (`chat` targets), once rolld has roll code.
     chat: std::sync::OnceLock<Arc<dyn integrations::ChatOps>>,
+    /// People's SSH keys, for the SSH listener ([`crate::ssh`]).
+    ssh_keys: std::sync::OnceLock<Arc<dyn integrations::SshKeys>>,
     /// rolld's whole API behind its gate: what a press in chat calls, as the person who pressed.
     gated: std::sync::OnceLock<axum::Router>,
     explainer: std::sync::OnceLock<Arc<dyn integrations::Explainer>>,
@@ -948,6 +955,7 @@ impl Apps {
             github: std::sync::OnceLock::new(),
             mail: std::sync::OnceLock::new(),
             chat: std::sync::OnceLock::new(),
+            ssh_keys: std::sync::OnceLock::new(),
             gated: std::sync::OnceLock::new(),
             explainer: std::sync::OnceLock::new(),
             ecr_tokens: Mutex::new(HashMap::new()),
@@ -5275,6 +5283,15 @@ impl Apps {
 
     pub(crate) fn chat_ops(&self) -> Option<Arc<dyn integrations::ChatOps>> {
         self.chat.get().cloned()
+    }
+
+    /// Who holds which SSH key, for the SSH listener. Set once.
+    pub fn set_ssh_keys(&self, keys: Arc<dyn integrations::SshKeys>) {
+        let _ = self.ssh_keys.set(keys);
+    }
+
+    pub(crate) fn ssh_keys(&self) -> Option<Arc<dyn integrations::SshKeys>> {
+        self.ssh_keys.get().cloned()
     }
 
     /// The API behind the host's gate (rolld's, with every product's routes): a press in chat is
