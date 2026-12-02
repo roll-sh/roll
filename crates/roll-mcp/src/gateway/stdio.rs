@@ -136,17 +136,20 @@ pub(super) fn service_of(url: &str) -> Option<(&str, &str)> {
     url.strip_prefix(STDIO_SCHEME)?.split_once('/').filter(|(s, e)| !s.is_empty() && !e.is_empty())
 }
 
-/// Whether the caller may also run code in `project`'s production, as a stdio server is: apps'
-/// routes are called as the operator, so a grant that reaches only `mcp` (a token's, a person's
-/// session's) never deploys a service through the gateway. No grant: the operator.
+/// Whether the caller may also run code in `project`'s production, as a stdio server is. apps'
+/// routes are called as the operator, so a token (a scoped grant, a person's token within their
+/// session) registers or changes one only when it also allows `deploy` on apps there: managing
+/// upstreams is never a way into a project's production. A person in their own session is the
+/// project's admin, as the gate decided (apps isn't a member product: a role holds no apps rule);
+/// no grant is the operator.
 pub(super) fn may_deploy(ext: &axum::http::Extensions, project: &str) -> Result<(), Error> {
     use roll_auth::scope::{Action, Outcome, Resource};
+    let Some(token) = roll_auth::Grant::on(ext).filter(|g| g.kind != roll_auth::GrantKind::Session) else { return Ok(()) };
     let there = Resource { product: "apps".into(), project: Some(project.to_string()), environment: Some(ENV.into()), protected: Some(true), ..Default::default() };
-    let grants = [roll_auth::Grant::on(ext), roll_auth::SessionGrant::on(ext)];
-    if grants.into_iter().flatten().all(|g| g.allows(&there, Action::Deploy) == Outcome::Allow) {
+    if [Some(token), roll_auth::SessionGrant::on(ext)].into_iter().flatten().all(|g| g.allows(&there, Action::Deploy) == Outcome::Allow) {
         return Ok(());
     }
-    Err(Error::Forbidden(format!("a stdio server runs as a roll apps service in project {project}: it takes deploy on apps' production there too")))
+    Err(Error::Forbidden(format!("a stdio server runs as a roll apps service in project {project}: a token registers or changes one only with deploy on apps' production there too (or its admin does, signed in)")))
 }
 
 impl Gateway {
