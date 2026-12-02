@@ -337,27 +337,33 @@ function Hours({ hours, onChange }: { hours: HoursT | undefined; onChange: (hour
         Only between
       </label>
       {hours && (
-        <div className="flex flex-wrap items-center gap-1.5">
-          <input type="time" value={hours.from} onChange={(e) => onChange({ ...hours, from: e.target.value })} className={`${input} h-7 w-24 font-mono text-[12px]`} aria-label="From" />
-          <span className="text-[12px] text-subtle">and</span>
-          <input type="time" value={hours.to} onChange={(e) => onChange({ ...hours, to: e.target.value })} className={`${input} h-7 w-24 font-mono text-[12px]`} aria-label="To" />
-          <input value={hours.tz} onChange={(e) => onChange({ ...hours, tz: e.target.value })} className={`${input} h-7 w-40 font-mono text-[12px]`} aria-label="Time zone" placeholder="Europe/Berlin" />
-          {DAYS.map((d) => {
-            const on = hours.days?.includes(d) ?? true;
-            const days = on ? (hours.days ?? [...DAYS]).filter((x) => x !== d) : DAYS.filter((x) => x === d || hours.days?.includes(x));
-            return (
-              <button
-                key={d}
-                type="button"
-                aria-pressed={on}
-                disabled={on && days.length === 0}
-                onClick={() => onChange({ ...hours, days: days.length === DAYS.length ? undefined : days })}
-                className={`rounded-full border px-2 py-0.5 text-[11px] transition-colors duration-150 ${on ? "border-fg text-fg" : "border-line text-muted hover:border-line-2"}`}
-              >
-                {d}
-              </button>
-            );
-          })}
+        // Wide enough for a 12-hour clock's AM/PM, which the browser draws by locale; the days on
+        // a row of their own so the week never breaks in two.
+        <div className="space-y-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <input type="time" value={hours.from} onChange={(e) => onChange({ ...hours, from: e.target.value })} className={`${input} h-7 w-32 font-mono text-[12px]`} aria-label="From" />
+            <span className="text-[12px] text-subtle">and</span>
+            <input type="time" value={hours.to} onChange={(e) => onChange({ ...hours, to: e.target.value })} className={`${input} h-7 w-32 font-mono text-[12px]`} aria-label="To" />
+            <input value={hours.tz} onChange={(e) => onChange({ ...hours, tz: e.target.value })} className={`${input} h-7 w-40 font-mono text-[12px]`} aria-label="Time zone" placeholder="Europe/Berlin" />
+          </div>
+          <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Days">
+            {DAYS.map((d) => {
+              const on = hours.days?.includes(d) ?? true;
+              const days = on ? (hours.days ?? [...DAYS]).filter((x) => x !== d) : DAYS.filter((x) => x === d || hours.days?.includes(x));
+              return (
+                <button
+                  key={d}
+                  type="button"
+                  aria-pressed={on}
+                  disabled={on && days.length === 0}
+                  onClick={() => onChange({ ...hours, days: days.length === DAYS.length ? undefined : days })}
+                  className={`rounded-full border px-2 py-0.5 text-[11px] transition-colors duration-150 ${on ? "border-fg text-fg" : "border-line text-muted hover:border-line-2"}`}
+                >
+                  {d}
+                </button>
+              );
+            })}
+          </div>
         </div>
       )}
       <span className="block text-[11px] text-subtle">{hours ? "Outside these hours the rules don't match (an end before the start runs past midnight)." : "Any time."}</span>
