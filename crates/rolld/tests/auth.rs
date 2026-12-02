@@ -1338,8 +1338,9 @@ async fn a_developer_writes_a_search_cluster_only_while_it_isnt_protected() {
 
 /// A person's first `roll login` then `roll run`, as the CLI makes them: Bob, a developer in
 /// `shop` (development and production), allows `roll login`'s preset on the consent screen with his
-/// session, once. His connection then finds `shop` by name and reads development's values without
-/// asking; production, protected, asks, and approved once that very request gets them.
+/// session, once; a client that only calls itself roll's CLI is refused that preset. His
+/// connection then finds `shop` by name and reads development's values without asking;
+/// production, protected, asks, and approved once that very request gets them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_persons_cli_login_runs_development_and_asks_once_for_production() {
     let home = tempfile::tempdir().unwrap();
@@ -1388,11 +1389,11 @@ async fn a_persons_cli_login_runs_development_and_asks_once_for_production() {
         assert_eq!(s, 201, "{env}: {v}");
     }
 
-    // `roll login`: a public client with a loopback redirect, and the consent screen's Allow with
-    // Bob's session (its CSRF token) and the preset the CLI asks for, as the screen starts from it.
+    // `roll login`: roll's own client (the server names it), a loopback redirect, and the consent
+    // screen's Allow with Bob's session (its CSRF token) and the preset the CLI asks for.
     let redirect = "http://127.0.0.1:43111/callback";
-    let client: serde_json::Value = http.post(format!("{api}/v1/access/oauth/register")).json(&serde_json::json!({ "client_name": "roll CLI on test", "redirect_uris": [redirect] })).send().await.unwrap().json().await.unwrap();
-    let client_id = client["client_id"].as_str().unwrap_or_else(|| panic!("{client}")).to_string();
+    let meta: serde_json::Value = http.get(format!("{api}/.well-known/oauth-authorization-server")).send().await.unwrap().json().await.unwrap();
+    let client_id = meta["roll_cli_client_id"].as_str().unwrap_or_else(|| panic!("{meta}")).to_string();
     let (s, catalog) = does(bob, reqwest::Method::GET, "/v1/access/catalog".into(), serde_json::Value::Null).await;
     assert_eq!(s, 200, "{catalog}");
     let preset = catalog["presets"].as_array().unwrap().iter().find(|p| p["id"] == "developer").unwrap_or_else(|| panic!("{catalog}"));
@@ -1404,8 +1405,13 @@ async fn a_persons_cli_login_runs_development_and_asks_once_for_production() {
     }).collect();
     // RFC 7636's example pair.
     let (verifier, challenge) = ("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
-    let consent = serde_json::json!({ "client_id": client_id, "redirect_uri": redirect, "code_challenge": challenge, "code_challenge_method": "S256", "state": "s1", "name": "roll CLI on test", "rules": rules });
-    let (s, allowed) = does(bob, reqwest::Method::POST, "/v1/access/oauth/authorize".into(), consent).await;
+    let consent = |client_id: &str, redirect: &str| serde_json::json!({ "client_id": client_id, "redirect_uri": redirect, "code_challenge": challenge, "code_challenge_method": "S256", "state": "s1", "rules": rules });
+    // Those rules are roll's CLI's only: a client that registered itself as "roll CLI" (any https
+    // redirect) is refused them, whatever it's called (#354).
+    let lookalike: serde_json::Value = http.post(format!("{api}/v1/access/oauth/register")).json(&serde_json::json!({ "client_name": "roll CLI", "redirect_uris": ["https://cli.example/cb"] })).send().await.unwrap().json().await.unwrap();
+    let (s, refused) = does(bob, reqwest::Method::POST, "/v1/access/oauth/authorize".into(), consent(lookalike["client_id"].as_str().unwrap(), "https://cli.example/cb")).await;
+    assert!(s == 400 && refused.to_string().contains("developer"), "{s} {refused}");
+    let (s, allowed) = does(bob, reqwest::Method::POST, "/v1/access/oauth/authorize".into(), consent(&client_id, redirect)).await;
     assert_eq!(s, 200, "{allowed}");
     let back = url::Url::parse(allowed["redirect"].as_str().unwrap()).unwrap();
     let code = back.query_pairs().find(|(k, _)| k == "code").unwrap().1.into_owned();

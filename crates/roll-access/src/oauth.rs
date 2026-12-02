@@ -42,7 +42,8 @@ pub fn public_router(access: Arc<Access>) -> Router {
 }
 
 /// The scopes a client may ask for: each is a preset the consent screen starts from.
-pub const SCOPES: &[&str] = &["read-only", "agent", "project", "development", "developer", "previews", "full"];
+/// Not `developer`: that one is roll's CLI's own (`store::CLI_CLIENT_ID`), never advertised.
+pub const SCOPES: &[&str] = &["read-only", "agent", "project", "development", "previews", "full"];
 
 fn api(a: &Access) -> String {
     a.config.api_url.trim_end_matches('/').to_string()
@@ -84,6 +85,8 @@ async fn server_metadata(State(a): S) -> Json<Value> {
         // Claude's express admin setup's scope too (an admin's consent; Claude's client only).
         "scopes_supported": SCOPES.iter().copied().chain([crate::enterprise::EMA_SCOPE]).collect::<Vec<_>>(),
         "authorization_response_iss_parameter_supported": true,
+        // roll's own CLI signs in under this id, never registering (`store::CLI_CLIENT_ID`).
+        "roll_cli_client_id": crate::store::CLI_CLIENT_ID,
         "client_id_metadata_document_supported": true,
         // Identity Assertion JWT Authorization Grants (ID-JAG, draft-ietf-oauth-identity-assertion-
         // authz-grant §7.2): what roll implements, never which providers it trusts.
@@ -271,6 +274,12 @@ struct Consented {
 /// them, and waits for an admin past what the policy has one approve, as their tokens do); never
 /// a token's.
 fn consented(a: &Arc<Access>, ext: &Extensions, client: &crate::store::Client, allowed: &Allowed) -> crate::Result<Consented> {
+    // The `developer` preset's rules (only environments that aren't protected, revealing there
+    // without asking) are roll's CLI's alone: any other client names itself, and one Allow would
+    // give it what #354 kept from every client.
+    if !crate::store::first_party(client) && allowed.rules.0.iter().any(|r| r.unprotected) {
+        return Err(Error::BadRequest(format!("the developer preset (rules limited to environments that aren't protected) is roll's CLI's only, not {}'s: choose another preset", client.name)));
+    }
     let mut asker = None;
     let user = match crate::api::who(a, ext)? {
         // A signed-in admin's connection is theirs (it acts as the operator while they're one).
@@ -736,12 +745,12 @@ async fn device_authorization(State(a): S, req: axum::extract::Request) -> Respo
     // A scope is a hint for the page's preset: words only.
     let scope = f.get("scope").filter(|s| s.len() <= 200 && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | ':'))).cloned();
     match known_client(&a, &client_id).await {
-        // Only a client registered to sign devices in (no redirect): one registered with a
-        // redirect is bound to it, and doesn't get tokens around it.
-        Ok(Some(c)) if c.redirect_uris.is_empty() && !a.policy_now().allows_client(&c) => {
+        // Only a client registered to sign devices in (no redirect), or roll's own CLI: one
+        // registered with a redirect is bound to it, and doesn't get tokens around it.
+        Ok(Some(c)) if (c.redirect_uris.is_empty() || crate::store::first_party(&c)) && !a.policy_now().allows_client(&c) => {
             return Error::OAuth("unauthorized_client", crate::evaluate::CLIENT_NOT_ALLOWED.into()).into_response();
         }
-        Ok(Some(c)) if c.redirect_uris.is_empty() => {}
+        Ok(Some(c)) if c.redirect_uris.is_empty() || crate::store::first_party(&c) => {}
         Ok(Some(_)) => return Error::OAuth("unauthorized_client", "this client signs in with a redirect: register one without redirect_uris for the device flow".into()).into_response(),
         Ok(None) => return Error::OAuth("invalid_client", "unknown client_id: register first".into()).into_response(),
         Err(e) => return e.into_response(),
@@ -802,7 +811,7 @@ pub async fn device_view(State(a): S, ext: Extensions, axum::extract::Path(code)
     let here = ext.get::<roll_auth::ClientIp>().and_then(|c| crate::store::network_of(&c.0.to_string()));
     Ok(Json(json!({
         "user_code": crate::store::show_user_code(&r.user_code),
-        "client": { "id": client.id, "name": client.name, "uri": client.uri },
+        "client": { "id": client.id, "name": client.name, "uri": client.uri, "first_party": crate::store::first_party(&client) },
         "not_allowed": (!a.policy_now().allows_client(&client)).then_some(crate::evaluate::CLIENT_NOT_ALLOWED),
         "scope": r.scope,
         "network": r.network,

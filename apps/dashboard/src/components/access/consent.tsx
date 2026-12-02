@@ -192,9 +192,9 @@ function Ask({ req }: { req: AuthorizeRequest }) {
   if (loaded.state !== "ready") return <LoadState loaded={loaded} what="connect this client" />;
   const {
     me,
-    catalog,
     value: [client, proposal],
   } = loaded;
+  const catalog = client.first_party ? loaded.cli : loaded.catalog;
   if (!redirectRegistered(client.redirect_uris, req.redirect_uri)) return <Problem text="The redirect isn't one this client registered." />;
   if (client.not_allowed) return <Problem title={`${client.name} can't connect`} text={`${client.not_allowed}.`} next="" />;
   const back = new URL(req.redirect_uri);
@@ -321,7 +321,12 @@ export function StepUpConfirm({
   );
 }
 
-export type Loaded<T> = { state: "loading" } | { state: "signed-out" } | { state: "error"; error: string } | { state: "ready"; me: Me; catalog: Catalog; value: T };
+export type Loaded<T> =
+  | { state: "loading" }
+  | { state: "signed-out" }
+  | { state: "error"; error: string }
+  /** `cli`: the catalogue with roll's CLI's own presets, for its consent only. */
+  | { state: "ready"; me: Me; catalog: Catalog; cli: Catalog; value: T };
 
 /**
  * What a consent page needs, loaded as the signed-in person: who they are, the catalogue they
@@ -336,7 +341,7 @@ export function useSignedInLoad<T>(load: () => Promise<T>, deps: unknown[]): Loa
         // The session too: its CSRF token goes with Allow. This page opens outside the app's
         // shell (the CLI's or an MCP client's link), and nothing else here loads it.
         const [me, catalog, value] = await Promise.all([accessApi.me(), accessApi.catalog(), load(), refreshSession()]);
-        setLoaded({ state: "ready", me, catalog: catalogFor(catalog, me), value });
+        setLoaded({ state: "ready", me, catalog: catalogFor(catalog, me), cli: catalogFor(catalog, me, true), value });
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         if (/token|401|unauthori/i.test(msg)) {

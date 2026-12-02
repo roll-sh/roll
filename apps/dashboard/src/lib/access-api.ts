@@ -122,6 +122,8 @@ export interface OAuthClient {
   last_used_at: number | null;
   /** Why roll's policy (`oauth_clients`) won't let it connect; absent when it may. */
   not_allowed?: string;
+  /** roll's own CLI (`roll login`): the only client offered `cli_only` presets. */
+  first_party?: boolean;
 }
 
 /** A token's MCP offer: its tools, its prompts and what the list costs an agent's context. */
@@ -489,6 +491,8 @@ export interface Preset {
   description: string;
   /** `resources: "project"` stands for the project the user picks. */
   rules: (Omit<Rule, "resources"> & { resources: Rule["resources"] | "project" })[];
+  /** roll's CLI's own (`developer`): offered only on its consent, and refused for any other client. */
+  cli_only?: boolean;
 }
 
 export interface Catalog {
@@ -522,9 +526,11 @@ export function waitsForAdmin(me: Me | null, rules: Rule[], askOtherwise: boolea
 }
 
 /** The catalogue as `me` may use it: a user's tokens reach only what their account does. */
-export function catalogFor(c: Catalog, me: Me | null): Catalog {
-  if (me?.kind !== "user") return c;
-  return { ...c, products: c.products.filter((p) => me.reach.includes(p)) };
+export function catalogFor(c: Catalog, me: Me | null, cli = false): Catalog {
+  // roll's CLI's own presets appear only when it's the CLI asking (`OAuthClient.first_party`).
+  const presets = cli ? c.presets : c.presets.filter((p) => !p.cli_only);
+  if (me?.kind !== "user") return { ...c, presets };
+  return { ...c, presets, products: c.products.filter((p) => me.reach.includes(p)) };
 }
 
 /** How long a rotated token's old secret may keep working, in seconds (0: it stops at once). */
@@ -662,7 +668,7 @@ export interface Consent extends Allowed {
 /** A device signing in (RFC 8628), as the person who entered its code sees it. */
 export interface DeviceRequest {
   user_code: string;
-  client: { id: string; name: string; uri?: string | null };
+  client: { id: string; name: string; uri?: string | null; first_party?: boolean };
   scope?: string | null;
   /** The network it asked from (`203.0.113.0/24`), to tell it isn't yours. */
   network?: string | null;

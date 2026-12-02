@@ -81,12 +81,14 @@ machine client made them.
 `roll login` signs a person's CLI in through the browser, as `gh auth login` and Doppler's,
 Infisical's and 1Password's CLIs do, rather than a token pasted into a shell profile:
 
-- It registers itself as a public client (RFC 7591, named "roll CLI on <host>") with a loopback
-  redirect on a port it holds (`http://127.0.0.1:<port>/callback`, RFC 8252), and opens the consent
-  screen with PKCE (S256), a fresh `state`, and `--scope` (default `developer`) as the preset the
-  screen starts from. The person chooses what it may do there, as for any MCP client; a person's
-  login waits for an admin the same way (`approve_people`). The screen says when the rules reveal
-  without asking, since any client can ask for the same preset.
+- It signs in as roll's own public client, `roll-cli` (the server's metadata names it as
+  `roll_cli_client_id`; it's built in, never registered, so no registration or metadata document
+  can be it), with a loopback redirect on a port it holds (`http://127.0.0.1:<port>/callback`, RFC
+  8252: its only redirects, on any port) or a device code, and opens the consent screen with PKCE
+  (S256), a fresh `state`, and `--scope` (default `developer`) as the preset the screen starts
+  from. The person chooses what it may do there, as for any MCP client; a person's login waits for
+  an admin the same way (`approve_people`). The screen says when the rules reveal without asking.
+  Against a roll that names no such client it registers itself as before (RFC 7591).
 - The consent screen loads the person's session itself (`GET /v1/accounts/session`, for the CSRF
   token Allow sends): it opens outside the app's shell, from the CLI's or a client's link.
 - **The server is the API it was pointed at** (RFC 8414 3.3): its metadata's `issuer` must be the
@@ -983,11 +985,17 @@ them; `project` means the workspace project the user picks).
 | Agent, asks before destructive (the consent screen's default) | every product, `*`: `read` `write`; `delete` `reveal` `deploy` ask |
 | This project only | every product, the project: `read` `write`; `delete` `reveal` `deploy` ask |
 | Dev environment only | every product, the project, environments `development`: `read` `write` `delete`; `reveal` ask |
-| Developer's CLI (`roll login`'s) | every product, the project: `read`; `write` `delete` `reveal` `deploy` ask. And where the environment isn't protected (`unprotected`, never `production`): `read` `write` `reveal`; `delete` ask |
+| Developer's CLI (`roll login`'s only) | every product, the project: `read`; `write` `delete` `reveal` `deploy` ask. And where the environment isn't protected (`unprotected`, never `production`): `read` `write` `reveal`; `delete` ask |
 | Previews only | every product, `*`, environments `preview`: `read` `write` `delete`; `reveal` ask |
 | Full access | every product, `*`: every action (expiry still applies) |
 
-Presets ask before they reveal (#354), with one exception: `developer` (`roll login`'s). A person's own
+Presets ask before they reveal (#354), with one exception: `developer`, roll's CLI's only. It's
+offered on `roll-cli`'s consent and device pages alone and isn't in `scopes_supported`, and a
+consent or a device's approval refuses its rules (any rule limited to `unprotected` environments)
+for every other client. A client's name is its own claim (RFC 7591 §5): one registered as "roll
+CLI" with any redirect, or a device code started under any other client, never gets it. A device
+code started under `roll-cli` itself can still be sent to a person (RFC 8628 §5.4); its page says
+when it was asked from another network than the browser's. A person's own
 CLI acts within their session, so it reveals without asking only where their role already does
 (docs/members.md, D3). Protected environments, production included, still ask, as do delete and
 deploy; agents' calls with such a token are still held by an admin's `agents_ask`; and the consent

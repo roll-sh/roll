@@ -1,7 +1,8 @@
 //! `roll login` and `roll logout`: a person signs the CLI in through the browser, as `gh auth
-//! login` does (docs/permissions.md, "Signing the CLI in"). The CLI registers itself as a public
-//! OAuth client (RFC 7591) with a loopback redirect on a port it holds (RFC 8252), opens roll's
-//! consent screen with PKCE, and keeps what the exchange answers in `~/.config/roll/logins.json`
+//! login` does (docs/permissions.md, "Signing the CLI in"). The CLI signs in as roll's own public
+//! OAuth client (the server's `roll_cli_client_id`; registering as one, RFC 7591, on an older roll)
+//! with a loopback redirect on a port it holds (RFC 8252), opens roll's consent screen with PKCE,
+//! and keeps what the exchange answers in `~/.config/roll/logins.json`
 //! (0600), one entry per API URL. Commands use it only when no other credential is set
 //! (`ROLL_TOKEN`, `ROLL_IDENTITY`, `ROLL_ADMIN_TOKEN`), refreshing it as it ends; `roll logout`
 //! revokes it and forgets it.
@@ -332,11 +333,18 @@ struct Server {
     revocation: String,
     /// RFC 8628's, when the server signs devices in.
     device: Option<String>,
+    /// roll's own client id for its CLI (`roll_cli_client_id`): used rather than registering, so the
+    /// consent screen knows it's roll's CLI and offers its `developer` preset. An older roll has
+    /// none: the CLI registers then, as any client does.
+    cli_client: Option<String>,
 }
 
-/// Register the CLI as a public client: with a loopback redirect, or (`None`) for the device
-/// flow only.
+/// The CLI's client id: roll's own when the server has one, else registered as a public client
+/// with a loopback redirect, or (`None`) for the device flow only.
 async fn register(http: &reqwest::Client, server: &Server, redirect: Option<&str>) -> anyhow::Result<String> {
+    if let Some(id) = &server.cli_client {
+        return Ok(id.clone());
+    }
     let name = format!("roll CLI on {}", hostname());
     let body = match redirect {
         Some(r) => json!({ "client_name": name, "redirect_uris": [r], "token_endpoint_auth_method": "none", "grant_types": ["authorization_code", "refresh_token"] }),
@@ -406,6 +414,7 @@ pub async fn login(api: &str, json_out: bool, l: Login) -> anyhow::Result<()> {
         register: str_of(&meta, "registration_endpoint")?,
         revocation: str_of(&meta, "revocation_endpoint")?,
         device: meta["device_authorization_endpoint"].as_str().map(str::to_string),
+        cli_client: meta["roll_cli_client_id"].as_str().filter(|id| !id.is_empty() && id.len() <= 64).map(str::to_string),
     };
     trusted(api, &server)?;
     // Over SSH the browser is on another machine: a code to enter there beats a redirect to a

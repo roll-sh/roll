@@ -61,6 +61,10 @@ describe("the builder", () => {
     const user = { kind: "user" as const, user: { id: "usr_a", handle: "a" }, reach: ["code", "agents", "workspace"], locked: true };
     expect(catalogFor(c, user).products).toEqual(["workspace", "code", "agents"]);
     expect(catalogFor(c, { kind: "operator", locked: true }).products).toEqual(c.products);
+    // roll's CLI's own preset is offered on its consent only.
+    const cli = { ...c, presets: [...c.presets, { id: "developer", name: "", description: "", rules: [], cli_only: true }] };
+    expect(catalogFor(cli, null).presets.map((p) => p.id)).not.toContain("developer");
+    expect(catalogFor(cli, null, true).presets.map((p) => p.id)).toContain("developer");
   });
 
   it("keeps a product narrowed to some resources, next to the others' place", () => {
