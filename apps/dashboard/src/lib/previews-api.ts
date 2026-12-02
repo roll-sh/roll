@@ -65,6 +65,9 @@ export interface MaskSuggestion {
   path: string;
   rule: string;
   why: string;
+  /** Postgres: the columns the rule is carried to (`schema.table.column`), those of the foreign
+   * keys that reference this key, so they keep matching it. */
+  carries?: string[];
 }
 
 export interface MaskSuggestions {

@@ -3,7 +3,7 @@
 //! The parent is never touched. NoSQL masks are a read policy instead (`Brancher::mask`), which
 //! can't hide a key column ([`nosql_key_masks`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The rules a column can have.
 pub const RULES: &str = "null, redact, hash, email, fixed:<value>, name, first_name, last_name, phone, address, street, city, postcode or format";
@@ -92,6 +92,109 @@ impl std::fmt::Debug for Plan {
 struct Rewrite {
     whole: Option<String>,
     paths: Vec<(Vec<String>, String)>,
+    /// A foreign key's side: a key a rule is carried from, or a column that references one
+    /// ([`carry`]). Written one-to-one whatever its own indexes say (a word-list rule writes what
+    /// `format` does), so both sides map one value to the same one.
+    key: bool,
+    /// Its rule is the key's it references ([`carry`]), over any of its own.
+    carried: bool,
+    /// Always set aside, then taken back (`roll_park`): it references a key `ON UPDATE
+    /// RESTRICT`, whose check reads the key's old values at once (it can't be deferred).
+    aside: bool,
+}
+
+/// What a foreign key's `ON UPDATE` does as its key changes (`pg_constraint.confupdtype`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+pub enum OnUpdate {
+    #[serde(rename = "a")]
+    NoAction,
+    #[serde(rename = "r")]
+    Restrict,
+    #[serde(rename = "c")]
+    Cascade,
+    #[serde(rename = "n")]
+    SetNull,
+    #[serde(rename = "d")]
+    SetDefault,
+}
+
+/// A foreign key of the branch being masked, as `pg_constraint` has it there (a partition's
+/// copies of its table's left out): what [`postgres`] carries a key's rule along.
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+pub struct ForeignKey {
+    pub name: String,
+    /// Its table (`schema`, `table`) and columns.
+    pub table: (String, String),
+    pub columns: Vec<String>,
+    /// The table it references, then each table that one is a partition or child of, upward: a
+    /// rule on a column of any of them rewrites the key (an `UPDATE` reaches its partitions).
+    pub references: Vec<(String, String)>,
+    /// The key's columns, pair by pair with `columns`.
+    pub referenced: Vec<String>,
+    pub on_update: OnUpdate,
+    /// PostgreSQL 18's `NOT ENFORCED`: nothing checks it, but its pairs are carried all the same.
+    pub enforced: bool,
+}
+
+/// Carries each masked key's rule to the columns that reference it (Neon's anonymized branches,
+/// Tonic's consistency across tables). Where a foreign key `ON UPDATE NO ACTION` or `RESTRICT`
+/// references a column with a rule for all of it (on its table, or on a table it's a partition or
+/// child of), the foreign key's own column of that pair takes the same rule, over any rule of its
+/// own, and so on down (a column that references that column). Under the project's salt both
+/// sides of every pair then get the same output, so the keys hold and joins match. A cascade
+/// (`CASCADE`, `SET NULL`, `SET DEFAULT`) is Postgres's own to carry, and a rule for a path
+/// inside a key's JSON isn't carried. The foreign keys it carried rules along, by index into
+/// `keys`; or why it can't (a column that references two keys with different rules).
+fn carry(tables: &mut BTreeMap<(String, String), BTreeMap<String, Rewrite>>, keys: &[ForeignKey]) -> Result<BTreeSet<usize>, String> {
+    let mut along = BTreeSet::new();
+    loop {
+        let mut changed = false;
+        for (i, fk) in keys.iter().enumerate() {
+            if !matches!(fk.on_update, OnUpdate::NoAction | OnUpdate::Restrict) {
+                continue;
+            }
+            for (column, key) in fk.columns.iter().zip(&fk.referenced) {
+                let Some((at, rule)) = fk.references.iter().find_map(|t| Some((t.clone(), tables.get(t)?.get(key)?.whole.clone()?))) else { continue };
+                along.insert(i);
+                if let Some(k) = tables.get_mut(&at).and_then(|t| t.get_mut(key)) {
+                    k.key = true;
+                }
+                let to = tables.entry(fk.table.clone()).or_default().entry(column.clone()).or_default();
+                if to.carried && to.whole.as_deref() != Some(rule.as_str()) {
+                    let (schema, table) = &fk.table;
+                    return Err(format!(
+                        "{schema}.{table}.{column} references keys masked by different rules ({rule} and {}): a column takes the rule of the key it references, so give those keys one rule",
+                        to.whole.as_deref().unwrap_or_default()
+                    ));
+                }
+                if !to.carried {
+                    (to.whole, to.carried, to.key) = (Some(rule.clone()), true, true);
+                    to.paths.clear();
+                    changed = true;
+                }
+                if fk.on_update == OnUpdate::Restrict && REALISTIC.contains(&rule.as_str()) && !to.aside {
+                    to.aside = true;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return Ok(along);
+        }
+    }
+}
+
+/// The tables in the order their rows are rewritten: one whose foreign key a rule was carried
+/// along before the table it references, so a key `ON UPDATE RESTRICT` (checked at once, never
+/// deferred) never sees a row that still holds its old value. In a cycle, by name.
+fn write_order<'a>(tables: impl Iterator<Item = &'a (String, String)>, along: &[&ForeignKey]) -> Vec<&'a (String, String)> {
+    let mut left: Vec<&(String, String)> = tables.collect();
+    let mut order = Vec::with_capacity(left.len());
+    while !left.is_empty() {
+        let next = left.iter().position(|t| !along.iter().any(|fk| fk.references.contains(*t) && fk.table != **t && left.contains(&&fk.table))).unwrap_or(0);
+        order.push(left.remove(next));
+    }
+    order
 }
 
 /// A mask's column (`schema.table.column`) and, past it, the path inside the column's JSON
@@ -138,7 +241,7 @@ const DDL_BEGINS: &str = "SET LOCAL session_replication_role = replica;\n";
 /// Before the rows are rewritten: foreign keys hold again.
 const DDL_ENDS: &str = "SET LOCAL session_replication_role = origin;\n";
 
-pub fn postgres(columns: &BTreeMap<String, String>, salt: &Salt) -> Result<Plan, String> {
+pub fn postgres(columns: &BTreeMap<String, String>, keys: &[ForeignKey], salt: &Salt) -> Result<Plan, String> {
     let mut tables: BTreeMap<(String, String), BTreeMap<String, Rewrite>> = BTreeMap::new();
     for (path, rule) in columns {
         let Some(([schema, table, column], inside)) = split_path(path) else { return Err(format!("{path:?} isn't schema.table.column")) };
@@ -152,6 +255,7 @@ pub fn postgres(columns: &BTreeMap<String, String>, salt: &Salt) -> Result<Plan,
             false => rewrite.paths.push((inside.iter().map(|p| p.to_string()).collect(), rule.to_string())),
         }
     }
+    let along: Vec<&ForeignKey> = carry(&mut tables, keys)?.into_iter().map(|i| &keys[i]).collect();
     // The salt, as each statement reads it: written once for the transaction (below), so it's in
     // the statement's text once, into a temporary table the superuser this runs as owns. Not a
     // setting: any code that runs in the session reads those, whoever it runs as, and could keep
@@ -173,6 +277,10 @@ pub fn postgres(columns: &BTreeMap<String, String>, salt: &Salt) -> Result<Plan,
         for (column, rewrite) in rewrites {
             let c = ident(column);
             let unique = format!("(SELECT pg_temp.roll_unique({rel}, {}))", literal(column));
+            // A key's side is one-to-one whatever its indexes say; one that references a key
+            // `ON UPDATE RESTRICT` is always set aside first.
+            let one_to_one = if rewrite.key { "true".to_string() } else { unique.clone() };
+            let aside = if rewrite.aside { "true".to_string() } else { unique.clone() };
             let value = match &rewrite.whole {
                 Some(rule) => match rule.as_str() {
                     "null" => "NULL".to_string(),
@@ -180,8 +288,8 @@ pub fn postgres(columns: &BTreeMap<String, String>, salt: &Salt) -> Result<Plan,
                     "hash" => format!("md5({SALT} || {c}::text)"),
                     "email" => format!("CASE WHEN {c} IS NULL THEN NULL ELSE 'user-' || left(md5({SALT} || {c}::text), 12) || '@example.invalid' END"),
                     r if REALISTIC.contains(&r) => {
-                        table.back.push((unique.clone(), format!("{c} = CASE WHEN {unique} THEN pg_temp.roll_unpark({c}::text) ELSE {c} END")));
-                        format!("pg_temp.roll_mask({}, {SALT}, {c}::text, {unique}, {unique})", literal(r))
+                        table.back.push((aside.clone(), format!("{c} = CASE WHEN {aside} THEN pg_temp.roll_unpark({c}::text) ELSE {c} END")));
+                        format!("pg_temp.roll_mask({}, {SALT}, {c}::text, {one_to_one}, {aside})", literal(r))
                     }
                     r => literal(r.strip_prefix("fixed:").unwrap_or(r)),
                 },
@@ -289,12 +397,37 @@ pub fn postgres(columns: &BTreeMap<String, String>, salt: &Salt) -> Result<Plan,
     );
     update.push_str("DO $roll$ DECLARE r record; BEGIN FOR r IN SELECT DISTINCT rel FROM roll_triggers LOOP EXECUTE pg_catalog.format('ALTER TABLE ONLY %s DISABLE TRIGGER USER', r.rel); END LOOP; \
                      FOR r IN SELECT * FROM roll_rules LOOP EXECUTE pg_catalog.format('ALTER TABLE %s DISABLE RULE %I', r.rel, r.rulename); END LOOP; END $roll$;\n");
+    // The foreign keys a rule is carried along are checked once every row is rewritten, not as
+    // each table is: a key's new values and the rows that reference them are written by separate
+    // statements, so in between one side holds values the other doesn't yet. Each is made
+    // `DEFERRABLE INITIALLY DEFERRED` for this transaction (its triggers only: no other row of the
+    // catalog, no name, no index changes, and nothing is dropped and made again), checked in full
+    // by Postgres's own triggers before anything is put back (`SET CONSTRAINTS ALL IMMEDIATE`: a
+    // pair that doesn't match fails the masking), then put back exactly as it was. Rows are still
+    // rewritten in `origin`: every foreign key holds. A key `ON UPDATE RESTRICT` is checked at once
+    // whatever its constraint says, which [`write_order`] and [`Rewrite::aside`] answer.
+    let defer: Vec<&&ForeignKey> = along.iter().filter(|fk| fk.enforced).collect();
+    if !defer.is_empty() {
+        let (rels, names): (Vec<String>, Vec<String>) = defer.iter().map(|fk| (literal(&format!("{}.{}", ident(&fk.table.0), ident(&fk.table.1))), literal(&fk.name))).unzip();
+        update.push_str(&format!(
+            "CREATE TEMP TABLE roll_defer ON COMMIT DROP AS SELECT k.conrelid::regclass::text AS rel, k.conname, k.condeferrable, k.condeferred FROM pg_catalog.pg_constraint k              JOIN unnest(ARRAY[{}]::regclass[], ARRAY[{}]::text[]) AS d(rel, name) ON k.conrelid = d.rel AND k.conname = d.name WHERE k.contype = 'f' AND k.conparentid = 0;\n\
+             DO $roll$ DECLARE r record; BEGIN FOR r IN SELECT * FROM roll_defer LOOP EXECUTE pg_catalog.format('ALTER TABLE %s ALTER CONSTRAINT %I DEFERRABLE INITIALLY DEFERRED', r.rel, r.conname); END LOOP; END $roll$;\n",
+            rels.join(", "),
+            names.join(", ")
+        ));
+    }
     // For this transaction only (dropped at its end; temporary, so never in the write-ahead log),
     // readable by the superuser alone, and made while no event trigger fires (it's DDL).
     update.push_str(&format!("CREATE TEMP TABLE roll_salt ON COMMIT DROP AS SELECT {}::text AS salt;\n", literal(salt.expose())));
     update.push_str(DDL_ENDS);
     let mut after = Vec::new();
-    for ((schema, table), sets) in &sets {
+    // Every table's rewrite, then what each set aside taken back, in [`write_order`]: a column
+    // that references a key `ON UPDATE RESTRICT` is set aside before the key is rewritten, and
+    // taken back before the key's own values are, so the key never sees a row that still holds
+    // one of its old values (set-aside values start where no value does).
+    let order = write_order(sets.keys().copied(), &along);
+    for at in &order {
+        let ((schema, table), sets) = (at, &sets[at]);
         let t = format!("{}.{}", ident(schema), ident(table));
         let rewrite = format!("UPDATE {t} SET {}", sets.rewrite.join(", "));
         // Run where its rows are counted against the table's, and where a unique index that isn't
@@ -302,6 +435,12 @@ pub fn postgres(columns: &BTreeMap<String, String>, salt: &Salt) -> Result<Plan,
         // with why (`roll_rewrite`). The statement goes in as one literal.
         let columns: Vec<String> = sets.json.iter().map(|c| literal(c)).collect();
         update.push_str(&format!("SELECT pg_temp.roll_rewrite({}, {}::regclass, ARRAY[{}]::text[]);\n", literal(&rewrite), literal(&t), columns.join(", ")));
+        // Maintenance runs as the table's owner, with a safe search_path (PostgreSQL 17+).
+        after.push(format!("VACUUM (FULL, ANALYZE) {t}"));
+    }
+    for at in &order {
+        let ((schema, table), sets) = (at, &sets[at]);
+        let t = format!("{}.{}", ident(schema), ident(table));
         // The values set aside, taken back: only where a unique index covers one of the columns
         // or reads one of the paths (a second pass over the table, so not where none does).
         if !sets.back.is_empty() {
@@ -309,10 +448,17 @@ pub fn postgres(columns: &BTreeMap<String, String>, salt: &Salt) -> Result<Plan,
             let any: Vec<&str> = sets.back.iter().map(|(when, _)| when.as_str()).collect();
             update.push_str(&format!("UPDATE {t} SET {} WHERE {};\n", back.join(", "), any.join(" OR ")));
         }
-        // Maintenance runs as the table's owner, with a safe search_path (PostgreSQL 17+).
-        after.push(format!("VACUUM (FULL, ANALYZE) {t}"));
+    }
+    if !defer.is_empty() {
+        update.push_str("SET CONSTRAINTS ALL IMMEDIATE;\n");
     }
     update.push_str(DDL_BEGINS);
+    if !defer.is_empty() {
+        update.push_str(
+            "DO $roll$ DECLARE r record; BEGIN FOR r IN SELECT * FROM roll_defer LOOP EXECUTE pg_catalog.format('ALTER TABLE %s ALTER CONSTRAINT %I %s', r.rel, r.conname, \
+             CASE WHEN NOT r.condeferrable THEN 'NOT DEFERRABLE' WHEN r.condeferred THEN 'DEFERRABLE INITIALLY DEFERRED' ELSE 'DEFERRABLE INITIALLY IMMEDIATE' END); END LOOP; END $roll$;\n",
+        );
+    }
     update.push_str(
         "DO $roll$ DECLARE r record; BEGIN FOR r IN SELECT * FROM roll_triggers LOOP EXECUTE pg_catalog.format('ALTER TABLE ONLY %s %s TRIGGER %I', r.rel, \
          CASE r.tgenabled WHEN 'A' THEN 'ENABLE ALWAYS' WHEN 'R' THEN 'ENABLE REPLICA' WHEN 'D' THEN 'DISABLE' ELSE 'ENABLE' END, r.tgname); END LOOP; \
@@ -466,6 +612,9 @@ pub struct Column {
     pub unique: bool,
     /// What a mask may write into it, whatever its name says (Postgres's constraints and types).
     pub takes: Takes,
+    /// Postgres: the columns (`schema.table.column`) of the foreign keys that point at it, which a
+    /// rule on it is carried to ([`ForeignKey`]; a cascade's are rewritten with it).
+    pub carries: Vec<String>,
 }
 
 /// What a mask may write into a column without failing the masking (and the preview with it).
@@ -477,9 +626,9 @@ pub enum Takes {
     /// Only a null: an array, a range, an enum or a composite (no text or typed value of
     /// [`RULES`] fits one), or a column of a foreign key (another value would point nowhere).
     Null,
-    /// Nothing: another value or a null could break what holds it (a foreign key other rows
-    /// point at, a CHECK, a domain's constraints, a unique index's expression or predicate, an
-    /// exclusion constraint, a partition key).
+    /// Nothing: another value or a null could break what holds it (a CHECK, a domain's
+    /// constraints, a unique index's expression or predicate, an exclusion constraint, a
+    /// partition key; a key whose rule couldn't be carried to a column that references it).
     Nothing,
 }
 
@@ -521,6 +670,8 @@ impl Personal {
 pub struct Suggestion {
     pub rule: String,
     pub why: &'static str,
+    /// The columns the rule is carried to: a key's foreign keys' ([`Column::carries`]).
+    pub carries: Vec<String>,
 }
 
 /// A name's words, lowercase: `snake_case`, `camelCase`, `kebab-case`, dots and acronyms
@@ -858,7 +1009,7 @@ pub fn suggest(kind: crate::Kind, c: &Column) -> Option<Suggestion> {
         crate::Kind::Nosql => nosql_rule(what),
         _ => return None,
     };
-    Some(Suggestion { rule, why: what.why() })
+    Some(Suggestion { rule, why: what.why(), carries: c.carries.clone() })
 }
 
 /// A NoSQL schema's columns (roll nosql's `/schema`) that can be masked: not the system
@@ -936,7 +1087,7 @@ mod tests {
         .into_iter()
         .map(|(a, b)| (a.to_string(), b.to_string()))
         .collect();
-        let p = super::postgres(&cols, &super::Salt::new("s4lt")).unwrap();
+        let p = super::postgres(&cols, &[], &super::Salt::new("s4lt")).unwrap();
         assert!(p.update.starts_with("BEGIN;\n") && p.update.ends_with("COMMIT;"), "{}", p.update);
         assert!(p.update.contains("SET LOCAL search_path = pg_catalog, pg_temp"), "only the catalog's names: {}", p.update);
         assert!(p.update.contains("ALTER TABLE ONLY %s DISABLE TRIGGER USER") && p.update.contains("ENABLE ALWAYS"), "triggers off, then back as they were: {}", p.update);
@@ -968,7 +1119,7 @@ mod tests {
         assert_eq!(p.after.len(), 5, "three tables' vacuums, the views, a checkpoint");
         assert!(!format!("{p:?}").contains("s4lt"), "the salt is in no Debug: {p:?}");
         assert!(p.update.contains("SET LOCAL log_min_error_statement = 'panic'") && p.update.contains("\nSET log_min_duration_statement = -1"), "nor in the server's log if the rewrite fails or runs long: {}", p.update);
-        assert!(super::postgres(&[("a.b.c".to_string(), "mask_default()".to_string())].into_iter().collect(), &super::Salt::new("s")).is_err());
+        assert!(super::postgres(&[("a.b.c".to_string(), "mask_default()".to_string())].into_iter().collect(), &[], &super::Salt::new("s")).is_err());
     }
 
 }
