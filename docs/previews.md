@@ -4442,8 +4442,10 @@ page uploads counted per visit (#1616, roll apps' gate the same in #1608); a not
 reaching someone through a `note` event and mail (#1612); subsetting (#1623); and a branch that moved
 with no change waking its preview at the next pass (#1600).
 
-1. **Open notes holding a change**, in review in its own pull request: a `notes: check | required` rule shaped like `visual_review`
-   (Vercel's check for unresolved comments).
+1. **Open notes holding a change**, in review in its own pull request: the project's `notes` rule,
+   shaped like `visual_review` (Vercel's check for unresolved comments): `check` posts `roll/notes`,
+   pending while any note on the change's preview is open; `required` is also a `notes` blocker
+   until every one is resolved ("Open notes can hold a change", above).
 2. **CI into a private preview by its OIDC token**, in review in its own pull request (`bypass_issuers` through `roll-oidc`), retiring
    the shared bypass secret (Vercel's Trusted Sources).
 3. **@mentions on notes and mail to the whole thread** (Vercel's comments).
