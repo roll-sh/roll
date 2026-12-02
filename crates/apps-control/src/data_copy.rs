@@ -1,6 +1,7 @@
 //! Moving a database's data in (`POST …/environments/{env}/data/copy`, `roll apps data copy`;
 //! Heroku's `pg:copy`, Fly's `fly pg import`): a Postgres database somewhere else copied into the
-//! one the service is linked to.
+//! one the service is linked to. A `redis://` source is copied into the linked roll Redis
+//! instead ([`crate::redis_copy`]): the source's URL decides which.
 //!
 //! - **Where it runs.** One-off containers of the official `postgres` image (its client tools,
 //!   at the linked database's major version, pinned by digest) on the environment's network, as
@@ -36,7 +37,7 @@
 //!   (`ROLL_APPS_ALLOW_PRIVATE`). A source somewhere else is dialed at the address rolld checked
 //!   (`PGHOSTADDR`), so a name can't answer differently inside the network.
 //!
-//! Redis and volume copies aren't here yet.
+//! Volume copies aren't here yet.
 
 use crate::integrations::{Asker, CopyLogin, DATA_COPY_USE};
 use crate::logs::Stream;
@@ -54,16 +55,16 @@ use tokio_util::sync::CancellationToken;
 /// `--restrict-key` (16.10, 17.6 and 18 on), which the script needs.
 pub const DEFAULT_IMAGE: &str = "postgres:18.7-alpine@sha256:ff64c9e3bdf8e2120107d3559de8db314e8305f7e38c5105903c6295876738ff";
 /// How long a copy may run, and its container's size.
-const TIMEOUT: Duration = Duration::from_secs(12 * 3600);
-const SIZE: (f64, u32) = (1.0, 1024);
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(12 * 3600);
+pub(crate) const SIZE: (f64, u32) = (1.0, 1024);
 /// Copies running at once in an environment (they're jobs, and count among its jobs too).
 const MAX_PER_ENV: usize = 1;
 /// The exit codes the script ends with, beside the tools' own.
-const EXIT_NOT_EMPTY: i32 = 64;
-const EXIT_TARGET: i32 = 65;
-const EXIT_SOURCE: i32 = 66;
-const EXIT_RESTORE: i32 = 67;
-const EXIT_DUMP: i32 = 68;
+pub(crate) const EXIT_NOT_EMPTY: i32 = 64;
+pub(crate) const EXIT_TARGET: i32 = 65;
+pub(crate) const EXIT_SOURCE: i32 = 66;
+pub(crate) const EXIT_RESTORE: i32 = 67;
+pub(crate) const EXIT_DUMP: i32 = 68;
 const EXIT_EXTENSION: i32 = 69;
 const EXIT_TOOLS: i32 = 70;
 /// A source that can't be followed (`follow`): its `wal_level`, its version, a table with no
@@ -114,8 +115,6 @@ case when '$ROLL_COPY_PUBLICATION' = '' then '-' when exists (select 1 from pg_c
     " order by 1 limit 3) s), '-')"
 );
 
-/// The source's sequences that were ever used, with their `last_value` (names as hex), for a
-/// cutover to set in the target. One the source's role can't read has no `last_value` here.
 /// The source's next transaction id (32 bits, from `age`, which reads it without taking one), or
 /// `busy` when a transaction holds one (`txid_current_snapshot`'s in-progress list, or an id
 /// past its `xmax`), then its WAL position, read after both. Every write takes a transaction id,
@@ -127,6 +126,8 @@ and pg_catalog.txid_snapshot_xmax(s) % 4294967296 = (pg_catalog.age('3'::xid)::b
 then ((pg_catalog.age('3'::xid)::bigint + 4294967299) % 4294967296)::text else 'busy' end, pg_catalog.pg_current_wal_lsn() \
 from (select pg_catalog.txid_current_snapshot() s) x";
 
+/// The source's sequences that were ever used, with their `last_value` (names as hex), for a
+/// cutover to set in the target. One the source's role can't read has no `last_value` here.
 const SEQUENCES_SQL: &str = "select encode(convert_to(schemaname, 'UTF8'), 'hex'), encode(convert_to(sequencename, 'UTF8'), 'hex'), last_value from pg_catalog.pg_sequences where last_value is not null order by 1, 2 limit 10001";
 
 /// What the containers run (`{extensions}`: [`EXTENSIONS_SQL`]). Each side's connection is in
@@ -352,7 +353,7 @@ fn extensions(lines: &[String], nonce: &str) -> std::result::Result<Vec<Extensio
 
 /// An environment's slot for one copy, held from before anything is made for it until its job
 /// has one: gone with this.
-struct Slot(Arc<Apps>, String);
+pub(crate) struct Slot(Arc<Apps>, String);
 
 impl Drop for Slot {
     fn drop(&mut self) {
@@ -384,11 +385,12 @@ impl std::fmt::Debug for Conn {
 
 impl Conn {
     /// A `postgres://` URL's parts. `what` names the side in an error, which never holds any of
-    /// the URL but a query parameter's name.
+    /// the URL (an unknown parameter's name can be a slice of a password with a `?` in it). A
+    /// parameter given twice is refused: what's checked and what connects read the same one.
     pub(crate) fn parse(url: &url::Url, what: &str) -> Result<Conn> {
         let bad = |why: &str| Error::BadRequest(format!("{what} {why}"));
         if !matches!(url.scheme(), "postgres" | "postgresql") {
-            return Err(bad("isn't a postgres:// URL"));
+            return Err(bad("isn't a postgres:// or redis:// URL"));
         }
         let dec = |s: &str| percent_encoding::percent_decode_str(s).decode_utf8().map(|c| c.into_owned()).map_err(|_| bad("has a part that isn't UTF-8"));
         let host = url.host_str().map(|h| h.trim_start_matches('[').trim_end_matches(']').to_string()).filter(|h| !h.is_empty() && !h.contains(',')).ok_or_else(|| bad("names no host"))?;
@@ -403,13 +405,17 @@ impl Conn {
         let mut c = Conn { host, hostaddr: String::new(), port: url.port().unwrap_or(5432), password: url.password().map(dec).transpose()?.unwrap_or_default(), user, database, sslmode: "prefer".into(), channel_binding: "prefer".into(), options: String::new() };
         // What the tools read from their environment. Anything else (a `host` or `hostaddr` that
         // would name another server, a file on the container's disk) is refused by its name.
+        let mut seen = std::collections::HashSet::new();
         for (k, v) in url.query_pairs() {
+            if !seen.insert(k.clone()) {
+                return Err(bad("has a parameter more than once"));
+            }
             let one_of = |allowed: &[&str]| allowed.contains(&v.as_ref()).then(|| v.to_string()).ok_or_else(|| bad(&format!("has a {k} that isn't one of {}", allowed.join(", "))));
             match k.as_ref() {
                 "sslmode" => c.sslmode = one_of(&["disable", "allow", "prefer", "require", "verify-ca", "verify-full"])?,
                 "channel_binding" => c.channel_binding = one_of(&["disable", "prefer", "require"])?,
                 "options" => c.options = v.into_owned(),
-                other => return Err(bad(&format!("has a parameter a copy doesn't take ({other}): sslmode, channel_binding and options are"))),
+                _ => return Err(bad("has a parameter a copy doesn't take: sslmode, channel_binding and options are")),
             }
         }
         if [&c.host, &c.user, &c.password, &c.database, &c.options].iter().any(|p| p.contains('\0') || p.contains('\n')) {
@@ -456,7 +462,7 @@ impl Conn {
 }
 
 /// What a copy was asked for: where the source's URL is, never the URL.
-enum Source {
+pub(crate) enum Source {
     Var(String),
     Ref(String),
 }
@@ -503,21 +509,32 @@ impl Apps {
         let live = self.load_live(service, env).await?;
         let Some(tpl) = live.template() else { return Err(Error::Refused(Code::NotDeployed, format!("nothing is deployed in {env} yet: a copy runs on its network"))) };
 
-        // The target: the service's Postgres link (the one named, when it has several).
+        // The target: the service's Postgres or Redis link (the one named, when it has several),
+        // as the source's URL says which. One of them first, before the source is read.
         let (sid, e) = (service.to_string(), env.to_string());
         let (links, own_data, branches) = self.db(move |s| Ok((s.links_minted(&sid)?, s.env_data(&sid, &e)?, s.env_branches(&sid, &e)?))).await?;
-        let mut pg: Vec<_> = links.into_iter().filter(|l| l.0 == LinkKind::Postgres).collect();
-        if let Some(want) = text("link")? {
-            pg.retain(|l| l.1 == want);
+        let want = text("link")?;
+        let of = |kind: LinkKind| links.iter().filter(|l| l.0 == kind && want.as_ref().is_none_or(|w| l.1 == *w)).cloned().collect::<Vec<_>>();
+        let not_linked = |kind: &str, how: &str| Error::BadRequest(format!("{} isn't linked to {kind}{}: roll apps link {how} -s {}", svc.name, if want.is_some() { " of that name" } else { "" }, svc.name));
+        if of(LinkKind::Postgres).is_empty() && of(LinkKind::Redis).is_empty() {
+            return Err(not_linked("a Postgres database or a Redis", "postgres|redis <database>"));
         }
-        let (target_ref, minted) = match pg.len() {
-            0 => return Err(Error::BadRequest(format!("{} isn't linked to a Postgres database{}: roll apps link postgres <database> -s {}", svc.name, if o.contains_key("link") { " of that name" } else { "" }, svc.name))),
-            1 => pg.pop().map(|l| (l.1, l.3)).expect("one"),
-            _ => return Err(Error::BadRequest(format!("{} is linked to {}: say which with link", svc.name, pg.iter().map(|l| l.1.as_str()).collect::<Vec<_>>().join(", ")))),
-        };
 
         // The source's URL, read where it's kept; from here on it's only ever a `Conn`.
         let (url, vars) = self.copy_source(&svc, &row, &from, who).await?;
+        if matches!(url.scheme(), "redis" | "rediss") {
+            if follow {
+                return Err(Error::BadRequest("follow is for a Postgres source: a Redis copy copies its keys once".into()));
+            }
+            let redis = of(LinkKind::Redis);
+            return self.start_redis_copy(&svc, &row, &live, &tpl.deployment, &from, &url, redis, own_data, branches, into_existing).await;
+        }
+        let mut pg = of(LinkKind::Postgres);
+        let (target_ref, minted) = match pg.len() {
+            0 => return Err(not_linked("a Postgres database", "postgres <database>")),
+            1 => pg.pop().map(|l| (l.1, l.3)).expect("one"),
+            _ => return Err(Error::BadRequest(format!("{} is linked to {}: say which with link", svc.name, pg.iter().map(|l| l.1.as_str()).collect::<Vec<_>>().join(", ")))),
+        };
         let mut source = Conn::parse(&url, "the source")?;
         // How a follow's subscription dials it (the target's server, not a container).
         let mut dial = source.clone();
@@ -555,19 +572,9 @@ impl Apps {
             crate::data_follow::FollowPlan { publication: publication.clone().unwrap_or_else(|| name.clone()), make: publication.is_none(), name, kept: serde_json::to_string(&kept).expect("JSON"), dial: dial.follow_source() }
         });
 
-        // One copy at a time: its slot, taken under the lock that counts the environment's jobs,
-        // before anything is made for it (a second request makes no role to refuse with).
-        let key = crate::env_key(service, env);
-        let slot = Slot(self.clone(), format!("copy:{}", crate::model::random(12)));
-        {
-            let mut running = self.running_jobs.lock();
-            let copies = self.copies.lock();
-            if running.iter().filter(|(id, k)| **k == key && (copies.contains(*id) || id.starts_with("copy:"))).count() >= MAX_PER_ENV {
-                // Never this slot's own name: it isn't in yet, so its drop removes nothing.
-                return Err(Error::Refused(Code::LimitReached, format!("a copy is already running in {env}: wait for it to end or cancel it (roll apps jobs)")));
-            }
-            running.insert(slot.1.clone(), key);
-        }
+        // One copy at a time, its slot taken before anything is made for it (a second request
+        // makes no role to refuse with).
+        let slot = self.copy_slot(service, env)?;
 
         // The target's login: a role of the copy's own, or the branch's.
         let login = match own_data {
@@ -576,9 +583,11 @@ impl Apps {
                 // Who the app signs in to this database as (a role roll secrets manages, in a
                 // variable of its own): the copy's end lets them change what it made. A variable
                 // points at this database when it names the place the link's own URL does, both
-                // read as the container reaches them.
-                let at = |u: &str| url::Url::parse(&self.deps.runtime.reach(u.trim())).ok().and_then(|u| Conn::parse(&u, "a variable").ok());
-                let link = self.link_values(&svc, LinkKind::Postgres, &target_ref, env, minted.clone()).await.ok().and_then(|v| v.into_iter().find(|(k, _)| k == "DATABASE_URL")).and_then(|(_, u)| at(&u));
+                // read as the container reaches them. The variables already are (roll's own were
+                // rewritten when they were resolved); only the link's URL is reached here. Never
+                // a variable's: reaching serves the loopback port it names.
+                let at = |u: &str| url::Url::parse(u.trim()).ok().and_then(|u| Conn::parse(&u, "a variable").ok());
+                let link = self.link_values(&svc, LinkKind::Postgres, &target_ref, env, minted.clone()).await.ok().and_then(|v| v.into_iter().find(|(k, _)| k == "DATABASE_URL")).and_then(|(_, u)| at(&self.deps.runtime.reach(&u)));
                 let mut app_roles: Vec<String> = Vec::new();
                 for c in vars.iter().flatten().filter_map(|(_, v)| at(v)) {
                     if link.as_ref().is_some_and(|l| (&l.host, l.port, &l.database, &l.options) == (&c.host, c.port, &c.database, &c.options)) && !app_roles.contains(&c.user) {
@@ -617,6 +626,22 @@ impl Apps {
             self.end_copy_login(&svc.id, &target_ref, kept).await;
         }
         started
+    }
+
+    /// One copy at a time in an environment: its slot, taken under the lock that counts the
+    /// environment's jobs.
+    pub(crate) fn copy_slot(self: &Arc<Self>, service: &str, env: &str) -> Result<Slot> {
+        let key = crate::env_key(service, env);
+        let slot = Slot(self.clone(), format!("copy:{}", crate::model::random(12)));
+        let mut running = self.running_jobs.lock();
+        let copies = self.copies.lock();
+        if running.iter().filter(|(id, k)| **k == key && (copies.contains(*id) || id.starts_with("copy:"))).count() >= MAX_PER_ENV {
+            // Never this slot's own name: it isn't in yet, so its drop removes nothing.
+            return Err(Error::Refused(Code::LimitReached, format!("a copy is already running in {env}: wait for it to end or cancel it (roll apps jobs)")));
+        }
+        running.insert(slot.1.clone(), key);
+        drop((running, copies));
+        Ok(slot)
     }
 
     /// A copy's login ended and forgotten. One that can't be ended now (the product away) stays
@@ -924,7 +949,7 @@ impl Apps {
             Source::Var(n) => n.as_str(),
             Source::Ref(r) => r.as_str(),
         };
-        let url = url::Url::parse(value.trim()).map_err(|_| Error::BadRequest(format!("{at} doesn't hold a postgres:// URL")))?;
+        let url = url::Url::parse(value.trim()).map_err(|_| Error::BadRequest(format!("{at} doesn't hold a postgres:// or redis:// URL")))?;
         Ok((url, resolved.ok().map(|r| r.vars)))
     }
 
@@ -950,7 +975,7 @@ impl Apps {
 /// The address a source outside roll is dialed at: its host as written when that's a public
 /// address, else the first public address its name resolves to. A private one is refused, as
 /// for any URL a tenant chose. The error names no part of the URL.
-async fn public_address(url: &url::Url) -> Result<String> {
+pub(crate) async fn public_address(url: &url::Url) -> Result<String> {
     let private = || Error::BadRequest("the source is at a private address: a copy reads databases on the internet (the operator's ROLL_APPS_ALLOW_PRIVATE allows others)".into());
     if roll_net::literal_private_host(url) {
         return Err(private());
@@ -993,6 +1018,9 @@ mod tests {
             let e = conn(bad).unwrap_err().to_string();
             assert!(!e.contains("u:p") && !e.contains("10.0.0.1"), "{e}");
         }
+        // One database checked and another connected to; a name that may be a password's slice.
+        assert!(conn("postgres://u:p@h/d?options=endpoint%3Dmine&options=endpoint%3Dtheirs").unwrap_err().to_string().contains("more than once"));
+        assert!(!conn("postgres://u@h/d?s3cr3t-tail").unwrap_err().to_string().contains("s3cr3t"));
         assert_eq!(format!("{c:?}"), "Conn(<redacted>)");
     }
 

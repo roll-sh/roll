@@ -351,11 +351,21 @@ async fn links_resolve_to_working_credentials_and_follow_rotations_in_every_prod
     assert_eq!(p.value("PGUSER").await, user, "a rotation keeps the role");
     assert!(pg_connects(&url, Duration::from_secs(30)).await && !pg_connects(&was, Duration::ZERO).await, "the new password logs in and the old one doesn't");
     assert!(rotated["warnings"][0].as_str().unwrap().contains("no roll apps service links it"), "{rotated}");
+    // pg-control's own route rotates it too while nothing of roll apps' runs with it.
+    let direct = || async {
+        let a = r.http.post(format!("{}/v1/projects/{pid}/branches/main/app-role", r.api)).bearer_auth(TOKEN).json(&json!({ "rotate": true })).send().await.unwrap();
+        (a.status().as_u16(), a.text().await.unwrap())
+    };
+    let (st, body) = direct().await;
+    assert_eq!(st, 200, "{body}");
     // Once a service links it, the rotation is roll apps' (which redeploys what runs with it):
     // the answer names the service.
     let svc = r.post("/v1/apps/services", json!({ "project": p.id, "name": "web", "source": { "kind": "upload" } })).await["id"].as_str().unwrap().to_string();
     r.call(reqwest::Method::PUT, &format!("/v1/apps/services/{svc}/environments/production"), Some(json!({}))).await;
     r.call(reqwest::Method::PUT, &format!("/v1/apps/services/{svc}/links/postgres/{pid}"), Some(json!({}))).await;
+    // Not under a service's deployments by a direct call: roll apps' rotation redeploys them.
+    let (st, body) = direct().await;
+    assert!(st == 409 && body.contains(&svc) && body.contains("\"conflict\""), "{st} {body}");
     let rotated = p.rotate("DATABASE_URL").await;
     assert!(rotated["warnings"][0].as_str().unwrap().contains(&svc), "{rotated}");
     let (was, url) = (url, p.value("DATABASE_URL").await);

@@ -461,9 +461,12 @@ previews there are:
 - **A pass converges only the previews that are due**, read by `next_at`'s index
   (`Store::due_rows`): with nothing due it reads no preview.
 - **A pass discovers only the projects something named** (`Engine::want`):
-  - a roll code event's repo's projects: a `change` or `push` event, or a landing, names its
-    repo (`Source::repos_changed`), and the projects with that repo on their canvas are looked up
-    (`Workspace::projects_of`). A `work` event names only its work item, for the notes;
+  - a roll code event's repo's projects: a `change` or `push` event, a landing, or a branch set
+    with neither (a GitHub mirror's branch moved with no change on it, or deleted, or imported:
+    roll code's store says it, `Store::subscribe_refs`, on the node that set it; it's no webhook
+    event) names its repo (`Source::repos_changed`), and the projects with that repo on their
+    canvas are looked up (`Workspace::projects_of`). A `work` event names only its work item, for
+    the notes;
   - the project of a request (a preview made, refreshed, reset or deleted, its rules saved, a
     deploy hook, a Git URL service's push);
   - the project of a preview that was just converged (a slot it freed, its head's browser
@@ -481,15 +484,13 @@ previews there are:
     (15 s at most). One used meanwhile is due early: its project is discovered, nothing is
     found to do, and its due time moves on. A `keep` asks for its project at once.
 - **Every project is discovered on the sweep**, every 60 s (`Config::discover_every`), and at
-  once when roll code's feed lagged. The sweep is the safety net under all of the above, and the
-  only thing that finds what nothing says:
-  - a branch a GitHub mirror moved with no change on it (`update_ref` publishes no landing and
-    no `push` event; one with a change is a `change` event);
+  once when roll code's feed lagged (or its store's landings or branches did). The sweep is the
+  safety net under all of the above, and the only thing that finds what nothing says:
   - a repo whose owner changed in roll code, or a resource's home moved to another project
     (the workspace tells the project that gained it, not the one that lost it);
   - a settled preview's usage, and the reset and idle schedules.
 
-  The broadcast is only a nudge, so a dropped event costs one sweep at most. A sweep that's
+  The broadcasts are only nudges, so a dropped event or branch costs one sweep at most. A sweep that's
   wanted stays wanted until it has read the projects: a read that fails leaves it for the next
   pass.
 - **The timer pass's housekeeping reads only what's due or runs here**, never every preview,
@@ -1264,19 +1265,33 @@ thirty-fourth review found them in the clear.
     the same input gives the same output, in every branch and every table, so joins on a masked
     value still match. One transaction rewrites every masked column, with names and values quoted
     whatever they hold, `search_path` pinned to `pg_catalog, pg_temp`, `standard_conforming_strings`
-    on, and the user triggers of the masked tables and of every partition and inheritance child
-    of theirs (`pg_inherits`, which the `UPDATE` reaches; a trigger made on a partition is its
-    own) switched off and then put back exactly as they were (`ALWAYS` and `REPLICA` ones
-    included), so no audit trigger copies the old values into another table, none keeps a row's
-    old value, and nothing fires outward. The masked tables' rules are disabled the same way and
+    on, and the user triggers of the masked tables, of every partition and inheritance child of
+    theirs (`pg_inherits`, which the `UPDATE` reaches; a trigger made on a partition is its own),
+    and of every table a foreign key's `ON UPDATE CASCADE`, `SET NULL` or `SET DEFAULT` rewrites as
+    a masked column changes (and so on down), switched off and then put back exactly as they were
+    (`ALWAYS` and `REPLICA` ones included), so no audit trigger copies the old values into another
+    table, none keeps a row's old value, and nothing fires outward. A cascade still carries the
+    masked value into the rows that point at it. The masked tables' rules are disabled the same way and
     put back as they were: a `DO ALSO` rule would copy the old values out, and a `DO INSTEAD
     NOTHING` one would leave every row as it was while the sheet says "masked". **Masking runs
     none of the database's own code.** It runs as the superuser, and the tables are main's,
     whose own role can write functions (masked bases and rehearsals are fresh branches of main).
-    So a table whose CHECK, exclusion constraint, index expression or predicate, or default or
-    generated column calls a function no superuser owns (straight or through an operator), or a
-    masked column whose domain's CHECK or a cast to or from its type does, isn't masked: the
-    masking fails (and the preview with it, retried) with an error naming the object and its
+    So it starts with `SET LOCAL ROLE NONE` and `row_security = off`, and goes on only where both
+    the session's user and the current one are superusers: a database's owner can make every
+    session start as another role (`ALTER DATABASE … SET role`, which `RESET ROLE` goes back to),
+    under which a forced row security policy could hide rows from both the rewrite and its count.
+    A database that sets a role for every session is refused outright, the setting named: the
+    `VACUUM FULL` after the rewrite runs in a session of its own (it can't follow a `SET ROLE` in
+    one statement), as that role, and skips a table the role doesn't own. Every other statement
+    previews sends as the superuser (masking's own, and its reads of the parent's columns, its
+    schema and a branch's locks) starts with pg-control's `roles::NO_TRIGGERS`, the same guard
+    for the session (and pg-control's take-back resets such a setting). Only tables are masked:
+    a view named in a table's place (the `UPDATE` would reach the table under it, triggers on),
+    a materialized view, or a foreign table among a masked table's partitions is refused, named.
+    And a table whose CHECK, exclusion constraint, index expression or predicate, partition key,
+    or default or generated column calls a function no superuser owns (straight or through an
+    operator), or a rewritten column whose domain's CHECK or a cast to or from its type does,
+    isn't masked: the masking fails (and the preview with it, retried) with an error naming the object and its
     function (`constraint checked_email_check on table s.checked calls s.chk(text)`), read from
     the catalog's dependencies. Make the function a superuser's, or don't mask what it guards.
     And every row takes its rule: each table's rewrite must reach as many rows as the table
@@ -1321,8 +1336,12 @@ thirty-fourth review found them in the clear.
         store's key, which is kept sealed with `ROLL_SECRET_KEY`, so every node derives the same
         one, no project's says anything of another's, and nothing more is stored. It's in no
         answer, log line, error or `Debug`: it goes to the branch once, inside the masking
-        statement, as a setting of that transaction (`roll.mask_salt`), and the statement turns
-        off the server's logging of itself on failure and of its duration. The masking runs as the
+        statement, into a temporary table of that transaction's (`roll_salt`, dropped at its end
+        and never in the write-ahead log), and the statement turns off the server's logging of
+        itself on failure and of its duration. Not a setting: any code that runs in the session
+        reads those whoever it runs as, and could keep the salt in a table that stays in the
+        masked base, where only the superuser reads the table. None of the database's code should run
+        during the rewrite (above); this holds if something still does. The masking runs as the
         superuser and fires no event trigger: each is a superuser's, but its function may be the
         branch's role's to rewrite (one an older pg-control handed it), and it would run as the
         superuser. From PostgreSQL 17 `event_triggers` is off for it; before, `session_replication_role
@@ -4272,10 +4291,37 @@ previews' settings as code, `roll_preview_settings`, `roll_preview_bypass` and
 `roll_preview_deploy_hook` in the Terraform provider (#1583: sealed rules sensitive, kept in the
 state as written, never roll's `***`).
 
-1. **Subsetting**, in review in its own pull request: a referentially intact percentage or `WHERE` per table (Tonic, Neosync), so a
+Ranked again on 2026-12-01, evening, after a nineteenth product review. Five of its twelve are
+security bugs, two of them siblings of #1562 reproduced on Postgres 17 and 18.
+
+1. **Masking refusing views, partition keys and cascades** (security), in review in its own pull
+   request: a view put in a masked table's place, an owner's function in a partition key, and a
+   cascading foreign key's table triggers still ran the owner's code during the rewrite (one kept
+   the salt).
+2. **Masking that runs as the superuser it is** (security), with 1: the database's owner can
+   `ALTER DATABASE … SET role`, so roll's superuser session ran as it and its row security hid rows
+   from the rewrite. pg-control's other sessions are roll MCP's to guard (told).
+3. **Write answers redacting credentials as reads do** (security), in review in its own pull
+   request: `share_url` and settings' `env` reached tokens without `reveal` through write and admin
+   routes; a note's resolve asks for repo write as `…/work` does.
+4. **The hand-off taking navigations only, cookies `__Host-`** (security), with 3: another
+   tenant's page planted a preview's gate cookies through `/__roll/pass` and `/__roll/visit`.
+5. **Uploads from the page counted** (security), with 3: recordings and screens per visit or link,
+   waiting slots per visitor.
+6. **A note on a branch's or main's preview reaching someone**: a `note` event on the feed (for
+   automations, webhooks and roll MCP), and mail to the branch's last pusher or the preview's maker.
+7. **Open notes holding a change**: a `notes: check | required` rule shaped like `visual_review`
+   (Vercel's check for unresolved comments).
+8. **CI into a private preview by its OIDC token** (`bypass_issuers` through `roll-oidc`), retiring
+   the shared bypass secret (Vercel's Trusted Sources).
+9. **@mentions on notes and mail to the whole thread** (Vercel's comments).
+10. **A masked key carried to its foreign keys** (Neon's anonymized branches, Tonic's seeded
+    consistency).
+11. **Subsetting**, in review in its own pull request: a referentially intact percentage or `WHERE` per table (Tonic, Neosync), so a
    large database is previewable on ext4 and masks proportionally faster.
-2. **A mirrored branch that moved with no change on it** waking its preview, not the sweep: roll
+12. **A mirrored branch that moved with no change on it** waking its preview, not the sweep, in review in its own pull request: roll
    code publishes no event for it (a `push` event from the mirror is a change to its contract).
+13. **`roll preview notes` posting and replying** (`POST …/notes` has no CLI yet).
 
 Blocked on other threads or unowned:
 

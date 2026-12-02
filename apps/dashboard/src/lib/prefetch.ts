@@ -88,3 +88,13 @@ export function forgetEarly() {
   held.clear();
   last.clear();
 }
+
+/**
+ * A route loader's prefetch through its product's client, loaded on demand: a client imported by a
+ * loader goes into the entry every page downloads, while the page's own chunk needs it anyway. Never
+ * waits (the navigation doesn't) and never throws (the page's own call reports a failure).
+ */
+export function prefetchVia<M>(load: () => Promise<M>, start: (m: M) => void) {
+  if (typeof window === "undefined") return;
+  load().then(start, () => {});
+}

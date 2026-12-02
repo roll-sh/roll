@@ -110,7 +110,7 @@ impl Control {
             };
         }
         let store = Store::open(&config.home.join("state.db"))?;
-        let driver = DockerDriver::new(&config.home).await?;
+        let driver = DockerDriver::new(&config.home, crate::compute::WalRoute::new(&config.home, &config.internal_url)?).await?;
         let objects = Objects::new(&config.storage)?;
         let control = Arc::new(Self {
             config,
@@ -127,6 +127,9 @@ impl Control {
             learning: Mutex::default(),
             holder: new_id("node"),
         });
+        if let Some(socket) = control.driver.wal.socket() {
+            crate::api::serve_wal(control.clone(), &socket)?;
+        }
         // No decoy's login should wait for its image's answers: learn them now, in the background.
         if control.config.learn_answers_at_start {
             for v in SUPPORTED_VERSIONS {
@@ -222,7 +225,8 @@ impl Control {
     }
 
     /// Give the branch's role `to`, its `app-role:` lock held: set on the compute first, as roll's
-    /// own SQL (catalog names only, no trigger), and kept only once the role has it, as
+    /// own SQL (catalog names only, no trigger; then the statements that set a password are
+    /// forgotten, [`crate::roles::FORGET_PASSWORDS`]), and kept only once the role has it, as
     /// [`Control::ensure_app_role`] does. A crash in between leaves the role with `to` and roll
     /// with the old one, which the next `ensure_app_role` (each deploy runs it) puts back. The
     /// compute's clock once the role has `to`, in unix ms: a session that began before then may
@@ -231,10 +235,11 @@ impl Control {
         let ep = self.store.endpoint_for_branch(&branch.id)?.ok_or_else(|| ControlError::NotFound("primary endpoint".into()))?;
         let quote = |v: &str| format!("'{}'", v.replace('\'', "''"));
         let sql = format!(
-            "{}DO $roll$ BEGIN EXECUTE format('ALTER ROLE %I PASSWORD %L', {}::text, {}::text); END $roll$;",
+            "{}DO $roll$ BEGIN EXECUTE format('ALTER ROLE %I PASSWORD %L', {}::text, {}::text); END $roll$; {}",
             crate::roles::NO_TRIGGERS,
             quote(&branch.id),
-            quote(&crate::roles::scram_verifier(to))
+            quote(&crate::roles::scram_verifier(to)),
+            crate::roles::FORGET_PASSWORDS
         );
         self.query(&ep.id, &sql, SqlAs::Internal).await?;
         self.store.set_app_password(&branch.id, to)?;
@@ -307,8 +312,7 @@ impl Control {
         {
             let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
             // Cheap liveness probe; a compute that died underneath us gets restarted below.
-            let probe = tokio::time::timeout(Duration::from_millis(500), tokio::net::TcpStream::connect(addr));
-            if matches!(probe.await, Ok(Ok(_))) {
+            if crate::compute::answers(port).await {
                 self.store.touch_endpoint(endpoint_id)?;
                 return Ok(addr);
             }
@@ -353,6 +357,7 @@ impl Control {
             let cu = ep.cu.clamp(ep.min_cu, ep.max_cu);
             let spec = RunSpec {
                 endpoint_id,
+                project_id: &project.id,
                 image: self.config.image(project.pg_version),
                 pg_version: project.pg_version,
                 data_dir: &data_dir,
@@ -628,7 +633,7 @@ impl Control {
                 tracing::warn!(error = %e, endpoint = parent_ep, "file-system branch copy failed; using pg_basebackup");
                 let _ = std::fs::remove_dir_all(dest);
                 let image = self.config.image(project.pg_version);
-                self.driver.basebackup(parent_ep, &image, project.pg_version, &project.password, dest).await.map_err(Into::into)
+                self.driver.basebackup(&project.id, parent_ep, &image, project.pg_version, &project.password, dest).await.map_err(Into::into)
             }
         }
     }
@@ -636,6 +641,7 @@ impl Control {
     /// Remove an endpoint's compute and local data.
     async fn teardown_endpoint(&self, ep: &Endpoint) -> Result<()> {
         self.driver.remove(&ep.id).await?;
+        self.driver.drop_network(&ep.project_id).await;
         self.store.close_segment(&ep.id)?;
         if !ep.is_primary() {
             let _ = std::fs::remove_dir_all(self.replica_path(ep));
@@ -670,6 +676,7 @@ impl Control {
             self.purge_branch(&b).await?;
         }
         self.store.delete_project(project_id)?;
+        self.driver.drop_network(project_id).await;
         Ok(())
     }
 
@@ -981,7 +988,8 @@ impl Control {
         let id = new_id("learn");
         let dir = self.config.home.join("learn").join(&id);
         let password = new_password();
-        let spec = RunSpec { endpoint_id: &id, image: image.into(), pg_version, data_dir: &dir, password: &password, cpus: 0.5, mem_mb: 256, shared_buffers_mb: 32, cache_mb: 64 };
+        // A network of its own, gone with it.
+        let spec = RunSpec { endpoint_id: &id, project_id: &id, image: image.into(), pg_version, data_dir: &dir, password: &password, cpus: 0.5, mem_mb: 256, shared_buffers_mb: 32, cache_mb: 64 };
         let learned = async {
             let port = self.driver.run(&spec, READY_TIMEOUT).await?;
             let image_id = self.driver.image_id(&container_name(&id)).await?;
@@ -989,6 +997,7 @@ impl Control {
         }
         .await;
         let _ = self.driver.remove(&id).await;
+        self.driver.drop_network(&id).await;
         let _ = std::fs::remove_dir_all(&dir);
         learned
     }
@@ -1036,13 +1045,16 @@ pub enum SqlAs {
     /// columns, schemas and the like (deleting rows is a write).
     Writer { may_drop: bool },
     /// The project's superuser, for the operator's SQL and a grant's that may `admin` the
-    /// endpoint. It's their SQL, so it runs under the database's own `search_path`, which the
-    /// database's owner (a branch's app role, a writer) can set: an unqualified name may then
-    /// resolve to that role's function and run as the superuser (docs/permissions.md).
+    /// endpoint. It's their SQL, so it runs under the database's own settings, which the
+    /// database's owner (a branch's app role, a writer) can set: under its `search_path` an
+    /// unqualified name may resolve to that role's function and run as the superuser, and a
+    /// `role` would make the session that role (docs/permissions.md). A session of roll's own
+    /// resets those settings before it ([`crate::roles::TAKE_BACK`]).
     Owner,
-    /// The project's superuser for roll's own work (app roles, decoys): only the catalog's names
-    /// resolve, and from Postgres 17 no event trigger fires ([`crate::roles::catalog_only`]),
-    /// whatever the database's owner set.
+    /// The project's superuser for roll's own work (app roles, decoys, rolld's link SQL): it runs
+    /// as the superuser (checked), only the catalog's names resolve, row-level security never
+    /// filters, and from Postgres 17 no event trigger fires ([`crate::roles::catalog_only`],
+    /// [`crate::roles::NO_TRIGGERS`]), whatever the database's owner set.
     Internal,
     /// The endpoint's branch's own role (`app_connection_uri`'s), logged in with its password on
     /// the compute, with only the catalog's names in its path to start with: what the branch's
@@ -1132,10 +1144,11 @@ async fn run_sql(
     // connection would. So the take-back runs before it on a session of roll's own, or their DDL
     // (for a `login` trigger, their session; their writes, for a table's trigger or rule) would
     // run the app role's function as the superuser.
-    // That session writes whatever the database's owner set (`default_transaction_read_only`),
-    // and if it fails their SQL doesn't run.
+    // That session runs as the superuser and writes whatever the database's owner set (`role`,
+    // `default_transaction_read_only`: `catalog_only`), resets the settings that would change who
+    // the operator's session runs as or what it sees, and if it fails their SQL doesn't run.
     if as_ == SqlAs::Owner {
-        let (roll, roll_conn) = connect(conn("roll", password) + &format!(" options='{catalog_only} -c default_transaction_read_only=off'")).await?;
+        let (roll, roll_conn) = connect(conn("roll", password) + &format!(" options='{catalog_only}'")).await?;
         let took = roll.batch_execute(crate::roles::TAKE_BACK).await;
         close(roll, roll_conn, took.is_ok().then_some(&mut *notices)).await;
         took.map_err(|e| {

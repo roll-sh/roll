@@ -2466,9 +2466,22 @@ async fn the_grid_flags_differences_and_promote_copies_them() {
     let cmp = api.ok(Method::GET, "/compare?from=development&to=staging", None).await;
     let rows: Vec<(&str, &str)> = cmp["rows"].as_array().unwrap().iter().map(|r| (r["key"].as_str().unwrap(), r["status"].as_str().unwrap())).collect();
     assert_eq!(rows, [("NEW", "only_from"), ("OTHER", "only_from"), ("SAME_OR_NOT", "same")]);
+    // A dry run says what it would add and change, and which keys differ by design (a credential's
+    // or an address's name, where the target has its own), writing nothing.
+    for (key, dev, staging) in [("SESSION_SECRET", "dev-secret", "staging-secret"), ("API_URL", "http://localhost", "https://staging.example"), ("LOG_LEVEL", "debug", "info")] {
+        api.set("development", key, dev).await;
+        api.set("staging", key, staging).await;
+    }
+    let plan = api.ok(Method::POST, "/environments/staging/promote?from=development", Some(json!({ "dry_run": true }))).await;
+    let rows: BTreeMap<&str, (&str, bool)> = plan["rows"].as_array().unwrap().iter().map(|r| (r["key"].as_str().unwrap(), (r["what"][0].as_str().unwrap(), r["per_environment"].is_string()))).collect();
+    let by_design = BTreeMap::from([("API_URL", ("changed", true)), ("LOG_LEVEL", ("changed", false)), ("NEW", ("added", false)), ("OTHER", ("added", false)), ("SESSION_SECRET", ("changed", true))]);
+    assert_eq!(rows, by_design, "{plan}");
+    let secret = plan["rows"].as_array().unwrap().iter().find(|r| r["key"] == "SESSION_SECRET").unwrap();
+    assert!(secret["from_fp"].is_string() && secret["to_fp"].is_string() && plan["request"] == false && !plan.to_string().contains("dev-secret"), "{plan}");
+    assert!(api.values("staging", "/").await["values"].get("NEW").is_none(), "a dry run writes nothing");
     let p = api.ok(Method::POST, "/environments/staging/promote?from=development", Some(json!({ "keys": ["NEW"] }))).await;
     assert_eq!(p["change"]["kind"], "promote");
-    assert_eq!(api.values("staging", "/").await["values"], json!({ "NEW": "n", "SAME_OR_NOT": "a" }));
+    assert_eq!(api.values("staging", "/").await["values"]["NEW"], "n");
 
     // Typed keys: a value that doesn't fit is refused by key (never echoed); one that only fits
     // once resolved is checked then, so roll run won't start with it.
@@ -2514,7 +2527,7 @@ async fn protected_environments_take_change_requests_that_another_principal_appr
     api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 1, "notify_url": "https://hooks.example/T0/B0/secret-path" }))).await;
     let r = api.ok(Method::POST, "/environments/production/requests", Some(json!({ "message": "rotate", "ops": [{ "op": "set", "key": "KEY", "value": "new" }] }))).await;
     let id = r["id"].as_str().unwrap();
-    assert_eq!((r["state"].as_str(), r["items"][0]["what"].clone()), (Some("open"), json!(["changed"])));
+    assert_eq!((r["state"].as_str(), r["items"][0]["what"].clone(), r["yours"].as_bool()), (Some("open"), json!(["changed"]), Some(true)));
     assert!(!r.to_string().contains("\"new\""), "a request never shows its values");
     let (s, _) = api.call(Method::POST, &format!("/environments/production/requests/{id}/apply"), None).await;
     assert_eq!(s, StatusCode::CONFLICT);
@@ -2540,11 +2553,16 @@ async fn protected_environments_take_change_requests_that_another_principal_appr
     assert_eq!(r["state"], "applied");
     assert_eq!(api.values("production", "/").await["values"]["KEY"], "new");
 
-    // An admin can bypass, and the bypass is in the audit log.
+    // An admin can bypass, saying why, and the bypass is in the audit log with the reason.
     let r = api.ok(Method::POST, "/environments/production/requests", Some(json!({ "ops": [{ "op": "set", "key": "KEY", "value": "newer" }] }))).await;
-    api.ok(Method::POST, &format!("/environments/production/requests/{}/apply", r["id"].as_str().unwrap()), Some(json!({ "bypass": true }))).await;
+    let apply = format!("/environments/production/requests/{}/apply", r["id"].as_str().unwrap());
+    for no_reason in [json!({ "bypass": true }), json!({ "bypass": true, "reason": "  " })] {
+        let (s, e) = api.call(Method::POST, &apply, Some(no_reason)).await;
+        assert!(s == StatusCode::BAD_REQUEST && e["error"].as_str().unwrap().contains("needs a reason"), "{e}");
+    }
+    api.ok(Method::POST, &apply, Some(json!({ "bypass": true, "reason": "the upstream key was revoked" }))).await;
     let audit = api.ok(Method::GET, "/audit?action=approval", None).await;
-    assert_eq!(audit[0]["action"], "approval.bypass");
+    assert_eq!((audit[0]["action"].as_str(), audit[0]["summary"].as_str().map(|s| s.ends_with("without approval: the upstream key was revoked"))), (Some("approval.bypass"), Some(true)), "{audit}");
 
     // One person is one approver: an admin's session and their own token don't make two approvals,
     // and their own token doesn't approve a request they opened.
@@ -2559,6 +2577,9 @@ async fn protected_environments_take_change_requests_that_another_principal_appr
     assert_eq!((s, r["approvals"].as_i64(), r["state"].as_str()), (StatusCode::OK, Some(1), Some("open")), "{r}");
     let (_, r) = as_root(Method::POST, "/requests".into(), Some(json!({ "ops": [{ "op": "set", "key": "KEY", "value": "mine" }] }))).await;
     let mine = r["id"].as_str().unwrap().to_string();
+    // It names the admin's person, not `operator`, and tells them it's theirs (no Approve).
+    assert_eq!((r["by"].as_str(), r["author"].as_str(), r["yours"].as_bool()), (Some("usr_root"), Some("usr_root"), Some(true)), "{r}");
+    assert_eq!(api.ok(Method::GET, &format!("/environments/production/requests/{mine}"), None).await["yours"], false);
     let (s, r) = api.req(Method::POST, &format!("/environments/production/requests/{mine}/review"), Some(approve.clone()), Some(&own)).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "{r}");
     // Nor does their session approve what a secret request their token made opens: it's theirs.
@@ -2578,7 +2599,7 @@ async fn protected_environments_take_change_requests_that_another_principal_appr
     api.set("staging", "KEY", "from-staging").await;
     let p = api.ok(Method::POST, "/environments/production/promote?from=staging", Some(json!({ "keys": ["KEY"] }))).await;
     assert_eq!((p["change"].clone(), p["request"]["state"].as_str()), (Value::Null, Some("open")));
-    api.ok(Method::POST, &format!("/environments/production/requests/{}/apply", p["request"]["id"].as_str().unwrap()), Some(json!({ "bypass": true }))).await;
+    api.ok(Method::POST, &format!("/environments/production/requests/{}/apply", p["request"]["id"].as_str().unwrap()), Some(json!({ "bypass": true, "reason": "a test" }))).await;
     assert_eq!(api.values("production", "/").await["values"]["KEY"], "from-staging");
     // A folder's own change policy, in an environment that isn't protected: its keys change only
     // through approved requests; the rest of the environment as before.
@@ -2743,6 +2764,15 @@ async fn links_read_live_values_issue_managed_credentials_rotate_and_lease_dynam
     let ((first, _), (second, pending)) = tokio::join!(api.call(Method::POST, "/environments/production/secrets/BUCKET_URL/rotate", None), again);
     assert_eq!((first, second, pending["pending"]["ref"].as_str()), (StatusCode::OK, StatusCode::ACCEPTED, Some("assets")), "{pending}");
     assert_eq!(api.values("production", "/").await["values"]["BUCKET_URL"], "s3://assets?pw=3", "one rotation, not two");
+    // A rotation whose node stopped midway may have changed the password: once its claim lapses,
+    // the next one records it as a failure that may have changed it, as whoever asked it.
+    let lapsed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64 - 21 * 60_000;
+    api.db
+        .write(|c| c.execute("INSERT INTO live_rotations (kind, ref, by, started_at, project_id, env, path, key) VALUES ('bucket', 'assets', 'usr_crashed', ?, ?, 'production', '/', 'BUCKET_URL')", code_sql::params![lapsed, api.project.as_str()]))
+        .unwrap();
+    api.ok(Method::POST, "/environments/production/secrets/BUCKET_URL/rotate", None).await;
+    let audit = api.ok(Method::GET, "/audit?env=production&key=BUCKET_URL", None).await;
+    assert!(audit.as_array().unwrap().iter().any(|r| r["actor"] == "usr_crashed" && r["summary"].as_str().unwrap().contains("didn't finish (its node stopped midway)")), "{audit}");
 
     // Rotation issues a new pair as one change; the old key works until its grace ends.
     let r = api.ok(Method::POST, "/environments/production/secrets/AWS_SECRET_ACCESS_KEY/rotate", None).await;
@@ -2787,6 +2817,7 @@ async fn links_read_live_values_issue_managed_credentials_rotate_and_lease_dynam
             paths: None,
             unprotected: false,
             keys: None,
+            hours: None,
             actions: BTreeMap::from([(A::Read, Effect::Allow), (A::Reveal, Effect::Allow)]),
         };
         roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: "tok_tf".into(), name: "tf".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(Scope(vec![rule])) }
@@ -4294,7 +4325,15 @@ async fn a_leaked_live_value_is_found_and_its_resource_rotated() {
     api.ok(Method::GET, "/environments/production/digest", None).await;
     assert_eq!(leak_in_code(&api, "s3://assets?pw=0").await, [("BUCKET_URL".to_string(), true)]);
     api.ok(Method::PATCH, "", Some(json!({ "leaks": { "rotate": "managed" } }))).await;
-    assert_eq!(leak_in_code(&api, "s3://assets?pw=0").await, [("BUCKET_URL".to_string(), false)]);
+    // Its rotation is the sweeper's: what found the leak (a change's read, the merge queue, a
+    // land) answers while the product still rotates (roll apps' redeploys).
+    let (started, go) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+    *api.fake.rotate_held.lock().unwrap() = Some((started.0, go.1));
+    let found = tokio::time::timeout(std::time::Duration::from_secs(10), leak_in_code(&api, "s3://assets?pw=0")).await.expect("the leak's check waits for no rotation");
+    assert_eq!(found, [("BUCKET_URL".to_string(), false)]);
+    go.0.send(()).unwrap();
+    api.secrets.sweep_rotations().unwrap();
+    drop(started.1);
     assert_eq!(api.values("production", "/").await["values"]["BUCKET_URL"], "s3://assets?pw=1");
     assert!(leak_in_code(&api, "s3://assets?pw=0").await.is_empty(), "the old value matches nothing");
 }
@@ -6396,6 +6435,7 @@ async fn a_rule_naming_one_encryption_key_reaches_it_alone() {
         paths: None,
         unprotected: false,
         keys: None,
+        hours: None,
         actions: BTreeMap::from([(A::Read, Effect::Allow), (A::Write, Effect::Allow)]),
     };
     let grant = roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: "tok_pay".into(), name: "pay".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(Scope(vec![rule])) };
@@ -6435,6 +6475,7 @@ async fn key_scoped_rule_reaches_only_its_keys() {
         paths: None,
         unprotected: false,
         keys: Some(vec!["STRIPE_KEY".into()]),
+        hours: None,
         actions: BTreeMap::from([(A::Read, Effect::Allow), (A::Reveal, Effect::Allow), (A::Write, Effect::Allow)]),
     };
     let grant = roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: "tok_stripe".into(), name: "stripe".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(Scope(vec![rule])) };
@@ -6480,6 +6521,7 @@ async fn a_roll_access_grant_reaches_only_what_its_rules_name() {
         paths: None,
         unprotected: false,
         keys: None,
+        hours: None,
         actions: BTreeMap::from([(A::Read, Effect::Allow), (A::Reveal, Effect::Allow)]),
     };
     let grant = roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: "tok_ci".into(), name: "ci".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(Scope(vec![rule])) };
@@ -6502,7 +6544,7 @@ async fn a_roll_access_grant_reaches_only_what_its_rules_name() {
     let audit = api.ok(Method::GET, "/audit?actor=token:tok_ci", None).await;
     assert_eq!(audit[0]["action"], "secrets.export");
     // A rule naming the project by id (as the dashboard's builder writes it) reaches it the same.
-    let by_id = Rule { resources: Resources::Some(vec![Selector::Id { id: api.project.clone(), index: None }]), environments: Some(vec!["development".into()]), paths: None, product: "secrets".into(), unprotected: false, keys: None, actions: BTreeMap::from([(A::Read, Effect::Allow), (A::Reveal, Effect::Allow)]) };
+    let by_id = Rule { resources: Resources::Some(vec![Selector::Id { id: api.project.clone(), index: None }]), environments: Some(vec!["development".into()]), paths: None, product: "secrets".into(), unprotected: false, keys: None, hours: None, actions: BTreeMap::from([(A::Read, Effect::Allow), (A::Reveal, Effect::Allow)]) };
     let grant = roll_auth::Grant { scope: Arc::new(Scope(vec![by_id])), ..grant.clone() };
     let mut req = Request::builder().uri(format!("/v1/secrets/projects/{}/environments/development/values", api.project)).body(Body::empty()).unwrap();
     req.extensions_mut().insert(roll_auth::Operator);
@@ -6549,6 +6591,7 @@ async fn a_signed_in_person_manages_only_their_own_projects_secrets() {
         paths: None,
         unprotected: false,
         keys: None,
+        hours: None,
         actions: BTreeMap::from([(roll_auth::scope::Action::Read, roll_auth::scope::Effect::Allow)]),
     };
     let grant = roll_auth::Grant { ask_otherwise: false, consented: false, user: Some("usr_ada".into()), id: "tok_ada".into(), name: "ada".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![everything])) };
@@ -7686,7 +7729,7 @@ async fn a_projects_admin_cuts_off_only_its_own_tokens_and_leaves_the_operators_
     let at = |rest: &str| format!("/v1/secrets/projects/{mine}{rest}");
     api.as_ada(Method::PUT, &at("/environments/production/secrets/STRIPE_KEY"), Some(json!({ "value": "sk_test_fake" }))).await;
     // The operator's CI token reaches every project's secrets; hers names only her project.
-    let everywhere = roll_auth::scope::Rule { product: "secrets".into(), resources: roll_auth::scope::Resources::All, environments: None, paths: None, unprotected: false, keys: None, actions: BTreeMap::from([(roll_auth::scope::Action::Read, roll_auth::scope::Effect::Allow)]) };
+    let everywhere = roll_auth::scope::Rule { product: "secrets".into(), resources: roll_auth::scope::Resources::All, environments: None, paths: None, unprotected: false, keys: None, hours: None, actions: BTreeMap::from([(roll_auth::scope::Action::Read, roll_auth::scope::Effect::Allow)]) };
     let (_, ops) = api.gate.grant("operator-ci", everywhere, None);
     let confined = |name: &str| api.gate.grant(name, roll_secrets::access::rule(&mine, None, None, &[roll_secrets::Action::Read]), None).1;
     let ci = confined("ada-ci");

@@ -627,6 +627,16 @@ impl Scalar {
         self.u64().or_else(|| self.str().and_then(|s| s.parse().ok())).unwrap_or(0)
     }
 
+    /// An int64 as a string or a number, signed (an attribute's `intValue`, as protobuf's); 0 if
+    /// neither.
+    fn int(&self) -> i64 {
+        match *self {
+            Scalar::I64(n) => n,
+            Scalar::U64(n) => i64::try_from(n).unwrap_or(0),
+            _ => self.str().and_then(|s| s.parse().ok()).unwrap_or(0),
+        }
+    }
+
     /// A number, or a string of one.
     fn number(&self) -> Option<f64> {
         self.f64().or_else(|| self.str().and_then(|s| s.parse().ok()))
@@ -707,7 +717,7 @@ impl AnyValue {
             return Some(b.to_string());
         }
         if !matches!(self.int_value, Scalar::Null) {
-            return Some(self.int_value.nanos().to_string());
+            return Some(self.int_value.int().to_string());
         }
         self.double_value.f64().map(|d| d.to_string())
     }
@@ -1075,9 +1085,9 @@ mod tests {
         assert_eq!((points[1].kind.as_str(), points[1].unit.as_str(), points[1].value, points[1].count), ("histogram", "s", 1.5, Some(3)));
         // JSON, too.
         let v = serde_json::json!({ "resourceSpans": [{ "resource": { "attributes": [{ "key": "service.name", "value": { "stringValue": "web" } }] },
-            "scopeSpans": [{ "spans": [{ "traceId": "AB".repeat(16), "spanId": "cd".repeat(8), "parentSpanId": "", "name": "render", "startTimeUnixNano": "10", "endTimeUnixNano": 30, "attributes": [{ "key": "n", "value": { "intValue": "3" } }] }] }] }] });
+            "scopeSpans": [{ "spans": [{ "traceId": "AB".repeat(16), "spanId": "cd".repeat(8), "parentSpanId": "", "name": "render", "startTimeUnixNano": "10", "endTimeUnixNano": 30, "attributes": [{ "key": "n", "value": { "intValue": "3" } }, { "key": "d", "value": { "intValue": "-2" } }, { "key": "e", "value": { "intValue": -5 } }] }] }] }] });
         let spans = from_json(v.to_string().as_bytes()).unwrap();
-        assert_eq!((spans[0].trace.as_str(), spans[0].service.as_str(), spans[0].end - spans[0].start, spans[0].attrs.clone()), ("ab".repeat(16).as_str(), "web", 20, vec![("n".to_string(), "3".to_string())]));
+        assert_eq!((spans[0].trace.as_str(), spans[0].service.as_str(), spans[0].end - spans[0].start, spans[0].attrs.clone()), ("ab".repeat(16).as_str(), "web", 20, vec![("n".to_string(), "3".to_string()), ("d".to_string(), "-2".to_string()), ("e".to_string(), "-5".to_string())]));
     }
 
     /// Bytes this thread's allocations hold, and the most they held since `PEAK` was reset.

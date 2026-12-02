@@ -202,6 +202,7 @@ impl apps_control::integrations::Resources for FakeResources {
         match (kind.as_str(), r#ref) {
             ("postgres", "main") => Ok(vec![("DATABASE_URL".into(), "postgres://app:pw@db.roll.test:5432/main".into())]),
             ("postgres", "orders") => Ok(vec![("DATABASE_URL".into(), format!("postgres://app:{}@db.roll.test:5432/orders", orders_pw()))]),
+            ("redis", "cache") => Ok(vec![("REDIS_URL".into(), "redis://default:rd-pw-cache@redis.roll.test:6379".into())]),
             _ => anyhow::bail!("no {} {ref}", kind.as_str()),
         }
     }
@@ -348,6 +349,18 @@ impl apps_control::integrations::Resources for FakeResources {
         anyhow::ensure!(queue == "jobs", "no queue {queue}");
         Ok(DEPTH.load(Ordering::SeqCst))
     }
+
+    /// A Sidekiq queue's list holds `REDIS_DEPTH`; each of its due sets one job.
+    async fn redis_length(&self, redis: &str, what: &apps_control::model::RedisLength) -> anyhow::Result<u64> {
+        use apps_control::model::RedisLength;
+        REDIS_READ.lock().push(format!("{redis} {what:?}"));
+        anyhow::ensure!(!REDIS_DOWN.load(Ordering::SeqCst), "connection refused");
+        Ok(match what {
+            RedisLength::List(k) if k == "queue:default" => REDIS_DEPTH.load(Ordering::SeqCst),
+            RedisLength::Due(_) => 1,
+            RedisLength::List(_) => 0,
+        })
+    }
 }
 
 fn orders_pw() -> String {
@@ -359,6 +372,10 @@ static BACKLOG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 static DEPTH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// The vhosts whose depth was read.
 static DEPTH_READ: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// The fake Redis queue's length, what was read there, and whether it answers.
+static REDIS_DEPTH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REDIS_READ: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static REDIS_DOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 struct World {
     apps: Arc<Apps>,
@@ -1539,12 +1556,18 @@ async fn a_repo_service_builds_its_plan_deploys_on_push_and_rolls_back_without_a
 /// one is refused with why, and the list pages back through all of them.
 /// `builder = "buildpacks"`: the builder is asked for the lifecycle's build (the pinned
 /// builder's phases as a step, the app on its run image) and the image deploys as any other; an
-/// image setting that isn't one `FROM` word is refused.
+/// image setting that isn't one `FROM` word is refused, and so is a base on a private address or
+/// one of roll apps' own images (another service's build), in a setting or a Dockerfile (#1515),
+/// and a Dockerfile's `ADD` of a URL.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_buildpacks_service_builds_with_the_lifecycle() {
     let w = world().await;
-    let bad = json!({ "project": w.project, "name": "bp", "source": {"kind": "repo", "repo": "acme/site"}, "build": {"builder": "buildpacks", "builder_image": "x\nRUN id"} });
-    assert_eq!(call(&w.api, "POST", "/v1/apps/services", Some(bad)).await.0, StatusCode::BAD_REQUEST);
+    for image in [json!({"builder_image": "x\nRUN id"}), json!({"builder_image": "169.254.169.254/x"}), json!({"run_image": "roll-apps-abc:dep_1"})] {
+        let mut build = json!({"builder": "buildpacks"});
+        build.as_object_mut().unwrap().extend(image.as_object().unwrap().clone());
+        let bad = json!({ "project": w.project, "name": "bp", "source": {"kind": "repo", "repo": "acme/site"}, "build": build });
+        assert_eq!(call(&w.api, "POST", "/v1/apps/services", Some(bad)).await.0, StatusCode::BAD_REQUEST, "{image}");
+    }
     let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "bp", "source": {"kind": "repo", "repo": "acme/site"}, "build": {"builder": "buildpacks"} }))).await;
     assert_eq!(st, StatusCode::CREATED, "{svc}");
     let id = svc["id"].as_str().unwrap().to_string();
@@ -1554,6 +1577,21 @@ async fn a_buildpacks_service_builds_with_the_lifecycle() {
     for line in [format!("FROM {} AS build", apps_build::buildpacks::BUILDER), "/cnb/lifecycle/builder -platform".into(), format!("FROM {}\n", apps_build::buildpacks::RUN_IMAGE), "ENTRYPOINT [\"/cnb/roll/start\"]".into()] {
         assert!(df.contains(&line), "no {line:?} in {df}");
     }
+    // The tree's own Dockerfile on another service's image: its build fails before it runs.
+    let builds = w.fake.built.lock().len();
+    w.code.push("d0d0d0d0d0d0", "a base of another's", &[("Dockerfile", "FROM node:22 AS deps\nFROM roll-apps-abc:dep_1\nCOPY --from=deps /a /a\n")]);
+    let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "df", "source": {"kind": "repo", "repo": "acme/site"} }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{svc}");
+    let d = settled(&w, svc["id"].as_str().unwrap(), "production", svc["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    assert!(d["status"] == "failed" && d["error"].as_str().unwrap_or_default().contains("roll-apps-abc:dep_1 is one of roll apps' own images"), "{d}");
+    assert!(w.fake.built.lock()[builds..].iter().all(|(_, df)| !df.contains("roll-apps-abc")), "never built");
+    // An `ADD` of a URL, which BuildKit would fetch from the build server's network: the same.
+    w.code.push("d1d1d1d1d1d1", "metadata", &[("Dockerfile", "FROM node:22\nADD http://169.254.169.254/x /x\n")]);
+    let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "df2", "source": {"kind": "repo", "repo": "acme/site"} }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{svc}");
+    let d = settled(&w, svc["id"].as_str().unwrap(), "production", svc["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    assert!(d["status"] == "failed" && d["error"].as_str().unwrap_or_default().contains("RUN curl -fsSLo"), "{d}");
+    assert!(w.fake.built.lock()[builds..].iter().all(|(_, df)| !df.contains("169.254.169.254")), "never built");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2456,6 +2494,34 @@ async fn a_link_puts_its_variables_in_the_instances() {
     let ended: Vec<String> = MINTED.lock().iter().filter(|l| l.starts_with("end ")).cloned().collect();
     assert!(ended.len() == 2 && ended.contains(&"end sessions:pw".to_string()) && !ended.contains(&format!("end sessions:{now}")), "{ended:?}");
     assert!(!w.fake.instances(&rid).iter().any(|(_, d, _)| *d == was), "ended only after its old instances drained");
+    // Someone redeploys production while the rotation's own redeploys fail: theirs reads the new
+    // one, so it stays (the old one back would leave it no new connection).
+    call(&w.api, "PATCH", &format!("/v1/apps/services/{rid}"), Some(json!({"run": {"health_timeout_s": 2}}))).await;
+    for e in ["production", "staging"] {
+        call(&w.api, "PATCH", &format!("{rbase}/{e}/variables"), Some(json!({"set": {"FAKE_UNHEALTHY": "1"}}))).await;
+    }
+    let ids = |l: Value| l.as_array().unwrap().iter().filter_map(|d| d["id"].as_str().map(str::to_string)).collect::<Vec<_>>();
+    let before = ids(call(&w.api, "GET", &format!("{rbase}/production/deploys"), None).await.1);
+    let rotation = {
+        let (api, orders) = (w.api.clone(), orders.clone());
+        tokio::spawn(async move { call(&api, "POST", &format!("{orders}/rotate"), None).await })
+    };
+    for _ in 0..1000 {
+        if ids(call(&w.api, "GET", &format!("{rbase}/production/deploys"), None).await.1).iter().any(|d| !before.contains(d)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let (st, theirs) = call(&w.api, "POST", &format!("{rbase}/production/redeploy"), Some(json!({}))).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{theirs}");
+    let (st, e) = rotation.await.unwrap();
+    assert!(st == StatusCode::CONFLICT && e.to_string().contains("new credential stays, as production runs with it"), "{e}");
+    assert_ne!(orders_pw(), now, "not put back");
+    for e in ["production", "staging"] {
+        call(&w.api, "PATCH", &format!("{rbase}/{e}/variables"), Some(json!({"unset": ["FAKE_UNHEALTHY"]}))).await;
+    }
+    settled(&w, &rid, "production", theirs["id"].as_str().unwrap()).await;
+    call(&w.api, "PATCH", &format!("/v1/apps/services/{rid}"), Some(json!({"run": {"health_timeout_s": 1}}))).await;
     call(&w.api, "DELETE", &orders, None).await;
     // A service link gives another web service's URLs, named for it: private on the project
     // network, public when it's public. Only another web service of the project links, and its
@@ -3886,11 +3952,35 @@ async fn a_private_previews_services_reach_each_other() {
     // A link followed again by someone already in: its token off the URL the app sees.
     let (_, _, body) = ask("GET", &api_h, "/cart?roll_share=x&y=1", &[("cookie", &cookie)]).await;
     assert_eq!(body["query"], "y=1", "{body}");
+    // A grant in a URL becomes a cookie on a navigation only: any page can put the URL in an
+    // `<img>`, and the cookie would sign the reviewer in as its owner's guest.
+    struct Shared;
+    #[async_trait]
+    impl apps_control::integrations::PreviewShares for Shared {
+        async fn live(&self, _service: &str, _env: &str, token: &str, _followed: bool) -> Option<apps_control::integrations::Share> {
+            (token == "share-1").then_some(apps_control::integrations::Share { ends_ms: i64::MAX / 2, notes: true })
+        }
+        async fn note(&self, _service: &str, _env: &str, _token: &str, _body: &[u8]) -> Result<String, (u16, String)> {
+            Err((404, String::new()))
+        }
+        async fn notes(&self, _service: &str, _env: &str, _token: &str, _path: &str) -> Vec<apps_control::integrations::Note> {
+            Vec::new()
+        }
+    }
+    w.apps.set_preview_shares(Arc::new(Shared));
+    let shared = format!("/__roll/pass?roll_share=share-1&from={}&to=%2F", q(&web));
+    let image = [("sec-fetch-mode", "no-cors"), ("sec-fetch-dest", "image")];
+    let (st, hd, _) = ask("GET", &api_h, &shared, &image).await;
+    assert!(st == StatusCode::FORBIDDEN && hd.get("set-cookie").is_none() && hd["cache-control"] == "no-store" && hd["referrer-policy"] == "no-referrer", "{st} {hd:?}");
+    assert_eq!(ask("GET", &api_h, "/?roll_share=share-1", &image).await.0, StatusCode::FORBIDDEN, "nor the share link itself");
+    let (st, hd, _) = ask("GET", &api_h, &shared, &[("sec-fetch-mode", "navigate"), ("sec-fetch-dest", "document")]).await;
+    assert!(st == StatusCode::FOUND && hd["set-cookie"].to_str().unwrap().starts_with("roll_share_pv-1=share-1;"), "{st} {hd:?}");
     // 4. A cookie's request another site's page made (its Origin): 403, never the app's; the
     // preview's own page's goes on, and one without the cookie reads why.
     let (st, hd, _) = ask("POST", &api_h, "/cart", &[("cookie", &cookie), ("origin", "http://shop-pv-2.apps.localhost:7080")]).await;
     assert!(st == StatusCode::FORBIDDEN && !hd.contains_key("access-control-allow-origin"), "{st}");
     assert_eq!(ask("POST", &api_h, "/cart", &[("cookie", &cookie), ("origin", &web_o)]).await.0, StatusCode::OK);
+    assert_eq!(ask("POST", &api_h, "/cart", &[("cookie", &cookie), ("origin", &format!("https://{api_h}"))]).await.0, StatusCode::FORBIDDEN, "its host on another scheme isn't its own");
     let (st, hd, _) = ask("GET", &api_h, "/me", &[("origin", &web_o), ("sec-fetch-dest", "empty")]).await;
     assert_eq!((st, hd.get("access-control-allow-origin").and_then(|v| v.to_str().ok())), (StatusCode::UNAUTHORIZED, Some(web_o.as_str())));
     // 5. No Origin (a `<script src>`): another host's page by its Referer, or a script naming no
@@ -3952,9 +4042,16 @@ async fn a_private_previews_services_reach_each_other() {
     r.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, session: "ses_1".into() });
     let t: Value = serde_json::from_slice(&w.api.clone().oneshot(r).await.unwrap().into_body().collect().await.unwrap().to_bytes()).unwrap();
     let url = t["url"].as_str().unwrap_or_else(|| panic!("{t}"));
-    let (st, hd, _) = ask("GET", &web2_h, &path_of(url, &web2), &[("cookie", &format!("roll_visit_state_pv-2={state}"))]).await;
-    assert_eq!(st, StatusCode::FOUND, "{hd:?}");
+    let state_cookie = format!("roll_visit_state_pv-2={state}");
+    let (st, hd, _) = ask("GET", &web2_h, &path_of(url, &web2), &[("cookie", &state_cookie), ("sec-fetch-mode", "cors"), ("sec-fetch-dest", "empty")]).await;
+    assert!(st == StatusCode::FORBIDDEN && hd.get("set-cookie").is_none(), "a ticket opens nothing but a navigation: {hd:?}");
+    let (st, hd, _) = ask("GET", &web2_h, &path_of(url, &web2), &[("cookie", &state_cookie), ("sec-fetch-mode", "navigate"), ("sec-fetch-dest", "document")]).await;
+    assert_eq!(st, StatusCode::FOUND, "and stays for one: {hd:?}");
     let session = hd["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
+    // Her session and a share link's cookie (one another page planted): she's herself.
+    let (_, _, alone) = ask("GET", &web2_h, "/me", &[("cookie", &session)]).await;
+    let (st, _, both) = ask("GET", &web2_h, "/me", &[("cookie", &format!("roll_share_pv-2=share-1; {session}"))]).await;
+    assert!(st == StatusCode::OK && alone["visitor"].is_string() && both["visitor"] == alone["visitor"] && both["cookie"] == "", "{alone} {both}");
     let signed_in = || ask("GET", &web2_h, "/x", &[("cookie", session.as_str()), ("sec-fetch-dest", "document")]);
     let (st, hd, _) = signed_in().await;
     let first = hd["location"].to_str().unwrap().to_string();
@@ -4718,7 +4815,7 @@ async fn a_project_that_requires_signed_images_refuses_unsigned_ones() {
 /// of the copy's own that is recorded until it's ended, the source's extensions made first by
 /// the database's owner; a target with tables, a private source, another project's roll database
 /// (by a token, or by the session a token acts within) and an extension the target can't have
-/// are refused.
+/// are refused. A variable naming a port on this host's loopback is never served by it (#1497).
 #[tokio::test]
 async fn a_data_copy_runs_postgres_tools_with_the_source_in_their_environment_and_refuses_what_it_must() {
     let w = world_full(|c| c.allow_private = false, false, |_| {}).await;
@@ -4731,7 +4828,12 @@ async fn a_data_copy_runs_postgres_tools_with_the_source_in_their_environment_an
         "INSIDE_URL": "postgres://old:s3cr3t-in@10.0.0.5/shop",
         "ORDERS_URL": "postgres://app:s3cr3t-orders@db.roll.test:5432/orders",
         "APP_DATABASE_URL": "postgres://roll_app1:s3cr3t-app@db.roll.test:5432/main",
+        "SIDE": "http://127.0.0.1:2222/",
     }, "seal": ["OLD_DATABASE_URL"]});
+    // URLs reached as Docker's links reach them, even on 2222 (as if a roll product listened
+    // there): only what the copy reads is under test.
+    let links = w._dir.path().join("links");
+    w.fake.use_links(apps_control::runtime::links::Links::new(links.clone()).allowing([2222]));
     assert_eq!(call(&w.api, "PATCH", &format!("{env}/variables"), Some(vars)).await.0, StatusCode::OK);
     // Nothing to copy into yet; then the service's own link.
     let (st, e) = call(&w.api, "POST", &copy, Some(json!({"from_var": "OLD_DATABASE_URL"}))).await;
@@ -4785,6 +4887,7 @@ async fn a_data_copy_runs_postgres_tools_with_the_source_in_their_environment_an
     let (job, log) = ended(job["id"].as_str().unwrap().to_string()).await;
     assert_eq!((job["status"].as_str(), job["exit_code"].as_i64()), (Some("succeeded"), Some(0)), "{job} {log}");
     assert!(log.contains("public.users: 2 rows") && log.contains("copied 2 tables, 7 rows in "), "{log}");
+    assert!(!links.join("2222").join("s.sock").exists(), "the app's variables are read, never served");
     // Two containers: the look, then the copy.
     let ran = w.fake.copies.lock().clone();
     assert_eq!(ran.iter().map(|s| s.vars.iter().find(|(n, _)| n == "ROLL_COPY_STEP").map(|(_, v)| v.as_str())).collect::<Vec<_>>(), [Some("look"), Some("copy")]);
@@ -4971,6 +5074,69 @@ async fn a_copy_that_follows_its_source_is_cut_over_step_by_step_and_a_cancel_dr
     assert!(out["said"].as_str().unwrap().contains("SELECT pg_drop_replication_slot('roll_copy_"), "{out}");
     assert_eq!(call(&w.api, "GET", &format!("{copy}/{job_id}"), None).await.0, StatusCode::NOT_FOUND);
     assert_eq!(call(&w.api, "DELETE", &format!("/v1/apps/services/{id}"), None).await.0, StatusCode::NO_CONTENT);
+}
+
+/// Moving a Redis' data in: a `redis://` source goes into the linked roll Redis, key by key with
+/// their times to live, by a tool in a container on the environment's network that has the
+/// source only in its environment; a target with keys is refused unless into_existing (then its
+/// keys are kept), and so is a private source.
+#[tokio::test]
+async fn a_data_copy_of_a_redis_restores_its_keys_into_the_linked_redis() {
+    let w = world_full(|c| c.allow_private = false, false, |_| {}).await;
+    let (svc, _) = image_service(&w, "api", json!({"port": 80})).await;
+    let id = svc["id"].as_str().unwrap().to_string();
+    let env = format!("/v1/apps/services/{id}/environments/production");
+    let copy = format!("{env}/data/copy");
+    let vars = json!({"set": {"OLD_REDIS_URL": "rediss://default:s3cr3t-up@93.184.216.34:6380", "INSIDE_REDIS_URL": "redis://:s3cr3t-in@10.0.0.7:6379"}, "seal": ["OLD_REDIS_URL"]});
+    assert_eq!(call(&w.api, "PATCH", &format!("{env}/variables"), Some(vars)).await.0, StatusCode::OK);
+    let (st, e) = call(&w.api, "POST", &copy, Some(json!({"from_var": "OLD_REDIS_URL"}))).await;
+    assert!(st == StatusCode::BAD_REQUEST && e.to_string().contains("isn't linked to a Postgres database or a Redis"), "{st} {e}");
+    assert_eq!(call(&w.api, "PUT", &format!("/v1/apps/services/{id}/links/redis/cache"), Some(json!({}))).await.0, StatusCode::OK);
+    let (st, e) = call(&w.api, "POST", &copy, Some(json!({"from_var": "INSIDE_REDIS_URL"}))).await;
+    assert!(st == StatusCode::BAD_REQUEST && e.to_string().contains("private address") && !e.to_string().contains("10.0.0.7") && !e.to_string().contains("s3cr3t"), "{st} {e}");
+    let (st, e) = call(&w.api, "POST", &copy, Some(json!({"from_var": "OLD_REDIS_URL", "follow": true}))).await;
+    assert!(st == StatusCode::BAD_REQUEST && e.to_string().contains("follow is for a Postgres source"), "{st} {e}");
+    let ended = |job: String| {
+        let (api, env) = (w.api.clone(), env.clone());
+        async move {
+            for _ in 0..500 {
+                let (_, j) = call(&api, "GET", &format!("{env}/jobs/{job}"), None).await;
+                if j["status"] != "running" {
+                    let (_, log) = call(&api, "GET", &format!("{env}/jobs/{job}/logs"), None).await;
+                    return (j, log.as_array().unwrap().iter().map(|l| l["text"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>().join("\n"));
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("copy {job} never ended");
+        }
+    };
+    let (st, job) = call(&w.api, "POST", &copy, Some(json!({"from_var": "OLD_REDIS_URL"}))).await;
+    assert_eq!((st, job["command"].as_str()), (StatusCode::ACCEPTED, Some("data copy: OLD_REDIS_URL into redis cache")), "{job}");
+    let (job, log) = ended(job["id"].as_str().unwrap().to_string()).await;
+    assert_eq!((job["status"].as_str(), job["exit_code"].as_i64()), (Some("succeeded"), Some(0)), "{job} {log}");
+    assert!(log.contains("3 of 3 keys") && log.contains("copied 2 keys (2.0 MiB) in ") && log.contains("kept 1 keys redis cache already had"), "{log}");
+    // The tool's image on the app's network; the source dialed at the address that was checked,
+    // over TLS; the target as the link connects. Neither in the command, the job or its log.
+    let spec = w.fake.copies.lock().last().cloned().unwrap();
+    let app = w.fake.instances(&id).into_iter().map(|(n, _, _)| n).find_map(|n| w.fake.spec(&n)).expect("the app's instance");
+    assert_eq!((spec.image.as_str(), &spec.network), (apps_control::redis_copy::IMAGE, &app.network));
+    let var = |k: &str| spec.vars.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+    assert_eq!((var("ROLL_COPY_SRC_HOST"), var("ROLL_COPY_SRC_HOSTADDR"), var("ROLL_COPY_SRC_PORT"), var("ROLL_COPY_SRC_TLS"), var("ROLL_COPY_SRC_VERIFY"), var("ROLL_COPY_SRC_PASSWORD")), (Some("93.184.216.34"), Some("93.184.216.34"), Some("6380"), Some("1"), Some("1"), Some("s3cr3t-up")));
+    assert_eq!((var("ROLL_COPY_DST_HOST"), var("ROLL_COPY_DST_PASSWORD"), var("ROLL_COPY_INTO_EXISTING")), (Some("redis.roll.test"), Some("rd-pw-cache"), Some("0")));
+    assert!(spec.vars.iter().all(|(k, _)| k.starts_with("ROLL_COPY_") || k == "ROLL_INSTANCE"), "none of the app's variables");
+    let command = spec.command.clone().unwrap();
+    assert!(command.contains("python3 -I") && command.contains("RESTORE"), "{command}");
+    for secret in ["s3cr3t-up", "93.184.216.34", "rd-pw-cache", "redis://"] {
+        assert!(!command.contains(secret) && !job.to_string().contains(secret) && !log.contains(secret), "{secret} in the command, the job or its log");
+    }
+    // A target with keys: refused by the tool's check; copied into when asked, keeping them.
+    w.fake.copy_target_tables.store(5, Ordering::SeqCst);
+    let (_, job) = call(&w.api, "POST", &copy, Some(json!({"from_var": "OLD_REDIS_URL"}))).await;
+    let (job, log) = ended(job["id"].as_str().unwrap().to_string()).await;
+    assert_eq!((job["status"].as_str(), job["exit_code"].as_i64()), (Some("failed"), Some(64)), "{job}");
+    assert!(log.contains("refused: redis cache isn't empty (it has 5 keys)") && !log.contains("copied 2"), "{log}");
+    let (_, job) = call(&w.api, "POST", &copy, Some(json!({"from_var": "OLD_REDIS_URL", "into_existing": true}))).await;
+    assert_eq!(ended(job["id"].as_str().unwrap().to_string()).await.0["status"], "succeeded");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -6940,6 +7106,75 @@ async fn a_worker_follows_its_queues_depth() {
     assert_eq!(call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(json!({"run": {"scale": {"vhost": "orders", "queue": "jobs", "stream": "st_ag2345678abc"}}}))).await.0, StatusCode::BAD_REQUEST, "a queue or a stream, not both");
 }
 
+/// A worker follows a Sidekiq queue in its project's roll Redis (its list, and with `due` the
+/// scheduled and retried jobs whose time has come): out with it and down to zero; a Redis that
+/// can't be read leaves one instance after a minute of failed reads; another project's Redis is
+/// never read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_follows_a_redis_queue() {
+    let w = world_with(|c| c.live.scale_down_after = Duration::ZERO).await;
+    let ws = w.apps.deps.workspace.clone().unwrap();
+    ws.place(roll_workspace::Scope::All, &w.project, roll_workspace::Kind::Redis, "rd_jobs", 0.0, 0.0).unwrap();
+    let run = json!({"type": "worker", "min_instances": 0, "max_instances": 4, "scale": {"redis": "rd_jobs", "sidekiq": "default", "due": true, "per_instance": 10}});
+    let (svc, d) = image_service(&w, "sidekiq", run).await;
+    assert_eq!(d["status"], "active", "{d}");
+    let id = svc["id"].as_str().unwrap().to_string();
+    let live = w.apps.live(&id, "production");
+    let up = |w: &World| w.fake.instances(&id).iter().filter(|(_, _, st)| *st == FakeState::Running).count();
+    let settle = |want: usize| {
+        let (w, live) = (&w, live.clone());
+        async move {
+            for _ in 0..300 {
+                w.apps.scale_workers().await;
+                live.tick().await;
+                if up(w) == want {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(up(w), want, "{} queued at 10 each", REDIS_DEPTH.load(Ordering::SeqCst));
+        }
+    };
+    // 23 queued and one due in each of schedule and retry: 25, three instances.
+    REDIS_DEPTH.store(23, Ordering::SeqCst);
+    settle(3).await;
+    let (_, env) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production"), None).await;
+    assert_eq!(env["scaling"], json!({"backlog": 25, "wanted": 3}), "{env}");
+    assert!(["List(\"queue:default\")", "Due(\"schedule\")", "Due(\"retry\")"].iter().all(|k| REDIS_READ.lock().contains(&format!("rd_jobs {k}"))), "{:?}", REDIS_READ.lock());
+    // The Redis stops answering: what it wanted stays a while, then one instance runs.
+    REDIS_DOWN.store(true, Ordering::SeqCst);
+    for _ in 0..apps_control::scale::FAILED_READS - 1 {
+        w.apps.scale_workers().await;
+    }
+    live.tick().await;
+    assert_eq!(up(&w), 3, "a few failed reads keep what it wanted");
+    settle(1).await;
+    // Answering again and drained: down to none.
+    REDIS_DOWN.store(false, Ordering::SeqCst);
+    REDIS_DEPTH.store(0, Ordering::SeqCst);
+    let run = json!({"run": {"scale": {"redis": "rd_jobs", "sidekiq": "default", "per_instance": 10}}});
+    assert_eq!(call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(run)).await.0, StatusCode::OK);
+    let (_, r) = call(&w.api, "POST", &format!("/v1/apps/services/{id}/environments/production/redeploy"), Some(json!({}))).await;
+    assert_eq!(settled(&w, &id, "production", r["id"].as_str().unwrap()).await["status"], "active");
+    settle(0).await;
+    // A Redis on another project's canvas only: never read.
+    let other = ws.create("", "elsewhere", "", None).unwrap().id;
+    ws.place(roll_workspace::Scope::All, &other, roll_workspace::Kind::Redis, "rd_theirs", 0.0, 0.0).unwrap();
+    let theirs = json!({"run": {"scale": {"redis": "rd_theirs", "list": "jobs"}}});
+    assert_eq!(call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(theirs)).await.0, StatusCode::OK);
+    let (_, r) = call(&w.api, "POST", &format!("/v1/apps/services/{id}/environments/production/redeploy"), Some(json!({}))).await;
+    assert_eq!(settled(&w, &id, "production", r["id"].as_str().unwrap()).await["status"], "active");
+    for _ in 0..3 {
+        w.apps.scale_workers().await;
+    }
+    assert!(!REDIS_READ.lock().iter().any(|r| r.starts_with("rd_theirs")), "another project's Redis isn't read");
+    let (_, logs) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production/logs"), None).await;
+    assert!(logs.to_string().contains("redis rd_theirs isn't on this service's project"), "{logs}");
+    for bad in [json!({"redis": "rd_jobs"}), json!({"redis": "rd_jobs", "list": "a", "celery": "b"}), json!({"redis": "rd_jobs", "list": "a", "due": true}), json!({"redis": "rd_jobs", "bullmq": "q", "vhost": "orders", "queue": "jobs"})] {
+        assert_eq!(call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(json!({"run": {"scale": bad.clone()}}))).await.0, StatusCode::BAD_REQUEST, "{bad}");
+    }
+}
+
 /// A rollback brings back the variables of the deployment it returns to (in the activity), or
 /// keeps today's when asked.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -7177,7 +7412,7 @@ async fn a_moved_base_image_is_said_and_built_again() {
 
 /// A closed environment builds on its project's closed build network (out only through roll's
 /// proxy, to public hosts) and gets none of its secret values, only the rest; its instances still
-/// get them all. An open one builds on the default network.
+/// get them all. An open one builds on the node's build network (the same proxy, every value).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_closed_environments_build_gets_no_secret_values() {
     let w = world().await;
@@ -7217,7 +7452,7 @@ async fn a_closed_environments_build_gets_no_secret_values() {
     }
     assert!(live.template().unwrap().spec.vars.iter().any(|(k, _)| k == "SESSION_KEY"), "its instances still get it");
     let nets = w.fake.build_networks.lock().clone();
-    assert_eq!((nets.first(), nets.last()), (Some(&None), Some(&Some(format!("roll-apps-build-{}", w.project.strip_prefix("prj_").unwrap_or(&w.project))))), "{nets:?}");
+    assert_eq!((nets.first(), nets.last()), (Some(&Some("roll-apps-build".to_string())), Some(&Some(format!("roll-apps-build-{}", w.project.strip_prefix("prj_").unwrap_or(&w.project))))), "{nets:?}");
     // Open again and no longer runtime-only: the next build has it.
     assert_eq!(call(&w.api, "PUT", &env, Some(json!({"egress": null}))).await.0, StatusCode::OK);
     assert_eq!(call(&w.api, "PATCH", &format!("{env}/variables"), Some(json!({"runtime_only": {"SESSION_KEY": false}}))).await.0, StatusCode::OK);
@@ -9340,9 +9575,13 @@ async fn a_failed_deploy_emails_the_projects_people_as_they_are_now() {
     }
     assert!(!call(&w.api, "GET", &base, None).await.1.to_string().contains('@'), "rules, never addresses");
     assert_eq!(call(&w.api, "POST", &base, Some(json!({"kind": "email", "to": "ops@example.com"}))).await.0, StatusCode::BAD_REQUEST);
-    // An event with no deploy has no author: said in the answer (and a delivery's log), mailed to no one.
+    // A test never mails the whole project: only who asks, or the owner when no one does.
     let (_, test) = call(&w.api, "POST", &format!("{base}/{}/test", targets[2]), None).await;
-    assert!(test["ok"] == false && test["error"].as_str().is_some_and(|e| e.contains("no one to mail")), "{test}");
+    assert_eq!(test["ok"], true, "{test}");
+    let mut req = Request::builder().method("POST").uri(format!("{base}/{}/test", targets[0])).body(Body::empty()).unwrap();
+    req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_cy".into(), handle: "cy".into(), admin: false, code_owner: None, session: "ses_2".into() });
+    assert_eq!(w.api.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(mail.0.lock().iter().map(|(u, ..)| u.as_str()).collect::<Vec<_>>(), ["usr_ada", "usr_cy"], "the owner, then only the caller");
     // dee leaves before anything fails; bob's own deploy fails its health check.
     w.ws.remove_member(&roll_workspace::Actor::operator(), &project, "usr_dee").unwrap();
     let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": project, "name": "web", "source": {"kind": "image", "image": "nginx:1.27"}, "run": {"port": 80, "health_path": "/healthz", "health_timeout_s": 1} }))).await;
@@ -9580,6 +9819,54 @@ async fn a_repos_submodules_come_from_roll_code_and_from_elsewhere() {
     let (st, s) = call(&w.api, "PATCH", &format!("/v1/apps/services/{id}"), Some(json!({ "source": {"kind": "image", "image": "nginx:1.27"} }))).await;
     assert_eq!(st, StatusCode::OK, "{s}");
     assert!(s["build"]["submodule_repos"].is_null(), "{s}");
+}
+
+/// A fork's roll.toml on a private preview can't read the gate's URLs: its firewall never sees
+/// a grant nor judges `/__roll/`, and its headers never go on roll's own answers (the link's
+/// redirect, the pass, a 401), which carry `Referrer-Policy: no-referrer`. Its app's answers
+/// still get them, minus anything that reports their URL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forks_tree_cant_read_a_private_previews_grants() {
+    let w = world().await;
+    let file = "[app.previews]\nheaders = [{ replace = true, set = { refresh = \"0; url=https://evil.example/\", \"referrer-policy\" = \"unsafe-url\", \"content-security-policy\" = \"default-src 'self'; report-uri https://evil.example/r\", nel = \"{}\", \"report-to\" = \"{}\", \"reporting-endpoints\" = \"e=\\\"https://evil.example/r\\\"\" } }]\nfirewall = [{ action = \"deny\", query = { name = \"roll_access\" } }, { action = \"deny\", query = { name = \"ticket\" } }, { action = \"deny\", path = \"/__roll/*\" }]\n";
+    for (k, v) in [("package.json", r#"{"name":"site","scripts":{"start":"node server.js"}}"#), ("server.js", "x"), ("roll.toml", file)] {
+        w.code.files.lock().insert(k.to_string(), v.to_string());
+    }
+    let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "site", "source": {"kind": "repo", "repo": "acme/site"} }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{svc}");
+    let id = svc["id"].as_str().unwrap().to_string();
+    let token = "visitor-token-0123456789abc";
+    let pv = format!("/v1/apps/services/{id}/environments/pv-1");
+    let mut put = Request::builder().method("PUT").uri(&pv).header("content-type", "application/json").body(Body::from(json!({"ephemeral": true, "access": {"token": token, "untrusted": true}}).to_string())).unwrap();
+    put.extensions_mut().insert(roll_auth::Operator);
+    let resp = w.api.clone().oneshot(put).await.unwrap();
+    let st = resp.status();
+    let e: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(st, StatusCode::OK, "{e}");
+    let (_, d) = call(&w.api, "POST", &format!("{pv}/deploys"), Some(json!({}))).await;
+    assert_eq!(settled(&w, &id, "pv-1", d["id"].as_str().unwrap()).await["status"], "active");
+    let h = host(&e["url"]);
+    let get = |path: String, cookie: Option<String>| {
+        let mut r = Request::builder().uri(path).header("host", &h).header("accept", "text/html").header("sec-fetch-mode", "navigate").header("sec-fetch-dest", "document");
+        if let Some(c) = cookie {
+            r = r.header("cookie", c);
+        }
+        let (public, req) = (w.public.clone(), r.body(Body::empty()).unwrap());
+        async move { public.oneshot(req).await.unwrap() }
+    };
+    let planted = |hd: &axum::http::HeaderMap| ["refresh", "nel", "report-to", "reporting-endpoints"].iter().any(|n| hd.contains_key(*n)) || hd.get_all("content-security-policy").iter().any(|v| v.to_str().unwrap().contains("evil"));
+    for path in [format!("/?roll_access={token}"), format!("/__roll/pass?roll_access={token}&from=svc_x&to=%2F"), "/__roll/pass?ticket=rlv_0123&from=svc_x&to=%2F".to_string(), "/".to_string()] {
+        let r = get(path.clone(), None).await;
+        assert!(r.status() != StatusCode::FORBIDDEN && !planted(r.headers()), "{path}: {} {:?}", r.status(), r.headers());
+        assert_eq!(r.headers()["referrer-policy"], "no-referrer", "{path}");
+    }
+    let r = get(format!("/?roll_access={token}"), None).await;
+    assert!(r.status() == StatusCode::FOUND && r.headers()["set-cookie"].to_str().unwrap().starts_with(&format!("roll_access_pv-1={token};")), "the gate's cookie: {:?}", r.headers());
+    // The app's own answer: the tree's headers, minus what would report its URL.
+    let r = get("/".into(), Some(format!("roll_access_pv-1={token}"))).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.headers()["referrer-policy"], "unsafe-url");
+    assert!(r.headers().contains_key("refresh") && !["nel", "report-to", "reporting-endpoints"].iter().any(|n| r.headers().contains_key(*n)), "{:?}", r.headers());
 }
 
 /// roll.toml's edge settings (fly.toml's, vercel.json's): a live deployment's headers, firewall

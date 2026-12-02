@@ -24,11 +24,11 @@ import {
   type StorageInfo,
 } from "@/lib/storage-api";
 import { iconBtn } from "../tasks/ui";
-import { btn, Confirm, input, Panel } from "../ui";
+import { btn, Confirm, input, Panel, SaveBar } from "../ui";
 import { PolicyPanel, PublicAccessBlockPanel } from "./access";
 import { EventsPanel } from "./events";
 import { ReplicationPanel } from "./replication";
-import { Field, SaveBar, Segmented, type Run } from "./shared";
+import { Field, Segmented, type Run } from "./shared";
 import { WebsitePanel } from "./website";
 
 const METHODS = ["GET", "PUT", "POST", "DELETE", "HEAD"];

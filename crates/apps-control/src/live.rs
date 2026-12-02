@@ -537,10 +537,11 @@ impl Gate {
     /// matching, it does.
     /// What its firewall says of the request: the first rule that matches decides; none lets it
     /// in.
-    /// The rules it matched go in `hits` ([`EnvLive::count_hits`]).
-    pub fn firewall_verdict(&self, asked: &crate::model::Asked<'_>, hits: &mut Vec<u64>) -> Verdict {
+    /// The rules it matched go in `hits` ([`EnvLive::count_hits`]). `tree`: the live
+    /// deployment's roll.toml rules judge it too.
+    pub fn firewall_verdict(&self, asked: &crate::model::Asked<'_>, hits: &mut Vec<u64>, tree: bool) -> Verdict {
         let own = first_match(&self.firewall, asked, 1, hits);
-        if self.file_firewall.is_empty() {
+        if !tree || self.file_firewall.is_empty() {
             return own;
         }
         // The tree's rules on their own, their limits in buckets of their own: the stricter of
@@ -667,6 +668,8 @@ pub struct EnvLive {
     wanted: AtomicU32,
     /// The backlog it last read (`u64::MAX`: not read yet).
     backlog: AtomicU64,
+    /// Reads of what it follows that failed in a row ([`crate::scale`]).
+    read_fails: AtomicU32,
     /// What scaling last said in the log (said again only when it changes).
     scale_note: Mutex<String>,
     /// Since when it has wanted fewer than run (a scale-in waits `scale_down_after`).
@@ -760,6 +763,7 @@ impl EnvLive {
             held: AtomicBool::new(false),
             wanted: AtomicU32::new(0),
             backlog: AtomicU64::new(u64::MAX),
+            read_fails: AtomicU32::new(0),
             scale_note: Mutex::new(String::new()),
             fewer_since: Mutex::new(None),
             canary: Mutex::new(None),
@@ -2007,9 +2011,18 @@ impl EnvLive {
         self.backlog.store(u64::MAX, Ordering::SeqCst);
     }
 
+    /// A reading (`backlog`) starts the count of failed reads again.
     pub fn set_wanted(&self, n: u32, backlog: Option<u64>) {
         self.wanted.store(n, Ordering::SeqCst);
         self.backlog.store(backlog.unwrap_or(u64::MAX), Ordering::SeqCst);
+        if backlog.is_some() {
+            self.read_fails.store(0, Ordering::SeqCst);
+        }
+    }
+
+    /// A read of what it follows failed: how many have, in a row.
+    pub fn read_failed(&self) -> u32 {
+        self.read_fails.fetch_add(1, Ordering::SeqCst).saturating_add(1)
     }
 
     /// A line about scaling in the environment's log, once per change (every ten seconds would

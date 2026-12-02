@@ -720,17 +720,18 @@ async fn version_value(State(s): S, Who(c): Who, Path((project, env, key, versio
 const ROTATE_WAIT: std::time::Duration = std::time::Duration::from_secs(50);
 
 /// A rotation, answered within [`ROTATE_WAIT`]. One still going finishes on its own thread (a
-/// blocking task isn't cancelled), which records it; a 202 says it's pending, as does asking
-/// again meanwhile, which starts no second one.
+/// blocking task isn't cancelled), which records it; a 202 says it's pending (whatever the link's
+/// mode), as does asking a live link's again meanwhile, which starts no second one.
 async fn rotate(State(s): S, Who(c): Who, Path((project, env, key)): Path<(String, String, String)>, Query(q): Q) -> crate::Result<Response> {
     let path = path_of(&q);
+    let asked = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as i64;
     let running = {
         let (s, project, env, path, key, c) = (s.clone(), project.clone(), env.clone(), path.clone(), key.clone(), c.clone());
         tokio::task::spawn_blocking(move || s.rotate(&project, &env, &path, &key, &c))
     };
     let applied = match tokio::time::timeout(ROTATE_WAIT, running).await {
         Ok(done) => done.map_err(|e| Error::Internal(e.to_string()))??,
-        Err(_) => blocking(s, move |s| s.rotation_pending(&project, &env, &path, &key, &c)).await?,
+        Err(_) => blocking(s, move |s| s.rotation_pending(&project, &env, &path, &key, asked, &c)).await?,
     };
     let status = if applied.pending.is_some() { StatusCode::ACCEPTED } else { StatusCode::OK };
     Ok((status, Json(applied)).into_response())
@@ -1083,6 +1084,9 @@ async fn rollback(State(s): S, Who(c): Who, Path((project, env)): Path<(String, 
 async fn promote(State(s): S, Who(c): Who, Path((project, env)): Path<(String, String)>, Query(q): Q, b: Bytes) -> crate::Result<Response> {
     let from = q.get("from").cloned().ok_or_else(|| Error::BadRequest("promote takes ?from=<environment>".into()))?;
     let p: Promote = if b.is_empty() { Promote::default() } else { body(&b)? };
+    if p.dry_run {
+        return Ok(ok(blocking(s, move |s| s.promote_plan(&project, &env, &from, &p, &c)).await?));
+    }
     Ok(created(blocking(s, move |s| s.promote(&project, &env, &from, p, &c)).await?))
 }
 
@@ -1211,8 +1215,13 @@ async fn request(State(s): S, Who(c): Who, Path((project, env, id)): Path<(Strin
     Ok(ok(blocking(s, move |s| s.request(&project, &env, &id, &c)).await?))
 }
 
-async fn request_values(State(s): S, Who(c): Who, Path((project, env, id)): Path<(String, String, String)>) -> crate::Result<Response> {
-    Ok(secret_response(ok(blocking(s, move |s| s.request_values(&project, &env, &id, &c)).await?)))
+async fn request_values(State(s): S, Who(c): Who, Path((project, env, id)): Path<(String, String, String)>, Query(q): Q) -> crate::Result<Response> {
+    // `?key=` (and `path=`, default `/`): one item's values, revealed and audited alone.
+    let only = match q.get("key") {
+        Some(k) => Some((crate::names::path(&path_of(&q))?, k.clone())),
+        None => None,
+    };
+    Ok(secret_response(ok(blocking(s, move |s| s.request_values(&project, &env, &id, only.as_ref().map(|(p, k)| (p.as_str(), k.as_str())), &c)).await?)))
 }
 
 async fn review(State(s): S, Who(c): Who, Path((project, env, id)): Path<(String, String, String)>, b: Bytes) -> crate::Result<Response> {
@@ -1225,11 +1234,19 @@ async fn review(State(s): S, Who(c): Who, Path((project, env, id)): Path<(String
 struct ApplyBody {
     #[serde(default)]
     bypass: bool,
+    /// Why, with `bypass`: required, and audited.
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 async fn apply_request(State(s): S, Who(c): Who, Path((project, env, id)): Path<(String, String, String)>, b: Bytes) -> crate::Result<Response> {
     let a: ApplyBody = if b.is_empty() { ApplyBody::default() } else { body(&b)? };
-    Ok(ok(blocking(s, move |s| s.apply_request(&project, &env, &id, a.bypass, &c)).await?))
+    let bypass = match (a.bypass, a.reason) {
+        (true, reason) => Some(reason.unwrap_or_default()),
+        (false, Some(_)) => return Err(Error::BadRequest("reason goes with bypass".into())),
+        (false, None) => None,
+    };
+    Ok(ok(blocking(s, move |s| s.apply_request(&project, &env, &id, bypass.as_deref(), &c)).await?))
 }
 
 async fn close_request(State(s): S, Who(c): Who, Path((project, env, id)): Path<(String, String, String)>) -> crate::Result<Response> {
