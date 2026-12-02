@@ -181,20 +181,19 @@ impl Secrets {
     /// alone, a token of theirs within those. Anyone else (the operator, an admin account, a
     /// token with no person, a runtime) as it is.
     pub(crate) fn standing_caller(&self, caller: &Caller) -> Result<Caller> {
+        let mut standing = caller.clone();
         if crate::access::is_person(&caller.principal) {
-            if self.person(&caller.principal)?.is_some_and(|p| p.admin) {
-                return Ok(caller.clone());
+            if !self.person(&caller.principal)?.is_some_and(|p| p.admin) {
+                standing.grants = Arc::new(self.standing_grants_now(&caller.principal)?);
             }
-            return Ok(Caller { grants: Arc::new(self.standing_grants_now(&caller.principal)?), ..caller.clone() });
-        }
-        if let (Some(id), Some(_)) = (caller.principal.strip_prefix("token:"), caller.maker.as_deref()) {
-            return Ok(match self.grant_now(id)? {
-                Some(g) => Caller { grants: self.grant_grants_as(&g, true)?, ..caller.clone() },
+        } else if let (Some(id), Some(_)) = (caller.principal.strip_prefix("token:"), caller.maker.as_deref()) {
+            standing.grants = match self.grant_now(id)? {
+                Some(g) => self.grant_grants_as(&g, true)?,
                 // Gone since the request began: nothing.
-                None => Caller { grants: Arc::new(self.no_session(id)), ..caller.clone() },
-            });
+                None => Arc::new(self.no_session(id)),
+            };
         }
-        Ok(caller.clone())
+        Ok(standing)
     }
 
     /// The session grant of someone who reaches nothing.

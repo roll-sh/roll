@@ -10691,7 +10691,10 @@ async fn an_elevated_admin_does_the_work_and_never_decides_for_others() {
     let (_, inv) = api.call(Method::POST, &format!("/v1/workspace/projects/{p}/invites"), Some(json!({ "email": "bea@example.com", "role": "developer" }))).await;
     let t = inv["url"].as_str().unwrap().split("token=").nth(1).unwrap().to_string();
     assert_eq!(api.signed_in("bea", false, Method::POST, &format!("/v1/workspace/invites/{t}/accept"), None).await.0, StatusCode::OK);
-    let bea = |m: Method, path: &str, body: Option<Value>| api.signed_in("bea", false, m, &format!("{base}{path}"), body);
+    let bea = |m: Method, path: &str, body: Option<Value>| {
+        let (api, path) = (&api, format!("{base}{path}"));
+        async move { api.signed_in("bea", false, m, &path, body).await }
+    };
     assert_eq!(bea(Method::GET, "/environments/production/values", None).await.0, StatusCode::FORBIDDEN, "a developer: not production");
 
     api.gate.elevated.lock().unwrap().insert("usr_bea".into(), roll_auth::roles::elevation_rules(&p, roll_auth::roles::Role::Admin, Some("production")));
