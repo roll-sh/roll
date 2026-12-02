@@ -314,8 +314,8 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
     The node's network stays.
   - **What it costs** (ai-server, load 45–50, 2026-12-02): a warm build of python:3.13-slim with
     one `RUN pip install` (its download through the proxy) takes 5.4–6.4 s against 4.7–5.7 s on
-    the daemon's BuildKit, about 0.75 s more in each of three interleaved rounds. Most of that is
-    loading the image into the daemon, which grows with the image. A project's first build
+    the daemon's BuildKit, about 0.75 s more in each of three interleaved rounds (the image is
+    loaded into the daemon after, which takes longer for a bigger image). A project's first build
     starts its builder and pulls its base images into its own cache: 13.0 s against 6.2 s. An
     idle builder holds about 12 MiB. Base images are no longer shared between projects' caches.
   - **Limits**:
