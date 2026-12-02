@@ -1,6 +1,6 @@
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import { ArrowLeftRight, ChevronDown, ChevronRight, FileKey, HeartPulse, KeyRound, Lock, Plug, Radio, RefreshCw, ScrollText, Settings2, ShieldCheck, type LucideIcon } from "lucide-react";
-import { createContext, createElement, lazy, Suspense, useContext, useEffect, useMemo, type ComponentType, type ReactNode } from "react";
+import { createContext, Suspense, useContext, useEffect, useMemo, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { secretsApi, secretsWhoami, type Environment, type Link as SecretLink, type Required, type SecretsApi } from "@/lib/secrets-api";
 import { stringifySearch, type Search } from "@/lib/search";
@@ -14,6 +14,7 @@ import { MissingProject } from "../workspace/missing-project";
 import { ProjectTabs } from "../workspace/project-tabs";
 import { Skeleton, SkeletonList } from "../loading";
 import { useMarkBusy } from "../mark-state";
+import { onDemand, useWarm } from "../on-demand";
 import { EnvView } from "./env-view";
 import { FindKey } from "./find";
 import { OverviewGrid } from "./grid";
@@ -60,18 +61,7 @@ export function useSecrets(): Ctx {
 export const secretsHref = (project: string, search: Search = {}) => `/dashboard/projects/${project}/secrets${stringifySearch(search)}`;
 
 /** `/dashboard/projects/$id/secrets`: the project's secrets and environment variables (docs/secrets.md). */
-/**
- * A view past the overview and an environment, loaded when it opens or once the page is idle: the
- * tabs are most of the page's code, and its first load carries only what it shows. Once loaded it
- * renders at once, without passing through Suspense.
- */
-function onDemand(load: () => Promise<ComponentType>) {
-  let ready: ComponentType | null = null;
-  const get = () => load().then((c) => (ready = c));
-  const Lazy = lazy(() => get().then((c) => ({ default: c })));
-  const View = () => createElement(ready ?? Lazy);
-  return Object.assign(View, { warm: () => void get().catch(() => {}) });
-}
+// The tabs past the overview and an environment: most of the page's code.
 const HealthView = onDemand(() => import("./health").then((m) => m.HealthView));
 const CompareView = onDemand(() => import("./compare").then((m) => m.CompareView));
 const EnvironmentsView = onDemand(() => import("./environments").then((m) => m.EnvironmentsView));
@@ -95,21 +85,7 @@ function Surface({ project, search }: { project: WorkspaceProject; search: Searc
   const ws = useWorkspace();
   const api = useMemo(() => secretsApi(project.id), [project.id]);
   const overview = useLoad(() => api.overview(), [api]);
-  // The other tabs' code, a few seconds after the page has its data and once the browser is idle.
-  const shown = !!overview.data;
-  useEffect(() => {
-    if (!shown) return;
-    const warm = () => VIEWS.forEach((v) => v.warm());
-    let idle = 0;
-    const t = setTimeout(() => {
-      if ("requestIdleCallback" in window) idle = window.requestIdleCallback(warm, { timeout: 4000 });
-      else warm();
-    }, 3000);
-    return () => {
-      clearTimeout(t);
-      if (idle) window.cancelIdleCallback(idle);
-    };
-  }, [shown]);
+  useWarm(VIEWS, !!overview.data);
   const required = useLoad(() => api.required(), [api]);
   const who = useLoad(() => secretsWhoami(), []);
   // Again whenever the environments do (a write reloads them): findings follow writes.

@@ -2,7 +2,7 @@ import { HorizonMark } from "@roll/brand";
 import { ArrowLeft, CloudDownload, Database, FileUp, GitBranch, KeyRound, Moon, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { Link } from "@/components/link";
 import { useNavigate } from "@tanstack/react-router";
-import { useCallback, useEffect, useState } from "react";
+import { Suspense, useCallback, useEffect, useState } from "react";
 import { parseAllowList } from "@/lib/apps-api";
 import { formatBytes, formatUsd } from "@/lib/roll-api";
 import {
@@ -19,30 +19,21 @@ import {
   type SearchUsage,
 } from "@/lib/search-api";
 import { AppShell } from "../app-shell";
+import { SkeletonPanel } from "../loading";
+import { onDemand, useWarm } from "../on-demand";
 import { formatTime, fromLocalInput, now, POLL_MS, Segmented, toLocalInput } from "../redis/shared";
 import { ago, btn, Confirm, Connecting, CopyButton, EmptyPanel, ErrorNote, input, Offline, Panel, pressable, primary, Stats, useCopy } from "../ui";
-import { AnalyzeTab } from "./analyze";
 import { DataStreams } from "./data-streams";
 import { ImportPanel } from "./import";
 import { MigratePanel } from "./migrate";
 import { NewIndexPanel } from "./new-index";
 import { Templates } from "./templates";
-import { InferenceTab } from "./inference";
-import { ConnectorsTab } from "./connectors";
 import { ApiKeys } from "./api-keys";
 import { BrowserSearch } from "./browser";
 import { AuditLog } from "./audit-log";
-import { SearchConsole } from "./console";
-import { DiscoverTab } from "./discover";
-import { WatcherTab } from "./watcher";
 import { IndexBrowser } from "./index-browser";
-import { PerformanceTab } from "./performance";
-import { Playground } from "./playground";
-import { PipelinesTab } from "./pipelines";
-import { RelevanceTab } from "./relevance";
 import { SampleData } from "./sample-data";
 import { Remotes } from "./remotes";
-import { SnapshotsTab } from "./snapshots";
 import { CredentialsOnce, SearchStateDot, settingsOf, SettingsFields, stateLabel, useAction, useSearchClusters, type Run } from "./shared";
 import { presentSamples, type SampleId } from "@/lib/search-samples";
 
@@ -57,6 +48,20 @@ export function SearchClusterLoading() {
     </AppShell>
   );
 }
+
+// The tabs past Overview, Indices, Branches, Usage and Settings: most of the page's code.
+const AnalyzeTab = onDemand(() => import("./analyze").then((m) => m.AnalyzeTab));
+const InferenceTab = onDemand(() => import("./inference").then((m) => m.InferenceTab));
+const ConnectorsTab = onDemand(() => import("./connectors").then((m) => m.ConnectorsTab));
+const SearchConsole = onDemand(() => import("./console").then((m) => m.SearchConsole));
+const DiscoverTab = onDemand(() => import("./discover").then((m) => m.DiscoverTab));
+const WatcherTab = onDemand(() => import("./watcher").then((m) => m.WatcherTab));
+const PerformanceTab = onDemand(() => import("./performance").then((m) => m.PerformanceTab));
+const Playground = onDemand(() => import("./playground").then((m) => m.Playground));
+const PipelinesTab = onDemand(() => import("./pipelines").then((m) => m.PipelinesTab));
+const RelevanceTab = onDemand(() => import("./relevance").then((m) => m.RelevanceTab));
+const SnapshotsTab = onDemand(() => import("./snapshots").then((m) => m.SnapshotsTab));
+const TAB_CODE = [AnalyzeTab, InferenceTab, ConnectorsTab, SearchConsole, DiscoverTab, WatcherTab, PerformanceTab, Playground, PipelinesTab, RelevanceTab, SnapshotsTab];
 
 export function SearchClusterPage({ id }: { id: string }) {
   const navigate = useNavigate();
@@ -84,6 +89,7 @@ export function SearchClusterPage({ id }: { id: string }) {
     const h = window.location.hash.slice(1).split("?")[0] as Tab;
     if (TABS.includes(h)) setTabRaw(h);
   }, []);
+  useWarm(TAB_CODE, !!info);
   const setTab = (t: Tab) => {
     setTabRaw(t);
     setError(null);
@@ -227,76 +233,78 @@ export function SearchClusterPage({ id }: { id: string }) {
       {revealed && <CredentialsOnce cluster={revealed} title={`New password for ${revealed.name}`} onDone={() => setRevealed(null)} />}
 
       <div className="mt-6">
-        {tab === "overview" && <OverviewTab cluster={cluster} info={info} {...sampleProps} />}
-        {tab === "indices" && <IndicesTab key={cluster.id} cluster={cluster} {...sampleProps} />}
-        {tab === "discover" && <DiscoverTab key={cluster.id} cluster={cluster} onOpenConsole={openConsole} />}
-        {tab === "console" && <SearchConsole key={cluster.id} cluster={cluster} prefill={prefill} />}
-        {tab === "playground" && <Playground key={cluster.id} cluster={cluster} onOpenInference={() => setTab("inference")} />}
-        {tab === "analyze" && <AnalyzeTab key={cluster.id} cluster={cluster} />}
-        {tab === "relevance" && (
-          <RelevanceTab
-            key={cluster.id}
-            cluster={cluster}
-            onOpenConsole={openConsole}
-          />
-        )}
-        {tab === "inference" && (
-          <InferenceTab
-            key={cluster.id}
-            cluster={cluster}
-            onOpenConsole={openConsole}
-          />
-        )}
-        {tab === "connectors" && (
-          <ConnectorsTab
-            key={cluster.id}
-            cluster={cluster}
-            onOpenConsole={openConsole}
-          />
-        )}
-        {tab === "pipelines" && (
-          <PipelinesTab
-            key={cluster.id}
-            cluster={cluster}
-            onOpenConsole={openConsole}
-          />
-        )}
-        {tab === "alerts" && cluster.flavor !== "opensearch" && <WatcherTab key={cluster.id} cluster={cluster} onOpenConsole={openConsole} />}
-        {tab === "snapshots" && (
-          <SnapshotsTab
-            key={cluster.id}
-            cluster={cluster}
-            onOpenConsole={openConsole}
-          />
-        )}
-        {tab === "branches" && (
-          <BranchesTab
-            cluster={cluster}
-            info={info}
-            busy={busy}
-            run={run}
-            onCreated={setRevealed}
-          />
-        )}
-        {tab === "performance" && (
-          <PerformanceTab
-            key={cluster.id}
-            cluster={cluster}
-            onOpenConsole={openConsole}
-          />
-        )}
-        {tab === "usage" && <UsageTab cluster={cluster} info={info} />}
-        {tab === "settings" && (
-          <SettingsTab
-            key={cluster.id}
-            cluster={cluster}
-            busy={busy}
-            run={run}
-            onRotated={setRevealed}
-            retentionS={info.deleted_retention_s}
-            onDeleted={() => navigate({ href: "/dashboard/search" })}
-          />
-        )}
+        <Suspense fallback={<SkeletonPanel rows={6} />}>
+          {tab === "overview" && <OverviewTab cluster={cluster} info={info} {...sampleProps} />}
+          {tab === "indices" && <IndicesTab key={cluster.id} cluster={cluster} {...sampleProps} />}
+          {tab === "discover" && <DiscoverTab key={cluster.id} cluster={cluster} onOpenConsole={openConsole} />}
+          {tab === "console" && <SearchConsole key={cluster.id} cluster={cluster} prefill={prefill} />}
+          {tab === "playground" && <Playground key={cluster.id} cluster={cluster} onOpenInference={() => setTab("inference")} />}
+          {tab === "analyze" && <AnalyzeTab key={cluster.id} cluster={cluster} />}
+          {tab === "relevance" && (
+            <RelevanceTab
+              key={cluster.id}
+              cluster={cluster}
+              onOpenConsole={openConsole}
+            />
+          )}
+          {tab === "inference" && (
+            <InferenceTab
+              key={cluster.id}
+              cluster={cluster}
+              onOpenConsole={openConsole}
+            />
+          )}
+          {tab === "connectors" && (
+            <ConnectorsTab
+              key={cluster.id}
+              cluster={cluster}
+              onOpenConsole={openConsole}
+            />
+          )}
+          {tab === "pipelines" && (
+            <PipelinesTab
+              key={cluster.id}
+              cluster={cluster}
+              onOpenConsole={openConsole}
+            />
+          )}
+          {tab === "alerts" && cluster.flavor !== "opensearch" && <WatcherTab key={cluster.id} cluster={cluster} onOpenConsole={openConsole} />}
+          {tab === "snapshots" && (
+            <SnapshotsTab
+              key={cluster.id}
+              cluster={cluster}
+              onOpenConsole={openConsole}
+            />
+          )}
+          {tab === "branches" && (
+            <BranchesTab
+              cluster={cluster}
+              info={info}
+              busy={busy}
+              run={run}
+              onCreated={setRevealed}
+            />
+          )}
+          {tab === "performance" && (
+            <PerformanceTab
+              key={cluster.id}
+              cluster={cluster}
+              onOpenConsole={openConsole}
+            />
+          )}
+          {tab === "usage" && <UsageTab cluster={cluster} info={info} />}
+          {tab === "settings" && (
+            <SettingsTab
+              key={cluster.id}
+              cluster={cluster}
+              busy={busy}
+              run={run}
+              onRotated={setRevealed}
+              retentionS={info.deleted_retention_s}
+              onDeleted={() => navigate({ href: "/dashboard/search" })}
+            />
+          )}
+        </Suspense>
       </div>
     </AppShell>
   );
