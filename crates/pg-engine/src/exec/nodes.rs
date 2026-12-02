@@ -3001,7 +3001,9 @@ impl ProjectNode {
         {
             let cols: Box<[u32]> = (0..need.len()).filter(|&i| need[i]).map(|i| i as u32).collect();
             let n = Narrow { cols, width: need.len() };
-            if let Some(mapped) = self.exprs.iter().map(|e| n.expr(e)).collect::<Option<Vec<_>>>()
+            // (Not when they read every column up to their last: nothing before it to leave out.)
+            if n.cols.len() < need.len()
+                && let Some(mapped) = self.exprs.iter().map(|e| n.expr(e)).collect::<Option<Vec<_>>>()
                 && self.input.project_columns(&n.cols, ctx)
             {
                 self.plain = Some(std::mem::replace(&mut self.exprs, mapped));

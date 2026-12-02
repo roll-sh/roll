@@ -2854,7 +2854,7 @@ pub struct AggNode {
     /// again.
     spent: Option<BoxNode>,
     /// Whether its input was offered to `nodes::whole_scan` (once: the node it gave stays).
-    whole_tried: bool,
+    whole_tried: std::cell::Cell<bool>,
 }
 
 impl AggNode {
@@ -2874,7 +2874,7 @@ impl AggNode {
             split: std::cell::OnceCell::new(),
             stream: None,
             spent: None,
-            whole_tried: false,
+            whole_tried: std::cell::Cell::new(false),
         }
     }
 
@@ -3415,7 +3415,7 @@ impl AggNode {
             } else {
                 // (Every row of the input is read before a group goes out: an index scan run
                 // again for each enclosing row reads its later runs as a lookup, `WholeScan`.)
-                if !std::mem::replace(&mut self.whole_tried, true) {
+                if !self.whole_tried.replace(true) {
                     input = super::nodes::whole_scan(self.plan.as_deref(), input, ctx);
                 }
                 input.read_whole(ctx);
