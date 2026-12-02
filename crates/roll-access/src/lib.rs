@@ -17,6 +17,7 @@ pub mod catalog;
 pub mod checkup;
 pub mod decided;
 pub mod evaluate;
+pub mod flow;
 pub mod leaks;
 pub mod members;
 pub mod event_subs;
@@ -27,6 +28,14 @@ pub mod sinks;
 pub mod client_credentials;
 pub mod enterprise;
 pub mod exchange;
+pub mod guardrails;
+
+/// `at` (RFC 3339, `/check`'s and `/reach`'s) in milliseconds since the epoch; `now` without one.
+pub(crate) fn parse_at(at: Option<&str>, now: i64) -> Result<i64> {
+    at.map_or(Ok(now), |s| {
+        chrono::DateTime::parse_from_rfc3339(s).map(|t| t.timestamp_millis()).map_err(|_| Error::BadRequest("at is an RFC 3339 time, e.g. 2026-12-07T09:30:00+01:00".into()))
+    })
+}
 mod clients_api;
 pub mod redact;
 pub mod store;
@@ -171,6 +180,7 @@ mod policy_tests {
                 ask_otherwise: false,
                 mcp_only: false,
                 consented: false,
+                taint: Default::default(),
             };
             let now = 100 * day;
             assert!(p.idle(&g(0, None), now), "made 100 days ago, never used");
@@ -826,7 +836,8 @@ impl Access {
     /// once. Blocking; never cached.
     pub fn grant_reaches(&self, grant: &str, product: &str, kind: &str, id: &str, action: Action) -> bool {
         let Ok(g) = self.store.get(grant) else { return false };
-        g.user.is_none() && self.standing(&g, code_sql::now_ms()) == Standing::Honoured && g.rules.outcome(&roll_auth::scope::Target::One(self.resource_as(false, product, kind, id)), action) == roll_auth::scope::Outcome::Allow
+        let now = code_sql::now_ms();
+        g.user.is_none() && self.standing(&g, now) == Standing::Honoured && g.rules.at(now).outcome(&roll_auth::scope::Target::One(self.resource_as(false, product, kind, id)), action) == roll_auth::scope::Outcome::Allow
     }
 
     /// The rule a person's grant gets for what they own of `product` (`Resolvers::owned_fn`):
@@ -841,7 +852,7 @@ impl Access {
             return None;
         }
         let resources = Resources::Some(ids.into_iter().map(|id| Selector::Id { id, index: None }).collect());
-        Some(Rule { product: product.into(), resources, environments: None, paths: None, unprotected: false, keys: None, actions: Action::ALL.iter().map(|a| (*a, Effect::Allow)).collect() })
+        Some(Rule { product: product.into(), resources, environments: None, paths: None, unprotected: false, keys: None, hours: None, actions: Action::ALL.iter().map(|a| (*a, Effect::Allow)).collect() })
     }
 }
 
@@ -864,7 +875,7 @@ impl Access {
         }
         let resources = Resources::Some(ids.into_iter().map(|id| Selector::Id { id, index: None }).collect());
         let actions = [Action::Read, Action::Write, Action::Delete].into_iter().map(|a| (a, Effect::Allow)).collect();
-        Some(Rule { product: "mcp".into(), resources, environments: None, paths: None, unprotected: false, keys: None, actions })
+        Some(Rule { product: "mcp".into(), resources, environments: None, paths: None, unprotected: false, keys: None, hours: None, actions })
     }
 
     /// The live tokens and connections with a rule that names `product`'s resource `id` by its
@@ -1710,6 +1721,21 @@ pub struct Policy {
     /// subscription) needs longer than someone watching. An approval rule covering it can say its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_wait_minutes: Option<u32>,
+    /// The flow guard (docs/mcp.md, "Flow guard"): an agent's call that sends data out, once its
+    /// token read outside text and private data in the last hour, asks a person (`ask`, the
+    /// default), is refused (`refuse`), or goes on (`off`). Calls of the API itself are never
+    /// guarded: a script's flow is the code a person wrote.
+    #[serde(default, skip_serializing_if = "flow::FlowGuard::is_ask")]
+    pub flow_guard: flow::FlowGuard,
+    /// Guardrails (docs/permissions.md, "Guardrails"): what nobody may do, whatever their grant or
+    /// role allows. Checked after the grant's rules on every request the gate decides, admins'
+    /// sessions and tokens included; only the operator's own token passes, as break-glass.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub never: Vec<guardrails::Never>,
+    /// Admins (their sessions and their tokens) pass `never` too, as the operator's token does.
+    /// Off: guardrails bind admins (decided 2026-12-01, reversible).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exempt_admins: bool,
 }
 
 /// The longest a request waits for its people: a day.
@@ -1768,13 +1794,19 @@ pub struct AskRule {
     pub actions: Actions,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub environments: Option<Vec<String>>,
+    /// Only during this window, as a rule's ([`roll_auth::scope::Hours`]): "ask agents outside
+    /// working hours" is the window of the night.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hours: Option<roll_auth::scope::Hours>,
 }
 
 impl AskRule {
-    /// Whether it covers a request: this product, action and environment.
-    pub fn covers(&self, product: &str, action: Action, environment: Option<&str>) -> bool {
+    /// Whether it covers a request: this product, action and environment, at `now` (`None`: at
+    /// some time, its hours aside).
+    pub fn covers(&self, product: &str, action: Action, environment: Option<&str>, now: Option<i64>) -> bool {
         (self.product == "*" || self.product == product)
             && (self.actions.is_empty() || self.actions.has(action))
+            && self.hours.as_ref().zip(now).is_none_or(|(h, now)| h.holds(now))
             && match (&self.environments, environment) {
                 (Some(list), Some(env)) => list.iter().any(|p| roll_auth::scope::env_covers(p, env)),
                 _ => true,
@@ -1787,7 +1819,7 @@ impl AskRule {
         } else if self.environments.as_ref().is_some_and(|l| l.is_empty() || l.len() > 20 || l.iter().any(|s| s.trim().is_empty() || s.len() > 100)) {
             Some(format!("{at}: environments are 1 to 20 names (or left out)"))
         } else {
-            None
+            self.hours.as_ref().and_then(|h| h.problem()).map(|why| format!("{at}: {why}"))
         }
     }
 }
@@ -1943,8 +1975,8 @@ impl Policy {
         if self.approval_wait_minutes.is_some_and(|m| !(1..=MAX_WAIT_MINUTES).contains(&m)) {
             return Some(format!("approval_wait_minutes is 1 to {MAX_WAIT_MINUTES}"));
         }
-        if self.approval_rules.len() > 50 || self.agents_ask.len() > 50 || self.oauth_clients.len() > 50 {
-            return Some("at most 50 approval rules, 50 agent rules and 50 OAuth clients".into());
+        if self.approval_rules.len() > 50 || self.agents_ask.len() > 50 || self.oauth_clients.len() > 50 || self.never.len() > 50 {
+            return Some("at most 50 approval rules, 50 agent rules, 50 OAuth clients and 50 guardrails".into());
         }
         if let Some((e, why)) = self.oauth_clients.iter().find_map(|e| client_entry_problem(e).map(|w| (e, w))) {
             return Some(format!("oauth_clients: {e:?}: {why}"));
@@ -1954,6 +1986,14 @@ impl Policy {
             .enumerate()
             .find_map(|(i, r)| r.problems(&format!("approval_rules[{i}]")))
             .or_else(|| self.agents_ask.iter().enumerate().find_map(|(i, r)| r.problems(&format!("agents_ask[{i}]"))))
+            .or_else(|| self.never.iter().enumerate().find_map(|(i, n)| n.problems(&format!("never[{i}]"))))
+    }
+
+    /// Whether `self` loosens `was`'s guardrails: an entry of `was` is gone or changed, or admins
+    /// newly pass them. Only the operator's own token may (an admin, or whoever holds their session,
+    /// can add guardrails, never take one away).
+    pub fn loosens_guardrails(&self, was: &Policy) -> bool {
+        (self.exempt_admins && !was.exempt_admins) || was.never.iter().any(|n| !self.never.contains(n))
     }
 
     /// The approval rules covering a request: each is a gate its approvers must pass.
@@ -1961,9 +2001,10 @@ impl Policy {
         self.approval_rules.iter().filter(|r| r.covers(a)).cloned().collect()
     }
 
-    /// Whether an agent's request about this product, action and environment asks a person first.
-    pub fn agent_asks(&self, product: &str, action: Action, environment: Option<&str>) -> bool {
-        self.agents_ask.iter().any(|r| r.covers(product, action, environment))
+    /// Whether an agent's request about this product, action and environment asks a person first,
+    /// at `now` (`None`: at some time).
+    pub fn agent_asks(&self, product: &str, action: Action, environment: Option<&str>, now: Option<i64>) -> bool {
+        self.agents_ask.iter().any(|r| r.covers(product, action, environment, now))
     }
 
     /// Whether a person's token with these rules waits for an admin.
@@ -2015,6 +2056,22 @@ impl Access {
         p
     }
 
+    /// A grant read something the flow guard weighs (crate::flow): its mark, written at once the
+    /// first time and then at most once a minute per node ([`store::Store::touch_due`]), so the
+    /// next call sees it and a busy agent costs a write a minute. A mark's hour may end that much
+    /// early. A failed write is logged: the call it follows has answered already.
+    pub async fn mark(self: &Arc<Self>, grant_id: &str, mark: flow::Mark, what: &str) {
+        if !self.store.touch_due(&format!("flow:{}:{grant_id}", mark.as_str())) {
+            return;
+        }
+        let (a, g, w) = (self.clone(), grant_id.to_string(), what.to_string());
+        match tokio::task::spawn_blocking(move || a.store.mark(&g, mark, &w)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!(error = %e, grant = %grant_id, "writing a flow mark"),
+            Err(e) => tracing::warn!(error = %e, grant = %grant_id, "writing a flow mark"),
+        }
+    }
+
     /// The policy, read at most every few seconds (for the evaluator, on every request).
     pub fn policy_now(&self) -> Policy {
         if let Some((at, p)) = &*self.policy_cache.lock().unwrap_or_else(|e| e.into_inner())
@@ -2056,7 +2113,7 @@ impl Access {
         roll_auth::scope::PRODUCTS
             .iter()
             .filter_map(|p| {
-                let rule = roll_auth::scope::Rule { product: (*p).to_string(), resources: roll_auth::scope::Resources::All, environments: None, paths: None, unprotected: false, keys: None, actions: [(roll_auth::scope::Action::Read, roll_auth::scope::Effect::Allow)].into_iter().collect() };
+                let rule = roll_auth::scope::Rule { product: (*p).to_string(), resources: roll_auth::scope::Resources::All, environments: None, paths: None, unprotected: false, keys: None, hours: None, actions: [(roll_auth::scope::Action::Read, roll_auth::scope::Effect::Allow)].into_iter().collect() };
                 cap(&roll_auth::scope::Scope(vec![rule])).map(|(d, why)| (*p, d, why))
             })
             .collect()

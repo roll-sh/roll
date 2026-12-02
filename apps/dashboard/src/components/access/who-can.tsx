@@ -51,13 +51,19 @@ export function WhoCan() {
         <input aria-label="Environment" value={environment} onChange={(e) => setEnvironment(e.target.value)} placeholder="environment" className={`${input} w-32`} />
         <button type="submit" disabled={busy} className={primary}>
           <Search size={14} strokeWidth={1.5} />
-          Ask
+          {busy ? <span className="shimmer">Asking…</span> : "Ask"}
         </button>
       </form>
-      <ErrorNote error={error} />
+      {error && (
+        <div className="px-5 pb-3">
+          <ErrorNote error={error} />
+        </div>
+      )}
       {reach && (
         <>
           {reach.people && <p className="px-5 pb-2 text-[12px] text-muted">{reach.people}.</p>}
+          {reach.never && <p className="px-5 pb-2 text-[12px] text-muted">Guardrail {reach.never.index + 1} ({reach.never.text}) refuses it for everyone but the operator&apos;s token: they aren&apos;t listed.</p>}
+          {reach.agents_never && <p className="px-5 pb-2 text-[12px] text-muted">Guardrail {reach.agents_never.index + 1} ({reach.agents_never.text}) refuses it to agents through MCP.</p>}
           <ul className="divide-y divide-line border-t border-line">
             {reach.lines.map((l) => (
               <li key={l.id} className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 px-5 py-2 text-[12px]">

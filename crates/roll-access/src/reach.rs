@@ -1,6 +1,7 @@
 //! Who can do X on this resource (docs/permissions.md, "Who can do X"): every principal whose rules
 //! reach one action on one resource, as GCP's Policy Analyzer and AWS IAM Access Analyzer answer it.
-//! `GET /v1/access/reach?product=&resource=&action=`.
+//! `GET /v1/access/reach?product=&resource=&action=`. A principal a guardrail (the policy's
+//! `never`) refuses is left out, and the answer names the entry (`never`, `agents_never`).
 //!
 //! Decided by the evaluator itself: each grant's and each person's [`Scope::outcome`] on the
 //! [`Target`] the gate builds for the product's resource ([`Access::resource_with`]), as a
@@ -46,6 +47,10 @@ pub struct Ask {
     /// The last line's `id` of the page before.
     #[serde(default)]
     pub after: Option<String>,
+    /// Who could at this time (RFC 3339) instead of now: the rules' time windows. Which grants
+    /// are live is as now.
+    #[serde(default)]
+    pub at: Option<String>,
 }
 
 /// One principal that reaches it.
@@ -178,6 +183,7 @@ impl Access {
         let as_person = self.reach_target(ask, true, &mut memo)?;
         let member_product = MEMBER_PRODUCTS.contains(&ask.product.as_str());
         let now = code_sql::now_ms();
+        let at = crate::parse_at(ask.at.as_deref(), now)?;
         let policy = self.policy_now();
         let mut people: HashMap<String, Option<Person>> = HashMap::new();
         let mut lines: BTreeMap<String, Line> = BTreeMap::new();
@@ -233,7 +239,7 @@ impl Access {
             if mine.is_some_and(|m| g.user.as_deref() != Some(m)) || crate::standing_with(&g, now, || &policy) != crate::Standing::Honoured {
                 continue;
             }
-            let scope = g.effective_rules(now, |r| policy.asks_again(r));
+            let scope = g.effective_rules(now, |r| policy.asks_again(r)).at(at);
             let (o, rule) = match g.user.as_deref() {
                 // The operator's: its rules decide.
                 None => {
@@ -274,6 +280,27 @@ impl Access {
             lines.insert(g.id.clone(), Line { kind: grant_kind(&g), id: g.id.clone(), name: g.name.clone(), user: g.user.clone(), handle, outcome, rule, role: None, ask_otherwise, expires_at: g.expires_at, last_used_at: g.last_used_at });
         }
 
+        // The guardrails (the policy's `never`): whoever one refuses can't, whatever their rules or
+        // role, so they're left out and the answer names the entry. Only the operator's token
+        // passes (admins too under `exempt_admins`). One for agents only holds their MCP calls:
+        // named, nobody left out.
+        let guard = crate::guardrails::Guard::new(&policy, false, false);
+        let (held, held_person) = (guard.refuses(&target, action), guard.refuses(&as_person, action));
+        let admin = |u: Option<&str>| u.and_then(|u| people.get(u)).and_then(Option::as_ref).is_some_and(|p| p.admin);
+        lines.retain(|_, l| {
+            let by = match l.kind {
+                "operator" => None,
+                "admin" if policy.exempt_admins => None,
+                "admin" => held,
+                "person" | "everyone" => held_person,
+                _ if l.user.is_some() && admin(l.user.as_deref()) => held.filter(|_| !policy.exempt_admins),
+                _ if l.user.is_some() => held_person,
+                _ => held,
+            };
+            by.is_none()
+        });
+        let agents = crate::guardrails::Guard::new(&policy, true, false).refuses(&target, action).filter(|i| held != Some(*i));
+        let named = |i: Option<usize>| i.and_then(|i| policy.never.get(i).map(|n| json!({ "index": i, "text": n.text(), "entry": n })));
         let total = lines.len();
         let page: Vec<Line> = lines.into_values().filter(|l| ask.after.as_deref().is_none_or(|a| l.id.as_str() > a)).take(limit + 1).collect();
         let next = (page.len() > limit).then(|| page[limit - 1].id.clone());
@@ -286,6 +313,12 @@ impl Access {
             "total": total,
             "next": next,
         });
+        if let Some(g) = named(held.or(held_person)) {
+            out["never"] = g;
+        }
+        if let Some(g) = named(agents) {
+            out["agents_never"] = g;
+        }
         if !member_product && ask.resource.is_some() {
             out["people"] = json!(format!("{} decides people's own reach itself (not through project roles): only grants, admins and the operator are listed", ask.product));
         }

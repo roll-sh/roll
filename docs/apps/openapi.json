@@ -762,7 +762,7 @@
               }
             }
           },
-          "description": "`{ kind?: \"webhook\" | \"slack\" | \"discord\" | \"email\" | \"pagerduty\" | \"opsgenie\", url, routing_key?, api_key?, region?, to?: \"owner\" | \"admins\" | \"members\" | \"author\", events?, environments?, services?, previews?, escalate?: { after_min: number /* 5–1440 */; to: string /* another of the project's targets */ } }` (environments: names; services: names or ids, kept as ids; previews: default false; `email` takes no `url` but `to` (default `owner`): who of the project it mails, each a roll account at its own address, looked up in the project's memberships at each send (`owner` its owners, `admins` its admins and owners, `members` everyone with a role, `author` who started the deploy the event is about, when roll knows their account and they're a member then); at most 50 people an event, the highest roles first; 400 with a `url`, with `to` on another kind, for `to: \"owner\"` on a project without an owner, or where mail isn't set up; `pagerduty` takes its integration's `routing_key`, `opsgenie` its `api_key`, each sealed and never returned, and `region` `us` or `eu`, no `url`: the service's own API)"
+          "description": "`{ kind?: \"webhook\" | \"slack\" | \"discord\" | \"email\" | \"pagerduty\" | \"opsgenie\", url, routing_key?, api_key?, region?, to?: \"owner\" | \"admins\" | \"members\" | \"author\", events?, environments?, services?, previews?, escalate?: { after_min: number /* 5–1440 */; to: string /* another of the project's targets */ } }` (environments: names; services: names or ids, kept as ids; previews: default false; `email` takes no `url` but `to` (default `owner`): who of the project it mails, each a roll account at its own address, looked up in the project's memberships at each send (`owner` its owners, `admins` its admins and owners, `members` everyone with a role, `author` who started the deploy the event is about, when roll knows their account and they're a member then); at most 50 people an event, the highest roles first, and 200 people an hour a project (tests too; what's over it isn't mailed, said in its delivery and logged); 400 with a `url`, with `to` on another kind, for `to: \"owner\"` on a project without an owner, or where mail isn't set up; `pagerduty` takes its integration's `routing_key`, `opsgenie` its `api_key`, each sealed and never returned, and `region` `us` or `eu`, no `url`: the service's own API)"
         },
         "responses": {
           "201": {
@@ -776,7 +776,7 @@
         "tags": [
           "projects"
         ],
-        "x-roll-action": "reveal for a webhook (its secret comes back), write for Slack, Discord, email, PagerDuty and Opsgenie"
+        "x-roll-action": "reveal for a webhook (its secret comes back), admin for email `to: \"admins\"` or `\"members\"` (it mails people, as a chat install posts as them), write for Slack, Discord, other email, PagerDuty and Opsgenie"
       }
     },
     "/v1/apps/projects/{project}/notifications/{nid}": {
@@ -858,7 +858,7 @@
         "tags": [
           "projects"
         ],
-        "x-roll-action": "reveal (it can send a webhook more)"
+        "x-roll-action": "reveal (it can send a webhook more); admin with `to: \"admins\"` or `\"members\"`"
       }
     },
     "/v1/apps/projects/{project}/notifications/{nid}/deliveries": {
@@ -945,7 +945,7 @@
     },
     "/v1/apps/projects/{project}/notifications/{nid}/test": {
       "post": {
-        "description": "Answers `{ ok, code, error }` (sent now, not retried).",
+        "description": "Answers `{ ok, code, error }` (sent now, not retried; an email target's that goes to more than the owner mails only the person asking, or the owners when no member asks).",
         "operationId": "postProjectsProjectNotificationsNidTest",
         "parameters": [
           {
@@ -967,7 +967,7 @@
         ],
         "responses": {
           "200": {
-            "description": "`{ ok, code, error }` (sent now, not retried)"
+            "description": "`{ ok, code, error }` (sent now, not retried; an email target's that goes to more than the owner mails only the person asking, or the owners when no member asks)"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"
@@ -2372,7 +2372,7 @@
     },
     "/v1/apps/services/{id}/environments/{env}/data/copy": {
       "post": {
-        "description": "Answers 202 `Job` (`command` says what is copied, never a URL): its log is `…/jobs/{job}/logs`, each table's rows then the totals; `…/jobs/{job}/cancel` cancels it.",
+        "description": "Answers 202 `Job` (`command` says what is copied, never a URL): its log is `…/jobs/{job}/logs`, each table's rows then the totals (a Redis copy's keys so far every two seconds, then its totals); `…/jobs/{job}/cancel` cancels it.",
         "operationId": "postServicesIdEnvironmentsEnvDataCopy",
         "parameters": [
           {
@@ -2400,11 +2400,11 @@
               }
             }
           },
-          "description": "`{ from_var | from_secret_ref, into_existing?, link? }` (a Postgres database copied into the one the service is linked to: `from_var` names a variable of the environment that holds the source's `postgres://` URL, `from_secret_ref` a `roll://` reference read once as the caller; never the URL itself. `link`: which linked Postgres database, with several. `pg_dump` piped into `psql` in a container of the official `postgres` image (pinned by digest) on the environment's network, in one transaction, signed in to the target as a role made for the copy; what it made ends up the database's owner role's (`roll_owner`), never a superuser's. The source's extensions are made first by the database's owner, not from the dump. A target with tables fails the job with exit code 64 unless `into_existing`, an extension the target can't have with 69. 400 for a source at a private address or a URL that isn't Postgres', a service with no Postgres link, a preview or a closed environment; 403 for a roll database of another project the caller may not read, or a reference they may not reveal; 409 `not_deployed`, `paused`, `spend_limit`, and `limit_reached` while another copy runs there)"
+          "description": "`{ from_var | from_secret_ref, into_existing?, link? }` (a Postgres database copied into the one the service is linked to, or with a `redis://`/`rediss://` source a Redis' keys into the linked roll Redis: `from_var` names a variable of the environment that holds the source's `postgres://` URL, `from_secret_ref` a `roll://` reference read once as the caller; never the URL itself. `link`: which linked Postgres database, with several. `pg_dump` piped into `psql` in a container of the official `postgres` image (pinned by digest) on the environment's network, in one transaction, signed in to the target as a role made for the copy; what it made ends up the database's owner role's (`roll_owner`), never a superuser's. The source's extensions are made first by the database's owner, not from the dump. A target with tables fails the job with exit code 64 unless `into_existing`, an extension the target can't have with 69. 400 for a source at a private address or a URL that isn't Postgres', a service with no Postgres link, a preview or a closed environment; 403 for a roll database of another project the caller may not read, or a reference they may not reveal; 409 `not_deployed`, `paused`, `spend_limit`, and `limit_reached` while another copy runs there. A Redis copy: `link` names one of the linked Redis databases; every key `DUMP`ed and `RESTORE`d with what's left of its time to live by a tool in a container of the official `python` image (pinned by digest) on the environment's network, not one transaction (a failure keeps the keys copied); a target with keys fails the job with exit code 64 unless `into_existing`, which keeps the target's keys and never replaces one; a key's `DUMP` over 256 MiB or more than 64 GiB from the source stops it with 71; the source's only parameter is `ssl_cert_reqs` (`none`, `required`); 400 for a service with no Redis link)"
         },
         "responses": {
           "202": {
-            "description": "202 `Job` (`command` says what is copied, never a URL): its log is `…/jobs/{job}/logs`, each table's rows then the totals; `…/jobs/{job}/cancel` cancels it"
+            "description": "202 `Job` (`command` says what is copied, never a URL): its log is `…/jobs/{job}/logs`, each table's rows then the totals (a Redis copy's keys so far every two seconds, then its totals); `…/jobs/{job}/cancel` cancels it"
           },
           "4XX": {
             "$ref": "#/components/responses/Error"

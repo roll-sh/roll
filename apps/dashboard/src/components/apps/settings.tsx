@@ -20,6 +20,16 @@ import { SplitPanel } from "./split";
 import { Silences } from "./silences";
 
 
+/** The queues a worker can follow in a roll Redis, as `run.scale` names them. */
+const REDIS_QUEUE_KINDS = ["sidekiq", "bullmq", "celery", "list"] as const;
+type RedisQueueKind = (typeof REDIS_QUEUE_KINDS)[number];
+const REDIS_QUEUE_HINTS: Record<RedisQueueKind, string> = {
+  sidekiq: "the length of queue:<name>",
+  bullmq: "the length of bull:<name>:wait",
+  celery: "the length of the queue's list",
+  list: "the length of a list",
+};
+
 /** The form's values, as text (empty: the default). */
 interface Form {
   name: string;
@@ -124,6 +134,12 @@ interface Form {
   scaleGroup: string;
   scaleVhost: string;
   scaleQueue: string;
+  /** A Redis on the project the worker follows a queue in, which kind of queue, its key or name. */
+  scaleRedis: string;
+  scaleRedisKind: RedisQueueKind;
+  scaleRedisName: string;
+  /** Sidekiq's scheduled and retried jobs whose time has come count too. */
+  scaleDue: boolean;
   scaleMetric: string;
   scalePer: string;
   /** The first of `run.push` (the rest are kept as they are). */
@@ -248,6 +264,10 @@ export function formOf(s: Service): Form {
     scaleGroup: s.run.scale?.group ?? "",
     scaleVhost: s.run.scale?.vhost ?? "",
     scaleQueue: s.run.scale?.queue ?? "",
+    scaleRedis: s.run.scale?.redis ?? "",
+    scaleRedisKind: REDIS_QUEUE_KINDS.find((k) => s.run.scale?.[k]) ?? "sidekiq",
+    scaleRedisName: REDIS_QUEUE_KINDS.map((k) => s.run.scale?.[k]).find(Boolean) ?? "",
+    scaleDue: !!s.run.scale?.due,
     scaleMetric: s.run.scale?.metric ?? "",
     scalePer: str(s.run.scale?.per_instance),
     pushStream: s.run.push?.[0]?.stream ?? "",
@@ -388,12 +408,16 @@ export function patchOf(s: Service, f: Form): ServicePatch {
     run.restart = f.restart === "always" ? null : f.restart;
     run.restart_tries = f.restart === "on_failure" ? num(f.restartTries) : null;
   }
-  if (f.scaleStream !== before.scaleStream || f.scaleGroup !== before.scaleGroup || f.scaleVhost !== before.scaleVhost || f.scaleQueue !== before.scaleQueue || f.scalePer !== before.scalePer || f.scaleMetric !== before.scaleMetric) {
+  const scaleKeys = ["scaleStream", "scaleGroup", "scaleVhost", "scaleQueue", "scaleRedis", "scaleRedisKind", "scaleRedisName", "scaleDue", "scalePer", "scaleMetric"] as const;
+  if (scaleKeys.some((k) => f[k] !== before[k])) {
     const per = f.scalePer.trim() ? { per_instance: Number(f.scalePer) } : {};
+    const due = f.scaleRedisKind === "sidekiq" && f.scaleDue ? { due: true } : {};
     run.scale = f.scaleStream && f.scaleGroup.trim()
       ? { stream: f.scaleStream, group: f.scaleGroup.trim(), ...per }
       : f.scaleVhost && f.scaleQueue.trim()
         ? { vhost: f.scaleVhost, queue: f.scaleQueue.trim(), ...per }
+        : f.scaleRedis && f.scaleRedisName.trim()
+          ? { redis: f.scaleRedis, [f.scaleRedisKind]: f.scaleRedisName.trim(), ...due, ...per }
         : f.scaleMetric.trim()
           ? { metric: f.scaleMetric.trim(), ...per }
           : null;
@@ -568,6 +592,7 @@ export function SettingsTab({
       .map((r) => ({ ref: r.ref, name: ws.inventory.get(resourceKey(r))?.name ?? r.ref }));
   const streams = ofKind("stream");
   const queues = ofKind("queue");
+  const redises = ofKind("redis");
 
   const sections: [string, string][] = [
     ["service", "Service"],
@@ -930,20 +955,53 @@ export function SettingsTab({
                       </select>
                     </Field>
                   )}
-                  {!form.scaleStream && !form.scaleVhost && (
+                  {!form.scaleStream && !form.scaleVhost && (redises.length > 0 || form.scaleRedis) && (
+                    <Field label="Or follow a Redis queue" hint="instances follow the jobs a list holds: Sidekiq's, BullMQ's, Celery's">
+                      <select value={form.scaleRedis} onChange={(e) => set("scaleRedis", e.target.value)} className={`${input} w-full`}>
+                        <option value="">No</option>
+                        {redises.map((r) => (
+                          <option key={r.ref} value={r.ref}>
+                            {r.name}
+                          </option>
+                        ))}
+                      </select>
+                    </Field>
+                  )}
+                  {!form.scaleStream && !form.scaleVhost && !form.scaleRedis && (
                     <Field label="Or follow its own gauge" hint="a metric it reports (Prometheus or OpenTelemetry): a queue's depth, jobs in flight">
                       {t("scaleMetric", "queue_depth")}
                     </Field>
                   )}
-                  {(form.scaleStream || form.scaleVhost || form.scaleMetric.trim()) && (
+                  {(form.scaleStream || form.scaleVhost || form.scaleRedis || form.scaleMetric.trim()) && (
                     <>
                       {form.scaleStream && <Field label="Consumer group">{t("scaleGroup", "billing")}</Field>}
                       {!form.scaleStream && form.scaleVhost && <Field label="Queue">{t("scaleQueue", "jobs")}</Field>}
+                      {!form.scaleStream && !form.scaleVhost && form.scaleRedis && (
+                        <>
+                          <Field label="Queue kind" hint={REDIS_QUEUE_HINTS[form.scaleRedisKind]}>
+                            <select value={form.scaleRedisKind} onChange={(e) => set("scaleRedisKind", e.target.value as RedisQueueKind)} className={`${input} w-full`}>
+                              <option value="sidekiq">Sidekiq</option>
+                              <option value="bullmq">BullMQ</option>
+                              <option value="celery">Celery</option>
+                              <option value="list">A list</option>
+                            </select>
+                          </Field>
+                          <Field label={form.scaleRedisKind === "list" ? "Key" : "Queue"}>{t("scaleRedisName", form.scaleRedisKind === "list" ? "jobs" : "default")}</Field>
+                          {form.scaleRedisKind === "sidekiq" && (
+                            <Field label="Due jobs" hint="its scheduled and retried jobs whose time has come">
+                              <select value={form.scaleDue ? "yes" : "no"} onChange={(e) => set("scaleDue", e.target.value === "yes")} className={`${input} w-full`}>
+                                <option value="no">The queue only</option>
+                                <option value="yes">Count them too</option>
+                              </select>
+                            </Field>
+                          )}
+                        </>
+                      )}
                       <Field
-                        label={form.scaleStream || form.scaleVhost ? "Messages per instance" : "Per instance"}
-                        hint={form.scaleStream ? "behind, before another starts" : form.scaleVhost ? "queued, before another starts" : "of the gauge, before another starts"}
+                        label={form.scaleStream || form.scaleVhost ? "Messages per instance" : form.scaleRedis ? "Jobs per instance" : "Per instance"}
+                        hint={form.scaleStream ? "behind, before another starts" : form.scaleVhost || form.scaleRedis ? "queued, before another starts" : "of the gauge, before another starts"}
                       >
-                        {t("scalePer", form.scaleStream || form.scaleVhost ? "1000" : "10")}
+                        {t("scalePer", form.scaleStream || form.scaleVhost || form.scaleRedis ? "1000" : "10")}
                       </Field>
                     </>
                   )}

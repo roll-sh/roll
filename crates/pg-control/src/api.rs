@@ -8,6 +8,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use anyhow::Context;
 use axum::{Json, Router};
 use pg_storage::Lsn;
 use serde::{Deserialize, Serialize};
@@ -482,13 +483,29 @@ struct TokenQuery {
     token: String,
 }
 
+/// The WAL route alone on a unix socket ([`crate::compute::WalRoute::Socket`]): what a
+/// compute's front forwards `roll-wal` to. Only the daemon's user can connect (0600).
+pub(crate) fn serve_wal(control: Arc<Control>, path: &std::path::Path) -> anyhow::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::remove_file(path); // a previous process's
+    let listener = tokio::net::UnixListener::bind(path).with_context(|| format!("binding {}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    let app = Router::new().route("/internal/wal/{branch}/{file}", get(internal_wal)).with_state(control);
+    tokio::spawn(async move {
+        if let Err(e) = axum::serve(listener, app).await {
+            tracing::warn!(error = %e, "the WAL socket stopped serving");
+        }
+    });
+    Ok(())
+}
+
 /// `restore_command` target for computes: WAL files of a branch.
 async fn internal_wal(
     State(c): State<AppState>,
     Path((branch, file)): Path<(String, String)>,
     Query(q): Query<TokenQuery>,
 ) -> Response {
-    if q.token != c.config.internal_token {
+    if !c.wal_token_ok(&branch, &q.token) {
         return StatusCode::FORBIDDEN.into_response();
     }
     match c.wal_file(&branch, &file).await {

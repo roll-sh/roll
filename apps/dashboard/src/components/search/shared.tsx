@@ -15,6 +15,7 @@ import {
   type SearchStatus,
 } from "@/lib/search-api";
 import { btn, CopyButton, input, Panel, primary, SecretField, useCopy } from "../ui";
+import { formatBytes } from "@/lib/roll-api";
 import { Field, POLL_MS, Segmented } from "../redis/shared";
 
 export { useAction, type Run } from "../redis/shared";
@@ -68,6 +69,11 @@ export function SearchStateDot({ state }: { state: SearchStatus["state"] | undef
 
 export function stateLabel(state: SearchStatus["state"] | undefined) {
   return state === "loaded" ? "loaded" : "asleep";
+}
+
+/** What a cluster's history window and snapshots keep beyond its stored bytes, in words (none: ""). */
+export function keptNote(bytes: number | undefined) {
+  return bytes ? `history and backups keep ${formatBytes(bytes)} more` : "";
 }
 
 export function settingsOf(c: SearchCluster): SearchSettings {

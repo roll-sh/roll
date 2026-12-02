@@ -101,7 +101,7 @@ export function MaskedCompare({ load, labels }: { load: () => Promise<Revealed>;
       title={shown ? "Hide the values" : "Reveal both values (audited)"}
       className="ml-auto inline-flex items-center gap-1 rounded px-1 text-[10.5px] text-muted transition-colors hover:bg-fg/[0.05] hover:text-fg disabled:opacity-50"
     >
-      {shown ? <EyeOff className="size-3" /> : <Eye className="size-3" />}
+      {shown ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
       <span className={shown ? "" : "hidden sm:inline"}>{busy ? "revealing…" : shown ? "hide" : "reveal"}</span>
     </button>
   );
