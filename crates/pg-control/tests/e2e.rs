@@ -1296,6 +1296,10 @@ async fn isready_from(container: &str, host: &str, port: &str) -> i32 {
     tokio::process::Command::new("docker").args(args).output().await.unwrap().status.code().unwrap_or(-1)
 }
 
+async fn docker_ok(args: &[&str]) -> bool {
+    tokio::process::Command::new("docker").args(args).output().await.unwrap().status.success()
+}
+
 async fn docker_out(args: &[&str]) -> String {
     let out = tokio::process::Command::new("docker").args(args).output().await.unwrap();
     String::from_utf8_lossy(&out.stdout).trim().to_string()
@@ -1365,6 +1369,89 @@ async fn computes_reach_only_their_own_project() {
     let exists = |net: String| async move { tokio::process::Command::new("docker").args(["network", "inspect", &net]).output().await.unwrap().status.success() };
     assert!(!exists(project_network(&b.project.id)).await, "B's network is gone");
     assert!(exists(project_network(&a.project.id)).await, "A's stays");
+}
+
+/// A compute reaches out only through a relay roll made for it (`Control::open_egress`), to the
+/// one address that relay was made for: not that address directly, not another port of the
+/// relay's, not the relay's other side, not the host; another project's compute can't use it,
+/// and relays don't reach each other. A private or loopback address is refused unless allowed
+/// (loopback never). The relay goes on `close_egress`, with its project's last compute, and with
+/// the sweep. The far side is a Postgres published on this host, dialed at the host's own
+/// address (one with a route out; a published port on loopback isn't reachable from containers).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compute_reaches_out_only_through_its_relay_to_one_address() {
+    let h = harness!();
+    let a = h.project(None).await;
+    let b = h.project(None).await;
+    let (a_name, b_name) = (container_name(&a.ep.id), container_name(&b.ep.id));
+    // Relays' names are the host's: one per run.
+    let (id, id_b) = (format!("roll_copy_e2e_{}", std::process::id()), format!("roll_copy_e2e_b_{}", std::process::id()));
+    struct Gone(String);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let _ = std::process::Command::new("docker").args(["rm", "-f", "-v", &self.0]).output();
+        }
+    }
+    let far = Gone(unique("roll-e2e-far"));
+    let image = pg_control::config::IMAGES[0].1;
+    assert!(docker_ok(&["run", "-d", "--name", &far.0, "-p", "0.0.0.0::5432", "-e", "POSTGRES_PASSWORD=far", image]).await, "the far side starts");
+    let began = Instant::now();
+    while !exec_ok(&far.0, &["pg_isready", "-q", "-h", "127.0.0.1", "-U", "postgres"]).await {
+        assert!(began.elapsed() < Duration::from_secs(60), "the far side never started");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let port: u16 = docker_out(&["port", &far.0, "5432/tcp"]).await.lines().next().unwrap().rsplit(':').next().unwrap().parse().unwrap();
+    // The host's own address (no packet is sent).
+    let udp = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    udp.connect("1.1.1.1:53").unwrap();
+    let to = std::net::SocketAddr::new(udp.local_addr().unwrap().ip(), port);
+
+    // Refused: a private address unless allowed, this host's loopback ever.
+    for (bad, allow) in [("10.1.2.3:5432", false), ("127.0.0.1:5432", true), ("0.0.0.0:5432", true)] {
+        let e = h.control.open_egress(&a.project.id, &id, bad.parse().unwrap(), allow).await.unwrap_err();
+        assert!(matches!(e, pg_control::control::ControlError::Invalid(_)), "{bad}: {e}");
+    }
+    let out = h.control.open_egress(&a.project.id, &id, to, true).await.unwrap();
+    let relay = pg_control::compute::egress_name(&id);
+    assert_eq!(out.host, relay);
+    // Again: the same relay, kept.
+    assert_eq!(h.control.open_egress(&a.project.id, &id, to, true).await.unwrap().addr, out.addr);
+
+    // A's compute reaches the far side through it, by name and by address.
+    assert_eq!(isready_from(&a_name, &relay, "5432").await, 0, "the far side through the relay, from A");
+    assert_eq!(isready_from(&a_name, &out.addr.to_string(), "5432").await, 0, "the relay by address, from A");
+    // And nothing else: the far side directly, another of the relay's ports, the relay's other
+    // side, the relays' network's gateway.
+    let egress_ip = docker_out(&["inspect", "-f", &format!("{{{{(index .NetworkSettings.Networks \"{}\").IPAddress}}}}", pg_control::compute::EGRESS_NETWORK), &relay]).await;
+    let gateway = docker_out(&["network", "inspect", "-f", "{{range .IPAM.Config}}{{.Gateway}} {{end}}", pg_control::compute::EGRESS_NETWORK]).await;
+    let port_s = port.to_string();
+    let mut nothing = vec![(to.ip().to_string(), port_s.as_str()), (relay.clone(), "5433"), (egress_ip.clone(), "5432")];
+    nothing.extend(gateway.split_whitespace().map(|g| (g.to_string(), port_s.as_str())));
+    for (host, port) in &nothing {
+        assert_eq!(isready_from(&a_name, host, port).await, 2, "{host}:{port}, from A");
+    }
+    // B's compute can't use A's relay, by name or address.
+    assert_eq!(isready_from(&b_name, &relay, "5432").await, 2, "A's relay by name, from B");
+    assert_eq!(isready_from(&b_name, &out.addr.to_string(), "5432").await, 2, "A's relay by address, from B");
+    // Relays don't reach each other on their network.
+    let other = h.control.open_egress(&b.project.id, &id_b, to, true).await.unwrap();
+    let other_ip = docker_out(&["inspect", "-f", &format!("{{{{(index .NetworkSettings.Networks \"{}\").IPAddress}}}}", pg_control::compute::EGRESS_NETWORK), &other.host]).await;
+    let dial = format!("TCP:{other_ip}:5432,connect-timeout=3");
+    assert!(!exec_ok(&relay, &["socat", "-u", "OPEN:/dev/null", &dial]).await, "A's relay reached B's");
+
+    // Closed: A's compute reaches nothing.
+    h.control.close_egress(&id).await.unwrap();
+    assert_eq!(isready_from(&a_name, &relay, "5432").await, 2, "a closed relay, from A");
+    h.control.close_egress(&id).await.unwrap();
+    // The sweep removes what isn't kept; B's goes with its project's last compute, and so does
+    // its network.
+    h.control.open_egress(&a.project.id, &id, to, true).await.unwrap();
+    assert_eq!(h.control.sweep_egress(&|x: &str| x != id).await.unwrap(), 1);
+    assert!(docker_out(&["ps", "-aq", "--filter", &format!("name=^{relay}$")]).await.is_empty(), "swept");
+    h.control.delete_project(&b.project.id).await.unwrap();
+    assert!(docker_out(&["ps", "-aq", "--filter", &format!("name=^{}$", other.host)]).await.is_empty(), "B's relay went with B");
+    let exists = |net: String| async move { tokio::process::Command::new("docker").args(["network", "inspect", &net]).output().await.unwrap().status.success() };
+    assert!(!exists(project_network(&b.project.id)).await, "B's network is gone");
 }
 
 // ── history: point-in-time restore, restore in place, eviction, host loss ──

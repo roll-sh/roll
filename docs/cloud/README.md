@@ -384,7 +384,22 @@ So a compute needs its project's other computes and the WAL route, and nothing e
   only and the host's gateway address stays on it (a warning says so).
 - **No way out.** Computes reach no address outside their project: no host, no other project, no
   internet. `postgres_fdw`, `dblink` and logical replication subscriptions to servers outside roll
-  don't connect (a change from before).
+  don't connect (a change from before), except through a relay roll made (below).
+- **A relay out per subscription roll makes**, `roll-egress-<id>` (roll apps' `data copy
+  --follow`; `Control::open_egress`, `close_egress`): the fronts' pinned `socat`, as the home's
+  owner, read-only, every capability dropped, 32 processes and 64 MiB at most, labelled
+  `roll.home`, `roll.project` and `roll.egress=<id>`. It's on the project's network under its own
+  name, and on `roll-egress`, the one network with a route out (inter-container traffic off, like
+  `roll-edge`, which it isn't: the fronts publish there). It listens on 5432 and forwards to one IP
+  literal and port, the address the caller's SSRF guard checked, checked again with `roll_net`
+  (a private one only where the operator allows them, this host's loopback never), so nothing in
+  it resolves a name. The subscription dials `host=roll-egress-<id>`, or, for a source named by a
+  host name over TLS, that name at the relay's address (`hostaddr`), so the certificate is checked
+  and SNI names the real server. It goes with its subscription (a cancel, a cutover's end, a
+  refused or failed subscribe, the minute's pass ending an abandoned follow), with its project's
+  last compute (`drop_network` counts it as nothing left), and at rolld's start if no follow holds
+  its id (`sweep_egress`). One project's computes can't reach another's relay, and relays can't
+  reach each other.
 - **A front per compute**, `roll-front-<endpoint>` (`socat`, pinned; roll's own code, never a
   tenant's): it runs as the home's owner, read-only, with every capability dropped. It's on the
   project's network, under the name `roll-wal` too, and on `roll-edge`, where Docker publishes its
@@ -409,6 +424,12 @@ So a compute needs its project's other computes and the WAL route, and nothing e
 - **Tests**: `computes_reach_only_their_own_project` in `crates/pg-control/tests/e2e.rs` (another
   project's compute and front, the host at every gateway, the project's own branch, the network's
   removal); restores and replicas go through the WAL route in the same file.
+  `a_compute_reaches_out_only_through_its_relay_to_one_address` there: through a relay the
+  compute reaches its one address and nothing else (not that address directly, another port, the
+  relay's other side, the gateway), another project can't use it, relays don't reach each other,
+  private and loopback addresses are refused, and it goes on close, with the project and with the
+  sweep. rolld's `a_followed_copy_streams_new_rows_and_its_cutover_and_cancel_leave_no_slot`
+  follows a real source through one.
 
 ## GitHub resilience
 

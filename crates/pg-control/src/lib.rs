@@ -15,4 +15,4 @@ pub mod store;
 pub mod subscriptions;
 
 pub use config::Config;
-pub use control::{Control, DecoyLogin, DecoyRole, SqlAs};
+pub use control::{Control, DecoyLogin, DecoyRole, Egress, SqlAs};

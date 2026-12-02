@@ -13,10 +13,17 @@
 //! network and on [`EDGE_NETWORK`], where Docker publishes its port on the host's loopback for the
 //! proxy and roll's own sessions; and, under the name [`WAL_HOST`], the one way out a compute has,
 //! to this daemon's WAL route ([`WalRoute`]) for `restore_command`.
+//!
+//! A compute that has to dial something outside (a subscription following a source, roll apps'
+//! `data copy --follow`) gets a relay of its own for it, never a route ([`egress_name`],
+//! [`DockerDriver::open_egress`]): `socat` on the project's network and on [`EGRESS_NETWORK`],
+//! forwarding its one port to the one address roll checked, an IP literal, so nothing inside
+//! resolves a name.
 
 use anyhow::{Context, bail};
 use pg_storage::{Lsn, Objects};
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -31,6 +38,11 @@ pub const WAL_HOST: &str = "roll-wal";
 pub const WAL_PORT: u16 = 8080;
 /// Fronts: `socat` on Alpine, pinned (the same relay roll apps' links run).
 const FRONT_IMAGE: &str = "alpine/socat:1.8.0.3@sha256:beb4a68d9e4fe6b0f21ea774a0fde6c31f580dde6368939ed70100c5385b015e";
+/// Where relays reach out from: a route out, and no relay reaches another (`enable_icc=false`).
+/// Not [`EDGE_NETWORK`], where the fronts publish.
+pub const EGRESS_NETWORK: &str = "roll-egress";
+/// A relay forwards its port to `$ROLL_TO` (an IP literal and a port), a few connections at once.
+const EGRESS_SCRIPT: &str = r#"exec socat TCP-LISTEN:5432,fork,reuseaddr,max-children=8 "$ROLL_TO,connect-timeout=10""#;
 /// A front forwards Postgres to its compute and `roll-wal` to this daemon's WAL route.
 const FRONT_SCRIPT: &str = r#"socat TCP-LISTEN:5432,fork,reuseaddr "TCP:$ROLL_COMPUTE:5432" & exec socat TCP-LISTEN:8080,fork,reuseaddr "$ROLL_WAL""#;
 /// Same on every compute: standbys require these to be >= the primary's.
@@ -50,6 +62,12 @@ pub fn container_name(endpoint_id: &str) -> String {
 /// A compute's front: where its port is published and its WAL comes from.
 pub fn front_name(endpoint_id: &str) -> String {
     format!("roll-front-{endpoint_id}")
+}
+
+/// The relay `id` (a subscription's name) dials out through, and the name its project's
+/// computes dial it by: a host name (`_` isn't one's).
+pub fn egress_name(id: &str) -> String {
+    format!("roll-egress-{}", id.replace('_', "-"))
 }
 
 /// A project's network: its computes, their fronts and roll's helpers for it, nothing else.
@@ -293,8 +311,60 @@ impl DockerDriver {
         docker(&args).await.context("starting the compute's front").map(drop)
     }
 
+    /// A relay for `project_id`'s computes to `to` and nothing else ([`egress_name`]`(id)`,
+    /// port 5432), running; its address on the project's network. One already running for the
+    /// same project and address is kept. `to` is checked by [`crate::Control::open_egress`].
+    pub async fn open_egress(&self, project_id: &str, id: &str, to: SocketAddr) -> anyhow::Result<std::net::IpAddr> {
+        let name = egress_name(id);
+        let network = self.ensure_network(project_id).await?;
+        let target = match to {
+            SocketAddr::V4(a) => format!("TCP4:{}:{}", a.ip(), a.port()),
+            SocketAddr::V6(a) => format!("TCP6:[{}]:{}", a.ip(), a.port()),
+        };
+        let want = format!("true {project_id} {target}");
+        let state = docker(&["inspect", "-f", "{{.State.Running}} {{index .Config.Labels \"roll.project\"}} {{index .Config.Labels \"roll.egress.to\"}}", &name]).await;
+        if !state.is_ok_and(|s| s == want) {
+            let _ = docker(&["rm", "-f", &name]).await;
+            if docker(&["network", "inspect", EGRESS_NETWORK]).await.is_err()
+                && let Err(e) = docker(&["network", "create", "--label", "roll.network=egress", "-o", "com.docker.network.bridge.enable_icc=false", EGRESS_NETWORK]).await
+                && !e.to_string().contains("already exists")
+            {
+                return Err(e);
+            }
+            let (project, egress, to) = (format!("roll.project={project_id}"), format!("roll.egress={id}"), format!("ROLL_TO={target}"));
+            let labelled = format!("roll.egress.to={target}");
+            let inner = format!("name={network},alias={name}");
+            let args = [
+                "run", "-d", "--name", &name, "--user", &self.user, "--label", &egress, "--label", &labelled, "--label", &project, "--label", &self.home_label,
+                "--network", EGRESS_NETWORK, "--network", &inner, "--restart", "unless-stopped",
+                "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "32", "--memory", "64m",
+                "-e", &to, "--entrypoint", "sh", FRONT_IMAGE, "-c", EGRESS_SCRIPT,
+            ];
+            docker(&args).await.context("starting the relay out")?;
+        }
+        let ip = docker(&["inspect", "-f", &format!("{{{{(index .NetworkSettings.Networks \"{network}\").IPAddress}}}}"), &name]).await?;
+        ip.parse().with_context(|| format!("the relay out has no address on {network}"))
+    }
+
+    /// The relay `id` dialed out through, removed (none is fine).
+    pub async fn close_egress(&self, id: &str) -> anyhow::Result<()> {
+        let name = egress_name(id);
+        match docker(&["rm", "-f", &name]).await {
+            Err(e) if !e.to_string().contains("No such container") => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    /// This daemon's relays out: each one's id.
+    pub async fn egresses(&self) -> anyhow::Result<Vec<String>> {
+        let home = format!("label={}", self.home_label);
+        let out = docker(&["ps", "-a", "--filter", &home, "--filter", "label=roll.egress", "--format", "{{.Label \"roll.egress\"}}"]).await?;
+        Ok(out.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect())
+    }
+
     /// Remove a project's network once nothing is on it, stopped containers included (one's
-    /// start would fail without it). Only ever this daemon's.
+    /// start would fail without it), but relays out, which serve only its computes and go with
+    /// the last of them. Only ever this daemon's.
     pub async fn drop_network(&self, project_id: &str) {
         let name = project_network(project_id);
         match docker(&["network", "inspect", "-f", "{{index .Labels \"roll.home\"}}", &name]).await {
@@ -302,6 +372,13 @@ impl DockerDriver {
             _ => return,
         }
         let filter = format!("network={name}");
+        let (Ok(on), Ok(relays)) = (docker(&["ps", "-aq", "--filter", &filter]).await, docker(&["ps", "-aq", "--filter", &filter, "--filter", "label=roll.egress"]).await) else { return };
+        if on.lines().count() != relays.lines().count() {
+            return;
+        }
+        for relay in relays.lines().filter(|r| !r.trim().is_empty()) {
+            let _ = docker(&["rm", "-f", relay.trim()]).await;
+        }
         if docker(&["ps", "-aq", "--filter", &filter]).await.is_ok_and(|on| on.is_empty())
             && let Err(e) = docker(&["network", "rm", &name]).await
         {

@@ -6215,6 +6215,7 @@ dependencies = [
  "reqwest",
  "roll-auth",
  "roll-edge",
+ "roll-net",
  "rusqlite",
  "serde",
  "serde_json",
@@ -6225,6 +6226,7 @@ dependencies = [
  "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
+ "url",
 ]
 
 [[package]]

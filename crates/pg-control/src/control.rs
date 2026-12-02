@@ -16,6 +16,15 @@ use thiserror::Error;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
+/// Where a project's computes dial a relay out ([`Control::open_egress`]): its name on the
+/// project's network, and its address there (for a connection that names the far side's own
+/// host for TLS: `host` that, `hostaddr` this).
+#[derive(Clone, Debug)]
+pub struct Egress {
+    pub host: String,
+    pub addr: IpAddr,
+}
+
 #[derive(Debug, Error)]
 pub enum ControlError {
     #[error("{0} not found")]
@@ -678,6 +687,50 @@ impl Control {
         self.store.delete_project(project_id)?;
         self.driver.drop_network(project_id).await;
         Ok(())
+    }
+
+    // ── relays out ──
+
+    /// A relay for `project_id`'s computes to `to` and nothing else, for `id` (a subscription's
+    /// name; one relay each): `to` is an IP literal, checked here as roll checks any address a
+    /// tenant chose (`roll_net`: a private one only with `allow_private`, the operator's local
+    /// development; this host's own loopback or an unspecified address never, the relay being
+    /// elsewhere). The computes have no route out ([`crate::compute`]): this is their only way
+    /// to it. Removed with [`Self::close_egress`], with the project's last compute, or by
+    /// [`Self::sweep_egress`].
+    pub async fn open_egress(&self, project_id: &str, id: &str, to: SocketAddr, allow_private: bool) -> Result<Egress> {
+        self.project_or_404(project_id)?;
+        if !crate::subscriptions::plain_name(id) {
+            return Err(ControlError::Invalid("a relay's id is lowercase letters, digits and _".into()));
+        }
+        let ip = to.ip();
+        if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || to.port() == 0 {
+            return Err(ControlError::Invalid("a relay out goes to an address and port elsewhere than this host's loopback".into()));
+        }
+        let url = url::Url::parse(&format!("postgres://{to}/")).map_err(|_| ControlError::Invalid("a relay out goes to an IP address".into()))?;
+        if !allow_private && (roll_net::literal_private_host(&url) || roll_net::private_ip(ip)) {
+            return Err(ControlError::Invalid("a relay out goes to a public address, not a private one".into()));
+        }
+        let addr = self.driver.open_egress(project_id, id, to).await?;
+        Ok(Egress { host: crate::compute::egress_name(id), addr })
+    }
+
+    /// The relay [`Self::open_egress`] made for `id`, removed (none is fine).
+    pub async fn close_egress(&self, id: &str) -> Result<()> {
+        Ok(self.driver.close_egress(id).await?)
+    }
+
+    /// Every relay of this daemon's whose id `keep` doesn't say is still in use, removed (at
+    /// start: what a process that ended left). How many.
+    pub async fn sweep_egress(&self, keep: &(dyn Fn(&str) -> bool + Send + Sync)) -> Result<usize> {
+        let mut removed = 0;
+        for id in self.driver.egresses().await? {
+            if !keep(&id) {
+                self.driver.close_egress(&id).await?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 
     // ── read replicas ──
