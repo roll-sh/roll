@@ -447,9 +447,12 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Today's new pieces on a phone** (390 px): search's restore dialog, the token builder's hours,
-   access's guardrails line, apps' Redis copy.
-2. **The next fresh look at other threads' pages**, against Linear and Vercel.
+1. **Empty states' command lines on a phone.** `Teach`'s CLI block (an environment with no
+   secrets: `curl … install.sh |`, `roll secrets set … KEY=valu`) cuts its lines at 390 px with no
+   sign of more, where the shared command block wraps them (#1528).
+2. **The next fresh look at other threads' pages**, against Linear and Vercel: secrets' leak alerts
+   and Kubernetes allowlists (#1658, #1654), search's cost that follows use (#1604), previews' CI
+   OIDC (#1652), once they land.
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who
@@ -487,6 +490,25 @@ Looked at and fixed on 2026-12-02:
 - Scripts each page downloads: see "Weight" (#1627, #1630). `conventions.test.ts` now also fails
   when a route's loader, head or skeleton imports a module outside a short list (it names the
   file, the line and the module).
+- Today's pieces on a phone (390 px). The restore dialog, the token builder's hours and access's
+  guardrails fit. An apps service's header cut "Deploy a folder" off its right edge; on a phone
+  its other actions (Sleep, Restart, Pause, Wake, Resume, Run now) are their icons, each still
+  named. The header's action strip, the token builder's rules table and apps' settings list fade
+  where they run off. Four lines of apps' copy printed backticks round `roll up`; they're code.
+- Every table and strip that scrolls sideways fades where it runs off: 54 more, and the 9 with a
+  border scroll inside it, so the fade doesn't eat the frame. The fade shows only while
+  something's cut, so wide screens are unchanged. Left plain: secrets' grid (its sticky Key
+  column), code and diffs, and the agents and marketing surfaces. `conventions.test.ts` fails on a
+  new unfaded one (#1661).
+- Other threads' pages since the morning look. Access's daily quotas read well, and so does the
+  MCP gateway's "Start from" catalogue. Previews' Subset field (#1623) dropped a line it couldn't
+  read when the field lost focus ("public.users all" vanished, "* = ten" was taken in as NaN%). It
+  keeps the text and says which lines aren't rules until every line reads (#1667).
+- Secrets after its UX batch, every view at 390 px. The link suggestions squeezed "on the canvas,
+  not linked in Development, Staging, Production yet" to one word a line beside the buttons; it's
+  a line of its own on a phone. A protected environment's empty state said "Writes here apply at
+  once" under "Protected: writes open a change request", and "(1 approvals)" read for an
+  environment saved with 0 (#1672).
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):

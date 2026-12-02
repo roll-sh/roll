@@ -267,22 +267,24 @@ export function subsetLines(rule: SubsetRule | undefined): string {
   ].join("\n");
 }
 
-/** [`subsetLines`] back to the rules (`null`: none written); the server checks each rule. */
-export function parseSubset(text: string): SubsetRule | null {
+/** [`subsetLines`] back to the rules (`rule` null: none written), and the lines that aren't one
+ *  (`bad`, said back rather than dropped); the server checks each rule. */
+export function parseSubset(text: string): { rule: SubsetRule | null; bad: string[] } {
   const rule: SubsetRule = {};
-  for (const line of text.split("\n")) {
+  const bad: string[] = [];
+  for (const line of text.split("\n").map((l) => l.trim()).filter(Boolean)) {
     const at = line.indexOf("=");
-    if (at < 0) continue;
-    const [table, value] = [line.slice(0, at).trim(), line.slice(at + 1).trim()];
-    if (!table || !value) continue;
-    if (table === "*") rule.percent = Number(value.replace(/%$/, ""));
+    const [table, value] = at < 0 ? ["", ""] : [line.slice(0, at).trim(), line.slice(at + 1).trim()];
+    const percent = table === "*" ? Number(value.replace(/\s*%$/, "")) : 0;
+    if (!table || !value || !Number.isFinite(percent)) bad.push(line);
+    else if (table === "*") rule.percent = percent;
     else if (value.startsWith("with ")) {
       const parents = value.slice(5).split(",").map((p) => p.trim()).filter(Boolean);
       rule.children = { ...rule.children, [table]: [...(rule.children?.[table] ?? []), ...parents] };
     }
     else rule.tables = { ...rule.tables, [table]: value };
   }
-  return Object.keys(rule).length ? rule : null;
+  return { rule: Object.keys(rule).length ? rule : null, bad };
 }
 
 /** A command on the change's tree: the seed, or the release. */

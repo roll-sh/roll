@@ -99,7 +99,7 @@ export function AppShell({
                 <RollLogo state={state} size={15} />
               </span>
               <span className="flex min-w-0 items-center gap-1.5 text-[13px] font-medium max-sm:hidden">{crumb}</span>
-              <span className="ml-auto flex min-w-0 shrink items-center gap-2 overflow-x-auto [scrollbar-width:none]">
+              <span className="scroll-fade-x ml-auto flex min-w-0 shrink items-center gap-2 overflow-x-auto [scrollbar-width:none]">
                 {/* A page's buttons (Review, Land, Deploy) scroll sideways on a phone rather than widen the page. */}
                 {actions}
               </span>
