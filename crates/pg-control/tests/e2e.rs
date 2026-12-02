@@ -187,6 +187,11 @@ impl Harness {
         (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
     }
 
+    /// SQL on an endpoint through the API, as the operator.
+    async fn sql(&self, endpoint: &str, sql: &str) -> (u16, Value) {
+        self.post(&format!("/v1/endpoints/{endpoint}/query"), json!({ "sql": sql })).await
+    }
+
     async fn post(&self, path: &str, body: Value) -> (u16, Value) {
         let r = self.http.post(format!("{}{path}", self.api)).json(&body).send().await.unwrap();
         (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
@@ -629,9 +634,8 @@ async fn tenants_hold_the_superuser_only_where_they_may() {
     let Some(h) = Harness::start_with(false, false).await else { return };
     let db = h.project(None).await;
     let ep = db.ep.id.clone();
-    let sql = |s: &str| h.post(&format!("/v1/endpoints/{ep}/query"), json!({ "sql": s }));
     let who = "SELECT current_user::text, rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user";
-    let (status, q) = sql(who).await;
+    let (status, q) = h.sql(&ep, who).await;
     assert_eq!(status, 200, "{q}");
     assert_eq!(q["results"][0]["rows"][0], json!([db.branch.id, "f"]), "{q}");
     assert_eq!(q["ran_as"], json!(db.branch.id));
@@ -643,26 +647,26 @@ async fn tenants_hold_the_superuser_only_where_they_may() {
         "CREATE ROLE sneaky SUPERUSER",
         "CREATE EXTENSION pg_stat_statements",
     ] {
-        let (status, e) = sql(refused).await;
+        let (status, e) = h.sql(&ep, refused).await;
         assert_eq!(status, 400, "{refused}: {e}");
         assert!(e.to_string().contains("never the project's superuser"), "{refused}: {e}");
     }
     // Tables, and a migration of one.
-    let (status, q) = sql("CREATE TABLE items (id int PRIMARY KEY); ALTER TABLE items ADD COLUMN name text NOT NULL DEFAULT 'none'; INSERT INTO items (id) VALUES (1); SELECT name FROM items").await;
+    let (status, q) = h.sql(&ep, "CREATE TABLE items (id int PRIMARY KEY); ALTER TABLE items ADD COLUMN name text NOT NULL DEFAULT 'none'; INSERT INTO items (id) VALUES (1); SELECT name FROM items").await;
     assert_eq!(status, 200, "{q}");
     assert_eq!(q["results"][3]["rows"][0][0], json!("none"), "{q}");
 
     // pg_stat_statements, made by roll; nothing off its list.
-    let make = |name: &str| h.post(&format!("/v1/endpoints/{ep}/extensions"), json!({ "name": name }));
-    let (status, x) = make("pg_stat_statements").await;
+    let make = format!("/v1/endpoints/{ep}/extensions");
+    let (status, x) = h.post(&make, json!({ "name": "pg_stat_statements" })).await;
     assert_eq!((status, &x["created"]), (200, &json!(true)), "{x}");
-    assert_eq!(make("pg_stat_statements").await.1["created"], json!(false));
-    assert_eq!(make("file_fdw").await.0, 400);
+    assert_eq!(h.post(&make, json!({ "name": "pg_stat_statements" })).await.1["created"], json!(false));
+    assert_eq!(h.post(&make, json!({ "name": "file_fdw" })).await.0, 400);
     let (status, q) = h.post(&format!("/v1/endpoints/{ep}/query"), json!({ "sql": "SELECT count(*) > 0 FROM pg_stat_statements", "read_only": true })).await;
     assert_eq!(status, 200, "{q}");
 
     // The superuser doesn't sign in through the proxy; the branch's own role does.
-    let e = h.try_connect(&db.project.password, Some(&ep)).await.err().expect("the superuser signed in");
+    let Err(e) = h.try_connect(&db.project.password, Some(&ep)).await else { panic!("the superuser signed in") };
     let e = e.as_db_error().expect("a refusal");
     assert_eq!((e.code(), e.message().contains("doesn't sign in from outside")), (&SqlState::INVALID_AUTHORIZATION_SPECIFICATION, true), "{e:?}");
     let main = h.branch(&db, "main");
@@ -674,12 +678,11 @@ async fn tenants_hold_the_superuser_only_where_they_may() {
     // Self-hosted: the superuser, as before.
     let h = harness!();
     let db = h.project(None).await;
-    let sql = |s: &str| h.post(&format!("/v1/endpoints/{}/query", db.ep.id), json!({ "sql": s }));
-    let (status, q) = sql(who).await;
+    let (status, q) = h.sql(&db.ep.id, who).await;
     assert_eq!(status, 200, "{q}");
     assert_eq!(q["results"][0]["rows"][0], json!(["roll", "t"]), "{q}");
     assert!(q.get("ran_as").is_none(), "{q}");
-    let (status, q) = sql("COPY (SELECT 1) TO PROGRAM 'true'").await;
+    let (status, q) = h.sql(&db.ep.id, "COPY (SELECT 1) TO PROGRAM 'true'").await;
     assert_eq!(status, 200, "{q}");
 }
 
