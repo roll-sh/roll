@@ -28,6 +28,7 @@ mod gleam;
 mod swift;
 mod dart;
 mod golang;
+mod heredoc;
 mod java;
 mod node;
 pub mod otel;
@@ -261,32 +262,37 @@ pub fn build_images(dockerfile: &str) -> Vec<String> {
         push(s);
     }
     let body = dockerfile.lines().skip(n).collect::<Vec<_>>().join("\n");
-    let mut stages = Vec::<String>::new();
-    for line in fetches::instructions(&body, escape) {
-        let mut w = line.split_whitespace();
-        let Some(word) = w.next() else { continue };
-        if word.eq_ignore_ascii_case("FROM") {
-            let Some(image) = w.find(|t| !t.starts_with("--")) else { continue };
-            if !stages.contains(&image.to_ascii_lowercase()) {
-                push(image);
+    // Heredocs' bodies skipped as BuildKit skips them, then read as instructions too (as
+    // `check_fetches` does). A heredoc BuildKit refuses leaves the second only: `check_fetches`
+    // refuses the file.
+    for skip in [true, false] {
+        let mut stages = Vec::<String>::new();
+        for line in fetches::instructions(&body, escape, skip).unwrap_or_default() {
+            let mut w = line.split_whitespace();
+            let Some(word) = w.next() else { continue };
+            if word.eq_ignore_ascii_case("FROM") {
+                let Some(image) = w.find(|t| !t.starts_with("--")) else { continue };
+                if !stages.contains(&image.to_ascii_lowercase()) {
+                    push(image);
+                }
+                if let (Some(as_), Some(name)) = (w.next(), w.next())
+                    && as_.eq_ignore_ascii_case("AS")
+                {
+                    stages.push(name.to_ascii_lowercase());
+                }
+                continue;
             }
-            if let (Some(as_), Some(name)) = (w.next(), w.next())
-                && as_.eq_ignore_ascii_case("AS")
-            {
-                stages.push(name.to_ascii_lowercase());
-            }
-            continue;
-        }
-        let own = |f: &str| stages.contains(&f.to_ascii_lowercase()) || f.bytes().all(|b| b.is_ascii_digit());
-        for flag in w.take_while(|t| t.starts_with("--")) {
-            let (k, v) = flag.split_once('=').unwrap_or((flag, ""));
-            let from = match k.to_ascii_lowercase().as_str() {
-                "--from" if word.eq_ignore_ascii_case("COPY") || word.eq_ignore_ascii_case("ADD") => Some(v.trim_matches('"')),
-                "--mount" if word.eq_ignore_ascii_case("RUN") => v.split(',').find_map(|o| o.split_once('=').filter(|(k, _)| k.trim().eq_ignore_ascii_case("from")).map(|(_, v)| v.trim_matches('"'))),
-                _ => None,
-            };
-            if let Some(f) = from.filter(|f| !own(f)) {
-                push(f);
+            let own = |f: &str| stages.contains(&f.to_ascii_lowercase()) || f.bytes().all(|b| b.is_ascii_digit());
+            for flag in w.take_while(|t| t.starts_with("--")) {
+                let (k, v) = flag.split_once('=').unwrap_or((flag, ""));
+                let from = match k.to_ascii_lowercase().as_str() {
+                    "--from" if word.eq_ignore_ascii_case("COPY") || word.eq_ignore_ascii_case("ADD") => Some(v.trim_matches('"')),
+                    "--mount" if word.eq_ignore_ascii_case("RUN") => v.split(',').find_map(|o| o.split_once('=').filter(|(k, _)| k.trim().eq_ignore_ascii_case("from")).map(|(_, v)| v.trim_matches('"'))),
+                    _ => None,
+                };
+                if let Some(f) = from.filter(|f| !own(f)) {
+                    push(f);
+                }
             }
         }
     }

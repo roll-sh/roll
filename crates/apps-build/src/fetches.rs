@@ -7,7 +7,7 @@
 //!
 //! Lines are read as BuildKit's Dockerfile parser reads them: parser directives at the top only,
 //! continuations with the escape character (trailing blanks allowed) and the comment and blank
-//! lines inside them dropped.
+//! lines inside them dropped, and heredocs' bodies raw, up to their end word.
 
 /// The Dockerfile's parser directives (`# syntax=`, `# escape=`, `# check=`) as BuildKit reads
 /// them: at its top, ended by anything else (an unknown key is a comment). The `syntax` value,
@@ -36,29 +36,62 @@ fn key_value(rest: &str, blank: fn(char) -> bool) -> Option<(String, &str)> {
     (key.starts_with(|c: char| c.is_ascii_alphabetic()) && !value.is_empty()).then(|| (key.to_ascii_lowercase(), value))
 }
 
-/// Its instructions, one line each: lines ending with `escape` (then blanks) joined to the next
-/// without it, the comment and blank lines inside a continuation dropped, comments outside one
-/// left out (BuildKit's `Parse`).
-pub(crate) fn instructions(text: &str, escape: char) -> Vec<String> {
-    let (mut out, mut cur) = (Vec::new(), None::<String>);
-    for line in text.lines() {
-        let t = line.trim_start();
-        if t.starts_with('#') || (cur.is_some() && t.is_empty()) {
+/// Its instructions, one line each, as BuildKit's `Parse` reads them: a line ending with `escape`
+/// (then blanks), unless another `escape` comes right before it, joined to the next without it;
+/// the comment and blank lines inside a continuation dropped; comments outside one left out.
+/// With `heredocs`, the body of each heredoc an instruction opens ([`crate::heredoc`]) is skipped
+/// raw, up to its end word; without, it's read as instructions too. An error is a heredoc that
+/// BuildKit refuses, or that roll does: one that never ends, or whose end word is empty, starts
+/// with `#` or ends with an escape character (each a way to read its body as something else).
+pub(crate) fn instructions(text: &str, escape: char, heredocs: bool) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut lines = text.lines().map(|l| l.trim_end_matches('\r'));
+    while let Some(line) = lines.next() {
+        let line = line.trim_start();
+        if line.starts_with('#') {
             continue;
         }
-        let end = line.trim_end_matches([' ', '\t']);
-        let (part, more) = match end.strip_suffix(escape) {
-            Some(p) => (p, true),
-            None => (line, false),
-        };
-        // Joined as they are, with no blank between: `http:/\` then `/x` is `http://x`.
-        cur.get_or_insert_with(String::new).push_str(part);
-        if !more {
-            out.extend(cur.take());
+        let (part, mut more) = continued(line, escape);
+        if !more && part.is_empty() {
+            continue;
         }
+        // Joined as they are, with no blank between: `http:/\` then `/x` is `http://x`.
+        let mut cur = part.to_string();
+        while more {
+            let Some(line) = lines.next() else { break };
+            let t = line.trim_start();
+            if t.starts_with('#') || t.is_empty() {
+                continue;
+            }
+            let (part, m) = continued(line, escape);
+            cur.push_str(part);
+            more = m;
+        }
+        if heredocs && crate::heredoc::can_contain(&cur) {
+            for doc in crate::heredoc::heredocs(&cur)? {
+                if doc.end.is_empty() || doc.end.starts_with('#') || doc.end.ends_with(['\\', '`']) {
+                    return Err(format!("a heredoc ended by {:?}: roll refuses an end word that is empty, starts with # or ends with an escape character; end it with a plain word (EOF)", doc.end));
+                }
+                loop {
+                    let Some(body) = lines.next() else { return Err(format!("a heredoc that never ends: no line is {:?}", doc.end)) };
+                    if (if doc.chomp { body.trim_start_matches('\t') } else { body }) == doc.end {
+                        break;
+                    }
+                }
+            }
+        }
+        out.push(cur);
     }
-    out.extend(cur);
-    out
+    Ok(out)
+}
+
+/// BuildKit's `lineContinuationRegex`: `escape` then blanks at the end, with anything but
+/// another `escape` before it (`x\\` ends its line), or alone on the line. The line without it.
+fn continued(line: &str, escape: char) -> (&str, bool) {
+    match line.trim_end_matches([' ', '\t']).strip_suffix(escape) {
+        Some(p) if !p.ends_with(escape) => (p, true),
+        _ => (line, false),
+    }
 }
 
 /// Refuses a Dockerfile that has BuildKit fetch something itself ([module docs](self)): an
@@ -86,8 +119,10 @@ pub fn check_fetches(dockerfile: &str) -> Result<(), String> {
     // With either escape character when the file names one: whichever BuildKit takes, every
     // instruction is read.
     let escapes: &[char] = if text.to_ascii_lowercase().contains("escape") { &['\\', '`'] } else { &['\\'] };
+    // Heredocs' bodies skipped as BuildKit skips them, and read as instructions too: a heredoc
+    // roll would see where BuildKit doesn't hides nothing.
     for &escape in escapes {
-        for line in instructions(text, escape) {
+        for line in [instructions(text, escape, true)?, instructions(text, escape, false)?].concat() {
             let (word, mut rest) = split_word(&line);
             let word = if word.eq_ignore_ascii_case("ONBUILD") {
                 let (w, r) = split_word(rest);
@@ -153,7 +188,7 @@ fn check_add(args: &str) -> Result<(), String> {
 
 /// What follows an instruction's flags (`--chown=…`, quoted or escaped), as BuildKit's
 /// `extractBuilderFlags` reads them: a byte at a time, `--` alone ending them.
-fn after_flags(line: &str) -> String {
+pub(crate) fn after_flags(line: &str) -> String {
     // Go's `unicode.IsSpace` of a byte.
     let space = |b: u8| matches!(b, b'\t' | b'\n' | 0x0b | 0x0c | b'\r' | b' ' | 0x85 | 0xa0);
     let b = line.as_bytes();
