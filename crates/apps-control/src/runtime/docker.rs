@@ -176,7 +176,9 @@ impl Docker {
     /// [`super::Runtime::create`]'s container (and its sandbox and waker).
     async fn create_container(&self, spec: &InstanceSpec) -> anyhow::Result<()> {
         if let (Some(links), Some(net)) = (&self.links, &spec.network) {
-            for port in super::links::ports(&spec.vars) {
+            // Only ports this node serves: those come from roll's own link URLs, on ports roll's
+            // products listen on. A variable can name any `roll-link-<port>:`; that makes no relay.
+            for port in super::links::ports(&spec.vars).into_iter().filter(|p| links.serves(*p)) {
                 ensure_relay(links, net, port).await?;
             }
         }
@@ -378,6 +380,13 @@ impl Docker {
         let egress = relay.then(|| super::egress::Proxies::new(scratch.with_file_name("egress"), private));
         let ingress = relay.then(|| super::ingress::Ingress::new(scratch.with_file_name("ingress")));
         Docker { known: Mutex::new(Known::default()), scratch, engine, netns, links, egress, ingress, oci_runtime, metadata: Arc::new(Mutex::new(MetadataEndpoint::Unchecked)) }
+    }
+
+    /// Links served only on `ports`: the loopback ports roll's own products listen on (rolld's
+    /// listeners). With none named, no link to this host's loopback is served.
+    pub fn with_link_ports(mut self, ports: impl IntoIterator<Item = u16>) -> Docker {
+        self.links = self.links.map(|l| l.allowing(ports));
+        self
     }
 
     /// Under `runtime` rather than whatever `ROLL_APPS_DOCKER_RUNTIME` says (a test's), network
@@ -752,6 +761,11 @@ impl Runtime for Docker {
     }
 
     async fn check_node(&self) -> anyhow::Result<()> {
+        // A probe a stopped process left (its container, then its network), unless one of this
+        // process's is still running.
+        if *self.metadata.lock() != MetadataEndpoint::Checking {
+            remove_probes().await;
+        }
         if let Some(want) = &self.oci_runtime {
             // `GET /info`'s `Runtimes`: the names the daemon was configured with.
             match docker(&["info", "--format", "{{json .Runtimes}}"]).await {
@@ -1931,25 +1945,29 @@ async fn closed_builder(egress: &super::BuildEgress) -> anyhow::Result<()> {
 }
 
 /// The metadata probe's script: data from the metadata endpoint by any cloud's way of asking (a
-/// GET with GCP's and Azure's headers, at the paths AWS, GCP, Azure, Hetzner, DigitalOcean and
-/// OpenStack serve; AWS's IMDSv2 token), each at most 2 s, all at once. Prints `answered` once
-/// for each that gave data. An answer that isn't data (IMDSv2's 401 to a plain GET) doesn't
-/// count: with a hop limit of 1 the token never reaches a container, so nothing can be read.
+/// GET with GCP's, Azure's and Oracle's headers, at the paths AWS, GCP, Azure, Hetzner,
+/// DigitalOcean, OpenStack and Oracle serve; AWS's IPv6 one and IMDSv2 token, ECS's task
+/// endpoint, Alibaba's), each at most 2 s, all at once. Prints `answered` once for each that gave
+/// data. An answer that isn't data (IMDSv2's 401 to a plain GET) doesn't count: with a hop limit
+/// of 1 the token never reaches a container, so nothing can be read.
 const METADATA_PROBE: &str = r#"m=169.254.169.254
-get() { wget -q -T 2 -O /dev/null --header 'Metadata-Flavor: Google' --header 'Metadata: true' "http://$m$1" 2>/dev/null && echo answered; }
-for p in / /latest/meta-data/ /computeMetadata/v1/ '/metadata/instance?api-version=2021-02-01' /hetzner/v1/metadata /metadata/v1/ /openstack/latest/meta_data.json; do get "$p" & done
+get() { wget -q -T 2 -O /dev/null --header 'Metadata-Flavor: Google' --header 'Metadata: true' --header 'Authorization: Bearer Oracle' "http://$1$2" 2>/dev/null && echo answered; }
+for p in / /latest/meta-data/ /computeMetadata/v1/ '/metadata/instance?api-version=2021-02-01' /hetzner/v1/metadata /metadata/v1/ /openstack/latest/meta_data.json /opc/v2/instance/ /opc/v1/instance/; do get "$m" "$p" & done
+for h in '[fd00:ec2::254]' 100.100.100.200; do get "$h" /latest/meta-data/ & done
+get 169.254.170.2 /v2/metadata &
 { printf 'PUT /latest/api/token HTTP/1.0\r\nHost: %s\r\nX-aws-ec2-metadata-token-ttl-seconds: 60\r\n\r\n' "$m" | nc -w 2 "$m" 80 2>/dev/null | head -n 1 | grep -q ' 200' && echo answered; } &
 wait"#;
 
 /// Whether the cloud's metadata endpoint gives data to a container on an instances' network:
 /// [`METADATA_PROBE`] in a container under the instances' runtime, on a network made as an open
 /// environment's is. Both are named `roll-apps-probe-<random>`, labelled `sh.roll.apps=probe`,
-/// and removed whatever happened.
+/// and removed whatever happened: the container by Docker as it exits (`--rm`), and what a
+/// process that stopped mid-probe left by the next [`Runtime::check_node`] ([`remove_probes`]).
 async fn metadata_probe(runtime: Option<&str>) -> anyhow::Result<bool> {
     let name = format!("{}probe-{}", super::PREFIX, crate::model::random(10));
     let label = format!("{LABEL}=probe");
     docker(&["network", "create", "--label", &label, &name]).await.context("the probe's network")?;
-    let mut args = vec!["run", "--name", &name, "--label", &label, "--network", &name, "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only", "--memory", "32m", "--pids-limit", "64"];
+    let mut args = vec!["run", "--rm", "--name", &name, "--label", &label, "--network", &name, "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only", "--memory", "32m", "--pids-limit", "64"];
     let runtime_args: Vec<&str> = runtime.iter().flat_map(|r| ["--runtime", *r]).collect();
     args.extend(runtime_args);
     args.extend([VOLUME_IMAGE, "sh", "-c", METADATA_PROBE]);
@@ -1958,6 +1976,21 @@ async fn metadata_probe(runtime: Option<&str>) -> anyhow::Result<bool> {
     let _ = docker(&["rm", "-f", &name]).await;
     let _ = docker(&["network", "rm", &name]).await;
     Ok(ran.context("the probe's container")?.lines().any(|l| l.trim() == "answered"))
+}
+
+/// Every metadata probe's container, then network (labelled `sh.roll.apps=probe`).
+async fn remove_probes() {
+    let label = format!("label={LABEL}=probe");
+    if let Ok(ids) = docker(&["ps", "-aq", "--filter", &label]).await {
+        for id in ids.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let _ = docker(&["rm", "-f", id]).await;
+        }
+    }
+    if let Ok(ids) = docker(&["network", "ls", "-q", "--filter", &label]).await {
+        for id in ids.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let _ = docker(&["network", "rm", id]).await;
+        }
+    }
 }
 
 /// A probe's outcome as the node shows it, logged: an error when instances could read the host's

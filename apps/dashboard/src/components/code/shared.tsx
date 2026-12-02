@@ -114,7 +114,7 @@ export function CheckIcon({ status }: { status: CheckStatus }) {
 
 /** `3 ✓ · 1 ✗ · 2 running` in one line. */
 export function ChecksSummary({ checks }: { checks: Check[] }) {
-  if (!checks.length) return <span className="text-subtle">no checks</span>;
+  if (!checks.length) return <span className="font-mono text-[11px] text-subtle">no checks</span>;
   const n = (s: CheckStatus[]) => checks.filter((c) => s.includes(c.status)).length;
   const ok = n(["success", "skipped"]);
   const bad = n(["failure", "cancelled"]);

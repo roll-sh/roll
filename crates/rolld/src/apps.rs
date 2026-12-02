@@ -1026,6 +1026,11 @@ fn sealer(home: &Path, secret_key: Option<&str>) -> anyhow::Result<Sealer> {
     Sealer::new(&key)
 }
 
+/// The ports rolld's listeners answer on this host's loopback (bound there, or on every address).
+fn link_ports(listeners: &[(&'static str, std::net::SocketAddr)]) -> std::collections::BTreeSet<u16> {
+    listeners.iter().filter(|(_, a)| a.ip().is_loopback() || a.ip().is_unspecified()).map(|(_, a)| a.port()).filter(|p| *p != 0).collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn start(
     args: &crate::Args,
@@ -1040,6 +1045,7 @@ pub async fn start(
     products: crate::secrets::Api,
     search_guard: Option<Arc<crate::secrets::SearchGuard>>,
     open: bool,
+    listeners: &[(&'static str, std::net::SocketAddr)],
 ) -> anyhow::Result<AppsNode> {
     let a = &args.apps;
     let single = cluster.backend_name() == "memory";
@@ -1127,14 +1133,17 @@ pub async fn start(
             info!(cluster = %f.cluster, project = %f.codebuild_project, "apps: instances run as Fargate tasks, builds in CodeBuild");
             (apps_control::runtime::fargate::Fargate::new(f.clone()).await?, apps_control::runtime::codebuild::CodeBuild::new(f).await?)
         }
+        // Links to this host's loopback are served only on ports rolld's own listeners answer
+        // there: a URL a tenant wrote never makes the node relay anything else.
         None => (
-            Arc::new(apps_control::runtime::docker::Docker::new(home.join("apps").join("scratch"))),
+            Arc::new(apps_control::runtime::docker::Docker::new(home.join("apps").join("scratch")).with_link_ports(link_ports(listeners))),
             Arc::new(apps_control::runtime::docker::DockerBuilder::new(a.builds.max(1))),
         ),
     };
     let on_docker = runtime.name() == "docker";
     // A sandboxed runtime the daemon doesn't have refuses the start; the metadata endpoint is
-    // probed in the background (`ROLL_APPS_METADATA_CHECK=0` skips it).
+    // probed in the background (`ROLL_APPS_METADATA_CHECK=0` skips it), after what a probe of a
+    // process stopped mid-probe left is removed.
     runtime.check_node().await?;
     let deps = Deps {
         runtime,
@@ -1583,4 +1592,85 @@ mod tests {
         r.unlink(LinkKind::Tasks, "shop", &m.kept).await.unwrap();
         assert_eq!(*seen.lock().unwrap(), [r#"key shop "roll apps svc_a""#, "deleted shop key_9"]);
     }
+}
+
+/// What pg-control's `POST /v1/projects/{id}/branches/{branch}/app-role {"rotate": true}` asks
+/// before it changes a branch's role's password: roll apps' deployments log in with it, and the
+/// role has one password, which stops working for new logins at once.
+#[derive(Clone)]
+pub struct AppRoleGuard {
+    pub postgres: Arc<pg_control::Control>,
+    pub apps: crate::secrets::AppsAt,
+}
+
+/// Refuses a direct rotation of a branch's role (409, as roll secrets' rotation of a Postgres
+/// link refuses) while roll apps runs with it: a service linking the database (the root branch's
+/// role; roll apps' own `…/links/postgres/{ref}/rotate` rotates it and redeploys them), an
+/// environment whose own data is the branch, or roll apps on other nodes of the fleet only (this
+/// one can't ask). roll apps' own rotation calls pg-control in process, never this route. Every
+/// other request goes on as it came.
+pub async fn guard_app_role_rotation(axum::extract::State(g): axum::extract::State<AppRoleGuard>, req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let named = {
+        let p: Vec<&str> = req.uri().path().trim_matches('/').split('/').collect();
+        match p.as_slice() {
+            ["v1", "projects", project, "branches", branch, "app-role"] if req.method() == axum::http::Method::POST => Some((decode(project), decode(branch))),
+            _ => None,
+        }
+    };
+    let Some((project, branch)) = named else { return next.run(req).await };
+    let (parts, body) = req.into_parts();
+    // pg-control's body is one flag: anything bigger is refused there too.
+    let Ok(bytes) = axum::body::to_bytes(body, 64 * 1024).await else {
+        return (axum::http::StatusCode::PAYLOAD_TOO_LARGE, axum::Json(serde_json::json!({ "error": "the body is larger than 64 KiB" }))).into_response();
+    };
+    let rotate = serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|v| v["rotate"] == true);
+    let req = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
+    if !rotate {
+        return next.run(req).await;
+    }
+    let refused = |status: axum::http::StatusCode, code: &str, why: String| (status, axum::Json(serde_json::json!({ "error": why, "code": code }))).into_response();
+    // A branch pg-control doesn't know is its own answer (404).
+    let Ok(b) = g.postgres.branch_in(&project, &branch) else { return next.run(req).await };
+    match &g.apps {
+        crate::secrets::AppsAt::Here(apps) => {
+            let asking = |e: apps_control::Error| refused(axum::http::StatusCode::SERVICE_UNAVAILABLE, "unavailable", format!("asking roll apps what runs with postgres {project}: {e}"));
+            let held = match apps.environments_holding("postgres", &b.id).await {
+                Ok(h) => h,
+                Err(e) => return asking(e),
+            };
+            if !held.is_empty() {
+                let envs: Vec<String> = held.iter().map(|(service, env)| format!("{service}'s {env}")).collect();
+                return refused(axum::http::StatusCode::CONFLICT, "conflict", format!("postgres {project}'s branch {} is the data of roll apps' environments {}, whose deployments log in with its role: a new password would cut their new connections, and roll apps rotates a service's link to the database, never an environment's own branch", b.name, envs.join(", ")));
+            }
+            // The root branch's role is what a service's link hands out.
+            let services = match b.parent_id.is_none() {
+                true => match apps.services_linking("postgres", &b.project_id).await {
+                    Ok(s) => s,
+                    Err(e) => return asking(e),
+                },
+                false => vec![],
+            };
+            if !services.is_empty() {
+                return refused(axum::http::StatusCode::CONFLICT, "conflict", format!("postgres {project}'s branch {}'s role is what roll apps' services {} log in with: a new password here would cut their new connections; rotate it through roll apps (POST /v1/apps/services/{}/links/postgres/{}/rotate, or roll secrets' rotation of the link), which redeploys them with it", b.name, services.join(", "), services[0], b.project_id));
+            }
+        }
+        crate::secrets::AppsAt::Not(cluster) => {
+            let cluster = cluster.clone();
+            match tokio::task::spawn_blocking(move || apps_control::rotate::runs_on(&cluster)).await {
+                Ok(Ok(false)) => {}
+                Ok(Ok(true)) => {
+                    return refused(axum::http::StatusCode::CONFLICT, "conflict", format!("roll apps runs on other nodes of this deployment and not on this one, so which of its deployments log in with postgres {project}'s credential can't be asked here: rotate it through a node that runs roll apps (ROLL_PRODUCTS with apps)"));
+                }
+                Ok(Err(e)) => return refused(axum::http::StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),
+                Err(e) => return refused(axum::http::StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),
+            }
+        }
+    }
+    next.run(req).await
+}
+
+/// A path segment as the router reads it (percent-decoded).
+fn decode(s: &str) -> String {
+    urlencoding::decode(s).map(|c| c.into_owned()).unwrap_or_else(|_| s.to_string())
 }

@@ -24,6 +24,7 @@ const WRITERS: &[&str] = &[
     "store.issue_client_access(",
     "store.create_bootstrap(",
     "store.redeem(",
+    "store.create_child(",
     "store.decide(",
     "set_rules(c",
 ];

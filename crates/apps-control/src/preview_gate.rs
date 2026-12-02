@@ -311,9 +311,11 @@ pub(crate) async fn admitted(apps: &Arc<Apps>, service: &str, env: &str, req: &m
 async fn from_elsewhere(apps: &Arc<Apps>, service: &str, env: &str, headers: &HeaderMap) -> Option<Response> {
     let said = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(|v| v.trim().to_ascii_lowercase());
     let raw_host = headers.get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("").to_ascii_lowercase();
-    // This host itself, or another of the preview's.
+    // This host itself (on roll's scheme: `http://` isn't an `https` host's own), or another of
+    // the preview's.
     let own = async |origin: &str| {
-        origin.split_once("://").is_some_and(|(_, h)| !h.is_empty() && h.eq_ignore_ascii_case(&raw_host)) || apps.preview_hosts(service, env).await.is_some_and(|h| h.owns(origin))
+        origin.split_once("://").is_some_and(|(scheme, h)| scheme.eq_ignore_ascii_case(&apps.cfg.scheme) && !h.is_empty() && h.eq_ignore_ascii_case(&raw_host))
+            || apps.preview_hosts(service, env).await.is_some_and(|h| h.owns(origin))
     };
     if let Some(origin) = headers.get(header::ORIGIN) {
         let ok = match origin.to_str() {
@@ -460,10 +462,15 @@ async fn next_stop<'a>(apps: &Arc<Apps>, hosts: &PreviewHosts, round: &'a [(&'a 
 /// `from` at the page it asked for. Only ever to one of the preview's own hosts. A grant that
 /// doesn't hold sets nothing: the link's or a share link's token goes on to the next host (one
 /// sibling with another token or no shares stops nobody else's cookie), a ticket straight back.
-/// A ticket opens a session only for a login this host's gate takes ([`takes`]). The app never
+/// A ticket opens a session only for a login this host's gate takes ([`takes`]). Anything but a
+/// navigation is refused before any of it, the ticket left unused. The app never
 /// sees any of it. A session opened here ends with the one it came from: going from host to
 /// host renews nothing.
 pub(crate) async fn pass(apps: &Arc<Apps>, service: &str, env: &str, access: &crate::model::Access, uri: &Uri, headers: &HeaderMap) -> Response {
+    // Its grant becomes a cookie: only on a navigation ([`crate::public::not_navigated`]).
+    if let Some(r) = crate::public::not_navigated(apps, headers) {
+        return r;
+    }
     let nowhere = || crate::public::page(StatusCode::UNAUTHORIZED, "This preview is private", "Open it from its link in roll (the change, the pull request or the dashboard).");
     let param = |k: &str| {
         uri.query().unwrap_or("").split('&').filter_map(|kv| kv.split_once('=')).find(|(n, _)| *n == k).map(|(_, v)| percent_encoding::percent_decode_str(v).decode_utf8_lossy().into_owned())

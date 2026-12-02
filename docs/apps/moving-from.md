@@ -72,6 +72,9 @@ roll up --all
 each service's folder, and deploys. Run it again after a change: it only does what changed, and
 it never deletes anything.
 
+A Dockerfile that downloads with `ADD <url>` (often `tini`) fails its build: replace the line with
+`RUN curl -fsSLo <file> <url>`. See ["Fetched by the build"](README.md#builds).
+
 ## Move the variables
 
 Export one environment's variables to a `.env` file, then set them on the service:
