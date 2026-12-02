@@ -23,7 +23,7 @@
 //! one, so a private tenant stays its user's alone.
 
 use super::{Identity, Kind, entries, entry, expand, flag, strs, wildcard};
-use crate::error::{EsError, EsResult};
+use crate::error::EsResult;
 use crate::json::{Map, Value};
 use crate::rest::Ctx;
 use crate::xpack::security::Principal;

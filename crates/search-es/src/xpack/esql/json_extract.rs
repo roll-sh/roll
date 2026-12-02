@@ -361,10 +361,9 @@ impl<'a> Parser<'a> {
             && c >= b'0'
             && c != b']'
             && c != b'}'
+            && self.s[self.i..].chars().next().is_some_and(|c| search_painless::java_identifier_part(c as i32))
         {
-            if self.s[self.i..].chars().next().is_some_and(|c| search_painless::java_identifier_part(c as i32)) {
-                return Err(Miss::Invalid);
-            }
+            return Err(Miss::Invalid);
         }
         Ok(v)
     }
@@ -522,7 +521,7 @@ impl<'a> Parser<'a> {
 
     fn string_with(&mut self, mut push: impl FnMut(char)) -> R<()> {
         let mut high: Option<u16> = None;
-        let mut emit = |unit: Option<u16>, c: Option<char>, high: &mut Option<u16>, push: &mut dyn FnMut(char)| {
+        let emit = |unit: Option<u16>, c: Option<char>, high: &mut Option<u16>, push: &mut dyn FnMut(char)| {
             if let Some(u) = unit {
                 if (0xDC00..0xE000).contains(&u)
                     && let Some(h) = high.take()

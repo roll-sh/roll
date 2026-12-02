@@ -552,3 +552,45 @@ async fn the_workbench_reads_as_its_caller() {
     let (_, v) = call(&c, "GET", &format!("{B}/experiments/{e}"), "", None).await;
     assert_eq!(v.pointer(&["hits", "hits"]).and_then(Value::as_array).and_then(|h| h.first()).and_then(|h| h.pointer(&["_source", "status"])).and_then(Value::as_str), Some("ERROR"), "{v}");
 }
+
+/// OpenSearch Dashboards' tenants keep a private tenant its user's: a tenant header never names
+/// an index outside the tenant pattern, and a private tenant whose index would be a shared
+/// tenant's (or a shared tenant whose index would be a user's private one) is refused, where the
+/// plugin would hand both the same index.
+#[tokio::test]
+async fn a_private_tenant_is_its_users_alone() {
+    let cfg = search_es::ClusterConfig { dialect: search_es::Dialect::OpenSearch, unsealed_secrets: true, ..search_es::ClusterConfig::new("mt") };
+    let c = Cluster::open(cfg, std::sync::Arc::new(search_es::MemoryStore::new())).await.unwrap();
+    let setup = [
+        ("PUT", "/_plugins/_security/api/tenants/team", r#"{"description":"shared"}"#),
+        ("PUT", "/_plugins/_security/api/roles/mt", r#"{"cluster_permissions":["cluster_composite_ops"],"tenant_permissions":[{"tenant_patterns":["*"],"allowed_actions":["kibana_all_write"]}]}"#),
+        ("PUT", "/_plugins/_security/api/internalusers/team", r#"{"password":"Mt-pass-1234!","opendistro_security_roles":["mt"]}"#),
+        ("PUT", "/_plugins/_security/api/internalusers/ann", r#"{"password":"Mt-pass-1234!","opendistro_security_roles":["mt"]}"#),
+    ];
+    for (m, u, b) in setup {
+        let (s, v) = call_as(&c, m, u, b, None).await;
+        assert!(s < 300, "{m} {u}: {s} {}", v.to_json());
+    }
+    let as_user = |user: &'static str, tenant: &'static str, m: &'static str, uri: &'static str| {
+        let c = &c;
+        async move {
+            let mut req = if m == "PUT" { EsRequest::json(m, uri, r#"{"type":"config"}"#.to_string()) } else { EsRequest::new(m, uri) };
+            req.headers.push(("Authorization".into(), format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("{user}:Mt-pass-1234!")))));
+            req.headers.push(("securitytenant".into(), tenant.into()));
+            let r = search_es::handle(c, req).await;
+            (r.status, parse(&r.body).ok().flatten().unwrap_or(Value::Null))
+        }
+    };
+    // Ann's private tenant is hers: another user can't name it, nor reach it by any spelling.
+    let (s, v) = as_user("ann", "__user__", "PUT", "/.kibana/_doc/config:1?refresh=true").await;
+    assert_eq!((s, v.get("_index").and_then(Value::as_str)), (201, Some(".kibana_96737_ann_1")), "{}", v.to_json());
+    for tenant in ["ann", "Ann", ".kibana_96737_ann", "*", "_all", "../ann", "ann,team"] {
+        let (s, v) = as_user("team", tenant, "GET", "/.kibana/_doc/config:1").await;
+        assert_eq!(s, 403, "tenant {tenant:?}: {}", v.to_json());
+    }
+    // User `team`'s private tenant would be tenant `team`'s index: refused both ways.
+    let (s, v) = as_user("team", "__user__", "PUT", "/.kibana/_doc/config:1").await;
+    assert_eq!(s, 403, "{}", v.to_json());
+    let (s, v) = as_user("ann", "team", "PUT", "/.kibana/_doc/config:1").await;
+    assert_eq!(s, 403, "{}", v.to_json());
+}
