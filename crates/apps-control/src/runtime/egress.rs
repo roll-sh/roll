@@ -384,6 +384,12 @@ enum Refusal {
     Unreachable(&'static str),
 }
 
+/// Whether `ip` is one of this machine's own addresses (a socket binds to it): its public
+/// address reaches the host's own listeners from here, past whatever firewall faces outward.
+fn own_address(ip: std::net::IpAddr) -> bool {
+    std::net::UdpSocket::bind(SocketAddr::new(ip, 0)).is_ok()
+}
+
 /// `host:port`, if the list lets it through, connected at one of its public addresses (any,
 /// with `allow_private`): a listed name that resolves privately is refused like an unlisted one.
 async fn connect_to(hosts: &[String], ports: &[u16], host: &str, port: u16, allow_private: bool) -> Result<tokio::net::TcpStream, Refusal> {
@@ -394,9 +400,11 @@ async fn connect_to(hosts: &[String], ports: &[u16], host: &str, port: u16, allo
         Ok(Ok(a)) => a.collect(),
         _ => return Err(Refusal::Unreachable("this host doesn't resolve")),
     };
-    let public: Vec<SocketAddr> = addrs.into_iter().filter(|a| allow_private || !crate::model::private_ip(a.ip())).collect();
+    // The address checked is the one dialled (never the name again), so a name that resolves
+    // elsewhere the second time (DNS rebinding) can't steer the connection.
+    let public: Vec<SocketAddr> = addrs.into_iter().filter(|a| allow_private || !(crate::model::private_ip(a.ip()) || own_address(a.ip()))).collect();
     if public.is_empty() {
-        return Err(Refusal::Policy("this host resolves to a private address", true));
+        return Err(Refusal::Policy("this host resolves to a private address or this machine's own", true));
     }
     for a in public {
         if let Ok(Ok(s)) = tokio::time::timeout(Duration::from_secs(10), tokio::net::TcpStream::connect(a)).await {
@@ -470,6 +478,15 @@ mod tests {
             let (out, _) = through(&[ANY_PUBLIC], port, false, connect(h, port)).await;
             assert!(out.starts_with("HTTP/1.1 403"), "{h}: {out}");
         }
+        // Nor this machine's own address facing out (its public one reaches its own listeners).
+        let probe = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        if probe.connect("192.0.2.1:9").is_ok() {
+            let mine = probe.local_addr().unwrap().ip();
+            assert!(own_address(mine), "{mine}");
+            let (out, _) = through(&[ANY_PUBLIC], port, false, connect(&mine.to_string(), port)).await;
+            assert!(out.starts_with("HTTP/1.1 403"), "{mine}: {out}");
+        }
+        assert!(!own_address("192.0.2.1".parse().unwrap()));
         // An https:// URL without CONNECT isn't a request a proxy forwards.
         let (out, _) = through(&["localhost"], port, true, "GET https://localhost/ HTTP/1.1\r\n\r\n".into()).await;
         assert!(out.starts_with("HTTP/1.1 400"), "{out}");

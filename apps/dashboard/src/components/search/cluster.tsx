@@ -1,8 +1,8 @@
 import { HorizonMark } from "@roll/brand";
-import { ArrowLeft, CloudDownload, Database, FileUp, GitBranch, KeyRound, Moon, Plus, RefreshCw, Trash2 } from "lucide-react";
+import { ArrowLeft, CloudDownload, Database, FileUp, GitBranch, History, KeyRound, Moon, Plus, RefreshCw, Trash2, Undo2 } from "lucide-react";
 import { Link } from "@/components/link";
 import { useNavigate } from "@tanstack/react-router";
-import { useCallback, useEffect, useState } from "react";
+import { Suspense, useCallback, useEffect, useState } from "react";
 import { parseAllowList } from "@/lib/apps-api";
 import { formatBytes, formatUsd } from "@/lib/roll-api";
 import {
@@ -11,39 +11,34 @@ import {
   formatWindow,
   NAME_HINT,
   NAME_RE,
+  ResetRefused,
   searchApi,
   type SearchCluster,
   type SearchIndex,
   type SearchInfo,
   type SearchSettings,
   type SearchUsage,
+  type UndoCopy,
 } from "@/lib/search-api";
+import { earliestMoment, historyChoices, inTime, windowWords } from "@/lib/search-history";
+import { Dialog } from "../agents/ui/dialog";
 import { AppShell } from "../app-shell";
+import { SkeletonPanel } from "../loading";
+import { onDemand, useWarm } from "../on-demand";
 import { formatTime, fromLocalInput, now, POLL_MS, Segmented, toLocalInput } from "../redis/shared";
 import { ago, btn, Confirm, Connecting, CopyButton, EmptyPanel, ErrorNote, input, Offline, Panel, pressable, primary, Stats, useCopy } from "../ui";
-import { AnalyzeTab } from "./analyze";
 import { DataStreams } from "./data-streams";
 import { ImportPanel } from "./import";
 import { MigratePanel } from "./migrate";
 import { NewIndexPanel } from "./new-index";
 import { Templates } from "./templates";
-import { InferenceTab } from "./inference";
-import { ConnectorsTab } from "./connectors";
 import { ApiKeys } from "./api-keys";
 import { BrowserSearch } from "./browser";
 import { AuditLog } from "./audit-log";
-import { SearchConsole } from "./console";
-import { DiscoverTab } from "./discover";
-import { WatcherTab } from "./watcher";
 import { IndexBrowser } from "./index-browser";
-import { PerformanceTab } from "./performance";
-import { Playground } from "./playground";
-import { PipelinesTab } from "./pipelines";
-import { RelevanceTab } from "./relevance";
 import { SampleData } from "./sample-data";
 import { Remotes } from "./remotes";
-import { SnapshotsTab } from "./snapshots";
-import { CredentialsOnce, SearchStateDot, settingsOf, SettingsFields, stateLabel, useAction, useSearchClusters, type Run } from "./shared";
+import { CredentialsOnce, keptNote, SearchStateDot, settingsOf, SettingsFields, stateLabel, useAction, useSearchClusters, type Run } from "./shared";
 import { presentSamples, type SampleId } from "@/lib/search-samples";
 
 const TABS = ["overview", "indices", "discover", "console", "playground", "analyze", "relevance", "inference", "pipelines", "alerts", "snapshots", "connectors", "branches", "performance", "usage", "settings"] as const;
@@ -58,12 +53,28 @@ export function SearchClusterLoading() {
   );
 }
 
+// The tabs past Overview, Indices, Branches, Usage and Settings: most of the page's code.
+const AnalyzeTab = onDemand(() => import("./analyze").then((m) => m.AnalyzeTab));
+const InferenceTab = onDemand(() => import("./inference").then((m) => m.InferenceTab));
+const ConnectorsTab = onDemand(() => import("./connectors").then((m) => m.ConnectorsTab));
+const SearchConsole = onDemand(() => import("./console").then((m) => m.SearchConsole));
+const DiscoverTab = onDemand(() => import("./discover").then((m) => m.DiscoverTab));
+const WatcherTab = onDemand(() => import("./watcher").then((m) => m.WatcherTab));
+const PerformanceTab = onDemand(() => import("./performance").then((m) => m.PerformanceTab));
+const Playground = onDemand(() => import("./playground").then((m) => m.Playground));
+const PipelinesTab = onDemand(() => import("./pipelines").then((m) => m.PipelinesTab));
+const RelevanceTab = onDemand(() => import("./relevance").then((m) => m.RelevanceTab));
+const SnapshotsTab = onDemand(() => import("./snapshots").then((m) => m.SnapshotsTab));
+const TAB_CODE = [AnalyzeTab, InferenceTab, ConnectorsTab, SearchConsole, DiscoverTab, WatcherTab, PerformanceTab, Playground, PipelinesTab, RelevanceTab, SnapshotsTab];
+
 export function SearchClusterPage({ id }: { id: string }) {
   const navigate = useNavigate();
   const { info, clusters, offline, refresh } = useSearchClusters();
   const { busy, error, setError, run } = useAction(refresh);
   const [tab, setTabRaw] = useState<Tab>("overview");
   const [revealed, setRevealed] = useState<SearchCluster | null>(null);
+  const [restoring, setRestoring] = useState(false);
+  const [restored, setRestored] = useState<Restored | null>(null);
   // A request handed to the console from another tab (the index browser); `n` re-applies it.
   const [prefill, setPrefill] = useState<{ text: string; n: number } | null>(null);
   // Sample datasets loaded from this page, so the Overview keeps its first queries once it has indices.
@@ -84,6 +95,7 @@ export function SearchClusterPage({ id }: { id: string }) {
     const h = window.location.hash.slice(1).split("?")[0] as Tab;
     if (TABS.includes(h)) setTabRaw(h);
   }, []);
+  useWarm(TAB_CODE, !!info);
   const setTab = (t: Tab) => {
     setTabRaw(t);
     setError(null);
@@ -158,17 +170,28 @@ export function SearchClusterPage({ id }: { id: string }) {
     <AppShell
       crumb={crumb}
       actions={
-        loaded && (
+        <>
           <button
-            onClick={() => run("unload", () => searchApi.unload(cluster.id))}
+            onClick={() => setRestoring(true)}
             disabled={busy !== null}
             className={`${btn} shrink-0`}
-            title="Unload from memory now; the next request wakes it"
+            title="Put its data back to how it was at an earlier moment"
           >
-            {busy === "unload" ? <HorizonMark state="thinking" size={14} interactive={false} /> : <Moon className="size-3.5" />}
-            Sleep now
+            <History className="size-3.5" strokeWidth={1.5} />
+            Restore to a moment
           </button>
-        )
+          {loaded && (
+            <button
+              onClick={() => run("unload", () => searchApi.unload(cluster.id))}
+              disabled={busy !== null}
+              className={`${btn} shrink-0`}
+              title="Unload from memory now; the next request wakes it"
+            >
+              {busy === "unload" ? <HorizonMark state="thinking" size={14} interactive={false} /> : <Moon className="size-3.5" />}
+              Sleep now
+            </button>
+          )}
+        </>
       }
     >
       <div className="flex flex-wrap items-end justify-between gap-3">
@@ -195,6 +218,22 @@ export function SearchClusterPage({ id }: { id: string }) {
                 </span>
               </>
             )}
+            {cluster.expires_at != null && (
+              <>
+                <span className="text-subtle">·</span>
+                <span className="text-[12px] text-subtle" title={`Deleted at ${formatTime(cluster.expires_at)}`}>
+                  undo copy, deleted <span className="font-mono">{inTime(cluster.expires_at, now())}</span>
+                </span>
+                <button
+                  onClick={() => run("keep", () => searchApi.update(cluster.id, { expires_at: null }))}
+                  disabled={busy !== null}
+                  className={`${btn} py-0.5`}
+                  title="Keep this copy for good: it becomes an ordinary branch"
+                >
+                  {busy === "keep" ? <span className="shimmer">Keeping…</span> : "Keep"}
+                </button>
+              </>
+            )}
           </p>
         </div>
         <p className="font-mono text-[11px] text-subtle">
@@ -205,7 +244,7 @@ export function SearchClusterPage({ id }: { id: string }) {
 
       {/* overflow-x-auto turns overflow-y to auto too: a tab overlapping the hairline (-mb-px)
           would make the bar scroll by a pixel and show a scrollbar on classic-scrollbar systems. */}
-      <nav className="mt-6 flex gap-1 overflow-x-auto overflow-y-hidden border-b border-line" aria-label="Cluster sections">
+      <nav className="mt-6 flex gap-1 overflow-x-auto scroll-fade-x overflow-y-hidden border-b border-line" aria-label="Cluster sections">
         {TABS.filter((t) => t !== "alerts" || cluster.flavor !== "opensearch").map((t) => (
           <button
             key={t}
@@ -225,78 +264,118 @@ export function SearchClusterPage({ id }: { id: string }) {
 
       <ErrorNote error={error} />
       {revealed && <CredentialsOnce cluster={revealed} title={`New password for ${revealed.name}`} onDone={() => setRevealed(null)} />}
+      {restored && (
+        <RestoredNote
+          cluster={cluster}
+          restored={restored}
+          busy={busy}
+          onUndo={async (undo) => {
+            const r = await run("undo", () => searchApi.reset(cluster.id, { from: undo.id }));
+            if (r) setRestored({ kind: "undone", undo });
+          }}
+          onDone={() => setRestored(null)}
+        />
+      )}
+      {restoring && (
+        <RestoreDialog
+          cluster={cluster}
+          busy={busy === "reset"}
+          onClose={() => setRestoring(false)}
+          onRestore={async (at) => {
+            let pending = false;
+            const r = await run("reset", async () => {
+              try {
+                return await searchApi.reset(cluster.id, { at });
+              } catch (e) {
+                // Recorded, not refused: it applies on the cluster's next load.
+                if (e instanceof ResetRefused && e.reset === "pending") {
+                  pending = true;
+                  return null;
+                }
+                throw e;
+              }
+            });
+            setRestoring(false);
+            if (pending) setRestored({ kind: "pending", at });
+            else if (r) setRestored({ kind: "applied", at, undo: r.undo ?? null });
+          }}
+        />
+      )}
 
       <div className="mt-6">
-        {tab === "overview" && <OverviewTab cluster={cluster} info={info} {...sampleProps} />}
-        {tab === "indices" && <IndicesTab key={cluster.id} cluster={cluster} {...sampleProps} />}
-        {tab === "discover" && <DiscoverTab key={cluster.id} cluster={cluster} onOpenConsole={openConsole} />}
-        {tab === "console" && <SearchConsole key={cluster.id} cluster={cluster} prefill={prefill} />}
-        {tab === "playground" && <Playground key={cluster.id} cluster={cluster} onOpenInference={() => setTab("inference")} />}
-        {tab === "analyze" && <AnalyzeTab key={cluster.id} cluster={cluster} />}
-        {tab === "relevance" && (
-          <RelevanceTab
-            key={cluster.id}
-            cluster={cluster}
-            onOpenConsole={openConsole}
-          />
-        )}
-        {tab === "inference" && (
-          <InferenceTab
-            key={cluster.id}
-            cluster={cluster}
-            onOpenConsole={openConsole}
-          />
-        )}
-        {tab === "connectors" && (
-          <ConnectorsTab
-            key={cluster.id}
-            cluster={cluster}
-            onOpenConsole={openConsole}
-          />
-        )}
-        {tab === "pipelines" && (
-          <PipelinesTab
-            key={cluster.id}
-            cluster={cluster}
-            onOpenConsole={openConsole}
-          />
-        )}
-        {tab === "alerts" && cluster.flavor !== "opensearch" && <WatcherTab key={cluster.id} cluster={cluster} onOpenConsole={openConsole} />}
-        {tab === "snapshots" && (
-          <SnapshotsTab
-            key={cluster.id}
-            cluster={cluster}
-            onOpenConsole={openConsole}
-          />
-        )}
-        {tab === "branches" && (
-          <BranchesTab
-            cluster={cluster}
-            info={info}
-            busy={busy}
-            run={run}
-            onCreated={setRevealed}
-          />
-        )}
-        {tab === "performance" && (
-          <PerformanceTab
-            key={cluster.id}
-            cluster={cluster}
-            onOpenConsole={openConsole}
-          />
-        )}
-        {tab === "usage" && <UsageTab cluster={cluster} info={info} />}
-        {tab === "settings" && (
-          <SettingsTab
-            key={cluster.id}
-            cluster={cluster}
-            busy={busy}
-            run={run}
-            onRotated={setRevealed}
-            retentionS={info.deleted_retention_s}
-            onDeleted={() => navigate({ href: "/dashboard/search" })}
-          />
-        )}
+        <Suspense fallback={<SkeletonPanel rows={6} />}>
+          {tab === "overview" && <OverviewTab cluster={cluster} info={info} {...sampleProps} />}
+          {tab === "indices" && <IndicesTab key={cluster.id} cluster={cluster} {...sampleProps} />}
+          {tab === "discover" && <DiscoverTab key={cluster.id} cluster={cluster} onOpenConsole={openConsole} />}
+          {tab === "console" && <SearchConsole key={cluster.id} cluster={cluster} prefill={prefill} />}
+          {tab === "playground" && <Playground key={cluster.id} cluster={cluster} onOpenInference={() => setTab("inference")} />}
+          {tab === "analyze" && <AnalyzeTab key={cluster.id} cluster={cluster} />}
+          {tab === "relevance" && (
+            <RelevanceTab
+              key={cluster.id}
+              cluster={cluster}
+              onOpenConsole={openConsole}
+            />
+          )}
+          {tab === "inference" && (
+            <InferenceTab
+              key={cluster.id}
+              cluster={cluster}
+              onOpenConsole={openConsole}
+            />
+          )}
+          {tab === "connectors" && (
+            <ConnectorsTab
+              key={cluster.id}
+              cluster={cluster}
+              onOpenConsole={openConsole}
+            />
+          )}
+          {tab === "pipelines" && (
+            <PipelinesTab
+              key={cluster.id}
+              cluster={cluster}
+              onOpenConsole={openConsole}
+            />
+          )}
+          {tab === "alerts" && cluster.flavor !== "opensearch" && <WatcherTab key={cluster.id} cluster={cluster} onOpenConsole={openConsole} />}
+          {tab === "snapshots" && (
+            <SnapshotsTab
+              key={cluster.id}
+              cluster={cluster}
+              onOpenConsole={openConsole}
+            />
+          )}
+          {tab === "branches" && (
+            <BranchesTab
+              cluster={cluster}
+              clusters={clusters}
+              busy={busy}
+              run={run}
+              onCreated={setRevealed}
+            />
+          )}
+          {tab === "performance" && (
+            <PerformanceTab
+              key={cluster.id}
+              cluster={cluster}
+              onOpenConsole={openConsole}
+            />
+          )}
+          {tab === "usage" && <UsageTab cluster={cluster} info={info} />}
+          {tab === "settings" && (
+            <SettingsTab
+              key={cluster.id}
+              cluster={cluster}
+              info={info}
+              busy={busy}
+              run={run}
+              onRotated={setRevealed}
+              retentionS={info.deleted_retention_s}
+              onDeleted={() => navigate({ href: "/dashboard/search" })}
+            />
+          )}
+        </Suspense>
       </div>
     </AppShell>
   );
@@ -338,7 +417,12 @@ function OverviewTab({ cluster, info, samples, onSamples, onOpenConsole, onManag
           {
             label: "Stored",
             value: formatBytes(cluster.stored_bytes),
-            hint: cluster.parent_id ? `${formatBytes(cluster.own_bytes ?? 0)} its own, the rest shared with its parent` : "segments in object storage",
+            hint: [
+              cluster.parent_id ? `${formatBytes(cluster.own_bytes ?? 0)} its own, the rest shared with its parent` : "segments in object storage",
+              keptNote(cluster.kept_bytes),
+            ]
+              .filter(Boolean)
+              .join(" · "),
           },
           { label: "In flight", value: on ? formatCount(st.in_flight ?? 0) : "0", hint: `limit ${cluster.max_in_flight} · bodies to ${cluster.max_body_mb} MB` },
         ]}
@@ -502,7 +586,7 @@ function Quickstart({ cluster }: { cluster: SearchCluster }) {
   const text = snippet(client, cluster);
   return (
     <Panel title="Quickstart" className="lg:col-span-3" aside={<CopyButton id="snippet" text={text} copied={copied} onCopy={copy} />}>
-      <div className="flex gap-1 overflow-x-auto border-b border-line px-4 py-2">
+      <div className="flex gap-1 overflow-x-auto scroll-fade-x border-b border-line px-4 py-2">
         {CLIENTS.map((c) => (
           <button
             key={c}
@@ -730,21 +814,22 @@ function IndicesTab({ cluster, samples, onSamples, onOpenConsole, onManageKeys }
 
 function BranchesTab({
   cluster,
-  info,
+  clusters,
   busy,
   run,
   onCreated,
 }: {
   cluster: SearchCluster;
-  info: SearchInfo;
+  /** Every cluster the page knows, for what a branch reference doesn't carry (an undo copy's expiry). */
+  clusters: SearchCluster[];
   busy: string | null;
   run: Run;
   onCreated: (b: SearchCluster) => void;
 }) {
   const [name, setName] = useState(`${cluster.name}-dev`.slice(0, 63));
   const [mode, setMode] = useState<"now" | "past">("now");
-  const history = info.history_retention_s;
-  const earliest = Math.max(cluster.created_at, now() - history);
+  const history = cluster.history_window_s;
+  const earliest = earliestMoment(cluster, now());
   const [at, setAt] = useState(() => Math.max(earliest, now() - 900));
   const valid = NAME_RE.test(name);
 
@@ -758,7 +843,9 @@ function BranchesTab({
           </p>
         ) : (
           <ul>
-            {cluster.branches.map((b) => (
+            {cluster.branches.map((b) => {
+              const expires = clusters.find((c) => c.id === b.id)?.expires_at ?? null;
+              return (
               <li key={b.id} className="rise border-b border-line last:border-0">
                 <Link href={`/dashboard/search/${b.id}`} className="flex items-center gap-3 px-5 py-3 transition hover:bg-panel-2/60">
                   <GitBranch className="size-3.5 text-subtle" />
@@ -766,12 +853,14 @@ function BranchesTab({
                     <p title={b.name} className="truncate text-[13px]">{b.name}</p>
                     <p className="font-mono text-[11px] text-subtle">
                       {b.id} · data as of {b.parent_at != null ? formatTime(b.parent_at) : "—"}
+                      {expires != null && <> · undo copy, deleted {inTime(expires, now())}</>}
                     </p>
                   </div>
                   <span className="text-[12px] text-subtle">{ago(b.created_at)}</span>
                 </Link>
               </li>
-            ))}
+              );
+            })}
           </ul>
         )}
       </Panel>
@@ -809,7 +898,9 @@ function BranchesTab({
           </div>
           {mode === "past" &&
             (history === 0 ? (
-              <p className="text-[12px] text-muted">This node keeps no history (rolld --search-history 0).</p>
+              <p className="text-[12px] text-muted">
+                {cluster.history_s === 0 ? "This cluster keeps no history (Settings → History)." : "This node keeps no history (rolld --search-history 0)."}
+              </p>
             ) : (
               <div className="space-y-2">
                 <input
@@ -825,7 +916,7 @@ function BranchesTab({
                   className={`${input} w-full font-mono text-[12px]`}
                 />
                 <p className="text-[11px] text-subtle">
-                  Window: {formatTime(earliest)} → now ({formatDuration(history)} of history)
+                  Window: {formatTime(earliest)} → now ({windowWords(history)} of history)
                 </p>
               </div>
             ))}
@@ -842,6 +933,192 @@ function BranchesTab({
         </form>
       </Panel>
     </div>
+  );
+}
+
+// --- Restore to a moment ------------------------------------------------------------------------
+
+/** What the last reset on this page did. */
+type Restored =
+  | { kind: "applied"; at: number; undo: UndoCopy | null }
+  | { kind: "pending"; at: number }
+  | { kind: "undone"; undo: UndoCopy };
+
+/** Picks a moment inside the cluster's history window and resets the cluster to it, in place. */
+function RestoreDialog({
+  cluster,
+  busy,
+  onRestore,
+  onClose,
+}: {
+  cluster: SearchCluster;
+  busy: boolean;
+  onRestore: (at: number) => void;
+  onClose: () => void;
+}) {
+  const t = now();
+  const earliest = earliestMoment(cluster, t);
+  const [at, setAt] = useState(() => Math.min(t, Math.max(earliest + 60, t - 900)));
+  const close = () => !busy && onClose();
+  const none = cluster.history_window_s === 0;
+  // Made (or restored) moments ago: nothing earlier to go back to yet.
+  const empty = !none && earliest >= t - 1;
+  const inWindow = at >= earliest && at <= t;
+  return (
+    <Dialog
+      open
+      onClose={close}
+      busy={busy}
+      title={`Restore ${cluster.name} to a moment`}
+      footer={
+        none || empty ? (
+          <button autoFocus onClick={onClose} className={btn}>
+            Close
+          </button>
+        ) : undefined
+      }
+    >
+      {none || empty ? (
+        <p className="text-[13px] text-muted">
+          {none
+            ? cluster.history_s === 0
+              ? "This cluster keeps no history, so there's no earlier moment to go back to. Set a history window in Settings to keep one from now on."
+              : "This node keeps no history (rolld --search-history 0), so there's no earlier moment to go back to."
+            : `Its history starts at ${formatTime(earliest)}: there's no earlier moment to go back to yet.`}
+        </p>
+      ) : (
+        <div className="space-y-4">
+          <label className="block space-y-1">
+            <span className="block text-[11px] text-subtle">Moment</span>
+            <input
+              type="datetime-local"
+              step={1}
+              value={toLocalInput(at)}
+              min={toLocalInput(earliest)}
+              max={toLocalInput(t)}
+              onChange={(e) => {
+                const v = fromLocalInput(e.target.value);
+                if (v != null) setAt(v);
+              }}
+              className={`${input} w-full font-mono text-[12px]`}
+            />
+            <span className={`block text-[11px] ${inWindow ? "text-subtle" : "text-danger"}`}>
+              {inWindow ? "Window" : "Pick a moment inside the window"}: <span className="font-mono">{formatTime(earliest)}</span> → now (
+              {windowWords(cluster.history_window_s)} of history)
+            </span>
+          </label>
+          <ul className="space-y-1.5 text-[13px] text-muted">
+            <li>Its indices, data streams and their aliases go back to how they were at that moment.</li>
+            <li>Its name, URL, password, users, API keys, roles, browser keys, templates, snapshot policies and settings stay as they are.</li>
+            <li>
+              What was written after it isn&apos;t lost: it&apos;s kept in an undo copy (a branch named{" "}
+              <span className="font-mono text-[12px]">{cluster.name}-undo-…</span>) until the copy expires, so you can undo the restore.
+            </li>
+            <li>The cluster reloads: open scrolls and points in time close.</li>
+          </ul>
+          <Confirm
+            word={cluster.name}
+            action="Restore"
+            busy={busy}
+            onCancel={close}
+            onConfirm={() => inWindow && onRestore(at)}
+          >
+            Restore <span className="text-fg">{cluster.name}</span> to <span className="font-mono text-fg">{formatTime(at)}</span>?
+          </Confirm>
+        </div>
+      )}
+    </Dialog>
+  );
+}
+
+/** What the last reset did, with the way back. */
+function RestoredNote({
+  cluster,
+  restored,
+  busy,
+  onUndo,
+  onDone,
+}: {
+  cluster: SearchCluster;
+  restored: Restored;
+  busy: string | null;
+  onUndo: (undo: UndoCopy) => void;
+  onDone: () => void;
+}) {
+  const [undoing, setUndoing] = useState(false);
+  const undo = restored.kind === "pending" ? null : restored.undo;
+  const copy = undo && (
+    <Link href={`/dashboard/search/${undo.id}`} className="font-mono text-[12px] text-accent hover:underline">
+      {undo.name}
+    </Link>
+  );
+  const title =
+    restored.kind === "applied" ? `Restored to ${formatTime(restored.at)}` : restored.kind === "pending" ? "Restore recorded" : "Restore undone";
+  return (
+    <Panel
+      title={
+        <span className="flex items-center gap-2">
+          <History className="size-4 text-muted" strokeWidth={1.5} /> {title}
+        </span>
+      }
+      aside={
+        <button onClick={onDone} className={btn}>
+          Dismiss
+        </button>
+      }
+      className="rise mt-6"
+    >
+      <div className="space-y-3 px-5 py-4 text-[13px] text-muted">
+        {restored.kind === "pending" && (
+          <p>
+            {cluster.name} goes back to <span className="font-mono">{formatTime(restored.at)}</span> the next time it loads. Don&apos;t send the
+            restore again.
+          </p>
+        )}
+        {restored.kind === "applied" && (
+          <p>
+            {cluster.name}&apos;s indices and data streams are back as they were then; its credentials and settings didn&apos;t change.{" "}
+            {undo ? (
+              <>
+                What was written after that is in {copy}
+                {undo.expires_at != null && (
+                  <>
+                    {" "}
+                    until <span className="font-mono">{formatTime(undo.expires_at)}</span>
+                  </>
+                )}
+                .
+              </>
+            ) : (
+              "No undo copy could be kept, so this can't be undone here."
+            )}
+          </p>
+        )}
+        {restored.kind === "undone" && (
+          <p>
+            {cluster.name} is back to the data in {copy}. The copy stays until it expires; keep it or delete it from its page.
+          </p>
+        )}
+        {restored.kind === "applied" &&
+          undo &&
+          (undoing ? (
+            <Confirm
+              word={cluster.name}
+              action="Undo restore"
+              busy={busy === "undo"}
+              onCancel={() => setUndoing(false)}
+              onConfirm={() => onUndo(undo)}
+            >
+              Put {cluster.name} back to the data in <span className="font-mono text-fg">{undo.name}</span>. Anything written to{" "}
+              {cluster.name} since the restore goes.
+            </Confirm>
+          ) : (
+            <button onClick={() => setUndoing(true)} disabled={busy !== null} className={btn}>
+              <Undo2 className="size-3.5" strokeWidth={1.5} /> Undo
+            </button>
+          ))}
+      </div>
+    </Panel>
   );
 }
 
@@ -916,7 +1193,7 @@ function UsageTab({ cluster, info }: { cluster: SearchCluster; info: SearchInfo 
           },
           { label: "Memory", value: u ? `${u.loaded_gib_hours.toFixed(3)} GiB-h` : "—", hint: u ? `peak ${formatBytes(u.peak_loaded_bytes)}` : undefined },
           { label: "Requests", value: u ? formatCount(u.requests) : "—", hint: "every request the cluster served" },
-          { label: "Storage", value: u ? `${u.stored_gib_months.toFixed(4)} GiB-mo` : "—", hint: u ? `${formatBytes(u.stored_bytes)} now` : undefined },
+          { label: "Storage", value: u ? `${u.stored_gib_months.toFixed(4)} GiB-mo` : "—", hint: u ? [`${formatBytes(u.stored_bytes)} now`, keptNote(cluster.kept_bytes)].filter(Boolean).join(" · ") : undefined },
         ]}
       />
       <div className="grid gap-4 lg:grid-cols-5">
@@ -1022,6 +1299,51 @@ function CompareBars({ rows }: { rows: { label: string; usd: number; accent?: bo
 
 // --- Settings, credentials, danger zone ----------------------------------------------------------
 
+/** How far back the cluster can be reset or branched (`history_s`; null: the node's default). */
+function HistorySetting({ cluster, info, busy, run }: { cluster: SearchCluster; info: SearchInfo; busy: string | null; run: Run }) {
+  const saved = cluster.history_s;
+  const [draft, setDraft] = useState<number | null>(saved);
+  useEffect(() => setDraft(saved), [saved]);
+  const kept = keptNote(cluster.kept_bytes);
+  return (
+    <Panel title="History" aside={<span className="text-[12px] text-subtle">{windowWords(cluster.history_window_s)} in effect</span>}>
+      <div className="space-y-3 px-5 py-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <p className="max-w-[60ch] text-[13px] text-muted">
+            How far back it can be restored to a moment or branched. What was overwritten or deleted inside the window is kept, billed as
+            storage. Stored: <span className="font-mono">{formatBytes(cluster.stored_bytes)}</span>
+            {kept && `; ${kept}`}.
+          </p>
+          <div className="flex items-center gap-2">
+            <select
+              aria-label="History window"
+              value={draft ?? "default"}
+              onChange={(e) => setDraft(e.target.value === "default" ? null : Number(e.target.value))}
+              className={`${input} text-[12px]`}
+            >
+              <option value="default">Node default ({windowWords(info.history_retention_s)})</option>
+              {historyChoices(info.history_max_s, saved).map((s) => (
+                <option key={s} value={s}>
+                  {s === 0 ? "None" : windowWords(s)}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              className={btn}
+              disabled={busy !== null || draft === saved}
+              onClick={() => run("history", () => searchApi.update(cluster.id, { history_s: draft }))}
+            >
+              {busy === "history" ? <span className="shimmer">Saving…</span> : "Save"}
+            </button>
+          </div>
+        </div>
+        {draft === 0 && <p className="text-[12px] text-subtle">With none, it can&apos;t be restored to a moment or branched from the past.</p>}
+      </div>
+    </Panel>
+  );
+}
+
 /** The cluster's IP allowlist, one network a line (as roll apps' allowed networks are edited). */
 function AllowedNetworks({ cluster, busy, run }: { cluster: SearchCluster; busy: string | null; run: Run }) {
   const saved = (cluster.ip_allowlist ?? []).map((r) => (r.description ? `${r.cidr} ${r.description}` : r.cidr)).join("\n");
@@ -1066,6 +1388,7 @@ function AllowedNetworks({ cluster, busy, run }: { cluster: SearchCluster; busy:
 
 function SettingsTab({
   cluster,
+  info,
   busy,
   run,
   onRotated,
@@ -1073,6 +1396,7 @@ function SettingsTab({
   onDeleted,
 }: {
   cluster: SearchCluster;
+  info: SearchInfo;
   busy: string | null;
   run: Run;
   onRotated: (c: SearchCluster) => void;
@@ -1119,6 +1443,8 @@ function SettingsTab({
           </div>
         </form>
       </Panel>
+
+      <HistorySetting cluster={cluster} info={info} busy={busy} run={run} />
 
       <AllowedNetworks cluster={cluster} busy={busy} run={run} />
 

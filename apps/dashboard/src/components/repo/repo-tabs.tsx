@@ -29,7 +29,7 @@ export function RepoTabs({
     { label: "Search", icon: Search, href: `${base}/search`, match: (p: string) => p === `${base}/search` },
   ];
   return (
-    <nav className="-mb-px flex gap-1 overflow-x-auto" aria-label="Repository">
+    <nav className="-mb-px flex gap-1 overflow-x-auto scroll-fade-x" aria-label="Repository">
       {tabs.map((t) => {
         const active = t.match(pathname);
         const Icon = t.icon;

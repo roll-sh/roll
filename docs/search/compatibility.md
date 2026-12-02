@@ -1111,6 +1111,17 @@ What doesn't work yet:
 
 ## Performance
 
+**How big one cluster can get** on one node: [docs/benchmarks/search.md, "Size ceiling"](../benchmarks/search.md#size-ceiling-2026-12-02).
+In short:
+- One shard reached 65.9M log documents (9.7 GiB) at 40,000–100,000 docs/s on 4 cores without
+  an error.
+- Memory stayed under 2 GiB.
+- Queries slow down with the segment count while today's single merge thread lags (above
+  ~20,000 docs/s a shard).
+- Full-range aggregations cost 20–50 ns a document.
+- A takeover downloads the whole shard first.
+- roll's equivalent of Elasticsearch's 10–50 GB shard guidance is about 10 GiB a shard for now.
+
 Full methodology, hardware and every number: [docs/benchmarks/search.md](../benchmarks/search.md)
 (`scripts/bench-search.sh`: both targets in Docker on the same 4 cores / 8 threads and 4 GiB,
 runs interleaved, medians over rounds). Final run of the round (2026-10-26, the merged tree on a

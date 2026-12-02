@@ -40,9 +40,8 @@ Every move has the same five parts:
 
 Each import reads a file or what runs. `roll apps import` moves no data. A database or a volume
 that the import declares is new and empty. Move a Postgres database's rows with
-`roll apps data copy`, and a volume's files with `roll apps cp`, before you change the DNS records.
-See ["Move the data"](#move-the-data). Move a Redis database with its own tools: roll does not
-copy it yet.
+`roll apps data copy`, a Redis database's keys with the same command, and a volume's files with
+`roll apps cp`, before you change the DNS records. See ["Move the data"](#move-the-data).
 
 ## Move the services
 
@@ -142,6 +141,46 @@ database's data in"](README.md#moving-a-databases-data-in).
 - The roll database must be empty. `--into-existing` copies into one that has tables. If the dump
   makes a name that is already there, the copy fails and changes nothing.
 - Add `-e staging` to copy into another environment's database.
+
+### A Redis database's keys
+
+`roll apps data copy` with a `redis://` or `rediss://` URL copies every key of the old Redis into
+the roll Redis that a service links: each key with `DUMP` and `RESTORE`, with what is left of its
+time to live. Sidekiq's scheduled and retry jobs are keys too, so they move with it. The rules
+are in the reference, ["A Redis' keys"](README.md#a-redis-keys).
+
+1. Deploy the service that links the Redis database first (`roll up --all`).
+2. Stop the old app's workers and writers. The copy is not one snapshot: a key that changes while
+   it runs may be copied before or after the change.
+3. Give the old Redis' URL on stdin, and copy:
+
+   ```sh
+   heroku config:get REDIS_URL -a old-app | roll apps data copy -s worker --from-url --from-var OLD_REDIS_URL
+   ```
+
+4. Read the output. A line every two seconds says how many keys are in, and the last line has
+   the totals:
+
+   ```text
+   48000 of 120000 keys
+   120000 of 120000 keys
+   copied 120000 keys (812.4 MiB) in 41.7 s
+   ```
+
+5. Remove the variable: `roll apps vars -u OLD_REDIS_URL -s worker`.
+
+- The roll Redis must be empty. `--into-existing` copies into one that has keys, and keeps the
+  keys it has as they are.
+- A copy that fails keeps the keys it copied. Run it again with `--into-existing` to copy the
+  rest.
+- Where each platform has the URL:
+  - **Heroku Redis**: the `REDIS_URL` config var. Heroku Redis signs its own TLS certificates: add
+    `?ssl_cert_reqs=none` to its `rediss://` URL.
+  - **Upstash** (Vercel KV too): the `rediss://` URL on the database's page, under "Connect".
+  - **Render Key Value**: the "External Key Value URL". Allow your IP list to reach it from
+    anywhere (`0.0.0.0/0`) while the copy runs, then remove that entry.
+- A Redis Cluster's keys are on several primaries: copy from each one in turn, with
+  `--into-existing` after the first.
 
 ### A volume's files
 

@@ -47,6 +47,11 @@ describe("the settings form", () => {
       { windows: [{ from: "mon 08:00", to: "fri 18:00" }, { from: "sat 10:00", to: "sat 14:00" }], min_instances: 3, timezone: "Europe/Berlin" },
       { windows: [{ from: "mon 00:00", to: "mon 06:00" }], min_instances: 1 },
     ]);
+    // A worker following a Sidekiq queue in a Redis of its project, and read back as the form.
+    const worker = { ...svc, run: { ...svc.run, type: "worker" as const } };
+    const scale = patchOf(worker, { ...formOf(worker), scaleRedis: "rd_jobs", scaleRedisKind: "sidekiq", scaleRedisName: "default", scaleDue: true, scalePer: "20" }).run?.scale;
+    expect(scale).toEqual({ redis: "rd_jobs", sidekiq: "default", due: true, per_instance: 20 });
+    expect(formOf({ ...worker, run: { ...worker.run, scale: scale ?? undefined } })).toMatchObject({ scaleRedis: "rd_jobs", scaleRedisKind: "sidekiq", scaleRedisName: "default", scaleDue: true });
   });
 
   it("keeps what was edited when the service changes under the form", () => {
