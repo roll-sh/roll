@@ -120,6 +120,12 @@ pub struct Settings {
     /// `roll-previews:<project>:<preview>:<service>`. Empty: none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub oidc_audiences: Vec<String>,
+    /// CI that opens the project's private previews by its own OIDC token (Vercel's Trusted
+    /// Sources), instead of the bypass secret: a request whose `x-roll-preview-oidc` header holds
+    /// a token one of these takes, verified by roll-oidc, gets in as the secret's does. Never on a
+    /// fork's preview. At most [`MAX_BYPASS_ISSUERS`]. Empty: none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bypass_issuers: Vec<BypassIssuer>,
     /// Wake the change's services as soon as a new head is deployed, so the first visit (often
     /// the pull request comment's link) doesn't wait for a cold start.
     pub warm: bool,
@@ -912,6 +918,49 @@ pub struct FlagRule {
     pub options: Vec<String>,
 }
 
+/// An issuer whose tokens open the project's private previews (`bypass_issuers`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BypassIssuer {
+    /// The token's `iss`, an `https://` URL (GitHub Actions': `https://token.actions.githubusercontent.com`).
+    pub issuer: String,
+    /// The token's `aud` (`roll-previews` when left out).
+    #[serde(default = "bypass_audience")]
+    pub audience: String,
+    /// The token's `sub`, or a pattern of it with `*`. A shared issuer's names one tenant
+    /// (roll-oidc's rule: `repo:acme/web:*` for GitHub's). Left out, only for GitHub's issuer: the
+    /// preview's own repo on GitHub (`repo:<its mirror>:*`), so a preview opens only to its own
+    /// repo's jobs, and a repo with no GitHub mirror to none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    /// Other claims the token must match (roll-oidc's claim rules: a name or a JSON pointer → a
+    /// pattern), at most 10.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub claims: BTreeMap<String, String>,
+}
+
+/// The issuer whose tokens' subject defaults to the preview's own repo.
+pub const GITHUB_ACTIONS: &str = "https://token.actions.githubusercontent.com";
+/// The most issuers a project trusts (`bypass_issuers`).
+pub const MAX_BYPASS_ISSUERS: usize = 5;
+
+fn bypass_audience() -> String {
+    "roll-previews".into()
+}
+
+impl BypassIssuer {
+    /// The subject a token must match on a preview of a repo whose GitHub mirror is `github`
+    /// (`owner/name`): the rule's own, or for GitHub's issuer by default that repo's; `None`:
+    /// nothing opens it.
+    pub fn subject_for(&self, github: Option<&str>) -> Option<String> {
+        match &self.subject {
+            Some(s) => Some(s.clone()),
+            None if self.issuer == GITHUB_ACTIONS => github.map(|repo| format!("repo:{repo}:*")),
+            None => None,
+        }
+    }
+}
+
 /// The most flags a project names (`flags`).
 pub const MAX_FLAGS: usize = 20;
 
@@ -1075,6 +1124,7 @@ impl Default for Settings {
             note_mail: true,
             flags: Vec::new(),
             oidc_audiences: Vec::new(),
+            bypass_issuers: Vec::new(),
             warm: true,
             crons: false,
             seed: None,
@@ -1416,6 +1466,25 @@ impl Settings {
         let auds = &self.oidc_audiences;
         if auds.len() > 5 || auds.iter().enumerate().any(|(i, a)| a.is_empty() || a.len() > 256 || a.chars().any(|c| c.is_control() || c.is_whitespace()) || auds[..i].contains(a)) {
             return bad("oidc_audiences: at most 5 different audiences, each 1-256 characters with no spaces (sts.amazonaws.com)".into());
+        }
+        for (i, b) in self.bypass_issuers.iter().enumerate() {
+            let usage = || format!("bypass_issuers: at most {MAX_BYPASS_ISSUERS}, each an issuer (an https:// URL of at most 512 characters, the token's iss), an audience (1-256 characters, the token's aud; roll-previews by default) and a subject (the token's sub, or a pattern of it with *; left out only for {GITHUB_ACTIONS}, where it's the preview's own repo), each issuer and subject once");
+            let url_ok = b.issuer.strip_prefix("https://").is_some_and(|h| !h.is_empty() && !h.ends_with('/')) && b.issuer.len() <= 512 && !b.issuer.chars().any(|c| c.is_control() || c.is_whitespace());
+            let aud_ok = (1..=256).contains(&b.audience.len()) && !b.audience.chars().any(|c| c.is_control() || c.is_whitespace());
+            let sub_ok = match &b.subject {
+                Some(s) => (1..=512).contains(&s.len()) && !s.chars().all(|c| c == '*') && !s.chars().any(char::is_control),
+                None => b.issuer == GITHUB_ACTIONS,
+            };
+            let twice = self.bypass_issuers[..i].iter().any(|o| o.issuer == b.issuer && o.subject == b.subject);
+            if i >= MAX_BYPASS_ISSUERS || !url_ok || !aud_ok || !sub_ok || twice {
+                return bad(usage());
+            }
+            // A shared issuer's subject names one tenant (roll-oidc's rule, never optional): the
+            // default names the preview's own repo, checked as one.
+            let subject = b.subject_for(Some("owner/repo")).unwrap_or_default();
+            if let Err(why) = roll_oidc::check_identity(&b.issuer, &subject, &b.claims) {
+                return bad(format!("bypass_issuers: {why}"));
+            }
         }
         if !flags_ok {
             return bad(format!("flags: at most {MAX_FLAGS}, each a name and 1-10 options, every one of 1-60 letters, digits, -, _ or ., each once"));

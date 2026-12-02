@@ -597,6 +597,8 @@ export interface PreviewSettings {
   feedback: boolean;
   /** Mail about notes: a new one to the change's author, a reply or a resolve to the note's. */
   note_mail: boolean;
+  /** CI's OIDC tokens (`x-roll-preview-oidc`) that open the project's private previews as the bypass secret does, at most 5. `subject` (the token's `sub`, or a pattern of it) names one tenant of a shared issuer; left out only for GitHub's issuer, where it's the preview's own repo's mirror. Never a fork's preview. */
+  bypass_issuers?: { issuer: string; audience?: string; subject?: string; claims?: Record<string, string> }[];
   /** Feature flags a reviewer sets for their own view from the page's toolbar. */
   flags?: { name: string; options: string[] }[];
   /** Variables for a family of branches: a branch glob → `{name: value}`, over `env`. */

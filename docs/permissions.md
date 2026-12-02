@@ -1012,6 +1012,73 @@ A rule can hold only at some hours of the week, as GCP IAM conditions on `reques
   before `hours` reads such a grant as no rules (as with `keys`): never wider. Restart every node
   before making tokens with windows.
 
+### Quotas
+
+A rule can allow at most so many requests a day of an action: `"quota": {"write": 50}` on a rule
+that allows `write` lets a token make 50 writes a day through that rule. Past it the rule **asks**
+a person instead of allowing, so an agent in a loop stops at the count, and a person can still
+let it go on. Counts, not money: billing isn't roll's yet, and a request count is what a person
+can read and set. Requests a minute ("Rate limits") protect roll from a flood; a quota bounds
+what a token does in a day.
+
+- **What's counted**: the requests a rule allowed, for each action it has a quota on, per grant,
+  per rule and per UTC day. Asking is never counted (an approved request ran on a person's yes,
+  not the rule's), and neither is an action the rule has no count for (`{"write": 50}` leaves
+  reads alone). A request that needs several actions (a git push's ref updates) counts each.
+  It's counted when the gate decides, before the product runs, so a call that fails still counts:
+  the safe direction for a limit meant to stop a runaway agent.
+- **The day is UTC's**, for every rule, with or without `hours`: one reset time per token
+  (00:00 UTC, the answers' `resets_at`), whatever zones its windows are in. A window's own zone
+  would give two rules of one token two different days, and a night window (22:00–06:00) would
+  count across two of them.
+- **Past the count**, the rule's `allow` for that action reads as `ask` and the token's other
+  rules decide again (another rule that allows without a quota still allows; with none, the
+  request asks). The approval is the usual one ("Approvals"): approved, it lets that one request
+  through; remembered for a while ("Remembered approvals"), the rule it adds has no quota, so the
+  same action on the same resource is allowed past the count until it ends. There's no second
+  kind of approval. The pending answer says it (`approval_pending`, "this token is over its quota
+  of 50 write requests today (50 used…)", `quota: {action, quota, used, resets_at}`), and the
+  approval's summary starts `over quota:`. A read-only secret (`scope=read-only`) never asks: past
+  its quota it's refused, `403 over_quota`, until the day ends. roll's own quiet calls (an MCP
+  completion, a lookup) are refused rather than asked, as for any ask.
+- **Where it's counted**: one row per grant, rule, action and day (`quota_use`) in roll-access's
+  database, added to in one `code_sql` write per request (SQLite on one node, the system
+  database's `access` schema on a fleet), so every gate of a fleet counts the same day's use and
+  none caches it. Rules are named by a hash of what they're about (their JSON without `actions`
+  and `quota`), never by their place in the token, which an edit moves: changing a count or an
+  action keeps the day's use, changing what the rule reaches starts it again, and a read-only
+  secret's narrowed rules count with the token's. Days before yesterday are pruned with the audit
+  log.
+- **Cost**: only a request whose deciding rule has a quota for its action touches the counter (one
+  write: a read and an upsert); any other request costs what it did before. A hop to an owner was
+  counted where it was decided; a person's session has no quotas.
+- **Covering** (making a token within another, an exchange, remembering, tighten): a rule with a
+  quota covers another only when, for each action it limits that the other allows, the other has
+  a quota no larger; a rule without one covers any. So a token with a quota never makes one
+  without. Tighten keeps a rule's quota on the actions its narrower rules keep.
+- **Exchanged children** ("Narrowing a token for a sub-agent") have counts of their own, and each
+  of their requests is counted against their ancestors' quotas too, in the same write: the parent's
+  rule that allows the request (and the grandparent's, two deep at most) is charged as if the
+  parent had made it, and past either count the child's request asks. So 20 children of a token
+  allowed 50 writes a day make 50 writes between them, not 1,000, and exchanging again doesn't
+  start a fresh count. A child whose own rule has no quota for an action is within a parent rule
+  with none, so nothing is charged above it.
+- **Refused at creation** (`Scope::problems`): a quota naming no action, or an action the rule
+  doesn't allow (only allowed requests are counted), and a count outside 1 to 1,000,000.
+- **Seeing it**: `GET /v1/access/tokens/{id}` answers `quota_use: {today: [{rule, action, quota,
+  used}], resets_at}` for a token with quotas. `POST /v1/access/check` answers `decision: ask`
+  with `why: "would ask: over its quota of 50 write requests today (50 used…)"` and `quota`, for
+  the day of its `at` (so a check for tomorrow answers as the count starts again). The audit row of
+  an ask past a quota (and of the approved request) names it: `rule: {kind: "over_quota", action,
+  quota, used, grant?, rule}`, `rule` the rule whose count was spent, `grant` the ancestor's id when
+  it was an ancestor's.
+- **Clients**: rules are JSON wherever a tool or a route takes them, so `quota` needs nothing new
+  over MCP. The builder's "At most … a day" puts one count per action on every rule that allows
+  it.
+- **Older nodes** refuse a rule field they don't know, so during a rolling restart a node from
+  before `quota` reads such a grant as no rules: never wider. Restart every node before making
+  tokens with quotas.
+
 ### Presets
 
 The builder starts from a preset and the user narrows or widens it (`GET /v1/access/catalog` has
@@ -1455,7 +1522,9 @@ type AuditEvent = {
     | { kind: "temporary"; approval?: string; text: Rule }      // a rule an approval allowed for a while
     | { kind: "session"; text: Rule }                            // a person's session: their role in the
                                                                  // project `text` names, or what they own
-    | { kind: "ask_otherwise" };                                 // no rule: the token asks for the rest
+    | { kind: "ask_otherwise" }                                  // no rule: the token asks for the rest
+    | { kind: "over_quota"; action: Action; quota: number;       // the rule's daily quota was spent, so it
+        used: number; grant?: string; rule: Decided };           // asked ("Quotas"; grant: an ancestor's)
   ```
 
   - **How it's found:** the evaluator finds it as it decides (`Scope::decide`: the first rule
@@ -2167,6 +2236,8 @@ agent loop; it isn't billing.
   `Retry-After`, before anything is looked up or written: no audit row, no `last_used_at`, so a
   flood stays cheap. Over MCP the `/v1/mcp` request itself answers that `429` (the MCP SDKs raise it
   with its body, so the agent sees when to retry).
+- A rule's daily quota ("Quotas") is a count a day, shared by every node, and past it the request
+  asks a person rather than being refused.
 - An MCP upstream has limits of its own, set by the operator and counted the same way, by the
   same limiter ([mcp.md](mcp.md#limits-and-health)): past one, the call's route answers `429`
   `upstream_rate_limited` with that limit in `RateLimit-*` (the grant's allowance isn't written
@@ -2186,6 +2257,7 @@ approvals(id PRIMARY KEY, grant_id, …, request_hash, state, created_at, decide
 audit(id PRIMARY KEY, at, grant_id, …)
 oauth_clients(id PRIMARY KEY, name, redirect_uris JSON, uri, created_at, last_used_at)
 oauth_codes(hash PRIMARY KEY, client_id, grant JSON, redirect_uri, challenge, resource, expires_at)
+quota_use(grant_id, rule /* the rule's key */, action, day /* UTC, days since 1970 */, n, PRIMARY KEY (grant_id, rule, action, day))
 ```
 
 ## HTTP API
@@ -2196,10 +2268,10 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | --- | --- | --- |
 | `GET /v1/access` | any grant | the caller: the operator, or its own grant (rules, expiry) |
 | `GET /v1/access/catalog` | any grant | products, actions, presets, every classified route, and `lifetime_caps` (`[{product, days, why}]`: products whose own policy caps the grants that reach them) |
-| `POST /v1/access/check` | any grant | `{method, path, body?, headers?, token?, rules?, ask_otherwise?, agent?, at?}` → `{decision, product, action, resource, route, rule, why?, code?, guardrail?}` (a guardrail's refusal: `code: policy_never`, `guardrail: {index, text, entry}`; `agent`: decided as an MCP call; `at`: rules' time windows decided for that RFC 3339 time, "Time windows"): what the evaluator would decide, without running it, and the rule that would allow or ask (`rule`, "Which rule decided"; `null` for a denial). A grant checks itself; the operator names `token`; with `rules` (and `ask_otherwise`), the decision a token made with them would get, never stored: the operator's any rules, a person's as their own token would be, a grant's only rules it covers (403 otherwise). `token` with `rules` is a 400 ("Testing access as code") |
+| `POST /v1/access/check` | any grant | `{method, path, body?, headers?, token?, rules?, ask_otherwise?, agent?, at?}` → `{decision, product, action, resource, route, rule, why?, code?, guardrail?}` (a guardrail's refusal: `code: policy_never`, `guardrail: {index, text, entry}`; `agent`: decided as an MCP call; `at`: rules' time windows decided for that RFC 3339 time, "Time windows", and quotas counted for its day, "Quotas", answered as `quota: {action, quota, used, resets_at}`): what the evaluator would decide, without running it, and the rule that would allow or ask (`rule`, "Which rule decided"; `null` for a denial). A grant checks itself; the operator names `token`; with `rules` (and `ask_otherwise`), the decision a token made with them would get, never stored: the operator's any rules, a person's as their own token would be, a grant's only rules it covers (403 otherwise). `token` with `rules` is a 400 ("Testing access as code") |
 | `GET /v1/access/tokens` | access read | grants, newest first (no secrets), each with `activity`: its last day's requests `{allowed, denied, asked}`; `?product=` (and `&resource=`) only those with a rule on that product by name (naming that `{id}` or `{project}`), as a product's page lists its own tokens; `?kind=workload` the workload tokens instead |
 | `POST /v1/access/tokens` | access admin | `{name, rules, expires_at?, ip_allow?, rate_per_minute?, decoy?}` → 201 `{grant, token}`; `token` is shown this once; `decoy`: a honeytoken ("Decoy tokens"); 403 `reauth_required` from a session without a recent proof |
-| `GET /v1/access/tokens/{id}` | access read | a grant |
+| `GET /v1/access/tokens/{id}` | access read | a grant, and `quota_use: {today: [{rule, action, quota, used}], resets_at}` when its rules have quotas ("Quotas") |
 | `PATCH /v1/access/tokens/{id}` | access admin | `{name?, rules?, expires_at?, ip_allow?, rate_per_minute?}`: narrow or widen (within the caller's own); `rate_per_minute: null` takes the limit off |
 | `DELETE /v1/access/tokens/{id}` | access admin | revoke, at once |
 | `POST /v1/access/tokens/revoke` | operator | `{ids, why}`: every listed token revoked at once, all or none (404 for an unknown id), `why` on each → `{revoked: Grant[]}` |

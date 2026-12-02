@@ -545,7 +545,7 @@ export type DismissReason = "revoked" | "false_positive" | "used_in_tests" | "wo
 export type Dismissal = { reason: DismissReason; comment?: string; by: string; at: number };
 /** A finding as Health lists it: what `…/health/dismiss` and `…/health/reopen` name. */
 export type FindingRef = { issue: Finding["issue"]; environment: string; path: string; key: string };
-export type Finding = { issue: "leaked" | "decoy_used" | "production_unprotected" | "backup_left" | "off_policy" | "expired" | "rotation_failing" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "public_repo_no_leak_rotation" | "unplaced" | "operator_made" | "stored_cloud_key" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; level: FindingLevel; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy; leak?: LeakAlert; dismissed?: Dismissal };
+export type Finding = { issue: "leaked" | "decoy_used" | "production_unprotected" | "backup_left" | "off_policy" | "expired" | "rotation_failing" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "public_repo_no_leak_rotation" | "unplaced" | "kubernetes_unscoped" | "operator_made" | "stored_cloud_key" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; level: FindingLevel; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy; leak?: LeakAlert; dismissed?: Dismissal };
 /** roll secrets' policy (`GET`/`PUT /v1/secrets/policy`, the operator's or an admin account's): floors every project may only tighten; `null` is no floor. */
 export type Guardrails = { production_approvals: number | null; leaks_rotate: "managed" | null; sync_kinds: string[] | null; no_stored_cloud_keys: boolean; max_token_days: number | null; no_breakglass: boolean; updated_at: number | null; updated_by: string | null };
 /** One project's findings (`GET /v1/secrets/findings`). */
@@ -653,9 +653,12 @@ export type NewPublicCert = { name: string; directory_url: string; domains: stri
 /** New `domains`, a new `dns_credential`, (Route 53) a new `aws_role` or (RFC 2136) a new `rfc2136` order a new certificate at once; `rotate_days: null` goes back to the default. */
 export type PublicCertChange = { name?: string; domains?: string[]; dns_credential?: string; aws_role?: string; rfc2136?: Rfc2136Target; rotate_days?: number | null };
 /** A Kubernetes cluster whose service accounts get short-lived tokens per lease (dynamic `kubernetes` links); the admin token and the CA stay sealed. */
-export type KubernetesCluster = { id: string; name: string; api_url: string; has_ca: boolean; created_at: number; created_by: string };
-/** `token`: a service account token that may create tokens; `ca_pem`: the cluster's CA, when it isn't publicly trusted. */
-export type NewKubernetesCluster = { name: string; api_url: string; ca_pem?: string; token: string };
+/** `namespaces`: those its links may name (a name, `prefix-*` or `*`); `null`: registered before allowlists, so any, cluster-wide too. */
+export type KubernetesCluster = { id: string; name: string; api_url: string; has_ca: boolean; namespaces: string[] | null; cluster_wide: boolean; created_at: number; created_by: string };
+/** `token`: a service account token that may create tokens; `ca_pem`: the cluster's CA, when it isn't publicly trusted; `cluster_wide`: links' roles may be cluster-wide (default not). */
+export type NewKubernetesCluster = { name: string; api_url: string; ca_pem?: string; token: string; namespaces: string[]; cluster_wide?: boolean };
+/** A project admin's change to where a cluster's links may reach; one registered before allowlists needs `namespaces`. */
+export type KubernetesClusterChange = { namespaces?: string[]; cluster_wide?: boolean };
 /** `personal`: the caller can own personal values (a signed-in person, or a client they signed in as themselves). */
 export type WhoAmI = { principal: string; project?: string | null; scopes?: unknown; personal?: boolean };
 
