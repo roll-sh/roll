@@ -5370,9 +5370,10 @@ scp -P 2222 dump.sql shop-prod@roll.example.com:/tmp/  # sftp's protocol (OpenSS
   writes roll-access's own row for the request too.
 - **Limits.** 16 connections per address and 1024 per node, 10 signed-in connections per person
   and 10 sessions per connection (OpenSSH's MaxSessions); 30 s to sign in, 6 tries a connection,
-  rejections taking 500 ms; a key that's nobody's or a username that can't be one counts in
-  roll accounts' durable throttle (30 per address in 10 minutes, on every node), past which every
-  key is refused there. Keepalives every 30 s (four unanswered end it); a session ends after 10
+  rejections taking 500 ms; a connection that ends without signing in after a key that's
+  nobody's or a username that can't be one counts once in roll accounts' durable throttle (30 per
+  address in 10 minutes, on every node), past which every key is refused there. A client that
+  offers its agent's keys in turn until one signs in counts nothing. Keepalives every 30 s (four unanswered end it); a session ends after 10
   minutes with no byte either way and after 8 hours whatever it does, a connection after 8 hours.
   What a client sends waits in bounded buffers: 32 KiB packets, 100 of them a channel, then up
   to 1 MiB a session on its way to the exec (1 MiB WebSocket messages), past which the connection

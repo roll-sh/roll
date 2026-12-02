@@ -3,8 +3,9 @@
 //! signed in with an SSH key on their roll account.
 //!
 //! - **Who.** Public keys only, looked up in roll accounts by fingerprint on every connection
-//!   ([`crate::integrations::SshKeys`]). A key that isn't someone's, or a username that names
-//!   nothing, counts against the address in the accounts' durable throttle; past it every key is
+//!   ([`crate::integrations::SshKeys`]). A connection that ends without signing in after a key or
+//!   username was refused counts once against the address in the accounts' durable throttle
+//!   (a client offering its agent's keys in turn until one fits never does); past it every key is
 //!   refused.
 //! - **Where.** The username names the environment: its hostname's label (`<slug>`), or
 //!   `svc_….<env>`; `.<instance>` picks one of its running instances, else it's the one a shell
@@ -154,7 +155,7 @@ impl Apps {
             let (apps, config, limits) = (self.clone(), config.clone(), limits.clone());
             tokio::spawn(async move {
                 let signed_in = Arc::new(AtomicBool::new(false));
-                let conn = Conn { apps, limits, ip, signed_in: signed_in.clone(), person: None, dest: None, waiting: HashMap::new(), sessions: 0, counted: false, _place: place };
+                let conn = Conn { apps, limits, ip, signed_in: signed_in.clone(), person: None, dest: None, waiting: HashMap::new(), sessions: 0, refused: false, _place: place };
                 let running = match tokio::time::timeout(SIGN_IN, russh::server::run_stream(config, socket, conn)).await {
                     Ok(Ok(r)) => r,
                     _ => return,
@@ -255,15 +256,27 @@ struct Conn {
     waiting: HashMap<ChannelId, Waiting>,
     /// Session channels opened so far that haven't closed.
     sessions: usize,
-    /// Whether a refused key or username has counted against the address yet: once a connection,
-    /// so a client offering every key in its agent counts as one try, not one per key.
-    counted: bool,
+    /// Whether a key or username was refused: a connection that then ends without signing in
+    /// counts once against the address (on drop), so a client offering every key in its agent
+    /// counts as one try, and one whose second key signs in counts as none.
+    refused: bool,
     _place: Place,
+}
+
+impl Drop for Conn {
+    fn drop(&mut self) {
+        if self.refused && self.person.is_none()
+            && let Some(keys) = self.apps.ssh_keys()
+        {
+            let ip = self.ip;
+            tokio::spawn(async move { keys.failed(ip).await });
+        }
+    }
 }
 
 impl Conn {
     /// A key offered for `user`: whose it is, if the username names something and the address
-    /// isn't throttled. What's refused counts against the address.
+    /// isn't throttled. What's refused counts against the address if the connection never signs in.
     async fn who(&mut self, user: &str, key: &russh::keys::PublicKey, used: bool) -> Option<(String, Dest)> {
         let keys = self.apps.ssh_keys()?;
         if !keys.allowed(self.ip).await {
@@ -274,10 +287,7 @@ impl Conn {
             Some(d) => keys.person(&fingerprint, used).await.ok().flatten().map(|p| (p, d)),
             None => None,
         };
-        if found.is_none() && !self.counted {
-            self.counted = true;
-            keys.failed(self.ip).await;
-        }
+        self.refused |= found.is_none();
         found
     }
 
