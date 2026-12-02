@@ -5384,7 +5384,8 @@ scp -P 2222 dump.sql shop-prod@roll.example.com:/tmp/  # sftp's protocol (OpenSS
 - **Refused:** RSA signatures with SHA-1 (`ssh-rsa`; `rsa-sha2-256`/`512` are fine, as every
   OpenSSH since 7.2 sends), port forwarding both ways (`ssh -L`/`-R`/`-D`, streamlocal), agent forwarding,
   X11, other subsystems, and every auth method but public keys.
-- **Audit.** Every session is `audit.exec.session` in the service's activity once it ends: who,
+- **Audit.** Every session is `audit.exec.opened` in the service's activity when it starts (who,
+  the instance, the client's address), and `audit.exec.session` once it ends: who,
   the instance, the client's address, start and end, bytes each way, terminal or not, the exit
   code, and whether a command was given, never the command (it can hold a credential). The gate
   writes roll-access's own row for the request too.

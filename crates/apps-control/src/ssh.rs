@@ -92,6 +92,22 @@ const KEY_ALGORITHMS: &[russh::keys::Algorithm] = &[
     russh::keys::Algorithm::Rsa { hash: Some(russh::keys::HashAlg::Sha256) },
 ];
 
+/// The key exchanges taken: russh's defaults without group exchange (the client picks the
+/// group's size, and the server does the work) and groups 17 and 18 (8192 bits: costly to make
+/// a node compute for anyone who connects).
+const KEX: &[russh::kex::Name] = &[
+    russh::kex::MLKEM768X25519_SHA256,
+    russh::kex::CURVE25519,
+    russh::kex::CURVE25519_PRE_RFC_8731,
+    russh::kex::DH_G16_SHA512,
+    russh::kex::DH_G15_SHA512,
+    russh::kex::DH_G14_SHA256,
+    russh::kex::EXTENSION_SUPPORT_AS_CLIENT,
+    russh::kex::EXTENSION_SUPPORT_AS_SERVER,
+    russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
+    russh::kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER,
+];
+
 /// What the `sftp` subsystem runs: the image's own `sftp-server`, wherever its distribution puts
 /// it, or a clear refusal.
 const SFTP: &str = r#"for p in /usr/lib/openssh/sftp-server /usr/libexec/openssh/sftp-server /usr/lib/ssh/sftp-server /usr/libexec/ssh/sftp-server /usr/libexec/sftp-server /usr/lib/sftp-server /usr/sbin/sftp-server; do if [ -x "$p" ]; then exec "$p"; fi; done; if command -v sftp-server >/dev/null 2>&1; then exec sftp-server; fi; echo "roll: this image has no sftp-server (install openssh-sftp-server; or use scp -O, or rsync, with scp or rsync in the image)" >&2; exit 127"#;
@@ -168,7 +184,7 @@ impl Apps {
             keepalive_interval: Some(Duration::from_secs(30)),
             keepalive_max: 4,
             nodelay: true,
-            preferred: russh::Preferred { key: std::borrow::Cow::Borrowed(KEY_ALGORITHMS), ..russh::Preferred::DEFAULT },
+            preferred: russh::Preferred { key: std::borrow::Cow::Borrowed(KEY_ALGORITHMS), kex: std::borrow::Cow::Borrowed(KEX), ..russh::Preferred::DEFAULT },
             ..Default::default()
         });
         let limits = Arc::new(Limits::default());
@@ -417,19 +433,26 @@ impl Drop for Conn {
 
 impl Conn {
     /// A key offered for `user`: whose it is, if the username names something and the address
-    /// isn't throttled. What's refused counts against the address if the connection never signs in.
-    async fn who(&mut self, user: &str, key: &russh::keys::PublicKey, used: bool) -> Option<(String, Dest)> {
-        let keys = self.apps.ssh_keys()?;
+    /// isn't throttled. What's refused counts against the address if the connection never signs
+    /// in; a lookup that failed (the accounts' database) is an error, refused without counting.
+    async fn who(&mut self, user: &str, key: &russh::keys::PublicKey, used: bool) -> std::result::Result<Option<(String, Dest)>, ()> {
+        let Some(keys) = self.apps.ssh_keys() else { return Ok(None) };
         if !keys.allowed(self.ip).await {
-            return None;
+            return Ok(None);
         }
         let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
         let found = match Dest::parse(user) {
-            Some(d) => keys.person(&fingerprint, used).await.ok().flatten().map(|p| (p, d)),
+            Some(d) => match keys.person(&fingerprint, used).await {
+                Ok(p) => p.map(|p| (p, d)),
+                Err(e) => {
+                    tracing::warn!(error = %e, "apps ssh: a key's lookup failed");
+                    return Err(());
+                }
+            },
             None => None,
         };
         self.refused += u32::from(found.is_none());
-        found
+        Ok(found)
     }
 
     /// Accept, or refuse; past [`REFUSALS`] the connection ends (probing keys one by one costs a
@@ -467,8 +490,10 @@ impl russh::server::Handler for Conn {
             self.refused += 1;
             return self.refuse_or(false);
         }
-        let found = self.who(user, offer.public_key, false).await.is_some();
-        self.refuse_or(found)
+        match self.who(user, offer.public_key, false).await {
+            Ok(found) => self.refuse_or(found.is_some()),
+            Err(()) => Ok(Auth::reject()),
+        }
     }
 
     async fn auth_publickey(&mut self, user: &str, key: russh::server::VerifiedPublicKey<'_>) -> std::result::Result<Auth, Self::Error> {
@@ -477,7 +502,11 @@ impl russh::server::Handler for Conn {
             self.refused += 1;
             return self.refuse_or(false);
         }
-        let Some((person, dest)) = self.who(user, key.public_key, true).await else { return self.refuse_or(false) };
+        let (person, dest) = match self.who(user, key.public_key, true).await {
+            Ok(Some(found)) => found,
+            Ok(None) => return self.refuse_or(false),
+            Err(()) => return Ok(Auth::reject()),
+        };
         // Their other connections count here only: it isn't a failed sign-in.
         let Some(place) = self.limits.sign_in(&person) else { return Ok(Auth::reject()) };
         *self.signed.lock() = Some(Signed { fingerprint: key.public_key.fingerprint(HashAlg::Sha256).to_string(), person: person.clone() });

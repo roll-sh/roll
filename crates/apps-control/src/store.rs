@@ -6691,7 +6691,8 @@ impl Store {
         if self.state(KEY)?.is_none() {
             let mut seed = zeroize::Zeroizing::new([0u8; 32]);
             getrandom::fill(&mut seed[..]).map_err(|e| Error::Internal(format!("system randomness: {e}")))?;
-            self.claim_state(KEY, &self.sealer.seal("ssh:host_key", &hex::encode(&seed[..])))?;
+            let hex_seed = zeroize::Zeroizing::new(hex::encode(&seed[..]));
+            self.claim_state(KEY, &self.sealer.seal("ssh:host_key", &hex_seed))?;
         }
         let sealed = self.state(KEY)?.ok_or_else(|| Error::Internal("the SSH host key wasn't kept".into()))?;
         let hex_seed = zeroize::Zeroizing::new(self.sealer.open("ssh:host_key", &sealed)?);
