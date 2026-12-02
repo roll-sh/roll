@@ -603,8 +603,8 @@ async fn a_data_copy_leaves_what_it_made_to_the_owner_role_and_the_apps_role_can
 /// never write is refused, leaving nothing on either side: one it calls `pg_catalog.pg_authid`
 /// (made with `allow_system_table_mods`; 18 refuses it as the subscription is made, as 16 and 17
 /// didn't), and one the target has as the superuser's (roll's own check of the tables it took).
-/// From a Postgres 16 source with the same fake catalog, a follow into a Postgres 16 database is
-/// refused before anything is subscribed (16 and 17 would take the real `pg_authid`), and one
+/// From a Postgres 16 source with the same fake catalog, a follow into a Postgres 16 or 17 database
+/// is refused before anything is subscribed (16 and 17 would take the real `pg_authid`), and one
 /// into 18 is refused by Postgres.
 /// All the while, a `pg_read_all_stats` login watching `pg_stat_activity` never sees the source's
 /// password, and neither does the compute's log.
@@ -853,14 +853,18 @@ async fn a_followed_copy_streams_new_rows_and_its_cutover_and_cancel_leave_no_sl
     assert!(log.contains("the source publishes public.audit (a superuser's)") && log.contains("must never write"), "{log}");
     nothing_left(&log).await;
 
-    // The same fake pg_authid on a Postgres 16 source. Into a Postgres 16 database (the
-    // service's second link), whose CREATE SUBSCRIPTION would take the real catalog: refused
+    // The same fake pg_authid on a Postgres 16 source. Into a Postgres 16 or 17 database (the
+    // service's other links), whose CREATE SUBSCRIPTION would take the real catalog: refused
     // before anything is subscribed. Into 18: Postgres refuses it.
-    let old = r.post("/v1/projects", json!({ "name": "olddb", "pg_version": 16 })).await["id"].as_str().unwrap().to_string();
-    r.call(reqwest::Method::PUT, &format!("/v1/workspace/projects/{project}/resources/postgres/{old}"), Some(json!({ "x": 1, "y": 0 }))).await;
-    let old_url = r.get(&format!("/v1/projects/{old}")).await["branches"].as_array().unwrap().iter().find(|b| b["name"] == "main").unwrap()["connection_uri"].as_str().unwrap().to_string();
-    assert!(pg_connects(&old_url, Duration::from_secs(90)).await, "the 16 compute starts");
-    r.call(reqwest::Method::PUT, &format!("/v1/apps/services/{id}/links/postgres/{old}"), Some(json!({}))).await;
+    let mut olds = Vec::new();
+    for (x, v) in [(1, 16), (2, 17)] {
+        let old = r.post("/v1/projects", json!({ "name": format!("olddb{v}"), "pg_version": v })).await["id"].as_str().unwrap().to_string();
+        r.call(reqwest::Method::PUT, &format!("/v1/workspace/projects/{project}/resources/postgres/{old}"), Some(json!({ "x": x, "y": 0 }))).await;
+        let old_url = r.get(&format!("/v1/projects/{old}")).await["branches"].as_array().unwrap().iter().find(|b| b["name"] == "main").unwrap()["connection_uri"].as_str().unwrap().to_string();
+        assert!(pg_connects(&old_url, Duration::from_secs(90)).await, "the {v} compute starts");
+        r.call(reqwest::Method::PUT, &format!("/v1/apps/services/{id}/links/postgres/{old}"), Some(json!({}))).await;
+        olds.push((v, old, old_url));
+    }
     let src16 = format!("roll-copyfollow-src16-{}", std::process::id());
     gone.0.lock().unwrap().push(src16.clone());
     let image16 = pg_control::config::IMAGES.iter().find(|(v, _)| *v == 16).unwrap().1;
@@ -886,10 +890,12 @@ async fn a_followed_copy_streams_new_rows_and_its_cutover_and_cancel_leave_no_sl
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     };
-    let log = refused_from(src16_at.clone(), "cat", Some(old.clone())).await;
-    assert!(log.contains("runs Postgres 16") && log.contains("only into Postgres 18 or later"), "{log}");
-    assert_eq!(pg_rows(&old_url, "SELECT count(*)::text FROM pg_subscription").await.unwrap(), vec![vec!["0".to_string()]], "{log}");
-    slots16_gone(&log).await;
+    for (v, old, old_url) in &olds {
+        let log = refused_from(src16_at.clone(), "cat", Some(old.clone())).await;
+        assert!(log.contains(&format!("runs Postgres {v}")) && log.contains("only into Postgres 18 or later"), "{log}");
+        assert_eq!(pg_rows(old_url, "SELECT count(*)::text FROM pg_subscription").await.unwrap(), vec![vec!["0".to_string()]], "{log}");
+        slots16_gone(&log).await;
+    }
     let log = refused_from(src16_at.clone(), "cat", Some(target.clone())).await;
     assert!(log.contains("cannot use relation \"pg_catalog.pg_authid\" as logical replication target"), "{log}");
     nothing_left(&log).await;

@@ -1484,7 +1484,7 @@ async fn a_compute_reaches_out_only_through_its_relay_to_one_address() {
     let to = std::net::SocketAddr::new(udp.local_addr().unwrap().ip(), port);
 
     // Refused: a private address unless allowed, this host's loopback ever.
-    for (bad, allow) in [("10.1.2.3:5432", false), ("127.0.0.1:5432", true), ("0.0.0.0:5432", true)] {
+    for (bad, allow) in [("10.1.2.3:5432", false), ("127.0.0.1:5432", true), ("[::ffff:127.0.0.1]:5432", true), ("0.0.0.0:5432", true)] {
         let e = h.control.open_egress(&a.project.id, &id, bad.parse().unwrap(), allow).await.unwrap_err();
         assert!(matches!(e, pg_control::control::ControlError::Invalid(_)), "{bad}: {e}");
     }

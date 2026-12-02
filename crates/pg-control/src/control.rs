@@ -709,7 +709,9 @@ impl Control {
         if !crate::subscriptions::plain_name(id) {
             return Err(ControlError::Invalid("a relay's id is lowercase letters, digits and _".into()));
         }
-        let ip = to.ip();
+        // `::ffff:127.0.0.1` is loopback too.
+        let ip = to.ip().to_canonical();
+        let to = SocketAddr::new(ip, to.port());
         if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || to.port() == 0 {
             return Err(ControlError::Invalid("a relay out goes to an address and port elsewhere than this host's loopback".into()));
         }
