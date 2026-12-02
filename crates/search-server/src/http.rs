@@ -51,7 +51,7 @@
 //!   time (pipelined ones wait in that buffer).
 //! - HTTP/2 (`h2_builder`): [`H2_MAX_STREAMS`] calls at once; [`MAX_HEADER_SIZE`] of decoded
 //!   headers a call (a larger list is refused, and a header block that runs on past it in
-//!   CONTINUATION frames closes the connection with `ENHANCE_YOUR_CALM`, CVE-2024-27316's
+//!   CONTINUATION frames closes the connection with `ENHANCE_YOUR_CALM`: 2024's CONTINUATION
 //!   flood); an HPACK table of [`H2_HEADER_TABLE`] bytes; frames of [`H2_MAX_FRAME`] bytes; a
 //!   flow-control window of [`H2_WINDOW`] for the connection and for each call (not adaptive),
 //!   so unread request bodies are bounded by it; [`H2_PENDING_RESETS`] calls reset by the client
