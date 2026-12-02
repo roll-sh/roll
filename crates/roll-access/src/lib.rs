@@ -17,6 +17,7 @@ pub mod catalog;
 pub mod checkup;
 pub mod decided;
 pub mod evaluate;
+pub mod flow;
 pub mod leaks;
 pub mod members;
 pub mod event_subs;
@@ -172,6 +173,7 @@ mod policy_tests {
                 ask_otherwise: false,
                 mcp_only: false,
                 consented: false,
+                taint: Default::default(),
             };
             let now = 100 * day;
             assert!(p.idle(&g(0, None), now), "made 100 days ago, never used");
@@ -1711,6 +1713,12 @@ pub struct Policy {
     /// subscription) needs longer than someone watching. An approval rule covering it can say its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_wait_minutes: Option<u32>,
+    /// The flow guard (docs/mcp.md, "Flow guard"): an agent's call that sends data out, once its
+    /// token read outside text and private data in the last hour, asks a person (`ask`, the
+    /// default), is refused (`refuse`), or goes on (`off`). Calls of the API itself are never
+    /// guarded: a script's flow is the code a person wrote.
+    #[serde(default, skip_serializing_if = "flow::FlowGuard::is_ask")]
+    pub flow_guard: flow::FlowGuard,
     /// Guardrails (docs/permissions.md, "Guardrails"): what nobody may do, whatever their grant or
     /// role allows. Checked after the grant's rules on every request the gate decides, admins'
     /// sessions and tokens included; only the operator's own token passes, as break-glass.
@@ -2031,6 +2039,22 @@ impl Access {
         let p: Policy = self.store.setting("policy").ok().flatten().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
         *self.policy_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((std::time::Instant::now(), p.clone()));
         p
+    }
+
+    /// A grant read something the flow guard weighs (crate::flow): its mark, written at once the
+    /// first time and then at most once a minute per node ([`store::Store::touch_due`]), so the
+    /// next call sees it and a busy agent costs a write a minute. A mark's hour may end that much
+    /// early. A failed write is logged: the call it follows has answered already.
+    pub async fn mark(self: &Arc<Self>, grant_id: &str, mark: flow::Mark, what: &str) {
+        if !self.store.touch_due(&format!("flow:{}:{grant_id}", mark.as_str())) {
+            return;
+        }
+        let (a, g, w) = (self.clone(), grant_id.to_string(), what.to_string());
+        match tokio::task::spawn_blocking(move || a.store.mark(&g, mark, &w)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!(error = %e, grant = %grant_id, "writing a flow mark"),
+            Err(e) => tracing::warn!(error = %e, grant = %grant_id, "writing a flow mark"),
+        }
     }
 
     /// The policy, read at most every few seconds (for the evaluator, on every request).

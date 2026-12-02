@@ -357,7 +357,7 @@ impl Daemon {
     /// [`Daemon::via_mcp`] with the answer's body.
     async fn via_mcp_body(&self, token: &str, method: Method, path: &str) -> (StatusCode, Value) {
         let mut req = Request::builder().method(method).uri(path).header("authorization", format!("Bearer {token}")).body(Body::empty()).unwrap();
-        req.extensions_mut().insert(roll_access::evaluate::McpCall { tool: "test_tool".into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false });
+        req.extensions_mut().insert(roll_access::evaluate::McpCall { tool: "test_tool".into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false });
         let resp = self.router.clone().oneshot(req).await.unwrap();
         let status = resp.status();
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
@@ -367,7 +367,7 @@ impl Daemon {
     /// A request roll's MCP server makes for a tool call (its `McpCall` extension), with `token`.
     async fn via_mcp(&self, token: &str, method: Method, path: &str) -> StatusCode {
         let mut req = Request::builder().method(method).uri(path).header("authorization", format!("Bearer {token}")).body(Body::empty()).unwrap();
-        req.extensions_mut().insert(roll_access::evaluate::McpCall { tool: "test_tool".into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false });
+        req.extensions_mut().insert(roll_access::evaluate::McpCall { tool: "test_tool".into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false });
         self.router.clone().oneshot(req).await.unwrap().status()
     }
 
@@ -2586,6 +2586,9 @@ async fn a_token_narrows_itself_for_a_sub_agent() {
     let ends = chrono::Utc::now().timestamp_millis() + 30 * 60_000;
     let both = json!([{ "product": "workspace", "resources": "*", "actions": { "read": "allow", "write": "allow" } }]);
     let (parent, parent_id) = d.token(both.clone(), json!({ "expires_at": ends })).await;
+    // The flow guard's marks are the family's (docs/mcp.md, "Flow guard"): a child starts with its
+    // parent's, so a fresh child never sends out what its parent read.
+    d.access.mark(&parent_id, roll_access::flow::Mark::Untrusted, "an issue").await;
     let reads = json!([{ "product": "workspace", "resources": "*", "actions": { "read": "allow" } }]);
     let exchange = |subject: String, rules: Value| {
         let d = &d;
@@ -2619,6 +2622,13 @@ async fn a_token_narrows_itself_for_a_sub_agent() {
     let grandchild = got["access_token"].as_str().unwrap().to_string();
     assert_eq!(d.call(&grandchild, Method::GET, "/v1/workspace/projects", None).await.0, StatusCode::OK);
     assert_eq!(exchange(grandchild.clone(), reads).await.1["error"], "invalid_grant", "two deep at most");
+    // A grandchild's read marks the whole family: its answers reach its parents' agents.
+    let grandchild_id = got["grant_id"].as_str().unwrap().to_string();
+    d.access.mark(&grandchild_id, roll_access::flow::Mark::Private, "a query").await;
+    let now = chrono::Utc::now().timestamp_millis();
+    for id in [&parent_id, &child_id, &grandchild_id] {
+        assert_eq!(d.access.store.get(id).unwrap().taint.both(now), Some(("an issue", "a query")), "{id}");
+    }
 
     // The exchange is on the parent's audit log, naming the child.
     let log = d.audit_until(&format!("/v1/access/audit?grant={parent_id}"), |l| l.as_array().is_some_and(|r| r.iter().any(|e| e["decision"] == "exchange"))).await;

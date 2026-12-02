@@ -298,8 +298,8 @@ export function approvalWhere(a: Pick<Approval, "environment" | "scope_path"> & 
 }
 
 /** Whether approving it can be remembered: it's about one resource, and roll's policy doesn't ask several people for it. */
-export const rememberable = (a: Pick<Approval, "resource" | "gates"> & { method?: string; args?: unknown; product?: string; scope_path?: string | null; scope_key?: string | null; route?: string }) =>
-  Boolean(a.resource && !a.resource.startsWith("new in ")) && !a.gates?.length && !accessRequest(a) && !lendsWholeEnvironment(a);
+export const rememberable = (a: Pick<Approval, "resource" | "gates"> & { method?: string; args?: unknown; product?: string; scope_path?: string | null; scope_key?: string | null; route?: string; flow?: string }) =>
+  Boolean(a.resource && !a.resource.startsWith("new in ")) && !a.gates?.length && !accessRequest(a) && !lendsWholeEnvironment(a) && !a.flow;
 
 /** Whether `a` lends a whole environment's secrets to another product's route, naming no key: approved once, never remembered (the server refuses), since every later call would reveal every key there. One naming its key (`scope_key`: apps' DNS token as `roll://production/KEY`) is remembered for that key. */
 export function lendsWholeEnvironment(a: { product?: string; scope_path?: string | null; scope_key?: string | null; route?: string }): boolean {
@@ -346,6 +346,8 @@ export type ApprovalState = "pending" | "approved" | "denied" | "expired" | "use
 export interface Approval {
   /** The route's own rule a lend's approval covers too (its own action asked as well): approving covers it, remembering keeps it. */
   also?: Rule | null;
+  /** The flow guard asked (its rules allow it), and why: approving lets that destination through for an hour, and it can't be remembered. */
+  flow?: string;
   id: string;
   grant_id: string;
   grant_name: string;
@@ -536,6 +538,11 @@ export interface Policy {
   oauth_clients?: string[];
   /** Minutes a request that asks a person waits for one (1 to 1,440; 10 when left out). */
   approval_wait_minutes?: number | null;
+  /**
+   * The flow guard (docs/mcp.md): an agent's call that sends data out, once its token read outside
+   * text and private data in the last hour, asks a person ("ask", left out), is refused, or goes on.
+   */
+  flow_guard?: FlowGuard;
   /** Guardrails: what nobody may do, whatever their token or role allows (only the operator's own token passes). */
   never?: Never[];
   /** Admins pass the guardrails too (off: they bind admins). Only the operator's own token turns it on. */
@@ -565,6 +572,8 @@ export function describeNever(n: Never): string {
   if (n.keys?.length) parts.push(`keys ${n.keys.join(", ")}`);
   return `${parts.join(" ")}${n.agents_only ? " (agents only)" : ""}`;
 }
+
+export type FlowGuard = "ask" | "refuse" | "off";
 
 /** One of the policy's `agents_ask`: a product (or "*"), its actions and environments (all when left out). */
 export interface AskRule {
