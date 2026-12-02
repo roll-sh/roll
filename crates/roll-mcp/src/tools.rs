@@ -800,7 +800,7 @@ static TOOLS: &[Tool] = &[
         "access",
         "POST",
         "/v1/access/check",
-        &[breq("method", Ty::Str, "HTTP method, e.g. DELETE"), breq("path", Ty::Str, "The API path, e.g. /v1/projects/prj_x"), b("body", Ty::Obj, "The JSON body, for SQL, Redis or CQL")],
+        &[breq("method", Ty::Str, "HTTP method, e.g. DELETE"), breq("path", Ty::Str, "The API path, e.g. /v1/projects/prj_x"), b("body", Ty::Obj, "The JSON body, for SQL, Redis or CQL"), b("at", Ty::Str, "Decide it at this time (RFC 3339) instead of now: for rules with hours")],
     ),
     t(
         "access_request_access",
@@ -863,6 +863,7 @@ static TOOLS: &[Tool] = &[
             q("environment", Ty::Str, "The environment (secrets', apps')"),
             q("limit", Ty::Int, "At most this many (default 100, up to 500)"),
             q("after", Ty::Str, "The id next named: the page after it"),
+            q("at", Ty::Str, "Who could at this time (RFC 3339) instead of now: for rules with hours"),
         ],
     ),
     t("access_list_tokens", "List tokens", "Scoped tokens and OAuth connections you may see: name, rules, expiry, address limits, who made it and when it was last used (never a secret). A person sees their own.", "access", "GET", "/v1/access/tokens", &[q("product", Ty::Str, "Only tokens made for this product"), q("resource", Ty::Str, "Only tokens made for this resource (with product)"), q("kind", Ty::Str, "workload: CI and cluster logins (the latest 500) instead")]),
@@ -1591,7 +1592,7 @@ static TOOLS: &[Tool] = &[
         b("name", Ty::Str, "New name"),
         b("source", Ty::Obj, "Where it's built from (repo or image), as apps_get_service shows it"),
         b("build", Ty::Obj, "Build settings to change"),
-        b("run", Ty::Obj, "Run settings to change (instances, memory, start command, h2c, alerts {memory_pct, error_pct, p95_ms}; schedules [{name, schedule (cron or @daily), command, timezone?, timeout_s?}] runs commands as jobs of the live deployment, replacing the list; health checks health_path, health_every_s, health_failures, or a worker's health_command; rollout {steps, step_s, error_pct, manual?} for gradual rollouts (manual waits for apps_rollout); rebuild_on_base rebuilds the same revision when a base image moves; only size, scale, health checks, timers, alerts, rollout and restarts are write; any other run setting needs deploy, as source and build do; a worker's scale {stream, group, per_instance} needs read on that stream, {vhost, queue, per_instance} (a queue's depth) read on that queue)"),
+        b("run", Ty::Obj, "Run settings to change (instances, memory, start command, h2c, alerts {memory_pct, error_pct, p95_ms}; schedules [{name, schedule (cron or @daily), command, timezone?, timeout_s?}] runs commands as jobs of the live deployment, replacing the list; health checks health_path, health_every_s, health_failures, or a worker's health_command; rollout {steps, step_s, error_pct, manual?} for gradual rollouts (manual waits for apps_rollout); rebuild_on_base rebuilds the same revision when a base image moves; only size, scale, health checks, timers, alerts, rollout and restarts are write; any other run setting needs deploy, as source and build do; a worker's scale {stream, group, per_instance} needs read on that stream, {vhost, queue, per_instance} (a queue's depth) read on that queue, {redis, list|sidekiq|bullmq|celery, due?, per_instance} (a Redis queue's length) read on that Redis)"),
     ]),
     t(
         "apps_deploy",
