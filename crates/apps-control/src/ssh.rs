@@ -11,6 +11,9 @@
 //!   `svc_….<env>`; `.<instance>` picks one of its running instances, else it's the one a shell
 //!   would get (a web service woken and held). A name that matches nothing reads exactly as one
 //!   the person can't reach.
+//! - **Still theirs.** The key that signed a connection in is looked up again before each
+//!   session opens and every [`RECHECK`] while it lasts: removed (or its person gone), the
+//!   connection ends, whatever runs in it.
 //! - **May they.** Nothing is decided here. Each channel is a WebSocket to `GET …/exec` through the
 //!   host's gated API ([`Apps::set_gated`]) as the person ([`roll_auth::ActAsPerson`], their
 //!   address as [`roll_auth::ClientIp`]): the gate decides it as their session would be, now
@@ -50,6 +53,8 @@ const PER_CONNECTION: usize = 10;
 /// Keys a connection may offer that are refused (OpenSSH's MaxAuthTries): russh doesn't count
 /// offers without a signature toward its own `max_auth_attempts`.
 const REFUSALS: u32 = 6;
+/// How often a signed-in connection's key is looked up again.
+const RECHECK: Duration = Duration::from_secs(60);
 /// How long a connection has to sign in.
 const SIGN_IN: Duration = Duration::from_secs(30);
 /// The longest a connection stays, however busy.
@@ -157,8 +162,9 @@ impl Apps {
             let Some(place) = limits.connect(ip) else { continue };
             let (apps, config, limits) = (self.clone(), config.clone(), limits.clone());
             tokio::spawn(async move {
-                let signed_in = Arc::new(AtomicBool::new(false));
-                let conn = Conn { apps, limits, ip, signed_in: signed_in.clone(), person: None, dest: None, waiting: HashMap::new(), sessions: 0, refused: 0, _place: place };
+                let signed = Arc::new(Mutex::new(None));
+                let keys = apps.ssh_keys();
+                let conn = Conn { apps, limits, ip, signed: signed.clone(), person: None, dest: None, waiting: HashMap::new(), sessions: 0, refused: 0, _place: place };
                 let running = match tokio::time::timeout(SIGN_IN, russh::server::run_stream(config, socket, conn)).await {
                     Ok(Ok(r)) => r,
                     _ => return,
@@ -166,8 +172,20 @@ impl Apps {
                 let handle = running.handle();
                 let deadline = async {
                     tokio::time::sleep(SIGN_IN).await;
-                    if signed_in.load(Ordering::SeqCst) {
+                    if signed.lock().is_some() {
                         tokio::time::sleep(CONNECTION_MAX.saturating_sub(SIGN_IN)).await;
+                    }
+                };
+                // The key that signed in, looked up again: gone, the connection goes with it.
+                let removed = async {
+                    loop {
+                        tokio::time::sleep(RECHECK).await;
+                        let Some(s) = signed.lock().clone() else { continue };
+                        if let Some(keys) = &keys
+                            && s.removed(keys.as_ref()).await
+                        {
+                            return;
+                        }
                     }
                 };
                 tokio::select! {
@@ -176,6 +194,9 @@ impl Apps {
                     },
                     _ = deadline => {
                         let _ = handle.disconnect(russh::Disconnect::ByApplication, "roll: time's up".into(), "en".into()).await;
+                    }
+                    _ = removed => {
+                        let _ = handle.disconnect(russh::Disconnect::ByApplication, "roll: this key was removed from your account".into(), "en".into()).await;
                     }
                 }
             });
@@ -241,6 +262,24 @@ impl Drop for Place {
     }
 }
 
+/// Who a connection signed in as, and with which key (its fingerprint).
+#[derive(Clone)]
+struct Signed {
+    fingerprint: String,
+    person: String,
+}
+
+impl Signed {
+    /// Whether the key is no longer this person's (removed, or they can't sign in any more). A
+    /// lookup that fails says nothing either way: not removed.
+    async fn removed(&self, keys: &dyn crate::integrations::SshKeys) -> bool {
+        match keys.person(&self.fingerprint, false).await {
+            Ok(p) => p.as_deref() != Some(self.person.as_str()),
+            Err(_) => false,
+        }
+    }
+}
+
 /// A session channel opened and not started yet: its terminal, if one was asked for.
 struct Waiting {
     channel: Channel<Msg>,
@@ -252,7 +291,9 @@ struct Conn {
     apps: Arc<Apps>,
     limits: Arc<Limits>,
     ip: IpAddr,
-    signed_in: Arc<AtomicBool>,
+    /// The key and person that signed in, shared with the connection's task (its deadline and
+    /// [`RECHECK`]).
+    signed: Arc<Mutex<Option<Signed>>>,
     /// Who signed in, and their place in [`PER_PERSON`].
     person: Option<(String, Place)>,
     dest: Option<Dest>,
@@ -334,14 +375,25 @@ impl russh::server::Handler for Conn {
         let Some((person, dest)) = self.who(user, key.public_key, true).await else { return self.refuse_or(false) };
         // Their other connections count here only: it isn't a failed sign-in.
         let Some(place) = self.limits.sign_in(&person) else { return Ok(Auth::reject()) };
+        *self.signed.lock() = Some(Signed { fingerprint: key.public_key.fingerprint(HashAlg::Sha256).to_string(), person: person.clone() });
         self.person = Some((person, place));
         self.dest = Some(dest);
-        self.signed_in.store(true, Ordering::SeqCst);
         Ok(Auth::Accept)
     }
 
-    async fn channel_open_session(&mut self, channel: Channel<Msg>, reply: russh::server::ChannelOpenHandle, _session: &mut Session) -> std::result::Result<(), Self::Error> {
-        if self.person.is_none() || self.sessions >= PER_CONNECTION {
+    async fn channel_open_session(&mut self, channel: Channel<Msg>, reply: russh::server::ChannelOpenHandle, session: &mut Session) -> std::result::Result<(), Self::Error> {
+        let signed = self.signed.lock().clone();
+        let (Some(signed), Some(keys)) = (signed, self.apps.ssh_keys()) else {
+            reply.reject(ChannelOpenFailure::AdministrativelyProhibited).await;
+            return Ok(());
+        };
+        // The key is looked up again for every session: one removed since sign-in ends the
+        // connection.
+        if signed.removed(keys.as_ref()).await {
+            reply.reject(ChannelOpenFailure::AdministrativelyProhibited).await;
+            return session.disconnect(russh::Disconnect::ByApplication, "roll: this key was removed from your account", "en");
+        }
+        if self.sessions >= PER_CONNECTION {
             reply.reject(ChannelOpenFailure::ResourceShortage).await;
             return Ok(());
         }
