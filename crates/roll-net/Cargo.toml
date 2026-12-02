@@ -1,13 +1,12 @@
 [package]
 name = "roll-net"
-description = "The one private-address guard for fetching URLs others chose (PublicOnly, literal_private_host), and the one allocator of roll's Docker networks' subnets"
+description = "The one private-address guard for fetching URLs others chose (PublicOnly, literal_private_host), and the subnets roll's per-resource Docker networks take (subnets)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
 [dependencies]
-anyhow.workspace = true
 reqwest.workspace = true
 tokio.workspace = true
 url.workspace = true

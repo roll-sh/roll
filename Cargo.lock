@@ -6215,6 +6215,7 @@ dependencies = [
  "reqwest",
  "roll-auth",
  "roll-edge",
+ "roll-net",
  "rusqlite",
  "serde",
  "serde_json",
@@ -7632,7 +7633,6 @@ dependencies = [
 name = "roll-net"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "reqwest",
  "tokio",
  "url",
@@ -7678,6 +7678,7 @@ dependencies = [
  "roll-auth",
  "roll-cluster",
  "roll-intercept",
+ "roll-net",
  "roll-oidc",
  "roll-secrets-ref",
  "roll-workspace",
