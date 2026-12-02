@@ -188,7 +188,7 @@ export function MonthPanel({ ws, known, ready }: { ws: WorkspaceState; known: bo
             <ul className="mt-2 space-y-1.5">
               {kinds.map((k) => (
                 <li key={k.kind} className="flex items-center gap-2.5 text-[12px]">
-                  <span className="w-[72px] shrink-0 truncate text-muted">{KIND_LABEL[k.kind]}</span>
+                  <span title={KIND_LABEL[k.kind]} className="w-[72px] shrink-0 truncate text-muted">{KIND_LABEL[k.kind]}</span>
                   <span className="h-1.5 flex-1 overflow-hidden rounded-full bg-fg/[0.06]">
                     {cents(k.usd) > 0 && <i className="block h-full min-w-[3px] rounded-full bg-fg/60" style={{ width: `${(cents(k.usd) / most) * 100}%` }} />}
                   </span>
@@ -230,7 +230,7 @@ export function FleetPanel({ ws }: { ws: WorkspaceState }) {
               <span className={t.total ? "" : "opacity-55"}>
                 <KindTile kind={kind} />
               </span>
-              <span className={`min-w-0 flex-1 truncate text-[12.5px] ${t.total ? "text-fg" : "text-subtle"}`}>{KIND_LABEL[kind]}</span>
+              <span title={KIND_LABEL[kind]} className={`min-w-0 flex-1 truncate text-[12.5px] ${t.total ? "text-fg" : "text-subtle"}`}>{KIND_LABEL[kind]}</span>
               {t.failing > 0 && <i aria-label={`${t.failing} failing`} className="size-1.5 rounded-full bg-danger" />}
               <span className={`font-mono text-[11.5px] tabular-nums ${t.total ? "text-muted" : "text-subtle"}`}>{t.total || "–"}</span>
             </Link>

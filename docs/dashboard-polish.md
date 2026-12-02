@@ -221,6 +221,14 @@ rewrites it.
   (`queues/ui.tsx`), a repo's roll.toml and the agents' share list. Left as words, on purpose: a
   form field's "Loading owners…", a dropdown's "Loading repos…", the conversation's own placeholder.
 
+
+The same for what later passes settled (2026-12-02): `src/lib/conventions.test.ts` fails when a
+component outside the agents surface and the marketing pages brings one back, and names the fix:
+the browser's `confirm()`/`alert()`/`prompt()` (use `confirmAction`), `bg-white/[…]` (white on
+white in light mode; use `bg-fg/[…]`), a 12 px lucide icon (`size-3`; icons are 14–16 px), or a
+row a click opens that a keyboard can't reach (spread `pressable`). Five elements stay click-only
+on purpose and are listed in the test. Re-running this thread's scans over main on 2026-12-02,
+after a day of other threads' dashboard work (232 files), found none of them back.
 ### Who's asking
 
 Everything `lib/prefetch.ts` holds or remembers is dropped whenever the caller changes: sign-in,
@@ -409,10 +417,11 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The rest of the 2026-12-01 review**, from the screenshots in `~/.cache/roll-polish/review-1201/`
-   (two reviewer subagents stalled; it's done inline): disabled buttons that don't say why, the
-   "New …" flows side by side, destructive buttons and toggles across products, then NoSQL's Data
-   and Schema, Redis's Data and Branches, storage's IAM and API, and a code change's page.
+1. **A fresh look at the pages other threads added this week** (the scans above held; two product
+   labels on Home's panels were the only new truncation without a tooltip, fixed here): MCP gateway's project servers and prompts, access's "who can", apps'
+   email and imports, previews' notes on every preview.
+2. **Toggles and destructive buttons across products**: switches look alike, danger buttons share
+   one style.
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):

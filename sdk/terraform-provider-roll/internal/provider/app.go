@@ -185,6 +185,10 @@ func (r *appServiceResource) ValidateConfig(ctx context.Context, req resource.Va
 		resp.Diagnostics.AddAttributeError(path.Root("schedule"), "schedule", "set it here or in run, not both")
 	}
 	checkJSONObject(&resp.Diagnostics, "build", m.Build, nil)
+	// Unknown as a whole while Terraform validates (`var.private ? {…} : null`): checked at plan.
+	if m.RegistryWO.IsNull() || m.RegistryWO.IsUnknown() {
+		return
+	}
 	var reg *appServiceRegistryModel
 	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("registry_wo"), &reg)...)
 	if reg == nil {
