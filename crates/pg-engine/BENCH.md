@@ -2185,6 +2185,63 @@ from the file. Bytes are as stored (raw when not under 7/8).
 | LZ4, the dictionary as prefix | 0.815 G | 24.3k | 17,162,885 |
 | LZ4 by `lz4_flex` 0.11.6 (roll's writer) | 0.434 G | 28.9k | 17,269,081 |
 
+## Bulk writes, round 33: index builds' integer keys from the stored rows, the write pass by sort words (2026-12-02, agent 362)
+
+HANDOFF "Bulk writes, round 33" has what changed and why. Lane C, `~/.cache/a362/bench` (agent
+359's standing harness copied: `bulk.sh` the 1M-row bulk script with joined windows, `pairbulk.sh`
+/ `pairu.sh` two arms in one hold, `uprof.sh` the unique build's profile, `dups.sh` the duplicate
+cases on roll and PostgreSQL 18.6, `crashix.sh` kills inside the build). G user instructions of the
+server's cgroup. Plain dist (`tools/dist.sh`): **b0** origin's `02ea0b529c` (sha256
+`244c3fee...`), **n2** the candidate's code on it (sha256 `685530f2...`). The shipped (PGO) pair
+follows the hand-in.
+
+| step | b0 | n2 | % |
+|---|---:|---:|---:|
+| CREATE INDEX (a), sizing the heap | 2.868 | 2.439 | -14.96 |
+| CREATE UNIQUE INDEX (id) | 2.521 | 1.870 | -25.82 |
+| COPY in | 6.323 | 6.323 | 0.00 |
+| COPY out | 2.262 | 2.262 | 0.00 |
+| INSERT ... SELECT | 4.411 | 4.411 | 0.00 |
+| UPDATE half | 12.287 | 12.287 | 0.00 |
+| DELETE a quarter, with its compaction | 6.068 | 6.068 | 0.00 |
+| VACUUM | 1.659 | 1.660 | +0.06 |
+| ANALYZE | 0.418 | 0.418 | 0.00 |
+| count after | 0.348 | 0.348 | 0.00 |
+| COPY with a primary key and an index | 17.939 | 17.936 | -0.02 |
+| COPY with an index | 12.697 | 12.691 | -0.05 |
+| the whole script | 69.809 | 68.722 | -1.56 |
+
+One run an arm in one hold (2026-12-02 18:00-18:05 UTC); a second pair through CREATE UNIQUE INDEX
+gave CREATE INDEX 2.874 -> 2.493 and CREATE UNIQUE INDEX 2.525 -> 1.867 (the first build's chunks
+fall to the participants differently run to run: 2.44 / 2.49). MB written: 10.1 / 10.1 and 7.0 /
+7.0 for the two builds (the same index files). Row sums and ctid hashes equal on every check
+(`ctids`, `check`, `check2`, `checkp`, `checks`). Peak anon+shmem of the step (0.2 s samples):
+CREATE INDEX 132.5 / 142.6 MB and 133.2 / 140.2, CREATE UNIQUE INDEX 128.7 / 124.8 and 124.6 /
+128.5; the sampler's spread on a step with identical code in both arms was 11 MB (UPDATE 246.4 /
+257.4), so no difference is read from these. Foreign load 7.6 cores on the lane's 8 CPUs
+(`lane.sh`), 3.5-4.0 on the server CPUs: instruction counts only.
+
+Reads, one pair each at 5-6 foreign cores (the code is not on their paths; a read's instructions
+follow the load, the arm with the lower tps reading higher in either order): select-only 8 clients
+40,674 / 36,411 (b0 / n2) and, n2 first, 38,596 / 36,671 (n2 / b0) user instructions a read; the
+100-row range 309,545 / 325,502 at 19.8k / 16.6k tps. Not a measurement of a difference.
+
+Where the unique build's instructions go, before and after (G a build, `perf record -e
+instructions:upp -c 4000003`, 8 builds an arm, self time; the DROP INDEX between builds is in the
+window; 5,000 and 3,650 samples, so a part is good to about 0.03 G):
+
+| part | b0 2.48 | n2 1.83 |
+|---|---:|---:|
+| the scan: `Plan::run` / `row` (n2: `int_entry`) | 0.30 | 0.20 |
+| the scan: key column decoded, cloned, encoded, dropped (`decode_cols`, `decode_value`, `encode_value`, `split_header_tid`, `Value`) | 0.33 | 0 |
+| the scan: `Block::run_rows_to`, `RowBatch::get`, `Rows::next` | 0.21 | 0.21 |
+| the write: zstd | 0.48 | 0.5 |
+| the write: `SstWriter::add_from`, `FreshRun::push` | 0.41 | 0.28 |
+| the write: the merge (`put_runs`' closure) | 0.15 | 0.06 |
+| the write: duplicate check (`Dups::push`, its memcmp and copies) | 0.15 | 0.06 |
+| the write: btree measure (`FusedMeasure`, `BtreeMeasure::group`, `EstBuilder::push`) | 0.17 | 0.15 |
+| libc copies and compares, the rest | 0.28 | 0.37 |
+
 ## Bulk writes, round 32: a stored row's integer comparisons in an i64 (2026-12-01, agent 351)
 
 HANDOFF "Bulk writes, round 32" has what changed and why. Lane C, `~/.cache/a351/bench`: `dpair.sh`
