@@ -187,7 +187,7 @@ export function RedisDatabase({ id }: { id: string }) {
               <>
                 <span className="text-subtle">·</span>
                 <span className="flex items-center gap-1 text-[12px] text-subtle">
-                  <GitBranch className="size-3" /> branch of{" "}
+                  <GitBranch className="size-3.5" /> branch of{" "}
                   {parent ? (
                     <Link href={`/dashboard/redis/${parent.id}`} className="text-accent hover:underline">
                       {parent.name}
@@ -206,7 +206,7 @@ export function RedisDatabase({ id }: { id: string }) {
         </p>
       </div>
 
-      <nav className="mt-6 flex gap-1 overflow-x-auto border-b border-line" aria-label="Database sections">
+      <nav className="mt-6 flex gap-1 overflow-x-auto scroll-fade-x border-b border-line" aria-label="Database sections">
         {TABS.map((t) => (
           <button
             key={t}
@@ -374,7 +374,7 @@ function Quickstart({ db }: { db: RedisDb }) {
         </div>
       }
     >
-      <div className="flex gap-1 overflow-x-auto border-b border-line px-4 py-2">
+      <div className="flex gap-1 overflow-x-auto scroll-fade-x border-b border-line px-4 py-2">
         {CLIENTS.map((c) => (
           <button
             key={c}
@@ -549,7 +549,7 @@ function BranchesTab({ db, all, busy, run }: { db: RedisDb; all: RedisDb[]; busy
   const noWindow = db.history_retention_s === 0;
 
   return (
-    <div className="grid gap-4 lg:grid-cols-5">
+    <div className="grid items-start gap-4 lg:grid-cols-5">
       <Panel title="Branches" aside={<span className="font-mono text-[12px] text-subtle">{children.length}</span>} className="lg:col-span-3">
         {children.length === 0 ? (
           <p className="px-5 py-6 text-[13px] text-muted">

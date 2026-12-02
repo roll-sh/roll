@@ -147,7 +147,8 @@ public sealed class RollSecretsClient : IDisposable
                 {
                     // the status says it
                 }
-                throw new RollSecretsException(status, code, message ?? $"{status} {res.ReasonPhrase}".Trim());
+                TimeSpan? after = status == 429 ? res.Headers.RetryAfter?.Delta : null;
+                throw new RollSecretsException(status, code, message ?? $"{status} {res.ReasonPhrase}".Trim(), after);
             }
             return new Answer(res.StatusCode, data, etag);
         }
@@ -620,23 +621,34 @@ public sealed class RollSecretsClient : IDisposable
 
     /// <summary>
     /// <see cref="ResolveAsync"/> with the values sealed to <paramref name="key"/> on the server and
-    /// opened here: they are never in the clear between the two.
+    /// opened here: they are never in the clear between the two. They open only as the project,
+    /// <paramref name="env"/>, <paramref name="path"/> and <paramref name="consumer"/> asked for (code <c>sealed_context</c>
+    /// for a box sealed for anything else).
     /// </summary>
     public async Task<SecretValues> ResolveSealedAsync(string env, string path, string consumer, SealKey key, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(key);
-        var body = Json.Write(("consumer", consumer), ("path", OrRoot(path)), ("seal_to", key.PublicKey));
+        var body = Json.Write(("consumer", consumer), ("path", OrRoot(path)), ("seal_to", key.PublicKey), ("seal_version", 2));
         using var d = await CallAsync(HttpMethod.Post, await EnvAsync(env, ct).ConfigureAwait(false) + "/resolve", body, ct).ConfigureAwait(false);
         var o = d.RootElement;
         if (!o.TryGetProperty("sealed", out var s) || s.ValueKind != JsonValueKind.Object)
         {
             throw new RollSecretsException(0, "invalid", "the answer isn't sealed");
         }
-        var box = new Sealed((int)Json.Num(s, "v"), Json.Str(s, "epk") ?? "", Json.Str(s, "nonce") ?? "", Json.Str(s, "ct") ?? "");
+        // Opened only as what was asked: the context the answer carries isn't trusted.
+        string want = SealContext(await ProjectIdAsync(ct).ConfigureAwait(false), env, path, consumer);
+        string? context = Json.Str(o, "context");
+        if (context != want)
+        {
+            throw new RollSecretsException(502, "sealed_context", $"the sealed values are for {context}, not {want}");
+        }
+        // Compared whole, never narrowed: 4294967297 isn't version 1.
+        long v = Json.Num(s, "v");
+        var box = new Sealed(v == (int)v ? (int)v : 0, Json.Str(s, "epk") ?? "", Json.Str(s, "nonce") ?? "", Json.Str(s, "ct") ?? "");
         byte[] plain;
         try
         {
-            plain = key.Open(box, Json.Str(o, "context") ?? "");
+            plain = key.Open(box, want);
         }
         catch (CryptographicException)
         {
@@ -655,6 +667,21 @@ public sealed class RollSecretsClient : IDisposable
         {
             CryptographicOperations.ZeroMemory(plain);
         }
+    }
+
+    /// <summary>
+    /// The associated data rolld seals a resolve's values with when asked for <c>seal_version</c> 2
+    /// (crates/roll-secrets/src/api.rs, <c>resolve</c>): the folder in its one spelling, so a box
+    /// for another folder of <paramref name="env"/> doesn't open as this one.
+    /// </summary>
+    internal static string SealContext(string project, string env, string path, string consumer)
+    {
+        string folder = OrRoot(path);
+        if (folder.Length > 1 && folder.EndsWith('/'))
+        {
+            folder = folder[..^1];
+        }
+        return $"roll-secrets:v2:{project}:{env}:{folder}:{consumer.Trim()}";
     }
 
     /// <summary>Moves whenever <paramref name="env"/>'s values under <paramref name="path"/> would; it reads no value.</summary>

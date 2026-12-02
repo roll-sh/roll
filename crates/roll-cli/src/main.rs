@@ -31,10 +31,12 @@ mod managers;
 mod import_tree;
 mod secrets;
 mod apps;
+mod fly;
 mod heroku;
 mod netlify;
 mod platform_api;
 mod railway;
+mod cloudrun;
 mod render;
 mod vercel;
 mod aws_login;
@@ -670,6 +672,23 @@ fn ago(ts: i64) -> String {
 }
 
 /// Resolve a project by id or name.
+/// The URL code connects to `uri`'s endpoint with (a branch's or one of its replicas'
+/// `connection_uri`): `uri` itself where the project's superuser signs in from outside, else the
+/// branch's own role there, made first if it has none (roll's hosted fleet: its `connection_uri`
+/// names no role, and the proxy refuses the superuser's).
+async fn connect_uri(api: &Api, p: &Value, branch: &Value, uri: &str) -> anyhow::Result<String> {
+    if p["tenant_superuser"] != false {
+        return Ok(uri.to_string());
+    }
+    let app = match branch["app_connection_uri"].as_str() {
+        Some(a) => a.to_string(),
+        None => s(&api.post(&format!("/v1/projects/{}/branches/{}/app-role", s(&p["id"]), s(&branch["id"])), json!({})).await?["app_connection_uri"]),
+    };
+    let (app, mut url) = (url::Url::parse(&app).context("the branch's URL")?, url::Url::parse(uri).context("the endpoint's URL")?);
+    url.set_username(app.username()).ok().and(url.set_password(app.password()).ok()).context("the endpoint's URL takes no login")?;
+    Ok(url.to_string())
+}
+
 async fn project(api: &Api, key: &str) -> anyhow::Result<Value> {
     let all = api.get("/v1/projects").await?;
     all.as_array()
@@ -841,7 +860,8 @@ async fn main() -> anyhow::Result<()> {
             let v = api.post("/v1/projects", json!({ "name": name, "pg_version": pg_version })).await?;
             if !cli.json {
                 print_project(&v);
-                println!("\n{}", s(&v["branches"][0]["connection_uri"]));
+                let b = &v["branches"][0];
+                println!("\n{}", connect_uri(&api, &v, b, s(&b["connection_uri"]).as_str()).await?);
                 return Ok(());
             }
             v
@@ -862,11 +882,13 @@ async fn main() -> anyhow::Result<()> {
         }
         Db::Branch { project: key, name, from, at, lsn } => {
             let p = project(&api, &key).await?;
-            let body = json!({ "name": name, "parent": from, "at": at.map(point), "lsn": lsn });
+            // Where the superuser doesn't sign in from outside, the branch gets its own role at once.
+            let app_role = p["tenant_superuser"] == false;
+            let body = json!({ "name": name, "parent": from, "at": at.map(point), "lsn": lsn, "app_role": app_role });
             let v = api.post(&format!("/v1/projects/{}/branches", s(&p["id"])), body).await?;
             if !cli.json {
                 println!("branch {} ({}) in {} ms", s(&v["branch"]["name"]), s(&v["branch"]["id"]), s(&v["took_ms"]));
-                println!("{}", s(&v["connection_uri"]));
+                println!("{}", s(&v[if app_role { "app_connection_uri" } else { "connection_uri" }]));
                 return Ok(());
             }
             v
@@ -903,7 +925,8 @@ async fn main() -> anyhow::Result<()> {
             let p = project(&api, &key).await?;
             let v = api.post(&format!("/v1/projects/{}/branches/{branch}/replicas", s(&p["id"])), json!({})).await?;
             if !cli.json {
-                println!("replica {} (read-only)\n{}", s(&v["id"]), s(&v["connection_uri"]));
+                let b = p["branches"].as_array().into_iter().flatten().find(|b| b["name"] == branch.as_str() || b["id"] == branch.as_str()).cloned().unwrap_or_default();
+                println!("replica {} (read-only)\n{}", s(&v["id"]), connect_uri(&api, &p, &b, s(&v["connection_uri"]).as_str()).await?);
                 return Ok(());
             }
             v
@@ -943,7 +966,7 @@ async fn main() -> anyhow::Result<()> {
                 .flatten()
                 .find(|b| b["name"] == branch.as_str() || b["id"] == branch.as_str())
                 .with_context(|| format!("no branch {branch}"))?;
-            println!("{}", s(&b["connection_uri"]));
+            println!("{}", connect_uri(&api, &p, b, s(&b["connection_uri"]).as_str()).await?);
             return Ok(());
         }
         Db::Start { endpoint } => api.post(&format!("/v1/endpoints/{endpoint}/start"), json!({})).await?,

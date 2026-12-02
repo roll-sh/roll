@@ -32,8 +32,8 @@ pub enum Upstream {
         /// Its id (mcpu_…) or name.
         upstream: String,
     },
-    /// Pin what an upstream's tools are now, so agents are offered exactly those. Shows what would
-    /// be pinned and asks first; `--yes` doesn't.
+    /// Pin what an upstream's tools, prompts and resources are now, so agents are offered exactly
+    /// those. Shows what would be pinned and asks first; `--yes` doesn't.
     Review {
         /// Its id (mcpu_…) or name.
         upstream: String,
@@ -41,8 +41,14 @@ pub enum Upstream {
         /// only if it still hashes so (a hash `show` printed).
         #[arg(long = "tool", value_name = "NAME[=HASH]")]
         tools: Vec<String>,
-        /// Pin every tool it lists now.
-        #[arg(long, conflicts_with = "tools")]
+        /// Pin these prompts too, the same way; with none named, none is offered.
+        #[arg(long = "prompt", value_name = "NAME[=HASH]")]
+        prompts: Vec<String>,
+        /// Pin these resources and resource templates too, the same way.
+        #[arg(long = "resource", value_name = "NAME[=HASH]")]
+        resources: Vec<String>,
+        /// Pin every tool, prompt and resource it lists now.
+        #[arg(long, conflicts_with_all = ["tools", "prompts", "resources"])]
         all: bool,
         #[arg(long)]
         yes: bool,
@@ -100,14 +106,19 @@ pub struct Add {
     #[arg(long, value_enum, default_value = "shared")]
     auth: Auth,
     /// The header the shared credential goes in (default: Authorization).
-    #[arg(long, requires = "credential_stdin")]
+    #[arg(long)]
     header: Option<String>,
     /// The word before the credential (default for Authorization: Bearer; "" sends it alone).
-    #[arg(long, requires = "credential_stdin")]
+    #[arg(long)]
     scheme: Option<String>,
     /// Read the shared credential from stdin (never the command line).
-    #[arg(long, conflicts_with_all = ["issuer", "client_id", "client_secret_stdin", "scopes"])]
+    #[arg(long, conflicts_with_all = ["issuer", "client_id", "client_secret_stdin", "scopes", "credential_ref"])]
     credential_stdin: bool,
+    /// The shared credential is this roll secret of the upstream's project (`roll://ENV/KEY`),
+    /// read at each request as you may read it then (with --project). A reference isn't a
+    /// secret, so it may go on the command line.
+    #[arg(long, value_name = "roll://…", requires = "project", conflicts_with_all = ["issuer", "client_id", "client_secret_stdin", "scopes"])]
+    credential_ref: Option<String>,
     /// An oauth upstream's authorization server, when it isn't the one its metadata names.
     #[arg(long)]
     issuer: Option<String>,
@@ -278,9 +289,11 @@ fn definition(d: &Value, indent: &str) -> String {
     out
 }
 
-/// One tool in a review: pinned (offered or held) or listed and not pinned. The dashboard's
-/// `reviewRows`.
+/// One tool, prompt or resource in a review: pinned (offered or held) or listed and not pinned.
+/// The dashboard's `reviewRows`.
 struct Row<'a> {
+    /// `tool`, `prompt` or `resource`: what the review's body names it under.
+    kind: &'static str,
     name: String,
     /// What a call of it is decided as: a pinned tool's stricter of its annotations' and the
     /// operator's own.
@@ -301,19 +314,24 @@ struct Row<'a> {
 
 fn rows(d: &Value) -> Vec<Row<'_>> {
     let text = |v: &Value| v.as_str().map(str::to_string);
-    let pinned = d["tools"].as_array().into_iter().flatten().map(|t| {
-        let held = t["held"].as_str().unwrap_or("unreachable");
-        let (state, hash) = match t["state"].as_str() {
-            Some("offered") => ("offered".to_string(), text(&t["hash"])),
-            _ => (format!("held ({})", line(held)), if held == "changed" { text(&t["now_hash"]) } else { None }),
-        };
-        Row { name: s(&t["name"]), action: cell(&t["action"]), pinned_action: text(&t["pinned_action"]), state, hash, pinned: Some(&t["pinned"]), now: t.get("now"), curation: t.get("curation"), listed_as: text(&t["listed_as"]) }
-    });
-    let unpinned = d["unpinned"].as_array().into_iter().flatten().map(|t| match (t["reason"].as_str(), text(&t["now_hash"])) {
-        (Some("new"), Some(hash)) => Row { name: s(&t["name"]), action: cell(&t["action"]), pinned_action: None, state: "new".into(), hash: Some(hash), pinned: None, now: t.get("now"), curation: None, listed_as: None },
-        _ => Row { name: s(&t["name"]), action: "-".into(), pinned_action: None, state: format!("can't be pinned: {}", cell(&t["reason"])), hash: None, pinned: None, now: None, curation: None, listed_as: None },
-    });
-    pinned.chain(unpinned).collect()
+    let mut out = Vec::new();
+    // A prompt or a resource is read, never called: its action is always `read`.
+    for (kind, pinned, unpinned) in [("tool", "tools", "unpinned"), ("prompt", "prompts", "unpinned_prompts"), ("resource", "resources", "unpinned_resources")] {
+        let action = |t: &Value| if kind == "tool" { cell(&t["action"]) } else { "read".to_string() };
+        out.extend(d[pinned].as_array().into_iter().flatten().map(|t| {
+            let held = t["held"].as_str().unwrap_or("unreachable");
+            let (state, hash) = match t["state"].as_str() {
+                Some("offered") => ("offered".to_string(), text(&t["hash"])),
+                _ => (format!("held ({})", line(held)), if held == "changed" { text(&t["now_hash"]) } else { None }),
+            };
+            Row { kind, name: s(&t["name"]), action: action(t), pinned_action: text(&t["pinned_action"]), state, hash, pinned: Some(&t["pinned"]), now: t.get("now"), curation: t.get("curation"), listed_as: text(&t["listed_as"]) }
+        }));
+        out.extend(d[unpinned].as_array().into_iter().flatten().map(|t| match (t["reason"].as_str(), text(&t["now_hash"])) {
+            (Some("new"), Some(hash)) => Row { kind, name: s(&t["name"]), action: action(t), pinned_action: None, state: "new".into(), hash: Some(hash), pinned: None, now: t.get("now"), curation: None, listed_as: None },
+            _ => Row { kind, name: s(&t["name"]), action: "-".into(), pinned_action: None, state: format!("can't be pinned: {}", cell(&t["reason"])), hash: None, pinned: None, now: None, curation: None, listed_as: None },
+        }));
+    }
+    out
 }
 
 /// How a pinned tool was curated, one line each: nothing for one that wasn't.
@@ -358,7 +376,8 @@ fn about(arg: &str, tool: &str) -> String {
 /// A row as `show` and a review print it: its line, how it was curated, then what was pinned
 /// and what it lists now.
 fn print_row(r: &Row<'_>, say: &dyn Fn(String)) {
-    say(format!("  {}  {}  {}  {}", line(&r.name), r.state, r.action, r.hash.as_deref().map_or_else(|| "-".to_string(), line)));
+    let kind = if r.kind == "tool" { String::new() } else { format!("{} ", r.kind) };
+    say(format!("  {kind}{}  {}  {}  {}", line(&r.name), r.state, r.action, r.hash.as_deref().map_or_else(|| "-".to_string(), line)));
     curation_lines(r).into_iter().for_each(say);
     match (r.pinned, r.now) {
         (Some(was), Some(now)) => {
@@ -402,7 +421,8 @@ fn print_upstream(d: &Value) {
         println!("project: {}", line(p));
     }
     if let Some(c) = d["credential"].as_object() {
-        println!("credential: in {}{}", cell(&c["header"]), c["scheme"].as_str().map(|w| format!(" ({})", line(w))).unwrap_or_default());
+        let from = c.get("ref").and_then(Value::as_str).map(|r| format!(", read from {}", line(r))).unwrap_or_default();
+        println!("credential: in {}{}{from}", cell(&c["header"]), c["scheme"].as_str().map(|w| format!(" ({})", line(w))).unwrap_or_default());
     }
     if let Some(o) = d["oauth"].as_object() {
         println!("sign-in: at {}, as client {}, scopes {}", cell(&o["issuer"]), cell(&o["client_id"]), cell(&o["scopes"]));
@@ -497,8 +517,15 @@ fn new_upstream(a: Add) -> anyhow::Result<Value> {
             if a.issuer.is_some() || a.client_id.is_some() || a.scopes.is_some() {
                 bail!("--issuer, --client-id, --client-secret-stdin and --scopes go with --auth oauth");
             }
-            if a.credential_stdin {
-                let mut credential = json!({ "value": from_stdin("the upstream's credential")? });
+            if (a.header.is_some() || a.scheme.is_some()) && !a.credential_stdin && a.credential_ref.is_none() {
+                bail!("--header and --scheme go with --credential-stdin or --credential-ref");
+            }
+            let value = match (a.credential_stdin, a.credential_ref) {
+                (true, _) => Some(from_stdin("the upstream's credential")?),
+                (false, r) => r,
+            };
+            if let Some(value) = value {
+                let mut credential = json!({ "value": value });
                 if let Some(h) = a.header {
                     credential["header"] = json!(h);
                 }
@@ -509,7 +536,7 @@ fn new_upstream(a: Add) -> anyhow::Result<Value> {
             }
         }
         Auth::Oauth => {
-            if a.credential_stdin {
+            if a.credential_stdin || a.credential_ref.is_some() {
                 bail!("an oauth upstream takes each person's own authorization: it has no credential of the operator's");
             }
             body["auth"] = json!("oauth");
@@ -619,12 +646,12 @@ pub async fn upstream(api: &Api, json_out: bool, cmd: Upstream) -> anyhow::Resul
                 }
             }
             if all.is_empty() && d["reachable"] != false {
-                println!("\nit lists no tools");
+                println!("\nit lists no tools, prompts or resources");
             }
         }
-        Upstream::Review { upstream, tools, all, yes } => {
-            if tools.is_empty() && !all {
-                bail!("say what to pin: --tool NAME (repeat it; exactly those are offered after) or --all (every tool it lists now). `roll mcp upstream show {}` shows them", line(&upstream));
+        Upstream::Review { upstream, tools, prompts, resources, all, yes } => {
+            if tools.is_empty() && prompts.is_empty() && resources.is_empty() && !all {
+                bail!("say what to pin: --tool, --prompt and --resource NAME (repeat them; exactly those are offered after) or --all (everything it lists now). `roll mcp upstream show {}` shows them", line(&upstream));
             }
             let d = api.get(&at(&upstream)).await?;
             let name = cell(&d["name"]);
@@ -634,29 +661,35 @@ pub async fn upstream(api: &Api, json_out: bool, cmd: Upstream) -> anyhow::Resul
             let listed = rows(&d);
             // Each tool to pin with the hash it was read with: what this command shows, or the one
             // given (what `show` printed earlier).
-            let mut picked: BTreeMap<String, String> = BTreeMap::new();
+            // By kind, then name: what the review's body names.
+            let mut picked: BTreeMap<(&str, String), String> = BTreeMap::new();
             if all {
-                picked.extend(listed.iter().filter_map(|r| Some((r.name.clone(), r.hash.clone()?))));
+                picked.extend(listed.iter().filter_map(|r| Some(((r.kind, r.name.clone()), r.hash.clone()?))));
             }
-            for t in &tools {
-                let (tool, given) = t.split_once('=').map_or((t.as_str(), None), |(n, h)| (n, Some(h)));
-                let row = listed.iter().find(|r| r.name == tool).ok_or_else(|| anyhow!("{name} lists no tool {} (`roll mcp upstream show {name}`)", line(tool)))?;
-                let hash = given.map(str::to_string).or_else(|| row.hash.clone()).ok_or_else(|| anyhow!("{} can't be pinned as it is ({})", line(tool), row.state))?;
-                picked.insert(tool.to_string(), hash);
+            for (kind, named) in [("tool", &tools), ("prompt", &prompts), ("resource", &resources)] {
+                for t in named {
+                    let (one, given) = t.split_once('=').map_or((t.as_str(), None), |(n, h)| (n, Some(h)));
+                    let row = listed.iter().find(|r| r.kind == kind && r.name == one).ok_or_else(|| anyhow!("{name} lists no {kind} {} (`roll mcp upstream show {name}`)", line(one)))?;
+                    let hash = given.map(str::to_string).or_else(|| row.hash.clone()).ok_or_else(|| anyhow!("{} can't be pinned as it is ({})", line(one), row.state))?;
+                    picked.insert((kind, one.to_string()), hash);
+                }
             }
+            let is_picked = |r: &Row<'_>| picked.contains_key(&(r.kind, r.name.clone()));
             // With --json and --yes there's nobody reading: the answer says what was pinned.
             if !(json_out && yes) {
                 let say = |l: String| if json_out { eprintln!("{l}") } else { println!("{l}") };
                 say(format!("to pin for {name} (name, state, action, hash):"));
-                listed.iter().filter(|r| picked.contains_key(&r.name)).for_each(|r| print_row(r, &say));
-                let dropped: Vec<String> = listed.iter().filter(|r| r.pinned.is_some() && !picked.contains_key(&r.name)).map(|r| line(&r.name)).collect();
+                listed.iter().filter(|r| is_picked(r)).for_each(|r| print_row(r, &say));
+                let dropped: Vec<String> = listed.iter().filter(|r| r.pinned.is_some() && !is_picked(r)).map(|r| if r.kind == "tool" { line(&r.name) } else { format!("{} {}", r.kind, line(&r.name)) }).collect();
                 if !dropped.is_empty() {
                     say(format!("no longer offered: {}", dropped.join(", ")));
                 }
             }
             let n = picked.len();
-            go_ahead(yes, &format!("Pin {} for {name}?", if n == 1 { "this tool".to_string() } else { format!("these {n} tools") }))?;
-            let pinned = match api.refusal(reqwest::Method::POST, &format!("{}/review", at(&upstream)), Some(json!({ "tools": picked }))).await? {
+            go_ahead(yes, &format!("Pin {} for {name}?", if n == 1 { "this one".to_string() } else { format!("these {n}") }))?;
+            let of = |kind: &str| picked.iter().filter(|((k, _), _)| *k == kind).map(|((_, n), h)| (n.clone(), Value::String(h.clone()))).collect::<serde_json::Map<String, Value>>();
+            let body = json!({ "tools": of("tool"), "prompts": of("prompt"), "resources": of("resource") });
+            let pinned = match api.refusal(reqwest::Method::POST, &format!("{}/review", at(&upstream)), Some(body)).await? {
                 Ok(v) => v,
                 Err(ApiStatus { code: Some(code), .. }) if code == "moved" => bail!("{name} changed again since it was read, so nothing was pinned: read it again (`roll mcp upstream show {name}`) and review what it lists now"),
                 Err(e) => return Err(e.into()),
@@ -665,9 +698,12 @@ pub async fn upstream(api: &Api, json_out: bool, cmd: Upstream) -> anyhow::Resul
                 println!("{}", json_text(&pinned));
                 return Ok(());
             }
-            let offered: Vec<String> = pinned["tools"].as_array().into_iter().flatten().map(|t| format!("{} ({})", cell(&t["listed_as"]), cell(&t["action"]))).collect();
+            let mut offered: Vec<String> = pinned["tools"].as_array().into_iter().flatten().map(|t| format!("{} ({})", cell(&t["listed_as"]), cell(&t["action"]))).collect();
+            for kind in ["prompts", "resources"] {
+                offered.extend(pinned[kind].as_array().into_iter().flatten().map(|t| format!("{} ({})", cell(&t["listed_as"]), kind.trim_end_matches('s'))));
+            }
             if offered.is_empty() {
-                println!("pinned nothing: {name} offers no tools");
+                println!("pinned nothing: {name} offers no tools, prompts or resources");
             } else {
                 println!("pinned for {name}: {}", offered.join(", "));
             }

@@ -89,7 +89,7 @@ export function TabNav<T extends string>({
   links?: readonly { href: string; label: string }[];
 }) {
   return (
-    <nav className="mt-6 flex gap-1 overflow-x-auto border-b border-line" aria-label={label}>
+    <nav className="mt-6 flex gap-1 overflow-x-auto scroll-fade-x border-b border-line" aria-label={label}>
       {tabs.map((t) => (
         <button
           key={t.value}
@@ -119,29 +119,11 @@ export function PublicBadge() {
       className="inline-flex items-center gap-1 rounded-md border border-line px-1.5 py-px text-[10px] text-muted"
       title="Objects can be read without credentials"
     >
-      <Globe className="size-3" /> public
+      <Globe className="size-3.5" /> public
     </span>
   );
 }
 
-/** The footer of a settings form: whether there are unsaved changes, reset and save. */
-export function SaveBar({ dirty, busy, onReset, label = "Save" }: { dirty: boolean; busy: boolean; onReset: () => void; label?: string }) {
-  return (
-    <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
-      <span className="text-[12px] text-subtle">{dirty ? "Unsaved changes" : "Up to date"}</span>
-      <div className="flex gap-2">
-        {dirty && (
-          <button type="button" onClick={onReset} className={btn}>
-            Reset
-          </button>
-        )}
-        <button type="submit" disabled={busy || !dirty} className={primary}>
-          {busy ? <span className="shimmer">Saving…</span> : label}
-        </button>
-      </div>
-    </div>
-  );
-}
 
 /** A labelled checkbox with a one-line explanation. */
 export function Check({

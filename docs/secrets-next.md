@@ -4,6 +4,86 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-12-02 05:00.** Landed since 21:15, each with main's CI green:
+- #1602: an unseal never takes a key on its 48-bit id alone. That was the 55th review's item 2 (security).
+- #1610: rolld's sealed-start test, broken since #1564, which roll search found. `pnpm test:secrets` now runs rolld's `sealed` tests too.
+- #1618: the UX review's items 4 and 6.
+  - Promote has a review step and `--dry-run`, and leaves per-environment keys unticked.
+  - Change requests show their person, don't offer Approve to their author, and need a reason to apply without approval.
+- From the other threads:
+  - roll MCP's #1585: rotating an app role needs `admin`.
+  - roll MCP's #1605: `NO_TRIGGERS` now resets the session's role, turns row security off, and refuses unless it runs as the superuser.
+  - roll apps' #1601: a holders guard on pg-control's rotate route.
+
+The two items the user had to decide are decided (docs/secrets.md):
+- time-boxed elevation, option (a) of D13 to D17;
+- the root of trust beyond AWS KMS: a wrapper interface, then GCP KMS, Azure Key Vault, PKCS#11 and Vault Transit, plus a FIPS build on aws-lc-rs.
+
+In flight:
+- the 55th review's items 1, 4 and 7 (rotation), and 5 and 6 (Kubernetes, the scrub);
+- the UX review's items 1 (`roll login` → `roll run`), 2 and 3 (leaks and Health), and 5, 7, 8 and the rest;
+- `rust (secrets)` under 35 s.
+
+Ranked next:
+1. The work in flight above.
+2. Time-boxed elevation for people, as decided (members v1.1, phase 2).
+3. The root of trust beyond AWS KMS, and a FIPS build, as decided.
+4. The fifty-sixth review.
+5. roll MCP's two questions for the user: should the hosted fleet hand tenants the superuser at all, and should each project get its own network.
+
+**State, 2026-12-01 21:15.** The fifty-fifth review is done. It found two live bugs in roll secrets, and one in another thread's route that is now fixed. Landed since 15:15, each with main's CI green:
+- #1543 (b5dfa889b): rotating a Postgres link's app role, with the 54th's items 1, 2, 4 and 5.
+  - It goes through roll apps' rotate when its services hold the role, and through pg-control's `app-role {"rotate": true}` when none do, always as the caller. Redis and NoSQL rotations go as the caller too.
+  - A rotation that may have changed the credential is recorded even when it failed.
+  - It refuses (409) when an apps environment's branch holds the role, or when roll apps runs elsewhere in the fleet but not here (`runs_on`).
+  - `live_rotations` claims make a retry answer the pending rotation, and the request answers 202 after 50 s.
+- #1581 (de88cd50b): a sealed answer's context names the folder (v2, which all six clients ask for and enforce; v1 for older clients), plus the 54th's remaining SDK leftovers.
+- From the other threads:
+  - roll MCP's #1585 (eac210432): `app-role` with `rotate` is `admin` on the Postgres project, so rotating a Postgres link needs `admin` there.
+  - roll apps' #1566: SCRAM verifiers everywhere.
+  - roll apps' review 13 found the old cleartext `ALTER ROLE … PASSWORD` rows in `pg_stat_statements`; its follow-up clears them.
+
+In flight, from the 55th review:
+- items 1, 4 and 7: a leak's live rotation is queued for the sweeper, not run inline in a change's GET or the merge queue (live since #1564 and #1543 met); an interrupted rotation is recorded; a slow non-live rotation answers 202; `runs_on` ignores a lapsed lease;
+- item 2 (security, live for deployments on the two-part setting): an unseal checks the full 128-bit key check whenever one is stored, and otherwise needs a real decrypt, not the 48-bit id alone;
+- items 5 and 6: a Kubernetes registration bounds namespaces and cluster-wide rules; the response scrub catches JSON-escaped echoes;
+- a UX review of the dashboard and the CLI against the category.
+
+Asked of the other threads: `admin` for Redis's and NoSQL's `password` routes (roll MCP); a holders guard on pg-control's rotate route (roll apps, r13).
+
+Ranked next:
+1. The 55th's items above, then the UX review's ranked items.
+2. The fifty-sixth review.
+3. Items 7 and 8 of the 11:30 ranking (the user's call).
+4. roll MCP's two questions for the user: should the hosted fleet hand tenants the superuser at all, and should each project get its own network.
+
+**State, 2026-12-01 15:15.** The fifty-fourth review is done. It found three live bugs: two in an open PR (#1543) and one on main. Landed since 22:10, each with main's CI green:
+- #1564 (df3382976): items 8 and 9.
+  - A sealed start refuses a key split forged from the public set id. `ROLL_SECRET_KEY_SEALED` gains a 128-bit key check. The old two-part setting still works on a store that can check its own key, and logs its new form.
+  - The leak scan matches a leaked live credential (a link's `DATABASE_URL`) against `live_fingerprints`, current rotation only, and rotates it with `leaks.rotate = managed`.
+  - The spliced head-MAC bullet is restored.
+- #1567 (f7261fb5a): items 3, 6 and 7 in all six clients.
+  - Watches back off after a failed read, honouring `Retry-After` (live on main: a lost `reveal` or a 429 made every app hammer rolld).
+  - A sealed box opens only as the environment and consumer asked for.
+  - TOTP codes, AWS credentials and Go's `Values`/`Client` redact themselves.
+  - Java's Spring watch stops for good on close, which fixes a flaky CI test.
+- From the other threads, for the review:
+  - roll apps' #1566 (dbf1721f0): `Apps::environments_holding`, and pg-control sends SCRAM verifiers everywhere. No cleartext password reaches a compute: the app role, its rotation, and the per-query roles.
+
+In flight:
+- #1543: rotating a Postgres link's app role. Before it lands, it gets the review's items 1, 2, 4 and 5:
+  - pg-control is called as the caller (Redis and NoSQL rotations too);
+  - a rotation is recorded whenever the credential may have changed;
+  - it refuses when roll apps can't be seen, or when an environment branch holds the role;
+  - it answers 202 instead of waiting past the proxy's 100 s.
+- A v2 sealed context that names the folder (so a box for one folder no longer opens as another), and the review's remaining SDK leftovers.
+
+Ranked next:
+1. #1543, then the sealed context: the two in flight.
+2. The fifty-fifth review, once both have landed.
+3. Items 7 and 8 of the 11:30 ranking (the user's call).
+4. roll MCP's two questions for the user: should the hosted fleet hand tenants the superuser at all, and should each project get its own network.
+
 **State, 2026-11-30 22:10.** The fifty-second and fifty-third reviews are done. Between them they found four live bugs in roll secrets, all fixed. The other threads found two superuser escalations in Postgres, and both are fixed. Landed since 06:00, each with main's CI green:
 - #1493 (826d3bf2c): the 52nd's items 1–3 and the 51st's leftovers.
   - A rollback restores only shared keys and the caller's own overrides. Before, it removed or brought back a colleague's override (live).

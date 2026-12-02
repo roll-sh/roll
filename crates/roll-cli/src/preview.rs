@@ -355,7 +355,10 @@ pub enum Preview {
     Settings {
         project: String,
         /// `key=value`, dotted for nested keys (`enabled=true`, `secrets.base=staging`,
-        /// `branches=["feat/*"]`); values are JSON, or a string.
+        /// `branches=["feat/*"]`); values are JSON, or a string. A resource is branched as
+        /// `branch`, `schema`, `subset` (Postgres: some rows, every foreign key holding) or `skip`:
+        /// `resources={"postgres:prj_1":"subset"}`, with which rows in
+        /// `subset={"postgres:prj_1":{"percent":10,"tables":{"public.countries":"all","public.orders":"where placed > now() - interval '30 days'"},"children":{"public.order_items":["public.orders"]}}}`.
         #[arg(long = "set")]
         set: Vec<String>,
     },
@@ -1392,7 +1395,8 @@ pub async fn run(api: &Api, as_json: bool, cmd: Preview) -> anyhow::Result<()> {
                     let what = match (n["github_pr"].as_i64(), n["number"].as_i64()) {
                         (Some(pr), _) => format!("PR #{pr}"),
                         (None, Some(number)) => format!("#{number}"),
-                        _ => "-".into(),
+                        // A preview of no change keeps its notes itself: its branch.
+                        _ => n["branch"].as_str().map_or_else(|| "-".into(), str::to_string),
                     };
                     let waits = if n["unanswered"] == true { "  unanswered" } else { "" };
                     let outside = if n["outside"] == true { "  (outside the team)" } else { "" };

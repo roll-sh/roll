@@ -12,9 +12,9 @@
 /// The loops that hand the objects `me` owns in the app's schemas to `role`: shared by a
 /// branch's app role and the database's owner role. A routine that a superuser's code runs stays
 /// where it is: an event trigger's (every one is a superuser's, and runs as whoever's DDL fires
-/// it), or a trigger's on a superuser's table that stays the superuser's (an extension's, another
-/// superuser's). Its owner could rewrite its body, and the next DDL roll or the operator runs as
-/// the superuser would run it.
+/// it), or one a trigger or a rule calls (a view's too) on a relation that stays a superuser's
+/// (an extension's, another superuser's). Its owner could rewrite its body, and the next
+/// statement roll or the operator runs as the superuser would run it ([`take_back!`]).
 macro_rules! move_owned {
     () => {
         r#"  FOR r IN SELECT n.nspname FROM pg_namespace n WHERE n.nspname NOT LIKE 'pg\_%' AND n.nspname NOT IN ('information_schema', 'roll_guard') AND n.nspowner = me
@@ -30,8 +30,12 @@ macro_rules! move_owned {
            WHERE n.nspname NOT LIKE 'pg\_%' AND n.nspname NOT IN ('information_schema', 'roll_guard') AND p.proowner = me
              AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid AND d.deptype = 'e')
              AND NOT EXISTS (SELECT 1 FROM pg_event_trigger e WHERE e.evtfoid = p.oid)
-             AND NOT EXISTS (SELECT 1 FROM pg_trigger g JOIN pg_class c ON c.oid = g.tgrelid JOIN pg_roles o ON o.oid = c.relowner
-                             WHERE g.tgfoid = p.oid AND o.rolsuper AND (c.relowner <> me
+             AND NOT EXISTS (SELECT 1 FROM (SELECT g.tgrelid AS rel FROM pg_depend d JOIN pg_trigger g ON g.oid = d.objid
+                                             WHERE d.classid = 'pg_trigger'::regclass AND d.refclassid = 'pg_proc'::regclass AND d.refobjid = p.oid
+                                           UNION ALL SELECT w.ev_class FROM pg_depend d JOIN pg_rewrite w ON w.oid = d.objid
+                                             WHERE d.classid = 'pg_rewrite'::regclass AND d.refclassid = 'pg_proc'::regclass AND d.refobjid = p.oid) x
+                               JOIN pg_class c ON c.oid = x.rel JOIN pg_roles o ON o.oid = c.relowner
+                             WHERE o.rolsuper AND (c.relowner <> me
                                OR EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e'))) LOOP
     EXECUTE format('ALTER ROUTINE %s OWNER TO %I', r.name, role);
   END LOOP;
@@ -45,22 +49,72 @@ macro_rules! move_owned {
     };
 }
 
-/// The start of roll's own DDL as the project's superuser: only the catalog's names resolve, and
-/// no trigger fires. `session_replication_role = replica` stops ordinary triggers, and event
-/// triggers not set `ENABLE ALWAYS` or `ENABLE REPLICA` (which only a superuser can set, and
-/// [`take_back!`] disables where the function isn't a superuser's), on every major; from 17
-/// `event_triggers = off` stops every event trigger. [`catalog_only`] sets that at connect too:
-/// this is for the majors before it, and for rolld's own SQL through the `/query` route, which
-/// connects as the operator's SQL does.
+/// The start of every session of roll's own SQL as the project's superuser: it runs as the
+/// superuser, checked, only the catalog's names resolve, and no trigger fires.
+///
+/// The database's owner (a role handed to code) can `ALTER DATABASE … SET role = <itself>`:
+/// every new session of the superuser's then starts as that role, and `RESET ROLE` goes back to
+/// it. `SET ROLE NONE` goes back to the session's own user, the superuser (a database's
+/// `session_authorization` never applies: the login's outranks it). Then the session refuses to
+/// go on unless it is a superuser. `row_security = off` makes a table's row-level security an
+/// error for a session that isn't one, never a silent filter (a superuser bypasses it).
+///
+/// `session_replication_role = replica` stops ordinary triggers, and event triggers not set
+/// `ENABLE ALWAYS` or `ENABLE REPLICA` (which only a superuser can set, and [`take_back!`]
+/// disables where the function isn't a superuser's), on every major; from 17 `event_triggers =
+/// off` stops every event trigger. [`catalog_only`] sets the role, the path, row security and
+/// event triggers at connect too, where roll opens the session; this is for the majors before
+/// 17, and for rolld's own SQL through the `/query` route, which connects as the operator's SQL
+/// does, so each layer holds alone.
 macro_rules! no_triggers {
     () => {
-        "SET search_path = pg_catalog, pg_temp; SET session_replication_role = replica; \
+        "SET search_path = pg_catalog, pg_temp; SET ROLE NONE; SET row_security = off; \
+         DO $roll_su$ BEGIN IF NOT coalesce((SELECT r.rolsuper FROM pg_catalog.pg_roles r WHERE r.rolname = current_user), false) THEN \
+         RAISE EXCEPTION 'roll''s own SQL runs as the project''s superuser, and this session runs as %', current_user USING ERRCODE = 'insufficient_privilege'; \
+         END IF; END $roll_su$; \
+         SET session_replication_role = replica; \
          DO $roll_nt$ BEGIN IF current_setting('server_version_num')::int >= 170000 THEN SET event_triggers = off; END IF; END $roll_nt$; "
     };
 }
 
 /// [`no_triggers!`] as a value.
 pub const NO_TRIGGERS: &str = no_triggers!();
+
+/// Forgets the statements `pg_stat_statements` recorded that set a password, when the extension
+/// is in this database: anyone holding `pg_read_all_stats` (a read-only grant, the slow-query
+/// tool) reads their text, and before roll sent SCRAM verifiers a branch's role's `ALTER ROLE …
+/// PASSWORD` carried the password itself. Only the extension's own reset is called, by its full
+/// signature (its schema may be the app's, where a looser overload could be made): 3 arguments
+/// before 1.11, 4 (`minmax_only`) since. A statement counts when it names a role (or user) and a
+/// password as words: an app's `SELECT … password_hash …` keeps its statistics. Anything that
+/// goes wrong (the library isn't loaded, an older extension) leaves the statistics as they are.
+macro_rules! forget_passwords {
+    () => {
+        r#"DO $roll_fp$
+DECLARE
+  s name;
+  n int;
+BEGIN
+  SELECT x.nspname, p.pronargs INTO s, n FROM pg_extension e JOIN pg_namespace x ON x.oid = e.extnamespace
+    JOIN pg_depend d ON d.refclassid = 'pg_extension'::regclass AND d.refobjid = e.oid AND d.classid = 'pg_proc'::regclass AND d.deptype = 'e'
+    JOIN pg_proc p ON p.oid = d.objid AND p.proname = 'pg_stat_statements_reset' AND p.pronamespace = e.extnamespace
+  WHERE e.extname = 'pg_stat_statements' ORDER BY p.pronargs DESC LIMIT 1;
+  IF n IN (3, 4) THEN
+    BEGIN
+      EXECUTE format('SELECT %1$I.pg_stat_statements_reset(q.userid, q.dbid, q.queryid%2$s) FROM %1$I.pg_stat_statements q
+                      WHERE q.query ~* ''\m(role|user)\M'' AND q.query ~* ''\mpassword\M''',
+                     s, CASE n WHEN 4 THEN ', false' ELSE '' END);
+    EXCEPTION WHEN OTHERS THEN
+      NULL;
+    END;
+  END IF;
+END
+$roll_fp$; "#
+    };
+}
+
+/// [`forget_passwords!`] as a value.
+pub const FORGET_PASSWORDS: &str = forget_passwords!();
 
 /// Takes every event trigger's function back from a role that isn't a superuser, and disables the
 /// trigger. An event trigger is the superuser's, and its function runs as the superuser whose
@@ -86,6 +140,39 @@ pub const NO_TRIGGERS: &str = no_triggers!();
 /// A read replica can't change either, and only a `login` trigger fires there (it has no DDL):
 /// with such a trigger enabled this fails, so the operator's SQL doesn't open a session that
 /// would run it; any SQL through roll on the primary clears it.
+///
+/// Then the same for every trigger (not an internal one) and rule on a table a superuser owns
+/// (partitioned and foreign ones too) that calls a function whose owner isn't a superuser, as
+/// its function or in its `WHEN` clause or action (`pg_depend`): an older [`move_owned!`] handed
+/// those over too, and a trigger's or rule's functions run as whoever's statement fires it, so
+/// the operator's `INSERT` would run the role's body as the superuser. Each is disabled (`ALTER
+/// TABLE … DISABLE TRIGGER`/`RULE`, under the same 5 s lock timeout: a write to the table in
+/// progress holds it up, a longer one fails this, and the operator's SQL with it) before its
+/// functions are taken back, and its comment and the warning say how to enable it as it was. A
+/// `SECURITY DEFINER` function is taken back too, and made `SECURITY INVOKER`: it ran as its
+/// owner, but the owner can drop `SECURITY DEFINER` whenever it likes (skipping those would
+/// leave a race), and a superuser's would run as the superuser for anyone who fires it (a
+/// trigger the role puts on a table of its own). Triggers and rules on the app's own tables are
+/// left alone: the role could put any there. A view's (an `INSTEAD OF` trigger, a rule, its
+/// query) can't be disabled, so it's left as it is (docs/permissions.md says why), but
+/// [`move_owned!`] hands none of those functions over.
+///
+/// Last, the database's settings: the owner can `ALTER DATABASE … SET` any setting a session may
+/// set, and every session on the database starts with it, the superuser's too. Those that change
+/// who a session runs as or what it sees are reset, on the database (`ALTER DATABASE … RESET`)
+/// and for a superuser in it (`ALTER ROLE … IN DATABASE … RESET`; only a superuser can set those,
+/// but they look the same):
+/// - `role`: roll's superuser would run as the owner, under the row-level security it set;
+/// - `session_authorization`: the same (Postgres ignores it at login today: only noise);
+/// - `row_security`: whether policies filter rows or fail;
+/// - `search_path`: whose function an unqualified name runs (the operator's SQL keeps the
+///   database's path);
+/// - `default_transaction_read_only`: whether roll's own writes, this reset among them, run.
+///
+/// Others an owner can set change neither (a timeout fails roll's SQL loudly, never runs it as
+/// anyone else), and are left. Each reset is a warning with [`TOOK_BACK`]. The operator's own
+/// settings look the same as the owner's, so the warning says how to keep one on a role of
+/// their own: a role's own settings in the database apply to its sessions alone, and are left.
 macro_rules! take_back {
     () => {
         r#"DO $roll_tb$
@@ -133,7 +220,108 @@ BEGIN
   END LOOP;
   PERFORM set_config('lock_timeout', wait, true);
 END
-$roll_tb$; "#
+$roll_tb$;
+DO $roll_tt$
+DECLARE
+  r record;
+  f record;
+  found jsonb;
+  wait text;
+  said text;
+  kept boolean;
+BEGIN
+  SELECT jsonb_agg(x ORDER BY x.rel, x.kind, x.name) INTO found FROM (
+    SELECT y.kind, y.name, c.oid::regclass::text AS rel, y.enabled, y.note,
+           jsonb_agg(DISTINCT jsonb_build_object('fn', p.oid::regprocedure::text, 'owner', o.rolname, 'definer', p.prosecdef)) AS fns
+      FROM (SELECT 'TRIGGER' AS kind, g.tgname::text AS name, g.tgrelid AS rel, g.tgenabled::text AS enabled, obj_description(g.oid, 'pg_trigger') AS note, d.refobjid AS fn
+              FROM pg_trigger g JOIN pg_depend d ON d.classid = 'pg_trigger'::regclass AND d.objid = g.oid AND d.refclassid = 'pg_proc'::regclass
+             WHERE NOT g.tgisinternal
+            UNION ALL SELECT 'RULE', w.rulename::text, w.ev_class, w.ev_enabled::text, obj_description(w.oid, 'pg_rewrite'), d.refobjid
+              FROM pg_rewrite w JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = w.oid AND d.refclassid = 'pg_proc'::regclass) y
+      JOIN pg_class c ON c.oid = y.rel JOIN pg_roles co ON co.oid = c.relowner
+      JOIN pg_proc p ON p.oid = y.fn JOIN pg_roles o ON o.oid = p.proowner
+     WHERE co.rolsuper AND NOT o.rolsuper AND c.relkind IN ('r', 'p', 'f')
+     GROUP BY y.kind, y.name, c.oid, y.enabled, y.note) x;
+  -- A read replica runs no statement that fires one.
+  IF found IS NULL OR pg_is_in_recovery() THEN
+    RETURN;
+  END IF;
+  wait := current_setting('lock_timeout');
+  PERFORM set_config('lock_timeout', '5s', true);
+  PERFORM set_config('client_min_messages', 'warning', true);
+  FOR r IN SELECT * FROM jsonb_to_recordset(found) AS x(kind text, name text, rel text, enabled text) WHERE x.enabled <> 'D' LOOP
+    EXECUTE format('ALTER TABLE %s DISABLE %s %I', r.rel, r.kind, r.name);
+  END LOOP;
+  FOR r IN SELECT * FROM jsonb_to_recordset(found) AS x(kind text, name text, rel text, enabled text, note text, fns jsonb) LOOP
+    SELECT format('%s %I on %s %s: it calls %s, %s, and a %s runs what it calls as whoever''s statement fires it, the superuser''s too.',
+                  lower(r.kind), r.name, r.rel, CASE r.enabled WHEN 'D' THEN 'was disabled already' ELSE 'is disabled' END,
+                  string_agg(format('%s, owned by %I', x.fn, x.owner), ', and ' ORDER BY x.fn),
+                  CASE count(*) WHEN 1 THEN 'which isn''t a superuser and could have replaced its body'
+                                       ELSE 'which aren''t superusers and could have replaced their bodies' END, lower(r.kind))
+      INTO said FROM jsonb_to_recordset(r.fns) AS x(fn text, owner text);
+    kept := true;
+    FOR f IN SELECT * FROM jsonb_to_recordset(r.fns) AS x(fn text, owner text, definer boolean) ORDER BY x.fn LOOP
+      BEGIN
+        -- A superuser's SECURITY DEFINER function runs as the superuser for whoever fires it: a
+        -- trigger of the role's own on a table of its own would run the body it wrote.
+        IF f.definer THEN
+          EXECUTE format('ALTER FUNCTION %s SECURITY INVOKER', f.fn);
+        END IF;
+        EXECUTE format('ALTER FUNCTION %s OWNER TO %I', f.fn, current_user);
+        said := said || format(' %s is %I''s now', f.fn, current_user)
+          || CASE WHEN f.definer THEN ', and SECURITY INVOKER: it ran as its owner, and a superuser''s would run as the superuser for anyone who fires it.' ELSE '.' END;
+      EXCEPTION WHEN OTHERS THEN
+        kept := false;
+        said := said || format(' %s is still %I''s (%s): roll takes it back with the next SQL it runs here.', f.fn, f.owner, SQLERRM);
+      END;
+    END LOOP;
+    said := said || CASE WHEN NOT kept THEN format(' Leave the %s disabled until then.', lower(r.kind))
+                         WHEN r.enabled = 'D' THEN format(' Read what it calls before the %s is enabled again.', lower(r.kind))
+                         ELSE format(' Read what it calls, then: ALTER TABLE %s %s %s %I', r.rel,
+                                     CASE r.enabled WHEN 'R' THEN 'ENABLE REPLICA' WHEN 'A' THEN 'ENABLE ALWAYS' ELSE 'ENABLE' END, r.kind, r.name) END;
+    EXECUTE format('COMMENT ON %s %I ON %s IS %L', r.kind, r.name, r.rel, concat_ws(E'\n', r.note, 'roll, ' || current_date || ': ' || said));
+    RAISE WARNING USING MESSAGE = said, ERRCODE = '01R0L';
+  END LOOP;
+  PERFORM set_config('lock_timeout', wait, true);
+END
+$roll_tt$;
+DO $roll_ts$
+DECLARE
+  r record;
+  said text;
+BEGIN
+  -- A read replica can't change the settings: its primary does (it's the same catalog), and the
+  -- session already runs as the superuser.
+  IF pg_is_in_recovery() THEN
+    RETURN;
+  END IF;
+  PERFORM set_config('client_min_messages', 'warning', true);
+  FOR r IN SELECT s.setrole, o.rolname, split_part(c.cfg, '=', 1) AS name, substr(c.cfg, strpos(c.cfg, '=') + 1) AS value
+             FROM pg_db_role_setting s LEFT JOIN pg_roles o ON o.oid = s.setrole, unnest(s.setconfig) AS c(cfg)
+            WHERE s.setdatabase = (SELECT d.oid FROM pg_database d WHERE d.datname = current_database())
+              AND (s.setrole = 0 OR o.rolsuper)
+              AND lower(split_part(c.cfg, '=', 1)) IN ('role', 'session_authorization', 'row_security', 'search_path', 'default_transaction_read_only')
+            ORDER BY o.rolname NULLS FIRST, 3 LOOP
+    said := format('the setting %s = %L %s', r.name, r.value,
+                   CASE WHEN r.setrole = 0 THEN format('on database %I', current_database())
+                        ELSE format('for role %I in database %I', r.rolname, current_database()) END);
+    BEGIN
+      IF r.setrole = 0 THEN
+        EXECUTE format('ALTER DATABASE %I RESET %I', current_database(), r.name);
+      ELSE
+        EXECUTE format('ALTER ROLE %I IN DATABASE %I RESET %I', r.rolname, current_database(), r.name);
+      END IF;
+      said := said || ' is reset';
+    EXCEPTION WHEN OTHERS THEN
+      said := said || format(' is still set (%s): roll resets it with the next SQL it runs here', SQLERRM);
+    END;
+    said := said || format(': every session on the database starts with it, the superuser''s too, and the database''s owner is a role handed to code. '
+      'roll resets role, session_authorization, row_security, search_path and default_transaction_read_only there, and leaves every other setting. '
+      'If it was yours, set it on your own role, whose sessions alone take it: ALTER ROLE <role> IN DATABASE %I SET %s = %L', current_database(), r.name, r.value);
+    RAISE WARNING USING MESSAGE = said, ERRCODE = '01R0L';
+  END LOOP;
+END
+$roll_ts$; "#
     };
 }
 
@@ -142,20 +330,22 @@ $roll_tb$; "#
 pub const TAKE_BACK: &str = concat!(no_triggers!(), take_back!());
 
 /// The SQLSTATE of [`take_back!`]'s warnings (class 01, a warning; no code of Postgres's): each
-/// says what was done to one event trigger.
+/// says what was done to one event trigger, trigger or rule.
 pub const TOOK_BACK: &str = "01R0L";
 
 /// Makes (or re-passwords) the role and gives it the app's objects: what the superuser owns,
 /// and what the roles of the project's other branches (`{others}`: an array literal) own in
-/// this branch's copy. `{role}` and `{password}` are quoted literals. Extension members, the
-/// system schemas, and sequences owned by a column (they follow their table) are left as they
-/// are. Only the catalog's names resolve, and no trigger fires. Changing an owner locks the
+/// this branch's copy. Those roles log in here no more (`NOLOGIN`, no password). `{role}` and `{password}` (a SCRAM verifier) are quoted literals.
+/// Extension members, the system schemas, and sequences owned by a column (they follow their
+/// table) are left as they are. Only the catalog's names resolve, and no trigger fires. Changing an owner locks the
 /// object: on a database in use (the root branch's, an app connected) it waits 10 s at most for
 /// each, then fails with nothing changed, never queueing the app's queries behind a long
-/// transaction. It starts by taking back what an older one handed over: event triggers'
-/// functions ([`take_back!`]).
+/// transaction. It starts by forgetting the statements that set a password
+/// ([`forget_passwords!`]), and by taking back what an older one handed over: event triggers',
+/// and superusers' tables' triggers' and rules' functions ([`take_back!`]).
 pub const ROLE_SQL: &str = concat!(
     no_triggers!(),
+    forget_passwords!(),
     take_back!(),
     r#"SET lock_timeout = '10s'; DO $roll$
 DECLARE
@@ -176,6 +366,11 @@ BEGIN
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'roll_owner') THEN
     EXECUTE format('GRANT roll_owner TO %I', role);
   END IF;
+  -- Another branch's role came with this copy with the password it had at the branch point,
+  -- which no rotation since reaches: nothing logs in here as it.
+  FOR r IN SELECT o.rolname FROM pg_roles o WHERE o.rolname <> role AND o.rolname = ANY (others) AND NOT o.rolsuper AND o.rolcanlogin LOOP
+    EXECUTE format('ALTER ROLE %I NOLOGIN PASSWORD NULL', r.rolname);
+  END LOOP;
   FOR me IN SELECT o.oid FROM pg_roles o WHERE o.rolname <> role AND (o.rolname = current_user OR (o.rolname = ANY (others) AND NOT o.rolsuper)) LOOP
 "#,
     move_owned!(),
@@ -188,7 +383,8 @@ BEGIN
 /// decision 6). Idempotent and cheap after the first run; run before each such query, it also
 /// takes what was made since through the superuser's own connection string, and replaces the
 /// drop guard's function when its body isn't today's. Two at once are fine. It starts with
-/// [`take_back!`]: an event trigger's function is never an owner role's.
+/// [`take_back!`]: an event trigger's function, and one a superuser's table's trigger or rule
+/// calls, is never an owner role's.
 pub const OWNER_SQL: &str = concat!(
     no_triggers!(),
     take_back!(),
@@ -281,24 +477,80 @@ WHERE NOT (o.rolsuper OR o.rolcreaterole OR o.rolcreatedb OR o.rolreplication OR
   AND NOT EXISTS (SELECT 1 FROM pg_roles s WHERE (s.rolsuper OR s.rolname IN ('pg_execute_server_program', 'pg_read_server_files', 'pg_write_server_files'))
                   AND s.oid <> o.oid AND pg_has_role(o.oid, s.oid, 'MEMBER'))"#;
 
-/// Startup options of every session roll opens for its own SQL as the project's superuser: only
-/// the catalog's names resolve. The database's owner is a role handed to customer code (a
-/// branch's app role, a writer through `roll_owner`), and an owner can `ALTER DATABASE … SET
-/// search_path` to a schema of its own, where a function named as one roll calls would run as
-/// the superuser. A setting sent at connect outranks the database's and the role's, and is what
-/// `RESET` goes back to. From Postgres 17 no event trigger fires either: each is a superuser's,
-/// but its function may be another's to rewrite (one made before roll kept those from the app's
-/// roles), and it runs as the superuser whose DDL fires it. Before 17 the SQL starts with
-/// [`NO_TRIGGERS`] where it does DDL. The operator's own SQL keeps the database's path and its
-/// triggers ([`crate::SqlAs::Owner`]).
+/// Startup options of every session roll opens for its own SQL as the project's superuser: it
+/// runs as the superuser, and only the catalog's names resolve. The database's owner is a role
+/// handed to customer code (a branch's app role, a writer through `roll_owner`), and an owner can
+/// `ALTER DATABASE … SET` what a session starts with: `role = <itself>` (the superuser's session
+/// would run as the owner, under the row-level security it set), `search_path` to a schema of its
+/// own (where a function named as one roll calls would run as the superuser), or
+/// `default_transaction_read_only` (roll's own writes fail). A setting sent at connect outranks
+/// the database's and the role's, and is what `RESET` goes back to: `role=none` is the session's
+/// own user. `row_security=off` makes row-level security an error for a session that isn't a
+/// superuser, never a silent filter. From Postgres 17 no event trigger fires either: each is a
+/// superuser's, but its function may be another's to rewrite (one made before roll kept those
+/// from the app's roles), and it runs as the superuser whose DDL fires it. Every such session
+/// also starts with [`NO_TRIGGERS`], which sets the role and row security again and checks it's
+/// a superuser. The operator's own SQL keeps the database's settings, `role` included
+/// ([`crate::SqlAs::Owner`]); [`take_back!`] resets the hazardous ones before it runs.
 pub fn catalog_only(pg_version: u32) -> &'static str {
-    if pg_version >= 17 { "-c search_path=pg_catalog,pg_temp -c event_triggers=off" } else { "-c search_path=pg_catalog,pg_temp" }
+    if pg_version >= 17 {
+        "-c role=none -c row_security=off -c default_transaction_read_only=off -c search_path=pg_catalog,pg_temp -c event_triggers=off"
+    } else {
+        "-c role=none -c row_security=off -c default_transaction_read_only=off -c search_path=pg_catalog,pg_temp"
+    }
+}
+
+/// Extensions that only a superuser may make, which roll makes on a tenant's word
+/// ([`crate::Control::create_extension`]) where tenants never hold the superuser. Each is in every
+/// compute's image, and its script was read for what a database's owner could plant: it runs as
+/// the superuser with `search_path` its schema (`public`, the owner's to write), and every name it
+/// calls is the catalog's or one it makes itself (a function of the same signature there
+/// already makes it fail, never run the owner's). Nothing that reaches the network (`dblink`,
+/// `postgres_fdw`), the server's files (`file_fdw`, `adminpack`), WAL or raw pages
+/// (`pg_walinspect`, `pageinspect`).
+/// - `pg_stat_statements`: preloaded by every compute; `postgres_slow_queries` reads it.
+pub const ROLL_MADE_EXTENSIONS: &[&str] = &["pg_stat_statements"];
+
+/// Makes `name` (one of [`ROLL_MADE_EXTENSIONS`], so a plain identifier) in `public`, if it
+/// isn't there: after [`NO_TRIGGERS`], on a session of roll's own.
+pub fn extension_sql(name: &str) -> String {
+    assert!(ROLL_MADE_EXTENSIONS.contains(&name), "{name} isn't an extension roll makes");
+    format!("CREATE EXTENSION IF NOT EXISTS \"{name}\" WITH SCHEMA public")
 }
 
 /// `ROLE_SQL` for `role` with `password`, taking what `others` (the roles of the project's
-/// other branches) own here too.
+/// other branches) own here too. The role gets the password's [`scram_verifier`], never the
+/// password itself.
 pub fn role_sql(role: &str, password: &str, others: &[String]) -> String {
     let quote = |v: &str| format!("'{}'", v.replace('\'', "''"));
     let others = format!("ARRAY[{}]::text[]", others.iter().map(|o| quote(o)).collect::<Vec<_>>().join(", "));
-    ROLE_SQL.replace("{role}", &quote(role)).replace("{password}", &quote(password)).replace("{others}", &others)
+    ROLE_SQL.replace("{role}", &quote(role)).replace("{password}", &quote(&scram_verifier(password))).replace("{others}", &others)
+}
+
+/// A SCRAM-SHA-256 verifier for `password` (RFC 5802/7677:
+/// `SCRAM-SHA-256$4096:<salt>$<StoredKey>:<ServerKey>`, as Postgres stores it). Postgres takes
+/// it as a role's password, so the password itself never reaches the database: a statement
+/// that fails is logged by the compute with its text.
+pub fn scram_verifier(password: &str) -> String {
+    postgres_protocol::password::scram_sha_256(password.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_roles_password_goes_to_postgres_as_a_verifier() {
+        let password = crate::ids::new_password();
+        let sql = super::role_sql("br_1", &password, &[]);
+        assert!(!sql.contains(&password));
+        let verifier = sql.split("pw text := '").nth(1).and_then(|v| v.split('\'').next()).unwrap();
+        let (head, keys) = verifier.split_once('$').and_then(|(m, rest)| Some((m, rest.split_once('$')?))).unwrap();
+        assert_eq!(head, "SCRAM-SHA-256");
+        let (iterations, salt) = keys.0.split_once(':').unwrap();
+        assert_eq!(iterations, "4096");
+        use base64::Engine as _;
+        let b64 = |v: &str| base64::engine::general_purpose::STANDARD.decode(v).unwrap().len();
+        assert_eq!(b64(salt), 16);
+        let (stored, server) = keys.1.split_once(':').unwrap();
+        assert_eq!((b64(stored), b64(server)), (32, 32));
+    }
 }

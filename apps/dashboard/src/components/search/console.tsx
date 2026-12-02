@@ -1,7 +1,7 @@
 import { Play, RotateCcw } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { envPrefix, parseConsole, searchApi, type ConsoleResponse, type SearchCluster } from "@/lib/search-api";
-import { profileShards, redactSecrets, type ProfileShard } from "@/lib/search-console";
+import { envPrefix, searchApi, type ConsoleResponse, type SearchCluster } from "@/lib/search-api";
+import { parseConsole, profileShards, redactSecrets, type ProfileShard } from "@/lib/search-console";
 import { formatJson } from "@/lib/search-docs";
 import { useMarkState } from "../mark-state";
 import { Segmented } from "../redis/shared";
@@ -202,7 +202,7 @@ export function SearchConsole({ cluster, prefill }: { cluster: SearchCluster; pr
           {history.length > 0 && (
             <div className="border-t border-line px-5 py-3">
               <p className="mb-1.5 flex items-center gap-1.5 text-[11px] text-subtle">
-                <RotateCcw className="size-3" /> Recent
+                <RotateCcw className="size-3.5" /> Recent
               </p>
               <ul className="space-y-0.5">
                 {history.slice(0, 6).map((h) => (

@@ -14,9 +14,9 @@ Elasticsearch 9.5.5. Two sources of truth:
    (`tests/fixtures/docs`: documents, OCC, update, bulk, search, aggregations, ingest,
    by-query APIs). Re-capture with `ROLL_ES_CAPTURE=<es url> cargo test -p search-es --test
    doc_fixtures -- --ignored`.
-3. **The differential suite and the client matrix** (below): seeded random workloads against
-   roll and a real Elasticsearch side by side, and the unmodified official clients against
-   search-dev.
+3. **The differential suite, the client matrix and the tools matrix** (below): seeded random
+   workloads against roll and a real Elasticsearch side by side, the unmodified official
+   clients against search-dev, and the dashboards and log shippers teams already run.
 
 Reproduce the YAML numbers with `scripts/search-yaml-suites.sh roll` (set `ROLL_PORT`).
 
@@ -1054,7 +1054,73 @@ Logs: `target/search-clients/<client>.log`.
 | Laravel Scout 11 with babenkoivan/elastic-scout-driver 6 (Laravel 13, elasticsearch-php 9) | 11.x / 6.x | pass |
 | searchkick (its own test suite, v6.1.2) | 6.1.2 | 540 runs, 1693 assertions, 0 failures, 0 errors (17 skips of its own) |
 
+## Tools
+
+The dashboards and log shippers teams already run, pinned and unmodified, each in its own
+container against two in-memory search-dev nodes: `tests/search/tools/run.sh [tool…]`
+(`scripts/test-search.sh` runs it outside `--unit`; logs in `target/search-tools/<tool>.log`).
+The tools log in as users of the cluster's own security, made as a team makes them on a roll
+cluster: native users on the elasticsearch dialect (Kibana's `kibana-server` with the
+`kibana_system` role, and a superuser that logs in to Kibana and that Grafana and the shippers
+use), internal users on the opensearch one (`kibanaserver`, and an `all_access` user). Each tool was first run against a real Elasticsearch 9.5.5
+(or OpenSearch 3.9.0) with the same steps, and roll's answers compared through a logging proxy.
+
+| tool | version | what's checked | result |
+|---|---|---|---|
+| Kibana | 9.5.5 | starts as a `kibana_system` user; its saved-object, task manager, alerting and cases indices migrate; alerting makes its ES\|QL views; a user logs in (basic, `_security/_authenticate`); a data view is saved and lists its fields; Discover's search with a `date_histogram` (async search); ES\|QL in Discover; a restart keeps the data view | pass |
+| OpenSearch Dashboards | 3.9.0 | starts as `kibanaserver` with its security plugin; a user logs in (`authinfo`, `dashboardsinfo`); an index pattern is saved in `.kibana` and lists its fields; Discover's search with a `date_histogram`; a restart keeps the index pattern | pass |
+| Grafana, Elasticsearch data source | 13.3.2 | "Save & test"; a `date_histogram` metric query (count, average); a logs query; a terms (table) query | pass |
+| Filebeat | 9.5.5 | checks the cluster (product, version, license), loads its index template and ILM policy, and ships a 20-line log into the data stream `filebeat-9.5.5` | pass |
+| Logstash (`elasticsearch` output) | 9.5.5 | checks the cluster and ships into `logs-generic-default` (ECS on: a data stream from the built-in `logs` template) | pass |
+| Fluent Bit (`es` output) | 5.2.1 | ships into `fluent-bit` (the line in `log`) | pass, with `Suppress_Type_Name On` as Fluent Bit documents for Elasticsearch 8 and later |
+| Vector (`elasticsearch` sink) | 0.63.0 | reads the version, ships into `vector-%Y.%m.%d` | pass |
+
+What the matrix found, fixed (each with a differential fixture from the real servers:
+`tests/fixtures/xpack/tools.json`, `tests/fixtures/rest/os_security_dashboards.json`):
+
+- `GET _security/privilege/<application>` answered 404 for an application with no privileges;
+  Elasticsearch answers 200 `{}` (404 only for named privileges). Kibana reads its own so before
+  registering them, and logged an error on every start.
+- `POST _monitoring/bulk` (Kibana, Logstash and Beats send their stats there) was a 501; it's
+  now checked and answered `ignored`, as Elasticsearch does with collection off, its default.
+- ES|QL refused a source starting with a dot (`FROM .alert-actions`, Kibana's alerting), also as
+  an exclusion (`-.ds-x`), a remote's (`c1:.alerts-*`) and in `LOOKUP JOIN .lookup-x`.
+- ES|QL views were authorized against every index instead of by their own names, so Kibana's
+  `kibana_system` user couldn't make alerting's `$.alert-*` views. Now, as Elasticsearch
+  resolves them: each concrete name in a list is checked as given (`_all` in a list is a name),
+  wildcards and `_all` or no name alone are narrowed to the views the caller may use (an empty
+  list when none), `-name` excludes, and a role granting the action on no view is refused;
+  `create_view`, `delete_view`, `read_view_metadata` and `manage_view` grant the view actions.
+- OpenSearch Dashboards' security plugin reads `_plugins/_security/dashboardsinfo` and
+  `tenantinfo` (404 before). roll has no multitenancy (one `.kibana` per cluster, the
+  `securitytenant` header isn't read), so `dashboardsinfo` says it's off and Dashboards shows no
+  tenants.
+
+What doesn't work yet:
+
+- **Kibana's alerting v2** (a technical preview in 9.5.5): its dispatcher's ES\|QL query calls
+  `JSON_EXTRACT`, which roll doesn't have, so the dispatcher task fails each run (logged by
+  Kibana; Discover, dashboards and the rest of Kibana are unaffected). The rest of that query
+  runs.
+- **Kibana's own monitoring** isn't collected: `_monitoring/bulk` is ignored, as on
+  Elasticsearch by default; Stack Monitoring shows no data.
+- **Multitenancy in OpenSearch Dashboards** (private and custom tenants).
+- Not run: Kibana's Lens and TSVB, alert rules and connectors, Fleet and Elastic Agent,
+  Metricbeat and the other Beats, OpenSearch Dashboards' plugins (alerting, query workbench),
+  Grafana's alerting.
+
 ## Performance
+
+**How big one cluster can get** on one node: [docs/benchmarks/search.md, "Size ceiling"](../benchmarks/search.md#size-ceiling-2026-12-02).
+In short:
+- One shard reached 65.9M log documents (9.7 GiB) at 40,000–100,000 docs/s on 4 cores without
+  an error.
+- Memory stayed under 2 GiB.
+- Queries slow down with the segment count while today's single merge thread lags (above
+  ~20,000 docs/s a shard).
+- Full-range aggregations cost 20–50 ns a document.
+- A takeover downloads the whole shard first.
+- roll's equivalent of Elasticsearch's 10–50 GB shard guidance is about 10 GiB a shard for now.
 
 Full methodology, hardware and every number: [docs/benchmarks/search.md](../benchmarks/search.md)
 (`scripts/bench-search.sh`: both targets in Docker on the same 4 cores / 8 threads and 4 GiB,
@@ -2617,6 +2683,10 @@ the rest are skipped by the tests' own prerequisites.
   - A paused follower can't be resumed yet: unfollow it, or delete it and follow again.
   - A follower held by an operation it can't apply shows `paused` in `_ccr/info`, with the
     reason as `fatal_exception` (Elasticsearch's field of `_ccr/stats`), until it applies it.
+    It can still be paused. Unfollowing it answers 409 `illegal_state_exception` with that
+    reason, unless `drop_held_operations=true` (roll's parameter) chooses to drop what it can't
+    apply; the answer then counts the dropped operations and names the first 100. A document
+    whose last operation was dropped keeps its previous version, or is missing if it was new.
   - A follower index looks at its leader every second while it finds something and backs off
     to every 30 s when it doesn't: the first operation after an idle period is up to 30 s late.
   - `index.xpack.ccr.following_index` is a private setting: it can't be set or changed.

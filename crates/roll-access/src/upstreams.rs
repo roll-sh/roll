@@ -6,7 +6,9 @@
 //!
 //! A tool is offered and callable only while what the upstream lists for it hashes to what was
 //! pinned ([`definition_hash`]): a description or schema changed after review holds the tool
-//! until the operator reviews again. The credential is only ever kept sealed.
+//! until the operator reviews again. A literal credential is only ever kept sealed; one that's a
+//! `roll://` reference (an upstream in a project) is kept as the reference and who chose it (its
+//! maker, roll secrets' `Maker`), which only roll's control plane writes.
 //!
 //! The operator may curate a pinned tool ([`Curation`]): list it under another name, say what it
 //! does in their own words, hide it, make its action stricter than its annotations said, or mark
@@ -93,6 +95,18 @@ CREATE TABLE IF NOT EXISTS mcp_upstream_tools (
     action TEXT NOT NULL,
     PRIMARY KEY (upstream_id, name)
 ) WITHOUT ROWID;
+-- An upstream's prompts and resources (and resource templates) as the operator reviewed them
+-- ([`PinnedItem`]): `kind` is `prompt` or `resource`, and a name is unique within its kind.
+CREATE TABLE IF NOT EXISTS mcp_upstream_items (
+    upstream_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    definition TEXT NOT NULL,
+    hash TEXT NOT NULL,
+    alias TEXT,
+    hidden INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (upstream_id, kind, name)
+) WITHOUT ROWID;
 ";
 
 /// The resource kind of an upstream in the catalogue: named by its id (`mcpu_…`) or its name.
@@ -137,7 +151,10 @@ pub(crate) fn migrate(db: &code_sql::Db) -> code_sql::Result<()> {
     db.add_column("mcp_upstreams", "calls_per_minute", "INTEGER")?;
     db.add_column("mcp_upstreams", "per_caller_per_minute", "INTEGER")?;
     // Registered in a workspace project ([`Upstream::deployment_wide`]): set once, never cleared.
-    db.add_column("mcp_upstreams", "in_project", "INTEGER NOT NULL DEFAULT 0")
+    db.add_column("mcp_upstreams", "in_project", "INTEGER NOT NULL DEFAULT 0")?;
+    // A credential that's a `roll://` reference ([`Kept::Ref`]): the reference, and who chose it.
+    db.add_column("mcp_upstreams", "cred_ref", "TEXT")?;
+    db.add_column("mcp_upstreams", "cred_maker", "TEXT")
 }
 
 /// How an upstream takes its callers.
@@ -353,23 +370,55 @@ fn origin<S: serde::Serializer>(url: &str, s: S) -> std::result::Result<S::Ok, S
     s.serialize_str(&url::Url::parse(url).map(|u| u.origin().ascii_serialization()).unwrap_or_default())
 }
 
-/// A credential as an answer shows it: the header and scheme, never the value.
+/// A credential as an answer shows it: the header and scheme, and the `roll://` reference it reads
+/// when it's one (a reference isn't a secret), never a value.
 #[derive(Clone, Debug, Serialize)]
 pub struct CredentialView {
     pub header: String,
     pub scheme: Option<String>,
+    #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
 }
 
-/// A credential as stored: [`CredentialView`] and the value sealed by rolld's key.
+/// A credential as stored: where it goes, and what's kept of its value ([`Kept`]).
 #[derive(Clone)]
-pub struct SealedCredential {
+pub struct StoredCredential {
     pub header: String,
     pub scheme: Option<String>,
-    pub sealed: String,
+    pub kept: Kept,
+}
+
+/// What's kept of a credential's value. No `Debug`: neither is ever printed.
+#[derive(Clone)]
+pub enum Kept {
+    /// The value, sealed by rolld's key to the upstream's id.
+    Sealed(String),
+    /// A `roll://` reference into the upstream's project, read as `maker` (who chose it) at every
+    /// request. `None` while it's being bound at registration: nothing is sent with it then.
+    Ref { reference: String, maker: Option<String> },
+}
+
+/// A new upstream's credential: where it goes ([`CredentialView`], whose `reference` says which
+/// kind it is) and how its value is kept.
+pub struct NewCredential<'a> {
+    pub view: CredentialView,
+    pub keep: Keep<'a>,
+}
+
+/// How a new credential's value is kept.
+pub enum Keep<'a> {
+    /// Seal it to the new upstream's id.
+    Seal(SealFn<'a>),
+    /// Bind the reference (`view.reference`) for the new upstream in its project (`(id, project)`),
+    /// once it's at home there: who to keep as its maker, or why it can't be bound (nothing is
+    /// left registered then).
+    Bind(BindFn<'a>),
 }
 
 /// Seals a new upstream's credential to the id it's given (rolld's key, bound to the upstream).
 pub type SealFn<'a> = &'a dyn Fn(&str) -> std::result::Result<String, String>;
+/// Binds a new upstream's `roll://` credential, given its id and its project: the maker to keep.
+pub type BindFn<'a> = &'a dyn Fn(&str, &str) -> Result<String>;
 
 /// One tool as the operator reviewed it.
 #[derive(Clone, Debug, Serialize)]
@@ -484,6 +533,179 @@ pub struct Curate {
 
 const PIN: &str = "name, definition, hash, action, alias, description, hidden, curated_action, resource_arg";
 
+/// What else of an upstream's is pinned beside its tools: a prompt (`prompts/list`), or a
+/// resource, which is one URI (`resources/list`) or a template of them (`resources/templates/list`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ItemKind {
+    Prompt,
+    Resource,
+}
+
+impl ItemKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ItemKind::Prompt => "prompt",
+            ItemKind::Resource => "resource",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<ItemKind> {
+        match s {
+            "prompt" => Some(ItemKind::Prompt),
+            "resource" => Some(ItemKind::Resource),
+            _ => None,
+        }
+    }
+
+    /// Its key in what an upstream lists now, by hash (`prompt:<name>`): a tool's name holds no
+    /// `:`, so tools and these never meet.
+    pub fn key(self, name: &str) -> String {
+        format!("{}:{name}", self.as_str())
+    }
+
+    /// What of its definition is pinned: everything a model or a client is shown or acts on. A
+    /// resource's `size` and `annotations` (`lastModified`) move with its content, so they aren't.
+    fn hashed(self) -> &'static [&'static str] {
+        match self {
+            ItemKind::Prompt => &["name", "title", "description", "arguments"],
+            ItemKind::Resource => &["name", "title", "description", "uri", "uriTemplate", "mimeType"],
+        }
+    }
+}
+
+/// One prompt or resource as the operator reviewed it: offered while what the upstream lists for
+/// it hashes the same ([`item_hash`]), like a tool.
+#[derive(Clone, Debug, Serialize)]
+pub struct PinnedItem {
+    pub kind: ItemKind,
+    pub name: String,
+    pub definition: Value,
+    pub hash: String,
+    pub curation: ItemCuration,
+}
+
+impl PinnedItem {
+    /// Its name in what `/v1/mcp` lists (after `<upstream>__`): its alias, else its own.
+    pub fn listed(&self) -> &str {
+        self.curation.alias.as_deref().unwrap_or(&self.name)
+    }
+
+    /// A resource template's (`uriTemplate`), else `None`: a resource of one URI, or a prompt.
+    pub fn template(&self) -> Option<&str> {
+        self.definition["uriTemplate"].as_str().filter(|_| self.kind == ItemKind::Resource)
+    }
+}
+
+/// How the operator curated a pinned prompt or resource: listed under another name, or hidden.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ItemCuration {
+    pub alias: Option<String>,
+    pub hidden: bool,
+}
+
+/// The hash of a prompt's or a resource's definition, as [`definition_hash`] is a tool's.
+pub fn item_hash(kind: ItemKind, definition: &Value) -> String {
+    use sha2::Digest;
+    let mut text = format!("{}\0", kind.as_str());
+    for k in kind.hashed() {
+        text.push_str(k);
+        text.push('\0');
+        canonical(definition.get(*k).unwrap_or(&Value::Null), &mut text);
+        text.push('\0');
+    }
+    hex::encode(sha2::Sha256::digest(text.as_bytes()))
+}
+
+/// Why a prompt or a resource an upstream lists can't be pinned, if it can't: its name is what a
+/// rule names (as a tool's), and a resource has one `uri` or one `uriTemplate`, an absolute URI of
+/// at most 2 KiB with no control or invisible characters.
+pub fn item_problem(kind: ItemKind, definition: &Value) -> Option<&'static str> {
+    if !tool_name_ok(definition["name"].as_str().unwrap_or_default()) {
+        return Some("its name can't be listed (letters, digits, _ - . only, up to 94)");
+    }
+    if serde_json::to_string(definition).map_or(true, |s| s.len() > DEFINITION_MAX) {
+        return Some("its definition is over 64 KiB");
+    }
+    if kind == ItemKind::Resource {
+        let uri = match (definition["uri"].as_str(), definition["uriTemplate"].as_str()) {
+            (Some(u), None) | (None, Some(u)) => u,
+            _ => return Some("a resource has one uri or one uriTemplate"),
+        };
+        let scheme = uri.split_once(':').map(|(s, _)| s).unwrap_or_default();
+        let shaped = !scheme.is_empty() && scheme.starts_with(|c: char| c.is_ascii_alphabetic()) && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+        if !shaped || uri.len() > URI_MAX || uri.chars().any(|c| c.is_control() || c.is_whitespace() || roll_auth::lockdown::invisible(c)) {
+            return Some("its URI isn't an absolute URI of at most 2 KiB");
+        }
+    }
+    None
+}
+
+/// A resource's URI, or one read from a template, at most.
+pub const URI_MAX: usize = 2048;
+
+/// Whether `uri` is one `template` (RFC 6570) stands for: its literal text exactly, and each
+/// expression a run of characters, without `/`, `?` or `#` unless it's reserved (`{+path}`,
+/// `{#frag}`). Never more than the template reaches: a read of a template's resource is about a
+/// URI it names.
+pub fn template_matches(template: &str, uri: &str) -> bool {
+    // The template as literal parts and the expressions between them.
+    enum Part<'a> {
+        Text(&'a str),
+        Expr(bool),
+    }
+    let mut parts = Vec::new();
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        let Some(close) = rest[open..].find('}') else { return false };
+        parts.push(Part::Text(&rest[..open]));
+        let expr = &rest[open + 1..open + close];
+        parts.push(Part::Expr(expr.starts_with('+') || expr.starts_with('#')));
+        rest = &rest[open + close + 1..];
+    }
+    parts.push(Part::Text(rest));
+    fn walk(parts: &[Part<'_>], uri: &str) -> bool {
+        match parts.split_first() {
+            None => uri.is_empty(),
+            Some((Part::Text(t), more)) => uri.strip_prefix(t).is_some_and(|u| walk(more, u)),
+            Some((Part::Expr(reserved), more)) => {
+                // Each length the expression could take, shortest first (templates are short).
+                for (end, c) in uri.char_indices().chain(std::iter::once((uri.len(), '\0'))) {
+                    if walk(more, &uri[end..]) {
+                        return true;
+                    }
+                    if end == uri.len() || (!reserved && matches!(c, '/' | '?' | '#')) {
+                        return false;
+                    }
+                }
+                false
+            }
+        }
+    }
+    walk(&parts, uri)
+}
+
+/// A change to a pinned prompt's or resource's curation: `None` leaves a field as it is.
+#[derive(Clone, Debug, Default)]
+pub struct CurateItem {
+    pub alias: Option<Option<String>>,
+    pub hidden: Option<bool>,
+}
+
+const ITEM: &str = "kind, name, definition, hash, alias, hidden";
+
+fn item_row(r: &code_sql::Row<'_>) -> code_sql::Result<PinnedItem> {
+    let (kind, definition): (String, String) = (r.get(0)?, r.get(2)?);
+    Ok(PinnedItem {
+        // A row whose kind doesn't read is offered as neither (a prompt nobody can find).
+        kind: ItemKind::parse(&kind).unwrap_or(ItemKind::Prompt),
+        name: r.get(1)?,
+        definition: serde_json::from_str(&definition).unwrap_or(Value::Null),
+        hash: r.get(3)?,
+        curation: ItemCuration { alias: r.get(4)?, hidden: r.get::<_, i64>(5)? != 0 },
+    })
+}
+
 /// A pin's curation from its five columns (alias, description, hidden, curated_action,
 /// resource_arg), the first at `from`.
 fn curation_at(r: &code_sql::Row<'_>, from: usize) -> code_sql::Result<Curation> {
@@ -498,11 +720,12 @@ fn curation_at(r: &code_sql::Row<'_>, from: usize) -> code_sql::Result<Curation>
     })
 }
 
-const COLUMNS: &str = "id, name, url, cred_header, cred_scheme, protocol, reviewed_at, reviewed_by, created_at, created_by, auth, oauth_issuer, oauth_client_id, oauth_client_how, oauth_scopes, calls_per_minute, per_caller_per_minute, in_project";
+const COLUMNS: &str = "id, name, url, cred_header, cred_scheme, protocol, reviewed_at, reviewed_by, created_at, created_by, auth, oauth_issuer, oauth_client_id, oauth_client_how, oauth_scopes, calls_per_minute, per_caller_per_minute, in_project, cred_ref";
 
 fn upstream_row(r: &code_sql::Row<'_>) -> code_sql::Result<Upstream> {
     let header: Option<String> = r.get(3)?;
     let scheme: Option<String> = r.get(4)?;
+    let reference: Option<String> = r.get(18)?;
     let auth: String = r.get(10)?;
     // A row whose mode doesn't read is the one that sends nobody's credential anywhere.
     let auth = Auth::parse(&auth).unwrap_or(Auth::Oauth);
@@ -514,7 +737,7 @@ fn upstream_row(r: &code_sql::Row<'_>) -> code_sql::Result<Upstream> {
         id: r.get(0)?,
         name: r.get(1)?,
         url: r.get(2)?,
-        credential: header.map(|header| CredentialView { header, scheme }),
+        credential: header.map(|header| CredentialView { header, scheme, reference }),
         auth,
         oauth,
         protocol: r.get(5)?,
@@ -662,14 +885,17 @@ impl Access {
         Ok(self.store.db.read(|c| c.query_row("SELECT id FROM mcp_upstreams WHERE id = ? OR name = ?", params![id_or_name, id_or_name], |r| r.get(0)).optional())?)
     }
 
-    /// A new upstream. `seal` seals its credential to the new id (rolld's key); what's stored is
-    /// only what it answers. With `oauth` it takes each person's own authorization, and no
+    /// A new upstream. A literal credential is sealed to the new id (rolld's key); what's stored
+    /// is only what it answers. With `oauth` it takes each person's own authorization, and no
     /// credential of the operator's.
     ///
     /// With `project` it's that workspace project's (docs/mcp.md, "In a project"): at home there
     /// and on its canvas, and never deployment-wide. A project that isn't there is a 404, and one
-    /// that can't be made its home leaves nothing registered.
-    pub fn create_upstream(&self, name: &str, url: &str, credential: Option<(CredentialView, SealFn<'_>)>, oauth: Option<NewOauth<'_>>, limits: Limits, at: Registration<'_>) -> Result<Upstream> {
+    /// that can't be made its home leaves nothing registered. Only such an upstream's credential
+    /// may be a `roll://` reference: it's bound once the upstream is at home in its project (roll
+    /// secrets reads a reference for the project holding the resource), and a refusal leaves
+    /// nothing registered either.
+    pub fn create_upstream(&self, name: &str, url: &str, credential: Option<NewCredential<'_>>, oauth: Option<NewOauth<'_>>, limits: Limits, at: Registration<'_>) -> Result<Upstream> {
         let Registration { project, by: created_by } = at;
         if let Some(why) = name_problem(name).or_else(|| limits.problem()) {
             return Err(Error::BadRequest(why));
@@ -685,6 +911,11 @@ impl Access {
         if oauth.is_some() && credential.is_some() {
             return Err(Error::BadRequest("an oauth upstream takes each person's own authorization: it has no credential of the operator's".into()));
         }
+        let bind = match credential.as_ref().map(|c| &c.keep) {
+            Some(Keep::Bind(_)) if ws.is_none() => return Err(Error::BadRequest("a roll:// credential is read from the upstream's project: register it in one (project), or send the value".into())),
+            Some(Keep::Bind(f)) => Some(*f),
+            _ => None,
+        };
         let id = new_id(ID_PREFIX);
         let auth = if oauth.is_some() { Auth::Oauth } else { Auth::Shared };
         let (issuer, client_id, scopes) = oauth.as_ref().map(|o| (o.issuer.clone(), o.client_id.clone(), o.scopes.clone())).unwrap_or_default();
@@ -693,10 +924,14 @@ impl Access {
             None => None,
         };
         let how = client_id.as_ref().map(|_| "operator");
-        let sealed = match &credential {
-            Some((view, seal)) => Some(SealedCredential { header: view.header.clone(), scheme: view.scheme.clone(), sealed: seal(&id).map_err(Error::Internal)? }),
-            None => None,
+        let (header, scheme) = credential.as_ref().map(|c| (c.view.header.clone(), c.view.scheme.clone())).unzip();
+        let scheme = scheme.flatten();
+        let sealed = match credential.as_ref().map(|c| &c.keep) {
+            Some(Keep::Seal(seal)) => Some(seal(&id).map_err(Error::Internal)?),
+            _ => None,
         };
+        // Its maker is set once it's bound, below: until then nothing is sent with it.
+        let reference = credential.as_ref().filter(|_| bind.is_some()).and_then(|c| c.view.reference.clone());
         let now = code_sql::now_ms();
         let up = self.store.db.write(|c| {
             if c.query_row("SELECT 1 FROM mcp_upstreams WHERE name = ?", [name], |_| Ok(())).optional()?.is_some() {
@@ -707,8 +942,8 @@ impl Access {
                 return Err(Error::Conflict(format!("at most {UPSTREAMS_MAX} upstreams")));
             }
             c.execute(
-                "INSERT INTO mcp_upstreams (id, name, url, cred_header, cred_scheme, cred_sealed, protocol, reviewed_at, reviewed_by, created_at, created_by, auth, oauth_issuer, oauth_client_id, oauth_client_how, oauth_client_sealed, oauth_scopes, calls_per_minute, per_caller_per_minute, in_project) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                params![id, name, url, sealed.as_ref().map(|s| s.header.clone()), sealed.as_ref().and_then(|s| s.scheme.clone()), sealed.as_ref().map(|s| s.sealed.clone()), now, created_by, auth.as_str(), issuer, client_id, how, client_sealed, scopes, limits.calls_per_minute.map(i64::from), limits.per_caller_per_minute.map(i64::from), i64::from(ws.is_some())],
+                "INSERT INTO mcp_upstreams (id, name, url, cred_header, cred_scheme, cred_sealed, cred_ref, protocol, reviewed_at, reviewed_by, created_at, created_by, auth, oauth_issuer, oauth_client_id, oauth_client_how, oauth_client_sealed, oauth_scopes, calls_per_minute, per_caller_per_minute, in_project) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![id, name, url, header, scheme, sealed, reference, now, created_by, auth.as_str(), issuer, client_id, how, client_sealed, scopes, limits.calls_per_minute.map(i64::from), limits.per_caller_per_minute.map(i64::from), i64::from(ws.is_some())],
             )?;
             Ok::<_, Error>(c.query_row(&format!("SELECT {COLUMNS} FROM mcp_upstreams WHERE id = ?"), [&id], upstream_row)?)
         })?;
@@ -723,6 +958,15 @@ impl Access {
             // operator's to remove.
             let _ = self.delete_upstream(&id);
             return Err(workspace_error(e));
+        }
+        // Its reference, bound now that it's at home: who chose it is kept here, where no tenant
+        // writes. A refusal leaves nothing registered.
+        if let Some(bind) = bind {
+            let kept = bind(&id, p).and_then(|maker| Ok(self.store.db.write(|c| c.execute("UPDATE mcp_upstreams SET cred_maker = ? WHERE id = ?", params![maker, id]))?));
+            if let Err(e) = kept {
+                let _ = self.delete_upstream(&id);
+                return Err(e);
+            }
         }
         Ok(Upstream { project: Some(p.to_string()), ..up })
     }
@@ -749,6 +993,7 @@ impl Access {
             c.execute("DELETE FROM mcp_upstream_connections WHERE upstream_id = ?", [id])?;
             c.execute("DELETE FROM mcp_upstream_connects WHERE upstream_id = ?", [id])?;
             c.execute("DELETE FROM mcp_upstream_tools WHERE upstream_id = ?", [id])?;
+            c.execute("DELETE FROM mcp_upstream_items WHERE upstream_id = ?", [id])?;
             Ok::<_, Error>((c.execute("DELETE FROM mcp_upstreams WHERE id = ?", [id])?, dropped))
         })?;
         if n == 0 {
@@ -958,17 +1203,50 @@ impl Access {
             client: None,
             user: Some(by.to_string()).filter(|b| b.starts_with("usr_")),
             connection: None,
+            rule: None,
         });
     }
 
-    /// An upstream's credential as stored (sealed), by id.
-    pub fn upstream_credential(&self, id: &str) -> Result<Option<SealedCredential>> {
-        let row: Option<(Option<String>, Option<String>, Option<String>)> =
-            self.store.db.read(|c| c.query_row("SELECT cred_header, cred_scheme, cred_sealed FROM mcp_upstreams WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional())?;
+    /// An upstream's credential as stored (sealed, or a reference and its maker), by id.
+    pub fn upstream_credential(&self, id: &str) -> Result<Option<StoredCredential>> {
+        type Row = (Option<String>, Option<String>, Option<String>, Option<String>, Option<String>);
+        let row: Option<Row> = self.store.db.read(|c| {
+            c.query_row("SELECT cred_header, cred_scheme, cred_sealed, cred_ref, cred_maker FROM mcp_upstreams WHERE id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).optional()
+        })?;
         Ok(match row {
-            Some((Some(header), scheme, Some(sealed))) => Some(SealedCredential { header, scheme, sealed }),
+            Some((Some(header), scheme, _, Some(reference), maker)) => Some(StoredCredential { header, scheme, kept: Kept::Ref { reference, maker } }),
+            Some((Some(header), scheme, Some(sealed), None, _)) => Some(StoredCredential { header, scheme, kept: Kept::Sealed(sealed) }),
             _ => None,
         })
+    }
+
+    /// One row of the audit log for a request to `upstream` roll didn't send because its
+    /// `roll://` credential didn't read as its maker (source `gateway`, route
+    /// `mcp.credential.unavailable`): who chose it and roll secrets' reason. Never a value.
+    pub fn credential_unavailable(&self, upstream: &str, maker: Option<&str>, why: &str) {
+        self.store.audit(&crate::store::AuditEvent {
+            id: new_id("aud"),
+            at: code_sql::now_ms(),
+            grant_id: None,
+            grant_name: None,
+            source: "gateway".into(),
+            tool: None,
+            method: "-".into(),
+            route: "mcp.credential.unavailable".into(),
+            product: Some("mcp".into()),
+            action: None,
+            resource: Some(upstream.to_string()),
+            decision: "refused".into(),
+            approval: None,
+            status: 409,
+            args: Some(serde_json::json!({ "maker": maker, "why": why })),
+            ip: None,
+            duration_ms: 0,
+            client: None,
+            connection: None,
+            rule: None,
+            user: maker.filter(|m| m.starts_with("usr_")).map(str::to_string),
+        });
     }
 
     /// The tools pinned for an upstream, by id.
@@ -981,6 +1259,42 @@ impl Access {
         Ok(self.store.db.read(|c| c.query_row(&format!("SELECT {PIN} FROM mcp_upstream_tools WHERE upstream_id = ? AND name = ?"), params![id, tool], pinned_row).optional())?)
     }
 
+    /// The prompts and resources pinned for an upstream, by id.
+    pub fn pinned_items(&self, id: &str) -> Result<Vec<PinnedItem>> {
+        Ok(self.store.db.read(|c| c.query(&format!("SELECT {ITEM} FROM mcp_upstream_items WHERE upstream_id = ? ORDER BY kind, name"), [id], item_row))?)
+    }
+
+    /// Curate one pinned prompt or resource of an upstream (by id): its alias (a name like a
+    /// tool's, never another of its kind's own name or alias) and whether it's hidden. The pin
+    /// itself is never touched.
+    pub fn curate_item(&self, id: &str, kind: ItemKind, name: &str, change: &CurateItem) -> Result<PinnedItem> {
+        if let Some(Some(alias)) = &change.alias
+            && !tool_name_ok(alias)
+        {
+            return Err(Error::BadRequest("an alias is a name like a tool's: letters, digits, _ - . only, up to 94".into()));
+        }
+        self.store.db.write(|c| {
+            let found = c.query_row(&format!("SELECT {ITEM} FROM mcp_upstream_items WHERE upstream_id = ? AND kind = ? AND name = ?"), params![id, kind.as_str(), name], item_row).optional()?;
+            let Some(mut item) = found else {
+                return Err(Error::NotFound(format!("no such {} is pinned for this upstream: only a pinned one is curated", kind.as_str())));
+            };
+            if let Some(alias) = &change.alias {
+                item.curation.alias = alias.clone().filter(|a| *a != item.name);
+            }
+            if let Some(hidden) = change.hidden {
+                item.curation.hidden = hidden;
+            }
+            if let Some(alias) = &item.curation.alias {
+                let taken = c.query_row("SELECT 1 FROM mcp_upstream_items WHERE upstream_id = ? AND kind = ? AND name != ? AND (name = ? OR alias = ?)", params![id, kind.as_str(), name, alias, alias], |_| Ok(())).optional()?;
+                if taken.is_some() {
+                    return Err(Error::Conflict(format!("another {} of this upstream is listed as {alias}: an alias names one", kind.as_str())));
+                }
+            }
+            c.execute("UPDATE mcp_upstream_items SET alias = ?, hidden = ? WHERE upstream_id = ? AND kind = ? AND name = ?", params![item.curation.alias, i64::from(item.curation.hidden), id, kind.as_str(), name])?;
+            Ok(item)
+        })
+    }
+
     /// A review: the upstream's pins replaced whole by `definitions` (each hashed and classed
     /// here), in one write. Every tool listed before and not now is no longer pinned. A tool
     /// pinned before and now keeps its curation (the operator's, whatever the upstream changed;
@@ -989,9 +1303,21 @@ impl Access {
     /// refuses the review: two tools are never listed under one name. So does a resource
     /// argument the tool no longer takes as a string: rules that name its values would decide
     /// calls by an argument the tool doesn't act on.
-    pub fn pin(&self, id: &str, protocol: &str, definitions: &[Value], reviewed_by: &str) -> Result<Vec<Pinned>> {
+    ///
+    /// Its prompts and resources (`items`) are replaced whole in the same write, each keeping its
+    /// curation as a tool does.
+    pub fn pin(&self, id: &str, protocol: &str, definitions: &[Value], items: &[(ItemKind, Value)], reviewed_by: &str) -> Result<Vec<Pinned>> {
         if definitions.len() > TOOLS_MAX {
             return Err(Error::BadRequest(format!("an upstream pins at most {TOOLS_MAX} tools")));
+        }
+        let mut new_items: Vec<(PinnedItem, String)> = Vec::new();
+        for (kind, d) in items {
+            let name = d["name"].as_str().unwrap_or_default();
+            let text = serde_json::to_string(d).map_err(|e| Error::Internal(e.to_string()))?;
+            if item_problem(*kind, d).is_some() || new_items.iter().any(|(p, _)| p.kind == *kind && p.name == name) || new_items.iter().filter(|(p, _)| p.kind == *kind).count() >= TOOLS_MAX {
+                return Err(Error::BadRequest(format!("{} {name:?} can't be pinned (its name, its size, its URI, or listed twice)", kind.as_str())));
+            }
+            new_items.push((PinnedItem { kind: *kind, name: name.to_string(), definition: d.clone(), hash: item_hash(*kind, d), curation: ItemCuration::default() }, text));
         }
         let mut pins = Vec::new();
         for d in definitions {
@@ -1026,6 +1352,18 @@ impl Access {
                     )));
                 }
                 out.push(Pinned { curation, ..p.clone() });
+            }
+            let kept: Vec<(String, String, ItemCuration)> = c.query("SELECT kind, name, alias, hidden FROM mcp_upstream_items WHERE upstream_id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, ItemCuration { alias: r.get(2)?, hidden: r.get::<_, i64>(3)? != 0 })))?;
+            c.execute("DELETE FROM mcp_upstream_items WHERE upstream_id = ?", [id])?;
+            for (p, text) in &new_items {
+                let curation = kept.iter().find(|(k, n, _)| k == p.kind.as_str() && *n == p.name).map(|(_, _, c)| c.clone()).unwrap_or_default();
+                // An alias that is now another of its kind's own name is dropped: two are never
+                // listed under one name, and an alias is only how it's listed.
+                let alias = curation.alias.filter(|a| !new_items.iter().any(|(o, _)| o.kind == p.kind && o.name == *a));
+                c.execute(
+                    "INSERT INTO mcp_upstream_items (upstream_id, kind, name, definition, hash, alias, hidden) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    params![id, p.kind.as_str(), p.name, text, p.hash, alias, i64::from(curation.hidden)],
+                )?;
             }
             c.execute("DELETE FROM mcp_upstream_tools WHERE upstream_id = ?", [id])?;
             for (p, (_, text)) in out.iter().zip(&pins) {
@@ -1142,6 +1480,9 @@ mod tests {
         assert_eq!((held(Action::Write, Some(Action::Delete)), held(Action::Delete, Some(Action::Write)), held(Action::Read, None)), (Action::Delete, Action::Delete, Action::Read));
         assert!(name_problem("github").is_none() && name_problem("postgres").is_some() && name_problem("git_hub").is_some() && name_problem("Git").is_some());
         assert!(tool_name_ok("create_issue") && !tool_name_ok("a/b") && !tool_name_ok(""));
+        // A template's read names a URI it stands for, and nothing past it.
+        assert!(template_matches("gh://{owner}/{repo}", "gh://acme/site") && template_matches("file:///{+path}", "file:///a/b.md"));
+        assert!(!template_matches("gh://{owner}/{repo}", "gh://acme/site/x") && !template_matches("gh://{owner}", "https://acme") && !template_matches("gh://{owner", "gh://a"));
     }
 }
 

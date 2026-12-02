@@ -781,37 +781,75 @@ pub async fn put_view(ctx: &Ctx<'_>) -> EsResult<Reply> {
     Reply::acknowledged()
 }
 
+/// The expressions a view get or delete names: its `{name}` list split at commas and never
+/// trimmed (` v1` and `\t` are names, which a role must cover as written), `*` for none or for
+/// `_all` alone (`_all` in a list is a name), as Elasticsearch resolves views (index abstractions
+/// there: `views_crud_as_index_actions`).
+pub fn view_expressions(ctx: &Ctx) -> Vec<String> {
+    match ctx.path_param("name") {
+        None | Some("" | "_all") => vec!["*".to_string()],
+        Some(list) => list.split(',').map(str::to_string).collect(),
+    }
+}
+
+/// The concrete view names among `exprs`, each authorized as given; a wildcard is narrowed to
+/// the caller's views instead, and an exclusion (`-name`) only removes.
+pub fn view_names(exprs: &[String]) -> impl Iterator<Item = &str> {
+    exprs.iter().map(String::as_str).filter(|e| !e.starts_with('-') && !e.contains('*'))
+}
+
+/// The views `exprs` name, in order: a concrete name as given (it must exist), a wildcard over
+/// `listing` (the views in their listing order) kept to those `visible` allows, an exclusion
+/// removing what came before. Duplicates stay, as Elasticsearch prints them (`v1,v*`).
+fn resolve_views(listing: &[&str], exprs: &[String], visible: impl Fn(&str) -> bool) -> EsResult<Vec<String>> {
+    if let Some(missing) = view_names(exprs).find(|n| !listing.contains(n)) {
+        return Err(EsError::resource_not_found(format!("view [{missing}] not found")));
+    }
+    let mut out: Vec<String> = Vec::new();
+    for e in exprs {
+        if let Some(x) = e.strip_prefix('-') {
+            out.retain(|n| !crate::xcontent::filter::glob_match(x, n));
+        } else if e.contains('*') {
+            out.extend(listing.iter().filter(|n| crate::xcontent::filter::glob_match(e, n) && visible(n)).map(|n| n.to_string()));
+        } else {
+            out.push(e.clone());
+        }
+    }
+    Ok(out)
+}
+
+/// The views a get or delete acts on, for its caller: wildcards keep only the views the caller
+/// may act on with the API's action (concrete names were authorized before the handler).
+fn requested_views(ctx: &Ctx, st: &crate::meta::ClusterState) -> EsResult<Vec<String>> {
+    let (_, action) = crate::xpack::security::privileges::action_of(ctx.api.name());
+    let visible = crate::xpack::security::index_filter(ctx, &action);
+    let listing: Vec<&str> = datasources::hash_ordered(st, VIEWS).into_iter().filter_map(|v| v.get("name").and_then(Value::as_str)).collect();
+    resolve_views(&listing, &view_expressions(ctx), visible)
+}
+
 /// `GET _query/view[/{name}]`: views in Elasticsearch's `HashMap` order; every concrete name
 /// must exist, wildcards may match nothing.
 pub fn get_view(ctx: &Ctx) -> EsResult<Reply> {
     let st = ctx.state();
-    let all = datasources::hash_ordered(&st, VIEWS);
-    let name_of = |v: &Value| v.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
-    let view = |v: &Value| obj! { "name" => name_of(v), "query" => v.get("query").cloned().unwrap_or(Value::Null) };
-    let out: Vec<Value> = match ctx.list_param("name").filter(|n| !n.is_empty()) {
-        None => all.iter().map(|v| view(v)).collect(),
-        Some(names) => {
-            if let Some(missing) = names.iter().find(|n| !n.contains('*') && *n != "_all" && !all.iter().any(|v| name_of(v) == **n)) {
-                return Err(EsError::resource_not_found(format!("view [{missing}] not found")));
-            }
-            all.iter().filter(|v| names.iter().any(|p| p == "_all" || crate::xcontent::filter::glob_match(p, &name_of(v)))).map(|v| view(v)).collect()
-        }
-    };
+    let out: Vec<Value> = requested_views(ctx, &st)?
+        .into_iter()
+        .filter_map(|n| st.metadata.xpack.get(VIEWS, &n).map(|v| obj! { "name" => n, "query" => v.get("query").cloned().unwrap_or(Value::Null) }))
+        .collect();
     Reply::ok(obj! { "views" => Value::Arr(out) })
 }
 
-/// `DELETE _query/view/{name}`: names, wildcards and `_all`; nothing is deleted when a
+/// `DELETE _query/view/{name}`: names, wildcards and exclusions; nothing is deleted when a
 /// concrete name is missing.
 pub async fn delete_view(ctx: &Ctx<'_>) -> EsResult<Reply> {
-    let names: Vec<String> = ctx.list_param("name").unwrap_or_default();
+    let doomed = requested_views(ctx, &ctx.state())?;
+    let names: Vec<String> = view_names(&view_expressions(ctx)).map(str::to_string).collect();
     ctx.cluster
         .update(move |st| {
-            if let Some(n) = names.iter().find(|n| !n.contains('*') && *n != "_all" && st.metadata.xpack.get(VIEWS, n).is_none()) {
+            if let Some(n) = names.iter().find(|n| st.metadata.xpack.get(VIEWS, n).is_none()) {
                 return Err(EsError::resource_not_found(format!("view [{n}] not found")));
             }
-            let doomed: Vec<String> = st.metadata.xpack.iter(VIEWS).map(|(k, _)| k.clone()).filter(|k| names.iter().any(|p| p == "_all" || crate::xcontent::filter::glob_match(p, k))).collect();
-            for k in doomed {
-                store::remove(st, VIEWS, &k);
+            for k in &doomed {
+                store::remove(st, VIEWS, k);
             }
             Ok(())
         })

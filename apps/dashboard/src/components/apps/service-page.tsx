@@ -1,7 +1,7 @@
 import { HorizonMark } from "@roll/brand";
 import { useNavigate } from "@tanstack/react-router";
 import { ArrowLeft, ChevronDown, ExternalLink, Moon, Pause, Play, Rocket, RotateCw, Sun } from "lucide-react";
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { Suspense, useCallback, useEffect, useState, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import {
   appsApi,
@@ -24,17 +24,12 @@ import { AppShell } from "../app-shell";
 import { btn, Connecting, EmptyPanel, input, Offline, primary } from "../ui";
 import { Deployments } from "./deployments";
 import { DomainsTab } from "./domains";
-import { JobsTab } from "./jobs";
-import { ShellTab } from "./shell";
-import { FormsPanel } from "./forms";
 import { anyPending, POLL_BUSY_MS, POLL_IDLE_MS, POLL_STREAMED_MS, useDeployMark, usePageVisible } from "./live";
-import { RuntimeLogs } from "./logs";
 import { MetricsTab } from "./metrics";
-import { SettingsTab } from "./settings";
+import { SkeletonPanel } from "../loading";
+import { onDemand, useWarm } from "../on-demand";
 import { clock, RunnerError, StateBadge, SureButton, until, useRunner, type Runner } from "./shared";
-import { UsageTab } from "./usage";
 import { RedeployBanner, VariablesTab } from "./variables";
-import { EventsTab } from "./activity";
 
 export const SERVICE_TABS = ["deployments", "logs", "metrics", "events", "variables", "jobs", "shell", "domains", "usage", "settings"] as const;
 export type ServiceTab = (typeof SERVICE_TABS)[number];
@@ -329,12 +324,23 @@ function Conditions({ service, env, runner, go }: { service: Service; env: Envir
 }
 
 /** `/dashboard/apps/$id`: a service, one environment at a time. */
+// The tabs past Deployments, Metrics, Variables and Domains: most of the page's code.
+const JobsTab = onDemand(() => import("./jobs").then((m) => m.JobsTab));
+const ShellTab = onDemand(() => import("./shell").then((m) => m.ShellTab));
+const FormsPanel = onDemand(() => import("./forms").then((m) => m.FormsPanel));
+const RuntimeLogs = onDemand(() => import("./logs").then((m) => m.RuntimeLogs));
+const SettingsTab = onDemand(() => import("./settings").then((m) => m.SettingsTab));
+const UsageTab = onDemand(() => import("./usage").then((m) => m.UsageTab));
+const EventsTab = onDemand(() => import("./activity").then((m) => m.EventsTab));
+const TAB_CODE = [JobsTab, ShellTab, FormsPanel, RuntimeLogs, SettingsTab, UsageTab, EventsTab];
+
 export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBack }: { id: string; env?: string; tab?: string; logQuery?: string; logBack?: string }) {
   const navigate = useNavigate();
   const ws = useWorkspace();
   const tab: ServiceTab = SERVICE_TABS.includes(tabParam as ServiceTab) ? (tabParam as ServiceTab) : "deployments";
   const { data, state, refresh } = useService(id, envParam);
   const runner = useRunner(refresh);
+  useWarm(TAB_CODE, !!data);
   const [overview, setOverview] = useState<Overview | null>(null);
   const [adding, setAdding] = useState(false);
   // Deploy's options: a revision (Render's deploy a specific commit), no traffic (Vercel's
@@ -513,12 +519,12 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
           <p className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-[13px]">
             {env?.url && (
               <a href={env.url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 font-mono text-[12.5px] text-accent hover:underline">
-                {hostOf(env.url)} <ExternalLink className="size-3" />
+                {hostOf(env.url)} <ExternalLink className="size-3.5" />
               </a>
             )}
             {localUrl && (
               <a href={localUrl} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 font-mono text-[12.5px] text-muted hover:text-fg" title="The service's own port on this machine">
-                :{env!.port} <ExternalLink className="size-3" />
+                :{env!.port} <ExternalLink className="size-3.5" />
               </a>
             )}
           </p>
@@ -681,7 +687,7 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
         </div>
       )}
 
-      <nav className="mt-6 flex gap-1 overflow-x-auto border-b border-line [scrollbar-width:none]" aria-label="Service">
+      <nav className="mt-6 flex gap-1 overflow-x-auto scroll-fade-x border-b border-line [scrollbar-width:none]" aria-label="Service">
         {SERVICE_TABS.map((t) => (
           <button
             key={t}
@@ -697,51 +703,53 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
       </nav>
 
       <div key={`${tab}:${envName}`} className="rise mt-5">
-        {!env && tab !== "settings" ? (
-          <p className="text-[13px] text-muted">
-            {service.source.kind === "upload" ? (
-              <>
-                Nothing's deployed to {envName} yet. From the app's directory, run <code className="font-mono text-fg">roll up -s {service.name}{envName !== PRODUCTION ? ` -e ${envName}` : ""}</code>.
-              </>
-            ) : (
-              <>Nothing's deployed to {envName} yet. Deploy builds the source and rolls it out here.</>
-            )}
-          </p>
-        ) : tab === "deployments" ? (
-          <Deployments service={service.id} name={service.name} env={env!} deploys={data.deploys} runner={runner} own={service.run.type === "web" && !(service.run.volume && !service.run.volume.shared)} upload={service.source.kind === "upload"} explains={service.source.kind === "repo"} />
-        ) : tab === "logs" ? (
-          <RuntimeLogs service={service.id} env={envName} retentionDays={env?.log_retention_days ?? 7} initialFilter={logQuery} initialDays={Number(logBack) || undefined} onSearch={logUrl} onGroup={() => go({ tab: "metrics" })} />
-        ) : tab === "metrics" ? (
-          <MetricsTab service={service.id} env={envName} memoryMb={service.run.memory_mb} maxInstances={service.run.max_instances} cpus={service.run.cpu} latencyTarget={service.run.latency_target_ms} />
-        ) : tab === "variables" ? (
-          <VariablesTab service={service.id} project={service.project} env={env!} envs={service.environments.map((e) => e.name).filter((n) => n !== env!.name)} runner={runner} onRedeploy={redeploy} />
-        ) : tab === "jobs" ? (
-          <JobsTab service={service.id} env={envName} runner={runner} cron={service.run.type === "cron"} schedules={service.run.schedules ?? []} states={env?.schedules} />
-        ) : tab === "shell" ? (
-          <ShellTab service={service.id} env={envName} instances={env?.instances} />
-        ) : tab === "domains" ? (
-          <DomainsTab service={service.id} env={env!} runner={runner} />
-        ) : tab === "usage" ? (
-          <UsageTab service={service.id} env={envName} prices={overview?.prices ?? null} />
-        ) : tab === "events" ? (
-          <div className="space-y-6">
-            <FormsPanel service={service.id} env={envName} runner={runner} />
-            <EventsTab service={service.id} changed={`${data.deploys?.[0]?.id ?? ""}:${data.deploys?.[0]?.status ?? ""}:${env?.state ?? ""}`} />
-          </div>
-        ) : (
-          <SettingsTab
-            service={service}
-            env={env}
-            prices={overview?.prices ?? null}
-            onEnvDeleted={() => go({ env: PRODUCTION })}
-            projectName={project?.name ?? service.project}
-            runner={runner}
-            onDeleted={() => {
-              workspace.forget("service", service.id);
-              void navigate({ href: project ? `/dashboard/projects/${encodeURIComponent(project.id)}` : "/dashboard" });
-            }}
-          />
-        )}
+        <Suspense fallback={<SkeletonPanel rows={6} />}>
+          {!env && tab !== "settings" ? (
+            <p className="text-[13px] text-muted">
+              {service.source.kind === "upload" ? (
+                <>
+                  Nothing's deployed to {envName} yet. From the app's directory, run <code className="font-mono text-fg">roll up -s {service.name}{envName !== PRODUCTION ? ` -e ${envName}` : ""}</code>.
+                </>
+              ) : (
+                <>Nothing's deployed to {envName} yet. Deploy builds the source and rolls it out here.</>
+              )}
+            </p>
+          ) : tab === "deployments" ? (
+            <Deployments service={service.id} name={service.name} env={env!} deploys={data.deploys} runner={runner} own={service.run.type === "web" && !(service.run.volume && !service.run.volume.shared)} upload={service.source.kind === "upload"} explains={service.source.kind === "repo"} />
+          ) : tab === "logs" ? (
+            <RuntimeLogs service={service.id} env={envName} retentionDays={env?.log_retention_days ?? 7} initialFilter={logQuery} initialDays={Number(logBack) || undefined} onSearch={logUrl} onGroup={() => go({ tab: "metrics" })} />
+          ) : tab === "metrics" ? (
+            <MetricsTab service={service.id} env={envName} memoryMb={service.run.memory_mb} maxInstances={service.run.max_instances} cpus={service.run.cpu} latencyTarget={service.run.latency_target_ms} />
+          ) : tab === "variables" ? (
+            <VariablesTab service={service.id} project={service.project} env={env!} envs={service.environments.map((e) => e.name).filter((n) => n !== env!.name)} runner={runner} onRedeploy={redeploy} />
+          ) : tab === "jobs" ? (
+            <JobsTab service={service.id} env={envName} runner={runner} cron={service.run.type === "cron"} schedules={service.run.schedules ?? []} states={env?.schedules} />
+          ) : tab === "shell" ? (
+            <ShellTab service={service.id} env={envName} instances={env?.instances} />
+          ) : tab === "domains" ? (
+            <DomainsTab service={service.id} env={env!} runner={runner} />
+          ) : tab === "usage" ? (
+            <UsageTab service={service.id} env={envName} prices={overview?.prices ?? null} />
+          ) : tab === "events" ? (
+            <div className="space-y-6">
+              <FormsPanel service={service.id} env={envName} runner={runner} />
+              <EventsTab service={service.id} changed={`${data.deploys?.[0]?.id ?? ""}:${data.deploys?.[0]?.status ?? ""}:${env?.state ?? ""}`} />
+            </div>
+          ) : (
+            <SettingsTab
+              service={service}
+              env={env}
+              prices={overview?.prices ?? null}
+              onEnvDeleted={() => go({ env: PRODUCTION })}
+              projectName={project?.name ?? service.project}
+              runner={runner}
+              onDeleted={() => {
+                workspace.forget("service", service.id);
+                void navigate({ href: project ? `/dashboard/projects/${encodeURIComponent(project.id)}` : "/dashboard" });
+              }}
+            />
+          )}
+        </Suspense>
       </div>
     </AppShell>
   );

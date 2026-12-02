@@ -10,6 +10,19 @@ pub enum Search {
     /// Clusters: create, list, show, delete, branch, rotate the password, unload.
     #[command(subcommand, alias = "cluster")]
     Clusters(Clusters),
+    /// Put a cluster back in place, under its own name, URL and password: to a moment inside its
+    /// history window (`--at`: its indices as they were then; users, keys and settings as they
+    /// are; what it holds now kept as an undo copy, printed), or to a copy of it (`--from`: an
+    /// undo copy, which undoes such a reset, or a branch of it made without `--at`).
+    Reset {
+        cluster: String,
+        /// Unix seconds, or how long ago (30s, 15m, 2h, 1d).
+        #[arg(long, conflicts_with = "from", required_unless_present = "from")]
+        at: Option<String>,
+        /// The copy to put back: its name or id.
+        #[arg(long)]
+        from: Option<String>,
+    },
     /// Run one REST request, e.g. `roll search request app GET /_cat/indices?v`.
     Request {
         cluster: String,
@@ -733,6 +746,9 @@ pub enum Clusters {
         /// (admin or owner), and its members reach it by theirs. Without it, the cluster is yours.
         #[arg(long)]
         project: Option<String>,
+        /// Without the daily snapshot policy new clusters get (`cloud-snapshot-policy`).
+        #[arg(long)]
+        no_backups: bool,
     },
     /// Show a cluster: state, URL, indices, branches.
     Show { cluster: String },
@@ -770,6 +786,13 @@ pub enum Clusters {
         /// Remove the spend cap.
         #[arg(long)]
         no_spend_cap: bool,
+        /// How far back it can be reset or branched (90m, 7d; up to the node's maximum), or
+        /// `default` for the node's.
+        #[arg(long)]
+        history: Option<String>,
+        /// Keep a reset's undo copy instead of deleting it when it expires.
+        #[arg(long)]
+        keep: bool,
     },
     /// Delete a cluster (restorable for the node's window, 7 days by default; branches keep
     /// their data).
@@ -825,6 +848,28 @@ pub enum Clusters {
 
 fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64
+}
+
+/// Seconds as the largest whole unit: `14d`, `36h`, `90m`, `45s`.
+fn span(secs: i64) -> String {
+    match secs {
+        s if s % 86_400 == 0 => format!("{}d", s / 86_400),
+        s if s % 3600 == 0 => format!("{}h", s / 3600),
+        s if s % 60 == 0 => format!("{}m", s / 60),
+        s => format!("{s}s"),
+    }
+}
+
+/// A Unix time from now: `in 23h`, `5m ago`.
+fn ago_or_in(t: i64) -> String {
+    let d = t - now();
+    let round = |s: i64| match s {
+        s if s >= 86_400 => format!("{}d", s / 86_400),
+        s if s >= 3600 => format!("{}h", s / 3600),
+        s if s >= 60 => format!("{}m", s / 60),
+        s => format!("{s}s"),
+    };
+    if d >= 0 { format!("in {}", round(d)) } else { format!("{} ago", round(-d)) }
 }
 
 /// `--at`: unix seconds, or a duration ago (`90s`, `15m`, `2h`, `1d`).
@@ -1627,6 +1672,24 @@ pub async fn run(api: &Api, as_json: bool, cmd: Search) -> anyhow::Result<()> {
             };
             api.post(&path, json!({ "query": read_body(&query)? })).await?
         }
+        Search::Reset { cluster, at: when, from } => {
+            let c = find(api, &cluster).await?;
+            let body = match (when, from) {
+                (Some(w), _) => json!({ "at": at(&w, now())? }),
+                (None, Some(f)) => json!({ "from": s(&find(api, &f).await?["id"]) }),
+                (None, None) => bail!("give --at or --from"),
+            };
+            let v = api.post(&format!("/v1/search/clusters/{}/reset", s(&c["id"])), body).await?;
+            if !as_json {
+                println!("reset {} ({}) in place", s(&v["name"]), s(&v["id"]));
+                if let Some(u) = v["undo"].as_object() {
+                    let expires = u.get("expires_at").and_then(Value::as_i64).map(|t| format!(", deleted after {}", ago_or_in(t))).unwrap_or_default();
+                    println!("what it held is kept as {} ({}){expires}: `roll search reset {} --from {}` undoes it", s(&u["name"]), s(&u["id"]), s(&v["name"]), s(&u["name"]));
+                }
+                return Ok(());
+            }
+            v
+        }
         Search::Request { cluster, method, path, body } => {
             let c = find(api, &cluster).await?;
             // Sent as text, byte for byte (the control plane labels it JSON, or NDJSON for
@@ -1684,11 +1747,14 @@ pub async fn run(api: &Api, as_json: bool, cmd: Search) -> anyhow::Result<()> {
                 }
                 v
             }
-            Clusters::Create { name, flavor, idle, max_in_flight, max_body_mb, destructive_requires_name, protected, project } => {
-                let body = json!({
+            Clusters::Create { name, flavor, idle, max_in_flight, max_body_mb, destructive_requires_name, protected, project, no_backups } => {
+                let mut body = json!({
                     "name": name, "flavor": flavor, "idle_timeout_s": idle, "max_in_flight": max_in_flight, "max_body_mb": max_body_mb,
                     "destructive_requires_name": destructive_requires_name, "protected": protected,
                 });
+                if no_backups {
+                    body["backups"] = json!(false);
+                }
                 let v = match project {
                     Some(p) => crate::preview::in_project(api, &crate::preview::project_id(api, &p).await?).post("/v1/search/clusters", body).await?,
                     None => api.post("/v1/search/clusters", body).await?,
@@ -1709,6 +1775,12 @@ pub async fn run(api: &Api, as_json: bool, cmd: Search) -> anyhow::Result<()> {
                     println!("idle      {}", if idle == 0 { "always loaded".to_string() } else { format!("{idle}s") });
                     println!("limits    {} in flight, {} MiB bodies", s(&v["max_in_flight"]), s(&v["max_body_mb"]));
                     println!("protected {}", if v["protected"].as_bool() == Some(true) { "yes: only admins change data" } else { "no" });
+                    let window = v["history_window_s"].as_i64().unwrap_or(0);
+                    let own = if v["history_s"].is_null() { " (the node's default)" } else { "" };
+                    println!("history   {}{own}; history and snapshots keep {} more", if window == 0 { "none".to_string() } else { span(window) }, bytes(v["kept_bytes"].as_f64().unwrap_or(0.0)));
+                    if let Some(t) = v["expires_at"].as_i64() {
+                        println!("expires   {} (a reset's undo copy; `set --keep` keeps it)", ago_or_in(t));
+                    }
                     print_allowlist(&v);
                     println!("created   {}", ago(v["created_at"].as_i64().unwrap_or(0)));
                     for b in v["branches"].as_array().into_iter().flatten() {
@@ -1718,7 +1790,7 @@ pub async fn run(api: &Api, as_json: bool, cmd: Search) -> anyhow::Result<()> {
                 }
                 v
             }
-            Clusters::Set { cluster, flavor, idle, max_in_flight, max_body_mb, destructive_requires_name, protected, allow, allow_any, spend_cap, no_spend_cap } => {
+            Clusters::Set { cluster, flavor, idle, max_in_flight, max_body_mb, destructive_requires_name, protected, allow, allow_any, spend_cap, no_spend_cap, history, keep } => {
                 let c = find(api, &cluster).await?;
                 let mut body = json!({
                     "flavor": flavor, "idle_timeout_s": idle, "max_in_flight": max_in_flight, "max_body_mb": max_body_mb,
@@ -1729,6 +1801,14 @@ pub async fn run(api: &Api, as_json: bool, cmd: Search) -> anyhow::Result<()> {
                 }
                 if spend_cap.is_some() || no_spend_cap {
                     body["spend_cap_usd"] = json!(spend_cap);
+                }
+                match history.as_deref() {
+                    None => {}
+                    Some("default") => body["history_s"] = Value::Null,
+                    Some(h) => body["history_s"] = json!(crate::storage::duration(h).context("--history")?),
+                }
+                if keep {
+                    body["expires_at"] = Value::Null;
                 }
                 let v = api.call(reqwest::Method::PATCH, &format!("/v1/search/clusters/{}", s(&c["id"])), Some(body)).await?;
                 if !as_json {

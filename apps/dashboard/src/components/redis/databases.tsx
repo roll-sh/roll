@@ -181,7 +181,7 @@ function DatabaseList({
                     {d.name}
                     {parent && (
                       <span className="flex items-center gap-1 truncate text-[11px] text-subtle">
-                        <GitBranch className="size-3" /> {parent}
+                        <GitBranch className="size-3.5" /> {parent}
                       </span>
                     )}
                   </p>
@@ -260,8 +260,10 @@ function CreateRedis({
         if (valid) onCreate(name, settings);
       }}
     >
+      <p className="text-[13px] font-medium text-fg">New database</p>
       <div className="flex flex-wrap items-center gap-2">
         <input
+          aria-label="Database name"
           autoFocus
           value={name}
           onChange={(e) => setName(e.target.value)}

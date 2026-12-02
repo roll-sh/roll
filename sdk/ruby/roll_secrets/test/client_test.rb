@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "minitest/autorun"
+require "pp"
 require "roll_secrets"
 require "tmpdir"
 require_relative "fake_server"
@@ -18,14 +19,22 @@ FROM_RUST = {
   "ct" => "ynCWA9hcEEbY57aJSraE_2EF7dVVVHEZcQKs45UeXnOWMVc3Fg6lLgCp2YO8kBSphzOUGSYDPA1XdwZl6A7UrOU"
 }.freeze
 
-# A box sealed by @roll/secrets' sealTo (the same box as the server's seal_to): the same vector as
-# sdk/go/secrets and sdk/python/roll_secrets.
-CONTEXT = "roll-secrets:prj_a:production:app:web"
+# Its seal_version 2 vector: the same values, sealed for the folder /api.
+FROM_RUST_V2 = {
+  "v" => 1,
+  "epk" => "tlPdavb3YZY1q4NDLlEHzoaXY9yfJfyqjs_-8xU0Zlc",
+  "nonce" => "pFQ_N3bty1ao5Qsw",
+  "ct" => "Jyma6EjgodjfWNIok_lLow6nn_Bi4GMlvkaulkA91qcagBdp_6M_yIqi_we2qtxN7Q4Psl1UY2lCe07qr8M5VXw"
+}.freeze
+
+# A box sealed by rolld's seal_to, as a seal_version 2 resolve of prj_a's production root for
+# app:web is: the same vector as sdk/go/secrets and sdk/python/roll_secrets.
+CONTEXT = "roll-secrets:v2:prj_a:production:/:app:web"
 BOX = {
   "v" => 1,
-  "epk" => "aAGjVaESpknkSH_uG48K1a_unnp97Gh4uRwOYWrjHkk",
-  "nonce" => "yct4_uAUdnUKxskR",
-  "ct" => "-UbR7dzvRmoXgBHnbyoW00qyGY07tIB_0vx6VrXQhPPRNns7PU3irIJq5M5Xjto"
+  "epk" => "4VGo4G8Cos9YLaeRaeO2xuzOOYy2BYe7w9MvFEJjp3Y",
+  "nonce" => "ULZjxqgWrPvCD7rT",
+  "ct" => "eiOEoWgfJ3dsUzohRzqbLtxVLfxr63k6nxqE-c28sVf68sWmj_IIV0rLvi8YHEM"
 }.freeze
 
 class SealedBoxesTest < Minitest::Test
@@ -36,6 +45,9 @@ class SealedBoxesTest < Minitest::Test
     assert_raises(ArgumentError) { RollSecrets.open_sealed(FROM_RUST, VECTOR_KEY, "roll-secrets:prj_fzuo337olof3:sdk-vector:app:api") }
     assert_raises(ArgumentError) { RollSecrets.open_sealed(BOX, VECTOR_KEY, "roll-secrets:prj_a:staging:app:web") }
     assert_raises(ArgumentError) { RollSecrets.open_sealed(BOX, RollSecrets.generate_key, CONTEXT) }
+    v2 = RollSecrets.seal_context("prj_fzuo337olof3", "sdk-vector", "/api/", " app:web")
+    assert_equal '{"DATABASE_URL":"postgres://app:hunter2@db/main"}', RollSecrets.open_sealed(FROM_RUST_V2, VECTOR_KEY, v2)
+    assert_raises(ArgumentError) { RollSecrets.open_sealed(FROM_RUST_V2, VECTOR_KEY, RollSecrets.seal_context("prj_fzuo337olof3", "sdk-vector", "", "app:web")) }
   end
 end
 
@@ -82,9 +94,12 @@ class AWorkloadTest < Minitest::Test
         next FakeServer.json(401) unless headers["authorization"] == "Bearer #{state[:token]}"
         case [method, path]
         when ["POST", "#{ENV_PATH}/resolve"]
-          next FakeServer.json(400) unless [body["consumer"], body["seal_to"]] == ["app:web", RollSecrets.public_key(VECTOR_KEY)]
+          next FakeServer.json(400) unless [body["consumer"], body["seal_to"], body["seal_version"]] == ["app:web", RollSecrets.public_key(VECTOR_KEY), 2]
           FakeServer.json(200, { "sealed" => BOX, "context" => CONTEXT, "problems" => [], "leases" => [], "dynamic" => [], "linked" => ["DB_URL"],
                                  "links" => [{ "name" => "DB_URL", "kind" => "postgres", "ref" => "pg_fake" }], "sensitive" => ["DB_URL"] })
+        when ["POST", "/v1/secrets/projects/prj_a/environments/staging/resolve"]
+          # Something in between answers staging's resolve with production's box.
+          FakeServer.json(200, { "sealed" => BOX, "context" => CONTEXT, "problems" => [], "leases" => [], "dynamic" => [], "linked" => [] })
         when ["GET", "#{ENV_PATH}/digest"]
           FakeServer.json(200, { "digest" => state[:digest] })
         when ["GET", "#{ENV_PATH}/values"]
@@ -109,10 +124,22 @@ class AWorkloadTest < Minitest::Test
       assert_equal [{ "DB_URL" => "postgres://db/shop" }, ["DB_URL"], ["DB_URL"]], [sealed.values, sealed.linked, sealed.sensitive]
       assert_equal [RollSecrets::Linked.new("DB_URL", "postgres", "pg_fake")], sealed.links, "a sealed answer's lists beside the box"
       refute_includes sealed.inspect, "postgres", "inspect names keys, never values"
+      e = assert_raises(RollSecrets::SecretsError) { c.resolve_sealed("staging", "app:web", VECTOR_KEY) }
+      assert_equal "sealed_context", e.code, "production's box opened as staging"
 
       seen = Queue.new
       stop = RollSecrets::Stop.new
-      watching = Thread.new { c.watch("production", every: 0.01, stop: stop) { |v| seen << v.values["A"] } }
+      thrown = false
+      watching = Thread.new do
+        c.watch("production", every: 0.01, stop: stop) do |v|
+          # The app's first block raises: nothing is running yet, so the same values come again.
+          unless thrown
+            thrown = true
+            raise "the app's own failure"
+          end
+          seen << v.values["A"]
+        end
+      end
       begin
         assert_equal "one", pop(seen)
         lock.synchronize { state.update(digest: "d2", value: "two") }
@@ -385,6 +412,54 @@ class AWatchDeltaTest < Minitest::Test
   end
 end
 
+class AWatchAfterAFailedReadTest < Minitest::Test
+  include Pop
+
+  # A watch whose values read fails after the digest moved waits before asking again (here a 429's
+  # Retry-After), rather than going digest, values, failure as fast as the round trip allows.
+  def test_waits_before_asking_again
+    lock = Mutex.new
+    now = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+    state = { digest: "d1", limited: false, refused: nil, digests: [], reads: [] }
+    server = FakeServer.new do |_method, target, _headers, _body|
+      path, = FakeServer.split(target)
+      lock.synchronize do
+        if path.end_with?("/digest")
+          state[:digests] << now.call
+          next FakeServer.json(200, { "digest" => state[:digest] })
+        end
+        state[:reads] << now.call
+        if state[:limited]
+          state[:refused] ||= now.call
+          next FakeServer.json(429, { "error" => "too many reads", "code" => "rate_limited" }, { "Retry-After" => "1" })
+        end
+        FakeServer.json(200, { "values" => { "A" => state[:digest] }, "problems" => [], "leases" => [] })
+      end
+    end
+    c = RollSecrets::Client.new(server.url, "rlt_test", project: "prj_1")
+    seen = Queue.new
+    errors = Queue.new
+    stop = RollSecrets::Stop.new
+    watching = Thread.new { c.watch("production", every: 0.005, stop: stop, on_error: ->(e) { errors << e }) { |v| seen << v.values["A"] } }
+    assert_equal "d1", pop(seen)
+    lock.synchronize { state.update(digest: "d2", limited: true) }
+    e = pop(errors)
+    assert_equal [429, 1], [e.status, e.retry_after]
+    sleep 0.6
+    lock.synchronize do
+      # The digest still differs from what the watch holds, but nothing was asked meanwhile.
+      assert_empty state[:digests].select { |t| t > state[:refused] }, "asked again before Retry-After"
+      state[:limited] = false
+    end
+    assert_equal "d2", pop(seen)
+    assert_operator lock.synchronize { state[:reads].last - state[:refused] }, :>=, 0.95
+  ensure
+    stop&.set
+    watching&.join
+    server&.close
+  end
+end
+
 class TotpTest < Minitest::Test
   B32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
 
@@ -401,6 +476,7 @@ class TotpTest < Minitest::Test
     # Bare base32: SHA1, 6 digits, 30 s.
     t = RollSecrets.totp_at("gezd gnbv gy3t qojq gezd gnbv gy3t qojq", 59.5)
     assert_equal ["287082", 60_000, 30], [t.code, t.expires_at, t.period]
+    refute_includes t.pretty_inspect, "287082", "pp and IRB's echo leave the code out"
     e = assert_raises(ArgumentError) { RollSecrets.totp_at("otpauth://totp/x?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=9") }
     assert_equal "digits must be 6–8", e.message
   end

@@ -10,6 +10,8 @@ import {
   ListOrdered,
   LoaderCircle,
   Lock,
+  ShieldAlert,
+  ShieldCheck,
   ShieldQuestion,
   type LucideIcon,
 } from "lucide-react";
@@ -32,11 +34,83 @@ import { useMarkState } from "../mark-state";
 export { POLL_MS, Field, Segmented, useAction, type Run } from "../redis/shared";
 
 /** `public` / `private` (with a lock), next to repo names. */
+/** roll code's panels on the agents ladder (docs/code/agents-design.md): a sheet, its top edge lit. */
+export const sheet = "min-w-0 rounded-xl border border-line-2 bg-sheet inset-shadow-highlight";
+
+/** A sheet with a short title row; `hint` is one line under the title. */
+export function Sheet({
+  title,
+  hint,
+  aside,
+  className = "",
+  children,
+}: {
+  title: ReactNode;
+  hint?: ReactNode;
+  aside?: ReactNode;
+  className?: string;
+  children: ReactNode;
+}) {
+  return (
+    <section className={`${sheet} flex flex-col ${className}`}>
+      <div className="flex min-h-11 items-center justify-between gap-3 border-b border-line px-5 py-2.5">
+        <div className="min-w-0">
+          <h2 className="text-[13px] font-semibold tracking-[-0.015em]">{title}</h2>
+          {hint && <p className="mt-0.5 text-[12px] leading-snug text-subtle">{hint}</p>}
+        </div>
+        {aside}
+      </div>
+      {children}
+    </section>
+  );
+}
+
+/** One part of a rail's sheet (a change's checks, its review): a quiet label, then what it holds. */
+export function Part({ title, aside, children }: { title: ReactNode; aside?: ReactNode; children: ReactNode }) {
+  return (
+    <section className="px-4 py-4">
+      <div className="flex min-h-5 items-center justify-between gap-3">
+        <h2 className="text-[12px] font-medium text-muted">{title}</h2>
+        {aside}
+      </div>
+      <div className="mt-3">{children}</div>
+    </section>
+  );
+}
+
 export function VisibilityBadge({ visibility }: { visibility: Visibility }) {
   return (
     <span className="inline-flex items-center gap-1 rounded-full border border-line px-2 py-0.5 text-[11px] font-normal tracking-normal text-muted">
-      {visibility === "private" && <Lock className="size-3" />}
+      {visibility === "private" && <Lock className="size-3.5" />}
       {visibility}
+    </span>
+  );
+}
+
+/** How the mirror to GitHub is doing, as a dot. */
+export function MirrorDot({ state }: { state: string }) {
+  const cls =
+    state === "ok" ? "bg-ok" : state === "error" ? "bg-danger" : state === "pending" ? "bg-accent animate-pulse motion-reduce:animate-none" : "border border-line-2";
+  return <span className={`inline-block size-2 shrink-0 rounded-full ${cls}`} />;
+}
+
+/** Whether GitHub's branch protection leaves the default branch to roll. */
+export function Protection({ value }: { value: boolean | null }) {
+  if (value === true)
+    return (
+      <span className="inline-flex items-center gap-1.5">
+        <ShieldCheck className="size-3.5 text-ok" /> only roll can push
+      </span>
+    );
+  if (value === false)
+    return (
+      <span className="inline-flex items-center gap-1.5 text-muted">
+        <ShieldAlert className="size-3.5 text-danger" /> unprotected
+      </span>
+    );
+  return (
+    <span className="inline-flex items-center gap-1.5 text-subtle">
+      <ShieldQuestion className="size-3.5" /> unknown
     </span>
   );
 }
@@ -84,7 +158,7 @@ export function CheckIcon({ status }: { status: CheckStatus }) {
 
 /** `3 ✓ · 1 ✗ · 2 running` in one line. */
 export function ChecksSummary({ checks }: { checks: Check[] }) {
-  if (!checks.length) return <span className="text-subtle">no checks</span>;
+  if (!checks.length) return <span className="font-mono text-[11px] text-subtle">no checks</span>;
   const n = (s: CheckStatus[]) => checks.filter((c) => s.includes(c.status)).length;
   const ok = n(["success", "skipped"]);
   const bad = n(["failure", "cancelled"]);
@@ -93,17 +167,17 @@ export function ChecksSummary({ checks }: { checks: Check[] }) {
     <span className="inline-flex items-center gap-2 font-mono text-[11px]">
       {ok > 0 && (
         <span className="inline-flex items-center gap-1 text-ok">
-          <CircleCheck className="size-3" /> {ok}
+          <CircleCheck className="size-3.5" /> {ok}
         </span>
       )}
       {bad > 0 && (
         <span className="inline-flex items-center gap-1 text-danger">
-          <CircleX className="size-3" /> {bad}
+          <CircleX className="size-3.5" /> {bad}
         </span>
       )}
       {run > 0 && (
         <span className="inline-flex items-center gap-1 text-accent">
-          <LoaderCircle className="size-3 animate-spin motion-reduce:animate-none" /> {run}
+          <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" /> {run}
         </span>
       )}
     </span>

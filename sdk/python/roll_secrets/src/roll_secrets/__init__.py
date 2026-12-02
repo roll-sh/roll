@@ -21,6 +21,7 @@ import hashlib
 import hmac as _hmac
 import json
 import os
+import random
 import threading
 import time
 import urllib.error
@@ -52,12 +53,79 @@ __all__ = [
 
 
 class SecretsError(Exception):
-    """An answer that wasn't a success: its status, roll's code and message. Never a value."""
+    """An answer that wasn't a success: its status, roll's code and message. Never a value.
+    ``retry_after`` is a 429's ``Retry-After`` in seconds, when it gave one."""
 
-    def __init__(self, message: str, status: int, code: Optional[str] = None):
+    def __init__(self, message: str, status: int, code: Optional[str] = None, retry_after: Optional[int] = None):
         super().__init__(message)
         self.status = status
         self.code = code
+        self.retry_after = retry_after
+
+
+def _failure(e: urllib.error.HTTPError) -> SecretsError:
+    """An answer that wasn't a success as a ``SecretsError``: roll's message and code, or the status."""
+    try:
+        err = json.loads(e.read(1 << 16) or b"{}")
+    except ValueError:
+        err = {}
+    after = ((e.headers.get("Retry-After") if e.headers else None) or "").strip() if e.code == 429 else ""
+    return SecretsError(err.get("error") or f"{e.code} {e.reason}", e.code, err.get("code"), int(after) if after.isascii() and after.isdigit() else None)
+
+
+def _watch_backoff(error: Exception, failures: int, every: float) -> float:
+    """How long a watch waits after a round that failed (``failures`` in a row), as @roll/secrets
+    does: 1 s doubling with each failure, with jitter, never past ``every``; at least a 429's
+    ``Retry-After`` (at most an hour); and a refused token (401, 403) all of ``every``, since
+    asking again soon won't change it."""
+    d = min(every, 2.0 ** min(failures - 1, 20))
+    backoff = d / 2 + random.random() * d / 2
+    if isinstance(error, SecretsError):
+        if error.status in (401, 403):
+            return every
+        if error.status == 429 and error.retry_after is not None:
+            return max(min(error.retry_after, 3600), backoff)
+    return backoff
+
+
+def _seal_context(project: str, env: str, path: str, consumer: str) -> str:
+    """The associated data rolld seals a resolve's values with when asked for ``seal_version`` 2
+    (crates/roll-secrets/src/api.rs, ``resolve``): the folder in its one spelling, so a box for
+    another folder of ``env`` doesn't open as this one."""
+    folder = path or "/"
+    if len(folder) > 1 and folder.endswith("/"):
+        folder = folder[:-1]
+    return f"roll-secrets:v2:{project}:{env}:{folder}:{consumer.strip()}"
+
+
+# The most of an answer the client reads: a longer one is an error, never cut short.
+_ANSWER_MAX = 16 << 20
+
+
+def _read_answer(res: Any) -> bytes:
+    text = res.read(_ANSWER_MAX + 1)
+    if len(text) > _ANSWER_MAX:
+        raise SecretsError("the answer is over 16 MiB", 502)
+    return text
+
+
+def _origin(url: str) -> tuple:
+    u = urllib.parse.urlsplit(url)
+    return (u.scheme.lower(), u.hostname, u.port or {"http": 80, "https": 443}.get(u.scheme.lower()))
+
+
+class _Redirects(urllib.request.HTTPRedirectHandler):
+    """Follows a redirect with ``Authorization`` only to the same origin, as fetch and Go's client
+    do: a token never goes to a host the server sent the client to."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001, ANN201
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and _origin(new.full_url) != _origin(req.full_url):
+            new.remove_header("Authorization")
+        return new
+
+
+_opener = urllib.request.build_opener(_Redirects)
 
 
 @dataclass
@@ -257,14 +325,10 @@ class Client:
         if data is not None:
             req.add_header("Content-Type", "application/json")
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as res:
-                text = res.read(16 << 20)
+            with _opener.open(req, timeout=self.timeout) as res:
+                text = _read_answer(res)
         except urllib.error.HTTPError as e:
-            try:
-                err = json.loads(e.read(1 << 16) or b"{}")
-            except ValueError:
-                err = {}
-            raise SecretsError(err.get("error") or f"{e.code} {e.reason}", e.code, err.get("code")) from None
+            raise _failure(e) from None
         if raw:
             return text.decode()
         return json.loads(text) if text else None
@@ -470,17 +534,13 @@ class Client:
         if hit and hit[0].digest:
             req.add_header("If-None-Match", '"' + hit[0].digest + '"')
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as res:
-                text, etag = res.read(16 << 20), res.headers.get("ETag") or ""
+            with _opener.open(req, timeout=self.timeout) as res:
+                text, etag = _read_answer(res), res.headers.get("ETag") or ""
         except urllib.error.HTTPError as e:
             if e.code == 304 and hit:
                 self._keep(url, replace(hit[0], off=off), keep_dynamic)
                 return hit[0].values
-            try:
-                err = json.loads(e.read(1 << 16) or b"{}")
-            except ValueError:
-                err = {}
-            raise SecretsError(err.get("error") or f"{e.code} {e.reason}", e.code, err.get("code")) from None
+            raise _failure(e) from None
         v = Values._of(json.loads(text))
         etag = etag.removeprefix("W/").strip('"')
         v.digest = v.digest or etag
@@ -494,9 +554,24 @@ class Client:
 
     def resolve_sealed(self, env: str, consumer: str, key: Any, path: str = "") -> Values:
         """``resolve`` with the values sealed to ``key`` (``generate_key``) on the server and opened
-        here: they are never in the clear between the two."""
-        r = self._call("POST", self._env(env) + "/resolve", {"consumer": consumer, "path": path or "/", "seal_to": public_key(key)})
-        opened = json.loads(open_sealed(r["sealed"], key, r["context"]))
+        here: they are never in the clear between the two. They open only as the project, ``env``,
+        ``path`` and ``consumer`` asked for (a ``SecretsError`` with the code ``sealed_context`` for a box
+        sealed for anything else)."""
+        r = self._call("POST", self._env(env) + "/resolve", {"consumer": consumer, "path": path or "/", "seal_to": public_key(key), "seal_version": 2})
+        # Opened only as what was asked: the context the answer carries isn't trusted.
+        want = _seal_context(self.project_id(), env, path, consumer)
+        if r.get("context") != want:
+            raise SecretsError(f"the sealed values are for {r.get('context')}, not {want}", 502, "sealed_context")
+        try:
+            plain = open_sealed(r.get("sealed") or {}, key, want)
+        except ValueError:
+            raise SecretsError(f"the sealed values don't open as {want}", 502, "sealed_context") from None
+        try:
+            opened = json.loads(plain)
+        except ValueError:
+            opened = None
+        if not isinstance(opened, dict):
+            raise SecretsError("the sealed values aren't a map", 502)
         return Values._of(r, values=opened)
 
     def digest(self, env: str, path: str = "", since: Optional[str] = None, wait: float = 0) -> str:
@@ -539,7 +614,8 @@ class Client:
         """Calls ``on_change`` with the values now, then again whenever the digest moves, renewing
         the latest values' dynamic leases meanwhile (as ``roll run --watch`` does), until ``stop``
         is set. Values that don't resolve never reach ``on_change``: what's running keeps the
-        previous ones. Errors go to ``on_error`` and the watch goes on."""
+        previous ones. Errors go to ``on_error`` and the watch goes on; a read that failed is
+        tried again after a wait (``_watch_backoff``), and the watch never stops by itself."""
         stop = stop or threading.Event()
         fail = on_error or (lambda _e: None)
         last: Optional[str] = None
@@ -548,19 +624,30 @@ class Client:
         # The digest moved, so a kept answer is the old one: only what changed since the values
         # this watch holds (``…/resolve`` has no delta route, so a consumer resolves the folder).
         answer = _Held()
+        failures = 0  # rounds that failed in a row: the wait after one grows with them
         while not stop.is_set():
             # A long poll: a change arrives within a second or two; ``every`` paces a server
             # without them. It never outlasts the next renewal.
-            held = False
+            pause = every
             asked = time.monotonic()
             try:
                 until_renew = max(1.0, renew_every - (asked - renewed))
-                now = self.digest(env, path, since=last, wait=min(25.0, until_renew)) if last else self.digest(env, path)
-                held = last is not None and (now != last or time.monotonic() - asked >= 1)
-                if stop.is_set():
-                    break  # stopped while the poll was held: nothing more is called back
-                if now != last:
-                    v = self.resolve(env, consumer, path) if consumer else self._delta_values(env, path, answer)
+                try:
+                    now = self.digest(env, path, since=last, wait=min(25.0, until_renew)) if last else self.digest(env, path)
+                    if stop.is_set():
+                        break  # stopped while the poll was held: nothing more is called back
+                    v = None
+                    if now != last:
+                        v = self.resolve(env, consumer, path) if consumer else self._delta_values(env, path, answer)
+                except Exception as e:  # noqa: BLE001
+                    # Never at once after a failed read: the digest still differs, so that would loop.
+                    failures += 1
+                    pause = _watch_backoff(e, failures, every)
+                    raise
+                failures = 0
+                if last is not None and (now != last or time.monotonic() - asked >= 1):
+                    pause = 0
+                if v is not None:
                     before, last = last, now
                     if v.problems:
                         if before is None:
@@ -576,7 +663,7 @@ class Client:
                         raise
             except Exception as e:  # noqa: BLE001 - the watch goes on, as documented
                 fail(e)
-            if not held and stop.wait(every):
+            if pause and stop.wait(pause):
                 break
             if time.monotonic() - renewed >= renew_every:
                 renewed = time.monotonic()
@@ -598,6 +685,27 @@ class Totp:
 
 
 _TOTP_ALGORITHMS = {"SHA1": hashlib.sha1, "SHA256": hashlib.sha256, "SHA512": hashlib.sha512}
+
+
+def _base32_seed(s: str) -> bytes:
+    """RFC 4648 base32 as the server decodes it (crates/roll-secrets/src/totp.rs): any case,
+    spaces and trailing padding ignored, any length, the bits left over dropped."""
+    out, buf, bits = bytearray(), 0, 0
+    for c in s.rstrip("="):
+        if c == " ":
+            continue
+        if "A" <= c <= "Z" or "a" <= c <= "z":
+            v = (ord(c) & ~0x20) - ord("A")
+        elif "2" <= c <= "7":
+            v = ord(c) - ord("2") + 26
+        else:
+            raise ValueError("a TOTP seed is an otpauth://totp/ URI or base32")
+        buf, bits = (buf << 5) | v, bits + 5
+        if bits >= 8:
+            bits -= 8
+            out.append(buf >> bits)
+            buf &= (1 << bits) - 1
+    return bytes(out)
 
 
 def totp_at(seed: str, at: Optional[float] = None) -> Totp:
@@ -625,11 +733,7 @@ def totp_at(seed: str, at: Optional[float] = None) -> Totp:
             raise ValueError("digits must be 6–8")
         if not 15 <= period <= 120:
             raise ValueError("period must be 15–120 seconds")
-    raw = raw.replace(" ", "").upper().rstrip("=")
-    try:
-        secret = base64.b32decode(raw + "=" * (-len(raw) % 8))
-    except (ValueError, TypeError):
-        raise ValueError("a TOTP seed is an otpauth://totp/ URI or base32") from None
+    secret = _base32_seed(raw)
     if not 10 <= len(secret) <= 128:
         raise ValueError("a TOTP secret is 16–205 base32 characters (80–1024 bits)")
     unix = int(time.time() if at is None else at)
@@ -801,7 +905,7 @@ def oidc_token_from_env(api: str, getenv: Optional[Callable[[str], str]] = None)
     req = urllib.request.Request(url + ("&" if "?" in url else "?") + "audience=" + urllib.parse.quote(audience, safe=""))
     req.add_header("Authorization", "Bearer " + bearer)
     try:
-        with urllib.request.urlopen(req, timeout=30) as res:
+        with _opener.open(req, timeout=30) as res:
             value = json.loads(res.read(64 << 10)).get("value")
     except (urllib.error.URLError, ValueError):
         value = None
@@ -916,7 +1020,7 @@ def _container_url_ok(url: str) -> bool:
 
 def _fetch(req: urllib.request.Request, what: str, timeout: float) -> bytes:
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as res:
+        with _opener.open(req, timeout=timeout) as res:
             return res.read(64 << 10)
     except urllib.error.HTTPError as e:
         raise SecretsError(f"{what} answered {e.code}", 502, "aws") from None

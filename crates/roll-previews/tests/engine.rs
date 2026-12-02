@@ -120,6 +120,46 @@ async fn a_roll_code_event_wakes_only_its_repos_previews() {
     assert_eq!(e.engine.store.row(&web.id).unwrap().desired, Desired::Active);
 }
 
+/// A branch that moves with no change on it (a GitHub mirror's branch, set as `github/sync.rs`
+/// sets it) wakes its branch preview on the next pass, with no event of roll code's and no sweep:
+/// real roll code in process, read through the real `CodeSource`.
+#[tokio::test]
+async fn a_branch_moved_with_no_change_wakes_its_preview_not_the_sweep() {
+    use roll_previews::ports::Source as _;
+    let dir = tempfile::tempdir().unwrap();
+    let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.path().join("objects"))).unwrap();
+    let code = code_control::Code::open(code_control::Config::local(dir.path().to_path_buf()), objects).unwrap();
+    let admin = code_control::Caller::Admin;
+    code.create_owner(&admin, "acme", code_control::model::OwnerKind::Org, None).unwrap();
+    let repo = code.create_repo(&admin, &json!({ "owner": "acme", "name": "web" })).await.unwrap();
+    let files = |text: &str| serde_json::from_value::<code_control::WriteFiles>(json!({ "message": text, "files": { "index.html": { "content": text } } })).unwrap();
+    code.land_api(&repo, &admin, &files("one"), None, false).await.unwrap();
+    let first = code.store.get_ref(&repo.id, "main").unwrap().unwrap();
+    code.store.update_ref(&repo.id, "refs/heads/feat-x", code_store::Expect::Absent, Some(first)).await.unwrap();
+
+    let ws = Arc::new(roll_workspace::Workspace::open(&code_sql::Target::Sqlite(dir.path().join("ws.db")), Default::default()).unwrap());
+    let shop = ws.create("", "shop", "", None).unwrap();
+    ws.place(roll_workspace::Scope::All, &shop.id, roll_workspace::Kind::Repo, "acme/web", 0.0, 0.0).unwrap();
+    let store = Arc::new(roll_previews::Store::open(&code_sql::Target::Sqlite(dir.path().join("previews.db")), Default::default()).unwrap());
+    store.put_settings(&shop.id, &roll_previews::Settings::default().patched(&json!({ "enabled": true })).unwrap()).unwrap();
+    let source = roll_previews::code::CodeSource::new(code.clone());
+    let config = roll_previews::engine::Config { domain: "preview.test".into(), discover_every: std::time::Duration::from_secs(3600), ..Default::default() };
+    let engine = roll_previews::Engine::new(config, store, ws, source.clone(), Vec::new(), Arc::new(FakeApps::default()), Arc::new(roll_previews::ports::NoSecrets), Box::new(|| true));
+    let (p, _) = engine.create(&shop.id, "acme/web", Some("feat-x"), None, "ada").await.unwrap();
+    assert_eq!(p.head, first.to_string());
+    // The first pass sweeps; after it nothing is wanted.
+    engine.tick().await.unwrap();
+    engine.tick().await.unwrap();
+
+    // The mirror moves the branch: a new commit, no change, no landing, no event.
+    let mut nudged = source.nudges().unwrap();
+    let second = code.write(&repo, &admin, &serde_json::from_value(json!({ "base": first.to_string(), "message": "two", "files": { "index.html": { "content": "two" } } })).unwrap()).await.unwrap();
+    code.store.update_ref(&repo.id, "refs/heads/feat-x", code_store::Expect::Any, Some(second)).await.unwrap();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), nudged.recv()).await;
+    engine.tick().await.unwrap();
+    assert_eq!(engine.store.row(&p.id).unwrap().head, second.to_string(), "the branch's preview follows it on the next pass, not the sweep");
+}
+
 /// A preview goes when its TTL ends, on the pass at that time: its row keeps when its project is
 /// next due whatever is heard of it (its warning's start, then its end), and every pass reads the
 /// projects that are due by that. Nothing waits for the sweep.
@@ -234,6 +274,9 @@ async fn a_fork_waits_for_approval_and_a_failed_step_is_retried() {
 
 /// A webhook URL of a service roll apps serves reaches roll apps' own gate: made, the service is
 /// deployed again with its path and its token's SHA-256 (never the token); revoked, without it.
+/// So does the key a private preview's services call each other with: its environment gets
+/// `ROLL_PREVIEW_KEY`, the one the runtime's services get, and its gate the key's SHA-256
+/// (never the key) with whether the code is a fork's; a rebuild's new key deploys it again.
 #[tokio::test]
 async fn a_webhook_url_reaches_roll_apps_gate() {
     let e = env(json!({ "enabled": true, "access": "link" }));
@@ -241,6 +284,20 @@ async fn a_webhook_url_reaches_roll_apps_gate() {
     e.code.open(change("chg_wh", 1));
     e.engine.pass().await.unwrap();
     let p = e.engine.store.row_by_change("chg_wh").unwrap().unwrap();
+    let web = (p.id.clone(), "web".to_string());
+    let key = e.engine.store.service_key(&p.id).unwrap().expect("a trusted preview's key");
+    let given = |k: &str| e.apps.vars.lock()[&web].iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+    assert_eq!(given("ROLL_PREVIEW_KEY").as_deref(), Some(key.as_str()), "the key the runtime's services get");
+    let access = e.apps.access.lock()[&web].clone().expect("private: roll apps' gate");
+    assert_eq!((&access["key_sha256"], &access["untrusted"]), (&json!(roll_previews::store::bypass_hash(&key)), &json!(false)), "{access}");
+    assert!(!access.to_string().contains(&key), "its hash, never the key: {access}");
+    let before = e.engine.store.service_config(&p.id, "web").unwrap();
+    e.engine.store.add_rebuild(&p.id).unwrap();
+    e.engine.pass().await.unwrap();
+    let rebuilt = e.engine.store.service_key(&p.id).unwrap().unwrap();
+    assert!(rebuilt != key && given("ROLL_PREVIEW_KEY") == Some(rebuilt.clone()), "a rebuild's new key");
+    assert_eq!(e.apps.access.lock()[&web].as_ref().unwrap()["key_sha256"], json!(roll_previews::store::bypass_hash(&rebuilt)));
+    assert_ne!(e.engine.store.service_config(&p.id, "web").unwrap(), before, "deployed again with it");
     let (hook, url) = e.engine.webhook(&p.id, "/api/stripe", "ada", None, "Stripe").await.unwrap();
     let token = url.split("roll_hook=").nth(1).unwrap().to_string();
     e.engine.pass().await.unwrap();
@@ -1273,8 +1330,20 @@ async fn a_restore_point_puts_the_data_back_without_seeding_again() {
     assert!(seeds > 0);
     e.engine.restore(&p.id, &point.id, "ana").unwrap();
     e.engine.pass().await.unwrap();
-    assert_eq!(*e.pg.restored.lock(), [(live, copy.clone())], "the preview's branch put back in place");
+    assert_eq!(*e.pg.restored.lock(), [(live.clone(), copy.clone())], "the preview's branch put back in place");
     assert_eq!(e.apps.seeds.lock().len(), seeds, "the point holds what the seed made: it isn't run again");
+    assert_eq!(e.engine.store.row(&p.id).unwrap().state, State::Ready);
+    // A put-back that doesn't finish leaves the masked branch with the preview's own data in it:
+    // it's branched again (and masked), never masked again in place, where a superuser's rewrite
+    // would run what the preview's code left there.
+    e.pg.fail_restores.store(1, Ordering::SeqCst);
+    e.engine.restore(&p.id, &point.id, "ana").unwrap();
+    e.engine.pass().await.unwrap();
+    let (made, masks) = (e.pg.made.load(Ordering::SeqCst), e.pg.masks.lock().len());
+    e.engine.store.update(&p.id, |r| r.next_at = 0).unwrap();
+    e.engine.pass().await.unwrap();
+    assert_eq!(e.pg.made.load(Ordering::SeqCst), made + 1, "branched again");
+    assert_eq!(e.pg.masks.lock()[masks..].iter().map(|(b, _)| b.as_str()).collect::<Vec<_>>(), [live.as_str()], "the new branch is masked");
     assert_eq!(e.engine.store.row(&p.id).unwrap().state, State::Ready);
     // A Redis reset is a new database: the point's Redis part, put back from the old one's
     // history, goes (its Postgres part stays: pg-control resets a branch from any copy).
@@ -1954,6 +2023,72 @@ async fn a_notes_people_are_told_by_mail() {
     assert_eq!(e.engine.store.pending_tells(&p.id).unwrap().len(), 1, "nothing more queued");
 }
 
+/// A note on a branch's preview reaches someone: a `note` event on previews' feed (for roll MCP's
+/// events and webhooks), seen only by those who see its project, and mail to the branch's last
+/// pusher as roll code said, or else to the preview's maker.
+#[tokio::test]
+async fn a_note_on_a_branch_preview_reaches_someone() {
+    use tower::ServiceExt;
+    struct Mailbox(parking_lot::Mutex<Vec<(String, String)>>);
+    impl roll_previews::ports::Visitors for Mailbox {
+        fn may_open(&self, _: &str, _: &str, _: &str) -> bool {
+            false
+        }
+        fn mail(&self, handle: &str, _project: &str, subject: &str, _text: &str) -> anyhow::Result<bool> {
+            self.0.lock().push((handle.into(), subject.into()));
+            Ok(true)
+        }
+    }
+    let e = env(json!({ "enabled": true }));
+    let mailbox = Arc::new(Mailbox(Default::default()));
+    let _ = e.engine.visitors.set(mailbox.clone());
+    // roll code said bob pushed feat-x (an agent machine's push names nobody).
+    e.code.heads.lock().insert("acme/web@feat-x".into(), "cs_x".into());
+    e.code.heads.lock().insert("acme/web@feat-y".into(), "cs_y".into());
+    let push = |branch: &str, pusher: &str| roll_previews::ports::BranchPush { repo: "acme/web".into(), branch: branch.into(), pusher: pusher.into() };
+    e.code.repos_changed.lock().pushes = vec![push("feat-x", "bob")];
+    e.engine.pass().await.unwrap();
+    let (x, _) = e.engine.create(&e.project, "acme/web", Some("feat-x"), None, "ada").await.unwrap();
+    let (y, _) = e.engine.create(&e.project, "acme/web", Some("feat-y"), None, "ada").await.unwrap();
+    let call = |method: &str, path: String, body: serde_json::Value, who: Option<&str>| {
+        let mut req = axum::http::Request::builder().method(method).uri(path).header("content-type", "application/json").body(axum::body::Body::from(body.to_string())).unwrap();
+        if let Some(user) = who {
+            req.extensions_mut().insert(roll_auth::SignedIn { user: user.into(), handle: user.into(), admin: false, code_owner: None, session: "ses_1".into() });
+        }
+        let router = roll_previews::api::router(e.engine.clone());
+        async move {
+            let resp = router.oneshot(req).await.unwrap();
+            let status = resp.status().as_u16();
+            (status, serde_json::from_slice::<serde_json::Value>(&axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap()).unwrap_or_default())
+        }
+    };
+    let words = format!("The total is cut off {}", "and wraps ".repeat(60));
+    let note = format!("**Feedback on the preview** · `/cart` · `button.pay`\n\n{words}");
+    let (status, made) = call("POST", format!("/v1/previews/{}/notes", x.id), json!({ "body": note }), None).await;
+    assert_eq!(status, 201, "{made}");
+    assert_eq!(call("POST", format!("/v1/previews/{}/notes", y.id), json!({ "body": note }), None).await.0, 201);
+
+    // On the feed: where, by whom, an excerpt of 280 characters, as seen by the team.
+    let (_, feed) = call("GET", "/v1/previews/events?wait=1".into(), json!(null), None).await;
+    let notes: Vec<&serde_json::Value> = feed["events"].as_array().unwrap().iter().filter(|ev| ev["kind"] == "note").collect();
+    assert_eq!(notes.len(), 2, "{feed}");
+    let ev = notes.iter().find(|ev| ev["preview"] == x.id.as_str()).unwrap();
+    let d = &ev["data"];
+    assert!(ev["project"] == e.project.as_str() && ev["change"].is_null() && d["id"] == made["id"] && d["reply_to"].is_null() && d["path"] == "/cart" && d["branch"] == "feat-x" && d["by"] == "operator" && d["outside"] == false, "{ev}");
+    let excerpt = d["note"].as_str().unwrap();
+    assert!(excerpt.starts_with("The total is cut off and wraps") && excerpt.chars().count() == 280 && excerpt.ends_with('…'), "{excerpt}");
+    // Someone who doesn't see the project sees none of it.
+    let (status, theirs) = call("GET", "/v1/previews/events".into(), json!(null), Some("usr_b")).await;
+    assert!(status == 200 && theirs["events"].as_array().unwrap().iter().all(|ev| ev["project"] != e.project.as_str()) && theirs["next"].as_i64() >= feed["next"].as_i64(), "{theirs}");
+
+    // Mail: feat-x's note to its last pusher, feat-y's (nobody pushed it lately) to its maker.
+    e.engine.tend_tells().await;
+    let mut sent = mailbox.0.lock().clone();
+    sent.sort();
+    assert_eq!(sent.iter().map(|(to, _)| to.as_str()).collect::<Vec<_>>(), ["ada", "bob"], "{sent:?}");
+    assert!(sent.iter().all(|(_, subject)| subject.contains("operator left a note")), "{sent:?}");
+}
+
 /// A guest's note through a share link that takes notes: on the change as `guest:<name>`, its
 /// words inert for a pull request, the link's label said; a link that takes none refuses; ten an
 /// hour per link; a guest sees only their link's notes.
@@ -2010,9 +2145,9 @@ async fn a_reviewers_own_screen_is_kept_with_their_note() {
     assert!(jpeg.len() < 1024, "a few hundred bytes");
     let refused = [b"<svg onload=alert(1)>".to_vec(), encode(1601, 1, image::ImageFormat::Png), [&jpeg[..jpeg.len() / 2], &[0; 16]].concat(), [&jpeg[..], &vec![0; roll_previews::notes::SCREEN_MAX][..]].concat()];
     for bad in refused {
-        assert!(matches!(e.engine.keep_screen(&p.id, None, bad).await, Err(roll_previews::Error::BadRequest(_))), "not an image, too wide, cut short, too big (a whole picture with a megabyte after it)");
+        assert!(matches!(e.engine.keep_screen(&p.id, None, "v1", bad).await, Err(roll_previews::Error::BadRequest(_))), "not an image, too wide, cut short, too big (a whole picture with a megabyte after it)");
     }
-    let token = e.engine.keep_screen(&p.id, None, jpeg.clone()).await.unwrap();
+    let token = e.engine.keep_screen(&p.id, None, "v1", jpeg.clone()).await.unwrap();
     let note = roll_previews::notes::Note { id: "rv_own".into(), path: "/cart".into(), selector: "button.pay".into(), note: "Cut off".into(), by: "ada".into(), at: 1, replies: Vec::new(), crop: false, crop_as: None, crop_own: false, seen: Default::default(), outside: false, work: None };
     e.code.feedback.lock().insert("chg_os".into(), vec![note]);
     let ada = ["ada".to_string()];
@@ -2037,13 +2172,13 @@ async fn a_reviewers_own_screen_is_kept_with_their_note() {
     e.engine.store.put_settings(&e.project, &settings).unwrap();
     let (_, url) = e.engine.share(&p.id, 2, "ada", None, "", true).unwrap();
     let share = e.engine.store.share_live(&p.id, url.split("roll_share=").nth(1).unwrap()).unwrap().unwrap();
-    let screen = e.engine.keep_screen(&p.id, Some(&share), jpeg.clone()).await.unwrap();
+    let screen = e.engine.keep_screen(&p.id, Some(&share), "v2", jpeg.clone()).await.unwrap();
     let guest = roll_previews::notes::GuestNote { name: "Ada".into(), path: "/cart".into(), note: "Here".into(), screen, ..Default::default() };
     let review = e.engine.guest_note(&p.id, &share, &guest).await.unwrap();
     assert_eq!(e.engine.store.note_crop(&p.id, &review).unwrap().and_then(|c| c.own).as_deref(), Some("guest"));
     // A fork's preview takes none: the page that would take it is the fork's code.
     e.engine.store.update(&p.id, |r| r.trusted = false).unwrap();
-    assert!(matches!(e.engine.keep_screen(&p.id, None, jpeg.clone()).await, Err(roll_previews::Error::Forbidden(_))), "an untrusted preview refuses the upload");
+    assert!(matches!(e.engine.keep_screen(&p.id, None, "v1", jpeg.clone()).await, Err(roll_previews::Error::Forbidden(_))), "an untrusted preview refuses the upload");
 }
 
 /// A note made a work item on its change's repo (Marker.io's notes to a tracker; roll code's
@@ -2086,7 +2221,7 @@ async fn a_note_becomes_a_work_item_once() {
     // (code-control's `automations.rs::a_notes_jira_issue_done_resolves_it` decides what counts)
     // resolves it the same way, once, and is told back so it isn't read again.
     let sent = roll_previews::notes::Note { id: "rv_n2".into(), path: "/cart".into(), selector: String::new(), note: "The total is wrong".into(), by: "ada".into(), at: 2, replies: Vec::new(), crop: false, crop_as: None, crop_own: false, seen: Default::default(), outside: false, work: None };
-    e.code.feedback.lock().get_mut("chg_nw").unwrap().push(sent);
+    e.code.feedback.lock().get_mut("chg_nw").unwrap().push(sent.clone());
     let done = roll_previews::ports::TrackedClosed { id: "nis_1".into(), change: "chg_nw".into(), note: "rv_n2".into(), what: "Jira issue PROJ-7".into() };
     for _ in 0..2 {
         *e.code.tracked.lock() = vec![done.clone()];
@@ -2096,11 +2231,18 @@ async fn a_note_becomes_a_work_item_once() {
     }
     assert!(e.engine.open_notes(&p.id).await.unwrap().is_empty(), "resolved by Jira's word");
     assert_eq!(e.code.said.lock()[1..], [("chg_nw".to_string(), "**Reply on the preview** · `rv_n2`\n\nResolved by roll: Jira issue PROJ-7 done.".to_string())], "said once, by roll");
-    // A token that may write previews but not the repo's code makes none: it's roll code's.
+    // A token that may write previews but not the repo's code makes none: it's roll code's. Nor
+    // does it resolve a note, which says so on the change as it.
     use tower::ServiceExt;
-    let mut req = axum::http::Request::post(format!("/v1/previews/{}/notes/rv_n1/work", p.id)).body(axum::body::Body::empty()).unwrap();
-    req.extensions_mut().insert(roll_auth::Grant { id: "tok_p".into(), name: "previews".into(), kind: roll_auth::GrantKind::Token, scope: std::sync::Arc::new(roll_auth::scope::Scope(Vec::new())), user: None, ask_otherwise: false, consented: false });
-    assert_eq!(roll_previews::api::router(e.engine.clone()).oneshot(req).await.unwrap().status().as_u16(), 403);
+    let open = roll_previews::notes::Note { id: "rv_n3".into(), note: "Still open".into(), ..sent };
+    e.code.feedback.lock().get_mut("chg_nw").unwrap().push(open);
+    for then in ["work", "resolve"] {
+        let mut req = axum::http::Request::post(format!("/v1/previews/{}/notes/rv_n3/{then}", p.id)).body(axum::body::Body::empty()).unwrap();
+        req.extensions_mut().insert(roll_auth::Grant { id: "tok_p".into(), name: "previews".into(), kind: roll_auth::GrantKind::Token, scope: std::sync::Arc::new(roll_auth::scope::Scope(Vec::new())), user: None, ask_otherwise: false, consented: false });
+        assert_eq!(roll_previews::api::router(e.engine.clone()).oneshot(req).await.unwrap().status().as_u16(), 403, "{then}");
+    }
+    assert_eq!(e.engine.open_notes(&p.id).await.unwrap().len(), 1, "still open, and nothing said");
+    assert_eq!(e.code.said.lock().len(), 2);
 }
 
 /// A project's open notes across its previews (`GET /v1/previews/projects/{project}/notes`):
@@ -2195,6 +2337,112 @@ async fn a_projects_open_notes_across_its_previews() {
     e.engine.store.update(&a.id, |r| r.trusted = false).unwrap();
     let fork = get(notes, None).await;
     assert!(fork["notes"][0]["outside"] == true && fork["notes"][2]["outside"] == true && fork["notes"][2]["replies"][0]["outside"] == true, "{fork}");
+}
+
+/// A preview of no change (a branch's, as `roll preview create --branch`, main's or a Git URL
+/// service's make): the toolbar's button keeps its reviewer's draft as a change's preview does,
+/// roll's window posts the note on the preview itself, and it's read, answered and resolved as a
+/// change's note is, in the page's list and the project's. Only for those the preview lets in.
+#[tokio::test]
+async fn a_branch_previews_notes_are_its_own() {
+    use tower::ServiceExt;
+    struct NoTrees;
+    #[async_trait::async_trait]
+    impl roll_previews::runtime::Trees for NoTrees {
+        async fn prepare(&self, _: &dyn code_preview::isolation::Isolation, _: &code_preview::isolation::Job, _: &str, _: &str) -> anyhow::Result<()> {
+            anyhow::bail!("not in this test")
+        }
+        async fn run(&self, _: &Arc<dyn code_preview::isolation::Isolation>, _: &code_preview::config::CheckSpec, _: &str, _: &str, _: &[(String, String)], _: Option<code_preview::isolation::Network>) -> anyhow::Result<code_preview::runner::RunOutput> {
+            anyhow::bail!("not in this test")
+        }
+    }
+    let e = env(json!({ "enabled": true }));
+    e.code.heads.lock().insert("acme/web@feat-x".into(), "cs_feat".into());
+    let (p, _) = e.engine.create(&e.project, "acme/web", Some("feat-x"), None, "ada").await.unwrap();
+    assert!(p.change.is_none());
+    let svc = e.engine.store.want_service(&p.id, "web", "acme/web", "cs_feat", 512, &|h| format!("http://{h}.preview.test")).unwrap();
+    let host = svc.url.split("://").nth(1).unwrap().to_string();
+    let token = e.engine.store.access(&p.id).unwrap().unwrap().token;
+    let rt = roll_previews::runtime::Runtime::new(
+        roll_previews::runtime::RuntimeConfig { domain: "preview.test".into(), dashboard: Some("https://roll.test".into()), ..Default::default() },
+        Arc::new(code_preview::docker::Docker),
+        Arc::new(NoTrees),
+        e.engine.store.clone(),
+    );
+    rt.attach(&e.engine);
+    let page = axum::Router::new().fallback(|| async { "api" }).layer(axum::middleware::from_fn_with_state(rt, roll_previews::runtime::route));
+    // The preview's own pages, as its visitor's browser asks them (`cookie`: in through its link).
+    let on_page = |method: &str, path: &str, cookie: bool, body: &str| {
+        let mut req = axum::http::Request::builder().method(method).uri(path).header("host", host.as_str()).header("origin", format!("http://{host}")).header("content-type", "application/json");
+        if cookie {
+            req = req.header("cookie", format!("roll_access_{}={token}; roll_own_{}=abcdefghijklmnopqrstuvwx", p.id, p.id));
+        }
+        let req = req.body(axum::body::Body::from(body.to_string())).unwrap();
+        let page = page.clone();
+        async move {
+            let resp = page.oneshot(req).await.unwrap();
+            let status = resp.status().as_u16();
+            (status, String::from_utf8_lossy(&axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap()).into_owned())
+        }
+    };
+    // roll's API, as the operator, or as a person who reads only `only`.
+    let api = |method: &str, path: String, body: serde_json::Value, only: Option<&str>| {
+        let mut req = axum::http::Request::builder().method(method).uri(path).header("content-type", "application/json").body(axum::body::Body::from(body.to_string())).unwrap();
+        if let Some(only) = only.map(str::to_string) {
+            req.extensions_mut().insert(roll_auth::Reach(Arc::new(move |id: &str, _| id == only)));
+        }
+        let router = roll_previews::api::router(e.engine.clone());
+        async move {
+            let resp = router.oneshot(req).await.unwrap();
+            let status = resp.status().as_u16();
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+            (status, serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or(serde_json::Value::Null))
+        }
+    };
+
+    // The toolbar: its reviewer's note waits on roll for roll's window, and the button opens it.
+    let (status, kept) = on_page("POST", "/__roll/draft", true, r#"{"path":"/cart","selector":"button.pay","note":"The total is cut off","viewport":"390x844"}"#).await;
+    assert_eq!(status, 201, "a branch's preview takes its team's notes too: {kept}");
+    let draft = serde_json::from_str::<serde_json::Value>(&kept).unwrap()["draft"].as_str().unwrap().to_string();
+    let (_, script) = on_page("GET", "/__roll/feedback.js", true, "").await;
+    assert!(script.contains(&format!("https://roll.test/dashboard/projects/{}/previews?preview={}", e.project, p.id)), "{script}");
+    // roll's window reads the draft and posts the note on the preview itself.
+    let (status, seen) = api("GET", format!("/v1/previews/{}/drafts/{draft}", p.id), json!(null), None).await;
+    assert!(status == 200 && seen["note"] == "The total is cut off", "{seen}");
+    let body = format!("**Feedback on the preview** · [`/cart`]({}/cart) · `button.pay`\n\nThe total is cut off\n\n<sub>390x844 viewport · roll preview {}</sub>", svc.url, p.id);
+    let (status, made) = api("POST", format!("/v1/previews/{}/notes", p.id), json!({ "body": body }), None).await;
+    assert_eq!(status, 201, "{made}");
+    let note = made["id"].as_str().unwrap().to_string();
+    assert_eq!(api("POST", format!("/v1/previews/{}/notes/{note}/draft", p.id), json!({ "draft": draft }), None).await.0, 200);
+    let (status, _) = api("POST", format!("/v1/previews/{}/notes", p.id), json!({ "body": "just words" }), None).await;
+    assert_eq!(status, 400, "a note or a reply, nothing else");
+    let (status, _) = api("POST", format!("/v1/previews/{}/notes", p.id), json!({ "body": roll_previews::notes::RESOLVED }), None).await;
+    assert_eq!(status, 400);
+    let reply = code_control::review::preview_note::reply_body(&note, "On it");
+    assert_eq!(api("POST", format!("/v1/previews/{}/notes", p.id), json!({ "body": reply }), None).await.0, 201);
+
+    // The page lists it, to the same visitors only.
+    let (status, listed) = on_page("GET", "/__roll/feedback.json?path=%2Fcart", true, "").await;
+    assert!(status == 200 && listed.contains("The total is cut off"), "{listed}");
+    assert_eq!(on_page("GET", "/__roll/feedback.json?path=%2Fcart", false, "").await.0, 401, "a visitor the preview doesn't let in reads none");
+    // The project's notes: it, naming its preview and branch (no change), with its reply.
+    let notes = format!("/v1/previews/projects/{}/notes", e.project);
+    let (_, all) = api("GET", notes.clone(), json!(null), None).await;
+    let n = &all["notes"][0];
+    assert!(n["id"] == note.as_str() && n["preview"] == p.id.as_str() && n["change"].is_null() && n["branch"] == "feat-x" && n["note"] == "The total is cut off" && n["replies"][0]["note"] == "On it", "{all}");
+    assert!(api("GET", notes.clone(), json!(null), Some("pv_another")).await.1["notes"].as_array().unwrap().is_empty(), "nor someone who reads other previews only");
+    let (_, list) = api("GET", format!("/v1/previews?project={}", e.project), json!(null), None).await;
+    assert_eq!(list[0]["notes"], json!({ "open": 1, "unanswered": 1 }), "its own author's reply answers nothing: {list}");
+    // A work item needs a change.
+    assert_eq!(api("POST", format!("/v1/previews/{}/notes/{note}/work", p.id), json!({}), None).await.0, 409);
+
+    // Resolved: gone from the page and the project's notes.
+    assert_eq!(api("POST", format!("/v1/previews/{}/notes/{note}/resolve", p.id), json!({}), None).await.0, 200);
+    assert!(api("GET", notes, json!(null), None).await.1["notes"].as_array().unwrap().is_empty());
+    assert!(on_page("GET", "/__roll/feedback.json?path=%2Fcart", true, "").await.1.ends_with("[]"));
+    // And kept nowhere once the preview goes.
+    e.engine.store.remove(&p.id).unwrap();
+    assert!(e.engine.store.own_notes_of(std::slice::from_ref(&p.id)).unwrap().is_empty());
 }
 
 /// A start's dynamic credentials (roll secrets' leases) live as long as it runs: renewed near

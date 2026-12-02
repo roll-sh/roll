@@ -474,9 +474,13 @@ const LIVE_FP_TTL: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Live links' values as last read, by project, link and options, kept only as fingerprints
 /// (never the value): a digest asks each product at most every [`LIVE_FP_TTL`], however many
-/// watches, syncs and caches poll it.
+/// watches, syncs and caches poll it. With each, the resource's generation this node last stored
+/// it in `live_fingerprints` at (leak matching's), so it's written only when it changes.
 #[derive(Default)]
-pub(crate) struct LiveFps(std::sync::Mutex<HashMap<String, (Option<std::time::Instant>, String)>>);
+pub(crate) struct LiveFps(std::sync::Mutex<HashMap<String, LiveFp>>);
+
+/// When it was read (`None`: expired), the fingerprint, and the generation it's stored at.
+type LiveFp = (Option<std::time::Instant>, String, Option<i64>);
 
 /// A folder's digest as computed, with what it depended on beyond [`digest_state`].
 pub(crate) struct Digested {
@@ -871,7 +875,7 @@ fn digest_state(c: &Conn<'_>, project: &str, dead: &crate::exports::Dead) -> Res
 }
 
 /// How many times roll rotated a live link's resource (`source_changed`).
-fn generation(c: &Conn<'_>, l: &Link) -> Result<i64> {
+pub(crate) fn generation(c: &Conn<'_>, l: &Link) -> Result<i64> {
     Ok(c.query_row("SELECT generation FROM source_generations WHERE kind = ? AND ref = ?", [&l.kind, &l.r#ref], |r| r.get(0)).optional()?.unwrap_or(0))
 }
 
@@ -907,14 +911,18 @@ impl Secrets {
     /// not this project's any more, or doesn't answer).
     /// `members`: the project's linkable resources, `None` when they couldn't be read (then nothing
     /// counts as gone: a passing error mustn't move every digest).
-    fn live_fp(&self, project: &str, dek: &Dek, l: &Link, members: Option<&BTreeSet<(String, String)>>) -> String {
+    /// `generation`: the resource's, read before its product is asked. A fingerprint read anew is
+    /// stored with it for leak matching when this node hasn't stored that one yet: read first, a
+    /// rotation in between leaves the new value under the old generation, which matching skips,
+    /// never the old value under the new one.
+    fn live_fp(&self, project: &str, dek: &Dek, l: &Link, generation: i64, members: Option<&BTreeSet<(String, String)>>) -> String {
         if members.is_some_and(|m| !m.contains(&(l.kind.clone(), l.r#ref.clone()))) {
             return "gone".into();
         }
         let key = format!("{project}\0{}\0{}\0{}\0{}", l.kind, l.r#ref, l.field, json(&l.options));
         let now = std::time::Instant::now();
         let lock = || self.live_fps.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((Some(at), fp)) = lock().get(&key)
+        if let Some((Some(at), fp, _)) = lock().get(&key)
             && now.duration_since(*at) < LIVE_FP_TTL
         {
             return fp.clone();
@@ -924,16 +932,32 @@ impl Secrets {
             // A product that doesn't answer for a moment (an owner handing over, a timeout) leaves
             // the digest as it was: flipping it would redeploy apps and push syncs twice. Its
             // last fingerprint stays, however old, and the next digest asks again.
-            Err(_) => return lock().get(&key).map(|(_, fp)| fp.clone()).unwrap_or_else(|| "unreadable".into()),
+            Err(_) => return lock().get(&key).map(|(_, fp, _)| fp.clone()).unwrap_or_else(|| "unreadable".into()),
         };
+        let stored = lock().get(&key).and_then(|(_, was, at)| at.filter(|_| *was == fp));
+        let mut kept = stored.filter(|g| *g == generation);
+        if kept.is_none() {
+            match self.db.write(|c| {
+                c.execute(
+                    "INSERT INTO live_fingerprints (project_id, kind, ref, field, options, generation, fp) VALUES (?, ?, ?, ?, ?, ?, ?)
+                     ON CONFLICT (project_id, kind, ref, field, options) DO UPDATE SET generation = excluded.generation, fp = excluded.fp
+                     WHERE live_fingerprints.generation <= excluded.generation",
+                    code_sql::params![project, l.kind, l.r#ref, l.field, json(&l.options), generation, fp],
+                )
+            }) {
+                Ok(_) => kept = Some(generation),
+                // Only leak matching reads it: the digest goes on.
+                Err(e) => tracing::warn!(%project, kind = %l.kind, r#ref = %l.r#ref, "keeping a live link's fingerprint for leak matching failed: {e}"),
+            }
+        }
         let mut m = lock();
         if m.len() >= 10_000 {
-            m.retain(|_, (at, _)| at.is_some_and(|at| now.duration_since(at) < LIVE_FP_TTL));
+            m.retain(|_, (at, _, _)| at.is_some_and(|at| now.duration_since(at) < LIVE_FP_TTL));
             if m.len() >= 10_000 {
                 m.clear();
             }
         }
-        m.insert(key, (Some(now), fp.clone()));
+        m.insert(key, (Some(now), fp.clone(), kept));
         fp
     }
 }
@@ -1605,7 +1629,7 @@ impl Secrets {
         }
         let generations = self.db.read(|c| d.live.iter().map(|(l, _, _)| generation(c, l)).collect::<Result<Vec<i64>>>())?;
         let members = self.members(project).ok();
-        Ok(d.live.iter().zip(generations).all(|((l, generation, fp), now)| now == *generation && self.live_fp(project, dek, l, members.as_ref()) == *fp))
+        Ok(d.live.iter().zip(generations).all(|((l, generation, fp), now)| now == *generation && self.live_fp(project, dek, l, now, members.as_ref()) == *fp))
     }
 
     fn compute_digest(&self, project: &str, slug: &str, path: &str, dek: &Dek, caller: &Caller) -> Result<Digested> {
@@ -1703,7 +1727,7 @@ impl Secrets {
                     if generation > 0 {
                         rotated = format!("\0{generation}");
                     }
-                    let fp = self.live_fp(project, dek, l, members.get_or_init(|| self.members(project).ok()).as_ref());
+                    let fp = self.live_fp(project, dek, l, generation, members.get_or_init(|| self.members(project).ok()).as_ref());
                     now = format!("\0live:{fp}");
                     live.push((l.clone(), generation, fp));
                 }

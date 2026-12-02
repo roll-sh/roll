@@ -117,6 +117,9 @@ pub struct ClusterSpec {
     /// or waking it; only roll's own in-process requests (the control plane's reads) still run.
     /// `None`: not capped.
     pub spend_capped: Option<String>,
+    /// Its point-in-time window (`None`: the store's, `manifest_retain_ms`): how long its replaced
+    /// commit points and states stay ([`search_store::Store::set_history_window`]).
+    pub history: Option<Duration>,
 }
 
 impl ClusterSpec {
@@ -141,6 +144,7 @@ impl ClusterSpec {
             parent: None,
             reindex_whitelist: None,
             spend_capped: None,
+            history: None,
         }
     }
 

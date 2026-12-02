@@ -101,6 +101,11 @@ async fn as_person(mut req: axum::extract::Request, next: axum::middleware::Next
             req.extensions_mut().insert(roll_auth::IndexScope(reach));
         }
     }
+    // `x-test-from`: the client address the gate decided (`roll_auth::ClientIp`). Without it the
+    // request is one roll makes in process, which has nobody's address.
+    if let Some(ip) = req.headers().get("x-test-from").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok()) {
+        req.extensions_mut().insert(roll_auth::ClientIp(ip));
+    }
     let who = req.headers().get("x-test-as").and_then(|v| v.to_str().ok()).map(str::to_string);
     if let Some(who) = who {
         let admin = who == "admin";
@@ -139,6 +144,18 @@ impl Env {
     /// [`Env::call`] as a signed-in person (see [`as_person`]).
     async fn call_as(&self, who: &str, method: reqwest::Method, path: &str, body: Option<Value>) -> (u16, Value) {
         let mut req = self.http.request(method, format!("{}{path}", self.api)).header("x-test-as", who);
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        let r = req.send().await.unwrap();
+        let status = r.status().as_u16();
+        let text = r.text().await.unwrap();
+        (status, serde_json::from_str(&text).unwrap_or(Value::String(text)))
+    }
+
+    /// [`Env::call_as`], from the address `from` (see [`as_person`]).
+    async fn call_from(&self, who: &str, from: &str, method: reqwest::Method, path: &str, body: Option<Value>) -> (u16, Value) {
+        let mut req = self.http.request(method, format!("{}{path}", self.api)).header("x-test-as", who).header("x-test-from", from);
         if let Some(b) = body {
             req = req.json(&b);
         }
@@ -849,6 +866,155 @@ async fn a_branch_resets_to_its_copy() {
     assert_eq!(s, 200, "{v}");
 }
 
+/// The next whole second (Unix), once the clock is past it: what was written before is at or
+/// before it, what is written from now on after it.
+async fn next_second() -> i64 {
+    let t = search_control::control::now() + 1;
+    while search_control::meter::now_ms() <= t * 1000 + 5 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    t
+}
+
+/// A cluster put back to a moment in place (the review's gap 3): a bad `_delete_by_query` is
+/// undone under the cluster's own name, URL and password, a key made since keeps working, the
+/// reset is undone from the copy it kept, and that copy goes on its own once it expires.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cluster_restores_to_a_moment_in_place() {
+    use reqwest::Method;
+    let e = env().await;
+    let c = e.post("/v1/search/clusters", json!({"name": "prod"})).await;
+    let id = c["id"].as_str().unwrap().to_string();
+    let path = format!("/v1/search/clusters/{id}");
+    let (u, pw) = creds(&c);
+    let es = |m: Method, p: &str, body: Option<Value>| {
+        let (e, u, pw, p) = (&e, &u, &pw, p.to_string());
+        async move { e.es(u, pw, m, &p, body).await }
+    };
+    for i in 1..=3 {
+        assert!(es(Method::PUT, &format!("/docs/_doc/{i}?refresh=true"), Some(json!({"n": i}))).await.0 < 300);
+    }
+    let t = next_second().await;
+    let (s, v) = es(Method::POST, "/docs/_delete_by_query?refresh=true", Some(json!({"query": {"match_all": {}}}))).await;
+    assert_eq!((s, &v["deleted"]), (200, &json!(3)), "{v}");
+    let (s, key) = es(Method::POST, "/_security/api_key", Some(json!({"name": "after"}))).await;
+    assert_eq!(s, 200, "{key}");
+    let r = e.post(&format!("{path}/reset"), json!({"at": t})).await;
+    assert_eq!((&r["id"], &r["name"], &r["reset"]), (&json!(id), &json!("prod"), &json!("applied")), "{r}");
+    let undo = r["undo"]["id"].as_str().unwrap().to_string();
+    assert!(r["undo"]["name"].as_str().unwrap().starts_with("prod-undo-"), "{r}");
+    // The same endpoint and password, the documents back, and the key made after `at` works.
+    assert_eq!(es(Method::GET, "/docs/_count", None).await.1["count"], 3);
+    let with_key = e.http.get(format!("{}/docs/_count", e.es)).header("authorization", format!("ApiKey {}", key["encoded"].as_str().unwrap())).send().await.unwrap();
+    assert_eq!(with_key.status().as_u16(), 200, "a key made after the moment");
+    // Undone: back to what it held before the reset.
+    let r = e.post(&format!("{path}/reset"), json!({"from": undo})).await;
+    assert_eq!(r["reset"], "applied", "{r}");
+    assert_eq!(es(Method::GET, "/docs/_count", None).await.1["count"], 0);
+    // The undo copy lives for the cluster's window, then goes on its own.
+    let kept = e.get(&format!("/v1/search/clusters/{undo}")).await;
+    let expires = kept["expires_at"].as_i64().unwrap();
+    assert!(expires >= t + 86_400 - 5, "{kept}");
+    assert_eq!(e.control.delete_expired(expires).await.unwrap(), 1);
+    assert_eq!(e.call(Method::GET, &format!("/v1/search/clusters/{undo}"), None).await.0, 404);
+    // Restored, it's kept: a restore is a deliberate keep.
+    let back = e.post(&format!("/v1/search/clusters/{undo}/restore"), json!({})).await;
+    assert_eq!(back["expires_at"], Value::Null, "{back}");
+    assert_eq!(e.control.delete_expired(expires).await.unwrap(), 0);
+    // The window is the cluster's own: none leaves no moment to go back to; past the node's
+    // maximum is refused.
+    let (s, v) = e.call(Method::PATCH, &path, Some(json!({"history_s": 0}))).await;
+    assert_eq!((s, &v["history_window_s"]), (200, &json!(0)), "{v}");
+    let (s, v) = e.call(Method::POST, &format!("{path}/reset"), Some(json!({"at": t}))).await;
+    assert_eq!(s, 400, "{v}");
+    let (s, v) = e.call(Method::PATCH, &path, Some(json!({"history_s": 30 * 86_400}))).await;
+    assert_eq!(s, 400, "{v}");
+    // Raised again, the window keeps history from now on: what none kept before stays gone, so
+    // `t` is refused (naming the earliest moment), never reset to an empty cluster.
+    let (s, v) = e.call(Method::PATCH, &path, Some(json!({"history_s": 86_400}))).await;
+    assert!(s == 200 && v["restorable_from"].as_i64().unwrap() > t, "{v}");
+    let (s, v) = e.call(Method::POST, &format!("{path}/reset"), Some(json!({"at": t}))).await;
+    assert!(s == 400 && v["error"].as_str().unwrap().contains("earliest moment"), "{s} {v}");
+    assert_eq!(es(Method::GET, "/docs/_count", None).await.1["count"], 0);
+}
+
+/// A reset puts a copy's data in the cluster, so the copy's IP allowlist decides the request too,
+/// and a copy with a list of its own needs admin on it (#1539's rule for branches).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reset_from_a_copy_is_decided_by_the_copys_allowlist() {
+    const OFFICE: &str = "203.0.113.7";
+    const ELSEWHERE: &str = "198.51.100.9";
+    let e = env().await;
+    let c = e.post("/v1/search/clusters", json!({"name": "rsa"})).await;
+    let id = c["id"].as_str().unwrap().to_string();
+    e.post(&format!("/v1/search/clusters/{id}/request"), json!({"method": "PUT", "path": "/d/_doc/1?refresh=true", "body": {"v": 1}})).await;
+    let copy = e.post(&format!("/v1/search/clusters/{id}/branches"), json!({"name": "rsa-copy", "ip_allowlist": ["203.0.113.0/24"]})).await;
+    let copy_id = copy["id"].as_str().unwrap().to_string();
+    let reset = |from: &str, grant: Option<String>| {
+        let mut req = e.http.post(format!("{}/v1/search/clusters/{id}/reset", e.api)).header("x-test-from", from).json(&json!({"from": copy_id}));
+        if let Some(g) = grant {
+            req = req.header("x-test-grant", g);
+        }
+        async move {
+            let r = req.send().await.unwrap();
+            (r.status().as_u16(), r.text().await.unwrap())
+        }
+    };
+    // From outside the copy's list: refused as a read of the copy would be.
+    let (s, v) = reset(ELSEWHERE, None).await;
+    assert!(s == 403 && v.contains("Forbidden due to traffic filtering"), "{s} {v}");
+    // From inside, a token that may delete the cluster and write the copy but not change the
+    // copy's settings: its list is narrower, so no.
+    let token = json!([{ "product": "search", "resources": [{ "id": id }, { "id": copy_id }], "actions": { "read": "allow", "write": "allow", "delete": "allow" } }]).to_string();
+    let (s, v) = reset(OFFICE, Some(token)).await;
+    assert!(s == 403 && v.contains("needs admin on rsa-copy"), "{s} {v}");
+    // The operator, from inside: done.
+    let (s, v) = reset(OFFICE, None).await;
+    assert_eq!(s, 200, "{v}");
+}
+
+/// Every new cluster gets a daily snapshot policy on the default repository (an ordinary one:
+/// read and run through `_slm`), unless made with `backups: false`; what its snapshots keep
+/// beyond its own data is billed as storage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_cluster_backs_up_daily_and_its_backups_are_billed() {
+    use reqwest::Method;
+    let e = env_with(|c| c.default_backup_days = 14).await;
+    let c = e.post("/v1/search/clusters", json!({"name": "bk"})).await;
+    let id = c["id"].as_str().unwrap().to_string();
+    let (u, pw) = creds(&c);
+    let (s, v) = e.es(&u, &pw, Method::GET, "/_slm/policy/cloud-snapshot-policy", None).await;
+    assert_eq!(s, 200, "{v}");
+    let p = &v["cloud-snapshot-policy"]["policy"];
+    assert_eq!((&p["repository"], &p["retention"]["expire_after"]), (&json!("found-snapshots"), &json!("14d")), "{v}");
+    let none = e.post("/v1/search/clusters", json!({"name": "bk-none", "backups": false})).await;
+    let (nu, np) = creds(&none);
+    assert_eq!(e.es(&nu, &np, Method::GET, "/_slm/policy", None).await.1, json!({}));
+    let os = e.post("/v1/search/clusters", json!({"name": "bk-os", "flavor": "opensearch"})).await;
+    let (ou, op) = creds(&os);
+    let (s, v) = e.es(&ou, &op, Method::GET, "/_plugins/_sm/policies/cloud-snapshot-policy", None).await;
+    assert_eq!((s, &v["sm_policy"]["snapshot_config"]["repository"]), (200, &json!("found-snapshots")), "{v}");
+    // A snapshot of an index that is then deleted keeps its segments: billed with the cluster.
+    assert!(e.es(&u, &pw, Method::PUT, "/docs/_doc/1?refresh=true", Some(json!({"v": "x".repeat(4096)}))).await.0 < 300);
+    assert_eq!(e.es(&u, &pw, Method::POST, "/docs/_flush", None).await.0, 200);
+    let (s, run) = e.es(&u, &pw, Method::PUT, "/_slm/policy/cloud-snapshot-policy/_execute", None).await;
+    assert_eq!(s, 200, "{run}");
+    let snap = format!("/_snapshot/found-snapshots/{}", run["snapshot_name"].as_str().unwrap());
+    let mut state = Value::Null;
+    for _ in 0..200 {
+        state = e.es(&u, &pw, Method::GET, &snap, None).await.1["snapshots"][0]["state"].clone();
+        if state == "SUCCESS" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(state, "SUCCESS");
+    assert_eq!(e.es(&u, &pw, Method::DELETE, "/docs", None).await.0, 200);
+    e.control.refresh_stats(&id, search_control::meter::now_ms()).await.unwrap();
+    let shown = e.get(&format!("/v1/search/clusters/{id}")).await;
+    assert!(shown["stored_bytes"] == 0 && shown["kept_bytes"].as_i64().unwrap() > 0, "{shown}");
+}
+
 #[tokio::test]
 async fn branches() {
     let e = env().await;
@@ -1156,7 +1322,9 @@ async fn ip_allowlists_turn_addresses_away_before_credentials() {
         assert_eq!(r.text().await.unwrap(), REFUSED);
     }
     assert!(e.control.node.loaded().is_empty(), "a refused request doesn't wake the cluster");
-    // The console is roll's own request: it reaches the cluster from anywhere (and loads it).
+    // A request roll makes itself (in process, with nobody's address) reaches the cluster
+    // whatever the list says, and loads it; a person's console request doesn't
+    // (`the_audit_log_names_who_did_what_through_roll`).
     let r = e.post(&format!("{path}/request"), json!({"method": "GET", "path": "/"})).await;
     assert_eq!(r["status"], 200, "{r}");
     let (s, _) = e.es(&user, "wrong", reqwest::Method::GET, "/", None).await;
@@ -3233,16 +3401,20 @@ async fn the_audit_log_records_what_matters_for_security() {
         assert_eq!(e.es("carol@aud-os", "still-not-carols", Method::GET, "/", None).await.0, 401);
         assert_eq!(audit_entries(&e, "aud-os", "?event=FAILED_LOGIN").await.len(), before, "REST categories off");
 
-        // A deleted cluster's entries go with it (a new cluster of the same name starts empty) and
-        // come back when it is restored.
+        // A deleted cluster's entries go with it (a new cluster of the same name starts with its
+        // own making and nothing else) and come back when it is restored, the delete's own and
+        // the restore's among them.
         let id = c["id"].as_str().unwrap();
         assert_eq!(e.call(Method::DELETE, "/v1/search/clusters/aud", None).await.0, 200);
         e.post("/v1/search/clusters", json!({"name": "aud"})).await;
-        assert_eq!(audit_entries(&e, "aud", "").await, Vec::<Value>::new());
+        let did = |entries: &[Value]| entries.iter().map(|x| x["entry"]["event.action"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>();
+        assert_eq!(did(&audit_entries(&e, "aud", "").await), ["cluster.create"]);
         let (s, v) = e.call(Method::POST, &format!("/v1/search/clusters/{id}/restore"), Some(json!({"name": "aud-back"}))).await;
         assert_eq!(s, 200, "{v}");
         let back = audit_entries(&e, "aud-back", "?event=security_config_change").await;
         assert!(audited(&back, "security_config_change", |x| x["event.action"] == "put_user").is_some(), "{back:?}");
+        let through_roll = did(&audit_entries(&e, "aud-back", "?event=cluster.delete,cluster.restore").await);
+        assert_eq!(through_roll, ["cluster.restore", "cluster.delete"], "kept with its storage, and back with it");
     }
 
     // No audit entry holds a credential, a query string or a request body: every secret the
@@ -3296,6 +3468,107 @@ async fn the_audit_log_records_what_matters_for_security() {
                 assert!(!text.contains(secret), "{what} audit entries hold {secret:?}: {text}");
             }
         }
+    }
+}
+
+/// Who did what through roll (docs/search/README.md, "Audit log"): a person's control-plane
+/// actions and console requests are in the cluster's audit log with them and their address, a
+/// request that goes on to the cluster is decided by its IP allowlist as one to its endpoint is
+/// (and its refusal recorded), and roll's own requests are exempt and named as roll's.
+#[tokio::test]
+async fn the_audit_log_names_who_did_what_through_roll() {
+    use reqwest::Method;
+    let e = env().await;
+    const OFFICE: &str = "203.0.113.7";
+    const ELSEWHERE: &str = "198.51.100.9";
+    let (s, c) = e.call_from("ana", OFFICE, Method::POST, "/v1/search/clusters", Some(json!({"name": "who"}))).await;
+    assert_eq!(s, 200, "{c}");
+    let path = format!("/v1/search/clusters/{}", c["id"].as_str().unwrap());
+
+    // She makes a key and revokes it, lets only her office in, and creates an index in the console.
+    let (s, k) = e.call_from("ana", OFFICE, Method::POST, &format!("{path}/keys"), Some(json!({"name": "ci"}))).await;
+    assert_eq!(s, 200, "{k}");
+    let key_id = k["id"].as_str().unwrap();
+    assert_eq!(e.call_from("ana", OFFICE, Method::DELETE, &format!("{path}/keys/{key_id}"), None).await.0, 204);
+    // The office's network given twice is kept once.
+    let (s, v) = e.call_from("ana", OFFICE, Method::PATCH, &path, Some(json!({"ip_allowlist": ["203.0.113.0/24", "203.0.113.9/24"], "max_in_flight": 8}))).await;
+    assert_eq!(s, 200, "{v}");
+    // A path roll serves, with a method it doesn't take: 405, and nothing recorded.
+    assert_eq!(e.call_from("ana", OFFICE, Method::PUT, &format!("{path}/password"), None).await.0, 405);
+    let console = json!({"method": "put", "path": "/orders?wait_for_active_shards=1", "body": {"settings": {"number_of_replicas": 0}}});
+    let (s, r) = e.call_from("ana", OFFICE, Method::POST, &format!("{path}/request"), Some(console.clone())).await;
+    assert_eq!((s, &r["status"]), (200, &json!(200)), "{r}");
+
+    // The same request from outside the list is turned away as one to the endpoint is, and so
+    // is a read; the cluster's settings (the list among them) and its audit log stay reachable.
+    let (s, refused) = e.call_from("ana", ELSEWHERE, Method::POST, &format!("{path}/request"), Some(console)).await;
+    assert_eq!(s, 403, "{refused}");
+    assert!(refused["error"].as_str().unwrap().starts_with("Forbidden due to traffic filtering: 198.51.100.9"), "{refused}");
+    assert_eq!(e.call_from("ana", ELSEWHERE, Method::GET, &format!("{path}/indices"), None).await.0, 403);
+    assert_eq!(e.call_from("ana", ELSEWHERE, Method::GET, &path, None).await.0, 200);
+    // roll's own request (a job: nobody's address) isn't asked.
+    let own = e.post(&format!("{path}/request"), json!({"method": "GET", "path": "/orders"})).await;
+    assert_eq!(own["status"], 200, "{own}");
+    // A branch is a copy of the data: a developer (write, not admin) can't make one from outside
+    // the list, by either route, nor one from inside with a list of its own (an open one).
+    let dev = json!([{ "product": "search", "resources": [{ "id": c["id"] }], "actions": { "read": "allow", "write": "allow" } }]).to_string();
+    let as_dev = |from: &str, url: String, body: Value| e.http.post(url).header("x-test-grant", dev.as_str()).header("x-test-from", from).json(&body).send();
+    for (url, body) in [(format!("{}{path}/branches", e.api), json!({"name": "who-dev"})), (format!("{}/v1/search/clusters", e.api), json!({"name": "who-dev", "parent": "who"}))] {
+        let r = as_dev(ELSEWHERE, url, body).await.unwrap();
+        assert_eq!(r.status(), 403);
+        assert!(r.text().await.unwrap().contains("Forbidden due to traffic filtering"));
+    }
+    let r = as_dev(OFFICE, format!("{}{path}/branches", e.api), json!({"name": "who-dev", "ip_allowlist": []})).await.unwrap();
+    assert_eq!(r.status(), 403);
+    assert!(r.text().await.unwrap().contains("needs admin on who"));
+
+    let (s, page) = e.call_from("ana", ELSEWHERE, Method::GET, &format!("{path}/audit?size=1000"), None).await;
+    assert_eq!(s, 200, "{page}");
+    let all = page["entries"].as_array().unwrap().clone();
+    let did = |action: &str, outcome: &str| {
+        let found = all.iter().find(|x| x["event"] == "roll_control" && x["actor"] == "usr_ana" && x["entry"]["event.action"] == action && x["entry"]["event.outcome"] == outcome);
+        found.unwrap_or_else(|| panic!("no {outcome} {action} in {all:?}")).clone()
+    };
+    // Each thing she did, as hers, from her address, by its route's pattern.
+    for (action, method, route) in [
+        ("cluster.create", "POST", "/v1/search/clusters"),
+        ("cluster.key.create", "POST", "/v1/search/clusters/{id}/keys"),
+        ("cluster.key.delete", "DELETE", "/v1/search/clusters/{id}/keys/{key}"),
+        ("cluster.allowlist.set", "PATCH", "/v1/search/clusters/{id}"),
+        ("cluster.settings.set", "PATCH", "/v1/search/clusters/{id}"),
+        ("cluster.console.request", "POST", "/v1/search/clusters/{id}/request"),
+    ] {
+        let x = did(action, "success");
+        assert_eq!(x["actor"], "usr_ana", "{x}");
+        let en = &x["entry"];
+        assert_eq!((&en["user.name"], &en["user.full_name"], &en["user.realm"], &en["origin.address"]), (&json!("usr_ana"), &json!("ana"), &json!("roll"), &json!(OFFICE)), "{en}");
+        assert_eq!((&en["request.method"], &en["url.path"]), (&json!(method), &json!(route)), "{en}");
+    }
+    assert_eq!(did("cluster.key.delete", "success")["entry"]["roll.detail"], json!({"key": key_id}));
+    assert_eq!(did("cluster.allowlist.set", "success")["entry"]["roll.detail"], json!({"ip_allowlist": ["203.0.113.0/24"]}));
+    assert!(!all.iter().any(|x| x["entry"]["event.action"] == "cluster.unknown"), "a 405 isn't an action");
+    assert_eq!(did("cluster.settings.set", "success")["entry"]["roll.detail"], json!({"settings": ["max_in_flight"]}));
+    assert_eq!(did("cluster.console.request", "success")["entry"]["roll.detail"], json!({"method": "PUT", "path": "/orders", "answered": 200}));
+    // The cluster's own entry of the revoked key names her too: the owner ran for her.
+    let revoked = audited(&all, "security_config_change", |x| x["event.action"] == "invalidate_apikeys").expect("the cluster's own entry");
+    assert_eq!((&revoked["user.run_by.name"], &revoked["user.run_by.realm"], &revoked["origin.address"]), (&json!("usr_ana"), &json!("roll"), &json!(OFFICE)), "{revoked}");
+    // The refusals: hers, from the address that was turned away.
+    for action in ["cluster.console.request", "cluster.read"] {
+        let en = did(action, "refused")["entry"].clone();
+        assert_eq!((&en["user.name"], &en["origin.address"], &en["http.response.status_code"]), (&json!("usr_ana"), &json!(ELSEWHERE), &json!(403)), "{en}");
+    }
+    // roll's own: named so, with no address, and found (or left out) by who did it.
+    let by = |actor: &str| all.iter().filter(|x| x["actor"] == actor).count();
+    let hers = audit_entries(&e, "who", "?actor=usr_ana&size=1000").await;
+    assert_eq!(hers.len(), by("usr_ana"));
+    let rolls = audit_entries(&e, "who", "?actor=roll").await;
+    assert_eq!((rolls.len(), by("roll")), (1, 1), "{rolls:?}");
+    assert_eq!((&rolls[0]["entry"]["event.action"], &rolls[0]["entry"]["user.name"]), (&json!("cluster.console.request"), &json!("roll")));
+    assert!(rolls[0]["entry"].get("origin.address").is_none(), "{rolls:?}");
+    // Never a query string, a body or a credential.
+    let text = page.to_string();
+    for secret in ["wait_for_active_shards", "number_of_replicas", k["api_key"].as_str().unwrap()] {
+        assert!(!text.contains(secret), "audit entries hold {secret:?}: {text}");
     }
 }
 

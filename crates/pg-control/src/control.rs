@@ -91,6 +91,10 @@ const START_DEFAULT: Duration = Duration::from_millis(1500);
 
 pub const SUPPORTED_VERSIONS: [u32; 3] = [16, 17, 18];
 
+/// The project's superuser on its computes (`POSTGRES_USER`): roll's own SQL, the operator's
+/// where tenants may hold it, and the project's `connection_uri`.
+pub const SUPERUSER: &str = "roll";
+
 const READY_TIMEOUT: Duration = Duration::from_secs(90);
 /// Restores replay WAL before accepting connections.
 const RECOVERY_TIMEOUT: Duration = Duration::from_secs(1800);
@@ -110,7 +114,7 @@ impl Control {
             };
         }
         let store = Store::open(&config.home.join("state.db"))?;
-        let driver = DockerDriver::new(&config.home).await?;
+        let driver = DockerDriver::new(&config.home, crate::compute::WalRoute::new(&config.home, &config.internal_url)?).await?;
         let objects = Objects::new(&config.storage)?;
         let control = Arc::new(Self {
             config,
@@ -127,6 +131,9 @@ impl Control {
             learning: Mutex::default(),
             holder: new_id("node"),
         });
+        if let Some(socket) = control.driver.wal.socket() {
+            crate::api::serve_wal(control.clone(), &socket)?;
+        }
         // No decoy's login should wait for its image's answers: learn them now, in the background.
         if control.config.learn_answers_at_start {
             for v in SUPPORTED_VERSIONS {
@@ -144,13 +151,15 @@ impl Control {
         self.connections.lock().unwrap().get(endpoint_id).copied().unwrap_or(0)
     }
 
+    /// The endpoint's connection string as the project's superuser; where tenants never hold it
+    /// ([`crate::Config::tenant_superuser`] off), only where the endpoint is (no role, no
+    /// password), since the proxy refuses the superuser's logins: a branch's own role signs in
+    /// with its `app_connection_uri`.
     pub fn connection_uri(&self, project: &Project, endpoint_id: &str) -> String {
+        let login = if self.config.tenant_superuser { format!("{SUPERUSER}:{}@", project.password) } else { String::new() };
         match &self.config.public_domain {
-            Some(domain) => format!("postgres://roll:{}@{endpoint_id}.{domain}:{}/main?sslmode=require", project.password, self.config.public_port),
-            None => format!(
-                "postgres://roll:{}@{}:{}/main?options=endpoint%3D{endpoint_id}&sslmode=disable",
-                project.password, self.config.public_host, self.config.public_port
-            ),
+            Some(domain) => format!("postgres://{login}{endpoint_id}.{domain}:{}/main?sslmode=require", self.config.public_port),
+            None => format!("postgres://{login}{}:{}/main?options=endpoint%3D{endpoint_id}&sslmode=disable", self.config.public_host, self.config.public_port),
         }
     }
 
@@ -222,7 +231,8 @@ impl Control {
     }
 
     /// Give the branch's role `to`, its `app-role:` lock held: set on the compute first, as roll's
-    /// own SQL (catalog names only, no trigger), and kept only once the role has it, as
+    /// own SQL (catalog names only, no trigger; then the statements that set a password are
+    /// forgotten, [`crate::roles::FORGET_PASSWORDS`]), and kept only once the role has it, as
     /// [`Control::ensure_app_role`] does. A crash in between leaves the role with `to` and roll
     /// with the old one, which the next `ensure_app_role` (each deploy runs it) puts back. The
     /// compute's clock once the role has `to`, in unix ms: a session that began before then may
@@ -231,10 +241,11 @@ impl Control {
         let ep = self.store.endpoint_for_branch(&branch.id)?.ok_or_else(|| ControlError::NotFound("primary endpoint".into()))?;
         let quote = |v: &str| format!("'{}'", v.replace('\'', "''"));
         let sql = format!(
-            "{}DO $roll$ BEGIN EXECUTE format('ALTER ROLE %I PASSWORD %L', {}::text, {}::text); END $roll$;",
+            "{}DO $roll$ BEGIN EXECUTE format('ALTER ROLE %I PASSWORD %L', {}::text, {}::text); END $roll$; {}",
             crate::roles::NO_TRIGGERS,
             quote(&branch.id),
-            quote(to)
+            quote(&crate::roles::scram_verifier(to)),
+            crate::roles::FORGET_PASSWORDS
         );
         self.query(&ep.id, &sql, SqlAs::Internal).await?;
         self.store.set_app_password(&branch.id, to)?;
@@ -307,8 +318,7 @@ impl Control {
         {
             let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
             // Cheap liveness probe; a compute that died underneath us gets restarted below.
-            let probe = tokio::time::timeout(Duration::from_millis(500), tokio::net::TcpStream::connect(addr));
-            if matches!(probe.await, Ok(Ok(_))) {
+            if crate::compute::answers(port).await {
                 self.store.touch_endpoint(endpoint_id)?;
                 return Ok(addr);
             }
@@ -353,6 +363,7 @@ impl Control {
             let cu = ep.cu.clamp(ep.min_cu, ep.max_cu);
             let spec = RunSpec {
                 endpoint_id,
+                project_id: &project.id,
                 image: self.config.image(project.pg_version),
                 pg_version: project.pg_version,
                 data_dir: &data_dir,
@@ -628,7 +639,7 @@ impl Control {
                 tracing::warn!(error = %e, endpoint = parent_ep, "file-system branch copy failed; using pg_basebackup");
                 let _ = std::fs::remove_dir_all(dest);
                 let image = self.config.image(project.pg_version);
-                self.driver.basebackup(parent_ep, &image, project.pg_version, &project.password, dest).await.map_err(Into::into)
+                self.driver.basebackup(&project.id, parent_ep, &image, project.pg_version, &project.password, dest).await.map_err(Into::into)
             }
         }
     }
@@ -636,6 +647,7 @@ impl Control {
     /// Remove an endpoint's compute and local data.
     async fn teardown_endpoint(&self, ep: &Endpoint) -> Result<()> {
         self.driver.remove(&ep.id).await?;
+        self.driver.drop_network(&ep.project_id).await;
         self.store.close_segment(&ep.id)?;
         if !ep.is_primary() {
             let _ = std::fs::remove_dir_all(self.replica_path(ep));
@@ -670,6 +682,7 @@ impl Control {
             self.purge_branch(&b).await?;
         }
         self.store.delete_project(project_id)?;
+        self.driver.drop_network(project_id).await;
         Ok(())
     }
 
@@ -716,8 +729,9 @@ impl Control {
     /// the API names who sent it (`roll tok_…`), so an agent's queries can be told from others'.
     /// `app` is an id roll made (letters, digits, `_`, `-`, spaces).
     ///
-    /// Its `notices` are what roll did to the database before the SQL ran: an event trigger it
-    /// disabled because its function wasn't a superuser's ([`crate::roles::TAKE_BACK`]). They're
+    /// Its `notices` are what roll did to the database before the SQL ran: an event trigger, or a
+    /// superuser's table's trigger or rule, it disabled because a function it calls wasn't a
+    /// superuser's ([`crate::roles::TAKE_BACK`]). They're
     /// logged here too, and follow the error of SQL that fails.
     pub async fn query_tagged(self: &Arc<Self>, endpoint_id: &str, sql: &str, as_: SqlAs, app: &str) -> Result<QueryOutput> {
         let ep = self.endpoint_or_404(endpoint_id)?;
@@ -727,10 +741,26 @@ impl Control {
         // Detached: the role made for a read-only query is dropped even if this request isn't
         // awaited to the end.
         let app: String = app.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ' ')).take(63).collect();
+        let login = match as_ {
+            SqlAs::App | SqlAs::AppOwner => {
+                let mut branch = self.store.branch(&ep.branch_id)?.ok_or_else(|| ControlError::NotFound(format!("branch {}", ep.branch_id)))?;
+                if as_ == SqlAs::AppOwner && branch.app_password.is_none() {
+                    // Boxed: making the role runs roll's own SQL through here.
+                    branch = Box::pin(self.ensure_app_role(&ep.project_id, &branch.id)).await?;
+                }
+                let password = branch.app_password.ok_or_else(|| ControlError::Conflict(format!("branch {} has no role of its own yet", branch.id)))?;
+                Some((branch.id, password))
+            }
+            _ => None,
+        };
+        let ran_as = login.as_ref().map(|(role, _)| role.clone());
         let (sql, password, pg_version) = (sql.to_string(), project.password.clone(), project.pg_version);
         let out = tokio::spawn(async move {
             let mut notices = Vec::new();
-            let out = run_sql(addr, &password, pg_version, &sql, as_, &app, &mut notices).await;
+            let out = match login {
+                Some((role, password)) => run_as_app(addr, &role, &password, &sql, &app, as_ == SqlAs::App).await,
+                None => run_sql(addr, &password, pg_version, &sql, as_, &app, &mut notices).await,
+            };
             (notices, out)
         })
         .await;
@@ -741,6 +771,16 @@ impl Control {
         }
         let messages = match out {
             Err(ControlError::Invalid(e)) if !notices.is_empty() => return Err(ControlError::Invalid(format!("{e}\nBefore it ran: {}", notices.join("\n")))),
+            // What only a superuser may do: say why it isn't one, and what roll does instead.
+            Err(ControlError::Invalid(e)) if as_ == SqlAs::AppOwner && e.starts_with("42501:") => {
+                return Err(ControlError::Invalid(format!(
+                    "{e}\nHere SQL runs as the branch's own role ({}), never the project's superuser: it owns the database and makes tables, \
+                     migrations and trusted extensions, but not roles, other extensions (roll makes {}: POST /v1/endpoints/{endpoint_id}/extensions), \
+                     COPY … PROGRAM, the server's files or ALTER SYSTEM.",
+                    ran_as.as_deref().unwrap_or_default(),
+                    crate::roles::ROLL_MADE_EXTENSIONS.join(", "),
+                )));
+            }
             out => out?,
         };
 
@@ -764,7 +804,31 @@ impl Control {
                 _ => {}
             }
         }
-        Ok(QueryOutput { results, notices })
+        Ok(QueryOutput { results, notices, ran_as: if as_ == SqlAs::AppOwner { ran_as } else { None } })
+    }
+
+    /// Make one of [`crate::roles::ROLL_MADE_EXTENSIONS`] on an endpoint's database, as roll's own
+    /// SQL ([`SqlAs::Internal`]): extensions that need a superuser to make, which roll vetted for
+    /// a database whose owner is a role handed to code. Whether it was made now (`false`: it was
+    /// there already). Any other is refused: a trusted one the database's owner makes itself.
+    pub async fn create_extension(self: &Arc<Self>, endpoint_id: &str, name: &str) -> Result<bool> {
+        if !crate::roles::ROLL_MADE_EXTENSIONS.contains(&name) {
+            return Err(ControlError::Invalid(format!(
+                "roll makes only these extensions: {}. A trusted one (pgcrypto, citext, pg_trgm, …) the database's owner makes itself with CREATE EXTENSION",
+                crate::roles::ROLL_MADE_EXTENSIONS.join(", ")
+            )));
+        }
+        let ep = self.endpoint_or_404(endpoint_id)?;
+        if !ep.is_primary() {
+            return Err(ControlError::Invalid("extensions are made on a branch's primary endpoint; its replicas follow".into()));
+        }
+        let sql = format!(
+            "{}SELECT NOT EXISTS (SELECT 1 FROM pg_catalog.pg_extension WHERE extname = '{name}'); {}",
+            crate::roles::NO_TRIGGERS,
+            crate::roles::extension_sql(name)
+        );
+        let r = self.query(&ep.id, &sql, SqlAs::Internal).await?;
+        Ok(r.iter().rev().find_map(|r| r.rows.first()?.first().cloned().flatten()).is_some_and(|v| v == "t"))
     }
 
     // ── decoy roles ──
@@ -955,7 +1019,8 @@ impl Control {
         let id = new_id("learn");
         let dir = self.config.home.join("learn").join(&id);
         let password = new_password();
-        let spec = RunSpec { endpoint_id: &id, image: image.into(), pg_version, data_dir: &dir, password: &password, cpus: 0.5, mem_mb: 256, shared_buffers_mb: 32, cache_mb: 64 };
+        // A network of its own, gone with it.
+        let spec = RunSpec { endpoint_id: &id, project_id: &id, image: image.into(), pg_version, data_dir: &dir, password: &password, cpus: 0.5, mem_mb: 256, shared_buffers_mb: 32, cache_mb: 64 };
         let learned = async {
             let port = self.driver.run(&spec, READY_TIMEOUT).await?;
             let image_id = self.driver.image_id(&container_name(&id)).await?;
@@ -963,6 +1028,7 @@ impl Control {
         }
         .await;
         let _ = self.driver.remove(&id).await;
+        self.driver.drop_network(&id).await;
         let _ = std::fs::remove_dir_all(&dir);
         learned
     }
@@ -1010,14 +1076,32 @@ pub enum SqlAs {
     /// columns, schemas and the like (deleting rows is a write).
     Writer { may_drop: bool },
     /// The project's superuser, for the operator's SQL and a grant's that may `admin` the
-    /// endpoint. It's their SQL, so it runs under the database's own `search_path`, which the
-    /// database's owner (a branch's app role, a writer) can set: an unqualified name may then
-    /// resolve to that role's function and run as the superuser (docs/permissions.md).
+    /// endpoint. It's their SQL, so it runs under the database's own settings, which the
+    /// database's owner (a branch's app role, a writer) can set: under its `search_path` an
+    /// unqualified name may resolve to that role's function and run as the superuser, and a
+    /// `role` would make the session that role (docs/permissions.md). A session of roll's own
+    /// resets those settings before it ([`crate::roles::TAKE_BACK`]).
     Owner,
-    /// The project's superuser for roll's own work (app roles, decoys): only the catalog's names
-    /// resolve, and from Postgres 17 no event trigger fires ([`crate::roles::catalog_only`]),
-    /// whatever the database's owner set.
+    /// The project's superuser for roll's own work (app roles, decoys, rolld's link SQL): it runs
+    /// as the superuser (checked), only the catalog's names resolve, row-level security never
+    /// filters, and from Postgres 17 no event trigger fires ([`crate::roles::catalog_only`],
+    /// [`crate::roles::NO_TRIGGERS`]), whatever the database's owner set.
     Internal,
+    /// The endpoint's branch's own role (`app_connection_uri`'s), logged in with its password on
+    /// the compute, with only the catalog's names in its path to start with: what the branch's
+    /// code runs as, so whatever the SQL reaches (a view, a function, a trigger the code made)
+    /// runs with that role's rights and nothing more. No session of the superuser's is opened. A
+    /// branch with no role yet is a conflict.
+    App,
+    /// The operator's and `admin` grants' SQL where tenants never hold the superuser (roll's
+    /// hosted fleet, [`crate::Config::tenant_superuser`] off): signed in as the endpoint's
+    /// branch's own role, made first if the branch has none. It owns the database and the app's
+    /// objects (tables, migrations, trusted extensions) but isn't a superuser and holds none of
+    /// the roles that run programs or read the server's files, so nothing the SQL does (`RESET
+    /// ROLE`, `SET SESSION AUTHORIZATION`, a `DO` block) reaches more. Unlike [`SqlAs::App`] it
+    /// keeps the database's `search_path`: it's the role's own session, so whatever an
+    /// unqualified name finds runs with that role's rights, as the app's code would.
+    AppOwner,
 }
 
 /// Drives a session of roll's own and keeps what its take-back said it did: the warnings that
@@ -1046,6 +1130,30 @@ async fn close(client: tokio_postgres::Client, connection: JoinHandle<Vec<String
     }
 }
 
+/// `sql` as the branch's own role ([`SqlAs::App`], [`SqlAs::AppOwner`]): its login, on the
+/// compute; `pinned`, starting with only the catalog's names in its path (a role that isn't a
+/// superuser can't turn event triggers off; those it fires run as itself).
+async fn run_as_app(addr: SocketAddr, role: &str, password: &str, sql: &str, app: &str, pinned: bool) -> Result<Vec<tokio_postgres::SimpleQueryMessage>> {
+    let mut config = tokio_postgres::Config::new();
+    config
+        .host(addr.ip().to_string())
+        .port(addr.port())
+        .user(role)
+        .password(password)
+        .dbname("main")
+        .application_name(app)
+        .connect_timeout(std::time::Duration::from_secs(10));
+    if pinned {
+        config.options("-c search_path=pg_catalog,pg_temp");
+    }
+    let (client, connection) = config.connect(tokio_postgres::NoTls).await.map_err(|e| ControlError::Internal(anyhow::anyhow!("signing in as the branch's role: {}", pg_error_text(&e))))?;
+    let connection = tokio::spawn(connection);
+    let messages = client.simple_query(sql).await;
+    drop(client);
+    let _ = connection.await;
+    messages.map_err(|e| ControlError::Invalid(pg_error_text(&e)))
+}
+
 async fn run_sql(
     addr: SocketAddr,
     password: &str,
@@ -1066,28 +1174,30 @@ async fn run_sql(
     // Everything roll itself runs as the superuser resolves only the catalog's names and fires no
     // event trigger, and starts by taking back every event trigger's function that isn't a
     // superuser's (an app role that an older roll handed one could have rewritten it), with its
-    // trigger disabled: before 17 a connection can't turn event triggers off, and roll's DDL here
+    // trigger disabled, and the same for a superuser's tables' triggers and rules: before 17 a connection can't turn event triggers off, and roll's DDL here
     // (a query role's `DROP OWNED`, the app role's objects) runs as a replica's, where one a
     // superuser set `ENABLE ALWAYS` or `ENABLE REPLICA` still fires.
     //
     // The operator's SQL is theirs: it keeps the database's path and triggers, as their own
     // connection would. So the take-back runs before it on a session of roll's own, or their DDL
-    // (for a `login` trigger, their session) would run the app role's function as the superuser.
-    // That session writes whatever the database's owner set (`default_transaction_read_only`),
-    // and if it fails their SQL doesn't run.
+    // (for a `login` trigger, their session; their writes, for a table's trigger or rule) would
+    // run the app role's function as the superuser.
+    // That session runs as the superuser and writes whatever the database's owner set (`role`,
+    // `default_transaction_read_only`: `catalog_only`), resets the settings that would change who
+    // the operator's session runs as or what it sees, and if it fails their SQL doesn't run.
     if as_ == SqlAs::Owner {
-        let (roll, roll_conn) = connect(conn("roll", password) + &format!(" options='{catalog_only} -c default_transaction_read_only=off'")).await?;
+        let (roll, roll_conn) = connect(conn(SUPERUSER, password) + &format!(" options='{catalog_only}'")).await?;
         let took = roll.batch_execute(crate::roles::TAKE_BACK).await;
         close(roll, roll_conn, took.is_ok().then_some(&mut *notices)).await;
         took.map_err(|e| {
             ControlError::Invalid(format!(
-                "before SQL runs as the superuser, roll takes event triggers' functions back from roles that aren't superusers, which failed: {}",
+                "before SQL runs as the superuser, roll takes the functions of event triggers, and of superusers' tables' triggers and rules, back from roles that aren't superusers, which failed: {}",
                 pg_error_text(&e)
             ))
         })?;
     }
     let pinned = if as_ == SqlAs::Owner { String::new() } else { format!(" options='{catalog_only}'") };
-    let (admin, admin_conn) = connect(conn("roll", password) + &pinned).await?;
+    let (admin, admin_conn) = connect(conn(SUPERUSER, password) + &pinned).await?;
     if as_ != SqlAs::Owner
         && let Err(e) = admin.batch_execute(crate::roles::TAKE_BACK).await
     {
@@ -1108,6 +1218,9 @@ async fn run_sql(
         }));
     }
     let pw = crate::ids::random_string(32);
+    // Sent as its SCRAM verifier, never the password: a statement that fails is logged with its
+    // text, and this one would be a live login for ten minutes.
+    let verifier = crate::roles::scram_verifier(&pw);
     let until = chrono_like_in(600);
     let role = match as_ {
         SqlAs::ReadOnly => {
@@ -1115,7 +1228,7 @@ async fn run_sql(
             admin
                 .batch_execute(&format!(
                     "CREATE ROLE {role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 1 \
-                     PASSWORD '{pw}' VALID UNTIL '{until}' IN ROLE pg_read_all_data, pg_read_all_stats; \
+                     PASSWORD '{verifier}' VALID UNTIL '{until}' IN ROLE pg_read_all_data, pg_read_all_stats; \
                      ALTER ROLE {role} SET default_transaction_read_only = on; \
                      ALTER ROLE {role} SET statement_timeout = '60s'"
                 ))
@@ -1133,7 +1246,7 @@ async fn run_sql(
                 let v16 = admin.query_one("SELECT current_setting('server_version_num')::int >= 160000", &[]).await?.get::<_, bool>(0);
                 let mut sql = format!(
                     "CREATE ROLE {role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 1 \
-                     PASSWORD '{pw}' VALID UNTIL '{until}' IN ROLE pg_read_all_data, pg_write_all_data;"
+                     PASSWORD '{verifier}' VALID UNTIL '{until}' IN ROLE pg_read_all_data, pg_write_all_data;"
                 );
                 for o in &owners {
                     let quoted = format!("\"{}\"", o.replace('"', "\"\""));
@@ -1209,6 +1322,8 @@ pub struct QueryResult {
 pub struct QueryOutput {
     pub results: Vec<QueryResult>,
     pub notices: Vec<String>,
+    /// The role [`SqlAs::AppOwner`] ran it as (the branch's own); `None` for any other.
+    pub ran_as: Option<String>,
 }
 
 /// The proxy's view of the control plane. Wrapping the `Arc` lets `wake` start computes that
@@ -1243,6 +1358,15 @@ impl Router for ProxyRouter {
         };
         // Learning them (once per image) counts toward the wait.
         Some(Decoy { salt: found.salt, start: start.saturating_sub(asked.elapsed()), answers })
+    }
+
+    fn refuse(&self, _endpoint: &str, user: &str) -> Option<String> {
+        (!self.0.config.tenant_superuser && user == SUPERUSER).then(|| {
+            format!(
+                "the project's superuser ({SUPERUSER}) doesn't sign in from outside here: connect as the branch's own role (its app_connection_uri; \
+                 POST /v1/projects/<project>/branches/<branch>/app-role makes one)"
+            )
+        })
     }
 
     fn connection_opened(&self, endpoint: &str) {

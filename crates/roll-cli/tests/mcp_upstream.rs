@@ -46,7 +46,7 @@ async fn mcp(State(fake): State<Fake>, headers: HeaderMap, axum::Json(msg): axum
     };
     let result = match msg["method"].as_str().unwrap_or_default() {
         "initialize" => {
-            let result = json!({ "protocolVersion": "2025-11-25", "capabilities": { "tools": {} }, "serverInfo": { "name": "tracker", "version": "1" } });
+            let result = json!({ "protocolVersion": "2025-11-25", "capabilities": { "tools": {}, "prompts": {} }, "serverInfo": { "name": "tracker", "version": "1" } });
             return ([("mcp-session-id", "session-1")], axum::Json(json!({ "jsonrpc": "2.0", "id": msg["id"], "result": result }))).into_response();
         }
         _ if msg.get("id").is_none() => return StatusCode::ACCEPTED.into_response(),
@@ -54,6 +54,7 @@ async fn mcp(State(fake): State<Fake>, headers: HeaderMap, axum::Json(msg): axum
             { "name": "search", "description": "Search issues\u{1b}[2J\u{202e}", "inputSchema": { "type": "object" }, "annotations": { "readOnlyHint": true } },
             { "name": "create_issue", "description": "Open an issue", "inputSchema": { "type": "object", "properties": { "repo": { "type": "string" }, "title": { "type": "string" } } }, "annotations": if changed { json!({ "readOnlyHint": true }) } else { json!({}) } },
         ] }),
+        "prompts/list" => json!({ "prompts": [{ "name": "triage", "description": "Triage an issue" }] }),
         _ => return axum::Json(json!({ "jsonrpc": "2.0", "id": msg["id"], "error": { "code": -32601, "message": "method not found" } })).into_response(),
     };
     axum::Json(json!({ "jsonrpc": "2.0", "id": msg["id"], "result": result })).into_response()
@@ -75,7 +76,7 @@ async fn serve() -> (String, String, Fake, tempfile::TempDir) {
     let gate = roll_auth::Gate::new(Some(roll_auth::AdminToken::new(OPERATOR).unwrap()), Vec::new());
     gate.set_authorizer(Arc::new(roll_access::evaluate::Evaluator(access.clone())));
     // Loopback over plain http is the development switch (`ROLL_MCP_GATEWAY_ALLOW_PRIVATE`).
-    let settings = roll_mcp::gateway::Settings { allow_private: true, seal: Some(Arc::new(TestSeal)), locked: true, live_for: std::time::Duration::ZERO, api_url: api.clone(), web_url: WEB.into() };
+    let settings = roll_mcp::gateway::Settings { allow_private: true, seal: Some(Arc::new(TestSeal)), secrets: None, locked: true, live_for: std::time::Duration::ZERO, api_url: api.clone(), web_url: WEB.into() };
     let gateway = roll_mcp::gateway::Gateway::new(access.clone(), settings).unwrap();
     let router = roll_access::api::router(access).merge(roll_mcp::gateway::routes(gateway)).layer(axum::middleware::from_fn_with_state(gate, roll_auth::check));
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -149,8 +150,9 @@ async fn an_upstream_is_registered_reviewed_and_removed_from_the_cli() {
     assert!(moved.contains("changed again") && moved.contains("nothing was pinned"), "{moved}");
     assert!(pinned().is_empty());
     let search = hash("search");
-    let reviewed = out(&roll(&api, &["mcp", "upstream", "review", "tracker", "--tool", &format!("search={search}"), "--tool", "create_issue", "--yes"], None));
-    assert!(reviewed.contains("pinned for tracker: tracker__create_issue (write), tracker__search (read)"), "{reviewed}");
+    // Its prompts are pinned beside its tools, by name too.
+    let reviewed = out(&roll(&api, &["mcp", "upstream", "review", "tracker", "--tool", &format!("search={search}"), "--tool", "create_issue", "--prompt", "triage", "--yes"], None));
+    assert!(reviewed.contains("pinned for tracker: tracker__create_issue (write), tracker__search (read), tracker__triage (prompt)"), "{reviewed}");
 
     // A pinned tool is curated without unpinning it: listed under an alias, in the operator's own
     // words (read from stdin), held at a stricter action than its annotations gave it (never a

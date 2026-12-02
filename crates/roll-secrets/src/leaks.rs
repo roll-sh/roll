@@ -3,11 +3,15 @@
 //! decrypted and no value leaves this module.
 //!
 //! A leak's response ("When a value leaks"): `secret.leaked` in the project holding the value,
-//! and, where the project's `leaks.rotate` is `managed`, each leaked managed credential rotated
-//! once through [`Secrets::rotate_leaked`] (the rotate path, with no grace for the leaked
-//! credential), or a change request for its rotation where the environment needs approvals. A
+//! and, where the project's `leaks.rotate` is `managed`, each leaked managed credential (or live
+//! link's resource) rotated once through [`Secrets::rotate_leaked`] (the rotate path, with no
+//! grace for the leaked credential), or a change request for its rotation where the environment
+//! needs approvals. A
 //! credential is claimed in `leak_rotations` before anything is issued, so one leak rotates it
-//! once, whichever node and however often the same text is checked. A key rotates for a leak at
+//! once, whichever node and however often the same text is checked. A live link's resource is
+//! queued there instead (`queued`), and the sweeper rotates it ([`Secrets::rotate_queued_leaks`]):
+//! its product may take minutes (roll apps redeploys), and whatever found the leak (a change's
+//! read, the merge queue, a land) never waits for it. A key rotates for a leak at
 //! most once an hour, whatever found it, and a caller's report (`leaked: true`) rotates only what
 //! the caller could rotate itself: reading a value is never the power to cut it.
 
@@ -106,7 +110,8 @@ struct Match {
     project: String,
     env: String,
     /// A shared managed link's credential (what one rotation replaces, for every key that shares
-    /// it): roll can rotate it. Never a personal value, a plain value or another kind of link.
+    /// it), or a shared live link's resource's: roll can rotate it. Never a personal value, a
+    /// plain value or a dynamic link.
     credential: Option<String>,
 }
 
@@ -791,8 +796,9 @@ impl Secrets {
     }
 
     /// The secrets of `project`, in any environment, whose value equals one of `candidates`.
-    /// Only rows that hold a value count (plain values and managed links): live and dynamic links
-    /// store none. A project that never had secrets has none to leak (and isn't set up by asking).
+    /// Rows that hold a value count (plain values and managed links), and live links by the
+    /// fingerprint a digest last read from their product; dynamic links store nothing to match. A
+    /// project that never had secrets has none to leak (and isn't set up by asking).
     pub fn leaks(&self, project: &str, candidates: &[String]) -> Result<Vec<Leak>> {
         let found: BTreeSet<Leak> = self.leak_matches(project, candidates)?.into_iter().map(|(_, l)| l).collect();
         Ok(found.into_iter().collect())
@@ -944,6 +950,9 @@ impl Secrets {
                             c.execute("UPDATE leak_rotations SET state = 'requested', request_id = ? WHERE env_id = ? AND credential = ?", params![id, e.id, cred])?;
                             requested.push(id);
                         } else {
+                            if cred.starts_with("live:") {
+                                c.execute("UPDATE leak_rotations SET state = 'queued' WHERE env_id = ? AND credential = ?", params![e.id, cred])?;
+                            }
                             now_rotating.push((e.id.clone(), cred.to_string(), key.to_string()));
                         }
                     }
@@ -994,13 +1003,14 @@ impl Secrets {
                 Ok::<_, Error>(now_rotating)
             });
             match res {
-                Ok(claimed) => rotate.extend(claimed.into_iter().map(|(env_id, cred, key)| (holder.to_string(), env.to_string(), env_id, path.to_string(), key, cred))),
+                // A live link's resource is the sweeper's (queued above).
+                Ok(claimed) => rotate.extend(claimed.into_iter().filter(|(_, cred, _)| !cred.starts_with("live:")).map(|(env_id, cred, key)| (holder.to_string(), env.to_string(), env_id, path.to_string(), key, cred))),
                 Err(e) => tracing::warn!(project = holder, "recording a leak failed: {e}"),
             }
         }
         // Issuing and revoking: outside any write, each claimed above.
         for (holder, env, env_id, path, key, cred) in rotate {
-            let outcome = self.rotate_leaked(&holder, &env, &path, &key, &leaks);
+            let outcome = self.rotate_leaked(&holder, &env, &path, &key, &leaks).map(|_| ());
             let state = if outcome.is_ok() { "rotated" } else { "failed" };
             if let Err(e) = self.db.write(|c| c.execute("UPDATE leak_rotations SET state = ?, at = ? WHERE env_id = ? AND credential = ?", params![state, now, env_id, cred])) {
                 tracing::warn!(project = %holder, env = %env, %key, "keeping a leak rotation's outcome failed: {e}");
@@ -1011,6 +1021,59 @@ impl Secrets {
             }
         }
         settings
+    }
+
+    /// Leaked live links' resources queued by [`Secrets::respond`], rotated (the sweeper's): each
+    /// claimed in a write first, so one node rotates it, once however many environments link it,
+    /// and every claim told how it went. How many rotated, and failed.
+    pub(crate) fn rotate_queued_leaks(&self) -> Result<(usize, usize)> {
+        let creds: Vec<String> = self.db.read(|c| c.query("SELECT DISTINCT credential FROM leak_rotations WHERE state = 'queued' LIMIT 20", (), |r| r.get(0)))?;
+        let leaks = Caller::consumer(LEAKS);
+        let (mut rotated, mut failed) = (0, 0);
+        for cred in creds {
+            // (project, environment's slug, folder, key, environment id): every claim taken here.
+            type Queued = (String, Option<String>, Option<String>, Option<String>, String);
+            let now = self.db.now_ms()?;
+            let claimed: Vec<Queued> = self.db.write(|c| {
+                let rows: Vec<Queued> = c.query(
+                    "SELECT l.project_id, e.slug, l.path, l.key, l.env_id FROM leak_rotations l LEFT JOIN environments e ON e.id = l.env_id AND e.forgotten_at IS NULL WHERE l.credential = ? AND l.state = 'queued'",
+                    [&cred],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )?;
+                let mut mine = vec![];
+                for row in rows {
+                    if c.execute("UPDATE leak_rotations SET state = 'claimed', at = ? WHERE env_id = ? AND credential = ? AND state = 'queued'", params![now, row.4, cred])? == 1 {
+                        mine.push(row);
+                    }
+                }
+                Ok::<_, Error>(mine)
+            })?;
+            if claimed.is_empty() {
+                continue;
+            }
+            let outcome = match claimed.iter().find_map(|(p, slug, path, key, _)| Some((p, slug.as_ref()?, path.as_ref()?, key.as_ref()?))) {
+                Some((project, slug, path, key)) => self.rotate_leaked(project, slug, path, key, &leaks).map(|_| ()),
+                None => Err(Error::NotFound("the leaked key's environment is gone".into())),
+            };
+            if let Err(e) = &outcome {
+                tracing::warn!(project = %claimed[0].0, "rotating a leaked live link's resource failed: {e}");
+                failed += 1;
+            } else {
+                rotated += 1;
+            }
+            let state = if outcome.is_ok() { "rotated" } else { "failed" };
+            let now = self.db.now_ms()?;
+            let kept = self.db.write(|c| {
+                for (.., env_id) in &claimed {
+                    c.execute("UPDATE leak_rotations SET state = ?, at = ? WHERE env_id = ? AND credential = ?", params![state, now, env_id, cred])?;
+                }
+                Ok::<_, Error>(())
+            });
+            if let Err(e) = kept {
+                tracing::warn!(project = %claimed[0].0, "keeping a leak rotation's outcome failed: {e}");
+            }
+        }
+        Ok((rotated, failed))
     }
 
     /// The matches, among personal values only `owner`'s when one is given (a person,
@@ -1026,34 +1089,76 @@ impl Secrets {
         }
         // Its own values (personal ones too), and the shared values other projects share with it,
         // each fingerprinted with its own project's key: candidates are fingerprinted once per
-        // project that has rows to match.
-        let rows = self.db.read(|c| {
-            c.query(
-                "SELECT s.key, e.slug, s.path, s.fp, s.project_id, s.tags, s.owner, s.link, s.link_state FROM secrets s JOIN environments e ON e.id = s.env_id AND e.forgotten_at IS NULL
-                 WHERE s.value IS NOT NULL AND (CAST(? AS TEXT) IS NULL OR s.owner = '' OR s.owner = ?)
+        // project that has rows to match. A live link stores no value: its value's fingerprint as
+        // a digest last read it from the product stands in (`live_fingerprints`, only at the
+        // resource's generation now), kept under the project whose digest read it, so a shared
+        // folder's is looked for under this project's key too. Nothing asks a product here.
+        /// A row that can match: its leak, stored fingerprint (empty for a live link), project,
+        /// owner, link and link state as stored, and its live link.
+        type Row = (Leak, String, String, String, Option<String>, Option<String>, Option<crate::Link>);
+        type Live = HashMap<(String, String, String, String), (i64, String)>;
+        let (rows, live) = self.db.read(|c| {
+            let rows = c.query(
+                "SELECT s.key, e.slug, s.path, CASE WHEN s.value IS NULL THEN '' ELSE s.fp END, s.project_id, s.tags, s.owner, s.link, s.link_state FROM secrets s JOIN environments e ON e.id = s.env_id AND e.forgotten_at IS NULL
+                 WHERE (s.value IS NOT NULL OR s.link IS NOT NULL) AND (CAST(? AS TEXT) IS NULL OR s.owner = '' OR s.owner = ?)
                    AND (s.project_id = ? OR (s.owner = '' AND EXISTS (SELECT 1 FROM exports x WHERE x.env_id = s.env_id AND x.path = s.path AND x.to_project = ?)))",
                 code_sql::params![owner, owner, project, project],
                 |r| {
-                    let (path, key): (String, String) = (r.get(2)?, r.get(0)?);
-                    let credential = credential_of(&r.get::<_, String>(6)?, r.get::<_, Option<String>>(7)?.as_deref(), r.get::<_, Option<String>>(8)?.as_deref(), &path, &key);
-                    Ok((Leak { key, environment: r.get(1)?, path }, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?, credential))
+                    let leak = Leak { key: r.get(0)?, environment: r.get(1)?, path: r.get(2)? };
+                    Ok((leak, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?, r.get::<_, String>(6)?, r.get::<_, Option<String>>(7)?, r.get::<_, Option<String>>(8)?))
                 },
-            )
-        })?;
-        type Row = (Leak, String, String, Option<String>);
-        let rows: Vec<Row> = rows.into_iter().filter(|(_, _, _, tags, _)| sensitive || !crate::names::sensitive(&crate::from_json::<Vec<String>>(tags))).map(|(l, fp, p, _, cred)| (l, fp, p, cred)).collect();
-        let mut fps: HashMap<String, HashMap<String, Vec<usize>>> = HashMap::new();
-        let mut out: Vec<Match> = vec![];
-        for (mut l, fp, p, credential) in rows {
-            if !fps.contains_key(&p) {
-                let dek = self.project(&p)?;
-                let mut by_fp: HashMap<String, Vec<usize>> = HashMap::new();
-                for (i, c) in candidates.iter().enumerate().filter(|(_, c)| c.chars().count() >= MIN_LEN) {
-                    by_fp.entry(dek.fingerprint(c)).or_default().push(i);
+            )?;
+            let mut out: Vec<Row> = vec![];
+            for (l, fp, p, tags, owner, link, state) in rows {
+                if !sensitive && crate::names::sensitive(&crate::from_json::<Vec<String>>(&tags)) {
+                    continue;
                 }
-                fps.insert(p.clone(), by_fp);
+                // A dynamic link stores no value either, and each read issues another.
+                let live = link.as_deref().and_then(|l| serde_json::from_str::<crate::Link>(l).ok()).filter(|l| l.mode == crate::Mode::Live);
+                if live.is_none() && fp.is_empty() {
+                    continue;
+                }
+                out.push((l, fp, p, owner, link, state, live));
             }
-            let Some(hits) = fps[&p].get(&fp) else { continue };
+            let mut live: HashMap<String, Live> = HashMap::new();
+            let holders: BTreeSet<&str> = out.iter().filter(|r| r.6.is_some()).flat_map(|r| [r.2.as_str(), project]).collect();
+            for q in holders {
+                let fps = c.query(
+                    "SELECT f.kind, f.ref, f.field, f.options, f.generation, f.fp FROM live_fingerprints f WHERE f.project_id = ?
+                       AND f.generation = COALESCE((SELECT g.generation FROM source_generations g WHERE g.kind = f.kind AND g.ref = f.ref), 0)",
+                    [q],
+                    |r| Ok(((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?), (r.get(4)?, r.get(5)?))),
+                )?;
+                live.insert(q.to_string(), fps.into_iter().collect());
+            }
+            Ok::<_, Error>((out, live))
+        })?;
+        let mut fps: HashMap<String, HashMap<String, Vec<usize>>> = HashMap::new();
+        let keyed: BTreeSet<String> = rows.iter().map(|r| r.2.clone()).chain(live.keys().cloned()).collect();
+        for q in keyed {
+            let dek = self.project(&q)?;
+            let mut by: HashMap<String, Vec<usize>> = HashMap::new();
+            for (i, c) in candidates.iter().enumerate().filter(|(_, c)| c.chars().count() >= MIN_LEN) {
+                by.entry(dek.fingerprint(c)).or_default().push(i);
+            }
+            fps.insert(q, by);
+        }
+        let hit = |q: &str, fp: &str| fps.get(q).and_then(|by| by.get(fp)).into_iter().flatten().copied();
+        let mut out: Vec<Match> = vec![];
+        for (mut l, fp, p, owner, link, state, live_link) in rows {
+            // A live link's: the generation its fingerprints were read at (the resource's now).
+            let (hits, generation): (Vec<usize>, i64) = match &live_link {
+                None => (hit(&p, &fp).collect(), 0),
+                Some(link) => {
+                    let id = (link.kind.clone(), link.r#ref.clone(), link.field.clone(), crate::json(&link.options));
+                    let kept: Vec<(&str, &(i64, String))> = [p.as_str(), project].into_iter().filter_map(|q| Some((q, live.get(q)?.get(&id)?))).collect();
+                    (kept.iter().flat_map(|(q, (_, fp))| hit(q, fp)).collect(), kept.first().map_or(0, |(_, (g, _))| *g))
+                }
+            };
+            if hits.is_empty() {
+                continue;
+            }
+            let credential = credential_of(&owner, link.as_deref(), state.as_deref(), &l.path, &l.key, |_| Ok(generation))?;
             let env = l.environment.clone();
             if p != project {
                 let name = self.workspace.get(roll_workspace::Scope::All, &p).map(|x| x.name).unwrap_or_else(|_| p.clone());
@@ -1130,7 +1235,7 @@ fn rotated_lately(c: &Conn<'_>, env_id: &str, credential: &str, path: &str, key:
     for (p, k) in on {
         let hit: Option<i64> = c
             .query_row(
-                "SELECT 1 FROM leak_rotations WHERE env_id = ? AND path = ? AND key = ? AND credential <> ? AND state IN ('claimed', 'rotated') AND at > ? LIMIT 1",
+                "SELECT 1 FROM leak_rotations WHERE env_id = ? AND path = ? AND key = ? AND credential <> ? AND state IN ('queued', 'claimed', 'rotated') AND at > ? LIMIT 1",
                 params![env_id, p, k, credential, now - CAP_MS],
                 |r| r.get(0),
             )
@@ -1152,15 +1257,21 @@ fn warn_unrecorded(e: Error) -> HashMap<String, LeakRotate> {
 
 /// A shared managed link's credential, from its row (`owner`, `link`, `link_state`): what a leak
 /// of it rotates, and what a rotation request names as leaked. One without a credential id (from
-/// before they had one) is named by its folder and key.
-pub(crate) fn credential_of(owner: &str, link: Option<&str>, state: Option<&str>, path: &str, key: &str) -> Option<String> {
+/// before they had one) is named by its folder and key. A shared live link's is its resource's
+/// credential at the generation it's on now (`live:<kind>:<ref>:<generation>`): rotating it moves
+/// the generation, so a request for an earlier one finds it already rotated.
+/// `generation`: the live link's resource's now.
+pub(crate) fn credential_of(owner: &str, link: Option<&str>, state: Option<&str>, path: &str, key: &str, generation: impl FnOnce(&crate::Link) -> Result<i64>) -> Result<Option<String>> {
     if !owner.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let link: crate::Link = serde_json::from_str(link?).ok()?;
-    if link.mode != crate::Mode::Managed {
-        return None;
-    }
-    let state: Json = serde_json::from_str(state?).ok()?;
-    Some(state.get("credential").and_then(Json::as_str).map_or_else(|| format!("key:{path}:{key}"), |c| format!("cred:{c}")))
+    let Some(link) = link.and_then(|l| serde_json::from_str::<crate::Link>(l).ok()) else { return Ok(None) };
+    Ok(match link.mode {
+        crate::Mode::Managed => {
+            let Some(state) = state.and_then(|s| serde_json::from_str::<Json>(s).ok()) else { return Ok(None) };
+            Some(state.get("credential").and_then(Json::as_str).map_or_else(|| format!("key:{path}:{key}"), |c| format!("cred:{c}")))
+        }
+        crate::Mode::Live => Some(format!("live:{}:{}:{}", link.kind, link.r#ref, generation(&link)?)),
+        crate::Mode::Dynamic => None,
+    })
 }

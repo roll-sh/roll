@@ -5,18 +5,23 @@ namespace Roll.Secrets.Tests;
 
 public class SealTests
 {
-    // A box sealed by @roll/secrets' sealTo (the same box as the server's seal_to), with a fixed
-    // key: the same vector as sdk/go/secrets, sdk/python/roll_secrets and sdk/java/secrets.
+    // A box sealed by rolld's seal_to with a fixed key, as a seal_version 2 resolve of prj_a's
+    // production root for app:web is: the same vector as sdk/go/secrets, sdk/python/roll_secrets
+    // and sdk/java/secrets.
     internal const string VectorKey = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA";
-    internal const string VectorContext = "roll-secrets:prj_a:production:app:web";
-    internal static readonly Sealed VectorBox = new(1, "aAGjVaESpknkSH_uG48K1a_unnp97Gh4uRwOYWrjHkk", "yct4_uAUdnUKxskR",
-        "-UbR7dzvRmoXgBHnbyoW00qyGY07tIB_0vx6VrXQhPPRNns7PU3irIJq5M5Xjto");
+    internal const string VectorContext = "roll-secrets:v2:prj_a:production:/:app:web";
+    internal static readonly Sealed VectorBox = new(1, "4VGo4G8Cos9YLaeRaeO2xuzOOYy2BYe7w9MvFEJjp3Y", "ULZjxqgWrPvCD7rT",
+        "eiOEoWgfJ3dsUzohRzqbLtxVLfxr63k6nxqE-c28sVf68sWmj_IIV0rLvi8YHEM");
 
     // Sealed by rolld itself (crates/roll-secrets/src/crypto.rs `seal_to`, through POST …/resolve
     // with `seal_to`) to the same key: the vector of @roll/secrets' test/seal.test.ts.
     private const string RolldContext = "roll-secrets:prj_fzuo337olof3:sdk-vector:app:web";
     private static readonly Sealed RolldBox = new(1, "9PO9fuY7QZoMBtaL5PMjpi6H10M9S1AwI39B8G0vFwU", "ksbfrm7uIhUUg1Fd",
         "ynCWA9hcEEbY57aJSraE_2EF7dVVVHEZcQKs45UeXnOWMVc3Fg6lLgCp2YO8kBSphzOUGSYDPA1XdwZl6A7UrOU");
+
+    // Its seal_version 2 vector: the same values, sealed for the folder /api.
+    private static readonly Sealed RolldBoxV2 = new(1, "tlPdavb3YZY1q4NDLlEHzoaXY9yfJfyqjs_-8xU0Zlc", "pFQ_N3bty1ao5Qsw",
+        "Jyma6EjgodjfWNIok_lLow6nn_Bi4GMlvkaulkA91qcagBdp_6M_yIqi_we2qtxN7Q4Psl1UY2lCe07qr8M5VXw");
 
     internal static SealKey Vector() => SealKey.FromPrivateBytes(B64.Decode(VectorKey));
 
@@ -32,9 +37,15 @@ public class SealTests
         Assert.Equal("{\"DATABASE_URL\":\"postgres://app:hunter2@db/main\"}", Encoding.UTF8.GetString(k.Open(RolldBox, RolldContext)));
         Assert.Throws<CryptographicException>(() => k.Open(RolldBox, "roll-secrets:prj_fzuo337olof3:sdk-vector:app:api"));
         Assert.Throws<CryptographicException>(() => other.Open(RolldBox, RolldContext));
+        string v2 = RollSecretsClient.SealContext("prj_fzuo337olof3", "sdk-vector", "/api/", " app:web");
+        Assert.Equal("{\"DATABASE_URL\":\"postgres://app:hunter2@db/main\"}", Encoding.UTF8.GetString(k.Open(RolldBoxV2, v2)));
+        Assert.Throws<CryptographicException>(() => k.Open(RolldBoxV2, RollSecretsClient.SealContext("prj_fzuo337olof3", "sdk-vector", "", "app:web")));
         // The public key seal_to sends, as Node's own X25519 derives it from the vector's key.
         Assert.Equal("B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9_AsrhtHHw", k.PublicKey);
         Assert.DoesNotContain(VectorKey, k.ToString());
+        // A disposed key is zeros, which would open a box anyone could make: it refuses instead.
+        k.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => k.Open(VectorBox, VectorContext));
     }
 
     // RFC 7748, section 5.2: two single multiplications, and the iterated vector's first step (its

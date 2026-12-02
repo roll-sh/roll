@@ -423,6 +423,10 @@ mod tests {
                     parent_now: false,
                     spend_cap_usd: None,
                     spend_capped_at: None,
+                    history_s: None,
+                    expires_at: None,
+                    kept_bytes: 0,
+                    history_from: None,
                 },
                 crate::store::Caps::NONE,
             )

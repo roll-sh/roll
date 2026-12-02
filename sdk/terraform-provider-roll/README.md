@@ -3,7 +3,8 @@
 roll secrets as code (docs/secrets.md, "Terraform"): a project's environments, its keys (a value,
 or a link to a roll resource on the project's canvas) and, as a data source, an environment's
 values for another provider's configuration. Also roll apps' services (docs/apps/README.md,
-"Terraform"), roll search's clusters, API keys and snapshot repositories
+"Terraform"), roll previews' rules, bypass secret and deploy hooks (docs/previews.md, "Surfaces"),
+roll search's clusters, API keys and snapshot repositories
 (docs/search/README.md, "Terraform"), and access as code (docs/permissions.md, "Testing access as
 code"): tokens, machine clients, roll's token policy, the MCP gateway's upstreams, and a data
 source that asks roll's evaluator for a decision so a plan can assert it.
@@ -263,6 +264,43 @@ resource "roll_app_deploy_hook" "ci" {
   rotation = 1                     # change it for a new URL; the old one stops working
 }
 
+# roll previews (docs/previews.md, "Surfaces"): a project's rules, reviewed as code. An attribute
+# left out keeps roll's; destroying it turns previews off.
+resource "roll_preview_settings" "rules" {
+  enabled       = true
+  access        = "team"                  # link, team or public
+  egress        = "roll"                  # only roll's products, and:
+  egress_hosts  = ["api.stripe.com"]
+  ttl_hours     = 72
+  max_usd_month = 200
+  mail          = "catch"
+  masking = {
+    "postgres:orders" = { "public.users.email" = "email", "public.users.phone" = "redact" }
+  }
+  env = { LOG_LEVEL = "debug", STRIPE_KEY = "roll://staging/STRIPE_KEY" }   # sensitive
+  # Any other rule the API's Settings has; objects merge into roll's.
+  settings = jsonencode({
+    github  = { screenshot = true, pages = ["/", "/pricing"] }
+    secrets = { base = "staging" }
+    release = { image = "node:22", run = "npm run migrate" }
+  })
+  # Sign-ins (sensitive): roll seals a typed value that isn't a $NAME and answers it as ***; the
+  # state keeps what was written.
+  github_login = jsonencode({ page = "/login", steps = [{ type = ["#email", "$QA_USER"] }, { type = ["#password", "$QA_PASSWORD"] }, { click = "button[type=submit]" }] })
+  replay_login = jsonencode({ path = "/api/login", body = { email = "$QA_USER", password = "$QA_PASSWORD" } })
+}
+
+# CI's bypass secret (x-roll-preview-bypass): .secret, sensitive, from the one answer that has it.
+resource "roll_preview_bypass" "ci" {
+  rotation = 1                     # change it for a new secret; the old one stops working
+}
+
+# A secret URL a CMS's publish webhook POSTs to, rebuilding the matching branches' previews: .url.
+resource "roll_preview_deploy_hook" "cms" {
+  name     = "contentful"
+  branches = ["main", "release/*"]
+}
+
 data "roll_app_service" "api" {
   name = "api"                   # made elsewhere: .url, .environments
 }
@@ -339,6 +377,7 @@ resource "roll_mcp_upstream" "docs" {
   credential_wo         = var.docs_mcp_key
   credential_wo_version = 1
   calls_per_minute      = 600
+  # project             = "prj_…"   # at home in a workspace project: its members reach it by role
 }
 
 # roll search (docs/search/README.md, "Terraform"): a cluster, a key for a client, a snapshot
@@ -446,11 +485,18 @@ provider "elasticstack" {
 - `roll_access_policy` is roll's token policy (the operator's token; one per server, imported by
   `policy`). It owns every setting it has: one left out is off, and destroying it turns them all
   off. A setting of a newer roll that this provider doesn't have is left as it is.
-  `approval_rules` and `agents_ask` are JSON, as `PUT /v1/access/policy` takes them.
+  `approval_rules`, `agents_ask` and `never` (guardrails) are JSON, as `PUT /v1/access/policy`
+  takes them. Removing or changing a guardrail, or setting `exempt_admins`, takes the operator's
+  own token (`ROLL_ADMIN_TOKEN`), not an admin's.
 - `roll_mcp_upstream` registers an MCP server behind roll's gateway. roll changes only its
   limits in place (`calls_per_minute`, `per_caller_per_minute`); a new `name`, `url`, `auth`,
-  header or `credential_wo_version` registers it again, and the old one's pinned tools go with
-  it. `credential_wo` is write-only (Terraform 1.11+): sealed by roll, never read back, never in
+  `project`, header or `credential_wo_version` registers it again, and the old one's pinned tools
+  go with it. `project` (optional, `prj_…`) registers it at home in a workspace project
+  (docs/mcp.md, "In a project"): the project's members reach it as their roles there allow, and a
+  token of one of its admins may register it there (without a credential: only the operator's
+  token sets one). Left out, it's the whole deployment's. roll has no route that moves an
+  upstream between projects, so a new `project` registers it again there; while its project is
+  deleted (and restorable) roll answers no project, and the state keeps the one it had. `credential_wo` is write-only (Terraform 1.11+): sealed by roll, never read back, never in
   the plan or the state, and the operator's token alone may set one. `url` is in the state though
   roll answers only its origin: a hosted server's URL with a key in its path makes the state as
   private as that key. Import it by its id (`mcpu_…`): the URL in the file is taken as roll's

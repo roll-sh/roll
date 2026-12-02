@@ -47,6 +47,9 @@ pub const RULES: &[Rule] = &[
     Rule { route: "/v1/mcp/upstreams/{id}/connect/client", access: Access::Public("the MCP gateway's client metadata document, which an upstream's authorization server fetches: who roll is and where a code may be sent") },
     Rule { route: "/v1/mcp/upstreams/{id}/connection", access: Access::User("the MCP gateway: a person ends their own connection to an upstream") },
     Rule { route: "/v1/mcp/upstreams/{id}/tools/{tool}/call", access: Access::User("the MCP gateway: a call of an upstream's tool, as the person it acts for") },
+    Rule { route: "/v1/mcp/upstreams/{id}/prompts/{prompt}/get", access: Access::User("the MCP gateway: an upstream's prompt, read as the person it acts for") },
+    Rule { route: "/v1/mcp/upstreams/{id}/prompts/{prompt}/complete", access: Access::User("the MCP gateway: completing an upstream's prompt's argument, as the person it acts for") },
+    Rule { route: "/v1/mcp/upstreams/{id}/resources/{resource}/read", access: Access::User("the MCP gateway: an upstream's resource, read as the person it acts for") },
     Rule { route: "/v1/mcp/server-card", access: Access::Public("MCP's server card: who roll's MCP server is and where to connect, before connecting") },
     // Scoped tokens: the operator's, and each signed-in user's own (the routes check which).
     Rule { route: "/v1/access", access: Access::User("access: a user's own tokens, approvals and audit") },
@@ -260,13 +263,28 @@ impl Auth {
 
     /// `router` behind the gate, without listing its routes (the MCP server's view of the API).
     pub fn layer(&self, router: axum::Router) -> axum::Router {
-        router.layer(axum::middleware::from_fn_with_state(self.gate.clone(), roll_auth::check))
+        // Inside the gate: whatever a product forwards to another node (`Cluster::dispatch`)
+        // carries the client's address as the gate read it (`roll_auth::ClientIp`, a trusted
+        // proxy's header or the signed `Forwarded`), not this node's TCP peer.
+        router.layer(axum::middleware::from_fn(carry_client_addr)).layer(axum::middleware::from_fn_with_state(self.gate.clone(), roll_auth::check))
     }
 
     /// `router` answering the dashboard's origins (CORS), preflights included.
     pub fn cors(&self, router: axum::Router) -> axum::Router {
         router.layer(roll_auth::cors(&self.origins))
     }
+}
+
+/// The gate's client address as roll-cluster's, unless the request already names one (a product
+/// that knows better, or roll-access deciding a grant): a forward to the owner then logs and
+/// limits the client, never the node that sent it on.
+async fn carry_client_addr(mut req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    if req.extensions().get::<roll_cluster::ClientAddr>().is_none()
+        && let Some(ip) = req.extensions().get::<roll_auth::ClientIp>().map(|c| c.0)
+    {
+        req.extensions_mut().insert(roll_cluster::ClientAddr(ip.to_string()));
+    }
+    next.run(req).await
 }
 
 /// Whether rolld serves the internet through its edge (`ROLL_EDGE=1`): the public listeners reach

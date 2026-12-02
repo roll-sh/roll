@@ -131,7 +131,7 @@ export function StorageBucket({ name }: { name: string }) {
               <>
                 <span className="text-subtle">·</span>
                 <span className="flex items-center gap-1 text-[12px] text-subtle">
-                  <GitBranch className="size-3" /> branch of{" "}
+                  <GitBranch className="size-3.5" /> branch of{" "}
                   <Link href={href(bucket.parent.name)} className="text-accent hover:underline">
                     {bucket.parent.name}
                   </Link>{" "}
@@ -322,7 +322,7 @@ function BranchesTab({ bucket, all, busy, run }: { bucket: Bucket; all: Bucket[]
   const [name, setName] = useState(`${bucket.name}-preview`.slice(0, 63));
   const err = bucketNameError(name);
   return (
-    <div className="grid gap-4 lg:grid-cols-5">
+    <div className="grid items-start gap-4 lg:grid-cols-5">
       <Panel title="Branches" aside={<span className="font-mono text-[12px] text-subtle">{children.length}</span>} className="lg:col-span-3">
         {children.length === 0 ? (
           <p className="px-5 py-6 text-[13px] text-muted">
@@ -432,7 +432,7 @@ function ConnectTab({ bucket, info }: { bucket: Bucket; info: StorageInfo }) {
           { label: "Storage class", value: info.storage_class.toLowerCase().replace("_", "-"), hint: "one S3 object per object" },
         ]}
       />
-      <div className="grid gap-4 lg:grid-cols-5">
+      <div className="grid items-start gap-4 lg:grid-cols-5">
         <Panel title="Connection" className="lg:col-span-2">
           <div className="space-y-4 px-5 py-4">
             {rows.map((r) => (

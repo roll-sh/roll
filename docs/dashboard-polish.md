@@ -221,6 +221,14 @@ rewrites it.
   (`queues/ui.tsx`), a repo's roll.toml and the agents' share list. Left as words, on purpose: a
   form field's "Loading owners…", a dropdown's "Loading repos…", the conversation's own placeholder.
 
+
+The same for what later passes settled (2026-12-02): `src/lib/conventions.test.ts` fails when a
+component outside the agents surface and the marketing pages brings one back, and names the fix:
+the browser's `confirm()`/`alert()`/`prompt()` (use `confirmAction`), `bg-white/[…]` (white on
+white in light mode; use `bg-fg/[…]`), a 12 px lucide icon (`size-3`; icons are 14–16 px), or a
+row a click opens that a keyboard can't reach (spread `pressable`). Five elements stay click-only
+on purpose and are listed in the test. Re-running this thread's scans over main on 2026-12-02,
+after a day of other threads' dashboard work (232 files), found none of them back.
 ### Who's asking
 
 Everything `lib/prefetch.ts` holds or remembers is dropped whenever the caller changes: sign-in,
@@ -263,6 +271,36 @@ Re-measured on a quiet machine (load average 6 on 36 cores, 2026-11-29 22:40, fi
 to content on the 1.6 Mbit/s, 150 ms link (4111–4143 ms), with the same 392 KiB of scripts. The
 7.0 s read earlier at load 60 was the machine, not the page.
 
+Looked at again 2026-12-02, with a sourcemap of every chunk (`vite build --sourcemap`, then
+minified bytes per source). Two leaks, both fixed:
+- **The entry.** TanStack splits only a route's `component`; its `loader`, `head` and
+  `pendingComponent` go in the entry every page downloads first, with everything they import. That
+  was all of the products pages' copy (`lib/marketing.ts`, 22.5 KiB minified), the secrets, tasks,
+  storage and queues clients (their loaders' prefetches), the share page's replay stats and the
+  repo pages' sections (their skeleton). They load on demand now (`prefetchVia` in
+  `lib/prefetch.ts`, `await import()`, `components/repo/table-skeleton.tsx`): 356 → 287 KiB
+  minified, 119 → 92 KB gzipped (#1627). apps/dashboard/AGENTS.md says so for the next loader.
+- **Pages with many tabs.** A project's secrets, a search cluster and an apps service shipped every
+  tab in one chunk. Their other tabs now load on demand (`components/on-demand.ts`: `onDemand`,
+  `useWarm`), warmed a few seconds after the page has its data and the browser is idle, as the
+  agents canvas is (#1630).
+
+Scripts a first visit downloads (compressed; a production build, warm-ups off, everything fetched
+in 8 s; two runs gave the same numbers):
+
+| page | main | now |
+| --- | --- | --- |
+| Home | 435 KiB | 424 KiB |
+| a project's secrets | 592 KiB | 531 KiB |
+| a search cluster | 563 KiB | 462 KiB |
+| an apps service | 527 KiB | 467 KiB |
+
+Home, looked at next: `lib/search-api.ts` re-exported `parseConsole` from `lib/search-console.ts`,
+so every page that lists a project's resources (Home, a project, a product's list) downloaded
+search's console code. Its one user imports it directly now: Home 425 → 418 KiB, a project 488 →
+480, Postgres 383 → 376. What's left on Home is React and the router (about 160 KiB), the shell,
+the agents' header pieces counted above, and the products' clients that Home's resource list joins.
+
 ## On a phone
 
 - **A project's canvas is one column of cards** below 640 px, in reading order (by row, then
@@ -279,7 +317,7 @@ to content on the 1.6 Mbit/s, 150 ms link (4111–4143 ms), with the same 392 Ki
 ## Keys (`components/go-keys.tsx`)
 
 Linear's "G then H", in every page's frame:
-- `G` then `H`, `C` or `A` goes to Home, Code, or MCP and access.
+- `G` then `H`, `C` or `A` goes to Home, the list of repositories, or MCP and access.
 - In a project, `G` then `P`, `S`, `V`, `L` or `M` goes to its canvas, secrets, previews, logs or
   metrics.
 - `?` lists them, with ⌘K and ⌘J.
@@ -409,31 +447,83 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **A review against Linear and Vercel, 2026-11-30 evening** (a fresh reviewer; shots in
-   `~/.cache/roll-polish/review-1130b/`), ranked:
-   1. Light mode: the sidebar's current page and every hover were white on white (`bg-white/[…]`,
-      71 uses in 23 files). Fixed: they're `bg-fg/[…]`, the foreground colour, so they show in
-      both themes and dark mode reads as before.
-   2. The repo's "Connect an agent": "Claude Code" wraps inside its segmented pill, and the
-      `claude mcp add …` and curl lines clip under the copy button (`redis/shared.tsx:176`,
-      `code/connect-agent.tsx:65`).
-   3. Two-column panels stretched to one height leave 200–430 px of blank (the repo's Landing,
-      the queues' Vhosts, Redis' Quickstart, NoSQL's Drivers).
-   4. MCP and access's token policy is a run-on sentence of nine controls with no heading, and it
-      saves with no sign that it did.
-   5. Page titles differ between pages of a kind: Home's is 20 px, products' 24 px; access and
-      Account have none; a bucket's name is mono where Redis's is sans; the queues hero line is
-      bigger than its title.
-   6. Home shows the month's spend four times.
-   7. "View on roll.sh" and "on roll.sh" in roll code (`code/repo.tsx:104`, `owner.tsx:94`): the
-      brand never uses roll.sh as a name.
-   8. Canvas cards' state words differ from their pages' ("Idle" vs "scaled to zero"), and a
-      bucket's "Private" wears the green health dot.
-   9. Internal details where people read first: "async durability" under Clients, a server path
-      in queues' Stored, `file:///…` on the list pages, "no ROLL_ADMIN_TOKEN", a vhost named "/".
-   10. Word values in the figures ("scaled to zero") are 20 px semibold mono, the loudest text.
-   11. A project icon's letters show uppercase but save as typed.
-   12. 122 lucide icons outside the agents surface are 12 px (`size-3`).
+1. **An apps service's Settings** is one 8,400 px page of sections; look at it against Vercel's
+   project settings (what's found first, what's rarely touched).
+2. **The next fresh look at other threads' pages**, against Linear and Vercel.
+
+Looked at and fixed on 2026-12-02:
+- Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who
+  can", apps' email targets, previews' notes, secrets' promote review) held against the scans. The
+  "Who can…" box answered with a bare "Ask" while it waited and drew its error edge to edge; it
+  says "Asking…" and pads the error like every panel (#1620).
+- Toggles were drawn three ways (queues filled with the foreground, code review settings with the
+  accent, preview settings with a hidden checkbox). They're one `Switch` in components/ui.tsx:
+  `role="switch"`, the accent when on, a focus ring, reduced motion honoured (#1621). Destructive
+  buttons were already one style outside the agents surface (a neutral trigger, then a solid red
+  confirm).
+- The conventions ratchet (#1617) caught its first slip in the merge queue: two 12 px icons in
+  secrets' value reveal from #1618, made 14 px.
+- The second look, after search's restore to a moment (#1559), access's guardrails (#1622) and
+  time windows (#1634), and apps' Redis copy (#1606), on a rolld built from main (an older one
+  drew "Invalid Date" in the restore dialog, its history fields missing):
+  - The token builder's "Only between" drew a 12-hour clock in a box too narrow for its AM/PM, so
+    18:00 read "06:00"; the week broke after Wednesday. The times fit and the days have a row.
+  - Tab strips that scroll sideways (a search cluster's sixteen tabs at 1440 px cut "Performance"
+    to "Perf") gave no sign of more. `.scroll-fade-x` in globals.css fades the edge that has
+    more, and only that one, from the strip's own scroll position; 18 strips use it.
+  - The OAuth clients field's placeholder listed four clients and was cut off; it adds one at a
+    time, and says so.
+- Two dialogs were drawn by hand: search's Restore to a moment and the "Confirm it's you" prompt
+  (sudo mode). Neither held focus inside nor made the page behind inert, and they looked unlike
+  the others. Both are the shared `Dialog` now (focus stays inside on Tab, Escape closes, the
+  page blurs behind), and `reauth-dialog.test.tsx` covers the prompt's flow: a code confirms and
+  the change runs again, Cancel leaves it refused. Access's waiting approvals and secrets' Notify
+  me are anchored popovers (`role="dialog"` without `aria-modal`), as they should be.
+- Scripts each page downloads: see "Weight" (#1627, #1630). `conventions.test.ts` now also fails
+  when a route's loader, head or skeleton imports a module outside a short list (it names the
+  file, the line and the module).
+
+Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
+`~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):
+- Settings saved three ways: Redis and storage end each section with a bar (whether anything's
+  unsaved, Reset, Save on the right), a repo's settings had a bare Save under its fields. The bar
+  is one component now, `SaveBar` in components/ui.tsx (it was storage's), and a repo's General and
+  Landing sections use it.
+- Secrets' link suggestions wrapped freely: a resource with five keys pushed "Link in all 3" onto a
+  second line. Each row keeps its actions on the right now. At the top folder, the folder path was a
+  lone "/" that read as a stray character; it's drawn only inside a folder (#1596).
+- A project's Members table had uppercase, letter-spaced column headings; every other table's are
+  sentence case, as `th` in queues/ui.tsx sets them.
+- The "New …" flows side by side: Code's inline form opened with "New repository", Redis's,
+  NoSQL's, storage's and search's with a bare name field. They open with "New database", "New
+  bucket" or "New cluster" now. Also: a change's "no checks" was at the panel title's size; storage's
+  IAM and API headers printed the account id twice; the Branches tabs stretched an empty list to the
+  New branch panel's height (#1613). Empty Create buttons stay disabled until there's a name, as
+  Linear's do.
+- A project's Logs and Metrics with no services had no heading and their card pinned to the top
+  left; they use the project tabs' layout (Members, Previews): the tab's name, a centred column.
+
+Looked at and fixed in the 2026-11-30 evening review (a fresh reviewer; shots in
+`~/.cache/roll-polish/review-1130b/`):
+- Light mode: the sidebar's current page and every hover were white on white (`bg-white/[…]`, 70
+  uses in 22 files); they're `bg-fg/[…]` now (#1527).
+- Segmented labels wrapped ("Claude Code" on two lines), and command blocks cut off under their
+  copy button; labels stay on one line and commands wrap. Side-by-side panels stretched to one
+  height left 200–430 px of blank; they size to their content (#1528).
+- Framed pages' titles used four sizes; they use the dashboard's one (#1529).
+- Redis's card said "Idle" where every other card and its own page say "scaled to zero"; its
+  Clients figure said "async durability"; the queues' Stored line printed a server path; the
+  default vhost was a lone "/" (#1530).
+- Word figures ("scaled to zero") were 20 px semibold mono; they're in the UI face. A project's
+  icon letters showed capitals but saved as typed (#1531).
+- Home listed each project's spend twice (its card and the month panel) (#1532).
+- MCP and access's token policy was a run-on sentence of nine controls; it's a titled panel, one
+  setting a row, that says "Saved" (#1538).
+- 142 lucide icons were 12 px; they're 14 px (#1541).
+
+Looked at and left: "View on roll.sh" in roll code (the rule covers the logo, lockups and titles;
+this names where the link goes). A bucket's name in mono (an identifier). Pages outside the frame
+(sign-in, consent, shares) keep their own title sizes.
 
 Looked at and fixed in the 2026-11-30 review (the pages the earlier sweeps skipped: Deploy,
 Invites, Testers, agents' Connect and Shares, a token's page, queues' tabs, code's owner and repo

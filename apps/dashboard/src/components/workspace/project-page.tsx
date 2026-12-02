@@ -2,13 +2,16 @@ import { Bot, Eye, Plus, Settings } from "lucide-react";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { ResourceKind, WorkspaceProject } from "@/lib/workspace-api";
-import { freeSpot, missing, resourceKey, service as serviceView, suggestName, type ResourceView } from "@/lib/workspace-resources";
+import { freeSpot, mcpUpstream, missing, resourceKey, service as serviceView, suggestName, type ResourceView } from "@/lib/workspace-resources";
+import { manages } from "@/lib/workspace-members";
 import { useWorkspace, workspace, type WorkspaceState } from "@/lib/workspace-store";
 import { useProjectServices } from "../apps/live";
 import { appsApi } from "@/lib/apps-api";
 import { FolderDeploy } from "../apps/folder-deploy";
 import { ProjectDrift } from "../apps/project-drift";
 import { NewServiceSheet } from "../apps/new-service";
+import { NewMcpServerSheet } from "./new-mcp-server";
+import { NewRepoSheet } from "./new-repo";
 import { AppShell } from "../app-shell";
 import { SkeletonCrumb } from "../loading";
 import { useMarkBusy } from "../mark-state";
@@ -54,13 +57,18 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
   // `?settings=services` (a service's Settings links here) opens the project's settings there.
   const asked = useLocation({ select: (l) => (l.search as { settings?: string }).settings });
   const [settings, setSettings] = useState(asked === "services");
-  // `?add=service` (a tab with nothing to show yet links here) opens the Add menu.
-  const askedAdd = useLocation({ select: (l) => (l.search as { add?: string }).add === "service" });
+  // `?add=service` (a tab with nothing to show yet links here) opens the Add menu; `?add=repo`
+  // (Home, the list of repositories) opens the repository sheet.
+  const askedAdd = useLocation({ select: (l) => (l.search as { add?: string }).add });
   useEffect(() => {
-    if (askedAdd) setAdding(true);
+    if (askedAdd === "service") setAdding(true);
   }, [askedAdd]);
   /** Where a new service's card goes while its sheet is open. */
   const [newService, setNewService] = useState<{ x: number; y: number } | null>(null);
+  /** Where a new MCP server's card goes while its sheet is open (only its admins register one). */
+  const [newMcp, setNewMcp] = useState<{ x: number; y: number } | null>(null);
+  /** Where a repository's card goes while its sheet is open. */
+  const [newRepo, setNewRepo] = useState<{ x: number; y: number } | null>(null);
   const live = useProjectServices(project.id, ws.kinds.has("service"));
   const staged = ws.staged[project.id] ?? [];
   const busy = staged.some((s) => s.phase === "creating");
@@ -100,6 +108,12 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
     );
   }, [live.services, cards]);
   const current = cards.find((c) => c.key === selected) ?? null;
+  // Once the canvas is known, so the card's spot is a free one.
+  const ready = ws.status === "ready";
+  useEffect(() => {
+    if (askedAdd === "repo" && ready) setNewRepo(freeSpot(cards));
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- asked once, not again as cards move
+  }, [askedAdd, ready]);
 
   const fail = (e: unknown) => setError(e instanceof Error ? e.message : String(e));
   const stage = (kind: ResourceKind) => {
@@ -107,6 +121,8 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
       // A service needs a source before it can be anything: its own sheet, made at once.
       setAdding(false);
       setSelected(null);
+      setNewMcp(null);
+      setNewRepo(null);
       setNewService(freeSpot([...cards, ...staged]));
       return;
     }
@@ -114,6 +130,22 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
     const s = workspace.stage(project.id, kind, suggestName(kind, project.name, taken));
     setAdding(false);
     setSelected(s.id);
+  };
+  const addMcp = manages(project.role)
+    ? () => {
+        setAdding(false);
+        setSelected(null);
+        setNewService(null);
+        setNewRepo(null);
+        setNewMcp(freeSpot(cards));
+      }
+    : undefined;
+  const addRepo = () => {
+    setAdding(false);
+    setSelected(null);
+    setNewService(null);
+    setNewMcp(null);
+    setNewRepo(freeSpot(cards));
   };
   const attach = (v: ResourceView) => {
     const spot = freeSpot(cards);
@@ -201,7 +233,11 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
           selected={selected}
           onSelect={(k) => {
             setSelected(k);
-            if (k) setNewService(null);
+            if (k) {
+              setNewService(null);
+              setNewMcp(null);
+              setNewRepo(null);
+            }
             setAdding(false);
           }}
           onMove={(c, x, y) => {
@@ -217,6 +253,8 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
             project={project}
             onNew={stage}
             onAttach={attach}
+            onRepo={addRepo}
+            onMcp={addMcp}
             drop={
               ws.kinds.has("service") ? (
                 <FolderDeploy
@@ -238,7 +276,7 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
         <AddMenu open={canvas && adding} ws={ws} project={project} onClose={() => {
             setAdding(false);
             addButton.current?.focus();
-          }} onNew={stage} onAttach={attach} />
+          }} onNew={stage} onAttach={attach} onRepo={addRepo} onMcp={addMcp} />
         {error && (
           <button
             onClick={() => setError(null)}
@@ -248,13 +286,40 @@ function Project({ ws, project, tab, children }: { ws: WorkspaceState; project: 
           </button>
         )}
         <Inspector
-          open={canvas && (!!current || !!newService)}
+          open={canvas && (!!current || !!newService || !!newMcp || !!newRepo)}
           onClose={() => {
             setSelected(null);
             setNewService(null);
+            setNewMcp(null);
+            setNewRepo(null);
           }}
         >
-          {newService && !current ? (
+          {newRepo && !current ? (
+            <NewRepoSheet
+              project={project}
+              spot={newRepo}
+              onClose={() => setNewRepo(null)}
+              onAdded={(r) => {
+                // Its card, selected: the clone line and where it opens are the next thing wanted.
+                setNewRepo(null);
+                setSelected(resourceKey({ kind: "repo", ref: r.full_name }));
+              }}
+            />
+          ) : newMcp && !current ? (
+            <NewMcpServerSheet
+              key={`mcp:${newMcp.x}:${newMcp.y}`}
+              project={project}
+              onClose={() => setNewMcp(null)}
+              onMade={async (u) => {
+                // rolld put its card on the canvas; move it to the free spot, then on to its review:
+                // nothing is offered to agents before one.
+                workspace.added(project.id, mcpUpstream(u), newMcp.x, newMcp.y);
+                setNewMcp(null);
+                await workspace.place(project.id, "mcp_upstream", u.id, newMcp.x, newMcp.y).catch(fail);
+                void navigate({ href: mcpUpstream(u).href });
+              }}
+            />
+          ) : newService && !current ? (
             <NewServiceSheet
               project={project}
               spot={newService}
@@ -327,14 +392,30 @@ function ProjectLoading() {
  * code, a database or storage, its secrets and variables, or something already made. Then a folder
  * dropped anywhere on that list's foot deploys it.
  */
-function Empty({ ws, project, onNew, onAttach, drop }: { ws: WorkspaceState; project: WorkspaceProject; onNew: (k: ResourceKind) => void; onAttach: (v: ResourceView) => void; drop?: ReactNode }) {
+function Empty({
+  ws,
+  project,
+  onNew,
+  onAttach,
+  onRepo,
+  onMcp,
+  drop,
+}: {
+  ws: WorkspaceState;
+  project: WorkspaceProject;
+  onNew: (k: ResourceKind) => void;
+  onAttach: (v: ResourceView) => void;
+  onRepo: () => void;
+  onMcp?: () => void;
+  drop?: ReactNode;
+}) {
   return (
     <div className="pointer-events-none absolute inset-0 overflow-y-auto p-4">
       <div className="rise pointer-events-auto mx-auto flex min-h-full w-full max-w-[440px] flex-col justify-center py-6">
         <h2 className="text-center text-[18px] font-semibold tracking-[-0.045em]">What should {project.name} run?</h2>
         <p className="mt-1 text-center text-[12.5px] text-muted">Everything in a project scales to zero when it&apos;s idle.</p>
         <div className="mt-5 overflow-hidden rounded-xl border border-line-2 bg-sheet shadow-card inset-shadow-highlight">
-          <AddList ws={ws} project={project} inline onNew={onNew} onAttach={onAttach} />
+          <AddList ws={ws} project={project} inline onNew={onNew} onAttach={onAttach} onRepo={onRepo} onMcp={onMcp} />
         </div>
         {drop && <div className="mt-3">{drop}</div>}
       </div>
@@ -350,6 +431,8 @@ function AddMenu({
   onClose,
   onNew,
   onAttach,
+  onRepo,
+  onMcp,
 }: {
   open: boolean;
   ws: WorkspaceState;
@@ -357,6 +440,8 @@ function AddMenu({
   onClose: () => void;
   onNew: (k: ResourceKind) => void;
   onAttach: (v: ResourceView) => void;
+  onRepo: () => void;
+  onMcp?: () => void;
 }) {
   return (
     // Closed, it stays mounted to fade out, but out of the Tab order and the screen reader's view.
@@ -368,7 +453,7 @@ function AddMenu({
       }`}
       onKeyDown={(e) => e.key === "Escape" && onClose()}
     >
-      <AddList ws={ws} project={project} open={open} onNew={onNew} onAttach={onAttach} />
+      <AddList ws={ws} project={project} open={open} onNew={onNew} onAttach={onAttach} onRepo={onRepo} onMcp={onMcp} />
     </div>
   );
 }

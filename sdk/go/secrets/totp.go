@@ -6,11 +6,12 @@ import (
 	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/sha512"
-	"encoding/base32"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -27,6 +28,21 @@ type TOTP struct {
 	// Period is how many seconds each code is valid for.
 	Period int `json:"period"`
 }
+
+// String never shows the code: a TOTP printed or logged with %v, %+v, %#v or any other verb, or
+// with log/slog, shows when it ends and not what it is.
+func (t TOTP) String() string {
+	return fmt.Sprintf("TOTP{Code: [redacted], ExpiresAt: %d, Period: %d}", t.ExpiresAt, t.Period)
+}
+
+// GoString is String, for %#v.
+func (t TOTP) GoString() string { return t.String() }
+
+// Format is String under every verb.
+func (t TOTP) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, t.String()) }
+
+// LogValue is String, for log/slog's handlers.
+func (t TOTP) LogValue() slog.Value { return slog.StringValue(t.String()) }
 
 // TOTP is the current code of env's TOTP key under path ("" for the root). It needs reveal, as
 // reading the seed does, and is audited without the code.
@@ -100,13 +116,43 @@ func parseTOTP(seed string) (secret []byte, alg func() hash.Hash, digits int, pe
 			}
 		}
 	}
-	raw = strings.ToUpper(strings.TrimRight(strings.ReplaceAll(raw, " ", ""), "="))
-	secret, err = base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(raw)
-	if err != nil {
+	secret, ok := base32Seed(raw)
+	if !ok {
 		return nil, nil, 0, 0, errors.New("a TOTP seed is an otpauth://totp/ URI or base32")
 	}
 	if len(secret) < 10 || len(secret) > 128 {
 		return nil, nil, 0, 0, errors.New("a TOTP secret is 16–205 base32 characters (80–1024 bits)")
 	}
 	return secret, alg, digits, period, nil
+}
+
+// base32Seed decodes RFC 4648 base32 as the server does (crates/roll-secrets/src/totp.rs): any
+// case, spaces and trailing padding ignored, any length, the bits left over dropped.
+func base32Seed(s string) ([]byte, bool) {
+	out := make([]byte, 0, len(s)*5/8)
+	var buf uint64
+	bits := 0
+	for _, c := range []byte(strings.TrimRight(s, "=")) {
+		var v byte
+		switch {
+		case c == ' ':
+			continue
+		case c >= 'A' && c <= 'Z':
+			v = c - 'A'
+		case c >= 'a' && c <= 'z':
+			v = c - 'a'
+		case c >= '2' && c <= '7':
+			v = c - '2' + 26
+		default:
+			return nil, false
+		}
+		buf = buf<<5 | uint64(v)
+		bits += 5
+		if bits >= 8 {
+			bits -= 8
+			out = append(out, byte(buf>>bits))
+			buf &= 1<<bits - 1
+		}
+	}
+	return out, true
 }

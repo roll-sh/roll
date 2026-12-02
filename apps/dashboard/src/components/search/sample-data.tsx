@@ -261,7 +261,7 @@ function KeyLine({ cluster, made, onMake, onSaved, onManage }: { cluster: Search
         <span className="shimmer">Making a key…</span>
       ) : (
         <button onClick={onMake} className="inline-flex items-center gap-1 text-accent hover:underline">
-          <KeyRound className="size-3" /> Make a key
+          <KeyRound className="size-3.5" /> Make a key
         </button>
       )}{" "}
       · {manage}
@@ -320,7 +320,7 @@ function FirstQueries({
 
   return (
     <div className="rise border-t border-line">
-      <div className="flex gap-1 overflow-x-auto px-5 pt-3" role="tablist" aria-label={`Queries on ${set.title.toLowerCase()}`}>
+      <div className="flex gap-1 overflow-x-auto scroll-fade-x px-5 pt-3" role="tablist" aria-label={`Queries on ${set.title.toLowerCase()}`}>
         {queries.map((x, i) => (
           <button
             key={x.id}

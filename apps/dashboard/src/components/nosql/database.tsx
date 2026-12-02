@@ -190,7 +190,7 @@ export function NosqlDatabase({ id }: { id: string }) {
               <>
                 <span className="text-subtle">·</span>
                 <span className="flex items-center gap-1 text-[12px] text-subtle">
-                  <GitBranch className="size-3" /> branch of{" "}
+                  <GitBranch className="size-3.5" /> branch of{" "}
                   {parent ? (
                     <Link href={`/dashboard/nosql/${parent.id}`} className="text-accent hover:underline">
                       {parent.name}
@@ -223,7 +223,7 @@ export function NosqlDatabase({ id }: { id: string }) {
         </p>
       </div>
 
-      <nav className="mt-6 flex gap-1 overflow-x-auto border-b border-line" aria-label="Database sections">
+      <nav className="mt-6 flex gap-1 overflow-x-auto scroll-fade-x border-b border-line" aria-label="Database sections">
         {TABS.map((t) => (
           <button
             key={t}

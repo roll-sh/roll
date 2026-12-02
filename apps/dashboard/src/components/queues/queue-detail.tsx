@@ -137,7 +137,7 @@ export function QueueDetail({ vhost, name }: { vhost: string; name: string }) {
       }
     >
       <Link href="/dashboard/queues/queues" className="inline-flex items-center gap-1.5 text-[12px] text-subtle hover:text-fg">
-        <ArrowLeft {...ICON} className="size-3" /> All queues
+        <ArrowLeft {...ICON} className="size-3.5" /> All queues
       </Link>
       {notFound && <ErrorNote error={poll.error} />}
       <ErrorNote error={error} onClose={() => setError(null)} />

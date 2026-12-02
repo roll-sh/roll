@@ -190,6 +190,19 @@ impl Tool {
         PREPARED.get(self.name).map_or_else(|| self.find_within(self.route().as_ref()), |p| p.within)
     }
 
+    /// It sends data where people or systems outside the caller's grant read it (docs/mcp.md,
+    /// "Flow guard"): it reaches outside roll (`openWorldHint`) and isn't read-only.
+    pub fn egress(&self) -> bool {
+        let a = &self.definition_ref()["annotations"];
+        a["openWorldHint"] == true && a["readOnlyHint"] != true
+    }
+
+    /// What it answers is data that isn't public (the flow guard's private mark): a product's data
+    /// ([`reads_data`]) or a revealed value.
+    pub fn private(&self) -> bool {
+        reads_data(self.name) || self.actions().contains(&Action::Reveal)
+    }
+
     /// Its MCP definition, as `tools/list` shows it.
     pub fn definition(&self) -> Value {
         self.definition_ref().clone()
@@ -668,25 +681,30 @@ fn advisors() -> Value {
 ) a ORDER BY kind, \"table\"" })
 }
 
+/// What a statement's text shows: never one that sets a password (`ALTER ROLE … PASSWORD '…'`,
+/// recorded in the clear by `pg_stat_statements` before roll sent SCRAM verifiers, and by anyone's
+/// own SQL since), which a read-only grant would otherwise read back.
+const SHOWN_QUERY: &str = "CASE WHEN query ~* '\\mpassword\\M' THEN '[not shown: a statement that sets a password]' ELSE left(query, {n}) END";
+
 /// The slowest statements by mean time (`pg_stat_statements`, which every compute preloads; the
-/// database needs `CREATE EXTENSION pg_stat_statements` once).
+/// database needs it made once: `postgres_create_extension`).
 fn slow_queries() -> Value {
-    json!({ "read_only": true, "sql": "SELECT left(query, 500) AS query, calls, round(mean_exec_time::numeric, 2) AS mean_ms, round(total_exec_time::numeric, 2) AS total_ms, rows, round((100.0 * shared_blks_hit / nullif(shared_blks_hit + shared_blks_read, 0))::numeric, 1) AS cache_hit_pct \
+    json!({ "read_only": true, "sql": format!("SELECT {} AS query, calls, round(mean_exec_time::numeric, 2) AS mean_ms, round(total_exec_time::numeric, 2) AS total_ms, rows, round((100.0 * shared_blks_hit / nullif(shared_blks_hit + shared_blks_read, 0))::numeric, 1) AS cache_hit_pct \
 FROM pg_stat_statements WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) AND query NOT LIKE '%pg_stat_statements%' \
-ORDER BY mean_exec_time DESC LIMIT 20" })
+ORDER BY mean_exec_time DESC LIMIT 20", SHOWN_QUERY.replace("{n}", "500")) })
 }
 
 /// Every client session on the database now, blocked ones first (Neon's and PlanetScale's live
 /// connections): what it runs, waits on and is blocked by, and how long its transaction has been
 /// open. Read-only (the read-only role has `pg_read_all_stats`).
 fn activity() -> Value {
-    json!({ "read_only": true, "sql": r#"SELECT pid, usename AS "user", application_name AS app, client_addr::text AS client, state,
+    json!({ "read_only": true, "sql": format!(r#"SELECT pid, usename AS "user", application_name AS app, client_addr::text AS client, state,
   wait_event_type || coalesce(':' || wait_event, '') AS waiting_on, pg_blocking_pids(pid) AS blocked_by,
   round(extract(epoch FROM now() - xact_start)::numeric, 1) AS transaction_s, round(extract(epoch FROM now() - query_start)::numeric, 1) AS query_s,
-  left(query, 300) AS query
+  {} AS query
 FROM pg_stat_activity
 WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_type = 'client backend'
-ORDER BY cardinality(pg_blocking_pids(pid)) DESC, xact_start NULLS LAST"# })
+ORDER BY cardinality(pg_blocking_pids(pid)) DESC, xact_start NULLS LAST"#, SHOWN_QUERY.replace("{n}", "300")) })
 }
 
 /// A database's health in one read (Neon's `inspect_database`): each check's value, `ok` or
@@ -778,11 +796,11 @@ static TOOLS: &[Tool] = &[
     t(
         "access_check",
         "Check before acting",
-        "Whether this connection may make a request (allow, ask or deny), and as which action on what, without making it.",
+        "Whether this connection may make a request (allow, ask or deny), and as which action on what, without making it. An allow or ask names the rule that decides it (rule).",
         "access",
         "POST",
         "/v1/access/check",
-        &[breq("method", Ty::Str, "HTTP method, e.g. DELETE"), breq("path", Ty::Str, "The API path, e.g. /v1/projects/prj_x"), b("body", Ty::Obj, "The JSON body, for SQL, Redis or CQL")],
+        &[breq("method", Ty::Str, "HTTP method, e.g. DELETE"), breq("path", Ty::Str, "The API path, e.g. /v1/projects/prj_x"), b("body", Ty::Obj, "The JSON body, for SQL, Redis or CQL"), b("at", Ty::Str, "Decide it at this time (RFC 3339) instead of now: for rules with hours")],
     ),
     t(
         "access_request_access",
@@ -805,7 +823,7 @@ static TOOLS: &[Tool] = &[
     t(
         "access_audit_log",
         "Audit log",
-        "Every request made with a token, every MCP tool call and every change a person made signed in, newest first. Each MCP call's row names its connection (conn_…): pass it as connection for one agent session's actions end to end.",
+        "Every request made with a token, every MCP tool call and every change a person made signed in, newest first. Each MCP call's row names its connection (conn_…): pass it as connection for one agent session's actions end to end. An allowed or asked request's row names the rule that decided it (rule: the token's rule by index, an approval's temporary rule, or ask_otherwise).",
         "access",
         "GET",
         "/v1/access/audit",
@@ -830,6 +848,24 @@ static TOOLS: &[Tool] = &[
         &[breq("task", Ty::Str, "What you were trying to do"), breq("actual", Ty::Str, "What happened"), b("expected", Ty::Str, "What you expected instead"), b("tool", Ty::Str, "The tool it was about, if one")],
     ),
     t("access_checkup", "Checkup: which tokens need attention", "The live tokens that need attention, most serious first, each with its findings and fix: everything (delete, reveal or admin on every resource without asking: tighten), never_expires (give it an expiry), unused (nothing in 30 days: revoke), narrower (its requests needed less than its rules: tighten), roams (five or more networks and no address limit). A person's checkup is of their own tokens; fixing one is theirs or the operator's, on the token's page or with roll token.", "access", "GET", "/v1/access/checkup", &[]),
+    t(
+        "access_who_can",
+        "Who can do X on a resource",
+        "Every principal that can do one action on one resource, as roll's evaluator decides it: tokens, OAuth connections, machine clients, enterprise apps, workloads, people (through their project roles), admins and the operator, each with allow or ask, the rule or role that gives it, its expiry and last use. Paged by id (next). Names only; an admin's (a person sees only their own).",
+        "access",
+        "GET",
+        "/v1/access/reach",
+        &[
+            qreq("product", "The product (postgres, secrets, search, …)"),
+            q("resource", Ty::Str, "The product's own id (owner/repo for code, queue:emails for tasks); left out, the product as a whole"),
+            P { name: "action", ty: Ty::Choice(&["read", "write", "delete", "reveal", "deploy", "admin", "scan"]), at: At::Query, required: true, desc: "The action" },
+            q("index", Ty::Str, "Part of it: a search index, a secrets encryption key, an MCP upstream's tool"),
+            q("environment", Ty::Str, "The environment (secrets', apps')"),
+            q("limit", Ty::Int, "At most this many (default 100, up to 500)"),
+            q("after", Ty::Str, "The id next named: the page after it"),
+            q("at", Ty::Str, "Who could at this time (RFC 3339) instead of now: for rules with hours"),
+        ],
+    ),
     t("access_list_tokens", "List tokens", "Scoped tokens and OAuth connections you may see: name, rules, expiry, address limits, who made it and when it was last used (never a secret). A person sees their own.", "access", "GET", "/v1/access/tokens", &[q("product", Ty::Str, "Only tokens made for this product"), q("resource", Ty::Str, "Only tokens made for this resource (with product)"), q("kind", Ty::Str, "workload: CI and cluster logins (the latest 500) instead")]),
     t("access_get_token", "Get a token", "One token's rules, expiry, address limits, approvals for a while and last use (never its secret).", "access", "GET", "/v1/access/tokens/{id}", &[req("id", "Token id (tok_…)")]),
     t("access_tighten_token", "Propose narrower rules for a token", "A token's rules narrowed to what its requests used in the last days (never wider): the proposal, what it went by and the rules it's from. Proposing changes nothing; applying it is the operator's (the token's page, or roll token tighten --apply).", "access", "GET", "/v1/access/tokens/{id}/tighten", &[req("id", "Token id (tok_…)"), q("days", Ty::Int, "Days of activity to go by (1-90; default 30)")]),
@@ -912,13 +948,14 @@ static TOOLS: &[Tool] = &[
     t("postgres_get_endpoint", "Get an endpoint", "An endpoint's compute: state (running, suspended), size limits and suspend timeout (connection strings need reveal).", "postgres", "GET", "/v1/endpoints/{endpoint}", &[ENDPOINT]),
     t("postgres_update_endpoint", "Resize an endpoint", "An endpoint's autoscaling limits and how long it idles before suspending.", "postgres", "PATCH", "/v1/endpoints/{endpoint}", &[ENDPOINT, b("min_cu", Ty::Num, "Smallest size (compute units)"), b("max_cu", Ty::Num, "Largest size"), b("suspend_timeout_s", Ty::Int, "Idle seconds before suspending")]),
     t("postgres_query", "Query Postgres (read-only)", "Run read-only SQL on an endpoint: it runs in a read-only transaction, so writes fail. Returns columns and rows. A suspended endpoint starts first, which takes a few seconds.", "postgres", "POST", "/v1/endpoints/{endpoint}/query", &[ENDPOINT, breq("sql", Ty::Str, "SQL to run")]).fixed(read_only),
-    t("postgres_execute", "Execute SQL", "Run SQL that may change data or schema (INSERT, UPDATE, DDL) on an endpoint. Without admin on the endpoint it runs as a role that owns the database's objects but isn't the superuser: making roles, untrusted extensions, COPY … PROGRAM and the server's files need admin, and dropping a table, column or schema needs delete.", "postgres", "POST", "/v1/endpoints/{endpoint}/query", &[ENDPOINT, breq("sql", Ty::Str, "SQL to run")]).fixed(writes).destructive(),
+    t("postgres_execute", "Execute SQL", "Run SQL that may change data or schema (INSERT, UPDATE, DDL) on an endpoint. Without admin on the endpoint it runs as a role that owns the database's objects but isn't the superuser: making roles, untrusted extensions, COPY … PROGRAM and the server's files need admin (and on roll's hosted fleet aren't available at all: there admin's SQL runs as the branch's own role), and dropping a table, column or schema needs delete.", "postgres", "POST", "/v1/endpoints/{endpoint}/query", &[ENDPOINT, breq("sql", Ty::Str, "SQL to run")]).fixed(writes).destructive(),
     t("postgres_describe_schema", "Describe the schema", "Every table's columns and types on an endpoint (read-only).", "postgres", "POST", "/v1/endpoints/{endpoint}/query", &[ENDPOINT]).fixed(describe_schema),
     t("postgres_explain", "Explain a query", "A statement's plan as JSON (EXPLAIN, FORMAT JSON), without running it: which indexes it uses, its estimated cost and rows. For real timings, postgres_query with EXPLAIN ANALYZE.", "postgres", "POST", "/v1/endpoints/{endpoint}/query", &[ENDPOINT, breq("sql", Ty::Str, "The statement")]).fixed(read_only).wraps(explain),
     t("postgres_activity", "What's running and blocking queries", "Every client session on an endpoint now: user, application (`roll tok_…` or `roll usr_…`: SQL that token or person sent through roll), state, what it waits on, which sessions block it (blocked_by), how long its transaction and query have run, and its query (300 characters). Blocked sessions first. Start here when queries hang or time out.", "postgres", "POST", "/v1/endpoints/{endpoint}/query", &[ENDPOINT]).fixed(activity),
     t("postgres_health_checks", "Database health checks", "A database's health in one read, each check ok or warn with what it means: cache and index hit rates, tables bloated with dead rows, the oldest open transaction, sessions idle in a transaction, connections against the limit, transaction ID age, and size.", "postgres", "POST", "/v1/endpoints/{endpoint}/query", &[ENDPOINT]).fixed(health_checks),
-    t("postgres_slow_queries", "Slowest queries", "The 20 slowest statements by mean time, with calls, rows and cache hit rate (pg_stat_statements; if it's missing, CREATE EXTENSION pg_stat_statements once with postgres_execute, which takes admin on the endpoint).", "postgres", "POST", "/v1/endpoints/{endpoint}/query", &[ENDPOINT]).fixed(slow_queries),
+    t("postgres_slow_queries", "Slowest queries", "The 20 slowest statements by mean time, with calls, rows and cache hit rate (pg_stat_statements; if it's missing, postgres_create_extension makes it once).", "postgres", "POST", "/v1/endpoints/{endpoint}/query", &[ENDPOINT]).fixed(slow_queries),
     t("postgres_advisors", "Database advice", "What's worth fixing: unused indexes, foreign keys without an index, tables without a primary key, large tables read by sequential scans.", "postgres", "POST", "/v1/endpoints/{endpoint}/query", &[ENDPOINT]).fixed(advisors),
+    t("postgres_create_extension", "Make an extension roll vets", "Make an extension only a superuser may make, from roll's short list (pg_stat_statements, which postgres_slow_queries reads). Trusted extensions (pgcrypto, citext, pg_trgm, …) are made with CREATE EXTENSION through postgres_execute.", "postgres", "POST", "/v1/endpoints/{endpoint}/extensions", &[ENDPOINT, breq("name", Ty::Str, "Extension name (pg_stat_statements)")]),
     t("postgres_list_extensions", "Extensions", "Extensions installed and available, with versions.", "postgres", "POST", "/v1/endpoints/{endpoint}/query", &[ENDPOINT]).fixed(extensions),
     t("postgres_typescript_types", "TypeScript types", "TypeScript interfaces for every table on an endpoint (enums as unions, arrays, nullable columns as | null): to write typed code against the schema.", "postgres", "POST", "/v1/endpoints/{endpoint}/query", &[ENDPOINT]).fixed(typescript_types),
     t("postgres_start_endpoint", "Start (wake) a database's compute", "Wake a Postgres endpoint's compute now, before a client connects (one connecting wakes it too).", "postgres", "POST", "/v1/endpoints/{endpoint}/start", &[ENDPOINT]),
@@ -1210,7 +1247,7 @@ static TOOLS: &[Tool] = &[
         "search",
         "POST",
         "/v1/search/clusters",
-        &[breq("name", Ty::Str, "Name"), b("flavor", Ty::Choice(&["elasticsearch", "opensearch"]), "Which API it speaks"), b("parent", Ty::Str, "Branch this cluster"), b("at", Ty::Int, "Unix seconds to branch at"), b("protected", Ty::Bool, "Only the project's admins change its data (a branch never is)"), IN_PROJECT],
+        &[breq("name", Ty::Str, "Name"), b("flavor", Ty::Choice(&["elasticsearch", "opensearch"]), "Which API it speaks"), b("parent", Ty::Str, "Branch this cluster"), b("at", Ty::Int, "Unix seconds to branch at"), b("protected", Ty::Bool, "Only the project's admins change its data (a branch never is)"), b("history_s", Ty::Int, "How far back it can be reset or branched, seconds (up to the node's history_max_s; default the node's)"), b("backups", Ty::Bool, "false: without the daily snapshot policy new clusters get"), IN_PROJECT],
     ),
     t("search_list_branches", "List a cluster's branches", "A search cluster's copy-on-write branches: names, when each was taken, and their state.", "search", "GET", "/v1/search/clusters/{cluster}/branches", &[req("cluster", "Cluster id or name")]),
     t("search_list_remotes", "List a cluster's remotes", "The clusters this one searches across (cross-cluster search, alias:index): each remote's alias, cluster, the cross-cluster key's id and whether it still connects (never the key). Linking one is the cluster admin's.", "search", "GET", "/v1/search/clusters/{cluster}/remotes", &[req("cluster", "Cluster id or name")]),
@@ -1228,13 +1265,13 @@ static TOOLS: &[Tool] = &[
     t("search_create_inference_endpoint", "Create an inference endpoint keyed by a roll secret", "An inference endpoint (embeddings for semantic_text, sparse embeddings, reranking, completion) whose provider's API key comes from a roll secret of the project the cluster is in: roll reads the key as you (reveal on that secret), creates the endpoint with it and keeps it following the secret (a rotated value reaches the endpoint within seconds). The key is never in the call or the answer: config is {service, service_settings (model_id and the like; no api_key), task_settings?, chunking_settings?}, secret is {environment, key, path?, project?}. Services whose key is service_settings.api_key: openai, azureopenai, anthropic, cohere, mistral, voyageai, jinaai, googleaistudio, hugging_face, deepseek (not Bedrock's access keys or Vertex's service account; roll's own E5 needs no endpoint). It needs reveal on that secret allowed, not asked: roll reads it as you again at every rotation, so an approval can't stand in for it. The cluster then calls the provider.", "search", "POST", "/v1/search/clusters/{cluster}/inference/secrets", &[req("cluster", "Cluster id or name"), breq("inference_id", Ty::Str, "The endpoint's id, e.g. my-embeddings"), breq("task_type", Ty::Choice(&["text_embedding", "sparse_embedding", "embedding", "rerank", "completion", "chat_completion"]), "What the endpoint does"), breq("config", Ty::Obj, "{service, service_settings (no api_key), task_settings?, chunking_settings?}"), breq("secret", Ty::Obj, "The roll secret holding the key: {environment, key, path?, project?}")]).open_world(),
     t("search_list_inference_secrets", "Inference endpoints keyed by a roll secret", "A cluster's inference endpoints whose API key comes from a roll secret, with the project and key each follows (a rotated value reaches the endpoint within seconds; never the value), and the projects whose secrets it could use.", "search", "GET", "/v1/search/clusters/{cluster}/inference/secrets", &[req("cluster", "Cluster id or name")]),
     t("search_branch_cluster", "Branch a search cluster", "A copy-on-write branch of a cluster, now or at a time within its history.", "search", "POST", "/v1/search/clusters/{cluster}/branches", &[req("cluster", "Cluster id or name"), breq("name", Ty::Str, "Branch name"), b("at", Ty::Int, "Unix seconds")]),
-    t("search_reset_branch", "Reset a search branch to a copy", "Put a search branch's indices, data streams and their aliases back to a copy of it (a branch of the branch made without at, with search_branch_cluster), in place: its id, URL, users, keys and settings stay its own, and whatever was written since the copy is gone. Read the answer's reset, not just the status: applied (200, with the cluster); dropped (409, final: the branch was written meanwhile and stays as it was); pending (503, recorded and applied on its next load: don't send it again). Any other 409, 503 or 5xx: send it again, it converges. 400 and 404 are final.", "search", "POST", "/v1/search/clusters/{cluster}/reset", &[req("cluster", "The branch's id or name"), breq("from", Ty::Str, "The copy to put back: its id or name")]).destructive(),
-    t("search_update_cluster", "Update a search cluster", "Change a cluster's settings: idle_timeout_s (0: always loaded), max_in_flight, max_body_mb at once; flavor or destructive_requires_name put it to sleep to reload once no request runs; ip_allowlist replaces the networks its endpoint answers (up to 64 CIDRs, each a string or {cidr, description}; [] answers everyone; this API isn't filtered by it).", "search", "PATCH", "/v1/search/clusters/{cluster}", &[req("cluster", "Cluster id or name"), b("idle_timeout_s", Ty::Int, "Seconds idle before it sleeps (0: never)"), b("max_in_flight", Ty::Int, "Requests at once"), b("max_body_mb", Ty::Int, "Largest request body"), b("destructive_requires_name", Ty::Bool, "Refuse wildcard deletes"), b("flavor", Ty::Choice(&["elasticsearch", "opensearch"]), "Which API it speaks"), b("ip_allowlist", Ty::Arr, "CIDRs its endpoint answers (strings or {cidr, description})"), b("protected", Ty::Bool, "Only the project's admins change its data"), b("spend_cap_usd", Ty::Num, "The most a UTC month may cost, in USD, before its endpoint answers 429 (off unless set)")]),
+    t("search_reset_branch", "Reset a search cluster in place", "Put a search cluster's indices, data streams and their aliases back, in place, to a moment inside its history window (at, Unix seconds: undoes a bad _delete_by_query or migration) or to a copy of it (from: the undo copy a reset to a moment kept, or a branch of it made without at, with search_branch_cluster). Its id, name, URL, password, users, API keys, roles and settings stay as they are now, so a key made since keeps working; whatever was written after the moment or the copy is gone from it. A reset with at keeps what the cluster held as an undo copy (the answer's undo: {id, name, expires_at}; reset from it to undo; it is deleted at expires_at unless updated with expires_at null). Open scrolls and points in time are dropped. Read the answer's reset, not just the status: applied (200, with the cluster); dropped (409, final: the cluster was written meanwhile and stays as it was); pending (503, recorded and applied on its next load: don't send it again). Any other 409, 503 or 5xx: send it again, it converges. 400 and 404 are final.", "search", "POST", "/v1/search/clusters/{cluster}/reset", &[req("cluster", "The cluster's id or name"), b("at", Ty::Int, "Unix seconds inside its history window (history_window_s back)"), b("from", Ty::Str, "Or the copy to put back: its id or name")]).destructive(),
+    t("search_update_cluster", "Update a search cluster", "Change a cluster's settings: idle_timeout_s (0: always loaded), max_in_flight, max_body_mb, history_s (its point-in-time window) at once; flavor or destructive_requires_name put it to sleep to reload once no request runs; ip_allowlist replaces the networks its endpoint answers (up to 64 CIDRs, each a string or {cidr, description}; [] answers everyone; this API isn't filtered by it).", "search", "PATCH", "/v1/search/clusters/{cluster}", &[req("cluster", "Cluster id or name"), b("idle_timeout_s", Ty::Int, "Seconds idle before it sleeps (0: never)"), b("max_in_flight", Ty::Int, "Requests at once"), b("max_body_mb", Ty::Int, "Largest request body"), b("destructive_requires_name", Ty::Bool, "Refuse wildcard deletes"), b("flavor", Ty::Choice(&["elasticsearch", "opensearch"]), "Which API it speaks"), b("ip_allowlist", Ty::Arr, "CIDRs its endpoint answers (strings or {cidr, description})"), b("protected", Ty::Bool, "Only the project's admins change its data"), b("history_s", Ty::Any, "How far back it can be reset or branched: seconds (up to the node's history_max_s), or null for the node's default"), b("expires_at", Ty::Any, "Only null: keep a reset's undo copy instead of deleting it when it expires"), b("spend_cap_usd", Ty::Num, "The most a UTC month may cost, in USD, before its endpoint answers 429 (off unless set)")]),
     t("search_delete_cluster", "Delete a search cluster", "Delete a cluster and its indices (its branches keep working). It's kept for the deployment's restore window (7 days by default) and search_restore_cluster brings it back until then.", "search", "DELETE", "/v1/search/clusters/{cluster}", &[req("cluster", "Cluster id or name")]),
     t("search_restore_cluster", "Restore a deleted search cluster", "Bring a deleted cluster back as it was (data, snapshots, settings, password, API keys) within its restore window, by its id (search_list_clusters with deleted=true). Its name, or name if that's taken.", "search", "POST", "/v1/search/clusters/{cluster}/restore", &[req("cluster", "The deleted cluster's id"), b("name", Ty::Str, "Another name, if its own is taken")]).undoable(),
     t("search_cluster_metrics", "Search cluster metrics", "A cluster's request rate, latency (p50, p95, p99), and 2xx/4xx/5xx/429 answers by kind of request, over range 1h (default), 24h or 14d.", "search", "GET", "/v1/search/clusters/{cluster}/metrics", &[req("cluster", "Cluster id or name"), q("range", Ty::Choice(&["1h", "24h", "14d"]), "How far back")]),
     t("search_slowlog", "Search slow log", "A cluster's slowest recent requests: what ran, on which index, and how long it took.", "search", "GET", "/v1/search/clusters/{cluster}/slowlog", &[req("cluster", "Cluster id or name")]),
-    t("search_audit", "Search audit log", "A cluster's security audit log, newest first: failed logins, access denials and changes to users, roles, role mappings and API keys (granted access and successful logins too when the cluster records them), in Elasticsearch's or OpenSearch's event names (authentication_failed, access_denied, security_config_change, …). Never a secret or a request body.", "search", "GET", "/v1/search/clusters/{cluster}/audit", &[req("cluster", "Cluster id or name"), q("from", Ty::Int, "From (Unix ms, inclusive)"), q("to", Ty::Int, "To (Unix ms, exclusive)"), q("event", Ty::Str, "Event names or categories, comma-separated"), q("size", Ty::Int, "Entries (default 100)")]),
+    t("search_audit", "Search audit log", "A cluster's security audit log, newest first: failed logins, access denials and changes to users, roles, role mappings and API keys (granted access and successful logins too when the cluster records them), in Elasticsearch's or OpenSearch's event names (authentication_failed, access_denied, security_config_change, …), and what people did to the cluster through roll (roll_control, ROLL_CONTROL: cluster.delete, cluster.allowlist.set, cluster.key.create, cluster.console.request, …) with who and from which address. Never a secret or a request body.", "search", "GET", "/v1/search/clusters/{cluster}/audit", &[req("cluster", "Cluster id or name"), q("from", Ty::Int, "From (Unix ms, inclusive)"), q("to", Ty::Int, "To (Unix ms, exclusive)"), q("event", Ty::Str, "Event names or categories, comma-separated"), q("actor", Ty::Str, "Only what these did through roll, comma-separated: a person's id (usr_…), a token's (tok_…), operator, or roll (roll's own work)"), q("size", Ty::Int, "Entries (default 100)")]),
     t("search_analytics", "Search analytics", "What a cluster's users search for, over range 24h (default), 7d or 30d: top queries, queries that found nothing, and click-through, for one index or all. Only indices with index.roll.analytics.enabled record it.", "search", "GET", "/v1/search/clusters/{cluster}/analytics", &[req("cluster", "Cluster id or name"), q("index", Ty::Str, "One index (default: all)"), q("range", Ty::Choice(&["24h", "7d", "30d"]), "How far back")]).outside(&["query"]),
     t("search_list_saved_searches", "List saved searches", "A cluster's saved Discover searches, by name: each one's id, name, view (index pattern) and query language, who saved and last changed it, and when; search_get_saved_search gives one's whole view (time field, query, filter pills, range, columns, sort). The dashboard opens one at #discover?saved=<id>.", "search", "GET", "/v1/search/clusters/{cluster}/saved-searches", &[req("cluster", "Cluster id or name")]),
     t("search_get_saved_search", "Get a saved search", "One saved Discover search of a cluster: its name and view.", "search", "GET", "/v1/search/clusters/{cluster}/saved-searches/{saved}", &[req("cluster", "Cluster id or name"), req("saved", "Saved search id (ss_…)")]),
@@ -1431,7 +1468,7 @@ static TOOLS: &[Tool] = &[
     t("secrets_versions", "A secret's versions", "A secret's history, newest first (fingerprints, who and when; never values).", "secrets", "GET", "/v1/secrets/projects/{project}/environments/{env}/secrets/{name}/versions", &[SECRET_PROJECT, ENV, req("name", "Secret name"), q("path", Ty::Str, "Folder"), q("type", Ty::Choice(&["shared", "personal"]), "personal: your own override instead of the shared value")]),
     t("secrets_compare", "Compare environments", "Which keys differ between two environments (missing, or a different value by fingerprint; never values).", "secrets", "GET", "/v1/secrets/projects/{project}/compare", &[SECRET_PROJECT, qreq("from", "Environment"), qreq("to", "Environment"), q("path", Ty::Str, "Folder")]),
     t("secrets_rotate", "Rotate a secret", "Make a new value for a secret and switch to it: a generated one, or a managed link's (a database user's password, a cloud key) made where it lives.", "secrets", "POST", "/v1/secrets/projects/{project}/environments/{env}/secrets/{name}/rotate", &[SECRET_PROJECT, ENV, req("name", "Secret name"), q("path", Ty::Str, "Folder")]).open_world().destructive(),
-    t("secrets_promote", "Promote secrets", "Copy an environment's secrets into this one (all, or some keys). Into a protected environment it opens a change request instead, for another person than the one who connected this agent to approve.", "secrets", "POST", "/v1/secrets/projects/{project}/environments/{env}/promote", &[SECRET_PROJECT, ENV, qreq("from", "The environment to copy from"), b("keys", Ty::Arr, "Only these keys"), b("path", Ty::Str, "Folder"), b("message", Ty::Str, "Why")]),
+    t("secrets_promote", "Promote secrets", "Copy an environment's secrets into this one (all, or some keys; dry_run first to see what it adds and overwrites). Into a protected environment it opens a change request instead, for another person than the one who connected this agent to approve.", "secrets", "POST", "/v1/secrets/projects/{project}/environments/{env}/promote", &[SECRET_PROJECT, ENV, qreq("from", "The environment to copy from"), b("keys", Ty::Arr, "Only these keys"), b("path", Ty::Str, "Folder"), b("message", Ty::Str, "Why"), b("dry_run", Ty::Bool, "Only say what it would add and change (fingerprints, and why a key probably differs by design), writing nothing")]),
     t("secrets_list_requests", "Change requests", "An environment's change requests (proposed changes waiting on review), newest first. With limit or before, the answer is {requests, next}: pass next as before for the page after.", "secrets", "GET", "/v1/secrets/projects/{project}/environments/{env}/requests", &[SECRET_PROJECT, ENV, q("state", Ty::Choice(&["open", "approved", "rejected", "applied", "closed", "stale"]), "Only requests in this state"), q("limit", Ty::Int, "At most this many (1-200)"), q("before", Ty::Str, "The page after: the last page's next")]),
     t("secrets_get_request", "Get a change request", "One change request on a protected environment: what it changes (keys, fingerprints, never values), who asked, its reviews and whether its approvals are met.", "secrets", "GET", "/v1/secrets/projects/{project}/environments/{env}/requests/{id}", &[SECRET_PROJECT, ENV, req("id", "Request id")]),
     t("secrets_apply_request", "Apply an approved change request", "Apply a change request whose approvals are met, as one change. Applying one that isn't approved (bypass) is a person's: not here.", "secrets", "POST", "/v1/secrets/projects/{project}/environments/{env}/requests/{id}/apply", &[SECRET_PROJECT, ENV, req("id", "Request id")]),
@@ -1557,7 +1594,7 @@ static TOOLS: &[Tool] = &[
         b("name", Ty::Str, "New name"),
         b("source", Ty::Obj, "Where it's built from (repo or image), as apps_get_service shows it"),
         b("build", Ty::Obj, "Build settings to change"),
-        b("run", Ty::Obj, "Run settings to change (instances, memory, start command, h2c, alerts {memory_pct, error_pct, p95_ms}; schedules [{name, schedule (cron or @daily), command, timezone?, timeout_s?}] runs commands as jobs of the live deployment, replacing the list; health checks health_path, health_every_s, health_failures, or a worker's health_command; rollout {steps, step_s, error_pct, manual?} for gradual rollouts (manual waits for apps_rollout); rebuild_on_base rebuilds the same revision when a base image moves; only size, scale, health checks, timers, alerts, rollout and restarts are write; any other run setting needs deploy, as source and build do; a worker's scale {stream, group, per_instance} needs read on that stream, {vhost, queue, per_instance} (a queue's depth) read on that queue)"),
+        b("run", Ty::Obj, "Run settings to change (instances, memory, start command, h2c, alerts {memory_pct, error_pct, p95_ms}; schedules [{name, schedule (cron or @daily), command, timezone?, timeout_s?}] runs commands as jobs of the live deployment, replacing the list; health checks health_path, health_every_s, health_failures, or a worker's health_command; rollout {steps, step_s, error_pct, manual?} for gradual rollouts (manual waits for apps_rollout); rebuild_on_base rebuilds the same revision when a base image moves; only size, scale, health checks, timers, alerts, rollout and restarts are write; any other run setting needs deploy, as source and build do; a worker's scale {stream, group, per_instance} needs read on that stream, {vhost, queue, per_instance} (a queue's depth) read on that queue, {redis, list|sidekiq|bullmq|celery, due?, per_instance} (a Redis queue's length) read on that Redis)"),
     ]),
     t(
         "apps_deploy",
@@ -2007,7 +2044,7 @@ static TOOLS: &[Tool] = &[
             b("paths", Ty::Arr, "What a change must touch (gitignore-style; [] is anything)"),
             b("ignore_paths", Ty::Arr, "Touching only these doesn't count"),
             b("skip_authors", Ty::Arr, "Globs on who opened it (\"*[bot]\"): no preview unless asked"),
-            b("resources", Ty::Obj, "\"<kind>:<ref>\" → branch, schema or skip"),
+            b("resources", Ty::Obj, "\"<kind>:<ref>\" → branch, schema, subset (Postgres) or skip"),
             b("data", Ty::Str, "The default: branch (with data) or schema"),
             b("reset_every_hours", Ty::Int, "Reset to fresh data every so often (0: never)"),
             b("sleep_after_s", Ty::Int, "Sleep after this long idle"),
@@ -2142,7 +2179,8 @@ mod tests {
                 ("workspace_invite_member", "role", roles.clone()),
                 ("workspace_set_member_role", "role", roles.clone()),
                 ("workspace_set_group_role", "role", roles.into_iter().filter(|r| r != "owner").collect()),
-                ("access_request_access", "action", actions),
+                ("access_request_access", "action", actions.clone()),
+                ("access_who_can", "action", actions),
             ];
             // The rest: each from the one place its product decides it (a match, an enum, a list).
             let between = |src: &'static str, from: &str, to: &str| -> &'static str { src.split(from).nth(1).and_then(|r| r.split(to).next()).unwrap_or_else(|| panic!("{from} moved")) };
@@ -2813,8 +2851,9 @@ mod tests {
         // tests hold each to one roll code fronts).
         let names: Vec<String> = all().iter().map(|t| t.name.to_string()).chain([crate::search::FIND, crate::search::RUN_READ, crate::search::RUN].map(String::from)).chain(crate::prompts::FRONTED.iter().map(|n| n.to_string())).collect();
         let products = ["access", "workspace", "postgres", "redis", "storage", "streams", "tasks", "queues", "nosql", "search", "secrets", "apps", "previews", "roll", "code", "agents"];
-        // Words that look like a tool and aren't one: Elasticsearch's audit event names.
-        let not_tools = ["access_denied"];
+        // Words that look like a tool and aren't one: audit event names (Elasticsearch's, and the
+        // one roll's control-plane entries go under).
+        let not_tools = ["access_denied", "roll_control"];
         let mut texts: Vec<(String, String)> = all().iter().map(|t| (t.name.to_string(), std::iter::once(t.title).chain([t.description]).chain(t.params.iter().map(|p| p.desc)).collect::<Vec<_>>().join(" "))).collect();
         texts.extend(crate::prompts::workflows(&names).into_iter().map(|w| (format!("prompt {}", w.name), w.text)));
         let mut dangling = Vec::new();

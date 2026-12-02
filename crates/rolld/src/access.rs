@@ -63,6 +63,9 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
         // session reaches each, and their tokens within it.
         let s3 = search.clone();
         r.owned_fn("search", move |user: &str| s3.store.owned_ids(user).unwrap_or_default());
+        // And who owns one, for "who can" (roll_access::reach).
+        let s4 = search.clone();
+        r.owner_fn("search", move |id: &str| s4.store.owner_of(id).ok().flatten().flatten());
         // A cluster has no environments: a developer's default reaches it whole unless it's
         // protected (its own mark; unreadable counts as protected), and only an admin or owner
         // manages it.
@@ -71,6 +74,9 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
     if let Some(code) = p.code {
         let c = code.clone();
         r.by_fn("default-branch", move |repo: &str| c.default_branch_of(repo));
+        // The flow guard's (roll_access::flow): a write to a public repo sends data out.
+        let c = code.clone();
+        r.by_fn("public-repo", move |repo: &str| c.repo_is_public(repo).then(|| repo.to_string()));
         for kind in ["change", "thread", "work", "document"] {
             let code = code.clone();
             r.by_fn(kind, move |id: &str| code.repo_of(kind, id));
@@ -378,8 +384,9 @@ impl roll_access::sinks::SinkTransport for SinkPost {
 /// `/v1/mcp`. Its client resolves public addresses only and follows no redirect;
 /// `ROLL_MCP_GATEWAY_ALLOW_PRIVATE` lets an upstream be plain http on a private address (local
 /// development only). An upstream's credential is sealed with the deployment key
-/// (`Args::secret_key`), bound to the upstream's id; without the key upstreams take none.
-pub fn mcp_gateway(access: &Arc<Access>, secret_key: Option<&str>, locked: bool, api_url: String, web_url: String) -> Option<Arc<roll_mcp::gateway::Gateway>> {
+/// (`Args::secret_key`), bound to the upstream's id; without the key upstreams take none. One in a
+/// project may be a `roll://` reference instead, read through `secrets` (`secrets::ForMcp`).
+pub fn mcp_gateway(access: &Arc<Access>, secret_key: Option<&str>, secrets: Option<Arc<dyn roll_mcp::gateway::SecretRefs>>, locked: bool, api_url: String, web_url: String) -> Option<Arc<roll_mcp::gateway::Gateway>> {
     let seal = match secret_key.map(code_review::secret::Sealer::new) {
         Some(Ok(s)) => Some(Arc::new(UpstreamSeal(s)) as Arc<dyn roll_mcp::gateway::Seal>),
         Some(Err(e)) => {
@@ -389,7 +396,7 @@ pub fn mcp_gateway(access: &Arc<Access>, secret_key: Option<&str>, locked: bool,
         None => None,
     };
     let allow_private = std::env::var("ROLL_MCP_GATEWAY_ALLOW_PRIVATE").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
-    match roll_mcp::gateway::Gateway::new(access.clone(), roll_mcp::gateway::Settings { allow_private, seal, locked, live_for: roll_mcp::gateway::LIVE_FOR, api_url, web_url }) {
+    match roll_mcp::gateway::Gateway::new(access.clone(), roll_mcp::gateway::Settings { allow_private, seal, secrets, locked, live_for: roll_mcp::gateway::LIVE_FOR, api_url, web_url }) {
         Ok(g) => Some(g),
         Err(e) => {
             tracing::warn!(error = %e, "the MCP gateway is off");

@@ -167,7 +167,7 @@ export function PreviewSheet({
               rel="noreferrer"
               className="flex h-6 items-center gap-1 rounded-md border border-line-2 bg-raised px-2 text-[11px] text-muted inset-shadow-highlight hover:border-line-3 hover:text-fg"
             >
-              Open <ExternalLink className="size-3" />
+              Open <ExternalLink className="size-3.5" />
             </a>
           )
         }
@@ -183,7 +183,7 @@ export function PreviewSheet({
                 <FeedbackForm preview={p} feedback={feedback} onPosted={onFeedbackPosted} />
               </div>
             )}
-            {resolve && p.change && (
+            {resolve && (
               <div className="mb-3">
                 <NoteThread key={resolve} previewId={p.id} change={p.change} review={resolve} where={p} onDone={onFeedbackPosted} />
               </div>
@@ -263,7 +263,7 @@ export function PreviewSheet({
                     <div className="mt-0.5 flex items-center gap-2">
                       <a href={openUrl(s)} target="_blank" rel="noreferrer" className="flex min-w-0 items-center gap-1 font-mono text-[11px] text-accent hover:underline">
                         <span className="truncate">{host(s.url)}</span>
-                        <ExternalLink className="size-3 shrink-0" />
+                        <ExternalLink className="size-3.5 shrink-0" />
                       </a>
                       <button
                         type="button"
@@ -348,7 +348,7 @@ export function PreviewSheet({
                       )}
                       <a href={openUrl(x)} target="_blank" rel="noreferrer" className="ml-auto flex min-w-0 items-center gap-1 font-mono text-[11px] text-accent hover:underline" title={x.own_data?.length ? "On its own copy of the data, asleep until opened" : "On the preview's data, asleep until opened"}>
                         <span className="truncate">{host(x.url)}</span>
-                        <ExternalLink className="size-3 shrink-0" />
+                        <ExternalLink className="size-3.5 shrink-0" />
                       </a>
                     </li>
                   ))}
@@ -415,7 +415,7 @@ export function PreviewSheet({
                           className="mt-0.5 font-mono text-[10.5px] text-subtle"
                           items={[
                             KIND_NAME[r.kind],
-                            r.mode === "schema" ? "schema only" : "branch",
+                            r.mode === "schema" ? "schema only" : r.mode === "subset" ? "subset" : "branch",
                             formatBytes(r.bytes),
                             !!masked?.get(id) && `masked (${masked.get(id)})`,
                             r.data === "real" && (
@@ -1636,9 +1636,10 @@ function NoteRequests({ previewId, requests }: { previewId: string; requests: Re
 }
 
 /** A note from the preview's page with its replies (Vercel Comments' threads): anyone on the
- * project replies (a comment review naming the note, which the page lists under it) or resolves
- * it (`POST …/notes/{review}/resolve`, kept by previews), and the page stops listing it. */
-function NoteThread({ previewId, change, review, where, onDone }: { previewId: string; change: string; review: string; where: Pick<Preview, "repo" | "number">; onDone?: () => void }) {
+ * project replies (a comment review naming the note, which the page lists under it; on a preview
+ * of no change, the preview's own, `POST …/notes`) or resolves it (`POST …/notes/{review}/resolve`,
+ * kept by previews), and the page stops listing it. */
+function NoteThread({ previewId, change, review, where, onDone }: { previewId: string; change: string | null; review: string; where: Pick<Preview, "repo" | "number">; onDone?: () => void }) {
   const [note, setNote] = useState<string | null>(null);
   // The work item roll made of it (`POST …/notes/{review}/work`), if any.
   const [made, setMade] = useState<number | null>(null);
@@ -1669,30 +1670,45 @@ function NoteThread({ previewId, change, review, where, onDone }: { previewId: s
       if (url) URL.revokeObjectURL(url);
     };
   }, [previewId, review]);
-  const load = () =>
-    codeApi.reviews(change).then(
-      (all) => {
-        const r = all.find((x) => x.id === review);
-        if (!r) return setError("That note isn't on this change.");
-        setNote(r.body.split("\n\n")[1] ?? r.body);
-        previewsApi.notes(previewId).then(
-          (n) => {
-            const mine = n.notes.find((x) => x.id === review);
-            setMade(mine?.work?.number ?? null);
-            setRequests(mine?.requests ?? []);
-            setRecorded(mine?.recording === true);
-          },
-          () => {},
-        );
-        setReplies(
-          all
-            .filter((x) => !x.dismissed && replyOf(x.body)?.note === review)
-            .sort((a, b) => a.created_at - b.created_at)
-            .map((x) => ({ id: x.id, by: x.reviewer.name, text: replyOf(x.body)?.text ?? "" })),
-        );
+  // A preview of no change keeps its notes itself: its own list has the note and its replies.
+  const own = () =>
+    previewsApi.notes(previewId).then(
+      (n) => {
+        const mine = n.notes.find((x) => x.id === review);
+        if (!mine) return setError("That note isn't open on this preview.");
+        setNote(mine.note);
+        setRequests(mine.requests ?? []);
+        setRecorded(mine.recording === true);
+        setReplies(mine.replies.map((x) => ({ id: x.id, by: x.by, text: x.note })));
       },
       (e) => setError(errorText(e)),
     );
+  const load = () =>
+    change === null
+      ? own()
+      : codeApi.reviews(change).then(
+          (all) => {
+            const r = all.find((x) => x.id === review);
+            if (!r) return setError("That note isn't on this change.");
+            setNote(r.body.split("\n\n")[1] ?? r.body);
+            previewsApi.notes(previewId).then(
+              (n) => {
+                const mine = n.notes.find((x) => x.id === review);
+                setMade(mine?.work?.number ?? null);
+                setRequests(mine?.requests ?? []);
+                setRecorded(mine?.recording === true);
+              },
+              () => {},
+            );
+            setReplies(
+              all
+                .filter((x) => !x.dismissed && replyOf(x.body)?.note === review)
+                .sort((a, b) => a.created_at - b.created_at)
+                .map((x) => ({ id: x.id, by: x.reviewer.name, text: replyOf(x.body)?.text ?? "" })),
+            );
+          },
+          (e) => setError(errorText(e)),
+        );
   useEffect(() => {
     void load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1737,7 +1753,8 @@ function NoteThread({ previewId, change, review, where, onDone }: { previewId: s
           onClick={async () => {
             setState("busy");
             try {
-              await codeApi.submitReview(change, { verdict: "comment", body: replyBody(review, reply) });
+              if (change === null) await previewsApi.postNote(previewId, replyBody(review, reply));
+              else await codeApi.submitReview(change, { verdict: "comment", body: replyBody(review, reply) });
               setReply("");
               await load();
             } catch (e) {
@@ -1767,7 +1784,7 @@ function NoteThread({ previewId, change, review, where, onDone }: { previewId: s
         >
           {state === "busy" ? "Working…" : "Resolve"}
         </button>
-        {where.repo && (
+        {where.repo && change !== null && (
           <button
             type="button"
             disabled={state === "busy" || note === null || made !== null}
@@ -2821,8 +2838,6 @@ export function ThreadPopup({ preview, review, close = () => window.close() }: {
         <p className="text-[12.5px] text-danger">{error}</p>
       ) : !p ? (
         <p className="shimmer text-[12.5px] text-muted">Opening the preview…</p>
-      ) : !p.change ? (
-        <p className="text-[12.5px] text-muted">Notes go on a change; this preview is a branch's.</p>
       ) : (
         <NoteThread previewId={p.id} change={p.change} review={review} where={p} onDone={() => setTimeout(close, 900)} />
       )}

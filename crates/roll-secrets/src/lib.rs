@@ -112,7 +112,7 @@ pub use issuer::Subject;
 pub use required::Required;
 pub use shares::{NewShare, Peek, Share};
 pub use value_requests::{Answer, NewValueRequest, ValuePeek, ValueRequest};
-pub use sweep::{Lease, Swept};
+pub use sweep::{Lease, Pending, Swept};
 pub use sinks::{Deliver, NewSink, Sink};
 pub use notifications::{Channel, NewNotification, Notification, Notifier};
 pub use syncs::{NewSync, Push, SecretSync, SyncField, SyncKind, SyncTarget, Syncs};
@@ -241,6 +241,28 @@ CREATE TABLE IF NOT EXISTS source_generations (
     ref TEXT NOT NULL,
     generation INTEGER NOT NULL,
     PRIMARY KEY (kind, ref)
+) WITHOUT ROWID;
+-- A live link's rotation of its resource's own credential running now, one per resource: claimed
+-- before the product is asked, so asking again meanwhile answers it instead of rotating twice.
+CREATE TABLE IF NOT EXISTS live_rotations (
+    kind TEXT NOT NULL,
+    ref TEXT NOT NULL,
+    by TEXT NOT NULL,
+    started_at INTEGER NOT NULL,
+    PRIMARY KEY (kind, ref)
+) WITHOUT ROWID;
+-- A live link's value's fingerprint as a digest last read it from its product, with the resource's
+-- generation then: a live link stores no value, so this is what leak matching compares text with.
+-- Written only when it changes, and taken only at the resource's current generation.
+CREATE TABLE IF NOT EXISTS live_fingerprints (
+    project_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    ref TEXT NOT NULL,
+    field TEXT NOT NULL,
+    options TEXT NOT NULL,
+    generation INTEGER NOT NULL,
+    fp TEXT NOT NULL,
+    PRIMARY KEY (project_id, kind, ref, field, options)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS leases (
     id TEXT PRIMARY KEY,
@@ -653,6 +675,11 @@ impl Secrets {
         // request's leaked credential and what applying it did instead of rotating.
         db.add_column("leak_rotations", "path", "TEXT")?;
         db.add_column("leak_rotations", "key", "TEXT")?;
+        // Where a live rotation was asked (project, environment slug, folder, key): what a claim
+        // its node never finished is recorded on. NULL on claims from before it.
+        for column in ["project_id", "env", "path", "key"] {
+            db.add_column("live_rotations", column, "TEXT")?;
+        }
         db.add_column("requests", "credential", "TEXT")?;
         db.add_column("requests", "outcome", "TEXT")?;
         // The person behind a request's author (`Secrets::approver_of`): approvals are kept from them
@@ -743,8 +770,8 @@ impl Secrets {
         db.add_column("shares", "env_id", "TEXT")?;
         db.add_column("shares", "path", "TEXT")?;
         db.add_column("shares", "key", "TEXT")?;
-        // The deployment key's id, for a sealed start's check (unseal.rs).
-        db.ensure_schema(unseal::SCHEMA)?;
+        // The deployment key's id and check, for a sealed start's check (unseal.rs).
+        unseal::ensure_schema(&db)?;
         if let Ok(keys) = &opts.keyring {
             unseal::record_key(&db, keys)?;
         }

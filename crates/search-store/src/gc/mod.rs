@@ -14,8 +14,8 @@
 //! the reset's intent; copies without one (a reset that failed before recording it) are removed
 //! once they stayed so for the grace period. WAL ranges are needed by the latest
 //! manifest of each shard (crash recovery) and by older ones only for point-in-time branches
-//! inside `manifest_retain_ms`: an older manifest's range counts while its successor is younger
-//! than the window, and only up to the WAL file the successor was written at (anything later is
+//! inside the cluster's window (`manifest_retain_ms`, or its own: `Store::set_history_window`): an
+//! older manifest's range counts while its successor is younger than the window, and only up to the WAL file the successor was written at (anything later is
 //! covered by the successor itself).
 //!
 //! A latest commit point's range that is still open-ended reaches only to the end of the run (the
@@ -177,7 +177,6 @@ impl Store {
     pub async fn collect_garbage(&self, grace: Duration) -> anyhow::Result<GcStats> {
         let objects = self.objects();
         let now = now_ms();
-        let window = self.config().manifest_retain_ms;
         let wal_objects = self.wal_objects();
         let mut candidates = objects.list(keys::SEG_PREFIX).await?;
         candidates.extend(wal_objects.list(keys::WAL_PREFIX).await?);
@@ -305,7 +304,9 @@ impl Store {
                     _ => {}
                 }
             }
-            for gens in shards.values_mut() {
+            for ((cluster, ..), gens) in shards.iter_mut() {
+                // Each cluster's own window: a longer one keeps more, a shorter one less.
+                let window = self.history_window(cluster);
                 gens.sort_unstable_by_key(|g| (g.version, g.deleted));
                 // A deleted shard whose tombstone left the window: nothing may branch to before
                 // the deletion any more, so its history goes (the tombstone last) and marks

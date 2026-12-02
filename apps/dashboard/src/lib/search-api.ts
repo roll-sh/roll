@@ -6,7 +6,7 @@
  * everything else through the request console.
  */
 
-import { apiHeaders, call, onApiStatus, ROLL_API } from "./roll-api";
+import { ApiError, apiHeaders, call, onApiStatus, ROLL_API } from "./roll-api";
 import { withSession } from "./code-token";
 import { analyticsQuery, type AnalyticsRange, type SearchAnalytics } from "./search-analytics";
 import type { EvalConfiguration, Evaluation, Judgment, JudgmentList } from "./search-evaluate";
@@ -61,7 +61,12 @@ export interface SearchInfo {
   http: string;
   tls: boolean;
   domain: string | null;
+  /** The history window (seconds) of a cluster whose `history_s` is null. */
   history_retention_s: number;
+  /** The longest `history_s` a cluster may set. */
+  history_max_s: number;
+  /** Days the daily backup policy of a new cluster keeps (0: new clusters get none). */
+  backup_days: number;
   /** How long a deleted cluster can be restored (`--search-deleted-retention-days`; 0: never). */
   deleted_retention_s: number;
   defaults: SearchDefaults;
@@ -125,6 +130,10 @@ export type SearchClusterPatch = Partial<SearchSettings> & {
   browser_per_minute?: number | null;
   /** The most a UTC month may cost, in USD; null: no cap. */
   spend_cap_usd?: number | null;
+  /** Its history window in seconds (0..`history_max_s`); null: the node's default. */
+  history_s?: number | null;
+  /** Only null: keep an undo copy for good. */
+  expires_at?: null;
 };
 
 /** A key a web page ships (`/v1/search/clusters/{id}/browser-keys`): read-only and rate limited. */
@@ -228,7 +237,20 @@ export interface SearchCluster extends SearchSettings {
   parent_name: string | null;
   parent_at: number | null;
   created_at: number;
+  /** When it was last restored after a delete: its history starts again there. */
+  restored_at?: number | null;
   password_rotated_at: number | null;
+  /** Its history window as set (seconds); null: the node's default. */
+  history_s: number | null;
+  /** The window in effect (seconds): how far back it can be reset or branched. */
+  history_window_s: number;
+  /** The earliest moment it could be reset or branched to when it was read (Unix seconds; null:
+   * it keeps no history); later than the window's start after the window grew. */
+  restorable_from: number | null;
+  /** An undo copy's: when it is deleted (Unix seconds); null keeps it. */
+  expires_at: number | null;
+  /** What its history window and snapshots keep beyond `stored_bytes` (billed as storage with it). */
+  kept_bytes: number;
   /** Last figures metering saw (refreshed while loaded and after each unload). */
   indices: number;
   docs: number;
@@ -255,6 +277,49 @@ export interface SearchCluster extends SearchSettings {
   branches: BranchRef[];
   /** Only in the responses that create the cluster or rotate its password. */
   password?: string;
+}
+
+/** What a reset to a moment made: the copy holding what was written after it. */
+export interface UndoCopy {
+  id: string;
+  name: string;
+  /** Unix seconds: the copy is deleted then. */
+  expires_at: number | null;
+}
+
+/** `POST …/reset`'s answer: the cluster as it is now. */
+export type ResetCluster = SearchCluster & { reset: "applied"; undo?: UndoCopy };
+
+/** A reset that didn't apply (now): `dropped` changed nothing and is final; `pending` is recorded
+ * and applies when the cluster next loads (sending it again would reset twice). */
+export class ResetRefused extends Error {
+  readonly reset: "dropped" | "pending";
+  constructor(message: string, reset: "dropped" | "pending") {
+    super(message);
+    this.reset = reset;
+  }
+}
+
+/** Resets a cluster in place: to a moment inside its history window (`at`, Unix seconds), or to a
+ * copy of it (`from`, an id or name: an undo copy). */
+async function resetCluster(id: string, to: { at: number } | { from: string }): Promise<ResetCluster> {
+  try {
+    return await call<ResetCluster>("POST", `${cl(id)}/reset`, to);
+  } catch (e) {
+    const reset = e instanceof ApiError ? (e.body as { reset?: unknown } | null)?.reset : undefined;
+    if (e instanceof ApiError && (reset === "dropped" || reset === "pending")) {
+      throw new ResetRefused(
+        reset === "pending"
+          ? "The reset is recorded and applies the next time the cluster loads. Don't send it again."
+          : `The reset was dropped and nothing changed: ${e.message}`,
+        reset,
+      );
+    }
+    if (e instanceof ApiError && (e.status === 409 || e.status >= 500)) {
+      throw new Error(`${e.message.replace(/\.?$/, ".")} It may not have applied; sending it again is safe.`);
+    }
+    throw e;
+  }
 }
 
 /** A deleted cluster kept for restoring (`GET /v1/search/clusters?deleted=true`). */
@@ -464,14 +529,16 @@ export const searchApi = {
   list: () => call<SearchCluster[]>("GET", "/v1/search/clusters"),
   get: (id: string) => call<SearchCluster>("GET", cl(id)),
   /** A cluster of your own, or with `projectId` one made in that project (`X-Roll-Project`): your
-   * role there decides it (admin and owner), and the project is its home, so its members reach it. */
-  create: (name: string, settings: Partial<SearchSettings>, projectId?: string) =>
+   * role there decides it (admin and owner), and the project is its home, so its members reach it.
+   * `backups: false` leaves out the daily snapshot policy new clusters get. */
+  create: (name: string, settings: Partial<SearchSettings> & { backups?: false }, projectId?: string) =>
     call<SearchCluster>("POST", "/v1/search/clusters", { name, ...settings }, projectId ? { "x-roll-project": projectId } : undefined),
   update: (id: string, settings: SearchClusterPatch) => call<SearchCluster>("PATCH", cl(id), settings),
   remove: (id: string) => call<{ deleted: string; name: string }>("DELETE", cl(id)),
   deleted: () => call<DeletedSearchCluster[]>("GET", "/v1/search/clusters?deleted=true"),
   /** Without `name` it comes back under its own (409 when another cluster took it). */
   restore: (id: string, name?: string) => call<SearchCluster>("POST", `${cl(id)}/restore`, name ? { name } : {}),
+  reset: resetCluster,
   branch: (id: string, name: string, at?: number) => call<SearchCluster>("POST", `${cl(id)}/branches`, { name, at }),
   rotatePassword: (id: string) => call<SearchCluster>("POST", `${cl(id)}/password`, {}),
   unload: (id: string) => call<{ unloaded: boolean }>("POST", `${cl(id)}/unload`, {}),
@@ -538,8 +605,8 @@ export const searchApi = {
   /** An endpoint keyed by a roll secret: `config` is the `_inference` body without `api_key`. */
   createInferenceFromSecret: (id: string, e: NewInferenceFromSecret) =>
     call<{ endpoint: unknown; binding: InferenceBinding }>("POST", `${cl(id)}/inference/secrets`, e),
-  /** The cluster's security audit log, newest first (never wakes it). `from`/`to`: Unix ms. */
-  audit: (id: string, q: { from?: number; to?: number; event?: string; size?: number } = {}) => {
+  /** The cluster's security audit log, newest first (never wakes it). `from`/`to`: Unix ms; `actor`: only what they did through roll. */
+  audit: (id: string, q: { from?: number; to?: number; event?: string; actor?: string; size?: number } = {}) => {
     const params = new URLSearchParams();
     for (const [k, v] of Object.entries(q)) if (v !== undefined && v !== "") params.set(k, String(v));
     const qs = params.toString();
@@ -742,8 +809,6 @@ export const BODY_MB_STEPS = [1, 10, 50, 100, 200, 500, 1024];
 
 export const METHODS = ["GET", "POST", "PUT", "DELETE", "HEAD"] as const;
 export type Method = (typeof METHODS)[number];
-
-export { parseConsole, type ConsoleInput } from "./search-console";
 
 export function formatCount(n: number | null | undefined) {
   if (n == null) return "—";

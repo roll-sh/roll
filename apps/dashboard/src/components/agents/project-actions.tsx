@@ -24,7 +24,7 @@ import { btn, input, primary } from "../ui";
 import { SizeOption } from "./add-machine";
 import { SandboxesProblem } from "./sandbox";
 import { useCanvasProjects, type CanvasProjects } from "./machine-projects";
-import { AddProjectDialog } from "./project-new";
+import { AddProjectDialog, reopenAfterGithub } from "./project-new";
 import type { MenuItem } from "./menu";
 import { showInboxToast } from "./threads-sidebar";
 import { SlidePages } from "./slide-pages";
@@ -108,6 +108,8 @@ export function useProjectActions(project: Project, opts: { remove?: () => void 
 /** The page's project dialogs (add a project, a new sandbox for one); mount once. */
 export function ProjectDialogs() {
   const { client } = useAgents();
+  // Back from connecting GitHub: the add-project dialog that went there, open again.
+  useEffect(() => reopenAfterGithub((machine) => openProjectDialog({ kind: "add", machine })), []);
   // Kept while it animates shut; each opening starts fresh (its own key).
   const kept = useKept(useProjectDialog());
   const shown = kept.value;

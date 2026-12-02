@@ -114,8 +114,9 @@ export interface Upstream {
   /** Scheme, host and port: a path can hold a key, so it's never answered. */
   origin: string;
   auth: UpstreamAuth;
-  /** Where a `shared` upstream's credential goes; never its value. */
-  credential: { header: string; scheme: string | null } | null;
+  /** Where a `shared` upstream's credential goes, and the `roll://` reference it reads when it's
+   * one (an upstream in a project); never its value. */
+  credential: { header: string; scheme: string | null; ref?: string } | null;
   oauth: { issuer: string | null; client_id: string | null; client: string | null; scopes: string | null } | null;
   protocol: string | null;
   reviewed_at: number | null;
@@ -128,11 +129,35 @@ export interface Upstream {
   connection?: OwnConnection | null;
   /** What was pinned for it, by name and action alone. */
   tools: OfferedTool[];
+  /** Its pinned prompts and resources an agent reaches (not hidden), by name. Absent from a rolld before prompts and resources. */
+  prompts?: OfferedItem[];
+  resources?: OfferedItem[];
   /** The workspace project it's at home in (`prj_…`): its members reach it as their roles there allow. `null`: the deployment's. Absent from a rolld before projects. */
   project?: string | null;
 }
 
-/** A tool's definition as an upstream lists it: text from outside roll, only ever shown as text. */
+/** A pinned prompt or resource, as the list names it. */
+export interface OfferedItem {
+  /** Its own name at the upstream: what a rule and its curation route name. */
+  name: string;
+  /** `<upstream>__<its alias, else its name>`. */
+  listed_as: string;
+}
+
+/** What beside tools an upstream lists, and roll pins: prompts, and resources (one URI, or a `uriTemplate`). */
+export type ItemKind = "prompt" | "resource";
+
+/** How the operator curated a pinned prompt or resource: a tool's, without a description, an action or a resource argument. */
+export type ItemCuration = Pick<Curation, "alias" | "hidden">;
+
+/** A pinned prompt or resource as its curation answers it. */
+export interface CuratedItem extends OfferedItem {
+  kind: ItemKind;
+  hash: string;
+  curation: ItemCuration;
+}
+
+/** A tool's, prompt's or resource's definition as an upstream lists it: text from outside roll, only ever shown as text. */
 export type Definition = Record<string, unknown>;
 
 export interface PinnedTool extends OfferedTool {
@@ -152,7 +177,18 @@ export interface PinnedTool extends OfferedTool {
   now_hash?: string;
 }
 
-/** A tool the upstream lists that isn't pinned: new, or one that can't be (`reason` says why). */
+/** A pinned prompt or resource, against what the upstream lists now (as a pinned tool, without an action). */
+export interface PinnedItem extends OfferedItem {
+  hash: string;
+  state: "offered" | "held";
+  held?: "changed" | "gone" | "unreachable";
+  curation: ItemCuration;
+  pinned: Definition;
+  now?: Definition;
+  now_hash?: string;
+}
+
+/** A tool, prompt or resource the upstream lists that isn't pinned: new, or one that can't be (`reason` says why). */
 export interface UnpinnedTool {
   name: string;
   reason: string;
@@ -162,11 +198,16 @@ export interface UnpinnedTool {
 }
 
 /** An upstream read again now, for its review. */
-export interface UpstreamDetail extends Omit<Upstream, "tools" | "connection"> {
+export interface UpstreamDetail extends Omit<Upstream, "tools" | "prompts" | "resources" | "connection"> {
   reachable: boolean;
   error: string | null;
   tools: PinnedTool[];
   unpinned: UnpinnedTool[];
+  /** Absent from a rolld before prompts and resources. */
+  prompts?: PinnedItem[];
+  resources?: PinnedItem[];
+  unpinned_prompts?: UnpinnedTool[];
+  unpinned_resources?: UnpinnedTool[];
   /** For whoever manages the upstream. */
   stats?: UpstreamStats;
 }
@@ -196,13 +237,19 @@ export const gatewayApi = {
    *  A rolld from before `tools` was answered (a tab open across a deploy) lists none. */
   upstreams: async (project?: string) =>
     (await call<Upstream[]>("GET", project ? `/v1/mcp/upstreams?project=${encodeURIComponent(project)}` : "/v1/mcp/upstreams")).map((u): Upstream => ({ ...u, tools: u.tools ?? [] })),
-  register: (u: NewUpstream) => call<Upstream>("POST", "/v1/mcp/upstreams", u),
+  /** rolld's answer to a registration has no `tools` (nothing is pinned yet): it's `[]` here. */
+  register: async (u: NewUpstream): Promise<Upstream> => {
+    const made = await call<Upstream>("POST", "/v1/mcp/upstreams", u);
+    return { ...made, tools: made.tools ?? [] };
+  },
   /** Asks the upstream what it lists now: on opening a review, never on a timer. */
   upstream: (id: string) => call<UpstreamDetail>("GET", at(id)),
-  /** Pins exactly `tools` (each name with the hash it was read with); 409 `moved` if one changed since. */
-  review: (id: string, tools: Record<string, string>) => call<UpstreamDetail>("POST", `${at(id)}/review`, { tools }),
+  /** Pins exactly what's in the body (each name with the hash it was read with; a kind left out pins none of it); 409 `moved` if one changed since. */
+  review: (id: string, body: ReviewBody) => call<UpstreamDetail>("POST", `${at(id)}/review`, body),
   /** Curates one pinned tool, by its own name: only the fields given change, and `null` clears one. Nothing is asked of the upstream. */
   curate: (id: string, tool: string, change: Partial<Curation>) => call<CuratedTool>("PUT", `${at(id)}/tools/${encodeURIComponent(tool)}/curation`, change),
+  /** Curates one pinned prompt or resource, as `curate` a tool. */
+  curateItem: (id: string, kind: ItemKind, name: string, change: Partial<ItemCuration>) => call<CuratedItem>("PUT", `${at(id)}/${kind}s/${encodeURIComponent(name)}/curation`, change),
   /** Sets an upstream's limits: only the ones given change, and `null` clears one. Nothing is asked of the upstream. */
   limit: (id: string, limits: Partial<Limits>) => call<Upstream>("PATCH", at(id), { limits }),
   remove: (id: string) => call<null>("DELETE", at(id)),
@@ -296,8 +343,12 @@ export function newUpstream(f: {
   return { ...base, credential: { ...(f.header.trim() ? { header: f.header.trim() } : {}), scheme: f.scheme.trim(), value: f.value } };
 }
 
-/** One tool in a review: pinned (offered or held) or listed and not pinned. */
+/** What a review pins. */
+export type ReviewKind = "tool" | ItemKind;
+
+/** One tool, prompt or resource in a review: pinned (offered or held) or listed and not pinned. */
 export interface ReviewRow {
+  kind: ReviewKind;
   name: string;
   action: ToolAction | null;
   state: "offered" | "changed" | "gone" | "unreachable" | "new" | "skipped";
@@ -316,17 +367,26 @@ export interface ReviewRow {
   resourceArgs?: string[];
 }
 
+/** A row's key in a review: names are only unique within a kind. */
+export const rowKey = (r: Pick<ReviewRow, "kind" | "name">): string => `${r.kind}:${r.name}`;
+
+function pinnedRow(kind: ReviewKind, t: PinnedTool | PinnedItem, curated: Pick<ReviewRow, "action" | "curation" | "listedAs" | "pinnedAction" | "resourceArgs">): ReviewRow {
+  if (t.state === "offered") return { kind, name: t.name, state: "offered", hash: t.hash, pinned: t.pinned, ...curated };
+  const state = t.held ?? "unreachable";
+  return { kind, name: t.name, state, hash: state === "changed" ? t.now_hash : undefined, pinned: t.pinned, now: t.now, ...curated };
+}
+
+const unpinnedRow = (kind: ReviewKind, t: UnpinnedTool): ReviewRow =>
+  t.reason === "new" && t.now_hash ? { kind, name: t.name, action: t.action ?? null, state: "new", hash: t.now_hash, now: t.now } : { kind, name: t.name, action: null, state: "skipped", reason: t.reason };
+
+/** A review's rows: tools, then prompts, then resources, each pinned ones first. */
 export function reviewRows(d: UpstreamDetail): ReviewRow[] {
-  const pinned = d.tools.map((t): ReviewRow => {
-    const curated = { curation: t.curation ?? NO_CURATION, listedAs: t.listed_as, pinnedAction: t.pinned_action ?? t.action, resourceArgs: t.resource_args ?? [] };
-    if (t.state === "offered") return { name: t.name, action: t.action, state: "offered", hash: t.hash, pinned: t.pinned, ...curated };
-    const state = t.held ?? "unreachable";
-    return { name: t.name, action: t.action, state, hash: state === "changed" ? t.now_hash : undefined, pinned: t.pinned, now: t.now, ...curated };
-  });
-  const unpinned = d.unpinned.map((t): ReviewRow =>
-    t.reason === "new" && t.now_hash ? { name: t.name, action: t.action ?? null, state: "new", hash: t.now_hash, now: t.now } : { name: t.name, action: null, state: "skipped", reason: t.reason },
-  );
-  return [...pinned, ...unpinned];
+  const tools = d.tools.map((t) => pinnedRow("tool", t, { action: t.action, curation: t.curation ?? NO_CURATION, listedAs: t.listed_as, pinnedAction: t.pinned_action ?? t.action, resourceArgs: t.resource_args ?? [] }));
+  const items = (kind: ItemKind, pinned: PinnedItem[] = [], unpinned: UnpinnedTool[] = []) => [
+    ...pinned.map((t) => pinnedRow(kind, t, { action: null, curation: { ...NO_CURATION, ...t.curation }, listedAs: t.listed_as })),
+    ...unpinned.map((t) => unpinnedRow(kind, t)),
+  ];
+  return [...tools, ...d.unpinned.map((t) => unpinnedRow("tool", t)), ...items("prompt", d.prompts, d.unpinned_prompts), ...items("resource", d.resources, d.unpinned_resources)];
 }
 
 /**
@@ -370,18 +430,29 @@ export function limitsChange(was: Limits, form: { all: string; each: string }): 
 /** Why a call last failed, as text: the upstream's own words with nothing unseen in them. */
 export const lastErrorText = (e: LastError): string => ("upstream_text" in e ? seen(e.upstream_text) : e.text);
 
-/** A review opens with what's offered now ticked: pinning it again changes nothing. */
-export const offeredNames = (rows: ReviewRow[]): string[] => rows.filter((r) => r.state === "offered").map((r) => r.name);
+/** A review opens with what's offered now ticked (by `rowKey`): pinning it again changes nothing. */
+export const offeredKeys = (rows: ReviewRow[]): string[] => rows.filter((r) => r.state === "offered").map(rowKey);
 
-/** Whether pinning `picked` would change what's offered. */
+/** Whether pinning `picked` (by `rowKey`) would change what's offered. */
 export function reviewChanges(rows: ReviewRow[], picked: ReadonlySet<string>): boolean {
   const pinnedNow = rows.filter((r) => r.pinned !== undefined);
-  return pinnedNow.some((r) => r.state !== "offered" || !picked.has(r.name)) || rows.some((r) => r.state === "new" && picked.has(r.name));
+  return pinnedNow.some((r) => r.state !== "offered" || !picked.has(rowKey(r))) || rows.some((r) => r.state === "new" && picked.has(rowKey(r)));
 }
 
-/** The body of a review: each ticked tool with the hash it was read with. */
-export function reviewBody(rows: ReviewRow[], picked: ReadonlySet<string>): Record<string, string> {
-  return Object.fromEntries(rows.filter((r) => r.hash && picked.has(r.name)).map((r) => [r.name, r.hash as string]));
+/** What a review pins: each name with the hash it was read with. */
+export interface ReviewBody {
+  tools: Record<string, string>;
+  prompts: Record<string, string>;
+  resources: Record<string, string>;
+}
+
+/**
+ * The body of a review: each ticked row with the hash it was read with, by kind. Every kind is
+ * sent, empty or not: a kind left out would pin none of it.
+ */
+export function reviewBody(rows: ReviewRow[], picked: ReadonlySet<string>): ReviewBody {
+  const of = (kind: ReviewKind) => Object.fromEntries(rows.filter((r) => r.kind === kind && r.hash && picked.has(rowKey(r))).map((r) => [r.name, r.hash as string]));
+  return { tools: of("tool"), prompts: of("prompt"), resources: of("resource") };
 }
 
 // Characters a reader can't see, or that reorder what they see: controls, zero-width and
@@ -397,23 +468,37 @@ function sorted(v: unknown): unknown {
   return v;
 }
 
-/** What of a definition is pinned (and hashed): what a model or a client is shown or acts on. */
-const PINNED_FIELDS: [key: string, label: string][] = [
-  ["title", "title"],
-  ["description", "description"],
-  ["inputSchema", "input schema"],
-  ["outputSchema", "output schema"],
-  ["annotations", "annotations"],
-];
+/** What of a definition is pinned (and hashed), by kind: what a model or a client is shown or acts on. */
+const PINNED_FIELDS: Record<ReviewKind, [key: string, label: string][]> = {
+  tool: [
+    ["title", "title"],
+    ["description", "description"],
+    ["inputSchema", "input schema"],
+    ["outputSchema", "output schema"],
+    ["annotations", "annotations"],
+  ],
+  prompt: [
+    ["title", "title"],
+    ["description", "description"],
+    ["arguments", "arguments"],
+  ],
+  resource: [
+    ["title", "title"],
+    ["uri", "uri"],
+    ["uriTemplate", "uri template"],
+    ["mimeType", "mime type"],
+    ["description", "description"],
+  ],
+};
 
 /**
  * A definition as plain text, for a person to read before pinning it: each pinned field, objects
  * with their keys in order (the hash ignores an upstream's own ordering, so a diff does too).
  */
-export function definitionText(d: Definition | undefined): string {
+export function definitionText(d: Definition | undefined, kind: ReviewKind = "tool"): string {
   if (!d) return "";
   const out: string[] = [];
-  for (const [key, label] of PINNED_FIELDS) {
+  for (const [key, label] of PINNED_FIELDS[kind]) {
     const v = d[key];
     if (v === undefined || v === null) continue;
     const text = typeof v === "string" ? v : JSON.stringify(sorted(v), null, 2);

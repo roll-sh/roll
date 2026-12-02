@@ -69,7 +69,15 @@ pub struct Request {
     pub environment: String,
     pub path: String,
     pub message: String,
+    /// Who opened it, as the audit log names them (`Caller::did`): an admin's session as its
+    /// person (`usr_…`), a token as itself. A request an admin opened before this was recorded as
+    /// `operator`, and answers its person.
     pub by: String,
+    /// The person it counts as on approvals (a person's own token is them): whoever this is
+    /// doesn't approve it.
+    pub author: String,
+    /// The caller opened it, so their approval wouldn't count: a client offers them no Approve.
+    pub yours: bool,
     pub at: i64,
     pub state: String,
     pub items: Vec<ItemDiff>,
@@ -178,6 +186,21 @@ impl RequestRow {
     fn author<'a>(&'a self, st: &'a Standing) -> &'a str {
         st.person(self.person.as_deref(), &self.by)
     }
+
+    /// `caller` opened it: as `review_request` refuses them, with who made the caller standing in
+    /// for its approver (the same for a session and a person's own token).
+    fn opened_by(&self, st: &Standing, caller: &Caller) -> bool {
+        self.author(st) == caller.made_by() || (self.person.is_none() && (self.by == caller.did() || self.by == caller.principal))
+    }
+
+    /// `by` as answered: a request an admin's session opened before `by` named the person was
+    /// recorded as `operator`, with the person beside it.
+    fn shown_by(&self) -> String {
+        match &self.person {
+            Some(p) if self.by == "operator" && crate::access::is_person(p) => p.clone(),
+            _ => self.by.clone(),
+        }
+    }
 }
 
 const COLUMNS: &str = "id, env_id, path, message, by, at, base_seq, state, ops, items, reviews, applied_seq, action, outcome, person";
@@ -254,6 +277,7 @@ fn view_with(c: &Conn<'_>, env: &EnvRow, r: RequestRow, st: &Standing, caller: &
     let gates = request_gates(c, env, &r)?;
     let needed = gates.iter().map(|g| g.approvals).max().unwrap_or(1);
     let views: Vec<GateView> = gates.into_iter().map(|g| GateView { approved: crate::folder_policy::counted(&g, &reviews, r.author(st), st), gate: g }).collect();
+    let (by, author, yours) = (r.shown_by(), r.author(st).to_string(), r.opened_by(st, caller));
     Ok(Request {
         approvals: approvals(&reviews, r.author(st), st),
         approvals_needed: needed,
@@ -262,7 +286,9 @@ fn view_with(c: &Conn<'_>, env: &EnvRow, r: RequestRow, st: &Standing, caller: &
         environment: env.slug.clone(),
         path: r.path,
         message: r.message,
-        by: r.by,
+        by,
+        author,
+        yours,
         at: r.at,
         state: r.state,
         items,
@@ -290,7 +316,7 @@ fn load(c: &Conn<'_>, env: &EnvRow, id: &str) -> Result<RequestRow> {
 }
 
 /// What `items` would do to `env`, from fingerprints (a request's diff).
-fn plan(c: &Conn<'_>, dek: &Dek, env: &EnvRow, items: &[Item]) -> Result<Vec<ItemDiff>> {
+pub(crate) fn plan(c: &Conn<'_>, dek: &Dek, env: &EnvRow, items: &[Item]) -> Result<Vec<ItemDiff>> {
     let mut out = vec![];
     for i in items {
         #[allow(clippy::type_complexity)]
@@ -404,8 +430,9 @@ impl Secrets {
     }
 
     /// A request's values, for an approver who may reveal them: each item's stored value now and
-    /// the one it proposes (unresolved; a link shows as `None` with its link). Audited.
-    pub fn request_values(&self, project: &str, slug: &str, id: &str, caller: &Caller) -> Result<Vec<RequestValue>> {
+    /// the one it proposes (unresolved; a link shows as `None` with its link). Audited. `only`:
+    /// one item's, as (folder, key), revealed and audited alone (a reviewer's per-row reveal).
+    pub fn request_values(&self, project: &str, slug: &str, id: &str, only: Option<(&str, &str)>, caller: &Caller) -> Result<Vec<RequestValue>> {
         caller.need(Action::Read, &Scope::env(project, slug))?;
         let dek = self.project(project)?;
         let (env, r) = self.db.read(|c| {
@@ -414,13 +441,17 @@ impl Secrets {
             Ok::<_, Error>((env, r))
         })?;
         let ops: Vec<StoredOp> = serde_json::from_slice(&r.ops).map_err(|_| Error::Internal("a request's operations aren't JSON".into()))?;
-        for o in &ops {
+        let wanted = |o: &StoredOp| only.is_none_or(|(path, key)| o.path == path && o.key == key);
+        if !ops.iter().any(wanted) {
+            return Err(Error::NotFound(format!("{id} doesn't change {}", only.map(|(_, k)| k).unwrap_or("anything"))));
+        }
+        for o in ops.iter().filter(|o| wanted(o)) {
             caller.need(Action::Reveal, &Scope::at(project, slug, &o.path))?;
         }
         let mut out = Vec::with_capacity(ops.len());
         // A personal value's op (a request opened before they stopped taking one) is its
         // person's alone: left out for anyone else, as `shown_items` leaves its item out.
-        for (n, o) in ops.iter().enumerate().filter(|(_, o)| o.owner.is_empty() || Some(o.owner.as_str()) == caller.owner()) {
+        for (n, o) in ops.iter().enumerate().filter(|(_, o)| wanted(o) && (o.owner.is_empty() || Some(o.owner.as_str()) == caller.owner())) {
             let cur = self.db.read(|c| crate::write::current(c, &env.id, &o.path, &o.key, &o.owner))?;
             // A sensitive key's values stay out of reach here too: reviewers approve without them.
             // …whether it's sensitive now or the request makes it so (a promote, a new key).
@@ -561,7 +592,7 @@ impl Secrets {
             let base_seq: i64 = c.query_row("SELECT seq FROM projects WHERE project_id = ?", [project], |r| r.get(0))?;
             c.execute(
                 &format!("INSERT INTO requests ({COLUMNS}, project_id) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, '[]', NULL, NULL, NULL, ?, ?)"),
-                params![id, env.id, path, message, caller.principal, now, base_seq, json(&ops).into_bytes(), json(&diff), author, project],
+                params![id, env.id, path, message, caller.did(), now, base_seq, json(&ops).into_bytes(), json(&diff), author, project],
             )?;
             let keys: Vec<String> = diff.iter().map(|d| d.key.clone()).collect();
             let event = crate::events::Event::new(crate::events::Kind::RequestPending, serde_json::json!({ "request": id, "type": "change" }));
@@ -570,7 +601,7 @@ impl Secrets {
             let notify: Option<i64> = c.query_row("SELECT 1 FROM environments WHERE id = ? AND notify_url IS NOT NULL", [&env.id], |r| r.get(0)).optional()?;
             if notify.is_some() {
                 let link = self.web_url.as_ref().map(|w| format!("{}/dashboard/projects/{project}/secrets?env={slug}", w.trim_end_matches('/')));
-                crate::notices::queue(c, project, &env.id, slug, &id, &caller.principal, &message, &keys, link, now)?;
+                crate::notices::queue(c, project, &env.id, slug, &id, caller.did(), &message, &keys, link, now)?;
             }
             hook(c, &id)?;
             view(c, &env, load(c, &env, &id)?, &st, caller)
@@ -660,11 +691,18 @@ impl Secrets {
     }
 
     /// Apply an approved request (or any open one, with `bypass` and `admin`) as one change.
-    pub fn apply_request(&self, project: &str, slug: &str, id: &str, bypass: bool, caller: &Caller) -> Result<Request> {
+    /// `bypass` takes a reason, audited with it when the bypass skips approvals.
+    pub fn apply_request(&self, project: &str, slug: &str, id: &str, bypass: Option<&str>, caller: &Caller) -> Result<Request> {
         caller.need(Action::Write, &Scope::env(project, slug))?;
-        if bypass {
-            caller.need(Action::Admin, &Scope::env(project, slug))?;
-        }
+        let reason = match bypass {
+            Some(why) => {
+                caller.need(Action::Admin, &Scope::env(project, slug))?;
+                Some(names::bypass_reason(Some(why))?)
+            }
+            None => None,
+        };
+        let bypass = reason.is_some();
+        let without = |id: &str| format!("applied {id} without approval: {}", reason.as_deref().unwrap_or_default());
         let dek = self.project(project)?;
         let (_, r, gates) = self.db.read(|c| {
             let env = envs::by_slug(c, project, slug)?;
@@ -685,10 +723,10 @@ impl Secrets {
             s => return Err(Error::Conflict("conflict", format!("{id} is {s}"))),
         }
         if r.action.as_deref() == Some(DELETE_ENVIRONMENT) {
-            return self.apply_env_delete(project, slug, r, bypass, &st, caller);
+            return self.apply_env_delete(project, slug, r, bypass.then(|| without(id)), &st, caller);
         }
         if r.action.as_deref() == Some(ROTATE) {
-            return self.apply_rotate(project, slug, r, bypass, &st, caller);
+            return self.apply_rotate(project, slug, r, bypass.then(|| without(id)), &st, caller);
         }
         let ops: Vec<StoredOp> = serde_json::from_slice(&r.ops).map_err(|_| Error::Internal("a request's operations aren't JSON".into()))?;
         let mut items = Vec::with_capacity(ops.len());
@@ -745,7 +783,7 @@ impl Secrets {
             let seq = (!diffs.is_empty()).then_some(change.seq);
             c.execute("UPDATE requests SET state = 'applied', applied_seq = ? WHERE id = ? AND state = ?", params![seq, id, r.state])?;
             if bypass && !met {
-                audit::record(c, self.keys()?, project, caller, "approval.bypass", Some(slug), Some(&r.path), &[], &format!("applied {id} without approval"), now)?;
+                audit::record(c, self.keys()?, project, caller, "approval.bypass", Some(slug), Some(&r.path), &[], &without(id), now)?;
             }
             Ok(())
         });
@@ -801,13 +839,13 @@ impl Secrets {
             let base_seq: i64 = c.query_row("SELECT seq FROM projects WHERE project_id = ?", [project], |r| r.get(0))?;
             c.execute(
                 &format!("INSERT INTO requests ({COLUMNS}, project_id) VALUES (?, ?, '/', ?, ?, ?, ?, 'open', ?, '[]', '[]', NULL, ?, NULL, ?, ?)"),
-                params![id, env.id, message, caller.principal, now, base_seq, "[]".as_bytes().to_vec(), DELETE_ENVIRONMENT, author, project],
+                params![id, env.id, message, caller.did(), now, base_seq, "[]".as_bytes().to_vec(), DELETE_ENVIRONMENT, author, project],
             )?;
             audit::record(c, self.keys()?, project, caller, "request.open", Some(&env.slug), Some("/"), &[], &format!("opened {id}: delete the environment {}", env.slug), now)?;
             let notify: Option<i64> = c.query_row("SELECT 1 FROM environments WHERE id = ? AND notify_url IS NOT NULL", [&env.id], |r| r.get(0)).optional()?;
             if notify.is_some() {
                 let link = self.web_url.as_ref().map(|w| format!("{}/dashboard/projects/{project}/secrets?env={}", w.trim_end_matches('/'), env.slug));
-                crate::notices::queue(c, project, &env.id, &env.slug, &id, &caller.principal, &message, &[], link, now)?;
+                crate::notices::queue(c, project, &env.id, &env.slug, &id, caller.did(), &message, &[], link, now)?;
             }
             view(c, &env, load(c, &env, &id)?, &st, caller)
         })
@@ -825,7 +863,7 @@ impl Secrets {
         let base_seq: i64 = c.query_row("SELECT seq FROM projects WHERE project_id = ?", [project], |r| r.get(0))?;
         c.execute(
             &format!("INSERT INTO requests ({COLUMNS}, project_id, credential) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, '[]', NULL, ?, NULL, ?, ?, ?)"),
-            params![id, env.id, path, message, by.principal, now, base_seq, "[]".as_bytes().to_vec(), json(&[item]), ROTATE, by.made_by(), project, credential],
+            params![id, env.id, path, message, by.did(), now, base_seq, "[]".as_bytes().to_vec(), json(&[item]), ROTATE, by.made_by(), project, credential],
         )?;
         let keys = [key.to_string()];
         let event = crate::events::Event::new(crate::events::Kind::RequestPending, serde_json::json!({ "request": id, "type": "change" }));
@@ -833,7 +871,7 @@ impl Secrets {
         let notify: Option<i64> = c.query_row("SELECT 1 FROM environments WHERE id = ? AND notify_url IS NOT NULL", [&env.id], |r| r.get(0)).optional()?;
         if notify.is_some() {
             let link = self.web_url.as_ref().map(|w| format!("{}/dashboard/projects/{project}/secrets?env={}", w.trim_end_matches('/'), env.slug));
-            crate::notices::queue(c, project, &env.id, &env.slug, &id, &by.principal, &message, &keys, link, now)?;
+            crate::notices::queue(c, project, &env.id, &env.slug, &id, by.did(), &message, &keys, link, now)?;
         }
         Ok(id)
     }
@@ -842,7 +880,8 @@ impl Secrets {
     /// outside it; a rotation that fails gives the request back as it was. A key no longer on the
     /// credential that leaked was rotated meanwhile: the request is applied as `already rotated`,
     /// and nothing is issued (the credential it's on now never leaked).
-    fn apply_rotate(&self, project: &str, slug: &str, r: RequestRow, bypass: bool, st: &Standing, caller: &Caller) -> Result<Request> {
+    /// `bypass`: the audit row's summary when it skips approvals.
+    fn apply_rotate(&self, project: &str, slug: &str, r: RequestRow, bypass: Option<String>, st: &Standing, caller: &Caller) -> Result<Request> {
         let item = from_json::<Vec<ItemDiff>>(&r.items).into_iter().next().ok_or_else(|| Error::Internal("a rotation request names no key".into()))?;
         let id = r.id.clone();
         let now = self.db.now_ms()?;
@@ -853,13 +892,13 @@ impl Secrets {
                 return Err(Error::Conflict("conflict", format!("{id} is {} now", current.state)));
             }
             let met = crate::folder_policy::satisfied(&request_gates(c, &env, &current)?, &from_json::<Vec<Review>>(&current.reviews), current.author(st), st);
-            if !met && !bypass {
+            if !met && bypass.is_none() {
                 return Err(Error::Conflict("approval_required", format!("{id} doesn't have the approvals what it changes needs")));
             }
             let outcome = superseded_by(c, &env, &id, &item.path, &item.key)?.map(|version| format!("already rotated ({} is on another credential since the leak, at version {version})", item.key));
             c.execute("UPDATE requests SET state = 'applied', outcome = ? WHERE id = ? AND state = ?", params![outcome, id, r.state])?;
-            if bypass && !met {
-                audit::record(c, self.keys()?, project, caller, "approval.bypass", Some(slug), Some(&r.path), &[], &format!("applied {id} without approval"), now)?;
+            if let (Some(summary), false) = (&bypass, met) {
+                audit::record(c, self.keys()?, project, caller, "approval.bypass", Some(slug), Some(&r.path), &[], summary, now)?;
             }
             if let Some(outcome) = &outcome {
                 audit::record(c, self.keys()?, project, caller, "request.apply", Some(slug), Some(&r.path), std::slice::from_ref(&item.key), &format!("applied {id}: {outcome}; nothing issued"), now)?;
@@ -888,7 +927,8 @@ impl Secrets {
 
     /// Apply an approved request to delete its environment: the environment is kept for the
     /// window, and the request marked applied in the same write.
-    fn apply_env_delete(&self, project: &str, slug: &str, r: RequestRow, bypass: bool, st: &Standing, caller: &Caller) -> Result<Request> {
+    /// `bypass`: the audit row's summary when it skips approvals.
+    fn apply_env_delete(&self, project: &str, slug: &str, r: RequestRow, bypass: Option<String>, st: &Standing, caller: &Caller) -> Result<Request> {
         caller.need(Action::Delete, &Scope::env(project, slug))?;
         let env = self.db.read(|c| envs::by_slug(c, project, slug))?;
         let id = r.id.clone();
@@ -899,12 +939,12 @@ impl Secrets {
                 return Err(Error::Conflict("conflict", format!("{id} is {} now", current.state)));
             }
             let met_now = crate::folder_policy::satisfied(&request_gates(c, &env, &current)?, &from_json::<Vec<Review>>(&current.reviews), current.author(st), st);
-            if !met_now && !bypass {
+            if !met_now && bypass.is_none() {
                 return Err(Error::Conflict("approval_required", format!("{id} doesn't have the approvals deleting {slug} needs")));
             }
             c.execute("UPDATE requests SET state = 'applied' WHERE id = ? AND state = ?", [id.as_str(), r.state.as_str()])?;
-            if bypass && !met_now {
-                audit::record(c, self.keys()?, project, caller, "approval.bypass", Some(slug), Some("/"), &[], &format!("applied {id} without approval"), now)?;
+            if let (Some(summary), false) = (&bypass, met_now) {
+                audit::record(c, self.keys()?, project, caller, "approval.bypass", Some(slug), Some("/"), &[], summary, now)?;
             }
             Ok(())
         })?;
@@ -1015,7 +1055,7 @@ fn superseded_by(c: &Conn<'_>, env: &EnvRow, id: &str, path: &str, key: &str) ->
     let Some(leaked) = leaked_credential(c, id)? else { return Ok(None) };
     let row: Option<(Option<String>, Option<String>, i64)> = c.query_row("SELECT link, link_state, version FROM secrets WHERE env_id = ? AND path = ? AND key = ? AND owner = ''", [&env.id, path, key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
     let Some((link, state, version)) = row else { return Ok(None) };
-    let now = crate::leaks::credential_of("", link.as_deref(), state.as_deref(), path, key);
+    let now = crate::leaks::credential_of("", link.as_deref(), state.as_deref(), path, key, |l| crate::read::generation(c, l))?;
     Ok((now.as_deref() != Some(leaked.as_str())).then_some(version))
 }
 

@@ -1,0 +1,299 @@
+//! Guardrails (docs/permissions.md, "Guardrails"): the policy's `never`, what nobody may do
+//! whatever their own grant says, as AWS's service and resource control policies and GCP's deny
+//! policies say it for an organisation. An entry is a rule's shape with no effect, matched by
+//! [`Rule::matches`] as a rule is: never a second matcher. It binds every grant and every person,
+//! admins too (unless the policy's `exempt_admins`); only the operator's own token
+//! (`ROLL_ADMIN_TOKEN`) passes, as break-glass.
+
+use crate::{Access, catalog};
+use axum::extract::{MatchedPath, OriginalUri, RawPathParams, Request};
+use axum::http::StatusCode;
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use roll_auth::scope::{Action, Effect, Resources, Rule, Scope, Target};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::sync::{Arc, OnceLock};
+
+/// One of the policy's `never`: a product (or `*`), which of its resources (every one when left
+/// out), the actions nobody may take there, and the environments, folders and keys a rule names.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Never {
+    pub product: String,
+    #[serde(default = "every")]
+    pub resources: Resources,
+    pub actions: Vec<Action>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environments: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paths: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys: Option<Vec<String>>,
+    /// Only requests made through roll's MCP server (agents), as `agents_ask` holds them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agents_only: bool,
+    /// Why, in the operator's words: the refusal says it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+fn every() -> Resources {
+    Resources::All
+}
+
+impl Never {
+    /// The entry as the rule it's shaped like, every action allowed: what it matches, a rule with
+    /// it would match.
+    pub fn rule(&self) -> Rule {
+        Rule {
+            product: self.product.clone(),
+            resources: self.resources.clone(),
+            environments: self.environments.clone(),
+            paths: self.paths.clone(),
+            unprotected: false,
+            keys: self.keys.clone(),
+            hours: None,
+            actions: self.actions.iter().map(|a| (*a, Effect::Allow)).collect(),
+        }
+    }
+
+    /// The entry in words: "never delete postgres in production (agents only)".
+    pub fn text(&self) -> String {
+        let actions = self.actions.iter().map(|a| a.as_str()).collect::<Vec<_>>().join(", ");
+        let product = if self.product == "*" { "anything".to_string() } else { self.product.clone() };
+        let mut s = format!("never {actions} {product}");
+        if let Resources::Some(sel) = &self.resources {
+            let names: Vec<String> = sel
+                .iter()
+                .map(|x| match x {
+                    roll_auth::scope::Selector::Id { id, index: Some(ix) } => format!("{id}/{ix}"),
+                    roll_auth::scope::Selector::Id { id, index: None } => id.clone(),
+                    roll_auth::scope::Selector::Project { project } => format!("project {project}"),
+                })
+                .collect();
+            s.push_str(&format!(" {}", names.join(", ")));
+        }
+        for (word, list) in [("in", &self.environments), ("under", &self.paths), ("keys", &self.keys)] {
+            if let Some(l) = list {
+                s.push_str(&format!(" {word} {}", l.join(", ")));
+            }
+        }
+        if self.agents_only {
+            s.push_str(" (agents only)");
+        }
+        s
+    }
+
+    /// What's wrong with it, if anything: the checks a rule gets, so the shapes are the same.
+    pub(crate) fn problems(&self, at: &str) -> Option<String> {
+        if self.actions.is_empty() {
+            return Some(format!("{at}: names no actions"));
+        }
+        if self.reason.as_ref().is_some_and(|r| r.trim().is_empty() || r.chars().count() > 200 || r.chars().any(char::is_control)) {
+            return Some(format!("{at}: reason is one line of 1-200 characters"));
+        }
+        Scope(vec![self.rule()]).problems().into_iter().next().map(|p| format!("{at}: {}", p.trim_start_matches("rule 1: ")))
+    }
+}
+
+/// The policy's `never` as one request meets it: the entries that bind it (an agent's, every
+/// one; anyone else's, all but `agents_only`), and the first that refused anything asked of it.
+#[derive(Clone, Default)]
+pub struct Guard {
+    entries: Arc<Vec<(usize, Never, Rule)>>,
+    hit: Arc<OnceLock<usize>>,
+}
+
+impl Guard {
+    /// The guard for a request: `agent`, made through roll's MCP server; `exempt`, the caller
+    /// passes every guardrail (the operator's token, or an admin under `exempt_admins`).
+    pub fn new(policy: &crate::Policy, agent: bool, exempt: bool) -> Guard {
+        let entries = if exempt { Vec::new() } else { policy.never.iter().enumerate().filter(|(_, n)| agent || !n.agents_only).map(|(i, n)| (i, n.clone(), n.rule())).collect() };
+        Guard { entries: Arc::new(entries), hit: Arc::default() }
+    }
+
+    /// The entry (its index in `never`) that refuses `action` on `target`, if any. A list is
+    /// refused whole only by an entry about every resource of the product; any other entry takes
+    /// its items out ([`Guard::keeps`]).
+    pub fn refuses(&self, target: &Target, action: Action) -> Option<usize> {
+        let whole;
+        let target = match target {
+            Target::List { product } => {
+                whole = Target::Product { product: product.clone() };
+                &whole
+            }
+            t => t,
+        };
+        self.entries.iter().find(|(_, _, r)| r.actions.contains_key(&action) && r.matches(target)).map(|(i, _, _)| *i)
+    }
+
+    /// [`Guard::refuses`], remembered: the request it's for is refused naming the first entry
+    /// that did ([`Guard::hit`]).
+    pub fn check(&self, target: &Target, action: Action) -> bool {
+        match self.refuses(target, action) {
+            Some(i) => {
+                let _ = self.hit.set(i);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Whether a list item (one resource) stays in an answer for `action`.
+    pub fn keeps(&self, target: &Target, action: Action) -> bool {
+        self.refuses(target, action).is_none()
+    }
+
+    /// Whether any entry is about `product` and `action` (a list of it is then filtered).
+    pub fn about(&self, product: &str, action: Action) -> bool {
+        self.entries.iter().any(|(_, _, r)| (r.product == "*" || r.product == product) && r.actions.contains_key(&action))
+    }
+
+    /// Whether any entry is about `product` at all.
+    pub fn touches(&self, product: &str) -> bool {
+        self.entries.iter().any(|(_, _, r)| r.product == "*" || r.product == product)
+    }
+
+    /// The first entry that refused something asked of it.
+    pub fn hit(&self) -> Option<(usize, &Never)> {
+        let i = *self.hit.get()?;
+        self.entries.iter().find(|(j, _, _)| *j == i).map(|(i, n, _)| (*i, n))
+    }
+}
+
+/// The refusal: 403 `policy_never`, naming the entry by its index in `never` and in words.
+pub fn refusal(index: usize, n: &Never) -> Response {
+    let text = n.text();
+    let why = n.reason.as_ref().map(|r| format!(": {r}")).unwrap_or_default();
+    let body = json!({
+        "error": format!("roll's policy refuses this for everyone, whatever their token or role allows (guardrail never[{index}], {text}){why}"),
+        "code": "policy_never",
+        "guardrail": { "index": index, "text": text, "entry": n },
+    });
+    (StatusCode::FORBIDDEN, axum::Json(body)).into_response()
+}
+
+/// What an audit row names for a guardrail's refusal: the entry, and the grant's rule that had
+/// allowed or asked, when one had.
+pub fn decided(index: usize, n: &Never, allowed_by: Option<crate::decided::Decided>) -> crate::decided::Decided {
+    crate::decided::Decided::Never { index, text: n.clone(), allowed_by: allowed_by.map(Box::new) }
+}
+
+/// An admin's request with their session (`roll_auth::Authorizer::handle_admin`): admins act as
+/// the operator, so no rule decides it, but the guardrails hold it as they hold everyone (unless
+/// `exempt_admins`). Then it goes on as before: a state-changing one is watched
+/// ([`crate::audit::witness`]), a read just runs.
+pub(crate) async fn admin(access: Arc<Access>, req: Request, next: Next) -> Response {
+    let policy = access.policy_now();
+    if policy.never.is_empty() || policy.exempt_admins {
+        return pass(access, req, next).await;
+    }
+    let route = req.extensions().get::<MatchedPath>().map_or_else(|| "unmatched".to_string(), |m| m.as_str().to_string());
+    let method = req.method().as_str().to_string();
+    let original = req.extensions().get::<OriginalUri>().map_or_else(|| req.uri().clone(), |o| o.0.clone());
+    let Some(found) = catalog::find(&method, &route, original.path()) else { return pass(access, req, next).await };
+    let row = found.row;
+    let agent = req.extensions().get::<crate::evaluate::McpCall>().is_some_and(|m| !m.quiet || m.unattended);
+    let guard = Guard::new(&policy, agent, false);
+    let (mut parts, body) = req.into_parts();
+    let params: Vec<(String, String)> = match found.params {
+        Some(p) => p,
+        None => {
+            use axum::extract::FromRequestParts;
+            match RawPathParams::from_request_parts(&mut parts, &()).await {
+                Ok(p) => p.iter().map(|(k, v)| (k.to_string(), crate::evaluate::percent_decode(v))).collect(),
+                Err(_) => Vec::new(),
+            }
+        }
+    };
+    // The actions a body decides (a pinned tool's, a deploy's override) are read from it, as the
+    // gate reads them for a token: a body a guardrail could be about (its product's, or one
+    // handing over another resource's credentials) is read, at most 4 MiB.
+    if !guard.touches(row.product) && row.copies_from.is_none() && row.lends.is_none() {
+        return pass(access, Request::from_parts(parts, body), next).await;
+    }
+    let (body, json_body) = if row.needs_body() {
+        match axum::body::to_bytes(body, 4 << 20).await {
+            Ok(b) => {
+                let v = serde_json::from_slice::<Value>(&b).ok();
+                (axum::body::Body::from(b), v)
+            }
+            Err(_) => return (StatusCode::PAYLOAD_TOO_LARGE, axum::Json(json!({ "error": "the body is too large to check against roll's policy", "code": "too_large" }))).into_response(),
+        }
+    } else {
+        (body, None)
+    };
+    let action = row.action_with(&method, &params, json_body.as_ref(), &parts.headers);
+    let needs: Vec<Action> = std::iter::once(action).chain(row.needs_too.zip(json_body.as_ref()).map(|(f, b)| f(b)).unwrap_or_default()).collect();
+    let (a, path, query, headers, params2) = (access.clone(), original.path().to_string(), original.query().map(str::to_string), parts.headers.clone(), params.clone());
+    let Ok(mut target) = tokio::task::spawn_blocking(move || crate::evaluate::target(&a, row, &path, &params2, query.as_deref(), &headers, false)).await else {
+        return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({ "error": "checking roll's policy failed" }))).into_response();
+    };
+    let _ = crate::evaluate::project_from_body(row, &mut target, json_body.as_ref());
+    let _ = crate::evaluate::folder_from_body(row, &mut target, json_body.as_ref());
+    for need in &needs {
+        guard.check(&target, *need);
+    }
+    // What it hands over from elsewhere (a copy's source, a link's credentials) is held too.
+    let empty = Scope::default();
+    let _ = crate::evaluate::copy_outcome(&access, row, &params, &target, (json_body.as_ref(), original.query()), &empty, Some(&guard)).await;
+    let _ = crate::evaluate::lend_outcome(&access, row, &params, json_body.as_ref(), &target, &empty, false, Some(&guard)).await;
+    let req = Request::from_parts(parts, body);
+    let Some((index, n)) = guard.hit() else {
+        // An answer holding credentials (a database's connection string) that a guardrail on
+        // `reveal` covers has them taken out, as a token's is.
+        if row.reveals.is_empty() || guard.keeps(&target, Action::Reveal) {
+            return pass(access, req, next).await;
+        }
+        return redacted(pass(access, req, next).await, row.reveals).await;
+    };
+    let refused = refusal(index, n);
+    let person = req.extensions().get::<roll_auth::SignedIn>().cloned();
+    if let Some(p) = person {
+        let by = crate::audit::By { user: p.user.clone(), handle: Some(p.handle.clone()).filter(|h| !h.is_empty()), session: Some(p.session.clone()).filter(|s| s.starts_with("ses_")) };
+        let row_ = crate::audit::SessionRow {
+            by: &by,
+            method: &method,
+            route: row.route,
+            product: Some(row.product),
+            action: Some(action.as_str()),
+            resource: crate::evaluate::describe(&target),
+            decision: "deny",
+            status: refused.status().as_u16(),
+            args: None,
+            ip: crate::evaluate::client_ip(&req, &access.config),
+            started: std::time::Instant::now(),
+            client: None,
+        };
+        crate::audit::write(&access, crate::store::AuditEvent { rule: Some(decided(index, n, None)), ..row_.event() });
+    }
+    refused
+}
+
+/// `resp` with `fields` taken out: an answer that isn't JSON (or is too large to read) isn't passed
+/// on.
+async fn redacted(resp: Response, fields: &[&str]) -> Response {
+    if !resp.status().is_success() {
+        return resp;
+    }
+    let (mut parts, body) = resp.into_parts();
+    let value = match axum::body::to_bytes(body, 64 << 20).await {
+        Ok(b) => serde_json::from_slice::<Value>(&b).ok(),
+        Err(_) => None,
+    };
+    let Some(mut v) = value else {
+        return (StatusCode::FORBIDDEN, axum::Json(json!({ "error": "this answer holds credentials roll's policy keeps from everyone, and it can't be checked", "code": "unfilterable" }))).into_response();
+    };
+    crate::redact::fields(&mut v, fields);
+    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+    Response::from_parts(parts, axum::body::Body::from(serde_json::to_vec(&v).unwrap_or_default()))
+}
+
+async fn pass(access: Arc<Access>, req: Request, next: Next) -> Response {
+    if matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS) {
+        next.run(req).await
+    } else {
+        crate::audit::witness(access, req, next, None).await
+    }
+}

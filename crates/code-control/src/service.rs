@@ -294,12 +294,13 @@ impl Code {
             None | Some(Value::Null) => None,
             Some(Value::String(s)) if s == "native" => None,
             Some(Value::Object(o)) if o.contains_key("github") => {
-                // Any installation's repositories could be imported this way (see
-                // `api::github_installations`).
-                if *caller != Caller::Admin {
-                    return Err(Error::Forbidden("connecting a GitHub repository needs the admin token".into()));
-                }
+                // Any installation's repositories could be imported with the admin token (see
+                // `api::github_installations`); anyone else only what their own GitHub
+                // authorization reaches (`github::people`).
                 let spec = crate::github::spec(&o["github"])?;
+                if *caller != Caller::Admin {
+                    crate::github::people::check_import(self, caller, &owner.id, &spec).await?;
+                }
                 Some(crate::github::prepare(self, &spec).await?)
             }
             Some(_) => return Err(Error::Invalid("source must be \"native\" or {github: {…}}".into())),
@@ -687,6 +688,13 @@ impl Code {
     pub fn default_branch_of(&self, full_name: &str) -> Option<String> {
         let (owner, name) = full_name.split_once('/')?;
         self.find_repo(owner, name.trim_end_matches(".git")).ok().map(|r| r.default_branch)
+    }
+
+    /// Whether a repo (`owner/name`) is public: what's written to it, anyone reads (roll-access's
+    /// flow guard counts a write there as sending data out).
+    pub fn repo_is_public(&self, full_name: &str) -> bool {
+        let Some((owner, name)) = full_name.split_once('/') else { return false };
+        self.find_repo(owner, name).is_ok_and(|r| Self::is_public(&r))
     }
 
     pub fn change_or_404(&self, id: &str) -> Result<Change> {

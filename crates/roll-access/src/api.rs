@@ -31,6 +31,7 @@ pub fn router(access: Arc<Access>) -> Router {
         .route("/v1/access/tokens/{id}/tighten", get(tighten).post(apply_tighten))
         .route("/v1/access/tokens/{id}/networks", get(networks))
         .route("/v1/access/checkup", get(checkup))
+        .route("/v1/access/reach", get(crate::reach::route))
         .route("/v1/access/tokens/{id}/temporary/{approval}", axum::routing::delete(forget))
         .route("/v1/access/requests", post(request_access))
         .route("/v1/access/approvals", get(approvals))
@@ -142,6 +143,7 @@ async fn audit_changes(State(a): S, req: axum::extract::Request, next: axum::mid
             status,
             user: Some(by.clone()).filter(|b| b.starts_with("usr_")),
             connection: None,
+            rule: None,
             args: Some(json!({ "by": by })),
             ip,
             duration_ms: 0,
@@ -173,7 +175,7 @@ pub(crate) enum Who {
 impl Who {
     /// Whose tokens this caller sees and manages: a user's own (theirs, or their token's), or
     /// every token (`None`).
-    fn mine(&self) -> Option<&str> {
+    pub(crate) fn mine(&self) -> Option<&str> {
         match self {
             Who::Operator => None,
             Who::Grant(g) => g.user.as_deref(),
@@ -320,6 +322,14 @@ struct Check {
     /// With `rules`: what they don't allow asks instead of being refused, as the token would.
     #[serde(default)]
     ask_otherwise: bool,
+    /// Decided as a call through roll's MCP server: the policy's guardrails for agents only
+    /// (`never` entries with `agents_only`) hold it too. A check made through MCP is one.
+    #[serde(default)]
+    agent: bool,
+    /// Decided at this time (RFC 3339) instead of now: the rules' time windows (docs/permissions.md,
+    /// "Time windows"). What the token holds (its expiry, rules allowed for a while) is as now.
+    #[serde(default)]
+    at: Option<String>,
 }
 
 /// What the evaluator would decide for a request, without running it: the builder's "test this
@@ -330,7 +340,11 @@ async fn check(State(a): S, ext: Extensions, Json(c): Json<Check>) -> crate::Res
     if c.rules.is_none() && c.ask_otherwise {
         return Err(Error::BadRequest("ask_otherwise goes with rules: a token's own is the token's".into()));
     }
-    let (scope, ask_otherwise, user) = match (&who, &c.token, c.rules.clone()) {
+    // `named`: the grant the rules are (or would be) and its temporary rules' approvals, to name the
+    // rule that decides ([`crate::store::Grant::decided`]).
+    let now = code_sql::now_ms();
+    let at = crate::parse_at(c.at.as_deref(), now)?;
+    let (scope, ask_otherwise, user, named) = match (&who, &c.token, c.rules.clone()) {
         (_, Some(_), Some(_)) => return Err(Error::BadRequest("token or rules, not both: rules are checked as a token nobody made yet".into())),
         (_, None, Some(rules)) => {
             crate::store::check_rules(&rules)?;
@@ -352,25 +366,55 @@ async fn check(State(a): S, ext: Extensions, Json(c): Json<Check>) -> crate::Res
                     g.user.as_deref().map(str::to_string)
                 }
             };
-            (rules, c.ask_otherwise, user)
+            let named = crate::store::Grant { rules: rules.clone(), kind: "token", ..Default::default() };
+            (rules, c.ask_otherwise, user, Some((named, Vec::new())))
         }
-        (Who::Grant(g), None, None) => (g.scope.as_ref().clone(), g.ask_otherwise, g.user.as_deref().map(str::to_string)),
+        (Who::Grant(g), None, None) => {
+            // Decided by the rules the gate decided this request by; named by the stored grant
+            // they're made of (narrowed to reading, when its secret is read-only).
+            let id = g.id.to_string();
+            let stored = blocking(a.clone(), move |a| a.store.get(&id)).await.ok();
+            let named = stored.and_then(|mut s| {
+                let policy = a.policy_now();
+                let (eff, temps) = s.effective(now, |r| policy.asks_again(r));
+                if eff == *g.scope {
+                    return Some((s, temps));
+                }
+                s.read_only();
+                let (eff, temps) = s.effective(now, |r| policy.asks_again(r));
+                (eff == *g.scope).then_some((s, temps))
+            });
+            (g.scope.as_ref().clone(), g.ask_otherwise, g.user.as_deref().map(str::to_string), named)
+        }
         (Who::Grant(_), Some(_), None) => return Err(Error::Forbidden("a token checks only itself".into())),
         (Who::Operator | Who::User(_), Some(id), None) => {
             let g = visible_grant(&a, &who, id).await?;
-            (g.effective_rules(code_sql::now_ms(), |r| a.policy_now().asks_again(r)), g.ask_otherwise, g.user.clone())
+            let (scope, temps) = g.effective(now, |r| a.policy_now().asks_again(r));
+            (scope, g.ask_otherwise, g.user.clone(), Some((g, temps)))
+        }
+        // An admin signed in acts as the operator, held by the guardrails all the same: decided as
+        // every rule allowed, then the guardrails.
+        (Who::Operator, None, None) if ext.get::<roll_auth::SignedIn>().is_some_and(|u| u.admin) && !a.policy_now().never.is_empty() && !a.policy_now().exempt_admins => {
+            let all = roll_auth::scope::Rule { product: "*".into(), resources: roll_auth::scope::Resources::All, environments: None, paths: None, unprotected: false, keys: None, hours: None, actions: Action::ALL.iter().map(|x| (*x, roll_auth::scope::Effect::Allow)).collect() };
+            (Scope(vec![all]), false, None, None)
         }
         (Who::Operator, None, None) => return Ok(Json(json!({ "decision": "allow", "why": "the operator may do everything" }))),
         (Who::User(_), None, None) => return Err(Error::BadRequest("name the token to check (token), or the rules one would have (rules)".into())),
     };
+    // Every rule's window decided for the time asked about.
+    let scope = scope.at(at);
     // A person's token is decided as the gate decides it: as a person's grant (a canvas counts
     // only where it trusts) unless they're an admin, whose token is the operator's, narrowed.
     // A token whose person can't sign in is dead at the gate: so it is here.
+    let mut admin = false;
     let person = match (&user, a.people.get()) {
         (None, _) => false,
         (Some(_), None) => return Ok(Json(json!({ "decision": "deny", "why": "the token's person can't sign in: it works for nothing" }))),
         (Some(u), Some(people)) => match people.person(u).await {
-            Ok(Some(p)) => !p.admin,
+            Ok(Some(p)) => {
+                admin = p.admin;
+                !p.admin
+            }
             Ok(None) => return Ok(Json(json!({ "decision": "deny", "why": "the token's person can't sign in: it works for nothing" }))),
             Err(e) => return Err(Error::Internal(format!("looking up the token's person: {e}"))),
         },
@@ -424,24 +468,34 @@ async fn check(State(a): S, ext: Extensions, Json(c): Json<Check>) -> crate::Res
         }
     }
     let asked = action;
-    let mut outcome = if matches!(row.target, catalog::Tgt::AnyGrant) { Outcome::Allow } else { scope.outcome(&target, action) };
+    // The guardrails, as the gate holds the request: an admin's token passes them only when the
+    // policy exempts admins; an agent's call meets the entries for agents too.
+    let policy = a.policy_now();
+    let agent = c.agent || ext.get::<crate::evaluate::McpCall>().is_some();
+    let guard = crate::guardrails::Guard::new(&policy, agent, policy.exempt_admins && admin);
+    guard.check(&target, action);
+    for more in row.needs_too.zip(c.body.as_ref()).map(|(f, b)| f(b)).unwrap_or_default() {
+        guard.check(&target, more);
+    }
+    // `rule`: the one that decided (its index in `scope`).
+    let (mut outcome, mut rule) = if matches!(row.target, catalog::Tgt::AnyGrant) { (Outcome::Allow, None) } else { scope.decide(&target, action) };
     // What else its body needs, as the gate asks it: the weakest decides.
     for more in row.needs_too.zip(c.body.as_ref()).map(|(f, b)| f(b)).unwrap_or_default() {
-        let o = scope.outcome(&target, more);
+        let (o, r) = scope.decide(&target, more);
         if crate::evaluate::rank(o) < crate::evaluate::rank(outcome) {
-            (outcome, action) = (o, more);
+            (outcome, action, rule) = (o, more, r);
         }
     }
-    if let Some((copied, _, _)) = crate::evaluate::copy_outcome(&a, row, &params, &target, (c.body.as_ref(), uri.query()), &scope).await
+    if let Some((copied, _, _, r)) = crate::evaluate::copy_outcome(&a, row, &params, &target, (c.body.as_ref(), uri.query()), &scope, Some(&guard)).await
         && crate::evaluate::rank(copied) < crate::evaluate::rank(outcome)
     {
-        (outcome, action) = (copied, Action::Reveal);
+        (outcome, action, rule) = (copied, Action::Reveal, r);
     }
     let mut about: (&str, Option<String>) = (row.product, None);
-    if let Some(l) = crate::evaluate::lend_outcome(&a, row, &params, c.body.as_ref(), &target, &scope, person).await
+    if let Some(l) = crate::evaluate::lend_outcome(&a, row, &params, c.body.as_ref(), &target, &scope, person, Some(&guard)).await
         && (crate::evaluate::rank(l.outcome) < crate::evaluate::rank(outcome) || (!l.grants.is_empty() && l.outcome == outcome))
     {
-        (outcome, action) = (l.outcome, l.action);
+        (outcome, action, rule) = (l.outcome, l.action, l.rule);
         about = (l.product, Some(l.id));
     }
     // A person's token on a member product reaches only what their session does too (their
@@ -460,13 +514,27 @@ async fn check(State(a): S, ext: Extensions, Json(c): Json<Check>) -> crate::Res
         .await?;
         let own_create = matches!(target, Target::Create { project: None, .. }) && catalog::PERSON_OWN_UNPLACED.iter().any(|(m, r)| *m == method && *r == row.route);
         let reaches = matches!(row.target, catalog::Tgt::AnyGrant | catalog::Tgt::List { .. } | catalog::Tgt::Product) || own_create || session.outcome(&target, asked) == Outcome::Allow;
-        let lends = crate::evaluate::lend_outcome(&a, row, &params, c.body.as_ref(), &target, &session, true).await.is_none_or(|l| l.outcome == Outcome::Allow);
+        let lends = crate::evaluate::lend_outcome(&a, row, &params, c.body.as_ref(), &target, &session, true, None).await.is_none_or(|l| l.outcome == Outcome::Allow);
         if !reaches || !lends {
             return Ok(Json(json!({ "decision": "deny", "why": "the token's person can't do this themselves: a person's token reaches only what their projects and their own resources let them do", "product": row.product, "action": asked, "route": format!("{} {}", row.method, row.route) })));
         }
     }
+    let mut decided = rule.filter(|_| outcome != Outcome::Deny).and_then(|i| named.as_ref().and_then(|(g, temps)| g.decided(&scope, temps, i)));
+    if let Some((index, n)) = guard.hit() {
+        return Ok(Json(json!({
+            "decision": "deny",
+            "code": "policy_never",
+            "why": format!("roll's policy refuses this for everyone (guardrail never[{index}], {})", n.text()),
+            "guardrail": { "index": index, "text": n.text(), "entry": n },
+            "product": about.0,
+            "action": action,
+            "route": format!("{} {}", row.method, row.route),
+            "rule": crate::guardrails::decided(index, n, decided),
+        })));
+    }
     if outcome == Outcome::Deny && ask_otherwise && catalog::placement(row, &params).is_none() {
         outcome = Outcome::Ask;
+        decided = Some(crate::decided::Decided::AskOtherwise);
     }
     // What a path resolves to (an endpoint's project, a replica's database) only for what the
     // token reaches.
@@ -478,6 +546,9 @@ async fn check(State(a): S, ext: Extensions, Json(c): Json<Check>) -> crate::Res
         "action": action,
         "resource": resource,
         "route": format!("{} {}", row.method, row.route),
+        // The rule that allowed or asked (docs/permissions.md, "Which rule decided"): none for a
+        // denial.
+        "rule": decided,
     })))
 }
 
@@ -977,6 +1048,7 @@ impl Access {
                 client: None,
                 user: None,
                 connection: None,
+                rule: None,
             });
         }
         Ok(revoked)
@@ -1210,6 +1282,11 @@ async fn remembered(a: &Arc<Access>, id: &str, remember: Option<&str>) -> crate:
     if asked_for(&found).is_some() {
         return Err(Error::BadRequest("an access request is for the time it asked: approve it as it is".into()));
     }
+    // The token's rules allow it already: the yes lets this destination through for the flow
+    // guard's hour by itself (docs/mcp.md, "Flow guard"), and a rule would add nothing.
+    if found.flow.is_some() {
+        return Err(Error::BadRequest("the flow guard asked this (the token's rules allow it): approving it lets this destination through for an hour; approve it once".into()));
+    }
     // What needs several people is approved once each time: a rule for a while would let the next
     // ones through with fewer.
     if let Some(g) = a.policy().gates(&found).first() {
@@ -1319,6 +1396,7 @@ pub(crate) fn rule_of(found: &crate::store::Approval) -> crate::Result<roll_auth
         // A request about one secret key remembers that key alone (a rule limited to it).
         // The one key it was about: a lend's (it's another product's route), or the path's.
         keys: (found.product == "secrets").then(|| found.scope_key.clone().or_else(|| catalog::secret_key_in(&found.path))).flatten().map(|k| vec![k]),
+        hours: None,
         actions: [(action, roll_auth::scope::Effect::Allow)].into_iter().collect(),
     })
 }
@@ -1448,6 +1526,7 @@ async fn request_access(State(a): S, ext: Extensions, Json(r): Json<AccessReques
             scope_key: None,
             wait_ms,
             also: None,
+            flow: None,
         })
     })
     .await?;
@@ -1537,6 +1616,12 @@ async fn set_policy(State(a): S, ext: Extensions, Json(p): Json<crate::Policy>) 
     operator_only(&a, &ext, "set roll's token policy")?;
     if let Some(problem) = p.problems() {
         return Err(Error::BadRequest(problem));
+    }
+    // Guardrails bind admins, so an admin (or whoever holds their session) only adds them: taking
+    // one away, changing one, or exempting admins is the operator's own token's, as break-glass.
+    let break_glass = roll_auth::Operator::on(&ext) && ext.get::<roll_auth::SignedIn>().is_none() && roll_auth::Grant::on(&ext).is_none();
+    if !break_glass && p.loosens_guardrails(&blocking(a.clone(), |a| Ok(a.policy())).await?) {
+        return Err(Error::Forbidden("only the operator's own token (ROLL_ADMIN_TOKEN) removes or changes a guardrail, or exempts admins from them: an admin can add guardrails".into()));
     }
     // With no accounts, only the operator's token decides: a rule must name it.
     if a.people.get().is_none() && p.approval_rules.iter().any(|r| r.approvers.is_none()) {
@@ -1742,8 +1827,8 @@ async fn people_named(a: &Arc<Access>, events: &[crate::store::AuditEvent]) -> s
 ///
 /// The last columns name the people a row is about by handle (`names`: who acted, and the
 /// resource when it's a person), then the person who did it by id (`user`), then the MCP
-/// connection that made it (`connection`), each after every older column so a spreadsheet's
-/// positions hold.
+/// connection that made it (`connection`), then the rule that allowed or asked (`rule`, as
+/// JSON), each after every older column so a spreadsheet's positions hold.
 pub fn audit_csv(events: &[crate::store::AuditEvent], names: &std::collections::HashMap<String, String>) -> String {
     // Every cell quoted; a formula character is defused at the start and after anything a
     // spreadsheet may split a cell on (`;` in many locales, a tab, `|`), past any spaces.
@@ -1763,7 +1848,7 @@ pub fn audit_csv(events: &[crate::store::AuditEvent], names: &std::collections::
         }
         format!("\"{}\"", out.replace('"', "\"\""))
     }
-    let mut out = String::from("at,token,token_name,source,tool,method,route,product,action,resource,decision,approval,status,ip,duration_ms,client,actor_handle,resource_handle,user,connection\n");
+    let mut out = String::from("at,token,token_name,source,tool,method,route,product,action,resource,decision,approval,status,ip,duration_ms,client,actor_handle,resource_handle,user,connection,rule\n");
     let name = |id: Option<&str>| id.and_then(|id| names.get(id)).cloned().unwrap_or_default();
     for e in events {
         let at = chrono::DateTime::from_timestamp_millis(e.at).map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)).unwrap_or_default();
@@ -1788,6 +1873,7 @@ pub fn audit_csv(events: &[crate::store::AuditEvent], names: &std::collections::
             name(e.resource.as_deref()),
             e.user.clone().unwrap_or_default(),
             e.connection.clone().unwrap_or_default(),
+            e.rule.as_ref().and_then(|r| serde_json::to_string(r).ok()).unwrap_or_default(),
         ];
         out.push_str(&row.iter().map(|c| cell(c)).collect::<Vec<_>>().join(","));
         out.push('\n');
@@ -1855,11 +1941,12 @@ mod csv_tests {
             client: Some("@evil".into()),
             user: None,
             connection: None,
+            rule: None,
         };
         let csv = super::audit_csv(std::slice::from_ref(&e), &Default::default());
         let row = csv.lines().nth(1).unwrap();
         assert!(row.starts_with("\"1970-01-01T00:00:00Z\",\"tok_1\",\"'=HYPERLINK(\"\"https://x.example\"\",\"\"click\"\")\""), "{row}");
-        assert!(row.contains(",\"a,b\",") && row.ends_with(",\"'@evil\",\"\",\"\",\"\",\"\""), "{row}");
+        assert!(row.contains(",\"a,b\",") && row.ends_with(",\"'@evil\",\"\",\"\",\"\",\"\",\"\""), "{row}");
         // A separator inside a cell starts another cell in some spreadsheets: defused there too.
         let e2 = crate::store::AuditEvent { grant_name: Some("x; =HYPERLINK(1)|@a".into()), ..e };
         let row2 = super::audit_csv(&[e2], &Default::default());

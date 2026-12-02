@@ -223,6 +223,11 @@ impl Engine {
                 let from_base = based.is_some();
                 let made = match past.or(based) {
                     Some(m) => m,
+                    // Its structure, then the rows its rules choose (masked below, as a full copy is).
+                    None if res.mode == Mode::Subset => {
+                        let rules = s.subset.get(&key).cloned().unwrap_or_default();
+                        b.subset(&res.parent, name, &rules).await.map_err(|e| anyhow::anyhow!("making {key}'s subset: {e:#}"))?
+                    }
                     None => b.branch(&res.parent, name, res.mode).await.map_err(|e| anyhow::anyhow!("branching {key}: {e:#}"))?,
                 };
                 // Recorded at once (a crash mustn't lose it), Ready only once it's masked.
@@ -237,7 +242,7 @@ impl Engine {
                 self.store.set_seed_needed(&r.id, true)?;
                 if from_base {
                     // Its base was masked by these rules: nothing to rewrite here.
-                    self.store.set_mask_digest(&r.id, res.kind, &res.parent, &mask_digest_of(s.masking.get(&key)))?;
+                    self.store.set_mask_digest(&r.id, res.kind, &res.parent, &rules_digest(s, &key))?;
                 } else {
                     self.mask(&r.id, &b, &key, &made.r#ref, s).await?;
                 }
@@ -280,7 +285,9 @@ impl Engine {
             // Made (or reset) but not finished: masks again, then Ready. No base is kept here: a
             // branch masked again in place (changed rules, not Postgres) holds what the change's
             // seed and release wrote, and one made just before a crash has none (compared with
-            // its parent alone).
+            // its parent alone). A masked Postgres one here is only ever `Pending`, just branched
+            // (no code of the preview's has run in it): one left `Resetting` was branched again
+            // before this.
             Some(branch) if res.state != ResourceState::Ready => {
                 self.mask(&r.id, &b, &key, branch, s).await?;
                 self.store.set_resource(&r.id, res.kind, &res.parent, |x| {
@@ -414,10 +421,14 @@ impl Engine {
         let mut reset_any = false;
         let mut problems: Vec<String> = Vec::new();
         let reset_of = |x: &ResourceRow| x.r#ref.is_some() && (reset_due || asked.iter().any(|a| a == "*" || *a == format!("{}:{}", x.kind.as_str(), x.parent)));
-        // A masked Postgres resource is reset, or masked with changed rules, by branching it again
+        // A masked Postgres resource (or a subset: `rules_digest`) is reset, or masked with changed
+        // rules, by branching it again
         // (a new endpoint, masked before any service is pointed at it), never rewritten in place:
         // anything still connected would read the unmasked rows until the mask commits, and the
         // preview's code may have left triggers or functions in it that a superuser's rewrite runs.
+        // So is one a put-back left `Resetting` (a restore point that didn't finish going back):
+        // its data is the preview's own, from now or a push before, and masking it again in place
+        // would be that rewrite.
         let mut remask = false;
         for res in self.store.resources(&r.id)? {
             let masked = mask_digest(&s, &res) != mask_digest(&Settings::default(), &res);
@@ -427,13 +438,15 @@ impl Engine {
                 // rules say.
                 self.drop_points(&r.id, |d| d.kind == res.kind && d.parent == res.parent).await?;
             }
-            if res.kind == Kind::Postgres && ((masked && reset_of(&res)) || rules_moved) {
+            let put_back_cut = res.r#ref.is_some() && res.state == ResourceState::Resetting;
+            if res.kind == Kind::Postgres && ((masked && (reset_of(&res) || put_back_cut)) || rules_moved) {
                 // Earlier pushes' copies were masked by the old rules: they go too, never served
                 // with less masked than the rules say.
                 self.drop_pinned_data(&r.id, |d| d.kind == res.kind && d.parent == res.parent).await?;
                 self.delete_branch(&r.id, &res, &name).await?;
                 self.store.drop_resource(&r.id, res.kind, &res.parent)?;
-                self.store.log(&r.id, &format!("postgres:{} is masked: branched again", res.parent))?;
+                let what = if res.mode == Mode::Subset { "a subset" } else { "masked" };
+                self.store.log(&r.id, &format!("postgres:{} is {what}: branched again", res.parent))?;
                 reset_any = true;
                 remask = true;
             } else if rules_moved {
@@ -582,6 +595,10 @@ impl Engine {
             Some(a) if crate::visit::bypass_visit(&self.store, Some(self), &r.project_id, a.bypass_maker.as_deref(), a.bypass_checked, recheck).await => a.bypass,
             _ => None,
         };
+        // The key its services call each other with (`x-roll-preview-key`), for a backend whose own
+        // gate serves them (roll apps): its hash, the same key the runtime's services get, so one
+        // on each backend reach each other. None for a fork's under `egress_forks: "roll"`.
+        let key_sha256 = self.store.service_key(&r.id)?.map(|k| crate::store::bypass_hash(&k));
         // Its webhook URLs, for a backend whose own gate serves the service (roll apps).
         let webhooks = if access_token.is_some() || signed_in { self.store.webhook_hashes(&r.id)? } else { Vec::new() };
         // Every converge (at least every few minutes, for usage) pushes its expiry out: only a
@@ -775,7 +792,7 @@ impl Engine {
             // apps): the runtime's gate reads them on each request, so turning a project public or
             // private, or a rotation, restarts nothing there (nor cuts a screenshot short).
             // The feedback button: the runtime's proxy adds it per request; roll apps at deploy.
-            let feedback = s.feedback && r.change_id.is_some() && access_token.is_some();
+            let feedback = s.feedback && access_token.is_some();
             // Egress too: a service moves onto (or off) the preview's own network by restarting.
             let hooks: Vec<(String, String)> = webhooks.iter().filter(|(svc, _, _)| *svc == spec.name).map(|(_, p, h)| (p.clone(), h.clone())).collect();
             let fingerprint = config_fingerprint(&vars, (access_token.is_some() || signed_in) && on_apps, bypass.as_deref().filter(|_| on_apps), trusted, feedback && on_apps)
@@ -882,6 +899,8 @@ impl Engine {
                     access_token: access_token.clone(),
                     signed_in,
                     bypass_sha256: bypass.clone(),
+                    key_sha256: key_sha256.clone(),
+                    untrusted: !r.trusted,
                     webhooks: if on_apps { hooks.clone() } else { Vec::new() },
                     feedback,
                     egress: s.egress_for(r.trusted),
@@ -1377,12 +1396,9 @@ impl Engine {
         }
     }
 
-    /// The open notes of a change's preview without a crop, whose page and selector pass roll's
-    /// checks (they come from the preview's code), at most [`crate::store::CROPS_PER_RUN`].
+    /// The open notes of a preview without a crop, whose page and selector pass roll's checks
+    /// (they come from the preview's code), at most [`crate::store::CROPS_PER_RUN`].
     async fn crops_wanted(&self, r: &Row) -> Vec<crate::ports::CropAsk> {
-        if r.change_id.is_none() {
-            return Vec::new();
-        }
         let notes = match self.open_notes(&r.id).await {
             Ok(n) => n,
             Err(e) => {
@@ -1582,6 +1598,14 @@ impl Engine {
         }
         for (k, v) in urls {
             set(&mut vars, &k, v);
+        }
+        // The key its services call each other with (`x-roll-preview-key`), as the runtime's
+        // services get it (`engine/env.rs`): roll apps' too, over any of that name the repo
+        // or the rules chose, and out of what the preview shows.
+        vars.retain(|(k, _)| k != "ROLL_PREVIEW_KEY");
+        if let Some(key) = self.store.service_key(&r.id)? {
+            self.add_masks(&r.id, vec![key.clone()]);
+            set(&mut vars, "ROLL_PREVIEW_KEY", key);
         }
         Ok(vars)
     }
@@ -1844,7 +1868,7 @@ impl Engine {
     pub(super) async fn mask(&self, id: &str, b: &Arc<dyn Brancher>, key: &str, branch: &str, s: &Settings) -> anyhow::Result<()> {
         let (kind, parent) = key.split_once(':').unwrap_or((key, ""));
         let kind = Kind::parse(kind)?;
-        let digest = mask_digest_of(s.masking.get(key));
+        let digest = rules_digest(s, key);
         if let Some(rules) = s.masking.get(key).filter(|c| !c.is_empty()) {
             let kept = self.store.resources(id)?.into_iter().find(|x| x.kind == kind && x.parent == parent).and_then(|x| x.kept);
             let (cols, by_default) = self.effective_masks(b, kind, parent, (branch, kept.as_deref()), rules).await?;

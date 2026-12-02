@@ -9,7 +9,9 @@
 //! keep two of, so the old one stops working for new logins at once. Its "revocation" ends the
 //! sessions that logged in with it. Only a link no other service shares rotates this way, and
 //! every environment that uses it is redeployed (one named alone is refused when others run). A
-//! redeploy that fails puts the old password back only when no other went live with the new one.
+//! redeploy that fails puts the old password back only when nothing read the new one: no other
+//! redeploy of the rotation's, nor a deploy someone made since, may go live with it, and no
+//! template was built since.
 //!
 //! The old credential is revoked by [`Apps::revoke_pass`], never by the request: only once no
 //! deployment that may hold it runs, is live, or is still to go live (its instances drained), and
@@ -66,6 +68,42 @@ enum Credential {
     Held(crate::integrations::Rotated),
 }
 
+/// Whether roll apps runs on some node of `cluster`'s fleet (its notifier's singleton lease is
+/// held: not expired or released, by a live member), for a node that doesn't run it and so can't
+/// ask [`Apps::services_linking`]. A lease's record outlives it, so a fleet that dropped roll apps
+/// reads `false` once the lease expires. Blocks on the cluster's backend.
+pub fn runs_on(cluster: &roll_cluster::Cluster) -> Result<bool> {
+    use roll_cluster::backend::Holder;
+    let key = format!("singleton:{}", crate::notify::SINGLETON);
+    let holder = cluster.lease_holder(&key).map_err(|e| Error::Internal(format!("reading the fleet's lease {key}: {e}")))?;
+    Ok(match holder {
+        Holder::Free => false,
+        Holder::Me { .. } => true,
+        Holder::Other { url, live, .. } => live && url.is_some(),
+    })
+}
+
+/// The 409 for rotating Postgres `ref`'s role (a branch's, `branch` its name) when roll apps'
+/// environments `held` (service, environment) have that branch as their own data: shared by every
+/// layer that refuses it (roll secrets' rotation, rolld's guard on `app-role`), so they say the same.
+pub fn held_by_environments_refusal(r#ref: &str, branch: &str, held: &[(String, String)]) -> String {
+    let envs: Vec<String> = held.iter().map(|(service, env)| format!("{service}'s {env}")).collect();
+    format!(
+        "postgres {ref}'s branch {branch} is the data of roll apps' environments {}, whose deployments log in with its role: a new password would cut their new connections, and roll apps rotates a service's link to the database, never an environment's own branch",
+        envs.join(", "),
+        ref = r#ref
+    )
+}
+
+/// The 409 for rotating Postgres `ref`'s role on a node without roll apps while [`runs_on`] says
+/// the fleet runs it: shared as [`held_by_environments_refusal`] is.
+pub fn runs_elsewhere_refusal(r#ref: &str) -> String {
+    format!(
+        "roll apps appears to run on other nodes of this deployment (its notifier holds a lease), and not on this one, so which of its deployments log in with postgres {ref}'s credential can't be asked here: rotate it through a node that runs roll apps (ROLL_PRODUCTS with apps); if roll apps was just turned off everywhere, this clears once that lease expires",
+        ref = r#ref
+    )
+}
+
 impl Apps {
     /// The services that link `kind` `ref` (ids), for another product rotating the resource's own
     /// credential: roll secrets rotates a Postgres link through `POST …/links/postgres/{ref}/rotate`
@@ -74,6 +112,16 @@ impl Apps {
         let kind = LinkKind::parse(kind)?;
         let r = r#ref.to_string();
         self.db(move |s| s.linking(kind, &r)).await
+    }
+
+    /// The environments (service, environment) with data of their own whose branch of a `kind`
+    /// resource is the resource's branch `branch_id`: roll secrets refuses to rotate a branch's
+    /// role one of them holds (its deploys hand out that role's login).
+    pub async fn environments_holding(self: &Arc<Self>, kind: &str, branch_id: &str) -> Result<Vec<(String, String)>> {
+        let kind = LinkKind::parse(kind)?;
+        let rows = self.db(move |s| s.env_branches_of(kind)).await?;
+        let holds = |kept: &str| serde_json::from_str::<Value>(kept).ok().is_some_and(|k| k["id"].as_str() == Some(branch_id));
+        Ok(rows.into_iter().filter(|(_, _, kept)| holds(kept)).map(|(service, env, _)| (service, env)).collect())
     }
 
     /// `POST …/links/{kind}/{ref}/rotate`, on a task of its own: the request waits for it, but a
@@ -227,6 +275,12 @@ impl Apps {
     #[allow(clippy::too_many_arguments)]
     async fn roll_back_held(self: &Arc<Self>, service: &str, kind: LinkKind, r#ref: &str, rotated: crate::integrations::Rotated, settled: &[Redeployed], until: i64, why: String) -> Result<(bool, String)> {
         let with_new: Vec<&str> = settled.iter().filter(|d| !matches!(d.status, DeployStatus::Failed | DeployStatus::Canceled)).map(|d| d.environment.as_str()).collect();
+        let mut with_new: Vec<String> = with_new.into_iter().map(str::to_string).collect();
+        if with_new.is_empty() {
+            // Not the rotation's own: a deploy someone made since, or a template built since (an
+            // environment woken), read the new one too.
+            with_new = self.read_since(service, until).await?;
+        }
         if !with_new.is_empty() {
             return Ok((false, format!("{why}: the database's new credential stays, as {} run{} with it; what still runs with the old one opens no new connection until it's redeployed", with_new.join(", "), if with_new.len() == 1 { "s" } else { "" })));
         }
@@ -244,6 +298,34 @@ impl Apps {
         let (sid, r, old) = (service.to_string(), r#ref.to_string(), rotated.kept);
         self.db(move |s| s.rolled_back_held(&sid, kind, &r, &old, &n, (until, now))).await?;
         Ok((true, format!("{why}: the link keeps its old credential, which works again; the new one's sessions end once nothing runs with it")))
+    }
+
+    /// The environments that use the link where something read its variables after `until`: a
+    /// deployment made since that didn't fail, or a template or instance built since. What
+    /// [`Apps::holds`] asks of a window, for the one that's still open.
+    async fn read_since(self: &Arc<Self>, service: &str, until: i64) -> Result<Vec<String>> {
+        let sid = service.to_string();
+        let (uses, made) = self
+            .db(move |s| {
+                let now = s.now()?;
+                let mut uses = Vec::new();
+                for e in s.environments(&sid)? {
+                    if !e.ephemeral && !s.env_data(&sid, &e.name)? {
+                        uses.push(e.name);
+                    }
+                }
+                let made: Vec<String> = s.deployments_made(&sid, until, now)?.into_iter().filter(|(_, env, st)| uses.contains(env) && !matches!(st, DeployStatus::Failed | DeployStatus::Canceled)).map(|(_, env, _)| env).collect();
+                Ok((uses, made))
+            })
+            .await?;
+        let mut out: Vec<String> = Vec::new();
+        for env in uses {
+            let built = self.lives.lock().get(&crate::env_key(service, &env)).is_some_and(|l| l.built_within(until, i64::MAX));
+            if built || made.contains(&env) {
+                out.push(env);
+            }
+        }
+        Ok(out)
     }
 
     /// Follow `made` (environment, deployment) until none is queued or in progress, for
@@ -383,5 +465,25 @@ impl Apps {
             }
         }
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use roll_cluster::{Cluster, ClusterConfig, Memory, MemoryStore};
+
+    /// roll apps counts as running on the fleet only while a live node holds its notifier's lease:
+    /// never on a lone node that has no record, and not once the holder let it go.
+    #[test]
+    fn runs_on_counts_only_a_held_notifier_lease() {
+        let lone = Cluster::join(Box::new(Memory::solo()), ClusterConfig::for_tests("n0", "http://127.0.0.1:1", b"0123456789abcdef".to_vec())).unwrap();
+        assert!(!super::runs_on(&lone).unwrap(), "a single node with no record");
+        let store = MemoryStore::new();
+        let join = |id: &str| Cluster::join(Box::new(Memory::new(store.clone())), ClusterConfig::for_tests(id, format!("http://{id}.test"), b"0123456789abcdef".to_vec())).unwrap();
+        let (apps, other) = (join("n1"), join("n2"));
+        assert!(apps.acquire(&format!("singleton:{}", crate::notify::SINGLETON)).unwrap().is_some());
+        assert!(super::runs_on(&other).unwrap(), "held by a live node");
+        apps.leave();
+        assert!(!super::runs_on(&other).unwrap(), "released: its record stays, and doesn't count");
     }
 }

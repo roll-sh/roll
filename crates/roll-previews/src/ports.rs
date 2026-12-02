@@ -77,6 +77,14 @@ pub trait Brancher: Send + Sync {
     /// out once).
     async fn branch(&self, parent: &str, name: &str, mode: Mode) -> anyhow::Result<Branched>;
 
+    /// Branch `parent` as `name` holding its structure and the rows `rules` choose, every
+    /// foreign key holding ([`Mode::Subset`]), or find the branch of `parent` already named `name`
+    /// and make its rows that subset again (a crash may have left it half copied). Only for a
+    /// kind that [`Kind::has_subset_mode`].
+    async fn subset(&self, _parent: &str, _name: &str, _rules: &crate::settings::SubsetRule) -> anyhow::Result<Branched> {
+        anyhow::bail!("a {} branch can't be a subset", self.kind().as_str())
+    }
+
     /// Make `branch` the parent's current state again. Its ref may be new.
     async fn reset(&self, parent: &str, branch: &str, kept: Option<&str>, name: &str, mode: Mode) -> anyhow::Result<Branched>;
 
@@ -685,7 +693,7 @@ pub trait Source: Send + Sync {
     /// `push` events, and its landings): only their projects are discovered until the next sweep.
     /// A source that can't say which answers `missed`, and every project is.
     fn repos_changed(&self) -> ReposChanged {
-        ReposChanged { repos: Vec::new(), missed: true }
+        ReposChanged { missed: true, ..Default::default() }
     }
 }
 
@@ -697,6 +705,18 @@ pub struct ReposChanged {
     /// Some may have gone unheard (the feed lagged, or a repo couldn't be read): every project is
     /// discovered.
     pub missed: bool,
+    /// The branches pushed meanwhile, and by whom: a new note on a branch's or main's preview
+    /// tells its last pusher ([`crate::store::Store::branch_pusher`]).
+    pub pushes: Vec<BranchPush>,
+}
+
+/// A push to a branch roll code took ([`ReposChanged::pushes`]): its repo (`owner/name`), the
+/// branch, and who pushed it (roll code's handle for them, never a provider's login).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchPush {
+    pub repo: String,
+    pub branch: String,
+    pub pusher: String,
 }
 
 /// The work items a [`Source`] said changed ([`Source::work_changed`]).
@@ -778,6 +798,14 @@ pub struct Target {
     /// With `access_token` or `signed_in`: the project's bypass secret's SHA-256 (hex), which
     /// opens it for automation too (`x-roll-preview-bypass`).
     pub bypass_sha256: Option<String>,
+    /// The SHA-256 (hex) of the key its preview's services call each other with
+    /// (`ROLL_PREVIEW_KEY`, sent in `x-roll-preview-key`; [`crate::store::Store::service_key`]): a
+    /// backend whose own gate serves it (roll apps) lets a request carrying it in, as the
+    /// runtime's gate does. None: the preview has none (a fork's under `egress_forks: "roll"`),
+    /// and the backend drops any it holds.
+    pub key_sha256: Option<String>,
+    /// Its code is from outside the repo (the preview's `trusted` is false).
+    pub untrusted: bool,
     /// Its webhook URLs' paths and their tokens' SHA-256 (hex): a backend whose own gate serves
     /// it (roll apps) lets a request to exactly that path in with the token (`?roll_hook=`).
     pub webhooks: Vec<(String, String)>,
@@ -805,6 +833,32 @@ pub struct Target {
     /// The project's `traces`: a backend that keeps traces itself (roll apps) turns its own on
     /// for the preview's environment.
     pub traces: bool,
+}
+
+impl Target {
+    /// What a backend whose own gate serves the service (roll apps' `pv-` environment's
+    /// `access`) is sent: None for a public preview. The link's token, or signing in through
+    /// roll (team access); with either, the bypass secret's hash, the preview key's (`null`
+    /// drops one the backend holds), whether the code is a fork's, and the webhook URLs. Hashes
+    /// only: never the bypass secret, a webhook's token or the key.
+    pub fn apps_access(&self) -> Option<serde_json::Value> {
+        use serde_json::json;
+        let mut a = match (&self.access_token, self.signed_in) {
+            (Some(token), _) => json!({ "token": token }),
+            (None, true) => json!({ "signed_in": true }),
+            (None, false) => return None,
+        };
+        if let Some(hash) = &self.bypass_sha256 {
+            a["bypass_sha256"] = json!(hash);
+        }
+        a["key_sha256"] = json!(self.key_sha256);
+        a["untrusted"] = json!(self.untrusted);
+        // Its webhook URLs (roll apps' gate: that path only, `?roll_hook=`, no cookie).
+        if !self.webhooks.is_empty() {
+            a["webhooks"] = json!(self.webhooks.iter().map(|(path, hash)| json!({ "path": path, "token_sha256": hash })).collect::<Vec<_>>());
+        }
+        Some(a)
+    }
 }
 
 /// A deploy the backend accepted that hasn't finished (a build, a rollout): the converge leaves

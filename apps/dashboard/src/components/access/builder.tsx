@@ -4,6 +4,7 @@ import {
   accessApi,
   ACTION_HELP,
   ACTIONS,
+  DAYS,
   describeRule,
   draftOf,
   needsProject,
@@ -17,6 +18,7 @@ import {
   type Catalog,
   type Draft,
   type Effect,
+  type Hours as HoursT,
   type Preset,
   type Rule,
 } from "@/lib/access-api";
@@ -153,6 +155,7 @@ export function Builder({
                 {draft.environments.length ? "Only resources in these environments." : "Any environment."}
               </span>
             </div>
+            <Hours hours={draft.hours} onChange={(hours) => edit({ ...draft, hours })} />
           </fieldset>
 
           <Matrix draft={draft} products={products} inventory={inventory} onChange={edit} />
@@ -216,7 +219,7 @@ function Matrix({
                     aria-expanded={open === p}
                     className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-muted hover:bg-fg/[0.04] hover:text-fg"
                   >
-                    <ChevronRight className={`size-3 transition-transform duration-150 ${open === p ? "rotate-90" : ""}`} />
+                    <ChevronRight className={`size-3.5 transition-transform duration-150 ${open === p ? "rotate-90" : ""}`} />
                     {draft.ids[p]?.length ? `${draft.ids[p].length} chosen` : draft.project ? "the project" : "all"}
                   </button>
                 )}
@@ -258,10 +261,10 @@ function Matrix({
       </table>
       <p className="flex flex-wrap gap-x-4 gap-y-1 border-t border-line px-3 py-2 text-[11px] text-subtle">
         <span className="flex items-center gap-1">
-          <Check className="size-3" /> runs
+          <Check className="size-3.5" /> runs
         </span>
         <span className="flex items-center gap-1 text-accent">
-          <Hand className="size-3" /> waits for your approval
+          <Hand className="size-3.5" /> waits for your approval
         </span>
         <span>– not allowed. "Everything" covers every product, including ones added later.</span>
       </p>
@@ -320,6 +323,50 @@ function Pick({ product, chosen, known, onChange }: { product: string; chosen: s
           aria-label={`${productName(product)} resource ids`}
         />
       </form>
+    </div>
+  );
+}
+
+/** "Only between": every rule holds only in this window of the week; outside it they don't match. */
+function Hours({ hours, onChange }: { hours: HoursT | undefined; onChange: (hours: HoursT | undefined) => void }) {
+  const tz = () => Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  return (
+    <div className="space-y-1.5">
+      <label className="flex items-center gap-2 text-[12px] text-subtle">
+        <input type="checkbox" checked={!!hours} onChange={(e) => onChange(e.target.checked ? { days: ["mon", "tue", "wed", "thu", "fri"], from: "09:00", to: "18:00", tz: tz() } : undefined)} />
+        Only between
+      </label>
+      {hours && (
+        // Wide enough for a 12-hour clock's AM/PM, which the browser draws by locale; the days on
+        // a row of their own so the week never breaks in two.
+        <div className="space-y-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <input type="time" value={hours.from} onChange={(e) => onChange({ ...hours, from: e.target.value })} className={`${input} h-7 w-32 font-mono text-[12px]`} aria-label="From" />
+            <span className="text-[12px] text-subtle">and</span>
+            <input type="time" value={hours.to} onChange={(e) => onChange({ ...hours, to: e.target.value })} className={`${input} h-7 w-32 font-mono text-[12px]`} aria-label="To" />
+            <input value={hours.tz} onChange={(e) => onChange({ ...hours, tz: e.target.value })} className={`${input} h-7 w-40 font-mono text-[12px]`} aria-label="Time zone" placeholder="Europe/Berlin" />
+          </div>
+          <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Days">
+            {DAYS.map((d) => {
+              const on = hours.days?.includes(d) ?? true;
+              const days = on ? (hours.days ?? [...DAYS]).filter((x) => x !== d) : DAYS.filter((x) => x === d || hours.days?.includes(x));
+              return (
+                <button
+                  key={d}
+                  type="button"
+                  aria-pressed={on}
+                  disabled={on && days.length === 0}
+                  onClick={() => onChange({ ...hours, days: days.length === DAYS.length ? undefined : days })}
+                  className={`rounded-full border px-2 py-0.5 text-[11px] transition-colors duration-150 ${on ? "border-fg text-fg" : "border-line text-muted hover:border-line-2"}`}
+                >
+                  {d}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+      <span className="block text-[11px] text-subtle">{hours ? "Outside these hours the rules don't match (an end before the start runs past midnight)." : "Any time."}</span>
     </div>
   );
 }
