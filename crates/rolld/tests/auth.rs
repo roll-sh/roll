@@ -1336,6 +1336,117 @@ async fn a_developer_writes_a_search_cluster_only_while_it_isnt_protected() {
     assert_eq!(s, 200, "a branch named into its parent's project: {v}");
 }
 
+/// A person's first `roll login` then `roll run`, as the CLI makes them: Bob, a developer in
+/// `shop` (development and production), allows `roll login`'s preset on the consent screen with his
+/// session, once; a client that only calls itself roll's CLI is refused that preset. His
+/// connection then finds `shop` by name and reads development's values without asking;
+/// production, protected, asks, and approved once that very request gets them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_persons_cli_login_runs_development_and_asks_once_for_production() {
+    let home = tempfile::tempdir().unwrap();
+    let env = vec![
+        ("ROLL_ADMIN_TOKEN", TOKEN.to_string()),
+        ("ROLL_DASHBOARD_ORIGIN", DASHBOARD.to_string()),
+        ("ROLL_PRODUCTS", "search".to_string()),
+        ("ROLL_ACCOUNTS_OUTBOX", home.path().join("outbox").display().to_string()),
+    ];
+    let mut cmd = rolld(home.path(), &[], &env);
+    let started = common::on_any_port(&mut cmd, common::LISTENERS, home.path());
+    let mut child = cmd.stdout(Stdio::null()).spawn().expect("rolld starts");
+    let api = started.addrs(&mut child).await.url("api");
+    let _d = Rolld(child);
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(90)).build().unwrap();
+    let up = std::time::Instant::now();
+    while !http.get(format!("{api}/v1/info")).bearer_auth(TOKEN).send().await.is_ok_and(|r| r.status().is_success()) {
+        assert!(up.elapsed() < Duration::from_secs(60), "rolld didn't answer");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let mut people = Vec::new();
+    for email in ["ada@example.com", "bob@example.com"] {
+        let cookie = sign_in(&http, &api, &home.path().join("outbox"), email).await;
+        let session: serde_json::Value = http.get(format!("{api}/v1/accounts/session")).header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
+        people.push((cookie, session["csrf"].as_str().unwrap().to_string()));
+    }
+    let does = |who: usize, method: reqwest::Method, path: String, body: serde_json::Value| {
+        let (cookie, csrf) = &people[who];
+        let req = http.request(method, format!("{api}{path}")).header("cookie", cookie).header("origin", DASHBOARD).header("x-roll-csrf", csrf).json(&body);
+        async move {
+            let r = req.send().await.unwrap();
+            let status = r.status().as_u16();
+            (status, r.json::<serde_json::Value>().await.unwrap_or_default())
+        }
+    };
+    let (ada, bob) = (0, 1);
+    let (s, p) = does(ada, reqwest::Method::POST, "/v1/workspace/projects".into(), serde_json::json!({ "name": "shop" })).await;
+    assert_eq!(s, 201, "{p}");
+    let project = p["id"].as_str().unwrap().to_string();
+    let (s, inv) = does(ada, reqwest::Method::POST, format!("/v1/workspace/projects/{project}/invites"), serde_json::json!({ "email": "bob@example.com", "role": "developer", "environments": ["development", "production"] })).await;
+    assert_eq!(s, 201, "{inv}");
+    let invite = inv["url"].as_str().unwrap().split("token=").nth(1).unwrap().to_string();
+    assert_eq!(does(bob, reqwest::Method::POST, format!("/v1/workspace/invites/{invite}/accept"), serde_json::Value::Null).await.0, 200);
+    for (env, value) in [("development", "fake-dev-value"), ("production", "fake-prod-value")] {
+        let (s, v) = does(ada, reqwest::Method::POST, format!("/v1/secrets/projects/{project}/environments/{env}/changes"), serde_json::json!({ "path": "/", "ops": [{ "op": "set", "key": "APP_KEY", "value": value }] })).await;
+        assert_eq!(s, 201, "{env}: {v}");
+    }
+
+    // `roll login`: roll's own client (the server names it), a loopback redirect, and the consent
+    // screen's Allow with Bob's session (its CSRF token) and the preset the CLI asks for.
+    let redirect = "http://127.0.0.1:43111/callback";
+    let meta: serde_json::Value = http.get(format!("{api}/.well-known/oauth-authorization-server")).send().await.unwrap().json().await.unwrap();
+    let client_id = meta["roll_cli_client_id"].as_str().unwrap_or_else(|| panic!("{meta}")).to_string();
+    let (s, catalog) = does(bob, reqwest::Method::GET, "/v1/access/catalog".into(), serde_json::Value::Null).await;
+    assert_eq!(s, 200, "{catalog}");
+    let preset = catalog["presets"].as_array().unwrap().iter().find(|p| p["id"] == "developer").unwrap_or_else(|| panic!("{catalog}"));
+    // `project` is the one the person picks; the screen starts with none (every resource).
+    let rules: Vec<serde_json::Value> = preset["rules"].as_array().unwrap().iter().map(|r| {
+        let mut r = r.clone();
+        r["resources"] = "*".into();
+        r
+    }).collect();
+    // RFC 7636's example pair.
+    let (verifier, challenge) = ("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+    let consent = |client_id: &str, redirect: &str| serde_json::json!({ "client_id": client_id, "redirect_uri": redirect, "code_challenge": challenge, "code_challenge_method": "S256", "state": "s1", "rules": rules });
+    // Those rules are roll's CLI's only: a client that registered itself as "roll CLI" (any https
+    // redirect) is refused them, whatever it's called (#354).
+    let lookalike: serde_json::Value = http.post(format!("{api}/v1/access/oauth/register")).json(&serde_json::json!({ "client_name": "roll CLI", "redirect_uris": ["https://cli.example/cb"] })).send().await.unwrap().json().await.unwrap();
+    let (s, refused) = does(bob, reqwest::Method::POST, "/v1/access/oauth/authorize".into(), consent(lookalike["client_id"].as_str().unwrap(), "https://cli.example/cb")).await;
+    assert!(s == 400 && refused.to_string().contains("developer"), "{s} {refused}");
+    let (s, allowed) = does(bob, reqwest::Method::POST, "/v1/access/oauth/authorize".into(), consent(&client_id, redirect)).await;
+    assert_eq!(s, 200, "{allowed}");
+    let back = url::Url::parse(allowed["redirect"].as_str().unwrap()).unwrap();
+    let code = back.query_pairs().find(|(k, _)| k == "code").unwrap().1.into_owned();
+    let form = url::form_urlencoded::Serializer::new(String::new()).extend_pairs([("grant_type", "authorization_code"), ("code", &code), ("redirect_uri", redirect), ("client_id", &client_id), ("code_verifier", verifier)]).finish();
+    let tokens: serde_json::Value = http.post(format!("{api}/v1/access/oauth/token")).header("content-type", "application/x-www-form-urlencoded").body(form).send().await.unwrap().json().await.unwrap();
+    let token = tokens["access_token"].as_str().unwrap_or_else(|| panic!("{tokens}")).to_string();
+
+    // `roll run -p shop`: the name is found among the projects the connection lists.
+    let listed: serde_json::Value = http.get(format!("{api}/v1/workspace/projects")).bearer_auth(&token).send().await.unwrap().json().await.unwrap();
+    assert!(listed.as_array().unwrap().iter().any(|p| p["name"] == "shop" && p["id"] == project.as_str()), "{listed}");
+    // `-e development`: the values, nobody asked.
+    let values = |env: &str| http.get(format!("{api}/v1/secrets/projects/{project}/environments/{env}/values")).bearer_auth(&token).send();
+    let r = values("development").await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert!(r.text().await.unwrap().contains("fake-dev-value"));
+    // `-e production` asks a person; approved once, the request held for it gets the values.
+    let held = tokio::spawn(values("production"));
+    let mut pending = None;
+    for _ in 0..200 {
+        let list: serde_json::Value = http.get(format!("{api}/v1/access/approvals")).bearer_auth(TOKEN).send().await.unwrap().json().await.unwrap();
+        pending = list.as_array().into_iter().flatten().find(|a| a["state"] == "pending").and_then(|a| a["id"].as_str().map(str::to_string));
+        if pending.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let id = pending.expect("production's reveal asks");
+    let r = http.post(format!("{api}/v1/access/approvals/{id}/approve")).bearer_auth(TOKEN).json(&serde_json::json!({})).send().await.unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap_or_default());
+    let r = held.await.unwrap().unwrap();
+    let status = r.status();
+    let text = r.text().await.unwrap();
+    assert!(status == 200 && text.contains("fake-prod-value"), "{status} {text}");
+}
+
 /// Open (no token, loopback): only a loopback name is answered, so a page can't reach the API by
 /// pointing a name of its own at 127.0.0.1; the refusal names the ways forward, never the Host.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

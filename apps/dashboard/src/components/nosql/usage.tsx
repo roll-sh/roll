@@ -356,7 +356,7 @@ function RecordTable({ records, prefer }: { records: Record<string, unknown>[]; 
   const keys = new Set(records.flatMap((r) => Object.keys(r)));
   const cols = [...prefer.filter((k) => keys.has(k)), ...[...keys].filter((k) => !prefer.includes(k)).sort()].slice(0, 8);
   return (
-    <div className="overflow-x-auto">
+    <div className="scroll-fade-x overflow-x-auto">
       <table className="w-full border-collapse font-mono text-[12px]">
         <thead>
           <tr className="border-b border-line text-left text-[11px] text-subtle">

@@ -99,15 +99,21 @@ pub enum Auth {
 
 #[derive(Args)]
 pub struct Add {
-    /// 1 to 32 lowercase letters, digits and `-`: its tools are listed as `<name>__<tool>`.
-    name: String,
-    /// Its MCP endpoint (https); none with --stdio.
-    #[arg(required_unless_present = "stdio")]
+    /// 1 to 32 lowercase letters, digits and `-`: its tools are listed as `<name>__<tool>`
+    /// (with --from: the server's id unless you name it).
+    name: Option<String>,
+    /// Its MCP endpoint (https; with --from: the server's own unless you give one; none with --stdio).
     url: Option<String>,
-    #[arg(long, value_enum, default_value = "shared")]
-    auth: Auth,
+    /// Start from a server roll knows (github, linear, sentry, atlassian, notion, stripe,
+    /// cloudflare, supabase): its name, URL and `--auth oauth` are filled in, and any flag you
+    /// pass wins. It's reviewed like any other.
+    #[arg(long, value_name = "ID")]
+    from: Option<String>,
+    /// Whose credential a call carries (default: shared; with --from, oauth).
+    #[arg(long, value_enum)]
+    auth: Option<Auth>,
     /// A stdio server roll runs on roll apps, in --project: --image or --package says what runs.
-    #[arg(long, requires = "project", conflicts_with_all = ["url", "header", "scheme", "credential_ref", "issuer", "client_id", "client_secret_stdin", "scopes"])]
+    #[arg(long, requires = "project", conflicts_with_all = ["url", "from", "header", "scheme", "credential_ref", "issuer", "client_id", "client_secret_stdin", "scopes"])]
     stdio: bool,
     /// With --stdio: a container image pinned by digest (name@sha256:…); --arg is its whole command.
     #[arg(long, requires = "stdio", conflicts_with = "package")]
@@ -527,15 +533,15 @@ fn new_upstream(a: Add) -> anyhow::Result<Value> {
         let flag = if a.credential.is_some() { "--credential-stdin" } else { "--client-secret-stdin" };
         bail!("a secret never goes on the command line (it stays in your shell's history and shows in the process list): pass {flag} and pipe it in. Nothing was registered; treat what you typed as seen");
     }
-    let mut body = json!({ "name": a.name });
-    if let Some(p) = a.project {
-        body["project"] = json!(p);
-    }
     // A stdio server: what runs, and its credential as the variable it names.
     if a.stdio {
-        if a.auth == Auth::Oauth {
+        let Some(name) = a.name else {
+            bail!("name the stdio server: roll mcp upstream add <name> --stdio …");
+        };
+        if a.auth == Some(Auth::Oauth) {
             bail!("a stdio server is one process holding one credential: it's shared, never each person's own sign-in");
         }
+        let mut body = json!({ "name": name, "project": a.project });
         let mut stdio = json!({ "args": a.args, "hosts": a.hosts });
         match (a.image, a.package) {
             (Some(i), None) => stdio["image"] = json!(i),
@@ -554,8 +560,26 @@ fn new_upstream(a: Add) -> anyhow::Result<Value> {
         body["stdio"] = stdio;
         return Ok(body);
     }
-    body["url"] = json!(a.url);
-    match a.auth {
+    let known = match &a.from {
+        Some(id) => Some(crate::mcp_catalogue::find(id).ok_or_else(|| anyhow!("roll doesn't know a server called {}. --from takes one of:{}", line(id), crate::mcp_catalogue::listing()))?),
+        None => None,
+    };
+    let (Some(name), Some(url)) = (a.name.or_else(|| known.map(|k| k.id.to_string())), a.url.or_else(|| known.map(|k| k.url.to_string()))) else {
+        bail!("say what to register: <name> <url>, or --from <id> for a server roll knows:{}", crate::mcp_catalogue::listing());
+    };
+    let mut body = json!({ "name": name, "url": url });
+    if let Some(p) = a.project {
+        body["project"] = json!(p);
+    }
+    let auth = a.auth.unwrap_or(if known.is_some() { Auth::Oauth } else { Auth::Shared });
+    if let Some(k) = known
+        && k.client == crate::mcp_catalogue::Client::Operator
+        && auth == Auth::Oauth
+        && a.client_id.is_none()
+    {
+        eprintln!("note: {} doesn't let roll register itself: register an app for roll at {} and pass --client-id and --client-secret-stdin ({})", k.name, k.name, k.docs);
+    }
+    match auth {
         Auth::Shared => {
             if a.issuer.is_some() || a.client_id.is_some() || a.scopes.is_some() {
                 bail!("--issuer, --client-id, --client-secret-stdin and --scopes go with --auth oauth");
