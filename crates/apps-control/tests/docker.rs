@@ -55,6 +55,8 @@ static LOOPBACK_DB: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(Non
 /// its container (the product's own way in: roles and extensions are made as its superuser).
 static COPIED_DB: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 static COPIED_SERVER: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// `redis/copied`'s `REDIS_URL`, for the Redis copy's test: a real Redis on this host's loopback.
+static COPIED_REDIS: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 /// The copy's own role there, and the role what it made is left to.
 const COPY_ROLE: &str = "roll_copytest";
 const COPY_OWNER: &str = "copied_owner";
@@ -73,6 +75,7 @@ impl apps_control::integrations::Resources for LoopbackDb {
         match (kind.as_str(), r#ref, LOOPBACK_DB.lock().unwrap().clone()) {
             ("postgres", "main", Some(url)) => Ok(vec![("DATABASE_URL".into(), url)]),
             ("postgres", "copied", _) => COPIED_DB.lock().unwrap().clone().map(|url| vec![("DATABASE_URL".into(), url)]).ok_or_else(|| anyhow::anyhow!("no postgres copied")),
+            ("redis", "copied", _) => COPIED_REDIS.lock().unwrap().clone().map(|url| vec![("REDIS_URL".into(), url)]).ok_or_else(|| anyhow::anyhow!("no redis copied")),
             _ => anyhow::bail!("no {} {ref}", kind.as_str()),
         }
     }
@@ -1128,6 +1131,95 @@ async fn a_data_copy_moves_rows_between_two_postgres_servers_on_docker() {
     assert_eq!(copied_sql(&format!("select count(*) from pg_roles where rolname = '{COPY_ROLE}'")).unwrap(), "0", "a refused copy's role is gone too");
     *COPIED_DB.lock().unwrap() = None;
     *COPIED_SERVER.lock().unwrap() = None;
+    delete_for_good(&w.api, &id).await;
+}
+
+/// A Redis copy on real Docker: two `redis:7` servers on this host's loopback (as roll Redis is),
+/// every key of the old one (with its time to live, a large value, a name that isn't text)
+/// restored into the linked one by the copy's tool in the pinned image, on the service's network.
+/// Again it finds keys there and changes nothing; with into_existing it keeps the target's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_data_copy_moves_keys_between_two_redis_servers_on_docker() {
+    let Some(w) = docker_world_with(None, |c| c.allow_private = true).await else { return };
+    let docker = |args: &[&str]| {
+        let o = std::process::Command::new("docker").args(args).output().unwrap();
+        (o.status.success(), String::from_utf8_lossy(&o.stdout).trim().to_string())
+    };
+    // Removed by their exact names, a failing run's too.
+    struct Gone([String; 2]);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            for name in &self.0 {
+                let _ = std::process::Command::new("docker").args(["rm", "-f", "-v", name]).output();
+            }
+        }
+    }
+    let tag = w.project.trim_start_matches("prj_").to_lowercase();
+    let servers = Gone([format!("roll-apps-test-rcopy-src-{tag}"), format!("roll-apps-test-rcopy-dst-{tag}")]);
+    let mut urls = Vec::new();
+    for name in &servers.0 {
+        assert!(docker(&["run", "-d", "--name", name, "--memory", "256m", "-p", "127.0.0.1::6379", "redis:7-alpine", "redis-server", "--requirepass", "copy-pw", "--save", ""]).0, "{name} didn't start");
+        let port = docker(&["port", name, "6379/tcp"]).1.rsplit(':').next().unwrap().to_string();
+        urls.push(format!("redis://default:copy-pw@127.0.0.1:{port}"));
+    }
+    let cli = |server: &str, args: &[&str]| docker(&[&["exec", "-e", "REDISCLI_AUTH=copy-pw", server, "redis-cli", "--no-raw"][..], args].concat());
+    for name in &servers.0 {
+        let began = Instant::now();
+        while cli(name, &["PING"]).1 != "PONG" {
+            assert!(began.elapsed() < Duration::from_secs(60), "{name} never came up");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+    let src = &servers.0[0];
+    let seed = "for i = 1, 1500 do redis.call('SET', 'k:' .. i, string.rep('x', 100)) end \
+                redis.call('SET', 'ttl', 'soon', 'PX', 600000) redis.call('HSET', 'h', 'a', '1', 'b', '2') \
+                redis.call('RPUSH', 'queue:default', 'j1', 'j2', 'j3') redis.call('ZADD', 'retry', 1, 'x') \
+                redis.call('SET', 'big', string.rep('y', 2097152)) redis.call('SET', 'line\\nbreak', '\\0\\1\\2') return 1";
+    assert_eq!(cli(src, &["EVAL", seed, "0"]), (true, "(integer) 1".to_string()));
+    *COPIED_REDIS.lock().unwrap() = Some(urls[1].clone());
+
+    let (id, _) = deploy_container(&w, "rcopy").await;
+    let env = format!("/v1/apps/services/{id}/environments/production");
+    assert_eq!(call(&w.api, "PUT", &format!("/v1/apps/services/{id}/links/redis/copied"), Some(json!({})), "application/json", None).await.0, StatusCode::OK);
+    assert_eq!(call(&w.api, "PATCH", &format!("{env}/variables"), Some(json!({"set": {"OLD_REDIS_URL": urls[0]}, "seal": ["OLD_REDIS_URL"]})), "application/json", None).await.0, StatusCode::OK);
+    let (w, env) = (&w, &env);
+    let copy = |into_existing: bool| async move {
+        let (st, job) = call(&w.api, "POST", &format!("{env}/data/copy"), Some(json!({"from_var": "OLD_REDIS_URL", "into_existing": into_existing})), "application/json", None).await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{job}");
+        let job = job["id"].as_str().unwrap().to_string();
+        let began = Instant::now();
+        loop {
+            let (_, j) = call(&w.api, "GET", &format!("{env}/jobs/{job}"), None, "application/json", None).await;
+            if j["status"] != "running" {
+                let (_, log) = call(&w.api, "GET", &format!("{env}/jobs/{job}/logs"), None, "application/json", None).await;
+                return (j, log.as_array().unwrap().iter().map(|l| l["text"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>().join("\n"));
+            }
+            assert!(began.elapsed() < Duration::from_secs(240), "the copy never ended");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    let (job, log) = copy(false).await;
+    assert_eq!((job["status"].as_str(), job["exit_code"].as_i64()), (Some("succeeded"), Some(0)), "{job}\n{log}");
+    assert!(log.contains("the source has 1506 keys") && log.contains("1506 of 1506 keys") && log.contains("copied 1506 keys"), "{log}");
+    assert!(!log.contains("copy-pw"), "no password in the log: {log}");
+    let dst = &servers.0[1];
+    assert_eq!(cli(dst, &["DBSIZE"]).1, "(integer) 1506");
+    let ttl: i64 = cli(dst, &["PTTL", "ttl"]).1.trim_start_matches("(integer) ").parse().unwrap();
+    assert!((1..=600_000).contains(&ttl), "its time to live came with it: {ttl}");
+    assert_eq!((cli(dst, &["PTTL", "k:7"]).1, cli(dst, &["HGET", "h", "b"]).1, cli(dst, &["LLEN", "queue:default"]).1, cli(dst, &["STRLEN", "big"]).1), ("(integer) -1".into(), "\"2\"".into(), "(integer) 3".into(), "(integer) 2097152".into()));
+    assert_eq!(cli(dst, &["EVAL", "return redis.call('GET', 'line\\nbreak')", "0"]).1, "\"\\x00\\x01\\x02\"", "a name and a value that aren't text");
+    // Again: it has keys now.
+    let (job, log) = copy(false).await;
+    assert_eq!((job["status"].as_str(), job["exit_code"].as_i64()), (Some("failed"), Some(64)), "{job}\n{log}");
+    assert!(log.contains("refused: redis copied isn't empty (it has 1506 keys)"), "{log}");
+    // Into it anyway: what it has is kept as it is.
+    cli(dst, &["SET", "k:7", "changed"]);
+    cli(dst, &["DEL", "k:8"]);
+    let (job, log) = copy(true).await;
+    assert_eq!(job["status"], "succeeded", "{job}\n{log}");
+    assert!(log.contains("copied 1 keys") && log.contains("kept 1505 keys redis copied already had"), "{log}");
+    assert_eq!((cli(dst, &["GET", "k:7"]).1, cli(dst, &["DBSIZE"]).1), ("\"changed\"".into(), "(integer) 1506".into()));
+    *COPIED_REDIS.lock().unwrap() = None;
     delete_for_good(&w.api, &id).await;
 }
 

@@ -461,9 +461,12 @@ previews there are:
 - **A pass converges only the previews that are due**, read by `next_at`'s index
   (`Store::due_rows`): with nothing due it reads no preview.
 - **A pass discovers only the projects something named** (`Engine::want`):
-  - a roll code event's repo's projects: a `change` or `push` event, or a landing, names its
-    repo (`Source::repos_changed`), and the projects with that repo on their canvas are looked up
-    (`Workspace::projects_of`). A `work` event names only its work item, for the notes;
+  - a roll code event's repo's projects: a `change` or `push` event, a landing, or a branch set
+    with neither (a GitHub mirror's branch moved with no change on it, or deleted, or imported:
+    roll code's store says it, `Store::subscribe_refs`, on the node that set it; it's no webhook
+    event) names its repo (`Source::repos_changed`), and the projects with that repo on their
+    canvas are looked up (`Workspace::projects_of`). A `work` event names only its work item, for
+    the notes;
   - the project of a request (a preview made, refreshed, reset or deleted, its rules saved, a
     deploy hook, a Git URL service's push);
   - the project of a preview that was just converged (a slot it freed, its head's browser
@@ -481,15 +484,13 @@ previews there are:
     (15 s at most). One used meanwhile is due early: its project is discovered, nothing is
     found to do, and its due time moves on. A `keep` asks for its project at once.
 - **Every project is discovered on the sweep**, every 60 s (`Config::discover_every`), and at
-  once when roll code's feed lagged. The sweep is the safety net under all of the above, and the
-  only thing that finds what nothing says:
-  - a branch a GitHub mirror moved with no change on it (`update_ref` publishes no landing and
-    no `push` event; one with a change is a `change` event);
+  once when roll code's feed lagged (or its store's landings or branches did). The sweep is the
+  safety net under all of the above, and the only thing that finds what nothing says:
   - a repo whose owner changed in roll code, or a resource's home moved to another project
     (the workspace tells the project that gained it, not the one that lost it);
   - a settled preview's usage, and the reset and idle schedules.
 
-  The broadcast is only a nudge, so a dropped event costs one sweep at most. A sweep that's
+  The broadcasts are only nudges, so a dropped event or branch costs one sweep at most. A sweep that's
   wanted stays wanted until it has read the projects: a read that fails leaves it for the next
   pass.
 - **The timer pass's housekeeping reads only what's due or runs here**, never every preview,

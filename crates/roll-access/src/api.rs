@@ -1275,6 +1275,11 @@ async fn remembered(a: &Arc<Access>, id: &str, remember: Option<&str>) -> crate:
     if asked_for(&found).is_some() {
         return Err(Error::BadRequest("an access request is for the time it asked: approve it as it is".into()));
     }
+    // The token's rules allow it already: the yes lets this destination through for the flow
+    // guard's hour by itself (docs/mcp.md, "Flow guard"), and a rule would add nothing.
+    if found.flow.is_some() {
+        return Err(Error::BadRequest("the flow guard asked this (the token's rules allow it): approving it lets this destination through for an hour; approve it once".into()));
+    }
     // What needs several people is approved once each time: a rule for a while would let the next
     // ones through with fewer.
     if let Some(g) = a.policy().gates(&found).first() {
@@ -1513,6 +1518,7 @@ async fn request_access(State(a): S, ext: Extensions, Json(r): Json<AccessReques
             scope_key: None,
             wait_ms,
             also: None,
+            flow: None,
         })
     })
     .await?;

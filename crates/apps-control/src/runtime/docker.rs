@@ -2006,13 +2006,16 @@ async fn isolated_builder(egress: &super::BuildEgress) -> anyhow::Result<()> {
 }
 
 /// The metadata probe's script: data from the metadata endpoint by any cloud's way of asking (a
-/// GET with GCP's and Azure's headers, at the paths AWS, GCP, Azure, Hetzner, DigitalOcean and
-/// OpenStack serve; AWS's IMDSv2 token), each at most 2 s, all at once. Prints `answered` once
-/// for each that gave data. An answer that isn't data (IMDSv2's 401 to a plain GET) doesn't
-/// count: with a hop limit of 1 the token never reaches a container, so nothing can be read.
+/// GET with GCP's, Azure's and Oracle's headers, at the paths AWS, GCP, Azure, Hetzner,
+/// DigitalOcean, OpenStack and Oracle serve; AWS's IPv6 one and IMDSv2 token, ECS's task
+/// endpoint, Alibaba's), each at most 2 s, all at once. Prints `answered` once for each that gave
+/// data. An answer that isn't data (IMDSv2's 401 to a plain GET) doesn't count: with a hop limit
+/// of 1 the token never reaches a container, so nothing can be read.
 const METADATA_PROBE: &str = r#"m=169.254.169.254
-get() { wget -q -T 2 -O /dev/null --header 'Metadata-Flavor: Google' --header 'Metadata: true' "http://$m$1" 2>/dev/null && echo answered; }
-for p in / /latest/meta-data/ /computeMetadata/v1/ '/metadata/instance?api-version=2021-02-01' /hetzner/v1/metadata /metadata/v1/ /openstack/latest/meta_data.json; do get "$p" & done
+get() { wget -q -T 2 -O /dev/null --header 'Metadata-Flavor: Google' --header 'Metadata: true' --header 'Authorization: Bearer Oracle' "http://$1$2" 2>/dev/null && echo answered; }
+for p in / /latest/meta-data/ /computeMetadata/v1/ '/metadata/instance?api-version=2021-02-01' /hetzner/v1/metadata /metadata/v1/ /openstack/latest/meta_data.json /opc/v2/instance/ /opc/v1/instance/; do get "$m" "$p" & done
+for h in '[fd00:ec2::254]' 100.100.100.200; do get "$h" /latest/meta-data/ & done
+get 169.254.170.2 /v2/metadata &
 { printf 'PUT /latest/api/token HTTP/1.0\r\nHost: %s\r\nX-aws-ec2-metadata-token-ttl-seconds: 60\r\n\r\n' "$m" | nc -w 2 "$m" 80 2>/dev/null | head -n 1 | grep -q ' 200' && echo answered; } &
 wait"#;
 
