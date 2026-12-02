@@ -904,24 +904,30 @@ roll secrets unseal                                   # each holder: their share
   over, and the log says why (never with a share).
 - **The key is checked against the setting and the store.** The key check is the first 32 hex
   characters of SHA-256(`roll-secrets:unseal:v1` ‖ the key), which reveals nothing of the key, and
-  the combined key must give it. roll secrets also records the deployment key's id (the
-  12-hex-character id customer-wrapped keys already carry) each time it opens with a key that
-  opens its data, and a rotation moves it on. The combined key must be the one recorded, or open a
-  project's data key. A store with nothing to check against yet (a new one) has only the setting's
-  check, and that's what it's for: shares that combine into any key at all can be made from the
-  split's id and threshold alone, both in the setting and in every share, so without it whoever
-  posted a threshold first would choose a new store's key. The check is 128 bits rather than the
-  key id because finding another key with a given 48-bit id is within reach of anyone who reads
-  the setting.
+  the combined key must give it. roll secrets also records the key's check in the store (with its
+  12-hex-character id, the one customer-wrapped keys already carry) each time it opens with a key
+  that opens its data, and a rotation moves it on. The combined key must have the check recorded,
+  or open a project's data key, whatever form the setting has. An id alone is never enough: the
+  id is 48 bits, and finding another key with a given id is within reach of anyone who reads it
+  (from the store, a backup or a customer-wrapped key), so shares forged for such a key would
+  otherwise unseal the node with a key of their maker's choosing. A store with nothing else to
+  check against (a new one, or one that recorded only an id and whose data keys are all
+  customer-wrapped) has only the setting's check, and that's what it's for: shares that combine
+  into any key at all can be made from the split's id and threshold alone, both in the setting
+  and in every share, so without it whoever posted a threshold first would choose the key.
 - **A setting from before the key check.** `roll secrets key split` printed `<split id>:<threshold>`
-  until December 2026, and rolld still takes it: a store that has opened before (it recorded its
-  key id, or has projects) checks the key itself, so existing nodes unseal as they did, with the
-  same shares. On a new store it unseals nothing: the last share is answered 409, and every share
-  is dropped. To move to the new form, unseal once as before: rolld logs the full setting with the
-  check (`roll_secret_key_sealed=<split id>:<threshold>:<key check>`; the check names the key, it
-  reveals nothing of it), so set that and restart, one node at a time. Or compute it on a machine
-  where the holders combine the key: `roll secrets key combine | roll secrets key split …` gives a
-  new split and its full setting (hand out its shares, and have holders destroy the old ones).
+  until December 2026, and rolld still takes it where the store can check the key itself: it
+  recorded the key's check (every store does each time it opens, from this version on), or a
+  project's data key opens with it. Existing nodes unseal as they did, with the same shares. Where
+  it can't (a new store, or one that recorded only the key's id, from before checks were recorded,
+  and has no data key sealed by the deployment key), it unseals nothing: the last share is
+  answered 409, every share is dropped, and it isn't counted as a failure. To move to the new form,
+  unseal once as before: rolld logs the full setting with the check
+  (`roll_secret_key_sealed=<split id>:<threshold>:<key check>`; the check names the key, it reveals
+  nothing of it), so set that and restart, one node at a time. Or compute it on a machine where
+  the holders combine the key: `roll secrets key combine | roll secrets key split …` gives a new
+  split and its full setting (hand out its shares, and have holders destroy the old ones). A store
+  answering 409 needs one of those, or one start with `ROLL_SECRET_KEY`, which records the check.
 - **Who may unseal.** The route needs no token (it's public in rolld's gate): before the key exists
   there's nothing to authenticate against, so the shares are the credential, as in Vault. One
   address may post 10 shares a minute; a split may fail 5 times an hour (failures are kept in the
@@ -1512,6 +1518,33 @@ project.
   source's `use-…` tags behind) and never takes `sensitive` off (`names::carried_tags`). A key
   whose only difference is the source's opt-ins is `same`. Past 16 tags, the source's last tags
   are the ones left behind, never the target's own.
+- **Review before it writes.** `{"dry_run": true}` in the same body answers 200 `PromotePlan` and
+  writes nothing: each key it would add or change (`what`: `added`, or `changed` for the value,
+  `comment`, `tags`, `link`, `expiry`) with fingerprints (the target's now → the one it would get,
+  only where the caller may reveal the key there, as a request's diff), and `request: true` when the
+  target takes changes only through approvals. A promote never removes a key: one only in the
+  target stays. A row's `per_environment` says why the key probably differs between the two by
+  design, so clients leave it unticked unless asked: the target's own credential (it's linked
+  there), a link to a resource of the source's (live or dynamic; a managed link gets a credential of
+  the target's own, so only a changed key counts), or, for a key the target already has, a name that
+  says it's an address (`*_URL`, `_URI`, `_DSN`, `_HOST`, `_HOSTNAME`, `_ENDPOINT`, `_DOMAIN`,
+  `_ORIGIN`) or a credential (a word `strength.rs` counts: `SECRET`, `PASSWORD`, `TOKEN`, `API_KEY`…).
+  A key the target lacks is what promoting is for, so its name never does. Doppler and Infisical
+  don't copy across environments blind either: Doppler's change requests show "the sets of secret
+  changes presented in a diff format" before anything merges
+  (<https://docs.doppler.com/docs/change-requests>), and Infisical's overview compares environments
+  side by side before a value moves
+  (<https://infisical.com/docs/documentation/platform/secrets-mgmt/project>).
+  - **Dashboard:** Compare ticks every key the plan would add or change except those with a
+    `per_environment` (shown beside the key), and Review lists the ticked keys as added or changed
+    with their fingerprints. A row's values are masked until its reveal, which reads both sides
+    through `…/secrets/{key}/value` (audited, so only for whoever may reveal them). Promoting
+    takes a confirm naming the target ("Promote 3 keys into Staging", or "Open a change request in
+    Production"). A folder's own Promote opens the same review with its selection ticked.
+  - **CLI:** `roll secrets promote` with no keys takes the keys without a `per_environment`
+    (`--all` takes those too; named keys are taken as named), prints them (`+` added, `~` changed,
+    fingerprints, then what it left out and why) and asks on a terminal. With no terminal it
+    refuses unless `--yes`. `--dry-run` only prints (`--json`: the plan).
 
 ## Links
 
@@ -3887,7 +3920,7 @@ roll secrets mount   .env [--format dotenv|json] [--allow NAME] # a named pipe e
 roll secrets envs    ls | add NAME [--base ENV --ephemeral] | rename OLD NEW | rm NAME [--yes] | recover NAME | order A B C
 roll secrets history [KEY]   roll secrets rollback --to SEQ | --at TIME
 roll secrets diff    --from development --to staging | --file .env   # two environments, or a local copy
-roll secrets promote --from development --to staging [KEY…]
+roll secrets promote --from development --to staging [KEY… | --all] [--dry-run | --yes]   # lists what it adds and overwrites, then asks
 roll secrets audit   [--key KEY] [--format csv|jsonl] | verify [--since TIME] [--file F --jwks F]
 roll secrets events  [--kinds K,…] [--env ENV] [--after SEQ] [--follow]   # the events feed ("Events")
 roll secrets syncs   ls | add KIND --target name=value… | run ID | rm ID
@@ -7208,8 +7241,19 @@ approval). A request:
   principal with `admin`);
 - applies as one change when approved (`…/apply`), and only if no key it touches changed since it
   was opened (otherwise it is `stale` and must be refreshed);
-- can be applied without approvals by a caller with `admin` passing `{"bypass": true}`. The bypass
-  is recorded in the audit log.
+- can be applied without approvals by a caller with `admin` passing `{"bypass": true, "reason":
+  "…"}` (`roll secrets requests apply ID --bypass --reason …`). The reason is required (a 400
+  without one; at most 500 characters) and the audit log's `approval.bypass` row carries it
+  ("applied req_… without approval: <reason>"); a rollback's `bypass` takes one the same way. The
+  dashboard asks for it in a confirm step, never on a plain click;
+- names its author as the audit log does: `by` is an admin's session as its person (`usr_…`), a
+  token as itself (a request an admin opened before this was recorded as `operator` and answers
+  its person), `author` the person it counts as on approvals (a person's own token is them), and
+  `yours` says the caller opened it, so a client offers them no Approve (the API refuses their
+  review: "the author of a request can't review it"). The dashboard shows the project member's
+  handle for a `usr_…` and "waiting for another person" to its author;
+- shows a reviewer each item's value diff inline, masked until that row's reveal:
+  `…/requests/{id}/values?key=K&path=/f` answers that one item and audits only its key.
 
 Rotation of a managed link and dynamic leases on a protected environment don't need approval: they
 don't change what the secret is, only its credential.
@@ -7771,15 +7815,15 @@ isn't in the workspace is 404.
 | `POST /environments/{env}/diff` | `{dotenv} \| {json}, path?` | `{added, changed, same, missing, references, linked}`: a local copy against the folder by fingerprint, names only (`reveal`, audited) |
 | `POST /environments/{env}/import` | `{dotenv \| json, path?, overwrite?, replace?, message?, request?, if_seq?}` (`json`'s array items may say `sensitive: true`: the key gets the tag) | 201 `Applied & {skipped}` or `{request, skipped}` |
 | `GET /environments/{env}/changes/{seq}?state=` | | `ChangeDetail` (a personal value's item only for its owner; 404 for a change that only wrote another person's; fingerprints only where the caller may reveal the key: `null` in an item, `""` in `state`) |
-| `POST /environments/{env}/rollback` | `{to?: seq, at?: ms, message?, bypass?}` | 201 `Applied` (shared keys and the caller's own personal values) |
+| `POST /environments/{env}/rollback` | `{to?: seq, at?: ms, message?, bypass?, reason?}` (`reason` required with `bypass`, audited) | 201 `Applied` (shared keys and the caller's own personal values) |
 | `GET /compare?from=&to=&path=` | | `Compare` |
-| `POST /environments/{env}/promote?from=` | `{path?, keys?, message?}` | 201 `Applied` |
+| `POST /environments/{env}/promote?from=` | `{path?, keys?, message?, dry_run?}` | 201 `Applied`; with `dry_run`, 200 `PromotePlan` and nothing written |
 | `GET /environments/{env}/requests?state=&limit=&before=` | | `Request[]`, newest first (200 at most); with `limit` (1-200) or `before`: `{requests: Request[], next?}`, `next` the next page's `before` while more may follow (`state` filters in SQL, one of `Request.state`'s or a 400, folder reach after it: a page is read again, 10 times at most, until it's full) |
 | `POST /environments/{env}/requests` | `Batch` | 201 `Request` of the shared ops (the caller's `type: "personal"` ops are written with it, needing no approval; 400 when there are no others) |
 | `GET /environments/{env}/requests/{id}` | | `Request` |
-| `GET /environments/{env}/requests/{id}/values` | | `RequestValue[]` (`reveal`; audited: the value now and the one proposed) |
+| `GET /environments/{env}/requests/{id}/values?key=&path=` | | `RequestValue[]` (`reveal`; audited: the value now and the one proposed; `key`: that item alone, 404 when the request doesn't change it) |
 | `POST /environments/{env}/requests/{id}/review` | `{verdict: "approve"\|"reject", comment?}` | `Request` |
-| `POST /environments/{env}/requests/{id}/apply` | `{bypass?}` | `Request` |
+| `POST /environments/{env}/requests/{id}/apply` | `{bypass?, reason?}` (`reason` required with `bypass`, audited) | `Request` |
 | `POST /environments/{env}/requests/{id}/close` | | `Request` |
 | `GET /links` | | `LinkTarget[]` |
 | `GET /leases` | | `Lease[]` |
@@ -8038,7 +8082,8 @@ type Cell = { fp: string; version: number; updated_at: number; link: Link | null
 type Compare = { from: string; to: string; path: string; rows: { key: string; status: "same" | "different" | "only_from" | "only_to" | "hidden"; from: number | null; to: number | null }[] };
 type Request = { id: string; environment: string; path: string; message: string; by: string; at: number; state: "open" | "approved" | "rejected" | "applied" | "closed" | "stale"; items: Item[]; reviews: { by: string; verdict: "approve" | "reject"; comment: string; at: number }[]; approvals: number; approvals_needed: number; applied_seq: number | null };
 type Compare = { from: string; to: string; path: string; rows: { key: string; status: "same" | "different" | "only_from" | "only_to"; from: number | null; to: number | null }[] };
-type Request = { id: string; environment: string; path: string; message: string; by: string; at: number; state: "open" | "approved" | "rejected" | "applied" | "closed" | "stale"; items: Item[]; reviews: { by: string; verdict: "approve" | "reject"; comment: string; at: number; gates?: (string | null)[]; person?: string /* the person behind by: a session and their own tokens are one approver */ }[]; approvals: number; approvals_needed: number; gates: { path?: string; approvals: number; approvers?: string[]; approved: number }[]; applied_seq: number | null; action?: "delete_environment" | "rotate"; outcome?: string /* a leak's rotation applied after its key was rotated meanwhile: "already rotated (…)", nothing issued */ };
+type Request = { id: string; environment: string; path: string; message: string; by: string /* usr_… for an admin's session, token:… */; author: string /* the person it counts as on approvals */; yours: boolean /* the caller opened it: no Approve */; at: number; state: "open" | "approved" | "rejected" | "applied" | "closed" | "stale"; items: Item[]; reviews: { by: string; verdict: "approve" | "reject"; comment: string; at: number; gates?: (string | null)[]; person?: string /* the person behind by: a session and their own tokens are one approver */ }[]; approvals: number; approvals_needed: number; gates: { path?: string; approvals: number; approvers?: string[]; approved: number }[]; applied_seq: number | null; action?: "delete_environment" | "rotate"; outcome?: string /* a leak's rotation applied after its key was rotated meanwhile: "already rotated (…)", nothing issued */ };
+type PromotePlan = { from: string; to: string; path: string; request: boolean /* it would open a change request */; rows: (Item & { per_environment?: string /* why it probably differs by design: left unticked */ })[] }; // POST …/promote with dry_run
 type FolderPolicy = { path: string; approvals: number; approvers: string[]; created_at: number; created_by: string };
 type LinkTarget = { kind: string; ref: string; name: string; fields: { field: string; label: string; modes: Link["mode"][]; secret: boolean; suggest: string; credential?: string }[] };
 type Lease = { id: string; environment: string; path: string; key: string; kind: "dynamic" | "retired"; link: Link | null; consumer: string; issued_at: number; expires_at: number; revoked_at: number | null };

@@ -441,7 +441,8 @@ export type DecidedBy =
   | { kind: "rule"; index: number; hash: string; text: Rule }
   | { kind: "temporary"; approval?: string; text: Rule }
   | { kind: "session"; text: Rule }
-  | { kind: "ask_otherwise" };
+  | { kind: "ask_otherwise" }
+  | { kind: "never"; index: number; text: Never; allowed_by?: DecidedBy };
 
 /** "The token's rule 2: Postgres · delete · pa", for an audit row. */
 export function decidedByText(d: DecidedBy): string {
@@ -454,6 +455,8 @@ export function decidedByText(d: DecidedBy): string {
       return `Their role: ${describeRule(d.text)}`;
     case "ask_otherwise":
       return "No rule: the token asks for anything else";
+    case "never":
+      return `Refused by guardrail ${d.index + 1}: ${describeNever(d.text)}${d.allowed_by ? `. ${decidedByText(d.allowed_by)} had allowed it` : ""}`;
   }
 }
 
@@ -533,6 +536,34 @@ export interface Policy {
   oauth_clients?: string[];
   /** Minutes a request that asks a person waits for one (1 to 1,440; 10 when left out). */
   approval_wait_minutes?: number | null;
+  /** Guardrails: what nobody may do, whatever their token or role allows (only the operator's own token passes). */
+  never?: Never[];
+  /** Admins pass the guardrails too (off: they bind admins). Only the operator's own token turns it on. */
+  exempt_admins?: boolean;
+}
+
+/** One of the policy's guardrails (`never`): a rule's shape with no effect. */
+export interface Never {
+  product: string;
+  resources?: Rule["resources"];
+  actions: Action[];
+  environments?: string[];
+  paths?: string[];
+  keys?: string[];
+  /** Only requests made through roll's MCP server. */
+  agents_only?: boolean;
+  /** Why, shown in the refusal. */
+  reason?: string;
+}
+
+/** A guardrail in words: "never delete postgres in production (agents only)", as roll says it. */
+export function describeNever(n: Never): string {
+  const parts = [`never ${n.actions.join(", ")} ${n.product === "*" ? "anything" : n.product}`];
+  if (Array.isArray(n.resources)) parts.push(n.resources.map((r) => ("project" in r ? `project ${r.project}` : r.index ? `${r.id}/${r.index}` : r.id)).join(", "));
+  if (n.environments?.length) parts.push(`in ${n.environments.join(", ")}`);
+  if (n.paths?.length) parts.push(`under ${n.paths.join(", ")}`);
+  if (n.keys?.length) parts.push(`keys ${n.keys.join(", ")}`);
+  return `${parts.join(" ")}${n.agents_only ? " (agents only)" : ""}`;
 }
 
 /** One of the policy's `agents_ask`: a product (or "*"), its actions and environments (all when left out). */
@@ -635,6 +666,49 @@ function query(q: object): string {
   for (const [k, v] of Object.entries(q)) if (v !== undefined && v !== "") p.set(k, String(v));
   const s = p.toString();
   return s ? `?${s}` : "";
+}
+
+/** One principal that can do it (`GET /v1/access/reach`; docs/permissions.md, "Who can do X"). */
+export interface ReachLine {
+  kind: "operator" | "admin" | "person" | "everyone" | "token" | "oauth" | "machine_client" | "enterprise_app" | "workload";
+  id: string;
+  name: string;
+  user?: string;
+  handle?: string;
+  /** `ask`: a person approves each request. */
+  outcome: "allow" | "ask";
+  /** The first of its rules with that effect. */
+  rule?: Rule;
+  /** A person's: the project and role that give it, or their own resource. */
+  role?: { project: string; role: string } | { own: true };
+  ask_otherwise?: boolean;
+  expires_at?: number;
+  last_used_at?: number;
+}
+
+export interface Reach {
+  product: string;
+  resource: string | null;
+  action: Action;
+  lines: ReachLine[];
+  total: number;
+  /** The id to ask `after` for the next page. */
+  next: string | null;
+  /** Set when the product decides people's own reach itself: they aren't listed. */
+  people?: string;
+  /** A guardrail refuses it: everyone it binds is left out. */
+  never?: { index: number; text: string; entry: Never };
+  /** An agents-only guardrail refuses it through MCP: nobody left out. */
+  agents_never?: { index: number; text: string; entry: Never };
+}
+
+/** What gives a principal its reach, in words. */
+export function reachWhy(l: ReachLine): string {
+  if (l.role && "role" in l.role) return `${l.role.role} in ${l.role.project}`;
+  if (l.role) return "their own";
+  if (l.rule) return describeRule(l.rule);
+  if (l.ask_otherwise) return "asks for anything else";
+  return "everything";
 }
 
 /** Where the audit log streams to (a SIEM): signed batches of new rows, in order. */
@@ -913,6 +987,9 @@ export const accessApi = {
   revoke: (id: string) => call<Grant>("DELETE", token(id)),
   /** The live tokens that need attention, each with its findings and their fixes. */
   checkup: () => call<Checkup[]>("GET", "/v1/access/checkup"),
+  /** Who can do one action on one resource, a page by id (an admin's; a person gets their own lines). */
+  whoCan: (q: { product: string; resource?: string; action: Action; environment?: string; index?: string; limit?: number; after?: string }) =>
+    call<Reach>("GET", `/v1/access/reach${query(q)}`),
   activity: (days = 7) => call<Activity>("GET", `/v1/access/activity?days=${days}`),
   /** The caller's newest `n` alerts, newest first (`?last=`: a person's are their own). */
   latestAlerts: async (n = 20) => (await call<{ events: Alert[] }>("GET", `/v1/access/alerts?last=${n}`)).events.slice().reverse(),
@@ -934,7 +1011,7 @@ export const accessApi = {
   denyToken: (id: string) => call<Grant>("POST", `${token(id)}/deny`),
   /** What the evaluator would decide for a request, without running it (`token`: the operator asks for one). */
   check: (method: string, path: string, opts: { body?: unknown; token?: string } = {}) =>
-    call<{ decision: "allow" | "ask" | "deny"; product?: string; action?: Action; resource?: string | null; route?: string; why?: string; rule?: DecidedBy | null }>(
+    call<{ decision: "allow" | "ask" | "deny"; product?: string; action?: Action; resource?: string | null; route?: string; why?: string; rule?: DecidedBy | null; code?: "policy_never"; guardrail?: { index: number; text: string; entry: Never } }>(
       "POST",
       "/v1/access/check",
       { method, path, ...opts },
