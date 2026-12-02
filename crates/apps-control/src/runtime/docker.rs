@@ -1974,7 +1974,8 @@ async fn drop_dead_relays(key: &str) {
     let Ok(on) = docker(&["ps", "-a", "--filter", &format!("network={OPEN_BUILD_NETWORK}"), "--filter", &format!("label={LABEL}.role=egress"), "--format", "{{.Names}}"]).await else { return };
     for relay in on.lines().map(str::trim).filter(|r| r.starts_with(super::egress::NAME_PREFIX) && !r.starts_with(&ours)) {
         let Ok(src) = docker(&["inspect", "-f", "{{range .Mounts}}{{.Source}}{{end}}", relay]).await else { continue };
-        if !src.trim().is_empty() && !std::path::Path::new(src.trim()).exists() {
+        // Gone for certain: a directory this process may not read (another rolld's) is no proof.
+        if !src.trim().is_empty() && matches!(std::fs::symlink_metadata(src.trim()), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
             let _ = docker(&["rm", "-f", relay]).await;
         }
     }
