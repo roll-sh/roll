@@ -596,6 +596,10 @@ pub fn open(args: &crate::Args, home: &Path, workspace: Arc<roll_workspace::Work
     // rows), and deliveries outside it (notices, syncs, sinks), so a slow platform holds up neither.
     sweeper(secrets.clone(), "local", Secrets::sweep_local);
     sweeper(secrets.clone(), "outbound", Secrets::sweep_outbound);
+    // Rotations that wait on a product (a leaked live link's: roll apps may redeploy for 15
+    // minutes), and live ones whose node stopped midway: a task of their own, so neither of the
+    // others waits for them, and often, so a leak's rotation starts within seconds.
+    sweeper_every(secrets.clone(), "rotations", Secrets::sweep_rotations, 5);
     // Public certificates' orders wait on DNS and the CA (minutes): a task of their own, often, so a
     // new one or a renewal asked for starts within seconds.
     sweeper_every(secrets.clone(), "public-certs", Secrets::sweep_public_certs, 5);
@@ -1192,7 +1196,7 @@ impl LinkProvider for Postgres {
     /// role, one password, which stops working for new logins at once): with one, the rotation is
     /// roll apps' own (`…/links/postgres/{ref}/rotate`), so it redeploys the service with the new
     /// password before it ends the old one's sessions, and the person needs deploy on the service
-    /// as well. With none, pg-control's `app-role {"rotate": true}` (reveal on the project), which
+    /// as well. With none, pg-control's `app-role {"rotate": true}` (admin on the project, since #1585), which
     /// ends no session. Refused when something of roll apps' runs with the role and it can't
     /// redeploy it: an environment with data of its own on the branch, or roll apps on other
     /// nodes only (this one can't ask which services link it).
@@ -1209,8 +1213,7 @@ impl LinkProvider for Postgres {
                 // roll apps never rotates.
                 let held = rt.block_on(apps.environments_holding("postgres", id)).map_err(asking)?;
                 if !held.is_empty() {
-                    let envs: Vec<String> = held.iter().map(|(service, env)| format!("{service}'s {env}")).collect();
-                    return Err(Error::Conflict("conflict", format!("postgres {ref}'s branch {name} is the data of roll apps' environments {}, whose deployments log in with its role: a new password would cut their new connections, and roll apps rotates a service's link to the database, never an environment's own branch", envs.join(", "))).into());
+                    return Err(Error::Conflict("conflict", apps_control::rotate::held_by_environments_refusal(r#ref, &name, &held)).into());
                 }
                 match b["parent_id"].is_null() {
                     true => rt.block_on(apps.services_linking("postgres", r#ref)).map_err(asking)?,
@@ -1219,7 +1222,7 @@ impl LinkProvider for Postgres {
             }
             Some(AppsAt::Not(cluster)) => {
                 if apps_control::rotate::runs_on(cluster).map_err(|e| Error::Unavailable(e.to_string()))? {
-                    return Err(Error::Conflict("conflict", format!("roll apps runs on other nodes of this deployment and not on this one, so which of its deployments log in with postgres {ref}'s credential can't be asked here: rotate it through a node that runs roll apps (ROLL_PRODUCTS with apps)")).into());
+                    return Err(Error::Conflict("conflict", apps_control::rotate::runs_elsewhere_refusal(r#ref)).into());
                 }
                 vec![]
             }
