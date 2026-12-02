@@ -4,7 +4,10 @@
 
 - **Live:** whatever `deploy/cloud/deploy.sh status` (or `curl https://api.roll.sh/v1/info`, its
   `commit` and `started_at`) says. Merges deploy on their own again since 68c117c (2026-11-28
-  18:05 UTC), after 15 days of rollbacks: nine green deploys by 2026-11-29 00:50.
+  18:05 UTC), after 15 days of rollbacks: nine green deploys by 2026-11-29 00:50. On 2026-12-01
+  four merges in a row deployed on their own (f29391597, eac210432, 72eec6ae8, 55b89a8c5, live at
+  22:33 UTC), and the first build under the 75-minute time box (a9b68c0a3) took 33 minutes at a
+  9.8 GB peak with no swap used.
 - **The cause of those rollbacks** (#1307): the system database (PlanetScale Postgres,
   `max_connections` 50) ran out of connections. A node of the new build opened about 13 under
   `ROLL_SYSTEM_DB_CONNECTIONS=8`. The canary fit; the roll's extra node exited 1 at startup

@@ -1516,12 +1516,17 @@ async fn a_repo_service_builds_its_plan_deploys_on_push_and_rolls_back_without_a
 /// one is refused with why, and the list pages back through all of them.
 /// `builder = "buildpacks"`: the builder is asked for the lifecycle's build (the pinned
 /// builder's phases as a step, the app on its run image) and the image deploys as any other; an
-/// image setting that isn't one `FROM` word is refused.
+/// image setting that isn't one `FROM` word is refused, and so is a base on a private address or
+/// one of roll apps' own images (another service's build), in a setting or a Dockerfile (#1515).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_buildpacks_service_builds_with_the_lifecycle() {
     let w = world().await;
-    let bad = json!({ "project": w.project, "name": "bp", "source": {"kind": "repo", "repo": "acme/site"}, "build": {"builder": "buildpacks", "builder_image": "x\nRUN id"} });
-    assert_eq!(call(&w.api, "POST", "/v1/apps/services", Some(bad)).await.0, StatusCode::BAD_REQUEST);
+    for image in [json!({"builder_image": "x\nRUN id"}), json!({"builder_image": "169.254.169.254/x"}), json!({"run_image": "roll-apps-abc:dep_1"})] {
+        let mut build = json!({"builder": "buildpacks"});
+        build.as_object_mut().unwrap().extend(image.as_object().unwrap().clone());
+        let bad = json!({ "project": w.project, "name": "bp", "source": {"kind": "repo", "repo": "acme/site"}, "build": build });
+        assert_eq!(call(&w.api, "POST", "/v1/apps/services", Some(bad)).await.0, StatusCode::BAD_REQUEST, "{image}");
+    }
     let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "bp", "source": {"kind": "repo", "repo": "acme/site"}, "build": {"builder": "buildpacks"} }))).await;
     assert_eq!(st, StatusCode::CREATED, "{svc}");
     let id = svc["id"].as_str().unwrap().to_string();
@@ -1531,6 +1536,14 @@ async fn a_buildpacks_service_builds_with_the_lifecycle() {
     for line in [format!("FROM {} AS build", apps_build::buildpacks::BUILDER), "/cnb/lifecycle/builder -platform".into(), format!("FROM {}\n", apps_build::buildpacks::RUN_IMAGE), "ENTRYPOINT [\"/cnb/roll/start\"]".into()] {
         assert!(df.contains(&line), "no {line:?} in {df}");
     }
+    // The tree's own Dockerfile on another service's image: its build fails before it runs.
+    let builds = w.fake.built.lock().len();
+    w.code.push("d0d0d0d0d0d0", "a base of another's", &[("Dockerfile", "FROM node:22 AS deps\nFROM roll-apps-abc:dep_1\nCOPY --from=deps /a /a\n")]);
+    let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "df", "source": {"kind": "repo", "repo": "acme/site"} }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{svc}");
+    let d = settled(&w, svc["id"].as_str().unwrap(), "production", svc["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    assert!(d["status"] == "failed" && d["error"].as_str().unwrap_or_default().contains("roll-apps-abc:dep_1 is one of roll apps' own images"), "{d}");
+    assert!(w.fake.built.lock()[builds..].iter().all(|(_, df)| !df.contains("roll-apps-abc")), "never built");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3863,6 +3876,29 @@ async fn a_private_previews_services_reach_each_other() {
     // A link followed again by someone already in: its token off the URL the app sees.
     let (_, _, body) = ask("GET", &api_h, "/cart?roll_share=x&y=1", &[("cookie", &cookie)]).await;
     assert_eq!(body["query"], "y=1", "{body}");
+    // A grant in a URL becomes a cookie on a navigation only: any page can put the URL in an
+    // `<img>`, and the cookie would sign the reviewer in as its owner's guest.
+    struct Shared;
+    #[async_trait]
+    impl apps_control::integrations::PreviewShares for Shared {
+        async fn live(&self, _service: &str, _env: &str, token: &str, _followed: bool) -> Option<apps_control::integrations::Share> {
+            (token == "share-1").then_some(apps_control::integrations::Share { ends_ms: i64::MAX / 2, notes: true })
+        }
+        async fn note(&self, _service: &str, _env: &str, _token: &str, _body: &[u8]) -> Result<String, (u16, String)> {
+            Err((404, String::new()))
+        }
+        async fn notes(&self, _service: &str, _env: &str, _token: &str, _path: &str) -> Vec<apps_control::integrations::Note> {
+            Vec::new()
+        }
+    }
+    w.apps.set_preview_shares(Arc::new(Shared));
+    let shared = format!("/__roll/pass?roll_share=share-1&from={}&to=%2F", q(&web));
+    let image = [("sec-fetch-mode", "no-cors"), ("sec-fetch-dest", "image")];
+    let (st, hd, _) = ask("GET", &api_h, &shared, &image).await;
+    assert!(st == StatusCode::FORBIDDEN && hd.get("set-cookie").is_none() && hd["cache-control"] == "no-store" && hd["referrer-policy"] == "no-referrer", "{st} {hd:?}");
+    assert_eq!(ask("GET", &api_h, "/?roll_share=share-1", &image).await.0, StatusCode::FORBIDDEN, "nor the share link itself");
+    let (st, hd, _) = ask("GET", &api_h, &shared, &[("sec-fetch-mode", "navigate"), ("sec-fetch-dest", "document")]).await;
+    assert!(st == StatusCode::FOUND && hd["set-cookie"].to_str().unwrap().starts_with("roll_share_pv-1=share-1;"), "{st} {hd:?}");
     // 4. A cookie's request another site's page made (its Origin): 403, never the app's; the
     // preview's own page's goes on, and one without the cookie reads why.
     let (st, hd, _) = ask("POST", &api_h, "/cart", &[("cookie", &cookie), ("origin", "http://shop-pv-2.apps.localhost:7080")]).await;
@@ -3930,9 +3966,16 @@ async fn a_private_previews_services_reach_each_other() {
     r.extensions_mut().insert(roll_auth::SignedIn { user: "usr_ada".into(), handle: "ada".into(), admin: true, code_owner: None, session: "ses_1".into() });
     let t: Value = serde_json::from_slice(&w.api.clone().oneshot(r).await.unwrap().into_body().collect().await.unwrap().to_bytes()).unwrap();
     let url = t["url"].as_str().unwrap_or_else(|| panic!("{t}"));
-    let (st, hd, _) = ask("GET", &web2_h, &path_of(url, &web2), &[("cookie", &format!("roll_visit_state_pv-2={state}"))]).await;
-    assert_eq!(st, StatusCode::FOUND, "{hd:?}");
+    let state_cookie = format!("roll_visit_state_pv-2={state}");
+    let (st, hd, _) = ask("GET", &web2_h, &path_of(url, &web2), &[("cookie", &state_cookie), ("sec-fetch-mode", "cors"), ("sec-fetch-dest", "empty")]).await;
+    assert!(st == StatusCode::FORBIDDEN && hd.get("set-cookie").is_none(), "a ticket opens nothing but a navigation: {hd:?}");
+    let (st, hd, _) = ask("GET", &web2_h, &path_of(url, &web2), &[("cookie", &state_cookie), ("sec-fetch-mode", "navigate"), ("sec-fetch-dest", "document")]).await;
+    assert_eq!(st, StatusCode::FOUND, "and stays for one: {hd:?}");
     let session = hd["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
+    // Her session and a share link's cookie (one another page planted): she's herself.
+    let (_, _, alone) = ask("GET", &web2_h, "/me", &[("cookie", &session)]).await;
+    let (st, _, both) = ask("GET", &web2_h, "/me", &[("cookie", &format!("roll_share_pv-2=share-1; {session}"))]).await;
+    assert!(st == StatusCode::OK && alone["visitor"].is_string() && both["visitor"] == alone["visitor"] && both["cookie"] == "", "{alone} {both}");
     let signed_in = || ask("GET", &web2_h, "/x", &[("cookie", session.as_str()), ("sec-fetch-dest", "document")]);
     let (st, hd, _) = signed_in().await;
     let first = hd["location"].to_str().unwrap().to_string();
@@ -4696,7 +4739,7 @@ async fn a_project_that_requires_signed_images_refuses_unsigned_ones() {
 /// of the copy's own that is recorded until it's ended, the source's extensions made first by
 /// the database's owner; a target with tables, a private source, another project's roll database
 /// (by a token, or by the session a token acts within) and an extension the target can't have
-/// are refused.
+/// are refused. A variable naming a port on this host's loopback is never served by it (#1497).
 #[tokio::test]
 async fn a_data_copy_runs_postgres_tools_with_the_source_in_their_environment_and_refuses_what_it_must() {
     let w = world_full(|c| c.allow_private = false, false, |_| {}).await;
@@ -4709,7 +4752,12 @@ async fn a_data_copy_runs_postgres_tools_with_the_source_in_their_environment_an
         "INSIDE_URL": "postgres://old:s3cr3t-in@10.0.0.5/shop",
         "ORDERS_URL": "postgres://app:s3cr3t-orders@db.roll.test:5432/orders",
         "APP_DATABASE_URL": "postgres://roll_app1:s3cr3t-app@db.roll.test:5432/main",
+        "SIDE": "http://127.0.0.1:2222/",
     }, "seal": ["OLD_DATABASE_URL"]});
+    // URLs reached as Docker's links reach them, even on 2222 (as if a roll product listened
+    // there): only what the copy reads is under test.
+    let links = w._dir.path().join("links");
+    w.fake.use_links(apps_control::runtime::links::Links::new(links.clone()).allowing([2222]));
     assert_eq!(call(&w.api, "PATCH", &format!("{env}/variables"), Some(vars)).await.0, StatusCode::OK);
     // Nothing to copy into yet; then the service's own link.
     let (st, e) = call(&w.api, "POST", &copy, Some(json!({"from_var": "OLD_DATABASE_URL"}))).await;
@@ -4763,6 +4811,7 @@ async fn a_data_copy_runs_postgres_tools_with_the_source_in_their_environment_an
     let (job, log) = ended(job["id"].as_str().unwrap().to_string()).await;
     assert_eq!((job["status"].as_str(), job["exit_code"].as_i64()), (Some("succeeded"), Some(0)), "{job} {log}");
     assert!(log.contains("public.users: 2 rows") && log.contains("copied 2 tables, 7 rows in "), "{log}");
+    assert!(!links.join("2222").join("s.sock").exists(), "the app's variables are read, never served");
     // Two containers: the look, then the copy.
     let ran = w.fake.copies.lock().clone();
     assert_eq!(ran.iter().map(|s| s.vars.iter().find(|(n, _)| n == "ROLL_COPY_STEP").map(|(_, v)| v.as_str())).collect::<Vec<_>>(), [Some("look"), Some("copy")]);
@@ -9453,7 +9502,7 @@ async fn a_forks_tree_cant_read_a_private_previews_grants() {
     assert_eq!(settled(&w, &id, "pv-1", d["id"].as_str().unwrap()).await["status"], "active");
     let h = host(&e["url"]);
     let get = |path: String, cookie: Option<String>| {
-        let mut r = Request::builder().uri(path).header("host", &h).header("accept", "text/html").header("sec-fetch-dest", "document");
+        let mut r = Request::builder().uri(path).header("host", &h).header("accept", "text/html").header("sec-fetch-mode", "navigate").header("sec-fetch-dest", "document");
         if let Some(c) = cookie {
             r = r.header("cookie", c);
         }

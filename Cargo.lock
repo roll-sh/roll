@@ -284,6 +284,7 @@ name = "apps-build"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "roll-net",
  "roll-secrets-ref",
  "serde",
  "serde_json",
@@ -291,6 +292,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "toml",
+ "url",
 ]
 
 [[package]]

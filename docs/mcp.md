@@ -76,7 +76,7 @@ secrets (102, ~14k), search (69, ~10k), code (50), previews (49) and tasks (47);
 p99 in release (`tools_list_cost`, an ignored test: linear in the tools, 3.2 ms for 149), and a
 client keeps it for a minute (`ttlMs`). Connect to `/v1/mcp?toolsets=postgres,code` (or send `X-MCP-Toolsets: postgres,code`) to
 list only those products' tools, as GitHub's MCP server does; the access tools (approvals,
-`access_check`) are always listed. Redis alone is 13 tools and the access tools 13, ~2.9k
+`access_check`) are always listed. Redis alone is 13 tools and the access tools 14, ~3k
 tokens instead of ~85k. A product too big for some clients on its own splits into areas, as GitHub's server splits its
 toolsets: apps is `apps.observe` (logs, metrics, errors, traces, vitals, CSP reports, SLOs, usage, push,
 events: 31 tools, ~5.3k tokens), `apps.deploy` (deploys, promotions, rollbacks, jobs, cron runs,
@@ -1865,6 +1865,7 @@ previews are listed once those products are on.
 | `access_activity` | How agents used roll's MCP server lately: per tool (calls, refused, failed, average, median, p95 and longest duration, last call), per connection and per day. A person's are their own connections'. | `GET /v1/access/activity` |
 | `access_send_feedback` | Tell roll's operator what got in the way (what it was doing, what happened, what it expected): kept on the alert feed as `agent_feedback`, withheld in lockdown, 20 an hour per token. Changes nothing. | `POST /v1/access/feedback` |
 | `access_checkup` | The live tokens that need attention (everything, never expires, unused, narrower, roams), most serious first, each with its fix. A person's are their own. | `GET /v1/access/checkup` |
+| `access_who_can` | Who can do one action on one resource: every token, connection, machine client, enterprise app, workload, person (by project role), admin and the operator, allow or ask, with the rule or role that gives it (names only; admin, a person sees their own). | `GET /v1/access/reach` |
 | `access_list_tokens` | Tokens and OAuth connections you may see (rules, expiry, last use; never a secret). | `GET /v1/access/tokens` |
 | `access_get_token` | One token. | `GET /v1/access/tokens/{id}` |
 | `access_tighten_token` | A token's rules narrowed to what it used (a proposal; applying it is the operator's). | `GET /v1/access/tokens/{id}/tighten` |
@@ -2668,8 +2669,13 @@ code's tools through `/v1/mcp?toolsets=code`, where their session decides throug
    could have replaced its body, and says so in the query's `notices` and on the trigger's
    comment; the same for a trigger's or rule's function on a superuser's table, which runs as
    the operator whose `INSERT` fires it (a `SECURITY DEFINER` one made `SECURITY INVOKER`, since
-   its owner could drop that at any time): docs/permissions.md, "SQL as the superuser runs in a
-   database it doesn't own");
+   its owner could drop that at any time); and an owner's `ALTER DATABASE main SET role =
+   <itself>` would make every new session of the superuser's the owner's, under row-level
+   security it forced, so roll's own sessions start as the superuser, checked (`role=none` and
+   `row_security=off` at connect, then `roles::NO_TRIGGERS`: `SET ROLE NONE`, and no superuser
+   no SQL), and the take-back resets the database's `role`, `session_authorization`,
+   `row_security`, `search_path` and `default_transaction_read_only` and says so in
+   `notices`: docs/permissions.md, "SQL as the superuser runs in a database it doesn't own");
    `what_needs_me` (#597); query parameters and body fields held to their routes by tests
    (#589, #594), apps' S3 and bucket drains and `apps_import` (#584, #592), a PagerDuty key
    redacted outside queues (#586); `previews_wait` (#555), 2026-07-28's resource-not-found
