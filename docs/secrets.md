@@ -949,6 +949,23 @@ roll secrets unseal                                   # each holder: their share
   every restart (a deploy, a crash, a rolling upgrade, one node at a time) needs a threshold of
   holders again. Where that's too much for routine restarts, KMS (`ROLL_SECRET_KEY_KMS`) is the
   unattended choice, with the shares kept for recovery.
+- **Beyond AWS KMS, and FIPS (decided 2026-12-02, not built yet).** AWS KMS is the only outside root
+  of trust today. These come next, in this order:
+  - **One wrapper interface for the deployment key.** AWS KMS becomes one implementation of it.
+    Then Google Cloud KMS and Azure Key Vault (Managed HSM where the customer has it), so a
+    deployment on any of the three clouds keeps its key in its own cloud. Then PKCS#11 (AWS
+    CloudHSM, Thales Luna, YubiHSM), for a key that never leaves FIPS 140-3 Level 3 hardware.
+    Then Vault/OpenBao Transit, for teams moving from Vault.
+  - **One wrapper at a time,** with `_PREVIOUS` for rotation, as `ROLL_SECRET_KEY_KMS` has now.
+    The key shares stay the recovery path whatever wraps the key.
+  - **A FIPS build** (`--features fips`) of `rolld` and `roll`. All their cryptography goes through
+    aws-lc-rs's FIPS 140-3 validated module (AES-256-GCM, HKDF-SHA256, SHA-2, HMAC, ECDSA P-256),
+    and TLS goes through rustls on that module. What the module can't do is refused, never done
+    another way. X25519 sealed resolves, for example, use a P-256 ECDH box in a FIPS build, and
+    the clients learn that from the answer.
+  - **Why this order:** customers ask first for their own cloud's KMS (Infisical, Doppler and 1Password
+    each offer AWS, GCP and Azure), then for HSM custody when an audit asks for it. A FIPS build is
+    a packaging choice that changes no format for anyone who doesn't use it.
 
 ## Model
 
@@ -1589,21 +1606,29 @@ A link is `{kind, ref, field, mode, options}`:
     product's own route is called in process through rolld's gate as whoever asked (a person as
     their session is now, a token as its rules; the operator and roll's own work, a leak's
     rotation, as the operator), so roll-access decides it as their own request would be (reveal
-    on the database), and the product's audit names them. Who can't be asked as (a workload
-    identity's login, a sync) gets a 403.
+    on the database; `admin` on the project for a Postgres link's, since roll MCP's #1585), and
+    the product's audit names them. Who can't be asked as (a workload identity's login, a sync)
+    gets a 403. A leak's automatic rotation goes as the operator.
   - **Recorded when it may have changed.** A product that fails after it swapped the credential
     (a 5xx; roll apps' 409 for a redeploy that failed and kept the new password) still moves
     every reader on: the folders' digests move, the syncs that push it check theirs, and the
     `secrets.rotate` row says it failed and may have changed (`rotation.failed`), before the
     error is the answer.
   - **One at a time, answered within a minute.** A rotation claims the resource
-    (`live_rotations`) before its product is asked; asking again while it runs answers that one
-    with a 202 and `pending: {kind, ref, started_at}`, and starts none. The request waits 50 s at
-    most (the edge cuts one at 100 s): past that it's a 202 with the same `pending`, and the
-    rotation goes on and records itself as it ends. `roll secrets rotate` says it's still going.
-    A claim lapses after 20 minutes (a node that stopped midway). A leak's rotation is never
-    answered by one already running (the leaked value may be the password it set): it fails with
-    a 409, and the leak's `rotation.failed` says so.
+    (`live_rotations`, with who asked and the key it was asked for) before its product is asked;
+    asking again while it runs answers that one with a 202 and
+    `pending: {kind, ref, started_at, key}`, and starts none. The request waits 50 s at most (the
+    edge cuts one at 100 s): past that it's a 202 with the same `pending`, whatever the link's mode
+    (a managed link's issue can be slow too), and the rotation goes on and records itself as it
+    ends. `roll secrets rotate` says it's still going. A leak's rotation is never answered by one
+    already running (the leaked value may be the password it set): it fails with a 409, and the
+    leak's `rotation.failed` says so.
+  - **Recorded when its node stopped.** A claim lapses after 20 minutes: its node stopped between
+    asking the product and recording the answer, so the credential may have changed. The
+    sweeper (every 5 s), or the next rotation that takes the claim over, records it in the write
+    that lets it go: a `secrets.rotate` row as whoever asked it, "the rotation started at … didn't
+    finish (its node stopped midway)", with `rotation.failed`, as for a product that failed after
+    the swap. Then every reader moves on, and the syncs that push it check theirs.
 - **`managed`** (an access key pair, a stream API key): roll secrets asks the product to issue a
   credential, stores it as the secret's value (encrypted, versioned), and can **rotate** it, on
   demand or every `rotate_days`. Rotation issues a new credential, makes it the current version, and
@@ -1771,7 +1796,7 @@ its network. Every credential of the link is one of two roles:
   (above), it's asked of the product as the caller:
   - **No roll apps service links the database** (or the link names a branch other than the
     root, whose role no service holds): roll Postgres' `POST …/app-role {"rotate": true}`
-    (`Control::rotate_app_role`; reveal on the project) sets a new one on the compute before
+    (`Control::rotate_app_role`; `admin` on the project since #1585) sets a new one on the compute before
     roll keeps it. Sessions the old one opened stay until they end, and the answer says that
     anything else holding the old URL (a `roll run`, a script, a value someone exported)
     connects again with the new one.
@@ -1788,8 +1813,10 @@ its network. Every credential of the link is one of two roles:
     redeploy: an environment with data of its own whose branch is the link's (roll apps rotates
     a service's link, never an environment's own branch), or roll apps running on other nodes
     of the deployment and not on the one that took the request (it can't ask which services
-    link the database: rotate it through a node that runs roll apps). A node with no roll apps
-    anywhere on its fleet goes straight to roll Postgres.
+    link the database: rotate it through a node that runs roll apps). roll apps counts as
+    running elsewhere while its notifier's lease is held: not expired, by a live member of the
+    cluster. So a fleet that turned roll apps off everywhere goes straight to roll Postgres once
+    that lease expires, and so does a node with no roll apps anywhere on its fleet.
 
   roll apps' own rotation of the link changes the same role, so a resolve reads the new one
   either way.
@@ -4496,7 +4523,11 @@ webhook design do.
     once, through the same rotate path as `…/rotate` and the schedule, with **no grace**. The leaked value is the old one, so the old
     credential is retired now and revoked as soon as the new one is stored. A failed revoke goes to
     the sweeper and is retried a minute later. Whatever still holds the old value stops working
-    until it reads again.
+    until it reads again. A live link's resource is queued (`leak_rotations` state `queued`) and
+    rotated by the sweeper within seconds, each claimed in a write first: its product can take
+    minutes (roll apps redeploys for up to 15), and what found the leak (a change's read, the
+    merge queue, a land, a push scan) never waits for it. Its `rotation.succeeded` or
+    `rotation.failed` follows the `secret.leaked` event.
 - **Who may report a leak that rotates.** roll code's own finds (a change's added lines, a repo
   scan) rotate as `roll:leaks`: nobody's say-so starts them. A report (`POST …/leaks` with
   `leaked: true`) rotates a key only where the reporter itself may rotate it, `write` at its
@@ -7381,6 +7412,21 @@ approved it (in order: two people when a policy asks for two), and until when a 
 allows it. The dashboard's audit log and an environment's
 activity show it as "approved by …". This is how roll secrets does access requests (a time-boxed
 `reveal` an approver grants, as Infisical's and 1Password's): a token that asks for `reveal`.
+
+**Time-boxed elevation for people (decided 2026-12-02, not built yet).** This is the design in
+docs/members-v1-1.md, with option (a) of each of its open decisions:
+- **D13, off by default:** a project admin enables an elevation policy per project.
+- **D14, approvals:** 1, or 2 when the elevation reaches a protected environment, as change
+  requests count them.
+- **D15, admin accounts:** they may approve, as the operator anywhere.
+- **D16, what an elevation counts for:** doing the work only, never deciding for others (reviews,
+  accepts, `approve-run`, approvers, members, tokens, decoys).
+- **D17, length:** 8 hours by default, at most a day.
+
+Why: least privilege until someone asks for more, the same approval count as change requests, and
+no way for an elevation to approve its own escalations. These are Infisical's access requests',
+Akeyless's and Vault's control groups' defaults, or stricter. Each one can be loosened later
+without a migration.
 Listing metadata isn't audited. Revealing, exporting, resolving and every write are.
 
 **An admin account's session** acts with the operator's rights but is recorded as its person:

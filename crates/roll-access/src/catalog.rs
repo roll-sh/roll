@@ -187,11 +187,12 @@ pub(crate) fn secret_path(p: &str) -> Option<String> {
     roll_secrets_ref::folder(p)
 }
 
-/// A worker's `run.scale.stream` or `run.scale.vhost`: apps reads that stream group's lag, or
-/// that vhost's queue's depth, for it (read on the stream or queue).
+/// A worker's `run.scale.stream`, `run.scale.vhost` or `run.scale.redis`: apps reads that stream
+/// group's lag, that vhost's queue's depth, or a queue's length in that Redis, for it (read on the
+/// stream, queue or Redis).
 fn apps_scale(b: &Value) -> Vec<Lent> {
     let lent = |kind: &str, field: &str| b.pointer(&format!("/run/scale/{field}")).and_then(Value::as_str).map(|s| Lent { kind: kind.into(), r#ref: s.into(), action: Action::Read, folder: None, key: None });
-    lent("stream", "stream").into_iter().chain(lent("queue", "vhost")).collect()
+    lent("stream", "stream").into_iter().chain(lent("queue", "vhost")).chain(lent("redis", "redis")).collect()
 }
 
 /// A web service's `run.push`: apps reads each stream for it as a consumer group (read on it), and
@@ -1121,12 +1122,27 @@ fn apps_git_login_action(b: &Value) -> Action {
 /// A new apps notification: a webhook (the default) answers its signing secret once, so `reveal`;
 /// a Slack, Discord or email one (the project's owner) answers none, so `write`.
 fn apps_notification_action(b: &Value) -> Action {
+    if mails_the_project(b) {
+        return Action::Admin;
+    }
     match b["kind"].as_str() {
         // Nothing comes back from these (an on-call key was the caller's to begin with).
         // (`chat` is refused here: its own route makes one.)
         Some("slack" | "discord" | "teams" | "googlechat" | "email" | "pagerduty" | "opsgenie" | "chat") => Action::Write,
         _ => Action::Reveal,
     }
+}
+
+/// An apps notification's edit: `reveal` (it can send a webhook more), `admin` when it mails the
+/// project's admins or members.
+fn apps_notification_edit_action(b: &Value) -> Action {
+    if mails_the_project(b) { Action::Admin } else { Action::Reveal }
+}
+
+/// An email notification to the project's admins or members (`to`): it mails people, as a chat
+/// install posts as them, so it's an admin's call.
+fn mails_the_project(b: &Value) -> bool {
+    matches!(b["to"].as_str(), Some("admins" | "members"))
 }
 
 /// A new apps service: `deploy` unless its source is an upload (which deploys only with `roll up`).
@@ -1237,6 +1253,8 @@ const TASKS_SECRETS: &[&str] = &["headers"];
 const STORAGE_SECRETS: &[&str] = &["webhook_secret", "secret_access_key", "session_token", "anon_key", "service_key"];
 const QUEUE_SECRETS: &[&str] = &["password", "urls", "password_hash"];
 const SEARCH_SECRETS: &[&str] = &["password"];
+/// A preview's answer: its link and each service's and earlier push's carry the link's access token.
+const PREVIEW: &[&str] = &["share_url"];
 
 const PG: &[&str] = &["id"];
 const REPO: &[&str] = &["owner", "repo"];
@@ -1593,9 +1611,10 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/search/clusters/{id}/password", "search", ADMIN, one(PG, "cluster")).capable(&[Action::Reveal]).lends(Lend::Each(search_secret_write)),
     // A deleted cluster back (its id still resolves while it is kept): a write, like a create.
     row("POST", "/v1/search/clusters/{id}/restore", "search", W, one(PG, "cluster")),
-    // A branch's indices back to a copy of it (roll previews' restore points): it discards what
+    // A cluster's indices back in place, to a moment inside its history (`at`, keeping an undo
+    // copy) or to a copy of it (`from`: previews' restore points, an undo copy): it discards what
     // was written since, so a delete, as every reset is; the copy named in the body is one the
-    // caller may write (search checks it).
+    // caller may write, and whose IP allowlist admits it (search checks both).
     row("POST", "/v1/search/clusters/{id}/reset", "search", D, one(PG, "cluster")),
     // Any request as the cluster's owner. One that answers or sets a credential (decided by
     // search on the API the cluster routes it to) needs reveal too: the gate says whether the
@@ -2010,7 +2029,8 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/apps/projects/{project}/notifications", "apps", Act::Body(apps_notification_action), one(&["project"], "project")),
     row("DELETE", "/v1/apps/projects/{project}/notifications/{nid}", "apps", W, one(&["project"], "project")),
     // An edit can send a webhook more (events, environments, services): reveal, as a drain's edit is.
-    row("PATCH", "/v1/apps/projects/{project}/notifications/{nid}", "apps", REVEAL, one(&["project"], "project")),
+    // Making one or changing it to mail the project's admins or members is admin.
+    row("PATCH", "/v1/apps/projects/{project}/notifications/{nid}", "apps", Act::Body(apps_notification_edit_action), one(&["project"], "project")),
     row("POST", "/v1/apps/projects/{project}/notifications/{nid}/test", "apps", W, one(&["project"], "project")),
     // A chat install posting the project's events with buttons people answer as themselves: admin,
     // and a person's call besides (roll apps refuses a token: who administers the install is asked).
@@ -2065,7 +2085,7 @@ static ROWS: &[Row] = &[
     // admin on the service (its credentials), and reveal on the resource, as linking it.
     row("POST", "/v1/apps/services/{id}/links/{kind}/{ref}/rotate", "apps", ADMIN, one(PG, "service")).lends(Lend::Path("kind", "ref")).needs_too(apps_rotate_also),
     row("*", "/v1/apps/services/{id}", "apps", M, one(PG, "service")),
-    // A worker scaled on a stream group's lag or a queue's depth has apps read it for it, and a web service's
+    // A worker scaled on a stream group's lag or a queue's depth (a roll queue's, a Redis list's) has apps read it for it, and a web service's
     // pushes consume one (and dead-letter into it): read there too, write with a dead letter.
     row("PATCH", "/v1/apps/services/{id}", "apps", Act::Body(apps_patch_action), one(PG, "service")).lends(Lend::Each(apps_patch_lends)),
     row("*", "/v1/apps/services/{id}/", "apps", M, one(PG, "service")),
@@ -2207,10 +2227,14 @@ static ROWS: &[Row] = &[
     row("PUT", "/v1/apps/services/{id}/environments/{env}/sandboxes/{sbx}/files", "apps", ADMIN, one(PG, "service")).env(EnvFrom::Param("env")),
     // ── previews (feature/roll-previews, docs/previews.md) ──
     // A preview's link carries its access token (`share_url`, also each service's and earlier
-    // ones'): the link is a credential, as its QR code is.
-    row("GET", "/v1/previews", "previews", R, list("id")).reveals(&["share_url"]),
+    // ones'): the link is a credential, as its QR code is. Every route that answers a preview has
+    // its own row hiding it (`PREVIEW`): a prefix row's `reveals` would refuse the prefix's other
+    // answers that aren't JSON (a crop, a recording, a log stream, a 204) to a grant without
+    // reveal. `rolld/tests/auth.rs` calls every route of the product with such a grant.
+    row("GET", "/v1/previews", "previews", R, list("id")).reveals(PREVIEW),
     // Its project is the body's `project` (or `X-Roll-Project`, which must name the same one).
-    row("POST", "/v1/previews", "previews", W, Tgt::Create { project: None, place: None, id_field: "id" }).env(EnvFrom::Fixed("preview")).project_in_body("project"),
+    // One already there is answered as it is.
+    row("POST", "/v1/previews", "previews", W, Tgt::Create { project: None, place: None, id_field: "id" }).env(EnvFrom::Fixed("preview")).project_in_body("project").reveals(PREVIEW),
     // Each event is its project's: a member, or a token held to some projects, follows theirs
     // (a deleted preview's event too: its project still resolves).
     row("GET", "/v1/previews/events", "previews", R, Tgt::List { items: Some("events"), id_field: "project", kind: Some("project") }),
@@ -2219,6 +2243,8 @@ static ROWS: &[Row] = &[
     // A project's preview settings carry the variable values every preview's services get
     // (`env`, and per service `env_for`): API keys among them. A preview's own are reveal.
     row("GET", "/v1/previews/projects/{project}/settings", "previews", R, one(&["project"], "project")).reveals(&["env", "env_for"]),
+    // Setting them answers them all, values too: admin, hidden as reading them is.
+    row("PUT", "/v1/previews/projects/{project}/settings", "previews", ADMIN, one(&["project"], "project")).reveals(&["env", "env_for"]),
     // A project's open notes across its previews: each note is its preview's (`preview`), so a
     // grant that names some previews answers theirs and no others. The handler narrows by the
     // same decision before it pages them; this filters what it answers too.
@@ -2230,15 +2256,20 @@ static ROWS: &[Row] = &[
     // A deploy hook's answer is its secret URL (shown once), as the bypass's is.
     row("POST", "/v1/previews/projects/{project}/hooks", "previews", REVEAL, one(&["project"], "project")),
     row("DELETE", "/v1/previews/projects/{project}/hooks/{hook}", "previews", ADMIN, one(&["project"], "project")),
-    row("GET", "/v1/previews/{id}", "previews", R, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(&["share_url"]),
-    row("DELETE", "/v1/previews/{id}", "previews", D, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
+    row("GET", "/v1/previews/{id}", "previews", R, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW),
+    row("DELETE", "/v1/previews/{id}", "previews", D, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW),
     row("*", "/v1/previews/{id}/", "previews", M, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
-    row("POST", "/v1/previews/{id}/reset", "previews", D, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
+    // Kept longer, built again, put to sleep, woken: each answers the preview.
+    row("POST", "/v1/previews/{id}/keep", "previews", W, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW),
+    row("POST", "/v1/previews/{id}/refresh", "previews", W, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW),
+    row("POST", "/v1/previews/{id}/sleep", "previews", W, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW),
+    row("POST", "/v1/previews/{id}/wake", "previews", W, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW),
+    row("POST", "/v1/previews/{id}/reset", "previews", D, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW),
     // Putting a restore point back replaces the data the preview has now, as a reset does.
-    row("POST", "/v1/previews/{id}/restore-points/{point}/restore", "previews", D, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
-    row("POST", "/v1/previews/{id}/rehearse", "previews", D, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
+    row("POST", "/v1/previews/{id}/restore-points/{point}/restore", "previews", D, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW),
+    row("POST", "/v1/previews/{id}/rehearse", "previews", D, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW),
     // An earlier push it no longer keeps, started again (its 410 page's button, from roll).
-    row("POST", "/v1/previews/{id}/pushes/{revision}/start", "previews", W, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
+    row("POST", "/v1/previews/{id}/pushes/{revision}/start", "previews", W, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW),
     // Its recent GETs, and with `replay_writes` its kept writes, asked of it and main's preview
     // again: the writes only on fresh copies of both previews' data, deleted after, so nothing
     // the previews serve from changes: write, as a visit's own write is. With `replay_login` it
@@ -2295,12 +2326,12 @@ static ROWS: &[Row] = &[
     row("GET", "/v1/previews/{id}/mail/{mail}", "previews", REVEAL, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
     // Accepting a visual change is a person's call (with `visual_review = "required"` previews
     // refuses tokens anyway): admin, so a write token can't wave its own diff through.
-    row("POST", "/v1/previews/{id}/visual/accept", "previews", ADMIN, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
-    row("POST", "/v1/previews/{id}/visual/refuse", "previews", ADMIN, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
-    row("POST", "/v1/previews/{id}/regressions/accept", "previews", ADMIN, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
+    row("POST", "/v1/previews/{id}/visual/accept", "previews", ADMIN, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW),
+    row("POST", "/v1/previews/{id}/visual/refuse", "previews", ADMIN, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW),
+    row("POST", "/v1/previews/{id}/regressions/accept", "previews", ADMIN, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW),
     // Letting a fork's pull request run with the project's data (a Git URL service's preview,
     // roll code's `approve-run`): a person's call, as accepting a visual change is.
-    row("POST", "/v1/previews/{id}/approve", "previews", ADMIN, one(PG, "preview")).env(EnvFrom::Fixed("preview")),
+    row("POST", "/v1/previews/{id}/approve", "previews", ADMIN, one(PG, "preview")).env(EnvFrom::Fixed("preview")).reveals(PREVIEW),
     // ── roll code ──
     row("GET", "/v1/code", "code", R, Tgt::AnyGrant),
     row("GET", "/v1/code/health", "code", R, Tgt::AnyGrant),
@@ -2575,6 +2606,10 @@ mod tests {
         assert_eq!(apps_git_login_action(&serde_json::json!({ "username": "x", "secret": "GIT_TOKEN" })), Action::Deploy, "a project secret sent to the source's host");
         assert_eq!(apps_git_login_action(&serde_json::json!({ "username": "x", "password": "p" })), Action::Write);
         assert_eq!(apps_notification_action(&serde_json::json!({ "kind": "slack", "url": "https://hooks.slack.com/x" })), Action::Write);
+        // Email that mails the project's people is an admin's call, made or changed.
+        assert_eq!(apps_notification_action(&serde_json::json!({ "kind": "email", "to": "members" })), Action::Admin);
+        assert_eq!(apps_notification_action(&serde_json::json!({ "kind": "email", "to": "author" })), Action::Write);
+        assert_eq!(apps_notification_edit_action(&serde_json::json!({ "to": "admins" })), Action::Admin);
         let dep = find("POST", "/v1/apps/services/{id}/environments/{env}/deploys", "x").unwrap();
         assert_eq!(dep.row.action("POST", &[("env".into(), "production".into())], None), Action::Deploy);
         // Past a deploy freeze: a person's call (admin), never a deploy token's.

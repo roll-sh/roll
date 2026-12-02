@@ -337,6 +337,10 @@ struct Check {
     /// (`never` entries with `agents_only`) hold it too. A check made through MCP is one.
     #[serde(default)]
     agent: bool,
+    /// Decided at this time (RFC 3339) instead of now: the rules' time windows (docs/permissions.md,
+    /// "Time windows"). What the token holds (its expiry, rules allowed for a while) is as now.
+    #[serde(default)]
+    at: Option<String>,
 }
 
 /// What the evaluator would decide for a request, without running it: the builder's "test this
@@ -350,6 +354,7 @@ async fn check(State(a): S, ext: Extensions, Json(c): Json<Check>) -> crate::Res
     // `named`: the grant the rules are (or would be) and its temporary rules' approvals, to name the
     // rule that decides ([`crate::store::Grant::decided`]).
     let now = code_sql::now_ms();
+    let at = crate::parse_at(c.at.as_deref(), now)?;
     let (scope, ask_otherwise, user, named) = match (&who, &c.token, c.rules.clone()) {
         (_, Some(_), Some(_)) => return Err(Error::BadRequest("token or rules, not both: rules are checked as a token nobody made yet".into())),
         (_, None, Some(rules)) => {
@@ -401,12 +406,14 @@ async fn check(State(a): S, ext: Extensions, Json(c): Json<Check>) -> crate::Res
         // An admin signed in acts as the operator, held by the guardrails all the same: decided as
         // every rule allowed, then the guardrails.
         (Who::Operator, None, None) if ext.get::<roll_auth::SignedIn>().is_some_and(|u| u.admin) && !a.policy_now().never.is_empty() && !a.policy_now().exempt_admins => {
-            let all = roll_auth::scope::Rule { product: "*".into(), resources: roll_auth::scope::Resources::All, environments: None, paths: None, unprotected: false, keys: None, actions: Action::ALL.iter().map(|x| (*x, roll_auth::scope::Effect::Allow)).collect() };
+            let all = roll_auth::scope::Rule { product: "*".into(), resources: roll_auth::scope::Resources::All, environments: None, paths: None, unprotected: false, keys: None, hours: None, actions: Action::ALL.iter().map(|x| (*x, roll_auth::scope::Effect::Allow)).collect() };
             (Scope(vec![all]), false, None, None)
         }
         (Who::Operator, None, None) => return Ok(Json(json!({ "decision": "allow", "why": "the operator may do everything" }))),
         (Who::User(_), None, None) => return Err(Error::BadRequest("name the token to check (token), or the rules one would have (rules)".into())),
     };
+    // Every rule's window decided for the time asked about.
+    let scope = scope.at(at);
     // A person's token is decided as the gate decides it: as a person's grant (a canvas counts
     // only where it trusts) unless they're an admin, whose token is the operator's, narrowed.
     // A token whose person can't sign in is dead at the gate: so it is here.
@@ -1286,6 +1293,11 @@ async fn remembered(a: &Arc<Access>, id: &str, remember: Option<&str>) -> crate:
     if asked_for(&found).is_some() {
         return Err(Error::BadRequest("an access request is for the time it asked: approve it as it is".into()));
     }
+    // The token's rules allow it already: the yes lets this destination through for the flow
+    // guard's hour by itself (docs/mcp.md, "Flow guard"), and a rule would add nothing.
+    if found.flow.is_some() {
+        return Err(Error::BadRequest("the flow guard asked this (the token's rules allow it): approving it lets this destination through for an hour; approve it once".into()));
+    }
     // What needs several people is approved once each time: a rule for a while would let the next
     // ones through with fewer.
     if let Some(g) = a.policy().gates(&found).first() {
@@ -1395,6 +1407,7 @@ pub(crate) fn rule_of(found: &crate::store::Approval) -> crate::Result<roll_auth
         // A request about one secret key remembers that key alone (a rule limited to it).
         // The one key it was about: a lend's (it's another product's route), or the path's.
         keys: (found.product == "secrets").then(|| found.scope_key.clone().or_else(|| catalog::secret_key_in(&found.path))).flatten().map(|k| vec![k]),
+        hours: None,
         actions: [(action, roll_auth::scope::Effect::Allow)].into_iter().collect(),
     })
 }
@@ -1524,6 +1537,7 @@ async fn request_access(State(a): S, ext: Extensions, Json(r): Json<AccessReques
             scope_key: None,
             wait_ms,
             also: None,
+            flow: None,
         })
     })
     .await?;

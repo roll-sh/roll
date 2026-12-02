@@ -77,6 +77,14 @@ pub trait Brancher: Send + Sync {
     /// out once).
     async fn branch(&self, parent: &str, name: &str, mode: Mode) -> anyhow::Result<Branched>;
 
+    /// Branch `parent` as `name` holding its structure and the rows `rules` choose, every
+    /// foreign key holding ([`Mode::Subset`]), or find the branch of `parent` already named `name`
+    /// and make its rows that subset again (a crash may have left it half copied). Only for a
+    /// kind that [`Kind::has_subset_mode`].
+    async fn subset(&self, _parent: &str, _name: &str, _rules: &crate::settings::SubsetRule) -> anyhow::Result<Branched> {
+        anyhow::bail!("a {} branch can't be a subset", self.kind().as_str())
+    }
+
     /// Make `branch` the parent's current state again. Its ref may be new.
     async fn reset(&self, parent: &str, branch: &str, kept: Option<&str>, name: &str, mode: Mode) -> anyhow::Result<Branched>;
 
