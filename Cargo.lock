@@ -7302,6 +7302,7 @@ dependencies = [
  "roll-cluster",
  "roll-net",
  "roll-oidc",
+ "roll-secrets-chain",
  "roll-secrets-ref",
  "roll-workspace",
  "serde",
