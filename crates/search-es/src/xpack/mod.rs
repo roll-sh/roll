@@ -64,6 +64,8 @@ pub struct Runtime {
     pub verified: parking_lot::Mutex<HashSet<[u8; 32]>>,
     /// The `jwt` realms' fetched public keys ([`security::jwt`]).
     pub jwks: security::jwt::KeyCache,
+    /// Which stored role mappings are valid, per cluster state ([`security::mapping`]).
+    pub role_mappings: security::mapping::Valid,
     /// Results of async searches, ES|QL / SQL / EQL async queries and SQL cursors.
     pub results: async_results::Results,
     /// Trained model deployments.

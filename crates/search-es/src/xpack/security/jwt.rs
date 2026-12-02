@@ -234,9 +234,17 @@ impl Config {
         }
         // An issuer that signs for everyone (GitHub Actions, Google, Entra…): the realm names one
         // of its tenants in its subjects, or anyone's token would sign in (roll-oidc's rule).
+        //
+        // roll-oidc's rule reads `*` globs. A realm's patterns are richer (Lucene's `?` and
+        // `/regex/`, `mapping::pattern_matches`), so they reach the rule in its own terms: a
+        // regex is refused outright for such an issuer, and every `?` (escaped or not) counts
+        // as a `*`, so a tenant part with one is open. `allowed_subjects` compare exactly.
         if roll_oidc::open_to_others(&issuer, "*").is_some() {
-            let all = subjects.iter().chain(&subject_patterns);
-            let shape = all.clone().find_map(|s| roll_oidc::open_to_others(&issuer, s)).or_else(|| (subjects.is_empty() && subject_patterns.is_empty()).then(|| roll_oidc::open_to_others(&issuer, "*")).flatten());
+            if let Some(p) = subject_patterns.iter().find(|p| p.len() >= 2 && p.starts_with('/') && p.ends_with('/')) {
+                return Err(bad(format!("realm [{name}]: {issuer} signs for everyone: [allowed_subject_patterns] can't hold a regular expression ([{p}]) for it; name its tenant literally")));
+            }
+            let globs: Vec<String> = subject_patterns.iter().map(|p| p.replace('?', "*")).collect();
+            let shape = subjects.iter().chain(&globs).find_map(|s| roll_oidc::open_to_others(&issuer, s)).or_else(|| (subjects.is_empty() && subject_patterns.is_empty()).then(|| roll_oidc::open_to_others(&issuer, "*")).flatten());
             if let Some(shape) = shape {
                 return Err(bad(format!("realm [{name}]: {issuer} signs for everyone: [allowed_subjects] or [allowed_subject_patterns] must name one of its tenants, {shape}")));
             }
@@ -666,6 +674,42 @@ fn verify(cluster: &Cluster, realm: &Config, jwt: &Jwt<'_>, client_auth: Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A shared issuer's tenant must be literal in the realm's own pattern language: `?` and
+    /// `/regex/` open it as `*` does (round 2's M1), on every shared issuer.
+    #[test]
+    fn subject_patterns_name_a_shared_issuers_tenant_literally() {
+        let parse = |issuer: &str, patterns: &[&str]| {
+            let mut s = Map::new();
+            for (k, v) in [("allowed_issuer", Value::from(issuer)), ("allowed_audiences", Value::from("svc")), ("allowed_signature_algorithms", Value::from("HS256")), ("client_authentication.type", Value::from("none"))] {
+                s.insert(k.into(), v);
+            }
+            s.insert("allowed_subject_patterns".into(), Value::Arr(patterns.iter().map(|p| Value::from(*p)).collect()));
+            let mut secrets = Map::new();
+            secrets.insert("hmac_key".into(), Value::from("sealed"));
+            Config::parse("idp", 1, true, &s, &secrets)
+        };
+        let google_qs = "?".repeat(21);
+        let entra = "https://login.microsoftonline.com/00000000-0000-0000-0000-00000000c0d2/v2.0";
+        let ado = "https://vstoken.dev.azure.com/00000000-0000-0000-0000-00000000a0b1";
+        for (issuer, open, pinned) in [
+            ("https://token.actions.githubusercontent.com", vec!["repo:?????/app:*", "/repo:acme.+/", "repo:acme/?pp:*"], "repo:acme/app:*"),
+            ("https://token.actions.githubusercontent.com/acme-corp", vec!["repo:?????/app:*", "/.+/"], "repo:acme/app:ref:refs/heads/main"),
+            ("https://gitlab.com", vec!["project_path:????/app:*", "/project_path:.+/"], "project_path:acme/app:*"),
+            ("https://app.terraform.io", vec!["organization:???:*", "/organization:[a-z]+:.*/"], "organization:acme:*"),
+            ("https://agent.buildkite.com", vec!["organization:???:*", "/.+/"], "organization:acme:*"),
+            ("https://accounts.google.com", vec!["/[0-9]+/", google_qs.as_str(), "1?"], "112233445566778899001"),
+            (entra, vec!["/.+/", "/eid1/?"], "/eid1/c/pub/t/dGVzdA/a/dGVzdA/sc/org-1/sc-1"),
+            (ado, vec!["sc://o/proj/???", "p://o/proj/?", "/sc:.+/"], "sc://o/proj/conn"),
+        ] {
+            for p in open {
+                assert!(parse(issuer, &[p]).is_err(), "{issuer} took [{p}]");
+            }
+            assert!(parse(issuer, &[pinned]).is_ok(), "{issuer} refused its own tenant [{pinned}]");
+        }
+        // Not a shared issuer: the realm's whole pattern language.
+        assert!(parse("https://idp.example.com", &["/svc-.+/", "svc-???"]).is_ok());
+    }
 
     #[test]
     fn only_jws_shaped_bearer_values_reach_the_realms() {

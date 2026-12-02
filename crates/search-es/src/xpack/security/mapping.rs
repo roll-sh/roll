@@ -178,6 +178,21 @@ fn eval_with(rule: &Value, user: &User<'_>, m: &Matcher) -> bool {
     }
 }
 
+/// The names of the stored role mappings whose rules are valid ([`validate`]), checked once per
+/// cluster state (its `state_uuid`) rather than on every sign-in and job run.
+#[derive(Default)]
+pub struct Valid(parking_lot::Mutex<Option<(String, std::sync::Arc<std::collections::HashSet<String>>)>>);
+
+fn valid(cluster: &Cluster, st: &crate::meta::ClusterState) -> std::sync::Arc<std::collections::HashSet<String>> {
+    if let Some((_, names)) = cluster.xpack.role_mappings.0.lock().as_ref().filter(|(uuid, _)| *uuid == st.state_uuid) {
+        return names.clone();
+    }
+    let names: std::sync::Arc<std::collections::HashSet<String>> =
+        std::sync::Arc::new(st.metadata.xpack.iter(super::users::MAPPINGS).filter(|(_, m)| m.get("rules").is_some_and(|r| validate(r).is_ok())).map(|(n, _)| n.clone()).collect());
+    *cluster.xpack.role_mappings.0.lock() = Some((st.state_uuid.clone(), names.clone()));
+    names
+}
+
 /// A role template as stored: Elasticsearch keeps the template object as a JSON string, with its
 /// `format` (`string` unless given).
 pub fn stored_template(t: &Value) -> EsResult<Value> {
@@ -202,10 +217,11 @@ pub fn roles(cluster: &Cluster, user: &User<'_>) -> EsResult<Vec<String>> {
     let mut out = std::collections::BTreeSet::new();
     let mut model = None;
     let matcher = Matcher::default();
-    for (_, m) in st.metadata.xpack.iter(super::users::MAPPINGS) {
+    let valid = valid(cluster, &st);
+    for (name, m) in st.metadata.xpack.iter(super::users::MAPPINGS) {
         // A mapping stored before rules were checked, holding one that doesn't parse or a
         // pattern that doesn't compile, maps nothing: it never fails open inside `except`.
-        if m.get("enabled").and_then(Value::as_bool) == Some(false) || !m.get("rules").is_some_and(|r| validate(r).is_ok() && eval_with(r, user, &matcher)) {
+        if m.get("enabled").and_then(Value::as_bool) == Some(false) || !valid.contains(name) || !m.get("rules").is_some_and(|r| eval_with(r, user, &matcher)) {
             continue;
         }
         if let Some(Value::Arr(roles)) = m.get("roles") {

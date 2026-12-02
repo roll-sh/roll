@@ -77,7 +77,11 @@ is roll-oidc's `open_to_others`: a realm whose `allowed_issuer` signs for everyo
 Actions, GitLab, Google, Entra, Azure DevOps…) must name one of that issuer's tenants in
 `allowed_subjects` or `allowed_subject_patterns`, or anyone's token would sign in. It is never
 optional. It also knows every spelling of such an issuer: a trailing `/`, and Google's
-scheme-less `accounts.google.com`.
+scheme-less `accounts.google.com`. Its `*` globs are what workload identities write; a realm's
+`allowed_subject_patterns` are richer (`?` and `/regex/`, as role mappings read them). So for
+a shared issuer the realm refuses a regex pattern outright, and hands the rule each pattern with
+every `?` turned into `*`. A tenant written with `?` (`repo:?????/app:*`) is as open as one
+written with `*`.
 
 A realm matches `iss` **byte for byte**, as Elasticsearch's `allowed_issuer` does. It takes an
 `allowed_issuer` only in OpenID Connect's one form: an `https://` URL with its host in lower

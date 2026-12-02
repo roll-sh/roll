@@ -465,7 +465,7 @@ impl<'a> Jwt<'a> {
         };
         let header: Json = b64(h).and_then(|b| serde_json::from_slice(&b).ok()).ok_or_else(|| invalid("the identity token's header isn't valid"))?;
         let alg = match header.get("alg").and_then(Json::as_str) {
-            Some(a) => Alg::parse(a).ok_or_else(|| invalid(format!("the identity token is signed with {a}: RS256 and ES256 are taken")))?,
+            Some(a) => Alg::parse(a).ok_or_else(|| invalid(format!("the identity token is signed with {a}, which roll doesn't verify")))?,
             None => return Err(invalid("the identity token's header has no alg")),
         };
         if header.get("crit").is_some() {
