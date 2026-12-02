@@ -889,6 +889,10 @@ fn buildpacks_build_what_roll_cant_and_are_suggested() {
         "ENTRYPOINT [\"/cnb/roll/start\"]",
     ]);
     assert!(base_images(&p.dockerfile).is_empty(), "both images pinned: nothing to watch");
+    // A cron names no process: the default one if any, never a demand for web, nor web's release.
+    let cron = plan(&tree(&files), &Overrides { builder: Builder::Buildpacks, ..Default::default() }).unwrap();
+    assert_eq!(cron.release, None);
+    assert!(cron.dockerfile.contains("a cron runs its own command") && !cron.dockerfile.contains("made no  process"), "{}", cron.dockerfile);
     // Another builder runs its app on itself unless a run image is named; a start command wins.
     let o = Overrides { builder: Builder::Buildpacks, builder_image: s("paketobuildpacks/builder-jammy-base"), start: s("./bin/serve"), ..Default::default() };
     let p = plan(&tree(&files), &o).unwrap();

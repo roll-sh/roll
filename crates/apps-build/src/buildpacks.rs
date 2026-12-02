@@ -54,7 +54,8 @@ pub(crate) fn plan(tree: &dyn Tree, o: &Overrides, procfile: &BTreeMap<String, S
         (Some(b), None) => b.as_str(),
     };
     check_image("run_image", run).map_err(invalid)?;
-    let process = o.process.as_deref().unwrap_or("web");
+    // A cron names none: its own command runs (`sh -c`), so it takes the default one, if any.
+    let process = o.process.as_deref();
     let mut notes = vec![format!("builder: buildpacks: {builder}'s buildpacks detect and build the tree (the lifecycle runs as a build step, with no Docker socket)")];
     if o.builder_image.is_some() && o.run_image.is_none() {
         notes.push(format!("the app runs on {builder} itself: set run_image to its run image for a smaller image"));
@@ -68,7 +69,10 @@ pub(crate) fn plan(tree: &dyn Tree, o: &Overrides, procfile: &BTreeMap<String, S
     }
     match &o.start {
         Some(start) => notes.push(format!("start is set in the service: {start} runs instead of the buildpacks' processes")),
-        None => notes.push(format!("start: the buildpacks' {process} process, or their default one")),
+        None => notes.push(match process {
+            Some(p) => format!("start: the buildpacks' {p} process, or their default one"),
+            None => "start: the buildpacks' default process, if any (a cron runs its own command)".into(),
+        }),
     }
     for (what, on) in [("packages", !o.packages.is_empty()), ("otel", o.otel), ("profiling", o.profiling)] {
         if on {
@@ -78,7 +82,7 @@ pub(crate) fn plan(tree: &dyn Tree, o: &Overrides, procfile: &BTreeMap<String, S
     let c = Commands { install: None, build: None, start: o.start.as_deref(), custom_install: false, env: &o.build_env, files: &o.build_files };
     let dockerfile = dockerfile(builder, run, process, &c);
     // Heroku's release phase, for the web service, as for a tree roll builds itself.
-    let release = procfile.get("release").filter(|_| process == "web").cloned();
+    let release = procfile.get("release").filter(|_| process == Some("web")).cloned();
     if let Some(cmd) = &release {
         notes.push(format!("pre-deploy: the Procfile's release: {cmd}"));
     }
@@ -138,7 +142,7 @@ fn shell_name(k: &str) -> bool {
     k.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_') && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-fn dockerfile(builder: &str, run: &str, process: &str, c: &Commands<'_>) -> String {
+fn dockerfile(builder: &str, run: &str, process: Option<&str>, c: &Commands<'_>) -> String {
     let mut df = Df::new(c);
     df.from(builder, Some("build"));
     // As the builder's user, which owns /workspace and /layers.
@@ -170,15 +174,21 @@ for t in $types; do ln -s /cnb/lifecycle/launcher "/tmp/roll-cnb/process/$t"; do
 "#,
     );
     // The launcher takes its process from the name it's run by (`/cnb/process/web`).
+    // A cron with neither builds anyway: what it runs is its own command.
     if c.start.is_none() {
+        let none = match process {
+            Some(p) => format!(r#"echo "the buildpacks made no {p} process and no default one (they made: ${{types:-none}}): set the start command" >&2; exit 1"#),
+            None => r#"echo "the buildpacks made no default process (they made: ${types:-none}): a cron runs its own command"; want="#.into(),
+        };
         s.push_str(&format!(
-            r#"want={process}
-[ -e "/tmp/roll-cnb/process/$want" ] || want=$(sed -n 's/^buildpack-default-process-type = "\([A-Za-z0-9._-]*\)"$/\1/p' /layers/config/metadata.toml)
-if [ -z "$want" ] || [ ! -e "/tmp/roll-cnb/process/$want" ]; then echo "the buildpacks made no {process} process and no default one (they made: ${{types:-none}}): set the start command" >&2; exit 1; fi
-echo "it runs the buildpacks' $want process"
-printf '#!/bin/sh\nexec /cnb/process/%s "$@"\n' "$want" > /tmp/roll-cnb/roll/start
+            r#"want={}
+[ -n "$want" ] && [ -e "/tmp/roll-cnb/process/$want" ] || want=$(sed -n 's/^buildpack-default-process-type = "\([A-Za-z0-9._-]*\)"$/\1/p' /layers/config/metadata.toml)
+if [ -z "$want" ] || [ ! -e "/tmp/roll-cnb/process/$want" ]; then {none}; fi
+if [ -n "$want" ]; then echo "it runs the buildpacks' $want process"; printf '#!/bin/sh\nexec /cnb/process/%s "$@"\n' "$want" > /tmp/roll-cnb/roll/start
+else printf '#!/bin/sh\necho "no process to start: a cron runs its own command" >&2\nexit 1\n' > /tmp/roll-cnb/roll/start; fi
 chmod 755 /tmp/roll-cnb/roll/start
-"#
+"#,
+            process.unwrap_or("")
         ));
     }
     // Moved, not copied (they're this step's own files): owned by the builder's user, as the

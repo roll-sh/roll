@@ -226,7 +226,8 @@ impl Control {
     }
 
     /// Give the branch's role `to`, its `app-role:` lock held: set on the compute first, as roll's
-    /// own SQL (catalog names only, no trigger), and kept only once the role has it, as
+    /// own SQL (catalog names only, no trigger; then the statements that set a password are
+    /// forgotten, [`crate::roles::FORGET_PASSWORDS`]), and kept only once the role has it, as
     /// [`Control::ensure_app_role`] does. A crash in between leaves the role with `to` and roll
     /// with the old one, which the next `ensure_app_role` (each deploy runs it) puts back. The
     /// compute's clock once the role has `to`, in unix ms: a session that began before then may
@@ -235,10 +236,11 @@ impl Control {
         let ep = self.store.endpoint_for_branch(&branch.id)?.ok_or_else(|| ControlError::NotFound("primary endpoint".into()))?;
         let quote = |v: &str| format!("'{}'", v.replace('\'', "''"));
         let sql = format!(
-            "{}DO $roll$ BEGIN EXECUTE format('ALTER ROLE %I PASSWORD %L', {}::text, {}::text); END $roll$;",
+            "{}DO $roll$ BEGIN EXECUTE format('ALTER ROLE %I PASSWORD %L', {}::text, {}::text); END $roll$; {}",
             crate::roles::NO_TRIGGERS,
             quote(&branch.id),
-            quote(&crate::roles::scram_verifier(to))
+            quote(&crate::roles::scram_verifier(to)),
+            crate::roles::FORGET_PASSWORDS
         );
         self.query(&ep.id, &sql, SqlAs::Internal).await?;
         self.store.set_app_password(&branch.id, to)?;

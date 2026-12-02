@@ -2,7 +2,7 @@ import { createFileRoute } from "@tanstack/react-router";
 import { createServerFn } from "@tanstack/react-start";
 import { SearchForm } from "@/components/code/search";
 import { SearchResults } from "@/components/repo/search-results";
-import { TableSkeleton } from "@/components/repo/sections";
+import { TableSkeleton } from "@/components/repo/table-skeleton";
 import { ApiError } from "@/lib/code-api";
 import { repoHead } from "@/lib/code-meta";
 import { serverCode } from "@/lib/code-server";

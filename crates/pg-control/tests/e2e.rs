@@ -1204,6 +1204,18 @@ async fn the_root_branchs_owner_role_migrates_and_is_no_superuser() {
     .await
     .unwrap();
 
+    // A deploy from before SCRAM verifiers set the password itself, and `pg_stat_statements`
+    // (every compute preloads it) kept the statement, for anyone holding `pg_read_all_stats` (a
+    // read-only grant) to read: the next deploy forgets it, and nothing roll sends since has it.
+    c.batch_execute("CREATE EXTENSION pg_stat_statements").await.unwrap();
+    c.batch_execute(&format!("DO $roll$ BEGIN EXECUTE format('ALTER ROLE %I LOGIN PASSWORD %L', '{}'::text, '{password}'::text); END $roll$", main.id)).await.unwrap();
+    let recorded = |pw: String| {
+        let c = &c;
+        async move { c.query_one("SELECT count(*) FROM pg_stat_statements WHERE strpos(query, $1) > 0", &[&pw]).await.unwrap().get::<_, i64>(0) }
+    };
+    assert_eq!(recorded(password.clone()).await, 1, "the old deploy's statement is recorded");
+    c.batch_execute("SELECT count(*) AS password FROM t").await.unwrap();
+
     // Made as the superuser since (the SQL editor): the role's once it's asked for again, which
     // each deploy does, with the same password.
     c.batch_execute("CREATE TABLE from_console (id int)").await.unwrap();
@@ -1211,6 +1223,8 @@ async fn the_root_branchs_owner_role_migrates_and_is_no_superuser() {
     assert_eq!(sql_state(&denied), Some(&SqlState::INSUFFICIENT_PRIVILEGE), "{denied:?}");
     let again = h.control.ensure_app_role(&db.project.id, &db.branch.id).await.unwrap();
     assert_eq!(again.app_password, main.app_password);
+    assert_eq!(recorded(password.clone()).await, 0, "a statement with the password is still in pg_stat_statements");
+    assert_eq!(recorded("AS password".into()).await, 1, "an app's statement that only says password keeps its statistics");
     a.batch_execute("ALTER TABLE from_console ADD COLUMN x int").await.unwrap();
     // What a write-only token's SQL makes is `roll_owner`'s, a role made only now: the owner role
     // is its member (roll apps' data copies leave theirs to it too), so it stays the app's to change.
@@ -1227,6 +1241,7 @@ async fn the_root_branchs_owner_role_migrates_and_is_no_superuser() {
     let uri = r["app_connection_uri"].as_str().unwrap();
     let rotated = h.control.branch_in(&db.project.id, &db.branch.id).unwrap().app_password.unwrap();
     assert!(uri.contains(&format!(":{rotated}@")) && rotated != password, "{uri}");
+    assert_eq!(recorded(rotated.clone()).await, 0);
     assert!(h.control.swap_app_password(&db.project.id, &db.branch.id, &password, "other").await.unwrap().is_none(), "only in place of the one it has");
     assert!(h.connect_as(&main.id, &password, &db.ep.id).await.is_err(), "the old password logs in no more");
     tokio::time::sleep(Duration::from_millis(5)).await;
@@ -1238,7 +1253,9 @@ async fn the_root_branchs_owner_role_migrates_and_is_no_superuser() {
     // A branch made now carries the root's role, owning the tables: the branch's own role takes
     // them, and migrates.
     let dev = h.control.create_branch(&db.project.id, "dev", None, None).await.unwrap();
+    assert!(h.connect_as(&main.id, &rotated, &h.primary(&dev).id).await.is_ok(), "the copy has the root's role");
     let dev = h.control.ensure_app_role(&db.project.id, &dev.id).await.unwrap();
+    assert!(h.connect_as(&main.id, &rotated, &h.primary(&dev).id).await.is_err(), "the root's role logs in no more on a branch's copy once that has a role of its own");
     let d = h.connect_as(&dev.id, dev.app_password.as_deref().unwrap(), &h.primary(&dev).id).await.unwrap();
     d.batch_execute("ALTER TABLE t ADD COLUMN dev_note text; ALTER TABLE app_made ADD COLUMN dev_note text; DROP TABLE from_console").await.unwrap();
     assert!(!d.query_one(powers, &[]).await.unwrap().get::<_, bool>(0));

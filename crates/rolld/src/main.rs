@@ -531,7 +531,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // The internal API: every product's routes, and a clear 404 for the ones that are off.
     let mut router = axum::Router::new();
     if let Some(p) = &postgres {
-        router = router.merge(api::router(p.control.clone()));
+        // A direct rotation of a branch's role waits for nothing roll apps runs with it.
+        let guard = apps::AppRoleGuard { postgres: p.control.clone(), apps: apps.as_ref().map_or_else(|| secrets::AppsAt::Not(cluster.clone()), |a| secrets::AppsAt::Here(a.apps.clone())) };
+        router = router.merge(api::router(p.control.clone()).layer(axum::middleware::from_fn_with_state(guard, apps::guard_app_role_rotation)));
     }
     if let Some(r) = &redis {
         router = router.merge(redis_control::api::router(r.control.clone()));
