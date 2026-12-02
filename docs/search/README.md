@@ -1768,8 +1768,9 @@ Then:
   one shard to 65.9M documents / 9.7 GiB on 4 cores, nothing broke; segments pile up past ~20,000
   docs/s a shard):
   - persistent shards merging on more than one thread, with a fleet fairness rule: in review
-    (feature/search-merge-threads: a node pool of `cores / 2` extra threads beside each merging
-    shard's own, split by owner, cluster and shard; docs/search/architecture.md, "Write path");
+    (#1677: a node pool of `cores / 2` extra threads beside each merging shard's own, split by
+    owner, cluster and shard; docs/search/architecture.md, "Write path"; at 1 GiB, 21–50
+    segments against 308–461 on one thread);
   - searches ahead of bulk work on a busy node (a top-10 match: 91 ms at 20,000 docs/s, 2.4 ms
     idle);
   - `search-dev`'s node budget from the cgroup's `memory.max`;
