@@ -600,6 +600,13 @@ function Form({
         >
           <Choice value={s.browser_checks ?? "report"} options={["report", "check", "required"]} onChange={(v) => set("browser_checks", v)} labels={{ report: "Shown", check: "A check", required: "Required to land" }} />
         </Field>
+        <Field
+          group
+          label="Open notes"
+          note="Notes left on a change's preview, the team's and guests' alike. A check posts the roll/notes status, pending while any is open; required also keeps the change from landing in roll until every one is resolved."
+        >
+          <Choice value={s.notes ?? "off"} options={["off", "check", "required"]} onChange={(v) => set("notes", v)} labels={{ off: "Off", check: "A check", required: "Required to land" }} />
+        </Field>
         {s.github.screenshot && (
           <Field label="Other pages" note="Taken with / at each push and compared the same way (up to 10: /pricing, or another service's, admin:/users).">
             <input value={pages} onChange={(e) => setPages(e.target.value)} placeholder="/ only" className={`${field} h-8 w-full font-mono text-[12px]`} spellCheck={false} />

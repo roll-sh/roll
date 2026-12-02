@@ -355,7 +355,8 @@ pub enum Preview {
     Settings {
         project: String,
         /// `key=value`, dotted for nested keys (`enabled=true`, `secrets.base=staging`,
-        /// `branches=["feat/*"]`); values are JSON, or a string.
+        /// `branches=["feat/*"]`, `notes=required`: open notes keep a change from landing); values
+        /// are JSON, or a string.
         #[arg(long = "set")]
         set: Vec<String>,
     },

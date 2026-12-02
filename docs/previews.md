@@ -2674,6 +2674,18 @@ service's: "Notes on every preview", below).
   dismissed; from a terminal `roll preview notes` lists the open ones and `--resolve <id>`
   resolves one), so the button stops listing it. The page holds no credential for this either
   (live: a resolved note folds away).
+- **Open notes can hold a change** (Vercel's check for unresolved comments): the project's
+  `notes` rule. `off` (the default) only lists them; `check` posts `roll/notes` on the change's
+  head, pending while any note on its preview is open ("2 open notes (1 from outside the team) on
+  the preview: resolve them there") and passing once every one is resolved, for GitHub's branch
+  protection; `required` also keeps the change from landing in roll (a `notes` blocker in
+  `Code::blockers`, from the project's rule, never the change's) until then. Every open note
+  counts, the team's and guests' alike, with a reply or not; those from outside the team (a share
+  link's guest, any note on a fork's preview) are counted as such in the status and the blocker,
+  counts only (a status is public). The count moves when a note is said, answered or resolved
+  (roll's Resolve, a work item or a tracker's issue closing it): the preview reports again then,
+  with no poll (`PreviewEnvironment.open_notes`: `{required, open, outside}`). A note left on a
+  preview of no change holds nothing. `open_notes_hold_a_change_until_they_are_resolved`.
 - A note shows what it's about (Vercel's comments carry a picture): the next screenshot run of
   the change's preview crops each open note's element from its page by its selector, in the
   screenshot's own container at the desktop width (scrolled into view, a 24 px margin, at most
@@ -3144,6 +3156,7 @@ type Settings = {
   crons: boolean;                     // roll apps' crons and scheduled commands run on their schedule in previews (false)
   regressions: "off" | "check" | "required";   // roll/regressions against main's preview: posted (check), or a blocker (required) ("off")
   browser_checks: "report" | "check" | "required"; // production's browser checks: shown; a roll/browser-checks status; also a blocker
+  notes: "off" | "check" | "required";   // open notes on a change's preview: a roll/notes status (check), and also a blocker (required) ("off")
   mail: "catch" | "deliver";          // services' mail to roll's catcher, never delivered ("catch")
   traces: boolean;                    // roll.toml services get the OpenTelemetry SDK's variables (false)
   data_at: string | null;             // branch the data as of then: "-24h", "-30m", "-7d" or an RFC 3339 time (null: now)
