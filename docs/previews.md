@@ -1280,20 +1280,44 @@ thirty-fourth review found them in the clear.
     change's) runs as that role: a function of the app's it calls, `RESET ROLE` or not, has
     that role's rights and writes nothing. Names other than the table's columns go in full
     (`public.f(id)`): only the catalog's resolve. The transaction holds the parent's oldest
-    snapshot while it runs, as `pg_dump` does.
+    snapshot while it runs, as `pg_dump` does. A foreign key is followed with its own equality
+    operators (`pg_constraint.conpfeqop`, named with their schema), so a key of an extension's
+    type (`citext`) matches as the key does, and its index serves the lookup. The chosen rows
+    are read as they stream in; a subset that would keep more than 10,000,000 rows fails,
+    naming the table that took it past (each row's place is held in rolld's memory until it's
+    copied). A rule that fails says the table and Postgres's SQLSTATE, never its message, which
+    can carry a row's values (`invalid input syntax for type integer: "…"`) to whoever sees the
+    preview.
   - The rows go to the branch with binary `COPY`, table by table, streamed through rolld:
-    nothing else of the parent is read or copied. The branch is written as its superuser under
-    the rules for roll's own SQL: pg-control's take-back first, only the catalog's names,
-    `session_replication_role = replica` (no ordinary trigger, no foreign key check: the rows
-    are whole), `ENABLE ALWAYS` and `ENABLE REPLICA` triggers of the written tables switched off
-    and put back as they were. A table whose rows would make Postgres run a function no
+    nothing else of the parent is read or copied. The branch is written by a second login role
+    made for this subset alone, on the branch: `pg_write_all_data` (and `pg_read_all_data`, for
+    the sequences' ends), `BYPASSRLS`, and the right to set `session_replication_role`, so its
+    one transaction runs as a replica's (no ordinary trigger, no foreign key check: the rows are
+    whole). It isn't a superuser, so it signs in through the proxy where tenants never hold the
+    superuser (roll's hosted fleet, where a branch's `connection_uri` names no login and the
+    proxy refuses the superuser's), and it owns nothing. `ENABLE ALWAYS` and `ENABLE REPLICA`
+    triggers of the written tables are switched off before the copy and put back as they were
+    after, whatever happened. A table whose rows would make Postgres run a function no
     superuser owns (a CHECK, an index's expression or predicate, a generated column, a domain,
     a partition key) is refused before anything is written, naming the object and the function,
-    as masking refuses one. It's one transaction: a subset that fails leaves structure only,
-    and the converge makes it again.
+    as masking refuses one. A subset that fails leaves structure only, and the converge makes
+    it again.
+  - Both roles, and the triggers, are made and changed by roll's own SQL as the project's
+    superuser, run in process (pg-control's `SqlAs::Internal`, as roll apps' data copies are),
+    never through the query route, whose SQL on the fleet runs as the branch's own role. The
+    same goes for everything else previews runs as the superuser (masking, the catalog's reads,
+    the locks a release samples). Both sessions are pinned at connect
+    (`pg_control::roles::catalog_only`: the database's `role` and `search_path` don't apply,
+    and from Postgres 17 no event trigger fires, so a login trigger runs nothing of the
+    owner's; each role may set `event_triggers` for that alone). Each role is valid for an hour
+    and dropped after; ones left past their hour go with the next subset on that compute, each
+    with what anyone granted it first, one at a time (one that still can't go is left, with a
+    warning, not a failed subset).
   - Sequences are set past both the parent's values and the copied rows' highest (lowest for a
-    descending one) ids. Materialized views populated on the parent are refreshed, as their
-    owner.
+    descending one) ids. Materialized views come with the structure, empty; the ones populated
+    on the parent are refreshed, as their owner, once masking has run (`Brancher::settle`), never
+    before: a view's query over the rows as they were could keep their values where masking
+    doesn't look.
   - Partitioned tables are one table to the rules (a partition's name is refused: name its
     table). Extensions' tables are copied whole unless a rule says otherwise. Refused, saying
     so: a database that holds large objects (nothing says which rows point at one) and a
