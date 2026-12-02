@@ -80,7 +80,7 @@
   deployment of the fleet.
 - **When a deploy fails,** the workflow opens the issue "Production deploys are failing" (label
   `deploy-failure`) with why, or comments on the oldest open one (looked up through the REST
-  list, not search, whose index lagged into a duplicate: #1678). A green deploy closes it only if
+  list, not search, whose index lagged into a duplicate: #1679). A green deploy closes it only if
   it contains every commit that failed there: builds and deploys are separate jobs, and #1561 was closed by an older commit's
   deploy finishing after newer builds had failed (#1569).
 
