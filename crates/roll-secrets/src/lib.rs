@@ -770,8 +770,8 @@ impl Secrets {
         db.add_column("shares", "env_id", "TEXT")?;
         db.add_column("shares", "path", "TEXT")?;
         db.add_column("shares", "key", "TEXT")?;
-        // The deployment key's id, for a sealed start's check (unseal.rs).
-        db.ensure_schema(unseal::SCHEMA)?;
+        // The deployment key's id and check, for a sealed start's check (unseal.rs).
+        unseal::ensure_schema(&db)?;
         if let Ok(keys) = &opts.keyring {
             unseal::record_key(&db, keys)?;
         }
