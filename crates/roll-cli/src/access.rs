@@ -100,6 +100,26 @@ pub enum Token {
     /// Which tokens need attention and why (admin over everything, never expiring, unused,
     /// narrower than their rules, roaming), each with its fix.
     Checkup,
+    /// Who can do an action on a resource: every token, connection, machine client, enterprise
+    /// app, workload and person whose rules reach it (allow, or ask), with the rule or the project
+    /// role that gives it. An admin's; anyone else sees only their own.
+    ///
+    /// Examples:
+    ///   roll token who-can postgres prj_ab… delete
+    ///   roll token who-can secrets prj_x4k9… reveal --environment production
+    WhoCan {
+        product: String,
+        /// The product's own id (`owner/repo` for code, `queue:emails` for tasks).
+        resource: String,
+        /// read, write, delete, reveal, deploy, admin or scan.
+        action: String,
+        /// Part of it: search's indices, secrets' encryption keys, an MCP upstream's tools.
+        #[arg(long)]
+        index: Option<String>,
+        /// The environment (secrets', apps').
+        #[arg(long)]
+        environment: Option<String>,
+    },
     /// Run a file of assertions about what tokens may do (YAML): each test names a token (`self`,
     /// a `tok_…` id, or rules under `tokens:` nobody made yet), a request and the decision
     /// expected (allow, ask or deny). roll decides each without running it; any that differs
@@ -114,6 +134,24 @@ pub enum Token {
     /// Which credential this CLI uses and where it came from (`ROLL_TOKEN`, `ROLL_ADMIN_TOKEN`,
     /// `roll login`), what it may do, and any other credential set that loses to it.
     Whoami,
+    /// A narrower child of the token you use (ROLL_TOKEN or `roll login`) for a sub-agent: rules
+    /// within its own, for an hour at most and never past it (RFC 8693 token exchange). The child
+    /// token goes to stdout, once; revoking yours revokes it.
+    ///
+    /// Example:
+    ///   SUB=$(roll token narrow --rules '[{"product":"code","resources":[{"id":"acme/site"}],"actions":{"read":"allow"}}]' --minutes 20)
+    Narrow {
+        /// The child's rules: a file, or the JSON itself (a list of rules, as `roll token show
+        /// --json` prints them).
+        #[arg(long)]
+        rules: String,
+        /// How long it lives (1-60; at most what's left of yours).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=60))]
+        minutes: Option<u32>,
+        /// Its name (default: yours, narrowed).
+        #[arg(long)]
+        name: Option<String>,
+    },
     /// The products, actions and presets the builder offers.
     Presets,
     /// Machine clients: automation with no person (CI, a scheduled agent) that trades a JWT it
@@ -1142,6 +1180,47 @@ pub struct Credential {
     pub unused: Vec<String>,
 }
 
+/// `roll token narrow`: the caller's own token exchanged for a child at the token endpoint. Its
+/// secret is printed to stdout only, so a script can take it, and is never logged.
+async fn narrow(api: &Api, json_out: bool, rules: &str, minutes: Option<u32>, name: Option<&str>) -> anyhow::Result<()> {
+    let text = if rules.trim_start().starts_with(['[', '{']) { rules.to_string() } else { std::fs::read_to_string(rules).with_context(|| format!("reading --rules {rules}"))? };
+    let mut parsed: Value = serde_json::from_str(&text).context("--rules is a list of rules as JSON, or a file of them")?;
+    // A token's whole JSON (`roll token show --json`) is its `rules`.
+    if parsed.get("rules").is_some() {
+        parsed = parsed["rules"].take();
+    }
+    let Some(subject) = api.bearer().await?.filter(|t| t.starts_with("rlt_") || t.starts_with("rlo_")) else {
+        bail!("roll token narrow narrows the token you use (ROLL_TOKEN, or `roll login`); the operator's token isn't one: make a token with `roll token create`");
+    };
+    let mut form = vec![
+        ("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange".to_string()),
+        ("subject_token", subject),
+        ("subject_token_type", "urn:ietf:params:oauth:token-type:access_token".to_string()),
+        ("rules", parsed.to_string()),
+    ];
+    if let Some(m) = minutes {
+        form.push(("expires_in", (u64::from(m) * 60).to_string()));
+    }
+    if let Some(n) = name {
+        form.push(("name", n.to_string()));
+    }
+    let pairs: Vec<(&str, &str)> = form.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let res = crate::login::form(api.http.post(format!("{}/v1/access/oauth/token", api.base)), &pairs).send().await.with_context(|| crate::unreachable(&api.base))?;
+    let status = res.status();
+    let body = res.text().await?;
+    let out: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+    if !status.is_success() {
+        bail!("{}", out["error_description"].as_str().or(out["error"].as_str()).map_or_else(|| status.to_string(), str::to_string));
+    }
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+    println!("{}", s(&out["access_token"]));
+    eprintln!("{} ends in {} minutes (or when yours is revoked). It isn't shown again.", s(&out["grant_id"]), (out["expires_in"].as_i64().unwrap_or(0) + 59) / 60);
+    Ok(())
+}
+
 pub async fn token(api: &Api, json_out: bool, cmd: Token, credential: &Credential) -> anyhow::Result<()> {
     match cmd {
         Token::Create(c) => {
@@ -1273,6 +1352,49 @@ pub async fn token(api: &Api, json_out: bool, cmd: Token, credential: &Credentia
             eprintln!("roll token tighten {id} --apply to keep only that");
         }
         Token::Test { file } => crate::token_test::run(api, json_out, &file).await?,
+        Token::WhoCan { product, resource, action, index, environment } => {
+            let mut query = vec![format!("product={}", urlencoding::encode(&product)), format!("resource={}", urlencoding::encode(&resource)), format!("action={}", urlencoding::encode(&action))];
+            for (k, v) in [("index", &index), ("environment", &environment)] {
+                if let Some(v) = v {
+                    query.push(format!("{k}={}", urlencoding::encode(v)));
+                }
+            }
+            // Every page, by the last line's id.
+            let mut lines: Vec<Value> = Vec::new();
+            let mut page = api.get(&format!("/v1/access/reach?{}&limit=500", query.join("&"))).await?;
+            loop {
+                lines.extend(page["lines"].as_array().cloned().unwrap_or_default());
+                let Some(next) = page["next"].as_str().map(str::to_string) else { break };
+                page = api.get(&format!("/v1/access/reach?{}&limit=500&after={}", query.join("&"), urlencoding::encode(&next))).await?;
+            }
+            if json_out {
+                page["lines"] = json!(lines);
+                page["next"] = Value::Null;
+                println!("{}", serde_json::to_string_pretty(&page)?);
+                return Ok(());
+            }
+            if lines.is_empty() {
+                println!("nobody you may see can {action} it");
+            }
+            for l in &lines {
+                let who = match (l["handle"].as_str(), l["kind"].as_str()) {
+                    (Some(h), Some("person" | "admin")) => h.to_string(),
+                    (Some(h), _) => format!("{} (as {h})", s(&l["name"])),
+                    _ => s(&l["name"]),
+                };
+                let why = match (&l["role"], &l["rule"]) {
+                    (Value::Object(r), _) if r.contains_key("role") => format!("{} in {}", s(&r["role"]), s(&r["project"])),
+                    (Value::Object(_), _) => "their own".to_string(),
+                    (_, r) if r.is_object() => describe_rule(r),
+                    _ if l["ask_otherwise"] == true => "asks for anything else".to_string(),
+                    _ => "everything".to_string(),
+                };
+                println!("{:<5}  {:<14}  {:<26}  {who}: {why}", s(&l["outcome"]), s(&l["kind"]), s(&l["id"]));
+            }
+            if let Some(p) = page["people"].as_str() {
+                eprintln!("{p}");
+            }
+        }
         Token::Checkup => {
             let list = api.get("/v1/access/checkup").await?;
             if json_out {
@@ -1351,6 +1473,7 @@ pub async fn token(api: &Api, json_out: bool, cmd: Token, credential: &Credentia
                 print_grant(&g);
             }
         }
+        Token::Narrow { rules, minutes, name } => narrow(api, json_out, &rules, minutes, name.as_deref()).await?,
         Token::Whoami => {
             let Some(source) = &credential.source else {
                 bail!("no credential for {}: run `roll login`, or set ROLL_TOKEN", api.base);

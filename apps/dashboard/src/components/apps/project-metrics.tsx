@@ -84,7 +84,7 @@ export function ProjectMetrics({ project }: { project: WorkspaceProject }) {
     };
   }, [shown, envName, range]);
 
-  if (services?.length === 0) return <NoServices project={project}>When this project runs a web service, its requests, errors and latency show here, the worst first.</NoServices>;
+  if (services?.length === 0) return <NoServices project={project} title="Metrics">When this project runs a web service, its requests, errors and latency show here, the worst first.</NoServices>;
 
   return (
     <div className="mx-auto max-w-5xl space-y-4 px-6 py-6">

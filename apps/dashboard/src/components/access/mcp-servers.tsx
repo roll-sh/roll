@@ -8,6 +8,7 @@ import {
   landingNotice,
   withoutLanding,
   type ConnectOutcome,
+  type OfferedItem,
   type OfferedTool,
   type Upstream,
 } from "@/lib/mcp-gateway-api";
@@ -176,7 +177,7 @@ function UpstreamRow({
           <span className="font-mono text-[13px] font-medium">{u.name}</span>
         </button>
         <span className="min-w-0 truncate font-mono text-[12px] text-subtle">{u.origin}</span>
-        <span className="font-mono text-[12px] text-subtle">{u.tools.length === 0 ? "not reviewed" : u.tools.length === 1 ? "1 tool" : `${u.tools.length} tools`}</span>
+        <span className="font-mono text-[12px] text-subtle">{offering(u)}</span>
         {project && u.project && (
           <a href={`/dashboard/projects/${encodeURIComponent(u.project)}`} className="rounded border border-line px-1.5 py-0.5 text-[11.5px] text-muted hover:text-fg" title="Its project's members reach it as their roles there allow">
             {project}
@@ -228,12 +229,28 @@ function UpstreamRow({
   );
 }
 
-/** What a server gives a person's agent: its pinned tools, as they're listed, each with its action. */
+/** How much of a server is pinned: "3 tools", "3 tools · 1 prompt", or "not reviewed". */
+function offering(u: Upstream): string {
+  const said = (
+    [
+      [u.tools.length, "tool"],
+      [u.prompts?.length ?? 0, "prompt"],
+      [u.resources?.length ?? 0, "resource"],
+    ] as const
+  )
+    .filter(([n]) => n > 0)
+    .map(([n, word]) => `${n} ${word}${n === 1 ? "" : "s"}`);
+  return said.length ? said.join(" · ") : "not reviewed";
+}
+
+/** What a server gives a person's agent: its pinned tools, as they're listed, each with its action, and its prompts and resources. */
 function OfferedTools({ u }: { u: Upstream }) {
+  const prompts = u.prompts ?? [];
+  const resources = u.resources ?? [];
   return (
     <div className="border-t border-line bg-panel-2 px-5 py-3 text-[12px]">
-      {u.tools.length === 0 ? (
-        <p className="text-subtle">No tools yet: an admin reviews what this server lists before any of it is offered.</p>
+      {u.tools.length + prompts.length + resources.length === 0 ? (
+        <p className="text-subtle">Nothing yet: an admin reviews what this server lists before any of it is offered.</p>
       ) : (
         <>
           <p className="mb-2 text-muted">
@@ -243,9 +260,27 @@ function OfferedTools({ u }: { u: Upstream }) {
                 ? "Listed to the project's members' agents as their roles allow, with the project's credential:"
                 : "Listed to the operator's tokens, with the operator's credential:"}
           </p>
-          <ToolList tools={u.tools} />
+          {u.tools.length > 0 && <ToolList tools={u.tools} />}
+          <ItemList label="Prompts" items={prompts} />
+          <ItemList label="Resources" items={resources} />
         </>
       )}
+    </div>
+  );
+}
+
+function ItemList({ label, items }: { label: string; items: OfferedItem[] }) {
+  if (items.length === 0) return null;
+  return (
+    <div className="mt-3 space-y-1.5">
+      <h4 className="text-[11px] text-subtle">{label}</h4>
+      <ul className="grid gap-x-6 gap-y-1.5 sm:grid-cols-2">
+        {items.map((i) => (
+          <li key={i.name} className="min-w-0 truncate font-mono">
+            {i.listed_as}
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }

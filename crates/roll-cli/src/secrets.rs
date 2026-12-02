@@ -612,13 +612,24 @@ pub enum Secrets {
         #[arg(long, required_unless_present = "from")]
         file: Option<String>,
     },
-    /// Copy keys (default: every key that differs) from one environment to another.
+    /// Copy keys from one environment to another (default: every key that differs, except those
+    /// that differ by design: the target's own linked credentials, links, and names that say
+    /// credential or address). Lists what it adds and overwrites, then asks.
     Promote {
         #[arg(long)]
         from: String,
         #[arg(long)]
         to: String,
         keys: Vec<String>,
+        /// With no keys: every key that differs, those that differ by design too.
+        #[arg(long, conflicts_with = "keys")]
+        all: bool,
+        /// Only list what it would add and overwrite (fingerprints, never values).
+        #[arg(long)]
+        dry_run: bool,
+        /// Promote without asking (needed where there's no terminal to ask on).
+        #[arg(long, conflicts_with = "dry_run")]
+        yes: bool,
     },
     /// Rotate a linked secret's credential.
     Rotate { key: String },
@@ -1218,11 +1229,15 @@ pub enum Requests {
         #[arg(long, default_value = "")]
         comment: String,
     },
-    /// Apply an approved request (`--bypass`: without approvals, as an admin; audited).
+    /// Apply an approved request (`--bypass --reason …`: without approvals, as an admin; the
+    /// reason is audited).
     Apply {
         id: String,
-        #[arg(long)]
+        #[arg(long, requires = "reason")]
         bypass: bool,
+        /// Why it can't wait for an approval (with --bypass): goes in the audit log.
+        #[arg(long, requires = "bypass")]
+        reason: Option<String>,
     },
     Close { id: String },
 }
@@ -3411,13 +3426,49 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 println!("{mark} {}", s(&r["key"]));
             }
         }
-        Secrets::Promote { from, to, keys } => {
-            let body = if keys.is_empty() { json!({ "path": c.at.path }) } else { json!({ "path": c.at.path, "keys": keys }) };
-            let v = c.call(Method::POST, &format!("{}/promote?from={}", c.env(&to), enc(&from)), Some(body)).await.map_err(approval_hint)?;
+        Secrets::Promote { from, to, keys, all, dry_run, yes } => {
+            let url = format!("{}/promote?from={}", c.env(&to), enc(&from));
+            let mut ask_for = json!({ "path": c.at.path, "dry_run": true });
+            if !keys.is_empty() {
+                ask_for["keys"] = json!(keys);
+            }
+            let plan = c.call(Method::POST, &url, Some(ask_for)).await?;
+            let rows = plan["rows"].as_array().cloned().unwrap_or_default();
+            // Named keys are taken as named; otherwise those that differ by design stay unless --all.
+            let (take, leave): (Vec<&Value>, Vec<&Value>) = rows.iter().partition(|r| !keys.is_empty() || all || r["per_environment"].is_null());
+            if dry_run && json_out {
+                return print(&plan);
+            }
+            // With --json, stdout is the answer alone: the list goes to stderr.
+            for line in promotion_lines(&from, &to, &take, &leave) {
+                if json_out { eprintln!("{line}") } else { println!("{line}") }
+            }
+            if dry_run {
+                return Ok(());
+            }
+            if take.is_empty() {
+                println!("Nothing to promote");
+                return Ok(());
+            }
+            let n = format!("{} key{}", take.len(), if take.len() == 1 { "" } else { "s" });
+            if !yes {
+                let question = match plan["request"] == true {
+                    true => format!("{to} takes changes through approvals: open a change request for {n}?"),
+                    false => format!("Promote {n} into {to}?"),
+                };
+                if !(std::io::IsTerminal::is_terminal(&std::io::stdin()) && ask(&question)?) {
+                    bail!("not promoted: pass --yes to promote these {n} without asking (--dry-run only lists them)");
+                }
+            }
+            let picked: Vec<&str> = take.iter().filter_map(|r| r["key"].as_str()).collect();
+            let v = c.call(Method::POST, &url, Some(json!({ "path": c.at.path, "keys": picked }))).await.map_err(approval_hint)?;
             if json_out {
                 return print(&v);
             }
-            summary(&v);
+            match v["request"].as_object() {
+                Some(r) => println!("Opened change request {} on {to}: it needs {} approval(s)", s(&r["id"]), r["approvals_needed"]),
+                None => summary(&v),
+            }
         }
         Secrets::Rotate { key } => {
             let v = c.call(Method::POST, &format!("{env}/secrets/{}/rotate?{}", enc(&key), c.q()), None).await?;
@@ -3467,7 +3518,7 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 }
                 Requests::Approve { id, comment } => (format!("{id}/review"), json!({ "verdict": "approve", "comment": comment })),
                 Requests::Reject { id, comment } => (format!("{id}/review"), json!({ "verdict": "reject", "comment": comment })),
-                Requests::Apply { id, bypass } => (format!("{id}/apply"), json!({ "bypass": bypass })),
+                Requests::Apply { id, bypass, reason } => (format!("{id}/apply"), json!({ "bypass": bypass, "reason": reason })),
                 Requests::Close { id } => (format!("{id}/close"), json!({})),
             };
             let v = c.call(Method::POST, &format!("{env}/requests/{}", path.split('/').map(enc).collect::<Vec<_>>().join("/")), Some(body)).await?;
@@ -5028,6 +5079,29 @@ fn report_verification(v: &Value, json_out: bool) -> anyhow::Result<()> {
 /// How long ago a time in unix milliseconds was.
 fn ago(ms: i64) -> String {
     crate::ago(ms / 1000)
+}
+
+/// What a promote adds and overwrites (`+`, `~`, with fingerprints where the caller may reveal
+/// them), and the keys it leaves out because they differ by design.
+fn promotion_lines(from: &str, to: &str, take: &[&Value], leave: &[&Value]) -> Vec<String> {
+    let fp = |v: &Value| v.as_str().map(|f| f.chars().take(6).collect::<String>()).unwrap_or_else(|| "—".into());
+    if take.is_empty() && leave.is_empty() {
+        return vec![format!("{to} already has what {from} has here")];
+    }
+    let mut out = vec![];
+    for r in take {
+        let added = r["what"].as_array().is_some_and(|w| w.iter().any(|x| x == "added"));
+        let what: Vec<&str> = r["what"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        out.push(format!("{} {:<32} {:<22} {} → {}", if added { "+" } else { "~" }, s(&r["key"]), what.join(", "), fp(&r["from_fp"]), fp(&r["to_fp"])));
+        if let Some(why) = r["per_environment"].as_str() {
+            out.push(format!("    probably meant to differ: {why}"));
+        }
+    }
+    if !leave.is_empty() {
+        out.push("Left out (they differ by design; name them, or pass --all, to promote them):".into());
+        out.extend(leave.iter().map(|r| format!("  {:<32} {}", s(&r["key"]), s(&r["per_environment"]))));
+    }
+    out
 }
 
 fn summary(v: &Value) {

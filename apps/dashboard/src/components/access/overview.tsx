@@ -50,6 +50,7 @@ import { Builder } from "./builder";
 import { EnterprisePanel } from "./enterprise";
 import { MachineClients } from "./machine-clients";
 import { McpServers } from "./mcp-servers";
+import { WhoCan } from "./who-can";
 import { AccessShell, relative, usePoll } from "./shell";
 
 /** `/dashboard/access`: how to connect a client, and every token and connection with what it may do. */
@@ -102,6 +103,7 @@ export function AccessOverview() {
             }}
           />
         )}
+        {me?.kind === "operator" && <WhoCan />}
         {me?.kind === "operator" && <EnterprisePanel />}
         <Workloads />
       </div>
