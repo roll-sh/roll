@@ -4493,14 +4493,45 @@ page uploads counted per visit (#1616, roll apps' gate the same in #1608); a not
 reaching someone through a `note` event and mail (#1612); subsetting (#1623); and a branch that moved
 with no change waking its preview at the next pass (#1600).
 
-1. **Open notes holding a change**, in review in its own pull request: a `notes: check | required` rule shaped like `visual_review`
-   (Vercel's check for unresolved comments).
-2. **CI into a private preview by its OIDC token**, in review in its own pull request (`bypass_issuers` through `roll-oidc`), retiring
-   the shared bypass secret (Vercel's Trusted Sources).
-3. **@mentions on notes and mail to the whole thread** (Vercel's comments).
-4. **A masked key carried to its foreign keys**, in review in its own pull request (Neon's anonymized branches, Tonic's seeded
-   consistency).
-5. **`roll preview notes` posting and replying**, in review in its own pull request (`POST …/notes` has no CLI yet).
+Landed from it: CI into a private preview by its own OIDC token, `bypass_issuers` verified by
+`roll-oidc` with the shared-issuer rule, never on a fork's preview (#1652; roll apps' `pv-` gate
+takes `access.bypass_issuers` once their side lands, and previews sends it only then).
+
+Ranked again on 2026-12-02, evening, after a twentieth review (ten findings; read on `main` and
+#1652). Of them:
+- a subset that can't copy on roll's hosted fleet (with `tenant_superuser` off its connection string
+  has no login and the proxy refuses the superuser's), and its sessions not pinned
+  (`catalog_only`, no event triggers): item 1, with the subset's four smaller ones (every chosen
+  row id held in memory, a rule's error echoing a parent value, a `citext` key compared as text,
+  materialized views refreshed before masking, a stale role the owner granted to stopping every
+  later subset);
+- a page's uploads counted per visit id the page's own cookie names, so a new id each time got a
+  new hour's worth: capped per preview as well, 200 an hour (#1662; roll apps' `pv-` gate counts
+  as #1616 did);
+- refuted: a member's note authored `token:session` (previews drops a session's grant before its
+  handlers, `api.rs::scoped`);
+- decided, no change: a viewer reads a note's replay and crop, as they read its logs and
+  screenshot (docs/members.md: viewer reads); opening a team-access preview is `reveal` because
+  it's what a share link gives, the running app;
+- item 5: CI's default subject for GitHub is the mirror's `owner/name`, which a rename frees.
+
+1. **A subset that copies on the hosted fleet**, in progress (the twentieth review's first, and its
+   four smaller ones above).
+2. **Open notes holding a change**, in review in its own pull request: a `notes: check | required`
+   rule shaped like `visual_review` (Vercel's check for unresolved comments).
+3. **Previews' own networks from a range of their own** (#1676, after roll MCP's Postgres
+   networks): a /26 of `ROLL_PREVIEWS_NETWORKS`, `10.253.0.0/16`, through `roll_net::subnets`,
+   shared with Postgres (`10.251.0.0/16`) and apps (`10.252.0.0/16`); each preview that limits
+   egress took one of Docker's shared pools, about 30 for the whole host.
+4. **roll search called in process** (#1668, after roll search's #1656): as roll's own work
+   (`search_control::audit::InProcess`), so search audits previews' calls as `roll` and drops its
+   loopback rule (with roll apps' one line in `apps.rs`).
+5. **CI's default subject pinned to the repository's id** (twentieth review): `repository_id`
+   and `repository_owner_id` claims stored on the mirror's link, and only a connected link
+   counts.
+6. **@mentions on notes and mail to the whole thread** (Vercel's comments).
+7. **A masked key carried to its foreign keys** (#1678) and **`roll preview notes` posting and
+   replying** (#1665), landing.
 
 Blocked on other threads or unowned:
 
