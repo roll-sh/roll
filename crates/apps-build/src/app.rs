@@ -185,6 +185,11 @@ pub fn parse(text: &str) -> Result<Option<AppConfig>, String> {
         if let Some(k) = e.run.as_ref().and_then(|r| r.get("scale")).and_then(|s| s.as_table()).and_then(|s| ["stream", "group", "vhost", "queue"].into_iter().find(|k| s.contains_key(*k))) {
             return Err(format!("roll.toml: scale.{k} is the service's setting, not the tree's: set it through the API (`roll apps set`, Settings), which checks read on the stream or queue"));
         }
+        // Nor reads a Redis for its scale: who names one needs read on it, and only the API's
+        // gate asks.
+        if e.run.as_ref().and_then(|r| r.get("scale")).and_then(|s| s.as_table()).is_some_and(|s| s.contains_key("redis")) {
+            return Err("roll.toml: a scale that follows a Redis is the service's setting, not the tree's (setting it needs read on the Redis: roll apps set --scale-redis)".into());
+        }
     }
     Ok(f.app)
 }
@@ -300,6 +305,8 @@ mod tests {
         let scale = "[app.run]\nscale = { vhost = \"vh_a\", queue = \"jobs\", per_instance = 10 }\n";
         assert!(parse(scale).unwrap_err().contains("scale.vhost is the service's setting"), "nor read a queue");
         assert!(parse("[app.run]\nscale = { metric = \"jobs_waiting\", per_instance = 10 }\n").is_ok(), "its own gauge is the tree's");
+        let redis = "[app.run]\nscale = { redis = \"rd_jobs\", sidekiq = \"default\" }\n";
+        assert!(parse(redis).unwrap_err().to_string().contains("--scale-redis"), "nor follow a Redis");
         assert!(parse("[app.environments.production.environments.x]\nstart = \"a\"\n").is_err());
         assert_eq!(parse("[checks.test]\nrun = \"npm test\"\n[apps.web]\nroot = \"web\"\n").unwrap(), None, "roll code's and roll up --all's sections are theirs");
         let app = parse("[app]\nbuild = \"pnpm build\"\n[app.run]\nconcurrency = 20\n[app.environments.production]\nstart = \"node a.js\"\n").unwrap().unwrap();

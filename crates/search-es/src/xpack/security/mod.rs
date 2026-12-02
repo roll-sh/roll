@@ -1124,7 +1124,9 @@ fn authorize_action(ctx: &Ctx) -> EsResult<Option<String>> {
             if !eff.allows_index_action(&action) {
                 return Err(denied(p, &action, Some(&exprs)));
             }
-            let denied_on: Vec<String> = crate::xpack::esql::view_names(&exprs).filter(|n| !eff.allows_index(&action, n)).map(str::to_string).collect();
+            // A view made is the name exactly as given; a get or delete checks its concrete names.
+            let names: Vec<&str> = if ctx.api.name() == "esql.put_view" { exprs.iter().map(String::as_str).collect() } else { crate::xpack::esql::view_names(&exprs).collect() };
+            let denied_on: Vec<String> = names.into_iter().filter(|n| !eff.allows_index(&action, n)).map(str::to_string).collect();
             if denied_on.is_empty() { Ok(None) } else { Err(denied(p, &action, Some(&denied_on))) }
         }
         Scope::Index if narrows(p, ctx.api.name()) => narrow(ctx, p, &eff, &action),
@@ -1694,7 +1696,9 @@ fn narrow_local(
 ) -> EsResult<Option<Vec<String>>> {
     let wildcard = |e: &str| e.contains('*') || e == "_all";
     if !exprs.is_empty() && !exprs.iter().any(|e| wildcard(e)) {
-        let mut names: Vec<String> = exprs.iter().map(|e| authz_name(e, ctx.now_ms)).collect();
+        // An exclusion only removes: it's never authorized (a name the caller can't read may be
+        // excluded, as Elasticsearch allows).
+        let mut names: Vec<String> = exprs.iter().filter(|e| !e.starts_with('-')).map(|e| authz_name(e, ctx.now_ms)).collect();
         names.sort();
         names.dedup();
         let denied_on: Vec<String> = names.into_iter().filter(|i| !eff.allows_index(action, i)).collect();
@@ -2100,6 +2104,7 @@ fn target_expressions(ctx: &Ctx) -> Vec<String> {
         api if DATA_STREAM_APIS.contains(&api) => ctx.param("name").map(crate::meta::resolve::split_expressions).unwrap_or_default(),
         "indices.rollover" => ctx.path_param("alias").map(|a| vec![a.to_string()]).unwrap_or_default(),
         // An ES|QL view is named by itself, never resolved as an index.
+        "esql.put_view" => vec![ctx.path_param("name").unwrap_or_default().to_string()],
         api if VIEW_APIS.contains(&api) => crate::xpack::esql::view_expressions(ctx),
         "indices.resolve_index" => ctx.param("name").map(crate::meta::resolve::split_expressions).unwrap_or_default(),
         _ => crate::api::index_expressions(ctx),
