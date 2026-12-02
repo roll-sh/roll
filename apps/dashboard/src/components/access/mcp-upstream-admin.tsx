@@ -30,6 +30,7 @@ import {
   type UpstreamDetail,
   type UpstreamStats,
 } from "@/lib/mcp-gateway-api";
+import { KNOWN_SERVERS, knownServer } from "@/lib/mcp-catalogue";
 import { ApiError } from "@/lib/roll-api";
 import { btn, Confirm, Connecting, ErrorNote, input, primary } from "../ui";
 import { relative } from "./shell";
@@ -43,7 +44,7 @@ export function ActionChip({ action }: { action: ToolAction }) {
 
 const said = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-function Field({ label, hint, children }: { label: string; hint?: string; children: React.ReactNode }) {
+function Field({ label, hint, children }: { label: string; hint?: React.ReactNode; children: React.ReactNode }) {
   return (
     <label className="block min-w-0 space-y-1">
       <span className="block text-[11px] text-subtle">{label}</span>
@@ -66,6 +67,8 @@ const DEPLOYMENT: UpstreamHome = { id: null, name: "The whole deployment" };
  * URL, where it's at home, and whose credential a call carries. A shared credential's value is
  * write-only: it's sent once, kept sealed, and never answered again, so the form forgets it as
  * soon as it's sent. `homes` are where the caller may register one, the first picked to start.
+ * "Start from" fills the fields in from a server roll knows (`lib/mcp-catalogue.ts`); each stays
+ * editable, nothing is sent before Add, and it's reviewed like any other.
  */
 export function RegisterUpstream({ homes = [DEPLOYMENT], onMade, onCancel }: { homes?: UpstreamHome[]; onMade: (u: Upstream) => Promise<void>; onCancel: () => void }) {
   const [home, setHome] = useState<string | null>(homes[0]?.id ?? null);
@@ -80,6 +83,17 @@ export function RegisterUpstream({ homes = [DEPLOYMENT], onMade, onCancel }: { h
   const [clientSecret, setClientSecret] = useState("");
   const [scopes, setScopes] = useState("");
   const [own, setOwn] = useState(false);
+  const [from, setFrom] = useState("");
+  const known = knownServer(from);
+  const startFrom = (id: string) => {
+    setFrom(id);
+    const k = knownServer(id);
+    if (!k) return;
+    setName(k.id);
+    setUrl(k.url);
+    setAuth(k.auth);
+    setOwn(k.client === "operator");
+  };
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const nameOk = /^[a-z0-9-]{1,32}$/.test(name.trim());
@@ -121,6 +135,30 @@ export function RegisterUpstream({ homes = [DEPLOYMENT], onMade, onCancel }: { h
           )}
         </Field>
       )}
+      <Field
+        label="Start from"
+        hint={
+          known ? (
+            <>
+              {known.about}{" "}
+              <a href={known.docs} target="_blank" rel="noreferrer" className="text-accent hover:underline">
+                {known.name}&apos;s MCP docs
+              </a>
+            </>
+          ) : (
+            "A server roll knows fills in its name, URL and sign-in. Every field stays yours to change, and it's reviewed like any other."
+          )
+        }
+      >
+        <select value={from} onChange={(e) => startFrom(e.target.value)} className={`${input} w-full text-[12px]`}>
+          <option value="">Nothing: type it in</option>
+          {KNOWN_SERVERS.map((k) => (
+            <option key={k.id} value={k.id}>
+              {k.name}
+            </option>
+          ))}
+        </select>
+      </Field>
       <div className="grid gap-3 @xl:grid-cols-[minmax(0,14rem)_minmax(0,1fr)]">
         <Field label="Name" hint="Its tools are listed as name__tool. Lowercase letters, digits and -.">
           <input value={name} onChange={(e) => setName(e.target.value)} placeholder="github" className={mono} spellCheck={false} autoComplete="off" autoFocus />
@@ -166,6 +204,11 @@ export function RegisterUpstream({ homes = [DEPLOYMENT], onMade, onCancel }: { h
             <ChevronRight className={`size-3.5 transition-transform duration-150 motion-reduce:transition-none ${own ? "rotate-90" : ""}`} strokeWidth={1.5} />
             roll&apos;s client there (only when its authorization server needs one registered by hand)
           </button>
+          {own && known?.client === "operator" && (
+            <p className="text-muted">
+              {known.name} doesn&apos;t let roll register itself: register an app for roll at {known.name}, then enter its client ID and secret.
+            </p>
+          )}
           {own && (
             <div className="grid gap-3 @xl:grid-cols-2">
               <Field label="Issuer" hint="Holds the server to this authorization server.">
