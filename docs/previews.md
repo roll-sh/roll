@@ -4097,6 +4097,13 @@ type Settings = {
   - `roll preview down [--name N] [--repo owner/name]` deletes that preview and the
     `preview/<handle>/<name>` branch: a delete push, as `up`'s, always sent (a branch already
     gone is gone).
+  - `roll preview notes <id> --post <text> [--page /path]` leaves a note on the preview's page
+    and `--reply <note> <text>` answers one, as the caller (`-` for the text reads it from
+    stdin; 1 to 4,000 characters), in the shapes roll's window posts: `POST /v1/previews/{id}/notes`
+    on a preview of no change, and a `comment` review on the change
+    (`POST /v1/code/changes/{id}/reviews`) on a change's, so it reaches the pull request as the
+    window's does. It prints the new id (`--json`: `{id}`), and the list shows it with its
+    replies (`roll-cli/tests/preview.rs::notes_posted_and_answered_from_the_cli`).
   For CI outside GitHub, `roll preview wait --change chg_…` (or `create … --wait`) blocks until
   the preview is ready and prints its URL (`--service` for another), exiting 1 if it fails, is
   deleted or isn't ready within `--timeout` (600 s): the next step tests that URL with the
