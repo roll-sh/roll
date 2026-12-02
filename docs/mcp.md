@@ -263,7 +263,7 @@ person's own connections hear those about their own tokens): a failing tool (`to
 (`token_revoked`, `secret_revoked`, with where it was found and never the secret), and the
 checkup's new findings (`checkup_finding`: one node an hour compares the operator's checkup with
 what it saw last time, at most 20 a look; the first look only remembers). An agent's own feedback lands there too (`agent_feedback`, from `access_send_feedback`: what it was doing, what happened and what it expected, marked as a model's words so lockdown withholds them; 20 an hour per token), so the operator hears what got in an agent's way where it happened. Previews: `previews.event`
-(created, ready, failed, a visual change waiting, production's browser checks passed or failed on its head, deleted; `GET /v1/previews/events`, tied to
+(created, ready, failed, a visual change waiting, production's browser checks passed or failed on its head, a note or a reply on its pages, deleted; `GET /v1/previews/events`, tied to
 `previews_list`, its project's events only, as the gate filters the list). roll code: `code.landed`
 (each change landed on one repo, with its change, ref, changeset and author; `GET
 /v1/code/repos/{owner}/{repo}/landings`, read from the store's durable land log, tied to
