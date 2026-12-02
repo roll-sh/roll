@@ -441,8 +441,49 @@ first, so they can't hide what runs, and anything that makes or changes credenti
   (`roll_owner`'s); it can't make roles, run programs (`COPY … PROGRAM`) or read the server's
   files, however the SQL is written (dynamic SQL in a `DO` block too). The operator's SQL, and a
   grant's that may `admin` the endpoint (the gate's `roll_auth::Capable`, from the row's
-  `capable(Admin)`), runs as the superuser. On a read replica, write SQL from such a grant is
-  refused: send it `read_only`. Dropping objects (tables, indexes, columns, schemas, functions)
+  `capable(Admin)`), runs as the superuser on a self-hosted rolld. On a read replica, write SQL from
+  such a grant is refused: send it `read_only`.
+
+  **On roll's hosted fleet tenants never hold a project's superuser** (decided 2026-12-02): the
+  superuser is a shell in the compute container (`COPY … TO PROGRAM`, `pg_read_server_files`), and
+  the take-backs below only guard roll's own sessions. There the operator's SQL, an `admin`
+  grant's and the dashboard's SQL console run signed in as the endpoint's branch's own role
+  (pg-control's `SqlAs::AppOwner`; made on first use if the branch has none, the same role as
+  `app_connection_uri`'s), and the answer's `ran_as` names it. It owns the database and the app's
+  objects, so tables, migrations and trusted extensions work, but it isn't a superuser and holds
+  none of the roles that run programs or read the server's files; it can't `SET ROLE` or `SET
+  SESSION AUTHORIZATION` back to the superuser, since it never was one. What only a superuser
+  may do fails with Postgres's `42501` and a line saying why. Of that:
+  - `pg_stat_statements` (which `postgres_slow_queries` reads) roll makes itself:
+    `POST /v1/endpoints/{id}/extensions {"name": "pg_stat_statements"}` (`write`), as its own
+    SQL, from a short list of extensions whose scripts were read for what a database's owner
+    could plant (`roles::ROLL_MADE_EXTENSIONS`);
+  - roles, other untrusted extensions (`dblink`, `postgres_fdw`, `file_fdw`, …), `COPY … PROGRAM`,
+    the server's files, `ALTER SYSTEM` and `pg_stat_statements_reset` are refused.
+
+  The proxy refuses the superuser's own login there too (`28000`, naming the branch's role to use
+  instead; every `user` in the startup packet is checked), and the API never hands its password
+  out: a project's answers say `"tenant_superuser": false`, `POST /v1/projects` returns no
+  `password`, and `connection_uri` (a branch's, an endpoint's) names only where the endpoint is,
+  with no role or password. Code connects with the branch's `app_connection_uri`
+  (`POST /v1/projects/{id}/branches/{branch}/app-role` makes it; `roll db create`, `roll db url`,
+  `roll db branch`, `roll db replica` and the dashboard make it and show it). Write-only and read-only grants run as
+  above either way. rolld decides it with `ROLL_POSTGRES_TENANT_SUPERUSER`: off by default behind
+  the edge (`ROLL_EDGE=1`, roll's hosted fleet), on everywhere else; a self-hosted operator keeps
+  the superuser. `crates/pg-control/tests/e2e.rs` (`tenants_hold_the_superuser_only_where_they_may`)
+  checks both.
+
+  Decided 2026-12-02 with roll apps, and why. A self-hosted operator's SQL editor still fires the
+  triggers of the app's own tables, because the operator and the app's owner are the same party
+  there. Event triggers can't be planted: making one needs a superuser, and `roles::TAKE_BACK`
+  disables any whose function isn't a superuser's before the editor's SQL runs. On the hosted
+  fleet nothing a tenant plants runs as the superuser. Nothing grants a role handed to code
+  `pg_create_subscription`: a superuser's subscription writes whatever its source publishes,
+  `pg_catalog.pg_authid` included. A subscription roll makes for a tenant is made disabled, on
+  18 or later, only when every published table is the app's own and none is a system table, and
+  it dials its source only through a relay pinned to one checked public address.
+
+  Dropping objects (tables, indexes, columns, schemas, functions)
   needs `delete` on the endpoint: without it the writer is a member of `roll_no_drop`, and an event
   trigger the superuser owns refuses its drops. Deleting rows is a write. The trigger asks who the
   session's role is, so the superuser itself always drops (`pg_has_role` alone says a superuser
