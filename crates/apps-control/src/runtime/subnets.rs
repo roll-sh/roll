@@ -36,15 +36,20 @@ pub fn parse(s: &str) -> anyhow::Result<NetworkPool> {
     Ok(pool)
 }
 
-/// Every IPv4 subnet a Docker network on this host holds, whoever made it.
+/// Every IPv4 subnet a Docker network on this host holds, whoever made it. A network removed
+/// between the list and the inspect (another process's) is one fewer, not a failed read: Docker
+/// still prints the others and says "not found" for it.
 pub async fn used() -> anyhow::Result<Vec<(u32, u8)>> {
     let ids = super::docker::docker(&["network", "ls", "-q"]).await?;
     let ids: Vec<&str> = ids.split_whitespace().collect();
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let subnets = super::docker::docker(&[&["network", "inspect", "-f", "{{range .IPAM.Config}}{{.Subnet}} {{end}}"][..], &ids[..]].concat()).await?;
-    Ok(subnets.split_whitespace().filter_map(roll_net::subnets::cidr).collect())
+    let inspect = tokio::process::Command::new("docker").args(["network", "inspect", "-f", "{{range .IPAM.Config}}{{.Subnet}} {{end}}"]).args(&ids).stdin(std::process::Stdio::null()).kill_on_drop(true).output();
+    let out = tokio::time::timeout(std::time::Duration::from_secs(60), inspect).await.map_err(|_| anyhow::anyhow!("docker network inspect didn't finish within 60 s"))??;
+    let err = String::from_utf8_lossy(&out.stderr);
+    anyhow::ensure!(out.status.success() || err.lines().filter(|l| !l.trim().is_empty()).all(|l| l.contains("not found")), "docker network inspect: {}", err.trim());
+    Ok(String::from_utf8_lossy(&out.stdout).split_whitespace().filter_map(roll_net::subnets::cidr).collect())
 }
 
 /// Why the node can't run apps on `pool`: it overlaps Postgres' or previews' range, or a route of
