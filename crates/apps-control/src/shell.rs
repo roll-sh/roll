@@ -303,14 +303,15 @@ impl Apps {
         };
         let resize_id = id.clone();
         let keys = async {
+            // Whether the command still takes input: one that stopped reading (or exited) has the
+            // rest dropped, and its output and exit still come.
+            let mut taking = true;
             while let Some(Ok(m)) = ws_rx.next().await {
                 *used.lock() = std::time::Instant::now();
                 match m {
                     Message::Binary(b) => {
                         bytes_in.fetch_add(b.len() as u64, Ordering::Relaxed);
-                        if input.write_all(&b).await.is_err() {
-                            break;
-                        }
+                        taking = taking && input.write_all(&b).await.is_ok();
                     }
                     Message::Text(t) => match serde_json::from_str::<ExecControl>(&t) {
                         Ok(ExecControl { eof: true, .. }) => {
@@ -325,8 +326,7 @@ impl Apps {
                     _ => {}
                 }
             }
-            // The client went: nothing more is read, so its writes stop it.
-            std::future::pending::<()>().await
+            // The client went: nobody reads its output or its exit, and its shell place is free.
         };
         let idle = async {
             loop {

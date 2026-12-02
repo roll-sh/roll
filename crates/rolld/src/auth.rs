@@ -301,6 +301,9 @@ fn listeners(a: &Args) -> Vec<SocketAddr> {
     l.extend([n.nosql_cql, n.nosql_cql_shard_aware, n.nosql_alternator, n.nosql_rest]);
     l.extend([n.nosql_alternator_https, n.nosql_cql_tls, n.nosql_cql_shard_aware_tls, n.nosql_metrics].into_iter().flatten());
     l.push(a.search.search_http);
+    // roll apps' SSH listener signs people in as the gate would: an open gate would make every
+    // key on an account the operator's shell.
+    l.extend(a.apps.ssh_listen);
     l
 }
 

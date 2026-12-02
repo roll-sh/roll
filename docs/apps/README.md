@@ -5162,7 +5162,8 @@ it's on, a closed one too. Admin, as the tunnel is; the port is in `tunnel.opene
 
 ## Plain SSH, scp and rsync
 
-With `ROLL_APPS_SSH_LISTEN` (`0.0.0.0:2222`; off unless set) rolld also speaks SSH (Render's SSH,
+With `ROLL_APPS_SSH_LISTEN` (`0.0.0.0:2222`; off unless set; off loopback it needs
+`ROLL_ADMIN_TOKEN`, as the API does, since an open gate is everyone's) rolld also speaks SSH (Render's SSH,
 Fly's `fly ssh console` and sftp), so a person's own `ssh`, `scp`, `sftp` and `rsync -e ssh` reach
 an instance, signed in with an SSH key on their roll account. It's the same shell as
 `roll apps ssh`, decided and audited the same way; nothing about it is decided by the listener.
