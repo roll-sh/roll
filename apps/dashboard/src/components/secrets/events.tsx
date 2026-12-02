@@ -192,7 +192,7 @@ function EventRow({ e, fresh }: { e: SecretsEvent; fresh: boolean }) {
         {detail && <span className="block font-sans text-[11px] text-muted sm:hidden">{detail}</span>}
       </td>
       <td className="py-1.5 pr-3 font-mono text-[11px] whitespace-nowrap text-muted max-sm:hidden">{e.environment ?? "—"}</td>
-      <td className="max-w-72 py-1.5 pr-3 font-mono text-[11px] text-soft">
+      <td className="max-w-72 py-1.5 pr-3 font-mono text-[11px] text-soft max-sm:max-w-28">
         {groups.length === 0
           ? <span className="text-faint">—</span>
           : groups.map((g) => (
