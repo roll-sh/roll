@@ -1,4 +1,4 @@
-import { Folder, PenLine, Search } from "lucide-react";
+import { FileJson, Folder, PenLine, Plus, Search, Upload } from "lucide-react";
 import { Suggestions } from "./suggestions";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "@/components/link";
@@ -24,6 +24,18 @@ export function OverviewGrid() {
   const [status, setStatus] = useState<StatusFilter>("all");
   const input = useRef<HTMLInputElement>(null);
   useSlashFocus(input);
+  // Columns past the right edge (a phone): the key column stays put, the edge fades and says so.
+  const scroller = useRef<HTMLDivElement>(null);
+  const [more, setMore] = useState(false);
+  const measure = () => {
+    const el = scroller.current;
+    setMore(!!el && el.scrollLeft + el.clientWidth < el.scrollWidth - 4);
+  };
+  useEffect(() => {
+    measure();
+    window.addEventListener("resize", measure);
+    return () => window.removeEventListener("resize", measure);
+  }, [grid.data]);
 
   const rows = grid.data?.rows ?? [];
   const shown = useMemo(() => filterRows(rows, query, status), [rows, query, status]);
@@ -45,6 +57,9 @@ export function OverviewGrid() {
           </button>
         ))}
         <span className="ml-auto" />
+        {/* Nothing to filter in an empty folder. */}
+        {rows.length > 0 && (
+        <>
         <Segmented
           label="Show rows"
           value={status}
@@ -61,6 +76,8 @@ export function OverviewGrid() {
           <input ref={input} value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Filter keys" aria-label="Filter keys" className="min-w-0 flex-1 bg-transparent font-mono text-[12px] text-fg outline-none placeholder:font-sans placeholder:text-subtle" />
           <kbd className="font-mono text-[10px]">/</kbd>
         </label>
+        </>
+        )}
       </div>
 
       <ErrorNote error={grid.error} className="m-3" />
@@ -73,21 +90,24 @@ export function OverviewGrid() {
           cli={[`roll secrets set -p ${project.name} -e development DATABASE_URL=…`, `roll secrets import -p ${project.name} -e development .env`, `roll run -p ${project.name} -e development -- <cmd>`]}
           install
         >
-          {first ? (
-            <>
-              Open{" "}
-              <Link href={secretsHref(project.id, { env: first.slug, path: path === "/" ? undefined : path })} className="text-accent hover:underline">
-                {first.name}
-              </Link>{" "}
-              to add a secret
-            </>
-          ) : (
-            "Open an environment to add a secret"
+          Add a secret, paste or drop a .env, or bring a Doppler or Infisical JSON export; link one of the project&apos;s resources so its credentials stay current.
+          {first && (
+            <span className="mt-4 flex flex-wrap justify-center gap-2">
+              <Link href={secretsHref(project.id, { env: first.slug, path: path === "/" ? undefined : path, add: "secret" })} className={primary}>
+                <Plus className="size-3.5" /> Add a secret
+              </Link>
+              <Link href={secretsHref(project.id, { env: first.slug, path: path === "/" ? undefined : path, add: "paste" })} className={button}>
+                <Upload className="size-3.5" /> Paste or drop a .env
+              </Link>
+              <Link href={secretsHref(project.id, { env: first.slug, path: path === "/" ? undefined : path, add: "paste" })} className={button} title="Doppler's secrets download and Infisical's export, as JSON">
+                <FileJson className="size-3.5" /> Import from Doppler or Infisical
+              </Link>
+            </span>
           )}
-          , paste a .env file, or link one of the project&apos;s resources so its credentials stay current. From the CLI:
+          <span className="mt-4 block">From the CLI:</span>
         </Teach>
       ) : grid.data ? (
-        <div className="overflow-x-auto px-3 pt-2 pb-6">
+        <div ref={scroller} onScroll={measure} className={`overflow-x-auto px-3 pt-2 pb-6 ${more ? "[mask-image:linear-gradient(to_left,transparent,black_3rem)]" : ""}`}>
           <table className="w-full min-w-[640px] border-separate border-spacing-0 text-[12.5px]">
             <thead>
               <tr className="text-left text-[11px] font-medium text-subtle">
@@ -115,6 +135,11 @@ export function OverviewGrid() {
             </tbody>
           </table>
           {shown.length === 0 && <p className="px-2 py-6 text-center text-[12px] text-subtle">No key matches.</p>}
+          {shown.some((r) => r.status === "different") && (
+            <p className="px-2 pt-3 text-[11px] text-subtle">
+              In a row that differs, cells with the same letter (<span className="font-mono">a</span>, <span className="font-mono">b</span>…) hold the same value.
+            </p>
+          )}
         </div>
       ) : null}
     </div>

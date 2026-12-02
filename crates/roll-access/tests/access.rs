@@ -2704,6 +2704,15 @@ async fn a_ci_job_signs_in_with_its_own_oidc_token() {
         let (s, e) = sign_in(jwt).await;
         assert_eq!((s, e["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_grant")), "{why}: {e}");
     }
+    // An identity stored before roll-oidc knew a spelling of a shared issuer (`…com/`, #1650) is
+    // checked again at every sign-in: another repository's run stays out.
+    if std::env::var(code_sql::TEST_DATABASE_ENV).map_or(true, |u| u.is_empty()) {
+        let db = code_sql::Db::open_sqlite(&d._dir.path().join("access.db"), code_sql::SqliteOptions { readers: 1, cache_kib: 2048 }).unwrap();
+        let stored = json!({ "issuer": format!("{gh}/"), "audience": aud, "subject": "repo:*", "jwks": jwks }).to_string();
+        db.write(|c| c.execute("UPDATE oauth_clients SET oidc = ? WHERE id = ?", code_sql::params![stored, id])).unwrap();
+        let (s, e) = sign_in(mint(&ci_key, claims("repo:evil/web:ref:refs/heads/main", &aud, now + 300))).await;
+        assert_eq!((s, e["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_grant")), "a stored open identity: {e}");
+    }
 }
 
 /// What a request takes from another resource needs rights on it: a link hands over the linked
@@ -4398,4 +4407,40 @@ async fn a_rule_holds_only_during_its_hours() {
             assert_ne!(s, StatusCode::FORBIDDEN, "{hours}: {out}");
         }
     }
+}
+
+/// A daily quota (docs/permissions.md, "Quotas"): a token allowed two writes a day makes two, the
+/// third asks a person and runs once approved; reads aren't counted; `/check`, the token's answer
+/// and the ask's audit row name the quota; the next day starts again (asked through `/check`'s `at`).
+#[tokio::test]
+async fn a_quota_asks_once_its_count_is_spent() {
+    let d = Daemon::new(50);
+    let rules = json!([{ "product": "postgres", "resources": "*", "quota": { "write": 2 }, "actions": { "read": "allow", "write": "allow" } }]);
+    let (token, grant) = d.token(rules, json!({})).await;
+    let path = "/v1/endpoints/ep_pa/query";
+    let (write, read) = (json!({ "sql": "insert into t values (1)" }), json!({ "sql": "select 1", "read_only": true }));
+    for _ in 0..2 {
+        assert_eq!(d.call(&token, Method::POST, path, Some(write.clone())).await.0, StatusCode::OK);
+        assert_eq!(d.call(&token, Method::POST, path, Some(read.clone())).await.0, StatusCode::OK);
+    }
+    let check = |at: Option<String>| d.call(&token, Method::POST, "/v1/access/check", Some(json!({ "method": "POST", "path": path, "body": write, "at": at })));
+    let (_, c) = check(None).await;
+    assert_eq!((c["decision"].as_str(), c["quota"]["used"].as_u64(), c["rule"]["kind"].as_str()), (Some("ask"), Some(2), Some("over_quota")), "{c}");
+    assert!(c["why"].as_str().is_some_and(|w| w.contains("quota of 2 write requests today")), "{c}");
+    // The third asks; approved, it runs once. Reads go on.
+    let (s, out) = d.call(&token, Method::POST, path, Some(write.clone())).await;
+    assert_eq!((s, out["code"].as_str(), out["quota"]["quota"].as_u64()), (StatusCode::FORBIDDEN, Some("approval_pending"), Some(2)), "{out}");
+    assert_eq!(d.call(&token, Method::POST, path, Some(read.clone())).await.0, StatusCode::OK);
+    let id = out["approval"].as_str().unwrap().to_string();
+    assert_eq!(d.call(OPERATOR, Method::POST, &format!("/v1/access/approvals/{id}/approve"), None).await.0, StatusCode::OK);
+    assert_eq!(d.send(&token, Method::POST, path, Some(write.clone()), &[("x-roll-approval", &id)]).await.0, StatusCode::OK);
+    let (_, t) = d.call(OPERATOR, Method::GET, &format!("/v1/access/tokens/{grant}"), None).await;
+    assert_eq!(t["quota_use"]["today"], json!([{ "rule": 0, "action": "write", "quota": 2, "used": 2 }]), "{t}");
+    let quota = |e: &Value| e["decision"] == "ask" && e["rule"]["kind"] == "over_quota";
+    let log = d.audit_until(&format!("/v1/access/audit?grant={grant}"), |l| l.as_array().is_some_and(|l| l.iter().any(quota))).await;
+    let asked = log.as_array().unwrap().iter().find(|e| quota(e)).unwrap_or_else(|| panic!("{log}"));
+    assert_eq!((&asked["rule"]["kind"], &asked["rule"]["quota"], &asked["rule"]["rule"]["index"]), (&json!("over_quota"), &json!(2), &json!(0)), "{log}");
+    let tomorrow = (chrono::Utc::now() + chrono::Duration::days(1)).to_rfc3339();
+    let (_, c) = check(Some(tomorrow)).await;
+    assert_eq!((c["decision"].as_str(), c["rule"]["kind"].as_str()), (Some("allow"), Some("rule")), "{c}");
 }

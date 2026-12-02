@@ -1584,8 +1584,8 @@ settle with them before this is marketed; API keys have no such question.
 
 ## Canvas
 
-Agents are a row in the dashboard's nav (Home, Code, Agents; MCP & access is in the account
-menu), not a page of their own: the row shows how many are live (accent when one waits on you) and a "+" for a new agent, and
+Agents are a row in the dashboard's nav (Home, Agents; repositories are on their project's
+canvas, and MCP & access is in the account menu), not a page of their own: the row shows how many are live (accent when one waits on you) and a "+" for a new agent, and
 either opens the agents as a popup over the page, beside the sidebar (⌘J toggles it; `#agents`,
 `#agents/new` and `#agents/<thread>` open it from a link, and the popup keeps the URL in step).
 While the popup is open the Agents row is the nav's current one, not the page's under it. Under
