@@ -199,6 +199,24 @@ pub enum Alerts {
 
 #[derive(Subcommand)]
 pub enum BrowserKeys {
+    /// A key a web page can ship: read-only, on one search application (it can then only run
+    /// that application's search) or on named indices, rate limited. Printed once.
+    Create {
+        cluster: String,
+        name: String,
+        /// The search application it may search (`<index>-search` for an app preset index).
+        #[arg(long, conflicts_with = "indices", required_unless_present = "indices")]
+        application: Option<String>,
+        /// Or the indices it may read.
+        #[arg(long, value_delimiter = ',')]
+        indices: Vec<String>,
+        /// Stop working after this long (1h, 30d).
+        #[arg(long)]
+        expires_in: Option<String>,
+        /// Its requests per minute from all pages together (default 600).
+        #[arg(long)]
+        per_minute: Option<u64>,
+    },
     /// A browser key's requests, 429s by reason and other refusals over time, with a derived
     /// key's top users and the top refused origins.
     Usage {
@@ -476,8 +494,18 @@ pub enum Keys {
 pub enum Index {
     /// Mappings, settings and aliases.
     Show { cluster: String, index: String },
-    /// Create an index (`{"mappings": …, "settings": …}`).
-    Create { cluster: String, index: String, body: Option<String> },
+    /// Create an index (`{"mappings": …, "settings": …}`), or with `--preset app` one that makes
+    /// any JSON pushed to it searchable (typos, prefixes, facets, highlights) with no mapping
+    /// written, and its search application `<index>-search`.
+    Create {
+        cluster: String,
+        index: String,
+        #[arg(conflicts_with = "preset")]
+        body: Option<String>,
+        /// app: app search with no mapping written (docs/search/guides/app-search.md).
+        #[arg(long, value_parser = ["app"])]
+        preset: Option<String>,
+    },
     /// Delete an index and its documents.
     Delete { cluster: String, index: String },
     /// Add fields to the mapping (`{"properties": …}`).
@@ -1105,7 +1133,21 @@ pub async fn run(api: &Api, as_json: bool, cmd: Search) -> anyhow::Result<()> {
         Search::Index(cmd) => {
             return match cmd {
                 Index::Show { cluster, index } => index_call(api, as_json, Method::GET, &cluster, &index, "", (vec![], None)).await,
-                Index::Create { cluster, index, body } => index_call(api, as_json, Method::PUT, &cluster, &index, "", (vec![], body.map(json_body).transpose()?)).await,
+                Index::Create { cluster, index, preset: Some(preset), .. } => {
+                    let c = find(api, &cluster).await?;
+                    let v = api.post(&format!("/v1/search/clusters/{}/indices/{}/preset", urlencoding::encode(&s(&c["id"])), urlencoding::encode(&index)), json!({ "preset": preset })).await?;
+                    if as_json {
+                        println!("{}", serde_json::to_string_pretty(&v)?);
+                        return Ok(());
+                    }
+                    let app = s(&v["application"]);
+                    println!("index        {index} (preset {preset}: push any JSON, no mapping)\napplication  {app}\n");
+                    println!("push         roll search index bulk {cluster} {index} @products.ndjson --refresh");
+                    println!("search       roll search request {cluster} POST /_application/search_application/{app}/_search '{{\"params\":{{\"q\":\"laptp\",\"facets\":[\"brand\"]}}}}'");
+                    println!("browser key  roll search browser-keys create {cluster} storefront --application {app}");
+                    return Ok(());
+                }
+                Index::Create { cluster, index, body, preset: None } => index_call(api, as_json, Method::PUT, &cluster, &index, "", (vec![], body.map(json_body).transpose()?)).await,
                 Index::Delete { cluster, index } => index_call(api, as_json, Method::DELETE, &cluster, &index, "", (vec![], None)).await,
                 Index::Mapping { cluster, index, body } => index_call(api, as_json, Method::PUT, &cluster, &index, "/mapping", (vec![], Some(json_body(body)?))).await,
                 Index::Search { cluster, index, body, q, size } => {
@@ -1436,6 +1478,36 @@ pub async fn run(api: &Api, as_json: bool, cmd: Search) -> anyhow::Result<()> {
                     v
                 }
             }
+        }
+        Search::BrowserKeys(BrowserKeys::Create { cluster, name, application, indices, expires_in, per_minute }) => {
+            let c = find(api, &cluster).await?;
+            let mut body = json!({ "name": name });
+            if let Some(a) = &application {
+                body["application"] = json!(a);
+            } else {
+                body["indices"] = json!(indices);
+            }
+            if let Some(e) = expires_in.as_deref() {
+                body["expires_in_s"] = json!(crate::storage::duration(e)?);
+            }
+            if let Some(n) = per_minute {
+                body["rate_limit"] = json!({ "per_minute": n });
+            }
+            let v = api.post(&format!("/v1/search/clusters/{}/browser-keys", urlencoding::encode(&s(&c["id"]))), body).await?;
+            if !as_json {
+                println!("browser key {} ({}) of {}", s(&v["id"]), s(&v["name"]), s(&c["name"]));
+                println!("api_key   {}   (shown once; safe in a page: read-only, rate limited)", s(&v["api_key"]));
+                if let Some(at) = v["expires_at"].as_i64() {
+                    println!("expires   {}", key_time(at * 1000));
+                }
+                let (path, example) = match &application {
+                    Some(a) => (format!("/_application/search_application/{}/_search", urlencoding::encode(a)), r#"{"params":{"q":"…"}}"#),
+                    None => (format!("/{}/_search", indices.join(",")), r#"{"query":{"query_string":{"query":"…"}}}"#),
+                };
+                println!("\ncurl -H 'Authorization: ApiKey {}' -H 'content-type: application/json' {}{path} -d '{example}'", s(&v["api_key"]), s(&v["url"]));
+                return Ok(());
+            }
+            v
         }
         Search::BrowserKeys(BrowserKeys::Usage { cluster, key, window }) => {
             let c = find(api, &cluster).await?;

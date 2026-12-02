@@ -1708,6 +1708,53 @@ async fn browsers_search_with_browser_keys() {
 }
 
 /// A request with a derived browser key (from `origin`, when given).
+/// The app preset (docs/search/guides/app-search.md): an index made through `/v1/search` with no
+/// mapping written takes any JSON, and a browser key made for its search application finds it
+/// with a typo, by a prefix, with facets, filters and highlights, in one call; it can't write. An
+/// index that exists is refused, and an OpenSearch-flavor cluster has no preset.
+#[tokio::test]
+async fn an_app_preset_index_searches_pushed_json_from_the_browser() {
+    let e = env().await;
+    let c = e.post("/v1/search/clusters", json!({"name": "store"})).await;
+    let path = format!("/v1/search/clusters/{}", c["id"].as_str().unwrap());
+    let made = e.post(&format!("{path}/indices/products/preset"), json!({"preset": "app"})).await;
+    assert_eq!(made["application"], "products-search", "{made}");
+    let bulk = concat!(
+        "{\"index\":{\"_id\":\"1\"}}\n{\"name\":\"Laptop Pro 14\",\"brand\":\"Acme\",\"price\":1299.0,\"in_stock\":true}\n",
+        "{\"index\":{\"_id\":\"2\"}}\n{\"name\":\"Laptop sleeve\",\"brand\":\"Kite\",\"price\":29.5,\"in_stock\":false}\n",
+        "{\"index\":{\"_id\":\"3\"}}\n{\"name\":\"Mechanical keyboard\",\"brand\":\"Acme\",\"price\":89.0,\"in_stock\":true}\n",
+    );
+    let r = e.http.post(format!("{}{path}/indices/products/bulk?refresh=true", e.api)).header("content-type", "application/x-ndjson").body(bulk).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    let key = e.post(&format!("{path}/browser-keys"), json!({"name": "storefront", "application": "products-search"})).await;
+    let search = |params: Value| {
+        e.http
+            .post(format!("{}/_application/search_application/products-search/_search", e.es))
+            .header("authorization", format!("ApiKey {}", key["api_key"].as_str().unwrap()))
+            .json(&json!({ "params": params }))
+            .send()
+    };
+    let ids = |v: &Value| v["hits"]["hits"].as_array().unwrap().iter().map(|h| h["_id"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let typo: Value = search(json!({"q": "laptp"})).await.unwrap().json().await.unwrap();
+    assert_eq!(ids(&typo).len(), 2, "one typo: {typo}");
+    assert!(typo["hits"]["hits"][0]["highlight"]["name"][0].as_str().unwrap().contains("<em>Laptop</em>"), "{typo}");
+    let prefix: Value = search(json!({"q": "mech key", "facets": ["brand", "in_stock"]})).await.unwrap().json().await.unwrap();
+    assert_eq!(ids(&prefix), ["3"], "the last word is a prefix: {prefix}");
+    assert_eq!(prefix["aggregations"]["brand"]["buckets"][0]["key"], "Acme", "{prefix}");
+    let all: Value = search(json!({"facets": ["brand"], "filters": {"range": {"price": {"lt": 100}}}, "sort": [{"price": "asc"}]})).await.unwrap().json().await.unwrap();
+    assert_eq!(ids(&all), ["2", "3"], "no q: every match of the filters, sorted: {all}");
+    assert_eq!(all["aggregations"]["brand"]["buckets"].as_array().unwrap().len(), 2, "{all}");
+    assert_eq!(search(json!({"q": "x", "page": 2})).await.unwrap().status().as_u16(), 400, "a param the template doesn't read");
+    let w = e.http.put(format!("{}/products/_doc/9", e.es)).header("authorization", format!("ApiKey {}", key["api_key"].as_str().unwrap())).json(&json!({"name": "x"})).send().await.unwrap();
+    assert_eq!(w.status().as_u16(), 403, "a browser key never writes");
+
+    let (s, v) = e.call(reqwest::Method::POST, &format!("{path}/indices/products/preset"), Some(json!({"preset": "app"}))).await;
+    assert_eq!(s, 409, "{v}");
+    let os = e.post("/v1/search/clusters", json!({"name": "osstore", "flavor": "opensearch"})).await;
+    let (s, v) = e.call(reqwest::Method::POST, &format!("/v1/search/clusters/{}/indices/p/preset", os["id"].as_str().unwrap()), Some(json!({"preset": "app"}))).await;
+    assert_eq!(s, 400, "{v}");
+}
+
 async fn as_derived(e: &Env, key: &str, method: reqwest::Method, p: &str, origin: Option<&str>) -> (u16, Value) {
     let mut r = e.http.request(method.clone(), format!("{}{p}", e.es)).header("authorization", format!("ApiKey {key}"));
     if let Some(o) = origin {

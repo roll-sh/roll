@@ -2211,6 +2211,7 @@ previews are listed once those products are on.
 | `search_usage` | A cluster's metering and cost against Elastic Cloud and Amazon OpenSearch. | `GET /v1/search/clusters/{cluster}/usage` |
 | `search_get_index` | An index's mappings, settings and aliases. | `GET /v1/search/clusters/{cluster}/indices/{index}` |
 | `search_create_index` | Create an index with mappings and settings. | `PUT /v1/search/clusters/{cluster}/indices/{index}` |
+| `search_create_app_index` | Create an index for app search (the `app` preset: no mapping to write) and its search application `<index>-search`. | `POST /v1/search/clusters/{cluster}/indices/{index}/preset` |
 | `search_delete_index` | Delete an index and its documents. | `DELETE /v1/search/clusters/{cluster}/indices/{index}` |
 | `search_put_mapping` | Add fields to an index's mapping, or change what can change: a field's `copy_to`, runtime fields, `dynamic`, dynamic templates, date and numeric detection, `_meta`. | `PUT /v1/search/clusters/{cluster}/indices/{index}/mapping` |
 | `search_get_mapping` | An index's field mappings. | `GET /v1/search/clusters/{cluster}/indices/{index}/mapping` |

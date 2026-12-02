@@ -198,6 +198,7 @@ pub const ROUTES: &[(&str, &str, Does)] = &[
     ("PUT", "/remotes/{alias}", Action("cluster.remote.link")),
     ("DELETE", "/remotes/{alias}", Action("cluster.remote.unlink")),
     ("PUT", "/indices/{index}", Action("cluster.index.create")),
+    ("POST", "/indices/{index}/preset", Action("cluster.index.preset")),
     ("DELETE", "/indices/{index}", Action("cluster.index.delete")),
     ("PUT", "/indices/{index}/mapping", Action("cluster.index.mapping.set")),
     ("PUT", "/indices/{index}/settings", Action("cluster.index.settings.set")),

@@ -470,6 +470,27 @@ async fn crawler_import_reads_an_open_crawler_config() {
     assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("both have credentials"), "{out:?}");
 }
 
+/// `roll search index create --preset app` (docs/search/guides/app-search.md): JSON pushed with no
+/// mapping is found with a typo and with facets through the search application, by a browser key
+/// `roll search browser-keys create` made for it and printed once.
+#[tokio::test]
+async fn an_app_preset_index_is_searchable_from_a_browser_key() {
+    let e = env().await;
+    e.roll(&["search", "clusters", "create", "store"]).await;
+    let out = e.roll(&["search", "index", "create", "store", "products", "--preset", "app"]).await;
+    assert!(out.contains("application  products-search"), "{out}");
+    let docs = e.home.join("products.ndjson");
+    std::fs::write(&docs, "{\"index\":{\"_id\":\"1\"}}\n{\"name\":\"Laptop Pro 14\",\"brand\":\"Acme\"}\n{\"index\":{\"_id\":\"2\"}}\n{\"name\":\"Desk lamp\",\"brand\":\"Kite\"}\n").unwrap();
+    e.roll(&["search", "index", "bulk", "store", "products", &format!("@{}", docs.display()), "--refresh"]).await;
+    let out = e.roll(&["search", "browser-keys", "create", "store", "storefront", "--application", "products-search"]).await;
+    assert!(out.contains("(shown once"), "{out}");
+    let key = field(&out, "api_key");
+    let url = out.lines().find_map(|l| l.split_whitespace().find(|w| w.starts_with("http"))).unwrap().to_string();
+    let v: Value = reqwest::Client::new().post(&url).header("Authorization", format!("ApiKey {key}")).json(&serde_json::json!({"params": {"q": "laptp", "facets": ["brand"]}})).send().await.unwrap().json().await.unwrap();
+    assert_eq!(v["hits"]["hits"][0]["_id"], "1", "{v}");
+    assert_eq!(v["aggregations"]["brand"]["buckets"][0]["key"], "Acme", "{v}");
+}
+
 /// `roll search migrate --from meilisearch`: the source listed, a dry run naming what didn't
 /// map, then the copy followed to its end with `--wait`. The key comes from the environment and
 /// is printed nowhere.

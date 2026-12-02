@@ -527,6 +527,9 @@ export const searchApi = {
   deleteJudgmentList: (id: string, name: string) => call<{ deleted: string }>("DELETE", `${cl(id)}/judgments/${encodeURIComponent(name)}`),
   /** An index's query suggestions: settings, last build, heaviest suggestions (never wakes the cluster). */
   suggestions: (id: string, index: string) => call<SuggestionsStatus>("GET", `${cl(id)}/indices/${encodeURIComponent(index)}/suggestions`),
+  /** An index made with a preset (`app`: no mapping to write) and its search application. */
+  createPresetIndex: (id: string, index: string, preset: "app") =>
+    call<{ preset: string; index: string; application: string; search: string }>("POST", `${cl(id)}/indices/${encodeURIComponent(index)}/preset`, { preset }),
   rebuildSuggestions: (id: string, index: string) => call<SuggestionsStatus>("POST", `${cl(id)}/indices/${encodeURIComponent(index)}/suggestions/rebuild`, {}),
   createKey: (id: string, name: string, access: KeyAccess, expiresInS?: number) =>
     call<NewSearchKey>("POST", `${cl(id)}/keys`, { name, access, expires_in_s: expiresInS }),

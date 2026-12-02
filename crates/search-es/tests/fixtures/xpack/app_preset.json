@@ -1,0 +1,901 @@
+{
+  "description": "the app preset (docs/search/guides/app-search.md): dynamic templates with keyword and search_as_you_type subfields, and the search application a page calls with q, filters, facets and sort (typos, prefixes, highlights)",
+  "steps": [
+    {
+      "req": "PUT /compat-xpack-products",
+      "body": {
+        "mappings": {
+          "_meta": {
+            "roll_preset": "app"
+          },
+          "dynamic_templates": [
+            {
+              "strings": {
+                "match_mapping_type": "string",
+                "mapping": {
+                  "type": "text",
+                  "fields": {
+                    "keyword": {
+                      "type": "keyword",
+                      "ignore_above": 256
+                    },
+                    "prefix": {
+                      "type": "search_as_you_type"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "longs": {
+                "match_mapping_type": "long",
+                "mapping": {
+                  "type": "long",
+                  "fields": {
+                    "keyword": {
+                      "type": "keyword"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "doubles": {
+                "match_mapping_type": "double",
+                "mapping": {
+                  "type": "double",
+                  "fields": {
+                    "keyword": {
+                      "type": "keyword"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "booleans": {
+                "match_mapping_type": "boolean",
+                "mapping": {
+                  "type": "boolean",
+                  "fields": {
+                    "keyword": {
+                      "type": "keyword"
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "status": 200,
+      "response": {
+        "acknowledged": true,
+        "shards_acknowledged": true,
+        "index": "compat-xpack-products"
+      }
+    },
+    {
+      "req": "POST /compat-xpack-products/_bulk?refresh=true&filter_path=errors",
+      "raw": "{\"index\": {\"_id\": \"1\"}}\n{\"name\": \"Laptop Pro 14\", \"brand\": \"Acme\", \"category\": \"computers\", \"price\": 1299.0, \"stock\": 12, \"in_stock\": true, \"released\": \"2025-03-01\"}\n{\"index\": {\"_id\": \"2\"}}\n{\"name\": \"Laptop sleeve\", \"brand\": \"Kite\", \"category\": \"accessories\", \"price\": 29.5, \"stock\": 0, \"in_stock\": false, \"released\": \"2024-11-20\"}\n{\"index\": {\"_id\": \"3\"}}\n{\"name\": \"Mechanical keyboard\", \"brand\": \"Acme\", \"category\": \"accessories\", \"price\": 89.0, \"stock\": 40, \"in_stock\": true, \"released\": \"2025-06-11\"}\n{\"index\": {\"_id\": \"4\"}}\n{\"name\": \"Lap desk\", \"brand\": \"Kite\", \"category\": \"furniture\", \"price\": 45.0, \"stock\": 3, \"in_stock\": true, \"released\": \"2023-01-05\"}\n",
+      "status": 200,
+      "response": {
+        "errors": false
+      }
+    },
+    {
+      "req": "PUT /_application/search_application/compat-xpack-products-search?create=true",
+      "body": {
+        "indices": [
+          "compat-xpack-products"
+        ],
+        "template": {
+          "script": {
+            "source": "{\"query\":{\"bool\":{\"must\":[{{#q}}{\"bool\":{\"should\":[{\"multi_match\":{\"query\":\"{{q}}\",\"fuzziness\":\"AUTO:4,8\",\"prefix_length\":1,\"lenient\":true}},{\"multi_match\":{\"query\":\"{{q}}\",\"type\":\"bool_prefix\",\"fields\":[\"*.prefix\",\"*.prefix._2gram\",\"*.prefix._3gram\"]}}]}}{{/q}}{{^q}}{\"match_all\":{}}{{/q}}]{{#filters}},\"filter\":[{{#toJson}}filters{{/toJson}}]{{/filters}}}},\"highlight\":{\"require_field_match\":false,\"fields\":{\"*\":{}}{{#q}},\"highlight_query\":{\"bool\":{\"should\":[{\"multi_match\":{\"query\":\"{{q}}\",\"fuzziness\":\"AUTO:4,8\",\"prefix_length\":1,\"lenient\":true}},{\"multi_match\":{\"query\":\"{{q}}\",\"type\":\"bool_prefix\",\"lenient\":true}}]}}{{/q}}},\"aggs\":{ {{#facets.0}}\"{{.}}\":{\"terms\":{\"field\":\"{{.}}.keyword\",\"size\":20}}{{/facets.0}}{{#facets.1}},\"{{.}}\":{\"terms\":{\"field\":\"{{.}}.keyword\",\"size\":20}}{{/facets.1}}{{#facets.2}},\"{{.}}\":{\"terms\":{\"field\":\"{{.}}.keyword\",\"size\":20}}{{/facets.2}}{{#facets.3}},\"{{.}}\":{\"terms\":{\"field\":\"{{.}}.keyword\",\"size\":20}}{{/facets.3}}{{#facets.4}},\"{{.}}\":{\"terms\":{\"field\":\"{{.}}.keyword\",\"size\":20}}{{/facets.4}}{{#facets.5}},\"{{.}}\":{\"terms\":{\"field\":\"{{.}}.keyword\",\"size\":20}}{{/facets.5}}{{#facets.6}},\"{{.}}\":{\"terms\":{\"field\":\"{{.}}.keyword\",\"size\":20}}{{/facets.6}}{{#facets.7}},\"{{.}}\":{\"terms\":{\"field\":\"{{.}}.keyword\",\"size\":20}}{{/facets.7}}{{#facets.8}},\"{{.}}\":{\"terms\":{\"field\":\"{{.}}.keyword\",\"size\":20}}{{/facets.8}}{{#facets.9}},\"{{.}}\":{\"terms\":{\"field\":\"{{.}}.keyword\",\"size\":20}}{{/facets.9}}{{#facets.10}},\"{{.}}\":{\"terms\":{\"field\":\"{{.}}.keyword\",\"size\":20}}{{/facets.10}}{{#facets.11}},\"{{.}}\":{\"terms\":{\"field\":\"{{.}}.keyword\",\"size\":20}}{{/facets.11}}{{#facets.12}},\"{{.}}\":{\"terms\":{\"field\":\"{{.}}.keyword\",\"size\":20}}{{/facets.12}}{{#facets.13}},\"{{.}}\":{\"terms\":{\"field\":\"{{.}}.keyword\",\"size\":20}}{{/facets.13}}{{#facets.14}},\"{{.}}\":{\"terms\":{\"field\":\"{{.}}.keyword\",\"size\":20}}{{/facets.14}}{{#facets.15}},\"{{.}}\":{\"terms\":{\"field\":\"{{.}}.keyword\",\"size\":20}}{{/facets.15}}{{#facets.16}},\"{{.}}\":{\"terms\":{\"field\":\"{{.}}.keyword\",\"size\":20}}{{/facets.16}}{{#facets.17}},\"{{.}}\":{\"terms\":{\"field\":\"{{.}}.keyword\",\"size\":20}}{{/facets.17}}{{#facets.18}},\"{{.}}\":{\"terms\":{\"field\":\"{{.}}.keyword\",\"size\":20}}{{/facets.18}}{{#facets.19}},\"{{.}}\":{\"terms\":{\"field\":\"{{.}}.keyword\",\"size\":20}}{{/facets.19}}},\"from\":{{from}},\"size\":{{size}}{{#sort.0}},\"sort\":{{#toJson}}sort{{/toJson}}{{/sort.0}}}",
+            "params": {
+              "q": "",
+              "from": 0,
+              "size": 10
+            }
+          },
+          "dictionary": {
+            "type": "object",
+            "properties": {
+              "q": {
+                "type": "string"
+              },
+              "filters": {
+                "type": "object"
+              },
+              "facets": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "sort": {
+                "type": "array"
+              },
+              "from": {
+                "type": "integer"
+              },
+              "size": {
+                "type": "integer"
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "status": 201,
+      "response": {
+        "result": "created"
+      }
+    },
+    {
+      "req": "HEAD /compat-xpack-products-search",
+      "status": 200
+    },
+    {
+      "req": "GET /compat-xpack-products/_mapping",
+      "status": 200,
+      "response": {
+        "compat-xpack-products": {
+          "mappings": {
+            "_meta": {
+              "roll_preset": "app"
+            },
+            "dynamic_templates": [
+              {
+                "strings": {
+                  "match_mapping_type": "string",
+                  "mapping": {
+                    "fields": {
+                      "prefix": {
+                        "type": "search_as_you_type"
+                      },
+                      "keyword": {
+                        "ignore_above": 256,
+                        "type": "keyword"
+                      }
+                    },
+                    "type": "text"
+                  }
+                }
+              },
+              {
+                "longs": {
+                  "match_mapping_type": "long",
+                  "mapping": {
+                    "fields": {
+                      "keyword": {
+                        "type": "keyword"
+                      }
+                    },
+                    "type": "long"
+                  }
+                }
+              },
+              {
+                "doubles": {
+                  "match_mapping_type": "double",
+                  "mapping": {
+                    "fields": {
+                      "keyword": {
+                        "type": "keyword"
+                      }
+                    },
+                    "type": "double"
+                  }
+                }
+              },
+              {
+                "booleans": {
+                  "match_mapping_type": "boolean",
+                  "mapping": {
+                    "fields": {
+                      "keyword": {
+                        "type": "keyword"
+                      }
+                    },
+                    "type": "boolean"
+                  }
+                }
+              }
+            ],
+            "properties": {
+              "brand": {
+                "type": "text",
+                "fields": {
+                  "keyword": {
+                    "type": "keyword",
+                    "ignore_above": 256
+                  },
+                  "prefix": {
+                    "type": "search_as_you_type",
+                    "doc_values": false,
+                    "max_shingle_size": 3
+                  }
+                }
+              },
+              "category": {
+                "type": "text",
+                "fields": {
+                  "keyword": {
+                    "type": "keyword",
+                    "ignore_above": 256
+                  },
+                  "prefix": {
+                    "type": "search_as_you_type",
+                    "doc_values": false,
+                    "max_shingle_size": 3
+                  }
+                }
+              },
+              "in_stock": {
+                "type": "boolean",
+                "fields": {
+                  "keyword": {
+                    "type": "keyword"
+                  }
+                }
+              },
+              "name": {
+                "type": "text",
+                "fields": {
+                  "keyword": {
+                    "type": "keyword",
+                    "ignore_above": 256
+                  },
+                  "prefix": {
+                    "type": "search_as_you_type",
+                    "doc_values": false,
+                    "max_shingle_size": 3
+                  }
+                }
+              },
+              "price": {
+                "type": "double",
+                "fields": {
+                  "keyword": {
+                    "type": "keyword"
+                  }
+                }
+              },
+              "released": {
+                "type": "date"
+              },
+              "stock": {
+                "type": "long",
+                "fields": {
+                  "keyword": {
+                    "type": "keyword"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "req": "POST /_application/search_application/compat-xpack-products-search/_search",
+      "body": {
+        "params": {
+          "q": "lap"
+        }
+      },
+      "status": 200,
+      "response": {
+        "took": 247,
+        "timed_out": false,
+        "_shards": {
+          "total": 1,
+          "successful": 1,
+          "skipped": 0,
+          "failed": 0
+        },
+        "hits": {
+          "total": {
+            "value": 3,
+            "relation": "eq"
+          },
+          "max_score": 2.2613049,
+          "hits": [
+            {
+              "_index": "compat-xpack-products",
+              "_id": "4",
+              "_score": 2.2613049,
+              "_source": {
+                "name": "Lap desk",
+                "brand": "Kite",
+                "category": "furniture",
+                "price": 45.0,
+                "stock": 3,
+                "in_stock": true,
+                "released": "2023-01-05"
+              },
+              "highlight": {
+                "name": [
+                  "<em>Lap</em> desk"
+                ]
+              }
+            },
+            {
+              "_index": "compat-xpack-products",
+              "_id": "1",
+              "_score": 1.0,
+              "_source": {
+                "name": "Laptop Pro 14",
+                "brand": "Acme",
+                "category": "computers",
+                "price": 1299.0,
+                "stock": 12,
+                "in_stock": true,
+                "released": "2025-03-01"
+              },
+              "highlight": {
+                "name": [
+                  "<em>Laptop</em> Pro 14"
+                ]
+              }
+            },
+            {
+              "_index": "compat-xpack-products",
+              "_id": "2",
+              "_score": 1.0,
+              "_source": {
+                "name": "Laptop sleeve",
+                "brand": "Kite",
+                "category": "accessories",
+                "price": 29.5,
+                "stock": 0,
+                "in_stock": false,
+                "released": "2024-11-20"
+              },
+              "highlight": {
+                "name": [
+                  "<em>Laptop</em> sleeve"
+                ]
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "req": "POST /_application/search_application/compat-xpack-products-search/_search",
+      "body": {
+        "params": {
+          "q": "laptp"
+        }
+      },
+      "status": 200,
+      "response": {
+        "took": 50,
+        "timed_out": false,
+        "_shards": {
+          "total": 1,
+          "successful": 1,
+          "skipped": 0,
+          "failed": 0
+        },
+        "hits": {
+          "total": {
+            "value": 2,
+            "relation": "eq"
+          },
+          "max_score": 0.5809234,
+          "hits": [
+            {
+              "_index": "compat-xpack-products",
+              "_id": "2",
+              "_score": 0.5809234,
+              "_source": {
+                "name": "Laptop sleeve",
+                "brand": "Kite",
+                "category": "accessories",
+                "price": 29.5,
+                "stock": 0,
+                "in_stock": false,
+                "released": "2024-11-20"
+              },
+              "highlight": {
+                "name": [
+                  "<em>Laptop</em> sleeve"
+                ]
+              }
+            },
+            {
+              "_index": "compat-xpack-products",
+              "_id": "1",
+              "_score": 0.48797566,
+              "_source": {
+                "name": "Laptop Pro 14",
+                "brand": "Acme",
+                "category": "computers",
+                "price": 1299.0,
+                "stock": 12,
+                "in_stock": true,
+                "released": "2025-03-01"
+              },
+              "highlight": {
+                "name": [
+                  "<em>Laptop</em> Pro 14"
+                ]
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "req": "POST /_application/search_application/compat-xpack-products-search/_search",
+      "body": {
+        "params": {
+          "q": "mech key"
+        }
+      },
+      "status": 200,
+      "response": {
+        "took": 196,
+        "timed_out": false,
+        "_shards": {
+          "total": 1,
+          "successful": 1,
+          "skipped": 0,
+          "failed": 0
+        },
+        "hits": {
+          "total": {
+            "value": 1,
+            "relation": "eq"
+          },
+          "max_score": 1.0,
+          "hits": [
+            {
+              "_index": "compat-xpack-products",
+              "_id": "3",
+              "_score": 1.0,
+              "_source": {
+                "name": "Mechanical keyboard",
+                "brand": "Acme",
+                "category": "accessories",
+                "price": 89.0,
+                "stock": 40,
+                "in_stock": true,
+                "released": "2025-06-11"
+              },
+              "highlight": {
+                "name": [
+                  "Mechanical <em>keyboard</em>"
+                ]
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "req": "POST /_application/search_application/compat-xpack-products-search/_search",
+      "body": {
+        "params": {
+          "q": "keybord",
+          "facets": [
+            "brand",
+            "price"
+          ]
+        }
+      },
+      "status": 200,
+      "response": {
+        "took": 104,
+        "timed_out": false,
+        "_shards": {
+          "total": 1,
+          "successful": 1,
+          "skipped": 0,
+          "failed": 0
+        },
+        "hits": {
+          "total": {
+            "value": 1,
+            "relation": "eq"
+          },
+          "max_score": 1.0811185,
+          "hits": [
+            {
+              "_index": "compat-xpack-products",
+              "_id": "3",
+              "_score": 1.0811185,
+              "_source": {
+                "name": "Mechanical keyboard",
+                "brand": "Acme",
+                "category": "accessories",
+                "price": 89.0,
+                "stock": 40,
+                "in_stock": true,
+                "released": "2025-06-11"
+              },
+              "highlight": {
+                "name": [
+                  "Mechanical <em>keyboard</em>"
+                ]
+              }
+            }
+          ]
+        },
+        "aggregations": {
+          "brand": {
+            "doc_count_error_upper_bound": 0,
+            "sum_other_doc_count": 0,
+            "buckets": [
+              {
+                "key": "Acme",
+                "doc_count": 1
+              }
+            ]
+          },
+          "price": {
+            "doc_count_error_upper_bound": 0,
+            "sum_other_doc_count": 0,
+            "buckets": [
+              {
+                "key": "89.0",
+                "doc_count": 1
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "req": "POST /_application/search_application/compat-xpack-products-search/_search",
+      "body": {
+        "params": {
+          "facets": [
+            "brand",
+            "in_stock",
+            "category"
+          ],
+          "filters": {
+            "range": {
+              "price": {
+                "lt": 100
+              }
+            }
+          },
+          "sort": [
+            {
+              "price": "asc"
+            }
+          ],
+          "size": 2
+        }
+      },
+      "status": 200,
+      "response": {
+        "took": 49,
+        "timed_out": false,
+        "_shards": {
+          "total": 1,
+          "successful": 1,
+          "skipped": 0,
+          "failed": 0
+        },
+        "hits": {
+          "total": {
+            "value": 3,
+            "relation": "eq"
+          },
+          "max_score": null,
+          "hits": [
+            {
+              "_index": "compat-xpack-products",
+              "_id": "2",
+              "_score": null,
+              "_source": {
+                "name": "Laptop sleeve",
+                "brand": "Kite",
+                "category": "accessories",
+                "price": 29.5,
+                "stock": 0,
+                "in_stock": false,
+                "released": "2024-11-20"
+              },
+              "sort": [
+                29.5
+              ]
+            },
+            {
+              "_index": "compat-xpack-products",
+              "_id": "4",
+              "_score": null,
+              "_source": {
+                "name": "Lap desk",
+                "brand": "Kite",
+                "category": "furniture",
+                "price": 45.0,
+                "stock": 3,
+                "in_stock": true,
+                "released": "2023-01-05"
+              },
+              "sort": [
+                45.0
+              ]
+            }
+          ]
+        },
+        "aggregations": {
+          "brand": {
+            "doc_count_error_upper_bound": 0,
+            "sum_other_doc_count": 0,
+            "buckets": [
+              {
+                "key": "Kite",
+                "doc_count": 2
+              },
+              {
+                "key": "Acme",
+                "doc_count": 1
+              }
+            ]
+          },
+          "in_stock": {
+            "doc_count_error_upper_bound": 0,
+            "sum_other_doc_count": 0,
+            "buckets": [
+              {
+                "key": "true",
+                "doc_count": 2
+              },
+              {
+                "key": "false",
+                "doc_count": 1
+              }
+            ]
+          },
+          "category": {
+            "doc_count_error_upper_bound": 0,
+            "sum_other_doc_count": 0,
+            "buckets": [
+              {
+                "key": "accessories",
+                "doc_count": 2
+              },
+              {
+                "key": "furniture",
+                "doc_count": 1
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "req": "POST /_application/search_application/compat-xpack-products-search/_search",
+      "body": {
+        "params": {
+          "q": "acme",
+          "filters": {
+            "term": {
+              "in_stock": true
+            }
+          },
+          "from": 1
+        }
+      },
+      "status": 200,
+      "response": {
+        "took": 38,
+        "timed_out": false,
+        "_shards": {
+          "total": 1,
+          "successful": 1,
+          "skipped": 0,
+          "failed": 0
+        },
+        "hits": {
+          "total": {
+            "value": 2,
+            "relation": "eq"
+          },
+          "max_score": 1.6931472,
+          "hits": [
+            {
+              "_index": "compat-xpack-products",
+              "_id": "3",
+              "_score": 1.6931472,
+              "_source": {
+                "name": "Mechanical keyboard",
+                "brand": "Acme",
+                "category": "accessories",
+                "price": 89.0,
+                "stock": 40,
+                "in_stock": true,
+                "released": "2025-06-11"
+              },
+              "highlight": {
+                "brand": [
+                  "<em>Acme</em>"
+                ]
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "req": "POST /_application/search_application/compat-xpack-products-search/_search",
+      "body": {
+        "params": {
+          "q": "x",
+          "page": 2
+        }
+      },
+      "status": 400,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "validation_exception",
+              "reason": "Validation Failed: 1: $.page: is not defined in the schema and the schema does not allow additional properties;"
+            }
+          ],
+          "type": "validation_exception",
+          "reason": "Validation Failed: 1: $.page: is not defined in the schema and the schema does not allow additional properties;"
+        },
+        "status": 400
+      }
+    },
+    {
+      "req": "POST /_application/search_application/compat-xpack-products-search/_search",
+      "body": {
+        "params": {
+          "size": "ten"
+        }
+      },
+      "status": 400,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "validation_exception",
+              "reason": "Validation Failed: 1: $.size: string found, integer expected;"
+            }
+          ],
+          "type": "validation_exception",
+          "reason": "Validation Failed: 1: $.size: string found, integer expected;"
+        },
+        "status": 400
+      }
+    },
+    {
+      "req": "POST /_application/search_application/compat-xpack-products-search/_render_query",
+      "body": {
+        "params": {
+          "q": "lap",
+          "facets": [
+            "brand"
+          ],
+          "filters": {
+            "term": {
+              "brand.keyword": "Acme"
+            }
+          }
+        }
+      },
+      "status": 200,
+      "response": {
+        "from": 0,
+        "size": 10,
+        "query": {
+          "bool": {
+            "must": [
+              {
+                "bool": {
+                  "should": [
+                    {
+                      "multi_match": {
+                        "query": "lap",
+                        "fields": [],
+                        "fuzziness": "AUTO:4,8",
+                        "prefix_length": 1,
+                        "lenient": true
+                      }
+                    },
+                    {
+                      "multi_match": {
+                        "query": "lap",
+                        "fields": [
+                          "*.prefix^1.0",
+                          "*.prefix._2gram^1.0",
+                          "*.prefix._3gram^1.0"
+                        ],
+                        "type": "bool_prefix"
+                      }
+                    }
+                  ],
+                  "boost": 1.0
+                }
+              }
+            ],
+            "filter": [
+              {
+                "term": {
+                  "brand.keyword": {
+                    "value": "Acme"
+                  }
+                }
+              }
+            ],
+            "boost": 1.0
+          }
+        },
+        "aggregations": {
+          "brand": {
+            "terms": {
+              "field": "brand.keyword",
+              "size": 20,
+              "min_doc_count": 1,
+              "shard_min_doc_count": 0,
+              "show_term_doc_count_error": false,
+              "order": [
+                {
+                  "_count": "desc"
+                },
+                {
+                  "_key": "asc"
+                }
+              ]
+            }
+          }
+        },
+        "highlight": {
+          "highlight_query": {
+            "bool": {
+              "should": [
+                {
+                  "multi_match": {
+                    "query": "lap",
+                    "fields": [],
+                    "fuzziness": "AUTO:4,8",
+                    "prefix_length": 1,
+                    "lenient": true
+                  }
+                },
+                {
+                  "multi_match": {
+                    "query": "lap",
+                    "fields": [],
+                    "type": "bool_prefix",
+                    "lenient": true
+                  }
+                }
+              ],
+              "boost": 1.0
+            }
+          },
+          "require_field_match": false,
+          "fields": {
+            "*": {}
+          }
+        }
+      }
+    },
+    {
+      "req": "DELETE /_application/search_application/compat-xpack-products-search",
+      "status": 200,
+      "response": {
+        "acknowledged": true
+      }
+    },
+    {
+      "req": "DELETE /compat-xpack-products",
+      "status": 200,
+      "response": {
+        "acknowledged": true
+      }
+    }
+  ]
+}

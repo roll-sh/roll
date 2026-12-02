@@ -110,9 +110,9 @@ pub fn application_body(index: &str) -> Value {
 
 impl Control {
     /// `POST /v1/search/clusters/{id}/indices/{index}/preset`: index `index` made with `preset`
-    /// and its search application. Elasticsearch's own refusal (the index exists, a bad name)
-    /// comes back as it answered; the index is deleted again when the application can't be put.
-    pub async fn create_preset_index(&self, id: &str, index: &str, preset: &str) -> Result<std::result::Result<Value, (u16, bytes::Bytes)>> {
+    /// and its search application. Elasticsearch's refusal (the index exists, a bad name) is a 400
+    /// with its reason; the index is deleted again when the application can't be put.
+    pub async fn create_preset_index(&self, id: &str, index: &str, preset: &str) -> Result<Value> {
         if !PRESETS.contains(&preset) {
             return Err(ControlError::Invalid(format!("no preset [{preset}]: the presets are {}", PRESETS.join(", "))));
         }
@@ -132,20 +132,34 @@ impl Control {
         let body = bytes::Bytes::from(serde_json::to_vec(&index_body()).unwrap_or_default());
         let (status, _, answer) = self.es(id, "PUT", &format!("/{seg}"), Some(index), Some("application/json"), body).await?;
         if status != 200 {
-            return Ok(Err((status, answer)));
+            return Err(refused(status, &answer));
         }
         let put = serde_json::to_vec(&application_body(index)).unwrap_or_default();
         let resp = self.call(&c, EsRequest::json("PUT", &format!("/_application/search_application/{app_seg}?create=true"), put)).await;
         if !(200..300).contains(&resp.status) {
             self.es(id, "DELETE", &format!("/{seg}"), Some(index), None, bytes::Bytes::new()).await?;
-            return Ok(Err((resp.status, resp.body)));
+            return Err(refused(resp.status, &resp.body));
         }
-        Ok(Ok(json!({
+        Ok(json!({
             "preset": preset,
             "index": index,
             "application": app,
             "search": format!("POST /_application/search_application/{app}/_search"),
-        })))
+        }))
+    }
+}
+
+/// Elasticsearch's refusal as the API's error: its reason, a conflict when the thing exists.
+fn refused(status: u16, body: &[u8]) -> ControlError {
+    let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    let reason = v["error"]["reason"].as_str().map(str::to_string).unwrap_or_else(|| format!("the cluster answered {status}"));
+    let exists = v["error"]["type"].as_str().is_some_and(|t| t.ends_with("already_exists_exception")) || status == 409;
+    match status {
+        _ if exists => ControlError::Conflict(reason),
+        400 => ControlError::Invalid(reason),
+        404 => ControlError::NotFound(reason),
+        403 => ControlError::Forbidden(reason),
+        _ => ControlError::Internal(anyhow::anyhow!("making a preset index failed ({status}): {reason}")),
     }
 }
 

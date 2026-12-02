@@ -124,6 +124,7 @@ pub fn router(control: Arc<Control>) -> Router {
         .route("/v1/search/clusters/{id}/tasks/{task}", get(cluster_task))
         .route("/v1/search/clusters/{id}/indices/{index}/suggestions", get(suggestions))
         .route("/v1/search/clusters/{id}/indices/{index}/suggestions/rebuild", post(rebuild_suggestions))
+        .route("/v1/search/clusters/{id}/indices/{index}/preset", post(index_preset))
         .route("/v1/search/clusters/{id}/saved-searches", get(saved_searches).post(save_search))
         .route("/v1/search/clusters/{id}/saved-searches/{search}", get(saved_search).put(update_saved_search).delete(delete_saved_search))
         .route("/v1/search/clusters/{id}/site-verifications", get(site_verifications).post(start_site_verification))
@@ -1918,6 +1919,19 @@ async fn analytics(State(c): State<AppState>, Path(id): Path<String>, Query(q): 
 async fn suggestions(State(c): State<AppState>, Path((id, index)): Path<(String, String)>) -> ApiResult<Value> {
     index_segment(&index, false)?;
     Ok(Json(c.suggestions(&id, &index).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PresetBody {
+    preset: String,
+}
+
+/// `POST …/indices/{index}/preset` (`{"preset": "app"}`): the index made with a preset's mappings
+/// and its search application ([`crate::control::app_preset`]).
+async fn index_preset(State(c): State<AppState>, Path((id, index)): Path<(String, String)>, Json(b): Json<PresetBody>) -> ApiResult<Value> {
+    index_segment(&index, false)?;
+    Ok(Json(c.create_preset_index(&id, &index, &b.preset).await?))
 }
 
 /// Rebuilds an index's suggestions index now.
