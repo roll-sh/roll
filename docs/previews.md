@@ -2541,9 +2541,18 @@ service's: "Notes on every preview", below).
     too. They go with the preview when it's deleted, with their crops, replays and requests.
   - **What needs a change.** A work item (`…/work`, a 409), and with it the tracker sync and the
     resolve when the item closes; the pull request's comment and Slack threads (both a
-    change's). Mail: a reply or a resolve tells the note's author as on a change; a new note
-    tells nobody (there's no change author to tell).
-  `a_branch_previews_notes_are_its_own`.
+    change's).
+  - **Who hears of it.** Every note and reply is a `note` event on previews' feed, in the write
+    that keeps it ("HTTP contract", `GET /v1/previews/events`), so roll MCP's events and its
+    webhooks follow them. Mail: a new note tells the branch's last pusher, as roll code's `push`
+    events said (a person's push, never an agent machine's; kept 90 days a branch), or else the
+    person who made the preview (main's and discovered ones have none, nor a Git URL service's: a
+    new note there tells nobody yet); a reply or a resolve tells the note's author, as on a
+    change. A guest is never mailed (a share link asks no address). roll code's automations
+    (`slack.note`) and repo webhooks hear a change's notes only, as `review` events: a branch's
+    preview's note isn't a repo's event yet (a `preview_note` event of roll code's, its thread's
+    to add).
+  `a_branch_previews_notes_are_its_own`, `a_note_on_a_branch_preview_reaches_someone`.
 - A note is kept until roll has it. The page used to put the whole note in the address of
   roll's window and clear its form at once. A note of 4,000 characters with what happened on
   the page is about 13 KB there in an accented script and past 16 KB in Chinese or Japanese
@@ -3107,7 +3116,7 @@ every route rolld serves under `/v1/previews` with one.
 | --- | --- | --- |
 | `GET /v1/previews?project=&state=&notes=` | | `Preview[]`, newest first, light (`Preview::light`): each with `notes: {open, unanswered}` when it has open notes (counted for all rows in one read; `notes=open`: only those with any, `notes=unanswered`: only those with one nobody answered; 400 for another word), and every count and state a row reads, without each page's accessibility issues, links and comparison, the first page's issues' markup and axe-core's words, or the words against main (by the bounds, about 130 KB a preview whose pages have the most violations, down to a few KB); `GET …/{id}` has all of it |
 | `POST /v1/previews` | `{project, repo, branch? , change?}` | 201 `Preview` (or 200 with the project's existing one). 404 unless the repo is on the project's canvas and the project stands for it (`Workspace::trusts`, as for the previews it makes itself: a preview builds and runs the repo). 409 when the change's preview is another project's (a change has one; it's never handed to another project); 400 when `X-Roll-Project` (the project roll-access decided the create on) names another project than the body |
-| `GET /v1/previews/events?after=&limit=&latest=&wait=` | | `{events: Event[], next}`: what happened to previews after the seq `after` (0 by default), oldest first, at most `limit` (1–500, 100 by default); `wait` (1–25 seconds, not with `latest`): with none the caller sees yet, the answer waits that long for one (a long poll: woken by an event this node records, another node's read within 5 s), then answers empty. Only an event of a project the caller sees ends the wait: another project's is read past while it waits, so a follower isn't told when others' previews change and doesn't ask again at once on a busy node; `next` is where to ask from again (the newest seq read, past events the caller doesn't see too: a signed-in person sees their projects'). `latest=1`: `{events: [], next}` with the newest seq, to follow from now on (400 with `after`). `type Event = {seq, at, kind: "created" \| "ready" \| "failed" \| "visual_change" \| "browser_checks_passed" \| "browser_checks_failed" \| "deleted", project, preview, change: string \| null, data: {head}}`: `ready` is up after a push or the first deploy (asleep once up counts), never a sleeping preview waking; `visual_change` is a visual change waiting for review, once a head; `browser_checks_passed` and `browser_checks_failed` say production's browser checks have all run on the head, once a head. Each event's `seq` is taken in the write that made it so, so commit order is seq order and a follower past one never misses an earlier one; kept 7 days. roll MCP's event feeds follow it |
+| `GET /v1/previews/events?after=&limit=&latest=&wait=` | | `{events: Event[], next}`: what happened to previews after the seq `after` (0 by default), oldest first, at most `limit` (1–500, 100 by default); `wait` (1–25 seconds, not with `latest`): with none the caller sees yet, the answer waits that long for one (a long poll: woken by an event this node records, another node's read within 5 s), then answers empty. Only an event of a project the caller sees ends the wait: another project's is read past while it waits, so a follower isn't told when others' previews change and doesn't ask again at once on a busy node; `next` is where to ask from again (the newest seq read, past events the caller doesn't see too: a signed-in person sees their projects'). `latest=1`: `{events: [], next}` with the newest seq, to follow from now on (400 with `after`). `type Event = {seq, at, kind: "created" \| "ready" \| "failed" \| "visual_change" \| "browser_checks_passed" \| "browser_checks_failed" \| "note" \| "deleted", project, preview, change: string \| null, data: {head}}`: `ready` is up after a push or the first deploy (asleep once up counts), never a sleeping preview waking; `visual_change` is a visual change waiting for review, once a head; `browser_checks_passed` and `browser_checks_failed` say production's browser checks have all run on the head, once a head; `note` is a note or a reply said on the preview's pages (a branch's, main's or a Git URL service's own, in the write that keeps it; a change's, as roll code takes its review, once a review), `data: {head, id, reply_to: string \| null, path: string \| null, branch: string \| null, by, outside, note}`: `id` the note's or reply's (a change's: its review's), `reply_to` the note a reply answers, `path` its page, `note` its words on one line, cut to 280 characters (`…` where cut); `outside` a share link's guest's, a reader's who can't push, or any on a fork's preview, which roll MCP's lockdown withholds (`note`, `path`, a guest's name). Each event's `seq` is taken in the write that made it so, so commit order is seq order and a follower past one never misses an earlier one; kept 7 days. roll MCP's event feeds follow it |
 | `GET /v1/previews/{id}` | | `Preview` |
 | `DELETE /v1/previews/{id}` | | 202 `Preview` (`desired: "deleted"`) |
 | `POST /v1/previews/{id}/refresh` | | `Preview`: redeploy now |
@@ -4444,34 +4453,22 @@ state as written, never roll's `***`).
 Ranked again on 2026-12-01, evening, after a nineteenth product review. Five of its twelve are
 security bugs, two of them siblings of #1562 reproduced on Postgres 17 and 18.
 
-1. **Masking refusing views, partition keys and cascades** (security), in review in its own pull
-   request: a view put in a masked table's place, an owner's function in a partition key, and a
-   cascading foreign key's table triggers still ran the owner's code during the rewrite (one kept
-   the salt).
-2. **Masking that runs as the superuser it is** (security), with 1: the database's owner can
-   `ALTER DATABASE … SET role`, so roll's superuser session ran as it and its row security hid rows
-   from the rewrite. pg-control's other sessions are roll MCP's to guard (told).
-3. **Write answers redacting credentials as reads do** (security), in review in its own pull
-   request: `share_url` and settings' `env` reached tokens without `reveal` through write and admin
-   routes; a note's resolve asks for repo write as `…/work` does.
-4. **The hand-off taking navigations only, cookies `__Host-`** (security), with 3: another
-   tenant's page planted a preview's gate cookies through `/__roll/pass` and `/__roll/visit`.
-5. **Uploads from the page counted** (security), with 3: recordings and screens per visit or link,
-   waiting slots per visitor.
-6. **A note on a branch's or main's preview reaching someone**: a `note` event on the feed (for
-   automations, webhooks and roll MCP), and mail to the branch's last pusher or the preview's maker.
-7. **Open notes holding a change**: a `notes: check | required` rule shaped like `visual_review`
+Landed from it: masking that refuses views, owner functions in partition keys and cascading
+foreign keys, and runs as the superuser it is (`SET ROLE NONE`, `row_security = off`, pg-control's
+`NO_TRIGGERS` guard from roll MCP's #1605) (#1609); write and admin answers redacting credentials as
+reads do, the hand-off and URL grants taken on a top-level navigation only, `__Host-` cookies, and
+page uploads counted per visit (#1616, roll apps' gate the same in #1608); a note on any preview
+reaching someone through a `note` event and mail (#1612); subsetting (#1623); and a branch that moved
+with no change waking its preview at the next pass (#1600).
+
+1. **Open notes holding a change**, in review in its own pull request: a `notes: check | required` rule shaped like `visual_review`
    (Vercel's check for unresolved comments).
-8. **CI into a private preview by its OIDC token** (`bypass_issuers` through `roll-oidc`), retiring
+2. **CI into a private preview by its OIDC token**, in review in its own pull request (`bypass_issuers` through `roll-oidc`), retiring
    the shared bypass secret (Vercel's Trusted Sources).
-9. **@mentions on notes and mail to the whole thread** (Vercel's comments).
-10. **A masked key carried to its foreign keys** (Neon's anonymized branches, Tonic's seeded
-    consistency).
-11. **Subsetting**, in review in its own pull request: a referentially intact percentage or `WHERE` per table (Tonic, Neosync), so a
-   large database is previewable on ext4 and masks proportionally faster.
-12. **A mirrored branch that moved with no change on it** waking its preview, not the sweep, in review in its own pull request: roll
-   code publishes no event for it (a `push` event from the mirror is a change to its contract).
-13. **`roll preview notes` posting and replying** (`POST …/notes` has no CLI yet).
+3. **@mentions on notes and mail to the whole thread** (Vercel's comments).
+4. **A masked key carried to its foreign keys**, in review in its own pull request (Neon's anonymized branches, Tonic's seeded
+   consistency).
+5. **`roll preview notes` posting and replying**, in review in its own pull request (`POST …/notes` has no CLI yet).
 
 Blocked on other threads or unowned:
 
