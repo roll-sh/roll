@@ -754,11 +754,11 @@ mod tests {
         let text = |s: &str| Value::Text(Arc::from(s));
         let num = |i: i64| Value::Numeric(Arc::new(crate::types::numeric::Numeric::from_i64(i)));
         let mut rows: Vec<Vec<Value>> = Vec::new();
-        for outer in 0..6 {
+        for outer in 0..6i64 {
             let (a, b, c) = (text(&format!("supplier {outer}")), num(outer * 1000 + 7), text("a comment of some length"));
-            for inner in 0..5 {
+            for inner in 0..5i64 {
                 let lead = if outer == 3 { Value::Null } else { a.clone() };
-                rows.push(vec![lead, b.clone(), Value::Int4(outer as i32), c.clone(), Value::Int4(inner), num(inner)]);
+                rows.push(vec![lead, b.clone(), Value::Int4(outer as i32), c.clone(), Value::Int4(inner as i32), num(inner)]);
             }
         }
         // (Equal strings of other allocations, a float in the lead, a shorter row.)
