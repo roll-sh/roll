@@ -2928,8 +2928,11 @@ service's: "Notes on every preview", below).
   - **Counted.** Whatever a page sends roll to keep for a note (a picture, a replay, its
     requests, a draft) is counted, before it's read, in one write with its count: 40 an hour
     (`notes::UPLOADS_PER_HOUR`, a note's worth of each for a share link's 10 notes) per visit
-    of the team's, and per share link for all of its guests together, then a 429 until the
-    hour moves on. What waits for a note is capped per visit (the hash of the visit's own id,
+    of the team's, and per share link for all of its guests together, and 200 an hour from all of
+    a preview's pages (`notes::PREVIEW_UPLOADS_PER_HOUR`), then a 429 until the hour moves on.
+    A visit is only the id its own cookie names, so a page that makes up a new one for each
+    upload gets past the visit's 40 but not the preview's 200: that, with half an hour's wait,
+    bounds what's kept for one preview's notes (the twentieth review). What waits for a note is capped per visit (the hash of the visit's own id,
     `roll_own_<preview>`, never anything of the person), not per preview or per link, so a
     visitor sending many never pushes out another reviewer's before their note claims it. A
     request with no visit (the cookie a page load with the button gets) sends none (403).
