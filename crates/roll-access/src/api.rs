@@ -42,6 +42,7 @@ pub fn router(access: Arc<Access>) -> Router {
         .route("/v1/access/elevations", get(crate::elevation::list).post(crate::elevation::ask))
         .route("/v1/access/elevations/{id}", get(crate::elevation::get_one).delete(crate::elevation::end))
         .route("/v1/access/audit", get(audit))
+        .route("/v1/access/audit/digests", get(audit_digests))
         .route("/v1/access/activity", get(activity))
         .route("/v1/access/alerts", get(alerts))
         .route("/v1/access/feedback", post(feedback))
@@ -293,6 +294,17 @@ pub fn presets() -> Value {
             "description": "Everything in development environments; revealing secrets asks. Production is out of reach.",
             "rules": [{ "product": "*", "resources": "project", "environments": ["development"], "actions": { "read": "allow", "write": "allow", "delete": "allow", "reveal": "ask" } }],
         },
+        // `roll login`'s (its `--scope` default): a developer's role (docs/members.md, D3) on their
+        // own machine. It reveals without asking, so it's roll's CLI's only (`cli_only`; the
+        // consent refuses its rules for any other client, `oauth::consented`; #354).
+        {
+            "id": "developer", "name": "Developer's CLI", "cli_only": true,
+            "description": "What roll run needs: read everything; write and reveal in environments that aren't protected (never production). Protected environments, deleting and deploying ask.",
+            "rules": [
+                { "product": "*", "resources": "project", "actions": { "read": "allow", "write": "ask", "delete": "ask", "reveal": "ask", "deploy": "ask" } },
+                { "product": "*", "resources": "project", "unprotected": true, "actions": { "read": "allow", "write": "allow", "delete": "ask", "reveal": "allow" } },
+            ],
+        },
         {
             "id": "previews", "name": "Previews only",
             "description": "Preview environments only: create, change and tear them down. Nothing they were branched from.",
@@ -397,7 +409,7 @@ async fn check(State(a): S, ext: Extensions, Json(c): Json<Check>) -> crate::Res
         // An admin signed in acts as the operator, held by the guardrails all the same: decided as
         // every rule allowed, then the guardrails.
         (Who::Operator, None, None) if ext.get::<roll_auth::SignedIn>().is_some_and(|u| u.admin) && !a.policy_now().never.is_empty() && !a.policy_now().exempt_admins => {
-            let all = roll_auth::scope::Rule { product: "*".into(), resources: roll_auth::scope::Resources::All, environments: None, paths: None, unprotected: false, keys: None, hours: None, actions: Action::ALL.iter().map(|x| (*x, roll_auth::scope::Effect::Allow)).collect() };
+            let all = roll_auth::scope::Rule { product: "*".into(), resources: roll_auth::scope::Resources::All, environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, actions: Action::ALL.iter().map(|x| (*x, roll_auth::scope::Effect::Allow)).collect() };
             (Scope(vec![all]), false, None, None)
         }
         (Who::Operator, None, None) => return Ok(Json(json!({ "decision": "allow", "why": "the operator may do everything" }))),
@@ -534,6 +546,29 @@ async fn check(State(a): S, ext: Extensions, Json(c): Json<Check>) -> crate::Res
             "rule": crate::guardrails::decided(index, n, decided),
         })));
     }
+    // Daily quotas, as the gate counts them for the day `at` is in (nothing is counted here): a
+    // rule whose quota is used up asks, and the token's other rules decide again.
+    let mut quota: Option<(String, Value)> = None;
+    if outcome == Outcome::Allow && !matches!(row.target, catalog::Tgt::AnyGrant) {
+        let needs: Vec<Action> = std::iter::once(asked).chain(row.needs_too.zip(c.body.as_ref()).map(|(f, b)| f(b)).unwrap_or_default()).collect();
+        if needs.iter().any(|x| scope.decide(&target, *x).1.is_some_and(|i| scope.0[i].quota_for(*x).is_some())) {
+            let g = named.as_ref().map(|(g, _)| g.clone()).unwrap_or_default();
+            let (s, t, n) = (scope.clone(), target.clone(), needs.clone());
+            let settled = blocking(a.clone(), move |a| a.store.charge(&g, &s, &t, &n, at, false)).await?;
+            match settled.over {
+                Some(over) => {
+                    outcome = Outcome::Ask;
+                    action = over.action;
+                    decided = over.decided(named.as_ref().map_or(&[][..], |(_, t)| t.as_slice()));
+                    quota = Some((format!("would ask: {}", over.words()), over.json(at)));
+                }
+                None => {
+                    let (_, r) = settled.scope.decide(&target, action);
+                    decided = r.and_then(|i| named.as_ref().and_then(|(g, temps)| g.decided(&settled.scope, temps, i)));
+                }
+            }
+        }
+    }
     if outcome == Outcome::Deny && ask_otherwise && catalog::placement(row, &params).is_none() {
         outcome = Outcome::Ask;
         decided = Some(crate::decided::Decided::AskOtherwise);
@@ -542,7 +577,7 @@ async fn check(State(a): S, ext: Extensions, Json(c): Json<Check>) -> crate::Res
     // token reaches.
     // A link that decided is reported as itself: the linked resource's product and id.
     let resource = if outcome == Outcome::Deny { None } else { about.1.or_else(|| crate::evaluate::describe(&target)) };
-    Ok(Json(json!({
+    let mut out = json!({
         "decision": outcome,
         "product": about.0,
         "action": action,
@@ -551,7 +586,12 @@ async fn check(State(a): S, ext: Extensions, Json(c): Json<Check>) -> crate::Res
         // The rule that allowed or asked (docs/permissions.md, "Which rule decided"): none for a
         // denial.
         "rule": decided,
-    })))
+    });
+    if let Some((why, q)) = quota {
+        out["why"] = json!(why);
+        out["quota"] = q;
+    }
+    Ok(Json(out))
 }
 
 /// Grants, newest first, each with its last day's requests (`activity`: allowed, denied, asked).
@@ -612,7 +652,13 @@ async fn list(State(a): S, ext: Extensions, Query(f): Query<ListFilter>) -> crat
 
 async fn get_one(State(a): S, ext: Extensions, Path(id): Path<String>) -> crate::Result<Json<Value>> {
     let who = who(&a, &ext)?;
-    Ok(Json(json!(visible_grant(&a, &who, &id).await?)))
+    let g = visible_grant(&a, &who, &id).await?;
+    let mut v = json!(g);
+    // Today's use of each daily quota (docs/permissions.md, "Quotas").
+    if let Some(q) = blocking(a, move |a| a.store.quota_use(&g, code_sql::now_ms())).await? {
+        v["quota_use"] = q;
+    }
+    Ok(Json(v))
 }
 
 /// Tokens checked for this many at most for a narrower tighten proposal (an audit query each).
@@ -1406,6 +1452,7 @@ pub(crate) fn rule_of(found: &crate::store::Approval) -> crate::Result<roll_auth
         // The one key it was about: a lend's (it's another product's route), or the path's.
         keys: (found.product == "secrets").then(|| found.scope_key.clone().or_else(|| catalog::secret_key_in(&found.path))).flatten().map(|k| vec![k]),
         hours: None,
+        quota: None,
         actions: [(action, roll_auth::scope::Effect::Allow)].into_iter().collect(),
     })
 }
@@ -1590,6 +1637,21 @@ async fn set_notify(State(a): S, ext: Extensions, Json(v): Json<Value>) -> crate
     Ok(Json(json!({ "chat": chat })))
 }
 
+#[derive(Deserialize)]
+struct DigestsQuery {
+    limit: Option<i64>,
+}
+
+/// `GET /v1/access/audit/digests?limit=`: the audit chain's head, the digest JWKS and the newest
+/// digests (docs/permissions.md, "Tamper evidence"): what `roll mcp audit verify` checks an export
+/// with. The whole log's, so not a person's who isn't an admin.
+async fn audit_digests(State(a): S, ext: Extensions, Query(q): Query<DigestsQuery>) -> crate::Result<Json<Value>> {
+    if let Who::User(_) = who(&a, &ext)? {
+        return Err(Error::NotFound("the audit log's digests are the whole log's, an admin's: there's none of a person's own".into()));
+    }
+    Ok(Json(blocking(a, move |a| a.store.audit_digests(q.limit.unwrap_or(100))).await?))
+}
+
 /// Where the audit log streams to (docs/permissions.md, "Audit sinks").
 async fn sinks(State(a): S, ext: Extensions) -> crate::Result<Json<Value>> {
     operator_only(&a, &ext, "see where the audit log goes")?;
@@ -1764,19 +1826,22 @@ async fn audit(State(a): S, ext: Extensions, Query(mut q): Query<AuditQuery>) ->
         // And what they did themselves, signed in.
         q.mine = Some(user.clone());
     }
-    let mut events = blocking(a.clone(), move |a| a.store.audit_log(&q)).await?;
+    let mut chained = blocking(a.clone(), move |a| a.store.audit_log_chained(&q)).await?;
     if let Some(user) = &me {
-        for e in events.iter_mut().filter(|e| e.source == "access" && e.args.as_ref().and_then(|v| v["by"].as_str()) != Some(user.as_str())) {
+        for e in chained.iter_mut().map(|r| &mut r.event).filter(|e| e.source == "access" && e.args.as_ref().and_then(|v| v["by"].as_str()) != Some(user.as_str())) {
             e.ip = None;
         }
     }
+    let events: Vec<crate::store::AuditEvent> = chained.iter().map(|r| r.event.clone()).collect();
     let names = people_named(&a, &events).await;
     if format.as_deref() == Some("csv") {
         let headers = [(axum::http::header::CONTENT_TYPE, "text/csv; charset=utf-8"), (axum::http::header::CONTENT_DISPOSITION, "attachment; filename=\"roll-audit.csv\"")];
         return Ok((headers, audit_csv(&events, &names)).into_response());
     }
-    let rows = events.iter().map(|e| {
-        let mut v = json!(e);
+    // An export's rows with their place in the chain (docs/permissions.md, "Tamper evidence"); a
+    // page's without it (an agent reading the log has no use for hashes).
+    let rows = chained.iter().map(|r| {
+        let (e, mut v) = (&r.event, if jsonl { r.to_json() } else { json!(r.event) });
         for (field, id) in [("actor_handle", actor_of(e)), ("resource_handle", e.resource.as_deref())] {
             if let Some(h) = id.and_then(|id| names.get(id)) {
                 v[field] = json!(h);
@@ -1916,6 +1981,8 @@ async fn client(State(a): S, ext: Extensions, Path(id): Path<String>) -> crate::
     };
     let c = c.ok_or_else(|| Error::NotFound("no such client".into()))?;
     let mut out = json!(c);
+    // roll's own CLI: the consent screen offers it the `developer` preset, and nobody else.
+    out["first_party"] = json!(crate::store::first_party(&c));
     // The consent screen says so before a person fills it in.
     if !a.policy_now().allows_client(&c) {
         out["not_allowed"] = json!(crate::evaluate::CLIENT_NOT_ALLOWED);

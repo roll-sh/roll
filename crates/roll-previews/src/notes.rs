@@ -8,6 +8,65 @@
 
 use serde::Serialize;
 
+/// How much of a note or a reply a `note` event carries ([`NoteEvent`]), in characters.
+pub const EVENT_EXCERPT: usize = 280;
+
+/// A `note` event's data, but for the note's own id (`GET /v1/previews/events`): a note or a
+/// reply said on a preview, for automations, webhooks and roll MCP to follow (Vercel's comment
+/// notifications). `outside` (a guest's, a reader's who can't push, or any on a fork's preview)
+/// is what roll MCP's lockdown reads: then `note`, `path` and a guest's name are withheld.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NoteEvent {
+    /// The note a reply answers (`None`: a note).
+    pub reply_to: Option<String>,
+    /// The page it's on (a reply: its note's, when known).
+    pub path: Option<String>,
+    pub branch: Option<String>,
+    pub head: String,
+    pub by: String,
+    pub outside: bool,
+    /// The note's or the reply's words, at most [`EVENT_EXCERPT`] characters, on one line.
+    pub excerpt: String,
+}
+
+impl NoteEvent {
+    /// The event of note or reply `body` by `by` on preview `r` (`None`: neither).
+    pub fn of(r: &crate::store::Row, body: &str, by: &str, outside: bool, note_path: Option<&str>) -> Option<NoteEvent> {
+        let (reply_to, path, words) = match (parse(body), parse_reply(body)) {
+            (Some((path, _, note)), _) => (None, Some(path), note),
+            (None, Some((to, reply))) => (Some(to), note_path.map(str::to_string), reply),
+            (None, None) => return None,
+        };
+        let outside = outside || !r.trusted || by.starts_with("guest:");
+        Some(NoteEvent { reply_to, path, branch: r.branch.clone(), head: r.head.clone(), by: by.to_string(), outside, excerpt: excerpt(&words) })
+    }
+
+    /// Its data with the note's (or the reply's) id.
+    pub fn data(&self, id: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "reply_to": self.reply_to,
+            "path": self.path,
+            "branch": self.branch,
+            "head": self.head,
+            "by": self.by,
+            "outside": self.outside,
+            "note": self.excerpt,
+        })
+    }
+}
+
+/// `words` on one line, cut to [`EVENT_EXCERPT`] characters (an ellipsis said where it was cut).
+fn excerpt(words: &str) -> String {
+    let line = words.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= EVENT_EXCERPT {
+        return line;
+    }
+    let mut cut: String = line.chars().take(EVENT_EXCERPT - 1).collect();
+    cut.push('…');
+    cut
+}
+
 /// A note on a page, as the page's feedback button lists it.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Note {
@@ -221,6 +280,16 @@ pub const ROLL: &str = "roll";
 
 /// Notes an hour one share link's guests may leave.
 pub const GUEST_PER_HOUR: usize = 10;
+
+/// What a page may send roll to keep for its notes in an hour (a picture, a session replay, its
+/// requests, a draft: each counts one), per visit of the team's and per share link for all of its
+/// guests together: a note's worth of each for each of a share link's [`GUEST_PER_HOUR`] notes.
+pub const UPLOADS_PER_HOUR: usize = 4 * GUEST_PER_HOUR;
+
+/// What all of one preview's pages may send roll in an hour, every visit and share link together:
+/// a visit is only the id its own cookie names, so a page that sends a new one each time gets a
+/// new [`UPLOADS_PER_HOUR`], and this is what bounds what's kept for a preview's notes.
+pub const PREVIEW_UPLOADS_PER_HOUR: usize = 5 * UPLOADS_PER_HOUR;
 
 /// A note a guest sent from the page's button (`POST /__roll/notes`), as the page said it.
 #[derive(Clone, Debug, Default, serde::Deserialize)]

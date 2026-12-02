@@ -20,6 +20,7 @@ import {
   type Effect,
   type Hours as HoursT,
   type Preset,
+  type Quota as QuotaT,
   type Rule,
 } from "@/lib/access-api";
 import { gatewayApi } from "@/lib/mcp-gateway-api";
@@ -156,6 +157,7 @@ export function Builder({
               </span>
             </div>
             <Hours hours={draft.hours} onChange={(hours) => edit({ ...draft, hours })} />
+            <Quota draft={draft} onChange={(quota) => edit({ ...draft, quota })} />
           </fieldset>
 
           <Matrix draft={draft} products={products} inventory={inventory} onChange={edit} />
@@ -191,7 +193,9 @@ function Matrix({
     onChange({ ...draft, matrix: { ...draft.matrix, [product]: row } });
   };
   return (
-    <div className="overflow-x-auto rounded-lg border border-line">
+    <div className="overflow-hidden rounded-lg border border-line">
+      {/* The table scrolls sideways on a phone and fades where it runs off; its key stays put. */}
+      <div className="scroll-fade-x overflow-x-auto">
       <table className="w-full min-w-[560px] border-collapse text-[12px]">
         <thead>
           <tr className="border-b border-line text-subtle">
@@ -259,6 +263,7 @@ function Matrix({
           ))}
         </tbody>
       </table>
+      </div>
       <p className="flex flex-wrap gap-x-4 gap-y-1 border-t border-line px-3 py-2 text-[11px] text-subtle">
         <span className="flex items-center gap-1">
           <Check className="size-3.5" /> runs
@@ -337,30 +342,69 @@ function Hours({ hours, onChange }: { hours: HoursT | undefined; onChange: (hour
         Only between
       </label>
       {hours && (
-        <div className="flex flex-wrap items-center gap-1.5">
-          <input type="time" value={hours.from} onChange={(e) => onChange({ ...hours, from: e.target.value })} className={`${input} h-7 w-24 font-mono text-[12px]`} aria-label="From" />
-          <span className="text-[12px] text-subtle">and</span>
-          <input type="time" value={hours.to} onChange={(e) => onChange({ ...hours, to: e.target.value })} className={`${input} h-7 w-24 font-mono text-[12px]`} aria-label="To" />
-          <input value={hours.tz} onChange={(e) => onChange({ ...hours, tz: e.target.value })} className={`${input} h-7 w-40 font-mono text-[12px]`} aria-label="Time zone" placeholder="Europe/Berlin" />
-          {DAYS.map((d) => {
-            const on = hours.days?.includes(d) ?? true;
-            const days = on ? (hours.days ?? [...DAYS]).filter((x) => x !== d) : DAYS.filter((x) => x === d || hours.days?.includes(x));
-            return (
-              <button
-                key={d}
-                type="button"
-                aria-pressed={on}
-                disabled={on && days.length === 0}
-                onClick={() => onChange({ ...hours, days: days.length === DAYS.length ? undefined : days })}
-                className={`rounded-full border px-2 py-0.5 text-[11px] transition-colors duration-150 ${on ? "border-fg text-fg" : "border-line text-muted hover:border-line-2"}`}
-              >
-                {d}
-              </button>
-            );
-          })}
+        // Wide enough for a 12-hour clock's AM/PM, which the browser draws by locale; the days on
+        // a row of their own so the week never breaks in two.
+        <div className="space-y-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <input type="time" value={hours.from} onChange={(e) => onChange({ ...hours, from: e.target.value })} className={`${input} h-7 w-32 font-mono text-[12px]`} aria-label="From" />
+            <span className="text-[12px] text-subtle">and</span>
+            <input type="time" value={hours.to} onChange={(e) => onChange({ ...hours, to: e.target.value })} className={`${input} h-7 w-32 font-mono text-[12px]`} aria-label="To" />
+            <input value={hours.tz} onChange={(e) => onChange({ ...hours, tz: e.target.value })} className={`${input} h-7 w-40 font-mono text-[12px]`} aria-label="Time zone" placeholder="Europe/Berlin" />
+          </div>
+          <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Days">
+            {DAYS.map((d) => {
+              const on = hours.days?.includes(d) ?? true;
+              const days = on ? (hours.days ?? [...DAYS]).filter((x) => x !== d) : DAYS.filter((x) => x === d || hours.days?.includes(x));
+              return (
+                <button
+                  key={d}
+                  type="button"
+                  aria-pressed={on}
+                  disabled={on && days.length === 0}
+                  onClick={() => onChange({ ...hours, days: days.length === DAYS.length ? undefined : days })}
+                  className={`rounded-full border px-2 py-0.5 text-[11px] transition-colors duration-150 ${on ? "border-fg text-fg" : "border-line text-muted hover:border-line-2"}`}
+                >
+                  {d}
+                </button>
+              );
+            })}
+          </div>
         </div>
       )}
       <span className="block text-[11px] text-subtle">{hours ? "Outside these hours the rules don't match (an end before the start runs past midnight)." : "Any time."}</span>
+    </div>
+  );
+}
+
+/** "At most N a day": a count per allowed action on every rule that allows it; past it, the rule asks. */
+function Quota({ draft, onChange }: { draft: Draft; onChange: (quota: QuotaT | undefined) => void }) {
+  const allowed = ACTIONS.filter((a) => Object.values(draft.matrix).some((m) => m[a] === "allow"));
+  const set = (a: Action, n: number | undefined) => {
+    const next: QuotaT = { ...draft.quota, [a]: n };
+    if (n === undefined) delete next[a];
+    onChange(Object.keys(next).length ? next : undefined);
+  };
+  if (!allowed.length) return null;
+  return (
+    <div className="space-y-1.5">
+      <span className="block text-[12px] text-subtle">At most a day</span>
+      <div className="flex flex-wrap items-center gap-1.5">
+        {allowed.map((a) => (
+          <label key={a} className="flex items-center gap-1 text-[12px] text-subtle">
+            {a}
+            <input
+              type="number"
+              min={1}
+              value={draft.quota?.[a] ?? ""}
+              placeholder="any"
+              onChange={(e) => set(a, e.target.value ? Math.max(1, Math.floor(Number(e.target.value))) : undefined)}
+              className={`${input} h-7 w-20 font-mono text-[12px]`}
+              aria-label={`At most this many ${a} requests a day`}
+            />
+          </label>
+        ))}
+      </div>
+      <span className="block text-[11px] text-subtle">{draft.quota ? "Past the count, a request asks a person instead (counts start again at 00:00 UTC)." : "No daily limit."}</span>
     </div>
   );
 }

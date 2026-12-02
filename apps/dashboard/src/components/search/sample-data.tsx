@@ -320,7 +320,7 @@ function FirstQueries({
 
   return (
     <div className="rise border-t border-line">
-      <div className="flex gap-1 overflow-x-auto px-5 pt-3" role="tablist" aria-label={`Queries on ${set.title.toLowerCase()}`}>
+      <div className="flex gap-1 overflow-x-auto scroll-fade-x px-5 pt-3" role="tablist" aria-label={`Queries on ${set.title.toLowerCase()}`}>
         {queries.map((x, i) => (
           <button
             key={x.id}
@@ -465,29 +465,31 @@ function Results({ value, took }: { value: unknown; took: number | null }) {
 
 function Table({ head, rows }: { head: string[]; rows: string[][] }) {
   return (
-    <div className="overflow-x-auto rounded-lg border border-line">
-      <table className="w-full text-[12px]">
-        <thead>
-          <tr className="border-b border-line text-left text-[11px] text-subtle">
-            {head.map((h) => (
-              <th key={h} className="px-2.5 py-1.5 font-normal whitespace-nowrap">
-                {h}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {rows.map((r, i) => (
-            <tr key={i} className="border-b border-line last:border-0">
-              {r.map((c, j) => (
-                <td key={j} className={`max-w-64 truncate px-2.5 py-1.5 ${/^-?[\d.]+$/.test(c) ? "text-right font-mono tabular-nums" : ""}`} title={c}>
-                  {c}
-                </td>
+    <div className="overflow-hidden rounded-lg border border-line">
+      <div className="scroll-fade-x overflow-x-auto">
+        <table className="w-full text-[12px]">
+          <thead>
+            <tr className="border-b border-line text-left text-[11px] text-subtle">
+              {head.map((h) => (
+                <th key={h} className="px-2.5 py-1.5 font-normal whitespace-nowrap">
+                  {h}
+                </th>
               ))}
             </tr>
-          ))}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            {rows.map((r, i) => (
+              <tr key={i} className="border-b border-line last:border-0">
+                {r.map((c, j) => (
+                  <td key={j} className={`max-w-64 truncate px-2.5 py-1.5 ${/^-?[\d.]+$/.test(c) ? "text-right font-mono tabular-nums" : ""}`} title={c}>
+                    {c}
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
     </div>
   );
 }

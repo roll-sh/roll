@@ -4,9 +4,9 @@ import { Link } from "@/components/link";
 import { codeApi, type AiEffort, type Learning, type Repo, type ReviewerView } from "@/lib/code-api";
 import { fileKeys, formErrors, formPatch, MODE_HINT, toForm, type ReviewerForm } from "@/lib/ai-review";
 import { formatDate } from "@/lib/time";
-import { btn, Connecting, input, Panel, primary } from "../ui";
+import { btn, Connecting, input, primary } from "../ui";
 import { Toggle } from "./review-settings";
-import { Field, Segmented, type Run } from "./shared";
+import { Field, Segmented, Sheet, type Run } from "./shared";
 
 const EFFORTS: (AiEffort | "")[] = ["", "low", "medium", "high", "xhigh", "max"];
 const area = `${input} block w-full resize-y font-mono text-[12px]`;
@@ -45,9 +45,9 @@ export function ReviewerPanel({ repo, writer, tick, busy, run }: { repo: Repo; w
 
   if (!view || !form) {
     return (
-      <Panel title="roll reviewer">
+      <Sheet title="How it reviews">
         {error ? <p className="px-5 py-4 text-[12px] text-danger">{error}</p> : <div className="px-5 py-4"><Connecting shape="lines" rows={2} label="Loading reviewer…" /></div>}
-      </Panel>
+      </Sheet>
     );
   }
 
@@ -60,8 +60,8 @@ export function ReviewerPanel({ repo, writer, tick, busy, run }: { repo: Repo; w
   const e = view.effective;
 
   return (
-    <Panel
-      title="roll reviewer"
+    <Sheet
+      title="How it reviews"
       aside={
         <Link href={`/dashboard/code/${repo.owner}#billing`} className="text-[12px] text-subtle transition hover:text-fg">
           Usage & provider →
@@ -278,7 +278,7 @@ export function ReviewerPanel({ repo, writer, tick, busy, run }: { repo: Repo; w
           </details>
         )}
       </form>
-    </Panel>
+    </Sheet>
   );
 }
 
@@ -301,7 +301,7 @@ export function LearningsPanel({ repo, writer, tick, busy, run }: { repo: Repo; 
   }, [repo.full_name, tick, version]);
 
   return (
-    <Panel title="Learnings" aside={<span className="text-[11px] text-subtle">fed into every review</span>}>
+    <Sheet title="Learnings" aside={<span className="text-[11px] text-subtle">fed into every review</span>}>
       <div className="space-y-3 px-5 py-4">
         {items === null ? (
           <div className="text-[12px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>
@@ -358,6 +358,6 @@ export function LearningsPanel({ repo, writer, tick, busy, run }: { repo: Repo; 
           </form>
         )}
       </div>
-    </Panel>
+    </Sheet>
   );
 }

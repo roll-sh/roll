@@ -19,6 +19,22 @@ fn printable(t: &str) -> String {
         .collect()
 }
 
+/// A note's or a reply's text as typed (`-`: all of stdin), 1 to 4,000 characters as the page's.
+fn note_text(arg: &str) -> anyhow::Result<String> {
+    let text = if arg == "-" {
+        let mut buf = String::new();
+        std::io::Read::read_to_string(&mut std::io::Read::take(std::io::stdin().lock(), 64 << 10), &mut buf)?;
+        buf
+    } else {
+        arg.to_string()
+    };
+    let text = text.trim();
+    if text.is_empty() || text.chars().count() > 4000 {
+        bail!("a note is 1 to 4,000 characters");
+    }
+    Ok(text.to_string())
+}
+
 /// One line of a preview's log as the terminal gets it: its colours (SGR, `ESC [ … m`) kept, as
 /// logs have them, and every other escape (the title, the clipboard (OSC 52), links, cursor moves)
 /// and control character dropped or shown as U+FFFD.
@@ -290,21 +306,33 @@ pub enum Preview {
     },
     /// The notes left on its pages that nobody has resolved, or --resolve <note> one of them
     /// (the page's button stops listing it). --project <project> instead of a preview: the open
-    /// notes across the project's previews, newest first, each with its preview.
+    /// notes across the project's previews, newest first, each with its preview. --post <text>
+    /// leaves a note (on --page, `/` by default) and --reply <note> <text> answers one, as you
+    /// (`-` for the text reads it from stdin); on a change's preview both are comment reviews on
+    /// the change, as roll's window posts them.
     Notes {
         #[arg(required_unless_present = "project")]
         preview: Option<String>,
         /// A workspace project (id or name): its previews' open notes.
-        #[arg(long, short, conflicts_with_all = ["preview", "resolve", "work"])]
+        #[arg(long, short, conflicts_with_all = ["preview", "resolve", "work", "post", "reply"])]
         project: Option<String>,
         /// With --project: only the notes nobody has answered.
         #[arg(long, requires = "project")]
         unanswered: bool,
-        #[arg(long, conflicts_with = "work")]
+        #[arg(long, conflicts_with_all = ["work", "post", "reply"])]
         resolve: Option<String>,
         /// Make the note a work item on the change's repo (once; prints its number).
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["post", "reply"])]
         work: Option<String>,
+        /// Leave a note on its page (`-`: read it from stdin). Prints the note's id.
+        #[arg(long, conflicts_with = "reply")]
+        post: Option<String>,
+        /// With --post: the page the note is about (default `/`).
+        #[arg(long, requires = "post")]
+        page: Option<String>,
+        /// Answer a note: --reply <note> <text> (`-`: read the text from stdin).
+        #[arg(long, num_args = 2, value_names = ["NOTE", "TEXT"], allow_hyphen_values = true)]
+        reply: Option<Vec<String>>,
     },
     /// Its restore points (its Postgres data saved, to put back later): --save [label] one now,
     /// --restore <point> to put the data back as that point left it, --delete <point>.
@@ -355,7 +383,10 @@ pub enum Preview {
     Settings {
         project: String,
         /// `key=value`, dotted for nested keys (`enabled=true`, `secrets.base=staging`,
-        /// `branches=["feat/*"]`); values are JSON, or a string.
+        /// `branches=["feat/*"]`); values are JSON, or a string. A resource is branched as
+        /// `branch`, `schema`, `subset` (Postgres: some rows, every foreign key holding) or `skip`:
+        /// `resources={"postgres:prj_1":"subset"}`, with which rows in
+        /// `subset={"postgres:prj_1":{"percent":10,"tables":{"public.countries":"all","public.orders":"where placed > now() - interval '30 days'"},"children":{"public.order_items":["public.orders"]}}}`.
         #[arg(long = "set")]
         set: Vec<String>,
     },
@@ -1402,6 +1433,38 @@ pub async fn run(api: &Api, as_json: bool, cmd: Preview) -> anyhow::Result<()> {
                 return Ok(());
             }
             json!({ "notes": all })
+        }
+        Preview::Notes { preview: Some(preview), post, page, reply, .. } if post.is_some() || reply.is_some() => {
+            // In the shapes roll's window posts (`preview-feedback.tsx`), which roll reads back as
+            // the page's notes (`code_control::review::preview_note`).
+            let p = api.get(&format!("/v1/previews/{preview}")).await?;
+            let body = match (&reply, &post) {
+                (Some(r), _) => format!("**Reply on the preview** · `{}`\n\n{}", r[0], note_text(&r[1])?),
+                (None, text) => {
+                    let text = note_text(text.as_deref().unwrap_or_default())?;
+                    let path: String = format!("/{}", page.as_deref().unwrap_or("/").trim_start_matches('/')).chars().filter(|c| !c.is_whitespace() && !"()<>[]`".contains(*c)).take(300).collect();
+                    let place = match p["url"].as_str().filter(|u| !u.is_empty()) {
+                        Some(url) => format!("[`{path}`]({}{path})", url.trim_end_matches('/')),
+                        None => format!("`{path}`"),
+                    };
+                    format!("**Feedback on the preview** · {place}\n\n{text}\n\n<sub>roll preview {preview} · from a terminal</sub>")
+                }
+            };
+            // A change's preview keeps its notes on the change (its route is a 409): a comment
+            // review there, which reaches the pull request like the window's.
+            let v = match p["change"].as_str() {
+                Some(change) => api.post(&format!("/v1/code/changes/{change}/reviews"), json!({ "verdict": "comment", "body": body })).await?,
+                None => api.post(&format!("/v1/previews/{preview}/notes"), json!({ "body": body })).await?,
+            };
+            let id = s(&v["id"]);
+            if !as_json {
+                match &reply {
+                    Some(r) => println!("replied to {}: {id}", printable(&r[0])),
+                    None => println!("left note {id}"),
+                }
+                return Ok(());
+            }
+            json!({ "id": v["id"] })
         }
         Preview::Notes { preview, resolve, work, .. } => {
             let preview = preview.unwrap_or_default();

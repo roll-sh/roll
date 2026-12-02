@@ -61,13 +61,27 @@
   is now time-boxed at 75 minutes, so a stuck or swapping build fails and opens the issue instead
   of holding the queue (#1599). A merge that waits long is usually queued behind another
   deploy's alarm waits, not building.
+  Twice a build was reported stuck that wasn't (72eec6ae8 on 2026-12-01, 3d4b7dcb1 on
+  2026-12-02: 40 minutes, done 10:30 UTC, no swap): the step's start is UTC in the job's API, and
+  reading it against a UTC+1 clock adds an hour. Check the age with
+  `gh api repos/roll-sh/roll/actions/jobs/<job> -q '.steps[]|select(.name=="Build and push").started_at'`
+  against `date -u` before cancelling one.
 - **Still failing some deploys (2026-12-01):** after f6f73a274's roll an instance stayed without a
   node behind the load balancer for over an hour (ECS's zone rebalancing left us-east-1b empty), so
   the old tcp-resets alarm stayed in ALARM and 7f218311c gave up after its 60-minute wait. Waiting
   can't fix an instance that lingers that long: this needs the stack update (#1337).
+- **Zone rebalancing (2026-12-02, #1673):** ECS rebalances rolld across zones on its own
+  schedule, and the instance a rebalance brings up stands without a node for minutes. When that
+  lands in a deploy's bake, the old tcp-resets alarm fails it (78932cc9d: rebalance 18:13, about
+  970 resets a minute from 18:17), and when it lands just before, the preflight waits up to an
+  hour (525f7aeae). The stack update fixes both. Pausing the service's rebalancing during
+  deploys (`update-service --availability-zone-rebalancing`, within the deploy role's rights)
+  would also avoid it, but not without first checking on the stack that the change starts no new
+  deployment of the fleet.
 - **When a deploy fails,** the workflow opens the issue "Production deploys are failing" (label
-  `deploy-failure`) with why. A green deploy closes it only if it contains every commit that
-  failed there: builds and deploys are separate jobs, and #1561 was closed by an older commit's
+  `deploy-failure`) with why, or comments on the oldest open one (looked up through the REST
+  list, not search, whose index lagged into a duplicate: #1679). A green deploy closes it only if
+  it contains every commit that failed there: builds and deploys are separate jobs, and #1561 was closed by an older commit's
   deploy finishing after newer builds had failed (#1569).
 
 How to stand up, deploy, scale and tear down roll cloud: every product on one fleet of `rolld`

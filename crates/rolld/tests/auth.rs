@@ -1005,6 +1005,135 @@ async fn a_narrowed_token_pages_past_services_it_cant_read() {
     assert_eq!(page(TOKEN, None).await, (200, vec![theirs.clone()], Some(theirs.clone())));
 }
 
+/// No answer of roll previews' shows a grant that can't reveal the credentials in it: a preview's
+/// link (`share_url`, its access token in the query) or its project's variables (`env`), whatever
+/// route answers them. Every route rolld serves under `/v1/previews` is called by a token with
+/// every action on previews but reveal (writes and admin's too: a keep, a reset, a visual accept,
+/// the create of one that's there, the rules put), the preview's delete last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_previews_answer_shows_a_credential_to_a_grant_that_cant_reveal() {
+    let home = tempfile::tempdir().unwrap();
+    // The deployment key: a project's pasted variables are kept sealed with it.
+    let env = vec![
+        ("ROLL_ADMIN_TOKEN", TOKEN.to_string()),
+        ("ROLL_PRODUCTS", "code".to_string()),
+        ("ROLL_SECRET_KEY", "fake-deployment-key-for-the-previews-answers-test".to_string()),
+        ("RUST_LOG", "warn,rolld::auth=debug".to_string()),
+    ];
+    let mut cmd = rolld(home.path(), &[], &env);
+    let started = common::on_any_port(&mut cmd, common::LISTENERS, home.path());
+    let mut child = cmd.stdout(Stdio::piped()).spawn().expect("rolld starts");
+    // The methods each route serves, as rolld lists them at startup (`methods=GET,POST`).
+    let served = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let out = child.stdout.take().unwrap();
+    std::thread::spawn({
+        let served = served.clone();
+        move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                if let Some((_, rest)) = line.split_once(" host=api route=")
+                    && let Some((route, rest)) = rest.split_once(' ')
+                    && let Some((_, methods)) = rest.split_once(" methods=")
+                {
+                    served.lock().unwrap().push((route.to_string(), methods.trim().to_string()));
+                }
+            }
+        }
+    });
+    let api = started.addrs(&mut child).await.url("api");
+    let _d = Rolld(child);
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap();
+    let began = std::time::Instant::now();
+    while !http.get(format!("{api}/v1/info")).bearer_auth(TOKEN).send().await.is_ok_and(|r| r.status().is_success()) {
+        assert!(began.elapsed() < Duration::from_secs(60), "rolld didn't answer:\n{}", started.tail());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let call = |bearer: &str, method: &str, path: String, body: Option<serde_json::Value>| {
+        let mut req = http.request(method.parse().unwrap(), format!("{api}{path}")).bearer_auth(bearer);
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        async move {
+            let r = req.send().await.unwrap_or_else(|e| panic!("{path}: {e}"));
+            let status = r.status().as_u16();
+            // An event stream never ends: its status is enough.
+            let stream = r.headers().get("content-type").is_some_and(|v| v.as_bytes().starts_with(b"text/event-stream"));
+            (status, if stream { String::new() } else { r.text().await.unwrap_or_default() })
+        }
+    };
+    let ok = |(status, body): (u16, String)| {
+        assert!(status < 300, "{status} {body}");
+        serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default()
+    };
+    // A repo with a commit on main (its `roll.toml` names the service `web`, on an image nobody
+    // can pull, so converging keeps that service and its deploy fails), on a project's canvas; the
+    // project's previews on, with a variable; a preview of main.
+    ok(call(TOKEN, "POST", "/v1/code/owners".into(), Some(serde_json::json!({ "name": "pv" }))).await);
+    ok(call(TOKEN, "POST", "/v1/code/repos".into(), Some(serde_json::json!({ "owner": "pv", "name": "app" }))).await);
+    ok(call(TOKEN, "POST", "/v1/code/repos/pv/app/land".into(), Some(serde_json::json!({ "message": "first", "files": { "README.md": { "content": "app\n" }, "roll.toml": { "content": "[preview]\nname = \"web\"\nimage = \"roll-test.invalid/none:0\"\nport = 80\n" } } }))).await);
+    let project = ok(call(TOKEN, "POST", "/v1/workspace/projects".into(), Some(serde_json::json!({ "name": "shop" }))).await)["id"].as_str().unwrap().to_string();
+    ok(call(TOKEN, "PUT", format!("/v1/workspace/projects/{project}/resources/repo/pv%2Fapp"), Some(serde_json::json!({ "x": 0, "y": 0 }))).await);
+    const VALUE: &str = "sk-preview-variable-0123456789";
+    ok(call(TOKEN, "PUT", format!("/v1/previews/projects/{project}/settings"), Some(serde_json::json!({ "enabled": true, "env": { "API_KEY": VALUE } }))).await);
+    let create = serde_json::json!({ "project": project, "repo": "pv/app", "branch": "main" });
+    let id = ok(call(TOKEN, "POST", "/v1/previews".into(), Some(create.clone())).await)["id"].as_str().unwrap().to_string();
+    // Its service, as converging makes it (here before the engine gets to it): its link carries the
+    // preview's access token.
+    let db = rusqlite::Connection::open(home.path().join("previews.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(10)).unwrap();
+    db.execute(
+        "INSERT OR IGNORE INTO services (preview_id, name, repo, host, url, revision, deployed, state, error, memory_mb, active_ms, updated_at) VALUES (?1, 'web', 'pv/app', 'web-pv', 'http://web-pv.preview.localhost', NULL, NULL, 'pending', NULL, 512, 0, 0)",
+        [&id],
+    )
+    .unwrap();
+    let shown = ok(call(TOKEN, "GET", format!("/v1/previews/{id}"), None).await);
+    let link = shown["share_url"].as_str().unwrap_or_else(|| panic!("{shown}")).to_string();
+    let token = link.split("roll_access=").nth(1).unwrap_or_else(|| panic!("{link}")).to_string();
+    assert!(token.len() >= 20, "{link}");
+    let made = ok(call(
+        TOKEN,
+        "POST",
+        "/v1/access/tokens".into(),
+        Some(serde_json::json!({ "name": "no-reveal", "rules": [{ "product": "previews", "resources": "*", "actions": { "read": "allow", "write": "allow", "delete": "allow", "deploy": "allow", "admin": "allow" } }] })),
+    )
+    .await);
+    let bearer = made["token"].as_str().unwrap().to_string();
+    // Every method of every route, a path parameter that names nothing yet `x`; deletes last, the
+    // preview's own at the very end.
+    let mut calls: Vec<(String, String)> = Vec::new();
+    for (route, methods) in served.lock().unwrap().iter().filter(|(r, _)| r.starts_with("/v1/previews")) {
+        for m in methods.split(',').filter(|m| ["GET", "POST", "PUT", "PATCH", "DELETE"].contains(m)) {
+            calls.push((m.to_string(), route.clone()));
+        }
+    }
+    calls.sort_by_key(|(m, r)| (m == "DELETE", r == "/v1/previews/{id}", r.clone()));
+    assert!(calls.len() > 50 && calls.iter().any(|(m, r)| m == "POST" && r == "/v1/previews/{id}/keep"), "rolld lists previews' routes: {calls:?}");
+    let (mut hidden, mut statuses) = (Vec::new(), Vec::new());
+    for (m, route) in &calls {
+        let path = route.split('/').map(|seg| match seg {
+            "{id}" => id.as_str(),
+            "{project}" => project.as_str(),
+            s if s.starts_with('{') => "x",
+            s => s,
+        }).collect::<Vec<_>>().join("/");
+        let body = match (m.as_str(), route.as_str()) {
+            ("POST", "/v1/previews") => Some(create.clone()),
+            ("POST", "/v1/previews/{id}/keep") => Some(serde_json::json!({ "hours": 1 })),
+            ("GET" | "DELETE", _) => None,
+            _ => Some(serde_json::json!({})),
+        };
+        let (status, answer) = call(&bearer, m, path, body).await;
+        statuses.push(format!("{status} {m} {route}"));
+        assert!(!answer.contains(&token) && !answer.contains(VALUE), "{m} {route} ({status}) answers a credential to a grant that can't reveal: {answer}");
+        if status < 300 && (answer.contains("\"share_url\":\"[redacted]\"") || answer.contains("\"env\":\"[redacted]\"")) {
+            hidden.push(format!("{m} {route}"));
+        }
+    }
+    // Answered, with what was hidden in them: the reads, the writes and admin's.
+    for answered in ["GET /v1/previews/{id}", "POST /v1/previews", "POST /v1/previews/{id}/keep", "POST /v1/previews/{id}/refresh", "PUT /v1/previews/projects/{project}/settings", "DELETE /v1/previews/{id}"] {
+        assert!(hidden.iter().any(|h| h == answered), "{answered} answered nothing hidden: {hidden:?}, every call: {statuses:#?}");
+    }
+}
+
 /// A search cluster homed in a project its owner doesn't manage, with no hand-over ever decided for
 /// it (as a person's token could make one before members: a create in someone else's project), is
 /// never handed to that project: at start its home is dropped and the cluster stays its owner's;
@@ -1211,6 +1340,117 @@ async fn a_developer_writes_a_search_cluster_only_while_it_isnt_protected() {
     assert_eq!(does(ada, reqwest::Method::GET, "/v1/search/clusters/stray".into(), None, None).await.0, 404, "nothing was made");
     let (s, v) = does(ada, reqwest::Method::POST, "/v1/search/clusters".into(), Some(serde_json::json!({ "name": "kept", "parent": parent })), Some(&project)).await;
     assert_eq!(s, 200, "a branch named into its parent's project: {v}");
+}
+
+/// A person's first `roll login` then `roll run`, as the CLI makes them: Bob, a developer in
+/// `shop` (development and production), allows `roll login`'s preset on the consent screen with his
+/// session, once; a client that only calls itself roll's CLI is refused that preset. His
+/// connection then finds `shop` by name and reads development's values without asking;
+/// production, protected, asks, and approved once that very request gets them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_persons_cli_login_runs_development_and_asks_once_for_production() {
+    let home = tempfile::tempdir().unwrap();
+    let env = vec![
+        ("ROLL_ADMIN_TOKEN", TOKEN.to_string()),
+        ("ROLL_DASHBOARD_ORIGIN", DASHBOARD.to_string()),
+        ("ROLL_PRODUCTS", "search".to_string()),
+        ("ROLL_ACCOUNTS_OUTBOX", home.path().join("outbox").display().to_string()),
+    ];
+    let mut cmd = rolld(home.path(), &[], &env);
+    let started = common::on_any_port(&mut cmd, common::LISTENERS, home.path());
+    let mut child = cmd.stdout(Stdio::null()).spawn().expect("rolld starts");
+    let api = started.addrs(&mut child).await.url("api");
+    let _d = Rolld(child);
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(90)).build().unwrap();
+    let up = std::time::Instant::now();
+    while !http.get(format!("{api}/v1/info")).bearer_auth(TOKEN).send().await.is_ok_and(|r| r.status().is_success()) {
+        assert!(up.elapsed() < Duration::from_secs(60), "rolld didn't answer");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let mut people = Vec::new();
+    for email in ["ada@example.com", "bob@example.com"] {
+        let cookie = sign_in(&http, &api, &home.path().join("outbox"), email).await;
+        let session: serde_json::Value = http.get(format!("{api}/v1/accounts/session")).header("cookie", &cookie).send().await.unwrap().json().await.unwrap();
+        people.push((cookie, session["csrf"].as_str().unwrap().to_string()));
+    }
+    let does = |who: usize, method: reqwest::Method, path: String, body: serde_json::Value| {
+        let (cookie, csrf) = &people[who];
+        let req = http.request(method, format!("{api}{path}")).header("cookie", cookie).header("origin", DASHBOARD).header("x-roll-csrf", csrf).json(&body);
+        async move {
+            let r = req.send().await.unwrap();
+            let status = r.status().as_u16();
+            (status, r.json::<serde_json::Value>().await.unwrap_or_default())
+        }
+    };
+    let (ada, bob) = (0, 1);
+    let (s, p) = does(ada, reqwest::Method::POST, "/v1/workspace/projects".into(), serde_json::json!({ "name": "shop" })).await;
+    assert_eq!(s, 201, "{p}");
+    let project = p["id"].as_str().unwrap().to_string();
+    let (s, inv) = does(ada, reqwest::Method::POST, format!("/v1/workspace/projects/{project}/invites"), serde_json::json!({ "email": "bob@example.com", "role": "developer", "environments": ["development", "production"] })).await;
+    assert_eq!(s, 201, "{inv}");
+    let invite = inv["url"].as_str().unwrap().split("token=").nth(1).unwrap().to_string();
+    assert_eq!(does(bob, reqwest::Method::POST, format!("/v1/workspace/invites/{invite}/accept"), serde_json::Value::Null).await.0, 200);
+    for (env, value) in [("development", "fake-dev-value"), ("production", "fake-prod-value")] {
+        let (s, v) = does(ada, reqwest::Method::POST, format!("/v1/secrets/projects/{project}/environments/{env}/changes"), serde_json::json!({ "path": "/", "ops": [{ "op": "set", "key": "APP_KEY", "value": value }] })).await;
+        assert_eq!(s, 201, "{env}: {v}");
+    }
+
+    // `roll login`: roll's own client (the server names it), a loopback redirect, and the consent
+    // screen's Allow with Bob's session (its CSRF token) and the preset the CLI asks for.
+    let redirect = "http://127.0.0.1:43111/callback";
+    let meta: serde_json::Value = http.get(format!("{api}/.well-known/oauth-authorization-server")).send().await.unwrap().json().await.unwrap();
+    let client_id = meta["roll_cli_client_id"].as_str().unwrap_or_else(|| panic!("{meta}")).to_string();
+    let (s, catalog) = does(bob, reqwest::Method::GET, "/v1/access/catalog".into(), serde_json::Value::Null).await;
+    assert_eq!(s, 200, "{catalog}");
+    let preset = catalog["presets"].as_array().unwrap().iter().find(|p| p["id"] == "developer").unwrap_or_else(|| panic!("{catalog}"));
+    // `project` is the one the person picks; the screen starts with none (every resource).
+    let rules: Vec<serde_json::Value> = preset["rules"].as_array().unwrap().iter().map(|r| {
+        let mut r = r.clone();
+        r["resources"] = "*".into();
+        r
+    }).collect();
+    // RFC 7636's example pair.
+    let (verifier, challenge) = ("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk", "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+    let consent = |client_id: &str, redirect: &str| serde_json::json!({ "client_id": client_id, "redirect_uri": redirect, "code_challenge": challenge, "code_challenge_method": "S256", "state": "s1", "rules": rules });
+    // Those rules are roll's CLI's only: a client that registered itself as "roll CLI" (any https
+    // redirect) is refused them, whatever it's called (#354).
+    let lookalike: serde_json::Value = http.post(format!("{api}/v1/access/oauth/register")).json(&serde_json::json!({ "client_name": "roll CLI", "redirect_uris": ["https://cli.example/cb"] })).send().await.unwrap().json().await.unwrap();
+    let (s, refused) = does(bob, reqwest::Method::POST, "/v1/access/oauth/authorize".into(), consent(lookalike["client_id"].as_str().unwrap(), "https://cli.example/cb")).await;
+    assert!(s == 400 && refused.to_string().contains("developer"), "{s} {refused}");
+    let (s, allowed) = does(bob, reqwest::Method::POST, "/v1/access/oauth/authorize".into(), consent(&client_id, redirect)).await;
+    assert_eq!(s, 200, "{allowed}");
+    let back = url::Url::parse(allowed["redirect"].as_str().unwrap()).unwrap();
+    let code = back.query_pairs().find(|(k, _)| k == "code").unwrap().1.into_owned();
+    let form = url::form_urlencoded::Serializer::new(String::new()).extend_pairs([("grant_type", "authorization_code"), ("code", &code), ("redirect_uri", redirect), ("client_id", &client_id), ("code_verifier", verifier)]).finish();
+    let tokens: serde_json::Value = http.post(format!("{api}/v1/access/oauth/token")).header("content-type", "application/x-www-form-urlencoded").body(form).send().await.unwrap().json().await.unwrap();
+    let token = tokens["access_token"].as_str().unwrap_or_else(|| panic!("{tokens}")).to_string();
+
+    // `roll run -p shop`: the name is found among the projects the connection lists.
+    let listed: serde_json::Value = http.get(format!("{api}/v1/workspace/projects")).bearer_auth(&token).send().await.unwrap().json().await.unwrap();
+    assert!(listed.as_array().unwrap().iter().any(|p| p["name"] == "shop" && p["id"] == project.as_str()), "{listed}");
+    // `-e development`: the values, nobody asked.
+    let values = |env: &str| http.get(format!("{api}/v1/secrets/projects/{project}/environments/{env}/values")).bearer_auth(&token).send();
+    let r = values("development").await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert!(r.text().await.unwrap().contains("fake-dev-value"));
+    // `-e production` asks a person; approved once, the request held for it gets the values.
+    let held = tokio::spawn(values("production"));
+    let mut pending = None;
+    for _ in 0..200 {
+        let list: serde_json::Value = http.get(format!("{api}/v1/access/approvals")).bearer_auth(TOKEN).send().await.unwrap().json().await.unwrap();
+        pending = list.as_array().into_iter().flatten().find(|a| a["state"] == "pending").and_then(|a| a["id"].as_str().map(str::to_string));
+        if pending.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let id = pending.expect("production's reveal asks");
+    let r = http.post(format!("{api}/v1/access/approvals/{id}/approve")).bearer_auth(TOKEN).json(&serde_json::json!({})).send().await.unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap_or_default());
+    let r = held.await.unwrap().unwrap();
+    let status = r.status();
+    let text = r.text().await.unwrap();
+    assert!(status == 200 && text.contains("fake-prod-value"), "{status} {text}");
 }
 
 /// Open (no token, loopback): only a loopback name is answered, so a page can't reach the API by

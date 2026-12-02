@@ -144,8 +144,14 @@ pub fn open(args: &crate::Args, home: &std::path::Path, auth: &crate::auth::Auth
         trusted_proxies: trusted_proxies()?,
         metadata_allow_private: std::env::var("ROLL_ACCESS_METADATA_ALLOW_PRIVATE").is_ok_and(|v| matches!(v.trim(), "1" | "true" | "yes")),
         products: on.to_vec(),
+        // The audit log's hash chain and digests (docs/permissions.md, "Tamper evidence"): with
+        // the deployment key only.
+        audit_key: args.secret_key().and_then(|k| roll_access::audit_chain::AuditKey::new(&k)),
         ..Default::default()
     };
+    if config.audit_key.is_none() {
+        tracing::info!("the access audit log isn't chained or signed: it needs ROLL_SECRET_KEY");
+    }
     let resolvers = resolvers(products, workspace.clone());
     let access = tokio::task::block_in_place(|| Access::open(&target, pg, config, resolvers))?;
     // People's sessions are their memberships' grants (docs/members.md); a membership change goes
@@ -201,6 +207,21 @@ pub fn open(args: &crate::Args, home: &std::path::Path, auth: &crate::auth::Auth
             tick.tick().await;
             if let Err(e) = a.activity_alerts().await {
                 tracing::warn!(error = %e, "checking agent activity for failure jumps");
+            }
+        }
+    });
+    // The audit chain's hourly digest, retention's cut at a digest, and the digest key's rotation
+    // on roll secrets' schedule (`ROLL_SECRETS_AUDIT_KEY_ROTATE_DAYS`). Every node looks every
+    // five minutes; the digest's write is the claim, so one signs.
+    let a = access.clone();
+    let rotate_days = std::env::var("ROLL_SECRETS_AUDIT_KEY_ROTATE_DAYS").ok().and_then(|d| d.parse::<i64>().ok()).unwrap_or(roll_access::audit_chain::ROTATE_DAYS).max(1);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(300));
+        loop {
+            tick.tick().await;
+            let a = a.clone();
+            if let Ok(Err(e)) = tokio::task::spawn_blocking(move || a.store.sweep_audit_chain(a.config.audit_days, rotate_days)).await {
+                tracing::warn!(error = %e, "signing the access audit log");
             }
         }
     });

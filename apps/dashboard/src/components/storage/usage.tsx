@@ -85,7 +85,7 @@ export function UsageTab({ info }: { info: StorageInfo }) {
         ) : rows.length === 0 ? (
           <p className="px-5 py-6 text-[13px] text-muted">No usage recorded yet.</p>
         ) : (
-          <div className="overflow-x-auto">
+          <div className="scroll-fade-x overflow-x-auto">
             <table className="w-full text-[13px]">
               <thead>
                 <tr className="border-b border-line text-left text-[11px] text-subtle">

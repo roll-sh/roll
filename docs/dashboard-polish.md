@@ -295,6 +295,12 @@ in 8 s; two runs gave the same numbers):
 | a search cluster | 563 KiB | 462 KiB |
 | an apps service | 527 KiB | 467 KiB |
 
+Home, looked at next: `lib/search-api.ts` re-exported `parseConsole` from `lib/search-console.ts`,
+so every page that lists a project's resources (Home, a project, a product's list) downloaded
+search's console code. Its one user imports it directly now: Home 425 → 418 KiB, a project 488 →
+480, Postgres 383 → 376. What's left on Home is React and the router (about 160 KiB), the shell,
+the agents' header pieces counted above, and the products' clients that Home's resource list joins.
+
 ## On a phone
 
 - **A project's canvas is one column of cards** below 640 px, in reading order (by row, then
@@ -311,7 +317,7 @@ in 8 s; two runs gave the same numbers):
 ## Keys (`components/go-keys.tsx`)
 
 Linear's "G then H", in every page's frame:
-- `G` then `H`, `C` or `A` goes to Home, Code, or MCP and access.
+- `G` then `H`, `C` or `A` goes to Home, the list of repositories, or MCP and access.
 - In a project, `G` then `P`, `S`, `V`, `L` or `M` goes to its canvas, secrets, previews, logs or
   metrics.
 - `?` lists them, with ⌘K and ⌘J.
@@ -441,9 +447,12 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **Home's first load** (424 KiB of scripts): what besides React, the router and the shell it
-   carries, and whether the projects' panels need all of it before they show.
-2. **The next fresh look at other threads' pages**, against Linear and Vercel.
+1. **Empty states' command lines on a phone.** `Teach`'s CLI block (an environment with no
+   secrets: `curl … install.sh |`, `roll secrets set … KEY=valu`) cuts its lines at 390 px with no
+   sign of more, where the shared command block wraps them (#1528).
+2. **The next fresh look at other threads' pages**, against Linear and Vercel: secrets' leak alerts
+   and Kubernetes allowlists (#1658, #1654), search's cost that follows use (#1604), previews' CI
+   OIDC (#1652), once they land.
 
 Looked at and fixed on 2026-12-02:
 - Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who
@@ -457,9 +466,49 @@ Looked at and fixed on 2026-12-02:
   confirm).
 - The conventions ratchet (#1617) caught its first slip in the merge queue: two 12 px icons in
   secrets' value reveal from #1618, made 14 px.
+- The second look, after search's restore to a moment (#1559), access's guardrails (#1622) and
+  time windows (#1634), and apps' Redis copy (#1606), on a rolld built from main (an older one
+  drew "Invalid Date" in the restore dialog, its history fields missing):
+  - The token builder's "Only between" drew a 12-hour clock in a box too narrow for its AM/PM, so
+    18:00 read "06:00"; the week broke after Wednesday. The times fit and the days have a row.
+  - Tab strips that scroll sideways (a search cluster's sixteen tabs at 1440 px cut "Performance"
+    to "Perf") gave no sign of more. `.scroll-fade-x` in globals.css fades the edge that has
+    more, and only that one, from the strip's own scroll position; 18 strips use it.
+  - The OAuth clients field's placeholder listed four clients and was cut off; it adds one at a
+    time, and says so.
+- Two dialogs were drawn by hand: search's Restore to a moment and the "Confirm it's you" prompt
+  (sudo mode). Neither held focus inside nor made the page behind inert, and they looked unlike
+  the others. Both are the shared `Dialog` now (focus stays inside on Tab, Escape closes, the
+  page blurs behind), and `reauth-dialog.test.tsx` covers the prompt's flow: a code confirms and
+  the change runs again, Cancel leaves it refused. Access's waiting approvals and secrets' Notify
+  me are anchored popovers (`role="dialog"` without `aria-modal`), as they should be.
+- An apps service's Settings (14 sections, 8,400 px, a section list that follows the scroll, as
+  Vercel's project settings are a list of sections) cut off 23 of its 55 field hints: "from..to=
+  instances, one a line, a time zone after it (UTC if none)…" and the rest of the sentence was
+  gone, with no tooltip. The shared `Field` (redis/shared.tsx, 19 files) lets a hint wrap now; no
+  other product's settings had a cut hint, so only this page changes (210 px taller).
 - Scripts each page downloads: see "Weight" (#1627, #1630). `conventions.test.ts` now also fails
   when a route's loader, head or skeleton imports a module outside a short list (it names the
   file, the line and the module).
+- Today's pieces on a phone (390 px). The restore dialog, the token builder's hours and access's
+  guardrails fit. An apps service's header cut "Deploy a folder" off its right edge; on a phone
+  its other actions (Sleep, Restart, Pause, Wake, Resume, Run now) are their icons, each still
+  named. The header's action strip, the token builder's rules table and apps' settings list fade
+  where they run off. Four lines of apps' copy printed backticks round `roll up`; they're code.
+- Every table and strip that scrolls sideways fades where it runs off: 54 more, and the 9 with a
+  border scroll inside it, so the fade doesn't eat the frame. The fade shows only while
+  something's cut, so wide screens are unchanged. Left plain: secrets' grid (its sticky Key
+  column), code and diffs, and the agents and marketing surfaces. `conventions.test.ts` fails on a
+  new unfaded one (#1661).
+- Other threads' pages since the morning look. Access's daily quotas read well, and so does the
+  MCP gateway's "Start from" catalogue. Previews' Subset field (#1623) dropped a line it couldn't
+  read when the field lost focus ("public.users all" vanished, "* = ten" was taken in as NaN%). It
+  keeps the text and says which lines aren't rules until every line reads (#1667).
+- Secrets after its UX batch, every view at 390 px. The link suggestions squeezed "on the canvas,
+  not linked in Development, Staging, Production yet" to one word a line beside the buttons; it's
+  a line of its own on a phone. A protected environment's empty state said "Writes here apply at
+  once" under "Protected: writes open a change request", and "(1 approvals)" read for an
+  environment saved with 0 (#1672).
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):

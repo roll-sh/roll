@@ -21,11 +21,11 @@ const entryIcon = (e: TreeEntry) =>
   );
 
 /** Read-only tree and file browser at any ref or changeset, straight from the read API. */
-export function CodeBrowser({ repo }: { repo: Repo }) {
+export function CodeBrowser({ repo, at }: { repo: Repo; /** Where it opens: a folder, or a file in it. */ at?: { dir: string; file: string | null } }) {
   const [refs, setRefs] = useState<Ref[]>([]);
   const [rev, setRev] = useState(repo.default_branch);
-  const [dir, setDir] = useState("");
-  const [file, setFile] = useState<string | null>(null);
+  const [dir, setDir] = useState(at?.dir ?? "");
+  const [file, setFile] = useState<string | null>(at?.file ?? null);
   const [tree, setTree] = useState<Tree | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -197,7 +197,7 @@ function FileView({ repo, rev, path, size }: { repo: Repo; rev: string; path: st
       ) : text == null ? (
         <div className="px-4 py-3 text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Reading file…" /></div>
       ) : (
-        <div className="overflow-x-auto">
+        <div className="scroll-fade-x overflow-x-auto">
           <BlameNoteBar blame={blame} />
           <table className="w-full border-collapse font-mono text-[12px] leading-5">
             <tbody>

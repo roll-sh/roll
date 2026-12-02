@@ -439,33 +439,34 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
   return (
     <AppShell
       crumb={crumb}
+      // On a phone the actions besides the deploy are their icons (each has its title).
       actions={
         <>
           {service.run.type === "cron" && (
             <button className={`${btn} shrink-0`} disabled={busy || !env?.active} onClick={() => runner.run("run", () => appsApi.runNow(service.id, envName))} title="Start a run of the live deployment now">
-              <Play className="size-3.5" /> Run now
+              <Play className="size-3.5" /> <span className="max-sm:sr-only">Run now</span>
             </button>
           )}
           {env?.paused ? (
             <button className={`${btn} shrink-0`} disabled={busy} onClick={() => runner.run("resume", () => appsApi.putEnvironment(service.id, envName, { paused: false }))} title="Run, wake, deploy and schedule again">
-              <Play className="size-3.5" /> Resume
+              <Play className="size-3.5" /> <span className="max-sm:sr-only">Resume</span>
             </button>
           ) : service.run.type !== "web" ? (
             // A worker's floor (and a schedule) would start it again: sleeping isn't stopping.
             <SureButton className={`${btn} shrink-0`} disabled={busy || !env} sure="Sure? Pause it" onSure={() => runner.run("pause", () => appsApi.putEnvironment(service.id, envName, { paused: true }))} title="Stop its instances; nothing runs, deploys or is scheduled until it's resumed">
-              <Pause className="size-3.5" /> Pause
+              <Pause className="size-3.5" /> <span className="max-sm:sr-only">Pause</span>
             </SureButton>
           ) : asleep ? (
             <button className={`${btn} shrink-0`} disabled={busy || !env?.active} onClick={() => runner.run("wake", () => appsApi.wake(service.id, envName))} title="Start an instance now">
-              <Sun className="size-3.5" /> Wake
+              <Sun className="size-3.5" /> <span className="max-sm:sr-only">Wake</span>
             </button>
           ) : (
             <SureButton className={`${btn} shrink-0`} disabled={busy || st !== "running"} sure="Sure? Stop it now" onSure={() => runner.run("sleep", () => appsApi.sleep(service.id, envName))} title="Scale to zero now (the next request wakes it)">
-              <Moon className="size-3.5" /> Sleep
+              <Moon className="size-3.5" /> <span className="max-sm:sr-only">Sleep</span>
             </SureButton>
           )}
           <SureButton className={`${btn} shrink-0`} disabled={busy || !env?.active} sure="Sure? Restart" onSure={() => runner.run("restart", () => appsApi.restart(service.id, envName))} title="Replace the instances with fresh ones">
-            <RotateCw className="size-3.5" /> Restart
+            <RotateCw className="size-3.5" /> <span className="max-sm:sr-only">Restart</span>
           </SureButton>
           {upload && !env?.active ? (
             // Nothing to redeploy yet: its first deploy is a folder (or `roll up`).
@@ -687,7 +688,7 @@ export function ServicePage({ id, env: envParam, tab: tabParam, logQuery, logBac
         </div>
       )}
 
-      <nav className="mt-6 flex gap-1 overflow-x-auto border-b border-line [scrollbar-width:none]" aria-label="Service">
+      <nav className="mt-6 flex gap-1 overflow-x-auto scroll-fade-x border-b border-line [scrollbar-width:none]" aria-label="Service">
         {SERVICE_TABS.map((t) => (
           <button
             key={t}

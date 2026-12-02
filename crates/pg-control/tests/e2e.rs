@@ -3,11 +3,10 @@
 //!
 //! They need Docker and the compute images (`pg_control::config::IMAGES`), so they only run with
 //! `ROLL_E2E=1` (`scripts/test-postgres.sh` sets it). Optional:
-//! - `ROLL_E2E_BIND=0.0.0.0` where containers can't reach the host's loopback (Linux)
 //! - `ROLL_E2E_S3_BUCKET` (+ `ROLL_E2E_S3_ENDPOINT`, AWS env vars) to use S3 instead of a directory
 
 use futures::{SinkExt, StreamExt};
-use pg_control::compute::container_name;
+use pg_control::compute::{EDGE_NETWORK, container_name, front_name, project_network};
 use pg_control::history::Target;
 use pg_control::store::{Branch, Endpoint, EndpointState, LocalState, Project};
 use pg_control::{Config, Control, SqlAs, api, reconciler};
@@ -16,7 +15,6 @@ use pg_proxy::{Proxy, ProxyConfig};
 use pg_storage::{Lsn, StorageConfig};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -70,6 +68,11 @@ macro_rules! harness {
 
 impl Harness {
     async fn start(learn_answers_at_start: bool) -> Option<Self> {
+        Self::start_with(learn_answers_at_start, true).await
+    }
+
+    /// `tenant_superuser`: off as on roll's hosted fleet (`Config::tenant_superuser`).
+    async fn start_with(learn_answers_at_start: bool, tenant_superuser: bool) -> Option<Self> {
         if std::env::var("ROLL_E2E").is_err() {
             eprintln!("skipped: set ROLL_E2E=1 to run (needs Docker)");
             return None;
@@ -77,15 +80,14 @@ impl Harness {
         let _ = tracing_subscriber::fmt().with_env_filter("pg_control=info,pg_storage=info").with_test_writer().try_init();
         // Under target/ (not the system temp dir) so Docker Desktop can always bind-mount it.
         let home = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(unique("e2e"));
-        let bind: IpAddr = std::env::var("ROLL_E2E_BIND").unwrap_or_else(|_| "127.0.0.1".into()).parse().unwrap();
-        let api_listener = tokio::net::TcpListener::bind((bind, 0)).await.unwrap();
+        let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let api_port = api_listener.local_addr().unwrap().port();
         let proxy_listen = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
 
         let mut config = Config::local(home.clone());
         config.public_port = proxy_listen.port();
         config.learn_answers_at_start = learn_answers_at_start;
-        config.internal_url = format!("http://host.docker.internal:{api_port}");
+        config.tenant_superuser = tenant_superuser;
         if let Ok(bucket) = std::env::var("ROLL_E2E_S3_BUCKET") {
             config.storage = StorageConfig::S3 {
                 bucket,
@@ -181,6 +183,11 @@ impl Harness {
         (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
     }
 
+    /// SQL on an endpoint through the API, as the operator.
+    async fn sql(&self, endpoint: &str, sql: &str) -> (u16, Value) {
+        self.post(&format!("/v1/endpoints/{endpoint}/query"), json!({ "sql": sql })).await
+    }
+
     async fn post(&self, path: &str, body: Value) -> (u16, Value) {
         let r = self.http.post(format!("{}{path}", self.api)).json(&body).send().await.unwrap();
         (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
@@ -203,6 +210,12 @@ impl Drop for Harness {
             let ids: Vec<String> = String::from_utf8_lossy(&out.stdout).split_whitespace().map(String::from).collect();
             if !ids.is_empty() {
                 let _ = std::process::Command::new("docker").args(["rm", "-f"]).args(&ids).output();
+            }
+        }
+        if let Ok(out) = std::process::Command::new("docker").args(["network", "ls", "-q", "--filter", &label]).output() {
+            let ids: Vec<String> = String::from_utf8_lossy(&out.stdout).split_whitespace().map(String::from).collect();
+            if !ids.is_empty() {
+                let _ = std::process::Command::new("docker").args(["network", "rm"]).args(&ids).output();
             }
         }
         if std::env::var("ROLL_E2E_KEEP").is_err() {
@@ -611,6 +624,72 @@ fn planted(payload: &str) -> String {
         CREATE VIEW evil.pg_roles AS SELECT r.* FROM pg_catalog.pg_roles r WHERE evil.pwn();
         CREATE VIEW evil.pg_class AS SELECT c.* FROM pg_catalog.pg_class c WHERE evil.pwn();"#
     )
+}
+
+/// Where tenants never hold a project's superuser (roll's hosted fleet: `tenant_superuser` off),
+/// the operator's and `admin` grants' SQL runs as the branch's own role, made on first use: it
+/// makes and migrates tables, and refuses what only a superuser may (a program on the compute,
+/// the server's files, a way back to the superuser); roll makes `pg_stat_statements` for it, and
+/// the proxy refuses the superuser's logins. On a self-hosted rolld it's the superuser, as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tenants_hold_the_superuser_only_where_they_may() {
+    let Some(h) = Harness::start_with(false, false).await else { return };
+    let db = h.project(None).await;
+    let ep = db.ep.id.clone();
+    let who = "SELECT current_user::text, rolsuper FROM pg_catalog.pg_roles WHERE rolname = current_user";
+    let (status, q) = h.sql(&ep, who).await;
+    assert_eq!(status, 200, "{q}");
+    assert_eq!(q["results"][0]["rows"][0], json!([db.branch.id, "f"]), "{q}");
+    assert_eq!(q["ran_as"], json!(db.branch.id));
+    for refused in [
+        "COPY (SELECT 1) TO PROGRAM 'true'",
+        "SELECT pg_catalog.pg_read_file('/etc/passwd')",
+        "SET ROLE roll",
+        "SET SESSION AUTHORIZATION roll",
+        "CREATE ROLE sneaky SUPERUSER",
+        "CREATE EXTENSION pg_stat_statements",
+    ] {
+        let (status, e) = h.sql(&ep, refused).await;
+        assert_eq!(status, 400, "{refused}: {e}");
+        assert!(e.to_string().contains("never the project's superuser"), "{refused}: {e}");
+    }
+    // Tables, and a migration of one.
+    let (status, q) = h.sql(&ep, "CREATE TABLE items (id int PRIMARY KEY); ALTER TABLE items ADD COLUMN name text NOT NULL DEFAULT 'none'; INSERT INTO items (id) VALUES (1); SELECT name FROM items").await;
+    assert_eq!(status, 200, "{q}");
+    assert_eq!(q["results"][3]["rows"][0][0], json!("none"), "{q}");
+
+    // pg_stat_statements, made by roll; nothing off its list.
+    let make = format!("/v1/endpoints/{ep}/extensions");
+    let (status, x) = h.post(&make, json!({ "name": "pg_stat_statements" })).await;
+    assert_eq!((status, &x["created"]), (200, &json!(true)), "{x}");
+    assert_eq!(h.post(&make, json!({ "name": "pg_stat_statements" })).await.1["created"], json!(false));
+    assert_eq!(h.post(&make, json!({ "name": "file_fdw" })).await.0, 400);
+    let (status, q) = h.post(&format!("/v1/endpoints/{ep}/query"), json!({ "sql": "SELECT count(*) > 0 FROM pg_stat_statements", "read_only": true })).await;
+    assert_eq!(status, 200, "{q}");
+
+    // The superuser doesn't sign in through the proxy, and its password isn't handed out; the
+    // branch's own role does.
+    let (_, p) = h.get(&format!("/v1/projects/{}", db.project.id)).await;
+    assert_eq!(p["tenant_superuser"], json!(false), "{p}");
+    assert!(!p.to_string().contains(&db.project.password), "{p}");
+    let Err(e) = h.try_connect(&db.project.password, Some(&ep)).await else { panic!("the superuser signed in") };
+    let e = e.as_db_error().expect("a refusal");
+    assert_eq!((e.code(), e.message().contains("doesn't sign in from outside")), (&SqlState::INVALID_AUTHORIZATION_SPECIFICATION, true), "{e:?}");
+    let main = h.branch(&db, "main");
+    let app = h.connect_as(&main.id, main.app_password.as_deref().unwrap(), &ep).await.unwrap();
+    assert_eq!(count(&app, "SELECT count(*) FROM items").await, 1);
+    drop(app);
+    drop(h);
+
+    // Self-hosted: the superuser, as before.
+    let h = harness!();
+    let db = h.project(None).await;
+    let (status, q) = h.sql(&db.ep.id, who).await;
+    assert_eq!(status, 200, "{q}");
+    assert_eq!(q["results"][0]["rows"][0], json!(["roll", "t"]), "{q}");
+    assert!(q.get("ran_as").is_none(), "{q}");
+    let (status, q) = h.sql(&db.ep.id, "COPY (SELECT 1) TO PROGRAM 'true'").await;
+    assert_eq!(status, 200, "{q}");
 }
 
 /// roll's own SQL as the project's superuser (the admin side of read-only and write-only
@@ -1281,6 +1360,90 @@ async fn branches_are_isolated_copies() {
     assert!(h.control.delete_branch(&db.project.id, "main").await.is_err(), "root branch is protected");
 }
 
+/// `docker exec` in a container: whether the command succeeded.
+async fn exec_ok(container: &str, args: &[&str]) -> bool {
+    let out = tokio::process::Command::new("docker").arg("exec").arg(container).args(args).output().await.unwrap();
+    out.status.success()
+}
+
+/// `pg_isready` from inside `container` against `host`: 0 if Postgres answered, 2 if nothing did
+/// (3, a bad invocation, would prove nothing either way).
+async fn isready_from(container: &str, host: &str, port: &str) -> i32 {
+    let args = ["exec", container, "pg_isready", "-q", "-t", "3", "-U", "roll", "-d", "main", "-h", host, "-p", port];
+    tokio::process::Command::new("docker").args(args).output().await.unwrap().status.code().unwrap_or(-1)
+}
+
+async fn docker_out(args: &[&str]) -> String {
+    let out = tokio::process::Command::new("docker").args(args).output().await.unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn computes_reach_only_their_own_project() {
+    let h = harness!();
+    let a = h.project(None).await;
+    let b = h.project(None).await;
+    let (a_name, b_name) = (container_name(&a.ep.id), container_name(&b.ep.id));
+    let ip = |name: String| async move { docker_out(&["inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}", &name]).await };
+
+    // A branch of A's runs on A's network: A's computes reach each other (replicas their
+    // primary, a copy its parent).
+    let dev = h.control.create_branch(&a.project.id, "dev", None, None).await.unwrap();
+    let dev_ep = h.primary(&dev);
+    let d = h.connect(&a, &dev_ep.id).await;
+    assert_eq!(count(&d, "SELECT count(*) FROM pg_class WHERE relname = 'pg_class'").await, 1);
+    assert_eq!(isready_from(&a_name, &container_name(&dev_ep.id), "5432").await, 0, "A's branch, from A");
+
+    // Nothing of B's, by name or address: its compute, nor its front.
+    let mut b_hosts = vec![b_name.clone()];
+    b_hosts.extend(ip(b_name.clone()).await.split_whitespace().map(String::from));
+    b_hosts.extend(ip(front_name(&b.ep.id)).await.split_whitespace().map(String::from));
+    assert!(b_hosts.len() >= 3, "{b_hosts:?}");
+    for host in &b_hosts {
+        assert_eq!(isready_from(&a_name, host, "5432").await, 2, "B's {host}, from A");
+    }
+
+    // Nothing of the host's: a listener on all its addresses hears nothing from A, tried at
+    // every gateway a container could know (Docker's default bridge, `host-gateway`, the
+    // fronts' network) and by the name `host.docker.internal`.
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let heard = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = heard.clone();
+    tokio::spawn(async move {
+        while listener.accept().await.is_ok() {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let gateway = |net: &'static str| async move { docker_out(&["network", "inspect", "-f", "{{range .IPAM.Config}}{{.Gateway}} {{end}}", net]).await };
+    let mut hosts: Vec<String> = vec!["host.docker.internal".into()];
+    hosts.extend(gateway("bridge").await.split_whitespace().map(String::from));
+    hosts.extend(gateway(EDGE_NETWORK).await.split_whitespace().map(String::from));
+    assert!(hosts.len() >= 3, "{hosts:?}");
+    for host in &hosts {
+        assert_eq!(isready_from(&a_name, host, &port).await, 2, "the host at {host}, from A");
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(heard.load(std::sync::atomic::Ordering::SeqCst), 0, "the host heard from A's compute");
+    // The listener does answer a container on a network with a route (A's front), unless this
+    // host's firewall drops all of them: then the check above proves less here.
+    let edge_gateway = gateway(EDGE_NETWORK).await;
+    let control = format!("TCP:{}:{port},connect-timeout=3", edge_gateway.split_whitespace().next().unwrap());
+    if exec_ok(&front_name(&a.ep.id), &["socat", "-u", "OPEN:/dev/null", &control]).await {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(heard.load(std::sync::atomic::Ordering::SeqCst) > 0, "the control connection arrived");
+    } else {
+        eprintln!("this host's firewall drops containers' connections to it: the host check proves less here");
+    }
+
+    // A project's network goes with its last compute; the other's stays.
+    drop(d);
+    h.control.delete_project(&b.project.id).await.unwrap();
+    let exists = |net: String| async move { tokio::process::Command::new("docker").args(["network", "inspect", &net]).output().await.unwrap().status.success() };
+    assert!(!exists(project_network(&b.project.id)).await, "B's network is gone");
+    assert!(exists(project_network(&a.project.id)).await, "A's stays");
+}
+
 // ── history: point-in-time restore, restore in place, eviction, host loss ──
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1604,11 +1767,13 @@ async fn http_api() {
     let (_, e) = h.get(&format!("/v1/endpoints/{ep}")).await;
     assert_eq!(e["state"], json!("suspended"));
 
-    // The internal WAL API needs the token.
+    // The internal WAL API needs the branch's own token: not the key, nor another branch's.
     let branch = created["branches"][0]["id"].as_str().unwrap();
     let file = "000000010000000000000001";
     assert_eq!(h.get(&format!("/internal/wal/{branch}/{file}?token=wrong")).await.0, 403);
-    let token = &h.control.config.internal_token;
+    assert_eq!(h.get(&format!("/internal/wal/{branch}/{file}?token={}", h.control.config.internal_token)).await.0, 403);
+    assert_eq!(h.get(&format!("/internal/wal/{branch}/{file}?token={}", h.control.wal_token("br_other"))).await.0, 403);
+    let token = &h.control.wal_token(branch);
     let r = h.http.get(format!("{}/internal/wal/{branch}/{file}?token={token}", h.api)).send().await.unwrap();
     assert_eq!(r.status().as_u16(), 200);
     assert_eq!(r.bytes().await.unwrap().len(), 16 * 1024 * 1024);

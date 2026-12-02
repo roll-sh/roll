@@ -365,117 +365,119 @@ function Keys({ cluster }: { cluster: SearchCluster }) {
         )}
 
         {keys && (
-          <div className="overflow-x-auto rounded-lg border border-line">
-            <table className="w-full text-[13px]">
-              <thead className="text-left text-[11px] text-subtle">
-                <tr className="border-b border-line">
-                  <th className="px-3 py-2 font-normal">Name</th>
-                  <th className="px-3 py-2 font-normal">Reaches</th>
-                  <th className="px-3 py-2 font-normal">Filter</th>
-                  <th className="px-3 py-2 font-normal">Limit</th>
-                  <th className="px-3 py-2 font-normal">Expires</th>
-                  <th className="px-3 py-2 font-normal" title="The last 24 hours">24h</th>
-                  <th className="px-3 py-2" />
-                </tr>
-              </thead>
-              <tbody>
-                {keys.length === 0 && (
-                  <tr>
-                    <td colSpan={7} className="px-3 py-3 text-muted">
-                      No browser keys yet.
-                    </td>
+          <div className="overflow-hidden rounded-lg border border-line">
+            <div className="scroll-fade-x overflow-x-auto">
+              <table className="w-full text-[13px]">
+                <thead className="text-left text-[11px] text-subtle">
+                  <tr className="border-b border-line">
+                    <th className="px-3 py-2 font-normal">Name</th>
+                    <th className="px-3 py-2 font-normal">Reaches</th>
+                    <th className="px-3 py-2 font-normal">Filter</th>
+                    <th className="px-3 py-2 font-normal">Limit</th>
+                    <th className="px-3 py-2 font-normal">Expires</th>
+                    <th className="px-3 py-2 font-normal" title="The last 24 hours">24h</th>
+                    <th className="px-3 py-2" />
                   </tr>
-                )}
-                {keys.map((k) => (
-                  <Fragment key={k.id}>
-                    <tr className="border-b border-line last:border-0">
-                      <td className="max-w-56 px-3 py-2">
-                        <div className="truncate">{k.name ?? <span className="text-subtle">unnamed</span>}</div>
-                        <div title={k.id} className="truncate font-mono text-[11px] text-subtle">{k.id}</div>
-                      </td>
-                      <td className="px-3 py-2 text-muted">{reachOf(k)}</td>
-                      <td className="max-w-56 truncate px-3 py-2 font-mono text-[11px] text-muted" title={k.filter ? JSON.stringify(k.filter) : undefined}>
-                        {k.filter ? JSON.stringify(k.filter) : "—"}
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-2 font-mono text-[12px] text-muted">{limitOf(k)}</td>
-                      <td className="whitespace-nowrap px-3 py-2 font-mono text-[12px] text-muted">{k.expires_at ? day(k.expires_at) : "never"}</td>
-                      <td className="whitespace-nowrap px-3 py-2 font-mono text-[12px] text-muted">
-                        <button
-                          onClick={() => setUsageOf(usageOf === k.id ? null : k.id)}
-                          className="inline-flex items-center gap-1.5 rounded-md px-1 hover:text-fg"
-                          title="Requests and refusals over time"
-                          aria-expanded={usageOf === k.id}
-                        >
-                          <Activity className="size-3.5" strokeWidth={1.5} />
-                          {shortCount(k.usage_24h?.requests ?? 0)}
-                          {(k.usage_24h?.throttled ?? 0) > 0 && <span className="text-danger">· {shortCount(k.usage_24h?.throttled ?? 0)} 429</span>}
-                        </button>
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-2 text-right">
-                        {revoking === k.id ? (
-                          <span className="inline-flex items-center gap-2">
-                            <span className="text-[12px] text-muted">Pages using it fail at once.</span>
-                            <button
-                              disabled={busy !== null}
-                              onClick={async () => {
-                                const r = await act("revoke", () => searchApi.revokeBrowserKey(cluster.id, k.id));
-                                setRevoking(null);
-                                if (r) await load();
-                              }}
-                              className={`${btn} hover:border-danger/50 hover:text-danger`}
-                            >
-                              {busy === "revoke" ? <span className="shimmer">Revoking…</span> : "Revoke"}
-                            </button>
-                            <button onClick={() => setRevoking(null)} className={btn}>
-                              Cancel
-                            </button>
-                          </span>
-                        ) : rotating === k.id ? (
-                          <span className="inline-flex items-center gap-2">
-                            <span className="text-[12px] text-muted">Keys derived under the old secret fail at once.</span>
-                            <button
-                              disabled={busy !== null}
-                              onClick={async () => {
-                                const r = await act("rotate", () => searchApi.rotateBrowserKeySecret(cluster.id, k.id));
-                                setRotating(null);
-                                if (r) {
-                                  setMade(null);
-                                  setSigning({ name: k.name ?? k.id, secret: r.value.signing_secret });
-                                }
-                              }}
-                              className={btn}
-                            >
-                              {busy === "rotate" ? <span className="shimmer">Rotating…</span> : "Rotate"}
-                            </button>
-                            <button onClick={() => setRotating(null)} className={btn}>
-                              Cancel
-                            </button>
-                          </span>
-                        ) : (
-                          <span className="inline-flex items-center gap-2">
-                            {k.derivable && (
-                              <button onClick={() => setRotating(k.id)} className={btn} title="A new signing secret for the keys your backend derives from it">
-                                Rotate secret
-                              </button>
-                            )}
-                            <button onClick={() => setRevoking(k.id)} className={btn}>
-                              Revoke
-                            </button>
-                          </span>
-                        )}
+                </thead>
+                <tbody>
+                  {keys.length === 0 && (
+                    <tr>
+                      <td colSpan={7} className="px-3 py-3 text-muted">
+                        No browser keys yet.
                       </td>
                     </tr>
-                    {usageOf === k.id && (
+                  )}
+                  {keys.map((k) => (
+                    <Fragment key={k.id}>
                       <tr className="border-b border-line last:border-0">
-                        <td colSpan={7} className="bg-bg px-3 py-3">
-                          <KeyUsage clusterId={cluster.id} keyId={k.id} />
+                        <td className="max-w-56 px-3 py-2">
+                          <div className="truncate">{k.name ?? <span className="text-subtle">unnamed</span>}</div>
+                          <div title={k.id} className="truncate font-mono text-[11px] text-subtle">{k.id}</div>
+                        </td>
+                        <td className="px-3 py-2 text-muted">{reachOf(k)}</td>
+                        <td className="max-w-56 truncate px-3 py-2 font-mono text-[11px] text-muted" title={k.filter ? JSON.stringify(k.filter) : undefined}>
+                          {k.filter ? JSON.stringify(k.filter) : "—"}
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-2 font-mono text-[12px] text-muted">{limitOf(k)}</td>
+                        <td className="whitespace-nowrap px-3 py-2 font-mono text-[12px] text-muted">{k.expires_at ? day(k.expires_at) : "never"}</td>
+                        <td className="whitespace-nowrap px-3 py-2 font-mono text-[12px] text-muted">
+                          <button
+                            onClick={() => setUsageOf(usageOf === k.id ? null : k.id)}
+                            className="inline-flex items-center gap-1.5 rounded-md px-1 hover:text-fg"
+                            title="Requests and refusals over time"
+                            aria-expanded={usageOf === k.id}
+                          >
+                            <Activity className="size-3.5" strokeWidth={1.5} />
+                            {shortCount(k.usage_24h?.requests ?? 0)}
+                            {(k.usage_24h?.throttled ?? 0) > 0 && <span className="text-danger">· {shortCount(k.usage_24h?.throttled ?? 0)} 429</span>}
+                          </button>
+                        </td>
+                        <td className="whitespace-nowrap px-3 py-2 text-right">
+                          {revoking === k.id ? (
+                            <span className="inline-flex items-center gap-2">
+                              <span className="text-[12px] text-muted">Pages using it fail at once.</span>
+                              <button
+                                disabled={busy !== null}
+                                onClick={async () => {
+                                  const r = await act("revoke", () => searchApi.revokeBrowserKey(cluster.id, k.id));
+                                  setRevoking(null);
+                                  if (r) await load();
+                                }}
+                                className={`${btn} hover:border-danger/50 hover:text-danger`}
+                              >
+                                {busy === "revoke" ? <span className="shimmer">Revoking…</span> : "Revoke"}
+                              </button>
+                              <button onClick={() => setRevoking(null)} className={btn}>
+                                Cancel
+                              </button>
+                            </span>
+                          ) : rotating === k.id ? (
+                            <span className="inline-flex items-center gap-2">
+                              <span className="text-[12px] text-muted">Keys derived under the old secret fail at once.</span>
+                              <button
+                                disabled={busy !== null}
+                                onClick={async () => {
+                                  const r = await act("rotate", () => searchApi.rotateBrowserKeySecret(cluster.id, k.id));
+                                  setRotating(null);
+                                  if (r) {
+                                    setMade(null);
+                                    setSigning({ name: k.name ?? k.id, secret: r.value.signing_secret });
+                                  }
+                                }}
+                                className={btn}
+                              >
+                                {busy === "rotate" ? <span className="shimmer">Rotating…</span> : "Rotate"}
+                              </button>
+                              <button onClick={() => setRotating(null)} className={btn}>
+                                Cancel
+                              </button>
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-2">
+                              {k.derivable && (
+                                <button onClick={() => setRotating(k.id)} className={btn} title="A new signing secret for the keys your backend derives from it">
+                                  Rotate secret
+                                </button>
+                              )}
+                              <button onClick={() => setRevoking(k.id)} className={btn}>
+                                Revoke
+                              </button>
+                            </span>
+                          )}
                         </td>
                       </tr>
-                    )}
-                  </Fragment>
-                ))}
-              </tbody>
-            </table>
+                      {usageOf === k.id && (
+                        <tr className="border-b border-line last:border-0">
+                          <td colSpan={7} className="bg-bg px-3 py-3">
+                            <KeyUsage clusterId={cluster.id} keyId={k.id} />
+                          </td>
+                        </tr>
+                      )}
+                    </Fragment>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           </div>
         )}
       </div>
@@ -490,7 +492,7 @@ function Keys({ cluster }: { cluster: SearchCluster }) {
             <CopyButton id="browser-snippet" text={copyText} copied={copied} onCopy={copy} />
           </span>
         </div>
-        <div className="flex gap-1 overflow-x-auto px-4 py-2">
+        <div className="flex gap-1 overflow-x-auto scroll-fade-x px-4 py-2">
           {SNIPPETS.map((s) => (
             <button
               key={s.value}
