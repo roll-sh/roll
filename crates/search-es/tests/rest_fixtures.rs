@@ -537,6 +537,14 @@ async fn cleanup(client: &reqwest::Client, base: &str) {
         }
     };
     del(format!("{base}/_data_stream/esm*?expand_wildcards=all")).await;
+    // Dashboards tenant indices of `esm-*` tenants and users, and of the global tenant.
+    if let Some(Value::Arr(rows)) = get(format!("{base}/_cat/indices/.kibana_*?format=json&h=index&expand_wildcards=all")).await {
+        for i in rows.iter().filter_map(|r| r.get("index").and_then(Value::as_str)) {
+            if i.split('_').nth(2).is_some_and(|t| t.starts_with("esm") || t == "globaltenant") {
+                del(format!("{base}/{i}")).await;
+            }
+        }
+    }
     if let Some(Value::Arr(rows)) = get(format!("{base}/_cat/indices/esm*?format=json&h=index&expand_wildcards=all")).await {
         for r in rows {
             if let Some(i) = r.get("index").and_then(Value::as_str) {
@@ -596,7 +604,7 @@ async fn cleanup(client: &reqwest::Client, base: &str) {
         }
     }
     // OpenSearch Security's entries (mappings before the roles they name).
-    for ty in ["internalusers", "rolesmapping", "roles", "actiongroups"] {
+    for ty in ["internalusers", "rolesmapping", "roles", "actiongroups", "tenants"] {
         if let Some(Value::Obj(m)) = get(format!("{base}/_plugins/_security/api/{ty}")).await {
             for n in m.keys().filter(|n| n.starts_with("esm")) {
                 del(format!("{base}/_plugins/_security/api/{ty}/{n}")).await;

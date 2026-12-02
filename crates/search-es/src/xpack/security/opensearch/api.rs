@@ -673,32 +673,14 @@ async fn patch_entries(ctx: &Ctx<'_>, kind: Kind, name: Option<&str>) -> EsResul
 
 // ------------------------------------------------------------------------------ account, authinfo, health
 
-/// The tenants a user may use, `true` where it may write: the tenants its roles'
-/// `tenant_permissions` name, then its private tenant.
+/// The tenants a user may use ([`super::tenants::of`]).
 fn tenants(ctx: &Ctx, p: &crate::xpack::security::Principal) -> Value {
-    let st = ctx.state();
-    let mut out = Map::new();
-    let mut all: Vec<String> = entries(&st, Kind::Tenants).into_iter().filter(|(_, v)| !flag(v, "hidden")).map(|(n, _)| n).collect();
-    // The plugin's own order: the global tenant first.
-    all.sort_by_key(|t| (t != "global_tenant", t.clone()));
-    for t in &all {
-        let t = t.as_str();
-        let mut access: Option<bool> = None;
-        for r in p.roles.iter().filter_map(|r| entry(&st, Kind::Roles, r)) {
-            for tp in r.get("tenant_permissions").and_then(Value::as_array).into_iter().flatten() {
-                if !strs(tp.get("tenant_patterns")).iter().any(|pat| super::wildcard(pat, t)) {
-                    continue;
-                }
-                let write = super::expand(&st, &strs(tp.get("allowed_actions"))).iter().any(|a| a.ends_with("/write") || a == "*:*");
-                access = Some(access.unwrap_or(false) || write);
-            }
-        }
-        if let Some(w) = access {
-            out.insert(t.into(), w.into());
-        }
-    }
-    out.insert(p.username.clone(), true.into());
-    Value::Obj(out)
+    super::tenants::of(&ctx.state(), p)
+}
+
+/// The tenant the request asked for (`user_requested_tenant`).
+fn requested_tenant(ctx: &Ctx) -> Value {
+    super::tenants::requested(ctx.request).map_or(Value::Null, Value::from)
 }
 
 fn attribute_names(id: &Identity) -> Value {
@@ -711,12 +693,13 @@ fn strings(v: &[String]) -> Value {
 
 fn authinfo(ctx: &Ctx) -> Reply {
     let p = principal(ctx);
-    let id = p.os().cloned().unwrap_or_default();
+    let mut id = p.os().cloned().unwrap_or_default();
+    id.requested_tenant = super::tenants::requested(ctx.request);
     let remote = ctx.request.header("x-forwarded-for").and_then(|h| h.split(',').next()).map(|h| h.trim().to_string()).unwrap_or_else(|| "127.0.0.1:0".into());
     let mut m = Map::new();
     m.insert("user".into(), super::user_string(&p, &id).into());
     m.insert("user_name".into(), p.username.clone().into());
-    m.insert("user_requested_tenant".into(), Value::Null);
+    m.insert("user_requested_tenant".into(), requested_tenant(ctx));
     m.insert("remote_address".into(), remote.into());
     m.insert("backend_roles".into(), strings(&id.backend_roles));
     m.insert("custom_attribute_names".into(), attribute_names(&id));
@@ -729,14 +712,13 @@ fn authinfo(ctx: &Ctx) -> Reply {
 }
 
 /// The `kibana` block of the security configuration (`config.dynamic.kibana`).
-fn dashboards_config() -> Value {
+pub(crate) fn dashboards_config() -> Value {
     settings("securityconfig").get("config").and_then(|c| c.get("dynamic")).and_then(|d| d.get("kibana")).cloned().unwrap_or(Value::Null)
 }
 
 /// `GET _plugins/_security/dashboardsinfo`: what OpenSearch Dashboards' security plugin reads at
-/// start and on each login. Multitenancy is off: roll keeps one `.kibana` per cluster and never
-/// rewrites a request's index by its `securitytenant` header, so Dashboards shows no tenants
-/// rather than tenants that would share one index.
+/// start and on each login: multitenancy as the security configuration has it
+/// ([`super::tenants`]).
 fn dashboardsinfo(ctx: &Ctx) -> Reply {
     let p = principal(ctx);
     let k = dashboards_config();
@@ -744,12 +726,13 @@ fn dashboardsinfo(ctx: &Ctx) -> Reply {
     let mut m = Map::new();
     m.insert("user_name".into(), p.username.clone().into());
     m.insert("not_fail_on_forbidden_enabled".into(), false.into());
-    m.insert("opensearch_dashboards_mt_enabled".into(), false.into());
+    let mt = super::tenants::Config::get();
+    m.insert("opensearch_dashboards_mt_enabled".into(), mt.enabled.into());
     m.insert("opensearch_dashboards_index".into(), get("index", ".kibana".into()));
     m.insert("opensearch_dashboards_server_user".into(), get("server_username", "kibanaserver".into()));
-    m.insert("multitenancy_enabled".into(), false.into());
+    m.insert("multitenancy_enabled".into(), mt.enabled.into());
     m.insert("preferred_tenants".into(), get("preferred_tenants", Value::Arr(Vec::new())));
-    m.insert("private_tenant_enabled".into(), false.into());
+    m.insert("private_tenant_enabled".into(), mt.private.into());
     m.insert("default_tenant".into(), get("default_tenant", "".into()));
     m.insert("sign_in_options".into(), Value::Arr(Vec::new()));
     // The plugin's defaults (`plugins.security.restapi.password_validation_*`).
@@ -766,14 +749,14 @@ fn dashboardsinfo(ctx: &Ctx) -> Reply {
 
 /// `GET _plugins/_security/tenantinfo`: the tenants' saved-object indices by name, for the
 /// dashboards server user only (and an admin certificate, which plain HTTP has none of); everyone
-/// else, `all_access` too, gets an empty 403, as from the plugin. With multitenancy off there are none.
+/// else, `all_access` too, gets an empty 403, as from the plugin.
 fn tenantinfo(ctx: &Ctx) -> Reply {
     let p = principal(ctx);
     let server = dashboards_config().get("server_username").map(Value::to_es_string).unwrap_or_else(|| "kibanaserver".into());
     if p.username != server {
         return Reply::Raw(403, "text/plain; charset=UTF-8".into(), bytes::Bytes::new());
     }
-    Reply::Body(200, Value::object())
+    Reply::Body(200, super::tenants::info(&ctx.state()))
 }
 
 fn health() -> Value {
@@ -789,7 +772,7 @@ async fn account(ctx: &Ctx<'_>) -> EsResult<Reply> {
         m.insert("is_reserved".into(), id.reserved.into());
         m.insert("is_hidden".into(), false.into());
         m.insert("is_internal_user".into(), true.into());
-        m.insert("user_requested_tenant".into(), Value::Null);
+        m.insert("user_requested_tenant".into(), requested_tenant(ctx));
         m.insert("backend_roles".into(), strings(&id.backend_roles));
         m.insert("custom_attribute_names".into(), attribute_names(&id));
         m.insert("tenants".into(), tenants(ctx, &p));

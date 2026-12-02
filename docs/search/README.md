@@ -1765,8 +1765,6 @@ In progress:
 Then:
 - **single sign-on on the data plane** (gap 6: SAML, OIDC and JWT realms);
 - **the size ceiling, measured** (gap 5's measuring half, above item 6), with short runs;
-- ES|QL's `JSON_EXTRACT` (Kibana's alerting v2 preview needs it, #1576) and OpenSearch Dashboards'
-  multitenancy;
 - the fleet front's HTTP/2 limits (#1514's LOW-1: on a fleet the REST port is axum's server);
 - the audit follow-ups in item 36 (refused reads coalesced, rolld's in-process calls attributed,
   a failed forward recorded);

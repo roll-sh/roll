@@ -712,9 +712,16 @@ async fn handle_inner(cluster: &Cluster, req: &EsRequest, admitted: Option<Admit
     let result = match authenticated.and_then(|_| params::check_params(&ctx)) {
         Err(e) => Err(e),
         Ok(()) => {
+            // OpenSearch Dashboards' tenants: the request may move to its tenant's index.
+            let tenant = match cluster.dialect {
+                Dialect::OpenSearch => crate::xpack::security::opensearch::tenants::intercept(&mut ctx).await,
+                Dialect::Elasticsearch => Ok(()),
+            };
+            if let Err(e) = tenant {
+                Err(e)
             // OpenSearch (forked before Elasticsearch added this check) ignores a body an API
             // doesn't read.
-            if !req.body.is_empty() && cluster.dialect != Dialect::OpenSearch && ctx.api.spec_in(cluster.dialect).body == BodySpec::None && !body_ignorable(ctx.api) {
+            } else if !req.body.is_empty() && cluster.dialect != Dialect::OpenSearch && ctx.api.spec_in(cluster.dialect).body == BodySpec::None && !body_ignorable(ctx.api) {
                 Err(EsError::illegal_argument(format!("request [{} {}] does not support having a body", method, path)))
             } else if let Err(e) = crate::xpack::security::authorize(&ctx).map(|narrowed| {
                 // Wildcards the security layer expanded to the user's authorized indices.

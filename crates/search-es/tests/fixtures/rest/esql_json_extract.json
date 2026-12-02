@@ -1,0 +1,1257 @@
+{
+  "description": "ES|QL JSON_EXTRACT (Elasticsearch 9.5.5): its path syntax and the errors of a constant path while planning; per row, each value kind, multi-values, nulls, invalid JSON read lazily as Jackson reads it, invalid paths from documents as warnings, _source and text; nesting and number length limits",
+  "steps": [
+    {
+      "req": "PUT /esm-jx?filter_path=acknowledged",
+      "body": {
+        "mappings": {
+          "properties": {
+            "n": {
+              "type": "integer"
+            },
+            "j": {
+              "type": "keyword",
+              "ignore_above": 32000
+            },
+            "t": {
+              "type": "text"
+            },
+            "p": {
+              "type": "keyword"
+            }
+          }
+        }
+      },
+      "status": 200,
+      "response": {
+        "acknowledged": true
+      },
+      "response_headers": {
+        "content-type": "application/json"
+      }
+    },
+    {
+      "req": "POST /esm-jx/_bulk?refresh=true&filter_path=errors",
+      "raw": "{\"index\": {\"_id\": \"1\"}}\n{\"n\": 1, \"j\": \"{\\\"a\\\":{\\\"b\\\":[10,20]},\\\"s\\\":\\\"x\\\\u00e9\\\\ud83d\\\\ude00\\\"}\", \"p\": \"a.b[1]\"}\n{\"index\": {\"_id\": \"2\"}}\n{\"n\": 2, \"j\": \"{\\\"a\\\":1}\", \"p\": \"a[\"}\n{\"index\": {\"_id\": \"3\"}}\n{\"n\": 3, \"j\": [\"{\\\"a\\\":1}\", \"{\\\"a\\\":2}\"], \"p\": \"a\"}\n{\"index\": {\"_id\": \"4\"}}\n{\"n\": 4, \"j\": \"[1]\", \"p\": \"a[-1]\"}\n{\"index\": {\"_id\": \"5\"}}\n{\"n\": 5, \"j\": \"{\\\"a\\\":5}\", \"p\": \"a[*]\"}\n{\"index\": {\"_id\": \"6\"}}\n{\"n\": 6, \"j\": \"﻿{\\\"a\\\":6}\", \"p\": \"a\"}\n{\"index\": {\"_id\": \"7\"}}\n{\"n\": 7, \"j\": \"  {\\\"a\\\":7}\", \"p\": \"a\"}\n{\"index\": {\"_id\": \"8\"}}\n{\"n\": 8, \"j\": \"{\\\"a\\\":\\\"\\u0001\\\"}\", \"p\": \"a\"}\n{\"index\": {\"_id\": \"9\"}}\n{\"n\": 9, \"j\": \"{\\\"a\\\":1,\\\"a\\\":2,\\\"b\\\":3}\", \"p\": \"b\"}\n{\"index\": {\"_id\": \"10\"}}\n{\"n\": 10, \"j\": \"{\\\"a\\\":1,\\\"a\\\":2}\", \"p\": \"a\"}\n{\"index\": {\"_id\": \"11\"}}\n{\"n\": 11, \"j\": \"{\\\"a\\\":[1,2\", \"p\": \"a\"}\n{\"index\": {\"_id\": \"12\"}}\n{\"n\": 12, \"j\": \"{\\\"a\\\":1\", \"p\": \"a\"}\n{\"index\": {\"_id\": \"13\"}}\n{\"n\": 13, \"j\": \"{\\\"a\\\":1\", \"p\": \"b\"}\n{\"index\": {\"_id\": \"14\"}}\n{\"n\": 14, \"j\": \"\", \"p\": \"a\"}\n{\"index\": {\"_id\": \"15\"}}\n{\"n\": 15, \"j\": \"/* c */\", \"p\": \"a\"}\n{\"index\": {\"_id\": \"16\"}}\n{\"n\": 16, \"j\": \"{\\\"a\\\":{/*c*/\\\"b\\\":1 // x\\n}, \\\"c\\\": 2}\", \"p\": \"a\"}\n{\"index\": {\"_id\": \"17\"}}\n{\"n\": 17, \"j\": \"{\\\"a\\\":1, # x\\n \\\"c\\\": 2}\", \"p\": \"c\"}\n{\"index\": {\"_id\": \"18\"}}\n{\"n\": 18, \"j\": \"[true_]\", \"p\": \"[0]\"}\n{\"index\": {\"_id\": \"19\"}}\n{\"n\": 19, \"j\": \"[true$]\", \"p\": \"[0]\"}\n{\"index\": {\"_id\": \"20\"}}\n{\"n\": 20, \"j\": \"[0x1]\", \"p\": \"[0]\"}\n{\"index\": {\"_id\": \"21\"}}\n{\"n\": 21, \"j\": \"1 x\", \"p\": \"$\"}\n{\"index\": {\"_id\": \"22\"}}\n{\"n\": 22, \"j\": \"1x\", \"p\": \"$\"}\n{\"index\": {\"_id\": \"23\"}}\n{\"n\": 23, \"j\": \"{\\\"a\\\":01}\", \"p\": \"a\"}\n{\"index\": {\"_id\": \"24\"}}\n{\"n\": 24, \"j\": \"{\\\"a\\\":\\\"\\\\ud800\\\"}\", \"p\": \"a\"}\n{\"index\": {\"_id\": \"25\"}}\n{\"n\": 25, \"j\": \"{\\\"a\\\":\\\"\\\\x\\\"}\", \"p\": \"a\"}\n{\"index\": {\"_id\": \"26\"}}\n{\"n\": 26, \"j\": \"{\\\"a\\\":null}\", \"p\": \"a.b\"}\n{\"index\": {\"_id\": \"27\"}}\n{\"n\": 27, \"j\": \"{\\\"a\\\":[]}\", \"p\": \"a[0]\"}\n{\"index\": {\"_id\": \"28\"}}\n{\"n\": 28, \"j\": \"\\\"str\\\"\", \"p\": \"\"}\n{\"index\": {\"_id\": \"29\"}}\n{\"n\": 29, \"j\": \"null\", \"p\": \"$\"}\n{\"index\": {\"_id\": \"30\"}}\n{\"n\": 30, \"j\": \"{\\\"b\\\":[1,}, \\\"a\\\":1}\", \"p\": \"a\"}\n{\"index\": {\"_id\": \"31\"}}\n{\"n\": 31, \"j\": \"{\\\"b\\\":2,\\\"a\\\":1 \\\"c\\\":3}\", \"p\": \"a\"}\n{\"index\": {\"_id\": \"32\"}}\n{\"n\": 32, \"j\": \"{\\\"b\\\":2,\\\"a\\\":1 \\\"c\\\":3}\", \"p\": \"c\"}\n{\"index\": {\"_id\": \"33\"}}\n{\"n\": 33, \"j\": \"{\\\"a.b\\\":\\\"s\\\",\\\"\\\":3}\", \"p\": \"['a.b']\"}\n{\"index\": {\"_id\": \"34\"}}\n{\"n\": 34, \"j\": \"{\\\"a.b\\\":\\\"s\\\",\\\"\\\":3}\", \"p\": \"$['']\"}\n{\"index\": {\"_id\": \"35\"}}\n{\"n\": 35, \"j\": \"{\\\"it's\\\":1}\", \"p\": \"['it\\\\'s']\"}\n{\"index\": {\"_id\": \"36\"}}\n{\"n\": 36, \"j\": \"{\\\"a]\\\":1}\", \"p\": \"['a]']\"}\n{\"index\": {\"_id\": \"37\"}}\n{\"n\": 37, \"j\": \"{\\\"a\\\":{\\\"b c\\\":2}}\", \"p\": \"a.b c\"}\n{\"index\": {\"_id\": \"38\"}}\n{\"n\": 38, \"j\": \"[1,[2,3]]\", \"p\": \"$[ 1 ][0]\"}\n{\"index\": {\"_id\": \"39\"}}\n{\"n\": 39, \"j\": \"{\\\"a\\\":1}\", \"p\": \"[+01]\"}\n{\"index\": {\"_id\": \"40\"}}\n{\"n\": 40, \"j\": \"{\\\"a\\\":1}\", \"p\": \"[00]\"}\n{\"index\": {\"_id\": \"41\"}}\n{\"n\": 41, \"j\": \"{\\\"a\\\":1}\", \"p\": \"a..b\"}\n{\"index\": {\"_id\": \"42\"}}\n{\"n\": 42, \"j\": \"{\\\"a\\\":1}\", \"p\": \"a.\"}\n{\"index\": {\"_id\": \"43\"}}\n{\"n\": 43, \"j\": \"{\\\"a\\\":1}\", \"p\": \".a\"}\n{\"index\": {\"_id\": \"44\"}}\n{\"n\": 44, \"j\": \"{\\\"a\\\":1}\", \"p\": \"$..a\"}\n{\"index\": {\"_id\": \"45\"}}\n{\"n\": 45, \"j\": \"{\\\"a\\\":1}\", \"p\": \"['a\"}\n{\"index\": {\"_id\": \"46\"}}\n{\"n\": 46, \"j\": \"{\\\"a\\\":1}\", \"p\": \"['a' x]\"}\n{\"index\": {\"_id\": \"47\"}}\n{\"n\": 47, \"j\": \"{\\\"a\\\":1}\", \"p\": \"a[0\"}\n{\"index\": {\"_id\": \"48\"}}\n{\"n\": 48, \"j\": \"{\\\"a\\\":1}\", \"p\": \"a[]\"}\n{\"index\": {\"_id\": \"49\"}}\n{\"n\": 49, \"j\": \"{\\\"a\\\":1}\", \"p\": \"a]\"}\n{\"index\": {\"_id\": \"50\"}}\n{\"n\": 50, \"j\": \"{\\\"a\\\":1}\", \"p\": \"a['b']c\"}\n{\"index\": {\"_id\": \"51\"}}\n{\"n\": 51, \"j\": \"{\\\"a\\\":1}\", \"p\": \"a.['b']\"}\n{\"index\": {\"_id\": \"52\"}}\n{\"n\": 52, \"j\": \"{\\\"a\\\":1}\", \"p\": \"$a\"}\n{\"index\": {\"_id\": \"53\"}}\n{\"n\": 53, \"j\": \"{\\\"a\\\":1}\", \"p\": \"[ \"}\n{\"index\": {\"_id\": \"54\"}}\n{\"n\": 54, \"j\": \"{\\\"a\\\":1}\", \"p\": \"[2147483648]\"}\n{\"index\": {\"_id\": \"55\"}}\n{\"n\": 55, \"j\": \"{\\\"a\\\":1}\", \"p\": \"[1.0]\"}\n{\"index\": {\"_id\": \"56\"}}\n{\"n\": 56, \"j\": \"{\\\"a\\\":1}\", \"p\": \"[0[0]]\"}\n{\"index\": {\"_id\": \"57\"}}\n{\"n\": 57, \"j\": \"{\\\"a\\\":1}\", \"p\": \"]\"}\n{\"index\": {\"_id\": \"58\"}}\n{\"n\": 58, \"j\": \"{\\\"a\\\":1}\", \"p\": \"$.[0]\"}\n{\"index\": {\"_id\": \"59\"}}\n{\"n\": 59, \"j\": \"[1,2,3]\", \"p\": \"[2147483647]\"}\n{\"index\": {\"_id\": \"60\"}}\n{\"n\": 60, \"p\": \"a\"}\n{\"index\": {\"_id\": \"61\"}}\n{\"n\": 61, \"j\": \"{\\\"a\\\":1}\"}\n{\"index\": {\"_id\": \"62\"}}\n{\"n\": 62, \"j\": \"{\\\"a\\\":1}\", \"p\": [\"a\", \"b\"]}\n",
+      "headers": {
+        "Content-Type": "application/x-ndjson"
+      },
+      "status": 200,
+      "response": {
+        "errors": false
+      },
+      "response_headers": {
+        "content-type": "application/json"
+      }
+    },
+    {
+      "req": "POST /_query?filter_path=columns,values,error,is_partial",
+      "body": {
+        "query": "FROM esm-jx | WHERE n >= 1 AND n < 16 | EVAL x = JSON_EXTRACT(j, p) | KEEP n, x | SORT n"
+      },
+      "status": 200,
+      "response": {
+        "is_partial": false,
+        "columns": [
+          {
+            "name": "n",
+            "type": "integer"
+          },
+          {
+            "name": "x",
+            "type": "keyword"
+          }
+        ],
+        "values": [
+          [
+            1,
+            "20"
+          ],
+          [
+            2,
+            null
+          ],
+          [
+            3,
+            null
+          ],
+          [
+            4,
+            null
+          ],
+          [
+            5,
+            null
+          ],
+          [
+            6,
+            "6"
+          ],
+          [
+            7,
+            null
+          ],
+          [
+            8,
+            null
+          ],
+          [
+            9,
+            null
+          ],
+          [
+            10,
+            "1"
+          ],
+          [
+            11,
+            null
+          ],
+          [
+            12,
+            "1"
+          ],
+          [
+            13,
+            null
+          ],
+          [
+            14,
+            null
+          ],
+          [
+            15,
+            null
+          ]
+        ]
+      },
+      "response_headers": {
+        "content-type": "application/json",
+        "warning": [
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"No limit defined, adding default limit of [1000]\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:50: evaluation of [JSON_EXTRACT(j, p)] failed, treating result as null. Only first 20 failures recorded.\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:50: java.lang.IllegalArgumentException: Invalid JSON path [a[]: unterminated bracket at position 1\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:50: java.lang.IllegalArgumentException: single-value function encountered multi-value\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:50: java.lang.IllegalArgumentException: array index out of bounds\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:50: java.lang.IllegalArgumentException: Invalid JSON path [a[*]]: expected integer array index, got [*] at position 1\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:50: java.lang.IllegalArgumentException: invalid JSON input\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:50: java.lang.IllegalArgumentException: empty JSON input\""
+        ]
+      }
+    },
+    {
+      "req": "POST /_query?filter_path=columns,values,error,is_partial",
+      "body": {
+        "query": "FROM esm-jx | WHERE n >= 16 AND n < 31 | EVAL x = JSON_EXTRACT(j, p) | KEEP n, x | SORT n"
+      },
+      "status": 200,
+      "response": {
+        "is_partial": false,
+        "columns": [
+          {
+            "name": "n",
+            "type": "integer"
+          },
+          {
+            "name": "x",
+            "type": "keyword"
+          }
+        ],
+        "values": [
+          [
+            16,
+            "{/*c*/\"b\":1 // x\n}"
+          ],
+          [
+            17,
+            null
+          ],
+          [
+            18,
+            null
+          ],
+          [
+            19,
+            "true"
+          ],
+          [
+            20,
+            "0"
+          ],
+          [
+            21,
+            "1 "
+          ],
+          [
+            22,
+            null
+          ],
+          [
+            23,
+            null
+          ],
+          [
+            24,
+            "�"
+          ],
+          [
+            25,
+            null
+          ],
+          [
+            26,
+            null
+          ],
+          [
+            27,
+            null
+          ],
+          [
+            28,
+            "str"
+          ],
+          [
+            29,
+            null
+          ],
+          [
+            30,
+            null
+          ]
+        ]
+      },
+      "response_headers": {
+        "content-type": "application/json",
+        "warning": [
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"No limit defined, adding default limit of [1000]\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:51: evaluation of [JSON_EXTRACT(j, p)] failed, treating result as null. Only first 20 failures recorded.\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:51: java.lang.IllegalArgumentException: invalid JSON input\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:51: java.lang.IllegalArgumentException: path [a.b] does not exist\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:51: java.lang.IllegalArgumentException: array index out of bounds\""
+        ]
+      }
+    },
+    {
+      "req": "POST /_query?filter_path=columns,values,error,is_partial",
+      "body": {
+        "query": "FROM esm-jx | WHERE n >= 31 AND n < 46 | EVAL x = JSON_EXTRACT(j, p) | KEEP n, x | SORT n"
+      },
+      "status": 200,
+      "response": {
+        "is_partial": false,
+        "columns": [
+          {
+            "name": "n",
+            "type": "integer"
+          },
+          {
+            "name": "x",
+            "type": "keyword"
+          }
+        ],
+        "values": [
+          [
+            31,
+            "1"
+          ],
+          [
+            32,
+            null
+          ],
+          [
+            33,
+            "s"
+          ],
+          [
+            34,
+            "3"
+          ],
+          [
+            35,
+            "1"
+          ],
+          [
+            36,
+            "1"
+          ],
+          [
+            37,
+            "2"
+          ],
+          [
+            38,
+            "2"
+          ],
+          [
+            39,
+            null
+          ],
+          [
+            40,
+            null
+          ],
+          [
+            41,
+            null
+          ],
+          [
+            42,
+            null
+          ],
+          [
+            43,
+            null
+          ],
+          [
+            44,
+            null
+          ],
+          [
+            45,
+            null
+          ]
+        ]
+      },
+      "response_headers": {
+        "content-type": "application/json",
+        "warning": [
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"No limit defined, adding default limit of [1000]\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:51: evaluation of [JSON_EXTRACT(j, p)] failed, treating result as null. Only first 20 failures recorded.\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:51: java.lang.IllegalArgumentException: invalid JSON input\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:51: java.lang.IllegalArgumentException: path [[+01]] does not exist\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:51: java.lang.IllegalArgumentException: Invalid JSON path [[00]]: leading zeros are not allowed in array index [00] at position 0\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:51: java.lang.IllegalArgumentException: Invalid JSON path [a..b]: consecutive dots at position 1\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:51: java.lang.IllegalArgumentException: Invalid JSON path [a.]: path cannot end with a dot at position 1\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:51: java.lang.IllegalArgumentException: Invalid JSON path [.a]: path cannot start with a dot at position 0\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:51: java.lang.IllegalArgumentException: Invalid JSON path [$..a]: path cannot start with a dot at position 2\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:51: java.lang.IllegalArgumentException: Invalid JSON path [['a]: unterminated quoted key at position 0\""
+        ]
+      }
+    },
+    {
+      "req": "POST /_query?filter_path=columns,values,error,is_partial",
+      "body": {
+        "query": "FROM esm-jx | WHERE n >= 46 AND n < 61 | EVAL x = JSON_EXTRACT(j, p) | KEEP n, x | SORT n"
+      },
+      "status": 200,
+      "response": {
+        "is_partial": false,
+        "columns": [
+          {
+            "name": "n",
+            "type": "integer"
+          },
+          {
+            "name": "x",
+            "type": "keyword"
+          }
+        ],
+        "values": [
+          [
+            46,
+            null
+          ],
+          [
+            47,
+            null
+          ],
+          [
+            48,
+            null
+          ],
+          [
+            49,
+            null
+          ],
+          [
+            50,
+            null
+          ],
+          [
+            51,
+            null
+          ],
+          [
+            52,
+            null
+          ],
+          [
+            53,
+            null
+          ],
+          [
+            54,
+            null
+          ],
+          [
+            55,
+            null
+          ],
+          [
+            56,
+            null
+          ],
+          [
+            57,
+            null
+          ],
+          [
+            58,
+            null
+          ],
+          [
+            59,
+            null
+          ],
+          [
+            60,
+            null
+          ]
+        ]
+      },
+      "response_headers": {
+        "content-type": "application/json",
+        "warning": [
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"No limit defined, adding default limit of [1000]\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:51: evaluation of [JSON_EXTRACT(j, p)] failed, treating result as null. Only first 20 failures recorded.\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:51: java.lang.IllegalArgumentException: Invalid JSON path [['a' x]]: expected closing bracket after quoted key at position 0\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:51: java.lang.IllegalArgumentException: Invalid JSON path [a[0]: missing closing bracket for array index at position 1\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:51: java.lang.IllegalArgumentException: Invalid JSON path [a[]]: empty brackets at position 1\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:51: java.lang.IllegalArgumentException: Invalid JSON path [a]]: expected [.] or [[] before []] at position 1\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:51: java.lang.IllegalArgumentException: Invalid JSON path [a['b']c]: expected [.] or [[] before [c] at position 6\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:51: java.lang.IllegalArgumentException: Invalid JSON path [a.['b']]: empty key name at position 2\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:51: java.lang.IllegalArgumentException: Invalid JSON path [$a]: expected [.] or [[] after [$] at position 1\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:51: java.lang.IllegalArgumentException: Invalid JSON path [[ ]: unterminated bracket at position 0\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:51: java.lang.IllegalArgumentException: Invalid JSON path [[2147483648]]: expected integer array index, got [2147483648] at position 0\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:51: java.lang.IllegalArgumentException: Invalid JSON path [[1.0]]: expected integer array index, got [1.0] at position 0\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:51: java.lang.IllegalArgumentException: Invalid JSON path [[0[0]]]: expected integer array index, got [0[0] at position 0\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:51: java.lang.IllegalArgumentException: Invalid JSON path []]: empty key name at position 0\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:51: java.lang.IllegalArgumentException: path [$.[0]] does not exist\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:51: java.lang.IllegalArgumentException: array index out of bounds\""
+        ]
+      }
+    },
+    {
+      "req": "POST /_query?filter_path=columns,values,error,is_partial",
+      "body": {
+        "query": "FROM esm-jx | WHERE n >= 61 AND n < 76 | EVAL x = JSON_EXTRACT(j, p) | KEEP n, x | SORT n"
+      },
+      "status": 200,
+      "response": {
+        "is_partial": false,
+        "columns": [
+          {
+            "name": "n",
+            "type": "integer"
+          },
+          {
+            "name": "x",
+            "type": "keyword"
+          }
+        ],
+        "values": [
+          [
+            61,
+            null
+          ],
+          [
+            62,
+            null
+          ]
+        ]
+      },
+      "response_headers": {
+        "content-type": "application/json",
+        "warning": [
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"No limit defined, adding default limit of [1000]\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:51: evaluation of [JSON_EXTRACT(j, p)] failed, treating result as null. Only first 20 failures recorded.\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:51: java.lang.IllegalArgumentException: single-value function encountered multi-value\""
+        ]
+      }
+    },
+    {
+      "req": "POST /_query?filter_path=columns,values,error,is_partial",
+      "body": {
+        "query": "ROW j = \"{\\\"a\\\":1.50,\\\"b\\\":1e3,\\\"c\\\":-0,\\\"d\\\":true,\\\"e\\\":null,\\\"f\\\":\\\"x\\\\ny\\\\u00e9\\\",\\\"g\\\":{\\\"z\\\":1, \\\"a\\\" : [ 1 , 2 ]},\\\"h\\\":12345678901234567890123,\\\"i\\\":1.5E-3,\\\"k\\\":\\\"\\\\/\\\\b\\\\f\\\\r\\\\t\\\\\\\\\\\"}\" | EVAL a=JSON_EXTRACT(j,\"a\"), b=JSON_EXTRACT(j,\"$.b\"), c=JSON_EXTRACT(j,\"['c']\"), d=JSON_EXTRACT(j,\"d\"), e=JSON_EXTRACT(j,\"e\"), f=JSON_EXTRACT(j,\"f\"), g=JSON_EXTRACT(j,\"g\"), g1=JSON_EXTRACT(j,\"g.a[1]\"), h=JSON_EXTRACT(j,\"h\"), i=JSON_EXTRACT(j,\"i\"), k=JSON_EXTRACT(j,\"k\"), r=JSON_EXTRACT(j, \"\") | DROP j"
+      },
+      "status": 200,
+      "response": {
+        "is_partial": false,
+        "columns": [
+          {
+            "name": "a",
+            "type": "keyword"
+          },
+          {
+            "name": "b",
+            "type": "keyword"
+          },
+          {
+            "name": "c",
+            "type": "keyword"
+          },
+          {
+            "name": "d",
+            "type": "keyword"
+          },
+          {
+            "name": "e",
+            "type": "keyword"
+          },
+          {
+            "name": "f",
+            "type": "keyword"
+          },
+          {
+            "name": "g",
+            "type": "keyword"
+          },
+          {
+            "name": "g1",
+            "type": "keyword"
+          },
+          {
+            "name": "h",
+            "type": "keyword"
+          },
+          {
+            "name": "i",
+            "type": "keyword"
+          },
+          {
+            "name": "k",
+            "type": "keyword"
+          },
+          {
+            "name": "r",
+            "type": "keyword"
+          }
+        ],
+        "values": [
+          [
+            "1.50",
+            "1e3",
+            "-0",
+            "true",
+            null,
+            "x\nyé",
+            "{\"z\":1, \"a\" : [ 1 , 2 ]}",
+            "2",
+            "12345678901234567890123",
+            "1.5E-3",
+            "/\b\f\r\t\\",
+            "{\"a\":1.50,\"b\":1e3,\"c\":-0,\"d\":true,\"e\":null,\"f\":\"x\\ny\\u00e9\",\"g\":{\"z\":1, \"a\" : [ 1 , 2 ]},\"h\":12345678901234567890123,\"i\":1.5E-3,\"k\":\"\\/\\b\\f\\r\\t\\\\\"}"
+          ]
+        ]
+      },
+      "response_headers": {
+        "content-type": "application/json",
+        "warning": [
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"No limit defined, adding default limit of [1000]\""
+        ]
+      }
+    },
+    {
+      "req": "POST /_query?filter_path=columns,values,error,is_partial",
+      "body": {
+        "query": "ROW j = \"  {\\\"a\\\" : 1 }  \" | EVAL x = JSON_EXTRACT(j, \"$\"), y = JSON_EXTRACT(j, \"A\")"
+      },
+      "status": 200,
+      "response": {
+        "is_partial": false,
+        "columns": [
+          {
+            "name": "j",
+            "type": "keyword"
+          },
+          {
+            "name": "x",
+            "type": "keyword"
+          },
+          {
+            "name": "y",
+            "type": "keyword"
+          }
+        ],
+        "values": [
+          [
+            "  {\"a\" : 1 }  ",
+            "{\"a\" : 1 }",
+            null
+          ]
+        ]
+      },
+      "response_headers": {
+        "content-type": "application/json",
+        "warning": [
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"No limit defined, adding default limit of [1000]\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:65: evaluation of [JSON_EXTRACT(j, \\\"A\\\")] failed, treating result as null. Only first 20 failures recorded.\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:65: java.lang.IllegalArgumentException: path [A] does not exist\""
+        ]
+      }
+    },
+    {
+      "req": "POST /_query?filter_path=columns,values,error,is_partial",
+      "body": {
+        "query": "ROW x = JSON_EXTRACT(\"{\\\"a\\\":{\\\"b\\\" : 1}}\", \"a\"), y = JSON_EXTRACT(\"nope\", \"a\"), z = JSON_EXTRACT(null, \"a[\"), w = JSON_EXTRACT(\"[1]\", null)"
+      },
+      "status": 200,
+      "response": {
+        "is_partial": false,
+        "columns": [
+          {
+            "name": "x",
+            "type": "keyword"
+          },
+          {
+            "name": "y",
+            "type": "keyword"
+          },
+          {
+            "name": "z",
+            "type": "keyword"
+          },
+          {
+            "name": "w",
+            "type": "keyword"
+          }
+        ],
+        "values": [
+          [
+            "{\"b\" : 1}",
+            null,
+            null,
+            null
+          ]
+        ]
+      },
+      "response_headers": {
+        "content-type": "application/json",
+        "warning": [
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"No limit defined, adding default limit of [1000]\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:55: evaluation of [JSON_EXTRACT(\\\"nope\\\", \\\"a\\\")] failed, treating result as null. Only first 20 failures recorded.\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:55: java.lang.IllegalArgumentException: invalid JSON input\""
+        ]
+      }
+    },
+    {
+      "req": "POST /_query?filter_path=columns,values,error,is_partial",
+      "body": {
+        "query": "ROW j = null | EVAL x = JSON_EXTRACT(j, \"a[\")"
+      },
+      "status": 200,
+      "response": {
+        "is_partial": false,
+        "columns": [
+          {
+            "name": "j",
+            "type": "null"
+          },
+          {
+            "name": "x",
+            "type": "keyword"
+          }
+        ],
+        "values": [
+          [
+            null,
+            null
+          ]
+        ]
+      },
+      "response_headers": {
+        "content-type": "application/json",
+        "warning": [
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"No limit defined, adding default limit of [1000]\""
+        ]
+      }
+    },
+    {
+      "req": "POST /_query?filter_path=columns,values,error,is_partial",
+      "body": {
+        "query": "FROM esm-jx | WHERE n <= 2 | EVAL x = JSON_EXTRACT(j, \"a\") == \"1\" | KEEP n, x | SORT n"
+      },
+      "status": 200,
+      "response": {
+        "is_partial": false,
+        "columns": [
+          {
+            "name": "n",
+            "type": "integer"
+          },
+          {
+            "name": "x",
+            "type": "boolean"
+          }
+        ],
+        "values": [
+          [
+            1,
+            false
+          ],
+          [
+            2,
+            true
+          ]
+        ]
+      },
+      "response_headers": {
+        "content-type": "application/json",
+        "warning": [
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"No limit defined, adding default limit of [1000]\""
+        ]
+      }
+    },
+    {
+      "req": "POST /_query?filter_path=columns,values,error,is_partial",
+      "body": {
+        "query": "FROM esm-jx | EVAL x = JSON_EXTRACT(j, \"a[\") | KEEP x"
+      },
+      "status": 400,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "illegal_argument_exception",
+              "reason": "Invalid JSON path [a[]: unterminated bracket at position 1"
+            }
+          ],
+          "type": "illegal_argument_exception",
+          "reason": "Invalid JSON path [a[]: unterminated bracket at position 1"
+        },
+        "status": 400
+      },
+      "response_headers": {
+        "content-type": "application/json",
+        "warning": [
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"No limit defined, adding default limit of [1000]\""
+        ]
+      }
+    },
+    {
+      "req": "POST /_query?filter_path=columns,values,error,is_partial",
+      "body": {
+        "query": "FROM esm-jx | EVAL x = JSON_EXTRACT(j, \"a[*]\") | KEEP x"
+      },
+      "status": 400,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "illegal_argument_exception",
+              "reason": "Invalid JSON path [a[*]]: expected integer array index, got [*] at position 1"
+            }
+          ],
+          "type": "illegal_argument_exception",
+          "reason": "Invalid JSON path [a[*]]: expected integer array index, got [*] at position 1"
+        },
+        "status": 400
+      },
+      "response_headers": {
+        "content-type": "application/json",
+        "warning": [
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"No limit defined, adding default limit of [1000]\""
+        ]
+      }
+    },
+    {
+      "req": "POST /_query?filter_path=columns,values,error,is_partial",
+      "body": {
+        "query": "FROM esm-jx | EVAL x = JSON_EXTRACT(j, \"a..b\") | KEEP x"
+      },
+      "status": 400,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "illegal_argument_exception",
+              "reason": "Invalid JSON path [a..b]: consecutive dots at position 1"
+            }
+          ],
+          "type": "illegal_argument_exception",
+          "reason": "Invalid JSON path [a..b]: consecutive dots at position 1"
+        },
+        "status": 400
+      },
+      "response_headers": {
+        "content-type": "application/json",
+        "warning": [
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"No limit defined, adding default limit of [1000]\""
+        ]
+      }
+    },
+    {
+      "req": "POST /_query?filter_path=columns,values,error,is_partial",
+      "body": {
+        "query": "FROM esm-jx | EVAL x = JSON_EXTRACT(j, \"['a\\\\\\\"]\") | KEEP x"
+      },
+      "status": 400,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "illegal_argument_exception",
+              "reason": "Invalid JSON path [['a\\\"]]: unterminated quoted key at position 0"
+            }
+          ],
+          "type": "illegal_argument_exception",
+          "reason": "Invalid JSON path [['a\\\"]]: unterminated quoted key at position 0"
+        },
+        "status": 400
+      },
+      "response_headers": {
+        "content-type": "application/json",
+        "warning": [
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"No limit defined, adding default limit of [1000]\""
+        ]
+      }
+    },
+    {
+      "req": "POST /_query?filter_path=columns,values,error,is_partial",
+      "body": {
+        "query": "FROM esm-jx | EVAL x = JSON_EXTRACT(j, \"[01]\") | KEEP x"
+      },
+      "status": 400,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "illegal_argument_exception",
+              "reason": "Invalid JSON path [[01]]: leading zeros are not allowed in array index [01] at position 0"
+            }
+          ],
+          "type": "illegal_argument_exception",
+          "reason": "Invalid JSON path [[01]]: leading zeros are not allowed in array index [01] at position 0"
+        },
+        "status": 400
+      },
+      "response_headers": {
+        "content-type": "application/json",
+        "warning": [
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"No limit defined, adding default limit of [1000]\""
+        ]
+      }
+    },
+    {
+      "req": "POST /_query?filter_path=columns,values,error,is_partial",
+      "body": {
+        "query": "FROM esm-jx | EVAL x = JSON_EXTRACT(j, \"a[-1]\") | KEEP x"
+      },
+      "status": 400,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "illegal_argument_exception",
+              "reason": "array index out of bounds"
+            }
+          ],
+          "type": "illegal_argument_exception",
+          "reason": "array index out of bounds"
+        },
+        "status": 400
+      },
+      "response_headers": {
+        "content-type": "application/json",
+        "warning": [
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"No limit defined, adding default limit of [1000]\""
+        ]
+      }
+    },
+    {
+      "req": "POST /_query?filter_path=columns,values,error,is_partial",
+      "body": {
+        "query": "FROM esm-jx | EVAL x = JSON_EXTRACT(j, \"$ \") | KEEP x"
+      },
+      "status": 400,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "illegal_argument_exception",
+              "reason": "Invalid JSON path [$ ]: expected [.] or [[] after [$] at position 1"
+            }
+          ],
+          "type": "illegal_argument_exception",
+          "reason": "Invalid JSON path [$ ]: expected [.] or [[] after [$] at position 1"
+        },
+        "status": 400
+      },
+      "response_headers": {
+        "content-type": "application/json",
+        "warning": [
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"No limit defined, adding default limit of [1000]\""
+        ]
+      }
+    },
+    {
+      "req": "POST /_query?filter_path=columns,values,error,is_partial",
+      "body": {
+        "query": "FROM esm-jx | EVAL x = JSON_EXTRACT(j, CONCAT(\"a\", \"[\")) | KEEP x"
+      },
+      "status": 400,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "illegal_argument_exception",
+              "reason": "Invalid JSON path [a[]: unterminated bracket at position 1"
+            }
+          ],
+          "type": "illegal_argument_exception",
+          "reason": "Invalid JSON path [a[]: unterminated bracket at position 1"
+        },
+        "status": 400
+      },
+      "response_headers": {
+        "content-type": "application/json",
+        "warning": [
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"No limit defined, adding default limit of [1000]\""
+        ]
+      }
+    },
+    {
+      "req": "PUT /esm-jx2?filter_path=acknowledged",
+      "body": {
+        "mappings": {
+          "properties": {
+            "t": {
+              "type": "text"
+            },
+            "n": {
+              "type": "integer"
+            }
+          }
+        }
+      },
+      "status": 200,
+      "response": {
+        "acknowledged": true
+      },
+      "response_headers": {
+        "content-type": "application/json"
+      }
+    },
+    {
+      "req": "POST /esm-jx2/_bulk?refresh=true&filter_path=errors",
+      "raw": "{\"index\":{\"_id\":\"1\"}}\n{\"n\":1,\"t\":\"{\\\"a\\\":\\\"txt\\\"}\",\"obj\":{\"x\":1,\"y\":[1,2]}}\n{\"index\":{\"_id\":\"2\"}}\n{\"n\":2,\"t\":\"bad\",\"obj\":{\"x\":2}}\n",
+      "headers": {
+        "Content-Type": "application/x-ndjson"
+      },
+      "status": 200,
+      "response": {
+        "errors": false
+      },
+      "response_headers": {
+        "content-type": "application/json"
+      }
+    },
+    {
+      "req": "POST /_query?filter_path=columns,values,error,is_partial",
+      "body": {
+        "query": "FROM esm-jx2 METADATA _source | EVAL x = JSON_EXTRACT(_source, \"obj.y\"), y = JSON_EXTRACT(_source, \"obj\"), z = JSON_EXTRACT(t, \"a\") | KEEP n, x, y, z | SORT n"
+      },
+      "status": 200,
+      "response": {
+        "is_partial": false,
+        "columns": [
+          {
+            "name": "n",
+            "type": "integer"
+          },
+          {
+            "name": "x",
+            "type": "keyword"
+          },
+          {
+            "name": "y",
+            "type": "keyword"
+          },
+          {
+            "name": "z",
+            "type": "keyword"
+          }
+        ],
+        "values": [
+          [
+            1,
+            "[1,2]",
+            "{\"x\":1,\"y\":[1,2]}",
+            "txt"
+          ],
+          [
+            2,
+            null,
+            "{\"x\":2}",
+            null
+          ]
+        ]
+      },
+      "response_headers": {
+        "content-type": "application/json",
+        "warning": [
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"No limit defined, adding default limit of [1000]\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:42: evaluation of [JSON_EXTRACT(_source, \\\"obj.y\\\")] failed, treating result as null. Only first 20 failures recorded.\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:42: java.lang.IllegalArgumentException: path [obj.y] does not exist\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:112: evaluation of [JSON_EXTRACT(t, \\\"a\\\")] failed, treating result as null. Only first 20 failures recorded.\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:112: java.lang.IllegalArgumentException: invalid JSON input\""
+        ]
+      }
+    },
+    {
+      "req": "POST /_query?filter_path=columns,values,error,is_partial",
+      "body": {
+        "query": "ROW j = CONCAT(REPEAT(\"[\", 1000), REPEAT(\"]\", 1000)) | EVAL x = LENGTH(JSON_EXTRACT(j, \"[0]\")) | KEEP x"
+      },
+      "status": 200,
+      "response": {
+        "is_partial": false,
+        "columns": [
+          {
+            "name": "x",
+            "type": "integer"
+          }
+        ],
+        "values": [
+          [
+            1998
+          ]
+        ]
+      },
+      "response_headers": {
+        "content-type": "application/json",
+        "warning": [
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"No limit defined, adding default limit of [1000]\""
+        ]
+      }
+    },
+    {
+      "req": "POST /_query?filter_path=columns,values,error,is_partial",
+      "body": {
+        "query": "ROW j = CONCAT(REPEAT(\"[\", 1001), REPEAT(\"]\", 1001)) | EVAL x = JSON_EXTRACT(j, \"[0]\") | KEEP x"
+      },
+      "status": 200,
+      "response": {
+        "is_partial": false,
+        "columns": [
+          {
+            "name": "x",
+            "type": "keyword"
+          }
+        ],
+        "values": [
+          [
+            null
+          ]
+        ]
+      },
+      "response_headers": {
+        "content-type": "application/json",
+        "warning": [
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"No limit defined, adding default limit of [1000]\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:65: evaluation of [JSON_EXTRACT(j, \\\"[0]\\\")] failed, treating result as null. Only first 20 failures recorded.\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:65: java.lang.IllegalArgumentException: invalid JSON input\""
+        ]
+      }
+    },
+    {
+      "req": "POST /_query?filter_path=columns,values,error,is_partial",
+      "body": {
+        "query": "ROW j = CONCAT(\"[1,\", REPEAT(\"[\", 5000), \"]\") | EVAL x = JSON_EXTRACT(j, \"[0]\") | KEEP x"
+      },
+      "status": 200,
+      "response": {
+        "is_partial": false,
+        "columns": [
+          {
+            "name": "x",
+            "type": "keyword"
+          }
+        ],
+        "values": [
+          [
+            "1"
+          ]
+        ]
+      },
+      "response_headers": {
+        "content-type": "application/json",
+        "warning": [
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"No limit defined, adding default limit of [1000]\""
+        ]
+      }
+    },
+    {
+      "req": "POST /_query?filter_path=columns,values,error,is_partial",
+      "body": {
+        "query": "ROW j = CONCAT(\"{\\\"a\\\":-\", REPEAT(\"9\", 1000), \"}\") | EVAL x = LENGTH(JSON_EXTRACT(j, \"a\")), y = LENGTH(JSON_EXTRACT(CONCAT(\"[\", REPEAT(\"9\", 1001), \"]\"), \"[0]\")), z = LENGTH(JSON_EXTRACT(CONCAT(\"[1.\", REPEAT(\"9\", 999), \"]\"), \"[0]\")), w = LENGTH(JSON_EXTRACT(CONCAT(\"[1.5e\", REPEAT(\"9\", 999), \"]\"), \"[0]\")) | KEEP x, y, z, w"
+      },
+      "status": 200,
+      "response": {
+        "is_partial": false,
+        "columns": [
+          {
+            "name": "x",
+            "type": "integer"
+          },
+          {
+            "name": "y",
+            "type": "integer"
+          },
+          {
+            "name": "z",
+            "type": "integer"
+          },
+          {
+            "name": "w",
+            "type": "integer"
+          }
+        ],
+        "values": [
+          [
+            1001,
+            null,
+            1001,
+            null
+          ]
+        ]
+      },
+      "response_headers": {
+        "content-type": "application/json",
+        "warning": [
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"No limit defined, adding default limit of [1000]\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:104: evaluation of [JSON_EXTRACT(CONCAT(\\\"[\\\", REPEAT(\\\"9\\\", 1001), \\\"]\\\"), \\\"[0]\\\")] failed, treating result as null. Only first 20 failures recorded.\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:104: java.lang.IllegalArgumentException: invalid JSON input\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:245: evaluation of [JSON_EXTRACT(CONCAT(\\\"[1.5e\\\", REPEAT(\\\"9\\\", 999), \\\"]\\\"), \\\"[0]\\\")] failed, treating result as null. Only first 20 failures recorded.\"",
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"Line 1:245: java.lang.IllegalArgumentException: invalid JSON input\""
+        ]
+      }
+    },
+    {
+      "req": "POST /_query?filter_path=columns,values,error,is_partial",
+      "body": {
+        "query": "ROW j = CONCAT(\"{\\\"a\\\":\\\"\", REPEAT(\"x\", 500000), \"\\\"}\") | EVAL x = LENGTH(JSON_EXTRACT(j, \"a\")) | KEEP x"
+      },
+      "status": 200,
+      "response": {
+        "is_partial": false,
+        "columns": [
+          {
+            "name": "x",
+            "type": "integer"
+          }
+        ],
+        "values": [
+          [
+            500000
+          ]
+        ]
+      },
+      "response_headers": {
+        "content-type": "application/json",
+        "warning": [
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"No limit defined, adding default limit of [1000]\""
+        ]
+      }
+    },
+    {
+      "req": "POST /_query?filter_path=columns,values,error,is_partial",
+      "body": {
+        "query": "ROW j = 1 | EVAL x = JSON_EXTRACT(j, \"a\")"
+      },
+      "status": 400,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "verification_exception",
+              "reason": "Found 1 problem\nline 1:22: first argument of [JSON_EXTRACT(j, \"a\")] must be [keyword, text or _source], found value [j] type [integer]"
+            }
+          ],
+          "type": "verification_exception",
+          "reason": "Found 1 problem\nline 1:22: first argument of [JSON_EXTRACT(j, \"a\")] must be [keyword, text or _source], found value [j] type [integer]"
+        },
+        "status": 400
+      },
+      "response_headers": {
+        "content-type": "application/json",
+        "warning": [
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"No limit defined, adding default limit of [1000]\""
+        ]
+      }
+    },
+    {
+      "req": "POST /_query?filter_path=columns,values,error,is_partial",
+      "body": {
+        "query": "ROW j = \"{}\" | EVAL x = JSON_EXTRACT(j, 1)"
+      },
+      "status": 400,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "verification_exception",
+              "reason": "Found 1 problem\nline 1:25: second argument of [JSON_EXTRACT(j, 1)] must be [string], found value [1] type [integer]"
+            }
+          ],
+          "type": "verification_exception",
+          "reason": "Found 1 problem\nline 1:25: second argument of [JSON_EXTRACT(j, 1)] must be [string], found value [1] type [integer]"
+        },
+        "status": 400
+      },
+      "response_headers": {
+        "content-type": "application/json",
+        "warning": [
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"No limit defined, adding default limit of [1000]\""
+        ]
+      }
+    },
+    {
+      "req": "POST /_query?filter_path=columns,values,error,is_partial",
+      "body": {
+        "query": "ROW j = \"{}\" | EVAL x = JSON_EXTRACT(j)"
+      },
+      "status": 400,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "ql_illegal_argument_exception",
+              "reason": "expects exactly two arguments"
+            }
+          ],
+          "type": "parsing_exception",
+          "reason": "line 1:25: error building [json_extract]: expects exactly two arguments",
+          "caused_by": {
+            "type": "ql_illegal_argument_exception",
+            "reason": "expects exactly two arguments"
+          }
+        },
+        "status": 400
+      },
+      "response_headers": {
+        "content-type": "application/json"
+      }
+    },
+    {
+      "req": "GET /_capabilities?method=POST&path=/_query&capabilities=fn_json_extract,fn_json_extract_mv_path_fix&filter_path=supported",
+      "status": 200,
+      "response": {
+        "supported": true
+      },
+      "response_headers": {
+        "content-type": "application/json"
+      }
+    },
+    {
+      "req": "DELETE /esm-jx,esm-jx2?filter_path=acknowledged",
+      "status": 200,
+      "response": {
+        "acknowledged": true
+      },
+      "response_headers": {
+        "content-type": "application/json"
+      }
+    }
+  ]
+}
