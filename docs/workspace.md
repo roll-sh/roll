@@ -77,6 +77,10 @@ files at the default branch's head and the README, with what it is and its lates
 them; an empty one says how to push the first commit. Cloning and connecting an agent are buttons
 in its header. roll code's pages take the content panel's whole width (`AppShell`'s `full`), so a file
 list, a README or a diff has the room; past 2000 px the README sits beside the files.
+A repository's Settings tab is a menu of sections with one section's sheets beside it
+(`components/code/repo-settings.tsx`; the open one is in the hash, `#settings/landing`). A change's
+page is its diff and reviews, with one rail for what decides whether it lands (blockers, checks,
+review, preview). Their panels are `Sheet` and `Part` in `components/code/shared.tsx`.
 
 ## Tables
 

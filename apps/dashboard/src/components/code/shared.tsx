@@ -34,6 +34,50 @@ import { useMarkState } from "../mark-state";
 export { POLL_MS, Field, Segmented, useAction, type Run } from "../redis/shared";
 
 /** `public` / `private` (with a lock), next to repo names. */
+/** roll code's panels on the agents ladder (docs/code/agents-design.md): a sheet, its top edge lit. */
+export const sheet = "min-w-0 rounded-xl border border-line-2 bg-sheet inset-shadow-highlight";
+
+/** A sheet with a short title row; `hint` is one line under the title. */
+export function Sheet({
+  title,
+  hint,
+  aside,
+  className = "",
+  children,
+}: {
+  title: ReactNode;
+  hint?: ReactNode;
+  aside?: ReactNode;
+  className?: string;
+  children: ReactNode;
+}) {
+  return (
+    <section className={`${sheet} flex flex-col ${className}`}>
+      <div className="flex min-h-11 items-center justify-between gap-3 border-b border-line px-5 py-2.5">
+        <div className="min-w-0">
+          <h2 className="text-[13px] font-semibold tracking-[-0.015em]">{title}</h2>
+          {hint && <p className="mt-0.5 text-[12px] leading-snug text-subtle">{hint}</p>}
+        </div>
+        {aside}
+      </div>
+      {children}
+    </section>
+  );
+}
+
+/** One part of a rail's sheet (a change's checks, its review): a quiet label, then what it holds. */
+export function Part({ title, aside, children }: { title: ReactNode; aside?: ReactNode; children: ReactNode }) {
+  return (
+    <section className="px-4 py-4">
+      <div className="flex min-h-5 items-center justify-between gap-3">
+        <h2 className="text-[12px] font-medium text-muted">{title}</h2>
+        {aside}
+      </div>
+      <div className="mt-3">{children}</div>
+    </section>
+  );
+}
+
 export function VisibilityBadge({ visibility }: { visibility: Visibility }) {
   return (
     <span className="inline-flex items-center gap-1 rounded-full border border-line px-2 py-0.5 text-[11px] font-normal tracking-normal text-muted">
