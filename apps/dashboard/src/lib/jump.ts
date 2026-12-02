@@ -16,7 +16,7 @@ export interface Jump {
 
 const PAGES: { label: string; href: string; kind?: ResourceKind }[] = [
   { label: "Home", href: "/dashboard" },
-  { label: "Code", href: "/dashboard/code" },
+  { label: "Repositories", href: "/dashboard/code", kind: "repo" },
   { label: "MCP and access", href: "/dashboard/access" },
   { label: "Agents", href: "/dashboard/agents" },
   { label: "Account", href: "/dashboard/account" },
