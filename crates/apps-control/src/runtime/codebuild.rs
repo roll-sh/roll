@@ -69,6 +69,28 @@ fn env_name(k: &str) -> String {
     format!("ROLL_BV_{k}")
 }
 
+/// What a build's containers may reach inside CodeBuild's VM, set before BuildKit starts: its
+/// builder runs on Docker's bridge there, so a step and whatever BuildKit fetches itself (a base
+/// image's `ONBUILD ADD <url>`) would reach what the VM reaches, the credentials endpoint
+/// (169.254.170.2, the project's role: every service's pushes and build secrets) and, in a VPC,
+/// its private subnets. Traffic from Docker's bridges to the VM itself, loopback, private,
+/// shared (CGNAT) and link-local ranges is refused (the VM's own resolvers on port 53 excepted,
+/// or nothing resolves); IPv6 likewise where the VM has `ip6tables`. The VM's own commands (the
+/// ECR login) aren't from a bridge and keep it. A rule that can't be added fails the build.
+pub const NETWORK_LOCK: &str = r#"( set -eu
+iptables -N ROLL_BUILD
+for ns in $(awk '/^nameserver/ {print $2}' /etc/resolv.conf | grep -v :); do iptables -A ROLL_BUILD -d "$ns" -p udp --dport 53 -j RETURN; iptables -A ROLL_BUILD -d "$ns" -p tcp --dport 53 -j RETURN; done
+iptables -A ROLL_BUILD -m addrtype --dst-type LOCAL -j REJECT
+for n in 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.168.0.0/16 198.18.0.0/15 224.0.0.0/3; do iptables -A ROLL_BUILD -d "$n" -j REJECT; done
+for c in INPUT FORWARD; do iptables -I "$c" 1 -i docker0 -j ROLL_BUILD; iptables -I "$c" 1 -i br-+ -j ROLL_BUILD; done
+if command -v ip6tables >/dev/null && ip6tables -L -n >/dev/null 2>&1; then
+ip6tables -N ROLL_BUILD
+for ns in $(awk '/^nameserver/ {print $2}' /etc/resolv.conf | grep :); do ip6tables -A ROLL_BUILD -d "$ns" -p udp --dport 53 -j RETURN; ip6tables -A ROLL_BUILD -d "$ns" -p tcp --dport 53 -j RETURN; done
+ip6tables -A ROLL_BUILD -m addrtype --dst-type LOCAL -j REJECT
+for n in ::/128 ::1/128 ::ffff:0:0/96 fc00::/7 fe80::/10 fec0::/10 ff00::/8; do ip6tables -A ROLL_BUILD -d "$n" -j REJECT; done
+for c in INPUT FORWARD; do ip6tables -I "$c" 1 -i docker0 -j ROLL_BUILD; ip6tables -I "$c" 1 -i br-+ -j ROLL_BUILD; done
+fi )"#;
+
 /// The buildspec of one build (YAML; each command a JSON string, which YAML reads as a quoted
 /// scalar).
 /// `no_cache`: no layer from the registry cache (which the build then writes afresh) and base
@@ -111,6 +133,7 @@ pub fn buildspec(registry: &str, repo_uri: &str, tag: &str, dockerfile: &str, na
     build.extend(["--push".into(), ".".into()]);
     let pre = [
         format!("aws ecr get-login-password --region \"$AWS_REGION\" | docker login --username AWS --password-stdin {}", quote(registry)),
+        NETWORK_LOCK.to_string(),
         "docker buildx create --name roll --driver docker-container --use".to_string(),
     ];
     let line = |c: &str| format!("      - {}\n", serde_json::Value::String(c.to_string()));
@@ -498,6 +521,9 @@ mod tests {
         assert!(s.contains("env=ROLL_BV_LD_PRELOAD") && !s.contains("LD_PRELOAD=") && !s.contains("env=LD_PRELOAD"), "{s}");
         assert!(s.contains("type=registry,ref=1.dkr.ecr.us-east-1.amazonaws.com/apps/web:buildcache,mode=max"), "{s}");
         assert!(s.contains("--tag '1.dkr.ecr.us-east-1.amazonaws.com/apps/web:abc'") && s.contains("--push ."), "{s}");
+        // Its containers' network is locked before BuildKit starts.
+        let lock = s.find("ROLL_BUILD -d").unwrap();
+        assert!(lock < s.find("buildx create").unwrap() && s.contains("169.254.0.0/16") && s.contains("fc00::/7"), "{s}");
         let own = buildspec("r", "r/apps/web", "abc", "Dockerfile", &["NPM_TOKEN".into()], Some(&["NPM_TOKEN".into()]), "h1", false, Some("web"));
         assert!(own.contains("--target 'web'"), "a multi-stage Dockerfile's stage: {own}");
         assert!(own.contains(r#"NPM_TOKEN=\"$ROLL_BV_NPM_TOKEN\" docker buildx build"#) && own.contains("--build-arg 'NPM_TOKEN'") && !own.contains("ROLL_BUILD_ENV"), "{own}");

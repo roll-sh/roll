@@ -200,7 +200,8 @@ describe("agents layout", () => {
         expect((b.w + 324) * k, `${direction} ${r.w}`).toBeGreaterThan(r.w - r.pad * 2 - (direction === "vertical" ? 3 * 324 * k : 0));
       }
     }
-  });
+    // Lays out many trees: about 1.5 s alone, past the 5 s default when the suite runs on a busy machine.
+  }, 20_000);
 
   it("moves between cards with the arrows along the tree, either way it grows", () => {
     // m → p1 (t1 → r1, t2), p2 (t3)

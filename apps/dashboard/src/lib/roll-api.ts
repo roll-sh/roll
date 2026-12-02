@@ -109,15 +109,18 @@ export function onApiStatus(status: number) {
   if (status === 401) requestSignIn();
 }
 
-/** A product API's refusal, with its `code` (`reauth_required`, `forbidden`…) when it said one. */
+/** A product API's refusal, with its `code` (`reauth_required`, `forbidden`…) when it said one,
+ *  and the answer's JSON (for a refusal's other fields, such as search's `reset`). */
 export class ApiError extends Error {
   readonly status: number;
   readonly code?: string;
+  readonly body?: unknown;
   // Plain fields, not parameter properties: Node's type stripping (test:node) can't run those.
-  constructor(message: string, status: number, code?: string) {
+  constructor(message: string, status: number, code?: string, body?: unknown) {
     super(message);
     this.status = status;
     this.code = code;
+    this.body = body;
   }
 }
 
@@ -188,7 +191,7 @@ async function answerOnce<T>(method: string, path: string, body?: unknown, heade
     // Not the API (a proxy's error page, say): report the status, not a JSON syntax error.
     if (res.ok) throw new Error(`${method} ${path}: the response isn't JSON`);
   }
-  if (!res.ok) throw new ApiError(data?.error ?? `${res.status} ${res.statusText}`.trim(), res.status, typeof data?.code === "string" ? data.code : undefined);
+  if (!res.ok) throw new ApiError(data?.error ?? `${res.status} ${res.statusText}`.trim(), res.status, typeof data?.code === "string" ? data.code : undefined, data);
   return { data: data as T, res };
 }
 
