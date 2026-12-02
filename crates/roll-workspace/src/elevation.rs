@@ -123,7 +123,7 @@ impl Workspace {
             let old = policy_of(c, project)?;
             c.execute("UPDATE projects SET elevation = ? WHERE id = ?", params![text, project])?;
             record(c, now, "elevation.policy", project, actor, None, json!({ "old": old, "new": policy }))?;
-            Ok(())
+            Ok::<_, Error>(())
         })?;
         self.run_events();
         Ok(policy.clone())
