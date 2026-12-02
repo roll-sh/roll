@@ -20,6 +20,7 @@ import {
   type Effect,
   type Hours as HoursT,
   type Preset,
+  type Quota as QuotaT,
   type Rule,
 } from "@/lib/access-api";
 import { gatewayApi } from "@/lib/mcp-gateway-api";
@@ -156,6 +157,7 @@ export function Builder({
               </span>
             </div>
             <Hours hours={draft.hours} onChange={(hours) => edit({ ...draft, hours })} />
+            <Quota draft={draft} onChange={(quota) => edit({ ...draft, quota })} />
           </fieldset>
 
           <Matrix draft={draft} products={products} inventory={inventory} onChange={edit} />
@@ -370,6 +372,39 @@ function Hours({ hours, onChange }: { hours: HoursT | undefined; onChange: (hour
         </div>
       )}
       <span className="block text-[11px] text-subtle">{hours ? "Outside these hours the rules don't match (an end before the start runs past midnight)." : "Any time."}</span>
+    </div>
+  );
+}
+
+/** "At most N a day": a count per allowed action on every rule that allows it; past it, the rule asks. */
+function Quota({ draft, onChange }: { draft: Draft; onChange: (quota: QuotaT | undefined) => void }) {
+  const allowed = ACTIONS.filter((a) => Object.values(draft.matrix).some((m) => m[a] === "allow"));
+  const set = (a: Action, n: number | undefined) => {
+    const next: QuotaT = { ...draft.quota, [a]: n };
+    if (n === undefined) delete next[a];
+    onChange(Object.keys(next).length ? next : undefined);
+  };
+  if (!allowed.length) return null;
+  return (
+    <div className="space-y-1.5">
+      <span className="block text-[12px] text-subtle">At most a day</span>
+      <div className="flex flex-wrap items-center gap-1.5">
+        {allowed.map((a) => (
+          <label key={a} className="flex items-center gap-1 text-[12px] text-subtle">
+            {a}
+            <input
+              type="number"
+              min={1}
+              value={draft.quota?.[a] ?? ""}
+              placeholder="any"
+              onChange={(e) => set(a, e.target.value ? Math.max(1, Math.floor(Number(e.target.value))) : undefined)}
+              className={`${input} h-7 w-20 font-mono text-[12px]`}
+              aria-label={`At most this many ${a} requests a day`}
+            />
+          </label>
+        ))}
+      </div>
+      <span className="block text-[11px] text-subtle">{draft.quota ? "Past the count, a request asks a person instead (counts start again at 00:00 UTC)." : "No daily limit."}</span>
     </div>
   );
 }

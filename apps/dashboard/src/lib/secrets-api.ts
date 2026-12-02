@@ -7,7 +7,7 @@
  * revealed value for as long as it's shown and no longer.
  */
 
-import type { Action, SecretType, Environment, NewEnvironment, Overview, Folder, Import, Link, Secret, SetSecret, Batch, Change, Written, Applied, ChangeDetail, Version, Problem, Values, HeldValues, ValuesDelta, Grid, Compare, PromotePlan, RequestState, RequestValue, Insights, ChangeRequest, LinkTarget, Lease, Hosts, PlaceholderRecord, Token, Export, Ensure, Ensured, Suggestion, Identity, NewIdentity, NewBootstrap, MadeBootstrap, MachineChain, Required, KeyType, Totp, Share, NewShare, ValueRequest, NewValueRequest, NewToken, AuditEntry, AuditFilter, AuditVerification, AuditFormat, EventsQuery, EventPage, NewNotification, SecretsNotification, Sink, Imported, ImportedAsRequest, ExportFormat, Sync, NewSync, SyncKind, Health, WhoAmI, Place, Rotator, SaasRotator, NewSaasRotator, SaasRotatorChange, PublicCert, NewPublicCert, PublicCertChange, RevokePublicCert, AwsRole, Finding, ProjectFindings, SyncPreview, FileDiff, OutsideDatabase, Directory, NewDirectory, SnowflakeAccount, NewSnowflakeAccount, AtlasProject, NewAtlasProject, AwsUser, CloudAccount, NewCloudAccount, KubernetesCluster, NewKubernetesCluster, SignedCertificate, CaCertificate, Ca, AcmeSettings, NewAcmeKey, SshCa, HostCertificate, UserCertificate, TransitKey, TransitPublicKey, Rotation, FolderPolicy, Reach, GitHubApp, SinkFormat, Gateway, MadeGateway, NewDecoy, CutOff, CutOffRequest, ValidityProbe, CheckedCredential, LeakRotate, DeletedProject, Recovered, EnvironmentDeletion, EnvironmentDeleted, RecoveredEnvironment, Guardrails } from "@roll/secrets/types";
+import type { Action, SecretType, Environment, NewEnvironment, Overview, Folder, Import, Link, Secret, SetSecret, Batch, Change, Written, Applied, ChangeDetail, Version, Problem, Values, HeldValues, ValuesDelta, Grid, Compare, PromotePlan, RequestState, RequestValue, Insights, ChangeRequest, LinkTarget, Lease, Hosts, PlaceholderRecord, Token, Export, Ensure, Ensured, Suggestion, Identity, NewIdentity, NewBootstrap, MadeBootstrap, MachineChain, Required, KeyType, Totp, Share, NewShare, ValueRequest, NewValueRequest, NewToken, AuditEntry, AuditFilter, AuditVerification, AuditFormat, EventsQuery, EventPage, NewNotification, SecretsNotification, Sink, Imported, ImportedAsRequest, ExportFormat, Sync, NewSync, SyncKind, Health, WhoAmI, Place, Rotator, SaasRotator, NewSaasRotator, SaasRotatorChange, PublicCert, NewPublicCert, PublicCertChange, RevokePublicCert, AwsRole, Finding, ProjectFindings, SyncPreview, FileDiff, OutsideDatabase, Directory, NewDirectory, SnowflakeAccount, NewSnowflakeAccount, AtlasProject, NewAtlasProject, AwsUser, CloudAccount, NewCloudAccount, KubernetesCluster, NewKubernetesCluster, KubernetesClusterChange, SignedCertificate, CaCertificate, Ca, AcmeSettings, NewAcmeKey, SshCa, HostCertificate, UserCertificate, TransitKey, TransitPublicKey, Rotation, FolderPolicy, Reach, GitHubApp, SinkFormat, Gateway, MadeGateway, NewDecoy, CutOff, CutOffRequest, ValidityProbe, CheckedCredential, LeakRotate, DeletedProject, Recovered, EnvironmentDeletion, EnvironmentDeleted, RecoveredEnvironment, Guardrails } from "@roll/secrets/types";
 import type { Grant } from "./access-api";
 import { withSession } from "./code-token";
 import { grantFor, tokenOf } from "./secrets-tokens";
@@ -36,11 +36,28 @@ export class SecretsError extends Error {
 /** A write to a protected environment: it needs a change request with the same operations. */
 export const needsApproval = (e: unknown): e is SecretsError => e instanceof SecretsError && e.code === "approval_required";
 
-/** Like `call` in roll-api.ts, but keeps the error's `code`, which the approval flow needs. */
-/** Through `viaEarly` (lib/prefetch.ts), keyed by who's asking too: another token never takes an answer started for someone else. */
+/**
+ * Like `call` in roll-api.ts, but keeps the error's `code`, which the approval flow needs. Through
+ * `viaEarly` (lib/prefetch.ts), keyed by who's asking too: another token never takes an answer
+ * started for someone else. Identical GETs in flight share one request (two panels reading the
+ * same list, React's double effects in development); a write lets the next GET start afresh.
+ */
 function req<T>(method: string, path: string, body?: unknown): Promise<T> {
-  return viaEarly(method, earlyKey(path), () => send<T>(method, path, body));
+  const key = earlyKey(path);
+  if (method !== "GET") {
+    inflight.clear();
+    return viaEarly(method, key, () => send<T>(method, path, body));
+  }
+  const on = inflight.get(key);
+  if (on) return on as Promise<T>;
+  const answer = viaEarly(method, key, () => send<T>(method, path, body));
+  inflight.set(key, answer);
+  const done = () => inflight.get(key) === answer && inflight.delete(key);
+  answer.then(done, done);
+  return answer;
 }
+
+const inflight = new Map<string, Promise<unknown>>();
 
 const earlyKey = (path: string) => `${ROLL_API}${path}|${JSON.stringify(apiHeaders())}`;
 
@@ -191,11 +208,11 @@ export function secretsApi(project: string) {
 
     changes: (env: string, before?: number, limit?: number) => req<Change[]>("GET", `${E(env)}/changes${qs({ before, limit })}`),
     batch: (env: string, b: Batch) => req<Applied>("POST", `${E(env)}/changes`, b),
-    importDotenv: (env: string, body: { dotenv: string; path?: string; overwrite?: boolean; message?: string }) => req<Imported>("POST", `${E(env)}/import`, body),
+    importDotenv: (env: string, body: ({ dotenv: string } | { json: unknown }) & { path?: string; overwrite?: boolean; message?: string }) => req<Imported>("POST", `${E(env)}/import`, body),
     /** A local copy against the folder, by fingerprint (needs reveal; audited). */
-    diffFile: (env: string, body: { dotenv: string; path?: string }) => req<FileDiff>("POST", `${E(env)}/diff`, body),
+    diffFile: (env: string, body: ({ dotenv: string } | { json: unknown }) & { path?: string }) => req<FileDiff>("POST", `${E(env)}/diff`, body),
     /** The same import as a change request (a protected environment). */
-    importAsRequest: (env: string, body: { dotenv: string; path?: string; overwrite?: boolean; message?: string }) =>
+    importAsRequest: (env: string, body: ({ dotenv: string } | { json: unknown }) & { path?: string; overwrite?: boolean; message?: string }) =>
       req<ImportedAsRequest>("POST", `${E(env)}/import`, { ...body, request: true }),
     change: (env: string, seq: number, state = false) => req<ChangeDetail>("GET", `${E(env)}/changes/${seq}${qs({ state: state ? 1 : undefined })}`),
     /** `bypass` (an admin's, past a protected environment's approvals) takes a `reason`, audited with it. */
@@ -367,6 +384,7 @@ export function secretsApi(project: string) {
     /** Kubernetes clusters: registering one calls the API server with the admin token first. */
     kubernetesClusters: () => req<KubernetesCluster[]>("GET", `${P}/kubernetes`),
     addKubernetesCluster: (k: NewKubernetesCluster) => req<KubernetesCluster>("POST", `${P}/kubernetes`, k),
+    updateKubernetesCluster: (id: string, ch: KubernetesClusterChange) => req<KubernetesCluster>("PATCH", `${P}/kubernetes/${enc(id)}`, ch),
     deleteKubernetesCluster: (id: string) => req<null>("DELETE", `${P}/kubernetes/${enc(id)}`),
     /** AWS roles for dynamic credentials: registering one assumes it (its trust policy must pin the ExternalId). */
     awsRoles: () => req<AwsRole[]>("GET", `${P}/aws-roles`),

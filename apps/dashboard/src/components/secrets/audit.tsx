@@ -1,11 +1,30 @@
 import { Check, Copy, Download, Plus, Radio, ShieldAlert, ShieldCheck, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import type { AuditEntry, AuditFilter, AuditFormat, Sink, SinkFormat } from "@/lib/secrets-api";
+import { Picker, type PickerOption } from "../agents/ui/picker";
 import { Select } from "../agents/ui/select";
-import { useSecrets } from "./secrets-page";
+import { actorOptions, usePeople } from "./people";
+import { Link } from "@/components/link";
+import { secretsHref, useSecrets } from "./secrets-page";
 import { ActorMark, ApprovalMark, ago, button, card, dangerButton, ErrorNote, errorText, field, sized, ghost, primary, saveText, Section, stamp, Teach, useLoad } from "./ui";
 
 const PAGE = 100;
+/** Action families the filter offers (`action` is a prefix: `secrets.` is every key read and write). */
+const ACTIONS: PickerOption[] = [
+  { id: "secrets.reveal", label: "Reveals", hint: "secrets.reveal" },
+  { id: "secrets.export", label: "Exports", hint: "secrets.export" },
+  { id: "secrets.resolve", label: "Resolves (roll run, apps)", hint: "secrets.resolve" },
+  { id: "secrets.", label: "Every key read and write", hint: "secrets.*" },
+  { id: "request.", label: "Change requests", hint: "request.*" },
+  { id: "secrets.leaked", label: "Leaks", hint: "secrets.leaked" },
+  { id: "secrets.scan", label: "Scans", hint: "secrets.scan" },
+  { id: "share.", label: "Shares", hint: "share.*" },
+  { id: "sync.", label: "Syncs", hint: "sync.*" },
+  { id: "identity.", label: "Workload identities", hint: "identity.*" },
+  { id: "folder.", label: "Folders", hint: "folder.*" },
+  { id: "env.", label: "Environments", hint: "env.*" },
+  { id: "backup.", label: "Backups", hint: "backup.*" },
+];
 const ALL = "*";
 const SINCE = [
   { value: "all", label: "All time" },
@@ -44,6 +63,7 @@ export function AuditView() {
   const [actor, setActor] = useState("");
   const [action, setAction] = useState("");
   const [since, setSince] = useState<Since>("all");
+  const { dir, me } = usePeople();
   const [now] = useState(() => Date.now());
   const [rows, setRows] = useState<AuditEntry[] | null>(null);
   const [end, setEnd] = useState(false);
@@ -109,14 +129,18 @@ export function AuditView() {
 
   return (
     <div className="mx-auto max-w-5xl space-y-8 px-4 py-5">
-      <Streams />
       <div>
-        <Integrity />
+        <div className="flex flex-wrap items-start gap-x-3">
+          <Integrity />
+          <Link href={`${secretsHref(project.id, { view: "environments" })}#audit-streams`} className="mb-3 ml-auto text-[12px] text-accent hover:underline">
+            Stream it to a SIEM
+          </Link>
+        </div>
         <div className="flex flex-wrap items-center gap-2">
           <Select label="Environment" value={env} onChange={setEnv} options={[{ value: ALL, label: "All environments" }, ...envs.map((e) => ({ value: e.slug, label: e.name }))]} className="w-44" />
           <input value={key} onChange={(e) => setKey(e.target.value)} placeholder="Key" aria-label="Key" className={`${sized} w-40 font-mono`} />
-          <input value={actor} onChange={(e) => setActor(e.target.value)} placeholder="Actor (usr_…, token:tok_…)" aria-label="Actor" className={`${sized} w-56 font-mono`} />
-          <input value={action} onChange={(e) => setAction(e.target.value)} placeholder="Action (secrets.reveal, token.)" aria-label="Action" className={`${sized} w-56 font-mono`} />
+          <Picker label="Actor" placeholder="Anyone" searchPlaceholder="A person, a token…" value={actor || null} onChange={(v) => setActor(v ?? "")} options={actorOptions(dir, me)} custom clearable className="w-52" />
+          <Picker label="Action" placeholder="Any action" searchPlaceholder="Reveals, writes, requests…" value={action || null} onChange={(v) => setAction(v ?? "")} options={ACTIONS} custom clearable className="w-52" />
           <Select label="Since" value={since} onChange={setSince} options={SINCE} className="w-36" />
           <span className="ml-auto flex items-center gap-1" title="These filters as a file, up to 10,000 rows (exporting is audited too)">
             {(["csv", "jsonl"] as const).map((f) => (
@@ -133,13 +157,13 @@ export function AuditView() {
           </Teach>
         ) : (
           <div className="mt-3 scroll-fade-x overflow-x-auto">
-            <table className="w-full min-w-[720px] text-[12px]">
+            <table className="w-full text-[12px] sm:min-w-[720px]">
               <thead>
                 <tr className="text-left text-[11px] text-subtle">
                   <th className="py-1.5 pr-3 font-medium">When</th>
                   <th className="py-1.5 pr-3 font-medium">Actor</th>
-                  <th className="py-1.5 pr-3 font-medium">Action</th>
-                  <th className="py-1.5 pr-3 font-medium">Where</th>
+                  <th className="py-1.5 pr-3 font-medium max-sm:hidden">Action</th>
+                  <th className="py-1.5 pr-3 font-medium max-sm:hidden">Where</th>
                   <th className="py-1.5 font-medium">What</th>
                 </tr>
               </thead>
@@ -153,13 +177,21 @@ export function AuditView() {
                       <ActorMark who={r.actor} asOperator={r.as_operator} />
                       {r.approval && <span className="block"><ApprovalMark approval={r.approval} /></span>}
                     </td>
-                    <td className="py-1.5 pr-3 font-mono text-[11.5px] whitespace-nowrap">{r.action}</td>
-                    <td className="py-1.5 pr-3 font-mono text-[11px] whitespace-nowrap text-muted">
+                    <td className="py-1.5 pr-3 font-mono text-[11.5px] whitespace-nowrap max-sm:hidden">{r.action}</td>
+                    <td className="py-1.5 pr-3 font-mono text-[11px] whitespace-nowrap text-muted max-sm:hidden">
                       {r.environment ?? "—"}
                       {r.path && r.path !== "/" ? r.path : ""}
                     </td>
-                    <td className="py-1.5">
-                      <span className="text-soft">{r.summary}</span>
+                    {/* The last column takes what's left and never widens the table: long text clamps, whole on hover. */}
+                    <td className="w-full max-w-0 py-1.5">
+                      {/* A phone has no room for the action and where columns: they lead the row's text. */}
+                      <span className="block font-mono text-[11px] text-muted sm:hidden">
+                        {r.action}
+                        {r.environment ? ` · ${r.environment}${r.path && r.path !== "/" ? r.path : ""}` : ""}
+                      </span>
+                      <span className="line-clamp-2 break-words text-soft" title={r.summary}>
+                        {r.summary}
+                      </span>
                       {r.keys.length > 0 && (
                         <span className="mt-0.5 block truncate font-mono text-[10.5px] text-subtle" title={r.keys.join(", ")}>
                           {r.keys.join(" ")}
@@ -183,8 +215,8 @@ export function AuditView() {
   );
 }
 
-/** Audit streams to a SIEM (`admin`): new rows in order, in signed batches. */
-function Streams() {
+/** Audit streams to a SIEM (`admin`): new rows in order, in signed batches. In Settings, under the project's other set-up. */
+export function Streams() {
   const { api } = useSecrets();
   const sinks = useLoad(() => api.sinks(), [api]);
   const [adding, setAdding] = useState(false);

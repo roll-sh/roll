@@ -283,6 +283,9 @@ resource "roll_preview_settings" "rules" {
     github  = { screenshot = true, pages = ["/", "/pricing"] }
     secrets = { base = "staging" }
     release = { image = "node:22", run = "npm run migrate" }
+    # CI opens private previews with its own OIDC token (x-roll-preview-oidc), no secret kept:
+    # GitHub's issuer with no subject is the preview's own repo's jobs.
+    bypass_issuers = [{ issuer = "https://token.actions.githubusercontent.com" }]
   })
   # Sign-ins (sensitive): roll seals a typed value that isn't a $NAME and answers it as ***; the
   # state keeps what was written.
@@ -290,7 +293,8 @@ resource "roll_preview_settings" "rules" {
   replay_login = jsonencode({ path = "/api/login", body = { email = "$QA_USER", password = "$QA_PASSWORD" } })
 }
 
-# CI's bypass secret (x-roll-preview-bypass): .secret, sensitive, from the one answer that has it.
+# CI's bypass secret (x-roll-preview-bypass): .secret, sensitive, from the one answer that has it,
+# so it's in the state. CI with an OIDC token needs none (bypass_issuers above).
 resource "roll_preview_bypass" "ci" {
   rotation = 1                     # change it for a new secret; the old one stops working
 }
