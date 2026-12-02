@@ -4,7 +4,10 @@
 
 - **Live:** whatever `deploy/cloud/deploy.sh status` (or `curl https://api.roll.sh/v1/info`, its
   `commit` and `started_at`) says. Merges deploy on their own again since 68c117c (2026-11-28
-  18:05 UTC), after 15 days of rollbacks: nine green deploys by 2026-11-29 00:50.
+  18:05 UTC), after 15 days of rollbacks: nine green deploys by 2026-11-29 00:50. On 2026-12-01
+  four merges in a row deployed on their own (f29391597, eac210432, 72eec6ae8, 55b89a8c5, live at
+  22:33 UTC), and the first build under the 75-minute time box (a9b68c0a3) took 33 minutes at a
+  9.8 GB peak with no swap used.
 - **The cause of those rollbacks** (#1307): the system database (PlanetScale Postgres,
   `max_connections` 50) ran out of connections. A node of the new build opened about 13 under
   `ROLL_SYSTEM_DB_CONNECTIONS=8`. The canary fit; the roll's extra node exited 1 at startup
@@ -49,6 +52,15 @@
   6c11aec8b squeezed through, 17.5 minutes on that one crate. The image now builds with the
   `fleet` profile (release with 16 codegen units, Cargo.toml), the build job adds 12 GB of swap,
   and the build prints its peak memory (`peak memory: … MiB`) so the headroom is visible (#1569).
+  First build with it (f6f73a274): 9.6 GB peak against 16 GB plus 15 GB of swap, and it deployed.
+  The next ten builds took 32-41 minutes at 9.1-10.4 GB peak, never reaching swap. The build step
+  is now time-boxed at 75 minutes, so a stuck or swapping build fails and opens the issue instead
+  of holding the queue (#1599). A merge that waits long is usually queued behind another
+  deploy's alarm waits, not building.
+- **Still failing some deploys (2026-12-01):** after f6f73a274's roll an instance stayed without a
+  node behind the load balancer for over an hour (ECS's zone rebalancing left us-east-1b empty), so
+  the old tcp-resets alarm stayed in ALARM and 7f218311c gave up after its 60-minute wait. Waiting
+  can't fix an instance that lingers that long: this needs the stack update (#1337).
 - **When a deploy fails,** the workflow opens the issue "Production deploys are failing" (label
   `deploy-failure`) with why. A green deploy closes it only if it contains every commit that
   failed there: builds and deploys are separate jobs, and #1561 was closed by an older commit's
@@ -142,6 +154,13 @@ Every later `aws cloudformation deploy` of the stack takes the same `--s3-bucket
   instead: the workspace template made from the same Dockerfile built for amd64, once
   `roll-cloud/agent37-api-key` holds the API key (docs/code/agents.md, "Sandboxes"). The
   defaults are the testing size in docs/cloud/README.md, "Cost".
+- roll code's GitHub App (docs/code/github-app.md) is off until `GitHubAppId` is set, with
+  `GitHubAppSlug`: first put the App's private key (the PEM) in `roll-cloud/github-app-private-key`
+  and its webhook secret in `roll-cloud/github-app-webhook-secret`. `GitHubAppClientId` turns on
+  people's own GitHub authorization (picking and importing their own repositories; callback
+  `https://api.<Domain>/v1/code/github/callback`) once `roll-cloud/github-app-client-secret` holds
+  the App's client secret. `GET https://api.<Domain>/v1/code/github` then says `configured` and
+  `user_auth`.
 
 Read the outputs:
 

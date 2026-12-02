@@ -508,6 +508,7 @@ pub const OPERATOR_ONLY: &[(&str, &str)] = &[
     ("/v1/access/clients/{id}/rotate", "a token rotates no machine client's credential: the operator, or a person signed in, rotates their own"),
     ("/v1/access/audit/sinks", "where the audit log is sent is the operator's choice"),
     ("/v1/mcp/upstreams/{id}/connect", "a token never signs a person in to an upstream MCP server: a person does, signed in to roll"),
+    ("/v1/code/github/callback", "a person's GitHub authorization ends in the browser that started it (its cookie and the state), never with a token"),
     ("/v1/mcp/upstreams/{id}/connect/callback", "a sign-in to an upstream MCP server ends in the browser session that started it, never with a token"),
     ("/v1/mcp/upstreams/{id}/connection", "a token never ends a person's connection to an upstream MCP server: the person does, signed in, or the operator drops it"),
     ("/v1/access/audit/sinks/{id}", "where the audit log is sent is the operator's choice"),
@@ -1261,6 +1262,9 @@ static ROWS: &[Row] = &[
     // How many tools each product has and their context cost: counts only, for the connect panel.
     row("GET", "/v1/mcp/toolsets", "access", R, Tgt::AnyGrant),
     row("GET", "/v1/access/checkup", "access", R, Tgt::Product),
+    // Who can do X on a resource: it names every principal that can, so it's admin, as secrets'
+    // own reach is (a person who isn't an admin sees only their own lines; docs/permissions.md).
+    row("GET", "/v1/access/reach", "access", ADMIN, Tgt::Product),
     row("POST", "/v1/access/tokens/{id}/tighten", "access", ADMIN, Tgt::Product),
     row("DELETE", "/v1/access/tokens/{id}/temporary/{approval}", "access", ADMIN, Tgt::Product),
     // A token asks for more for itself (a person decides): any grant may ask, as it may ask whoami.
@@ -1308,6 +1312,15 @@ static ROWS: &[Row] = &[
     // Curating a pinned tool (its listed name, its description, hidden, a stricter action) is a
     // review decision: `admin` on the whole upstream, never a rule for one tool of it.
     row("PUT", "/v1/mcp/upstreams/{id}/tools/{tool}/curation", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
+    // A pinned prompt or resource (or resource template) is read: `read` on the upstream, its own
+    // name the resource's `index` as a tool's is, so a rule that names some tools names these the
+    // same way (`{"id": "mcpu_1", "index": "triage,docs"}`). A completion of a prompt's argument
+    // is a read of that prompt. Curating one is a review decision, as a tool's is.
+    row("POST", "/v1/mcp/upstreams/{id}/prompts/{prompt}/get", "mcp", R, one(&["id"], crate::upstreams::KIND)).index("prompt"),
+    row("POST", "/v1/mcp/upstreams/{id}/prompts/{prompt}/complete", "mcp", R, one(&["id"], crate::upstreams::KIND)).index("prompt"),
+    row("POST", "/v1/mcp/upstreams/{id}/resources/{resource}/read", "mcp", R, one(&["id"], crate::upstreams::KIND)).index("resource"),
+    row("PUT", "/v1/mcp/upstreams/{id}/prompts/{prompt}/curation", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
+    row("PUT", "/v1/mcp/upstreams/{id}/resources/{resource}/curation", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
     // rolld's own.
     row("GET", "/v1/info", "access", R, Tgt::AnyGrant),
     // ── workspace projects ──
@@ -1354,7 +1367,9 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/projects/{id}/branches", "postgres", W, one(PG, "postgres-project")).reveals(PG_SECRETS),
     row("DELETE", "/v1/projects/{id}/branches/{branch}", "postgres", D, one(PG, "postgres-project")),
     // A branch's own app role (feature/roll-previews): its answer has the role's password.
-    row("POST", "/v1/projects/{id}/branches/{branch}/app-role", "postgres", REVEAL, one(PG, "postgres-project")),
+    // Answers the branch's own role's connection string (reveal). Rotating its password (`rotate`)
+    // changes it under the apps and environments that hold it: admin.
+    row("POST", "/v1/projects/{id}/branches/{branch}/app-role", "postgres", REVEAL, one(PG, "postgres-project")).admin_if_field(&["rotate"]),
     row("GET", "/v1/projects/{id}/branches/{branch}/history", "postgres", R, one(PG, "postgres-project")),
     // Rewinds the branch in place (the old state is kept as a branch, but clients see it gone).
     row("POST", "/v1/projects/{id}/branches/{branch}/restore", "postgres", D, one(PG, "postgres-project")),
@@ -2339,6 +2354,13 @@ static ROWS: &[Row] = &[
     row("*", "/v1/code/review-apps/{id}/", "code", ADMIN, Tgt::Product),
     row("GET", "/v1/code/github", "code", R, Tgt::Product),
     row("GET", "/v1/code/github/installations", "code", ADMIN, Tgt::Product),
+    // A person's own GitHub authorization for an owner (roll code checks the owner is the caller's
+    // to manage): who it is and what it reaches are reads; starting one, and dropping it, connect
+    // an outside account: admin. Its callback is operator-only for grants (below).
+    row("GET", "/v1/code/github/me", "code", R, Tgt::Product),
+    row("DELETE", "/v1/code/github/me", "code", ADMIN, Tgt::Product),
+    row("POST", "/v1/code/github/me/authorize", "code", ADMIN, Tgt::Product),
+    row("GET", "/v1/code/github/me/repos", "code", R, Tgt::Product),
     // git smart HTTP with a scoped token (Basic: any user name, the token as password).
     row("GET", "/git/{owner}/{repo}/info/refs", "code", R, one(REPO, "git-repo")),
     row("POST", "/git/{owner}/{repo}/git-upload-pack", "code", R, one(REPO, "git-repo")),
@@ -2493,6 +2515,9 @@ mod tests {
         // A branch's app role answers its password: reveal, never the branch prefix's write.
         let f = find("POST", "/v1/projects/{id}/branches/{branch}/app-role", "x").unwrap();
         assert_eq!(f.row.action("POST", &[], None), Action::Reveal);
+        // Rotating its password under the apps that hold it is admin.
+        let rotate = serde_json::json!({ "rotate": true });
+        assert_eq!(f.row.action_with("POST", &[], Some(&rotate), &axum::http::HeaderMap::new()), Action::Admin);
         // A whole project's values out (a backup) or in (a restore) is admin, never the prefix's write.
         for r in ["backup", "restore"] {
             let f = find("POST", &format!("/v1/secrets/projects/{{project}}/{r}"), "x").unwrap();

@@ -112,7 +112,7 @@ pub use issuer::Subject;
 pub use required::Required;
 pub use shares::{NewShare, Peek, Share};
 pub use value_requests::{Answer, NewValueRequest, ValuePeek, ValueRequest};
-pub use sweep::{Lease, Swept};
+pub use sweep::{Lease, Pending, Swept};
 pub use sinks::{Deliver, NewSink, Sink};
 pub use notifications::{Channel, NewNotification, Notification, Notifier};
 pub use syncs::{NewSync, Push, SecretSync, SyncField, SyncKind, SyncTarget, Syncs};
@@ -240,6 +240,15 @@ CREATE TABLE IF NOT EXISTS source_generations (
     kind TEXT NOT NULL,
     ref TEXT NOT NULL,
     generation INTEGER NOT NULL,
+    PRIMARY KEY (kind, ref)
+) WITHOUT ROWID;
+-- A live link's rotation of its resource's own credential running now, one per resource: claimed
+-- before the product is asked, so asking again meanwhile answers it instead of rotating twice.
+CREATE TABLE IF NOT EXISTS live_rotations (
+    kind TEXT NOT NULL,
+    ref TEXT NOT NULL,
+    by TEXT NOT NULL,
+    started_at INTEGER NOT NULL,
     PRIMARY KEY (kind, ref)
 ) WITHOUT ROWID;
 -- A live link's value's fingerprint as a digest last read it from its product, with the resource's
@@ -756,8 +765,8 @@ impl Secrets {
         db.add_column("shares", "env_id", "TEXT")?;
         db.add_column("shares", "path", "TEXT")?;
         db.add_column("shares", "key", "TEXT")?;
-        // The deployment key's id, for a sealed start's check (unseal.rs).
-        db.ensure_schema(unseal::SCHEMA)?;
+        // The deployment key's id and check, for a sealed start's check (unseal.rs).
+        unseal::ensure_schema(&db)?;
         if let Ok(keys) = &opts.keyring {
             unseal::record_key(&db, keys)?;
         }

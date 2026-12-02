@@ -150,7 +150,7 @@ export function Panel({
         <div className="flex items-center justify-between gap-3 border-b border-line px-5 py-3.5">
           <h2 className="truncate text-[15px] font-medium">{title}</h2>
           <div className="flex shrink-0 items-center gap-2">
-            {meta && <span className="text-[12px] text-subtle">{meta}</span>}
+            {meta != null && meta !== false && <span className="text-[12px] text-subtle">{meta}</span>}
             {actions}
           </div>
         </div>

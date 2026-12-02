@@ -38,9 +38,44 @@ pub struct Repository {
     pub archived: bool,
     #[serde(default)]
     pub fork: bool,
+    /// When something was last pushed: RFC 3339 in REST answers, unix seconds in `push`
+    /// webhooks. [`Repository::pushed_at_unix`] reads either.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pushed_at: Option<serde_json::Value>,
+    /// What the token that read it may do there: in answers to a person's own token (and the
+    /// App's), never in webhooks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<RepoPermissions>,
+}
+
+/// A repository's `permissions` for whoever asked.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct RepoPermissions {
+    #[serde(default)]
+    pub admin: bool,
+    #[serde(default)]
+    pub maintain: bool,
+    #[serde(default)]
+    pub push: bool,
+    #[serde(default)]
+    pub pull: bool,
 }
 
 impl Repository {
+    /// [`Repository::pushed_at`] in unix seconds.
+    pub fn pushed_at_unix(&self) -> Option<u64> {
+        match self.pushed_at.as_ref()? {
+            serde_json::Value::Number(n) => n.as_u64(),
+            serde_json::Value::String(s) => crate::auth::parse_timestamp(s),
+            _ => None,
+        }
+    }
+
+    /// Whoever read it can push to it (write, maintain or admin).
+    pub fn can_push(&self) -> bool {
+        self.permissions.is_some_and(|p| p.push || p.maintain || p.admin)
+    }
+
     /// `owner/name` split.
     pub fn owner_and_name(&self) -> (&str, &str) {
         self.full_name

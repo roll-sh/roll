@@ -337,7 +337,12 @@ pub(crate) fn ip_rules(given: Vec<IpRuleInput>) -> Result<Vec<IpRule>> {
             }
             Ok(IpRule { cidr: net.to_string(), description })
         })
-        .collect()
+        .collect::<Result<Vec<IpRule>>>()
+        // A network given twice is kept once, as it was first given.
+        .map(|rules| {
+            let mut seen = std::collections::HashSet::new();
+            rules.into_iter().filter(|r| seen.insert(r.cidr.clone())).collect()
+        })
 }
 
 /// One REST request through the console, borrowed from the bytes it was read from (the body

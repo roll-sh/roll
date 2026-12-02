@@ -269,7 +269,10 @@ export interface ProjectNote {
   preview: string;
   /** Its preview's title. */
   title: string;
-  change: string;
+  /** Its change, or `null` on a preview of no change (a branch's, main's, a Git URL service's),
+   * which keeps its notes itself; then `branch` is what it previews. */
+  change: string | null;
+  branch: string | null;
   repo: string;
   number: number | null;
   github_pr: number | null;
@@ -769,7 +772,11 @@ export const previewsApi = {
    * its reviewer's own requests through roll before it (`requests`: at most 50, newest first,
    * the last two minutes before its form opened; a guest's and a fork's preview's marked `outside`),
    * and whether it keeps a session replay (`recording`: `noteRecording` reads it). */
-  notes: (id: string) => call<{ notes: { id: string; path: string; note: string; by: string; work?: { number: number; url: string }; requests?: RequestLine[]; recording?: boolean }[] }>("GET", `${one(id)}/notes`),
+  notes: (id: string) =>
+    call<{ notes: { id: string; path: string; note: string; by: string; replies: { id: string; note: string; by: string; at: number; outside?: boolean }[]; work?: { number: number; url: string }; requests?: RequestLine[]; recording?: boolean }[] }>("GET", `${one(id)}/notes`),
+  /** A note (`feedbackBody`) or a reply to one (`replyBody`) on a preview of no change, which
+   * keeps it itself, posted as the caller (a change's preview's are reviews on the change: 409). */
+  postNote: (id: string, body: string) => call<{ id: string }>("POST", `${one(id)}/notes`, { body }),
   /** The draft this note was posted from (`fb_draft`, the token the page's button got for it):
    * its author's only, once. The page that kept the reviewer's text then lets go of it. */
   claimDraft: (id: string, note: string, draft: string) => call<{ note: string; draft: true }>("POST", `${one(id)}/notes/${encodeURIComponent(note)}/draft`, { draft }),

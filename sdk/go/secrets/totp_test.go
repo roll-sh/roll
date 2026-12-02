@@ -33,6 +33,12 @@ func TestTOTPMatchesRFC6238(t *testing.T) {
 	if err != nil || got.Code != "287082" || got.ExpiresAt != 60_000 || got.Period != 30 {
 		t.Fatalf("%+v %v", got, err)
 	}
+	// Any length the server takes: a 17th character's bits are dropped, as rolld drops them.
+	whole, err1 := TOTPAt("GEZDGNBVGY3TQOJQ", time.Unix(59, 0))
+	longer, err2 := TOTPAt("GEZDGNBVGY3TQOJQA", time.Unix(59, 0))
+	if err1 != nil || err2 != nil || whole.Code != longer.Code {
+		t.Fatalf("%v %v", err1, err2)
+	}
 	if _, err := TOTPAt("otpauth://totp/x?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&digits=9", time.Now()); err == nil || strings.Contains(err.Error(), "GEZD") {
 		t.Fatalf("%v", err)
 	}

@@ -19,6 +19,7 @@ pub(crate) mod inbox;
 pub(crate) mod mirror;
 mod notify;
 pub(crate) mod outbox;
+pub mod people;
 mod push_scan;
 mod reconcile;
 mod reviews;
@@ -96,6 +97,14 @@ pub struct Hub {
     inbox_hang: std::sync::atomic::AtomicBool,
     inbox_started: std::sync::atomic::AtomicUsize,
     inbox_claim_ms: std::sync::atomic::AtomicU64,
+    /// One renewal of an owner's GitHub authorization at a time here ([`people`]).
+    people_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+impl Hub {
+    pub(crate) fn people_lock(&self, owner_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.people_locks.lock().entry(owner_id.to_string()).or_default().clone()
+    }
 }
 
 /// A repo's link to GitHub, stored as `repos.github` and returned as `Repo.github`.
@@ -280,6 +289,7 @@ impl Code {
 pub fn enable(code: &Arc<Code>, config: AppConfig, opts: Options) -> anyhow::Result<()> {
     code.db.sql().ensure_schema(SCHEMA)?;
     code.db.sql().ensure_schema(inbox::SCHEMA)?;
+    code.db.sql().ensure_schema(people::SCHEMA)?;
     let client = GitHub::with_options(config.clone(), opts.client.clone())?;
     let hub = Arc::new(Hub {
         client,
@@ -294,6 +304,7 @@ pub fn enable(code: &Arc<Code>, config: AppConfig, opts: Options) -> anyhow::Res
         inbox_hang: Default::default(),
         inbox_started: Default::default(),
         inbox_claim_ms: std::sync::atomic::AtomicU64::new(inbox::CLAIM.as_millis() as u64),
+        people_locks: Mutex::new(HashMap::new()),
     });
     code.github.set(hub).map_err(|_| anyhow::anyhow!("GitHub is already enabled"))?;
     inbox::start_poll(code);
@@ -517,8 +528,8 @@ pub(crate) fn forget(code: &Code, repo_id: &str) {
 
 pub fn info(code: &Code) -> Value {
     match code.github_hub() {
-        Some(h) => json!({ "configured": true, "app_slug": h.config.slug, "install_url": h.config.install_url(None) }),
-        None => json!({ "configured": false, "app_slug": null, "install_url": null }),
+        Some(h) => json!({ "configured": true, "app_slug": h.config.slug, "install_url": h.config.install_url(None), "user_auth": people::enabled(code) }),
+        None => json!({ "configured": false, "app_slug": null, "install_url": null, "user_auth": false }),
     }
 }
 
