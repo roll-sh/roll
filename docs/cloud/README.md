@@ -399,8 +399,8 @@ So a compute needs its project's other computes and the WAL route, and nothing e
   refused or failed subscribe, the minute's pass ending an abandoned follow), with its project's
   last compute (`drop_network` counts it as nothing left), and at rolld's start if no follow holds
   its id (`sweep_egress`). Removing one finds it by its labels (this home's, `roll.egress=<id>`),
-  never by name: `roll-egress-…` is roll apps' egress proxies' prefix, and a container of that name
-  that isn't this daemon's relay is never touched. One project's computes can't reach another's relay, and relays can't
+  never by name: `roll-egress-…` is roll apps' egress proxies' prefix, and a container named like a
+  relay that isn't this daemon's is never touched (opening the relay fails instead). One project's computes can't reach another's relay, and relays can't
   reach each other.
 - **A front per compute**, `roll-front-<endpoint>` (`socat`, pinned; roll's own code, never a
   tenant's): it runs as the home's owner, read-only, with every capability dropped. It's on the

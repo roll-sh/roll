@@ -343,7 +343,6 @@ impl Apps {
         }
     }
 
-    /// The source as a container reaches it, from what the follow kept.
     /// How the follow's subscription dials the source (not the container's view: the address the
     /// copy checked, or the URL's own host where it reached one of roll's own or a private one).
     fn dial_source(&self, kept: &Kept) -> Result<FollowSource> {
@@ -353,6 +352,7 @@ impl Apps {
         Ok(FollowSource { allow_private: self.cfg.allow_private, ..c.follow_source() })
     }
 
+    /// The source as a container reaches it, from what the follow kept.
     fn container_conn(&self, kept: &Kept) -> Result<Conn> {
         let url = url::Url::parse(&kept.url).map_err(|_| Error::Internal("the source's URL doesn't parse".into()))?;
         if kept.reach {
