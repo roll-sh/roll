@@ -890,7 +890,9 @@ impl Secrets {
         };
         let leaks = Caller::consumer(LEAKS);
         // Per folder: each shared value's alert on Health (leak_alerts.rs), its mark and whether roll can rotate it.
-        let mut alerts: HashMap<(&str, &str, &str), BTreeSet<(&str, &str, bool)>> = HashMap::new();
+        /// (project, environment, folder) → each key's (key, mark, rotatable).
+        type Alerts<'a> = HashMap<(&'a str, &'a str, &'a str), BTreeSet<(&'a str, &'a str, bool)>>;
+        let mut alerts: Alerts<'_> = HashMap::new();
         for m in found {
             if let Some(mark) = &m.mark {
                 alerts.entry((m.project.as_str(), m.env.as_str(), m.leak.path.as_str())).or_default().insert((m.leak.key.as_str(), mark.as_str(), m.credential.is_some()));

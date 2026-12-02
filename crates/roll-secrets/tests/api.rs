@@ -3963,11 +3963,11 @@ async fn a_leak_is_an_alert_until_its_value_changes() {
 #[tokio::test]
 async fn a_plain_key_is_not_exposed() {
     let api = Api::new().await;
-    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true }))).await;
     for env in ["staging", "production"] {
         api.ok(Method::PUT, &format!("/environments/{env}/secrets/APP_NAME"), Some(json!({ "value": "acme-shop-demo", "tags": ["plain"] }))).await;
         api.set(env, "DB_PASSWORD", "FAKE-DEMO-ONLY-db-k29xq").await;
     }
+    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true }))).await;
     let found = api.ok(Method::GET, "/health", None).await;
     let flagged: Vec<(&str, &str)> = found.as_array().unwrap().iter().filter(|f| f["environment"] == "production").map(|f| (f["issue"].as_str().unwrap(), f["key"].as_str().unwrap())).collect();
     assert_eq!(flagged, [("exposed", "DB_PASSWORD")]);
