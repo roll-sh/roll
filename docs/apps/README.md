@@ -235,11 +235,11 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
   starts scale with image size), and one build path (Dockerfile → BuildKit) serves detected and
   user Dockerfiles alike. Buildpacks take the same path: their lifecycle runs as a build step
   ("Buildpacks" above).
-- **Where builds run**: locally, `docker build` (BuildKit) on this host, at most
-  `ROLL_APPS_BUILDS` (2) at once per node; more wait their turn, saying so in their log. A build
+- **Where builds run**: locally, BuildKit on this host (the project's own builder, "A build's
+  network" below), at most `ROLL_APPS_BUILDS` (2) at once per node; more wait their turn, saying so in their log. A build
   that isn't a preview's has one more slot of its own when every one is taken (Vercel's
   prioritized production builds), so a burst of pull requests' builds never holds up a hotfix.
-  BuildKit takes no per-build CPU or memory limit through `docker build`, so the cap on
+  BuildKit takes no per-build CPU or memory limit, so the cap on
   concurrent builds is what bounds them on one node. A service's `build.size` (Vercel's, Render's
   and Netlify's bigger build machines: `small`, 2 vCPU and 4 GiB, the default; `medium`, 4 and 8;
   `large`, 8 and 16; Settings' "Build machine", `roll apps set --build-size`) is CodeBuild's
@@ -252,6 +252,65 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
   the same `Builder` trait (`runtime/codebuild.rs`). CodeBuild was chosen over Kaniko in Fargate
   (Kaniko is unmaintained since 2025 and slow on big layers) and over BuildKit in Fargate (needs
   privileges Fargate doesn't grant).
+- **A build's network** (`Runtime::open_build_egress`, `runtime/docker.rs`): BuildKit fetches
+  some things itself, from its own network: base images, `ADD <url>` (refused in a tenant's
+  Dockerfile, but a public base image's `ONBUILD ADD <url>` still runs one), a git context, a
+  custom frontend. The daemon's BuildKit does that from the host's network, so such a fetch
+  reached the host's loopback, rolld's API included (measured on ai-server: `ADD
+  http://127.0.0.1:<port>/` fetched it). And its `RUN` steps, on Docker's default bridge,
+  reached every container on that bridge (another tenant's, measured), and, where the host's
+  firewall lets the bridge in, the host's listeners and the cloud's metadata endpoint (ai-server's
+  firewall drops them). So no build runs on the daemon's BuildKit:
+  - **Each project has a builder of its own** (`roll-apps-buildkit-<project>`, `docker buildx`
+    with the docker-container driver, its image loaded into the daemon after), so no other
+    tenant's steps run in its network namespace or read its cache. The builders run on the
+    node's build network, `roll-apps-build`, made as a closed build's is ("Egress":
+    `--internal`, with Docker 28's isolated gateway): no route out and no address of the host's.
+    It's one network for every project, because a network a project would take one of the
+    host's Docker address pools (about 30 by default), which the environments' own networks
+    need. The first try, with one a project, ran the Docker tests out of them.
+  - **Its only way out is an egress proxy** that lets any host through on 443 and 80. It dials
+    public addresses only, never:
+    - loopback, RFC 1918 or CGNAT (100.64/10);
+    - link-local (169.254/16: neither 169.254.169.254 nor ECS's 169.254.170.2), unique-local
+      (fc00::/7: not fd00:ec2::254) or fe80::/10;
+    - any address of the machine's own (its public one would reach its own listeners on 443 and
+      80).
+
+    The proxy resolves a name once and dials the address it checked, so a name that resolves
+    elsewhere the second time (DNS rebinding) can't steer it. A step that resolves a name itself
+    has nowhere to go anyway: the network has no route out.
+  - **Steps get the proxy as `HTTPS_PROXY`/`HTTP_PROXY`** (and lower case), which npm, pip, apk,
+    apt, Go, cargo, curl and wget read. BuildKit pulls base images and fetches URLs through it.
+  - **The proxy is the rolld's own**: its relay is named for the rolld's home, so two rollds on
+    one host (a test's, a developer's) never use each other's. A relay whose home is gone is
+    removed at the next build.
+  - **A closed environment's builds keep their own builder and network**
+    (`roll-apps-build-<project>`), so a fork's code never shares a cache or a network with
+    trusted builds. Both builders go, with their caches, when the project's last service does.
+    The node's network stays.
+  - **What it costs** (ai-server, load around 30): a warm build of a 176 MB image (python:3.13-slim
+    and one `RUN`) takes 1.7 s against 1.1 s on the daemon's BuildKit. The image is loaded into
+    the daemon, about 0.6 s here, more for a bigger image. A project's first build starts its
+    builder and pulls its base images into its own cache: 7.1 s against 4.4 s. An idle builder
+    holds about 12 MiB. Base images are no longer shared between projects' caches.
+  - **Limits**:
+    - Other projects' builders are on the same network. Nothing listens on a builder's address,
+      except a step of a build running there that listens itself. The daemon's default bridge
+      was shared the same way, with every container on it.
+    - A tool that ignores the proxy variables gets no network, and so does anything that isn't
+      HTTP on 443 or 80: a migration against an outside database during the build (run it as
+      `pre_deploy`, which runs as an instance), git over SSH or `git://`, a registry on another
+      port.
+    - A link (a roll database) was never reachable from a build on one node (its
+      `roll-link-<port>` relay isn't on a build's network), and still isn't.
+    - The remote build cache reaches a build only at a public `ROLL_APPS_OTLP_URL` on 443 or 80.
+      The loopback default never reached one.
+    - Docker without egress proxies (a remote daemon, macOS, `ROLL_APPS_LINK_RELAY=0`) builds on
+      the daemon's BuildKit as before. rolld warns at start, and it can't build a closed
+      environment.
+
+  `docker.rs::a_build_reaches_public_hosts_and_nothing_of_the_hosts_or_a_private_networks`.
 - **A CodeBuild build**: the context goes up as a zip (CodeBuild's S3 source takes zips;
   symlinks stay symlinks) to `<prefix>builds/<deployment>-<random>.zip` in the stack's bucket.
   `StartBuild` on `ROLL_APPS_CODEBUILD_PROJECT` takes it as the source with an inline buildspec
@@ -263,6 +322,27 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
   timeout and a local deadline, and a cancel is `StopBuild`. Deleting a deployment's image is
   ECR `BatchDeleteImage` of its tag (the repository and `buildcache` stay). The zip is deleted
   when the build ends.
+  - **Its network**: BuildKit's builder runs on Docker's bridge inside CodeBuild's VM. So a step,
+    or what BuildKit fetches itself, would reach whatever the VM reaches. That includes the
+    credentials endpoint (169.254.170.2, the project's role: every service's pushes and build
+    secrets), the VM's own Docker daemon if it listens on TCP, and, in a VPC, its subnets.
+  - **Before the builder starts, the buildspec locks it** (`codebuild::NETWORK_LOCK`): an
+    iptables chain on traffic from Docker's bridges, in the VM's own network namespace (never a
+    node's). It refuses the VM itself, loopback, RFC 1918, CGNAT, link-local and the other
+    special ranges, and IPv6's unique-local and link-local where the VM has `ip6tables`. Port 53
+    to the VM's own resolvers is excepted, or nothing resolves. A rule that can't be added fails
+    the build. The VM's own commands (the ECR login) don't come from a bridge, so they keep
+    their access.
+  - **Checked in a privileged `docker:dind`** (CodeBuild's model) with the buildspec's builder:
+    - before the lock, a step reached the inner daemon's API (2375) and an address on the outer
+      bridge, and BuildKit's `ADD` fetched from it;
+    - after it, every one is refused at once, while a public URL and base image pulls still
+      work.
+
+    It isn't checked against CodeBuild itself yet.
+  - **The project must have no VPC configuration.** In AWS's own network it can't reach the
+    fleet's subnets. In a VPC it could, and ECR's interface endpoints there are private
+    addresses, which the lock refuses.
 - **Uploads** (`roll up`): the CLI sends what git would (`.gitignore`, a parent's too, as in a
   monorepo), less `.dockerignore` and `.rollignore`, and never a `.env` file other than
   `.env.example`/`.sample`/`.template`. rolld unpacks it under hostile-tree rules (roll-fetch:
@@ -929,8 +1009,8 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   and egress relays, the scanner) run no customer code and keep the default. At start rolld asks
   the daemon (`GET /info`'s `Runtimes`) and refuses to start when it has no runtime of that name,
   naming the variable and the runtimes it has. `GET /v1/apps` shows it (`node.oci_runtime`).
-  - Builds: BuildKit runs a Dockerfile's `RUN` steps itself, with its own runc (in the daemon, or
-    in a closed project's `docker-container` builder), and Docker can't give them another runtime;
+  - Builds: BuildKit runs a Dockerfile's `RUN` steps itself, with its own runc (in the project's
+    `docker-container` builder), and Docker can't give them another runtime;
     roll starts no container of its own for a build step. Sandboxing builds is the host's choice: a
     BuildKit worker that itself runs under runsc (`docker buildx create` with such a worker). On
     the fleet, builds are CodeBuild's.
@@ -956,8 +1036,9 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   IMDSv2 token `PUT`, each with a 2 s limit. When one of them returns data, rolld logs an error
   and `GET /v1/apps` shows `node.metadata_endpoint: "reachable"`. The other values are `blocked`
   (nothing returned data), `checking` (the probe is running) and `unchecked` (skipped with
-  `ROLL_APPS_METADATA_CHECK=0`, or the probe couldn't run). Closed environments never reach it
-  (their networks have no route out). To close it for open ones:
+  `ROLL_APPS_METADATA_CHECK=0`, or the probe couldn't run). Closed environments and builds never
+  reach it (their networks have no route out, and their proxies dial public addresses only). To
+  close it for open environments' instances:
   - AWS: require IMDSv2 with a hop limit of 1 (`aws ec2 modify-instance-metadata-options
     --instance-id <id> --http-tokens required --http-put-response-hop-limit 1`, or
     `MetadataOptions` in the launch template). The token's answer can't cross Docker's bridge,
@@ -5540,10 +5621,11 @@ sets it on a preview's environments from the project's `egress` and `egress_host
 roll and nothing else, so a fork's preview can't send its branched data anywhere:
 
 - **A build on a network of its own, without its secret values.** BuildKit's own builds take
-  no network but `host` and `none`, so a closed environment builds on its project's builder
-  instead (`roll-apps-build-<project>`, `docker buildx` with the docker-container driver, its
-  image loaded into the daemon after): a network made `--internal` with Docker 28's isolated
-  gateway, so a step reaches neither the host's services nor the metadata endpoint
+  no network but `host` and `none`, so every build runs on a builder of its project's (Builds,
+  "A build's network"), and a closed environment's on another one, its closed builder
+  (`roll-apps-build-<project>`, `docker buildx` with the docker-container driver, its image
+  loaded into the daemon after), which no trusted build shares: a network made `--internal`
+  with Docker 28's isolated gateway, so a step reaches neither the host's services nor the metadata endpoint
   (169.254.169.254) nor any private range. Its only way out is an egress proxy of its own that
   lets any host through on 443 and 80, connected to public addresses only; its steps get it as
   `HTTPS_PROXY`/`HTTP_PROXY` (by address: BuildKit's steps resolve with public DNS), which npm,
@@ -5606,8 +5688,8 @@ roll and nothing else, so a fork's preview can't send its branched data anywhere
   `*.sentry.io` for its subdomains; names only, at most 20) go through a CONNECT and plain-HTTP
   proxy in rolld on a unix socket, reached from the network through a relay
   (`roll-egress-<digest>:3128`, the links' `socat` image). It allows only a listed host on 443
-  or 80, connects only to public addresses (a listed name that resolves privately is refused
-  like an unlisted one), and keeps the hosts it refused, which the environment shows
+  or 80, connects only to public addresses and never the machine's own (a listed name that
+  resolves privately is refused like an unlisted one), and keeps the hosts it refused, which the environment shows
   (`egress_refused`). A proxy is its network's own (named by the SHA-256 of the network and the
   list). A plain HTTP request goes alone: its `Host` is the checked URL's, it's closed after, and
   nothing else on the connection is sent; a chunked body is refused (411). An HTTPS tunnel is
@@ -6231,8 +6313,9 @@ so the next step (a Dockerfile, the root directory) is plain.
   the migrations ticked ("Run its migrations before each deploy") and the route as the health
   check's default. It's never applied to a service on its own, unlike a Procfile's `release:`,
   so an existing service's deploys don't change (`a_procfile_names_the_start_command_and_the_release_phase`).
-- Builds on one node's Docker share one BuildKit, and two things in it were shared by every
-  service: cache mounts (`RUN --mount=type=cache`: npm's, pip's, Go's and Cargo's caches,
+- Builds on one node's Docker shared one BuildKit (now each project has its own: Builds, "A
+  build's network"; a project's services still share theirs), and two things in it were shared
+  by every service: cache mounts (`RUN --mount=type=cache`: npm's, pip's, Go's and Cargo's caches,
   `.next/cache`), keyed by their id (the target path by default), and the layer cache, whose key
   for a `RUN` step holds its command, parents and environment but not what its cache mounts
   held. So one service's build could leave files another's read, or fill its own mount with bad
@@ -6263,7 +6346,8 @@ so the next step (a Dockerfile, the root directory) is plain.
   (`crates/apps-control/tests/fargate.rs`: a web service built, health-checked as a task, woken
   and put to sleep; a failed build; a cron run's exit code; no variable in any `RunTask` or
   `StartBuild` request), not against AWS. The stack (`deploy/cloud/aws/roll-cloud.yaml`) doesn't
-  have them yet: the CodeBuild project (privileged; its role may push to `apps/*`, read
+  have them yet: the CodeBuild project (privileged, no VPC configuration: "A CodeBuild build";
+  its role may push to `apps/*`, read
   `<prefix>builds/*` and the `roll-apps/builds/*` secrets), the execution role (pull `apps/*`,
   read `<prefix>env/*`, write the log group), the fleet role's rights (`RunTask` of `roll-apps-*` families, register task
   definitions, pass the execution role, `StartBuild`/`StopBuild`/`BatchGetBuilds` on the project,

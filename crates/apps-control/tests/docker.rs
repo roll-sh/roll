@@ -175,8 +175,10 @@ impl Drop for Cleanup {
             rm(docker(&["ps", "-aq", "--filter", &format!("label=sh.roll.apps={svc}")]));
         }
         let p = self.project.strip_prefix("prj_").unwrap_or(&self.project);
-        // Its closed builds' builder, then each network with what's still on it (its relays).
+        // Its builders (closed builds' and the others'), then each network with what's still on
+        // it (its relays).
         docker(&["buildx", "rm", "-f", &apps_control::runtime::docker::build_network_name(&self.project)]);
+        docker(&["buildx", "rm", "-f", &apps_control::runtime::docker::open_builder_name(&self.project)]);
         for net in docker(&["network", "ls", "--filter", &format!("name={p}"), "--format", "{{.Name}}"]).lines().filter(|n| n.starts_with("roll-apps-") && n.contains(p)) {
             rm(docker(&["ps", "-aq", "--filter", &format!("network={net}")]));
             docker(&["network", "rm", net]);
@@ -2028,6 +2030,101 @@ async fn a_closed_environment_reaches_nothing_but_its_listed_hosts() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(docker(&["network", "inspect", &closed]).await.is_err(), "the closed network and its proxy's relay went with the service");
+}
+
+/// Every build on real Docker runs on its project's builder, on the node's build network, which
+/// has no route out and no address of the host's: a step reaches neither the metadata endpoint, nor the host through
+/// Docker's bridge (a listener on every interface), nor a container on that bridge (which the
+/// daemon's own builds reached), directly or through the proxy, and BuildKit's own fetch
+/// (`ADD <url>`, as a base image's `ONBUILD` runs it) is refused too; a public URL still loads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_build_reaches_public_hosts_and_nothing_of_the_hosts_or_a_private_networks() {
+    if std::env::var("ROLL_APPS_DOCKER").ok().as_deref() != Some("1") || !apps_control::runtime::docker::available().await {
+        eprintln!("skipped: set ROLL_APPS_DOCKER=1 with Docker running");
+        return;
+    }
+    use apps_control::runtime::docker::docker;
+    use apps_control::runtime::{BuildJob, Builder, Runtime};
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Docker::new(dir.path().join("scratch"));
+    let id = apps_control::model::random(10).to_lowercase();
+    let project = format!("prj_{id}");
+    let (target, tag) = (format!("roll-apps-probe-{id}"), format!("roll-apps-probe-{id}:1"));
+    struct Gone(String, String, String);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let docker = |args: &[&str]| drop(std::process::Command::new("docker").args(args).output());
+            docker(&["rm", "-f", &self.0]);
+            docker(&["image", "rm", &self.1]);
+            docker(&["buildx", "rm", "-f", &apps_control::runtime::docker::open_builder_name(&self.2)]);
+        }
+    }
+    let _gone = Gone(target.clone(), tag.clone(), project.clone());
+    // A listener on the host's every interface, counting who reached it.
+    let host = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let port = host.local_addr().unwrap().port();
+    let reached = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let r = reached.clone();
+    tokio::spawn(async move {
+        while host.accept().await.is_ok() {
+            r.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let gateway = docker(&["network", "inspect", "bridge", "-f", "{{range .IPAM.Config}}{{.Gateway}}{{end}}"]).await.unwrap();
+    // Labelled as its service's (not `probe`: the metadata probe's test counts those).
+    docker(&["run", "-d", "--rm", "--name", &target, "--label", &format!("sh.roll.apps=svc_{id}"), "busybox:1.37", "httpd", "-f", "-p", "8080", "-h", "/etc"]).await.unwrap();
+    let neighbour = docker(&["inspect", "-f", "{{.NetworkSettings.Networks.bridge.IPAddress}}", &target]).await.unwrap();
+    let egress = runtime.open_build_egress(&project).await.unwrap().expect("egress proxies with this Docker");
+    assert_eq!(egress.network, apps_control::runtime::docker::OPEN_BUILD_NETWORK);
+    assert_eq!(docker(&["network", "inspect", "-f", "{{.Internal}}", &egress.network]).await.unwrap(), "true");
+    let tree = tempfile::tempdir().unwrap();
+    let build = |dockerfile: String| {
+        std::fs::write(tree.path().join("Dockerfile"), dockerfile).unwrap();
+        BuildJob {
+            service: format!("svc_{id}"),
+            deployment: "dep_1".into(),
+            context: tree.path().to_path_buf(),
+            dockerfile: "Dockerfile".into(),
+            tag: tag.clone(),
+            cpu: 1.0,
+            memory_mb: 512,
+            timeout: Duration::from_secs(300),
+            env: Vec::new(),
+            env_hash: String::new(),
+            own_dockerfile: true,
+            no_cache: true,
+            target: None,
+            layers: None,
+            egress: Some(egress.clone()),
+            priority: true,
+        }
+    };
+    // Each private address straight out (`-Y off`) and through the proxy, then a public one.
+    let urls = format!("http://169.254.169.254/ http://{gateway}:{port}/ http://{neighbour}:8080/passwd");
+    let probe = format!("FROM busybox:1.37\nRUN for u in {urls}; do wget -Y off -q -T 2 -O /dev/null $u && echo \"direct:open $u\" || echo direct:closed; wget -q -T 2 -O /dev/null $u && echo \"proxied:open $u\" || echo proxied:closed; done; wget -q -T 10 -O /dev/null http://example.com/ && echo public:open || echo public:closed\n");
+    let hub = apps_control::logs::LogHub::new(None);
+    let builder = DockerBuilder::new(1);
+    let began = Instant::now();
+    let built = builder.build(&build(probe.clone()), &hub.sink("b1", apps_control::logs::Stream::Build), Default::default()).await;
+    let first = began.elapsed();
+    let log: String = hub.tail("b1", 500, None).await.into_iter().map(|l| l.text + "\n").collect();
+    assert_eq!(built.ok().as_deref(), Some(tag.as_str()), "{log}");
+    let said = |w: &str| log.lines().filter(|l| l.ends_with(w)).count();
+    assert_eq!((said("direct:closed"), said("proxied:closed"), said("public:open")), (3, 3, 1), "{log}");
+    // (The step's own command is in the log too, with `$u` where its output has a URL.)
+    assert!(!log.contains("direct:open http") && !log.contains("proxied:open http"), "{log}");
+    assert_eq!(reached.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing reached the host's listener");
+    // The same build again on the builder now running (the base image in its cache).
+    let began = Instant::now();
+    builder.build(&build(probe), &hub.sink("b2", apps_control::logs::Stream::Build), Default::default()).await.unwrap();
+    eprintln!("MEASURED a build on its project's builder: {:.1} s with the builder made, {:.1} s once it runs", first.as_secs_f64(), began.elapsed().as_secs_f64());
+    // BuildKit's own fetch goes through the proxy too, which refuses a private address.
+    let fetch = format!("FROM busybox:1.37\nADD http://{neighbour}:8080/passwd /fetched\n");
+    let fetched = builder.build(&build(fetch), &hub.sink("b3", apps_control::logs::Stream::Build), Default::default()).await;
+    let log: String = hub.tail("b3", 500, None).await.into_iter().map(|l| l.text + "\n").collect();
+    assert!(fetched.is_err() && log.contains("403"), "{log}");
+    runtime.remove_build_egress(&project).await;
+    assert!(docker(&["buildx", "inspect", &egress.builder]).await.is_err(), "the project's builder goes with it; the node's network stays");
 }
 
 /// A closed environment's build on real Docker runs on its project's builder, on a network with

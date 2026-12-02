@@ -646,15 +646,15 @@ impl Apps {
     /// (`keep_deployments`): pruned in the store, then their images (once no deployment names
     /// them), static sites and build logs go; and deleted services kept past
     /// [`crate::DELETED_KEPT_MS`] are deleted for good (by their owner, a node taking the lease
-    /// of one nobody holds); closed builds' networks nothing runs on go too
+    /// of one nobody holds); build networks nothing runs on go too
     /// ([`crate::runtime::Runtime::sweep_build_networks`]). Every ten minutes.
     pub async fn prune(self: &Arc<Self>) {
         let now = code_sql::now_ms();
-        // Closed builds' networks nothing runs on, but never those of a project with a closed
-        // environment here (a build may be setting one up).
-        if let Ok((envs, all)) = self.db(|s| Ok((s.all_environments()?, s.services(None)?))).await {
-            let closed: std::collections::HashSet<String> = envs.iter().filter(|e| e.egress.closed()).filter_map(|e| all.iter().find(|s| s.id == e.service).map(|s| s.project.clone())).collect();
-            self.deps.runtime.sweep_build_networks(&closed).await;
+        // Build networks nothing runs on, but never those of a project with a service (a build
+        // may be setting one up).
+        if let Ok(all) = self.db(|s| s.services(None)).await {
+            let projects: std::collections::HashSet<String> = all.into_iter().map(|s| s.project).collect();
+            self.deps.runtime.sweep_build_networks(&projects).await;
         }
         if let Ok(deleted) = self.db(|s| s.deleted_services(None)).await {
             for (svc, at) in deleted.into_iter().filter(|(_, at)| now - at >= crate::DELETED_KEPT_MS) {
@@ -1869,13 +1869,19 @@ impl Apps {
         // metadata. It still gets no secret value: none of what roll's logs hide (sealed and roll
         // secrets values, links' credentials, URL passwords), nor a variable that holds one. Its
         // code can't send what it never has.
+        // Every other build on Docker runs on the node's build network, made alike, on a
+        // builder of its project's own (`Runtime::open_build_egress`): a step, and whatever BuildKit
+        // fetches itself (a base image's `ONBUILD ADD <url>`), reaches public hosts through the
+        // same proxy and nothing of the host's or a private network's.
         let build_egress = match env_row.egress.closed() {
             // Never on the default network instead: a node that can't build it closed fails it.
             true => Some(self.deps.runtime.build_egress(&svc.project).await.map_err(|e| anyhow::anyhow!("a closed build's network: {e:#}"))?.ok_or_else(|| anyhow::anyhow!("this node can't build a closed environment (it needs Docker here)"))?),
-            false => None,
+            false => self.deps.runtime.open_build_egress(&svc.project).await.map_err(|e| anyhow::anyhow!("the build's network: {e:#}"))?,
         };
-        if build_egress.is_some() {
-            log.line("a closed environment builds on a network of its own: out only through roll's proxy, to public hosts");
+        match (&build_egress, env_row.egress.closed()) {
+            (Some(_), true) => log.line("a closed environment builds on a network of its own: out only through roll's proxy, to public hosts"),
+            (Some(_), false) => log.line("the build reaches the internet through roll's proxy (HTTP_PROXY, HTTPS_PROXY), on 443 and 80, to public addresses only"),
+            (None, _) => {}
         }
         if let Some(kept) = closed_vars {
             let before = build_env.len();

@@ -7021,7 +7021,7 @@ async fn a_moved_base_image_is_said_and_built_again() {
 
 /// A closed environment builds on its project's closed build network (out only through roll's
 /// proxy, to public hosts) and gets none of its secret values, only the rest; its instances still
-/// get them all. An open one builds on the default network.
+/// get them all. An open one builds on the node's build network (the same proxy, every value).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_closed_environments_build_gets_no_secret_values() {
     let w = world().await;
@@ -7061,7 +7061,7 @@ async fn a_closed_environments_build_gets_no_secret_values() {
     }
     assert!(live.template().unwrap().spec.vars.iter().any(|(k, _)| k == "SESSION_KEY"), "its instances still get it");
     let nets = w.fake.build_networks.lock().clone();
-    assert_eq!((nets.first(), nets.last()), (Some(&None), Some(&Some(format!("roll-apps-build-{}", w.project.strip_prefix("prj_").unwrap_or(&w.project))))), "{nets:?}");
+    assert_eq!((nets.first(), nets.last()), (Some(&Some("roll-apps-build".to_string())), Some(&Some(format!("roll-apps-build-{}", w.project.strip_prefix("prj_").unwrap_or(&w.project))))), "{nets:?}");
     // Open again and no longer runtime-only: the next build has it.
     assert_eq!(call(&w.api, "PUT", &env, Some(json!({"egress": null}))).await.0, StatusCode::OK);
     assert_eq!(call(&w.api, "PATCH", &format!("{env}/variables"), Some(json!({"runtime_only": {"SESSION_KEY": false}}))).await.0, StatusCode::OK);

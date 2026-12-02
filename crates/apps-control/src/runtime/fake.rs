@@ -914,6 +914,11 @@ impl Runtime for Fake {
         Ok(Some(super::BuildEgress { network: network.clone(), proxy: "http://192.0.2.1:3128".into(), builder: network }))
     }
 
+    async fn open_build_egress(&self, project: &str) -> anyhow::Result<Option<super::BuildEgress>> {
+        let builder = format!("roll-apps-buildkit-{}", project.strip_prefix("prj_").unwrap_or(project));
+        Ok(Some(super::BuildEgress { network: "roll-apps-build".into(), proxy: "http://192.0.2.1:3128".into(), builder }))
+    }
+
     fn egress_refused(&self, _network: &str, _hosts: &[String]) -> Vec<super::egress::Refused> {
         self.refused.lock().clone()
     }

@@ -2018,7 +2018,8 @@ impl Apps {
             self.logs.delete(&format!("job:{j}")).await;
         }
         self.release_domains(&domains).await;
-        // The project's closed builds' builder, with its last service (a deleted one counts).
+        // The project's builders (closed builds' and the others'), with its last service (a
+        // deleted one counts).
         let p = project.clone();
         if self.db(move |s| Ok(s.services(Some(&p))?.is_empty() && s.deleted_services(Some(&p))?.is_empty())).await.unwrap_or(false) {
             self.deps.runtime.remove_build_egress(&project).await;
