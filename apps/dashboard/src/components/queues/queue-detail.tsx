@@ -224,7 +224,7 @@ function Consumers({ q }: { q: QueueDetailT }) {
       {q.consumer_details.length === 0 ? (
         <Empty>No consumers attached.</Empty>
       ) : (
-        <div className="overflow-x-auto">
+        <div className="scroll-fade-x overflow-x-auto">
           <table className="w-full text-[12px]">
             <thead>
               <tr>

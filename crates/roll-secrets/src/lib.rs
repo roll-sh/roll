@@ -821,6 +821,9 @@ impl Secrets {
             }
         }
         db.ensure_schema(kubernetes::SCHEMA)?;
+        for (column, decl) in kubernetes::COLUMNS {
+            db.add_column("kubernetes_clusters", column, decl)?;
+        }
         if let (Some(deliver), Ok(keys)) = (&opts.deliver, &opts.keyring) {
             links.register(Arc::new(rotators::Provider { db: db.clone(), keys: keys.clone(), unwrap: unwrap.clone(), deliver: deliver.clone() }));
             let aws = opts.sts.clone().map(|sts| aws::Aws {

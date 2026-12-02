@@ -21,10 +21,17 @@
 //!
 //! This crate is pure (no database, no I/O), so `roll secrets audit verify --file` checks an
 //! export offline with the same code as the server, without the server in the CLI.
+//!
+//! roll-access's audit log (docs/permissions.md, "Tamper evidence") is a chain of the same kind:
+//! its rows have their own canonical form, written with [`put`] and [`put_opt`] under a label of
+//! their own and linked with [`link_bytes`], and [`Walk::push_linked`] walks them with the same
+//! digests, keys and breaks.
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
+
+pub mod access;
 
 /// One audit row as the API and an export show it.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -345,12 +352,14 @@ pub struct OnPulled {
     pub countersigned: Option<i64>,
 }
 
-fn put(out: &mut Vec<u8>, s: &str) {
+/// A string in a canonical form: its length (8 bytes, big-endian), then its bytes.
+pub fn put(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(&(s.len() as u64).to_be_bytes());
     out.extend_from_slice(s.as_bytes());
 }
 
-fn put_opt(out: &mut Vec<u8>, s: Option<&str>) {
+/// An optional string in a canonical form: 0, or 1 and [`put`].
+pub fn put_opt(out: &mut Vec<u8>, s: Option<&str>) {
     match s {
         None => out.push(0),
         Some(s) => {
@@ -412,12 +421,34 @@ pub fn canonical(project: &str, e: &AuditEntry) -> Vec<u8> {
 
 /// A row's hash after `prev` (`""` before the first row), hex.
 pub fn link(prev: &str, project: &str, e: &AuditEntry) -> String {
+    link_bytes(prev, &canonical(project, e))
+}
+
+/// The hash of a row whose canonical bytes are `canonical` after `prev`, hex: [`link`] for a chain
+/// whose rows have a canonical form of their own (labelled, so neither's bytes pass as the other's).
+pub fn link_bytes(prev: &str, canonical: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut h = Sha256::new();
-    let mut p = Vec::with_capacity(prev.len() + 8);
-    put(&mut p, prev);
-    h.update(&p);
-    h.update(canonical(project, e));
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    h.update((prev.len() as u64).to_be_bytes());
+    h.update(prev.as_bytes());
+    h.update(canonical);
+    // Hex without a `format!` a byte: the audit writer links every row on its one thread.
+    let mut out = String::with_capacity(64);
+    for b in h.finalize() {
+        out.push(HEX[usize::from(b >> 4)] as char);
+        out.push(HEX[usize::from(b & 15)] as char);
+    }
+    out
+}
+
+/// What a walk reads of a row of another chain ([`Walk::push_linked`]): its place, its stored hash,
+/// whether it's a digest row and its digest.
+#[derive(Clone, Copy, Debug)]
+pub struct Linked<'a> {
+    pub seq: Option<i64>,
+    pub hash: Option<&'a str>,
+    pub is_digest: bool,
+    pub digest: Option<&'a str>,
 }
 
 fn b64(b: &[u8]) -> String {
@@ -511,6 +542,14 @@ impl<'a> Walk<'a> {
 
     /// Check the next row; `false` once broken (stop walking).
     pub fn push(&mut self, e: &AuditEntry, keys: &Keys) -> bool {
+        let project = self.project;
+        let row = Linked { seq: e.seq, hash: e.hash.as_deref(), is_digest: e.action == DIGEST, digest: e.digest.as_deref() };
+        self.push_linked(row, |prev| link(prev, project, e), keys)
+    }
+
+    /// Check the next row of a chain whose rows hash in a form of their own: `link` is the row's
+    /// hash after the one before it ([`link_bytes`] of its canonical bytes).
+    pub fn push_linked(&mut self, e: Linked<'_>, link: impl FnOnce(&str) -> String, keys: &Keys) -> bool {
         if self.v.broken.is_some() {
             return false;
         }
@@ -518,7 +557,7 @@ impl<'a> Walk<'a> {
             self.v.unchained += 1;
             return true;
         };
-        let checked = e.digest.as_deref().map_or(Signed::Bad, |jws| keys.check(jws));
+        let checked = e.digest.map_or(Signed::Bad, |jws| keys.check(jws));
         let signed = match &checked {
             Signed::Digest(d) | Signed::Legacy(d) | Signed::Pulled { digest: d, .. } => Some(d.clone()),
             Signed::Bad => None,
@@ -534,7 +573,7 @@ impl<'a> Walk<'a> {
             None if seq == 1 => String::new(),
             // A signed digest names the hash before it: an anchor to start from. One on a pulled key
             // too, as the digest under a good key that must come later covers the walk from it.
-            None => match signed.as_ref().filter(|d| e.action == DIGEST && d.project == self.project && d.seq == seq - 1) {
+            None => match signed.as_ref().filter(|d| e.is_digest && d.project == self.project && d.seq == seq - 1) {
                 Some(d) => d.hash.clone(),
                 None if self.whole => return self.fail(Some(seq), "cut", format!("the log starts at #{seq}, which isn't a signed digest: rows before it were removed")),
                 None => {
@@ -543,12 +582,12 @@ impl<'a> Walk<'a> {
                 }
             },
         };
-        let hash = link(&prev, self.project, e);
-        if e.hash.as_deref() != Some(hash.as_str()) {
+        let hash = link(&prev);
+        if e.hash != Some(hash.as_str()) {
             return self.fail(Some(seq), "edited", format!("row #{seq} doesn't match its hash: it was changed"));
         }
         self.v.from.get_or_insert(seq);
-        if e.action == DIGEST {
+        if e.is_digest {
             let Some(d) = signed else {
                 return self.fail(Some(seq), "signature", format!("digest #{seq} isn't signed by a key of roll's"));
             };

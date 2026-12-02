@@ -603,10 +603,15 @@ pub enum Secrets {
     },
     /// Compare two environments' folder (values never shown).
     Diff {
+        /// The environment to compare from (`--from staging --to production`).
         #[arg(long, requires = "to", conflicts_with = "file")]
         from: Option<String>,
+        /// The environment to compare with.
         #[arg(long, requires = "from")]
         to: Option<String>,
+        /// Also list the keys that match.
+        #[arg(long, requires = "from")]
+        all: bool,
         /// A local copy (`.env` or JSON) against this environment: the keys it adds, changes and
         /// lacks, by name (values compared on the server by fingerprint, never printed).
         #[arg(long, required_unless_present = "from")]
@@ -654,12 +659,17 @@ pub enum Secrets {
     },
     /// Take a key's host binding off: every placeholder of it stops working.
     Unbind { key: String },
-    /// Change requests: list, approve, reject, apply, close.
-    #[command(subcommand)]
-    Requests(Requests),
-    /// Tokens for CI and services on this project (roll-access's `rlt_…`): list, create, revoke.
-    #[command(subcommand)]
-    Tokens(Tokens),
+    /// Change requests: list (the default), approve, reject, apply, close.
+    Requests {
+        #[command(subcommand)]
+        cmd: Option<Requests>,
+    },
+    /// Tokens for CI and services on this project (roll-access's `rlt_…`): list (the default),
+    /// create, revoke.
+    Tokens {
+        #[command(subcommand)]
+        cmd: Option<Tokens>,
+    },
     /// Where a key is set, in every project you can read (`STRIPE_*` for a prefix). Never values.
     Find { key: String },
     /// Deleted projects whose secrets are still recoverable, or bring one back with its
@@ -711,7 +721,8 @@ pub enum Secrets {
     #[command(subcommand)]
     Saas(Box<SaasCmd>),
     /// Kubernetes clusters that issue short-lived service account tokens per lease (link kind
-    /// `kubernetes`): list, add (the admin token on stdin), remove. Not `kubernetes`, which pulls
+    /// `kubernetes`): list, add (the admin token on stdin), set where links may reach, remove. Not
+    /// `kubernetes`, which pulls
     /// an environment into a cluster.
     #[command(subcommand, name = "kubernetes-clusters")]
     KubernetesClusters(KubernetesClustersCmd),
@@ -1376,6 +1387,21 @@ pub enum KubernetesClustersCmd {
         /// publicly trusted: then only it is trusted, for this cluster's calls.
         #[arg(long)]
         ca: Option<std::path::PathBuf>,
+        /// A namespace links may name: a name, a prefix and * (`team-*`), or * for any. Repeat it.
+        #[arg(long = "namespace", required = true)]
+        namespaces: Vec<String>,
+        /// Let links' role_rules make cluster-wide roles (a ClusterRole and its binding).
+        #[arg(long)]
+        cluster_wide: bool,
+    },
+    /// Change where a cluster's links may reach: its namespaces (all of them, repeated), whether
+    /// roles may be cluster-wide, or both. Links already set outside are refused at their next issue.
+    Set {
+        id: String,
+        #[arg(long = "namespace")]
+        namespaces: Vec<String>,
+        #[arg(long)]
+        cluster_wide: Option<bool>,
     },
     Rm { id: String },
 }
@@ -2415,6 +2441,35 @@ fn masked(v: &str) -> String {
     }
 }
 
+/// An event's data as one line (`actor=usr_… reason=…`): its scalar fields, without the
+/// environment and key, which have their own columns. `--json` prints it whole.
+fn event_detail(data: &Value) -> String {
+    let Some(o) = data.as_object() else { return String::new() };
+    o.iter()
+        .filter(|(k, _)| !["environment", "key"].contains(&k.as_str()))
+        .filter_map(|(k, v)| match v {
+            Value::String(t) => Some(format!("{k}={t}")),
+            Value::Number(_) | Value::Bool(_) => Some(format!("{k}={v}")),
+            Value::Array(a) if a.iter().all(Value::is_string) && !a.is_empty() => Some(format!("{k}={}", a.iter().map(s).collect::<Vec<_>>().join(","))),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// How `roll secrets diff` marks a compare row's status, and says it.
+fn diff_mark(status: &str, from: &str, to: &str) -> (&'static str, String) {
+    match status {
+        "same" => ("=", "same".into()),
+        "different" => ("~", "differs".into()),
+        "only_from" => ("+", format!("only in {from}")),
+        "only_to" => ("-", format!("only in {to}")),
+        // Sensitive in either: fingerprints aren't compared, so nobody can test a guess.
+        "hidden" => ("?", "(sensitive) in both, not compared".into()),
+        other => ("?", other.into()),
+    }
+}
+
 fn split_pair(p: &str) -> anyhow::Result<(String, Option<String>)> {
     match p.split_once('=') {
         Some((k, v)) => Ok((k.to_string(), Some(v.to_string()))),
@@ -2716,14 +2771,22 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 return print(&json!({ "secrets": list, "values": values }));
             }
             let rows = list.as_array().cloned().unwrap_or_default();
-            if rows.is_empty() {
+            // Subfolders first, as `ls` lists directories (`api/  4`).
+            let folders = c.call(Method::GET, &format!("{env}/folders?{}", c.q()), None).await.map(|mut v| v["folders"].take()).unwrap_or_default();
+            let folders = folders.as_array().cloned().unwrap_or_default();
+            if rows.is_empty() && folders.is_empty() {
                 println!("No secrets in {}:{} yet. Add one: roll secrets set KEY=value -e {}", c.at.env, c.at.path, c.at.env);
                 return Ok(());
             }
-            let width = rows.iter().map(|r| r["key"].as_str().unwrap_or_default().len()).max().unwrap_or(0);
+            let name = |f: &Value| format!("{}/", s(&f["path"]).rsplit('/').next().unwrap_or_default());
+            let width = rows.iter().map(|r| s(&r["key"]).len()).chain(folders.iter().map(|f| name(f).len())).max().unwrap_or(0);
+            for f in &folders {
+                println!("{:width$}  {} secrets, {} folders", name(f), f["secrets"], f["folders"]);
+            }
             for r in rows {
                 let key = r["key"].as_str().unwrap_or_default();
-                let value = match values.get(key).and_then(Value::as_str) {
+                // The shared row an override replaces: its value isn't what this caller reads.
+                let value = match values.get(key).and_then(Value::as_str).filter(|_| r["overridden"] != true) {
                     Some(v) => v.replace('\n', "⏎"),
                     None if r["link"].is_object() => format!("→ {} {} {} ({})", r["link"]["kind"].as_str().unwrap_or(""), r["link"]["ref"].as_str().unwrap_or(""), r["link"]["field"].as_str().unwrap_or(""), r["link"]["mode"].as_str().unwrap_or("")),
                     None => masked("x"),
@@ -2735,7 +2798,15 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                     _ => {}
                 }
                 if r["type"] == "personal" {
-                    notes.push("personal".into());
+                    notes.push("your override".into());
+                } else if r["overridden"] == true {
+                    notes.push("shared; your override replaces it for you".into());
+                }
+                if let Some(tags) = r["tags"].as_array().filter(|a| !a.is_empty()) {
+                    notes.push(tags.iter().map(|t| format!("#{}", s(t))).collect::<Vec<_>>().join(" "));
+                }
+                if !s(&r["comment"]).is_empty() {
+                    notes.push(s(&r["comment"]));
                 }
                 if let Some(refs) = r["references"].as_array().filter(|a| !a.is_empty()) {
                     notes.push(format!("refs {}", refs.iter().map(s).collect::<Vec<_>>().join(", ")));
@@ -2807,6 +2878,10 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 ops.push(op);
             }
             write(&c, &env, ops, message, request, json_out).await?;
+            if personal && !json_out {
+                let keys: Vec<&str> = pairs.iter().map(|p| p.split_once('=').map_or(p.as_str(), |(k, _)| k)).collect();
+                println!("Your override of {}: you read it instead of the shared value; everyone else still reads theirs.", keys.join(", "));
+            }
         }
         Secrets::Expire { keys, on, request } => {
             let at = expiry(&on)?;
@@ -3407,20 +3482,23 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 bail!("{file} differs from {}:{} in {differs} key(s)", c.at.env, c.at.path);
             }
         }
-        Secrets::Diff { from, to, .. } => {
+        Secrets::Diff { from, to, all, .. } => {
             let (from, to) = (from.unwrap_or_default(), to.unwrap_or_default());
             let v = c.call(Method::GET, &format!("{}/compare?from={}&to={}&{}", c.base(), enc(&from), enc(&to), c.q()), None).await?;
             if json_out {
                 return print(&v);
             }
-            for r in v["rows"].as_array().into_iter().flatten() {
-                let mark = match r["status"].as_str() {
-                    Some("same") => " ",
-                    Some("different") => "~",
-                    Some("only_from") => "+",
-                    _ => "-",
-                };
-                println!("{mark} {}", s(&r["key"]));
+            let rows: Vec<&Value> = v["rows"].as_array().into_iter().flatten().filter(|r| all || r["status"] != "same").collect();
+            let width = rows.iter().map(|r| s(&r["key"]).len()).max().unwrap_or(0);
+            for r in &rows {
+                let (mark, what) = diff_mark(r["status"].as_str().unwrap_or_default(), &from, &to);
+                println!("{mark} {:width$}  {what}", s(&r["key"]));
+            }
+            let same = v["rows"].as_array().into_iter().flatten().filter(|r| r["status"] == "same").count();
+            if rows.is_empty() {
+                eprintln!("{from} and {to} match in {} ({same} keys)", c.at.path);
+            } else if !all && same > 0 {
+                eprintln!("{same} matching keys not shown (--all shows them)");
             }
         }
         Secrets::Promote { from, to, keys, all, dry_run, yes } => {
@@ -3501,7 +3579,8 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
             c.call(Method::DELETE, &format!("{env}/secrets/{}/hosts?{}", enc(&key), c.q()), None).await?;
             println!("Unbound {key}: its placeholders stop working");
         }
-        Secrets::Requests(r) => {
+        Secrets::Requests { cmd } => {
+            let r = cmd.unwrap_or(Requests::Ls { state: None });
             let (path, body) = match &r {
                 Requests::Ls { state } => {
                     let v = c.call(Method::GET, &format!("{env}/requests{}", state.as_ref().map(|s| format!("?state={}", enc(s))).unwrap_or_default()), None).await?;
@@ -3761,11 +3840,10 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                     return print(&v);
                 }
                 for k in v.as_array().into_iter().flatten() {
-                    let ca = if k["has_ca"].as_bool() == Some(true) { "  its own CA" } else { "" };
-                    println!("{}  {:<16} {}{ca}", s(&k["id"]), s(&k["name"]), s(&k["api_url"]));
+                    println!("{}  {:<16} {}  {}", s(&k["id"]), s(&k["name"]), s(&k["api_url"]), kube_reach(k));
                 }
             }
-            KubernetesClustersCmd::Add { name, api_url, ca } => {
+            KubernetesClustersCmd::Add { name, api_url, ca, namespaces, cluster_wide } => {
                 // The admin token is a credential: never an argument.
                 if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
                     eprint!("Service account token roll manages the cluster with, then Enter and Ctrl-D: ");
@@ -3773,11 +3851,25 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                 let mut token = zeroize::Zeroizing::new(String::new());
                 std::io::stdin().read_to_string(&mut token).context("reading the admin token from stdin")?;
                 let ca = ca.map(|p| std::fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))).transpose()?;
-                let v = c.call(Method::POST, &format!("{}/kubernetes", c.base()), Some(json!({ "name": name, "api_url": api_url, "ca_pem": ca, "token": token.trim() }))).await?;
+                let v = c.call(Method::POST, &format!("{}/kubernetes", c.base()), Some(json!({ "name": name, "api_url": api_url, "ca_pem": ca, "token": token.trim(), "namespaces": namespaces, "cluster_wide": cluster_wide }))).await?;
                 if json_out {
                     return print(&v);
                 }
                 println!("Added {} ({}): link KUBE_TOKEN to it, dynamic, with options namespace and service_account, or role_rules for an account made per lease (KUBE_API_URL and KUBE_CA for a kubeconfig).", s(&v["name"]), s(&v["id"]));
+            }
+            KubernetesClustersCmd::Set { id, namespaces, cluster_wide } => {
+                let mut body = json!({});
+                if !namespaces.is_empty() {
+                    body["namespaces"] = json!(namespaces);
+                }
+                if let Some(w) = cluster_wide {
+                    body["cluster_wide"] = json!(w);
+                }
+                let v = c.call(Method::PATCH, &format!("{}/kubernetes/{}", c.base(), enc(&id)), Some(body)).await?;
+                if json_out {
+                    return print(&v);
+                }
+                println!("{}: {}", s(&v["name"]), kube_reach(&v));
             }
             KubernetesClustersCmd::Rm { id } => {
                 c.call(Method::DELETE, &format!("{}/kubernetes/{}", c.base(), enc(&id)), None).await?;
@@ -4220,7 +4312,7 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
         },
         // A project's tokens are roll-access's (docs/permissions.md): one rule on this project's
         // secrets, listed by what they're for, revoked one at a time.
-        Secrets::Tokens(t) => match t {
+        Secrets::Tokens { cmd } => match cmd.unwrap_or(Tokens::Ls) {
             Tokens::Ls => {
                 let v = c.call(Method::GET, &format!("/v1/access/tokens?product=secrets&resource={}", enc(&c.project)), None).await?;
                 if json_out {
@@ -4868,7 +4960,7 @@ pub async fn run(api: &Api, json_out: bool, args: AtArgs, cmd: Secrets) -> anyho
                         println!("{e}");
                     } else {
                         let at = [&e["environment"], &e["key"]].iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" ");
-                        println!("{:<8} {:<8} {:<28} {:<24} {}", e["seq"], ago(e["at"].as_i64().unwrap_or(0)), s(&e["kind"]), at, e["data"]);
+                        println!("{:<8} {:<8} {:<28} {:<24} {}", e["seq"], ago(e["at"].as_i64().unwrap_or(0)), s(&e["kind"]), at, event_detail(&e["data"]));
                     }
                 }
                 after = v["next"].as_i64().unwrap_or(after);
@@ -4952,8 +5044,19 @@ fn s(v: &Value) -> String {
     crate::s(v)
 }
 
+/// Where a Kubernetes cluster's links may reach, and whether calls trust its own CA.
+fn kube_reach(k: &Value) -> String {
+    let namespaces = match k["namespaces"].as_array() {
+        Some(n) => format!("namespaces {}", n.iter().map(s).collect::<Vec<_>>().join(", ")),
+        None => "any namespace (registered before allowlists: set its namespaces)".into(),
+    };
+    let wide = if k["cluster_wide"].as_bool() == Some(true) { ", cluster-wide roles" } else { "" };
+    let ca = if k["has_ca"].as_bool() == Some(true) { ", its own CA" } else { "" };
+    format!("{namespaces}{wide}{ca}")
+}
+
 /// Unix ms of a time given as RFC 3339 or a date (UTC midnight).
-fn parse_time(t: &str) -> anyhow::Result<i64> {
+pub(crate) fn parse_time(t: &str) -> anyhow::Result<i64> {
     if let Ok(at) = chrono::DateTime::parse_from_rfc3339(t) {
         return Ok(at.timestamp_millis());
     }
@@ -5019,7 +5122,7 @@ fn verify_audit_file(project: &str, file: &std::path::Path, jwks: &[std::path::P
 }
 
 /// A verification's answer, as a line; an error (a failed exit) when the log is broken.
-fn report_verification(v: &Value, json_out: bool) -> anyhow::Result<()> {
+pub(crate) fn report_verification(v: &Value, json_out: bool) -> anyhow::Result<()> {
     if !json_out {
         let (from, head) = (v["from"].as_i64(), v["head"].as_i64());
         match (from, head) {

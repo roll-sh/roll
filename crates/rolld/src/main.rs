@@ -860,6 +860,10 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     access::event_hooks(&access, args.secret_key().as_deref().map(String::as_str));
     // Trusted machine clients' issuers' keys: the guarded client roll secrets' identities use.
     let _ = access.oidc_fetch.set(secrets::oidc_fetch(&args, !auth.enforcing()));
+    // …and the issuers whose CI tokens open a project's private previews (`bypass_issuers`).
+    if let Some((rt, _)) = &preview_hosts {
+        rt.set_oidc_fetch(secrets::oidc_fetch(&args, !auth.enforcing()));
+    }
     // Approvals can be posted to a Slack channel through roll code's chat ops.
     if let Some(c) = &code {
         access::chat(&access, &c.code);
