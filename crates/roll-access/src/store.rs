@@ -226,6 +226,22 @@ pub const USER_MAX_GRANTS: usize = 100;
 const COUNTED_GRANTS: &str = "revoked_at IS NULL AND kind <> 'workload' AND (parent IS NULL OR expires_at > ?)";
 /// A registered client's id prefix: the client itself, signed (`Store::register_client`).
 pub const CLIENT_PREFIX: &str = "rlc_";
+/// roll's own CLI (`roll login`): the one first-party client, built into every deployment and
+/// never registered, so no registration (`rlc_…`) or metadata document (a URL) can be it. Its
+/// redirects are loopback only, on any port (RFC 8252 7.3), and it signs devices in too (RFC 8628).
+pub const CLI_CLIENT_ID: &str = "roll-cli";
+
+/// [`CLI_CLIENT_ID`]'s client.
+pub fn cli_client() -> Client {
+    let redirect_uris = ["http://127.0.0.1/callback", "http://[::1]/callback", "http://localhost/callback"].map(String::from).to_vec();
+    Client { id: CLI_CLIENT_ID.into(), name: "roll CLI".into(), uri: None, redirect_uris, created_at: 0, last_used_at: None }
+}
+
+/// Whether `c` is roll's own CLI: only it is offered, or may be given, the `developer` preset's
+/// rules (limited to environments that aren't protected, revealing there without asking; #354).
+pub fn first_party(c: &Client) -> bool {
+    c.id == CLI_CLIENT_ID
+}
 /// How long a registered client's id works before a person consents to it: long, because clients
 /// keep their registration and only register again when told it's gone.
 pub const UNCONSENTED_CLIENT_MS: i64 = 90 * 24 * 3600 * 1000;
@@ -2634,6 +2650,9 @@ impl Store {
     }
 
     pub fn client(&self, id: &str) -> Result<Option<Client>> {
+        if id == CLI_CLIENT_ID {
+            return Ok(Some(cli_client()));
+        }
         let kept = self.kept_client(id)?;
         if kept.is_some() {
             return Ok(kept);

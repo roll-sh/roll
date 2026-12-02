@@ -265,7 +265,7 @@ async fn a_machine_client_from_the_cli_trades_its_secret_for_a_token_held_to_its
     assert_eq!((moved["trusts"]["subject"].as_str(), moved["signs_with_key"].as_bool()), (Some("repo:acme/api:environment:production"), Some(false)), "{moved}");
 }
 
-/// `roll login` signs a person's CLI in through the browser: it registers itself, the consent
+/// `roll login` signs a person's CLI in through the browser: as roll's own client, the consent
 /// screen's answer comes back to its loopback port, commands with no token set use the login
 /// (within what was allowed), and `roll logout` revokes the connection. With no browser here
 /// (`--no-browser`, SSH) it signs in with a code entered on roll instead (RFC 8628).

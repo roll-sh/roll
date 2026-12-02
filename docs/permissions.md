@@ -81,11 +81,16 @@ machine client made them.
 `roll login` signs a person's CLI in through the browser, as `gh auth login` and Doppler's,
 Infisical's and 1Password's CLIs do, rather than a token pasted into a shell profile:
 
-- It registers itself as a public client (RFC 7591, named "roll CLI on <host>") with a loopback
-  redirect on a port it holds (`http://127.0.0.1:<port>/callback`, RFC 8252), and opens the consent
-  screen with PKCE (S256), a fresh `state`, and `--scope` (default `development`) as the preset the
-  screen starts from. The person chooses what it may do there, as for any MCP client; a person's
-  login waits for an admin the same way (`approve_people`).
+- It signs in as roll's own public client, `roll-cli` (the server's metadata names it as
+  `roll_cli_client_id`; it's built in, never registered, so no registration or metadata document
+  can be it), with a loopback redirect on a port it holds (`http://127.0.0.1:<port>/callback`, RFC
+  8252: its only redirects, on any port) or a device code, and opens the consent screen with PKCE
+  (S256), a fresh `state`, and `--scope` (default `developer`) as the preset the screen starts
+  from. The person chooses what it may do there, as for any MCP client; a person's login waits for
+  an admin the same way (`approve_people`). The screen says when the rules reveal without asking.
+  Against a roll that names no such client it registers itself as before (RFC 7591).
+- The consent screen loads the person's session itself (`GET /v1/accounts/session`, for the CSRF
+  token Allow sends): it opens outside the app's shell, from the CLI's or a client's link.
 - **The server is the API it was pointed at** (RFC 8414 3.3): its metadata's `issuer` must be the
   CLI's API URL, and the token, registration, revocation and device endpoints must be on that
   origin; otherwise it refuses, saying the address the server gives. So a link that sets
@@ -1090,8 +1095,23 @@ them; `project` means the workspace project the user picks).
 | Agent, asks before destructive (the consent screen's default) | every product, `*`: `read` `write`; `delete` `reveal` `deploy` ask |
 | This project only | every product, the project: `read` `write`; `delete` `reveal` `deploy` ask |
 | Dev environment only | every product, the project, environments `development`: `read` `write` `delete`; `reveal` ask |
+| Developer's CLI (`roll login`'s only) | every product, the project: `read`; `write` `delete` `reveal` `deploy` ask. And where the environment isn't protected (`unprotected`, never `production`): `read` `write` `reveal`; `delete` ask |
 | Previews only | every product, `*`, environments `preview`: `read` `write` `delete`; `reveal` ask |
 | Full access | every product, `*`: every action (expiry still applies) |
+
+Presets ask before they reveal (#354), with one exception: `developer`, roll's CLI's only. It's
+offered on `roll-cli`'s consent and device pages alone and isn't in `scopes_supported`, and a
+consent or a device's approval refuses its rules (any rule limited to `unprotected` environments)
+for every other client. A client's name is its own claim (RFC 7591 §5): one registered as "roll
+CLI" with any redirect, or a device code started under any other client, never gets it. A device
+code started under `roll-cli` itself can still be sent to a person (RFC 8628 §5.4); its page says
+when it was asked from another network than the browser's. A person's own
+CLI acts within their session, so it reveals without asking only where their role already does
+(docs/members.md, D3). Protected environments, production included, still ask, as do delete and
+deploy; agents' calls with such a token are still held by an admin's `agents_ask`; and the consent
+screen says above **Allow** that the rules reveal without asking. Asking per reveal would make
+`roll run` ask again for every environment and key, as Doppler's and Infisical's CLIs don't.
+Decided 2026-12-02 with roll MCP (#1637).
 
 ## Evaluation
 
@@ -1333,7 +1353,11 @@ type Approval = {
 - An approval not decided in its wait expires: 10 minutes, or what the policy says
   (`approval_wait_minutes`, 1 to 1,440, as Stripe's confirmations wait a day for agents nobody is
   watching), or an approval rule covering the request (`wait_minutes`; the shortest of those that
-  cover it). Once approved, it runs within 10 minutes, once.
+  cover it). Once approved, it runs within 10 minutes, once. The product sees that one request
+  allowed: its grant carries the approval's rule (its action on its one resource, where it was), so
+  a product that asks the grant again inside (roll secrets' reveal) lets it through, as it does a
+  remembered approval's. Not for a route that answers per environment or index, nor a lend's (its
+  rules go already).
 - MCP tools hold the call open the same way, with keep-alive events, and return the pending
   approval as a result the agent can wait on (`access_wait_approval`).
 - The flow guard asks too (docs/mcp.md, "Flow guard"): an agent's call the rules allow, that sends

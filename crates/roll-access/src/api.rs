@@ -292,6 +292,17 @@ pub fn presets() -> Value {
             "description": "Everything in development environments; revealing secrets asks. Production is out of reach.",
             "rules": [{ "product": "*", "resources": "project", "environments": ["development"], "actions": { "read": "allow", "write": "allow", "delete": "allow", "reveal": "ask" } }],
         },
+        // `roll login`'s (its `--scope` default): a developer's role (docs/members.md, D3) on their
+        // own machine. It reveals without asking, so it's roll's CLI's only (`cli_only`; the
+        // consent refuses its rules for any other client, `oauth::consented`; #354).
+        {
+            "id": "developer", "name": "Developer's CLI", "cli_only": true,
+            "description": "What roll run needs: read everything; write and reveal in environments that aren't protected (never production). Protected environments, deleting and deploying ask.",
+            "rules": [
+                { "product": "*", "resources": "project", "actions": { "read": "allow", "write": "ask", "delete": "ask", "reveal": "ask", "deploy": "ask" } },
+                { "product": "*", "resources": "project", "unprotected": true, "actions": { "read": "allow", "write": "allow", "delete": "ask", "reveal": "allow" } },
+            ],
+        },
         {
             "id": "previews", "name": "Previews only",
             "description": "Preview environments only: create, change and tear them down. Nothing they were branched from.",
@@ -1961,6 +1972,8 @@ async fn client(State(a): S, ext: Extensions, Path(id): Path<String>) -> crate::
     };
     let c = c.ok_or_else(|| Error::NotFound("no such client".into()))?;
     let mut out = json!(c);
+    // roll's own CLI: the consent screen offers it the `developer` preset, and nobody else.
+    out["first_party"] = json!(crate::store::first_party(&c));
     // The consent screen says so before a person fills it in.
     if !a.policy_now().allows_client(&c) {
         out["not_allowed"] = json!(crate::evaluate::CLIENT_NOT_ALLOWED);
