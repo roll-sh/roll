@@ -269,6 +269,39 @@ fn encode(v: &[u8], upper: bool) -> String {
     out
 }
 
+/// `v` as a JSON string carries it, without the quotes: serde's escapes (`"`, `\`, control
+/// characters); with `slash`, `/` as `\/` too (PHP's `json_encode` default); with `html`, `<`, `>`,
+/// `&`, U+2028 and U+2029 as `<`… too (Go's `encoding/json`). Six bytes per byte at most.
+fn json_escaped(v: &str, slash: bool, html: bool) -> Zeroizing<Vec<u8>> {
+    let short = |c: char| match c {
+        '"' => Some(b'"'),
+        '\\' => Some(b'\\'),
+        '/' if slash => Some(b'/'),
+        '\u{8}' => Some(b'b'),
+        '\u{c}' => Some(b'f'),
+        '\n' => Some(b'n'),
+        '\r' => Some(b'r'),
+        '\t' => Some(b't'),
+        _ => None,
+    };
+    let unicode = |c: char| (c < ' ' || (html && matches!(c, '<' | '>' | '&' | '\u{2028}' | '\u{2029}'))).then_some(c as u32);
+    // Sized first, never grown: a reallocation would leave a copy of the value behind.
+    let len: usize = v.chars().map(|c| if short(c).is_some() { 2 } else if unicode(c).is_some() { 6 } else { c.len_utf8() }).sum();
+    let mut out = Zeroizing::new(Vec::with_capacity(len));
+    let mut utf8 = Zeroizing::new([0u8; 4]);
+    for c in v.chars() {
+        if let Some(b) = short(c) {
+            out.extend_from_slice(&[b'\\', b]);
+        } else if let Some(n) = unicode(c) {
+            out.extend_from_slice(b"\\u");
+            out.extend([12, 8, 4, 0].map(|shift| b"0123456789abcdef"[(n >> shift & 0xf) as usize]));
+        } else {
+            out.extend_from_slice(c.encode_utf8(&mut *utf8).as_bytes());
+        }
+    }
+    out
+}
+
 /// A value this short isn't looked for in a response: it would match ordinary bytes, and every
 /// match ends the placeholder.
 pub const SCRUB_MIN_BYTES: usize = 8;
@@ -293,7 +326,7 @@ struct Forms {
 
 /// The scrub of one request's response (docs/secrets.md, "the proxy's contract", step 6): the
 /// forms of each value [`filter`] swapped into it (as is, base64 standard and URL-safe, padded and
-/// not, and percent-encoded), looked for in the response's headers ([`Scrub::headers`]) and its
+/// not, percent-encoded, and escaped in a JSON string: [`json_escaped`]), looked for in the response's headers ([`Scrub::headers`]) and its
 /// body as it arrives ([`Scrub::chunk`]), with the last (longest form − 1) bytes carried over so a
 /// value split between two reads is found. No I/O. In memory only: `Debug` shows no form, and
 /// they're wiped on drop. Bounded by the filter's [`Limits`]: at most 16 values of 16 KiB.
@@ -320,13 +353,15 @@ impl Scrub {
         let swapped = swaps.len();
         let mut values: Vec<Forms> = vec![];
         for s in swaps {
-            let v = s.value.expose().as_bytes();
+            let text = s.value.expose();
+            let v = text.as_bytes();
             if v.len() < SCRUB_MIN_BYTES || values.iter().any(|f| f.placeholder == s.placeholder) {
                 continue;
             }
-            let encoded = [&STANDARD, &STANDARD_NO_PAD, &URL_SAFE, &URL_SAFE_NO_PAD].map(|e| e.encode(v)).into_iter().chain([encode(v, true), encode(v, false)]);
+            let encoded = [&STANDARD, &STANDARD_NO_PAD, &URL_SAFE, &URL_SAFE_NO_PAD].map(|e| e.encode(v)).into_iter().chain([encode(v, true), encode(v, false)]).map(|f| Zeroizing::new(f.into_bytes()));
+            let escaped = [(false, false), (true, false), (false, true)].map(|(slash, html)| json_escaped(text, slash, html));
             let mut forms: Vec<Zeroizing<Vec<u8>>> = vec![Zeroizing::new(v.to_vec())];
-            for f in encoded.map(|f| Zeroizing::new(f.into_bytes())) {
+            for f in encoded.chain(escaped) {
                 if !forms.iter().any(|g| g.as_slice() == f.as_slice()) {
                     forms.push(f);
                 }

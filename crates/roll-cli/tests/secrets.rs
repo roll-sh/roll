@@ -1484,6 +1484,11 @@ async fn a_mounted_env_is_a_pipe_that_follows_changes_and_goes_with_the_login() 
     assert!(std::fs::read_to_string(work.join(".gitignore")).unwrap().lines().any(|l| l == "/.env"));
     let read = || read_pipe(&env_file);
     assert_eq!(read().await, "GREETING='fake one'\n");
+    // stderr comes on a pipe of its own: under load its line can land just after the read.
+    let started = std::time::Instant::now();
+    while !log.lock().unwrap().contains("NODE_OPTIONS") && started.elapsed() < std::time::Duration::from_secs(10) {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     let said = log.lock().unwrap().clone();
     assert!(said.contains("NODE_OPTIONS") && !said.contains("fake-evil"), "{said}");
     ok(&s.api, &[], &[&at[..], &["set", "GREETING=fake-two"]].concat(), None).await;
