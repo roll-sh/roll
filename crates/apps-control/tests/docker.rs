@@ -2239,6 +2239,9 @@ async fn a_build_reaches_public_hosts_and_nothing_of_the_hosts_or_a_private_netw
     let began = Instant::now();
     builder.build(&build(probe), &hub.sink("b2", apps_control::logs::Stream::Build), Default::default()).await.unwrap();
     eprintln!("MEASURED a build on its project's builder: {:.1} s with the builder made, {:.1} s once it runs", first.as_secs_f64(), began.elapsed().as_secs_f64());
+    // Its cache is bounded: BuildKit's garbage collection keeps it under 5 GB.
+    let config = docker(&["exec", &format!("buildx_buildkit_{}0", egress.builder), "cat", "/etc/buildkit/buildkitd.toml"]).await.unwrap();
+    assert!(config.contains("maxUsedSpace = \"5GB\""), "{config}");
     // BuildKit's own fetch goes through the proxy too, which refuses a private address.
     let fetch = format!("FROM busybox:1.37\nADD http://{neighbour}:8080/passwd /fetched\n");
     let fetched = builder.build(&build(fetch), &hub.sink("b3", apps_control::logs::Stream::Build), Default::default()).await;

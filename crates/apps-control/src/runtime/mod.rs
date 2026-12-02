@@ -382,8 +382,9 @@ pub trait Runtime: Send + Sync {
     /// Build networks nothing runs on any more (a process that stopped without deleting its
     /// projects left them, its proxy since stopped): gone with their builders, so they don't use
     /// up the host's address pools. A rolld still building has its proxy running on its
-    /// network; one that builds again makes it again. Never one of `projects` (the projects
-    /// with a service: a build may be setting it up).
+    /// network; one that builds again makes it again. And the builders on the node's build
+    /// network of projects with no service (one moved away, or purged on another node). Never
+    /// one of `projects` (the projects with a service: a build may be setting it up).
     async fn sweep_build_networks(&self, _projects: &std::collections::HashSet<String>) {}
     /// The hosts closed `network`'s egress proxy for `hosts` refused lately (none: it hasn't, or
     /// isn't here).
