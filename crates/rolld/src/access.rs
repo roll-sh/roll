@@ -63,6 +63,9 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
         // session reaches each, and their tokens within it.
         let s3 = search.clone();
         r.owned_fn("search", move |user: &str| s3.store.owned_ids(user).unwrap_or_default());
+        // And who owns one, for "who can" (roll_access::reach).
+        let s4 = search.clone();
+        r.owner_fn("search", move |id: &str| s4.store.owner_of(id).ok().flatten().flatten());
         // A cluster has no environments: a developer's default reaches it whole unless it's
         // protected (its own mark; unreadable counts as protected), and only an admin or owner
         // manages it.
@@ -71,6 +74,9 @@ fn resolvers(p: Products<'_>, workspace: Arc<roll_workspace::Workspace>) -> Reso
     if let Some(code) = p.code {
         let c = code.clone();
         r.by_fn("default-branch", move |repo: &str| c.default_branch_of(repo));
+        // The flow guard's (roll_access::flow): a write to a public repo sends data out.
+        let c = code.clone();
+        r.by_fn("public-repo", move |repo: &str| c.repo_is_public(repo).then(|| repo.to_string()));
         for kind in ["change", "thread", "work", "document"] {
             let code = code.clone();
             r.by_fn(kind, move |id: &str| code.repo_of(kind, id));

@@ -16,6 +16,10 @@ pub use device::{DEVICE_TTL_MS, DeviceRequest, normalize_user_code, show_user_co
 mod tasks;
 mod machine;
 mod bootstrap;
+mod reach;
+mod exchange;
+pub use exchange::{CHILD_MAX_MS, EXCHANGED, MAX_EXCHANGE_DEPTH, MAX_LIVE_CHILDREN, parent_of};
+use exchange::revoke_children;
 pub use bootstrap::{BOOTSTRAP_MINUTES, BOOTSTRAP_PREFIX, ChainSecret, ChainState, Issued, MACHINE_HOURS, MACHINE_PREFIX, Machine, Presented};
 pub use machine::{CLIENT_SECRET_PREFIX, ClientKey, ListedClient, MachineClient, TrustedIdentity};
 pub use tasks::{McpTask, TASK_STALE_MS, TASK_TTL_MS, TASKS_PER_OWNER, TaskUpdate, iso};
@@ -214,6 +218,10 @@ const TOUCH_MS: i64 = 60 * 1000;
 /// Live grants kept at most, and per person.
 pub const MAX_GRANTS: usize = 10_000;
 pub const USER_MAX_GRANTS: usize = 100;
+/// The grants those two caps count (`?` is now): every one not revoked but workloads, and an
+/// exchanged child ([`Store::create_child`]) only until it ends, since it ends within the hour and
+/// nothing else would ever free its place.
+const COUNTED_GRANTS: &str = "revoked_at IS NULL AND kind <> 'workload' AND (parent IS NULL OR expires_at > ?)";
 /// A registered client's id prefix: the client itself, signed (`Store::register_client`).
 pub const CLIENT_PREFIX: &str = "rlc_";
 /// How long a registered client's id works before a person consents to it: long, because clients
@@ -280,11 +288,19 @@ pub struct Grant {
     /// Narrowed to reading for this request (`scope=read-only`): never asks.
     #[serde(skip)]
     pub read_only: bool,
+    /// Narrowed so ([`Grant::read_only`]): where each of `rules` is in the stored rules, and those
+    /// rules' hash, for naming the one that decided ([`Grant::decided`]).
+    #[serde(skip)]
+    pub narrowed: Option<(Vec<usize>, String)>,
     /// Its person signed the client in themselves, on the consent screen or by approving its
     /// device code ([`roll_auth::Grant::consented`]). Written once, when the grant is made:
     /// nothing a client sends later (a refresh, a step-up, an assertion) changes it.
     #[serde(skip)]
     pub consented: bool,
+    /// What it read lately that the flow guard weighs (docs/mcp.md, "Flow guard"): outside text
+    /// and private data, each with when and what. Read with the grant, never cached.
+    #[serde(skip)]
+    pub taint: crate::flow::Taint,
 }
 
 /// Who an access token is for (`grant_secrets.audience`): `None`, roll's whole API.
@@ -315,13 +331,21 @@ pub struct TempRule {
 }
 
 impl Grant {
-    /// What it may do now: its rules, and the temporary ones still live. Decisions use this; making
-    /// tokens (`check_within`) uses `rules` alone, so a while never becomes for good.
+    /// What it may do at `now`: its rules, and the temporary ones still live, each rule's hours
+    /// decided for `now` ([`Scope::at`]). Decisions use this; making tokens (`check_within`) uses
+    /// `rules` alone, so a while never becomes for good, nor a window all day.
     ///
     /// `asks_again`: a rule for a while that roll's policy now asks several people for (a gate
     /// covers it) asks again instead of allowing, so a gate added later isn't skipped.
     pub fn effective_rules(&self, now: i64, asks_again: impl Fn(&roll_auth::scope::Rule) -> bool) -> Scope {
+        self.effective(now, asks_again).0
+    }
+
+    /// [`Grant::effective_rules`], and the approval of each temporary rule after the grant's own,
+    /// in order: what [`Grant::decided`] names.
+    pub fn effective(&self, now: i64, asks_again: impl Fn(&roll_auth::scope::Rule) -> bool) -> (Scope, Vec<Option<String>>) {
         let mut s = self.rules.clone();
+        let mut approvals = Vec::new();
         s.0.extend(self.temporary.iter().filter(|t| t.until > now).filter_map(|t| {
             let mut r = t.rule.clone();
             if !t.gated && asks_again(&r) {
@@ -331,9 +355,29 @@ impl Grant {
                 }
                 r.actions.values_mut().for_each(|e| *e = roll_auth::scope::Effect::Ask);
             }
+            approvals.push(t.approval.clone());
             Some(r)
         }));
-        s
+        (s.at(now), approvals)
+    }
+
+    /// What rule `i` of `scope` is, `scope` and `temporary` being what [`Grant::effective`] made
+    /// of this grant (with rules added after it, such as a person's own, named as the session's).
+    pub fn decided(&self, scope: &Scope, temporary: &[Option<String>], i: usize) -> Option<crate::decided::Decided> {
+        use crate::decided::Decided;
+        let text = scope.0.get(i)?.clone();
+        if self.kind == "session" {
+            return Some(Decided::Session { text });
+        }
+        let own = self.rules.0.len();
+        if i < own {
+            let (index, hash) = match &self.narrowed {
+                Some((at, hash)) => (*at.get(i)?, hash.clone()),
+                None => (i, crate::decided::rules_hash(&self.rules)),
+            };
+            return Some(Decided::Rule { index, hash, text });
+        }
+        Some(Decided::Temporary { approval: temporary.get(i - own)?.clone(), text })
     }
 
     pub fn kind(&self) -> GrantKind {
@@ -353,7 +397,10 @@ impl Grant {
     /// `read`, and nothing asks. A read-only access token's grant, as the evaluator sees it.
     pub fn read_only(&mut self) {
         let narrow = |r: &mut roll_auth::scope::Rule| r.actions.retain(|a, e| *a == roll_auth::scope::Action::Read && *e == roll_auth::scope::Effect::Allow);
+        let hash = crate::decided::rules_hash(&self.rules);
         self.rules.0.iter_mut().for_each(narrow);
+        let at = self.rules.0.iter().enumerate().filter(|(_, r)| !r.actions.is_empty()).map(|(i, _)| i).collect();
+        self.narrowed = Some((at, hash));
         self.rules.0.retain(|r| !r.actions.is_empty());
         self.temporary.iter_mut().for_each(|t| narrow(&mut t.rule));
         self.temporary.retain(|t| !t.rule.actions.is_empty());
@@ -410,12 +457,12 @@ fn insert_oauth_grant(c: &code_sql::Conn<'_>, grant_id: &str, client: &Client, n
     // Only a person consents: the operator's own connection (no `user`) has no personal anything.
     let consented = signed_in == SignedIn::ByPerson && user.is_some();
     // The same room a token takes: everyone's, and its person's.
-    let count: i64 = c.query_row("SELECT COUNT(*) FROM grants WHERE revoked_at IS NULL AND kind <> 'workload'", (), |r| r.get(0))?;
+    let count: i64 = c.query_row(&format!("SELECT COUNT(*) FROM grants WHERE {COUNTED_GRANTS}"), [now], |r| r.get(0))?;
     if count as usize >= MAX_GRANTS {
         return Err(Error::Conflict(format!("at most {MAX_GRANTS} tokens: revoke some first")));
     }
     if let Some(u) = user {
-        let theirs: i64 = c.query_row("SELECT COUNT(*) FROM grants WHERE user_id = ? AND revoked_at IS NULL AND kind <> 'workload'", [u], |r| r.get(0))?;
+        let theirs: i64 = c.query_row(&format!("SELECT COUNT(*) FROM grants WHERE user_id = ? AND {COUNTED_GRANTS}"), params![u, now], |r| r.get(0))?;
         if theirs as usize >= USER_MAX_GRANTS {
             return Err(Error::Conflict(format!("a person has at most {USER_MAX_GRANTS} live tokens and connections: revoke some first")));
         }
@@ -537,6 +584,11 @@ pub struct Approval {
     /// own action asked as well): shown beside the lent one, and remembered with it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub also: Option<roll_auth::scope::Rule>,
+    /// Asked by the flow guard (docs/mcp.md, "Flow guard"), not by the token's rules: why. Its
+    /// approval lets the same destination through for the guard's hour, and is never remembered
+    /// as a rule (the rules allow it already).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow: Option<String>,
 }
 
 /// One rule an approval must pass: how many approvals from whom, and how many it has.
@@ -569,6 +621,8 @@ pub struct Ask<'a> {
     pub wait_ms: i64,
     /// The route's own rule it covers too (a lend's approval whose route's own action asked).
     pub also: Option<&'a roll_auth::scope::Rule>,
+    /// Why the flow guard asks, when it's the one asking ([`Approval::flow`]).
+    pub flow: Option<&'a str>,
 }
 
 /// An approved request runs within this long (and a decided one is shown this long).
@@ -608,6 +662,10 @@ pub struct AuditEvent {
     /// credential; a row still says which token made it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connection: Option<String>,
+    /// The rule that allowed it or asked (docs/permissions.md, "Which rule decided"): a request's
+    /// allow or ask only. A denial, and every other kind of row, has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<crate::decided::Decided>,
 }
 
 /// The window [`Store::failure_jumps`] looks at, and how many server errors in it count.
@@ -709,7 +767,7 @@ fn audit_writer(db: Db, rx: std::sync::mpsc::Receiver<AuditEvent>, pending: Arc<
     }
 }
 
-const AUDIT_FIELDS: &str = "id, at, grant_id, grant_name, source, tool, method, route, product, action, resource, decision, approval, status, args, ip, duration_ms, client, user_id, connection";
+const AUDIT_FIELDS: &str = "id, at, grant_id, grant_name, source, tool, method, route, product, action, resource, decision, approval, status, args, ip, duration_ms, client, user_id, connection, rule";
 
 /// Text as a row may hold it: Postgres refuses a NUL (a path can carry `%00`).
 fn text(s: &str) -> code_sql::Value {
@@ -720,7 +778,7 @@ fn opt(s: &Option<String>) -> code_sql::Value {
     s.as_deref().map_or(code_sql::Value::Null, text)
 }
 
-fn audit_values(e: &AuditEvent) -> [code_sql::Value; 20] {
+fn audit_values(e: &AuditEvent) -> [code_sql::Value; 21] {
     use code_sql::Value::{Int, Null};
     [
         text(&e.id),
@@ -743,6 +801,7 @@ fn audit_values(e: &AuditEvent) -> [code_sql::Value; 20] {
         opt(&e.client),
         opt(&e.user),
         opt(&e.connection),
+        e.rule.as_ref().and_then(|r| serde_json::to_string(r).ok()).map_or(Null, code_sql::Value::Text),
     ]
 }
 
@@ -750,7 +809,7 @@ fn audit_values(e: &AuditEvent) -> [code_sql::Value; 20] {
 /// settling time). A batch that fails is written row by row, so one bad row loses only itself.
 fn write_audit(db: &Db, events: &[AuditEvent]) {
     let insert = |rows: &[AuditEvent]| -> std::result::Result<(), code_sql::Error> {
-        let marks = format!("({})", vec!["?"; 20].join(", "));
+        let marks = format!("({})", vec!["?"; 21].join(", "));
         let sql = format!("INSERT INTO audit ({AUDIT_FIELDS}) VALUES {}", vec![marks.as_str(); rows.len()].join(", "));
         let args: Vec<code_sql::Value> = rows.iter().flat_map(audit_values).collect();
         db.write_unsynced(|c| {
@@ -771,9 +830,10 @@ fn write_audit(db: &Db, events: &[AuditEvent]) {
 /// The longest an old secret keeps working after a rotation (Stripe's limit too).
 pub const MAX_KEEP_OLD_MS: i64 = 7 * 86_400_000;
 
-/// A grant's columns, as `grant_row` reads them (29 of them: a query may add its own after).
+/// A grant's columns, as `grant_row` reads them (33 of them: a query may add its own after).
 const GRANT_COLUMNS: &str = "g.id, g.name, g.kind, g.rules, g.expires_at, g.ip_allow, g.created_by, g.created_at, g.last_used_at, g.last_used_ip, g.revoked_at, \
-     c.id, c.name, c.uri, c.redirect_uris, c.created_at, c.last_used_at, g.rate_per_minute, g.user_id, g.revoked_why, g.temp_rules, g.ask_otherwise, g.not_before, g.pending, g.approved_at, g.decided_by, g.hint, g.decoy, g.consented";
+     c.id, c.name, c.uri, c.redirect_uris, c.created_at, c.last_used_at, g.rate_per_minute, g.user_id, g.revoked_why, g.temp_rules, g.ask_otherwise, g.not_before, g.pending, g.approved_at, g.decided_by, g.hint, g.decoy, g.consented, \
+     g.untrusted_at, g.untrusted_what, g.private_at, g.private_what";
 const GRANT_FROM: &str = "grants g LEFT JOIN oauth_clients c ON c.id = g.client_id";
 
 /// A secret as a list may show it: its prefix and its last four characters (`rlt_…a1b2`). The last
@@ -788,6 +848,14 @@ pub fn hint(secret: &str) -> String {
 /// so adding a grant column never shifts what another query reads.
 fn after_grant(n: usize) -> usize {
     GRANT_COLUMNS.split(',').count() + n
+}
+
+/// A flow mark's two columns from `at` on: when, and what.
+fn mark(r: &code_sql::Row<'_>, at: usize) -> code_sql::Result<Option<(i64, String)>> {
+    Ok(match r.get::<_, Option<i64>>(at)? {
+        Some(when) => Some((when, r.get::<_, Option<String>>(at + 1)?.unwrap_or_default())),
+        None => None,
+    })
 }
 
 fn grant_row(r: &code_sql::Row<'_>) -> code_sql::Result<Grant> {
@@ -808,6 +876,7 @@ fn grant_row(r: &code_sql::Row<'_>) -> code_sql::Result<Grant> {
     };
     Ok(Grant {
         read_only: false,
+        narrowed: None,
         id: r.get(0)?,
         name: r.get(1)?,
         kind: match r.get::<_, String>(2)?.as_str() {
@@ -837,10 +906,11 @@ fn grant_row(r: &code_sql::Row<'_>) -> code_sql::Result<Grant> {
         ask_otherwise: r.get::<_, Option<bool>>(21)?.unwrap_or(false),
         mcp_only: false,
         consented: r.get::<_, Option<bool>>(28)?.unwrap_or(false),
+        taint: crate::flow::Taint { untrusted: mark(r, 29)?, private: mark(r, 31)? },
     })
 }
 
-pub(crate) const AUDIT_COLUMNS: &str = "id, at, grant_id, grant_name, source, tool, method, route, product, action, resource, decision, approval, status, args, ip, duration_ms, client, user_id, connection";
+pub(crate) const AUDIT_COLUMNS: &str = "id, at, grant_id, grant_name, source, tool, method, route, product, action, resource, decision, approval, status, args, ip, duration_ms, client, user_id, connection, rule";
 
 pub(crate) fn audit_row(r: &code_sql::Row<'_>) -> code_sql::Result<AuditEvent> {
     let a: Option<String> = r.get(14)?;
@@ -865,6 +935,8 @@ pub(crate) fn audit_row(r: &code_sql::Row<'_>) -> code_sql::Result<AuditEvent> {
         client: r.get(17)?,
         user: r.get(18)?,
         connection: r.get(19)?,
+        // A row this version can't read names no rule, rather than failing the page.
+        rule: r.get::<_, Option<String>>(20)?.and_then(|j| serde_json::from_str(&j).ok()),
     })
 }
 
@@ -932,7 +1004,7 @@ pub(crate) fn name_rules(c: &code_sql::Conn<'_>, id: &str) -> code_sql::Result<(
 }
 
 const APPROVAL_COLUMNS: &str =
-    "id, grant_id, grant_name, product, action, resource, method, route, path, summary, args, tool, state, reason, created_at, decided_at, decided_by, expires_at, request_hash, environment, scope_path, scope_index, approved_by, also, scope_key";
+    "id, grant_id, grant_name, product, action, resource, method, route, path, summary, args, tool, state, reason, created_at, decided_at, decided_by, expires_at, request_hash, environment, scope_path, scope_index, approved_by, also, scope_key, flow";
 
 fn approval_row(r: &code_sql::Row<'_>) -> code_sql::Result<Approval> {
     let args: Option<String> = r.get(10)?;
@@ -963,6 +1035,7 @@ fn approval_row(r: &code_sql::Row<'_>) -> code_sql::Result<Approval> {
         gates: Vec::new(),
         also: r.get::<_, Option<String>>(23)?.and_then(|s| serde_json::from_str(&s).ok()),
         scope_key: r.get(24)?,
+        flow: r.get(25)?,
     })
 }
 
@@ -1053,11 +1126,16 @@ impl Store {
             db.add_column("audit", "connection", "TEXT")?;
         }
         db.ensure_schema("CREATE INDEX IF NOT EXISTS audit_connection ON audit (connection, at) WHERE connection IS NOT NULL;")?;
+        // The rule that allowed or asked ([`crate::decided::Decided`], JSON): older rows have none.
+        if !db.has_column("audit", "rule")? {
+            db.add_column("audit", "rule", "TEXT")?;
+        }
         // What environment and path a request was about (a remembered approval keeps to them), and
         // who approved it so far (a policy can ask for several people).
         // ...and the route's own rule a lend's approval covers too (`also`).
         // ...and the one secret key a lend's approval is about (`scope_key`).
-        for col in ["environment", "scope_path", "scope_index", "approved_by", "also", "scope_key"] {
+        // ...and why the flow guard asked, when it did (`flow`).
+        for col in ["environment", "scope_path", "scope_index", "approved_by", "also", "scope_key", "flow"] {
             if !db.has_column("approvals", col)? {
                 db.add_column("approvals", col, "TEXT")?;
             }
@@ -1139,6 +1217,20 @@ impl Store {
         if !db.has_column("grants", "consented")? {
             db.add_column("grants", "consented", "INTEGER")?;
         }
+        // An exchanged child's parent (store/exchange.rs): revoking a grant finds its children.
+        if !db.has_column("grants", "parent")? {
+            db.add_column("grants", "parent", "TEXT")?;
+        }
+        db.ensure_schema("CREATE INDEX IF NOT EXISTS grants_parent ON grants (parent) WHERE parent IS NOT NULL;")?;
+        // The flow guard's marks (crate::flow): when the grant last read outside text and private
+        // data, and what. On the grant's row, so the gate reads them in the lookup it does anyway.
+        for (col, ty) in [("untrusted_at", "INTEGER"), ("untrusted_what", "TEXT"), ("private_at", "INTEGER"), ("private_what", "TEXT")] {
+            if !db.has_column("grants", col)? {
+                db.add_column("grants", col, ty)?;
+            }
+        }
+        // A person's yes to one destination of a marked grant, for the guard's hour.
+        db.ensure_schema("CREATE TABLE IF NOT EXISTS flow_passes (grant_id TEXT NOT NULL, target TEXT NOT NULL, until INTEGER NOT NULL, approval TEXT NOT NULL, PRIMARY KEY (grant_id, target));")?;
         let (audit_tx, rx) = std::sync::mpsc::sync_channel(AUDIT_QUEUE);
         let (writer, audit_pending) = (db.clone(), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
         let pending = audit_pending.clone();
@@ -1293,13 +1385,13 @@ impl Store {
         let kind_s = if kind == GrantKind::Oauth { "oauth" } else { "token" };
         self.db.write(|c| {
             // Live ones: a revoked token doesn't keep a place.
-            let count: i64 = c.query_row("SELECT COUNT(*) FROM grants WHERE revoked_at IS NULL AND kind <> 'workload'", (), |r| r.get(0))?;
+            let count: i64 = c.query_row(&format!("SELECT COUNT(*) FROM grants WHERE {COUNTED_GRANTS}"), [now], |r| r.get(0))?;
             if count as usize >= MAX_GRANTS {
                 return Err(Error::Conflict(format!("at most {MAX_GRANTS} tokens: revoke some first")));
             }
             // One person never fills everyone's room.
             if let Some(u) = user {
-                let theirs: i64 = c.query_row("SELECT COUNT(*) FROM grants WHERE user_id = ? AND revoked_at IS NULL AND kind <> 'workload'", [u], |r| r.get(0))?;
+                let theirs: i64 = c.query_row(&format!("SELECT COUNT(*) FROM grants WHERE user_id = ? AND {COUNTED_GRANTS}"), params![u, now], |r| r.get(0))?;
                 if theirs as usize >= USER_MAX_GRANTS {
                     return Err(Error::Conflict(format!("a person has at most {USER_MAX_GRANTS} live tokens and connections: revoke some first")));
                 }
@@ -1493,7 +1585,11 @@ impl Store {
         // A refresh token opens nothing but the token endpoint.
         // Only what signs a request in: a token's secret or an access token (never a refresh
         // token, spent or not).
-        Ok(row.filter(|(g, kind, exp)| matches!(kind.as_str(), "token" | "access") && exp.is_none_or(|e| e > now) && g.usable(now)).map(|(g, ..)| g))
+        // An exchanged child only while its ancestors hold it.
+        match row.filter(|(g, kind, exp)| matches!(kind.as_str(), "token" | "access") && exp.is_none_or(|e| e > now) && g.usable(now)) {
+            Some((g, ..)) if self.lineage_holds(&g, now)? => Ok(Some(g)),
+            _ => Ok(None),
+        }
     }
 
     /// A workload token is fixed (minutes, within its identity's scope): never edited, rotated or
@@ -1564,6 +1660,7 @@ impl Store {
                 return Err(Error::NotFound(format!("no token {id}")));
             }
             c.execute("DELETE FROM grant_secrets WHERE grant_id = ?", [id])?;
+            revoke_children(c, id, now, "the token it was made from was revoked")?;
             Ok(())
         })?;
         self.get(id)
@@ -1587,6 +1684,7 @@ impl Store {
             for id in ids {
                 c.execute("UPDATE grants SET revoked_at = ?, revoked_why = ? WHERE id = ? AND revoked_at IS NULL", params![now, why, id])?;
                 c.execute("DELETE FROM grant_secrets WHERE grant_id = ?", [id.as_str()])?;
+                revoke_children(c, id, now, &why)?;
             }
             Ok(())
         })?;
@@ -1687,6 +1785,8 @@ impl Store {
             let Some(id) = id else { return Ok::<_, Error>(None) };
             let mut n = c.execute("UPDATE grants SET revoked_at = ?, revoked_why = ? WHERE id = ? AND revoked_at IS NULL", params![now, why, id])?;
             c.execute("DELETE FROM grant_secrets WHERE grant_id = ?", [&id])?;
+            // The children made from it: whoever has the secret could have made them too.
+            n += revoke_children(c, &id, now, &format!("the token it was made from leaked: {why}"))?;
             // A bootstrap token's or machine credential's: its whole chain, spent or not.
             let chain: Option<Option<String>> = c.query_row("SELECT chain FROM grants WHERE id = ?", [&id], |r| r.get(0)).optional()?;
             if let Some(chain) = chain.flatten() {
@@ -1801,7 +1901,7 @@ impl Store {
                 return Err(Error::TooMany("this token has 50 approvals waiting: decide some first".into()));
             }
             c.execute(
-                &format!("INSERT INTO approvals ({APPROVAL_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL, NULL, ?, ?, ?, ?, ?, NULL, ?, ?)"),
+                &format!("INSERT INTO approvals ({APPROVAL_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL, NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?)"),
                 params![
                     id,
                     a.grant.id,
@@ -1822,7 +1922,8 @@ impl Store {
                     a.scope_path,
                     a.scope_index,
                     a.also.and_then(|r| serde_json::to_string(r).ok()),
-                    a.scope_key
+                    a.scope_key,
+                    a.flow
                 ],
             )?;
             Ok(())
@@ -1977,15 +2078,72 @@ impl Store {
         Ok(a)
     }
 
-    /// Use an approved approval for the request it was made for: true once.
-    pub fn consume(&self, id: &str, grant_id: &str, request_hash: &str) -> Result<bool> {
+    /// Use an approved approval for the request it was made for: true once. A flow guard's
+    /// (`pass`: its destination and until when) lets that destination through for a while too,
+    /// in the same write.
+    pub fn consume(&self, id: &str, grant_id: &str, request_hash: &str, pass: Option<(&str, i64)>) -> Result<bool> {
         let n = self.db.write(|c| {
-            c.execute(
+            let n = c.execute(
                 "UPDATE approvals SET state = 'used' WHERE id = ? AND grant_id = ? AND request_hash = ? AND state = 'approved' AND expires_at > ?",
                 params![id, grant_id, request_hash, code_sql::now_ms()],
-            )
+            )?;
+            if let Some((target, until)) = pass.filter(|_| n == 1) {
+                c.execute(
+                    "INSERT INTO flow_passes (grant_id, target, until, approval) VALUES (?, ?, ?, ?) ON CONFLICT (grant_id, target) DO UPDATE SET until = excluded.until, approval = excluded.approval",
+                    params![grant_id, target, until, id],
+                )?;
+            }
+            Ok::<_, Error>(n)
         })?;
         Ok(n == 1)
+    }
+
+    // ── the flow guard (crate::flow) ──
+
+    /// Set a grant's mark: now, by `what`. The caller throttles ([`Store::touch_due`]).
+    ///
+    /// An exchanged token (store/exchange.rs) and the tokens of its family share their marks: a
+    /// child is a sub-agent whose answers reach its parent's agent, and a parent the guard asked
+    /// could otherwise send the data out through a fresh child. The family is the root's tree, at
+    /// most [`MAX_EXCHANGE_DEPTH`] deep, all marked in the one write.
+    pub fn mark(&self, grant_id: &str, mark: crate::flow::Mark, what: &str) -> Result<()> {
+        let sql = match mark {
+            crate::flow::Mark::Untrusted => "UPDATE grants SET untrusted_at = ?, untrusted_what = ? WHERE id = ?",
+            crate::flow::Mark::Private => "UPDATE grants SET private_at = ?, private_what = ? WHERE id = ?",
+        };
+        let what: String = what.chars().take(200).collect();
+        let now = code_sql::now_ms();
+        self.db.write(|c| {
+            let mut root = grant_id.to_string();
+            for _ in 0..MAX_EXCHANGE_DEPTH {
+                match c.query_row("SELECT parent FROM grants WHERE id = ?", [root.as_str()], |r| r.get::<_, Option<String>>(0)).optional()?.flatten() {
+                    Some(p) => root = p,
+                    None => break,
+                }
+            }
+            let (mut family, mut level) = (vec![root.clone()], vec![root]);
+            for _ in 0..MAX_EXCHANGE_DEPTH {
+                let mut next = Vec::new();
+                for p in &level {
+                    next.extend(c.query("SELECT id FROM grants WHERE parent = ?", [p.as_str()], |r| r.get::<_, String>(0))?);
+                }
+                family.extend(next.iter().cloned());
+                level = next;
+            }
+            for id in &family {
+                c.execute(sql, params![now, what, id])?;
+            }
+            Ok::<_, Error>(())
+        })?;
+        Ok(())
+    }
+
+    /// The approval a person let `target` through with for this grant, while it lasts.
+    pub fn flow_pass(&self, grant_id: &str, target: &str) -> Result<Option<(String, i64)>> {
+        Ok(self.db.read(|c| {
+            c.query_row("SELECT approval, until FROM flow_passes WHERE grant_id = ? AND target = ? AND until > ?", params![grant_id, target, code_sql::now_ms()], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()
+        })?)
     }
 
     // ── audit ──
@@ -2252,7 +2410,7 @@ impl Store {
     pub fn used(&self, grant: &str, since: i64) -> Result<Vec<crate::tighten::Used>> {
         let rows = self.db.read(|c| {
             c.query(
-                "SELECT product, action, resource, COUNT(*), MAX(at) FROM audit WHERE grant_id = ? AND at >= ? AND (decision = 'allow' OR (decision = 'ask' AND approval IS NOT NULL AND status <> 403)) AND product IS NOT NULL AND action IS NOT NULL GROUP BY product, action, resource ORDER BY COUNT(*) DESC LIMIT 5000",
+                "SELECT product, action, resource, COUNT(*), MAX(at) FROM audit WHERE grant_id = ? AND at >= ? AND (decision = 'allow' OR (decision IN ('ask', 'ask (flow guard)') AND approval IS NOT NULL AND status <> 403)) AND product IS NOT NULL AND action IS NOT NULL GROUP BY product, action, resource ORDER BY COUNT(*) DESC LIMIT 5000",
                 params![grant, since],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?)),
             )
@@ -2273,7 +2431,7 @@ impl Store {
     pub fn tools_used(&self, grant: &str, since: i64, limit: usize) -> Result<Vec<String>> {
         Ok(self.db.read(|c| {
             c.query(
-                "SELECT tool FROM audit WHERE grant_id = ? AND at >= ? AND tool IS NOT NULL AND tool NOT LIKE '%:%' AND tool NOT LIKE '%/%' AND (decision = 'allow' OR (decision = 'ask' AND approval IS NOT NULL AND status <> 403)) GROUP BY tool ORDER BY COUNT(*) DESC, tool LIMIT ?",
+                "SELECT tool FROM audit WHERE grant_id = ? AND at >= ? AND tool IS NOT NULL AND tool NOT LIKE '%:%' AND tool NOT LIKE '%/%' AND (decision = 'allow' OR (decision IN ('ask', 'ask (flow guard)') AND approval IS NOT NULL AND status <> 403)) GROUP BY tool ORDER BY COUNT(*) DESC, tool LIMIT ?",
                 params![grant, since, limit as i64],
                 |r| r.get::<_, String>(0),
             )
@@ -2298,7 +2456,7 @@ impl Store {
             match d.as_str() {
                 "allow" => e.0 += n,
                 "deny" => e.1 += n,
-                "ask" => e.2 += n,
+                "ask" | crate::flow::ASKED => e.2 += n,
                 _ => {}
             }
         }
@@ -2306,8 +2464,9 @@ impl Store {
     }
 
     /// Drop audit rows older than `days`, approvals decided or expired a day ago, spent codes and
-    /// expired secrets, OAuth connections that ended `days` ago (each `roll login` and MCP client
-    /// connection is one; scoped tokens stay listed), and kept clients no grant names any more.
+    /// expired secrets, OAuth connections and exchanged children that ended `days` ago (each `roll
+    /// login` and MCP client connection is one; scoped tokens stay listed), and kept clients no
+    /// grant names any more.
     pub fn prune(&self, days: i64) -> Result<()> {
         let now = code_sql::now_ms();
         // The audit log in bounded batches, oldest first: one huge delete would hold the write
@@ -2332,6 +2491,7 @@ impl Store {
             c.execute("DELETE FROM grant_networks WHERE last_at < ?", [before])?;
             c.execute("DELETE FROM oauth_codes WHERE expires_at < ?", [now])?;
             c.execute("DELETE FROM mcp_tasks WHERE expires_at < ?", [now])?;
+            c.execute("DELETE FROM flow_passes WHERE until < ?", [now])?;
             c.execute("DELETE FROM grant_secrets WHERE expires_at IS NOT NULL AND expires_at < ?", [now])?;
             // A chain's spent secrets are kept until they'd have ended: one used again until then
             // revokes the chain.
@@ -2342,7 +2502,7 @@ impl Store {
             }
             c.execute(&format!("DELETE FROM grants WHERE id IN ({ended})"), [day])?;
             // A connection that ended as long ago as the log keeps: nothing still points at it.
-            let gone = "SELECT id FROM grants WHERE kind = 'oauth' AND COALESCE(revoked_at, expires_at) < ?";
+            let gone = "SELECT id FROM grants WHERE (kind = 'oauth' OR parent IS NOT NULL) AND COALESCE(revoked_at, expires_at) < ?";
             for table in ["grant_secrets", "grant_networks", "approvals", "grant_names"] {
                 c.execute(&format!("DELETE FROM {table} WHERE grant_id IN ({gone})"), [before])?;
             }
@@ -2665,6 +2825,7 @@ impl Store {
                     params![now, "its refresh token was used again after it was spent: someone else may have a copy", grant_id],
                 )?;
                 c.execute("DELETE FROM grant_secrets WHERE grant_id = ?", [&grant_id])?;
+                revoke_children(c, &grant_id, now, "the connection it was made from was revoked")?;
                 return Ok(Outcome::Reused(grant_id));
             }
             if exp.is_some_and(|e| e <= now) || revoked.is_some() || grant_exp.is_some_and(|e| e <= now) {
@@ -2704,6 +2865,7 @@ impl Store {
                     client: None,
                     user: None,
                     connection: None,
+                    rule: None,
                 });
                 Err(Error::OAuth("invalid_grant", "this refresh token was just used: use the tokens that answer gave".into()))
             }
@@ -2732,6 +2894,7 @@ impl Store {
                     client: None,
                     user: None,
                     connection: None,
+                    rule: None,
                 });
                 Err(Error::OAuth("invalid_grant", "this refresh token was already used, so the connection was revoked: connect again".into()))
             }
@@ -2747,10 +2910,17 @@ impl Store {
             // A refresh token is the connection: revoking it ends the grant and every access token
             // it gave (RFC 7009 2.1), so a client's sign-out leaves nothing listed as live.
             let grant: Option<String> = c.query_row("SELECT grant_id FROM grant_secrets WHERE hash = ? AND kind = 'refresh'", [&h], |r| r.get(0)).optional()?;
+            // An exchanged child's own token is the child, as a refresh token is its connection:
+            // whoever handed it to a sub-agent ends it when the sub-agent is done.
+            let grant = match grant {
+                Some(g) => Some(g),
+                None => c.query_row("SELECT s.grant_id FROM grant_secrets s JOIN grants g ON g.id = s.grant_id WHERE s.hash = ? AND s.kind = 'token' AND g.parent IS NOT NULL", [&h], |r| r.get(0)).optional()?,
+            };
             match &grant {
                 Some(g) => {
                     c.execute("UPDATE grants SET revoked_at = ?, revoked_why = ? WHERE id = ? AND revoked_at IS NULL", params![now, "its client revoked it", g])?;
                     c.execute("DELETE FROM grant_secrets WHERE grant_id = ?", [g])?;
+                    revoke_children(c, g, now, "the token it was made from was revoked")?;
                 }
                 None => {
                     c.execute("DELETE FROM grant_secrets WHERE hash = ? AND kind = 'access'", [&h])?;

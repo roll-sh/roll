@@ -117,6 +117,7 @@ impl SessionRow<'_> {
             client: self.client.map(str::to_string),
             user: Some(self.by.user.clone()),
             connection: None,
+            rule: None,
         }
     }
 }
@@ -232,6 +233,7 @@ impl roll_auth::AuditLog for Products {
             client: None,
             user: by.user.clone(),
             connection: by.connection.as_deref().map(str::to_string),
+            rule: None,
         };
         write(&self.0, row);
     }

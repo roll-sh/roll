@@ -814,6 +814,7 @@ async fn ilm_rolls_an_index_over_on_its_own() {
 
 /// A reset asked of a node that doesn't own the branch runs on its owner, whose load carries it
 /// out under its claim (the commit points are fenced writes): either front reads the copy's data.
+/// So does a reset to a moment, whose undo copy and point-in-time copy are made there too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_branch_resets_on_its_owner() {
     use reqwest::Method;
@@ -835,6 +836,17 @@ async fn a_branch_resets_on_its_owner() {
     let other = if a.cluster.owns(&key) { &b } else { &a };
     let (s, v) = call(&http, Method::POST, format!("{}/v1/search/clusters/pv-rsf/reset", other.api), None, Some(json!({"from": "pv-rsf-copy"}))).await;
     assert_eq!(s, 200, "{v}");
+    for n in [&a, &b] {
+        let (s, v) = call(&http, Method::GET, format!("{}/docs/_doc/1", n.rest), auth, None).await;
+        assert_eq!((s, &v["_source"]["v"]), (200, &json!("A")), "{v}");
+    }
+    let t = search_control::control::now() + 1;
+    while search_control::meter::now_ms() <= t * 1000 + 5 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(put("C").await, 200);
+    let (s, v) = call(&http, Method::POST, format!("{}/v1/search/clusters/pv-rsf/reset", other.api), None, Some(json!({"at": t}))).await;
+    assert_eq!((s, &v["reset"]), (200, &json!("applied")), "{v}");
     for n in [&a, &b] {
         let (s, v) = call(&http, Method::GET, format!("{}/docs/_doc/1", n.rest), auth, None).await;
         assert_eq!((s, &v["_source"]["v"]), (200, &json!("A")), "{v}");

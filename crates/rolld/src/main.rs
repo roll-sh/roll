@@ -515,6 +515,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
                 // apps' search links read and issue as roll secrets' do (`SearchGuard`).
                 search.as_ref().map(|s| std::sync::Arc::new(secrets::SearchGuard { workspace: workspace.clone(), search: s.control.clone() })),
                 !auth.enforcing(),
+                &listeners,
             )
             .await?,
         ),
@@ -524,7 +525,9 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
     // The internal API: every product's routes, and a clear 404 for the ones that are off.
     let mut router = axum::Router::new();
     if let Some(p) = &postgres {
-        router = router.merge(api::router(p.control.clone()));
+        // A direct rotation of a branch's role waits for nothing roll apps runs with it.
+        let guard = apps::AppRoleGuard { postgres: p.control.clone(), apps: apps.as_ref().map_or_else(|| secrets::AppsAt::Not(cluster.clone()), |a| secrets::AppsAt::Here(a.apps.clone())) };
+        router = router.merge(api::router(p.control.clone()).layer(axum::middleware::from_fn_with_state(guard, apps::guard_app_role_rotation)));
     }
     if let Some(r) = &redis {
         router = router.merge(redis_control::api::router(r.control.clone()));
@@ -1361,7 +1364,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let home_arg = home.path().display().to_string();
-        let args = Args::parse_from(["rolld", "--home", &home_arg, "--api", &format!("127.0.0.1:{port}"), "--products", "tasks", "--secret-key-sealed", &format!("{set}:2")]);
+        let args = Args::parse_from(["rolld", "--home", &home_arg, "--api", &format!("127.0.0.1:{port}"), "--products", "tasks", "--secret-key-sealed", &format!("{set}:2:{}", roll_keyshares::deployment_key_check(KEY))]);
         // Its own runtime: rolld's startup isn't a Send future.
         std::thread::spawn(move || tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(run_with(args)));
         let (http, api) = (reqwest::Client::new(), format!("http://127.0.0.1:{port}"));

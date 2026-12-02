@@ -284,6 +284,7 @@ name = "apps-build"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "roll-net",
  "roll-secrets-ref",
  "serde",
  "serde_json",
@@ -291,6 +292,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "toml",
+ "url",
 ]
 
 [[package]]
@@ -7360,6 +7362,8 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
+ "chrono",
+ "chrono-tz",
  "crc32fast",
  "flate2",
  "getrandom 0.4.3",
@@ -7653,6 +7657,7 @@ dependencies = [
  "code-control",
  "code-preview",
  "code-sql",
+ "code-store",
  "flate2",
  "futures",
  "getrandom 0.4.3",
@@ -7664,6 +7669,7 @@ dependencies = [
  "image",
  "parking_lot",
  "percent-encoding",
+ "pg-storage",
  "roll-auth",
  "roll-cluster",
  "roll-intercept",

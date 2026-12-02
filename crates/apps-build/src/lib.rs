@@ -20,6 +20,7 @@ mod docker;
 mod dotnet;
 pub mod edge;
 mod elixir;
+mod fetches;
 pub mod expects;
 pub mod functions;
 mod generators;
@@ -52,6 +53,7 @@ mod version;
 use serde::{Deserialize, Serialize};
 
 pub use caches::{LAYERS_ARG, isolate_caches};
+pub use fetches::check_fetches;
 pub use tree::{DirTree, MapTree, SubTree, Tree};
 pub use node::{WorkspaceApp, workspace_app, workspace_deps};
 pub use uses::{Datastore, uses};
@@ -216,6 +218,79 @@ pub struct Plan {
     /// Its Node build writes source maps ([`source_maps`]): it starts with `--enable-source-maps`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub source_maps: bool,
+}
+
+/// An image a build starts from (`builder_image`, `run_image`, anything [`build_images`] finds
+/// in a Dockerfile), checked as `source.image`'s registry is: never a registry on this host or a
+/// private network (the daemon would fetch it, and say what answered), and never one of roll
+/// apps' own images (`roll-apps-…`: another service's build on this node's daemon, which a build
+/// without `--pull` resolves locally). The name only: a name that resolves to a private address
+/// is the daemon's to refuse.
+pub fn check_base(what: &str, image: &str) -> Result<(), String> {
+    let image = image.trim();
+    let no_digest = image.split('@').next().unwrap_or(image);
+    if let Some((first, rest)) = no_digest.split_once('/')
+        && !rest.is_empty()
+        && (first.contains('.') || first.contains(':') || first.eq_ignore_ascii_case("localhost"))
+        && url::Url::parse(&format!("http://{first}/")).map_or(true, |u| roll_net::literal_private_host(&u))
+    {
+        return Err(format!("{what}: {first} isn't a public registry"));
+    }
+    let name = no_digest.rsplit('/').next().unwrap_or(no_digest);
+    if name.to_ascii_lowercase().starts_with("roll-apps-") {
+        return Err(format!("{what}: {image} is one of roll apps' own images, never a base"));
+    }
+    Ok(())
+}
+
+/// Every image a Dockerfile pulls to build: its `FROM`s (not its own stages or `scratch`), a
+/// `COPY --from=<image>`, a `RUN --mount=…,from=<image>` and its `# syntax=` frontend, for
+/// [`check_base`]. A name made of a build argument (`FROM $BASE`) is left out: it's only known
+/// as the build runs, so it gets past this check.
+pub fn build_images(dockerfile: &str) -> Vec<String> {
+    let mut out = Vec::<String>::new();
+    let mut push = |i: &str| {
+        if !i.is_empty() && !i.contains('$') && !i.eq_ignore_ascii_case("scratch") && !out.iter().any(|o| o == i) {
+            out.push(i.to_string());
+        }
+    };
+    // Parser directives (as BuildKit reads them: at the top only), then its instructions one a
+    // line.
+    let (syntax, escape, n) = fetches::directives(dockerfile);
+    if let Some(s) = syntax {
+        push(s);
+    }
+    let body = dockerfile.lines().skip(n).collect::<Vec<_>>().join("\n");
+    let mut stages = Vec::<String>::new();
+    for line in fetches::instructions(&body, escape) {
+        let mut w = line.split_whitespace();
+        let Some(word) = w.next() else { continue };
+        if word.eq_ignore_ascii_case("FROM") {
+            let Some(image) = w.find(|t| !t.starts_with("--")) else { continue };
+            if !stages.contains(&image.to_ascii_lowercase()) {
+                push(image);
+            }
+            if let (Some(as_), Some(name)) = (w.next(), w.next())
+                && as_.eq_ignore_ascii_case("AS")
+            {
+                stages.push(name.to_ascii_lowercase());
+            }
+            continue;
+        }
+        let own = |f: &str| stages.contains(&f.to_ascii_lowercase()) || f.bytes().all(|b| b.is_ascii_digit());
+        for flag in w.take_while(|t| t.starts_with("--")) {
+            let (k, v) = flag.split_once('=').unwrap_or((flag, ""));
+            let from = match k.to_ascii_lowercase().as_str() {
+                "--from" if word.eq_ignore_ascii_case("COPY") || word.eq_ignore_ascii_case("ADD") => Some(v.trim_matches('"')),
+                "--mount" if word.eq_ignore_ascii_case("RUN") => v.split(',').find_map(|o| o.split_once('=').filter(|(k, _)| k.trim().eq_ignore_ascii_case("from")).map(|(_, v)| v.trim_matches('"'))),
+                _ => None,
+            };
+            if let Some(f) = from.filter(|f| !own(f)) {
+                push(f);
+            }
+        }
+    }
+    out
 }
 
 /// The images a Dockerfile builds on (its `FROM`s), for watching them move: not its own stages,

@@ -49,7 +49,26 @@ export interface Rule {
   paths?: string[];
   /** Secrets only: only these keys of its folders (`STRIPE_KEY`), never the folder as a whole. */
   keys?: string[];
+  /** Only during this window: outside it the rule doesn't match and the token's other rules decide. */
+  hours?: Hours;
   actions: Partial<Record<Action, Effect>>;
+}
+
+/** A rule's time window (docs/permissions.md, "Time windows"): `from` until `to` (HH:MM, `to` not included) on `days` (every day when left out), in the IANA zone `tz`. `from` after `to` crosses midnight. */
+export interface Hours {
+  days?: Day[];
+  from: string;
+  to: string;
+  tz: string;
+}
+
+export const DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"] as const;
+export type Day = (typeof DAYS)[number];
+
+/** A window in words: "mon–fri 09:00–18:00 Europe/Berlin". */
+export function describeHours(h: Hours): string {
+  const days = h.days?.length ? `${h.days.join(", ")} ` : "";
+  return `${days}${h.from}–${h.to} ${h.tz}`;
 }
 
 /**
@@ -298,8 +317,8 @@ export function approvalWhere(a: Pick<Approval, "environment" | "scope_path"> & 
 }
 
 /** Whether approving it can be remembered: it's about one resource, and roll's policy doesn't ask several people for it. */
-export const rememberable = (a: Pick<Approval, "resource" | "gates"> & { method?: string; args?: unknown; product?: string; scope_path?: string | null; scope_key?: string | null; route?: string }) =>
-  Boolean(a.resource && !a.resource.startsWith("new in ")) && !a.gates?.length && !accessRequest(a) && !lendsWholeEnvironment(a);
+export const rememberable = (a: Pick<Approval, "resource" | "gates"> & { method?: string; args?: unknown; product?: string; scope_path?: string | null; scope_key?: string | null; route?: string; flow?: string }) =>
+  Boolean(a.resource && !a.resource.startsWith("new in ")) && !a.gates?.length && !accessRequest(a) && !lendsWholeEnvironment(a) && !a.flow;
 
 /** Whether `a` lends a whole environment's secrets to another product's route, naming no key: approved once, never remembered (the server refuses), since every later call would reveal every key there. One naming its key (`scope_key`: apps' DNS token as `roll://production/KEY`) is remembered for that key. */
 export function lendsWholeEnvironment(a: { product?: string; scope_path?: string | null; scope_key?: string | null; route?: string }): boolean {
@@ -346,6 +365,8 @@ export type ApprovalState = "pending" | "approved" | "denied" | "expired" | "use
 export interface Approval {
   /** The route's own rule a lend's approval covers too (its own action asked as well): approving covers it, remembering keeps it. */
   also?: Rule | null;
+  /** The flow guard asked (its rules allow it), and why: approving lets that destination through for an hour, and it can't be remembered. */
+  flow?: string;
   id: string;
   grant_id: string;
   grant_name: string;
@@ -425,9 +446,39 @@ export interface AuditEvent {
   user?: string;
   /** The MCP connection that made it (`conn_…`): one agent session's rows share it. What the client sends back, so a label, never a proof. */
   connection?: string;
+  /** The rule that allowed or asked a request (none for a denial or any other kind of row). */
+  rule?: DecidedBy;
   /** The handle of the person who acted / the person it's about, when they're people (`usr_` ids). */
   actor_handle?: string;
   resource_handle?: string;
+}
+
+/**
+ * The rule that allowed or asked a request (docs/permissions.md, "Which rule decided"): one of the
+ * token's rules (its index, and a hash of all its rules then), a rule an approval allowed for a
+ * while, a person's session's rule, or none: the token asks for anything else.
+ */
+export type DecidedBy =
+  | { kind: "rule"; index: number; hash: string; text: Rule }
+  | { kind: "temporary"; approval?: string; text: Rule }
+  | { kind: "session"; text: Rule }
+  | { kind: "ask_otherwise" }
+  | { kind: "never"; index: number; text: Never; allowed_by?: DecidedBy };
+
+/** "The token's rule 2: Postgres · delete · pa", for an audit row. */
+export function decidedByText(d: DecidedBy): string {
+  switch (d.kind) {
+    case "rule":
+      return `The token's rule ${d.index + 1}: ${describeRule(d.text)}`;
+    case "temporary":
+      return `A rule ${d.approval ? `approval ${d.approval}` : "an approval"} allowed for a while: ${describeRule(d.text)}`;
+    case "session":
+      return `Their role: ${describeRule(d.text)}`;
+    case "ask_otherwise":
+      return "No rule: the token asks for anything else";
+    case "never":
+      return `Refused by guardrail ${d.index + 1}: ${describeNever(d.text)}${d.allowed_by ? `. ${decidedByText(d.allowed_by)} had allowed it` : ""}`;
+  }
 }
 
 export interface Preset {
@@ -506,19 +557,57 @@ export interface Policy {
   oauth_clients?: string[];
   /** Minutes a request that asks a person waits for one (1 to 1,440; 10 when left out). */
   approval_wait_minutes?: number | null;
+  /**
+   * The flow guard (docs/mcp.md): an agent's call that sends data out, once its token read outside
+   * text and private data in the last hour, asks a person ("ask", left out), is refused, or goes on.
+   */
+  flow_guard?: FlowGuard;
+  /** Guardrails: what nobody may do, whatever their token or role allows (only the operator's own token passes). */
+  never?: Never[];
+  /** Admins pass the guardrails too (off: they bind admins). Only the operator's own token turns it on. */
+  exempt_admins?: boolean;
 }
+
+/** One of the policy's guardrails (`never`): a rule's shape with no effect. */
+export interface Never {
+  product: string;
+  resources?: Rule["resources"];
+  actions: Action[];
+  environments?: string[];
+  paths?: string[];
+  keys?: string[];
+  /** Only requests made through roll's MCP server. */
+  agents_only?: boolean;
+  /** Why, shown in the refusal. */
+  reason?: string;
+}
+
+/** A guardrail in words: "never delete postgres in production (agents only)", as roll says it. */
+export function describeNever(n: Never): string {
+  const parts = [`never ${n.actions.join(", ")} ${n.product === "*" ? "anything" : n.product}`];
+  if (Array.isArray(n.resources)) parts.push(n.resources.map((r) => ("project" in r ? `project ${r.project}` : r.index ? `${r.id}/${r.index}` : r.id)).join(", "));
+  if (n.environments?.length) parts.push(`in ${n.environments.join(", ")}`);
+  if (n.paths?.length) parts.push(`under ${n.paths.join(", ")}`);
+  if (n.keys?.length) parts.push(`keys ${n.keys.join(", ")}`);
+  return `${parts.join(" ")}${n.agents_only ? " (agents only)" : ""}`;
+}
+
+export type FlowGuard = "ask" | "refuse" | "off";
 
 /** One of the policy's `agents_ask`: a product (or "*"), its actions and environments (all when left out). */
 export interface AskRule {
   product: string;
   actions?: Action[];
   environments?: string[];
+  /** Only during this window (all the time when left out). */
+  hours?: Hours;
 }
 
 /** An agents_ask rule in words: "postgres delete in prod*". */
 export function describeAskRule(r: AskRule): string {
   const what = `${r.product === "*" ? "anything" : r.product} ${r.actions?.length ? r.actions.join(", ") : "any action"}`;
-  return r.environments?.length ? `${what} in ${r.environments.join(", ")}` : what;
+  const where = r.environments?.length ? `${what} in ${r.environments.join(", ")}` : what;
+  return r.hours ? `${where}, ${describeHours(r.hours)}` : where;
 }
 
 /** A rule of the policy: requests it covers need `approvals` approvals from `approvers` (anyone who may decide when left out), never from the token's own person. */
@@ -608,6 +697,49 @@ function query(q: object): string {
   for (const [k, v] of Object.entries(q)) if (v !== undefined && v !== "") p.set(k, String(v));
   const s = p.toString();
   return s ? `?${s}` : "";
+}
+
+/** One principal that can do it (`GET /v1/access/reach`; docs/permissions.md, "Who can do X"). */
+export interface ReachLine {
+  kind: "operator" | "admin" | "person" | "everyone" | "token" | "oauth" | "machine_client" | "enterprise_app" | "workload";
+  id: string;
+  name: string;
+  user?: string;
+  handle?: string;
+  /** `ask`: a person approves each request. */
+  outcome: "allow" | "ask";
+  /** The first of its rules with that effect. */
+  rule?: Rule;
+  /** A person's: the project and role that give it, or their own resource. */
+  role?: { project: string; role: string } | { own: true };
+  ask_otherwise?: boolean;
+  expires_at?: number;
+  last_used_at?: number;
+}
+
+export interface Reach {
+  product: string;
+  resource: string | null;
+  action: Action;
+  lines: ReachLine[];
+  total: number;
+  /** The id to ask `after` for the next page. */
+  next: string | null;
+  /** Set when the product decides people's own reach itself: they aren't listed. */
+  people?: string;
+  /** A guardrail refuses it: everyone it binds is left out. */
+  never?: { index: number; text: string; entry: Never };
+  /** An agents-only guardrail refuses it through MCP: nobody left out. */
+  agents_never?: { index: number; text: string; entry: Never };
+}
+
+/** What gives a principal its reach, in words. */
+export function reachWhy(l: ReachLine): string {
+  if (l.role && "role" in l.role) return `${l.role.role} in ${l.role.project}`;
+  if (l.role) return "their own";
+  if (l.rule) return describeRule(l.rule);
+  if (l.ask_otherwise) return "asks for anything else";
+  return "everything";
 }
 
 /** Where the audit log streams to (a SIEM): signed batches of new rows, in order. */
@@ -886,6 +1018,9 @@ export const accessApi = {
   revoke: (id: string) => call<Grant>("DELETE", token(id)),
   /** The live tokens that need attention, each with its findings and their fixes. */
   checkup: () => call<Checkup[]>("GET", "/v1/access/checkup"),
+  /** Who can do one action on one resource, a page by id (an admin's; a person gets their own lines). */
+  whoCan: (q: { product: string; resource?: string; action: Action; environment?: string; index?: string; limit?: number; after?: string }) =>
+    call<Reach>("GET", `/v1/access/reach${query(q)}`),
   activity: (days = 7) => call<Activity>("GET", `/v1/access/activity?days=${days}`),
   /** The caller's newest `n` alerts, newest first (`?last=`: a person's are their own). */
   latestAlerts: async (n = 20) => (await call<{ events: Alert[] }>("GET", `/v1/access/alerts?last=${n}`)).events.slice().reverse(),
@@ -907,7 +1042,7 @@ export const accessApi = {
   denyToken: (id: string) => call<Grant>("POST", `${token(id)}/deny`),
   /** What the evaluator would decide for a request, without running it (`token`: the operator asks for one). */
   check: (method: string, path: string, opts: { body?: unknown; token?: string } = {}) =>
-    call<{ decision: "allow" | "ask" | "deny"; product?: string; action?: Action; resource?: string | null; route?: string; why?: string }>(
+    call<{ decision: "allow" | "ask" | "deny"; product?: string; action?: Action; resource?: string | null; route?: string; why?: string; rule?: DecidedBy | null; code?: "policy_never"; guardrail?: { index: number; text: string; entry: Never } }>(
       "POST",
       "/v1/access/check",
       { method, path, ...opts },
@@ -1047,6 +1182,7 @@ export function describeRule(r: Rule, projectName: (id: string) => string = (id)
   if (r.environments?.length) parts.push(r.environments.join(", "));
   if (r.paths?.length) parts.push(r.paths.join(", "));
   if (r.keys?.length) parts.push(`keys ${r.keys.join(", ")}`);
+  if (r.hours) parts.push(`only ${describeHours(r.hours)}`);
   return parts.join(" · ");
 }
 
@@ -1351,6 +1487,8 @@ export interface Draft {
   ids: Record<string, string[]>;
   /** The secrets rule's keys: only these, never a folder as a whole. */
   keys?: string[];
+  /** Every rule only during this window. */
+  hours?: Hours;
 }
 
 export const emptyDraft = (): Draft => ({ matrix: {}, project: null, environments: [], ids: {} });
@@ -1368,9 +1506,10 @@ export function draftOf(rules: Rule[]): Draft | null {
   if (rules.length === 0) return d;
   // Every rule shares the environments and has no paths; a product's rule may name its own
   // resources (ids); the others share one place (everything, or one project).
-  const envs = (r: Rule) => JSON.stringify(r.environments ?? []);
+  const envs = (r: Rule) => JSON.stringify([r.environments ?? [], r.hours ?? null]);
   if (new Set(rules.map(envs)).size !== 1 || rules.some((r) => r.paths?.length)) return null;
   d.environments = rules[0].environments ?? [];
+  if (rules[0].hours) d.hours = rules[0].hours;
   const placed = rules.filter((r) => onlyIds(r) === null);
   if (new Set(placed.map((r) => JSON.stringify(r.resources))).size > 1) return null;
   const res = placed[0]?.resources;
@@ -1403,6 +1542,7 @@ export function rulesOf(d: Draft): Rule[] {
       const r: Rule = { product, resources, actions: Object.fromEntries(Object.entries(actions).filter(([, e]) => e)) };
       if (d.environments.length) r.environments = d.environments;
       if (product === "secrets" && d.keys?.length) r.keys = d.keys;
+      if (d.hours) r.hours = d.hours;
       return r;
     });
 }

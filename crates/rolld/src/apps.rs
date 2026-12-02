@@ -616,6 +616,29 @@ impl Resources for RollResources {
         v["messages"].as_u64().ok_or_else(|| anyhow::anyhow!("the queue answered no message count"))
     }
 
+    /// A list's length or a sorted set's due members in a roll Redis, by roll Redis' own
+    /// `POST /v1/redis/databases/{id}/command` on rolld's API (forwarded to the database's owner
+    /// on a fleet). Only `LLEN` and `ZCOUNT` are ever sent; a key of another type is an error.
+    async fn redis_length(&self, redis: &str, what: &apps_control::model::RedisLength) -> anyhow::Result<u64> {
+        use apps_control::model::RedisLength;
+        let (base, token, http) = &self.api;
+        let command = match what {
+            RedisLength::List(key) => serde_json::json!(["LLEN", key]),
+            RedisLength::Due(key) => serde_json::json!(["ZCOUNT", key, "-inf", (code_sql::now_ms() / 1000).to_string()]),
+        };
+        let mut req = http.post(format!("{base}/v1/redis/databases/{}/command", urlencoding::encode(redis))).json(&serde_json::json!({ "command": command }));
+        if let Some(t) = token {
+            req = req.bearer_auth(t);
+        }
+        let resp = req.send().await?;
+        anyhow::ensure!(resp.status().is_success(), "the Redis answered {}", resp.status());
+        let v: serde_json::Value = resp.json().await?;
+        if let Some(e) = v["error"].as_str() {
+            anyhow::bail!("{}", e.chars().take(200).collect::<String>());
+        }
+        v["result"].as_u64().ok_or_else(|| anyhow::anyhow!("the Redis answered no count"))
+    }
+
     /// A server-managed group's next records (`GET …/topics/{t}/records?group=`, committed only
     /// by `commit`), keys, values and headers as base64 so bytes come back as they were.
     async fn read_group(&self, stream: &str, topic: &str, group: &str, consumer: &str, wait_ms: u64, limit: usize) -> anyhow::Result<Vec<apps_control::integrations::StreamRecord>> {
@@ -1026,6 +1049,11 @@ fn sealer(home: &Path, secret_key: Option<&str>) -> anyhow::Result<Sealer> {
     Sealer::new(&key)
 }
 
+/// The ports rolld's listeners answer on this host's loopback (bound there, or on every address).
+fn link_ports(listeners: &[(&'static str, std::net::SocketAddr)]) -> std::collections::BTreeSet<u16> {
+    listeners.iter().filter(|(_, a)| a.ip().is_loopback() || a.ip().is_unspecified()).map(|(_, a)| a.port()).filter(|p| *p != 0).collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn start(
     args: &crate::Args,
@@ -1040,6 +1068,7 @@ pub async fn start(
     products: crate::secrets::Api,
     search_guard: Option<Arc<crate::secrets::SearchGuard>>,
     open: bool,
+    listeners: &[(&'static str, std::net::SocketAddr)],
 ) -> anyhow::Result<AppsNode> {
     let a = &args.apps;
     let single = cluster.backend_name() == "memory";
@@ -1127,14 +1156,17 @@ pub async fn start(
             info!(cluster = %f.cluster, project = %f.codebuild_project, "apps: instances run as Fargate tasks, builds in CodeBuild");
             (apps_control::runtime::fargate::Fargate::new(f.clone()).await?, apps_control::runtime::codebuild::CodeBuild::new(f).await?)
         }
+        // Links to this host's loopback are served only on ports rolld's own listeners answer
+        // there: a URL a tenant wrote never makes the node relay anything else.
         None => (
-            Arc::new(apps_control::runtime::docker::Docker::new(home.join("apps").join("scratch"))),
+            Arc::new(apps_control::runtime::docker::Docker::new(home.join("apps").join("scratch")).with_link_ports(link_ports(listeners))),
             Arc::new(apps_control::runtime::docker::DockerBuilder::new(a.builds.max(1))),
         ),
     };
     let on_docker = runtime.name() == "docker";
     // A sandboxed runtime the daemon doesn't have refuses the start; the metadata endpoint is
-    // probed in the background (`ROLL_APPS_METADATA_CHECK=0` skips it).
+    // probed in the background (`ROLL_APPS_METADATA_CHECK=0` skips it), after what a probe of a
+    // process stopped mid-probe left is removed.
     runtime.check_node().await?;
     let deps = Deps {
         runtime,
@@ -1543,6 +1575,31 @@ mod tests {
         assert!(r.depth("orders", "nope").await.is_err(), "no such queue");
     }
 
+    /// A worker following a Redis queue reads a list's length, and Sidekiq's due jobs, from roll
+    /// Redis' own route; a key of another type is an error, never a length of 0.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_redis_queues_length_is_read_from_roll_redis() {
+        use apps_control::integrations::Resources;
+        use apps_control::model::RedisLength;
+        let home = tempfile::tempdir().unwrap();
+        let control = redis_control::Control::new(redis_control::RedisConfig::local(home.path().to_path_buf()), redis_server::persist::test_objects("apps-scale")).await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, redis_control::api::router(control)).await.unwrap() });
+        let http = reqwest::Client::new();
+        let db: serde_json::Value = http.post(format!("{base}/v1/redis/databases")).json(&serde_json::json!({ "name": "jobs" })).send().await.unwrap().json().await.unwrap();
+        let id = db["id"].as_str().unwrap().to_string();
+        let run = |cmd: serde_json::Value| http.post(format!("{base}/v1/redis/databases/{id}/command")).json(&serde_json::json!({ "command": cmd })).send();
+        assert!(run(serde_json::json!(["RPUSH", "queue:default", "a", "b", "c"])).await.unwrap().status().is_success());
+        assert!(run(serde_json::json!(["ZADD", "retry", "1", "due", "99999999999", "later"])).await.unwrap().status().is_success());
+        let r = RollResources { postgres: None, redis: None, api: (base.clone(), None, http.clone()), products: crate::secrets::Api::default(), branches: None, search_guard: None };
+        assert_eq!(r.redis_length(&id, &RedisLength::List("queue:default".into())).await.unwrap(), 3);
+        assert_eq!(r.redis_length(&id, &RedisLength::List("queue:none".into())).await.unwrap(), 0, "an empty queue");
+        assert_eq!(r.redis_length(&id, &RedisLength::Due("retry".into())).await.unwrap(), 1, "only the job whose time has come");
+        assert!(r.redis_length(&id, &RedisLength::List("retry".into())).await.is_err(), "a sorted set isn't a list");
+        assert!(r.redis_length("rd_none", &RedisLength::List("q".into())).await.is_err(), "no such Redis");
+    }
+
     /// A roll tasks tenant's link gets an API key of its own (never the tenant's first), its URL
     /// as roll previews' tenant branch names it, and its signing keys read with that key (the
     /// tenant's routes take only its own keys); unlinking deletes the key.
@@ -1583,4 +1640,85 @@ mod tests {
         r.unlink(LinkKind::Tasks, "shop", &m.kept).await.unwrap();
         assert_eq!(*seen.lock().unwrap(), [r#"key shop "roll apps svc_a""#, "deleted shop key_9"]);
     }
+}
+
+/// What pg-control's `POST /v1/projects/{id}/branches/{branch}/app-role {"rotate": true}` asks
+/// before it changes a branch's role's password: roll apps' deployments log in with it, and the
+/// role has one password, which stops working for new logins at once.
+#[derive(Clone)]
+pub struct AppRoleGuard {
+    pub postgres: Arc<pg_control::Control>,
+    pub apps: crate::secrets::AppsAt,
+}
+
+/// Refuses a direct rotation of a branch's role (409, as roll secrets' rotation of a Postgres
+/// link refuses) while roll apps runs with it: a service linking the database (the root branch's
+/// role; roll apps' own `…/links/postgres/{ref}/rotate` rotates it and redeploys them), an
+/// environment whose own data is the branch, or roll apps on other nodes of the fleet only (this
+/// one can't ask). roll apps' own rotation calls pg-control in process, never this route. Every
+/// other request goes on as it came.
+pub async fn guard_app_role_rotation(axum::extract::State(g): axum::extract::State<AppRoleGuard>, req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let named = {
+        let p: Vec<&str> = req.uri().path().trim_matches('/').split('/').collect();
+        match p.as_slice() {
+            ["v1", "projects", project, "branches", branch, "app-role"] if req.method() == axum::http::Method::POST => Some((decode(project), decode(branch))),
+            _ => None,
+        }
+    };
+    let Some((project, branch)) = named else { return next.run(req).await };
+    let (parts, body) = req.into_parts();
+    // pg-control's body is one flag: anything bigger is refused there too.
+    let Ok(bytes) = axum::body::to_bytes(body, 64 * 1024).await else {
+        return (axum::http::StatusCode::PAYLOAD_TOO_LARGE, axum::Json(serde_json::json!({ "error": "the body is larger than 64 KiB" }))).into_response();
+    };
+    let rotate = serde_json::from_slice::<serde_json::Value>(&bytes).is_ok_and(|v| v["rotate"] == true);
+    let req = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
+    if !rotate {
+        return next.run(req).await;
+    }
+    let refused = |status: axum::http::StatusCode, code: &str, why: String| (status, axum::Json(serde_json::json!({ "error": why, "code": code }))).into_response();
+    // A branch pg-control doesn't know is its own answer (404).
+    let Ok(b) = g.postgres.branch_in(&project, &branch) else { return next.run(req).await };
+    match &g.apps {
+        crate::secrets::AppsAt::Here(apps) => {
+            let asking = |e: apps_control::Error| refused(axum::http::StatusCode::SERVICE_UNAVAILABLE, "unavailable", format!("asking roll apps what runs with postgres {project}: {e}"));
+            let held = match apps.environments_holding("postgres", &b.id).await {
+                Ok(h) => h,
+                Err(e) => return asking(e),
+            };
+            if !held.is_empty() {
+                let envs: Vec<String> = held.iter().map(|(service, env)| format!("{service}'s {env}")).collect();
+                return refused(axum::http::StatusCode::CONFLICT, "conflict", format!("postgres {project}'s branch {} is the data of roll apps' environments {}, whose deployments log in with its role: a new password would cut their new connections, and roll apps rotates a service's link to the database, never an environment's own branch", b.name, envs.join(", ")));
+            }
+            // The root branch's role is what a service's link hands out.
+            let services = match b.parent_id.is_none() {
+                true => match apps.services_linking("postgres", &b.project_id).await {
+                    Ok(s) => s,
+                    Err(e) => return asking(e),
+                },
+                false => vec![],
+            };
+            if !services.is_empty() {
+                return refused(axum::http::StatusCode::CONFLICT, "conflict", format!("postgres {project}'s branch {}'s role is what roll apps' services {} log in with: a new password here would cut their new connections; rotate it through roll apps (POST /v1/apps/services/{}/links/postgres/{}/rotate, or roll secrets' rotation of the link), which redeploys them with it", b.name, services.join(", "), services[0], b.project_id));
+            }
+        }
+        crate::secrets::AppsAt::Not(cluster) => {
+            let cluster = cluster.clone();
+            match tokio::task::spawn_blocking(move || apps_control::rotate::runs_on(&cluster)).await {
+                Ok(Ok(false)) => {}
+                Ok(Ok(true)) => {
+                    return refused(axum::http::StatusCode::CONFLICT, "conflict", format!("roll apps runs on other nodes of this deployment and not on this one, so which of its deployments log in with postgres {project}'s credential can't be asked here: rotate it through a node that runs roll apps (ROLL_PRODUCTS with apps)"));
+                }
+                Ok(Err(e)) => return refused(axum::http::StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),
+                Err(e) => return refused(axum::http::StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),
+            }
+        }
+    }
+    next.run(req).await
+}
+
+/// A path segment as the router reads it (percent-decoded).
+fn decode(s: &str) -> String {
+    urlencoding::decode(s).map(|c| c.into_owned()).unwrap_or_else(|_| s.to_string())
 }

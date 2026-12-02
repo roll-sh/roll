@@ -904,24 +904,30 @@ roll secrets unseal                                   # each holder: their share
   over, and the log says why (never with a share).
 - **The key is checked against the setting and the store.** The key check is the first 32 hex
   characters of SHA-256(`roll-secrets:unseal:v1` ‖ the key), which reveals nothing of the key, and
-  the combined key must give it. roll secrets also records the deployment key's id (the
-  12-hex-character id customer-wrapped keys already carry) each time it opens with a key that
-  opens its data, and a rotation moves it on. The combined key must be the one recorded, or open a
-  project's data key. A store with nothing to check against yet (a new one) has only the setting's
-  check, and that's what it's for: shares that combine into any key at all can be made from the
-  split's id and threshold alone, both in the setting and in every share, so without it whoever
-  posted a threshold first would choose a new store's key. The check is 128 bits rather than the
-  key id because finding another key with a given 48-bit id is within reach of anyone who reads
-  the setting.
+  the combined key must give it. roll secrets also records the key's check in the store (with its
+  12-hex-character id, the one customer-wrapped keys already carry) each time it opens with a key
+  that opens its data, and a rotation moves it on. The combined key must have the check recorded,
+  or open a project's data key, whatever form the setting has. An id alone is never enough: the
+  id is 48 bits, and finding another key with a given id is within reach of anyone who reads it
+  (from the store, a backup or a customer-wrapped key), so shares forged for such a key would
+  otherwise unseal the node with a key of their maker's choosing. A store with nothing else to
+  check against (a new one, or one that recorded only an id and whose data keys are all
+  customer-wrapped) has only the setting's check, and that's what it's for: shares that combine
+  into any key at all can be made from the split's id and threshold alone, both in the setting
+  and in every share, so without it whoever posted a threshold first would choose the key.
 - **A setting from before the key check.** `roll secrets key split` printed `<split id>:<threshold>`
-  until December 2026, and rolld still takes it: a store that has opened before (it recorded its
-  key id, or has projects) checks the key itself, so existing nodes unseal as they did, with the
-  same shares. On a new store it unseals nothing: the last share is answered 409, and every share
-  is dropped. To move to the new form, unseal once as before: rolld logs the full setting with the
-  check (`roll_secret_key_sealed=<split id>:<threshold>:<key check>`; the check names the key, it
-  reveals nothing of it), so set that and restart, one node at a time. Or compute it on a machine
-  where the holders combine the key: `roll secrets key combine | roll secrets key split …` gives a
-  new split and its full setting (hand out its shares, and have holders destroy the old ones).
+  until December 2026, and rolld still takes it where the store can check the key itself: it
+  recorded the key's check (every store does each time it opens, from this version on), or a
+  project's data key opens with it. Existing nodes unseal as they did, with the same shares. Where
+  it can't (a new store, or one that recorded only the key's id, from before checks were recorded,
+  and has no data key sealed by the deployment key), it unseals nothing: the last share is
+  answered 409, every share is dropped, and it isn't counted as a failure. To move to the new form,
+  unseal once as before: rolld logs the full setting with the check
+  (`roll_secret_key_sealed=<split id>:<threshold>:<key check>`; the check names the key, it reveals
+  nothing of it), so set that and restart, one node at a time. Or compute it on a machine where
+  the holders combine the key: `roll secrets key combine | roll secrets key split …` gives a new
+  split and its full setting (hand out its shares, and have holders destroy the old ones). A store
+  answering 409 needs one of those, or one start with `ROLL_SECRET_KEY`, which records the check.
 - **Who may unseal.** The route needs no token (it's public in rolld's gate): before the key exists
   there's nothing to authenticate against, so the shares are the credential, as in Vault. One
   address may post 10 shares a minute; a split may fail 5 times an hour (failures are kept in the
@@ -943,6 +949,23 @@ roll secrets unseal                                   # each holder: their share
   every restart (a deploy, a crash, a rolling upgrade, one node at a time) needs a threshold of
   holders again. Where that's too much for routine restarts, KMS (`ROLL_SECRET_KEY_KMS`) is the
   unattended choice, with the shares kept for recovery.
+- **Beyond AWS KMS, and FIPS (decided 2026-12-02, not built yet).** AWS KMS is the only outside root
+  of trust today. These come next, in this order:
+  - **One wrapper interface for the deployment key.** AWS KMS becomes one implementation of it.
+    Then Google Cloud KMS and Azure Key Vault (Managed HSM where the customer has it), so a
+    deployment on any of the three clouds keeps its key in its own cloud. Then PKCS#11 (AWS
+    CloudHSM, Thales Luna, YubiHSM), for a key that never leaves FIPS 140-3 Level 3 hardware.
+    Then Vault/OpenBao Transit, for teams moving from Vault.
+  - **One wrapper at a time,** with `_PREVIOUS` for rotation, as `ROLL_SECRET_KEY_KMS` has now.
+    The key shares stay the recovery path whatever wraps the key.
+  - **A FIPS build** (`--features fips`) of `rolld` and `roll`. All their cryptography goes through
+    aws-lc-rs's FIPS 140-3 validated module (AES-256-GCM, HKDF-SHA256, SHA-2, HMAC, ECDSA P-256),
+    and TLS goes through rustls on that module. What the module can't do is refused, never done
+    another way. X25519 sealed resolves, for example, use a P-256 ECDH box in a FIPS build, and
+    the clients learn that from the answer.
+  - **Why this order:** customers ask first for their own cloud's KMS (Infisical, Doppler and 1Password
+    each offer AWS, GCP and Azure), then for HSM custody when an audit asks for it. A FIPS build is
+    a packaging choice that changes no format for anyone who doesn't use it.
 
 ## Model
 
@@ -1512,6 +1535,33 @@ project.
   source's `use-…` tags behind) and never takes `sensitive` off (`names::carried_tags`). A key
   whose only difference is the source's opt-ins is `same`. Past 16 tags, the source's last tags
   are the ones left behind, never the target's own.
+- **Review before it writes.** `{"dry_run": true}` in the same body answers 200 `PromotePlan` and
+  writes nothing: each key it would add or change (`what`: `added`, or `changed` for the value,
+  `comment`, `tags`, `link`, `expiry`) with fingerprints (the target's now → the one it would get,
+  only where the caller may reveal the key there, as a request's diff), and `request: true` when the
+  target takes changes only through approvals. A promote never removes a key: one only in the
+  target stays. A row's `per_environment` says why the key probably differs between the two by
+  design, so clients leave it unticked unless asked: the target's own credential (it's linked
+  there), a link to a resource of the source's (live or dynamic; a managed link gets a credential of
+  the target's own, so only a changed key counts), or, for a key the target already has, a name that
+  says it's an address (`*_URL`, `_URI`, `_DSN`, `_HOST`, `_HOSTNAME`, `_ENDPOINT`, `_DOMAIN`,
+  `_ORIGIN`) or a credential (a word `strength.rs` counts: `SECRET`, `PASSWORD`, `TOKEN`, `API_KEY`…).
+  A key the target lacks is what promoting is for, so its name never does. Doppler and Infisical
+  don't copy across environments blind either: Doppler's change requests show "the sets of secret
+  changes presented in a diff format" before anything merges
+  (<https://docs.doppler.com/docs/change-requests>), and Infisical's overview compares environments
+  side by side before a value moves
+  (<https://infisical.com/docs/documentation/platform/secrets-mgmt/project>).
+  - **Dashboard:** Compare ticks every key the plan would add or change except those with a
+    `per_environment` (shown beside the key), and Review lists the ticked keys as added or changed
+    with their fingerprints. A row's values are masked until its reveal, which reads both sides
+    through `…/secrets/{key}/value` (audited, so only for whoever may reveal them). Promoting
+    takes a confirm naming the target ("Promote 3 keys into Staging", or "Open a change request in
+    Production"). A folder's own Promote opens the same review with its selection ticked.
+  - **CLI:** `roll secrets promote` with no keys takes the keys without a `per_environment`
+    (`--all` takes those too; named keys are taken as named), prints them (`+` added, `~` changed,
+    fingerprints, then what it left out and why) and asks on a terminal. With no terminal it
+    refuses unless `--yes`. `--dry-run` only prints (`--json`: the plan).
 
 ## Links
 
@@ -1556,21 +1606,29 @@ A link is `{kind, ref, field, mode, options}`:
     product's own route is called in process through rolld's gate as whoever asked (a person as
     their session is now, a token as its rules; the operator and roll's own work, a leak's
     rotation, as the operator), so roll-access decides it as their own request would be (reveal
-    on the database), and the product's audit names them. Who can't be asked as (a workload
-    identity's login, a sync) gets a 403.
+    on the database; `admin` on the project for a Postgres link's, since roll MCP's #1585), and
+    the product's audit names them. Who can't be asked as (a workload identity's login, a sync)
+    gets a 403. A leak's automatic rotation goes as the operator.
   - **Recorded when it may have changed.** A product that fails after it swapped the credential
     (a 5xx; roll apps' 409 for a redeploy that failed and kept the new password) still moves
     every reader on: the folders' digests move, the syncs that push it check theirs, and the
     `secrets.rotate` row says it failed and may have changed (`rotation.failed`), before the
     error is the answer.
   - **One at a time, answered within a minute.** A rotation claims the resource
-    (`live_rotations`) before its product is asked; asking again while it runs answers that one
-    with a 202 and `pending: {kind, ref, started_at}`, and starts none. The request waits 50 s at
-    most (the edge cuts one at 100 s): past that it's a 202 with the same `pending`, and the
-    rotation goes on and records itself as it ends. `roll secrets rotate` says it's still going.
-    A claim lapses after 20 minutes (a node that stopped midway). A leak's rotation is never
-    answered by one already running (the leaked value may be the password it set): it fails with
-    a 409, and the leak's `rotation.failed` says so.
+    (`live_rotations`, with who asked and the key it was asked for) before its product is asked;
+    asking again while it runs answers that one with a 202 and
+    `pending: {kind, ref, started_at, key}`, and starts none. The request waits 50 s at most (the
+    edge cuts one at 100 s): past that it's a 202 with the same `pending`, whatever the link's mode
+    (a managed link's issue can be slow too), and the rotation goes on and records itself as it
+    ends. `roll secrets rotate` says it's still going. A leak's rotation is never answered by one
+    already running (the leaked value may be the password it set): it fails with a 409, and the
+    leak's `rotation.failed` says so.
+  - **Recorded when its node stopped.** A claim lapses after 20 minutes: its node stopped between
+    asking the product and recording the answer, so the credential may have changed. The
+    sweeper (every 5 s), or the next rotation that takes the claim over, records it in the write
+    that lets it go: a `secrets.rotate` row as whoever asked it, "the rotation started at … didn't
+    finish (its node stopped midway)", with `rotation.failed`, as for a product that failed after
+    the swap. Then every reader moves on, and the syncs that push it check theirs.
 - **`managed`** (an access key pair, a stream API key): roll secrets asks the product to issue a
   credential, stores it as the secret's value (encrypted, versioned), and can **rotate** it, on
   demand or every `rotate_days`. Rotation issues a new credential, makes it the current version, and
@@ -1738,7 +1796,7 @@ its network. Every credential of the link is one of two roles:
   (above), it's asked of the product as the caller:
   - **No roll apps service links the database** (or the link names a branch other than the
     root, whose role no service holds): roll Postgres' `POST …/app-role {"rotate": true}`
-    (`Control::rotate_app_role`; reveal on the project) sets a new one on the compute before
+    (`Control::rotate_app_role`; `admin` on the project since #1585) sets a new one on the compute before
     roll keeps it. Sessions the old one opened stay until they end, and the answer says that
     anything else holding the old URL (a `roll run`, a script, a value someone exported)
     connects again with the new one.
@@ -1755,8 +1813,10 @@ its network. Every credential of the link is one of two roles:
     redeploy: an environment with data of its own whose branch is the link's (roll apps rotates
     a service's link, never an environment's own branch), or roll apps running on other nodes
     of the deployment and not on the one that took the request (it can't ask which services
-    link the database: rotate it through a node that runs roll apps). A node with no roll apps
-    anywhere on its fleet goes straight to roll Postgres.
+    link the database: rotate it through a node that runs roll apps). roll apps counts as
+    running elsewhere while its notifier's lease is held: not expired, by a live member of the
+    cluster. So a fleet that turned roll apps off everywhere goes straight to roll Postgres once
+    that lease expires, and so does a node with no roll apps anywhere on its fleet.
 
   roll apps' own rotation of the link changes the same role, so a resolve reads the new one
   either way.
@@ -3887,7 +3947,7 @@ roll secrets mount   .env [--format dotenv|json] [--allow NAME] # a named pipe e
 roll secrets envs    ls | add NAME [--base ENV --ephemeral] | rename OLD NEW | rm NAME [--yes] | recover NAME | order A B C
 roll secrets history [KEY]   roll secrets rollback --to SEQ | --at TIME
 roll secrets diff    --from development --to staging | --file .env   # two environments, or a local copy
-roll secrets promote --from development --to staging [KEY…]
+roll secrets promote --from development --to staging [KEY… | --all] [--dry-run | --yes]   # lists what it adds and overwrites, then asks
 roll secrets audit   [--key KEY] [--format csv|jsonl] | verify [--since TIME] [--file F --jwks F]
 roll secrets events  [--kinds K,…] [--env ENV] [--after SEQ] [--follow]   # the events feed ("Events")
 roll secrets syncs   ls | add KIND --target name=value… | run ID | rm ID
@@ -4460,7 +4520,11 @@ webhook design do.
     once, through the same rotate path as `…/rotate` and the schedule, with **no grace**. The leaked value is the old one, so the old
     credential is retired now and revoked as soon as the new one is stored. A failed revoke goes to
     the sweeper and is retried a minute later. Whatever still holds the old value stops working
-    until it reads again.
+    until it reads again. A live link's resource is queued (`leak_rotations` state `queued`) and
+    rotated by the sweeper within seconds, each claimed in a write first: its product can take
+    minutes (roll apps redeploys for up to 15), and what found the leak (a change's read, the
+    merge queue, a land, a push scan) never waits for it. Its `rotation.succeeded` or
+    `rotation.failed` follows the `secret.leaked` event.
 - **Who may report a leak that rotates.** roll code's own finds (a change's added lines, a repo
   scan) rotate as `roll:leaks`: nobody's say-so starts them. A report (`POST …/leaks` with
   `leaked: true`) rotates a key only where the reporter itself may rotate it, `write` at its
@@ -7208,8 +7272,19 @@ approval). A request:
   principal with `admin`);
 - applies as one change when approved (`…/apply`), and only if no key it touches changed since it
   was opened (otherwise it is `stale` and must be refreshed);
-- can be applied without approvals by a caller with `admin` passing `{"bypass": true}`. The bypass
-  is recorded in the audit log.
+- can be applied without approvals by a caller with `admin` passing `{"bypass": true, "reason":
+  "…"}` (`roll secrets requests apply ID --bypass --reason …`). The reason is required (a 400
+  without one; at most 500 characters) and the audit log's `approval.bypass` row carries it
+  ("applied req_… without approval: <reason>"); a rollback's `bypass` takes one the same way. The
+  dashboard asks for it in a confirm step, never on a plain click;
+- names its author as the audit log does: `by` is an admin's session as its person (`usr_…`), a
+  token as itself (a request an admin opened before this was recorded as `operator` and answers
+  its person), `author` the person it counts as on approvals (a person's own token is them), and
+  `yours` says the caller opened it, so a client offers them no Approve (the API refuses their
+  review: "the author of a request can't review it"). The dashboard shows the project member's
+  handle for a `usr_…` and "waiting for another person" to its author;
+- shows a reviewer each item's value diff inline, masked until that row's reveal:
+  `…/requests/{id}/values?key=K&path=/f` answers that one item and audits only its key.
 
 Rotation of a managed link and dynamic leases on a protected environment don't need approval: they
 don't change what the secret is, only its credential.
@@ -7334,6 +7409,21 @@ approved it (in order: two people when a policy asks for two), and until when a 
 allows it. The dashboard's audit log and an environment's
 activity show it as "approved by …". This is how roll secrets does access requests (a time-boxed
 `reveal` an approver grants, as Infisical's and 1Password's): a token that asks for `reveal`.
+
+**Time-boxed elevation for people (decided 2026-12-02, not built yet).** This is the design in
+docs/members-v1-1.md, with option (a) of each of its open decisions:
+- **D13, off by default:** a project admin enables an elevation policy per project.
+- **D14, approvals:** 1, or 2 when the elevation reaches a protected environment, as change
+  requests count them.
+- **D15, admin accounts:** they may approve, as the operator anywhere.
+- **D16, what an elevation counts for:** doing the work only, never deciding for others (reviews,
+  accepts, `approve-run`, approvers, members, tokens, decoys).
+- **D17, length:** 8 hours by default, at most a day.
+
+Why: least privilege until someone asks for more, the same approval count as change requests, and
+no way for an elevation to approve its own escalations. These are Infisical's access requests',
+Akeyless's and Vault's control groups' defaults, or stricter. Each one can be loosened later
+without a migration.
 Listing metadata isn't audited. Revealing, exporting, resolving and every write are.
 
 **An admin account's session** acts with the operator's rights but is recorded as its person:
@@ -7771,15 +7861,15 @@ isn't in the workspace is 404.
 | `POST /environments/{env}/diff` | `{dotenv} \| {json}, path?` | `{added, changed, same, missing, references, linked}`: a local copy against the folder by fingerprint, names only (`reveal`, audited) |
 | `POST /environments/{env}/import` | `{dotenv \| json, path?, overwrite?, replace?, message?, request?, if_seq?}` (`json`'s array items may say `sensitive: true`: the key gets the tag) | 201 `Applied & {skipped}` or `{request, skipped}` |
 | `GET /environments/{env}/changes/{seq}?state=` | | `ChangeDetail` (a personal value's item only for its owner; 404 for a change that only wrote another person's; fingerprints only where the caller may reveal the key: `null` in an item, `""` in `state`) |
-| `POST /environments/{env}/rollback` | `{to?: seq, at?: ms, message?, bypass?}` | 201 `Applied` (shared keys and the caller's own personal values) |
+| `POST /environments/{env}/rollback` | `{to?: seq, at?: ms, message?, bypass?, reason?}` (`reason` required with `bypass`, audited) | 201 `Applied` (shared keys and the caller's own personal values) |
 | `GET /compare?from=&to=&path=` | | `Compare` |
-| `POST /environments/{env}/promote?from=` | `{path?, keys?, message?}` | 201 `Applied` |
+| `POST /environments/{env}/promote?from=` | `{path?, keys?, message?, dry_run?}` | 201 `Applied`; with `dry_run`, 200 `PromotePlan` and nothing written |
 | `GET /environments/{env}/requests?state=&limit=&before=` | | `Request[]`, newest first (200 at most); with `limit` (1-200) or `before`: `{requests: Request[], next?}`, `next` the next page's `before` while more may follow (`state` filters in SQL, one of `Request.state`'s or a 400, folder reach after it: a page is read again, 10 times at most, until it's full) |
 | `POST /environments/{env}/requests` | `Batch` | 201 `Request` of the shared ops (the caller's `type: "personal"` ops are written with it, needing no approval; 400 when there are no others) |
 | `GET /environments/{env}/requests/{id}` | | `Request` |
-| `GET /environments/{env}/requests/{id}/values` | | `RequestValue[]` (`reveal`; audited: the value now and the one proposed) |
+| `GET /environments/{env}/requests/{id}/values?key=&path=` | | `RequestValue[]` (`reveal`; audited: the value now and the one proposed; `key`: that item alone, 404 when the request doesn't change it) |
 | `POST /environments/{env}/requests/{id}/review` | `{verdict: "approve"\|"reject", comment?}` | `Request` |
-| `POST /environments/{env}/requests/{id}/apply` | `{bypass?}` | `Request` |
+| `POST /environments/{env}/requests/{id}/apply` | `{bypass?, reason?}` (`reason` required with `bypass`, audited) | `Request` |
 | `POST /environments/{env}/requests/{id}/close` | | `Request` |
 | `GET /links` | | `LinkTarget[]` |
 | `GET /leases` | | `Lease[]` |
@@ -8038,7 +8128,8 @@ type Cell = { fp: string; version: number; updated_at: number; link: Link | null
 type Compare = { from: string; to: string; path: string; rows: { key: string; status: "same" | "different" | "only_from" | "only_to" | "hidden"; from: number | null; to: number | null }[] };
 type Request = { id: string; environment: string; path: string; message: string; by: string; at: number; state: "open" | "approved" | "rejected" | "applied" | "closed" | "stale"; items: Item[]; reviews: { by: string; verdict: "approve" | "reject"; comment: string; at: number }[]; approvals: number; approvals_needed: number; applied_seq: number | null };
 type Compare = { from: string; to: string; path: string; rows: { key: string; status: "same" | "different" | "only_from" | "only_to"; from: number | null; to: number | null }[] };
-type Request = { id: string; environment: string; path: string; message: string; by: string; at: number; state: "open" | "approved" | "rejected" | "applied" | "closed" | "stale"; items: Item[]; reviews: { by: string; verdict: "approve" | "reject"; comment: string; at: number; gates?: (string | null)[]; person?: string /* the person behind by: a session and their own tokens are one approver */ }[]; approvals: number; approvals_needed: number; gates: { path?: string; approvals: number; approvers?: string[]; approved: number }[]; applied_seq: number | null; action?: "delete_environment" | "rotate"; outcome?: string /* a leak's rotation applied after its key was rotated meanwhile: "already rotated (…)", nothing issued */ };
+type Request = { id: string; environment: string; path: string; message: string; by: string /* usr_… for an admin's session, token:… */; author: string /* the person it counts as on approvals */; yours: boolean /* the caller opened it: no Approve */; at: number; state: "open" | "approved" | "rejected" | "applied" | "closed" | "stale"; items: Item[]; reviews: { by: string; verdict: "approve" | "reject"; comment: string; at: number; gates?: (string | null)[]; person?: string /* the person behind by: a session and their own tokens are one approver */ }[]; approvals: number; approvals_needed: number; gates: { path?: string; approvals: number; approvers?: string[]; approved: number }[]; applied_seq: number | null; action?: "delete_environment" | "rotate"; outcome?: string /* a leak's rotation applied after its key was rotated meanwhile: "already rotated (…)", nothing issued */ };
+type PromotePlan = { from: string; to: string; path: string; request: boolean /* it would open a change request */; rows: (Item & { per_environment?: string /* why it probably differs by design: left unticked */ })[] }; // POST …/promote with dry_run
 type FolderPolicy = { path: string; approvals: number; approvers: string[]; created_at: number; created_by: string };
 type LinkTarget = { kind: string; ref: string; name: string; fields: { field: string; label: string; modes: Link["mode"][]; secret: boolean; suggest: string; credential?: string }[] };
 type Lease = { id: string; environment: string; path: string; key: string; kind: "dynamic" | "retired"; link: Link | null; consumer: string; issued_at: number; expires_at: number; revoked_at: number | null };

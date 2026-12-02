@@ -16,7 +16,7 @@ import {
 } from "@/lib/search-api";
 import { AppShell } from "../app-shell";
 import { ago, btn, Connecting, EmptyPanel, ErrorNote, input, Offline, panel, primary, Stats } from "../ui";
-import { CredentialsOnce, SearchStateDot, SettingsFields, stateLabel, useAction, useSearchClusters } from "./shared";
+import { CredentialsOnce, keptNote, SearchStateDot, SettingsFields, stateLabel, useAction, useSearchClusters } from "./shared";
 
 export function SearchClusters() {
   const { info, clusters, deleted, offline, refresh } = useSearchClusters();
@@ -63,8 +63,8 @@ export function SearchClusters() {
           info={info}
           busy={busy === "create"}
           onCancel={() => setCreating(false)}
-          onCreate={async (name, settings) => {
-            const c = await run("create", () => searchApi.create(name, settings));
+          onCreate={async (name, settings, backups) => {
+            const c = await run("create", () => searchApi.create(name, backups ? settings : { ...settings, backups: false }));
             if (c) {
               setCreating(false);
               setCreated(c);
@@ -176,7 +176,9 @@ function ClusterList({
                     <span className={on ? "text-fg" : ""}>{formatCount(c.status.indices ?? c.indices)}</span>{" "}
                     {(c.status.indices ?? c.indices) === 1 ? "index" : "indices"} · {formatCount(c.status.docs ?? c.docs)} {(c.status.docs ?? c.docs) === 1 ? "doc" : "docs"}
                   </p>
-                  <p className="truncate">{formatBytes(c.stored_bytes)} stored</p>
+                  <p className="truncate" title={keptNote(c.kept_bytes) || undefined}>
+                    {formatBytes(c.stored_bytes)} stored{c.kept_bytes > 0 && ` · +${formatBytes(c.kept_bytes)} kept`}
+                  </p>
                 </div>
                 <div className="hidden min-w-0 font-mono text-[11px] text-subtle md:block">
                   <p className="truncate">
@@ -310,22 +312,27 @@ function CreateCluster({
 }: {
   info: SearchInfo;
   busy: boolean;
-  onCreate: (name: string, settings: SearchSettings) => void;
+  /** `backups`: false leaves out the daily backup policy (only offered when the node makes one). */
+  onCreate: (name: string, settings: SearchSettings, backups: boolean) => void;
   onCancel: () => void;
 }) {
   const [name, setName] = useState("");
   const [settings, setSettings] = useState<SearchSettings>({ ...info.defaults, protected: false });
+  const [backups, setBackups] = useState(true);
+  const days = info.backup_days;
   const valid = NAME_RE.test(name);
   return (
     <form
       className={`${panel} rise mt-6 space-y-5 p-5`}
       onSubmit={(e) => {
         e.preventDefault();
-        if (valid) onCreate(name, settings);
+        if (valid) onCreate(name, settings, days === 0 || backups);
       }}
     >
+      <p className="text-[13px] font-medium text-fg">New cluster</p>
       <div className="flex flex-wrap items-center gap-2">
         <input
+          aria-label="Cluster name"
           autoFocus
           value={name}
           onChange={(e) => setName(e.target.value.toLowerCase())}
@@ -342,6 +349,17 @@ function CreateCluster({
       </div>
       {name && !valid && <p className="text-[12px] text-danger">{NAME_HINT}</p>}
       <SettingsFields value={settings} onChange={setSettings} />
+      {days > 0 && (
+        <label className="flex items-start gap-2 text-[13px]">
+          <input type="checkbox" checked={backups} onChange={(e) => setBackups(e.target.checked)} className="mt-0.5 accent-accent" />
+          <span>
+            Daily backups, kept {days} day{days === 1 ? "" : "s"}
+            <span className="block text-[12px] text-subtle">
+              A snapshot policy (<span className="font-mono">cloud-snapshot-policy</span>) you can change or delete under Snapshots.
+            </span>
+          </span>
+        </label>
+      )}
       <p className="text-[12px] text-subtle">
         The name is the cluster&apos;s user name and host label, so it can&apos;t change later. Billed only while loaded:
         memory at {info.pricing.usd_per_gib_hour} USD per GiB-hour and {info.pricing.usd_per_million_requests} USD per
