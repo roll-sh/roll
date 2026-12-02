@@ -71,7 +71,10 @@ pub struct InProcess;
 /// Refused reads being coalesced, by cluster id, actor and address: how many came after the one
 /// that was recorded ([`REFUSED_WINDOW`]).
 #[derive(Default)]
-pub(crate) struct Refusals(Mutex<HashMap<(String, String, Option<IpAddr>), u64>>);
+pub(crate) struct Refusals(Mutex<HashMap<RefusalKey, u64>>);
+
+/// A cluster's id, a caller ([`Via::actor`]) and their address.
+type RefusalKey = (String, String, Option<IpAddr>);
 
 /// A request about one cluster: who makes it, from where, and what it turned out to do.
 #[derive(Debug)]

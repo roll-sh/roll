@@ -944,8 +944,14 @@ async fn the_front_cuts_off_http2_floods() {
     let addr = a.rest.trim_start_matches("http://").to_string();
     let connect = || async {
         let io = tokio::net::TcpStream::connect(&addr).await.unwrap();
-        let (send, conn) = h2::client::handshake::<_, bytes::Bytes>(io).await.unwrap();
+        let (send, conn) = h2::client::handshake(io).await.unwrap();
         (send, tokio::spawn(conn))
+    };
+    // The front ends the connection: its GOAWAY, or the socket closed under a client still
+    // writing what the front stopped reading.
+    let cut_off = |conn: tokio::task::JoinHandle<Result<(), h2::Error>>| async move {
+        let e = tokio::time::timeout(Duration::from_secs(10), conn).await.unwrap().unwrap().unwrap_err();
+        assert!(e.reason() == Some(h2::Reason::ENHANCE_YOUR_CALM) || e.is_io(), "{e}");
     };
     let get = |header: usize| {
         let mut r = axum::http::Request::get(format!("http://{addr}/"));
@@ -967,8 +973,7 @@ async fn the_front_cuts_off_http2_floods() {
     assert_eq!(next.await.unwrap().status(), 415, "the connection goes on, and HTTP/2 carries gRPC only");
     let (flood, _) = send.ready().await.unwrap().send_request(get(1 << 20), true).unwrap();
     assert!(flood.await.is_err());
-    let e = tokio::time::timeout(Duration::from_secs(10), conn).await.unwrap().unwrap().unwrap_err();
-    assert_eq!(e.reason(), Some(h2::Reason::ENHANCE_YOUR_CALM), "{e}");
+    cut_off(conn).await;
 
     let (mut send, conn) = connect().await;
     let mut opened = 0;
@@ -983,8 +988,7 @@ async fn the_front_cuts_off_http2_floods() {
             Err(_) => break,
         }
     }
-    let e = tokio::time::timeout(Duration::from_secs(10), conn).await.unwrap().unwrap().unwrap_err();
-    assert_eq!(e.reason(), Some(h2::Reason::ENHANCE_YOUR_CALM), "{e}");
+    cut_off(conn).await;
     assert!(opened < 10_000, "a client got through 10,000 resets");
 
     // Anyone else is served as before.
