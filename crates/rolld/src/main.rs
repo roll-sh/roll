@@ -61,7 +61,8 @@ struct Args {
     /// Host written into connection strings.
     #[arg(long, env = "ROLL_PUBLIC_HOST", default_value = "127.0.0.1")]
     public_host: String,
-    /// How computes reach this daemon (default: host.docker.internal on the API port).
+    /// How Postgres computes' fronts reach this daemon's WAL route over TCP (`http://host:port`).
+    /// Default: a unix socket under the Postgres home (macOS: host.docker.internal on the API port).
     #[arg(long, env = "ROLL_INTERNAL_URL")]
     internal_url: Option<String>,
     /// Memory per compute unit, in MiB (AWS sizing is 4096).
@@ -84,6 +85,12 @@ struct Args {
     /// Evict suspended branches to object storage after this many seconds.
     #[arg(long, env = "ROLL_EVICT_AFTER", default_value_t = 86_400)]
     evict_after: i64,
+    /// Whether the SQL console and `admin` grants' SQL run as a Postgres project's superuser, and
+    /// its connection string signs in through the proxy (docs/permissions.md). Default: yes,
+    /// except behind the edge (`ROLL_EDGE=1`, roll's hosted fleet), where that SQL runs as the
+    /// branch's own role and the proxy refuses the superuser's logins.
+    #[arg(long, env = "ROLL_POSTGRES_TENANT_SUPERUSER", value_parser = clap::builder::BoolishValueParser::new(), num_args = 0..=1, default_missing_value = "true")]
+    postgres_tenant_superuser: Option<bool>,
     /// Redis (RESP) listen address.
     #[arg(long, env = "ROLL_REDIS", default_value = "127.0.0.1:56380")]
     redis: SocketAddr,
@@ -1098,8 +1105,16 @@ async fn start_postgres(args: &Args, home: &std::path::Path, storage: &StorageCo
     config.public_port = args.proxy.port();
     config.mem_mb_per_cu = args.mem_per_cu;
     config.evict_after_s = args.evict_after;
-    config.internal_url = args.internal_url.clone().unwrap_or_else(|| format!("http://host.docker.internal:{}", args.api.port()));
+    // A unix socket where Docker can mount one into a container; Docker Desktop can't.
+    config.internal_url = args.internal_url.clone().unwrap_or_else(|| match cfg!(target_os = "macos") {
+        true => format!("http://host.docker.internal:{}", args.api.port()),
+        false => String::new(),
+    });
     config.storage = storage.clone();
+    config.tenant_superuser = args.postgres_tenant_superuser.unwrap_or_else(|| !auth::edge());
+    if !config.tenant_superuser {
+        info!("postgres: tenants never hold a project's superuser (SQL runs as the branch's own role; the proxy refuses the superuser's logins)");
+    }
     // Behind the edge, connection strings name the endpoint's public hostname.
     if let Some(p) = edge::Public::of(args) {
         p.postgres(&mut config);

@@ -63,6 +63,25 @@ roll code's secret lookups and roll previews all ask `trusts`.
 - With the system database (`ROLL_SYSTEM_DATABASE`), the data is Postgres, in the schema `workspace`.
   Nodes share it without leases, because every read-then-write is one `code_sql` write transaction.
 
+### Repositories
+
+A repository is part of its project, like a database: the dashboard has no page where one is made
+on its own. The New project dialog and the canvas's **Add → Repository** share one picker
+(`components/workspace/repo-picker.tsx`) and one way of making the pick real
+(`lib/project-repos.ts`): a repository roll code already has is placed as it is; one roll's GitHub
+App can see is connected first (roll code imports and mirrors it); a new one is made empty. A
+project takes as many as it has. `/dashboard/code` only shows every repository as a card with its
+project (and puts a loose one in a project); a repository's own pages lead back to the project in
+their crumb. A repository's first page (`components/code/repo-overview.tsx`) is what's in it: the
+files at the default branch's head and the README, with what it is and its latest landings beside
+them; an empty one says how to push the first commit. Cloning and connecting an agent are buttons
+in its header. roll code's pages take the content panel's whole width (`AppShell`'s `full`), so a file
+list, a README or a diff has the room; past 2000 px the README sits beside the files.
+A repository's Settings tab is a menu of sections with one section's sheets beside it
+(`components/code/repo-settings.tsx`; the open one is in the hash, `#settings/landing`). A change's
+page is its diff and reviews, with one rail for what decides whether it lands (blockers, checks,
+review, preview). Their panels are `Sheet` and `Part` in `components/code/shared.tsx`.
+
 ## Tables
 
 ```sql

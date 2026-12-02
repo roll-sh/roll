@@ -344,6 +344,11 @@ search-test-support = { path = "crates/search-test-support" }
 [patch.crates-io]
 kafka-protocol = { path = "vendor/kafka-protocol" }
 
+# The `Debug` canary's source scan reads every credential-holding crate's sources in tests;
+# unoptimised, it was half a second of the merge gate's secrets job.
+[profile.dev.package.roll-debug-scan]
+opt-level = 3
+
 # Tests generate RSA keys (web identity); unoptimised big-integer code makes that slow.
 [profile.dev.package.num-bigint-dig]
 opt-level = 3
