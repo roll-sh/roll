@@ -7432,6 +7432,7 @@ dependencies = [
  "roll-secrets",
  "roll-secrets-chain",
  "roll-secrets-ref",
+ "roll-secrets-wrap",
  "roll-workspace",
  "rustls-pemfile",
  "rustyline",
@@ -7758,6 +7759,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "roll-secrets-wrap"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "rand 0.8.8",
+ "reqwest",
+ "ring",
+ "rsa",
+ "serde",
+ "serde_json",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "roll-workspace"
 version = "0.1.0"
 dependencies = [
@@ -7868,6 +7886,7 @@ dependencies = [
  "roll-oidc",
  "roll-previews",
  "roll-secrets",
+ "roll-secrets-wrap",
  "roll-workspace",
  "rsa",
  "rusqlite",
