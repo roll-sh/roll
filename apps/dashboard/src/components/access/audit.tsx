@@ -72,6 +72,7 @@ export function Audit({ grant, product, resource }: { grant?: string; product?: 
             <option value="">Any decision</option>
             <option value="allow">Allowed</option>
             <option value="ask">Asked</option>
+            <option value="ask (flow guard)">Asked by the flow guard</option>
             <option value="deny">Denied</option>
           </select>
           <select value={filter.source ?? ""} onChange={set("source")} className={input}>
@@ -137,7 +138,7 @@ export function Audit({ grant, product, resource }: { grant?: string; product?: 
   );
 }
 
-const DECISION: Record<string, string> = { allow: "text-muted", sign_in: "text-muted", ask: "text-accent", deny: "text-danger", revoke: "text-danger", revoke_client: "text-danger" };
+const DECISION: Record<string, string> = { allow: "text-muted", sign_in: "text-muted", ask: "text-accent", "ask (flow guard)": "text-accent", deny: "text-danger", revoke: "text-danger", revoke_client: "text-danger" };
 
 function Row({ e, onResource, onConnection }: { e: AuditEvent; onResource: (resource: string) => void; onConnection: (connection: string) => void }) {
   const [open, setOpen] = useState(false);
@@ -147,7 +148,7 @@ function Row({ e, onResource, onConnection }: { e: AuditEvent; onResource: (reso
       <button onClick={() => setOpen((o) => !o)} aria-expanded={open} className="flex w-full items-center gap-3 px-4 py-2 text-left text-[12px] hover:bg-fg/[0.02]">
         <ChevronRight className={`size-3.5 shrink-0 text-subtle transition-transform duration-150 ${open ? "rotate-90" : ""}`} />
         <span className="w-16 shrink-0 text-subtle">{relative(e.at)}</span>
-        <span className={`w-24 shrink-0 truncate ${DECISION[e.decision] ?? "text-subtle"}`} title={e.decision}>{e.decision}</span>
+        <span className={`w-24 shrink-0 truncate ${DECISION[e.decision] ?? "text-subtle"}`} title={e.decision}>{e.rule?.kind === "never" ? "deny (policy)" : e.decision}</span>
         <span className="w-28 shrink-0 truncate">{auditWho(e)}</span>
         <span className="min-w-0 flex-1 truncate font-mono text-[11px]">{what}</span>
         <span className="hidden w-40 shrink-0 truncate text-muted sm:block">

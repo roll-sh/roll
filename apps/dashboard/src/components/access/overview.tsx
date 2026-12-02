@@ -23,9 +23,11 @@ import {
   ACTIONS,
   describeApprovalRule,
   describeAskRule,
+  describeNever,
   PRODUCTS,
   type ApprovalRule,
   type AskRule,
+  type Never,
   type Action,
   KEEP_OLD,
   startsLater,
@@ -40,6 +42,7 @@ import {
   type Catalog,
   type Grant,
   type Policy,
+  type FlowGuard,
   type McpClient,
   type Rule,
 } from "@/lib/access-api";
@@ -161,7 +164,7 @@ export function ConnectPanel({ token }: { token?: string }) {
         </span>
       }
     >
-      <div className="flex gap-1 overflow-x-auto border-b border-line px-3 [scrollbar-width:none]" role="tablist">
+      <div className="flex gap-1 overflow-x-auto scroll-fade-x border-b border-line px-3 [scrollbar-width:none]" role="tablist">
         {CLIENTS.map((c) => (
           <button
             key={c}
@@ -907,9 +910,17 @@ function PolicyPanel() {
           {box(Boolean(p.mcp_read_only), (v) => void save({ ...p, mcp_read_only: v }), "only read")}
           {box(Boolean(p.mcp_require_grant), (v) => void save({ ...p, mcp_require_grant: v }), "never with the admin token")}
         </PolicyRow>
+        <PolicyRow title="Sending data out after reading" note="An agent's token read outside text and private data in the last hour, then calls something that sends data out.">
+          <select value={p.flow_guard ?? "ask"} onChange={(e) => void save({ ...p, flow_guard: e.target.value as FlowGuard })} aria-label="Flow guard" className={input}>
+            <option value="ask">ask a person</option>
+            <option value="refuse">refuse</option>
+            <option value="off">let it through</option>
+          </select>
+        </PolicyRow>
         <div className="space-y-2 px-5 py-3">
           <ApprovalRules rules={p.approval_rules ?? []} save={(approval_rules) => save({ ...p, approval_rules })} />
           <AgentAsks rules={p.agents_ask ?? []} save={(agents_ask) => save({ ...p, agents_ask })} />
+          <Guardrails list={p.never ?? []} save={(never) => save({ ...p, never })} />
           <OAuthClients list={p.oauth_clients ?? []} save={(oauth_clients) => save({ ...p, oauth_clients })} />
         </div>
         {error && (
@@ -1005,6 +1016,75 @@ function AgentAsks({ rules, save }: { rules: AskRule[]; save: (next: AskRule[]) 
 }
 
 /**
+ * Guardrails (the policy's never): what nobody may do, whatever their token or role allows, as
+ * AWS's control policies say it. Admins add them; only the operator's own token removes one, so
+ * roll's answer (a 403) is shown when an admin tries.
+ */
+function Guardrails({ list, save }: { list: Never[]; save: (next: Never[]) => Promise<void> }) {
+  const [adding, setAdding] = useState(false);
+  const [product, setProduct] = useState("postgres");
+  const [action, setAction] = useState<Action>("delete");
+  const [env, setEnv] = useState("production");
+  const [agents, setAgents] = useState(false);
+  const add = async () => {
+    const envs = env.split(",").map((x) => x.trim()).filter(Boolean);
+    const entry: Never = { product, actions: [action] };
+    if (envs.length) entry.environments = envs;
+    if (agents) entry.agents_only = true;
+    await save([...list, entry]);
+    setAdding(false);
+  };
+  return (
+    <div className="flex flex-wrap items-center gap-2 text-[12px] text-muted">
+      <span>Nobody may, whatever their token or role:</span>
+      {list.length === 0 && !adding && <span className="text-subtle">no guardrails</span>}
+      {list.map((n, i) => (
+        <span key={i} className="flex items-center gap-1 rounded-md border border-line px-2 py-0.5" title={n.reason}>
+          {describeNever(n)}
+          <button onClick={() => void save(list.filter((_, j) => j !== i))} className="text-subtle hover:text-fg" aria-label={`Remove ${describeNever(n)}`}>
+            ×
+          </button>
+        </span>
+      ))}
+      {adding ? (
+        <span className="flex flex-wrap items-center gap-1.5" onKeyDown={enterSubmits(true, () => void add())}>
+          <select value={action} onChange={(e) => setAction(e.target.value as Action)} className={input} aria-label="Action">
+            {ACTIONS.map((a) => (
+              <option key={a} value={a}>
+                {a}
+              </option>
+            ))}
+          </select>
+          <select value={product} onChange={(e) => setProduct(e.target.value)} className={input} aria-label="Product">
+            {PRODUCTS.map((p) => (
+              <option key={p} value={p}>
+                {productName(p)}
+              </option>
+            ))}
+          </select>
+          in
+          <input value={env} onChange={(e) => setEnv(e.target.value)} placeholder="every environment" className={`${input} w-32`} aria-label="Environments" />
+          <label className="flex items-center gap-1">
+            <input type="checkbox" checked={agents} onChange={(e) => setAgents(e.target.checked)} />
+            agents only
+          </label>
+          <button onClick={() => void add()} className={primary}>
+            Add
+          </button>
+          <button onClick={() => setAdding(false)} className="text-subtle hover:text-fg">
+            Cancel
+          </button>
+        </span>
+      ) : (
+        <button onClick={() => setAdding(true)} className="text-accent hover:underline">
+          Add a guardrail…
+        </button>
+      )}
+    </div>
+  );
+}
+
+/**
  * The OAuth clients that may connect (the policy's oauth_clients): Atlassian's allowlist of AI
  * clients. Empty: any client a person consents to.
  */
@@ -1032,7 +1112,7 @@ function OAuthClients({ list, save }: { list: string[]; save: (next: string[]) =
         value={entry}
         onChange={(e) => setEntry(e.target.value)}
         onKeyDown={(e) => e.key === "Enter" && void add()}
-        placeholder="claude.ai, localhost, device, cursor:"
+        placeholder="one at a time: claude.ai, cursor:"
         className={`${input} w-80 max-w-full font-mono text-[12px]`}
         aria-label="An OAuth client that may connect"
       />

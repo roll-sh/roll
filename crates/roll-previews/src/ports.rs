@@ -77,6 +77,14 @@ pub trait Brancher: Send + Sync {
     /// out once).
     async fn branch(&self, parent: &str, name: &str, mode: Mode) -> anyhow::Result<Branched>;
 
+    /// Branch `parent` as `name` holding its structure and the rows `rules` choose, every
+    /// foreign key holding ([`Mode::Subset`]), or find the branch of `parent` already named `name`
+    /// and make its rows that subset again (a crash may have left it half copied). Only for a
+    /// kind that [`Kind::has_subset_mode`].
+    async fn subset(&self, _parent: &str, _name: &str, _rules: &crate::settings::SubsetRule) -> anyhow::Result<Branched> {
+        anyhow::bail!("a {} branch can't be a subset", self.kind().as_str())
+    }
+
     /// Make `branch` the parent's current state again. Its ref may be new.
     async fn reset(&self, parent: &str, branch: &str, kept: Option<&str>, name: &str, mode: Mode) -> anyhow::Result<Branched>;
 
@@ -685,7 +693,7 @@ pub trait Source: Send + Sync {
     /// `push` events, and its landings): only their projects are discovered until the next sweep.
     /// A source that can't say which answers `missed`, and every project is.
     fn repos_changed(&self) -> ReposChanged {
-        ReposChanged { repos: Vec::new(), missed: true }
+        ReposChanged { missed: true, ..Default::default() }
     }
 }
 
@@ -697,6 +705,18 @@ pub struct ReposChanged {
     /// Some may have gone unheard (the feed lagged, or a repo couldn't be read): every project is
     /// discovered.
     pub missed: bool,
+    /// The branches pushed meanwhile, and by whom: a new note on a branch's or main's preview
+    /// tells its last pusher ([`crate::store::Store::branch_pusher`]).
+    pub pushes: Vec<BranchPush>,
+}
+
+/// A push to a branch roll code took ([`ReposChanged::pushes`]): its repo (`owner/name`), the
+/// branch, and who pushed it (roll code's handle for them, never a provider's login).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchPush {
+    pub repo: String,
+    pub branch: String,
+    pub pusher: String,
 }
 
 /// The work items a [`Source`] said changed ([`Source::work_changed`]).

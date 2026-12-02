@@ -54,6 +54,7 @@ PUT /v1/previews/projects/{project}/settings secrets        which roll secrets e
 PUT /v1/previews/projects/{project}/settings env            values every preview's services get, API keys among them: a person's (keys go in roll secrets)
 PUT /v1/previews/projects/{project}/settings release_checks  runs the project's release with its secrets on fresh branches of production's data at every head, and can keep changes from landing: a person's call (the rules form)
 PUT /v1/previews/projects/{project}/settings replay_writes  keeps request bodies (what visitors typed) of previews' writes, sealed, and replays them: a person's
+PUT /v1/previews/projects/{project}/settings subset         which production rows previews copy, and SQL run on production to choose them: a person's (the rules form)
 PUT /v1/previews/projects/{project}/settings replay_login   signs replays in to the app with the previews' own secrets (a test user's password, pasted, a variable or a roll:// reference read as its writer): a person's
 PUT /v1/previews/projects/{project}/settings rehearse_when_queued  runs the project's release with its secrets on fresh branches of production's data: a person's
 PUT /v1/previews/projects/{project}/settings env_for        per-branch variable values, API keys among them: a person's (as env)
@@ -76,3 +77,4 @@ PUT /v1/secrets/projects/{project}/environments/{env} branches an ephemeral envi
 POST /v1/search/clusters/{id}/chat/{profile} stream                             server-sent events as the answer comes: a tool answers once, with the whole answer
 POST /v1/access/check rules                                                       rules nobody holds yet, for a file of tests or a Terraform plan (roll token test, data.roll_access_check): the tool checks this connection's own
 POST /v1/access/check ask_otherwise                                               goes with rules (above)
+POST /v1/access/check agent                                                       the tool's own call is an agent's: the check meets the agents-only guardrails already

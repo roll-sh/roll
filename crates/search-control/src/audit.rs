@@ -253,7 +253,9 @@ pub const ALLOWLIST_SET: &str = "cluster.allowlist.set";
 /// the caller's behalf, so its IP allowlist doesn't decide them. Each is a pattern past the
 /// cluster, with everything under it.
 /// Branching isn't one: a branch is a copy of the cluster's data, so the parent's list decides it.
-const MANAGEMENT: &[&str] = &["/password", "/unload", "/restore", "/reset", "/usage", "/metrics", "/audit", "/keys", "/browser-keys", "/remotes", "/alerts", "/site-verifications"];
+/// Nor is a reset: it puts a copy's data in the cluster, so the cluster's list and the copy's
+/// decide it.
+const MANAGEMENT: &[&str] = &["/password", "/unload", "/restore", "/usage", "/metrics", "/audit", "/keys", "/browser-keys", "/remotes", "/alerts", "/site-verifications"];
 
 /// The pattern past the cluster (`/keys/{key}` of `/v1/search/clusters/{id}/keys/{key}`).
 fn tail(pattern: &str) -> Option<&str> {

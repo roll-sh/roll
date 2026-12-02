@@ -22,6 +22,15 @@ impl Resolver for Endpoints {
     }
 }
 
+/// Postgres projects named `prod-…` are production's.
+struct PostgresProjects;
+
+impl Resolver for PostgresProjects {
+    fn resolve(&self, _kind: &str, id: &str) -> Option<Resolved> {
+        id.starts_with("prod-").then(|| Resolved { id: id.to_string(), environment: Some("production".into()), ..Default::default() })
+    }
+}
+
 /// Every repo's default branch is `main`.
 struct DefaultBranch;
 
@@ -248,6 +257,7 @@ impl Daemon {
         let mut resolvers = Resolvers::default();
         resolvers.by_kind.insert("endpoint", Arc::new(Endpoints));
         resolvers.by_kind.insert("default-branch", Arc::new(DefaultBranch));
+        resolvers.by_kind.insert("postgres-project", Arc::new(PostgresProjects));
         resolvers.workspace = Some(Arc::new(WorkspaceResolver(workspace.clone())));
         // Previews keep each preview's project themselves: `pv_in_<project>` is in `<project>`.
         resolvers.project_fn("previews", |id: &str| id.strip_prefix("pv_in_").map(String::from));
@@ -347,7 +357,7 @@ impl Daemon {
     /// [`Daemon::via_mcp`] with the answer's body.
     async fn via_mcp_body(&self, token: &str, method: Method, path: &str) -> (StatusCode, Value) {
         let mut req = Request::builder().method(method).uri(path).header("authorization", format!("Bearer {token}")).body(Body::empty()).unwrap();
-        req.extensions_mut().insert(roll_access::evaluate::McpCall { tool: "test_tool".into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false });
+        req.extensions_mut().insert(roll_access::evaluate::McpCall { tool: "test_tool".into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false });
         let resp = self.router.clone().oneshot(req).await.unwrap();
         let status = resp.status();
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
@@ -357,7 +367,7 @@ impl Daemon {
     /// A request roll's MCP server makes for a tool call (its `McpCall` extension), with `token`.
     async fn via_mcp(&self, token: &str, method: Method, path: &str) -> StatusCode {
         let mut req = Request::builder().method(method).uri(path).header("authorization", format!("Bearer {token}")).body(Body::empty()).unwrap();
-        req.extensions_mut().insert(roll_access::evaluate::McpCall { tool: "test_tool".into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false });
+        req.extensions_mut().insert(roll_access::evaluate::McpCall { tool: "test_tool".into(), args: Arc::new(json!({})), ip: None, elicits: false, client: None, connection: None, quiet: false, unattended: false, egress: false });
         self.router.clone().oneshot(req).await.unwrap().status()
     }
 
@@ -2272,7 +2282,8 @@ async fn the_rule_that_decided_is_named() {
     assert_eq!(d.call(&token, Method::GET, "/v1/projects", None).await.0, StatusCode::OK);
     assert_eq!(d.call(&token, Method::DELETE, "/v1/projects/pa", None).await.0, StatusCode::OK);
     assert_eq!(d.call(&token, Method::DELETE, "/v1/projects/pb", None).await.0, StatusCode::FORBIDDEN);
-    let log = d.audit_until(&format!("/v1/access/audit?grant={grant}"), |l| l.as_array().is_some_and(|l| l.len() >= 3)).await;
+    // Its three requests and its making (`create`).
+    let log = d.audit_until(&format!("/v1/access/audit?grant={grant}"), |l| l.as_array().is_some_and(|l| l.len() >= 4)).await;
     let row = |action: &str, decision: &str| log.as_array().unwrap().iter().find(|e| e["action"] == action && e["decision"] == decision).map(|e| e["rule"].clone()).unwrap_or_else(|| panic!("{log}"));
     let (read, delete) = (row("read", "allow"), row("delete", "allow"));
     assert_eq!((&read["kind"], &read["index"], &read["text"]), (&json!("rule"), &json!(0), &stored["rules"][0]), "{log}");
@@ -2575,6 +2586,9 @@ async fn a_token_narrows_itself_for_a_sub_agent() {
     let ends = chrono::Utc::now().timestamp_millis() + 30 * 60_000;
     let both = json!([{ "product": "workspace", "resources": "*", "actions": { "read": "allow", "write": "allow" } }]);
     let (parent, parent_id) = d.token(both.clone(), json!({ "expires_at": ends })).await;
+    // The flow guard's marks are the family's (docs/mcp.md, "Flow guard"): a child starts with its
+    // parent's, so a fresh child never sends out what its parent read.
+    d.access.mark(&parent_id, roll_access::flow::Mark::Untrusted, "an issue").await;
     let reads = json!([{ "product": "workspace", "resources": "*", "actions": { "read": "allow" } }]);
     let exchange = |subject: String, rules: Value| {
         let d = &d;
@@ -2608,6 +2622,13 @@ async fn a_token_narrows_itself_for_a_sub_agent() {
     let grandchild = got["access_token"].as_str().unwrap().to_string();
     assert_eq!(d.call(&grandchild, Method::GET, "/v1/workspace/projects", None).await.0, StatusCode::OK);
     assert_eq!(exchange(grandchild.clone(), reads).await.1["error"], "invalid_grant", "two deep at most");
+    // A grandchild's read marks the whole family: its answers reach its parents' agents.
+    let grandchild_id = got["grant_id"].as_str().unwrap().to_string();
+    d.access.mark(&grandchild_id, roll_access::flow::Mark::Private, "a query").await;
+    let now = chrono::Utc::now().timestamp_millis();
+    for id in [&parent_id, &child_id, &grandchild_id] {
+        assert_eq!(d.access.store.get(id).unwrap().taint.both(now), Some(("an issue", "a query")), "{id}");
+    }
 
     // The exchange is on the parent's audit log, naming the child.
     let log = d.audit_until(&format!("/v1/access/audit?grant={parent_id}"), |l| l.as_array().is_some_and(|r| r.iter().any(|e| e["decision"] == "exchange"))).await;
@@ -2718,6 +2739,10 @@ async fn a_link_or_a_branch_needs_rights_on_what_it_takes() {
         let scale = json!({ "run": { "scale": { "vhost": "orders", "queue": "jobs" } } });
         let (s, e) = d.call(&reader, Method::PATCH, "/v1/apps/services/svc_a", Some(scale)).await;
         assert_eq!((s, e["needs"]["product"].as_str(), e["needs"]["action"].as_str()), (StatusCode::FORBIDDEN, Some("queues"), Some("read")), "{e}");
+        // Or on a Redis queue's length: read on that Redis.
+        let scale = json!({ "run": { "scale": { "redis": "rd_jobs", "sidekiq": "default" } } });
+        let (s, e) = d.call(&reader, Method::PATCH, "/v1/apps/services/svc_a", Some(scale)).await;
+        assert_eq!((s, e["needs"]["product"].as_str(), e["needs"]["action"].as_str()), (StatusCode::FORBIDDEN, Some("redis"), Some("read")), "{e}");
         // A stream pushed to a web service: read on it (apps consumes it for the service), and write
         // with a dead-letter topic (apps appends to it).
         let push = |dead: bool| {
@@ -4220,6 +4245,62 @@ async fn a_second_index_is_reached_only_where_the_rules_allow_it() {
     assert!(bobs(json!([{ "product": "search", "resources": "*", "actions": { "read": "allow" } }])).await);
 }
 
+/// The policy's guardrails (`never`) refuse what they name for everyone, whatever their token or
+/// role allows: a token, an admin signed in, an approval given before; an agents-only one only an
+/// agent's call. `/check` says so, and only the operator's own token passes, and takes one away.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guardrail_refuses_everyone_but_the_operators_token() {
+    let d = Daemon::new(50);
+    let (token, grant) = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "read": "allow", "delete": "allow" } }]), json!({})).await;
+    let (asker, _) = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "delete": "ask" } }]), json!({})).await;
+    // An approval given before the guardrail.
+    let (s, out) = d.call(&asker, Method::DELETE, "/v1/projects/prod-db", None).await;
+    assert_eq!((s, out["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "{out}");
+    let approval = out["approval"].as_str().unwrap().to_string();
+    assert_eq!(d.call(OPERATOR, Method::POST, &format!("/v1/access/approvals/{approval}/approve"), None).await.0, StatusCode::OK);
+
+    let never = json!([{ "product": "postgres", "actions": ["delete"], "environments": ["production"], "reason": "production databases are deleted by hand" }]);
+    let (s, e) = d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "never": [{ "product": "postgres", "actions": ["delete"], "paths": ["//"] }] }))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "a guardrail is held to a rule's checks: {e}");
+    assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "never": never }))).await.0, StatusCode::OK);
+
+    let refused = |(s, out): (StatusCode, Value)| {
+        assert_eq!((s, out["code"].as_str(), out["guardrail"]["index"].as_u64()), (StatusCode::FORBIDDEN, Some("policy_never"), Some(0)), "{out}");
+    };
+    refused(d.call(&token, Method::DELETE, "/v1/projects/prod-db", None).await);
+    assert_eq!(d.call(&token, Method::DELETE, "/v1/projects/pa", None).await.0, StatusCode::OK, "outside production");
+    refused(d.send(&asker, Method::DELETE, "/v1/projects/prod-db", None, &[("x-roll-approval", &approval)]).await);
+    d.people.add("usr_root", "root");
+    d.people.set_admin("usr_root", true);
+    refused(d.as_user("usr_root", Method::DELETE, "/v1/projects/prod-db", None).await);
+    let log = d.audit_until("/v1/access/audit?decision=deny", |l| l.to_string().matches("\"never\"").count() >= 3).await;
+    let row = log.as_array().unwrap().iter().find(|r| r["grant_id"] == grant.as_str()).unwrap();
+    assert_eq!((row["rule"]["kind"].as_str(), row["rule"]["index"].as_u64(), row["rule"]["allowed_by"]["kind"].as_str()), (Some("never"), Some(0), Some("rule")), "{row}");
+
+    // `/check` answers it, naming the entry.
+    let (_, c) = d.call(OPERATOR, Method::POST, "/v1/access/check", Some(json!({ "method": "DELETE", "path": "/v1/projects/prod-db", "token": grant }))).await;
+    assert_eq!((c["decision"].as_str(), c["guardrail"]["index"].as_u64()), (Some("deny"), Some(0)), "{c}");
+    // Who can: only the operator's token, and the answer names the entry.
+    let (_, r) = d.call(OPERATOR, Method::GET, "/v1/access/reach?product=postgres&resource=prod-db&action=delete", None).await;
+    assert_eq!((ids(&r["lines"]), r["never"]["index"].as_u64()), (vec!["operator"], Some(0)), "{r}");
+
+    // An admin adds guardrails but never takes one away; the operator's token does.
+    let both = json!([never[0], { "product": "postgres", "actions": ["read"], "agents_only": true }]);
+    assert_eq!(d.as_user("usr_root", Method::PUT, "/v1/access/policy", Some(json!({ "never": both }))).await.0, StatusCode::OK);
+    let (s, e) = d.as_user("usr_root", Method::PUT, "/v1/access/policy", Some(json!({ "never": [] }))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{e}");
+
+    // Agents only: the token's MCP call is refused, its own API call isn't.
+    let (s, out) = d.via_mcp_body(&token, Method::GET, "/v1/projects").await;
+    assert_eq!((s, out["guardrail"]["index"].as_u64()), (StatusCode::FORBIDDEN, Some(1)), "{out}");
+    assert_eq!(d.call(&token, Method::GET, "/v1/projects", None).await.0, StatusCode::OK);
+
+    // The operator's own token is break-glass.
+    assert_eq!(d.call(OPERATOR, Method::DELETE, "/v1/projects/prod-db", None).await.0, StatusCode::OK);
+    assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({}))).await.0, StatusCode::OK);
+    assert_eq!(d.call(&token, Method::DELETE, "/v1/projects/prod-db", None).await.0, StatusCode::OK);
+}
+
 /// Who can do X on a resource (docs/permissions.md, "Who can do X"): every principal the evaluator
 /// lets do it, with its outcome and the rule or role that gives it. A `*` token, one naming the
 /// resource and one that only asks are there; one naming another resource and an expired one aren't.
@@ -4279,4 +4360,42 @@ async fn who_can_do_x_on_a_resource() {
     assert_eq!(s, StatusCode::OK, "{mine}");
     assert_eq!(lines(&mine), vec![("usr_cy".to_string(), "person allow".to_string())]);
     assert_eq!(lines(&d.as_user("usr_eve", Method::GET, &path, None).await.1), vec![]);
+}
+
+/// A rule's time window (docs/permissions.md, "Time windows"): a deploy rule with hours allows only
+/// inside its window, asked at a time through `/check`'s `at`, and a malformed window is refused at
+/// creation; an `agents_ask` entry with hours holds an agent's call only inside its own window.
+#[tokio::test]
+async fn a_rule_holds_only_during_its_hours() {
+    use chrono::Timelike;
+    let d = Daemon::new(0);
+    let work = json!({ "days": ["mon", "tue", "wed", "thu", "fri"], "from": "09:00", "to": "18:00", "tz": "Europe/Berlin" });
+    let (token, _) = d.token(json!([{ "product": "apps", "resources": "*", "hours": work, "actions": { "deploy": "allow" } }]), json!({})).await;
+    let check = |at: &str| json!({ "method": "POST", "path": "/v1/apps/services/svc_a/environments/production/deploys", "body": {}, "at": at });
+    // 2026-12-07 is a Monday: inside at 10:00 in Berlin, outside at 19:00 and on Saturday.
+    for (at, decision) in [("2026-12-07T09:00:00Z", "allow"), ("2026-12-07T19:00:00+01:00", "deny"), ("2026-12-12T10:00:00+01:00", "deny")] {
+        let (s, c) = d.call(&token, Method::POST, "/v1/access/check", Some(check(at))).await;
+        assert_eq!((s, c["decision"].as_str()), (StatusCode::OK, Some(decision)), "{at}: {c}");
+    }
+    assert_eq!(d.call(&token, Method::POST, "/v1/access/check", Some(check("monday"))).await.0, StatusCode::BAD_REQUEST);
+    let bad = json!({ "name": "x", "rules": [{ "product": "apps", "resources": "*", "hours": { "from": "09:00", "to": "18:00", "tz": "Mars/Olympus" }, "actions": { "deploy": "allow" } }] });
+    let (s, e) = d.call(OPERATOR, Method::POST, "/v1/access/tokens", Some(bad)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{e}");
+
+    // An agent's delete asks a person only inside the `agents_ask` entry's window (around now, or
+    // hours away from it).
+    let (pg, _) = d.token(json!([{ "product": "postgres", "resources": "*", "actions": { "read": "allow", "delete": "allow" } }]), json!({})).await;
+    let h = chrono::Utc::now().hour() as i64;
+    let window = |from: i64, to: i64| json!({ "from": format!("{:02}:00", from.rem_euclid(24)), "to": format!("{:02}:00", to.rem_euclid(24)), "tz": "UTC" });
+    for (hours, held) in [(window(h - 1, h + 2), true), (window(h + 3, h + 5), false)] {
+        let policy = json!({ "agents_ask": [{ "product": "postgres", "actions": ["delete"], "hours": hours }] });
+        let (s, e) = d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(policy)).await;
+        assert_eq!(s, StatusCode::OK, "{e}");
+        let (s, out) = d.via_mcp_body(&pg, Method::DELETE, "/v1/projects/pa").await;
+        if held {
+            assert_eq!((s, out["code"].as_str()), (StatusCode::FORBIDDEN, Some("approval_pending")), "{hours}: {out}");
+        } else {
+            assert_ne!(s, StatusCode::FORBIDDEN, "{hours}: {out}");
+        }
+    }
 }

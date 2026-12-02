@@ -206,7 +206,7 @@ export function RedisDatabase({ id }: { id: string }) {
         </p>
       </div>
 
-      <nav className="mt-6 flex gap-1 overflow-x-auto border-b border-line" aria-label="Database sections">
+      <nav className="mt-6 flex gap-1 overflow-x-auto scroll-fade-x border-b border-line" aria-label="Database sections">
         {TABS.map((t) => (
           <button
             key={t}
@@ -374,7 +374,7 @@ function Quickstart({ db }: { db: RedisDb }) {
         </div>
       }
     >
-      <div className="flex gap-1 overflow-x-auto border-b border-line px-4 py-2">
+      <div className="flex gap-1 overflow-x-auto scroll-fade-x border-b border-line px-4 py-2">
         {CLIENTS.map((c) => (
           <button
             key={c}

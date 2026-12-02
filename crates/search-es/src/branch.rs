@@ -245,6 +245,14 @@ pub fn paused_policy(rec: &Value) -> bool {
     rec.pointer(&["_roll", "inherited"]).and_then(Value::as_bool) == Some(true)
 }
 
+/// Whether a stored cluster state has follower indices (cross-cluster replication): a reset to a
+/// moment would put their shards back without their follow cursors.
+pub fn has_followers(state: &[u8], dialect: crate::cluster::Dialect) -> anyhow::Result<bool> {
+    let v = crate::json::parse(state).map_err(|e| anyhow::anyhow!("corrupt cluster state: {e}"))?.unwrap_or(Value::Null);
+    let st = ClusterState::from_json_in(&v, dialect).map_err(|e| anyhow::anyhow!("corrupt cluster state: {}", e.reason()))?;
+    Ok(!crate::xpack::ccr::followers(&st).is_empty())
+}
+
 /// The state a branch takes when it is reset in place to `from`, a copy of it made without `at`
 /// (`None`: one that never stored anything): `from`'s indices, data streams and data stream
 /// aliases, and everything else the branch's own as it is now (users, keys, roles, browser keys'

@@ -227,6 +227,28 @@ own). A point-in-time branch replays its parent's WAL, so an `at` before a chang
 to itself (roll previews' masking, which rewrites masked documents and expunges the originals)
 rebuilds the state before it: copy a masked branch without `at`, after the masking finished.
 
+How far back `at` reaches is the parent's own window (`history_s`, else `--search-history`, at
+most `--search-history-max`): its owner keeps its replaced commit points and states that long
+(`Store::set_history_window`, set from the cluster's spec as it loads and changes), and garbage
+collection keeps their WAL ranges and deleted shards' history by each cluster's window, read from
+the catalog before every pass. A node that writes a cluster it hasn't been told about keeps the
+default; the window only ever decides how much history is kept, never what a commit point holds.
+A window that grows keeps more only from then on: the catalog's `history_from` and the store's
+oldest retained state (`Store::history_floor_ms`) bound `at`, so a moment the shorter window
+pruned (its state, its WAL, a deleted index's history) is refused rather than read as empty.
+
+**Resetting in place to a moment** (`Control::reset_at`, README "Backups and history") is a
+point-in-time branch and a reset from a copy, run as one operation on the cluster's owner under
+its lease: the cluster is locked out and unloaded; its undo copy is branched from it as it is
+(a catalog row, `expires_at` set); a point-in-time copy of it at `at` is branched under a name no
+cluster can have (`reset_<id>`: `_` isn't allowed in names; the reset is marked on the cluster's
+row first, so what a crash leaves is found and removed); `Store::begin_reset` reads
+that copy and records the reset (its own copies of the commit points, cut where the copy's WAL
+ranges were cut, at `at`, so nothing written later replays); the point-in-time copy is deleted;
+the cluster's next load carries the reset out through the manifests' compare-and-swap. Security
+and settings come from the cluster's current state (`search_es::branch::reset_state`), its
+indices from the copy. A failure before the record changes nothing and removes the undo copy.
+
 ## Deleting and restoring
 
 A cluster's storage is keyed by its name (`search/c/<name>/`), and a deleted cluster's name is
@@ -751,9 +773,10 @@ allowlist (a preview's branch included); change it like any setting.
   shares stay).
 - **The default repository** (`found-snapshots`, `SearchConfig::default_repository`) is
   registered in memory whenever a cluster with object storage opens or changes, never stored
-  once, so every cluster has it without a write, a branch sees its parent's snapshots there, and
-  an idle cluster costs nothing more (no policy of its own: a tenant's SLM policy wakes the
-  cluster only when due). It shows as an `s3` repository with client `roll`, a client no tenant
+  once, so every cluster has it without a write, and a branch sees its parent's snapshots there.
+  It has no policy of its own; a new cluster gets one into it (`cloud-snapshot-policy`, daily, at
+  a minute spread by the cluster's id: README, "Backups and history"), which wakes the cluster
+  only when due, and what its snapshots keep is billed (`Store::kept_bytes`). It shows as an `s3` repository with client `roll`, a client no tenant
   can name, and can't be changed or unregistered. A deleted cluster's snapshots are kept with
   its data for the restore window and go with it at the purge ([Deleting and restoring](#deleting-and-restoring));
   backups meant to outlive a cluster go to an `s3` repository in the tenant's own bucket.

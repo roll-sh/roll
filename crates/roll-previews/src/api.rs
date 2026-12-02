@@ -909,9 +909,15 @@ async fn note_recording(AxState(e): S, Path((id, note)): Path<(String, String)>)
     Ok(resp)
 }
 
-/// Resolve a note left on the preview's page (its review's id): the page stops listing it.
-async fn resolve_note(AxState(e): S, Path((id, note)): Path<(String, String)>, who: Option<axum::Extension<roll_auth::SignedIn>>, grant: Option<axum::Extension<roll_auth::Grant>>) -> crate::Result<Json<serde_json::Value>> {
+/// Resolve a note left on the preview's page (its review's id): the page stops listing it. On a
+/// change's preview that's said on the change, as the caller: a review on roll code's repo, so
+/// the caller must write its code, as for a work item.
+async fn resolve_note(AxState(e): S, Path((id, note)): Path<(String, String)>, who: Option<axum::Extension<roll_auth::SignedIn>>, grant: Option<axum::Extension<roll_auth::Grant>>, ext: axum::http::Extensions) -> crate::Result<Json<serde_json::Value>> {
     check_id(&id)?;
+    let row = e.store.row(&id)?;
+    if row.change_id.is_some() {
+        writes_code(&row, grant.as_ref().map(|axum::Extension(g)| g), &ext, "resolving a note says so on its change")?;
+    }
     let by = match (who, grant) {
         (Some(axum::Extension(u)), None) => u.handle,
         (_, Some(axum::Extension(g))) => format!("token:{}", g.name),
@@ -936,23 +942,26 @@ async fn replay(AxState(e): S, Path(id): Path<String>, who: Option<axum::Extensi
 /// The note made a work item on its change's repo (the same one when asked again).
 async fn note_work(AxState(e): S, Path((id, note)): Path<(String, String)>, who: Option<axum::Extension<roll_auth::SignedIn>>, grant: Option<axum::Extension<roll_auth::Grant>>, ext: axum::http::Extensions) -> crate::Result<Json<crate::notes::NoteWork>> {
     check_id(&id)?;
-    // It makes roll code's work item on the change's repo: a second product's resource, so the
-    // caller's grant (and a person's token's session) must write that repo too.
-    {
-        use roll_auth::scope::{Action, Outcome, Resource};
-        let row = e.store.row(&id)?;
-        let repo = Resource { product: "code".into(), id: Some(row.repo.clone()), project: Some(row.project_id.clone()), ..Default::default() };
-        let writes = |g: &roll_auth::Grant| g.allows(&repo, Action::Write) == Outcome::Allow;
-        if grant.as_ref().is_some_and(|axum::Extension(g)| !writes(g)) || roll_auth::SessionGrant::on(&ext).is_some_and(|g| !writes(g)) {
-            return Err(Error::Forbidden(format!("making a work item writes {}'s code: this grant doesn't", row.repo)));
-        }
-    }
+    writes_code(&e.store.row(&id)?, grant.as_ref().map(|axum::Extension(g)| g), &ext, "making a work item")?;
     let by = match (who, grant) {
         (Some(axum::Extension(u)), None) => u.handle,
         (_, Some(axum::Extension(g))) => format!("token:{}", g.name),
         (None, None) => "operator".into(),
     };
     e.note_to_work(&id, &note, &by).await.map(Json)
+}
+
+/// What writes roll code's repo of preview `row` from previews' routes (a work item, a review on
+/// its change) asks of the caller: a second product's resource, so the caller's grant (and a
+/// person's token's session) must write that repo's code too. `doing`: what, for the 403.
+fn writes_code(row: &crate::store::Row, grant: Option<&roll_auth::Grant>, ext: &axum::http::Extensions, doing: &str) -> crate::Result<()> {
+    use roll_auth::scope::{Action, Outcome, Resource};
+    let repo = Resource { product: "code".into(), id: Some(row.repo.clone()), project: Some(row.project_id.clone()), ..Default::default() };
+    let writes = |g: &roll_auth::Grant| g.allows(&repo, Action::Write) == Outcome::Allow;
+    if grant.is_some_and(|g| !writes(g)) || roll_auth::SessionGrant::on(ext).is_some_and(|g| !writes(g)) {
+        return Err(Error::Forbidden(format!("{doing} writes {}'s code: this grant doesn't", row.repo)));
+    }
+    Ok(())
 }
 
 /// The mail the preview's services sent, caught (newest first; the last 50).
