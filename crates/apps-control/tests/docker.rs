@@ -160,6 +160,8 @@ impl World {
 struct Cleanup {
     db: code_sql::Db,
     project: String,
+    /// Its runtime's scratch directory, which names its build proxy's relay.
+    scratch: std::path::PathBuf,
 }
 
 impl Drop for Cleanup {
@@ -183,10 +185,22 @@ impl Drop for Cleanup {
         // it (its relays).
         docker(&["buildx", "rm", "-f", &apps_control::runtime::docker::build_network_name(&self.project)]);
         docker(&["buildx", "rm", "-f", &apps_control::runtime::docker::open_builder_name(&self.project)]);
+        drop_build_relay(&self.scratch);
         for net in docker(&["network", "ls", "--filter", &format!("name={p}"), "--format", "{{.Name}}"]).lines().filter(|n| n.starts_with("roll-apps-") && n.contains(p)) {
             rm(docker(&["ps", "-aq", "--filter", &format!("network={net}")]));
             docker(&["network", "rm", net]);
         }
+    }
+}
+
+/// The build proxy's relay of the runtime on `scratch`, on the node's build network (which stays:
+/// every rolld on the host shares it).
+fn drop_build_relay(scratch: &std::path::Path) {
+    let docker = |args: &[&str]| std::process::Command::new("docker").args(args).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let ours = apps_control::runtime::docker::open_build_relay_prefix(scratch);
+    let net = format!("network={}", apps_control::runtime::docker::OPEN_BUILD_NETWORK);
+    for relay in docker(&["ps", "-a", "--filter", &net, "--format", "{{.Names}}"]).lines().map(str::trim).filter(|n| n.starts_with(&ours)) {
+        docker(&["rm", "-f", relay]);
     }
 }
 
@@ -247,7 +261,7 @@ async fn docker_world_on(docker: impl FnOnce(std::path::PathBuf) -> Docker, setu
     apps.start();
     let api = apps_control::api::router(apps.clone());
     let public = apps_control::public::router(apps.clone());
-    let _cleanup = Cleanup { db: db.clone(), project: project.clone() };
+    let _cleanup = Cleanup { db: db.clone(), project: project.clone(), scratch: dir.path().join("scratch") };
     Some(World { _dir: dir, apps, api, public, project, db, ws, _cleanup })
 }
 
@@ -2064,16 +2078,17 @@ async fn a_build_reaches_public_hosts_and_nothing_of_the_hosts_or_a_private_netw
     let id = apps_control::model::random(10).to_lowercase();
     let project = format!("prj_{id}");
     let (target, tag) = (format!("roll-apps-probe-{id}"), format!("roll-apps-probe-{id}:1"));
-    struct Gone(String, String, String);
+    struct Gone(String, String, String, std::path::PathBuf);
     impl Drop for Gone {
         fn drop(&mut self) {
             let docker = |args: &[&str]| drop(std::process::Command::new("docker").args(args).output());
             docker(&["rm", "-f", &self.0]);
             docker(&["image", "rm", &self.1]);
             docker(&["buildx", "rm", "-f", &apps_control::runtime::docker::open_builder_name(&self.2)]);
+            drop_build_relay(&self.3);
         }
     }
-    let _gone = Gone(target.clone(), tag.clone(), project.clone());
+    let _gone = Gone(target.clone(), tag.clone(), project.clone(), dir.path().join("scratch"));
     // A listener on the host's every interface, counting who reached it.
     let host = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
     let port = host.local_addr().unwrap().port();

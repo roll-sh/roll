@@ -411,15 +411,6 @@ impl Docker {
         Ok(Some(super::BuildEgress { network: network.to_string(), proxy: format!("http://{ip}:{}", super::egress::PORT), builder: builder.to_string() }))
     }
 
-    /// The proxy of this process's builds on [`OPEN_BUILD_NETWORK`], which every rolld on the
-    /// host shares: named by where its socket is (this home's), so two rollds on one host (a
-    /// test's, a developer's) never take each other's relay.
-    fn open_build_key(&self) -> String {
-        use sha2::{Digest, Sha256};
-        let home = Sha256::digest(self.scratch.with_file_name("egress").to_string_lossy().as_bytes());
-        format!("{OPEN_BUILD_NETWORK}-h{}", home.iter().take(5).map(|b| format!("{b:02x}")).collect::<String>())
-    }
-
     /// Links served only on `ports`: the loopback ports roll's own products listen on (rolld's
     /// listeners). With none named, no link to this host's loopback is served.
     pub fn with_link_ports(mut self, ports: impl IntoIterator<Item = u16>) -> Docker {
@@ -1594,7 +1585,7 @@ impl Runtime for Docker {
     }
 
     async fn open_build_egress(&self, project: &str) -> anyhow::Result<Option<super::BuildEgress>> {
-        let key = self.open_build_key();
+        let key = open_build_key(&self.scratch);
         let made = self.isolated_build(OPEN_BUILD_NETWORK, &format!("{LABEL}=build"), &key, &open_builder_name(project)).await?;
         if made.is_some() {
             drop_dead_relays(&key).await;
@@ -1959,6 +1950,21 @@ pub const OPEN_BUILD_NETWORK: &str = "roll-apps-build";
 /// `buildx_buildkit_<name>0`, its cache the volume of that name with `_state`).
 pub fn open_builder_name(project: &str) -> String {
     format!("{}buildkit-{}", super::PREFIX, project.strip_prefix("prj_").unwrap_or(project))
+}
+
+/// The proxy of the builds on [`OPEN_BUILD_NETWORK`] of the runtime whose scratch directory is
+/// `scratch`. Every rolld on the host shares the network, so the proxy is named by where its
+/// socket is (this home's): two rollds on one host (a test's, a developer's) never take each
+/// other's relay.
+fn open_build_key(scratch: &std::path::Path) -> String {
+    use sha2::{Digest, Sha256};
+    let home = Sha256::digest(scratch.with_file_name("egress").to_string_lossy().as_bytes());
+    format!("{OPEN_BUILD_NETWORK}-h{}", home.iter().take(5).map(|b| format!("{b:02x}")).collect::<String>())
+}
+
+/// What the name of that proxy's relay starts with (a test removes its own by it).
+pub fn open_build_relay_prefix(scratch: &std::path::Path) -> String {
+    super::egress::relay_name(&open_build_key(scratch), "")
 }
 
 /// Relays of [`OPEN_BUILD_NETWORK`]'s proxies whose socket directory is gone (a rolld home
