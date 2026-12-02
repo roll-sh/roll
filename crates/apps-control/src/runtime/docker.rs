@@ -1603,19 +1603,30 @@ impl Runtime for Docker {
     }
 
     async fn sweep_build_networks(&self, projects: &std::collections::HashSet<String>) {
+        // The projects' builders on the node's build network (buildx's container for a builder
+        // is `buildx_buildkit_<builder>0`), with their caches.
+        let builders: std::collections::HashSet<String> = projects.iter().map(|p| open_builder_name(p)).collect();
+        let theirs = open_builder_name("");
+        if let Ok(listed) = docker(&["ps", "-a", "--filter", &format!("name=buildx_buildkit_{theirs}"), "--format", "{{.Names}}\t{{.CreatedAt}}"]).await {
+            for line in listed.lines() {
+                let Some((name, created)) = line.split_once('\t') else { continue };
+                let Some(builder) = name.strip_prefix("buildx_buildkit_").and_then(|n| n.strip_suffix('0')) else { continue };
+                if builder.starts_with(&theirs) && !builders.contains(builder) && made_before(created, 10) {
+                    let _ = docker(&["buildx", "rm", "-f", builder]).await;
+                }
+            }
+        }
         let ours: std::collections::HashSet<String> = projects.iter().map(|p| build_network_name(p)).collect();
         let prefix = format!("{}build-", super::PREFIX);
         let Ok(listed) = docker(&["network", "ls", "--filter", &format!("label={LABEL}.project"), "--format", "{{.Name}}\t{{.CreatedAt}}"]).await else { return };
-        let now = chrono::Utc::now();
         for line in listed.lines() {
             let Some((name, created)) = line.split_once('\t') else { continue };
             if !name.starts_with(&prefix) || ours.contains(name) {
                 continue;
             }
-            // `2026-11-20 22:53:33.596282026 +0100 CET`: one made in the last ten minutes may be
-            // a build's that hasn't started its proxy yet.
-            let made = created.rsplit_once(' ').and_then(|(t, _)| chrono::DateTime::parse_from_str(t, "%Y-%m-%d %H:%M:%S%.f %z").ok());
-            if made.is_none_or(|m| now.signed_duration_since(m) < chrono::Duration::minutes(10)) {
+            // One made in the last ten minutes may be a build's that hasn't started its proxy
+            // yet.
+            if !made_before(created, 10) {
                 continue;
             }
             match docker(&["ps", "--filter", &format!("network={name}"), "--format", "{{.Names}}"]).await {
@@ -1981,24 +1992,46 @@ async fn drop_dead_relays(key: &str) {
     }
 }
 
+/// Whether Docker's `CreatedAt` (`2026-11-20 22:53:33.596282026 +0100 CET`, a container's
+/// without the fraction) is more than `minutes` ago; not when it can't be read.
+fn made_before(created: &str, minutes: i64) -> bool {
+    let made = created.rsplit_once(' ').and_then(|(t, _)| chrono::DateTime::parse_from_str(t, "%Y-%m-%d %H:%M:%S%.f %z").ok());
+    made.is_some_and(|m| chrono::Utc::now().signed_duration_since(m) >= chrono::Duration::minutes(minutes))
+}
+
 /// The BuildKit that runs a build's builder: the one the daemon's own builds use.
 const BUILDKIT_IMAGE: &str = "moby/buildkit:v0.34.0";
 
+/// The most a builder's cache keeps: BuildKit's garbage collection brings it back under this
+/// (one builder a project, so caches don't grow without bound).
+const BUILDER_CACHE: &str = "5GB";
+
+/// Each builder's `buildkitd.toml`: its cache kept under [`BUILDER_CACHE`].
+fn buildkitd_config() -> String {
+    format!("[worker.oci]\n  gc = true\n  reservedSpace = \"1GB\"\n  maxUsedSpace = \"{BUILDER_CACHE}\"\n")
+}
+
 /// The builder on a build's network, made once for `proxy` (BuildKit pulls base images and
-/// fetches URLs through it too); one for an older proxy address goes.
+/// fetches URLs through it too), its cache bounded ([`buildkitd_config`]); one for an older
+/// proxy address, or made before its cache was bounded (no `env.ROLL_CACHE`), goes.
 async fn isolated_builder(egress: &super::BuildEgress) -> anyhow::Result<()> {
     let wanted = format!("env.HTTPS_PROXY={}", egress.proxy);
+    let bounded = format!("env.ROLL_CACHE={BUILDER_CACHE}");
     if let Ok(info) = docker(&["buildx", "inspect", &egress.builder]).await {
         // `Driver Options: … env.HTTPS_PROXY="http://…"`.
-        if info.contains(&format!("env.HTTPS_PROXY=\"{}\"", egress.proxy)) {
+        if info.contains(&format!("env.HTTPS_PROXY=\"{}\"", egress.proxy)) && info.contains(&format!("env.ROLL_CACHE=\"{BUILDER_CACHE}\"")) {
             return Ok(());
         }
         let _ = docker(&["buildx", "rm", "-f", &egress.builder]).await;
     }
+    // buildx reads the file as it makes the builder.
+    let config = tempfile::NamedTempFile::new().context("the builder's buildkitd.toml")?;
+    std::fs::write(config.path(), buildkitd_config()).context("the builder's buildkitd.toml")?;
+    let config_path = config.path().to_string_lossy().into_owned();
     let net = format!("network={}", egress.network);
     let http = format!("env.HTTP_PROXY={}", egress.proxy);
     let image = format!("image={BUILDKIT_IMAGE}");
-    let args = ["buildx", "create", "--name", &egress.builder, "--driver", "docker-container", "--driver-opt", &net, "--driver-opt", &wanted, "--driver-opt", &http, "--driver-opt", &image];
+    let args = ["buildx", "create", "--name", &egress.builder, "--driver", "docker-container", "--driver-opt", &net, "--driver-opt", &wanted, "--driver-opt", &http, "--driver-opt", &bounded, "--driver-opt", &image, "--buildkitd-config", &config_path];
     match docker(&args).await {
         Ok(_) => Ok(()),
         Err(e) if e.to_string().contains("existing instance") => Ok(()),

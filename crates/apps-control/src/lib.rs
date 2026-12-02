@@ -2027,15 +2027,20 @@ impl Apps {
             self.logs.delete(&format!("job:{j}")).await;
         }
         self.release_domains(&domains).await;
-        // The project's builders (closed builds' and the others'), with its last service (a
-        // deleted one counts).
-        let p = project.clone();
-        if self.db(move |s| Ok(s.services(Some(&p))?.is_empty() && s.deleted_services(Some(&p))?.is_empty())).await.unwrap_or(false) {
-            self.deps.runtime.remove_build_egress(&project).await;
-        }
+        self.drop_builders_if_empty(&project).await;
         self.unplace(id).await;
         self.deps.cluster.retire(&lease_key(id));
         Ok(())
+    }
+
+    /// The project's builders (closed builds' and the others') once it has no service left, a
+    /// deleted one counting: after its last one is purged or moves away. Other nodes' go by
+    /// their sweep ([`crate::runtime::Runtime::sweep_build_networks`]).
+    pub(crate) async fn drop_builders_if_empty(self: &Arc<Self>, project: &str) {
+        let p = project.to_string();
+        if self.db(move |s| Ok(s.services(Some(&p))?.is_empty() && s.deleted_services(Some(&p))?.is_empty())).await.unwrap_or(false) {
+            self.deps.runtime.remove_build_egress(project).await;
+        }
     }
 
     // ── environments ──

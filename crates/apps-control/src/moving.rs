@@ -219,6 +219,7 @@ impl Apps {
         // Its lines go to its new project's drains from here.
         self.services_moved.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let (redeployed, failed) = self.settle_move(&ws, &svc, &envs, &target).await;
+        self.drop_builders_if_empty(&svc.project).await;
         self.audit("service.moved", &svc.id, "", actor, json!({ "from": svc.project, "to": target })).await;
         Ok(json!({ "id": svc.id, "project": target, "redeployed": redeployed, "failed": failed }))
     }
@@ -422,6 +423,7 @@ impl Apps {
             self.revoke_pass(now).await;
         }
         self.retry_orphan_branches().await;
+        self.drop_builders_if_empty(&t.from_project).await;
         let id = t.id.clone();
         self.db(move |s| s.settle_transfer(&id)).await?;
         Ok(())

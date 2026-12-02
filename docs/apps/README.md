@@ -310,8 +310,12 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
     removed at the next build.
   - **A closed environment's builds keep their own builder and network**
     (`roll-apps-build-<project>`), so a fork's code never shares a cache or a network with
-    trusted builds. Both builders go, with their caches, when the project's last service does.
-    The node's network stays.
+    trusted builds. Both builders go, with their caches, when the project's last service is
+    purged or moves away; on other nodes, the ten-minute sweep removes a project's builder once
+    it is ten minutes old and the project has no service. The node's network stays.
+  - **A builder's cache is bounded**: BuildKit's garbage collection keeps it under 5 GB
+    (`maxUsedSpace`, its `buildkitd.toml`). A builder made before the bound is made again at its
+    next build.
   - **What it costs** (ai-server, load 45–50, 2026-12-02): a warm build of python:3.13-slim with
     one `RUN pip install` (its download through the proxy) takes 5.4–6.4 s against 4.7–5.7 s on
     the daemon's BuildKit, about 0.75 s more in each of three interleaved rounds (the image is
