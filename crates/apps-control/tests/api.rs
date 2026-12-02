@@ -4988,6 +4988,12 @@ async fn a_copy_that_follows_its_source_is_cut_over_step_by_step_and_a_cancel_dr
     assert!(log.contains("wal_level is replica") && log.contains("ALTER SYSTEM SET wal_level = logical") && log.contains("Nothing was copied"), "{log}");
     assert!(FOLLOWS.lock().is_empty(), "nothing subscribed");
     w.fake.copy_source_wal.lock().clear();
+    // A source that asks for no TLS: refused before anything runs (its subscription is always TLS).
+    let plain = |url: &str| json!({"set": {"OLD_DATABASE_URL": url}, "seal": ["OLD_DATABASE_URL"]});
+    assert_eq!(call(&w.api, "PATCH", &format!("{env}/variables"), Some(plain("postgres://old:s3cr3t-old@93.184.216.34:6543/shop?sslmode=disable"))).await.0, StatusCode::OK);
+    let (st, e) = call(&w.api, "POST", &copy, Some(follow.clone())).await;
+    assert!(st == StatusCode::BAD_REQUEST && e.to_string().contains("in the clear"), "{st} {e}");
+    assert_eq!(call(&w.api, "PATCH", &format!("{env}/variables"), Some(plain("postgres://old:s3cr3t-old@93.184.216.34:6543/shop"))).await.0, StatusCode::OK);
 
     // It follows: the copy makes the publication and the slot, then the target subscribes,
     // dialing the source where the copy checked it.

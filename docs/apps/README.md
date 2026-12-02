@@ -3795,6 +3795,16 @@ copy as above, then the target keeps taking the source's changes until a cutover
   over TLS is checked and named as that host, `verify-ca` and `verify-full` against the server's
   own roots (`sslrootcert=system`). A source on the host's loopback can't be followed (local
   development: use an address a container reaches).
+- **The subscription always dials over TLS.** A URL with no `sslmode`, or `prefer` or `allow`
+  (which fall back to plain text), is dialed with `sslmode=require`; `sslmode=disable` is refused
+  before the copy starts (the source's data and password would cross the internet in the clear);
+  `require`, `verify-ca` and `verify-full` are kept as given, and `channel_binding` is libpq's
+  default (`prefer`) unless the URL sets it. `require` stops an eavesdropper but not an active man
+  in the middle, unless the source does SCRAM channel binding (`channel_binding=require` makes
+  sure) or the URL asks for `sslmode=verify-full`. `verify-full` isn't the default because
+  `sslrootcert` can only be `system` (the server's own roots, no file of yours on it): a source
+  whose certificate comes from a private CA (RDS, Supabase, Heroku) couldn't be followed at all.
+  The copy itself (`pg_dump`) uses the URL's `sslmode` as given.
 - **Nothing is left on the source.** What a follow makes is recorded before it's made
   (`copy_follows`, the source's URL sealed). A copy that fails after the slot was made, a cancel,
   a cutover and a process that stopped mid-copy all end the same way: the target's subscription

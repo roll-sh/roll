@@ -560,6 +560,10 @@ impl Apps {
         if own_data && branch.is_none() {
             return Err(Error::Refused(Code::NotDeployed, format!("{env} has data of its own and no branch of {target_ref} yet: deploy it first")));
         }
+        // Its subscription dials the source over TLS, always (pg-control's `subscriptions::sslmode`).
+        if follow && dial.sslmode == "disable" {
+            return Err(Error::BadRequest("a copy that follows its source never dials it with sslmode=disable: the source's data and password would cross the internet in the clear".into()));
+        }
         if follow && own_data {
             return Err(Error::BadRequest(format!("{env} has data of its own: a copy that follows its source copies into the linked database itself, from another environment")));
         }

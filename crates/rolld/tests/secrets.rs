@@ -666,7 +666,12 @@ async fn a_followed_copy_streams_new_rows_and_its_cutover_and_cancel_leave_no_sl
     let src = format!("roll-copyfollow-src-{}", std::process::id());
     gone.0.lock().unwrap().push(src.clone());
     let image = pg_control::config::IMAGES.iter().find(|(v, _)| *v == 18).unwrap().1;
-    let (ok, _, err) = docker(&["run", "-d", "--name", &src, "-p", "0.0.0.0::5432", "-e", "POSTGRES_PASSWORD=pw'\\x9", image, "-c", "wal_level=logical"]);
+    // Over TLS (a follow's subscription always is, `sslmode=require` when the URL says nothing),
+    // on a self-signed certificate: `require` doesn't check it.
+    let tls = rcgen::generate_simple_self_signed(vec!["source.test".into()]).unwrap();
+    let (cert, key) = (format!("ROLL_TLS_CERT={}", tls.cert.pem()), format!("ROLL_TLS_KEY={}", tls.signing_key.serialize_pem()));
+    let start = r#"mkdir /tls && printf '%s\n' "$ROLL_TLS_CERT" > /tls/cert.pem && printf '%s\n' "$ROLL_TLS_KEY" > /tls/key.pem && chown -R postgres /tls && chmod 600 /tls/key.pem && exec docker-entrypoint.sh postgres -c wal_level=logical -c ssl=on -c ssl_cert_file=/tls/cert.pem -c ssl_key_file=/tls/key.pem"#;
+    let (ok, _, err) = docker(&["run", "-d", "--name", &src, "-p", "0.0.0.0::5432", "-e", "POSTGRES_PASSWORD=pw'\\x9", "-e", &cert, "-e", &key, "--entrypoint", "sh", image, "-c", start]);
     assert!(ok, "the source starts: {err}");
     let src_at = published(&src);
     let on_source_in = |db: &str, sql: &str| {
@@ -773,6 +778,8 @@ async fn a_followed_copy_streams_new_rows_and_its_cutover_and_cancel_leave_no_sl
     let f = r.get(&format!("{env}/data/copy/{job}")).await;
     assert!(f["state"] == "following" && f["lag"]["worker"] == true, "{f}");
     assert_eq!(relays(), 1, "the subscription dials out through one relay");
+    // Over TLS: the source's sender for it is on an encrypted connection.
+    assert_eq!(on_source("SELECT count(*) FILTER (WHERE s.ssl) || ' ' || count(*) FROM pg_stat_replication r JOIN pg_stat_ssl s USING (pid)"), "1 1", "the subscription dials with sslmode=require");
     // The subscription is roll's: the link's own role can't read its connection or change it.
     let link_url = r.get(&format!("/v1/projects/{target}")).await["branches"].as_array().unwrap().iter().find(|b| b["name"] == "main").and_then(|b| b["app_connection_uri"].as_str()).unwrap().to_string();
     let name = f["subscription"].as_str().unwrap().to_string();

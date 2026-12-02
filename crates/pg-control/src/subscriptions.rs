@@ -48,9 +48,31 @@ pub fn plain_name(name: &str) -> bool {
 /// another server (`service`).
 const KEYWORDS: [&str; 12] = ["host", "hostaddr", "port", "user", "password", "dbname", "sslmode", "channel_binding", "options", "sslrootcert", "application_name", "connect_timeout"];
 
+/// Why a source asking for `sslmode=disable` isn't followed.
+pub const IN_THE_CLEAR: &str = "the source's data and password would cross the internet in the clear";
+
+/// The `sslmode` a subscription dials its source with, from the one the source's URL gave
+/// (empty, or `prefer`, libpq's default, when it gave none): always TLS. `allow` and `prefer`
+/// would fall back to plain text, so they're `require`; `disable` is refused ([`IN_THE_CLEAR`]);
+/// `require`, `verify-ca` and `verify-full` are kept. `require` stops an eavesdropper but not an
+/// active man in the middle, unless the source does SCRAM channel binding (`channel_binding`,
+/// libpq's default `prefer`, left as the URL gave it) or the URL asks for `verify-full`. That
+/// isn't the default because `sslrootcert` can only be `system` here, so a source on a private CA
+/// (RDS, Supabase, Heroku) couldn't be followed at all.
+pub fn sslmode(given: &str) -> Result<&'static str, String> {
+    match given {
+        "" | "allow" | "prefer" | "require" => Ok("require"),
+        "verify-ca" => Ok("verify-ca"),
+        "verify-full" => Ok("verify-full"),
+        "disable" => Err(IN_THE_CLEAR.into()),
+        _ => Err("the source's sslmode is one of disable, allow, prefer, require, verify-ca and verify-full".into()),
+    }
+}
+
 /// A libpq connection string from `parts` (keyword, value), each value quoted (`'…'`, with `\`
 /// and `'` escaped), so none can add a keyword of its own. A keyword outside [`KEYWORDS`], a
-/// `sslrootcert` that isn't `system`, or a value holding NUL is refused, naming the keyword only.
+/// `sslrootcert` that isn't `system`, an `sslmode` that isn't TLS ([`sslmode`]'s), or a value
+/// holding NUL is refused, naming the keyword only.
 pub fn conninfo(parts: &[(&str, &str)]) -> Result<String, String> {
     let mut out = Vec::new();
     for (k, v) in parts {
@@ -59,6 +81,9 @@ pub fn conninfo(parts: &[(&str, &str)]) -> Result<String, String> {
         }
         if *k == "sslrootcert" && *v != "system" {
             return Err("a subscription's sslrootcert is system (the server's own roots)".into());
+        }
+        if *k == "sslmode" && !matches!(*v, "require" | "verify-ca" | "verify-full") {
+            return Err("a subscription's sslmode is require, verify-ca or verify-full".into());
         }
         if v.contains('\0') {
             return Err(format!("the source's {k} holds NUL"));
@@ -226,6 +251,21 @@ mod tests {
         }
         for name in ["", "Roll", "pg_x", "1x", "a;drop", &"x".repeat(64)] {
             assert!(!plain_name(name) && create_sql(name, "p", "").is_err() && drop_sql(name).is_err() && state_sql(name).is_err() && refused_sql(name).is_err() && enable_sql(name).is_err(), "{name:?}");
+        }
+    }
+
+    /// A subscription always dials its source over TLS: what would fall back to plain text is
+    /// `require`, `disable` is refused, and a mode that checks the certificate is kept.
+    #[test]
+    fn a_subscriptions_sslmode_is_always_tls() {
+        for (given, dialed) in [("", "require"), ("allow", "require"), ("prefer", "require"), ("require", "require"), ("verify-ca", "verify-ca"), ("verify-full", "verify-full")] {
+            assert_eq!(sslmode(given), Ok(dialed), "{given:?}");
+            assert!(conninfo(&[("sslmode", dialed)]).is_ok(), "{dialed}");
+        }
+        assert_eq!(sslmode("disable"), Err(IN_THE_CLEAR.to_string()));
+        assert!(sslmode("bogus").is_err());
+        for plain in ["disable", "allow", "prefer", ""] {
+            assert!(conninfo(&[("sslmode", plain)]).is_err(), "{plain:?}");
         }
     }
 

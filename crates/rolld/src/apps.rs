@@ -567,11 +567,12 @@ impl RollResources {
     async fn subscribe_through(&self, c: &Arc<pg_control::Control>, endpoint: &str, r#ref: &str, name: &str, publication: &str, source: &apps_control::integrations::FollowSource, relay: &pg_control::Egress) -> anyhow::Result<()> {
         let endpoint = endpoint.to_string();
         let named = source.host.trim_start_matches('[').trim_end_matches(']');
-        let tls = source.sslmode != "disable";
+        // Always TLS: `prefer` would fall back to plain text across the internet.
+        let sslmode = pg_control::subscriptions::sslmode(&source.sslmode).map_err(|e| anyhow::anyhow!(e))?;
         let host_is_name = named.parse::<std::net::IpAddr>().is_err();
         let addr = relay.addr.to_string();
-        let mut parts = vec![("port", "5432"), ("user", source.user.as_str()), ("password", source.password.as_str()), ("dbname", source.database.as_str()), ("sslmode", source.sslmode.as_str()), ("channel_binding", source.channel_binding.as_str()), ("application_name", "roll-data-copy"), ("connect_timeout", "10")];
-        match tls && host_is_name {
+        let mut parts = vec![("port", "5432"), ("user", source.user.as_str()), ("password", source.password.as_str()), ("dbname", source.database.as_str()), ("sslmode", sslmode), ("channel_binding", source.channel_binding.as_str()), ("application_name", "roll-data-copy"), ("connect_timeout", "10")];
+        match host_is_name {
             // TLS checks (and SNI names) the real server: its name, dialed at the relay.
             true => parts.extend([("host", named), ("hostaddr", addr.as_str())]),
             false => parts.push(("host", relay.host.as_str())),
@@ -580,7 +581,7 @@ impl RollResources {
             parts.push(("options", source.options.as_str()));
         }
         // Verified against the server's own roots: there's no file of the tenant's on it.
-        if matches!(source.sslmode.as_str(), "verify-ca" | "verify-full") {
+        if matches!(sslmode, "verify-ca" | "verify-full") {
             parts.push(("sslrootcert", "system"));
         }
         let scrub = |e: String| if source.password.len() >= 4 { e.replace(&source.password, "<redacted>") } else { e };
