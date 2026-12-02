@@ -49,6 +49,7 @@ PUT /v1/apps/services/{id}/environments/{env} closed_by     the operator's and r
 PUT /v1/apps/services/{id}/environments/{env} preview_host  roll previews sets it on its own environments
 PUT /v1/apps/services/{id}/environments/{env} feedback      roll previews sets it on its own environments (400 on another)
 POST /v1/secrets/projects/{project}/environments branches   an ephemeral environment's branched resources: roll previews' and the operator's
+PUT /v1/previews/projects/{project}/settings bypass_issuers whose CI tokens open a project's private previews, as the bypass secret does: a person's, as access
 PUT /v1/previews/projects/{project}/settings access         who may open a project's previews (public too): a person's
 PUT /v1/previews/projects/{project}/settings secrets        which roll secrets environment previews read, production's included: a person's
 PUT /v1/previews/projects/{project}/settings env            values every preview's services get, API keys among them: a person's (keys go in roll secrets)
