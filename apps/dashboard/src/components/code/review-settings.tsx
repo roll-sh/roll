@@ -3,8 +3,8 @@ import { useEffect, useState } from "react";
 import { Link } from "@/components/link";
 import { codeApi, shortId, type Repo, type ReviewRules, type ReviewSettings } from "@/lib/code-api";
 import { clampApprovals, parseGlobs, rulesPatch, tightened } from "@/lib/review";
-import { btn, Connecting, input, Panel, primary, Switch } from "../ui";
-import type { Run } from "./shared";
+import { btn, Connecting, input, primary, Switch } from "../ui";
+import { Sheet, type Run } from "./shared";
 
 const TOGGLES: { key: keyof ReviewRules; label: string; hint: string }[] = [
   { key: "require_codeowners", label: "Code owners must approve", hint: "Each CODEOWNERS pattern a change touches needs one of its owners." },
@@ -56,9 +56,9 @@ export function ReviewSettingsPanel({ repo, writer, tick, busy, run }: { repo: R
 
   if (!data || !rules) {
     return (
-      <Panel title="Reviews">
+      <Sheet title="Rules">
         {error ? <p className="px-5 py-4 text-[12px] text-danger">{error}</p> : <div className="px-5 py-4"><Connecting shape="lines" rows={2} label="Loading review rules…" /></div>}
-      </Panel>
+      </Sheet>
     );
   }
 
@@ -69,8 +69,10 @@ export function ReviewSettingsPanel({ repo, writer, tick, busy, run }: { repo: R
   const disabled = !writer;
 
   return (
-    <Panel
-      title="Reviews"
+    // The rules to set, and beside them what the repository's own files make of them.
+    <div className="grid items-start gap-4 2xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
+    <Sheet
+      title="Rules"
       aside={
         <Link href={`/dashboard/code/${repo.owner}#review-apps`} className="text-[12px] text-subtle transition hover:text-fg">
           Review apps →
@@ -186,8 +188,10 @@ export function ReviewSettingsPanel({ repo, writer, tick, busy, run }: { repo: R
           </div>
         )}
       </form>
+    </Sheet>
 
-      <div className="space-y-4 border-t border-line px-5 py-4">
+    <Sheet title="From the repository" hint="Read from the default branch, never from the change being reviewed.">
+      <div className="space-y-5 px-5 py-4">
         <div>
           <p className="flex items-center gap-2 text-[13px]">
             <span className="font-mono text-[12px]">{data.file?.path ?? ".roll/review.yaml"}</span>
@@ -195,12 +199,9 @@ export function ReviewSettingsPanel({ repo, writer, tick, busy, run }: { repo: R
               {repo.default_branch} @ {shortId(data.at)}
             </span>
           </p>
-          <p className="mt-1 text-[11px] text-subtle">
-            Read from the default branch, never from the change being reviewed. It can only tighten these settings, not loosen
-            them.
-          </p>
+          <p className="mt-1 text-[11px] text-subtle">It can only tighten these settings, not loosen them.</p>
           {!data.file ? (
-            <p className="mt-2 text-[12px] text-subtle">No file; the settings above apply as they are.</p>
+            <p className="mt-2 text-[12px] text-subtle">No file; the rules apply as they are set.</p>
           ) : (
             <>
               {data.file.errors.map((e) => (
@@ -267,6 +268,7 @@ export function ReviewSettingsPanel({ repo, writer, tick, busy, run }: { repo: R
           )}
         </div>
       </div>
-    </Panel>
+    </Sheet>
+    </div>
   );
 }
