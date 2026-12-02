@@ -228,7 +228,7 @@ function RepoCard({ repo: r, project, projects, onAdd }: { repo: Repo; project: 
             )}
             {r.stats.open_changes > 0 && (
               <span className={fact} title={`${r.stats.open_changes} open ${r.stats.open_changes === 1 ? "change" : "changes"}`}>
-                <GitPullRequest className="size-3 text-subtle" />
+                <GitPullRequest className="size-3.5 text-subtle" />
                 {formatCount(r.stats.open_changes)}
               </span>
             )}

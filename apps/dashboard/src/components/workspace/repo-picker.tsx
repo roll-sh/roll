@@ -340,7 +340,7 @@ function Row({ mark, title, sub, locked, disabled, done, onClick }: { mark: Reac
       <span className={`min-w-0 flex-1 leading-tight ${done || disabled ? "opacity-60" : ""}`}>
         <span className="flex items-center gap-1.5 text-[12.5px] font-medium">
           <span className="truncate">{title}</span>
-          {locked && <Lock className="size-3 shrink-0 text-subtle" aria-label="private" />}
+          {locked && <Lock className="size-3.5 shrink-0 text-subtle" aria-label="private" />}
         </span>
         <span className="block truncate text-[11px] text-subtle">{sub}</span>
       </span>

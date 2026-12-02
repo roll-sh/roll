@@ -291,7 +291,7 @@ function Picked({ pick, owner, onVisibility, onRemove }: { pick: RepoPick; owner
               pick.repo.full_name
             )}
           </span>
-          {locked && <Lock className="size-3 shrink-0 text-subtle" aria-label="private" />}
+          {locked && <Lock className="size-3.5 shrink-0 text-subtle" aria-label="private" />}
         </span>
         <span className="block truncate text-[10.5px] text-subtle">
           {pick.type === "new" ? "New, on roll" : pick.type === "github" ? `Imported from GitHub · ${pick.repo.default_branch}` : `On roll · ${pick.repo.default_branch}`}
@@ -304,7 +304,7 @@ function Picked({ pick, owner, onVisibility, onRemove }: { pick: RepoPick; owner
           title={pick.visibility === "private" ? "Only the project's people and tokens read it. Press to make it public." : "Anyone can read it on roll.sh. Press to make it private."}
           className="flex h-6 items-center gap-1 rounded-md border border-line-2 px-1.5 text-[11px] text-muted transition-colors hover:border-line-3 hover:text-fg"
         >
-          {pick.visibility === "private" && <Lock className="size-3" />}
+          {pick.visibility === "private" && <Lock className="size-3.5" />}
           {pick.visibility}
         </button>
       )}

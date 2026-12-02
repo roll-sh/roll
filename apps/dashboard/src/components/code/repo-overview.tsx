@@ -105,7 +105,7 @@ function Files({ repo, tree, last, onOpen }: { repo: Repo; tree: Tree | null; la
     <section className={`${sheet} arrive overflow-hidden`}>
       <div className="flex h-10 items-center gap-2.5 px-3.5 text-[12px]">
         <span className="flex h-6 shrink-0 items-center gap-1.5 rounded-md border border-line-2 bg-raised px-1.5 font-mono text-[11px] inset-shadow-highlight">
-          <GitBranch className="size-3 text-subtle" />
+          <GitBranch className="size-3.5 text-subtle" />
           {repo.default_branch}
         </span>
         {last ? (
@@ -298,7 +298,7 @@ function About({ repo, onSettings }: { repo: Repo; onSettings: () => void }) {
                   <span className="truncate">
                     {gh.owner}/{gh.repo}
                   </span>
-                  <ExternalLink className="size-3 shrink-0 text-subtle" />
+                  <ExternalLink className="size-3.5 shrink-0 text-subtle" />
                 </a>
               </Row>
               <Row label="Mirror">

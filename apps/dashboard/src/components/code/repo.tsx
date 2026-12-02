@@ -92,7 +92,7 @@ export function CodeRepo({ fullName }: { fullName: string }) {
                   </h1>
                   <p className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[12px] text-muted">
                     <span className="inline-flex items-center gap-1 font-mono text-[11.5px]">
-                      <GitBranch className="size-3 text-subtle" />
+                      <GitBranch className="size-3.5 text-subtle" />
                       {r.default_branch}
                     </span>
                     <span className="text-subtle">·</span>
