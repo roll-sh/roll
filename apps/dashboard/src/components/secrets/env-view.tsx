@@ -637,7 +637,7 @@ function SecretRow({
               className="inline-flex shrink-0 items-center gap-1 rounded border border-danger/40 px-1 font-mono text-[10px] text-danger"
               title={`Leaked: found in ${insight.leak.found}, ${ago(insight.leak.first_at)}. ${insight.leak.rotatable ? "Rotate it (More → Rotate)" : "Revoke it where it was issued and set a new value"}; it clears once the value changes. Open Health to dismiss it.`}
             >
-              <ShieldAlert className="size-3" /> leaked
+              <ShieldAlert className="size-3.5" /> leaked
             </Link>
           )}
           {s.overridden && !personal && (
