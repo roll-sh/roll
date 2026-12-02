@@ -20,9 +20,11 @@ pub struct Pool {
 }
 
 impl Pool {
-    /// A product's default range, written in its code (`10.253.0.0/16`). Checked by the
-    /// product's tests through [`Pool::from_str`](std::str::FromStr) agreeing with it.
+    /// A product's default range, written in its code (`10.253.0.0/16`). A length outside /8 to
+    /// /[`PREFIX`] fails where it's written (a `const` doesn't compile); the product's tests
+    /// check that [`Pool::from_str`](std::str::FromStr) agrees with the rest.
     pub const fn of(base: [u8; 4], prefix: u8) -> Pool {
+        assert!(prefix >= 8 && prefix <= PREFIX, "a range from /8 to /26");
         Pool { base: u32::from_be_bytes(base), prefix }
     }
 
