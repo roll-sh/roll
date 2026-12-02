@@ -96,8 +96,6 @@ struct Rewrite {
     /// ([`carry`]). Written one-to-one whatever its own indexes say (a word-list rule writes what
     /// `format` does), so both sides map one value to the same one.
     key: bool,
-    /// Its rule is the key's it references ([`carry`]), over any of its own.
-    carried: bool,
     /// Always set aside, then taken back (`roll_park`): it references a key `ON UPDATE
     /// RESTRICT`, whose check reads the key's old values at once (it can't be deferred).
     aside: bool,
@@ -146,42 +144,76 @@ pub struct ForeignKey {
 /// inside a key's JSON isn't carried. The foreign keys it carried rules along, by index into
 /// `keys`; or why it can't (a column that references two keys with different rules).
 fn carry(tables: &mut BTreeMap<(String, String), BTreeMap<String, Rewrite>>, keys: &[ForeignKey]) -> Result<BTreeSet<usize>, String> {
-    let mut along = BTreeSet::new();
-    loop {
-        let mut changed = false;
-        for (i, fk) in keys.iter().enumerate() {
-            if !matches!(fk.on_update, OnUpdate::NoAction | OnUpdate::Restrict) {
-                continue;
-            }
+    type Col = ((String, String), String);
+    // Each referencing column's pairs: the foreign key, the tables its key is on (upward) and the
+    // key's column.
+    let mut refs: BTreeMap<Col, Vec<(usize, &[(String, String)], &str)>> = BTreeMap::new();
+    for (i, fk) in keys.iter().enumerate() {
+        if matches!(fk.on_update, OnUpdate::NoAction | OnUpdate::Restrict) {
             for (column, key) in fk.columns.iter().zip(&fk.referenced) {
-                let Some((at, rule)) = fk.references.iter().find_map(|t| Some((t.clone(), tables.get(t)?.get(key)?.whole.clone()?))) else { continue };
-                along.insert(i);
-                if let Some(k) = tables.get_mut(&at).and_then(|t| t.get_mut(key)) {
-                    k.key = true;
-                }
-                let to = tables.entry(fk.table.clone()).or_default().entry(column.clone()).or_default();
-                if to.carried && to.whole.as_deref() != Some(rule.as_str()) {
-                    let (schema, table) = &fk.table;
-                    return Err(format!(
-                        "{schema}.{table}.{column} references keys masked by different rules ({rule} and {}): a column takes the rule of the key it references, so give those keys one rule",
-                        to.whole.as_deref().unwrap_or_default()
-                    ));
-                }
-                if !to.carried {
-                    (to.whole, to.carried, to.key) = (Some(rule.clone()), true, true);
-                    to.paths.clear();
-                    changed = true;
-                }
-                if fk.on_update == OnUpdate::Restrict && REALISTIC.contains(&rule.as_str()) && !to.aside {
-                    to.aside = true;
-                    changed = true;
-                }
+                refs.entry((fk.table.clone(), column.clone())).or_default().push((i, &fk.references, key));
             }
-        }
-        if !changed {
-            return Ok(along);
         }
     }
+    // A column's rule for all of it once carried: the rule of every key it references that has
+    // one (they must agree), else its own. Each column is resolved once, the keys it references
+    // first, so a key carried from another key carries that rule on; in a cycle a column met
+    // again stands for its own rule.
+    type Resolved = Option<(String, Vec<(usize, Col)>)>;
+    fn resolve(col: &Col, refs: &BTreeMap<Col, Vec<(usize, &[(String, String)], &str)>>, tables: &BTreeMap<(String, String), BTreeMap<String, Rewrite>>,
+               done: &mut BTreeMap<Col, Resolved>, open: &mut BTreeSet<Col>) -> Result<Option<String>, String> {
+        let own = || tables.get(&col.0).and_then(|t| t.get(&col.1)).and_then(|r| r.whole.clone());
+        if let Some(r) = done.get(col) {
+            return Ok(r.as_ref().map(|(rule, _)| rule.clone()).or_else(own));
+        }
+        if !open.insert(col.clone()) {
+            return Ok(own());
+        }
+        let mut carried: Option<(String, Vec<(usize, Col)>)> = None;
+        for &(i, references, key) in refs.get(col).into_iter().flatten() {
+            let mut found = None;
+            for t in references {
+                let at = (t.clone(), key.to_string());
+                if let Some(rule) = resolve(&at, refs, tables, done, open)? {
+                    found = Some((rule, at));
+                    break;
+                }
+            }
+            let Some((rule, at)) = found else { continue };
+            match &mut carried {
+                Some((was, _)) if *was != rule => {
+                    let ((schema, table), column) = col;
+                    return Err(format!(
+                        "{schema}.{table}.{column} references keys masked by different rules ({was} and {rule}): a column takes the rule of the key it references, so give those keys one rule"
+                    ));
+                }
+                Some((_, from)) => from.push((i, at)),
+                None => carried = Some((rule, vec![(i, at)])),
+            }
+        }
+        open.remove(col);
+        let rule = carried.as_ref().map(|(rule, _)| rule.clone()).or_else(own);
+        done.insert(col.clone(), carried);
+        Ok(rule)
+    }
+    let mut done = BTreeMap::new();
+    for col in refs.keys() {
+        resolve(col, &refs, tables, &mut done, &mut BTreeSet::new())?;
+    }
+    let mut along = BTreeSet::new();
+    for (((schema, table), column), carried) in done {
+        let Some((rule, from)) = carried else { continue };
+        let restrict = from.iter().any(|(i, _)| keys[*i].on_update == OnUpdate::Restrict);
+        for (i, (at, key)) in from {
+            along.insert(i);
+            tables.entry(at).or_default().entry(key).or_default().key = true;
+        }
+        let to = tables.entry((schema, table)).or_default().entry(column).or_default();
+        to.paths.clear();
+        (to.key, to.aside) = (true, restrict && REALISTIC.contains(&rule.as_str()));
+        to.whole = Some(rule);
+    }
+    Ok(along)
 }
 
 /// The tables in the order their rows are rewritten: one whose foreign key a rule was carried
@@ -410,7 +442,8 @@ pub fn postgres(columns: &BTreeMap<String, String>, keys: &[ForeignKey], salt: &
     if !defer.is_empty() {
         let (rels, names): (Vec<String>, Vec<String>) = defer.iter().map(|fk| (literal(&format!("{}.{}", ident(&fk.table.0), ident(&fk.table.1))), literal(&fk.name))).unzip();
         update.push_str(&format!(
-            "CREATE TEMP TABLE roll_defer ON COMMIT DROP AS SELECT k.conrelid::regclass::text AS rel, k.conname, k.condeferrable, k.condeferred FROM pg_catalog.pg_constraint k              JOIN unnest(ARRAY[{}]::regclass[], ARRAY[{}]::text[]) AS d(rel, name) ON k.conrelid = d.rel AND k.conname = d.name WHERE k.contype = 'f' AND k.conparentid = 0;\n\
+            "CREATE TEMP TABLE roll_defer ON COMMIT DROP AS SELECT k.conrelid::regclass::text AS rel, k.conname, k.condeferrable, k.condeferred FROM pg_catalog.pg_constraint k \
+             JOIN unnest(ARRAY[{}]::regclass[], ARRAY[{}]::text[]) AS d(rel, name) ON k.conrelid = d.rel AND k.conname = d.name WHERE k.contype = 'f' AND k.conparentid = 0;\n\
              DO $roll$ DECLARE r record; BEGIN FOR r IN SELECT * FROM roll_defer LOOP EXECUTE pg_catalog.format('ALTER TABLE %s ALTER CONSTRAINT %I DEFERRABLE INITIALLY DEFERRED', r.rel, r.conname); END LOOP; END $roll$;\n",
             rels.join(", "),
             names.join(", ")
