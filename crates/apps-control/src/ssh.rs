@@ -443,7 +443,8 @@ async fn bridge(apps: Arc<Apps>, person: String, ip: IpAddr, dest: Dest, w: Wait
         Dest::Slug(s, i) => [Some(s.as_str()), i.as_deref()].into_iter().flatten().collect::<Vec<_>>().join("."),
         Dest::Service(s, e, i) => [Some(s.as_str()), Some(e.as_str()), i.as_deref()].into_iter().flatten().collect::<Vec<_>>().join("."),
     };
-    let refuse = |why: String| async move {
+    // Told on stderr, exit status 1. Empty: a name that reaches nothing of theirs.
+    let refuse = async |why: String| {
         let why = if why.is_empty() { format!("no environment {user} that you can reach (a slug, or svc_<id>.<environment>, with .<instance> to pick one)") } else { why };
         let _ = channel.extended_data_bytes(1, bytes::Bytes::from(format!("roll: {why}\r\n"))).await;
         let _ = channel.exit_status(1).await;

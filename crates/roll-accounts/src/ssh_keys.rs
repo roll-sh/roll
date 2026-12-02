@@ -115,8 +115,10 @@ impl Accounts {
             if c.query_row("SELECT COUNT(*) FROM ssh_keys WHERE user_id = ?", [user], |r| r.get::<_, i64>(0))? >= PER_PERSON as i64 {
                 return Ok(Out::Full);
             }
-            c.execute("INSERT INTO ssh_keys (id, user_id, fingerprint, public_key, name, created_at) VALUES (?, ?, ?, ?, ?, ?)", params![id, user, fingerprint, public_key, name, now])?;
-            Ok(Out::Added)
+            // Another write took the fingerprint since the check: someone's (a write that re-runs
+            // finds it above).
+            let added = c.execute("INSERT INTO ssh_keys (id, user_id, fingerprint, public_key, name, created_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (fingerprint) DO NOTHING", params![id, user, fingerprint, public_key, name, now])?;
+            Ok::<_, code_sql::Error>(if added == 1 { Out::Added } else { Out::Theirs })
         })?;
         match out {
             Out::Added => Ok(SshKey { id, name, fingerprint, kind, public_key, created_at: now, last_used_at: None }),
