@@ -387,31 +387,45 @@ $roll$;
 -- Masking runs as the superuser, so nothing it makes Postgres evaluate may be code a role that
 -- isn't one wrote (main's own role, which every masked base and rehearsal is a branch of, can
 -- write functions): refused, naming the object and its function, for any table in `roll_tree` (a
--- masked table, its partitions and children, which its rewrite reaches). That's a CHECK, an
--- exclusion constraint or foreign key's operators, an index's expression or predicate, a default
--- or generated column (all evaluated when a row is written), and for a masked column's type (and
--- the types it's made of) a domain's CHECK or a cast to or from it (the rewrite reads the column
--- as text and writes a value back). Read from the catalog's dependencies (`pg_depend`), so a
--- function reached through an operator is found by the operator's.
-CREATE FUNCTION pg_temp.roll_refuse_owner_code(rels regclass[], cols text[]) RETURNS void LANGUAGE plpgsql AS $roll$
+-- masked table, its partitions and children, which its rewrite reaches, and the tables a foreign
+-- key's `ON UPDATE` action rewrites as it does: `roll_reach`). That's a CHECK, an exclusion
+-- constraint or foreign key's operators (a foreign key pointing into the tree too: its check runs
+-- as a key changes), an index's expression or predicate, a default or generated column (all
+-- evaluated when a row is written), a partition key's expressions (evaluated to route every row),
+-- and for a rewritten column's type (and the types it's made of) a domain's CHECK or a cast to or
+-- from it (the rewrite reads the column as text and writes a value back). Read from the catalog's
+-- dependencies (`pg_depend`), so a function reached through an operator is found by the
+-- operator's.
+--
+-- And only tables are rewritten: a view (an `UPDATE` through it reaches whatever it reads, and
+-- fires that table's triggers, which aren't switched off), a materialized view or a foreign table
+-- (its rows are another server's) in the tree is refused, named.
+CREATE FUNCTION pg_temp.roll_refuse_owner_code() RETURNS void LANGUAGE plpgsql AS $roll$
 DECLARE
   bad record;
 BEGIN
+  SELECT c.oid::regclass::text AS rel, CASE c.relkind WHEN 'v' THEN 'a view' WHEN 'm' THEN 'a materialized view' WHEN 'f' THEN 'a foreign table' ELSE 'no table (relkind ' || c.relkind::text || ')' END AS kind INTO bad
+    FROM roll_tree t JOIN pg_class c ON c.oid = t.rel WHERE c.relkind NOT IN ('r', 'p') ORDER BY 1 LIMIT 1;
+  IF FOUND THEN
+    RAISE EXCEPTION 'masking refuses %: it''s %, and only a table''s rows are rewritten (through anything else the rewrite would reach rows, and run code, that it doesn''t see): mask the table it reads',
+      bad.rel, bad.kind USING ERRCODE = 'wrong_object_type';
+  END IF;
   WITH RECURSIVE types(typ) AS (
-    SELECT a.atttypid FROM unnest(rels, cols) AS m(rel, col) JOIN pg_attribute a ON a.attrelid = m.rel AND a.attname = m.col
+    SELECT a.atttypid FROM roll_reach m JOIN pg_attribute a ON a.attrelid = m.rel AND a.attname = m.col
     UNION
     SELECT v.x FROM types JOIN pg_type t ON t.oid = types.typ CROSS JOIN LATERAL (VALUES (t.typbasetype), (t.typelem)) AS v(x) WHERE v.x <> 0
-  ), objs(classid, objid) AS (
-    SELECT 'pg_constraint'::regclass, k.oid FROM pg_constraint k WHERE k.conrelid IN (SELECT rel FROM roll_tree) OR k.contypid IN (SELECT typ FROM types)
-    UNION ALL SELECT 'pg_class'::regclass, i.indexrelid FROM pg_index i WHERE i.indrelid IN (SELECT rel FROM roll_tree)
-    UNION ALL SELECT 'pg_attrdef'::regclass, d.oid FROM pg_attrdef d WHERE d.adrelid IN (SELECT rel FROM roll_tree)
-    UNION ALL SELECT 'pg_cast'::regclass, c.oid FROM pg_cast c WHERE c.castsource IN (SELECT typ FROM types) OR c.casttarget IN (SELECT typ FROM types)
-  ), calls(classid, objid, fn) AS (
-    SELECT o.classid, o.objid, d.refobjid FROM objs o JOIN pg_depend d ON d.classid = o.classid AND d.objid = o.objid WHERE d.refclassid = 'pg_proc'::regclass
+  ), objs(classid, objid, part) AS (
+    SELECT 'pg_constraint'::regclass, k.oid, false FROM pg_constraint k WHERE k.conrelid IN (SELECT rel FROM roll_tree) OR k.confrelid IN (SELECT rel FROM roll_tree) OR k.contypid IN (SELECT typ FROM types)
+    UNION ALL SELECT 'pg_class'::regclass, i.indexrelid, false FROM pg_index i WHERE i.indrelid IN (SELECT rel FROM roll_tree)
+    UNION ALL SELECT 'pg_class'::regclass, p.partrelid, true FROM pg_partitioned_table p WHERE p.partrelid IN (SELECT rel FROM roll_tree)
+    UNION ALL SELECT 'pg_attrdef'::regclass, d.oid, false FROM pg_attrdef d WHERE d.adrelid IN (SELECT rel FROM roll_tree)
+    UNION ALL SELECT 'pg_cast'::regclass, c.oid, false FROM pg_cast c WHERE c.castsource IN (SELECT typ FROM types) OR c.casttarget IN (SELECT typ FROM types)
+  ), calls(classid, objid, part, fn) AS (
+    SELECT o.classid, o.objid, o.part, d.refobjid FROM objs o JOIN pg_depend d ON d.classid = o.classid AND d.objid = o.objid WHERE d.refclassid = 'pg_proc'::regclass
     UNION ALL
-    SELECT o.classid, o.objid, p.oprcode::oid FROM objs o JOIN pg_depend d ON d.classid = o.classid AND d.objid = o.objid JOIN pg_operator p ON p.oid = d.refobjid WHERE d.refclassid = 'pg_operator'::regclass
+    SELECT o.classid, o.objid, o.part, p.oprcode::oid FROM objs o JOIN pg_depend d ON d.classid = o.classid AND d.objid = o.objid JOIN pg_operator p ON p.oid = d.refobjid WHERE d.refclassid = 'pg_operator'::regclass
   )
-  SELECT pg_describe_object(c.classid, c.objid, 0) AS what, c.fn::regprocedure::text AS fn, r.rolname AS owner INTO bad
+  SELECT CASE WHEN c.part THEN 'the partition key of ' ELSE '' END || pg_describe_object(c.classid, c.objid, 0) AS what, c.fn::regprocedure::text AS fn, r.rolname AS owner INTO bad
     FROM calls c JOIN pg_proc p ON p.oid = c.fn JOIN pg_roles r ON r.oid = p.proowner
     WHERE NOT r.rolsuper ORDER BY 1, 2 LIMIT 1;
   IF FOUND THEN

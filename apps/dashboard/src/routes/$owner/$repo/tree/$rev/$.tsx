@@ -1,7 +1,8 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { Breadcrumbs } from "@/components/repo/breadcrumbs";
 import { RefPicker } from "@/components/repo/ref-picker";
-import { Directory, TableSkeleton } from "@/components/repo/sections";
+import { Directory } from "@/components/repo/sections";
+import { TableSkeleton } from "@/components/repo/table-skeleton";
 import { repoHead } from "@/lib/code-meta";
 import { loadDirectory } from "@/lib/code-server";
 import { or404 } from "@/lib/public-pages";

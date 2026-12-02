@@ -679,6 +679,11 @@ impl Secrets {
         // request's leaked credential and what applying it did instead of rotating.
         db.add_column("leak_rotations", "path", "TEXT")?;
         db.add_column("leak_rotations", "key", "TEXT")?;
+        // Where a live rotation was asked (project, environment slug, folder, key): what a claim
+        // its node never finished is recorded on. NULL on claims from before it.
+        for column in ["project_id", "env", "path", "key"] {
+            db.add_column("live_rotations", column, "TEXT")?;
+        }
         db.add_column("requests", "credential", "TEXT")?;
         db.add_column("requests", "outcome", "TEXT")?;
         // The person behind a request's author (`Secrets::approver_of`): approvals are kept from them

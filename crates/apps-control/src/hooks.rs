@@ -155,7 +155,7 @@ impl Apps {
             }
             Push::Tags(tags) => {
                 let Source::Git { url, .. } = &svc.source else { unreachable!("matched above") };
-                let (said, deployed, failed) = self.deploy_pushed_tags(service, svc, url, &tags, actor).await?;
+                let (said, deployed, failed) = self.deploy_pushed_tags(service, svc, url, &tags, actor, w.sender).await?;
                 let mut said = said;
                 if deployed.is_empty() && failed.is_empty() && said.is_empty() {
                     said.push(format!("a push of {}: no environment deploys it", tags.join(", ")));
@@ -239,7 +239,7 @@ impl Apps {
                         let first = if first.is_empty() { format!("push to {}", p.branch) } else { first };
                         // Its checks first, where the environment waits for them.
                         if e.wait_for_ci {
-                            match self.wait_for_git_ci(svc, &e.name, &sha, &first, actor).await {
+                            match self.wait_for_git_ci(svc, &e.name, &sha, &first, actor, w.sender).await {
                                 Ok(()) => said.push(format!("{} waits for its checks", e.name)),
                                 Err(err) => said.push(format!("{}: {err}", e.name)),
                             }
@@ -258,7 +258,7 @@ impl Apps {
                 }
                 // The tags the same push made (Bitbucket's push of a branch and its tag).
                 if !tags.is_empty() {
-                    let (s2, d2, f2) = self.deploy_pushed_tags(service, svc, url, &tags, actor).await?;
+                    let (s2, d2, f2) = self.deploy_pushed_tags(service, svc, url, &tags, actor, w.sender).await?;
                     said.extend(s2);
                     deployed.extend(d2);
                     failed.extend(f2);
@@ -293,7 +293,7 @@ impl Apps {
     /// a hold, `wait_for_ci` and everything a deploy does, `ROLL_GIT_TAG` its name. A tag is marked
     /// as done only once its deploy is queued (or waits for its checks): a refused one (a spend
     /// cap, a freeze) is tried again by the next delivery. What it said, made and failed.
-    pub(crate) async fn deploy_pushed_tags(self: &Arc<Self>, service: &str, svc: &crate::store::ServiceRow, url: &str, tags: &[String], actor: &str) -> Result<(Vec<String>, Vec<Deployment>, Vec<Error>)> {
+    pub(crate) async fn deploy_pushed_tags(self: &Arc<Self>, service: &str, svc: &crate::store::ServiceRow, url: &str, tags: &[String], actor: &str, pusher: Option<u64>) -> Result<(Vec<String>, Vec<Deployment>, Vec<Error>)> {
         let sid = service.to_string();
         let envs = self.db(move |s| s.environments(&sid)).await?;
         let remote = self.git_remote(service, url).await;
@@ -340,7 +340,7 @@ impl Apps {
                 let message = format!("tag {tag}");
                 let done = if e.wait_for_ci {
                     // Its checks first, as a push's (a red tag never goes out).
-                    match self.wait_for_git_ci(svc, &e.name, &sha, &message, actor).await {
+                    match self.wait_for_git_ci(svc, &e.name, &sha, &message, actor, pusher).await {
                         Ok(()) => {
                             said.push(format!("{} waits for {tag}'s checks", e.name));
                             true

@@ -43,6 +43,16 @@ const MAX_MOVED_RETRIES: usize = 30;
 /// Times the lander asks whether a commit whose reply was lost happened (about 30 s in all).
 const RESOLVE_ATTEMPTS: u32 = 40;
 
+/// A branch set to a changeset or deleted outside a landing ([`Store::update_ref`]: a git push,
+/// a GitHub mirror's branch, an import). A hint for this process only: it drops under lag and
+/// isn't logged, so anything that must not miss one reads the refs again later.
+#[derive(Clone, Debug)]
+pub struct RefMoved {
+    pub repo: String,
+    /// The full name (`refs/heads/…`); tags and internal refs aren't published.
+    pub ref_name: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Landed {
     pub repo: String,
@@ -533,8 +543,10 @@ impl Lander {
                 Cmd::SetRef { expect, new, reply } => {
                     self.land_all(std::mem::take(&mut lands)).await;
                     let r = self.set_ref(expect, new).await;
-                    if r.is_err() {
-                        self.state = None;
+                    match &r {
+                        Ok(()) if self.name.starts_with("refs/heads/") => self.store.publish_ref(RefMoved { repo: self.repo.clone(), ref_name: self.name.clone() }),
+                        Ok(()) => {}
+                        Err(_) => self.state = None,
                     }
                     let _ = reply.send(r);
                 }
