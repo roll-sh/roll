@@ -39,6 +39,27 @@ GitHub's three days.
 Under *Where can this GitHub App be installed?*, pick *Any account* for a public service. For
 a single organisation, pick *Only on this account*.
 
+### People's own authorization (optional)
+
+So that people other than the admin can pick from, and import, their own repositories, roll uses
+the App's OAuth (GitHub's "user access tokens" for a GitHub App): a person authorizes the App as
+themselves, and their token reaches only the repositories the App is installed on *and* they can
+reach. Without it, only the admin token lists installations and imports.
+
+- **Callback URL**: `https://api.<domain>/v1/code/github/callback` (`<rolld>/v1/code/github/callback`).
+  It must match what roll sends as `redirect_uri` exactly.
+- *Expire user authorization tokens*: on. roll keeps the refresh token (sealed) and renews the
+  8-hour token as it's used; when the refresh token lapses (6 months unused) or is revoked, the
+  dashboard asks the person to connect GitHub again.
+- *Request user authorization (OAuth) during installation*: optional. If it's on, GitHub sends
+  people who install the App to the callback without roll's state; roll keeps nothing from that
+  visit (it isn't tied to a roll owner) and sends them on to `/dashboard/code?github=installed`.
+  They then connect from the dashboard as usual.
+- *Enable Device Flow*: off (roll uses the web flow).
+- Under the App's **General** page, generate a **client secret**, and note the **Client ID**.
+  They become `ROLL_GITHUB_CLIENT_SECRET` and `ROLL_GITHUB_CLIENT_ID`. Tokens are sealed with
+  `ROLL_SECRET_KEY`, so the server needs that too.
+
 After creating the App, note its **App ID** and **slug** (the name in
 `github.com/apps/<slug>`). Then generate a **private key**, which downloads a `.pem` file.
 
@@ -49,6 +70,9 @@ export ROLL_GITHUB_APP_ID=123456
 export ROLL_GITHUB_APP_SLUG=roll-code
 export ROLL_GITHUB_PRIVATE_KEY_PATH=/etc/roll/github-app.pem   # or ROLL_GITHUB_PRIVATE_KEY with the PEM itself
 export ROLL_GITHUB_WEBHOOK_SECRET=…
+# People's own authorization (optional; both or neither):
+# export ROLL_GITHUB_CLIENT_ID=Iv23…
+# export ROLL_GITHUB_CLIENT_SECRET=…
 # GitHub Enterprise Server only:
 # export ROLL_GITHUB_API_URL=https://ghe.example.com/api/v3
 # export ROLL_GITHUB_WEB_URL=https://ghe.example.com
@@ -56,7 +80,8 @@ rolld
 ```
 
 rolld logs `roll code: GitHub App configured`, and `GET /v1/code/github` returns
-`{"configured": true, "app_slug": …, "install_url": …}`.
+`{"configured": true, "app_slug": …, "install_url": …, "user_auth": …}` (`user_auth` is true with
+the client id and secret).
 
 Also set `ROLL_WEB_URL` (where the web app runs) and `ROLL_CODE_PUBLIC_URL` (where rolld is
 reachable). PR comments and the setup redirect link there.

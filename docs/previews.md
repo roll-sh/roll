@@ -1264,9 +1264,27 @@ thirty-fourth review found them in the clear.
     the same input gives the same output, in every branch and every table, so joins on a masked
     value still match. One transaction rewrites every masked column, with names and values quoted
     whatever they hold, `search_path` pinned to `pg_catalog, pg_temp`, `standard_conforming_strings`
-    on, and the masked tables' user triggers switched off and then put back exactly as they were
-    (`ALWAYS` and `REPLICA` ones included), so no audit trigger copies the old values into
-    another table and nothing fires outward. Then each masked table's `VACUUM (FULL, ANALYZE)`
+    on, and the user triggers of the masked tables and of every partition and inheritance child
+    of theirs (`pg_inherits`, which the `UPDATE` reaches; a trigger made on a partition is its
+    own) switched off and then put back exactly as they were (`ALWAYS` and `REPLICA` ones
+    included), so no audit trigger copies the old values into another table, none keeps a row's
+    old value, and nothing fires outward. The masked tables' rules are disabled the same way and
+    put back as they were: a `DO ALSO` rule would copy the old values out, and a `DO INSTEAD
+    NOTHING` one would leave every row as it was while the sheet says "masked". **Masking runs
+    none of the database's own code.** It runs as the superuser, and the tables are main's,
+    whose own role can write functions (masked bases and rehearsals are fresh branches of main).
+    So a table whose CHECK, exclusion constraint, index expression or predicate, or default or
+    generated column calls a function no superuser owns (straight or through an operator), or a
+    masked column whose domain's CHECK or a cast to or from its type does, isn't masked: the
+    masking fails (and the preview with it, retried) with an error naming the object and its
+    function (`constraint checked_email_check on table s.checked calls s.chk(text)`), read from
+    the catalog's dependencies. Make the function a superuser's, or don't mask what it guards.
+    And every row takes its rule: each table's rewrite must reach as many rows as the table
+    holds, or the masking fails with nothing rewritten. A count, not a sample: with no trigger or
+    rule on, a row the `UPDATE` reaches gets the rule's value by construction, so a real value
+    can only be left in a row the `UPDATE` didn't reach, and the count finds every one (a sample
+    could miss them), in one read the `VACUUM FULL` after pays for anyway.
+    `data.rs::masks_on_real_postgres_run_nothing_a_branch_planted`. Then each masked table's `VACUUM (FULL, ANALYZE)`
     (maintenance runs as the table's owner with a safe `search_path`), every materialized view
     refreshed (as its owner), and a checkpoint.
     - **Rules that read like the data** (Tonic's and Neosync's transformers; `mask.sql`), so a
@@ -1434,8 +1452,10 @@ thirty-fourth review found them in the clear.
       branch's schema changes are still read against the parent, past its base
       (live: the preview's activity says
       it branched from it, still masked, and no older base outlives its branches).
-    - A masked branch is never rewritten once the preview's code has run in it: a reset, or rules
-      that change, branch it again (a new endpoint, masked before any service is pointed at it).
+    - A masked branch is never rewritten once the preview's code has run in it: a reset, rules
+      that change, or a restore point's put-back that didn't finish (the branch holds the
+      preview's own data, now's or a push before's) branch it again (a new endpoint, masked
+      before any service is pointed at it).
       So nothing still connected reads the unmasked rows, and nothing the preview's code left in
       it (a trigger, a function) runs inside a superuser's rewrite.
     - Every statement roll runs as the superuser on a branch pins `search_path` to
@@ -2330,7 +2350,8 @@ kept trace counts, so a hex id that's something else links nothing.
 ### Feedback on the preview page
 
 Vercel Comments, Netlify's drawer: people reviewing a preview leave notes on its pages, and they
-land on the change.
+land on the change, or on the preview itself when it previews none (a branch's, main's, a Git URL
+service's: "Notes on every preview", below).
 
 - The preview's proxy adds `<script src="/__roll/feedback.js" defer>` before `</body>` of a
   page load (`Sec-Fetch-Dest: document`; not a fetch, a fragment or an iframe), only for a
@@ -2356,6 +2377,26 @@ land on the change.
 - roll posts it as a `comment` review on the change ("**Feedback on the preview** · `/checkout`
   linked to the preview · `button.pay`", then the note), which reaches the pull request like any
   review. The page's own names are kept to one inert line each.
+- **Notes on every preview.** A preview of no change gets the same button and the same notes:
+  a branch's (`roll preview create --branch`), main's, and a Git URL service's per-branch
+  previews (Vercel's comments and Netlify's drawer work on branch deploys too). Drafts, the
+  reviewer's own requests, session replay, their own screen and roll's crops, replies, resolve,
+  the page's list, the project's notes and the list's counts all work as on a change's.
+  - **Kept by the preview.** With no change to post on, roll's window posts the same body as the
+    preview's own note (`POST /v1/previews/{id}/notes`, as the person; a reply the same way), and
+    a guest's note through a share link goes there too. They're previews' own rows (`own_notes`),
+    in a review's shape (`roll_previews::notes::thread` reads both), with ids of their own
+    (`pvn_…`), at most 5,000 notes and replies a preview. A change's preview keeps posting on the
+    change: the route is a 409 there.
+  - **Read as a change's are.** Only by those who read the preview (the page's list for the
+    visitors its gate lets in, the API by the caller's grant or role), a guest's marked outside,
+    and every note of a fork's preview (a Git URL service's pull request from a fork) outside
+    too. They go with the preview when it's deleted, with their crops, replays and requests.
+  - **What needs a change.** A work item (`…/work`, a 409), and with it the tracker sync and the
+    resolve when the item closes; the pull request's comment and Slack threads (both a
+    change's). Mail: a reply or a resolve tells the note's author as on a change; a new note
+    tells nobody (there's no change author to tell).
+  `a_branch_previews_notes_are_its_own`.
 - A note is kept until roll has it. The page used to put the whole note in the address of
   roll's window and clear its form at once. A note of 4,000 characters with what happened on
   the page is about 13 KB there in an accented script and past 16 KB in Chinese or Japanese
@@ -2707,10 +2748,10 @@ land on the change.
   - **Kept sealed**, with the deployment key, bound to its preview and its row (gzip first: a
     DOM packs well), the latest 20 notes' per preview. With no key nothing is kept and the
     page's script doesn't record. It goes with the note: resolving the note deletes it (by
-    whoever or whatever resolved it), a note no longer among the change's is refused and
+    whoever or whatever resolved it), a note no longer among the preview's is refused and
     dropped when asked for, and the preview's teardown deletes the rest.
   - **Read by whoever reads the note**, in roll only: `GET …/notes/{note}/recording` answers
-    `{note, origin, recording}` for an open note of the preview's change, and the notes list
+    `{note, origin, recording}` for an open note of the preview, and the notes list
     says `recording`. The preview's own host never answers one (`GET /__roll/recording` is a
     404 from roll, never the app's), so a page's code can't read it back. A fork's preview's,
     and a guest's, are marked outside (`outside`, `X-Roll-Outside`). No MCP tool: it's a page's
@@ -2746,13 +2787,14 @@ land on the change.
     with one that waits. A preview being deleted counts none (its pages are going).
   - **One read, not one per preview.** The list reads its rows' notes together: one query of roll
     code's reviews for all their changes (`Db::preview_note_reviews`: comment reviews that start
-    as a note or a reply, not dismissed; 200 changes a query) and one of what previews keeps as
-    resolved (`Engine::open_notes_in`). A preview's own `GET …/notes` reads through the same two.
+    as a note or a reply, not dismissed; 200 changes a query), one of the notes previews of no
+    change keep themselves, and one of what previews keeps as resolved (`Engine::open_notes_in`).
+    A preview's own `GET …/notes` reads through the same three.
   - **The project's notes.** `GET /v1/previews/projects/{project}/notes` lists them across the
     project's previews, newest first, a page at a time (50, at most 100; `next` is the `after` of
-    the page that follows). Each note names its preview, that preview's title, its change, repo
-    and number, and says `unanswered`. `?state=unanswered` keeps those. A preview being deleted
-    has none, and neither has a branch's (no change to hold them).
+    the page that follows). Each note names its preview, that preview's title, its change (or
+    `null` and its `branch`), repo and number, and says `unanswered`. `?state=unanswered` keeps
+    those. A preview being deleted has none.
   - **Who reads what.** A note is its preview's. A signed-in person gets the notes of the
     projects they're a member of (another's project is a 404, as every project route is), and
     within one only the previews their role reads. A token gets the notes of the previews its
@@ -2806,8 +2848,7 @@ land on the change.
 - Previews deployed on roll apps go through apps' own proxy, which adds it for its link
   visitors and, under team access (apps' `signed_in` environments), for people signed in to
   roll (#1151).
-- Public previews don't get it (anyone could see the button), and a branch's preview has no
-  change to post on.
+- Public previews don't get it (anyone could see the button).
 
 ## Data model
 
@@ -2922,15 +2963,16 @@ previews in it), the operator and admins see every project.
 | `POST /v1/previews/{id}/visit` | `{to}` (a URL at one of the preview's service hosts, under roll's preview domain or its project's own) | `{url}`: a one-use way into a team-access preview (`access: "team"`) at `to`'s host, good for a minute, for a person signed in to roll (a session; a token is a 403). 400 when the project's previews aren't `team` or `to` isn't the preview's; 403 for a person who may not open the project. Operator-only in the permissions catalogue: no grant ever gives one |
 | `POST /v1/previews/{id}/keep` | `{hours}` (0–720; 0 releases) | `Preview`: kept past its TTL until then (`kept_until`); a landed or closed change still ends it |
 | `GET /v1/previews/{id}/notes` | | `{notes: [{id, path, selector, note, by, at, replies: [{id, note, by, at}], crop, crop_as?, crop_own?, work?: {number, url}, requests?: [{at, service, method, path, status, ms, trace?, outside?}], recording?}]}`: the notes left on its pages that nobody has resolved, every page's (the latest 500); `at`: when it was left, in milliseconds (a reply's too; decided 2026-11-30, #1450: it was seconds before, roll code's review time passed through, and the page's own button already read milliseconds, as every other `at` here is); `crop`: a picture of it is kept, `crop_own` when its reviewer took it of their own tab; `requests`: its reviewer's own requests through roll in the 2 minutes before its form opened (at most 50, newest first, paths masked; `trace` only one the preview still keeps; `outside` on a guest's note's and on a fork's preview's); `recording`: it keeps a session replay |
+| `POST /v1/previews/{id}/notes` | `{body}`: a note in the dashboard's shape ("**Feedback on the preview** · …") or a reply to one of the preview's notes ("**Reply on the preview** · `<note>`"), 64 KiB at most | `{id}` (201, `pvn_…`): posted by roll's window as the caller on a preview of no change, which keeps it itself ("Notes on every preview"). 400 for any other body, 404 for a reply to a note that isn't the preview's, 409 on a change's preview (its notes are reviews on the change) and past 5,000 notes and replies. No MCP tool: a person's call from roll's window |
 | `GET /v1/previews/{id}/notes/{note}/crop` | | `image/png`: the note's element as a screenshot run cropped it from its page (`X-Roll-Crop-As`: how, when as its reviewer saw it), or the picture its reviewer took of their own tab (`X-Roll-Crop-Own: true`; `image/png`, `image/jpeg` or `image/webp`; a guest's marked outside); 404 until there's one |
-| `POST /v1/previews/{id}/notes/{note}/screen` | `{screen}` (the `rsc_…` token `POST /__roll/screen` answered the page) | `{note, crop_own: true}`: the picture the note's reviewer took of their own tab kept as its picture. 403 for anyone but the note's author (the operator excepted), and for a fork's preview (it takes no picture of a reviewer's own screen); 404 for a note that isn't the change's or a token that's used, gone (half an hour) or a guest's. No MCP tool: a person's own step from roll's window |
-| `POST /v1/previews/{id}/notes/{note}/requests` | `{through}` (the `rrq_…` token `POST /__roll/requests` answered the page) | `{note, requests}` (how many lines): the note's reviewer's own requests through roll kept as the note's. 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the change's, one that has its requests already, or a token that's used, gone (half an hour) or a guest's. No MCP tool: a person's own step from roll's window |
+| `POST /v1/previews/{id}/notes/{note}/screen` | `{screen}` (the `rsc_…` token `POST /__roll/screen` answered the page) | `{note, crop_own: true}`: the picture the note's reviewer took of their own tab kept as its picture. 403 for anyone but the note's author (the operator excepted), and for a fork's preview (it takes no picture of a reviewer's own screen); 404 for a note that isn't the preview's or a token that's used, gone (half an hour) or a guest's. No MCP tool: a person's own step from roll's window |
+| `POST /v1/previews/{id}/notes/{note}/requests` | `{through}` (the `rrq_…` token `POST /__roll/requests` answered the page) | `{note, requests}` (how many lines): the note's reviewer's own requests through roll kept as the note's. 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the preview's, one that has its requests already, or a token that's used, gone (half an hour) or a guest's. No MCP tool: a person's own step from roll's window |
 | `GET /v1/previews/{id}/notes/{note}/recording` | | `{note, origin, outside?, recording: {v: 1, path, at, events}}`: the note's session replay, for the dashboard's player. `origin`: the service its page was served from, the one origin the player loads from; `outside` (and `X-Roll-Outside`) on a fork's preview's and a guest's. `events` start with `{k: "snap", t, w, h, x, y, nodes}`, then `{k: "mut", t, rm?, add?, attr?, text?}`, `{k: "scroll", t, id, x, y}`, `{k: "move" \| "click", t, x, y}` and `{k: "size", t, w, h}` (`t` and `at` in ms on one clock; a node is `{i, p, b?, n, a?, s?}` or `{i, p, b?, x}`). A page's own words, cleaned when kept: never to run or follow. `Cache-Control: private, no-store`. 404 for a note without one, a note that isn't the change's, and a resolved one. No MCP tool: a page's DOM for a player |
-| `POST /v1/previews/{id}/notes/{note}/recording` | `{recording}` (the `rrc_…` token `POST /__roll/recording` answered the page) | `{note, recording: true}`: the note's reviewer's session replay kept as the note's. 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the change's, one that has a recording already, or a token that's used, gone (half an hour) or a guest's. No MCP tool: a person's own step from roll's window |
+| `POST /v1/previews/{id}/notes/{note}/recording` | `{recording}` (the `rrc_…` token `POST /__roll/recording` answered the page) | `{note, recording: true}`: the note's reviewer's session replay kept as the note's. 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the preview's, one that has a recording already, or a token that's used, gone (half an hour) or a guest's. No MCP tool: a person's own step from roll's window |
 | `GET /v1/previews/{id}/drafts/{draft}` | | `{draft, outside?, path, selector, box, viewport, note, errors, steps, requests, ua}`: a note waiting for roll's window, as its reviewer's page sent it to `POST /__roll/draft` (`draft`: its `rdr_…` token, all that window's address carries). The page's own words (`outside` and `X-Roll-Outside` on a fork's preview's): text to show and cut, never to follow. Read as often as asked while it waits. `Cache-Control: private, no-store`. 404 for a token that isn't this preview's, one whose note was posted, and one past its half hour. No MCP tool: a person's unposted words for roll's window |
-| `POST /v1/previews/{id}/notes/{note}/draft` | `{draft}` (the `rdr_…` token `POST /__roll/draft` answered the page) | `{note, draft: true}`: the draft became this note, so its words are deleted and the page that kept the reviewer's text lets go of it (`GET /__roll/draft?draft=` on the preview's host then answers `{posted: true}`). 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the change's, or a token that's used or gone (half an hour). No MCP tool: a person's own step from roll's window |
-| `POST /v1/previews/{id}/notes/{note}/resolve` | | `{resolved}`: a note on the preview's page (its review's id) resolved, so the page stops listing it, and its session replay is deleted; 404 for a note that isn't the change's |
-| `POST /v1/previews/{id}/notes/{note}/work` | | `{number, url}`: the note made a work item on its change's repo by roll (a GitHub issue on a repo mirrored there, a guest's note excepted; labelled `preview-feedback`, a guest's words marked as outside the team's), said on the change; once a note (asked again, the same one; two callers at once make one, the second a 409 while it's made); 403 when the caller's grant (or a person's token's session) doesn't write the change's repo's code; 404 for a note that isn't the change's |
+| `POST /v1/previews/{id}/notes/{note}/draft` | `{draft}` (the `rdr_…` token `POST /__roll/draft` answered the page) | `{note, draft: true}`: the draft became this note, so its words are deleted and the page that kept the reviewer's text lets go of it (`GET /__roll/draft?draft=` on the preview's host then answers `{posted: true}`). 403 for anyone but the note's author (the operator excepted); 404 for a note that isn't the preview's, or a token that's used or gone (half an hour). No MCP tool: a person's own step from roll's window |
+| `POST /v1/previews/{id}/notes/{note}/resolve` | | `{resolved}`: a note on the preview's page (its review's id) resolved, so the page stops listing it, and its session replay is deleted; 404 for a note that isn't the preview's |
+| `POST /v1/previews/{id}/notes/{note}/work` | | `{number, url}`: the note made a work item on its change's repo by roll (a GitHub issue on a repo mirrored there, a guest's note excepted; labelled `preview-feedback`, a guest's words marked as outside the team's), said on the change; once a note (asked again, the same one; two callers at once make one, the second a 409 while it's made); 409 on a preview of no change; 403 when the caller's grant (or a person's token's session) doesn't write the change's repo's code; 404 for a note that isn't the preview's |
 | `GET /v1/previews/{id}/mail` | | `{mail: [{id, at, from, to, subject, size}]}`: what its services sent, caught (newest first, the last 50) |
 | `GET /v1/previews/{id}/mail/{mail}` | | One caught message as sent, as `text/plain` (never rendered) |
 | `GET /v1/previews/{id}/connect` | | `{branches: [{kind, parent, vars}]}`: each data branch's connection as its services get it, the branch's own credentials (a Postgres branch's role, never the parent's or a superuser's), read from the products each time; 409 while it's being deleted |
@@ -2966,7 +3008,7 @@ previews in it), the operator and admins see every project.
 | `GET /v1/previews/projects/{project}/settings` | | `Settings`; `replay_login.body` with every value that isn't a `$NAME` or a `roll://` reference as `"***"`, and `github.login.steps` with every typed text that isn't a `$NAME` as `"***"`, for every caller |
 | `PUT /v1/previews/projects/{project}/settings` | `Settings` (partial) | `Settings`, `replay_login.body` and `github.login.steps` masked as the GET's. A `"***"` typed by a step of `github.login.steps` keeps what that selector's step typed before. 400 for a value that only looks like a reference (` roll://…`, `ROLL://…`) in `env`, `env_for` or `replay_login.body`, for a `"***"` in `replay_login.body`, for a `"***"` in `github.login.steps` on a selector that typed no value before, and for a pasted value with no `ROLL_SECRET_KEY`; 403 for a new or changed reference to an environment without the caller's reveal on its folder (`replay_login.body`'s: the base's too) |
 | `GET /v1/previews/projects/{project}/mask-suggestions` | | `{suggestions: [{resource, path, rule, why}], unread: [{resource, why}]}`: columns of the project's Postgres, NoSQL and search resources (whatever their rule) that look like people's data and have no mask yet, with a rule their type and constraints take ("Masked columns", Suggestions); `resource` is `masking`'s key (`postgres:<ref>`). At most 2,000 columns read per resource, each for at most 10 s; one asleep (not woken), not read in time, unreadable or with more columns is in `unread`. As the settings are: the operator and whoever sees the project; a scoped token only sees resources its grant lets it read |
-| `GET /v1/previews/projects/{project}/notes?state=&limit=&after=` | | `{notes: ProjectNote[], next}`: the open notes across the project's previews, newest first: `state` `open` (the default) or `unanswered` (nobody but its author has said anything under it); `limit` 1–100 (50); `after` a page's `next` (`null`: that was the last; 400 for anything else). `type ProjectNote = {id, path, selector, note, by, at, replies: [{id, note, by, at, outside?}], crop, crop_as?, crop_own?, work?: {number, url}, outside?, unanswered, preview, title, change, repo, number, github_pr}`: a note as `GET …/{id}/notes` lists it (without `requests` and `recording`; `at` in milliseconds), with its preview's id and title and what it previews. `outside` on a guest's note, and on every note and reply of a fork's preview. Only the previews the caller reads: a member's projects' (404 for another's), a token's grant's (a list in the permissions catalogue, each note its `preview`'s). A preview being deleted has none |
+| `GET /v1/previews/projects/{project}/notes?state=&limit=&after=` | | `{notes: ProjectNote[], next}`: the open notes across the project's previews, newest first: `state` `open` (the default) or `unanswered` (nobody but its author has said anything under it); `limit` 1–100 (50); `after` a page's `next` (`null`: that was the last; 400 for anything else). `type ProjectNote = {id, path, selector, note, by, at, replies: [{id, note, by, at, outside?}], crop, crop_as?, crop_own?, work?: {number, url}, outside?, unanswered, preview, title, change, branch, repo, number, github_pr}`: a note as `GET …/{id}/notes` lists it (without `requests` and `recording`; `at` in milliseconds), with its preview's id and title and what it previews (`change`: `null` on a preview of no change, which keeps its notes itself; `branch`: the preview's branch). `outside` on a guest's note, and on every note and reply of a fork's preview. Only the previews the caller reads: a member's projects' (404 for another's), a token's grant's (a list in the permissions catalogue, each note its `preview`'s). A preview being deleted has none |
 | `GET /v1/previews/projects/{project}/usage` | | `{previews, sleeping_usd_month, active_usd_hour, month_to_date_usd, bytes, spent_usd_month, max_usd_month}` |
 | `GET /v1/previews/projects/{project}/bypass` | | `{enabled, created_at, made_by, header}` (never the secret); `made_by`: its maker's handle, `"operator"` for the operator's and for one made before makers were kept, null with none |
 | `POST /v1/previews/projects/{project}/bypass` | | 201 `{enabled, created_at, made_by, header, secret}`: a new secret, shown only here; the old one stops working. It's the caller's (the person signed in, or behind the token): it opens previews only while they still may |
@@ -3844,6 +3886,14 @@ type Settings = {
   the preview is ready and prints its URL (`--service` for another), exiting 1 if it fails, is
   deleted or isn't ready within `--timeout` (600 s): the next step tests that URL with the
   bypass secret.
+- **Terraform** (`sdk/terraform-provider-roll`, its README): the rules as code, so masks, access
+  and egress change through review. `roll_preview_settings` (one a project) has the stable rules
+  as attributes and the rest as `settings = jsonencode({...})`; an attribute left out keeps
+  roll's. `env`, `env_for`, `github_login` and `replay_login` are sensitive: the state keeps what
+  was written, never the `***` roll answers for a sealed value, and a change made elsewhere shows
+  where roll's masked answer can tell. `roll_preview_bypass` holds the CI secret from the one
+  answer that has it (a new `rotation` replaces it; destroy revokes it), and
+  `roll_preview_deploy_hook` a hook's URL. `TestPreviewsAsCode` drives them against a fake.
 
 Every one of them plays the mark states: `deploying` while creating or updating, `success` when
 ready, `error` on failure, and `sleep` for a sleeping preview.
@@ -4207,44 +4257,65 @@ Ranked again on 2026-12-01, after an eighteenth product review (against Vercel, 
 Railway, Neon, Tonic and Neosync, Chromatic, Jam, Signadot). Its first two are security bugs of the
 class #1521 began: roll's superuser SQL running the owner's code.
 
-1. **A data branch browsed as its own role** (security, critical), in review in its own pull
-   request: the sheet's Data view and `previews_tables` read as the superuser with `SET LOCAL
-   ROLE`, which a planted view's function undoes (`RESET ROLE`, then `COPY … TO PROGRAM`).
-2. **Masking that runs none of the owner's code** (security), in review in its own pull request:
-   the owner's rules (a `DO INSTEAD NOTHING` leaves rows unmasked), a partition's triggers and a
-   CHECK's function still run as the superuser during the rewrite; disabled or refused, and the
-   rewrite checked to have left no real value.
-3. **One end-to-end test that plants for previews' superuser SQL**, as pg-control's `planted()`
-   does for its own: a `RESET ROLE` view, rules, a partition trigger, a CHECK (with 1 and 2).
-4. **The trace intake bounded** (security), previews' cap in review in its own pull request: an 8 MiB OTLP/JSON body becomes ~190 MiB of
-   `serde_json::Value` before its span limit applies (roll apps' `otlp.rs`, told), with no cap on
-   requests at once; previews caps its own calls.
-5. **Notes, drafts and replays on every preview**, not a change's only: a Git URL service's branch
-   previews, main's and hand-made ones show no toolbar button (Vercel's comments work on branch
-   deploys).
-6. **Previews' settings as code**: the Terraform provider manages none of a project's preview
-   rules (masks, access, egress, TTL, budget), its bypass secret or its deploy hooks.
-7. **Subsetting**: a referentially intact percentage or `WHERE` per table (Tonic, Neosync), so a
+Landed from it: a data branch browsed as its own role, signed in through pg-control's `/query`
+`app_role`, never a superuser's session switched to it (#1553); masking that runs none of the
+owner's code: rules and every partition's and child's triggers off, a table whose CHECK, index,
+default, domain or cast calls a function no superuser owns refused, and a rewrite that reached
+fewer rows than the table holds failed (#1562); one end-to-end test that plants for both
+(`data.rs::masks_on_real_postgres_run_nothing_a_branch_planted`); the trace intake bounded, four
+bodies parsed at once on a node (#1546) by roll apps' parser that builds no tree (#1557); and a
+private preview's services reaching each other on roll apps too (#1540, on roll apps' #1547).
+
+Landed from it as well: notes, drafts, replays and the toolbar on every private preview, a branch's,
+main's and a Git URL service's too, kept by the preview where there's no change (#1568); and
+previews' settings as code, `roll_preview_settings`, `roll_preview_bypass` and
+`roll_preview_deploy_hook` in the Terraform provider (#1583: sealed rules sensitive, kept in the
+state as written, never roll's `***`).
+
+Ranked again on 2026-12-01, evening, after a nineteenth product review. Five of its twelve are
+security bugs, two of them siblings of #1562 reproduced on Postgres 17 and 18.
+
+1. **Masking refusing views, partition keys and cascades** (security), in review in its own pull
+   request: a view put in a masked table's place, an owner's function in a partition key, and a
+   cascading foreign key's table triggers still ran the owner's code during the rewrite (one kept
+   the salt).
+2. **Masking that runs as the superuser it is** (security), with 1: the database's owner can
+   `ALTER DATABASE … SET role`, so roll's superuser session ran as it and its row security hid rows
+   from the rewrite. pg-control's other sessions are roll MCP's to guard (told).
+3. **Write answers redacting credentials as reads do** (security), in review in its own pull
+   request: `share_url` and settings' `env` reached tokens without `reveal` through write and admin
+   routes; a note's resolve asks for repo write as `…/work` does.
+4. **The hand-off taking navigations only, cookies `__Host-`** (security), with 3: another
+   tenant's page planted a preview's gate cookies through `/__roll/pass` and `/__roll/visit`.
+5. **Uploads from the page counted** (security), with 3: recordings and screens per visit or link,
+   waiting slots per visitor.
+6. **A note on a branch's or main's preview reaching someone**: a `note` event on the feed (for
+   automations, webhooks and roll MCP), and mail to the branch's last pusher or the preview's maker.
+7. **Open notes holding a change**: a `notes: check | required` rule shaped like `visual_review`
+   (Vercel's check for unresolved comments).
+8. **CI into a private preview by its OIDC token** (`bypass_issuers` through `roll-oidc`), retiring
+   the shared bypass secret (Vercel's Trusted Sources).
+9. **@mentions on notes and mail to the whole thread** (Vercel's comments).
+10. **A masked key carried to its foreign keys** (Neon's anonymized branches, Tonic's seeded
+    consistency).
+11. **Subsetting**, in review in its own pull request: a referentially intact percentage or `WHERE` per table (Tonic, Neosync), so a
    large database is previewable on ext4 and masks proportionally faster.
-8. **A mirrored branch that moved with no change on it** waking its preview, not the sweep: roll
+12. **A mirrored branch that moved with no change on it** waking its preview, not the sweep, in review in its own pull request: roll
    code publishes no event for it (a `push` event from the mirror is a change to its contract).
+13. **`roll preview notes` posting and replying** (`POST …/notes` has no CLI yet).
 
 Blocked on other threads or unowned:
 
 1. **The masks' salt kept out of a server that logs every statement** (pg-control): with
    `log_statement = all` the masking statement is logged with its salt; pg-control's internal
    session for it would turn that logging off.
-2. **A private preview's services reaching each other on roll apps**: roll apps is building its
-   `pv-` gate's half (`roll-apps/pv-gate`: the key, own-origin preflights, the hand-off and the
-   hardening of #1451 and #1502); previews' half (the key's hash and the fork flag in the deploy,
-   `ROLL_PREVIEW_KEY` in its variables) follows it onto main.
-3. **The event feed waiting for your own events in roll MCP's follower too**: its feeds follow
+2. **The event feed waiting for your own events in roll MCP's follower too**: its feeds follow
    `GET /v1/previews/events`.
-4. **Restore points for buckets**: buckets need a put-back on roll storage's side (roll storage
+3. **Restore points for buckets**: buckets need a put-back on roll storage's side (roll storage
    refuses to delete a bucket that has branches). Search's landed, on roll search's reset from a
    copy (#1149).
-5. **Writes replayed on roll apps services** (their proxy keeps no bodies yet).
-6. **Previews for the members thread's next products**: search is a member product (#808).
+4. **Writes replayed on roll apps services** (their proxy keeps no bodies yet).
+5. **Previews for the members thread's next products**: search is a member product (#808).
     Checked on 2026-11-27: a member's previews of a project with a cluster keep their role (the
     data sheet is `reveal`, and a search branch answers 409 there; mask suggestions read only
     clusters the project trusts, which every member role reads; the columns are read as the
@@ -4262,7 +4333,7 @@ Blocked on other threads or unowned:
     That isn't worth it while previews' own routes cover what members need.
 
     roll apps follows once its routes become member routes.
-7. **Watches on pg-control**: the data step's Postgres compute start; cheap branches on ext4
+6. **Watches on pg-control**: the data step's Postgres compute start; cheap branches on ext4
     through overlay volumes; recovery to a time seconds old (unowned).
 
 Not to build: more lab checks on the first page (each adds noise to every pull request), or a

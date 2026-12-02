@@ -280,7 +280,9 @@ impl Engine {
             // Made (or reset) but not finished: masks again, then Ready. No base is kept here: a
             // branch masked again in place (changed rules, not Postgres) holds what the change's
             // seed and release wrote, and one made just before a crash has none (compared with
-            // its parent alone).
+            // its parent alone). A masked Postgres one here is only ever `Pending`, just branched
+            // (no code of the preview's has run in it): one left `Resetting` was branched again
+            // before this.
             Some(branch) if res.state != ResourceState::Ready => {
                 self.mask(&r.id, &b, &key, branch, s).await?;
                 self.store.set_resource(&r.id, res.kind, &res.parent, |x| {
@@ -418,6 +420,9 @@ impl Engine {
         // (a new endpoint, masked before any service is pointed at it), never rewritten in place:
         // anything still connected would read the unmasked rows until the mask commits, and the
         // preview's code may have left triggers or functions in it that a superuser's rewrite runs.
+        // So is one a put-back left `Resetting` (a restore point that didn't finish going back):
+        // its data is the preview's own, from now or a push before, and masking it again in place
+        // would be that rewrite.
         let mut remask = false;
         for res in self.store.resources(&r.id)? {
             let masked = mask_digest(&s, &res) != mask_digest(&Settings::default(), &res);
@@ -427,7 +432,8 @@ impl Engine {
                 // rules say.
                 self.drop_points(&r.id, |d| d.kind == res.kind && d.parent == res.parent).await?;
             }
-            if res.kind == Kind::Postgres && ((masked && reset_of(&res)) || rules_moved) {
+            let put_back_cut = res.r#ref.is_some() && res.state == ResourceState::Resetting;
+            if res.kind == Kind::Postgres && ((masked && (reset_of(&res) || put_back_cut)) || rules_moved) {
                 // Earlier pushes' copies were masked by the old rules: they go too, never served
                 // with less masked than the rules say.
                 self.drop_pinned_data(&r.id, |d| d.kind == res.kind && d.parent == res.parent).await?;
@@ -779,7 +785,7 @@ impl Engine {
             // apps): the runtime's gate reads them on each request, so turning a project public or
             // private, or a rotation, restarts nothing there (nor cuts a screenshot short).
             // The feedback button: the runtime's proxy adds it per request; roll apps at deploy.
-            let feedback = s.feedback && r.change_id.is_some() && access_token.is_some();
+            let feedback = s.feedback && access_token.is_some();
             // Egress too: a service moves onto (or off) the preview's own network by restarting.
             let hooks: Vec<(String, String)> = webhooks.iter().filter(|(svc, _, _)| *svc == spec.name).map(|(_, p, h)| (p.clone(), h.clone())).collect();
             let fingerprint = config_fingerprint(&vars, (access_token.is_some() || signed_in) && on_apps, bypass.as_deref().filter(|_| on_apps), trusted, feedback && on_apps)
@@ -1383,12 +1389,9 @@ impl Engine {
         }
     }
 
-    /// The open notes of a change's preview without a crop, whose page and selector pass roll's
-    /// checks (they come from the preview's code), at most [`crate::store::CROPS_PER_RUN`].
+    /// The open notes of a preview without a crop, whose page and selector pass roll's checks
+    /// (they come from the preview's code), at most [`crate::store::CROPS_PER_RUN`].
     async fn crops_wanted(&self, r: &Row) -> Vec<crate::ports::CropAsk> {
-        if r.change_id.is_none() {
-            return Vec::new();
-        }
         let notes = match self.open_notes(&r.id).await {
             Ok(n) => n,
             Err(e) => {

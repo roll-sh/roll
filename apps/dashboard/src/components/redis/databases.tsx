@@ -260,8 +260,10 @@ function CreateRedis({
         if (valid) onCreate(name, settings);
       }}
     >
+      <p className="text-[13px] font-medium text-fg">New database</p>
       <div className="flex flex-wrap items-center gap-2">
         <input
+          aria-label="Database name"
           autoFocus
           value={name}
           onChange={(e) => setName(e.target.value)}

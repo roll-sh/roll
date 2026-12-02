@@ -1,6 +1,6 @@
 # Moving to roll apps from another platform
 
-This guide moves an app to roll apps from Heroku, Railway, Render, Fly.io, Vercel or Netlify. For each
+This guide moves an app to roll apps from Heroku, Railway, Render, Fly.io, Vercel, Netlify or Cloud Run. For each
 platform it says what `roll apps import` reads from the platform's files, how the variables and
 the domains move, which of the platform's own variables to replace, and what has no equivalent
 yet.
@@ -21,8 +21,9 @@ file"](README.md#a-project-in-one-file) for `roll.toml` and
    project"](#from-the-running-project) for Railway, ["From the running
    app"](#from-the-running-app-1) for Fly.io, ["From the running
    service"](#from-the-running-service) for Render, ["From the running
-   project"](#from-the-running-project-1) for Vercel and ["From the running
-   site"](#from-the-running-site) for Netlify.
+   project"](#from-the-running-project-1) for Vercel, ["From the running
+   site"](#from-the-running-site) for Netlify and ["From the running Cloud Run
+   service"](#from-the-running-cloud-run-service) for Cloud Run.
 
 Every move has the same five parts:
 
@@ -1353,3 +1354,140 @@ Then switch over:
 | `netlify env:list` | `roll apps vars` |
 | `netlify dev` | `roll apps dev -- <command>` |
 | `netlify logs` | `roll logs -f` |
+
+## Cloud Run
+
+A Cloud Run service keeps its settings in Google Cloud, not in the repository, so `roll apps
+import` reads no Cloud Run file. Read the running service instead (["From the running Cloud Run
+service"](#from-the-running-cloud-run-service)).
+
+For ["Move the data"](#move-the-data), the Cloud SQL instance needs an address that the internet
+can reach: its public IP address, with roll's addresses in its authorized networks, or the Cloud
+SQL Auth Proxy that runs on a machine that roll can reach. The `/cloudsql/…` socket only answers
+on Cloud Run.
+
+### From the running Cloud Run service
+
+`roll apps import --from cloudrun` reads one service through the Cloud Run Admin API: its
+container, its limits, its scaling, its probes, who can reach it, and its domain mappings.
+
+The `roll` CLI calls Google's API from your machine with your own Google login. The access token
+is sent to `run.googleapis.com` and the region's `<region>-run.googleapis.com` only. It never
+reaches rolld, and it is never printed.
+
+1. Sign in to `gcloud` with an account that has the **Cloud Run Viewer** role
+   (`roles/run.viewer`) on the project:
+
+   ```sh
+   gcloud auth login
+   ```
+
+   The CLI runs `gcloud auth print-access-token` for a token. To use another token, set
+   `GOOGLE_OAUTH_ACCESS_TOKEN` instead. A token lasts an hour.
+
+2. In the service's checkout, print what the import makes of it. Nothing is written. Name the
+   service and its region, as `gcloud run services list` shows them:
+
+   ```sh
+   roll apps import --from cloudrun --service <name> --region <region>
+   ```
+
+   The project is `gcloud config get-value project`. `--project <id>` reads another one.
+
+3. Write the entry to `./roll.toml` and the variables to a file:
+
+   ```sh
+   roll apps import --from cloudrun --service <name> --region <region> --write --vars-out old.env
+   ```
+
+   `old.env` is a new file that only you can read (mode 0600). If the file exists, the command
+   stops. `--force` replaces the file.
+
+4. Set the variables on the service, as the command's last lines show, then delete the file:
+
+   ```sh
+   roll apps vars --from-file old.env -s <name>
+   rm old.env
+   ```
+
+| On Cloud Run | In roll.toml |
+| --- | --- |
+| the service | a web service with the service's name |
+| the container's image | `image` |
+| an image that Cloud Run built from source (`gcloud run deploy --source`, a function) | `root = "."`: roll builds the checkout. A note says so |
+| the container port, when it is not 8080 | `port` |
+| an `h2c` port (end-to-end HTTP/2) | `run.h2c` |
+| the command, with its arguments | `start` |
+| the CPU limit | `run.cpu` (0.25–8) |
+| the memory limit | `run.memory_mb` (256–16384) |
+| the minimum and maximum instances | `run.min_instances` and `run.max_instances` (at most 100). Manual scaling is the same number for both |
+| the maximum concurrent requests per instance | `run.concurrency` |
+| the request timeout, when it is not 300 seconds | `run.timeout_s` |
+| session affinity | `run.affinity` |
+| the startup or liveness probe's HTTP path | `run.health_path` |
+| a gRPC probe, with an `h2c` port | `run.health_grpc` |
+| the startup probe's delay, period and failure threshold | `run.health_timeout_s`: the longest that an instance has to start |
+| the liveness probe's period and failure threshold | `run.health_every_s` and `run.health_failures` |
+| internal ingress | `run.public = false`: only the project's private network reaches it |
+
+Not carried over, and said in a note:
+
+- **A variable from Secret Manager.** The note names the variable and the secret. The import never
+  reads the secret. Put it in the project's roll secrets with `roll secrets import --from gcp
+  --source <project>/<secret>`, or set it with `roll apps vars`.
+- **A Secret Manager secret mounted as a file.** Keep it as a file with `roll apps vars --as-file`.
+- **A Cloud SQL connection.** The note has the database to declare and the `roll apps data copy`
+  command. Cloud SQL can be Postgres, MySQL or SQL Server, so the import declares no database. A
+  variable whose value names the `/cloudsql/` socket is left out of the file, and the link's
+  `DATABASE_URL` replaces it.
+- **Who can invoke it.** A roll web service answers everyone at its URLs. If the `allUsers`
+  principal can't invoke the service, a note says how to close it: `run.public = false` when only
+  your other services call it, or `roll apps env --sso google:@<your domain>` or `--signed-in`
+  for people. The note also says when the IAM policy couldn't be read.
+- **Ingress through a Google load balancer only.** Its Cloud Armor and IAP rules stay there.
+- **Each domain mapping**, with the `roll domains add` command for it. The `run.app` URL doesn't
+  move. See ["Move a domain"](#move-a-domain).
+- **An image in Artifact Registry or Container Registry.** Only the project's accounts can pull it.
+  Give roll a login with `roll apps registry`, or push the image to a registry that roll can pull
+  from.
+- **The service account.** Google's client libraries take its credentials from the metadata
+  server, which roll doesn't have. Use workload identity federation with roll's OIDC tokens
+  (`run.oidc_audiences`), so the app holds no key.
+- **Arguments without a command, a working directory, CPU that is always allocated, a GPU, a
+  sidecar, a Cloud Storage, NFS or in-memory volume, a VPC connection, traffic split between
+  revisions, and the region.**
+
+The plain variables go only to the `--vars-out` file, never to `roll.toml` or the output.
+
+Cloud Run jobs aren't read. Make a job's command a service of type `cron` with its `schedule`
+(the one in Cloud Scheduler), or run it once with `roll apps run -- <command>`.
+
+Cloud Run sets `PORT`, `K_SERVICE`, `K_REVISION` and `K_CONFIGURATION`, and a service can't set
+them itself. Replace them:
+
+| Cloud Run | roll |
+| --- | --- |
+| `PORT` | `PORT`, which roll sets. It is 8080 unless the service sets `port` |
+| `K_SERVICE` | `ROLL_SERVICE` |
+| `K_REVISION` | `ROLL_DEPLOYMENT` |
+| `K_CONFIGURATION` | none |
+
+If Google refuses the request, the command says what to check:
+
+| Google answers | Check |
+| --- | --- |
+| 401 | the token: it lasts an hour. Run `gcloud auth login`, or set a fresh `GOOGLE_OAUTH_ACCESS_TOKEN` |
+| 403 | that the account has Cloud Run Viewer on the project, and that the Cloud Run Admin API is on there |
+| 404 | the service's name and its region: `gcloud run services list` |
+
+Then switch over:
+
+| Cloud Run | roll |
+| --- | --- |
+| `gcloud run deploy --source .` | `roll up` |
+| `gcloud run deploy --image <image>` | `roll deploy --local-image <image>` |
+| `gcloud run services update --update-env-vars K=v` | `roll apps vars K=v --deploy` |
+| `gcloud run services update-traffic` | `roll apps rollback` |
+| `gcloud beta run services logs tail` | `roll logs -f` |
+
+No equivalent yet: regions. A service runs in one region.

@@ -209,6 +209,8 @@ pub struct FakeData {
     pub from: Mutex<HashMap<String, String>>,
     /// How many masks to fail next.
     pub fail_masks: AtomicUsize,
+    /// How many put-backs to a restore point to fail next.
+    pub fail_restores: AtomicUsize,
     /// The locks other sessions hold on its branches' tables (as `pg_locks` would say).
     pub locks: Mutex<Vec<(String, String)>>,
 }
@@ -233,6 +235,7 @@ impl FakeData {
             renames_on_reset: AtomicUsize::new(0),
             from: Mutex::new(HashMap::new()),
             fail_masks: AtomicUsize::new(0),
+            fail_restores: AtomicUsize::new(0),
             locks: Mutex::new(Vec::new()),
         })
     }
@@ -299,6 +302,10 @@ impl Brancher for FakeData {
         Ok(self.from.lock().iter().filter(|(child, of)| *of == branch && live.contains(*child)).count())
     }
     async fn restore(&self, _parent: &str, branch: &str, _kept: Option<&str>, point: &str, _name: &str, _mode: Mode) -> anyhow::Result<Option<PutBack>> {
+        if self.fail_restores.load(Ordering::SeqCst) > 0 {
+            self.fail_restores.fetch_sub(1, Ordering::SeqCst);
+            anyhow::bail!("the compute didn't start");
+        }
         anyhow::ensure!(self.branches.lock().contains(point), "no restore point {point}");
         self.restored.lock().push((branch.to_string(), point.to_string()));
         Ok(Some(PutBack::Done(Branched::plain(branch.to_string()))))

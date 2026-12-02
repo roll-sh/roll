@@ -1,9 +1,9 @@
 /**
  * What to do when an agent can't run on a machine yet (`lib/agents-setup.ts`): no provider
  * installed, or none logged in. The machine card, the launcher and a project's actions show it
- * instead of a launch that would fail: log in (a terminal on the machine with the provider's
- * login), install one from the ACP registry or use an endpoint (machine settings, opened at that
- * section), or check again after doing it elsewhere.
+ * instead of a launch that would fail: sign in (in the card: the provider's own login runs on the
+ * machine, `sign-in.tsx`), install one from the ACP registry or use an endpoint (machine settings,
+ * opened at that section), or check again after doing it elsewhere.
  */
 
 import { Cable, LogIn, Plus } from "lucide-react";
@@ -12,7 +12,7 @@ import type { Machine, ProviderInfo } from "@/lib/agents-api";
 import { readiness } from "@/lib/agents-setup";
 import { setAgentsView } from "@/lib/agents-surface";
 import { primary } from "../ui";
-import { loginCommand } from "./shared";
+import { SignInPanel, startSignIn, useSignIns } from "./sign-in";
 import { useAgents } from "./use-agents";
 
 /**
@@ -51,6 +51,7 @@ export function ProviderSetup({ machine, className = "" }: { machine: Machine; c
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const r = readiness(machine);
+  const signIns = useSignIns().filter((s) => s.machine === machine.id);
   if (readOnly || (r.state !== "none" && r.state !== "login")) return null;
   const run = async (key: string, fn: () => Promise<unknown>) => {
     setBusy(key);
@@ -63,11 +64,7 @@ export function ProviderSetup({ machine, className = "" }: { machine: Machine; c
       setBusy(null);
     }
   };
-  const login = (p: ProviderInfo) =>
-    run(`login:${p.id}`, async () => {
-      const t = await client.run<{ type: "created"; id: string }>(machine.id, { type: "terminal.open", command: loginCommand(p, !!machine.sandbox), cols: 100, rows: 26 }, "created");
-      focus(`x:${t.id}`);
-    });
+  const login = (p: ProviderInfo) => run(`login:${p.id}`, () => startSignIn(client, machine, p));
   const refresh = () => run("refresh", () => client.run(machine.id, { type: "provider.refresh" }));
   const link = "inline-flex items-center gap-1 text-[11.5px] text-muted underline-offset-2 hover:text-fg hover:underline disabled:opacity-40";
   return (
@@ -93,16 +90,23 @@ export function ProviderSetup({ machine, className = "" }: { machine: Machine; c
         </>
       ) : (
         <>
-          <p data-line className="text-[12px]">Log in to a provider to start working on {machine.name}.</p>
-          <div className="flex flex-wrap gap-1.5">
-            {r.missing.map((p) => (
-              <button key={p.id} type="button" disabled={busy !== null || !machine.online} onClick={() => login(p)} className={primary}>
-                <LogIn className="size-3.5" /> {busy === `login:${p.id}` ? <span className="shimmer">Opening…</span> : `Log in to ${p.name}`}
-              </button>
-            ))}
-          </div>
+          <p data-line className="text-[12px]">Sign in to a provider to start working on {machine.name}.</p>
+          {signIns.map((s) => (
+            <SignInPanel key={s.key} s={s} client={client} focus={focus} />
+          ))}
+          {r.missing.some((p) => !signIns.some((s) => s.provider.id === p.id)) && (
+            <div className="flex flex-wrap gap-1.5">
+              {r.missing
+                .filter((p) => !signIns.some((s) => s.provider.id === p.id))
+                .map((p) => (
+                  <button key={p.id} type="button" disabled={busy !== null || !machine.online} onClick={() => login(p)} className={primary}>
+                    <LogIn className="size-3.5" /> {busy === `login:${p.id}` ? <span className="shimmer">Starting…</span> : `Sign in to ${p.name}`}
+                  </button>
+                ))}
+            </div>
+          )}
           <p className="text-[11px] text-subtle">
-            It opens a terminal: follow the link it prints, then paste the code. Or{" "}
+            With your own {r.missing.map((p) => p.name).join(" or ")} account, on its own sign-in page. Or{" "}
             <button type="button" onClick={() => openMachineSettings(machine.id, "Endpoints")} className={link}>
               use an endpoint
             </button>
