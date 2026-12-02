@@ -812,8 +812,8 @@ async fn delete_target(State(apps): S, Path((project, nid)): Path<(String, Strin
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-async fn test_target(State(apps): S, Path((project, nid)): Path<(String, String)>) -> R {
-    ok(apps.test_target(&project, &nid).await?)
+async fn test_target(State(apps): S, Path((project, nid)): Path<(String, String)>, ext: Extensions) -> R {
+    ok(apps.test_target(&project, &nid, person(&ext)).await?)
 }
 
 async fn deliveries(State(apps): S, Path((project, nid)): Path<(String, String)>) -> R {
