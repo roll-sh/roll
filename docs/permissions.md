@@ -1113,7 +1113,9 @@ was to audit every grant.
   as the operator, so no rule decides them; the gate hands them to the evaluator's guard on every
   method, `Authorizer::handle_admin`) and their tokens. Only the operator's own token
   (`ROLL_ADMIN_TOKEN`) passes, as break-glass, and an open daemon (no operator token, loopback only)
-  with it. Decided 2026-12-01, reversible: `exempt_admins: true` lets admins pass too, one field.
+  with it. Decided 2026-12-01 and kept 2026-12-02 (safest): admins are bound too, because an admin's
+  session or token is the account an attacker most wants, and the operator's own token stays the
+  break-glass. `exempt_admins: true` lets admins pass too, one field, if a deployment wants it.
 - **Changing them.** The policy is the operator's (no grant changes it). An admin signed in, or
   whoever holds their session, may add guardrails but never take one away or change one, nor set
   `exempt_admins`: that's a 403 for anyone but the operator's own token. A compromised admin
@@ -1151,6 +1153,7 @@ type Approval = {
   state: "pending" | "approved" | "denied" | "expired" | "used";
   created_at: number; decided_at: number | null; decided_by: string | null;
   expires_at: number;    // pending: created_at + the policy's wait (10 minutes by default); decided: 10 minutes after
+  flow?: string;         // the flow guard asked, and why (docs/mcp.md, "Flow guard")
 };
 ```
 
@@ -1178,6 +1181,11 @@ type Approval = {
   cover it). Once approved, it runs within 10 minutes, once.
 - MCP tools hold the call open the same way, with keep-alive events, and return the pending
   approval as a result the agent can wait on (`access_wait_approval`).
+- The flow guard asks too (docs/mcp.md, "Flow guard"): an agent's call the rules allow, that sends
+  data out, from a token that read outside text and private data in the last hour. Its approval
+  has `flow` (why), its summary starts "flow guard:", and the audit row's decision is
+  `ask (flow guard)`. Approving lets that destination through for the hour; it can't be
+  remembered as a rule (the rules allow it already).
 
 ### Ask for anything else
 
@@ -1683,7 +1691,9 @@ MCP clients for themselves, as GitHub's fine-grained tokens act for the person w
   `https://` URL, `localhost`, an app scheme (`cursor:`) or `device`; a registered client matches
   only when every redirect it registered does (docs/mcp.md, "Authorization"). One left out gets
   no consent, no token and no use of a connection it has, which isn't revoked: allowing it again
-  brings it back.
+  brings it back. `flow_guard` (`ask`, the default; `refuse`; `off`) is what an agent's call that
+  sends data out does once its token read outside text and private data in the last hour
+  (docs/mcp.md, "Flow guard"); the API's own calls are never guarded.
 - The secret is shown once, at creation. The store keeps its SHA-256, and a scoped token's `hint`
   (`rlt_…a1b2`: its prefix and last four characters, as Stripe lists keys) so a token found in a
   config or a leak report can be matched to its row; rotating changes it. The last six characters
@@ -2170,7 +2180,7 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | `PATCH /v1/access/enterprise/apps/{id}` | operator | `{name?, rules?}`: the app as changed; its people's connections take new rules in the same write |
 | `POST /v1/access/enterprise/apps/{id}/rotate` | operator | `{public_jwk?, keep_old_for_s?}`: a new key, or a new `client_secret` answered once; the old secret works that long (at most a week) or stops now with every token its people hold |
 | `DELETE /v1/access/enterprise/apps/{id}` | operator | remove an app, revoking its people's connections: `{revoked}` |
-| `GET /v1/access/policy` | operator | `{max_days, require_expiry, max_idle_days, approve_people, approval_rules, agents_ask, mcp_lockdown, mcp_read_only, mcp_require_grant, oauth_clients, approval_wait_minutes, never, exempt_admins}`: roll's rules for every grant, what needs several approvers ("Two-person approvals"), and what nobody may do ("Guardrails") |
+| `GET /v1/access/policy` | operator | `{max_days, require_expiry, max_idle_days, approve_people, approval_rules, agents_ask, mcp_lockdown, mcp_read_only, mcp_require_grant, oauth_clients, approval_wait_minutes, never, exempt_admins, flow_guard}`: roll's rules for every grant, what needs several approvers ("Two-person approvals"), and what nobody may do ("Guardrails") |
 | `PUT /v1/access/policy` | operator | change them; a grant made, rotated, or whose rules, lifetime or addresses change, must fit (consent too). Removing or changing a guardrail, or `exempt_admins`, is the operator's own token's only (403 for an admin signed in) |
 | `GET /v1/access/notify` | operator | where approvals are posted: `{chat: {install, channel, approvers} \| null}` |
 | `PUT /v1/access/notify` | operator | `{chat: {install, channel, approvers} \| null}` |

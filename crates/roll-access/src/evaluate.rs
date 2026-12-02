@@ -57,6 +57,9 @@ pub struct McpCall {
     /// holds it as it holds an agent's calls. Only a quiet probe whose answer reaches nobody (the
     /// guard's scan) skips the policy.
     pub unattended: bool,
+    /// The tool sends data where people or systems outside the grant read it (MCP's
+    /// `openWorldHint` on a tool that isn't read-only): the flow guard weighs it (crate::flow).
+    pub egress: bool,
 }
 
 /// On a request the gate let through to a route decided by `catalog::Act::Pinned` (a call of an
@@ -1098,6 +1101,41 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         ctx.audit_decided(Some(row), Some(action), resource.clone(), "deny", None, StatusCode::FORBIDDEN, Some(crate::guardrails::decided(index, n, allowed_by)));
         return crate::guardrails::refusal(index, n);
     }
+    // The flow guard (docs/mcp.md, "Flow guard"): an agent whose token read outside text and
+    // private data in the last hour asks before a call that sends data out. It only ever turns an
+    // allow into an ask or a refusal, so a guardrail's refusal above always wins; a hop's owner was
+    // decided for already.
+    let mut flow: Option<(String, String)> = None;
+    let mut passed: Option<roll_auth::Approved> = None;
+    if outcome == Outcome::Allow
+        && agent
+        && !decided_before
+        && policy.flow_guard != crate::flow::FlowGuard::Off
+        && let Some(m) = &ctx.mcp
+        && let Some((untrusted, private)) = ctx.grant.taint.both(code_sql::now_ms())
+        && let Some(call) = egress(&access, m, row, pin.as_ref(), &target, action).await
+    {
+        let why = crate::flow::why(untrusted, private, &call);
+        let key = format!("{} {}", m.tool, describe(&target).unwrap_or_default());
+        let (a, g, k) = (access.clone(), ctx.grant.id.clone(), key.clone());
+        match blocking(move || a.store.flow_pass(&g, &k)).await {
+            // A person let this destination through for the hour: allowed, their approval named.
+            Ok(Some((apr, until))) => {
+                let (a, id) = (access.clone(), apr.clone());
+                let by = blocking(move || a.store.approval(&id)).await.map(|a| approvers(&a)).unwrap_or_default();
+                passed = Some(roll_auth::Approved { id: apr.into(), by, until: Some(until) });
+            }
+            Ok(None) if policy.flow_guard == crate::flow::FlowGuard::Refuse => {
+                ctx.audit_decided(Some(row), Some(action), resource.clone(), "deny", None, StatusCode::FORBIDDEN, decided(rule));
+                return deny(StatusCode::FORBIDDEN, crate::flow::REFUSED, format!("refused by roll's flow guard: {why}. roll's policy refuses such calls (flow_guard: refuse)"), json!({ "flow": why }));
+            }
+            Ok(None) => {
+                outcome = Outcome::Ask;
+                flow = Some((why, key));
+            }
+            Err(e) => return e.into_response(),
+        }
+    }
     let mut approved: Option<roll_auth::Approved> = None;
     match outcome {
         Outcome::Deny => {
@@ -1233,13 +1271,14 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                 let via = ctx.mcp.as_ref().map(|m| format!(", tool {}", m.tool)).unwrap_or_default();
                 format!("{action} {p} {id}{at}{also} ({} {}{via})", ctx.method, row.route)
             });
-            let asked = Asked { headers: &parts.headers, path: original.path(), body: &bytes, request_hash, args: ctx.args.clone(), environment, scope_path, scope_index, scope_key: lent_key.clone().filter(|_| lent.is_some()), product: about, summary, also: lent_also_rule.clone(), rule: decided(rule) };
+            let asked = Asked { headers: &parts.headers, path: original.path(), body: &bytes, request_hash, args: ctx.args.clone(), environment, scope_path, scope_index, scope_key: lent_key.clone().filter(|_| lent.is_some()), product: about, summary, also: lent_also_rule.clone(), rule: decided(rule), flow: flow.clone() };
             match ask(&ctx, row, action, resource.clone(), asked).await {
                 Ok(a) => approved = Some(roll_auth::Approved { by: approvers(&a), id: a.id.into(), until: None }),
                 Err(resp) => return *resp,
             }
         }
         // A person's session: allowed by an elevation's rule alone names its approval.
+        Outcome::Allow if passed.is_some() => approved = passed,
         Outcome::Allow => approved = remembered(&access, &ctx.grant, &scope, &target, action).await,
     }
     // A person's token within their session: the token's rules allowed it, and their session
@@ -1423,7 +1462,11 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     if !decided_before {
         // A request this approval let run is "ask"; one a remembered rule allowed is "allow", with
         // the approval named all the same.
-        let decision = if approved.as_ref().is_some_and(|a| a.until.is_none()) { "ask" } else { "allow" };
+        let decision = match approved.as_ref().is_some_and(|a| a.until.is_none()) {
+            true if flow.is_some() => crate::flow::ASKED,
+            true => "ask",
+            false => "allow",
+        };
         let approval_used = approved.as_ref().map(|a| a.id.to_string());
         // Each row names the rule that allowed or asked its own check.
         ctx.about = None;
@@ -1765,6 +1808,9 @@ struct Asked<'a> {
     summary: Option<String>,
     /// The route's own rule a lend's approval covers too.
     also: Option<roll_auth::scope::Rule>,
+    /// The flow guard asks (crate::flow): why, and the destination its approval lets through for
+    /// the guard's hour.
+    flow: Option<(String, String)>,
     /// The rule that asked (a pending approval's audit row names it).
     rule: Option<crate::decided::Decided>,
 }
@@ -1784,7 +1830,7 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
     if ctx.mcp.as_ref().is_some_and(|m| m.quiet || m.unattended) {
         return Err(Box::new(deny(StatusCode::FORBIDDEN, "would_ask", "this would ask a person, and roll's own work for a connection never does".into(), json!({}))));
     }
-    let Asked { headers, path, body, request_hash, args, environment, scope_path, scope_index, scope_key, product: about, summary: lent_summary, also, rule: req_rule } = req;
+    let Asked { headers, path, body, request_hash, args, environment, scope_path, scope_index, scope_key, product: about, summary: lent_summary, also, rule: req_rule, flow } = req;
     let access = &ctx.access;
     let mut existing = headers.get(APPROVAL_HEADER).and_then(|v| v.to_str().ok()).map(|v| v.trim().to_string());
     // The same request again (a client retrying after the person opened the approval, an agent
@@ -1812,6 +1858,9 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
         None => {
             let args = args.unwrap_or_else(|| redact::body(row, body));
             let summary = lent_summary.clone().unwrap_or_else(|| redact::summary(row, action, &ctx.method, resource.as_deref(), ctx.mcp.as_ref().map(|m| &*m.tool)));
+            // Every place an approval shows (the page, a chat card, an email) says the guard asked.
+            let summary = if flow.is_some() { format!("flow guard: {summary}") } else { summary };
+            let why = flow.as_ref().map(|(w, _)| w.clone());
             let a = access.clone();
             let grant = ctx.grant.clone();
             let (product, method, route, path, tool) =
@@ -1837,6 +1886,7 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
                     scope_key: scope_key.as_deref(),
                     wait_ms,
                     also: also.as_ref(),
+                    flow: why.as_deref(),
                 })
             })
             .await
@@ -1850,7 +1900,9 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
     match decided.state.as_str() {
         "approved" => {
             let (a, id, g, h) = (access.clone(), decided.id.clone(), ctx.grant.id.clone(), decided.request_hash.clone());
-            if blocking(move || a.store.consume(&id, &g, &h)).await.map_err(|e| Box::new(e.into_response()))? {
+            // A flow guard's yes lets this destination through for the guard's hour too.
+            let pass = flow.as_ref().map(|(_, key)| (key.clone(), code_sql::now_ms() + crate::flow::WINDOW_MS));
+            if blocking(move || a.store.consume(&id, &g, &h, pass.as_ref().map(|(k, u)| (k.as_str(), *u)))).await.map_err(|e| Box::new(e.into_response()))? {
                 Ok(decided)
             } else {
                 Err(Box::new(deny(StatusCode::FORBIDDEN, "approval_used", format!("{} was already used", decided.id), json!({ "approval": decided.id }))))
@@ -1862,17 +1914,47 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
             Err(Box::new(deny(StatusCode::FORBIDDEN, "denied", format!("a person denied this request{why}"), json!({ "approval": decided.id }))))
         }
         "pending" => {
-            ctx.audit_decided(Some(row), Some(action), resource, "ask", Some(&decided.id), StatusCode::FORBIDDEN, req_rule);
+            let decision = if flow.is_some() { crate::flow::ASKED } else { "ask" };
+            ctx.audit_decided(Some(row), Some(action), resource, decision, Some(&decided.id), StatusCode::FORBIDDEN, req_rule);
+            let guard = flow.as_ref().map(|(why, _)| format!("roll's flow guard asks: {why}. ")).unwrap_or_default();
+            let mut extra = json!({ "approval": decided.id, "url": url });
+            if let Some((why, _)) = &flow {
+                extra["flow"] = json!(why);
+            }
             Err(Box::new(deny(
                 StatusCode::FORBIDDEN,
                 "approval_pending",
-                format!("waiting for a person to approve this request: {url}. Send it again with X-Roll-Approval: {} to wait more, or run it once approved", decided.id),
-                json!({ "approval": decided.id, "url": url }),
+                format!("{guard}waiting for a person to approve this request: {url}. Send it again with X-Roll-Approval: {} to wait more, or run it once approved", decided.id),
+                extra,
             )))
         }
         "used" => Err(Box::new(deny(StatusCode::FORBIDDEN, "approval_used", format!("{} was already used: send the request again to ask again", decided.id), json!({ "approval": decided.id })))),
         other => Err(Box::new(deny(StatusCode::FORBIDDEN, "approval_expired", format!("the approval is {other}: send the request again to ask again"), json!({ "approval": decided.id })))),
     }
+}
+
+/// What an agent's call sends out, in words, when it does (docs/mcp.md, "Flow guard"): a tool
+/// flagged `egress` (open world and not read-only), an upstream MCP server's tool that isn't
+/// pinned `read` (whatever it's sent leaves roll), or a write to a public roll code repo (its
+/// comments, work items and changes are anyone's to read). Bodies are never parsed for it.
+async fn egress(access: &Arc<Access>, m: &McpCall, row: &Row, pin: Option<&DecidedPin>, target: &Target, action: Action) -> Option<String> {
+    let on = describe(target).map(|r| format!(" on {r}")).unwrap_or_default();
+    if let Some(p) = pin {
+        return (p.action != Action::Read).then(|| format!("{}, an upstream MCP server's tool pinned {}{on}", m.tool, p.action));
+    }
+    if m.egress {
+        return Some(format!("{}, a tool that reaches outside roll{on}", m.tool));
+    }
+    if row.product == "code"
+        && matches!(action, Action::Write | Action::Deploy)
+        && let Target::One(r) = target
+        && let Some(repo) = r.id.clone()
+    {
+        let a = access.clone();
+        let public = tokio::task::spawn_blocking(move || a.resolvers.resolve("public-repo", &repo).is_some()).await.unwrap_or(true);
+        return public.then(|| format!("{}, a write to public repo {}", m.tool, r.id.as_deref().unwrap_or_default()));
+    }
+    None
 }
 
 /// The approval whose remembered rule let an allowed request run: none when the grant's own rules

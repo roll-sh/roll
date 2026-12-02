@@ -692,6 +692,8 @@ One per flow, in the files the repo already uses for each:
 
 These are the user's to make. The design uses option (a) of each.
 
+**Decided 2026-12-02:** D13 to D17 are option (a), as docs/secrets.md ("Time-boxed elevation for people") explains. D10 to D12 and D18 were built as (a) in phase 1.
+
 - **D10. Groups holding `owner`.** (a) Never: owners stay people, so an IdP can't widen what a
   project trusts; (b) yes, and trust then counts every group owner's repos.
 - **D11. Who gives a group a role on a project.** (a) The operator, or a project admin who is in

@@ -8,7 +8,7 @@ import type { PlacedResource } from "@/lib/workspace-api";
 import { KIND_LABEL, resourceKey } from "@/lib/workspace-resources";
 import { Dialog } from "../agents/ui/dialog";
 import { errorText } from "./previews-common";
-import { Connecting, enterSubmits } from "../ui";
+import { Connecting, enterSubmits, Switch } from "../ui";
 
 const field = "rounded-lg border border-line-2 bg-canvas px-2.5 outline-none transition-colors focus:border-accent/60";
 const GIB = 1024 ** 3;
@@ -945,11 +945,7 @@ function Toggle({ label, note, checked, onChange }: { label: string; note?: stri
         <span className="block text-[12.5px] font-medium">{label}</span>
         {note && <span className="block text-[11px] text-subtle">{note}</span>}
       </span>
-      <input type="checkbox" role="switch" checked={checked} onChange={(e) => onChange(e.target.checked)} className="peer sr-only" />
-      <span
-        aria-hidden
-        className="relative mt-0.5 h-4 w-7 shrink-0 rounded-full border border-line-2 bg-panel-2 transition-colors duration-150 peer-checked:border-accent/60 peer-checked:bg-accent peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-accent after:absolute after:top-[1px] after:left-[1px] after:size-3 after:rounded-full after:bg-fg after:transition-transform after:duration-150 peer-checked:after:translate-x-3 motion-reduce:transition-none motion-reduce:after:transition-none"
-      />
+      <Switch checked={checked} onChange={onChange} />
     </label>
   );
 }
