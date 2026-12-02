@@ -39,9 +39,6 @@ jobs:
           # `Debug` (roll-secrets, rolld, roll-edge, apps-control).
           - name: secrets
             packages: -p roll-secrets -p roll-debug-scan
-          - name: secrets-prof
-            cache: secrets
-            packages: -p roll-secrets -p roll-debug-scan
           # roll search's segment format (doc values, points, postings, live docs); the rest of
           # search runs in `pnpm test:search` and the on-demand `search` workflow.
           - name: search
@@ -69,30 +66,14 @@ jobs:
           key: ${{ matrix.cache || matrix.name }}
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' || (github.head_ref == 'secrets-ci-time' && matrix.name == 'secrets') }}
-      - run: cargo test --locked ${{ matrix.packages }} --lib
-      - if: matrix.name == 'secrets-prof'
-        run: |
-          cargo install -q --git https://github.com/rust-lang/measureme crox
-          touch crates/roll-secrets/src/lib.rs
-          mkdir -p /tmp/prof
-          RUSTC_BOOTSTRAP=1 cargo rustc --locked -p roll-secrets --lib --profile test -- -Zself-profile=/tmp/prof -Zself-profile-events=default,args > /tmp/prof.log 2>&1 || tail -20 /tmp/prof.log
-          cd /tmp/prof && crox --minimum-duration 1000 *.mm_profdata && ls -la
-          python3 - <<'PY'
-          import json, collections
-          ev = json.load(open('/tmp/prof/chrome_profiler.json'))
-          ev = ev['traceEvents'] if isinstance(ev, dict) else ev
-          by = collections.defaultdict(float); kind = collections.defaultdict(float)
-          for e in ev:
-              if e.get('ph') != 'X': continue
-              n = e.get('name', ''); a = (e.get('args') or {}).get('arg0', '')
-              if n in ('mir_borrowck', 'typeck', 'check_well_formed', 'type_check_crate', 'analysis'):
-                  kind[n] += e['dur'] / 1e6
-              if n in ('mir_borrowck', 'typeck') and a:
-                  by[(n, a)] += e['dur'] / 1e6
-          print({k: round(v, 2) for k, v in kind.items()})
-          for (n, a), d in sorted(by.items(), key=lambda x: -x[1])[:60]:
-              print(f'{d:7.3f}s {n:13} {a}')
-          PY
+      # Offline first: no index update (about 1.3 s) when the cache holds every crate. Missing one
+      # (a new dependency, or a cache saved from a run that failed mid-download), cargo stops before
+      # building anything and the step goes online.
+      - run: |
+          set -o pipefail
+          cargo test --locked --offline ${{ matrix.packages }} --lib 2>&1 | tee /tmp/cargo.log && exit 0
+          grep -q -- '--offline' /tmp/cargo.log || exit 1
+          cargo test --locked ${{ matrix.packages }} --lib
 
   # Every package's types (TypeScript 7, scripts/typecheck.mjs), the dashboard's node tests, the
   # desktop app's tests and the VS Code extension's.
