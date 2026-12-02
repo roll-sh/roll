@@ -301,6 +301,89 @@ fn parallel_index_builds() {
     });
 }
 
+/// A parallel build's integer and date keys are made from the stored rows (`parbuild::Plan::
+/// int_entry`), and its write pass compares key values in the entries' sort words: the serial
+/// build's entries, pg_class numbers and unique errors for int2, int8, date and two-column
+/// keys with negative values and NULLs, a column added after the first rows (its missing
+/// value: a row the general way), key columns out of the table's order, and duplicates of
+/// each kind; also when the participants spill their runs.
+#[test]
+fn integer_key_builds_read_stored_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let eng = open(dir.path());
+    with_max_versions(500, || {
+        let mut s = eng.connect(1, "postgres", "postgres", "t").unwrap();
+        run(&mut s, "CREATE TABLE ik (id int NOT NULL, s smallint, b bigint, d date, n int, t text);
+             INSERT INTO ik SELECT g, (g % 300 - 150)::smallint, (g::bigint - 3000) * 5000000000, date '2000-01-01' + (g % 700), CASE WHEN g % 89 = 0 THEN NULL ELSE 6000 - g END, 'v' || g FROM generate_series(1, 6000) g;
+             ALTER TABLE ik ADD COLUMN late int DEFAULT 7;
+             INSERT INTO ik SELECT g, 1, g, date '2024-02-29', -g, 'w', g FROM generate_series(6001, 6400) g;
+             VACUUM ik;
+             SET min_parallel_table_scan_size = 0");
+        let builds = [
+            "CREATE UNIQUE INDEX ik_id ON ik (id)",
+            "CREATE INDEX ik_s ON ik (s)",
+            "CREATE UNIQUE INDEX ik_b ON ik (b)",
+            "CREATE INDEX ik_d ON ik (d, id)",
+            "CREATE UNIQUE INDEX ik_n ON ik (n)",
+            "CREATE INDEX ik_sb ON ik (s, b)",
+            "CREATE INDEX ik_bs ON ik (b, s)",
+            "CREATE INDEX ik_late ON ik (late, id)",
+        ];
+        let queries = [
+            "SELECT count(*), sum(id) FROM ik WHERE id > 100",
+            "SELECT s, count(*) FROM ik WHERE s < -140 GROUP BY s ORDER BY s",
+            "SELECT b FROM ik WHERE b < -14900000000000 ORDER BY b",
+            "SELECT d, id FROM ik WHERE d < date '2000-01-03' ORDER BY d, id",
+            "SELECT n FROM ik WHERE n < -6390 OR n IS NULL ORDER BY n NULLS FIRST LIMIT 80",
+            "SELECT s, b FROM ik WHERE s = -150 ORDER BY b",
+            "SELECT b, s FROM ik WHERE b BETWEEN 1 AND 6010 ORDER BY b",
+            "SELECT late, id FROM ik WHERE late <> 7 AND id < 6010 OR late = 7 AND id < 5 ORDER BY late, id",
+        ];
+        let bad = [
+            "CREATE UNIQUE INDEX ik_bad ON ik (s)",
+            "CREATE UNIQUE INDEX ik_bad ON ik (d)",
+            "CREATE UNIQUE INDEX ik_bad ON ik (late)",
+            "CREATE UNIQUE INDEX ik_bad ON ik (n) NULLS NOT DISTINCT",
+            "CREATE UNIQUE INDEX ik_bad ON ik (s, d)",
+        ];
+        let mut stats = Vec::new();
+        for (workers, spill) in [(0, None), (2, None), (2, Some(4096))] {
+            let mut round = || {
+                run(&mut s, &format!("SET max_parallel_maintenance_workers = {workers}"));
+                let before = pg_engine::exec::parscan::index_builds();
+                run(&mut s, &builds.join(";\n"));
+                assert_eq!(pg_engine::exec::parscan::index_builds() - before, if workers > 0 { builds.len() as u64 } else { 0 });
+                run(&mut s, "VACUUM ik");
+                let mut got = Vec::new();
+                for q in queries {
+                    run(&mut s, "SET enable_seqscan = off;\nSET enable_bitmapscan = off");
+                    let plan = rows(&mut s, &format!("EXPLAIN (COSTS OFF) {q}")).join("\n");
+                    assert!(plan.contains("Index"), "{q}: {plan}");
+                    let by_index = rows(&mut s, q);
+                    run(&mut s, "RESET enable_seqscan;\nSET enable_indexscan = off;\nSET enable_indexonlyscan = off");
+                    assert_eq!(by_index, rows(&mut s, q), "{q}");
+                    run(&mut s, "RESET enable_bitmapscan;\nRESET enable_indexscan;\nRESET enable_indexonlyscan");
+                    got.push(by_index.join(" "));
+                }
+                got.extend(rows(&mut s, "SELECT relname, relpages, reltuples FROM pg_class WHERE relname LIKE 'ik\\_%' ORDER BY relname"));
+                for sql in bad {
+                    let e = s.query(sql).unwrap_err();
+                    assert!(e.message.contains("could not create unique index"), "{sql}: {e:?}");
+                    got.push(format!("{:?}", (e.code, e.message.clone(), e.detail.clone())));
+                }
+                stats.push(got);
+                run(&mut s, "DROP INDEX ik_id, ik_s, ik_b, ik_d, ik_n, ik_sb, ik_bs, ik_late");
+            };
+            match spill {
+                Some(n) => pg_engine::exec::parscan::with_build_spill_bytes(n, round),
+                None => round(),
+            }
+        }
+        assert_eq!(stats[0], stats[1]);
+        assert_eq!(stats[0], stats[2]);
+    });
+}
+
 /// What bulk statements leave in the heap model when their rows past the first few are
 /// modelled at the end (`sizing::with_defer_after`): the same TIDs and sizes as modelled row
 /// by row, for COPY and INSERT … SELECT, a failed COPY, and loads past the model's size
