@@ -850,11 +850,18 @@ impl Apps {
 
     /// After a follow's copy: its own login ended (what it made is the owner role's, whose tables
     /// the subscription then applies as), then the subscription made. Its line for the job's
-    /// log, or why it failed.
-    pub(crate) async fn follow_subscribe(self: &Arc<Self>, id: &str, target_ref: &str, plan: &FollowPlan) -> std::result::Result<String, String> {
+    /// log, or why it failed. A cancel (`stop`) from before it's following wins: nothing is
+    /// subscribed after it, and a subscription made meanwhile is the copy's end's to drop.
+    pub(crate) async fn follow_subscribe(self: &Arc<Self>, id: &str, target_ref: &str, plan: &FollowPlan, stop: &tokio_util::sync::CancellationToken) -> std::result::Result<String, String> {
+        if stop.is_cancelled() {
+            return Err("canceled".into());
+        }
         let i = id.to_string();
         self.db(move |s| s.mark_copy_follow(&i, None, Some(true))).await.map_err(|e| e.to_string())?;
         self.deps.resources.copy_subscribe(LinkKind::Postgres, target_ref, &plan.name, &plan.publication, &plan.dial).await.map_err(|e| format!("postgres {target_ref} couldn't subscribe to the source: {e:#}"))?;
+        if stop.is_cancelled() {
+            return Err("canceled".into());
+        }
         let i = id.to_string();
         self.db(move |s| s.copy_follow_following(&i)).await.map_err(|e| e.to_string())?;
         Ok(format!(

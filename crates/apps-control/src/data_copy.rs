@@ -722,6 +722,8 @@ impl Apps {
         tokio::spawn(async move {
             // The environment's copy slot and the rest, let go however this ends.
             let held = Held(this.clone(), id.clone());
+            // A cancel that comes after the copy's containers are done still wins over a follow.
+            let stop = cancel.clone();
             let began = std::time::Instant::now();
             let sys = log.stream(Stream::System);
             // How a container ended, as the job's end.
@@ -856,11 +858,15 @@ impl Apps {
                 if status == RunStatus::Succeeded {
                     // A source that never answers is bounded where it's dialed (connect_timeout,
                     // statement_timeout); this bounds the rest.
-                    let subscribed = tokio::time::timeout(SUBSCRIBE, this.follow_subscribe(&id, &target_ref, plan)).await.unwrap_or_else(|_| Err(format!("postgres {target_ref} didn't subscribe to the source in {} minutes", SUBSCRIBE.as_secs() / 60)));
+                    let subscribed = tokio::time::timeout(SUBSCRIBE, this.follow_subscribe(&id, &target_ref, plan, &stop)).await.unwrap_or_else(|_| Err(format!("postgres {target_ref} didn't subscribe to the source in {} minutes", SUBSCRIBE.as_secs() / 60)));
                     match subscribed {
                         Ok(said) => {
                             following = true;
                             sys.line(said);
+                        }
+                        Err(_) if stop.is_cancelled() => {
+                            sys.line("canceled before it followed its source: the copied rows stay; the source's slot and publication are dropped, and the subscription if it was made");
+                            (status, code) = (RunStatus::Canceled, None);
                         }
                         Err(why) => {
                             sys.line(format!("failed: {why}. The copied rows stay; the source's slot and publication are dropped"));
