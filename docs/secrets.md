@@ -1127,7 +1127,9 @@ Deleting a folder deletes what is under it, as one change.
   values), a workload identity's login, a sync, a deploy or anything roll resolves. Only a person owns one: a set with `type: "personal"` from anything else
   is a 400 that says to sign in (`roll login`, or the dashboard), and so is reading a personal
   history; `GET /v1/secrets/whoami` answers `personal: true` for a caller who can, which is what
-  the dashboard offers its personal toggle by. A connection is looked up on every request, so a
+  the dashboard offers its personal toggle by. Its owner's folder list shows both rows: the
+  shared one (`overridden: true`, its comment, tags and version, still editable) and their
+  override right after it, as Infisical shows an override under the secret it replaces. A connection is looked up on every request, so a
   revoked one reads and writes nothing, and what it set stays its person's. Nobody else sees a
   personal value's changes either ("Changes and versions"). Personal values written before this as the operator account (`owner` `operator`: every
   admin's session and the operator's token shared them) can't be told apart by person, so nobody
@@ -3922,7 +3924,7 @@ numbers, tokens, notes) in its own database without holding a key.
 ### `roll secrets` and `roll run`
 
 ```
-roll secrets ls      [-p project] [-e env] [--path /]          # keys, masked
+roll secrets ls      [-p project] [-e env] [--path /]          # subfolders, then keys (masked), comments, tags, your overrides
 roll secrets get     KEY [--raw]
 roll secrets totp    KEY [--wait]                               # a TOTP key's current code and the seconds left
 roll secrets set     KEY=VALUE… | KEY (value from stdin) [--comment] [--tag]
@@ -3946,7 +3948,7 @@ roll secrets export  [--format dotenv|json|shell|yaml|docker|kubernetes] [--name
 roll secrets mount   .env [--format dotenv|json] [--allow NAME] # a named pipe each read of which gets the current values ("A local .env")
 roll secrets envs    ls | add NAME [--base ENV --ephemeral] | rename OLD NEW | rm NAME [--yes] | recover NAME | order A B C
 roll secrets history [KEY]   roll secrets rollback --to SEQ | --at TIME
-roll secrets diff    --from development --to staging | --file .env   # two environments, or a local copy
+roll secrets diff    --from development --to staging [--all] | --file .env   # two environments (--all: matching keys too; a sensitive key is "(sensitive)", never compared), or a local copy
 roll secrets promote --from development --to staging [KEY… | --all] [--dry-run | --yes]   # lists what it adds and overwrites, then asks
 roll secrets audit   [--key KEY] [--format csv|jsonl] | verify [--since TIME] [--file F --jwks F]
 roll secrets events  [--kinds K,…] [--env ENV] [--after SEQ] [--follow]   # the events feed ("Events")
@@ -7835,7 +7837,7 @@ isn't in the workspace is 404.
 | `GET /suggestions` | | `Suggestion[]`: canvas resources linked nowhere yet, with their usual keys and where they'd go |
 | `GET /shared` | | `Import[]`: the folders other projects share with this one |
 | `PUT /environments/{env}/exports?path=` | `{project}[]` | `Export[]` (admin) |
-| `GET /environments/{env}/secrets?path=` | | `Secret[]` (own, imported, inherited; no values) |
+| `GET /environments/{env}/secrets?path=` | | `Secret[]` (own, imported, inherited; no values); a key the caller overrides answers twice, the shared row (`overridden: true`) just before their personal one |
 | `GET /environments/{env}/secrets/{key}?path=&type=` | | `Secret` |
 | `PUT /environments/{env}/secrets/{key}?path=` | `SetSecret` | `Written`; 409 `stale` when `if_version` isn't the key's version; without `value` (or `link`) it only changes a key already at that path and type, else a 400 "a new secret needs a value" (`""` is a value; a batch's sets too) |
 | `DELETE /environments/{env}/secrets/{key}?path=&type=&if_version=` | | `Written`; 409 `stale` when `if_version` isn't the key's version |
@@ -8081,7 +8083,7 @@ type Secret = {
   comment: string; tags: string[]; link: Link | null; fp: string; references: string[];
   updated_at: number; updated_by: string;
   source: { kind: "own" } | { kind: "import"; environment: string; path: string } | { kind: "base"; environment: string };
-  overridden: boolean; // a personal value of the caller replaces it
+  overridden: boolean; // a personal value of the caller replaces it: the list answers that personal row right after this one (Infisical's personal-override view)
   decoy?: Decoy; // only for the project's admins, signed in or the operator ("Decoys"); absent for everyone else, tokens too, as on any key
 };
 type Decoy = { kind: "rlt" | "postgres"; created_at: number; created_by: string; uses: number; used_at: number | null; used_ip: string | null; used_route: string | null; used_endpoint: string | null }; // the last use: when, its address, and the route pattern it called (rlt; never a path or query) or the endpoint it tried (postgres)

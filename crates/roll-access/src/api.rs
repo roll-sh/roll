@@ -395,7 +395,7 @@ async fn check(State(a): S, ext: Extensions, Json(c): Json<Check>) -> crate::Res
         // An admin signed in acts as the operator, held by the guardrails all the same: decided as
         // every rule allowed, then the guardrails.
         (Who::Operator, None, None) if ext.get::<roll_auth::SignedIn>().is_some_and(|u| u.admin) && !a.policy_now().never.is_empty() && !a.policy_now().exempt_admins => {
-            let all = roll_auth::scope::Rule { product: "*".into(), resources: roll_auth::scope::Resources::All, environments: None, paths: None, unprotected: false, keys: None, hours: None, actions: Action::ALL.iter().map(|x| (*x, roll_auth::scope::Effect::Allow)).collect() };
+            let all = roll_auth::scope::Rule { product: "*".into(), resources: roll_auth::scope::Resources::All, environments: None, paths: None, unprotected: false, keys: None, hours: None, quota: None, actions: Action::ALL.iter().map(|x| (*x, roll_auth::scope::Effect::Allow)).collect() };
             (Scope(vec![all]), false, None, None)
         }
         (Who::Operator, None, None) => return Ok(Json(json!({ "decision": "allow", "why": "the operator may do everything" }))),
@@ -532,6 +532,29 @@ async fn check(State(a): S, ext: Extensions, Json(c): Json<Check>) -> crate::Res
             "rule": crate::guardrails::decided(index, n, decided),
         })));
     }
+    // Daily quotas, as the gate counts them for the day `at` is in (nothing is counted here): a
+    // rule whose quota is used up asks, and the token's other rules decide again.
+    let mut quota: Option<(String, Value)> = None;
+    if outcome == Outcome::Allow && !matches!(row.target, catalog::Tgt::AnyGrant) {
+        let needs: Vec<Action> = std::iter::once(asked).chain(row.needs_too.zip(c.body.as_ref()).map(|(f, b)| f(b)).unwrap_or_default()).collect();
+        if needs.iter().any(|x| scope.decide(&target, *x).1.is_some_and(|i| scope.0[i].quota_for(*x).is_some())) {
+            let g = named.as_ref().map(|(g, _)| g.clone()).unwrap_or_default();
+            let (s, t, n) = (scope.clone(), target.clone(), needs.clone());
+            let settled = blocking(a.clone(), move |a| a.store.charge(&g, &s, &t, &n, at, false)).await?;
+            match settled.over {
+                Some(over) => {
+                    outcome = Outcome::Ask;
+                    action = over.action;
+                    decided = over.decided(named.as_ref().map_or(&[][..], |(_, t)| t.as_slice()));
+                    quota = Some((format!("would ask: {}", over.words()), over.json(at)));
+                }
+                None => {
+                    let (_, r) = settled.scope.decide(&target, action);
+                    decided = r.and_then(|i| named.as_ref().and_then(|(g, temps)| g.decided(&settled.scope, temps, i)));
+                }
+            }
+        }
+    }
     if outcome == Outcome::Deny && ask_otherwise && catalog::placement(row, &params).is_none() {
         outcome = Outcome::Ask;
         decided = Some(crate::decided::Decided::AskOtherwise);
@@ -540,7 +563,7 @@ async fn check(State(a): S, ext: Extensions, Json(c): Json<Check>) -> crate::Res
     // token reaches.
     // A link that decided is reported as itself: the linked resource's product and id.
     let resource = if outcome == Outcome::Deny { None } else { about.1.or_else(|| crate::evaluate::describe(&target)) };
-    Ok(Json(json!({
+    let mut out = json!({
         "decision": outcome,
         "product": about.0,
         "action": action,
@@ -549,7 +572,12 @@ async fn check(State(a): S, ext: Extensions, Json(c): Json<Check>) -> crate::Res
         // The rule that allowed or asked (docs/permissions.md, "Which rule decided"): none for a
         // denial.
         "rule": decided,
-    })))
+    });
+    if let Some((why, q)) = quota {
+        out["why"] = json!(why);
+        out["quota"] = q;
+    }
+    Ok(Json(out))
 }
 
 /// Grants, newest first, each with its last day's requests (`activity`: allowed, denied, asked).
@@ -610,7 +638,13 @@ async fn list(State(a): S, ext: Extensions, Query(f): Query<ListFilter>) -> crat
 
 async fn get_one(State(a): S, ext: Extensions, Path(id): Path<String>) -> crate::Result<Json<Value>> {
     let who = who(&a, &ext)?;
-    Ok(Json(json!(visible_grant(&a, &who, &id).await?)))
+    let g = visible_grant(&a, &who, &id).await?;
+    let mut v = json!(g);
+    // Today's use of each daily quota (docs/permissions.md, "Quotas").
+    if let Some(q) = blocking(a, move |a| a.store.quota_use(&g, code_sql::now_ms())).await? {
+        v["quota_use"] = q;
+    }
+    Ok(Json(v))
 }
 
 /// Tokens checked for this many at most for a narrower tighten proposal (an audit query each).
@@ -1397,6 +1431,7 @@ pub(crate) fn rule_of(found: &crate::store::Approval) -> crate::Result<roll_auth
         // The one key it was about: a lend's (it's another product's route), or the path's.
         keys: (found.product == "secrets").then(|| found.scope_key.clone().or_else(|| catalog::secret_key_in(&found.path))).flatten().map(|k| vec![k]),
         hours: None,
+        quota: None,
         actions: [(action, roll_auth::scope::Effect::Allow)].into_iter().collect(),
     })
 }
