@@ -10675,8 +10675,8 @@ async fn every_due_subscription_is_served_within_two_passes() {
 }
 
 /// docs/members-v1-1.md, "What an elevation gives" (D16), as roll secrets reads it: an elevation
-/// does the work and never decides for others. Bea, a developer elevated to admin on production
-/// (roll-access's live elevation, faked here beside her role), reveals production; she sees no
+/// does the work and never decides for others. Vic, a developer elevated to admin on production
+/// (roll-access's live elevation, faked here beside their role), reveals production; she sees no
 /// decoys, can't review a change request or apply one without approval, and the operator's apply
 /// doesn't count an approval of hers. As a standing admin she does all of it.
 #[tokio::test]
@@ -10688,34 +10688,34 @@ async fn an_elevated_admin_does_the_work_and_never_decides_for_others() {
     api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 1 }))).await;
     let (s, planted) = api.signed_in("root", true, Method::POST, &format!("{base}/environments/production/decoys"), Some(json!({ "key": "BACKUP_DB_TOKEN", "kind": "rlt" }))).await;
     assert!(s.is_success(), "{s} {planted}");
-    let (_, inv) = api.call(Method::POST, &format!("/v1/workspace/projects/{p}/invites"), Some(json!({ "email": "bea@example.com", "role": "developer" }))).await;
+    let (_, inv) = api.call(Method::POST, &format!("/v1/workspace/projects/{p}/invites"), Some(json!({ "email": "vic@example.com", "role": "developer" }))).await;
     let t = inv["url"].as_str().unwrap().split("token=").nth(1).unwrap().to_string();
-    assert_eq!(api.signed_in("bea", false, Method::POST, &format!("/v1/workspace/invites/{t}/accept"), None).await.0, StatusCode::OK);
-    let bea = |m: Method, path: &str, body: Option<Value>| {
+    assert_eq!(api.signed_in("vic", false, Method::POST, &format!("/v1/workspace/invites/{t}/accept"), None).await.0, StatusCode::OK);
+    let vic = |m: Method, path: &str, body: Option<Value>| {
         let (api, path) = (&api, format!("{base}{path}"));
-        async move { api.signed_in("bea", false, m, &path, body).await }
+        async move { api.signed_in("vic", false, m, &path, body).await }
     };
-    assert_eq!(bea(Method::GET, "/environments/production/values", None).await.0, StatusCode::FORBIDDEN, "a developer: not production");
+    assert_eq!(vic(Method::GET, "/environments/production/values", None).await.0, StatusCode::FORBIDDEN, "a developer: not production");
 
-    api.gate.elevated.lock().unwrap().insert("usr_bea".into(), roll_auth::roles::elevation_rules(&p, roll_auth::roles::Role::Admin, Some("production")));
-    let (s, values) = bea(Method::GET, "/environments/production/values", None).await;
+    api.gate.elevated.lock().unwrap().insert("usr_vic".into(), roll_auth::roles::elevation_rules(&p, roll_auth::roles::Role::Admin, Some("production")));
+    let (s, values) = vic(Method::GET, "/environments/production/values", None).await;
     assert_eq!((s, &values["values"]["KEY"]), (StatusCode::OK, &json!("old")), "elevated: she does the work");
     let decoy_shown = |listed: &Value| listed.as_array().unwrap().iter().find(|s| s["key"] == "BACKUP_DB_TOKEN").unwrap().get("decoy").is_some();
-    assert!(!decoy_shown(&bea(Method::GET, "/environments/production/secrets", None).await.1), "an elevated admin sees no decoys");
+    assert!(!decoy_shown(&vic(Method::GET, "/environments/production/secrets", None).await.1), "an elevated admin sees no decoys");
     let r = api.ok(Method::POST, "/environments/production/requests", Some(json!({ "ops": [{ "op": "set", "key": "KEY", "value": "new" }] }))).await;
     let req = format!("/environments/production/requests/{}", r["id"].as_str().unwrap());
-    assert_eq!(bea(Method::POST, &format!("{req}/review"), Some(json!({ "verdict": "approve" }))).await.0, StatusCode::FORBIDDEN, "never reviews");
-    let (s, e) = bea(Method::POST, &format!("{req}/apply"), Some(json!({ "bypass": true, "reason": "incident" }))).await;
+    assert_eq!(vic(Method::POST, &format!("{req}/review"), Some(json!({ "verdict": "approve" }))).await.0, StatusCode::FORBIDDEN, "never reviews");
+    let (s, e) = vic(Method::POST, &format!("{req}/apply"), Some(json!({ "bypass": true, "reason": "incident" }))).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "never bypasses: {e}");
 
     // Made an admin for good, she does: reviews (which then count), sees decoys, bypasses.
     api.gate.elevated.lock().unwrap().clear();
-    assert_eq!(api.call(Method::PATCH, &format!("/v1/workspace/projects/{p}/members/usr_bea"), Some(json!({ "role": "admin" }))).await.0, StatusCode::OK);
-    assert!(decoy_shown(&bea(Method::GET, "/environments/production/secrets", None).await.1));
-    let (s, reviewed) = bea(Method::POST, &format!("{req}/review"), Some(json!({ "verdict": "approve" }))).await;
+    assert_eq!(api.call(Method::PATCH, &format!("/v1/workspace/projects/{p}/members/usr_vic"), Some(json!({ "role": "admin" }))).await.0, StatusCode::OK);
+    assert!(decoy_shown(&vic(Method::GET, "/environments/production/secrets", None).await.1));
+    let (s, reviewed) = vic(Method::POST, &format!("{req}/review"), Some(json!({ "verdict": "approve" }))).await;
     assert_eq!((s, reviewed["state"].as_str()), (StatusCode::OK, Some("approved")), "{reviewed}");
     // Her approval stands while her role does: elevated back down to it, it no longer counts.
-    assert_eq!(api.call(Method::PATCH, &format!("/v1/workspace/projects/{p}/members/usr_bea"), Some(json!({ "role": "developer" }))).await.0, StatusCode::OK);
-    api.gate.elevated.lock().unwrap().insert("usr_bea".into(), roll_auth::roles::elevation_rules(&p, roll_auth::roles::Role::Admin, Some("production")));
+    assert_eq!(api.call(Method::PATCH, &format!("/v1/workspace/projects/{p}/members/usr_vic"), Some(json!({ "role": "developer" }))).await.0, StatusCode::OK);
+    api.gate.elevated.lock().unwrap().insert("usr_vic".into(), roll_auth::roles::elevation_rules(&p, roll_auth::roles::Role::Admin, Some("production")));
     assert_eq!(api.call(Method::POST, &format!("{req}/apply"), None).await.0, StatusCode::CONFLICT, "an elevated approver counts for nothing");
 }

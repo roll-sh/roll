@@ -85,6 +85,10 @@ fn row(r: &code_sql::Row<'_>) -> code_sql::Result<ElevationRow> {
     })
 }
 
+/// An elevation's approval as deciding reads it: state, expiry, approvers so far, args, grant,
+/// project, environment, role.
+type Deciding = (String, i64, Option<String>, Option<String>, String, Option<String>, Option<String>, String);
+
 /// A person's ask, before it's stored.
 pub struct ElevationAsk<'a> {
     pub user: &'a str,
@@ -129,7 +133,7 @@ impl Store {
             }
             let id = new_id("apr");
             c.execute(
-                &format!("INSERT INTO approvals ({APPROVAL_COLUMNS}) VALUES (?, ?, ?, 'workspace', ?, ?, ?, ?, ?, ?, ?, NULL, 'pending', NULL, ?, NULL, NULL, ?, ?, ?, NULL, NULL, NULL, NULL, NULL)"),
+                &format!("INSERT INTO approvals ({APPROVAL_COLUMNS}) VALUES (?, ?, ?, 'workspace', ?, ?, ?, ?, ?, ?, ?, NULL, 'pending', NULL, ?, NULL, NULL, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, NULL)"),
                 params![id, grant, a.handle, a.role, a.project, ELEVATE, ELEVATIONS_ROUTE, ELEVATIONS_ROUTE, a.summary, args, now, now + ELEVATION_WAIT_MS, format!("elevate:{id}"), a.environment],
             )?;
             Ok((id, true))
@@ -190,7 +194,7 @@ impl Store {
     pub fn decide_elevation(&self, id: &str, approve: bool, by: &str, reason: Option<&str>, enough: &dyn Fn(&[String]) -> bool, not_member: Option<&str>) -> Result<Approval> {
         let now = code_sql::now_ms();
         let changed = self.db.write(|c| {
-            let found: Option<(String, i64, Option<String>, Option<String>, String, Option<String>, Option<String>, String)> = c
+            let found: Option<Deciding> = c
                 .query_row("SELECT state, expires_at, approved_by, args, grant_id, resource, environment, action FROM approvals WHERE id = ? AND method = ?", params![id, ELEVATE], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
                 })
@@ -275,13 +279,13 @@ impl Store {
     /// Elevations whose time is up and that nobody has noticed yet, claimed in the same write (so
     /// one node's sweep writes each one's `elevation.expire`).
     pub fn claim_expired_elevations(&self, now: i64) -> Result<Vec<ElevationRow>> {
-        Ok(self.db.write(|c| {
+        self.db.write(|c| {
             let rows = c.query(&format!("SELECT {COLUMNS} FROM elevations WHERE noticed = 0 AND until <= ? ORDER BY until LIMIT 200"), [now], row)?;
             for r in &rows {
                 c.execute("UPDATE elevations SET noticed = 1 WHERE id = ?", [&r.id])?;
             }
             Ok::<_, Error>(rows)
-        })?)
+        })
     }
 
     /// Every live elevation (for the sweep that ends those whose person left the project).
