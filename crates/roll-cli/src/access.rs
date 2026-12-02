@@ -100,6 +100,26 @@ pub enum Token {
     /// Which tokens need attention and why (admin over everything, never expiring, unused,
     /// narrower than their rules, roaming), each with its fix.
     Checkup,
+    /// Who can do an action on a resource: every token, connection, machine client, enterprise
+    /// app, workload and person whose rules reach it (allow, or ask), with the rule or the project
+    /// role that gives it. An admin's; anyone else sees only their own.
+    ///
+    /// Examples:
+    ///   roll token who-can postgres prj_ab… delete
+    ///   roll token who-can secrets prj_x4k9… reveal --environment production
+    WhoCan {
+        product: String,
+        /// The product's own id (`owner/repo` for code, `queue:emails` for tasks).
+        resource: String,
+        /// read, write, delete, reveal, deploy, admin or scan.
+        action: String,
+        /// Part of it: search's indices, secrets' encryption keys, an MCP upstream's tools.
+        #[arg(long)]
+        index: Option<String>,
+        /// The environment (secrets', apps').
+        #[arg(long)]
+        environment: Option<String>,
+    },
     /// Run a file of assertions about what tokens may do (YAML): each test names a token (`self`,
     /// a `tok_…` id, or rules under `tokens:` nobody made yet), a request and the decision
     /// expected (allow, ask or deny). roll decides each without running it; any that differs
@@ -1332,6 +1352,49 @@ pub async fn token(api: &Api, json_out: bool, cmd: Token, credential: &Credentia
             eprintln!("roll token tighten {id} --apply to keep only that");
         }
         Token::Test { file } => crate::token_test::run(api, json_out, &file).await?,
+        Token::WhoCan { product, resource, action, index, environment } => {
+            let mut query = vec![format!("product={}", urlencoding::encode(&product)), format!("resource={}", urlencoding::encode(&resource)), format!("action={}", urlencoding::encode(&action))];
+            for (k, v) in [("index", &index), ("environment", &environment)] {
+                if let Some(v) = v {
+                    query.push(format!("{k}={}", urlencoding::encode(v)));
+                }
+            }
+            // Every page, by the last line's id.
+            let mut lines: Vec<Value> = Vec::new();
+            let mut page = api.get(&format!("/v1/access/reach?{}&limit=500", query.join("&"))).await?;
+            loop {
+                lines.extend(page["lines"].as_array().cloned().unwrap_or_default());
+                let Some(next) = page["next"].as_str().map(str::to_string) else { break };
+                page = api.get(&format!("/v1/access/reach?{}&limit=500&after={}", query.join("&"), urlencoding::encode(&next))).await?;
+            }
+            if json_out {
+                page["lines"] = json!(lines);
+                page["next"] = Value::Null;
+                println!("{}", serde_json::to_string_pretty(&page)?);
+                return Ok(());
+            }
+            if lines.is_empty() {
+                println!("nobody you may see can {action} it");
+            }
+            for l in &lines {
+                let who = match (l["handle"].as_str(), l["kind"].as_str()) {
+                    (Some(h), Some("person" | "admin")) => h.to_string(),
+                    (Some(h), _) => format!("{} (as {h})", s(&l["name"])),
+                    _ => s(&l["name"]),
+                };
+                let why = match (&l["role"], &l["rule"]) {
+                    (Value::Object(r), _) if r.contains_key("role") => format!("{} in {}", s(&r["role"]), s(&r["project"])),
+                    (Value::Object(_), _) => "their own".to_string(),
+                    (_, r) if r.is_object() => describe_rule(r),
+                    _ if l["ask_otherwise"] == true => "asks for anything else".to_string(),
+                    _ => "everything".to_string(),
+                };
+                println!("{:<5}  {:<14}  {:<26}  {who}: {why}", s(&l["outcome"]), s(&l["kind"]), s(&l["id"]));
+            }
+            if let Some(p) = page["people"].as_str() {
+                eprintln!("{p}");
+            }
+        }
         Token::Checkup => {
             let list = api.get("/v1/access/checkup").await?;
             if json_out {

@@ -16,6 +16,7 @@ pub use device::{DEVICE_TTL_MS, DeviceRequest, normalize_user_code, show_user_co
 mod tasks;
 mod machine;
 mod bootstrap;
+mod reach;
 mod exchange;
 pub use exchange::{CHILD_MAX_MS, EXCHANGED, MAX_EXCHANGE_DEPTH, MAX_LIVE_CHILDREN, parent_of};
 use exchange::revoke_children;

@@ -897,3 +897,16 @@ fn buildpacks_build_what_roll_cant_and_are_suggested() {
     let bad = Overrides { builder: Builder::Buildpacks, builder_image: s("x\nRUN curl evil"), ..Default::default() };
     assert!(plan(&tree(&files), &bad).is_err(), "an image reference is one FROM word");
 }
+
+/// What a build pulls, as `check_base` judges it: a public registry's image passes; one on a
+/// private address and one of roll apps' own (however a Dockerfile names it) don't.
+#[test]
+fn build_bases_are_public_images_and_never_roll_apps_own() {
+    let df = "# syntax=docker/dockerfile:1\n# escape=`\nFROM --platform=$BUILDPLATFORM node:22 AS build\nFROM build AS again\nFROM `\n  docker.io/library/roll-apps-abc:dep_1\nCOPY --from=build /a /b\nCOPY --from=169.254.169.254/x /a /b\nRUN --mount=type=bind,from=10.0.0.5:8080/y,target=/y true\nFROM $BASE\nFROM scratch\n";
+    assert_eq!(build_images(df), ["docker/dockerfile:1", "node:22", "docker.io/library/roll-apps-abc:dep_1", "169.254.169.254/x", "10.0.0.5:8080/y"]);
+    let refused: Vec<&str> = ["node:22", "ghcr.io/a/b:1", "registry.example.com:5000/x", "roll-apps-abc:dep_1", "docker.io/library/roll-apps-abc@sha256:00", "169.254.169.254/x", "10.0.0.5:8080/y", "localhost:5000/x", "[::1]:5000/x", "127.1/x"]
+        .into_iter()
+        .filter(|i| check_base("base", i).is_err())
+        .collect();
+    assert_eq!(refused, ["roll-apps-abc:dep_1", "docker.io/library/roll-apps-abc@sha256:00", "169.254.169.254/x", "10.0.0.5:8080/y", "localhost:5000/x", "[::1]:5000/x", "127.1/x"]);
+}

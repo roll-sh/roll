@@ -1043,6 +1043,40 @@ async fn gate_access(apps: &Arc<Apps>, service: &str, env: &str, req: &mut Reque
     if preview && req.uri().path() == crate::preview_gate::PASS_PATH {
         return Some(crate::preview_gate::pass(apps, service, env, &access, req.uri(), req.headers()).await);
     }
+    // A person's own session first: who they are wins over a share link's or the link's cookie
+    // the same browser holds (one another page may have planted, [`not_navigated`]), so what they
+    // do here goes out as them. Never on the ticket's way back or signing out.
+    let signs_in = access.signed_in || access.sso.is_some();
+    let visit_cookie = host_only(apps, crate::visit::cookie(env));
+    if signs_in
+        && req.uri().path() != crate::visit::PATH
+        && req.uri().path() != crate::visit::LOGOUT
+        && let Some(t) = take_cookie(req, &visit_cookie)
+        && let Some((user, who)) = apps.visitor(service, env, &t).await
+    {
+        // In: the environment's shared token (a link they also came in by) and a share link's stay
+        // roll's. The app is told who (`x-roll-visitor`, set after every client's `x-roll-*` is gone).
+        take_cookie(req, &host_only(apps, format!("roll_access_{env}")));
+        take_cookie(req, &host_only(apps, format!("roll_share_{env}")));
+        if preview && let Some(r) = crate::preview_gate::admitted(apps, service, env, req, Some(crate::preview_gate::Came::Session(t.clone()))).await {
+            return Some(r);
+        }
+        // And a token it can check (`visitor_token`), for the name the visitor asked (no port,
+        // no trailing dot).
+        let raw = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
+        let host = match raw.rsplit_once(':') {
+            Some((h, p)) if p.bytes().all(|b| b.is_ascii_digit()) => h,
+            _ => raw,
+        }
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+        let jwt = apps.visitor_jwt(service, env, &format!("{}://{host}", apps.cfg.scheme), &user, &who).await;
+        if user.starts_with("usr_") {
+            req.extensions_mut().insert(RollPerson);
+        }
+        req.extensions_mut().insert(VisitorIs(who, jwt));
+        return None;
+    }
     // A roll previews share link (someone outside the team, until it ends) on a preview's
     // environment: asked of previews at every request, so a revoked one stops at once. Its cookie
     // never reaches the app, and its guest is no visitor session (`…/visitors` is people's).
@@ -1061,7 +1095,10 @@ async fn gate_access(apps: &Arc<Apps>, service: &str, env: &str, req: &mut Reque
             return None;
         }
         if let Some(t) = query_value(req, "roll_share")
-            && let Some(s) = shares.live(service, env, &t, true).await
+            && let Some(s) = match not_navigated(apps, req.headers()) {
+                Some(r) => return Some(r),
+                None => shares.live(service, env, &t, true).await,
+            }
         {
             let left = ((s.ends_ms - code_sql::now_ms()) / 1000).max(1);
             return Some(match enter(apps, req, "roll_share", &name, &t, Some(left)) {
@@ -1070,14 +1107,18 @@ async fn gate_access(apps: &Arc<Apps>, service: &str, env: &str, req: &mut Reque
             });
         }
     }
-    if access.signed_in || access.sso.is_some() {
-        // A ticket from roll's dashboard (or a provider's sign-in), coming back: the session it opens.
+    if signs_in {
+        // A ticket from roll's dashboard (or a provider's sign-in), coming back: the session it
+        // opens, on a navigation only (the ticket stays unused for it otherwise).
         if req.uri().path() == crate::visit::PATH {
+            if let Some(r) = not_navigated(apps, req.headers()) {
+                return Some(r);
+            }
             let query = req.uri().query().unwrap_or("").to_string();
             let state = take_cookie(req, &host_only(apps, crate::visit::state_cookie(env)));
             return Some(land_visit(apps, service, env, &query, state).await);
         }
-        let name = host_only(apps, crate::visit::cookie(env));
+        let name = visit_cookie;
         // Signing out: the session ends, its cookie goes, and they're told (not sent to sign in
         // again at once).
         if req.uri().path() == crate::visit::LOGOUT {
@@ -1090,31 +1131,6 @@ async fn gate_access(apps: &Arc<Apps>, service: &str, env: &str, req: &mut Reque
                 r.headers_mut().append(header::SET_COOKIE, c);
             }
             return Some(r);
-        }
-        if let Some(t) = take_cookie(req, &name)
-            && let Some((user, who)) = apps.visitor(service, env, &t).await
-        {
-            // In: the environment's shared token (a link they also came in by) stays roll's. The
-            // app is told who (`x-roll-visitor`, set after every client's `x-roll-*` is gone).
-            take_cookie(req, &host_only(apps, format!("roll_access_{env}")));
-            if preview && let Some(r) = crate::preview_gate::admitted(apps, service, env, req, Some(crate::preview_gate::Came::Session(t.clone()))).await {
-                return Some(r);
-            }
-            // And a token it can check (`visitor_token`), for the name the visitor asked (no port,
-            // no trailing dot).
-            let raw = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
-            let host = match raw.rsplit_once(':') {
-                Some((h, p)) if p.bytes().all(|b| b.is_ascii_digit()) => h,
-                _ => raw,
-            }
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
-            let jwt = apps.visitor_jwt(service, env, &format!("{}://{host}", apps.cfg.scheme), &user, &who).await;
-            if user.starts_with("usr_") {
-                req.extensions_mut().insert(RollPerson);
-            }
-            req.extensions_mut().insert(VisitorIs(who, jwt));
-            return None;
         }
         // No other way in: signing in. With a password too, its page and session come first.
         if access.token_hash.is_none() && access.password_hash.is_none() {
@@ -1159,6 +1175,9 @@ async fn gate_access(apps: &Arc<Apps>, service: &str, env: &str, req: &mut Reque
     };
     let name = host_only(apps, format!("roll_access_{env}"));
     if let Some(t) = query_value(req, "roll_access") {
+        if let Some(r) = not_navigated(apps, req.headers()) {
+            return Some(r);
+        }
         if !same(&token_hash(&t), &hash) {
             return Some(denied(apps, service, env).await);
         }
@@ -1302,6 +1321,29 @@ fn drop_query_param(req: &mut Request, param: &str) {
 fn query_value(req: &Request, param: &str) -> Option<String> {
     let prefix = format!("{param}=");
     req.uri().query()?.split('&').rev().find_map(|p| p.strip_prefix(prefix.as_str())).map(|v| percent_encoding::percent_decode_str(v).decode_utf8_lossy().into_owned())
+}
+
+/// A request that would turn a grant in its URL (the link's token, a share link's, a ticket) into
+/// a cookie, unless it's a top-level navigation as the browser says (`Sec-Fetch-Mode: navigate`,
+/// `Sec-Fetch-Dest: document`): every preview is the same site, so any page (another tenant's)
+/// can put such a URL in an `<img>`, a `fetch` or a frame, and the cookie it planted would sign
+/// the browser's person in as the URL's owner (an attacker's own share link). Those get a 403
+/// that sets nothing (a ticket stays unused for the real navigation), that nothing keeps, and
+/// that tells nobody its URL. A browser sends Fetch Metadata over HTTPS (and to localhost), and
+/// a page can neither set nor take it off; on plain HTTP (local development) a request without
+/// any is taken as a navigation. The same rule as roll previews' gate (`Runtime::top_navigation`).
+pub(crate) fn not_navigated(apps: &Apps, headers: &axum::http::HeaderMap) -> Option<Response> {
+    let said = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(str::to_ascii_lowercase);
+    let navigation = match (said("sec-fetch-mode"), said("sec-fetch-dest")) {
+        (None, None) => apps.cfg.scheme != "https",
+        (mode, dest) => mode.as_deref() == Some("navigate") && dest.as_deref() == Some("document"),
+    };
+    if navigation {
+        return None;
+    }
+    let mut r = (StatusCode::FORBIDDEN, [(header::CONTENT_TYPE, "text/plain; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], "roll lets a browser in from a link only when it opens the link as a page").into_response();
+    r.headers_mut().insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    Some(r)
 }
 
 /// The way in through a link (`?<param>=<token>`): its cookie set (host-only; for `max_age`

@@ -37,12 +37,14 @@ type accessPolicyModel struct {
 	OAuthClients        types.List   `tfsdk:"oauth_clients"`
 	ApprovalWaitMinutes types.Int64  `tfsdk:"approval_wait_minutes"`
 	FlowGuard           types.String `tfsdk:"flow_guard"`
+	Never               types.String `tfsdk:"never"`
+	ExemptAdmins        types.Bool   `tfsdk:"exempt_admins"`
 }
 
 const accessPolicyPath = "/v1/access/policy"
 
 // The settings this resource writes. One roll has that isn't here (a newer roll's) is left as it is.
-var accessPolicyKeys = []string{"max_days", "require_expiry", "max_idle_days", "approve_people", "approval_rules", "agents_ask", "mcp_lockdown", "mcp_read_only", "mcp_require_grant", "oauth_clients", "approval_wait_minutes", "flow_guard"}
+var accessPolicyKeys = []string{"max_days", "require_expiry", "max_idle_days", "approve_people", "approval_rules", "agents_ask", "mcp_lockdown", "mcp_read_only", "mcp_require_grant", "oauth_clients", "approval_wait_minutes", "never", "exempt_admins", "flow_guard"}
 
 type accessPolicyResource struct{ c *client }
 
@@ -73,12 +75,14 @@ func (r *accessPolicyResource) Schema(_ context.Context, _ resource.SchemaReques
 			"oauth_clients":         schema.ListAttribute{Optional: true, ElementType: types.StringType, Description: "The OAuth clients that may connect (any when left out): a host (claude.ai, *.example.com), an exact https URL, localhost, an app's scheme (cursor:) or device."},
 			"approval_wait_minutes": schema.Int64Attribute{Optional: true, Validators: []validator.Int64{int64validator.Between(1, 1440)}, Description: "How long a request that asks a person waits for one, in minutes (10 when left out)."},
 			"flow_guard":            schema.StringAttribute{Optional: true, Computed: true, Default: stringdefault.StaticString("ask"), Validators: []validator.String{stringvalidator.OneOf("ask", "refuse", "off")}, Description: "What an agent's call that sends data out does once its token read outside text and private data in the last hour (docs/mcp.md, \"Flow guard\"): ask (a person; the default), refuse or off."},
+			"never":                 schema.StringAttribute{Optional: true, Description: `Guardrails: what nobody may do, whatever their token or role allows, admins included, as JSON: jsonencode([{ product = "postgres", actions = ["delete"], environments = ["production"] }]) (docs/permissions.md, "Guardrails"). Removing or changing one takes the operator's own token.`},
+			"exempt_admins":         flag("Admins pass the guardrails too, as the operator's token does. Turning it on takes the operator's own token."),
 		},
 	}
 }
 
 func (r *accessPolicyResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
-	for _, name := range []string{"approval_rules", "agents_ask"} {
+	for _, name := range []string{"approval_rules", "agents_ask", "never"} {
 		var v types.String
 		if !req.Config.GetAttribute(ctx, path.Root(name), &v).HasError() {
 			jsonList(&resp.Diagnostics, name, v)
@@ -94,7 +98,7 @@ func (r *accessPolicyResource) Configure(_ context.Context, req resource.Configu
 
 // body is the settings as roll takes them: every one of this resource's, set or off.
 func (m *accessPolicyModel) body(ctx context.Context, d *diag.Diagnostics) map[string]any {
-	b := map[string]any{"require_expiry": m.RequireExpiry.ValueBool(), "mcp_lockdown": m.MCPLockdown.ValueBool(), "mcp_read_only": m.MCPReadOnly.ValueBool(), "mcp_require_grant": m.MCPRequireGrant.ValueBool()}
+	b := map[string]any{"require_expiry": m.RequireExpiry.ValueBool(), "mcp_lockdown": m.MCPLockdown.ValueBool(), "mcp_read_only": m.MCPReadOnly.ValueBool(), "mcp_require_grant": m.MCPRequireGrant.ValueBool(), "exempt_admins": m.ExemptAdmins.ValueBool()}
 	if g := m.FlowGuard.ValueString(); g != "" {
 		b["flow_guard"] = g
 	}
@@ -108,7 +112,7 @@ func (m *accessPolicyModel) body(ctx context.Context, d *diag.Diagnostics) map[s
 		d.Append(m.ApprovePeople.ElementsAs(ctx, &actions, false)...)
 		b["approve_people"] = actions
 	}
-	for k, v := range map[string]types.String{"approval_rules": m.ApprovalRules, "agents_ask": m.AgentsAsk} {
+	for k, v := range map[string]types.String{"approval_rules": m.ApprovalRules, "agents_ask": m.AgentsAsk, "never": m.Never} {
 		if !v.IsNull() {
 			b[k] = json.RawMessage(v.ValueString())
 		}
@@ -128,6 +132,7 @@ func (m *accessPolicyModel) fill(v map[string]json.RawMessage, was *accessPolicy
 	m.ID = types.StringValue("policy")
 	m.MaxDays, m.MaxIdleDays, m.ApprovalWaitMinutes = jInt(flat, "max_days"), jInt(flat, "max_idle_days"), jInt(flat, "approval_wait_minutes")
 	m.RequireExpiry, m.MCPLockdown, m.MCPReadOnly, m.MCPRequireGrant = jBool(flat, "require_expiry"), jBool(flat, "mcp_lockdown"), jBool(flat, "mcp_read_only"), jBool(flat, "mcp_require_grant")
+	m.ExemptAdmins = jBool(flat, "exempt_admins")
 	m.OAuthClients = jList(flat, "oauth_clients", was.OAuthClients)
 	// roll leaves the default (ask) out of its answer.
 	m.FlowGuard = types.StringValue("ask")
@@ -154,7 +159,7 @@ func (m *accessPolicyModel) fill(v map[string]json.RawMessage, was *accessPolicy
 		}
 		return jsonKept(was, v[k])
 	}
-	m.ApprovalRules, m.AgentsAsk = list("approval_rules", was.ApprovalRules), list("agents_ask", was.AgentsAsk)
+	m.ApprovalRules, m.AgentsAsk, m.Never = list("approval_rules", was.ApprovalRules), list("agents_ask", was.AgentsAsk), list("never", was.Never)
 }
 
 const policyOwner = "roll's token policy is the operator's: use the operator's token (ROLL_TOKEN), not a scoped one"
@@ -199,7 +204,7 @@ func (r *accessPolicyResource) write(ctx context.Context, plan tfsdk.Plan, state
 	was := m
 	m.fill(kept, &was)
 	// What was applied is what was planned: the JSON as the configuration wrote it.
-	m.ApprovalRules, m.AgentsAsk = was.ApprovalRules, was.AgentsAsk
+	m.ApprovalRules, m.AgentsAsk, m.Never = was.ApprovalRules, was.AgentsAsk, was.Never
 	d.Append(state.Set(ctx, m)...)
 }
 

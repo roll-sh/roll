@@ -1445,6 +1445,10 @@ async fn the_flow_guard_asks_before_a_marked_token_sends_data_out() {
     assert_eq!(call("public__create_issue", None).await["isError"], false, "the destination passes for the hour");
     assert_eq!(call("tracker__create_issue", None).await["structuredContent"]["status"], "approval_pending");
 
+    // A guardrail's refusal wins over the guard's ask, whatever the token read.
+    let (s, _) = d.http(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "never": [{ "product": "mcp", "actions": ["write"] }] }))).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(call("tracker__create_issue", None).await["structuredContent"]["code"], "policy_never");
     // The policy refuses such calls, or turns the guard off.
     let policy = |guard: &str| d.http(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "flow_guard": guard })));
     assert_eq!(policy("refuse").await.0, StatusCode::OK);

@@ -485,7 +485,9 @@ provider "elasticstack" {
 - `roll_access_policy` is roll's token policy (the operator's token; one per server, imported by
   `policy`). It owns every setting it has: one left out is off, and destroying it turns them all
   off. A setting of a newer roll that this provider doesn't have is left as it is.
-  `approval_rules` and `agents_ask` are JSON, as `PUT /v1/access/policy` takes them.
+  `approval_rules`, `agents_ask` and `never` (guardrails) are JSON, as `PUT /v1/access/policy`
+  takes them. Removing or changing a guardrail, or setting `exempt_admins`, takes the operator's
+  own token (`ROLL_ADMIN_TOKEN`), not an admin's.
 - `roll_mcp_upstream` registers an MCP server behind roll's gateway. roll changes only its
   limits in place (`calls_per_minute`, `per_caller_per_minute`); a new `name`, `url`, `auth`,
   `project`, header or `credential_wo_version` registers it again, and the old one's pinned tools
