@@ -3781,11 +3781,20 @@ copy as above, then the target keeps taking the source's changes until a cutover
   The session that makes it logs no statement (an error's neither) and `pg_stat_statements`
   keeps none of it; the connection string is an escape string, so it reads the same whatever
   `standard_conforming_strings` the database's owner set. It applies as each table's owner
-  (`run_as_owner = false`; before 16 a subscription applied as its own superuser, so the target
-  must be 16 or newer, which every roll Postgres is), so a trigger the owner set `ENABLE ALWAYS`
-  runs with the owner's rights. The target's server dials the source at the address the copy
-  checked (`hostaddr`, the same SSRF guard), `verify-ca` and `verify-full` against its own roots
-  (`sslrootcert=system`).
+  (`run_as_owner = false`, which 16 brought), so a trigger the owner set `ENABLE ALWAYS` runs
+  with the owner's rights. The target must be Postgres 18 or later: applying as each table's
+  owner makes a catalog's owner the bootstrap superuser, and on 16 and 17 a source that publishes
+  a table it calls `pg_catalog.pg_authid` would have the subscription write the target's real one
+  (18 refuses a catalog when the subscription is made). So the subscription is made disabled, and
+  dropped (the copy failing with exit code 71) if any table it took is a system one or isn't owned
+  by the roles that own the app's tables; only then is it enabled, and roll never refreshes its
+  publication. A follow into 16 or 17 is refused the same way: copy once instead. The target's compute has no route out (docs/cloud/README.md,
+  "Postgres computes' networks"): it dials the source through a relay roll Postgres makes for this
+  subscription alone, which forwards to the address the copy checked (`hostaddr`, the same SSRF
+  guard) and nowhere else, and goes when the subscription does. A source named by a host name
+  over TLS is checked and named as that host, `verify-ca` and `verify-full` against the server's
+  own roots (`sslrootcert=system`). A source on the host's loopback can't be followed (local
+  development: use an address a container reaches).
 - **Nothing is left on the source.** What a follow makes is recorded before it's made
   (`copy_follows`, the source's URL sealed). A copy that fails after the slot was made, a cancel,
   a cutover and a process that stopped mid-copy all end the same way: the target's subscription

@@ -593,7 +593,9 @@ async fn a_data_copy_leaves_what_it_made_to_the_owner_role_and_the_apps_role_can
 
 /// A data copy that follows its source (roll apps' `data copy --follow`), end to end: a plain
 /// `postgres:18` with `wal_level = logical` copied into a roll database on a real compute, whose
-/// subscription then streams the rows written after the copy. The subscription is roll's: the
+/// subscription then streams the rows written after the copy. The compute has no route out: the
+/// subscription dials the source (published on this host's address) through the one relay
+/// pg-control makes for it, gone once the follow ends or is refused. The subscription is roll's: the
 /// app's role can't read its connection (the source's password, which holds a quote and a
 /// backslash here) or alter it. A cutover sets the target's sequence past the source's rows and
 /// leaves no slot or publication on the source; a cancel of a second follow leaves no slot there
@@ -635,7 +637,8 @@ async fn a_followed_copy_streams_new_rows_and_its_cutover_and_cancel_leave_no_sl
     let p = Project::new(&r).await;
     let (r, project) = (&r, p.id.as_str());
 
-    // The target: a roll database on a compute (its network is roll Postgres' own, `roll`).
+    // The target: a roll database on a compute, which has no route out: its subscription dials
+    // the source through a relay pg-control makes for it.
     let pg = r.post("/v1/projects", json!({ "name": "shopdb" })).await;
     let target = pg["id"].as_str().unwrap().to_string();
     r.call(reqwest::Method::PUT, &format!("/v1/workspace/projects/{project}/resources/postgres/{target}"), Some(json!({ "x": 0, "y": 0 }))).await;
@@ -643,12 +646,21 @@ async fn a_followed_copy_streams_new_rows_and_its_cutover_and_cancel_leave_no_sl
     let (endpoint, target_url) = (main["endpoint"]["id"].as_str().unwrap().to_string(), main["connection_uri"].as_str().unwrap().to_string());
     assert!(pg_connects(&target_url, Duration::from_secs(90)).await, "the compute starts");
 
-    // The source: plain Postgres on the computes' network, its password a quote and a backslash.
+    // The source: plain Postgres somewhere else, its password a quote and a backslash, dialed at
+    // this host's own address on a port Docker publishes (a container reaches one there, with a
+    // route out; never one on loopback). The host's address, without sending a packet:
+    let host_ip = {
+        let udp = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        udp.connect("1.1.1.1:53").unwrap();
+        udp.local_addr().unwrap().ip()
+    };
+    let published = |name: &str| format!("{host_ip}:{}", docker(&["port", name, "5432/tcp"]).1.lines().next().unwrap().rsplit(':').next().unwrap());
     let src = format!("roll-copyfollow-src-{}", std::process::id());
     gone.0.lock().unwrap().push(src.clone());
     let image = pg_control::config::IMAGES.iter().find(|(v, _)| *v == 18).unwrap().1;
-    let (ok, _, err) = docker(&["run", "-d", "--name", &src, "--network", pg_control::compute::NETWORK, "-e", "POSTGRES_PASSWORD=pw'\\x9", image, "-c", "wal_level=logical"]);
+    let (ok, _, err) = docker(&["run", "-d", "--name", &src, "-p", "0.0.0.0::5432", "-e", "POSTGRES_PASSWORD=pw'\\x9", image, "-c", "wal_level=logical"]);
     assert!(ok, "the source starts: {err}");
+    let src_at = published(&src);
     let on_source_in = |db: &str, sql: &str| {
         let (ok, out, err) = docker(&["exec", &src, "psql", "-U", "postgres", "-d", db, "-X", "-At", "-v", "ON_ERROR_STOP=1", "-c", sql]);
         assert!(ok, "{sql}: {err}");
@@ -662,8 +674,7 @@ async fn a_followed_copy_streams_new_rows_and_its_cutover_and_cancel_leave_no_sl
     }
     on_source("CREATE TABLE orders (id bigserial PRIMARY KEY, note text); INSERT INTO orders (note) SELECT 'before ' || g FROM generate_series(1, 3) g");
 
-    // A service linked to the target, deployed; the source joins its network too (the copy's
-    // containers run there).
+    // A service linked to the target, deployed (the copy's containers run on its network).
     let svc = r
         .post("/v1/apps/services", json!({ "project": project, "name": "web", "source": { "kind": "image", "image": "busybox:1.37" }, "run": { "port": 8080, "start": "mkdir -p /tmp/w; httpd -f -p $PORT -h /tmp/w", "memory_mb": 256, "cpu": 0.5 }, "links": [{ "kind": "postgres", "ref": target }] }))
         .await;
@@ -687,9 +698,7 @@ async fn a_followed_copy_streams_new_rows_and_its_cutover_and_cancel_leave_no_sl
         }
     };
     settle(svc["environments"][0]["latest"]["id"].as_str().unwrap().to_string()).await;
-    let (ok, _, err) = docker(&["network", "connect", &network, &src]);
-    assert!(ok, "{err}");
-    let source_url = format!("postgres://postgres:pw%27%5Cx9@{src}:5432/postgres");
+    let source_url = format!("postgres://postgres:pw%27%5Cx9@{src_at}/postgres");
     r.call(reqwest::Method::PATCH, &format!("{env}/variables"), Some(json!({ "set": { "OLD_DATABASE_URL": source_url }, "seal": ["OLD_DATABASE_URL"] }))).await;
     let follow = || {
         let env = env.clone();
@@ -710,6 +719,8 @@ async fn a_followed_copy_streams_new_rows_and_its_cutover_and_cancel_leave_no_sl
             }
         }
     };
+    // The target's relays out (pg-control labels each with the database's project).
+    let relays = || docker(&["ps", "-aq", "--filter", "label=roll.egress", "--filter", &format!("label=roll.project={target}")]).1.lines().count();
     let count = |sql: &'static str| {
         let url = target_url.clone();
         async move { pg_rows(&url, sql).await.ok().and_then(|r| r.first().and_then(|r| r.first()).cloned()).unwrap_or_default() }
@@ -753,6 +764,7 @@ async fn a_followed_copy_streams_new_rows_and_its_cutover_and_cancel_leave_no_sl
     }
     let f = r.get(&format!("{env}/data/copy/{job}")).await;
     assert!(f["state"] == "following" && f["lag"]["worker"] == true, "{f}");
+    assert_eq!(relays(), 1, "the subscription dials out through one relay");
     // The subscription is roll's: the link's own role can't read its connection or change it.
     let link_url = r.get(&format!("/v1/projects/{target}")).await["branches"].as_array().unwrap().iter().find(|b| b["name"] == "main").and_then(|b| b["app_connection_uri"].as_str()).unwrap().to_string();
     let name = f["subscription"].as_str().unwrap().to_string();
@@ -768,6 +780,7 @@ async fn a_followed_copy_streams_new_rows_and_its_cutover_and_cancel_leave_no_sl
     assert_eq!(count("SELECT nextval('orders_id_seq')").await, "6", "the sequence is set past the source's last row");
     assert_eq!(on_source("SELECT (SELECT count(*) FROM pg_replication_slots) || ' ' || (SELECT count(*) FROM pg_publication)"), "0 0", "{out}");
     assert_eq!(count("SELECT count(*) FROM pg_subscription").await, "0");
+    assert_eq!(relays(), 0, "no relay out is left once the follow ends");
 
     // A second follow (into the target emptied again), canceled: no slot on the source, no
     // subscription on the target.
@@ -778,12 +791,13 @@ async fn a_followed_copy_streams_new_rows_and_its_cutover_and_cancel_leave_no_sl
     assert_eq!(out["ended"], true, "{out}");
     assert_eq!(on_source("SELECT (SELECT count(*) FROM pg_replication_slots) || ' ' || (SELECT count(*) FROM pg_publication)"), "0 0", "{out}");
     assert_eq!(count("SELECT count(*) FROM pg_subscription").await, "0");
+    assert_eq!(relays(), 0, "no relay out is left once the follow ends");
 
     // A follow the target refuses to subscribe: the copy fails saying why, no subscription is
     // left on the target, and the source's slot goes as the copy ends.
     let refused_from = |host: String, db: &'static str, link: Option<String>| {
         let env = env.clone();
-        let url = format!("postgres://postgres:pw%27%5Cx9@{host}:5432/{db}");
+        let url = format!("postgres://postgres:pw%27%5Cx9@{host}/{db}");
         async move {
             r.call(reqwest::Method::PATCH, &format!("{env}/variables"), Some(json!({ "set": { "OLD_DATABASE_URL": url }, "seal": ["OLD_DATABASE_URL"] }))).await;
             let mut body = json!({ "from_var": "OLD_DATABASE_URL", "follow": true, "into_existing": true });
@@ -798,6 +812,13 @@ async fn a_followed_copy_streams_new_rows_and_its_cutover_and_cancel_leave_no_sl
                     let log = r.get(&format!("{env}/jobs/{job}/logs")).await;
                     let log = log.as_array().unwrap().iter().map(|l| l["text"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>().join("\n");
                     assert!(j["status"] == "failed" && log.contains("couldn't subscribe to the source") && !log.contains("following: ") && !log.contains("pw'"), "{j}\n{log}");
+                    // Its end (the subscription, its relay out, the source's slot) finishes after
+                    // the job does; until the follow is forgotten another copy waits (409).
+                    let forgot = Instant::now();
+                    while r.http.get(format!("{}{env}/data/copy/{job}", r.api)).bearer_auth(TOKEN).send().await.unwrap().status() != reqwest::StatusCode::NOT_FOUND {
+                        assert!(forgot.elapsed() < Duration::from_secs(120), "the refused follow was never forgotten: {log}");
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
                     break log;
                 }
                 assert!(began.elapsed() < Duration::from_secs(300), "the copy never ended");
@@ -805,7 +826,7 @@ async fn a_followed_copy_streams_new_rows_and_its_cutover_and_cancel_leave_no_sl
             }
         }
     };
-    let refused = |db: &'static str| refused_from(src.clone(), db, Some(target.clone()));
+    let refused = |db: &'static str| refused_from(src_at.clone(), db, Some(target.clone()));
     let nothing_left = async |out: &str| {
         assert_eq!(count("SELECT count(*) FROM pg_subscription").await, "0", "{out}");
         let began = Instant::now();
@@ -843,8 +864,9 @@ async fn a_followed_copy_streams_new_rows_and_its_cutover_and_cancel_leave_no_sl
     let src16 = format!("roll-copyfollow-src16-{}", std::process::id());
     gone.0.lock().unwrap().push(src16.clone());
     let image16 = pg_control::config::IMAGES.iter().find(|(v, _)| *v == 16).unwrap().1;
-    let (ok, _, err) = docker(&["run", "-d", "--name", &src16, "--network", pg_control::compute::NETWORK, "-e", "POSTGRES_PASSWORD=pw'\\x9", image16, "-c", "wal_level=logical"]);
+    let (ok, _, err) = docker(&["run", "-d", "--name", &src16, "-p", "0.0.0.0::5432", "-e", "POSTGRES_PASSWORD=pw'\\x9", image16, "-c", "wal_level=logical"]);
     assert!(ok, "the 16 source starts: {err}");
+    let src16_at = published(&src16);
     let on_src16 = |db: &str, sql: &str| {
         let (ok, out, err) = docker(&["exec", &src16, "psql", "-U", "postgres", "-d", db, "-X", "-At", "-v", "ON_ERROR_STOP=1", "-c", sql]);
         assert!(ok, "{sql}: {err}");
@@ -855,8 +877,6 @@ async fn a_followed_copy_streams_new_rows_and_its_cutover_and_cancel_leave_no_sl
         assert!(began.elapsed() < Duration::from_secs(60), "the 16 source never started");
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    let (ok, _, err) = docker(&["network", "connect", &network, &src16]);
-    assert!(ok, "{err}");
     on_src16("postgres", "CREATE DATABASE cat");
     on_src16("cat", "SET allow_system_table_mods = on; ALTER TABLE pg_catalog.pg_authid RENAME TO pg_authid_real; CREATE TABLE pg_catalog.pg_authid (oid oid PRIMARY KEY, rolsuper bool); INSERT INTO pg_catalog.pg_authid VALUES (10, true)");
     let slots16_gone = async |out: &str| {
@@ -866,14 +886,15 @@ async fn a_followed_copy_streams_new_rows_and_its_cutover_and_cancel_leave_no_sl
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     };
-    let log = refused_from(src16.clone(), "cat", Some(old.clone())).await;
+    let log = refused_from(src16_at.clone(), "cat", Some(old.clone())).await;
     assert!(log.contains("runs Postgres 16") && log.contains("only into Postgres 18 or later"), "{log}");
     assert_eq!(pg_rows(&old_url, "SELECT count(*)::text FROM pg_subscription").await.unwrap(), vec![vec!["0".to_string()]], "{log}");
     slots16_gone(&log).await;
-    let log = refused_from(src16.clone(), "cat", Some(target.clone())).await;
+    let log = refused_from(src16_at.clone(), "cat", Some(target.clone())).await;
     assert!(log.contains("cannot use relation \"pg_catalog.pg_authid\" as logical replication target"), "{log}");
     nothing_left(&log).await;
     slots16_gone(&log).await;
+    assert_eq!(relays(), 0, "a refused subscription leaves no relay out");
 
     // Five subscriptions made into it (three refused, two of them failing in Postgres): the
     // password never showed.

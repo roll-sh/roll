@@ -439,6 +439,7 @@ impl Conn {
             sslmode: self.sslmode.clone(),
             channel_binding: self.channel_binding.clone(),
             options: self.options.clone(),
+            allow_private: false,
         }
     }
 
@@ -569,7 +570,7 @@ impl Apps {
         let follow = follow.then(|| {
             let name = format!("roll_copy_{}", crate::model::random(12));
             let kept = crate::data_follow::Kept { url: url.to_string(), hostaddr: dial.hostaddr.clone(), reach };
-            crate::data_follow::FollowPlan { publication: publication.clone().unwrap_or_else(|| name.clone()), make: publication.is_none(), name, kept: serde_json::to_string(&kept).expect("JSON"), dial: dial.follow_source() }
+            crate::data_follow::FollowPlan { publication: publication.clone().unwrap_or_else(|| name.clone()), make: publication.is_none(), name, kept: serde_json::to_string(&kept).expect("JSON"), dial: crate::integrations::FollowSource { allow_private: self.cfg.allow_private, ..dial.follow_source() } }
         });
 
         // One copy at a time, its slot taken before anything is made for it (a second request

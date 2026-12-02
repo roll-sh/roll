@@ -869,6 +869,9 @@ pub struct FollowSource {
     pub sslmode: String,
     pub channel_binding: String,
     pub options: String,
+    /// The operator allows private addresses (`ROLL_APPS_ALLOW_PRIVATE`, local development): the
+    /// relay out may forward to one.
+    pub allow_private: bool,
 }
 
 impl std::fmt::Debug for FollowSource {

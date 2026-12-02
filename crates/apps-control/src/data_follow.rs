@@ -997,7 +997,7 @@ mod tests {
     use super::*;
 
     fn plan(make: bool) -> FollowPlan {
-        FollowPlan { name: "roll_copy_x".into(), publication: if make { "roll_copy_x".into() } else { "mine".into() }, make, kept: String::new(), dial: FollowSource { host: String::new(), hostaddr: String::new(), port: 5432, user: String::new(), password: String::new(), database: String::new(), sslmode: String::new(), channel_binding: String::new(), options: String::new() } }
+        FollowPlan { name: "roll_copy_x".into(), publication: if make { "roll_copy_x".into() } else { "mine".into() }, make, kept: String::new(), dial: FollowSource { host: String::new(), hostaddr: String::new(), port: 5432, user: String::new(), password: String::new(), database: String::new(), sslmode: String::new(), channel_binding: String::new(), options: String::new(), allow_private: false } }
     }
 
     /// Each platform's source with the wrong wal_level is told what that platform needs, and a
