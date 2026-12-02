@@ -1174,7 +1174,8 @@ async fn run_sql(
                     "CREATE ROLE {role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 1 \
                      PASSWORD '{verifier}' VALID UNTIL '{until}' IN ROLE pg_read_all_data, pg_read_all_stats; \
                      ALTER ROLE {role} SET default_transaction_read_only = on; \
-                     ALTER ROLE {role} SET statement_timeout = '60s'"
+                     ALTER ROLE {role} SET statement_timeout = '60s'; {}",
+                    crate::roles::FORGET_PASSWORDS
                 ))
                 .await
                 .map_err(|e| ControlError::Internal(anyhow::anyhow!("making the read-only role: {}", pg_error_text(&e))))?;
@@ -1200,6 +1201,9 @@ async fn run_sql(
                 if as_ == (SqlAs::Writer { may_drop: false }) {
                     sql.push_str(&format!(" GRANT roll_no_drop TO {role};"));
                 }
+                // Its verifier, a login for ten minutes, isn't left in pg_stat_statements.
+                sql.push(' ');
+                sql.push_str(crate::roles::FORGET_PASSWORDS);
                 admin.batch_execute(&sql).await
             };
             if let Err(e) = made.await {
