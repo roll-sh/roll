@@ -11304,34 +11304,32 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
         let ok = h.authenticate_publickey(user, PrivateKeyWithHashAlg::new(k, None)).await.unwrap().success();
         (h, ok)
     };
-    let run = |h: &russh::client::Handle<Client>, command: &'static str, stdin: Option<&'static [u8]>| {
-        let ch = h.channel_open_session();
-        async move {
-            let mut ch = ch.await.unwrap();
-            ch.exec(true, command).await.unwrap();
-            if let Some(input) = stdin {
-                ch.data(input).await.unwrap();
-                ch.eof().await.unwrap();
-            }
-            let (mut out, mut err, mut code) = (Vec::new(), Vec::new(), None);
-            while let Some(m) = tokio::time::timeout(Duration::from_secs(20), ch.wait()).await.expect("the session went quiet") {
-                match m {
-                    ChannelMsg::Data { data } => out.extend_from_slice(&data),
-                    ChannelMsg::ExtendedData { data, ext: 1 } => err.extend_from_slice(&data),
-                    ChannelMsg::ExitStatus { exit_status } => code = Some(exit_status),
-                    ChannelMsg::Close => break,
-                    _ => {}
-                }
-            }
-            (String::from_utf8_lossy(&out).to_string(), String::from_utf8_lossy(&err).to_string(), code)
+    /// `command` on a session of its own: its stdout, its stderr and its exit status.
+    async fn run(h: &russh::client::Handle<Client>, command: &str, stdin: Option<&[u8]>) -> (String, String, Option<u32>) {
+        let mut ch = h.channel_open_session().await.unwrap();
+        ch.exec(true, command).await.unwrap();
+        if let Some(input) = stdin {
+            ch.data(input).await.unwrap();
+            ch.eof().await.unwrap();
         }
-    };
+        let (mut out, mut err, mut code) = (Vec::new(), Vec::new(), None);
+        while let Some(m) = tokio::time::timeout(Duration::from_secs(20), ch.wait()).await.expect("the session went quiet") {
+            match m {
+                ChannelMsg::Data { data } => out.extend_from_slice(&data),
+                ChannelMsg::ExtendedData { data, ext: 1 } => err.extend_from_slice(&data),
+                ChannelMsg::ExitStatus { exit_status } => code = Some(exit_status),
+                ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+        (String::from_utf8_lossy(&out).to_string(), String::from_utf8_lossy(&err).to_string(), code)
+    }
 
     // Ada: a command, one reading its stdin to the end, one that fails.
     let (h, ok) = connect(ada.clone(), slug.clone()).await;
     assert!(ok, "a registered key signs in");
     assert_eq!(run(&h, "echo hello there", None).await, ("hello there\n".to_string(), String::new(), Some(0)));
-    assert_eq!(run(&h, "cat", Some(b"bytes in, bytes out")).await, ("bytes in, bytes out".to_string(), String::new(), Some(0)));
+    assert_eq!(run(&h, "cat", Some(&b"bytes in, bytes out"[..])).await, ("bytes in, bytes out".to_string(), String::new(), Some(0)));
     let (out, err, code) = run(&h, "nosuch", None).await;
     assert_eq!((out.as_str(), code), ("", Some(127)), "{err}");
     assert!(err.contains("nosuch: not found"), "{err}");
