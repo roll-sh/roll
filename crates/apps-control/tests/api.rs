@@ -4846,8 +4846,9 @@ async fn a_data_copy_runs_postgres_tools_with_the_source_in_their_environment_an
 /// the environment's that writes (maintenance, its instances scaled to zero, its schedules
 /// paused) and is put back if the source moved after it caught up; then a cutover runs its steps
 /// in order (maintenance, caught up, sequences, the source still, the follow ended on both sides,
-/// redeployed on the link's URL with the environment's own old one removed, served again); a
-/// cancel drops the subscription and the source's slot.
+/// redeployed on the link's URL with the environment's own old one removed, served again); the
+/// service isn't deleted while a copy follows into it; a cancel drops the subscription and the
+/// source's slot.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_copy_that_follows_its_source_is_cut_over_step_by_step_and_a_cancel_drops_its_slot() {
     let w = world_full(|c| c.allow_private = false, false, |_| {}).await;
@@ -4939,6 +4940,9 @@ async fn a_copy_that_follows_its_source_is_cut_over_step_by_step_and_a_cancel_dr
     let (_, job) = call(&w.api, "POST", &copy, Some(follow.clone())).await;
     let job_id = job["id"].as_str().unwrap().to_string();
     assert_eq!(ended(job_id.clone()).await.0["status"], "succeeded");
+    // Not deleted while it follows: only its environment reaches the source to drop the slot.
+    let (st, e) = call(&w.api, "DELETE", &format!("/v1/apps/services/{id}"), None).await;
+    assert!(st == StatusCode::CONFLICT && e.to_string().contains(&format!("copy {job_id} follows its source")), "{st} {e}");
     let (st, out) = call(&w.api, "DELETE", &format!("{copy}/{job_id}"), None).await;
     assert_eq!((st, &out["ended"]), (StatusCode::OK, &json!(true)), "{out}");
     let slot = FOLLOWS.lock().last().unwrap().split_whitespace().nth(2).unwrap().to_string();

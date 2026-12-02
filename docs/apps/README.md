@@ -3609,7 +3609,10 @@ copy as above, then the target keeps taking the source's changes until a cutover
   target gone). A side that couldn't be dropped is tried again every 10 minutes, and the follow
   names the SQL to run on the source yourself meanwhile (`said`). A follow nobody cuts over is
   abandoned after 7 days: a `data.copy_expiring` event (notified by default) and a line in the
-  environment's log a day before, then it's ended. Deleting the service ends its follows first.
+  environment's log a day before, then it's ended. A slot that still can't be dropped after
+  three tries (about 20 minutes) is a `data.copy_slot_left` event (notified by default) with the
+  SQL to run on the source. The service, or the environment, isn't deleted while a follow in it
+  isn't ended (409 naming it): only its environment reaches the source to drop the slot.
 - **The cutover** (`POST …/data/copy/{copy}/cutover`, `roll apps data copy --cutover <copy>
   [--timeout SECONDS]`) answers each step's outcome, in order, and stops at the first that fails:
   1. `maintenance`: nothing of the environment's writes to the source any more. A web service's

@@ -112,6 +112,8 @@ export function describe(e: AppEvent): string {
       return `saw the volume reach ${String(d.pct ?? "")}% of its ${String(d.size_gb ?? "")} GB${where}`;
     case "data.copy_expiring":
       return `warned copy ${String(d.copy ?? "")} into postgres ${String(d.database ?? "")} stops following its source tomorrow unless it's cut over`;
+    case "data.copy_slot_left":
+      return `couldn't drop copy ${String(d.copy ?? "")}'s slot on its source: run ${String(d.sql ?? "")} there`;
     case "volume.backup_failed":
       return `couldn't back up the volume${where}: ${String(d.error ?? "no reason given")}`;
     case "domain.tls_failed":

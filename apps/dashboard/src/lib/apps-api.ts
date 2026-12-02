@@ -1688,6 +1688,8 @@ export type NotifyEvent =
   | "volume.full"
   /** A copy that follows its source is a day from being ended as abandoned. */
   | "data.copy_expiring"
+  /** A followed copy's end keeps failing to drop the source's slot (data.sql: what to run there). */
+  | "data.copy_slot_left"
   | "check.down"
   | "check.slow"
   | "heartbeat.missed"
