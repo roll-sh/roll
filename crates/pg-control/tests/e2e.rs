@@ -1272,6 +1272,13 @@ async fn exec_ok(container: &str, args: &[&str]) -> bool {
     out.status.success()
 }
 
+/// `pg_isready` from inside `container` against `host`: 0 if Postgres answered, 2 if nothing did
+/// (3, a bad invocation, would prove nothing either way).
+async fn isready_from(container: &str, host: &str, port: &str) -> i32 {
+    let args = ["exec", container, "pg_isready", "-q", "-t", "3", "-U", "roll", "-d", "main", "-h", host, "-p", port];
+    tokio::process::Command::new("docker").args(args).output().await.unwrap().status.code().unwrap_or(-1)
+}
+
 async fn docker_out(args: &[&str]) -> String {
     let out = tokio::process::Command::new("docker").args(args).output().await.unwrap();
     String::from_utf8_lossy(&out.stdout).trim().to_string()
@@ -1291,7 +1298,7 @@ async fn computes_reach_only_their_own_project() {
     let dev_ep = h.primary(&dev);
     let d = h.connect(&a, &dev_ep.id).await;
     assert_eq!(count(&d, "SELECT count(*) FROM pg_class WHERE relname = 'pg_class'").await, 1);
-    assert!(exec_ok(&a_name, &["pg_isready", "-q", "-t", "5", "-h", &container_name(&dev_ep.id)]).await, "A's branch, from A");
+    assert_eq!(isready_from(&a_name, &container_name(&dev_ep.id), "5432").await, 0, "A's branch, from A");
 
     // Nothing of B's, by name or address: its compute, nor its front.
     let mut b_hosts = vec![b_name.clone()];
@@ -1299,7 +1306,7 @@ async fn computes_reach_only_their_own_project() {
     b_hosts.extend(ip(front_name(&b.ep.id)).await.split_whitespace().map(String::from));
     assert!(b_hosts.len() >= 3, "{b_hosts:?}");
     for host in &b_hosts {
-        assert!(!exec_ok(&a_name, &["pg_isready", "-q", "-t", "3", "-h", host]).await, "B's {host}, from A");
+        assert_eq!(isready_from(&a_name, host, "5432").await, 2, "B's {host}, from A");
     }
 
     // Nothing of the host's: a listener on all its addresses hears nothing from A, tried at
@@ -1320,7 +1327,7 @@ async fn computes_reach_only_their_own_project() {
     hosts.extend(gateway(EDGE_NETWORK).await.split_whitespace().map(String::from));
     assert!(hosts.len() >= 3, "{hosts:?}");
     for host in &hosts {
-        assert!(!exec_ok(&a_name, &["pg_isready", "-q", "-t", "3", "-h", host, "-p", &port]).await, "the host at {host}, from A");
+        assert_eq!(isready_from(&a_name, host, &port).await, 2, "the host at {host}, from A");
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(heard.load(std::sync::atomic::Ordering::SeqCst), 0, "the host heard from A's compute");
