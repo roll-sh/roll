@@ -10,8 +10,8 @@ import { KindTile } from "./kind";
 
 /**
  * Everything a project can take, as one searchable list (Railway's "What can we help with?", Linear's
- * command menu): deploy your code (a service, a template), a database or storage, the project's
- * secrets and variables, an MCP server for its agents (its admins), or (in the menu) something
+ * command menu): deploy your code (a service, a template), a repository (from GitHub, or a new
+ * one on roll), a database or storage, the project's secrets and variables, an MCP server for its agents (its admins), or (in the menu) something
  * already made that's in no project yet. The empty
  * project shows it inline; "Add" opens it as a menu.
  */
@@ -22,6 +22,7 @@ export function AddList({
   inline = false,
   onNew,
   onAttach,
+  onRepo,
   onMcp,
 }: {
   ws: WorkspaceState;
@@ -32,6 +33,8 @@ export function AddList({
   inline?: boolean;
   onNew: (k: ResourceKind) => void;
   onAttach: (v: ResourceView) => void;
+  /** Opens the repository sheet: one from GitHub, a new one, or one roll already has. */
+  onRepo: () => void;
   /** Registers an MCP server in the project: only for its admins (absent otherwise). */
   onMcp?: () => void;
 }) {
@@ -49,11 +52,12 @@ export function AddList({
   const deploy = kinds.filter((k) => k === "service");
   const data = kinds.filter((k) => k !== "service");
   const templates = inline && ws.kinds.has("service") ? TEMPLATES.filter((t) => match(`${t.name} ${t.blurb} template`)) : [];
+  const repo = ws.kinds.has("repo") && match(`${KIND_LABEL.repo} ${KIND_BLURB.repo} git github code source connect import`);
   const secrets = match("secrets environment variables env config keys");
   const mcp = !!onMcp && match(`${KIND_LABEL.mcp_upstream} agents tools gateway`);
   // Something already made in no project: the menu's (an empty canvas starts from what's new).
   const loose = inline ? [] : [...ws.inventory.values()].filter((v) => !placed.has(resourceKey(v)) && match(v.name + KIND_LABEL[v.kind]));
-  const nothing = !kinds.length && !templates.length && !secrets && !mcp && !loose.length;
+  const nothing = !kinds.length && !templates.length && !repo && !secrets && !mcp && !loose.length;
 
   // Arrows walk the search and the options (Linear's command menu): down from the search into the
   // list, up from the first option back to the search. Enter or Space on an option picks it.
@@ -68,6 +72,7 @@ export function AddList({
           onKeyDown={(e) => {
             if (e.key !== "Enter") return;
             if (kinds[0]) onNew(kinds[0]);
+            else if (repo) onRepo();
             else if (mcp) onMcp!();
             else if (loose[0]) onAttach(loose[0]);
           }}
@@ -95,6 +100,12 @@ export function AddList({
               </Link>
             ))}
           </div>
+        )}
+        {repo && (
+          <>
+            <Group>Code</Group>
+            <Option icon={<KindTile kind="repo" />} title={KIND_LABEL.repo} sub={KIND_BLURB.repo} onClick={onRepo} />
+          </>
         )}
         {data.length > 0 && <Group>Databases and storage</Group>}
         <div className={inline ? "grid sm:grid-cols-2" : ""}>

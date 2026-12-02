@@ -100,6 +100,11 @@ const ENTRA_V1: &str = "https://sts.windows.net/";
 /// pipeline, any app. So the subject names one pipeline or service connection (`p://` or `sc://`
 /// with an organization, a project and a name), or one Entra subject exactly.
 pub fn open_to_others(issuer: &str, subject: &str) -> Option<&'static str> {
+    // As a token's `iss` is compared (trailing slashes trimmed, `verify`), so a spelling of a
+    // shared issuer that verifies its tokens is that issuer here too: `…githubusercontent.com/`,
+    // `…/v2.0/`, and Google's scheme-less `accounts.google.com`, which its ID tokens also carry.
+    let issuer = issuer.trim().trim_end_matches('/');
+    let issuer = if issuer == "accounts.google.com" { "https://accounts.google.com" } else { issuer };
     if let Some(org) = issuer.strip_prefix(AZURE_DEVOPS) {
         let named = |prefix: &str| subject.strip_prefix(prefix).is_some_and(|r| r.splitn(3, '/').filter(|p| !p.is_empty()).count() == 3);
         let one = !org.is_empty() && !subject.contains('*') && (named("p://") || named("sc://"));
@@ -594,6 +599,12 @@ mod tests {
         assert!(open_to_others(entra, "/eid1/c/pub/t/dGVzdA/a/dGVzdA/sc/org-1/sc-1").is_none() && open_to_others(entra, "/eid1/*").is_some());
         let vm = "https://sts.windows.net/00000000-0000-0000-0000-00000000c0d2";
         assert!(open_to_others(vm, "00000000-0000-0000-0000-0000000000e1").is_none() && open_to_others(vm, "*").is_some());
+        // Every spelling whose tokens verify is the shared issuer: a trailing slash, Google's
+        // scheme-less form, padding.
+        for open in ["https://token.actions.githubusercontent.com/", " https://token.actions.githubusercontent.com// ", "https://accounts.google.com/", "accounts.google.com", "accounts.google.com/", &format!("{entra}/")] {
+            assert!(open_to_others(open, "*").is_some(), "{open}");
+        }
+        assert!(open_to_others("https://token.actions.githubusercontent.com/", "repo:acme/web:ref:refs/heads/main").is_none());
     }
 
     #[test]
