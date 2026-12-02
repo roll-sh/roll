@@ -309,14 +309,15 @@ impl Engine {
     /// `signal` to what `found` names: its process group on this host when rolld may signal it
     /// here (the same pid namespace, allowed to: Docker starts an exec as a session and group of
     /// its own, so the group is the command and what it started); else every process in the
-    /// container carrying the exec's [`SESSION_VAR`] ([`Engine::sweep`]), which a KILL always
-    /// runs.
+    /// container carrying the exec's [`SESSION_VAR`] ([`Engine::sweep`]). A KILL always sweeps
+    /// too, after the group: what left the group (`setsid`) still carries the marker.
     async fn signal_found(&self, found: &Found, marker: &str, signal: super::ExecSignal) -> anyhow::Result<()> {
-        if found.running && signal_host_group(found.pid, &found.container, signal) {
+        let host = found.running && signal_host_group(found.pid, &found.container, signal);
+        if host && signal != super::ExecSignal::Kill {
             return Ok(());
         }
         let matched = self.sweep(&found.container, marker, signal).await?;
-        if matched == 0 && found.running && signal == super::ExecSignal::Kill {
+        if matched == 0 && found.running && !host && signal == super::ExecSignal::Kill {
             tracing::warn!(container = %found.container, "apps: an exec outlived its session and its KILL sweep matched no process (they dropped ROLL_EXEC_SESSION, or run as another user than the container's)");
         }
         Ok(())

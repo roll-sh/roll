@@ -5383,8 +5383,13 @@ scp -P 2222 dump.sql shop-prod@roll.example.com:/tmp/  # sftp's protocol (OpenSS
   every process carrying the session's `ROLL_EXEC_SESSION` (set on each shell and command), and
   rolld warns when a KILL finds none while the exec still runs. Not root: without
   `CAP_SYS_PTRACE` root can't read another user's `/proc/<pid>/environ`, so in an image with a
-  `USER` it would find nothing. A process that drops the variable, runs as another user than the
-  container's, or an image without `sh` and `grep`, isn't found that way. The Shell tab's and `roll apps ssh`'s
+  `USER` it would find nothing. The SIGKILL always runs that sweep too, after the group's, so a
+  child that left the group (`setsid`) goes with it.
+  Known limits: a process that drops the variable (`env -u ROLL_EXEC_SESSION`) and leaves the
+  group (`setsid`), or runs as another user than the container's, survives; so does one that
+  detaches entirely (`nohup cmd >/dev/null 2>&1 &`, its streams closed), since its command then
+  exits on its own and nothing is hung up, as a daemon started over OpenSSH outlives the
+  session. An image without `sh` and `grep` can't be swept. The Shell tab's and `roll apps ssh`'s
   shells end the same way.
 - **Refused:** RSA signatures with SHA-1 (`ssh-rsa`; `rsa-sha2-256`/`512` are fine, as every
   OpenSSH since 7.2 sends), port forwarding both ways (`ssh -L`/`-R`/`-D`, streamlocal), agent forwarding,
