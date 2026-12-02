@@ -277,8 +277,14 @@ async fn used_subnets() -> anyhow::Result<Vec<(u32, u8)>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let subnets = docker(&[&["network", "inspect", "-f", "{{range .IPAM.Config}}{{.Subnet}} {{end}}"][..], &ids[..]].concat()).await?;
-    Ok(subnets.split_whitespace().filter_map(cidr).collect())
+    // A network removed since the listing (another daemon's, a test's) is "not found" and holds
+    // no subnet: the others' answers still count.
+    let out = Command::new("docker").args(["network", "inspect", "-f", "{{range .IPAM.Config}}{{.Subnet}} {{end}}"]).args(&ids).output().await.context("running docker")?;
+    let errors = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() && errors.lines().any(|l| !l.trim().is_empty() && !l.contains("not found")) {
+        bail!("docker network inspect: {}", errors.trim());
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).split_whitespace().filter_map(cidr).collect())
 }
 
 fn after<'a>(text: &'a str, label: &str) -> Option<&'a str> {
