@@ -16,7 +16,10 @@
 //! - **Recorded first** (`copy_follows`, the source's URL sealed): whatever stops, what was made
 //!   on either side is dropped by a cancel, a cutover, the copy's own failure, or the minute's
 //!   pass (an abandoned follow after [`Config::copy_follow_max`](crate::Config), a day after
-//!   its warning event). A slot left on the source keeps its WAL until its disk fills.
+//!   its warning event). A slot left on the source keeps its WAL until its disk fills, so a
+//!   service or an environment with a follow that isn't ended isn't deleted (409): only its
+//!   environment reaches the source. A drop that keeps failing is a `data.copy_slot_left` event
+//!   with the SQL to run on the source by hand.
 //! - **The source's side runs in containers** on the environment's network, as the copy's do
 //!   (`ROLL_COPY_STEP=drain`, `drop`): rolld never dials a tenant's database itself.
 //! - **A cutover**: nothing of the environment's writes to the source (a web service's public
@@ -46,6 +49,9 @@ const CATCH_UP: u64 = 60;
 const REDEPLOY: Duration = Duration::from_secs(15 * 60);
 /// How long after a failed end the minute's pass tries again.
 const RETRY_MS: i64 = 10 * 60_000;
+/// How many tries in a row to drop the source's slot fail before `data.copy_slot_left` says
+/// what to drop by hand (about 20 minutes: the first, then two of the minute's pass).
+const SLOT_TRIES: i64 = 3;
 /// The message an environment shows while its database moves.
 const MAINTENANCE: &str = "Moving the database: back in a moment.";
 
@@ -380,22 +386,32 @@ impl Apps {
         };
         let ended = Ended { subscription, source };
         let i = f.id.clone();
+        // What to run on the source by hand while its slot can't be dropped from here.
+        let by_hand = format!("SELECT pg_drop_replication_slot('{}');{}", f.name, if f.made_publication { format!(" DROP PUBLICATION {};", f.publication) } else { String::new() });
+        if let Err(why) = &ended.source {
+            let tries = {
+                let mut at = self.follow_retry_at.lock();
+                let t = at.entry(format!("slot-tries:{}", f.id)).or_insert(0);
+                *t += 1;
+                *t
+            };
+            if tries == SLOT_TRIES {
+                let (c, s_, e, r, sql, why) = (f.id.clone(), f.service.clone(), f.env.clone(), f.target_ref.clone(), by_hand.clone(), why.chars().take(300).collect::<String>());
+                let _ = self.db(move |st| st.add_event("data.copy_slot_left", &s_, &e, None, &json!({ "copy": c, "database": r, "tries": tries, "error": why, "sql": sql }))).await;
+            }
+        }
         if ended.ok() {
             let _ = self.db(move |s| s.forget_copy_follow(&i)).await;
             self.follow_retry_at.lock().retain(|k, _| !k.ends_with(&f.id));
         } else {
-            let mut by_hand = Vec::new();
+            let mut said = Vec::new();
             if let Err(why) = &ended.subscription {
-                by_hand.push(format!("{why} (roll tries again every 10 minutes)"));
+                said.push(format!("{why} (roll tries again every 10 minutes)"));
             }
             if let Err(why) = &ended.source {
-                by_hand.push(format!(
-                    "the source's slot couldn't be dropped from here ({why}): until it is, the source keeps its WAL. roll tries again every 10 minutes; to do it yourself, run on the source: SELECT pg_drop_replication_slot('{}');{}",
-                    f.name,
-                    if f.made_publication { format!(" DROP PUBLICATION {};", f.publication) } else { String::new() }
-                ));
+                said.push(format!("the source's slot couldn't be dropped from here ({why}): until it is, the source keeps its WAL. roll tries again every 10 minutes; to do it yourself, run on the source: {by_hand}"));
             }
-            let said = by_hand.join(" ");
+            let said = said.join(" ");
             let _ = self.db(move |s| s.copy_follow_said(&i, Some(&said))).await;
             self.follow_retry_at.lock().insert(format!("retry:{}", f.id), self.store.now().unwrap_or(0) + RETRY_MS);
         }
@@ -731,21 +747,19 @@ impl Apps {
         }
     }
 
-    /// A service's follows ended (it's being deleted): a slot must never outlive what could
-    /// drop it.
-    pub(crate) async fn end_service_follows(self: &Arc<Self>, service: &str) {
-        let Ok(rows) = self.db(|s| s.copy_follows()).await else { return };
-        for f in rows.into_iter().filter(|f| f.service == service && f.state != FollowState::CuttingOver) {
-            if let Some(c) = self.cancels.lock().get(&f.id) {
-                c.cancel();
-            }
-            let i = f.id.clone();
-            let _ = self.db(move |s| s.move_copy_follow(&i, &[FollowState::Copying, FollowState::Following, FollowState::Ending], FollowState::Ending)).await;
-            if self.follows_busy.lock().insert(f.id.clone()) {
-                self.end_follow(&f.id).await;
-                self.follows_busy.lock().remove(&f.id);
-            }
-        }
+    /// A delete of the service, or of one of its environments (`env`), refused while a copy
+    /// follows a source into it or hasn't yet dropped what it made there: only the environment
+    /// reaches the source, and a slot left there keeps the source's WAL until its disk fills.
+    pub(crate) async fn refuse_followed(self: &Arc<Self>, service: &str, env: Option<&str>) -> Result<()> {
+        let rows = self.db(|s| s.copy_follows()).await?;
+        let Some(f) = rows.into_iter().find(|f| f.service == service && env.is_none_or(|e| f.env == e)) else { return Ok(()) };
+        Err(Error::Conflict(match f.state {
+            FollowState::Ending => format!(
+                "copy {} in {} hasn't dropped the source's slot yet (roll tries every 10 minutes): once the source is reachable, cancel it again (roll apps data copy --cancel {}), or drop it on the source yourself (SELECT pg_drop_replication_slot('{}');), then delete",
+                f.id, f.env, f.id, f.name
+            ),
+            _ => format!("copy {} follows its source into postgres {} in {}: cut it over or cancel it first (roll apps data copy --cutover {}, --cancel {})", f.id, f.target_ref, f.env, f.id, f.id),
+        }))
     }
 
     /// The minute's pass over follows of the services this node has (or of one that's gone): a

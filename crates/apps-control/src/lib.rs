@@ -1863,14 +1863,14 @@ impl Apps {
         if deleted.is_some() {
             return self.purge_service(id).await;
         }
+        // Not while a copy follows a source into it: only its environment reaches the source to
+        // drop the slot there.
+        self.refuse_followed(id, None).await?;
         // Nothing it queued builds or goes live behind the delete.
         let sid = id.to_string();
         for d in self.db(move |s| s.pending_deployments(&sid)).await? {
             self.cancel(id, &d.environment, &d.id).await.ok();
         }
-        // A copy that follows a source into it stops first, while its environments can still
-        // reach the source to drop the slot there.
-        self.end_service_follows(id).await;
         let (sid, now) = (id.to_string(), self.store.now()?);
         if !self.db(move |s| s.set_deleted(&sid, Some(now))).await? {
             return Ok(());
@@ -3454,6 +3454,7 @@ impl Apps {
     pub async fn delete_environment(self: &Arc<Self>, service: &str, env: &str) -> Result<()> {
         let (sid, e) = (service.to_string(), env.to_string());
         let row = self.db(move |s| s.environment(&sid, &e)).await?;
+        self.refuse_followed(service, Some(env)).await?;
         // A preview's `run.teardown` first, while its deployment and variables are still there.
         if row.ephemeral {
             self.teardown_command(service, env).await;
