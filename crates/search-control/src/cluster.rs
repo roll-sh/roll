@@ -413,31 +413,23 @@ const REPLAY_BYTES: usize = 4 << 20;
 /// The most of an owner's answer [`to_owner`] reads (Elasticsearch's `http.max_content_length`).
 const ANSWER_BYTES: usize = 100 << 20;
 
-/// Sends one of the control plane's own REST requests about cluster `name` to the cluster's owner
-/// when that's another node of the fleet, as that node's REST front would take it (`None`: serve
-/// it here, where it's owned or nobody's).
 /// Sends [`FOLLOW_NOTIFY`] for cluster `name` and leader index `index_uuid` to `name`'s owner
 /// (nothing when this node is its owner, or nobody is: the caller tells a loaded cluster
 /// itself, and a cluster asleep follows nothing).
 pub(crate) async fn notify_owner(c: &crate::Control, name: &str, index_uuid: &str) {
     let Some(cluster) = c.cluster_leases().map(|l| l.cluster().clone()) else { return };
     let Ok(Route::Forward(owner)) = cluster.route_async(&key(name)).await else { return };
-    let uri = format!("{FOLLOW_NOTIFY}?cluster={}&leader_index={}", urlencode(name), urlencode(index_uuid));
+    let Ok(mut uri) = url::Url::parse(&format!("http://notify{FOLLOW_NOTIFY}")) else { return };
+    uri.query_pairs_mut().append_pair("cluster", name).append_pair("leader_index", index_uuid);
+    let uri = format!("{}?{}", uri.path(), uri.query().unwrap_or_default());
     let Ok(mut r) = axum::http::Request::builder().method("POST").uri(uri).body(axum::body::Body::empty()) else { return };
     r.extensions_mut().insert(roll_cluster::ClientAddr(INTERNAL_CLIENT.into()));
     let _ = cluster.forward(&owner, r, 0).await;
 }
 
-/// A query value, percent-encoded (names and uuids are plain already; this keeps them so).
-fn urlencode(s: &str) -> String {
-    s.bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
-            b => format!("%{b:02X}"),
-        })
-        .collect()
-}
-
+/// Sends one of the control plane's own REST requests about cluster `name` to the cluster's owner
+/// when that's another node of the fleet, as that node's REST front would take it (`None`: serve
+/// it here, where it's owned or nobody's).
 pub(crate) async fn to_owner(c: &crate::Control, name: &str, req: &search_es::EsRequest) -> Option<search_es::EsResponse> {
     let cluster = c.cluster_leases()?.cluster().clone();
     let Ok(Route::Forward(owner)) = cluster.route_async(&key(name)).await else { return None };
