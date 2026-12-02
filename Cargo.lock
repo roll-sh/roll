@@ -7632,6 +7632,7 @@ dependencies = [
 name = "roll-net"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "reqwest",
  "tokio",
  "url",
