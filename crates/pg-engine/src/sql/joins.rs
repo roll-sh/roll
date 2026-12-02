@@ -530,6 +530,54 @@ pub struct HashInfo {
     pub parallel: Option<(f64, usize)>,
 }
 
+/// initial_cost_hashjoin: the disabled nodes, the startup and run cost of reading the inputs
+/// and hashing them, and the table's buckets and batches.
+fn hashjoin_start(
+    outer: &In,
+    inner: &In,
+    nclauses: usize,
+    parallel: Option<(f64, usize)>,
+    g: &JoinGucs,
+) -> (u32, f64, f64, u32, u32) {
+    let disabled = (!g.hashjoin) as u32 + inner.disabled + outer.disabled;
+    let outer_rows = outer.rows;
+    let inner_rows = inner.rows;
+    let n = nclauses as f64;
+    let mut startup = outer.startup;
+    let mut run = outer.total - outer.startup;
+    startup += inner.total;
+    startup = CPU_OPERATOR_COST.pg_mul_add(n, CPU_TUPLE_COST).pg_mul_add(inner_rows, startup);
+    run = (CPU_OPERATOR_COST * n).pg_mul_add(outer_rows, run);
+    let (nbuckets, nbatch) = match parallel {
+        Some((rows_total, workers)) => parallel_hash_table_size(rows_total, inner.width, g, workers),
+        None => hash_table_size(inner_rows, inner.width, g),
+    };
+    if nbatch > 1 {
+        let outerpages = page_size(outer_rows, outer.width);
+        let innerpages = page_size(inner_rows, inner.width);
+        startup = g.seq_page_cost.pg_mul_add(innerpages, startup);
+        run = g.seq_page_cost.pg_mul_add(innerpages + 2.0 * outerpages, run);
+    }
+    (disabled, startup, run, nbuckets, nbatch)
+}
+
+/// initial_cost_hashjoin's workspace: the cost add_path_precheck sees, before
+/// final_cost_hashjoin adds the bucket scans and the joined rows.
+pub fn hashjoin_initial(
+    outer: &In,
+    inner: &In,
+    nclauses: usize,
+    parallel: Option<(f64, usize)>,
+    g: &JoinGucs,
+) -> Cost {
+    let (disabled, startup, run, _, _) = hashjoin_start(outer, inner, nclauses, parallel, g);
+    Cost {
+        disabled,
+        startup,
+        total: startup + run,
+    }
+}
+
 /// initial_cost_hashjoin + final_cost_hashjoin: the cost and the batch count.
 pub fn hashjoin(
     jt: Jt,
@@ -540,25 +588,9 @@ pub fn hashjoin(
     h: &HashInfo,
     g: &JoinGucs,
 ) -> (Cost, u32) {
-    let disabled = (!g.hashjoin) as u32 + inner.disabled + outer.disabled;
     let outer_rows = outer.rows;
     let inner_rows = inner.rows;
-    let n = h.nclauses as f64;
-    let mut startup = outer.startup;
-    let mut run = outer.total - outer.startup;
-    startup += inner.total;
-    startup = CPU_OPERATOR_COST.pg_mul_add(n, CPU_TUPLE_COST).pg_mul_add(inner_rows, startup);
-    run = (CPU_OPERATOR_COST * n).pg_mul_add(outer_rows, run);
-    let (nbuckets, nbatch) = match h.parallel {
-        Some((rows_total, workers)) => parallel_hash_table_size(rows_total, inner.width, g, workers),
-        None => hash_table_size(inner_rows, inner.width, g),
-    };
-    if nbatch > 1 {
-        let outerpages = page_size(outer_rows, outer.width);
-        let innerpages = page_size(inner_rows, inner.width);
-        startup = g.seq_page_cost.pg_mul_add(innerpages, startup);
-        run = g.seq_page_cost.pg_mul_add(innerpages + 2.0 * outerpages, run);
-    }
+    let (disabled, mut startup, mut run, nbuckets, nbatch) = hashjoin_start(outer, inner, h.nclauses, h.parallel, g);
     let virtualbuckets = nbuckets as f64 * nbatch as f64;
     let (bucketsize, mcvfreq) = match h.bucket {
         Some((b, m)) => (b, m),
