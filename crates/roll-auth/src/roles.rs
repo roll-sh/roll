@@ -309,5 +309,17 @@ mod tests {
             assert_eq!(weakest_allowed("mcp", Action::Reveal), None, "an upstream holds nothing a role reveals");
             assert_eq!(weakest_allowed("storage", Action::Read), None, "not a member product");
         }
+        {
+            // An elevation (docs/members-v1-1.md): the role's product rules, in one environment or
+            // all of them, never the workspace's (it never manages the project).
+            let dev = Scope(elevation_rules("prj_a", Role::Developer, Some("production")));
+            assert_eq!(dev.outcome(&secret("production", true), Action::Reveal), Outcome::Allow);
+            assert_eq!(dev.outcome(&secret("staging", false), Action::Reveal), Outcome::Deny, "only the one asked for");
+            let project = Target::One(Resource { project: Some("prj_a".into()), ..Resource::new("workspace", "prj_a") });
+            let admin = Scope(elevation_rules("prj_a", Role::Admin, None));
+            assert_eq!(admin.outcome(&secret("production", true), Action::Admin), Outcome::Allow, "every environment");
+            assert_eq!(admin.outcome(&project, Action::Read), Outcome::Deny, "no workspace rule");
+            assert!(!may_grant(&admin, "prj_a", Role::Developer, None));
+        }
     }
 }

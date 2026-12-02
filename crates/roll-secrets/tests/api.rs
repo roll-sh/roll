@@ -1579,6 +1579,9 @@ impl roll_secrets::aws::Sts for FakeSts {
 #[derive(Default)]
 struct Gate {
     tokens: Mutex<BTreeMap<String, roll_auth::Grant>>,
+    /// People's live time-boxed elevations' rules, as roll-access adds them to their session grant
+    /// (docs/members-v1-1.md); `Grants::try_standing` leaves them out.
+    elevated: Mutex<BTreeMap<String, Vec<roll_auth::scope::Rule>>>,
     /// Grants made so far: ids stay unique after revocations.
     made: std::sync::atomic::AtomicUsize,
     /// Decoy grants' ids (roll-access's decoys): they allow nothing, and a use is told to secrets.
@@ -1694,6 +1697,16 @@ fn session_of(ws: &roll_workspace::Workspace, user: &str) -> roll_auth::Grant {
     roll_auth::Grant { id: format!("session:{user}").into(), name: "session".into(), kind: roll_auth::GrantKind::Session, scope: Arc::new(scope), user: Some(user.into()), ask_otherwise: false, consented: false }
 }
 
+impl Gate {
+    /// A session grant with its person's live elevations' rules, as roll-access builds it.
+    fn elevate(&self, mut g: roll_auth::Grant) -> roll_auth::Grant {
+        if let Some(more) = g.user.as_deref().and_then(|u| self.elevated.lock().unwrap().get(u).cloned()) {
+            g.scope = Arc::new(roll_auth::scope::Scope(g.scope.0.iter().cloned().chain(more).collect()));
+        }
+        g
+    }
+}
+
 impl roll_auth::Grants for Granted {
     fn grant(&self, id: &str) -> Option<roll_auth::Grant> {
         if self.gate.decoys.lock().unwrap().contains(id) {
@@ -1713,7 +1726,14 @@ impl roll_auth::Grants for Granted {
 
     fn session(&self, user: &str) -> Option<roll_auth::Grant> {
         roll_secrets::People::person(&*self.people, user).ok().flatten()?;
-        Some(session_of(&self.ws, user))
+        Some(self.gate.elevate(session_of(&self.ws, user)))
+    }
+
+    fn try_standing(&self, user: &str) -> Result<Option<roll_auth::Grant>, String> {
+        if self.gate.down.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("access database: it didn't answer".into());
+        }
+        Ok(roll_secrets::People::person(&*self.people, user).ok().flatten().map(|_| session_of(&self.ws, user)))
     }
 
     fn try_grant(&self, id: &str) -> Result<Option<roll_auth::Grant>, String> {
@@ -1934,7 +1954,7 @@ impl Api {
             req.extensions_mut().insert(roll_auth::Operator);
         } else {
             // What rolld's gate adds for a person: their memberships as their session's grant.
-            req.extensions_mut().insert(session_of(&self.ws, &format!("usr_{handle}")));
+            req.extensions_mut().insert(self.gate.elevate(session_of(&self.ws, &format!("usr_{handle}"))));
         }
         let resp = self.router.clone().oneshot(req).await.unwrap();
         let status = resp.status();
@@ -10647,4 +10667,47 @@ async fn every_due_subscription_is_served_within_two_passes() {
     let p = team.clone();
     let starved: i64 = api.db.read(move |c| c.query_row("SELECT COUNT(*) FROM notifications WHERE project_id = ? AND delivered = 0", [&p], |r| r.get(0))).unwrap();
     assert_eq!(starved, 0, "every subscription told within two passes ({} mails)", fake.mails.lock().unwrap().len());
+}
+
+/// docs/members-v1-1.md, "What an elevation gives" (D16), as roll secrets reads it: an elevation
+/// does the work and never decides for others. Bea, a developer elevated to admin on production
+/// (roll-access's live elevation, faked here beside her role), reveals production; she sees no
+/// decoys, can't review a change request or apply one without approval, and the operator's apply
+/// doesn't count an approval of hers. As a standing admin she does all of it.
+#[tokio::test]
+async fn an_elevated_admin_does_the_work_and_never_decides_for_others() {
+    let api = Api::new().await;
+    let p = api.project.clone();
+    let base = format!("/v1/secrets/projects/{p}");
+    api.set("production", "KEY", "old").await;
+    api.ok(Method::PUT, "/environments/production/policy", Some(json!({ "protected": true, "approvals": 1 }))).await;
+    let (s, planted) = api.signed_in("root", true, Method::POST, &format!("{base}/environments/production/decoys"), Some(json!({ "key": "BACKUP_DB_TOKEN", "kind": "rlt" }))).await;
+    assert!(s.is_success(), "{s} {planted}");
+    let (_, inv) = api.call(Method::POST, &format!("/v1/workspace/projects/{p}/invites"), Some(json!({ "email": "bea@example.com", "role": "developer" }))).await;
+    let t = inv["url"].as_str().unwrap().split("token=").nth(1).unwrap().to_string();
+    assert_eq!(api.signed_in("bea", false, Method::POST, &format!("/v1/workspace/invites/{t}/accept"), None).await.0, StatusCode::OK);
+    let bea = |m: Method, path: &str, body: Option<Value>| api.signed_in("bea", false, m, &format!("{base}{path}"), body);
+    assert_eq!(bea(Method::GET, "/environments/production/values", None).await.0, StatusCode::FORBIDDEN, "a developer: not production");
+
+    api.gate.elevated.lock().unwrap().insert("usr_bea".into(), roll_auth::roles::elevation_rules(&p, roll_auth::roles::Role::Admin, Some("production")));
+    let (s, values) = bea(Method::GET, "/environments/production/values", None).await;
+    assert_eq!((s, &values["values"]["KEY"]), (StatusCode::OK, &json!("old")), "elevated: she does the work");
+    let decoy_shown = |listed: &Value| listed.as_array().unwrap().iter().find(|s| s["key"] == "BACKUP_DB_TOKEN").unwrap().get("decoy").is_some();
+    assert!(!decoy_shown(&bea(Method::GET, "/environments/production/secrets", None).await.1), "an elevated admin sees no decoys");
+    let r = api.ok(Method::POST, "/environments/production/requests", Some(json!({ "ops": [{ "op": "set", "key": "KEY", "value": "new" }] }))).await;
+    let req = format!("/environments/production/requests/{}", r["id"].as_str().unwrap());
+    assert_eq!(bea(Method::POST, &format!("{req}/review"), Some(json!({ "verdict": "approve" }))).await.0, StatusCode::FORBIDDEN, "never reviews");
+    let (s, e) = bea(Method::POST, &format!("{req}/apply"), Some(json!({ "bypass": true, "reason": "incident" }))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "never bypasses: {e}");
+
+    // Made an admin for good, she does: reviews (which then count), sees decoys, bypasses.
+    api.gate.elevated.lock().unwrap().clear();
+    assert_eq!(api.call(Method::PATCH, &format!("/v1/workspace/projects/{p}/members/usr_bea"), Some(json!({ "role": "admin" }))).await.0, StatusCode::OK);
+    assert!(decoy_shown(&bea(Method::GET, "/environments/production/secrets", None).await.1));
+    let (s, reviewed) = bea(Method::POST, &format!("{req}/review"), Some(json!({ "verdict": "approve" }))).await;
+    assert_eq!((s, reviewed["state"].as_str()), (StatusCode::OK, Some("approved")), "{reviewed}");
+    // Her approval stands while her role does: elevated back down to it, it no longer counts.
+    assert_eq!(api.call(Method::PATCH, &format!("/v1/workspace/projects/{p}/members/usr_bea"), Some(json!({ "role": "developer" }))).await.0, StatusCode::OK);
+    api.gate.elevated.lock().unwrap().insert("usr_bea".into(), roll_auth::roles::elevation_rules(&p, roll_auth::roles::Role::Admin, Some("production")));
+    assert_eq!(api.call(Method::POST, &format!("{req}/apply"), None).await.0, StatusCode::CONFLICT, "an elevated approver counts for nothing");
 }

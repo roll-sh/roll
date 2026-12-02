@@ -625,15 +625,18 @@ impl Secrets {
         self.project(project)?;
         let now = self.db.now_ms()?;
         let me = self.approver_of(caller);
+        // A review decides for others: its admin is the reviewer's standing role, never a
+        // time-boxed elevation (D16).
+        let standing = self.standing_caller(caller)?;
         self.db.write(|c| {
             let env = envs::by_slug(c, project, slug)?;
             let r = load(c, &env, id)?;
             let changed: Vec<ItemDiff> = from_json(&r.items);
             if changed.is_empty() {
-                caller.need(Action::Admin, &Scope::env(project, slug))?;
+                standing.need(Action::Admin, &Scope::env(project, slug))?;
             }
             for i in &changed {
-                caller.need(Action::Admin, &Scope::at(project, slug, &i.path))?;
+                standing.need(Action::Admin, &Scope::at(project, slug, &i.path))?;
             }
             if !["open", "approved"].contains(&r.state.as_str()) {
                 return Err(Error::Conflict("conflict", format!("{id} is {}", r.state)));
@@ -656,7 +659,7 @@ impl Secrets {
                         Some(p) => Scope::at(project, slug, p),
                         None => Scope::env(project, slug),
                     };
-                    caller.allows(Action::Admin, &scope) && crate::folder_policy::may_review(std::slice::from_ref(g), who, &st)
+                    standing.allows(Action::Admin, &scope) && crate::folder_policy::may_review(std::slice::from_ref(g), who, &st)
                 })
                 .map(|g| g.path.clone())
                 .collect();

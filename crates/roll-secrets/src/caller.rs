@@ -174,15 +174,27 @@ impl Secrets {
     /// seeing decoys). The operator and roll's admin accounts aren't elevated; anyone else's
     /// session, or a token of theirs, is checked against their roles alone.
     pub(crate) fn standing_allows(&self, caller: &Caller, action: Action, at: &Scope<'_>) -> Result<bool> {
-        if !caller.allows(action, at) {
-            return Ok(false);
+        Ok(caller.allows(action, at) && self.standing_caller(caller)?.allows(action, at))
+    }
+
+    /// `caller` with its person's standing rules only (D16): a person's session as their roles
+    /// alone, a token of theirs within those. Anyone else (the operator, an admin account, a
+    /// token with no person, a runtime) as it is.
+    pub(crate) fn standing_caller(&self, caller: &Caller) -> Result<Caller> {
+        if crate::access::is_person(&caller.principal) {
+            if self.person(&caller.principal)?.is_some_and(|p| p.admin) {
+                return Ok(caller.clone());
+            }
+            return Ok(Caller { grants: Arc::new(self.standing_grants_now(&caller.principal)?), ..caller.clone() });
         }
-        let person = if crate::access::is_person(&caller.principal) { Some(caller.principal.as_str()) } else { caller.maker.as_deref().filter(|_| caller.principal.starts_with("token:")) };
-        let Some(user) = person else { return Ok(true) };
-        if self.person(user)?.is_some_and(|p| p.admin) {
-            return Ok(true);
+        if let (Some(id), Some(_)) = (caller.principal.strip_prefix("token:"), caller.maker.as_deref()) {
+            return Ok(match self.grant_now(id)? {
+                Some(g) => Caller { grants: self.grant_grants_as(&g, true)?, ..caller.clone() },
+                // Gone since the request began: nothing.
+                None => Caller { grants: Arc::new(self.no_session(id)), ..caller.clone() },
+            });
         }
-        Ok(crate::access::Grants::allows(&self.standing_grants_now(user)?, action, at))
+        Ok(caller.clone())
     }
 
     /// The session grant of someone who reaches nothing.
