@@ -20,11 +20,12 @@ type Named = { id: string; name?: string; handle?: string; email?: string };
 export function directory(members: { user: string; handle: string; email?: string }[], users: Named[], tokens: { id: string; name: string }[], me?: Named): Directory {
   const people = new Map<string, Person>();
   const put = (p: Named) => {
-    const name = p.name || p.handle || people.get(p.id)?.name || p.id;
+    // A name beats a handle, whichever list says it first.
+    const name = p.name || people.get(p.id)?.name || p.handle || p.id;
     people.set(p.id, { id: p.id, name, email: p.email ?? people.get(p.id)?.email });
   };
-  for (const m of members) put({ id: m.user, handle: m.handle, email: m.email });
   for (const u of users) put(u);
+  for (const m of members) put({ id: m.user, handle: m.handle, email: m.email });
   if (me) put(me);
   return { people, tokens: new Map(tokens.map((t) => [`token:${t.id}`, t.name])) };
 }
