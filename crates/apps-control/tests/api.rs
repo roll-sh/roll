@@ -4842,10 +4842,12 @@ async fn a_data_copy_runs_postgres_tools_with_the_source_in_their_environment_an
 
 /// A copy that follows its source (`follow`): a source that isn't `wal_level = logical` is
 /// refused with what to change; otherwise the copy makes the publication and slot, then
-/// subscribes the target and stays following, its lag on `GET`; a cutover runs its steps in
-/// order (maintenance, caught up, sequences, the follow ended on both sides, redeployed on the
-/// link's URL with the environment's own old one removed, served again); a cancel drops the
-/// subscription and the source's slot.
+/// subscribes the target and stays following, its lag on `GET`; a cutover stops everything of
+/// the environment's that writes (maintenance, its instances scaled to zero, its schedules
+/// paused) and is put back if the source moved after it caught up; then a cutover runs its steps
+/// in order (maintenance, caught up, sequences, the source still, the follow ended on both sides,
+/// redeployed on the link's URL with the environment's own old one removed, served again); a
+/// cancel drops the subscription and the source's slot.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_copy_that_follows_its_source_is_cut_over_step_by_step_and_a_cancel_drops_its_slot() {
     let w = world_full(|c| c.allow_private = false, false, |_| {}).await;
@@ -4904,17 +4906,32 @@ async fn a_copy_that_follows_its_source_is_cut_over_step_by_step_and_a_cancel_dr
     let (st, e) = call(&w.api, "POST", &copy, Some(json!({"from_var": "OLD_DATABASE_URL"}))).await;
     assert!(st == StatusCode::CONFLICT && e.to_string().contains("follows its source"), "{st} {e}");
 
+    // A cutover while something still writes to the source: put back, still following.
+    w.fake.copy_source_moves.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (st, out) = call(&w.api, "POST", &format!("{copy}/{job_id}/cutover"), Some(json!({}))).await;
+    w.fake.copy_source_moves.store(false, std::sync::atomic::Ordering::SeqCst);
+    let steps: Vec<&str> = out["steps"].as_array().unwrap().iter().map(|s| s["step"].as_str().unwrap()).collect();
+    assert_eq!((st, out["ok"].as_bool(), steps), (StatusCode::OK, Some(false), vec!["maintenance", "caught_up", "sequences", "source_quiet", "put_back"]), "{out}");
+    let stopped = out["steps"][0]["said"].as_str().unwrap();
+    assert!(stopped.contains("maintenance on") && stopped.contains("schedules paused") && stopped.contains("scaled to zero"), "{out}");
+    assert!(out["steps"][3]["said"].as_str().unwrap().contains("moved from 0/16B3F48 to 0/16B4000"), "{out}");
+    let row = w.apps.store.environment(&id, "production").unwrap();
+    assert!(row.maintenance.is_none() && !row.paused && w.apps.store.scheduled(&id, "production").unwrap(), "put back as it was");
+    assert_eq!(call(&w.api, "GET", &format!("{copy}/{job_id}"), None).await.1["state"], "following");
+    assert_eq!(FOLLOWS.lock().len(), 2, "the subscription stays: {:?}", FOLLOWS.lock());
+    FOLLOWS.lock().truncate(1);
+
     // The cutover, step by step.
     let (st, out) = call(&w.api, "POST", &format!("{copy}/{job_id}/cutover"), Some(json!({}))).await;
     assert_eq!(st, StatusCode::OK, "{out}");
     let steps: Vec<&str> = out["steps"].as_array().unwrap().iter().map(|s| s["step"].as_str().unwrap()).collect();
-    assert_eq!((out["ok"].as_bool(), steps), (Some(true), vec!["maintenance", "caught_up", "sequences", "ended", "redeployed", "serving"]), "{out}");
-    assert!(out["steps"][4]["said"].as_str().unwrap().contains("the environment's own DATABASE_URL, the old database's, removed"), "{out}");
+    assert_eq!((out["ok"].as_bool(), steps), (Some(true), vec!["maintenance", "caught_up", "sequences", "source_quiet", "ended", "redeployed", "serving"]), "{out}");
+    assert!(out["steps"][5]["said"].as_str().unwrap().contains("the environment's own DATABASE_URL, the old database's, removed"), "{out}");
     assert_eq!(FOLLOWS.lock()[1..], ["sequences orders public.users_id_seq=42".to_string(), format!("unsubscribe orders {slot}")]);
     let steps_run: Vec<String> = w.fake.copies.lock().iter().map(|s| s.vars.iter().find(|(n, _)| n == "ROLL_COPY_STEP").map(|(_, v)| v.clone()).unwrap_or_default()).collect();
-    assert_eq!(steps_run[steps_run.len() - 2..], ["drain".to_string(), "drop".to_string()], "the source caught up, then its slot and publication dropped");
-    let (_, e) = call(&w.api, "GET", &env, None).await;
-    assert!(e["maintenance"].is_null(), "maintenance lifted: {e}");
+    assert_eq!(steps_run[steps_run.len() - 3..], ["drain".to_string(), "lsn".to_string(), "drop".to_string()], "the source caught up and stayed, then its slot and publication dropped");
+    let row = w.apps.store.environment(&id, "production").unwrap();
+    assert!(row.maintenance.is_none() && !row.paused && w.apps.store.scheduled(&id, "production").unwrap(), "served again, its schedules on");
     assert!(!w.apps.store.variables(&id, "production").unwrap().contains_key("DATABASE_URL"), "the old database's URL is gone, so the link's applies");
     assert_eq!(call(&w.api, "GET", &format!("{copy}/{job_id}"), None).await.0, StatusCode::NOT_FOUND, "nothing left of the follow");
 

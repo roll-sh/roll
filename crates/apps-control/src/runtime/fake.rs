@@ -109,6 +109,8 @@ pub struct Fake {
     pub copy_source_extensions: Mutex<Vec<(String, String, u64)>>,
     /// A followed copy's source: its `wal_level` (empty: `logical`).
     pub copy_source_wal: Mutex<String>,
+    /// A followed copy's source moves on after a cutover's drain (something still writes to it).
+    pub copy_source_moves: std::sync::atomic::AtomicBool,
     /// Each closed network's interception: whether its egress proxies have one.
     pub intercepted: Mutex<std::collections::HashMap<String, bool>>,
     /// Each `dial` to another port of an instance: the instance and the port.
@@ -571,6 +573,10 @@ impl Runtime for Fake {
                 log.line(format!("roll-copy: caught {nonce} 0/16B3F48 1"));
                 log.line(format!("roll-copy: seq {nonce} {} {} 42", hex("public"), hex("users_id_seq")));
                 log.line(format!("roll-copy: drained {nonce}"));
+                0
+            } else if step == "lsn" {
+                let moved = self.copy_source_moves.load(Ordering::SeqCst);
+                log.line(format!("roll-copy: lsn {nonce} {}", if moved { "0/16B4000" } else { "0/16B3F48" }));
                 0
             } else if step == "drop" {
                 log.line(format!("roll-copy: dropped {nonce} slot"));

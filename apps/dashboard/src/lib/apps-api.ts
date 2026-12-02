@@ -1730,7 +1730,7 @@ export type CopyFollow = {
 export type CopyCutover = {
   id: string;
   ok: boolean;
-  steps: { step: "maintenance" | "caught_up" | "sequences" | "ended" | "redeployed" | "serving" | "put_back"; ok: boolean; said: string }[];
+  steps: { step: "maintenance" | "caught_up" | "sequences" | "source_quiet" | "ended" | "redeployed" | "serving" | "put_back"; ok: boolean; said: string }[];
 };
 
 /** HTML of an environment's own the proxy puts in every page (Netlify's snippet injection). */
