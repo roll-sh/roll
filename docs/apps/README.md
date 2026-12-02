@@ -763,7 +763,7 @@ whole. The environment's log
   name the leader's deployment ("the leader never went live" past the wait), and its
   `deploy.failed` event has `reason: "held_by_release"` and `leader`. Something newer going live
   in the follower's environment meanwhile passes it over (`superseded`); `…/cancel` cancels one
-  that waits. A follower deploy with no deploy of its leader for that commit (a deploy of the
+  that waits, and a rollback to it ("Put live") is a 409 while it waits. A follower deploy with no deploy of its leader for that commit (a deploy of the
   worker alone, a redeploy, a rollback, a push the leader's watch paths skipped) goes live as it
   always did, and the log says it isn't waiting. The wait is a row in the store (`release_waits`)
   that the follower's owner reads each few seconds with the leader's deployment, whichever node

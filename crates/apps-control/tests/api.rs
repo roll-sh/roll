@@ -1981,8 +1981,15 @@ async fn a_worker_goes_live_after_its_leaders_release() {
     let migration = move || w.fake.instances(web_id).into_iter().find(|(n, _, st)| n.contains("-pre-") && *st == FakeState::Running).map(|(n, ..)| n);
     let push = move |sha: &'static str| async move {
         w.code.push(sha, sha, &[("server.js", sha)]);
-        let wd = get_until(&w.api, &deploys(worker_id), |a| of(a, sha).is_some_and(|d| d["release"]["state"] == "waiting")).await;
-        let wd = of(&wd, sha).unwrap();
+        // (Landings are read every 2 s.)
+        let mut wd = Value::Null;
+        for _ in 0..1000 {
+            if let Some(d) = of(&call(&w.api, "GET", &deploys(worker_id), None).await.1, sha).filter(|d| d["release"]["state"] == "waiting") {
+                wd = d;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         let webd = of(&call(&w.api, "GET", &deploys(web_id), None).await.1, sha).unwrap();
         // Built and waiting at ready for web's deployment of the same push, whose pre-deploy runs.
         assert_eq!((wd["status"].as_str(), &wd["release"]["leader"], wd["release"]["leader_name"].as_str()), (Some("ready"), &webd["id"], Some("web")), "{wd}");

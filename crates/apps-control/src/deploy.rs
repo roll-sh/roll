@@ -378,6 +378,13 @@ impl Apps {
         let old = self.deployment(service, env, dep).await?;
         let (sid, e) = (service.to_string(), env.to_string());
         let needed = self.db(move |s| s.environment(&sid, &e)).await?.approvals;
+        // Waiting for its leader's release: putting it live now would run it before the leader's
+        // migration; it goes live on its own once that went live (or is canceled).
+        if old.status == DeployStatus::Ready
+            && let Some(r) = old.release.as_ref().filter(|r| r.state == ReleaseState::Waiting)
+        {
+            return Err(Error::Refused(Code::Stale, format!("{dep} waits for {}'s release ({}): it goes live once that has; cancel it to stop it", r.leader_name, r.leader)));
+        }
         if old.status == DeployStatus::Ready {
             // Only while it's still what's next: a held build someone finds later (an old card in
             // chat, a stale page) mustn't put an older build back over what went live since. An
