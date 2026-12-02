@@ -116,6 +116,10 @@ pub struct ShardConfig {
     /// merges, and the buffer conversions memory pressure starts, in the thread that triggers
     /// them.
     pub merge_threads: usize,
+    /// The node's merge-thread budget: with one, every merge past the shard's first running one
+    /// takes an extra thread from it ([`crate::merge::budget`]); without, the shard runs up to
+    /// `merge_threads` merges on its own.
+    pub merge_share: Option<crate::merge::budget::MergeShare>,
     /// `index.gc_deletes`: how long delete tombstones stay in the version map.
     pub gc_deletes: Duration,
     /// Checkpoint of the segments opened (from the manifest); default: their max seq no.
@@ -157,6 +161,7 @@ impl Default for ShardConfig {
             max_buffer_bytes: 64 << 20,
             merge_policy: MergePolicyConfig::default(),
             merge_threads: (cores / 2).clamp(1, 4),
+            merge_share: None,
             gc_deletes: Duration::from_secs(60),
             local_checkpoint: None,
             bp_reorder: true,
@@ -700,7 +705,10 @@ struct State {
 
 #[derive(Default)]
 struct MergeState {
+    /// Worker threads alive.
     running: usize,
+    /// Merges the workers are running now (a worker between jobs isn't counted).
+    active: usize,
     queue: std::collections::VecDeque<Vec<Arc<SegEntry>>>,
     total: u64,
     current_docs: u64,
@@ -2055,15 +2063,29 @@ impl Shard {
         }
         let mut m = self.inner.merges.lock();
         m.queue.extend(groups);
-        while m.running < self.inner.cfg.merge_threads && !m.queue.is_empty() {
+        self.start_workers(&mut m)?;
+        Ok(n)
+    }
+
+    /// Starts workers for queued merges, up to `merge_threads`. With a budget, a worker past the
+    /// first only starts while the budget would lend it a thread (it checks again before each
+    /// merge, [`merge_worker`]).
+    fn start_workers(&self, m: &mut MergeState) -> Result<()> {
+        while m.running < self.inner.cfg.merge_threads && m.queue.len() > m.running - m.active {
+            if m.running > 0 && self.inner.cfg.merge_share.as_ref().is_some_and(|s| !s.would_lend()) {
+                break;
+            }
             m.running += 1;
             let weak = self.inner.weak.lock().clone();
-            std::thread::Builder::new()
-                .name("search-merge".into())
-                .spawn(move || merge_worker(weak))
-                .map_err(Error::Io)?;
+            if let Err(e) = std::thread::Builder::new().name("search-merge".into()).spawn(move || merge_worker(weak)) {
+                m.running -= 1;
+                if m.running == 0 {
+                    return Err(Error::Io(e));
+                }
+                break;
+            }
         }
-        Ok(n)
+        Ok(())
     }
 
     /// Waits until no merge is running or queued.
@@ -2598,28 +2620,57 @@ fn claim(segs: &[Arc<SegEntry>]) -> bool {
     true
 }
 
+/// A background merge thread: runs queued merges until none is left. With a node budget
+/// ([`ShardConfig::merge_share`]), the shard's first running merge needs nothing, and each one
+/// running beside it takes an extra thread from the budget for its duration; a worker the
+/// budget refuses ends, leaving the job to the worker whose merge is running (which takes it
+/// next, so a queued job always has a worker).
 fn merge_worker(weak: Weak<Inner>) {
     loop {
         let Some(inner) = weak.upgrade() else { return };
         let shard = Shard { inner };
-        let job = {
+        let share = shard.inner.cfg.merge_share.as_ref();
+        let (job, extra) = {
             let mut m = shard.inner.merges.lock();
-            match m.queue.pop_front() {
-                Some(j) => j,
-                None => {
-                    m.running -= 1;
-                    shard.inner.merge_done.notify_all();
-                    return;
-                }
+            if m.queue.is_empty() {
+                m.running -= 1;
+                shard.inner.merge_done.notify_all();
+                return;
             }
+            let extra = m.active > 0 && share.is_some();
+            if extra && !share.is_some_and(|s| s.try_take()) {
+                m.running -= 1;
+                shard.inner.merge_done.notify_all();
+                return;
+            }
+            let job = m.queue.pop_front().expect("checked above");
+            m.active += 1;
+            if m.active == 1
+                && let Some(s) = share
+            {
+                s.enter();
+            }
+            (job, extra)
         };
-        if shard.inner.closed.load(Ordering::Acquire) {
+        if !shard.inner.closed.load(Ordering::Acquire) {
+            let _ = shard.run_merge(job, false);
+        } else {
             for s in &job {
                 s.merging.store(false, Ordering::Release);
             }
-            continue;
         }
-        let _ = shard.run_merge(job, false);
+        {
+            let mut m = shard.inner.merges.lock();
+            m.active -= 1;
+            if let Some(s) = share {
+                if extra {
+                    s.give();
+                }
+                if m.active == 0 {
+                    s.leave();
+                }
+            }
+        }
         // More work may have appeared (the merged segment can join a new tier).
         let _ = shard.queue_more_merges();
         shard.inner.merge_done.notify_all();
@@ -2641,8 +2692,9 @@ impl Shard {
             }
             groups
         };
-        self.inner.merges.lock().queue.extend(groups);
-        Ok(())
+        let mut m = self.inner.merges.lock();
+        m.queue.extend(groups);
+        self.start_workers(&mut m)
     }
 }
 

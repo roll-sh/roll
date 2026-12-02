@@ -486,6 +486,9 @@ pub struct Node {
     /// Memory documents being inverted may add to every cluster's buffers at once
     /// (`NodeConfig::max_analysis_bytes`).
     analysis: Arc<search_index::buffer::AnalysisBudget>,
+    /// The extra merge threads every cluster's shards share, fairly by owner, then cluster, then
+    /// shard ([`search_index::merge::budget`]).
+    merges: Arc<search_index::merge::budget::MergeBudget>,
 }
 
 /// Holds a cluster's transition lock; drops the map entry when nobody else wants it.
@@ -1224,6 +1227,7 @@ impl Node {
             cache_memory,
             body_bytes: ByteBudget::new(cfg.max_in_flight_bytes.unwrap_or(usize::MAX)),
             analysis: search_index::buffer::AnalysisBudget::new(cfg.analysis_limit()),
+            merges: search_index::merge::budget::MergeBudget::for_node(),
             reindex,
             catalog,
             stores,
@@ -1609,6 +1613,8 @@ impl Node {
                 data.set_lease_check(self.leases.get().and_then(|l| l.validity(&spec.name)));
                 data.set_verify_owner(verify_owner);
                 data.set_analysis_budget(self.analysis.clone());
+                // Clusters without an owner (the operator's, a project's) are tenants of their own.
+                data.set_merge_budget(self.merges.clone(), spec.owner.clone().unwrap_or_else(|| format!("cluster:{}", spec.name)));
                 data.set_follow_config(self.cfg.follow);
                 cluster.engine = search_es::engine::Engine::with_storage(data.clone());
                 stats = data.recover(&cluster).await?;

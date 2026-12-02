@@ -462,6 +462,69 @@ fn concurrent_writes_refreshes_merges_and_searches() {
     });
 }
 
+/// Two tenants' shards indexing at once on a node budget of 2 extra merge threads: merges run
+/// beside each shard's own, the pool is never overdrawn, every document stays, segments merge
+/// down, and the budget is whole again once they stop.
+#[test]
+fn shards_share_the_nodes_merge_budget() {
+    let budget = search_index::merge::budget::MergeBudget::new(2, 4);
+    let shards: Vec<Shard> = ["t1", "t2"]
+        .iter()
+        .map(|t| {
+            let cfg = ShardConfig { merge_threads: 4, merge_share: Some(budget.share([*t, "c", "0"])), ..Default::default() };
+            Shard::open(cfg, schema(), Vec::new()).unwrap()
+        })
+        .collect();
+    let stop = Arc::new(AtomicBool::new(false));
+    let per = 4000;
+    std::thread::scope(|sc| {
+        let watcher = {
+            let (budget, stop) = (budget.clone(), stop.clone());
+            sc.spawn(move || {
+                let mut most = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    most = most.max(budget.lent());
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+                most
+            })
+        };
+        let writers: Vec<_> = shards
+            .iter()
+            .enumerate()
+            .map(|(n, s)| {
+                let s = s.clone();
+                sc.spawn(move || {
+                    let mut rng = rng(n as u64 + 5);
+                    for i in 0..per {
+                        s.index(IndexOp::new(to_indexable(&random_doc(&mut rng, i)))).unwrap();
+                        if i % 40 == 39 {
+                            s.refresh().unwrap();
+                        }
+                    }
+                })
+            })
+            .collect();
+        for w in writers {
+            w.join().unwrap();
+        }
+        for s in &shards {
+            s.refresh().unwrap();
+            s.wait_for_merges();
+        }
+        stop.store(true, Ordering::Relaxed);
+        assert!(watcher.join().unwrap() <= 2, "the pool was overdrawn");
+    });
+    assert_eq!((budget.lent(), budget.merging()), (0, 0), "every thread given back");
+    for s in &shards {
+        s.refresh().unwrap();
+        assert_eq!(s.searcher().num_docs(), per);
+        // 100 refreshed segments each, merged down by the tiered policy.
+        assert!(s.stats().segments <= 20, "{} segments", s.stats().segments);
+        assert!(s.stats().merges_total > 0);
+    }
+}
+
 #[test]
 fn concurrent_matrix_keeps_one_live_doc_per_id() {
     let mut failures = Vec::new();

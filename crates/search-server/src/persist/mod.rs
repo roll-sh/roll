@@ -102,6 +102,7 @@ use search_es::engine::{IndexEngine, LoggedOp, ShardEngine, ShardLog, ShardStora
 use search_es::meta::snapshots::ShardFiles;
 use search_es::{Cluster, EsError, EsResult};
 use search_index::shard::gate::SegmentGate;
+use search_index::merge::budget::MergeBudget;
 use search_index::{PublishedView, SegmentHandle, Shard, ShardConfig};
 use search_store::{SegmentId, SegmentRef, ShardId, ShardManifest, ShardRecovery, Store, WalShard};
 use std::collections::{HashMap, HashSet};
@@ -459,6 +460,9 @@ pub struct ClusterData {
     /// The node's budget for documents being inverted, given to every shard opened
     /// ([`search_index::buffer::AnalysisBudget`]).
     analysis: std::sync::OnceLock<Arc<search_index::buffer::AnalysisBudget>>,
+    /// The node's merge-thread budget and the tenant this cluster's shards share it as
+    /// ([`search_index::merge::budget`]); without one, each shard merges on one thread.
+    merges: std::sync::OnceLock<(Arc<MergeBudget>, String)>,
     store: Store,
     cluster: String,
     dir: PathBuf,
@@ -594,6 +598,7 @@ impl ClusterData {
         Arc::new_cyclic(|me| ClusterData {
             me: me.clone(),
             analysis: std::sync::OnceLock::new(),
+            merges: std::sync::OnceLock::new(),
             store,
             cluster: cluster.to_string(),
             dir,
@@ -662,6 +667,13 @@ impl ClusterData {
     /// now on (the first one given stays).
     pub fn set_analysis_budget(&self, budget: Arc<search_index::buffer::AnalysisBudget>) {
         let _ = self.analysis.set(budget);
+    }
+
+    /// The node's merge-thread budget, shared by this cluster's shards as `tenant`'s (the
+    /// fairness rule in [`search_index::merge::budget`]), for every shard this opens from now on
+    /// (the first one given stays).
+    pub fn set_merge_budget(&self, budget: Arc<MergeBudget>, tenant: String) {
+        let _ = self.merges.set((budget, tenant));
     }
 
     /// Acknowledgements need the lease valid until `deadline` (from now; `None`: no lease).
@@ -970,8 +982,20 @@ impl ClusterData {
         Ok((records, failed))
     }
 
-    fn shard_config(&self, dir: PathBuf, checkpoint: Option<i64>, primary_term: i64) -> ShardConfig {
-        ShardConfig { dir: Some(dir), merge_threads: 1, local_checkpoint: checkpoint, primary_term, analysis_budget: self.analysis.get().cloned(), ..ShardConfig::default() }
+    fn shard_config(&self, dir: PathBuf, id: &ShardId, checkpoint: Option<i64>, primary_term: i64) -> ShardConfig {
+        let (merge_threads, merge_share) = match self.merges.get() {
+            Some((b, tenant)) => (b.per_shard(), Some(b.share([tenant.as_str(), self.cluster.as_str(), &id.to_string()]))),
+            None => (1, None),
+        };
+        ShardConfig {
+            dir: Some(dir),
+            merge_threads,
+            merge_share,
+            local_checkpoint: checkpoint,
+            primary_term,
+            analysis_budget: self.analysis.get().cloned(),
+            ..ShardConfig::default()
+        }
     }
 
     // ---------------------------------------------------------------- write path
@@ -1836,7 +1860,7 @@ impl ShardStorage for ClusterData {
         }
         let (shard_obj, state) = match prepared {
             Some(p) => {
-                let cfg = self.shard_config(dir.clone(), Some(p.checkpoint), p.primary_term);
+                let cfg = self.shard_config(dir.clone(), &ShardId::new(index_uuid, shard), Some(p.checkpoint), p.primary_term);
                 let s = Shard::open_published(cfg, schema, p.handles, p.published)
                     .map_err(|e| EsError::internal(format!("opening shard [{index_uuid}][{shard}]: {e}")))?;
                 s.seed_tombstones(p.tombstones);
@@ -1849,7 +1873,7 @@ impl ShardStorage for ClusterData {
                 (s, st)
             }
             None => {
-                let cfg = self.shard_config(dir.clone(), None, 1);
+                let cfg = self.shard_config(dir.clone(), &ShardId::new(index_uuid, shard), None, 1);
                 let s = Shard::open(cfg, schema, Vec::new()).map_err(es_internal)?;
                 (s, ShardState::new(ShardId::new(index_uuid, shard), dir, Commit::empty()))
             }
