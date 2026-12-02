@@ -361,8 +361,7 @@ impl Grant {
     /// of this grant (with rules added after it, such as a person's own, named as the session's).
     pub fn decided(&self, scope: &Scope, temporary: &[Option<String>], i: usize) -> Option<crate::decided::Decided> {
         use crate::decided::Decided;
-        // An own rule as stored (its hours decided for nobody).
-        let text = self.rules.0.get(i).filter(|_| self.kind != "session").unwrap_or(scope.0.get(i)?).clone();
+        let text = scope.0.get(i)?.clone();
         if self.kind == "session" {
             return Some(Decided::Session { text });
         }

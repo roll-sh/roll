@@ -47,6 +47,10 @@ pub struct Ask {
     /// The last line's `id` of the page before.
     #[serde(default)]
     pub after: Option<String>,
+    /// Who could at this time (RFC 3339) instead of now: the rules' time windows. Which grants
+    /// are live is as now.
+    #[serde(default)]
+    pub at: Option<String>,
 }
 
 /// One principal that reaches it.
@@ -179,6 +183,7 @@ impl Access {
         let as_person = self.reach_target(ask, true, &mut memo)?;
         let member_product = MEMBER_PRODUCTS.contains(&ask.product.as_str());
         let now = code_sql::now_ms();
+        let at = crate::parse_at(ask.at.as_deref(), now)?;
         let policy = self.policy_now();
         let mut people: HashMap<String, Option<Person>> = HashMap::new();
         let mut lines: BTreeMap<String, Line> = BTreeMap::new();
@@ -234,7 +239,7 @@ impl Access {
             if mine.is_some_and(|m| g.user.as_deref() != Some(m)) || crate::standing_with(&g, now, || &policy) != crate::Standing::Honoured {
                 continue;
             }
-            let scope = g.effective_rules(now, |r| policy.asks_again(r));
+            let scope = g.effective_rules(now, |r| policy.asks_again(r)).at(at);
             let (o, rule) = match g.user.as_deref() {
                 // The operator's: its rules decide.
                 None => {

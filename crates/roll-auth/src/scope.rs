@@ -452,7 +452,7 @@ const WEEK: u32 = 7 * DAY;
 ///
 /// Fields stay as written (problems report them, [`Scope::problems`]). A rule's window is decided
 /// once per request by [`Scope::at`]; a rule whose window wasn't decided never matches.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Hours {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -464,6 +464,15 @@ pub struct Hours {
     #[serde(skip)]
     open: Option<bool>,
 }
+
+/// The same window as written, whenever it was decided for.
+impl PartialEq for Hours {
+    fn eq(&self, o: &Hours) -> bool {
+        (&self.days, &self.from, &self.to, &self.tz) == (&o.days, &o.from, &o.to, &o.tz)
+    }
+}
+
+impl Eq for Hours {}
 
 fn minute_of_day(s: &str) -> Option<u32> {
     let (h, m) = s.split_once(':')?;

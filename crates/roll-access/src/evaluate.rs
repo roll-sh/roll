@@ -996,6 +996,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                     paths: None,
                     unprotected: false,
                     keys: None,
+                    hours: None,
                     actions: [(own.0, roll_auth::scope::Effect::Allow)].into_iter().collect(),
                 }),
                 _ => None,
@@ -1147,6 +1148,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                     paths: None,
                     unprotected: false,
                     keys: None,
+                    hours: None,
                     actions: [(action, roll_auth::scope::Effect::Allow)].into_iter().collect(),
                 };
                 let mut wider = (*scope).clone();
@@ -1547,6 +1549,7 @@ pub(crate) async fn lend_outcome(access: &Arc<Access>, row: &'static Row, params
                     paths: res.path.clone().map(|p| vec![p]),
                     unprotected: false,
                     keys: l.key.clone().map(|k| vec![k]),
+                    hours: None,
                     actions: [(l.action, roll_auth::scope::Effect::Allow)].into_iter().collect(),
                 });
             }
@@ -1561,6 +1564,7 @@ pub(crate) async fn lend_outcome(access: &Arc<Access>, row: &'static Row, params
                     paths: res.path.clone().map(|p| vec![p]),
                     unprotected: false,
                     keys: None,
+                    hours: None,
                     actions: [(Action::Read, roll_auth::scope::Effect::Allow)].into_iter().collect(),
                 });
             }

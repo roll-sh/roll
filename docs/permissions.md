@@ -378,7 +378,15 @@ type Rule = {
   environments?: string[];          // only resources in these environments
   paths?: string[];                 // only resources under these paths (secrets' folders)
   keys?: string[];                  // secrets only: only these keys of those folders (exact names)
+  hours?: Hours;                    // only during this window ("Time windows")
   actions: Partial<Record<Action, "allow" | "ask">>;
+};
+
+type Hours = {
+  days?: ("mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun")[]; // every day when left out
+  from: string;                     // "09:00"
+  to: string;                       // "18:00", not included; before from: the window crosses midnight
+  tz: string;                       // an IANA zone: "Europe/Berlin", "UTC"
 };
 
 type Selector =
@@ -923,6 +931,43 @@ Doppler grant one item or secret the same way; before, the smallest grant was a 
   `unwrap_or_default`): every request is denied there, or asks when `ask_otherwise` is set; never
   wider. A remember written by such a node would drop the grant's rules; restart every node before
   making keyed tokens.
+
+### Time windows
+
+A rule can hold only at some hours of the week, as GCP IAM conditions on `request.time` do:
+`"hours": {"days": ["mon", "tue", "wed", "thu", "fri"], "from": "09:00", "to": "18:00", "tz":
+"Europe/Berlin"}` allows production deploys only in working hours.
+
+- **Outside the window the rule doesn't match**: it isn't about the request at all, so the
+  token's other rules decide (another rule may still allow or ask; with none, `ask_otherwise`
+  asks, else it's refused). A rule without `hours` holds all the time.
+- **The window**: from `from` until `to` (`HH:MM`, `to` not included) on each of `days` (every
+  day when left out), in the IANA zone `tz`, daylight saving included. A window with `from` after
+  `to` crosses midnight and belongs to the day it starts: `fri` 22:00–06:00 holds into Saturday
+  morning, not on Friday morning.
+- **Refused at creation** (`Scope::problems`): a field `hours` doesn't have, a time that isn't
+  `HH:MM` (00:00 to 23:59), `from` equal to `to` (leave `hours` out for all day), an unknown zone,
+  and `days` that are empty or name anything but `mon` … `sun`.
+- **Where it's decided**: once per request, at the gate's clock, in the one matching path every
+  decision uses (`Scope::at(now)` decides each window before `Scope::decide`; a rule whose window
+  wasn't decided never matches, so nothing can skip it). Remembered approvals, `grant_reaches`
+  and "Who can do X" decide the same way.
+- **Asking at a time**: `POST /v1/access/check` takes `at` (RFC 3339) in its body, and
+  `GET /v1/access/reach` in its query (`&at=2026-12-07T08:30:00Z`), deciding every window for
+  then instead of now. What the token holds (its expiry, rules allowed for a while) is as now.
+  The `access_check` and `access_who_can` tools take `at` too.
+- **Covering** (making a token within another, remembering, tighten): a rule with hours covers
+  less than the same rule without them, so a token with a window never makes one without. One
+  window covers another only when, in the same zone, it holds at every minute of the week the
+  other does (09:00–20:00 covers 09:00–18:00 on weekdays); windows in different zones never
+  cover each other.
+- **Agents**: an `agents_ask` entry takes `hours` too, and asks only inside its window ("ask
+  before a deploy at night": `{"product": "apps", "actions": ["deploy"], "hours": {"from":
+  "18:00", "to": "08:00", "tz": "Europe/Berlin"}}`).
+- **Clients**: the builder's "Only between" puts one window on every rule it makes.
+- **Older nodes** refuse a rule field they don't know, so during a rolling restart a node from
+  before `hours` reads such a grant as no rules (as with `keys`): never wider. Restart every node
+  before making tokens with windows.
 
 ### Presets
 
@@ -1630,8 +1675,8 @@ MCP clients for themselves, as GitHub's fine-grained tokens act for the person w
   most every 10 seconds, so a change reaches every node within that.
 - For agents, the policy also holds (Stripe asks a person before refunds whatever a key allows;
   PlanetScale sets MCP access org-wide): `agents_ask` lists requests an agent asks a person for
-  first, whatever its token allows (`[{product, actions?, environments?}]`, e.g. apps `deploy` in
-  `production`): only requests made through roll's MCP server, so CI and scripts calling the API
+  first, whatever its token allows (`[{product, actions?, environments?, hours?}]`, e.g. apps
+  `deploy` in `production`, or only at night: "Time windows"): only requests made through roll's MCP server, so CI and scripts calling the API
   aren't held; an approval already given still lets the call through. `mcp_lockdown` and
   `mcp_read_only` hold every token's and OAuth connection's MCP to lockdown or to reading,
   whatever its URL asks (the operator's own connection isn't held). `mcp_require_grant` takes agents only as
@@ -2098,7 +2143,7 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | --- | --- | --- |
 | `GET /v1/access` | any grant | the caller: the operator, or its own grant (rules, expiry) |
 | `GET /v1/access/catalog` | any grant | products, actions, presets, every classified route, and `lifetime_caps` (`[{product, days, why}]`: products whose own policy caps the grants that reach them) |
-| `POST /v1/access/check` | any grant | `{method, path, body?, headers?, token?, rules?, ask_otherwise?, agent?}` → `{decision, product, action, resource, route, rule, why?, code?, guardrail?}` (a guardrail's refusal: `code: policy_never`, `guardrail: {index, text, entry}`; `agent`: decided as an MCP call): what the evaluator would decide, without running it, and the rule that would allow or ask (`rule`, "Which rule decided"; `null` for a denial). A grant checks itself; the operator names `token`; with `rules` (and `ask_otherwise`), the decision a token made with them would get, never stored: the operator's any rules, a person's as their own token would be, a grant's only rules it covers (403 otherwise). `token` with `rules` is a 400 ("Testing access as code") |
+| `POST /v1/access/check` | any grant | `{method, path, body?, headers?, token?, rules?, ask_otherwise?, agent?, at?}` → `{decision, product, action, resource, route, rule, why?, code?, guardrail?}` (a guardrail's refusal: `code: policy_never`, `guardrail: {index, text, entry}`; `agent`: decided as an MCP call; `at`: rules' time windows decided for that RFC 3339 time, "Time windows"): what the evaluator would decide, without running it, and the rule that would allow or ask (`rule`, "Which rule decided"; `null` for a denial). A grant checks itself; the operator names `token`; with `rules` (and `ask_otherwise`), the decision a token made with them would get, never stored: the operator's any rules, a person's as their own token would be, a grant's only rules it covers (403 otherwise). `token` with `rules` is a 400 ("Testing access as code") |
 | `GET /v1/access/tokens` | access read | grants, newest first (no secrets), each with `activity`: its last day's requests `{allowed, denied, asked}`; `?product=` (and `&resource=`) only those with a rule on that product by name (naming that `{id}` or `{project}`), as a product's page lists its own tokens; `?kind=workload` the workload tokens instead |
 | `POST /v1/access/tokens` | access admin | `{name, rules, expires_at?, ip_allow?, rate_per_minute?, decoy?}` → 201 `{grant, token}`; `token` is shown this once; `decoy`: a honeytoken ("Decoy tokens"); 403 `reauth_required` from a session without a recent proof |
 | `GET /v1/access/tokens/{id}` | access read | a grant |
@@ -2109,7 +2154,7 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | `DELETE /v1/access/tokens/{id}/temporary/{approval}` | operator | take back what an approval allowed it for a while, and the approval if its request hasn't used it |
 | `POST /v1/access/tokens/{id}/tighten` | operator | `{from, days?}`: apply the proposal, made again now, if its rules are still `from` (else 409) → the grant |
 | `GET /v1/access/checkup` | access read | the live tokens that need attention: `[{grant, findings: [{kind, why, fix}]}]` ("Checkup") |
-| `GET /v1/access/reach` | access admin (a person: their own lines) | `?product=&resource=&action=&index=&environment=&limit=&after=` → `{product, resource, action, lines: [{kind, id, name, user?, handle?, outcome, rule?, role?, ask_otherwise?, expires_at?, last_used_at?}], total, next, people?, never?, agents_never?}`: every principal that can ("Who can do X") |
+| `GET /v1/access/reach` | access admin (a person: their own lines) | `?product=&resource=&action=&index=&environment=&limit=&after=&at=` → `{product, resource, action, lines: [{kind, id, name, user?, handle?, outcome, rule?, role?, ask_otherwise?, expires_at?, last_used_at?}], total, next, people?, never?, agents_never?}`: every principal that can ("Who can do X") |
 | `GET /v1/access/tokens/{id}/networks` | access read | the networks it's been used from: `[{network, first_at, last_at}]`, newest first ("New networks") |
 | `GET /v1/access/tokens/{id}/tools` | access read | what an agent connected with it is offered over MCP: `{tools: [{name, title, product, read_only, destructive}], prompts, context_tokens}` (served by roll-mcp, which reads the token as the caller first); the token page shows it |
 | `GET /v1/access/tokens/{id}/tighten` | access read | `?days=` (1-90, 30): `{since, days, used: [{product, action, resource, count, last_at}], rules, narrower}`: its rules narrowed to what it used ("Tighten to what it used") |
