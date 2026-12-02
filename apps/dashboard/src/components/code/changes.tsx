@@ -24,7 +24,7 @@ import { AcceptVisual, PreviewEnvironmentView } from "./preview-environment";
 import { ChangeAgent } from "./change-agent";
 import { StoreInRoll } from "./store-in-roll";
 import { RotateLeaked } from "./rotate-leaked";
-import { ago, btn, Confirm, Connecting, EmptyPanel, ErrorNote, panel, Panel, primary } from "../ui";
+import { ago, btn, Confirm, Connecting, EmptyPanel, ErrorNote, primary } from "../ui";
 import { DiffViewer, type DiffReview } from "./diff";
 import { AiProgress, RunAiReview, useAiJobs } from "./ai";
 import { CodeSearch } from "./search";
@@ -38,9 +38,12 @@ import {
   CheckIcon,
   ChecksSummary,
   GitHubMark,
+  Part,
   POLL_MS,
   QueuePill,
   Segmented,
+  Sheet,
+  sheet,
   SourceBadge,
   sortChanges,
   useAction,
@@ -93,16 +96,16 @@ export function ChangesTab({ repo, tick }: { repo: Repo; tick: number }) {
       {changes === null ? (
         <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading changes…" /></div>
       ) : shown.length === 0 ? (
-        <p className={`${panel} px-5 py-6 text-[13px] text-subtle`}>
+        <p className={`${sheet} px-5 py-6 text-[13px] text-subtle`}>
           {filter === "active" ? "Nothing in flight — every change has landed or closed." : `No ${filter === "all" ? "" : `${filter} `}changes.`}
         </p>
       ) : (
-        <ul className={panel}>
+        <ul className={`${sheet} overflow-hidden`}>
           {shown.map((c) => (
             <li key={c.id} className="rise border-b border-line last:border-0">
               <Link
                 href={`/dashboard/code/${repo.full_name}/changes/${c.number}`}
-                className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-4 gap-y-1 px-5 py-3 transition hover:bg-panel-2/60 md:grid-cols-[auto_minmax(0,1fr)_auto_auto]"
+                className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-4 gap-y-1 px-5 py-3 transition-colors duration-150 hover:bg-fg/[0.04] md:grid-cols-[auto_minmax(0,1fr)_auto_auto]"
               >
                 <ChangeStateIcon state={c.state} />
                 <div className="min-w-0">
@@ -416,50 +419,42 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
               </span>
             }
           >
-            <div className="flex flex-wrap items-start justify-between gap-3">
-              <div className="min-w-0">
-                <h1 className="text-2xl font-semibold tracking-[-0.04em]">{c.title}</h1>
-                <p className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] text-muted">
-                  <ChangeStateBadge state={c.state} />
-                  {c.queue && (c.state === "queued" || c.queue.state === "ejected") && <QueuePill queue={c.queue} />}
-                  {c.draft && (
-                    <span className="rounded-full border border-line px-2 py-0.5 text-[12px] text-subtle">draft</span>
-                  )}
-                  <span className="font-mono text-[12px] text-subtle">#{c.number}</span>
-                  <span className="text-subtle">·</span>
-                  <span>{c.author}</span>
-                  <span className="text-subtle">·</span>
-                  <span className="font-mono text-[12px] text-subtle">
-                    {shortId(c.base)} → {shortId(c.head)} · rev {c.revision}
-                  </span>
-                  {c.work_item && (
-                    <>
-                      <span className="text-subtle">·</span>
-                      <span className="font-mono text-[12px] text-subtle">{c.work_item}</span>
-                    </>
-                  )}
-                  {c.github_url && (
-                    <a href={c.github_url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 text-[12px] hover:text-fg">
-                      <GitHubMark className="size-3" /> #{c.github_pr}
+            <header className="min-w-0">
+              <h1 className="text-[22px] leading-tight font-semibold tracking-[-0.035em]">
+                {c.title} <span className="font-normal text-subtle">#{c.number}</span>
+              </h1>
+              <p className="mt-2.5 flex flex-wrap items-center gap-x-2 gap-y-1.5 text-[12.5px] text-muted">
+                <ChangeStateBadge state={c.state} />
+                {c.queue && (c.state === "queued" || c.queue.state === "ejected") && <QueuePill queue={c.queue} />}
+                {c.draft && <span className="rounded-full border border-line px-2 py-0.5 text-[12px] text-subtle">draft</span>}
+                <span>
+                  <span className="font-medium text-fg">{c.author}</span>{" "}
+                  {c.state === "landed" ? "landed this on" : c.state === "closed" ? "wanted to land this on" : "wants to land this on"}{" "}
+                  <span className="rounded-md border border-line-2 bg-raised px-1.5 py-0.5 font-mono text-[11.5px] text-fg">{r.default_branch}</span>
+                </span>
+                <span className="text-subtle">·</span>
+                <span>opened {ago(c.created_at)}</span>
+                {c.github_url && (
+                  <>
+                    <span className="text-subtle">·</span>
+                    <a href={c.github_url} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 hover:text-fg">
+                      <GitHubMark className="size-3.5" /> #{c.github_pr}
                     </a>
-                  )}
-                </p>
-              </div>
-              <p className="font-mono text-[11px] text-subtle">
-                opened {ago(c.created_at)} · updated {ago(c.updated_at)}
+                  </>
+                )}
               </p>
-            </div>
+            </header>
 
             <ErrorNote error={error} />
 
             {c.state === "landed" && c.landed_as && (
-              <p className="rise mt-4 rounded-lg border border-line bg-panel px-3 py-2 text-[13px] text-muted">
+              <p className={`rise mt-4 px-4 py-2.5 text-[13px] text-muted ${sheet}`}>
                 Landed on <span className="font-mono text-fg">{r.default_branch}</span> as{" "}
                 <span className="font-mono text-fg">{shortId(c.landed_as)}</span>.
               </p>
             )}
             {landed?.status === "queued" && c.state === "queued" && (
-              <p className="rise mt-4 flex items-center gap-2 rounded-lg border border-line bg-panel px-3 py-2 text-[13px] text-muted">
+              <p className={`rise mt-4 flex items-center gap-2 px-4 py-2.5 text-[13px] text-muted ${sheet}`}>
                 <ListOrdered className="size-4 text-accent" /> {landSummary(landed).text}. It lands once its batch passes the
                 queue&apos;s checks.
               </p>
@@ -468,31 +463,27 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
             {conflict && c.state !== "landed" && <ConflictNote paths={conflict.paths} head={conflict.head} branch={r.default_branch} />}
             <ChangeAgent repo={r.full_name} number={c.number} conflict={!!conflict && c.state !== "landed" && c.state !== "closed"} />
 
-            <div className="mt-6 grid gap-4 lg:grid-cols-3">
-              <div className="min-w-0 space-y-4 lg:col-span-2">
+            {/* The diff and the talk about it take the room; everything that decides whether it lands is one rail. */}
+            <div className="mt-6 grid items-start gap-5 lg:grid-cols-[minmax(0,1fr)_20rem] 2xl:grid-cols-[minmax(0,1fr)_23rem]">
+              <div className="min-w-0 space-y-5">
                 {c.body.trim() && (
-                  <Panel title="Description">
-                    <p className="px-5 py-4 text-[13px] whitespace-pre-wrap text-muted">{c.body}</p>
-                  </Panel>
+                  <section className={`${sheet} px-5 py-4`}>
+                    <p className="text-[13.5px] leading-relaxed whitespace-pre-wrap">{c.body}</p>
+                  </section>
                 )}
-                <Panel title="Files">
-                  <div className="p-4">
-                    {diffError ? (
-                      <p className="text-[13px] text-danger">{diffError}</p>
-                    ) : diff ? (
-                      <DiffViewer files={diff.files} review={diffReview} />
-                    ) : (
-                      <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading diff…" /></div>
-                    )}
-                    {diff && diffReview.compose && (review.threads?.length ?? 0) === 0 && pending.comments.length === 0 && (
-                      <p className="mt-3 text-[11px] text-subtle">Click a line number to comment; shift-click for a range.</p>
-                    )}
-                  </div>
-                </Panel>
-                <Panel
-                  title="Reviews"
-                  aside={review.error && <span className="text-[11px] text-danger">{review.error}</span>}
-                >
+                <section aria-label="Files">
+                  {diffError ? (
+                    <p className="text-[13px] text-danger">{diffError}</p>
+                  ) : diff ? (
+                    <DiffViewer files={diff.files} review={diffReview} />
+                  ) : (
+                    <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading diff…" /></div>
+                  )}
+                  {diff && diffReview.compose && (review.threads?.length ?? 0) === 0 && pending.comments.length === 0 && (
+                    <p className="mt-3 text-[11px] text-subtle">Click a line number to comment; shift-click for a range.</p>
+                  )}
+                </section>
+                <Sheet title="Reviews" aside={review.error && <span className="text-[11px] text-danger">{review.error}</span>}>
                   <div className="space-y-6 px-5 py-4">
                     {review.reviews === null ? (
                       <div className="text-[12px] text-subtle"><Connecting shape="lines" rows={2} label="Loading reviews…" /></div>
@@ -509,6 +500,8 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                     )}
                     {signedIn && reviewable && (
                       <div className="border-t border-line pt-5">
+                        {/* A comment box reads at a column's width, however wide the diff above it is. */}
+                        <div className="max-w-3xl">
                         <ReviewComposer
                           ref={submitRef}
                           change={c}
@@ -523,21 +516,55 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                           onDiscard={discard}
                           busy={busy}
                         />
+                        </div>
                       </div>
                     )}
                   </div>
-                </Panel>
+                </Sheet>
               </div>
-              <div className="min-w-0 space-y-4">
-                <Panel title="Review">
-                  <div className="space-y-4 px-5 py-4">
+
+              <aside className={`${sheet} divide-y divide-line`}>
+                {blockers.length > 0 && c.state !== "landed" && c.state !== "closed" && (
+                  <Part title={queuePolicy ? "Before it can queue" : "Before it can land"}>
+                    <BlockerList
+                      blockers={blockers}
+                      extra={fixes}
+                      action={(kind) =>
+                        !writer ? null : kind === "ready" ? (
+                          <button
+                            onClick={() => run("ready", () => codeApi.updateChange(c.id, { draft: false }))}
+                            disabled={busy !== null}
+                            className={btn}
+                          >
+                            {busy === "ready" ? <span className="shimmer">Saving…</span> : "Mark ready"}
+                          </button>
+                        ) : kind === "review" ? (
+                          reviewable ? (
+                            <button onClick={startApprove} className={btn}>
+                              Review it
+                            </button>
+                          ) : null
+                        ) : kind === "visual" && c.preview?.environment?.visual_review ? (
+                          <AcceptVisual previewId={c.preview.environment.id} review={c.preview.environment.visual_review} onAccepted={() => void load()} />
+                        ) : kind === "approve" ? (
+                          <button onClick={() => run("approve", () => codeApi.approveRun(c.id))} disabled={busy !== null} className={btn}>
+                            {busy === "approve" ? <span className="shimmer">Approving…</span> : `Approve running rev ${c.revision}`}
+                          </button>
+                        ) : null
+                      }
+                    />
+                  </Part>
+                )}
+                <ChecksPart repo={r.full_name} change={c} policy={r.land_policy} required={r.required_checks} />
+                <Part title="Review">
+                  <div className="space-y-4">
                     <ReviewStatusView summary={c.review} status={review.status} requests={review.requests} ended={c.state === "landed" || c.state === "closed" ? c.state : undefined} />
                     {writer && reviewable && <RequestReview change={c} busy={busy} run={run} />}
                   </div>
-                </Panel>
+                </Part>
                 {(ai.active || (writer && reviewable) || ai.failure) && (
-                  <Panel title="roll reviewer" aside={writer && reviewable && <RunAiReview change={c} active={ai.active} busy={busy} run={run} />}>
-                    <div className="space-y-2 px-5 py-4 text-[12px]">
+                  <Part title="roll reviewer" aside={writer && reviewable && <RunAiReview change={c} active={ai.active} busy={busy} run={run} />}>
+                    <div className="text-[12px]">
                       {ai.active ? (
                         <AiProgress job={ai.active} />
                       ) : ai.failure ? (
@@ -550,44 +577,11 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                         </p>
                       )}
                     </div>
-                  </Panel>
-                )}
-                {blockers.length > 0 && c.state !== "landed" && c.state !== "closed" && (
-                  <Panel title={queuePolicy ? "Before it can queue" : "Before it can land"}>
-                    <div className="px-5 py-4">
-                      <BlockerList
-                        blockers={blockers}
-                        extra={fixes}
-                        action={(kind) =>
-                          !writer ? null : kind === "ready" ? (
-                            <button
-                              onClick={() => run("ready", () => codeApi.updateChange(c.id, { draft: false }))}
-                              disabled={busy !== null}
-                              className={btn}
-                            >
-                              {busy === "ready" ? <span className="shimmer">Saving…</span> : "Mark ready"}
-                            </button>
-                          ) : kind === "review" ? (
-                            reviewable ? (
-                              <button onClick={startApprove} className={btn}>
-                                Review it
-                              </button>
-                            ) : null
-                          ) : kind === "visual" && c.preview?.environment?.visual_review ? (
-                            <AcceptVisual previewId={c.preview.environment.id} review={c.preview.environment.visual_review} onAccepted={() => void load()} />
-                          ) : kind === "approve" ? (
-                            <button onClick={() => run("approve", () => codeApi.approveRun(c.id))} disabled={busy !== null} className={btn}>
-                              {busy === "approve" ? <span className="shimmer">Approving…</span> : `Approve running rev ${c.revision}`}
-                            </button>
-                          ) : null
-                        }
-                      />
-                    </div>
-                  </Panel>
+                  </Part>
                 )}
                 {!!c.notices?.length && c.state !== "landed" && c.state !== "closed" && (
-                  <Panel title="Worth knowing">
-                    <ul className="space-y-2 px-5 py-4 text-[12.5px] text-muted">
+                  <Part title="Worth knowing">
+                    <ul className="space-y-2 text-[12.5px] text-muted">
                       {c.notices.map((n) => (
                         <li key={n.message}>
                           {n.validity?.result === "live" && (
@@ -599,53 +593,71 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
                         </li>
                       ))}
                     </ul>
-                  </Panel>
+                  </Part>
                 )}
-                <ChecksPanel repo={r.full_name} change={c} policy={r.land_policy} required={r.required_checks} />
+                <PreviewPart change={c} busy={busy} run={run} />
                 {c.state !== "landed" && c.state !== "closed" && (
-                  <Panel title="Search this change">
-                    <div className="px-5 py-4">
-                      <CodeSearch repo={r.full_name} rev={c.head} defaultBranch={r.default_branch} placeholder="Search this change…" />
+                  <Part title="Search this change">
+                    <CodeSearch repo={r.full_name} rev={c.head} defaultBranch={r.default_branch} placeholder="Search this change…" />
+                  </Part>
+                )}
+                <Part title="Details">
+                  <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2 text-[12.5px]">
+                    {(
+                      [
+                        ["Base", <span className="font-mono text-[12px]">{shortId(c.base)}</span>],
+                        ["Head", <span className="font-mono text-[12px]">{shortId(c.head)}</span>],
+                        ["Revision", c.revision],
+                        ...(c.work_item ? [["Work item", <span className="font-mono text-[12px]">{c.work_item}</span>] as const] : []),
+                        ["Opened", ago(c.created_at)],
+                        ["Updated", ago(c.updated_at)],
+                      ] as const
+                    ).map(([k, v]) => (
+                      <div key={k} className="contents">
+                        <dt className="text-subtle">{k}</dt>
+                        <dd className="truncate text-right">{v}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                </Part>
+                {c.state !== "landed" && c.state !== "closed" && (
+                  <div className="space-y-3 px-4 py-3.5">
+                    <div className="flex flex-wrap gap-2">
+                      {writer && c.state === "open" && !c.draft && (
+                        <button onClick={() => run("draft", () => codeApi.updateChange(c.id, { draft: true }))} disabled={busy !== null} className={btn}>
+                          Mark as draft
+                        </button>
+                      )}
+                      <button onClick={() => run("close", () => codeApi.closeChange(c.id))} disabled={busy !== null} className={btn}>
+                        <X className="size-3.5" /> Close change
+                      </button>
                     </div>
-                  </Panel>
-                )}
-                <PreviewPanel change={c} busy={busy} run={run} />
-                {c.state !== "landed" && c.state !== "closed" && (
-                  <div className="flex flex-wrap gap-2">
-                    {writer && c.state === "open" && !c.draft && (
-                      <button onClick={() => run("draft", () => codeApi.updateChange(c.id, { draft: true }))} disabled={busy !== null} className={btn}>
-                        Mark as draft
-                      </button>
-                    )}
-                    <button onClick={() => run("close", () => codeApi.closeChange(c.id))} disabled={busy !== null} className={btn}>
-                      <X className="size-3.5" /> Close change
-                    </button>
-                  </div>
-                )}
-                {queuePolicy && admin && canLand && (
-                  <div>
-                    {bypassing ? (
-                      <Confirm
-                        word={`#${c.number}`}
-                        action="Land now"
-                        busy={busy === "bypass"}
-                        onCancel={() => setBypassing(false)}
-                        onConfirm={async () => {
-                          await land("bypass", () => codeApi.landChange(c.id, { bypass: true }));
-                          setBypassing(false);
-                        }}
-                      >
-                        Lands this change on <span className="font-mono text-fg">{r.default_branch}</span> right away, without the
-                        queue&apos;s checks. For emergencies; it&apos;s written to the audit log.
-                      </Confirm>
-                    ) : (
-                      <button onClick={() => setBypassing(true)} className="text-[12px] text-subtle transition hover:text-fg">
-                        Land past the queue…
-                      </button>
+                    {queuePolicy && admin && canLand && (
+                      <div>
+                        {bypassing ? (
+                          <Confirm
+                            word={`#${c.number}`}
+                            action="Land now"
+                            busy={busy === "bypass"}
+                            onCancel={() => setBypassing(false)}
+                            onConfirm={async () => {
+                              await land("bypass", () => codeApi.landChange(c.id, { bypass: true }));
+                              setBypassing(false);
+                            }}
+                          >
+                            Lands this change on <span className="font-mono text-fg">{r.default_branch}</span> right away, without the
+                            queue&apos;s checks. For emergencies; it&apos;s written to the audit log.
+                          </Confirm>
+                        ) : (
+                          <button onClick={() => setBypassing(true)} className="text-[12px] text-subtle transition hover:text-fg">
+                            Land past the queue…
+                          </button>
+                        )}
+                      </div>
                     )}
                   </div>
                 )}
-              </div>
+              </aside>
             </div>
           </CodeShell>
         );
@@ -656,7 +668,7 @@ export function CodeChange({ fullName, id }: { fullName: string; id: string }) {
 
 function ConflictNote({ paths, head, branch }: { paths: string[]; head: string; branch: string }) {
   return (
-    <div className="rise mt-4 rounded-lg border border-danger/40 bg-danger/5 px-4 py-3 text-[13px]">
+    <div className="rise mt-4 rounded-xl border border-danger/40 bg-danger/5 px-4 py-3 text-[13px]">
       <p className="flex items-center gap-2 text-danger">
         <GitMergeConflict className="size-4" /> Didn&apos;t land: {paths.length} file{paths.length === 1 ? "" : "s"} changed on {branch}{" "}
         since this change&apos;s base and couldn&apos;t merge cleanly.
@@ -680,7 +692,7 @@ function EjectedNote({ reason, output }: { reason: string; output: string | null
   const first = reason.trim();
   const tail = output?.trim();
   return (
-    <div className="rise mt-4 rounded-lg border border-danger/40 bg-danger/5 px-4 py-3 text-[13px]">
+    <div className="rise mt-4 rounded-xl border border-danger/40 bg-danger/5 px-4 py-3 text-[13px]">
       <p className="flex items-center gap-2 text-danger">
         <ListOrdered className="size-4" /> Ejected from the merge queue: {first}
       </p>
@@ -692,7 +704,7 @@ function EjectedNote({ reason, output }: { reason: string; output: string | null
   );
 }
 
-function ChecksPanel({ repo, change, policy, required }: { repo: string; change: Change; policy: Repo["land_policy"]; required: string[] }) {
+function ChecksPart({ repo, change, policy, required }: { repo: string; change: Change; policy: Repo["land_policy"]; required: string[] }) {
   // Commit statuses posted for the head (external CI): they're checks already; this adds who posted them.
   const [statuses, setStatuses] = useState<Status[] | null>(null);
   // Refetch when a check moves (a status arrives as one), not on every poll.
@@ -712,17 +724,17 @@ function ChecksPanel({ repo, change, policy, required }: { repo: string; change:
   const gated = policy !== "post_merge";
   const missing = gated ? required.filter((r) => !names.has(r)) : [];
   return (
-    <Panel title="Checks" aside={<ChecksSummary checks={change.checks} />}>
+    <Part title="Checks" aside={<ChecksSummary checks={change.checks} />}>
       {rows.length === 0 && missing.length === 0 ? (
-        <p className="px-5 py-4 text-[12px] text-subtle">
+        <p className="text-[12px] text-subtle">
           {policy === "post_merge"
             ? "Post-merge: checks run on main after landing."
             : "No checks reported yet. roll.toml checks run automatically; external CI posts commit statuses."}
         </p>
       ) : (
-        <ul>
+        <ul className="-my-1">
           {rows.map((ck) => (
-            <li key={ck.name} className="flex items-center gap-2.5 border-b border-line px-5 py-2.5 last:border-0">
+            <li key={ck.name} className="flex items-center gap-2.5 py-1.5">
               <CheckIcon status={ck.status} />
               <div className="min-w-0 flex-1">
                 <p className="truncate font-mono text-[12px]">
@@ -743,7 +755,7 @@ function ChecksPanel({ repo, change, policy, required }: { repo: string; change:
             </li>
           ))}
           {missing.map((m) => (
-            <li key={m} className="flex items-center gap-2.5 border-b border-line px-5 py-2.5 last:border-0">
+            <li key={m} className="flex items-center gap-2.5 py-1.5">
               <CheckIcon status="queued" />
               <p className="flex-1 truncate font-mono text-[12px] text-subtle">
                 {m} <span className="text-[10px]">required · not reported</span>
@@ -752,24 +764,22 @@ function ChecksPanel({ repo, change, policy, required }: { repo: string; change:
           ))}
         </ul>
       )}
-    </Panel>
+    </Part>
   );
 }
 
-function PreviewPanel({ change, busy, run }: { change: Change; busy: string | null; run: ReturnType<typeof useAction>["run"] }) {
+function PreviewPart({ change, busy, run }: { change: Change; busy: string | null; run: ReturnType<typeof useAction>["run"] }) {
   const p = change.preview;
   const open = change.state !== "landed" && change.state !== "closed";
   if (p?.environment)
     return (
-      <Panel title="Preview">
-        <div className="px-5 py-4">
-          <PreviewEnvironmentView env={p.environment} />
-          {p.error && <p className="mt-3 text-[12px] text-danger">{p.error}</p>}
-        </div>
-      </Panel>
+      <Part title="Preview">
+        <PreviewEnvironmentView env={p.environment} />
+        {p.error && <p className="mt-3 text-[12px] text-danger">{p.error}</p>}
+      </Part>
     );
   return (
-    <Panel
+    <Part
       title="Preview"
       aside={
         p && (
@@ -791,7 +801,7 @@ function PreviewPanel({ change, busy, run }: { change: Change; busy: string | nu
       }
     >
       {p ? (
-        <div className="space-y-3 px-5 py-4 text-[13px]">
+        <div className="space-y-3 text-[13px]">
           {p.url && (
             <a href={p.url} target="_blank" rel="noreferrer" className="flex items-center gap-1.5 truncate font-mono text-[12px] text-accent hover:underline">
               {p.url.replace(/^https?:\/\//, "")} <ExternalLink className="size-3.5 shrink-0" />
@@ -834,7 +844,7 @@ function PreviewPanel({ change, busy, run }: { change: Change; busy: string | nu
           </button>
         </div>
       ) : (
-        <div className="space-y-3 px-5 py-4">
+        <div className="space-y-3">
           <p className="text-[12px] text-subtle">
             A preview runs this change from <span className="font-mono">roll.toml</span> with its own branch of the
             repo&apos;s Postgres and Redis, and scales to zero when idle.
@@ -846,6 +856,6 @@ function PreviewPanel({ change, busy, run }: { change: Change; busy: string | nu
           )}
         </div>
       )}
-    </Panel>
+    </Part>
   );
 }

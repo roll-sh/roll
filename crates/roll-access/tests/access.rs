@@ -2704,6 +2704,15 @@ async fn a_ci_job_signs_in_with_its_own_oidc_token() {
         let (s, e) = sign_in(jwt).await;
         assert_eq!((s, e["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_grant")), "{why}: {e}");
     }
+    // An identity stored before roll-oidc knew a spelling of a shared issuer (`…com/`, #1650) is
+    // checked again at every sign-in: another repository's run stays out.
+    if std::env::var(code_sql::TEST_DATABASE_ENV).map_or(true, |u| u.is_empty()) {
+        let db = code_sql::Db::open_sqlite(&d._dir.path().join("access.db"), code_sql::SqliteOptions { readers: 1, cache_kib: 2048 }).unwrap();
+        let stored = json!({ "issuer": format!("{gh}/"), "audience": aud, "subject": "repo:*", "jwks": jwks }).to_string();
+        db.write(|c| c.execute("UPDATE oauth_clients SET oidc = ? WHERE id = ?", code_sql::params![stored, id])).unwrap();
+        let (s, e) = sign_in(mint(&ci_key, claims("repo:evil/web:ref:refs/heads/main", &aud, now + 300))).await;
+        assert_eq!((s, e["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_grant")), "a stored open identity: {e}");
+    }
 }
 
 /// What a request takes from another resource needs rights on it: a link hands over the linked
