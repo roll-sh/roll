@@ -447,8 +447,8 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **An apps service's Settings** is one 8,400 px page of sections; look at it against Vercel's
-   project settings (what's found first, what's rarely touched).
+1. **Today's new pieces on a phone** (390 px): search's restore dialog, the token builder's hours,
+   access's guardrails line, apps' Redis copy.
 2. **The next fresh look at other threads' pages**, against Linear and Vercel.
 
 Looked at and fixed on 2026-12-02:
@@ -479,6 +479,11 @@ Looked at and fixed on 2026-12-02:
   page blurs behind), and `reauth-dialog.test.tsx` covers the prompt's flow: a code confirms and
   the change runs again, Cancel leaves it refused. Access's waiting approvals and secrets' Notify
   me are anchored popovers (`role="dialog"` without `aria-modal`), as they should be.
+- An apps service's Settings (14 sections, 8,400 px, a section list that follows the scroll, as
+  Vercel's project settings are a list of sections) cut off 23 of its 55 field hints: "from..to=
+  instances, one a line, a time zone after it (UTC if none)…" and the rest of the sentence was
+  gone, with no tooltip. The shared `Field` (redis/shared.tsx, 19 files) lets a hint wrap now; no
+  other product's settings had a cut hint, so only this page changes (210 px taller).
 - Scripts each page downloads: see "Weight" (#1627, #1630). `conventions.test.ts` now also fails
   when a route's loader, head or skeleton imports a module outside a short list (it names the
   file, the line and the module).

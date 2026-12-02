@@ -1931,6 +1931,66 @@ thirty-fourth review found them in the clear.
               ROLL_PREVIEW_BYPASS: ${{ secrets.ROLL_PREVIEW_BYPASS }}
     ```
 
+    **By CI's own OIDC token instead** (Vercel's Trusted Sources): a project's rules can trust
+    issuers (`bypass_issuers`), so a job opens its private previews with the short-lived token
+    its CI signs for it, and nothing long-lived is kept in CI (nor in Terraform's state, where
+    `roll_preview_bypass` keeps the secret). A request with a token in the `x-roll-preview-oidc`
+    header gets in as one with the secret does: no cookie or redirect, the service never sees
+    the header, and the team's snapshots take it too. Its own header, not `Authorization`: that
+    one is the app's (a test signs in to it with its own), and the gate takes previews' headers
+    off every request before the app sees it. Each rule is an `issuer` (the token's `iss`, an
+    `https://` URL), an `audience` (its `aud`; `roll-previews` by default), a `subject` (its
+    `sub`, or a pattern of it with `*`) and optional `claims` (roll secrets' workload identities'
+    claim rules); at most 5. The token is checked by `roll-oidc`, the one verifier roll secrets'
+    workload identities and roll-access's trusted machine clients use, with its rules: the
+    signature against the issuer's published keys (fetched only from an issuer a rule names,
+    through rolld's guarded client, and cached as roll-oidc caches them), `iss` exactly, `aud`,
+    `exp` and `nbf` with 60 s of leeway, a lifetime of a day at most. The token itself is checked
+    at every request and its verdict never kept, so one expires on time. A shared issuer's
+    subject names one tenant (roll-oidc's rule, asked when the rules are written and again at
+    every use): `repo:*` for GitHub's is a 400, since every repo's Actions sign with GitHub's
+    keys. With GitHub's issuer (`https://token.actions.githubusercontent.com`) the subject can be
+    left out: it's then the preview's own repo on GitHub (`repo:<its mirror>:*`), so each
+    preview opens only to its own repo's jobs, and a repo that doesn't mirror GitHub opens to
+    none. A fork's preview never opens to a token, as it never does to the secret.
+
+    ```json
+    { "bypass_issuers": [{ "issuer": "https://token.actions.githubusercontent.com" }] }
+    ```
+
+    ```yaml
+    on: deployment_status
+    permissions:
+      id-token: write                 # the job may ask GitHub for its OIDC token
+    jobs:
+      e2e:
+        if: github.event.deployment_status.state == 'success' && startsWith(github.event.deployment.environment, 'preview/')
+        runs-on: ubuntu-latest
+        steps:
+          - uses: actions/checkout@v4
+          - run: |
+              ROLL_PREVIEW_OIDC=$(curl -sfH "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+                "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=roll-previews" | jq -r .value)
+              echo "::add-mask::$ROLL_PREVIEW_OIDC"
+              ROLL_PREVIEW_OIDC=$ROLL_PREVIEW_OIDC npx playwright test
+            env:
+              BASE_URL: ${{ github.event.deployment_status.environment_url }}
+              # in a fixture: page.route(new URL(baseURL).origin + '/**', r => r.continue({
+              #   headers: { ...r.request().headers(), 'x-roll-preview-oidc': process.env.ROLL_PREVIEW_OIDC } }))
+    ```
+
+    GitHub's tokens are short-lived: a suite that runs longer than one lasts asks for another.
+    **This retires the shared secret without removing it**: the secret keeps working beside the
+    rule (a request with either gets in), so a project moves CI to its token, then deletes the
+    secret (`DELETE …/bypass`, `roll preview bypass <project> --off`, or Terraform's
+    `roll_preview_bypass` removed). CI that can't get a token (another CI with no OIDC, a
+    laptop) keeps the secret. Unlike the secret, the rule isn't anyone's to outlive: it's the
+    project's, written by whoever may change its rules (as `access` is), and what a token opens
+    is decided by the issuer's subject, never by who wrote it. Services on roll apps don't take
+    a token yet: roll apps' gate on their `pv-` environment checks the secret's hash itself, and
+    needs the rule and roll-oidc's verifier of its own first
+    (`visit.rs::ci_opens_a_private_preview_with_its_oidc_token`).
+
   - **Webhooks** (Vercel's bypass in a query parameter, for what takes a URL and no header:
     Stripe's, GitHub's, Slack's): `POST …/webhooks {path, label}` (`roll preview webhook <id>
     /api/stripe --label Stripe`, the sheet's Webhooks) makes a URL of the preview's own, the
@@ -2900,8 +2960,11 @@ service's: "Notes on every preview", below).
   - **Counted.** Whatever a page sends roll to keep for a note (a picture, a replay, its
     requests, a draft) is counted, before it's read, in one write with its count: 40 an hour
     (`notes::UPLOADS_PER_HOUR`, a note's worth of each for a share link's 10 notes) per visit
-    of the team's, and per share link for all of its guests together, then a 429 until the
-    hour moves on. What waits for a note is capped per visit (the hash of the visit's own id,
+    of the team's, and per share link for all of its guests together, and 200 an hour from all of
+    a preview's pages (`notes::PREVIEW_UPLOADS_PER_HOUR`), then a 429 until the hour moves on.
+    A visit is only the id its own cookie names, so a page that makes up a new one for each
+    upload gets past the visit's 40 but not the preview's 200: that, with half an hour's wait,
+    bounds what's kept for one preview's notes (the twentieth review). What waits for a note is capped per visit (the hash of the visit's own id,
     `roll_own_<preview>`, never anything of the person), not per preview or per link, so a
     visitor sending many never pushes out another reviewer's before their note claims it. A
     request with no visit (the cookie a page load with the button gets) sends none (403).
@@ -3294,6 +3357,7 @@ type Settings = {
   note_mail: boolean;                 // mail about notes: a new one to the change's author, a reply or resolve to the note's (true)
   flags?: {name: string; options: string[]}[]; // feature flags a reviewer sets for their own view from that button's toolbar (x-roll-flags)
   oidc_audiences?: string[];          // clouds a trusted preview's own services may have roll's OIDC token for (ROLL_OIDC_URL), at most 5
+  bypass_issuers?: { issuer: string; audience?: string /* "roll-previews" */; subject?: string; claims?: Record<string, string> }[]; // CI's OIDC tokens (x-roll-preview-oidc) that open the project's private previews, as the bypass secret does, verified by roll-oidc; at most 5; subject: the token's sub or a pattern of it, naming one tenant of a shared issuer, left out only for GitHub's (https://token.actions.githubusercontent.com): the preview's own repo's mirror; never a fork's preview
   egress: "open" | "roll";            // what its services' code may reach: anything ("open"), or only roll's products on a network with no route out (see "Egress")
   egress_hosts?: string[];            // with "roll" (or egress_forks "roll", for forks): hosts outside roll still reachable through its egress proxy (api.stripe.com, *.sentry.io; at most 20)
   egress_forks: "roll" | "open";      // what a fork's preview reaches when egress is "open" (default "roll")
@@ -4060,6 +4124,13 @@ type Settings = {
   - `roll preview down [--name N] [--repo owner/name]` deletes that preview and the
     `preview/<handle>/<name>` branch: a delete push, as `up`'s, always sent (a branch already
     gone is gone).
+  - `roll preview notes <id> --post <text> [--page /path]` leaves a note on the preview's page
+    and `--reply <note> <text>` answers one, as the caller (`-` for the text reads it from
+    stdin; 1 to 4,000 characters), in the shapes roll's window posts: `POST /v1/previews/{id}/notes`
+    on a preview of no change, and a `comment` review on the change
+    (`POST /v1/code/changes/{id}/reviews`) on a change's, so it reaches the pull request as the
+    window's does. It prints the new id (`--json`: `{id}`), and the list shows it with its
+    replies (`roll-cli/tests/preview.rs::notes_posted_and_answered_from_the_cli`).
   For CI outside GitHub, `roll preview wait --change chg_…` (or `create … --wait`) blocks until
   the preview is ready and prints its URL (`--service` for another), exiting 1 if it fails, is
   deleted or isn't ready within `--timeout` (600 s): the next step tests that URL with the

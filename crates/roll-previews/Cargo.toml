@@ -31,6 +31,7 @@ roll-cluster.workspace = true
 roll-intercept.workspace = true
 roll-workspace.workspace = true
 roll-auth.workspace = true
+roll-oidc.workspace = true
 roll-secrets-ref.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -43,5 +44,6 @@ url.workspace = true
 [dev-dependencies]
 code-store.workspace = true
 pg-storage.workspace = true
+ring.workspace = true
 tempfile.workspace = true
 tower.workspace = true

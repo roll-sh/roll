@@ -85,6 +85,25 @@ impl Server {
         (o.status.success(), String::from_utf8_lossy(&o.stdout).into_owned(), String::from_utf8_lossy(&o.stderr).into_owned())
     }
 
+    /// With `input` on its stdin.
+    fn roll_stdin(&self, args: &[&str], input: &str) -> (bool, String, String) {
+        use std::io::Write;
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_roll"))
+            .current_dir(self._home.path())
+            .env("ROLL_API_URL", &self.api)
+            .env("ROLL_ADMIN_TOKEN", TOKEN)
+            .arg("preview")
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        let o = child.wait_with_output().unwrap();
+        (o.status.success(), String::from_utf8_lossy(&o.stdout).into_owned(), String::from_utf8_lossy(&o.stderr).into_owned())
+    }
+
     fn ok(&self, args: &[&str]) -> String {
         let (ok, out, err) = self.roll(args);
         assert!(ok, "roll preview {args:?} failed:\n{out}\n{err}");
@@ -318,4 +337,25 @@ fn deploy_hooks_and_metrics_from_the_cli() {
     let created = s.json(&["create", "--project", "shop", "--repo", "acme/web", "--branch", "main"]);
     let id = created["id"].as_str().unwrap();
     assert!(s.ok(&["metrics", id]).contains("no service is running"));
+}
+
+/// `roll preview notes` leaves a note on a branch's preview (kept by the preview: it previews no
+/// change) and answers it from stdin; both are listed, the reply under its note.
+#[test]
+fn notes_posted_and_answered_from_the_cli() {
+    let s = server();
+    s.ok(&["settings", "shop", "--set", "enabled=true"]);
+    let created = s.json(&["create", "--project", "shop", "--repo", "acme/web", "--branch", "main"]);
+    let id = created["id"].as_str().unwrap();
+    let note = s.json(&["notes", id, "--post", "The pay button is cut off", "--page", "/checkout"]);
+    let note = note["id"].as_str().expect("the note's id");
+    let (ok, out, err) = s.roll_stdin(&["notes", id, "--reply", note, "-"], "Fixed on the next push\n");
+    assert!(ok && out.contains(&format!("replied to {note}")), "{out}\n{err}");
+
+    let listed = s.json(&["notes", id]);
+    let n = &listed["notes"][0];
+    assert_eq!((n["id"].as_str(), n["path"].as_str(), n["note"].as_str(), n["by"].as_str()), (Some(note), Some("/checkout"), Some("The pay button is cut off"), Some("ana")), "{listed}");
+    assert_eq!(n["replies"][0]["note"], "Fixed on the next push", "{listed}");
+    let text = s.ok(&["notes", id]);
+    assert!(text.contains("/checkout  by ana: The pay button is cut off") && text.contains("↳ ana: Fixed on the next push"), "{text}");
 }
