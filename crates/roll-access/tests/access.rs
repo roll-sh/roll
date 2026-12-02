@@ -2739,6 +2739,10 @@ async fn a_link_or_a_branch_needs_rights_on_what_it_takes() {
         let scale = json!({ "run": { "scale": { "vhost": "orders", "queue": "jobs" } } });
         let (s, e) = d.call(&reader, Method::PATCH, "/v1/apps/services/svc_a", Some(scale)).await;
         assert_eq!((s, e["needs"]["product"].as_str(), e["needs"]["action"].as_str()), (StatusCode::FORBIDDEN, Some("queues"), Some("read")), "{e}");
+        // Or on a Redis queue's length: read on that Redis.
+        let scale = json!({ "run": { "scale": { "redis": "rd_jobs", "sidekiq": "default" } } });
+        let (s, e) = d.call(&reader, Method::PATCH, "/v1/apps/services/svc_a", Some(scale)).await;
+        assert_eq!((s, e["needs"]["product"].as_str(), e["needs"]["action"].as_str()), (StatusCode::FORBIDDEN, Some("redis"), Some("read")), "{e}");
         // A stream pushed to a web service: read on it (apps consumes it for the service), and write
         // with a dead-letter topic (apps appends to it).
         let push = |dead: bool| {
