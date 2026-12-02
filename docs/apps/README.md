@@ -5371,7 +5371,8 @@ scp -P 2222 dump.sql shop-prod@roll.example.com:/tmp/  # sftp's protocol (OpenSS
   runs the image's own `sftp-server` from wherever its distribution keeps it
   (`openssh-sftp-server` on Debian and Alpine), else stderr says to install it and exits 127.
   The client's environment (`SendEnv`) isn't passed.
-- **Refused:** port forwarding both ways (`ssh -L`/`-R`/`-D`, streamlocal), agent forwarding,
+- **Refused:** RSA signatures with SHA-1 (`ssh-rsa`; `rsa-sha2-256`/`512` are fine, as every
+  OpenSSH since 7.2 sends), port forwarding both ways (`ssh -L`/`-R`/`-D`, streamlocal), agent forwarding,
   X11, other subsystems, and every auth method but public keys.
 - **Audit.** Every session is `audit.exec.session` in the service's activity once it ends: who,
   the instance, the client's address, start and end, bytes each way, terminal or not, the exit

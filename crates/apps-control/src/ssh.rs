@@ -80,6 +80,16 @@ const INBOX_SPILL: usize = 32 << 20;
 const NODE_SPILL: usize = 512 << 20;
 static SPILLED: AtomicUsize = AtomicUsize::new(0);
 
+/// The signature algorithms taken (and advertised in `server-sig-algs`): never `ssh-rsa`'s SHA-1.
+const KEY_ALGORITHMS: &[russh::keys::Algorithm] = &[
+    russh::keys::Algorithm::Ed25519,
+    russh::keys::Algorithm::Ecdsa { curve: russh::keys::EcdsaCurve::NistP256 },
+    russh::keys::Algorithm::Ecdsa { curve: russh::keys::EcdsaCurve::NistP384 },
+    russh::keys::Algorithm::Ecdsa { curve: russh::keys::EcdsaCurve::NistP521 },
+    russh::keys::Algorithm::Rsa { hash: Some(russh::keys::HashAlg::Sha512) },
+    russh::keys::Algorithm::Rsa { hash: Some(russh::keys::HashAlg::Sha256) },
+];
+
 /// What the `sftp` subsystem runs: the image's own `sftp-server`, wherever its distribution puts
 /// it, or a clear refusal.
 const SFTP: &str = r#"for p in /usr/lib/openssh/sftp-server /usr/libexec/openssh/sftp-server /usr/lib/ssh/sftp-server /usr/libexec/ssh/sftp-server /usr/libexec/sftp-server /usr/lib/sftp-server /usr/sbin/sftp-server; do if [ -x "$p" ]; then exec "$p"; fi; done; if command -v sftp-server >/dev/null 2>&1; then exec sftp-server; fi; echo "roll: this image has no sftp-server (install openssh-sftp-server; or use scp -O, or rsync, with scp or rsync in the image)" >&2; exit 127"#;
@@ -156,6 +166,7 @@ impl Apps {
             keepalive_interval: Some(Duration::from_secs(30)),
             keepalive_max: 4,
             nodelay: true,
+            preferred: russh::Preferred { key: std::borrow::Cow::Borrowed(KEY_ALGORITHMS), ..russh::Preferred::DEFAULT },
             ..Default::default()
         });
         let limits = Arc::new(Limits::default());
@@ -450,11 +461,20 @@ impl russh::server::Handler for Conn {
     }
 
     async fn auth_publickey_offered(&mut self, user: &str, offer: russh::server::PublicKeyOffer<'_>) -> std::result::Result<Auth, Self::Error> {
+        if !KEY_ALGORITHMS.contains(offer.algorithm) {
+            self.refused += 1;
+            return self.refuse_or(false);
+        }
         let found = self.who(user, offer.public_key, false).await.is_some();
         self.refuse_or(found)
     }
 
     async fn auth_publickey(&mut self, user: &str, key: russh::server::VerifiedPublicKey<'_>) -> std::result::Result<Auth, Self::Error> {
+        // A signature in an algorithm not offered here (`ssh-rsa`'s SHA-1) is refused whatever key.
+        if !KEY_ALGORITHMS.contains(key.algorithm) {
+            self.refused += 1;
+            return self.refuse_or(false);
+        }
         let Some((person, dest)) = self.who(user, key.public_key, true).await else { return self.refuse_or(false) };
         // Their other connections count here only: it isn't a failed sign-in.
         let Some(place) = self.limits.sign_in(&person) else { return Ok(Auth::reject()) };
