@@ -5379,7 +5379,8 @@ scp -P 2222 dump.sql shop-prod@roll.example.com:/tmp/  # sftp's protocol (OpenSS
   started get SIGHUP, then SIGKILL 5 s later whether or not the command itself has exited by then
   (what it started may ignore SIGHUP: `nohup`): Docker doesn't end an exec when its connection
   closes. rolld signals the exec's process group on the host when it may (same pid namespace,
-  allowed to); otherwise a second exec in the container, as the container's own user, signals
+  allowed to, and the container under runc, crun or youki: under gVisor's `runsc` the exec's
+  pid on the host can be a helper of the sandbox's); otherwise a second exec in the container, as the container's own user, signals
   every process carrying the session's `ROLL_EXEC_SESSION` (set on each shell and command), and
   rolld warns when a KILL finds none while the exec still runs. Not root: without
   `CAP_SYS_PTRACE` root can't read another user's `/proc/<pid>/environ`, so in an image with a

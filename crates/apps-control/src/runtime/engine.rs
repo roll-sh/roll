@@ -17,7 +17,7 @@ use serde::Deserialize;
 use std::path::PathBuf;
 
 /// What every exec's processes carry in their environment, with a value of the exec's own: how
-/// [`Engine::exec_signal`] finds them in the container when it can't reach them from here.
+/// [`Engine::sweep`] finds them in the container when rolld can't reach them from here.
 const SESSION_VAR: &str = "ROLL_EXEC_SESSION";
 
 /// An exec's id as [`super::Shell`] and [`super::Exec`] carry it: Docker's, and its marker.
@@ -33,20 +33,26 @@ struct Found {
     container: String,
 }
 
-/// `signal` to the process group of `pid` on this host, when the process there is the
-/// container's (rolld in another pid namespace, or on macOS, sees another or none) and rolld may
-/// signal it: whether it went.
-fn signal_host_group(pid: i32, container: &str, signal: super::ExecSignal) -> bool {
+/// Whether the process `pid` on this host is in `container`'s cgroup: rolld in another pid
+/// namespace (or on macOS) sees another process there, or none.
+fn host_pid_in(pid: i32, container: &str) -> bool {
     if pid <= 1 || container.len() < 12 {
         return false;
     }
-    match std::fs::read_to_string(format!("/proc/{pid}/cgroup")) {
-        Ok(cgroup) if cgroup.contains(container) => {}
-        _ => return false,
-    }
+    std::fs::read_to_string(format!("/proc/{pid}/cgroup")).is_ok_and(|cgroup| cgroup.contains(container))
+}
+
+/// `signal` to the process group of `pid` on this host: whether rolld may and it went.
+fn signal_host_group(pid: i32, signal: super::ExecSignal) -> bool {
     // SAFETY: kill(2) takes no pointers; a negative pid is the process group.
     unsafe { libc::kill(-pid, signal.number()) == 0 }
 }
+
+/// OCI runtimes whose containers' processes are this kernel's own, so an exec's `Pid` is the
+/// command's process. Under gVisor (`runsc`) or a VM runtime it may be a helper of the sandbox's
+/// on the host, in the container's cgroup.
+const KERNEL_RUNTIMES: [&str; 5] = ["", "runc", "crun", "youki", "io.containerd.runc.v2"];
+
 use std::time::Duration;
 use tokio::net::UnixStream;
 
@@ -222,7 +228,7 @@ impl Engine {
             #[serde(rename = "Id")]
             id: String,
         }
-        // Its processes carry a marker of their own, by which [`Engine::exec_signal`] finds them in
+        // Its processes carry a marker of their own, by which [`Engine::sweep`] finds them in
         // the container; the id callers get carries it too.
         let mut marker = [0u8; 16];
         getrandom::fill(&mut marker).map_err(|e| anyhow::anyhow!("system randomness: {e}"))?;
@@ -312,7 +318,7 @@ impl Engine {
     /// container carrying the exec's [`SESSION_VAR`] ([`Engine::sweep`]). A KILL always sweeps
     /// too, after the group: what left the group (`setsid`) still carries the marker.
     async fn signal_found(&self, found: &Found, marker: &str, signal: super::ExecSignal) -> anyhow::Result<()> {
-        let host = found.running && signal_host_group(found.pid, &found.container, signal);
+        let host = found.running && host_pid_in(found.pid, &found.container) && self.kernel_runtime(&found.container).await && signal_host_group(found.pid, signal);
         if host && signal != super::ExecSignal::Kill {
             return Ok(());
         }
@@ -321,6 +327,24 @@ impl Engine {
             tracing::warn!(container = %found.container, "apps: an exec outlived its session and its KILL sweep matched no process (they dropped ROLL_EXEC_SESSION, or run as another user than the container's)");
         }
         Ok(())
+    }
+
+    /// Whether `container` runs under one of the [`KERNEL_RUNTIMES`] (its `HostConfig.Runtime`).
+    async fn kernel_runtime(&self, container: &str) -> bool {
+        #[derive(Deserialize)]
+        struct Container {
+            #[serde(rename = "HostConfig")]
+            host: Host,
+        }
+        #[derive(Deserialize)]
+        struct Host {
+            #[serde(rename = "Runtime", default)]
+            runtime: String,
+        }
+        match self.call(Method::GET, &Self::container(container, "json")).await {
+            Ok((_, body)) => serde_json::from_slice::<Container>(&body).is_ok_and(|c| KERNEL_RUNTIMES.contains(&c.host.runtime.as_str())),
+            Err(_) => false,
+        }
     }
 
     /// `signal` to every process in `container` carrying an exec's `marker`, through a second
