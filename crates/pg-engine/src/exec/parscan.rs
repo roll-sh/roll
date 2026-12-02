@@ -1917,9 +1917,9 @@ impl<'c> Reader<'c> {
     }
 
     /// `next_row` of a reader of column blocks' rows without `Pre` (storage format 5,
-    /// `run_rows_cols`): a row of a column block decoded from its columns into `out`
-    /// (`Decode::row_cols`; Some(None)), never made; any other row's key and bytes.
-    fn next_col_row(&mut self, d: &Decode, out: &mut Row, scratch: &mut Vec<u8>) -> Option<Result<Option<(&[u8], &[u8])>>> {
+    /// `run_rows_cols`): the row's key, and a row of a column block decoded from its columns
+    /// into `out` (`Decode::row_cols`; None), never made; any other row's bytes.
+    fn next_col_row(&mut self, d: &Decode, out: &mut Row, scratch: &mut Vec<u8>) -> Option<Result<(&[u8], Option<&[u8]>)>> {
         if self.left == 0 {
             return None;
         }
@@ -1946,8 +1946,8 @@ impl<'c> Reader<'c> {
         self.batch.advance();
         let key = self.batch.key(i);
         Some(match l.row_of(i) {
-            Some((blk, row)) => d.row_cols(key, blk, row, out, scratch).map(|_| None),
-            None => Ok(Some(self.batch.get(i))),
+            Some((blk, row)) => d.row_cols(key, blk, row, out, scratch).map(|_| (key, None)),
+            None => Ok((key, Some(self.batch.get(i).1))),
         })
     }
 
@@ -2783,11 +2783,15 @@ fn run_job<'d>(
 
 /// `run_job` over any run of rows (an inline scan's slice of a chunk).
 #[allow(clippy::too_many_arguments)]
-/// Whether `run_rows_cols` takes a scan's rows: nothing but its columns read from a row (no
-/// filter, no value computed over it, no bounded sort, not an index-only scan's entries, no
-/// distance read from the stored bytes).
+/// Rows of column blocks `run_rows_cols` decoded from their columns (tests check it ran).
+pub static COL_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether `run_rows_cols` takes a scan's rows: nothing read from a row's bytes but its
+/// columns (no filter, no bounded sort, not an index-only scan's entries, no distance read
+/// from the stored bytes: values computed over the row, a hash join's build keys, come from
+/// its columns, `Decode::with_extra`).
 fn cols_rows_fit(d: &Decode) -> bool {
-    d.filter.is_none() && !d.filtered && d.extra.is_empty() && d.topk.is_none() && d.ios.is_none() && d.need_raw.is_none() && d.raw.is_empty()
+    d.filter.is_none() && !d.filtered && d.topk.is_none() && d.ios.is_none() && d.need_raw.is_none() && d.raw.is_empty()
 }
 
 /// `run_rows` of a scan of column blocks (storage format 5) without batch kernels (`Pre`), its
@@ -2813,15 +2817,22 @@ fn run_rows_cols(scan: &mut Reader<'_>, out: Sender<Msg>, d: &Decode, stopped: &
             return false;
         }
         read += 1 + fill_passed.take() as u32;
-        let row = match got {
-            Ok(None) => row,
-            Ok(Some((key, bytes))) => match lazy.splice(key, bytes, mask.map(|m| &m[..])).and_then(|b| d.row_with(key, &b, mask)) {
-                Ok(r) => r,
-                Err(e) => {
-                    err = Some(e);
-                    break;
+        let made = got.and_then(|(key, bytes)| {
+            let row = match bytes {
+                None => {
+                    COL_ROWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    row
                 }
-            },
+                Some(bytes) => lazy.splice(key, bytes, mask.map(|m| &m[..])).and_then(|b| d.row_with(key, &b, mask))?,
+            };
+            // (`need_raw` unset: the values computed read the row alone, not its bytes.)
+            match d.extra.is_empty() {
+                true => Ok(row),
+                false => d.with_extra(key, &[], row, true, lazy),
+            }
+        });
+        let row = match made {
+            Ok(r) => r,
             Err(e) => {
                 err = Some(e);
                 break;
