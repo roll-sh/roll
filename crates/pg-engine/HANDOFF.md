@@ -25182,6 +25182,98 @@ prefix. (3) Storage's ~80 instructions a row in each of the two range reads (`ru
 `fill_batch_rows`): the index's entries are made into rows of a batch only for `fetch_dense_ref` to read their data
 keys back.
 
+## Analytic CPU, round 23: a serial nested loop's inner index scans a batch of outer rows at a time (agent 360)
+
+BENCH "Analytic CPU, round 23" has the tables. The brief: q02 (1.83x pgrust), q11 (1.67x PostgreSQL) and q20 (1.66x
+PostgreSQL) on the shipped build, the three largest rows of the 2026-12-01 standing nobody owned, from agent 359's
+profiles; behaviour, plans, scan counts and EXPLAIN ANALYZE as PostgreSQL 18.6's. This section is the first candidate
+(q02's and q11's nested loops); the later ones have their own.
+
+**What changed** (`exec/nodes.rs`, `exec/mod.rs`, `exec/agg.rs`, `exec/lookup.rs`; cand/a360).
+
+- **`Node::read_whole`** (`exec/mod.rs`): a reader that will read every row of its input and stops for nothing but
+  an error says so before the first row: a planned hash join's build (`HashJoinNode::build_hashed`) and an
+  aggregation that reads its input before a group goes out (`AggNode::run`, when no parallel scan aggregates in
+  parts). Projections and filters pass it on (a row of theirs for a row of the input's, or fewer); a nested loop
+  passes it to its outer side. A hash join does not pass it to its outer side (ExecHashJoin reads no outer row
+  when the inner side is empty).
+- **`NestLoopNode::ahead`** (`Ahead`, `start_ahead`, `ahead_step`). An inner or left nested loop told so, whose
+  serial form would rescan its inner side per outer row (`streams`: parameters, no Memoize, not under EXPLAIN
+  ANALYZE) and whose inner side is a scan `Lookup::new` takes (a plain btree index scan by equality with the outer
+  row's values, kernels for its filter and the join condition, a table not modelled or all-visible, a transaction
+  that has written nothing: what a parallel scan's workers run as a lookup stage), reads a batch of outer rows
+  first and then their inner rows by `Lookup::batch`: the index entries in key order, every entry's row by one
+  sorted multi-get, the filter over the stored values, the columns the join reads decoded once. The joined rows
+  are made from the outer row and the batch's values in the serial join's order (`pick`: only the columns a
+  projection above takes, as before); the scans are counted after each batch (`Lookup::flush`: one index scan an
+  outer row, the rows fetched), so a query that fails later has counted the scans of the batches read. The outer
+  rows read ahead are at most 64 (`AHEAD_MAX`, the pipelines' `LOOKUP_BATCH`), as many as fetch about 128 inner
+  rows going by the batch before (`AHEAD_ROWS`; the first batch is one outer row).
+- **Only where reading ahead shows in nothing.** The outer side is read ahead of the inner scans of the rows
+  before it: not when its plan has a volatile function, a function of the user's (a stable one may raise a
+  notice) or a data change (`plan_silent`). The inner scans themselves have no effect but their counts.
+- **A batch the lookup can't decide goes to the serial join.** A key or a filter a kernel leaves to `eval` (an
+  overflow: the serial join raises the error at its row), or more index entries than a batch holds
+  (`AHEAD_ENTRIES` 4,096, `LookupScratch::bound`: `Lookup::batch` stops reading entries there and gives every
+  outer row back): the batch's counts are dropped (`Lookup::drop_counts`) and its outer rows go through the join
+  as it was, one at a time, the inner scan node rescanned for each. The batches go on after it; three such
+  batches running end them for the rest of the join. So a key with a million rows is read a few rows at a time,
+  as before, and the rows a batch holds are bounded (64 outer rows, 4,096 entries).
+- **A NULL key counts no index scan** (`Lookup::rows_under`, `batch`, `batch_cols`). The lookup counted one
+  ("the scan still counts"); PostgreSQL 18.6's `_bt_first` returns before `pgstat_count_index_scan` when the keys
+  can't be satisfied (`qual_ok`), and roll's scan node counts none either. The golden has it from PostgreSQL:
+  404 outer rows, one with a NULL key, `idx_scan` 403 a query. This changes the parallel lookups' count too (the
+  same rule holds for a worker's scan); no test had a NULL outer key over a lookup.
+
+**What the profile's premise turned out to be.** 359's reading was that the build side's 1,984 scans visit 158,720
+blocks where the table has 30,000, so its rows should be read in the table's order. Measured (plain dist, n2 with
+the batch size a run-time knob): the batches take q02 from 2.173 G to 1.944 G at 128 inner rows a batch, 1.964 at
+512, 1.972 at 2,048, 1.990 at 16,384 and 1.938 with all 1,984 outer rows in one batch (the table's order); q11
+0.727 -> 0.632 / 0.647 / 0.651 / 0.657 / 0.656. The instructions are in the scan node's per-row path, not in the
+block visits: the lookup's batch pays them once a batch. And the cycles go the other way: at 16,384 rows a batch
+q02 took 4 to 11% more cycles than the join rescanning its inner side (three alternations of one binary, lane C
+at 7.7 foreign cores; a cycles profile has `Lookup::multi_get` at 1,379 samples where `get_sorted_snap` had 843,
+`Lookup::add` and the block seeks 700 more: a batch's rows are decoded long after its multi-get sought them, out
+of the cache). So the batch is small, and the whole-table order was dropped.
+
+**Tests.** `tests/sql/a360_nestloop_batches.sql` (golden, recorded from PostgreSQL 18.6; a 425,000-row table,
+past the heap model): the join under an aggregate, grouped over a left join with an inner filter, a join
+condition reading the outer row, the joined rows in the join's order (`string_agg` without ORDER BY), as a hash
+join's build side (PostgreSQL's plan: the Hash over the Nested Loop; its rows and a count), as a hash join's
+outer side (read as the probes ask), an error in a key at a late outer row, a key with 5,003 rows among the outer
+rows' and a NULL key; the plans and `idx_scan` / `idx_tup_read` / `idx_tup_fetch` after each group. `parallel_scan::parallel_lookups_match_serial`
+(`serial_batches_match_rescans`): eight queries run as batches (`lookup::serial_started`) and inside a
+transaction that has written (no `Txn::store_reader`: the join rescans, `INDEX_RESCANS`), the same rows in the
+same order and the same index counts; NULL keys; the failing key; a key with 6,003 rows (its batch's outer rows
+rescan, the batches go on).
+
+**Measured** (BENCH has the tables; plain dist b1 = origin's `cf831a2d92` against c1). The 22, two passes each:
+q02 2.1659 -> 1.9481 G (-10.06%), q11 0.7251 -> 0.6324 G (-12.79%), every other query within +-0.23%, the 22
+72.312 -> 72.024 G (-0.40%), hashes equal in every pass, peak memory level. Cycles, three alternated pairs on a
+lane at 6-7 foreign cores: q02 -11 to -16%, q11 -7 to -17%. q02's, q11's and q20's statistics rows and EXPLAIN
+ANALYZE output are b1's line for line at the default work_mem and at 256 kB, but for one heap block of `customer`
+read (a cache miss) by the first query after a server start: the lookup's walk reads on into the block after its
+range, and a block read from its file counts for the relation of its last key (`storage::note_read`). Point select
+and range reads level. `crash-binary.py` (seed 1, 7 rounds) ok. `quick-check.sh` with `QC_CHECKED=1` on the code
+(`6de547c575`): all ok, 421 tests in 10 binaries in both builds, regress 51,148 / 51,150 with none newly differing,
+isolation 1,647 / 1,648, pg_dump 14,609; the golden was recorded again after it (its hash join cases) and passes
+`golden`, `golden_shuffled` and `golden_wire` on that build.
+
+**Dropped.** The table's order for the build side's rows (the brief's item 1 as 359 put it): every outer row in
+one batch is 0.3% fewer instructions than 128 rows a batch and costs cycles (above), and it would hold the build
+side's rows twice. The knob builds' patch is `~/.cache/a360/patches/wip-ahead-1.patch`.
+
+**Two plans that are not PostgreSQL's** (found recording the golden, not this change's and not fixed: the
+planner's). With the golden's tables, `SELECT count(*) .. FROM a360_x x JOIN (a360_o o JOIN a360_f f ON f.k = o.k)
+ON f.k = x.id % 400`: PostgreSQL 18.6 hashes the nested loop and probes with `a360_x`, roll hashes `a360_x`. And
+with `join_collapse_limit = 1` and `WHERE o.k IN (50, 150, 300) AND x.w % 250 = 0` on the same join: PostgreSQL
+keeps the written order (the Hash over the nested loop), roll joins `x` to `o` first by the equivalence
+`o.k = x.id % 400` and loops over `f` last, the plan PostgreSQL makes without the limit.
+
+**Left** (the brief's other items are the next candidates). The merged-profile PGO pair for this change. A hash
+join's outer side and a sort's input could pass `read_whole` on when the join's inner side is known not to be
+empty. Semi and anti joins and a small table's unique key (`Lookup::batches` false) stay with the serial join here.
+
 ## Analytic CPU, round 22: the keyed walk over newer versions in L0 or the memtable; a probe's keyed scan through the walk (agent 352)
 
 BENCH "Analytic CPU, round 22" has the tables. Round 21's "Left" items 1 (a dense bitmap over a table with newer
