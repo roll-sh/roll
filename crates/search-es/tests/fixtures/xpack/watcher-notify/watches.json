@@ -1,0 +1,10 @@
+{
+ "sent": {"trigger":{"schedule":{"interval":"1h"}},"input":{"simple":{"count":3,"host":"db-1"}},"actions":{
+  "chat":{"slack":{"account":"ops","message":{"to":["#ops","@alice"],"text":"{{ctx.watch_id}}: {{ctx.payload.count}} errors on {{ctx.payload.host}}","attachments":[{"title":"Errors","text":"count {{ctx.payload.count}}","color":"danger"}]}}},
+  "page":{"pagerduty":{"account":"pd","description":"{{ctx.payload.count}} errors","incident_key":"errs-{{ctx.payload.host}}","attach_payload":true,"contexts":[{"type":"link","href":"https://example.com/d","text":"dash"}]}},
+  "mail":{"email":{"account":"mail","to":["ops@example.com","Bob <bob@example.com>"],"cc":"carol@example.com","subject":"{{ctx.watch_id}} fired","body":{"text":"{{ctx.payload.count}} errors","html":"<b>{{ctx.payload.count}}</b> errors"},"priority":"high"}}}},
+ "refused": {"trigger":{"schedule":{"interval":"1h"}},"input":{"simple":{"count":3}},"actions":{
+  "chat":{"slack":{"message":{"to":["#ok","#fail"],"text":"x {{ctx.payload.count}}"}}},
+  "page":{"pagerduty":{"description":"d","incident_key":"fail-{{ctx.watch_id}}","event_type":"resolve"}},
+  "mail":{"email":{"to":["ok@example.com","reject@example.com"],"subject":"s","body":"b"}}}}
+}

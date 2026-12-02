@@ -82,6 +82,9 @@ pub struct Runtime {
     pub connector_syncs: entsearch::sync::Syncs,
     /// OpenSearch alerting monitors running right now ([`crate::opensearch::alerting::Runs`]).
     pub alerting_runs: crate::opensearch::alerting::Runs,
+    /// Watches running a scheduled execution right now, each a task of its own off the job loop
+    /// (their actions may wait on slow servers).
+    pub watcher_runs: crate::opensearch::alerting::Runs,
     /// What the audit log records, as of a state version ([`security::audit::snapshot`]).
     pub audit: parking_lot::Mutex<Option<(u64, std::sync::Arc<security::audit::Snapshot>)>>,
     /// Chat answers' limits ([`chat::limits`]).

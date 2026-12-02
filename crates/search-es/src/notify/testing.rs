@@ -13,7 +13,8 @@ pub struct Request {
     pub body: String,
 }
 
-/// An HTTP endpoint answering `200 ok` (`202` and JSON on `/v2/enqueue`, `404` on a path with
+/// An HTTP endpoint answering `200 ok` (`202` and JSON on `/v2/enqueue`; `404` on a path with
+/// `fail` or a Slack message to `#fail`; `401` to a PagerDuty event whose dedup key starts with
 /// `fail`): its port and what it took.
 pub async fn http() -> (u16, UnboundedReceiver<Request>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -41,14 +42,18 @@ pub async fn http() -> (u16, UnboundedReceiver<Request>) {
                 let mut body = vec![0u8; len];
                 r.read_exact(&mut body).await.unwrap();
                 let line = line.trim_end().to_string();
-                let resp: &[u8] = if line.contains("fail") {
+                let body = String::from_utf8(body).unwrap();
+                // As the capture's fakes answer (tests/fixtures/xpack/watcher-notify/fakes.py).
+                let resp: &[u8] = if line.contains("fail") || body.contains(r##""channel":"#fail""##) {
                     b"HTTP/1.1 404 Not Found\r\ncontent-type: text/html\r\ncontent-length: 15\r\nconnection: close\r\n\r\nno_such_channel"
+                } else if line.contains("/v2/enqueue") && body.contains(r#""dedup_key":"fail"#) {
+                    b"HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: 26\r\nconnection: close\r\n\r\n{\"status\":\"unauthorized\"}\n"
                 } else if line.contains("/v2/enqueue") {
                     b"HTTP/1.1 202 Accepted\r\ncontent-type: application/json\r\ncontent-length: 21\r\nconnection: close\r\n\r\n{\"status\":\"success\"}\n"
                 } else {
                     b"HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok"
                 };
-                let _ = tx.send(Request { line, body: String::from_utf8(body).unwrap() });
+                let _ = tx.send(Request { line, body });
                 let _ = r.get_mut().write_all(resp).await;
             });
         }

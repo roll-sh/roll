@@ -33,6 +33,14 @@ pub const MAX_EMAIL_BYTES: usize = 2 * 1024 * 1024;
 /// The most recipients one message names (an email's `to`, `cc` and `bcc`; a Slack message's
 /// `to`; an email channel's recipients and groups).
 pub const MAX_RECIPIENTS: usize = 50;
+/// The most one Slack action may take to deliver, every recipient together: a slow server never
+/// holds a watch's run longer.
+pub const SLACK_BUDGET: std::time::Duration = std::time::Duration::from_secs(30);
+/// The most one email delivery may take (a Watcher action, or an `email` channel's message to
+/// all its recipients).
+pub const EMAIL_BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+/// The most one SMTP session may take (an account's `smtp.timeout` is held under it).
+pub const SMTP_SESSION_MAX: std::time::Duration = std::time::Duration::from_secs(30);
 /// PagerDuty's Events API v2.
 pub const PAGERDUTY_EVENTS: &str = "https://events.pagerduty.com/v2/enqueue";
 /// Node setting: where PagerDuty events go instead of [`PAGERDUTY_EVENTS`] (tests only; still
@@ -121,6 +129,36 @@ pub fn account_names(cluster: &crate::Cluster, st: &crate::meta::ClusterState, t
 /// An account's setting `xpack.notification.<ty>.account.<name>.<key>` ([`setting`]).
 pub fn account_setting(cluster: &crate::Cluster, st: &crate::meta::ClusterState, ty: &str, name: &str, key: &str) -> Option<String> {
     setting(cluster, st, &format!("xpack.notification.{ty}.account.{name}.{key}"))
+}
+
+/// Whether `v` as JSON would take more than `limit` bytes, estimated without writing it (strings
+/// and keys by their length, a little for punctuation and scalars) and stopping as soon as it
+/// knows: a large payload is refused before it's copied.
+pub fn json_exceeds(v: &crate::json::Value, limit: usize) -> bool {
+    use crate::json::Value;
+    let mut size = 0usize;
+    let mut stack = vec![v];
+    while let Some(v) = stack.pop() {
+        size += match v {
+            Value::Str(s) => s.len() + 2,
+            Value::Arr(a) => {
+                stack.extend(a.iter());
+                2 + a.len()
+            }
+            Value::Obj(m) => {
+                for (k, x) in m {
+                    size += k.len() + 3;
+                    stack.push(x);
+                }
+                2 + m.len()
+            }
+            _ => 5,
+        };
+        if size > limit {
+            return true;
+        }
+    }
+    false
 }
 
 /// The bytes `s` takes, refused past `max` (`what` names it).

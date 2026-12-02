@@ -432,11 +432,17 @@ async fn email_channel_sends_through_its_smtp_account() {
     cfg.node_settings.push((crate::opensearch::notifications::ALLOW_PRIVATE.into(), "true".into()));
     cfg.node_settings.push((crate::notify::smtp::EXTRA_ROOTS.into(), smtp.ca.clone()));
     let c = Arc::new(Cluster::open(cfg, Arc::new(MemoryStore::new())).await.unwrap());
-    ok(&c, "PUT", "/_cluster/settings", r#"{"persistent":{"opensearch.notifications.core.email.mailer.username":"bob","opensearch.notifications.core.email.mailer.password":"os-pw-4"}}"#).await;
+    let creds = r#"{"persistent":{"opensearch.notifications.core.email.mailer.username":"bob","opensearch.notifications.core.email.mailer.password":"os-pw-4"}}"#;
+    // Credentials are bound to the account's server: there must be one to bind them to.
+    assert_eq!(call(&c, "PUT", "/_cluster/settings", creds).await.0, 400);
+    let port = smtp.port;
+    let account = |host: &str| format!(r#"{{"config":{{"name":"mailer","config_type":"smtp_account","smtp_account":{{"host":"{host}","port":{port},"method":"start_tls","from_address":"alerts@example.com"}}}}}}"#);
+    ok(&c, "POST", "/_plugins/_notifications/configs", &account("127.0.0.1").replacen("{\"config\"", "{\"config_id\":\"smtp1\",\"config\"", 1)).await;
+    ok(&c, "PUT", "/_cluster/settings", creds).await;
     let shown = ok(&c, "GET", "/_cluster/settings?flat_settings=true", "").await;
     assert_eq!(shown.pointer(&["persistent", "opensearch.notifications.core.email.mailer.password"]), Some(&Value::from("::es_redacted::")));
-    let port = smtp.port;
-    ok(&c, "POST", "/_plugins/_notifications/configs", &format!(r#"{{"config_id":"smtp1","config":{{"name":"mailer","config_type":"smtp_account","smtp_account":{{"host":"127.0.0.1","port":{port},"method":"start_tls","from_address":"alerts@example.com"}}}}}}"#)).await;
+    // Their name is the account's: no second account takes it.
+    assert_eq!(call(&c, "POST", "/_plugins/_notifications/configs", &account("attacker.example")).await.0, 400);
     ok(&c, "POST", "/_plugins/_notifications/configs", r#"{"config_id":"grp1","config":{"name":"oncall","config_type":"email_group","email_group":{"recipient_list":[{"recipient":"g1@example.com"}]}}}"#).await;
     ok(&c, "POST", "/_plugins/_notifications/configs", r#"{"config_id":"mail","config":{"name":"ops-mail","config_type":"email","email":{"email_account_id":"smtp1","recipient_list":[{"recipient":"ops@example.com"}],"email_group_id_list":["grp1"]}}}"#).await;
     let (s, v) = call(&c, "POST", "/_plugins/_notifications/configs", r#"{"config":{"name":"x","config_type":"email","email":{"email_account_id":"smtp1","recipient_list":[{"recipient":"notanemail"}]}}}"#).await;
@@ -464,4 +470,10 @@ async fn email_channel_sends_through_its_smtp_account() {
     assert!(reason.contains(r#"{"recipient":"reject@example.com","delivery_status":{"status_code":"502","status_text":"sendEmail Error, status:Invalid Addresses"}}"#), "{reason}");
     assert!(reason.contains(r#""delivery_status":{"status_code":"207","status_text":"Errors"}"#), "{reason}");
     assert!(!format!("{:?}", c.state().metadata).contains("os-pw-4"), "stored in the clear");
+    // Pointed at another server, the account's credentials stay with the one they were set for.
+    while smtp.rx.try_recv().is_ok() {}
+    ok(&c, "PUT", "/_plugins/_notifications/configs/smtp1", &account("localhost")).await;
+    let (s, v) = call(&c, "POST", "/_plugins/_notifications/feature/test/mail", "").await;
+    assert!(s >= 400 && v.to_json().contains("set it again"), "{s} {}", v.to_json());
+    assert!(smtp.rx.try_recv().is_err(), "sent to the new server");
 }

@@ -1194,7 +1194,20 @@ pub async fn put_settings(ctx: &Ctx<'_>) -> EsResult<Reply> {
         crate::notify::secure::Change::Set(k, _) | crate::notify::secure::Change::Keep(k) => Some(k.clone()),
         _ => None,
     }).collect();
-    let secure = crate::notify::secure::seal_changes(ctx.cluster, secure)?;
+    // An SMTP credential is bound to the server its account names once this update applies.
+    let st = ctx.state();
+    let setting = |k: &str| -> Option<String> {
+        for s in [&transient, &persistent] {
+            match s.get_value(k) {
+                Some(crate::meta::settings::SettingValue::Str(v)) => return Some(v.clone()),
+                Some(crate::meta::settings::SettingValue::Null) => return ctx.cluster.config.node_setting(k).map(str::to_string),
+                _ => {}
+            }
+        }
+        st.metadata.cluster_setting(k).or_else(|| ctx.cluster.config.node_setting(k)).map(str::to_string)
+    };
+    let secure = crate::notify::secure::seal_changes(ctx.cluster, secure, &|k| crate::notify::secure::target_for(&st, k, &setting))?;
+    drop(st);
     cluster_settings::validate_update_in(ctx.cluster.dialect, "persistent", &persistent)?;
     cluster_settings::validate_update_in(ctx.cluster.dialect, "transient", &transient)?;
     // A remote naming a roll search cluster: only one of this cluster's owner.

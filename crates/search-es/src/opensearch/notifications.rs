@@ -236,6 +236,7 @@ async fn put(ctx: &Ctx<'_>, update: Option<String>) -> EsResult<Reply> {
         Some(id) => id.clone(),
         None => body.get("config_id").map(Value::to_es_string).filter(|s| !s.is_empty()).unwrap_or_else(crate::meta::names::time_based_id),
     };
+    let smtp_name = (config.get("config_type").and_then(Value::as_str) == Some("smtp_account")).then(|| config.get("name").map(Value::to_es_string).unwrap_or_default());
     let now = ctx.now_ms;
     let out = id.clone();
     ctx.cluster
@@ -247,6 +248,14 @@ async fn put(ctx: &Ctx<'_>, update: Option<String>) -> EsResult<Reply> {
                 (_, Some(o)) => o.get("created_time_ms").and_then(Value::as_i64).unwrap_or(now),
                 (None, None) => now,
             };
+            // An smtp_account's credentials are keyed by its name: two must never share one.
+            if let Some(n) = &smtp_name
+                && st.metadata.xpack.iter(CONFIGS).any(|(other, r)| {
+                    *other != id && r.pointer(&["config", "config_type"]).and_then(Value::as_str) == Some("smtp_account") && r.pointer(&["config", "name"]).and_then(Value::as_str) == Some(n.as_str())
+                })
+            {
+                return Err(EsError::illegal_argument(format!("an smtp_account is named [{n}] already: its credentials (opensearch.notifications.core.email.{n}.*) are keyed by that name")));
+            }
             let rec = obj! { "config_id" => id.clone(), "last_updated_time_ms" => now, "created_time_ms" => created, "config" => Value::Obj(config) };
             store::put(st, CONFIGS, &id, rec, now).map(|_| ())
         })
@@ -545,21 +554,18 @@ async fn send_email(cluster: &Cluster, id: &str, name: &str, data: &Map, subject
         Some("start_tls") => crate::notify::smtp::Tls::StartTls,
         _ => return Err(fail(400, format!("roll search sends mail only over TLS: set smtp account {account_id}'s method to ssl or start_tls"))),
     };
+    let host = smtp.get("host").map(Value::to_es_string).unwrap_or_default();
+    let port = smtp.get("port").and_then(Value::as_i64).and_then(|p| u16::try_from(p).ok()).unwrap_or(587);
+    // The credentials open only for the server they were set for (`notify::secure`).
+    let target = crate::notify::secure::target(&host, port);
     let key = |k: &str| format!("{}{account_name}.{k}", crate::notify::secure::OS_EMAIL);
-    let creds = (crate::notify::secure::open(cluster, &key("username")), crate::notify::secure::open(cluster, &key("password")));
+    let creds = (crate::notify::secure::open(cluster, &key("username"), Some(&target)), crate::notify::secure::open(cluster, &key("password"), Some(&target)));
     let (user, password) = match creds {
         (Ok(Some(u)), Ok(Some(p))) => (u.expose().to_string(), p),
         (Err(e), _) | (_, Err(e)) => return Err(fail(400, e.reason().to_string())),
         _ => return Err(fail(400, format!("roll search sends mail only through an account that signs in: set the secure settings [{}] and [{}]", key("username"), key("password")))),
     };
-    let account = crate::notify::smtp::Account {
-        host: smtp.get("host").map(Value::to_es_string).unwrap_or_default(),
-        port: smtp.get("port").and_then(Value::as_i64).and_then(|p| u16::try_from(p).ok()).unwrap_or(587),
-        tls,
-        user,
-        password,
-        timeout: std::time::Duration::from_secs(60),
-    };
+    let mut account = crate::notify::smtp::Account { host, port, tls, user, password, timeout: crate::notify::SMTP_SESSION_MAX };
     let from = smtp.get("from_address").map(Value::to_es_string).unwrap_or_default();
     // The envelope takes checked addresses only: a stored value may carry a display name.
     let envelope_from = crate::notify::mail::address(&from).map_err(|e| fail(400, e))?;
@@ -567,7 +573,18 @@ async fn send_email(cluster: &Cluster, id: &str, name: &str, data: &Map, subject
     let egress = crate::egress::Egress::of_cluster(cluster, ALLOW_PRIVATE);
     let mut statuses = Vec::new();
     let mut failed = 0;
+    // One delivery's whole time is bounded, whatever its servers do: a recipient past it isn't
+    // sent to (`notify::EMAIL_BUDGET`).
+    let deadline = std::time::Instant::now() + crate::notify::EMAIL_BUDGET;
     for r in &recipients {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            failed += 1;
+            let text = format!("sendEmail Error, status:not sent: the channel's delivery took its {} s", crate::notify::EMAIL_BUDGET.as_secs());
+            statuses.push(obj! { "recipient" => r.clone(), "delivery_status" => obj! { "status_code" => "502", "status_text" => text } });
+            continue;
+        }
+        account.timeout = left.min(crate::notify::SMTP_SESSION_MAX);
         let mail = crate::notify::mail::Mail { from: from.clone(), to: vec![r.clone()], subject: subject.to_string(), text: Some(message.to_string()), id: crate::meta::names::time_based_id(), ..Default::default() };
         let outcome = match crate::notify::mail::render(&mail).and_then(|data| crate::notify::mail::address(r).map(|to| (data, to))) {
             Err(e) => Err(e),

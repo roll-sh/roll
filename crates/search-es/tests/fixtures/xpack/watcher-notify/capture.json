@@ -1,0 +1,289 @@
+{
+ "sent": {
+  "actions": [
+   {
+    "id": "chat",
+    "type": "slack",
+    "status": "success",
+    "slack": {
+     "account": "ops",
+     "sent_messages": [
+      {
+       "status": "success",
+       "to": "#ops",
+       "message": {
+        "from": "roll-watcher",
+        "text": "sent: 3 errors on db-1",
+        "attachments": [
+         {
+          "color": "danger",
+          "title": "Errors",
+          "text": "count 3"
+         }
+        ]
+       }
+      },
+      {
+       "status": "success",
+       "to": "@alice",
+       "message": {
+        "from": "roll-watcher",
+        "text": "sent: 3 errors on db-1",
+        "attachments": [
+         {
+          "color": "danger",
+          "title": "Errors",
+          "text": "count 3"
+         }
+        ]
+       }
+      }
+     ]
+    }
+   },
+   {
+    "id": "mail",
+    "type": "email",
+    "status": "success",
+    "email": {
+     "account": "mail",
+     "message": {
+      "id": "mail_sent_58f93272-90ff-40ca-bbbf-0d6f714646b7-2026-12-02T10:59:24.929834125Z_1",
+      "from": "watcher@example.com",
+      "priority": "high",
+      "sent_date": "2026-12-02T10:59:25.274498577Z",
+      "to": [
+       "ops@example.com",
+       "Bob <bob@example.com>"
+      ],
+      "cc": [
+       "carol@example.com"
+      ],
+      "subject": "sent fired",
+      "body": {
+       "text": "3 errors",
+       "html": "<b>3</b> errors"
+      }
+     }
+    }
+   },
+   {
+    "id": "page",
+    "type": "pagerduty",
+    "status": "success",
+    "pagerduty": {
+     "sent_event": {
+      "event": {
+       "description": "3 errors",
+       "incident_key": "errs-db-1",
+       "client": "defclient",
+       "account": "pd",
+       "proxy": {
+        "host": "127.0.0.1",
+        "port": 39281
+       },
+       "attach_payload": true,
+       "contexts": [
+        {
+         "type": "link",
+         "href": "https://example.com/d",
+         "text": "dash"
+        }
+       ]
+      }
+     }
+    }
+   }
+  ],
+  "received": [
+   {
+    "kind": "http",
+    "line": "POST /services/T000/B000/slack-token-1 HTTP/1.1",
+    "body": "{\"channel\":\"#ops\",\"username\":\"roll-watcher\",\"text\":\"sent: 3 errors on db-1\",\"attachments\":[{\"color\":\"danger\",\"title\":\"Errors\",\"text\":\"count 3\"}]}"
+   },
+   {
+    "kind": "http",
+    "line": "POST /services/T000/B000/slack-token-1 HTTP/1.1",
+    "body": "{\"channel\":\"@alice\",\"username\":\"roll-watcher\",\"text\":\"sent: 3 errors on db-1\",\"attachments\":[{\"color\":\"danger\",\"title\":\"Errors\",\"text\":\"count 3\"}]}"
+   },
+   {
+    "kind": "pagerduty",
+    "line": "POST /v2/enqueue HTTP/1.1",
+    "body": "{\"routing_key\":\"routing-key-2\",\"event_action\":\"trigger\",\"dedup_key\":\"errs-db-1\",\"payload\":{\"summary\":\"3 errors\",\"custom_details\":{\"payload\":{\"count\":3,\"host\":\"db-1\"}},\"source\":\"sent\",\"severity\":\"critical\"},\"client\":\"defclient\",\"links\":[{\"type\":\"link\",\"href\":\"https://example.com/d\",\"text\":\"dash\"}]}"
+   },
+   {
+    "kind": "smtp",
+    "transcript": [
+     "EHLO ai-server",
+     "AUTH LOGIN",
+     "MAIL FROM:<watcher@example.com>",
+     "RCPT TO:<ops@example.com>",
+     "RCPT TO:<bob@example.com>",
+     "RCPT TO:<carol@example.com>",
+     "DATA",
+     {
+      "data": "Date: Wed, 2 Dec 2026 10:59:25 +0000 (GMT)\nFrom: watcher@example.com\nTo: ops@example.com, Bob <bob@example.com>\nCc: carol@example.com\nMessage-ID: mail_sent_58f93272-90ff-40ca-bbbf-0d6f714646b7-2026-12-02T10:59:24.929834125Z_1\nSubject: sent fired\nMIME-Version: 1.0\nContent-Type: multipart/mixed; \n\tboundary=\"----=_Part_0_1399057167.1796209165365\"\nX-Priority: 2\n\n------=_Part_0_1399057167.1796209165365\nContent-Type: multipart/related; \n\tboundary=\"----=_Part_1_619039060.1796209165373\"\n\n------=_Part_1_619039060.1796209165373\nContent-Type: multipart/alternative; \n\tboundary=\"----=_Part_2_1949087018.1796209165373\"\n\n------=_Part_2_1949087018.1796209165373\nContent-Type: text/plain; charset=UTF-8\nContent-Transfer-Encoding: 7bit\n\n3 errors\n------=_Part_2_1949087018.1796209165373\nContent-Type: text/html; charset=UTF-8\nContent-Transfer-Encoding: 7bit\n\n<b>3</b> errors\n------=_Part_2_1949087018.1796209165373--\n\n------=_Part_1_619039060.1796209165373--\n\n------=_Part_0_1399057167.1796209165365--"
+     },
+     "QUIT"
+    ]
+   }
+  ]
+ },
+ "refused": {
+  "actions": [
+   {
+    "id": "chat",
+    "type": "slack",
+    "status": "partial_failure",
+    "slack": {
+     "account": "ops",
+     "sent_messages": [
+      {
+       "status": "success",
+       "to": "#ok",
+       "message": {
+        "from": "roll-watcher",
+        "text": "x 3"
+       }
+      },
+      {
+       "status": "failure",
+       "request": {
+        "host": "127.0.0.1",
+        "port": 39280,
+        "scheme": "http",
+        "method": "post",
+        "headers": {
+         "Content-Type": "application/json;charset=utf-8"
+        },
+        "body": "{\"channel\":\"#fail\",\"username\":\"roll-watcher\",\"text\":\"x 3\"}"
+       },
+       "response": {
+        "status": 404,
+        "headers": {
+         "connection": [
+          "close"
+         ],
+         "content-type": [
+          "text/html"
+         ],
+         "content-length": [
+          "15"
+         ]
+        },
+        "body": "no_such_channel"
+       },
+       "to": "#fail",
+       "message": {
+        "from": "roll-watcher",
+        "text": "x 3"
+       }
+      }
+     ]
+    }
+   },
+   {
+    "id": "mail",
+    "type": "email",
+    "status": "failure",
+    "error": {
+     "root_cause": [
+      {
+       "type": "messaging_exception",
+       "reason": "failed to send email with subject [s] via account [mail]"
+      }
+     ],
+     "type": "messaging_exception",
+     "reason": "failed to send email with subject [s] via account [mail]",
+     "caused_by": {
+      "type": "send_failed_exception",
+      "reason": "Invalid Addresses",
+      "caused_by": {
+       "type": "s_m_t_p_address_failed_exception",
+       "reason": "550 no such user\n"
+      }
+     }
+    }
+   },
+   {
+    "id": "page",
+    "type": "pagerduty",
+    "status": "failure",
+    "pagerduty": {
+     "sent_event": {
+      "event": {
+       "description": "d",
+       "incident_key": "fail-refused",
+       "client": "defclient",
+       "proxy": {
+        "host": "127.0.0.1",
+        "port": 39281
+       },
+       "attach_payload": false
+      },
+      "reason": "Unauthorized. The account service api key is invalid.",
+      "request": {
+       "host": "events.pagerduty.com",
+       "port": -1,
+       "scheme": "https",
+       "method": "post",
+       "path": "/v2/enqueue",
+       "headers": {
+        "Accept": "application/vnd.pagerduty+json;version=2",
+        "Content-Type": "application/json;charset=utf-8"
+       },
+       "proxy": {
+        "host": "127.0.0.1",
+        "port": 39281
+       }
+      },
+      "response": {
+       "status": 401,
+       "headers": {
+        "connection": [
+         "close"
+        ],
+        "content-type": [
+         "application/json"
+        ],
+        "content-length": [
+         "26"
+        ]
+       },
+       "body": "{\"status\":\"unauthorized\"}\n"
+      }
+     }
+    }
+   }
+  ],
+  "received": [
+   {
+    "kind": "http",
+    "line": "POST /services/T000/B000/slack-token-1 HTTP/1.1",
+    "body": "{\"channel\":\"#fail\",\"username\":\"roll-watcher\",\"text\":\"x 3\"}"
+   },
+   {
+    "kind": "http",
+    "line": "POST /services/T000/B000/slack-token-1 HTTP/1.1",
+    "body": "{\"channel\":\"#ok\",\"username\":\"roll-watcher\",\"text\":\"x 3\"}"
+   },
+   {
+    "kind": "pagerduty",
+    "line": "POST /v2/enqueue HTTP/1.1",
+    "body": "{\"routing_key\":\"routing-key-2\",\"event_action\":\"resolve\",\"dedup_key\":\"fail-refused\",\"payload\":{\"summary\":\"d\",\"source\":\"refused\",\"severity\":\"critical\"},\"client\":\"defclient\"}"
+   },
+   {
+    "kind": "smtp",
+    "transcript": [
+     "EHLO ai-server",
+     "AUTH LOGIN",
+     "MAIL FROM:<watcher@example.com>",
+     "RCPT TO:<ok@example.com>",
+     "RCPT TO:<reject@example.com>",
+     "RSET",
+     "QUIT"
+    ]
+   }
+  ]
+ }
+}

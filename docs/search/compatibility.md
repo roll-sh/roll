@@ -216,7 +216,11 @@ Reproduce the YAML numbers with `scripts/search-yaml-suites.sh roll` (set `ROLL_
   `::es_redacted::`, as Watcher's above), and both are required; `method` must be `ssl` or
   `start_tls` (`none` fails the message: roll sends mail only over TLS), the port 465, 587 or 2525,
   and certificates are verified; messages count against the cluster's email rate limit (Watcher's
-  above).
+  above), and one message to all the channel's recipients takes at most 60 s (a recipient past it
+  gets a failed status, unsent). The credentials are bound to the `smtp_account`'s host and port
+  when they're set (the account must exist first): a config pointed at another server fails
+  until they're set again, and no second `smtp_account` may take a name another has (the
+  credentials are keyed by it), where OpenSearch's keystore follows the name.
   **Difference:** a channel's URL and headers are sealed at rest and never answered in the clear:
   `GET` prints the URL as `<scheme>://<host>[:<port>]/::es_redacted::` and header values as
   `::es_redacted::` (the plugin prints them), and an update that sends them back keeps the
@@ -713,8 +717,9 @@ password does on Elasticsearch. The watcher suites pass as before (89 and 9).
 
 Watcher's `slack`, `pagerduty` and `email` actions send through the cluster's accounts as
 Elasticsearch 9.5.5 does: what they post, what the receivers get and what the watch record shows
-were captured from 9.5.5 against fake Slack, PagerDuty and SMTP receivers, and
-`xpack::watcher::notify`'s test checks roll against the same bytes.
+were captured from 9.5.5 against fake Slack, PagerDuty and SMTP receivers, sent and refused
+(`search-es/tests/fixtures/xpack/watcher-notify/`: `capture.sh` reruns it into `capture.json`),
+and `xpack::watcher::notify`'s test checks roll against the same records and bytes.
 - **Accounts** are the same settings: `xpack.notification.<type>.account.<name>.*` (cluster
   settings, or the node's), `message_defaults` (Slack: `from`, `to`, `icon`, `text`,
   `attachment.*`), `event_defaults` (PagerDuty: `description`, `incident_key`, `client`,
@@ -730,31 +735,49 @@ were captured from 9.5.5 against fake Slack, PagerDuty and SMTP receivers, and
   stored value stays; `null` removes it), and `_nodes/reload_secure_settings` lists their names in
   `secure_setting_names`. A node without `ROLL_SECRET_KEY` refuses them (400). A branch keeps
   their names but not the parent's values: an action using one fails until it's set on the branch.
-  Roll secrets references (`roll://…`) aren't taken here yet.
+  An SMTP password is also bound to the server its account names when it's set (`smtp.host` and
+  port, which must be set first or in the same update): pointed at another server later, the
+  account fails until the password is given again (on Elasticsearch a keystore value follows the
+  account's name). A roll secrets reference (`roll://…`) is refused (400); references aren't taken
+  here yet.
 - **slack**: one request per `to` recipient (`{channel, username, icon_emoji|icon_url, text,
   attachments}`), static and `dynamic_attachments`; the record's `sent_messages` as 9.5.5 prints
   them (a failed one with its `request` and `response`, the URL's path left out).
 - **pagerduty**: Events API v2 (`events.pagerduty.com/v2/enqueue`), `event_type` `trigger`,
   `resolve` or `acknowledge`, `incident_key` as the dedup key (the watch's id when there's none),
   `attach_payload`, `contexts` as links and images; the record's `sent_event` as 9.5.5 prints it.
-  A refused event's reason is roll's (`received [<status>] status code from pagerduty`).
+  A refused event's reason is 9.5.5's for its status (`Bad Request`, `Unauthorized. The account
+  service api key is invalid.`, …), except that a 400's own message isn't read; its `request` is
+  printed without its body (the routing key), as 9.5.5 does.
 - **email**: through the account's SMTP server, which must be the tenant's own: roll never sends
   tenant mail through mail infrastructure of its own. **Differences**, all refusals where
   Elasticsearch would send: TLS is required (port 465 or `smtp.ssl.enable` for implicit TLS,
   otherwise STARTTLS, required whatever `smtp.starttls.*` says; certificates are always verified,
   `smtp.ssl.trust` is ignored); the account must sign in (`smtp.user` and
   `smtp.secure_password`; AUTH PLAIN or LOGIN, only over TLS); the port defaults to 587 (465 with
-  `smtp.ssl.enable`) and must be 465, 587 or 2525; an action's own `user`/`password` isn't taken.
+  `smtp.ssl.enable`) and must be 465, 587 or 2525; `smtp.timeout` is at most 30 s; an action's
+  own `password` is refused when the watch is put (400 naming the account's
+  `smtp.secure_password`; Elasticsearch stores it encrypted).
   HTML bodies are always sanitized (formatting, tables, blocks and links kept; no images). Data
   attachments and `attach_data` are attached (JSON or YAML); `http` and `reporting` attachments
-  fail the action when it's sent. `domain_allowlist` and `recipient_allowlist` apply. A simulated
-  email shows no account defaults, as on 9.5.5.
+  fail the action when it's sent; attachments carry at most 1.5 MiB before encoding.
+  `xpack.notification.email.account.domain_allowlist` and
+  `xpack.notification.email.recipient_allowlist` apply: a recipient outside either fails the
+  action before anything is sent. A simulated email shows no account defaults, as on 9.5.5.
 - **Limits** (roll's): every host goes through the egress rules (public addresses only, no
   redirects, no proxy: an action's `proxy` is kept but unused); each cluster may send 30 Slack
   messages in a burst then 60 a minute, 60 PagerDuty events then 120 a minute, and 20 emails then
   10 a minute (past that an action fails with a 429 `es_rejected_execution_exception`); a Slack
   message weighs at most 64 KiB, a PagerDuty event 512 KiB, an email 2 MiB, and a message names at
-  most 50 recipients. `jira` actions are simulated but never sent.
+  most 50 recipients. The limits are kept in memory on the node running the cluster's jobs: a
+  cluster that unloads or moves starts again at a full burst, and there is no budget across an
+  owner's clusters (mail goes through the tenant's own SMTP account, events with their own key).
+  Every request has a total deadline (its connect and read timeouts together, 20 s for Slack and
+  PagerDuty), not only one per read, so a server answering a byte at a time can't hold a run (this
+  covers webhooks and `http` inputs too); one Slack action takes at most 30 s for all its
+  recipients, an email session 30 s. Scheduled watches run on tasks of their own (four at once
+  per cluster, their next fire time set first), as monitors do, so ISM, ILM, SLM and other watches
+  never wait on a notification. `jira` actions are simulated but never sent.
 
 Task results: on the Elasticsearch dialect `.tasks` is a hidden, restricted system index (as
 `TaskResultsService` creates it); the OpenSearch dialect keeps it an ordinary index, which its

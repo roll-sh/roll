@@ -620,6 +620,16 @@ pub async fn send_with(cluster: &Cluster, req: &Request, allow_private: &str, wh
         }
         rb = rb.body(body.clone());
     }
+    // The whole exchange is bounded too, not each read: a server answering a byte at a time
+    // never trips a read timeout, and would hold the run (a watch's, a monitor's) for as long as
+    // it liked. Its limit is the request's connect and read timeouts together.
+    let total = std::time::Duration::from_millis((req.connect_timeout_ms.max(1) + req.read_timeout_ms.max(1)) as u64);
+    let timed_out = || EsError::java(500, "socket_timeout_exception", format!("the request to {}:{} took longer than {} ms", req.host, req.port, total.as_millis()));
+    tokio::time::timeout(total, exchange(rb, req)).await.map_err(|_| timed_out())?
+}
+
+/// Sends a built request and reads its response, at most [`MAX_RESPONSE`] bytes of body.
+async fn exchange(rb: reqwest::RequestBuilder, req: &Request) -> EsResult<Response> {
     let mut resp = rb.send().await.map_err(|e| connect_error(&e, &req.host, req.port))?;
     let status = resp.status().as_u16();
     let mut headers: Vec<(String, Vec<String>)> = Vec::new();

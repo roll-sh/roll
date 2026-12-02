@@ -49,10 +49,11 @@ pub(super) fn no_accounts(ty: &str) -> EsError {
     EsError::illegal_argument(format!("no accounts of type [{ty}] configured. Please set up an account using the [xpack.notification.{ty}] settings"))
 }
 
-/// A secure setting an account needs to send, opened.
-fn secret(run: &Run<'_>, ty: &str, account: &str, key: &str) -> EsResult<crate::secret_refs::Revealed> {
+/// A secure setting an account needs to send, opened (an SMTP password only for the server it
+/// was set for, `target`).
+fn secret(run: &Run<'_>, ty: &str, account: &str, key: &str, target: Option<&str>) -> EsResult<crate::secret_refs::Revealed> {
     let name = format!("xpack.notification.{ty}.account.{account}.{key}");
-    notify::secure::open(run.cluster, &name)?.ok_or_else(|| EsError::illegal_argument(format!("{ty} account [{account}] can't send without its secure setting [{name}]: set it with PUT _cluster/settings (persistent)")))
+    notify::secure::open(run.cluster, &name, target)?.ok_or_else(|| EsError::illegal_argument(format!("{ty} account [{account}] can't send without its secure setting [{name}]: set it with PUT _cluster/settings (persistent)")))
 }
 
 /// The texts of `list`: an array's elements, or a comma-separated string's parts.
@@ -212,7 +213,7 @@ impl Run<'_> {
             return ("simulated", vec![("slack".into(), obj! { "message" => Value::Obj(message) })], None);
         }
         let account = account.unwrap_or_default();
-        let url = match secret(self, "slack", &account, "secure_url") {
+        let url = match secret(self, "slack", &account, "secure_url", None) {
             Ok(u) => u,
             Err(e) => return failed(e),
         };
@@ -225,6 +226,8 @@ impl Run<'_> {
             return failed(EsError::illegal_argument(format!("a slack message goes to at most {} recipients; this one names {}", notify::MAX_RECIPIENTS, to.len())));
         }
         let (mut ok, mut sent) = (0, Vec::new());
+        // Every recipient together within the action's budget, whatever the server does.
+        let deadline = tokio::time::Instant::now() + notify::SLACK_BUDGET;
         for r in &to {
             let mut post = Map::new();
             if let Some(r) = r {
@@ -243,7 +246,10 @@ impl Run<'_> {
             }
             let json = Value::Obj(post).to_json();
             let outcome = match notify::bounded("slack message", &json, notify::MAX_SLACK_BYTES) {
-                Ok(()) => self.post(Kind::Slack, url.expose(), json, Vec::new()).await,
+                Ok(()) => match tokio::time::timeout_at(deadline, self.post(Kind::Slack, url.expose(), json, Vec::new())).await {
+                    Ok(r) => r,
+                    Err(_) => Err(EsError::java(500, "socket_timeout_exception", format!("not sent: the action's {} s to deliver were spent", notify::SLACK_BUDGET.as_secs()))),
+                },
                 Err(e) => Err(e),
             };
             let mut entry = Map::new();
@@ -332,7 +338,7 @@ impl Run<'_> {
             return ("simulated", vec![("pagerduty".into(), obj! { "event" => Value::Obj(event) })], None);
         }
         let account = account.unwrap_or_default();
-        let key = match secret(self, "pagerduty", &account, "secure_service_api_key") {
+        let key = match secret(self, "pagerduty", &account, "secure_service_api_key", None) {
             Ok(k) => k,
             Err(e) => return failed(e),
         };
@@ -369,8 +375,13 @@ impl Run<'_> {
         match sent {
             Ok((_, resp)) if resp.status < 300 => ("success", vec![("pagerduty".into(), obj! { "sent_event" => obj! { "event" => Value::Obj(event) } })], None),
             Ok((req, resp)) => {
-                let reason = format!("received [{}] status code from pagerduty", resp.status);
-                let sent_event = obj! { "event" => Value::Obj(event), "reason" => reason.clone(), "request" => req.to_record(), "response" => resp.to_record() };
+                let reason = pagerduty_reason(resp.status).to_string();
+                // As `SentEvent` prints it: the request without its body (the routing key).
+                let mut request = req.to_record();
+                if let Value::Obj(m) = &mut request {
+                    m.shift_remove("body");
+                }
+                let sent_event = obj! { "event" => Value::Obj(event), "reason" => reason.clone(), "request" => request, "response" => resp.to_record() };
                 ("failure", vec![("pagerduty".into(), obj! { "sent_event" => sent_event })], Some(reason))
             }
             Err(e) => failed(e),
@@ -460,16 +471,14 @@ impl Run<'_> {
         let setting = |k: &str| notify::account_setting(self.cluster, &st, "email", account, k);
         let host = setting("smtp.host").filter(|h| !h.is_empty()).ok_or_else(|| EsError::illegal_argument(format!("missing required email account setting for account [{account}]. 'smtp.host' must be configured")))?;
         let implicit = setting("smtp.ssl.enable").is_some_and(|v| v == "true");
-        let port = match setting("smtp.port") {
-            Some(p) => p.parse::<u16>().map_err(|_| EsError::illegal_argument(format!("email account [{account}]'s [smtp.port] isn't a port")))?,
-            None if implicit => 465,
-            None => 587,
-        };
+        let port = notify::secure::email_port(setting("smtp.port").as_deref(), setting("smtp.ssl.enable").as_deref())?;
         let user = setting("smtp.user").filter(|u| !u.is_empty()).ok_or_else(|| EsError::illegal_argument(format!("email account [{account}] can't send without [smtp.user]: roll sends mail only through an account that signs in")))?;
-        let password = secret(self, "email", account, "smtp.secure_password")?;
+        // The password opens only for the server it was set for.
+        let password = secret(self, "email", account, "smtp.secure_password", Some(&notify::secure::target(&host, port)))?;
+        let session_max = notify::SMTP_SESSION_MAX.as_millis() as i64;
         let timeout = match setting("smtp.timeout") {
-            Some(t) => crate::units::TimeValue::parse(&t, "smtp.timeout")?.as_millis().clamp(1_000, 300_000),
-            None => 120_000,
+            Some(t) => crate::units::TimeValue::parse(&t, "smtp.timeout")?.as_millis().clamp(1_000, session_max),
+            None => session_max,
         };
         let smtp = notify::smtp::Account {
             host,
@@ -518,18 +527,20 @@ impl Run<'_> {
         let egress = crate::egress::Egress::of_cluster(self.cluster, http::ALLOW_PRIVATE);
         self.cluster.xpack.notify.take(Kind::Email)?;
         notify::smtp::send(&egress, roots, &smtp, &from, &rcpts, &data).await.map_err(|e| match e {
-            notify::smtp::Error::Recipient(_, reply) => EsError::java(500, "send_failed_exception", "Invalid Addresses").caused_by(EsError::java(500, "s_m_t_p_address_failed_exception", reply)),
+            notify::smtp::Error::Recipient(_, reply) => EsError::java(500, "send_failed_exception", "Invalid Addresses").caused_by(EsError::java(500, "s_m_t_p_address_failed_exception", format!("{reply}\n"))),
             notify::smtp::Error::Refused(m) => EsError::illegal_argument(m),
             other => EsError::java(500, "messaging_exception", other.to_string()),
         })
     }
 
-    /// The account settings' allow lists (`xpack.notification.email.account.domain_allowlist` and
-    /// `recipient_allowlist`, `*` patterns).
+    /// The allow lists (`xpack.notification.email.account.domain_allowlist` and
+    /// `xpack.notification.email.recipient_allowlist`, `*` patterns): a recipient outside either
+    /// fails the action before anything is sent.
     fn allowed(&self, rcpts: &[String], subject: &str) -> EsResult<()> {
         let st = self.cluster.state();
-        for (key, part) in [("domain_allowlist", true), ("recipient_allowlist", false)] {
-            let setting = format!("xpack.notification.email.account.{key}");
+        // 9.5.5's keys (`EmailService`): the domain list sits under `account.`, the recipient
+        // list doesn't.
+        for (setting, part) in [("xpack.notification.email.account.domain_allowlist", true), ("xpack.notification.email.recipient_allowlist", false)] {
             let patterns = notify::list_setting(self.cluster, &st, &setting).unwrap_or_else(|| vec!["*".into()]);
             let of = |r: &String| if part { r.rsplit_once('@').map(|(_, d)| d.to_ascii_lowercase()).unwrap_or_default() } else { r.to_ascii_lowercase() };
             if rcpts.iter().any(|r| !patterns.iter().any(|p| crate::xcontent::filter::glob_match(&p.to_ascii_lowercase(), &of(r)))) {
@@ -548,15 +559,26 @@ impl Run<'_> {
     /// An email's attachments: `attach_data` and `data` attachments (the payload as JSON or YAML);
     /// `http` and `reporting` ones aren't sent by roll.
     fn email_attachments(&self, template: &Map, payload: &Value) -> EsResult<Vec<(String, String, Vec<u8>)>> {
+        // An attachment's bytes before encoding are bounded, so no copy of a large payload is
+        // made past what one message may weigh (base64 adds a third).
+        let max = notify::MAX_EMAIL_BYTES * 3 / 4;
+        let too_big = |n: usize| EsError::illegal_argument(format!("the email's attachments are {n} bytes, over the {max} one message may carry: it isn't sent"));
         let data = |format: Option<&Value>, name: &str| -> EsResult<(String, String, Vec<u8>)> {
-            match format.map(Value::to_es_string).as_deref().unwrap_or("json") {
-                "json" => Ok((format!("{name}.json"), "application/json".into(), payload.to_json().into_bytes())),
+            if notify::json_exceeds(payload, max) {
+                return Err(too_big(max + 1));
+            }
+            let (file, ct, bytes) = match format.map(Value::to_es_string).as_deref().unwrap_or("json") {
+                "json" => (format!("{name}.json"), "application/json".to_string(), payload.to_json().into_bytes()),
                 "yaml" => {
                     let y = serde_yaml_ng::to_string(&crate::scripting::to_serde(payload)).map_err(|e| EsError::illegal_state(e.to_string()))?;
-                    Ok((format!("{name}.yml"), "application/yaml".into(), y.into_bytes()))
+                    (format!("{name}.yml"), "application/yaml".to_string(), y.into_bytes())
                 }
-                other => Err(EsError::illegal_argument(format!("unknown data attachment format [{other}]"))),
+                other => return Err(EsError::illegal_argument(format!("unknown data attachment format [{other}]"))),
+            };
+            if bytes.len() > max {
+                return Err(too_big(bytes.len()));
             }
+            Ok((file, ct, bytes))
         };
         let mut out = Vec::new();
         match template.get("attach_data") {
@@ -573,8 +595,26 @@ impl Run<'_> {
                 Some(other) => return Err(EsError::illegal_argument(format!("roll search doesn't send [{other}] email attachments (attachment [{name}])"))),
                 None => {}
             }
+            let total: usize = out.iter().map(|(_, _, b)| b.len()).sum();
+            if total > max {
+                return Err(too_big(total));
+            }
         }
         Ok(out)
+    }
+}
+
+/// Why PagerDuty refused an event, as 9.5.5's `SentEvent.resolveFailureReason` says it by status
+/// (it reads a 400's own message when its body parses; roll doesn't).
+fn pagerduty_reason(status: u16) -> &'static str {
+    match status {
+        400 => "Bad Request",
+        401 => "Unauthorized. The account service api key is invalid.",
+        403 => "Forbidden. The account doesn't have permission to send this trigger.",
+        404 => "The account used invalid HipChat APIs",
+        408 => "Request Timeout. The request took too long to process.",
+        500 => "PagerDuty Server Error. Internal error occurred while processing request.",
+        _ => "Unknown Error",
     }
 }
 
@@ -596,6 +636,11 @@ mod tests {
     use crate::notify::testing;
     use std::sync::Arc;
 
+    /// What Elasticsearch 9.5.5 recorded and sent for `watches.json`, against fakes that answer
+    /// as [`testing`]'s do (`capture.sh` beside them).
+    const CAPTURE: &str = include_str!("../../../tests/fixtures/xpack/watcher-notify/capture.json");
+    const WATCHES: &str = include_str!("../../../tests/fixtures/xpack/watcher-notify/watches.json");
+
     async fn call(c: &Cluster, method: &str, uri: &str, body: &str) -> (u16, String) {
         let req = if body.is_empty() { crate::rest::EsRequest::new(method, uri) } else { crate::rest::EsRequest::json(method, uri, body.to_string()) };
         let r = crate::rest::handle(c, req).await;
@@ -606,7 +651,7 @@ mod tests {
         crate::json::parse(s.as_bytes()).unwrap().unwrap()
     }
 
-    /// The accounts' settings, their secrets as secure settings.
+    /// The accounts' settings (the capture's), their secrets as secure settings.
     fn accounts(hook: u16, smtp: u16) -> String {
         format!(
             r#"{{"persistent":{{
@@ -620,93 +665,179 @@ mod tests {
         )
     }
 
-    const WATCH: &str = r##"{"trigger":{"schedule":{"interval":"1h"}},"input":{"simple":{"count":3,"host":"db-1"}},"actions":{
-        "chat":{"slack":{"account":"ops","message":{"to":["#ops","@alice"],"text":"{{ctx.watch_id}}: {{ctx.payload.count}} errors on {{ctx.payload.host}}","attachments":[{"title":"Errors","text":"count {{ctx.payload.count}}","color":"danger"}]}}},
-        "page":{"pagerduty":{"account":"pd","description":"{{ctx.payload.count}} errors","incident_key":"errs-{{ctx.payload.host}}","attach_payload":true,"contexts":[{"type":"link","href":"https://example.com/d","text":"dash"}]}},
-        "mail":{"email":{"account":"mail","to":["ops@example.com","Bob <bob@example.com>"],"cc":"carol@example.com","subject":"{{ctx.watch_id}} fired","body":{"text":"{{ctx.payload.count}} errors","html":"<b>{{ctx.payload.count}}</b> errors<script>x()</script>"},"priority":"high"}}}}"##;
-
-    /// One watch with a slack, a pagerduty and an email action, each sent through its account to
-    /// a fake receiver, in the shapes Elasticsearch 9.5.5 sent and recorded (captured against the
-    /// same fakes); the accounts' secrets sealed, and printed nowhere.
-    #[tokio::test]
-    async fn slack_pagerduty_and_email_actions_reach_their_accounts() {
-        let (hook, mut posts) = testing::http().await;
-        let mut smtp = testing::smtp().await;
+    /// A cluster with a sealing key whose accounts reach the fakes on loopback.
+    async fn cluster(hook: u16, smtp: &testing::Smtp, allow_private: bool) -> Cluster {
         let mut cfg = ClusterConfig::new("w");
         cfg.sealer = crate::seal::Sealer::from_secret("0123456789abcdef0123456789abcdef-k");
-        cfg.node_settings.push((super::http::ALLOW_PRIVATE.into(), "true".into()));
+        if allow_private {
+            cfg.node_settings.push((super::http::ALLOW_PRIVATE.into(), "true".into()));
+        }
         cfg.node_settings.push((crate::notify::PAGERDUTY_URL_SETTING.into(), format!("http://127.0.0.1:{hook}/v2/enqueue")));
         cfg.node_settings.push((crate::notify::smtp::EXTRA_ROOTS.into(), smtp.ca.clone()));
         let c = Cluster::open(cfg, Arc::new(MemoryStore::new())).await.unwrap();
-        let (s, put) = call(&c, "PUT", "/_cluster/settings?flat_settings=true", &accounts(hook, smtp.port)).await;
+        let (s, put) = call(&c, "PUT", "/_cluster/settings", &accounts(hook, smtp.port)).await;
         assert_eq!(s, 200, "{put}");
+        c
+    }
+
+    /// Runs watch `id` of `watches.json`: its actions by id.
+    async fn run(c: &Cluster, id: &str) -> (Vec<Value>, String) {
+        let w = json(WATCHES).get(id).cloned().unwrap();
+        assert_eq!(call(c, "PUT", &format!("/_watcher/watch/{id}?active=false"), &w.to_json()).await.0, 201);
+        let (s, ran) = call(c, "POST", &format!("/_watcher/watch/{id}/_execute"), "{}").await;
+        assert_eq!(s, 200, "{ran}");
+        let mut actions = json(&ran).pointer(&["watch_record", "result", "actions"]).and_then(Value::as_array).cloned().unwrap();
+        actions.sort_by_key(|a| a.get("id").map(Value::to_es_string));
+        (actions, ran)
+    }
+
+    /// `v` with every response's headers in name order: 9.5.5 prints them from a map whose order
+    /// changes from one JVM to the next (two captures of the same exchange disagreed).
+    fn headers_sorted(v: &Value) -> Value {
+        match v {
+            Value::Obj(m) => Value::Obj(
+                m.iter()
+                    .map(|(k, x)| match (k.as_str(), x) {
+                        ("headers", Value::Obj(h)) => {
+                            let mut h: Vec<(String, Value)> = h.iter().map(|(a, b)| (a.clone(), b.clone())).collect();
+                            h.sort_by(|a, b| a.0.cmp(&b.0));
+                            (k.clone(), Value::Obj(h.into_iter().collect()))
+                        }
+                        _ => (k.clone(), headers_sorted(x)),
+                    })
+                    .collect(),
+            ),
+            Value::Arr(a) => Value::Arr(a.iter().map(headers_sorted).collect()),
+            other => other.clone(),
+        }
+    }
+
+    fn without(v: &Value, keys: &[&str]) -> Value {
+        let mut v = v.clone();
+        if let Value::Obj(m) = &mut v {
+            for k in keys {
+                m.shift_remove(*k);
+            }
+        }
+        v
+    }
+
+    /// Slack, PagerDuty and email actions, sent and refused, recorded and sent as 9.5.5 did
+    /// (`capture.json`); the accounts' secrets printed and stored nowhere in the clear; mail over
+    /// STARTTLS, signed in.
+    #[tokio::test]
+    async fn actions_match_what_elasticsearch_sent_and_recorded() {
+        let (hook, mut posts) = testing::http().await;
+        let mut smtp = testing::smtp().await;
+        let c = cluster(hook, &smtp, true).await;
         let secrets = ["slack-token-1", "routing-key-2", "smtp-pw-3"];
         let (_, got) = call(&c, "GET", "/_cluster/settings?flat_settings=true", "").await;
         assert_eq!(json(&got).pointer(&["persistent", "xpack.notification.email.account.mail.smtp.secure_password"]), Some(&Value::from("::es_redacted::")));
-        let stored = format!("{:?}", c.state().metadata);
-        for text in [&put, &got, &stored] {
-            assert!(!secrets.iter().any(|s| text.contains(s)), "a secret in the clear: {text}");
+        let capture = json(CAPTURE);
+        for id in ["sent", "refused"] {
+            let es = capture.get(id).unwrap();
+            let (actions, ran) = run(&c, id).await;
+            let stored = format!("{:?}", c.state().metadata);
+            for text in [&got, &ran, &stored] {
+                assert!(!secrets.iter().any(|s| text.contains(s)), "a secret in the clear: {text}");
+            }
+            for (roll, es) in actions.iter().zip(es.get("actions").and_then(Value::as_array).unwrap()) {
+                let what = format!("{id}/{}: {}", es.get("id").unwrap().to_json(), roll.to_json());
+                assert_eq!(without(roll, &["slack", "pagerduty", "email", "error"]), without(es, &["slack", "pagerduty", "email", "error"]), "{what}");
+                assert_eq!(roll.get("error"), es.get("error"), "{what}");
+                match es.get("type").and_then(Value::as_str) {
+                    Some("slack") => {
+                        // The failed request's port is the fake's.
+                        let norm = |v: &Value| headers_sorted(v).to_json().replace(&format!("\"port\":{hook}"), "\"port\":0").replace("\"port\":39280", "\"port\":0");
+                        assert_eq!(norm(roll.get("slack").unwrap()), norm(es.get("slack").unwrap()), "{what}");
+                    }
+                    Some("pagerduty") => {
+                        let (r, e) = (roll.pointer(&["pagerduty", "sent_event"]).unwrap(), es.pointer(&["pagerduty", "sent_event"]).unwrap());
+                        assert_eq!(r.get("event"), Some(&without(e.get("event").unwrap(), &["proxy"])), "{what}");
+                        assert_eq!((r.get("reason"), r.get("response").map(headers_sorted)), (e.get("reason"), e.get("response").map(headers_sorted)), "{what}");
+                        assert!(r.pointer(&["request", "body"]).is_none(), "{what}");
+                    }
+                    _ => {
+                        let m = |v: &Value| v.get("email").map(|e| without(e.get("message").unwrap(), &["id", "sent_date"]));
+                        assert_eq!(m(roll), m(es), "{what}");
+                    }
+                }
+            }
+            // What the receivers got: 9.5.5's bodies, byte for byte.
+            let mut bodies = Vec::new();
+            while let Ok(p) = posts.try_recv() {
+                bodies.push((p.line, p.body));
+            }
+            bodies.sort();
+            let received = es.get("received").and_then(Value::as_array).unwrap();
+            let mut want: Vec<(String, String)> = received.iter().filter(|r| r.get("kind").and_then(Value::as_str) != Some("smtp")).map(|r| (r.get("line").unwrap().to_es_string(), r.get("body").unwrap().to_es_string())).collect();
+            want.sort();
+            assert_eq!(bodies, want, "{id}");
+            let transcript: Vec<String> = received.iter().find_map(|r| r.get("transcript")).and_then(Value::as_array).unwrap().iter().filter_map(|l| l.as_str().map(str::to_string)).collect();
+            let session = smtp.rx.try_recv().unwrap();
+            assert!(session.tls && session.auth.as_deref() == Some("\0alice\0smtp-pw-3"), "{session:?}");
+            assert!(transcript.contains(&format!("MAIL FROM:<{}>", session.from)), "{transcript:?}");
+            let accepted: Vec<String> = transcript.iter().filter_map(|l| l.strip_prefix("RCPT TO:<")).map(|r| r.trim_end_matches('>').to_string()).filter(|r| !r.contains("reject")).collect();
+            assert_eq!(session.rcpts, accepted);
         }
-        assert_eq!(call(&c, "PUT", "/_watcher/watch/w1?active=false", WATCH).await.0, 201);
-        let (s, ran) = call(&c, "POST", "/_watcher/watch/w1/_execute", "{}").await;
-        assert_eq!(s, 200, "{ran}");
-        assert!(!secrets.iter().any(|s| ran.contains(s)), "a secret in the record: {ran}");
-        let actions = json(&ran).pointer(&["watch_record", "result", "actions"]).and_then(Value::as_array).cloned().unwrap();
-        let of = |id: &str| actions.iter().find(|a| a.get("id").and_then(Value::as_str) == Some(id)).cloned().unwrap();
-        let slack = of("chat");
-        assert_eq!(slack.get("status").and_then(Value::as_str), Some("success"), "{}", slack.to_json());
-        assert_eq!(
-            slack.pointer(&["slack", "sent_messages"]).unwrap().to_json(),
-            r##"[{"status":"success","to":"#ops","message":{"from":"roll-watcher","text":"w1: 3 errors on db-1","attachments":[{"color":"danger","title":"Errors","text":"count 3"}]}},{"status":"success","to":"@alice","message":{"from":"roll-watcher","text":"w1: 3 errors on db-1","attachments":[{"color":"danger","title":"Errors","text":"count 3"}]}}]"##
-        );
-        let page = of("page");
-        assert_eq!(
-            page.pointer(&["pagerduty", "sent_event"]).unwrap().to_json(),
-            r#"{"event":{"description":"3 errors","incident_key":"errs-db-1","client":"defclient","account":"pd","attach_payload":true,"contexts":[{"type":"link","href":"https://example.com/d","text":"dash"}]}}"#
-        );
-        let mail = of("mail");
-        assert_eq!(mail.get("status").and_then(Value::as_str), Some("success"), "{}", mail.to_json());
-        assert_eq!(mail.pointer(&["email", "account"]), Some(&Value::from("mail")));
-        assert_eq!(mail.pointer(&["email", "message", "from"]), Some(&Value::from("watcher@example.com")));
-        assert_eq!(mail.pointer(&["email", "message", "body", "html"]), Some(&Value::from("<b>3</b> errors")));
-        // What the receivers got: Elasticsearch's bodies, byte for byte.
-        let mut bodies = Vec::new();
-        while let Ok(p) = posts.try_recv() {
-            bodies.push((p.line, p.body));
+    }
+
+    /// What a person relies on beyond the shapes: the allow lists and the rate limit hold, an
+    /// action's own password and a `roll://` value are refused, and a password set for one SMTP
+    /// server isn't sent to another the account is pointed at later.
+    #[tokio::test]
+    async fn allowlists_limits_and_refusals_hold() {
+        let (hook, _posts) = testing::http().await;
+        let mut smtp = testing::smtp().await;
+        let c = cluster(hook, &smtp, true).await;
+        let mail = |to: &str| format!(r#"{{"watch":{{"trigger":{{"schedule":{{"interval":"1h"}}}},"input":{{"simple":{{}}}},"actions":{{"m":{{"email":{{"to":"{to}","subject":"s","body":"b"}}}}}}}}}}"#);
+        let status = |ran: &str| json(ran).pointer(&["watch_record", "result", "actions"]).and_then(Value::as_array).and_then(|a| a.first().cloned()).unwrap();
+        for (setting, to) in [("xpack.notification.email.recipient_allowlist", "outsider@evil.example"), ("xpack.notification.email.account.domain_allowlist", "x@evil.example")] {
+            assert_eq!(call(&c, "PUT", "/_cluster/settings", &format!(r#"{{"persistent":{{"{setting}":["ops@example.com","example.com"]}}}}"#)).await.0, 200);
+            let a = status(&call(&c, "POST", "/_watcher/watch/_execute", &mail(&format!("ops@example.com,{to}"))).await.1);
+            assert_eq!(a.get("status").and_then(Value::as_str), Some("failure"), "{setting}: {}", a.to_json());
+            assert!(a.to_json().contains(setting), "{}", a.to_json());
+            assert!(smtp.rx.try_recv().is_err(), "{setting}: sent");
+            assert_eq!(call(&c, "PUT", "/_cluster/settings", &format!(r#"{{"persistent":{{"{setting}":null}}}}"#)).await.0, 200);
         }
-        bodies.sort();
-        assert_eq!(
-            bodies,
-            [
-                ("POST /services/T000/B000/slack-token-1 HTTP/1.1".to_string(), r##"{"channel":"#ops","username":"roll-watcher","text":"w1: 3 errors on db-1","attachments":[{"color":"danger","title":"Errors","text":"count 3"}]}"##.to_string()),
-                ("POST /services/T000/B000/slack-token-1 HTTP/1.1".to_string(), r##"{"channel":"@alice","username":"roll-watcher","text":"w1: 3 errors on db-1","attachments":[{"color":"danger","title":"Errors","text":"count 3"}]}"##.to_string()),
-                (
-                    "POST /v2/enqueue HTTP/1.1".to_string(),
-                    r#"{"routing_key":"routing-key-2","event_action":"trigger","dedup_key":"errs-db-1","payload":{"summary":"3 errors","custom_details":{"payload":{"count":3,"host":"db-1"}},"source":"w1","severity":"critical"},"client":"defclient","links":[{"type":"link","href":"https://example.com/d","text":"dash"}]}"#.to_string()
-                ),
-            ]
+        // An action's own password isn't stored; a reference isn't taken as a value.
+        let own = r#"{"trigger":{"schedule":{"interval":"1h"}},"input":{"simple":{}},"actions":{"m":{"email":{"to":"a@example.com","user":"u","password":"act-pw-8"}}}}"#;
+        let (s, body) = call(&c, "PUT", "/_watcher/watch/own", own).await;
+        assert!(s == 400 && body.contains("smtp.secure_password"), "{s} {body}");
+        let reference = r#"{"persistent":{"xpack.notification.email.account.mail.smtp.secure_password":"roll://proj/prod/SMTP_PASSWORD"}}"#;
+        assert_eq!(call(&c, "PUT", "/_cluster/settings", reference).await.0, 400);
+        // The rate limit: a burst of 20, the 21st refused before it's sent.
+        let many: Vec<String> = (0..21).map(|i| format!(r#"{{"to":"r{i}@example.com"}}"#)).collect();
+        let burst = format!(
+            r#"{{"watch":{{"trigger":{{"schedule":{{"interval":"1h"}}}},"input":{{"simple":{{"to":[{}]}}}},"actions":{{"m":{{"foreach":"ctx.payload.to","max_iterations":30,"email":{{"to":"{{{{ctx.payload.to}}}}","subject":"s","body":"b"}}}}}}}}}}"#,
+            many.join(",")
         );
-        let session = smtp.rx.try_recv().unwrap();
-        assert!(session.tls);
-        assert_eq!(session.auth.as_deref(), Some("\0alice\0smtp-pw-3"));
-        assert_eq!(session.from, "watcher@example.com");
-        assert_eq!(session.rcpts, ["ops@example.com", "bob@example.com", "carol@example.com"]);
-        assert!(session.data.contains("Subject: w1 fired\r\n") && session.data.contains("X-Priority: 2\r\n") && !session.data.contains("Bcc"), "{}", session.data);
+        let a = status(&call(&c, "POST", "/_watcher/watch/_execute", &burst).await.1);
+        let each = a.get("foreach").and_then(Value::as_array).cloned().unwrap();
+        assert_eq!(each.iter().filter(|e| e.get("status").and_then(Value::as_str) == Some("success")).count(), 20, "{}", a.to_json());
+        assert!(each[20].to_json().contains("es_rejected_execution_exception"), "{}", each[20].to_json());
+        let mut sent = 0;
+        while smtp.rx.try_recv().is_ok() {
+            sent += 1;
+        }
+        assert_eq!(sent, 20);
+        // Pointed at another server, the account's password stays with the one it was set for.
+        let c = cluster(hook, &smtp, true).await;
+        assert_eq!(call(&c, "PUT", "/_cluster/settings", r#"{"persistent":{"xpack.notification.email.account.mail.smtp.host":"localhost"}}"#).await.0, 200);
+        let a = status(&call(&c, "POST", "/_watcher/watch/_execute", &mail("ops@example.com")).await.1);
+        assert!(a.to_json().contains("set it again"), "{}", a.to_json());
+        assert!(smtp.rx.try_recv().is_err(), "sent to the new server");
     }
 
     /// Without the private-address setting, accounts pointing at loopback aren't reached, and a
-    /// branch-less cluster on a node without a sealing key keeps no secure setting in the clear.
+    /// node without a sealing key keeps no secure setting in the clear.
     #[tokio::test]
     async fn private_targets_are_refused() {
         let (hook, mut posts) = testing::http().await;
         let mut smtp = testing::smtp().await;
-        let mut cfg = ClusterConfig::new("w");
-        cfg.sealer = crate::seal::Sealer::from_secret("0123456789abcdef0123456789abcdef-k");
-        cfg.node_settings.push((crate::notify::smtp::EXTRA_ROOTS.into(), smtp.ca.clone()));
-        cfg.node_settings.push((crate::notify::PAGERDUTY_URL_SETTING.into(), format!("http://127.0.0.1:{hook}/v2/enqueue")));
-        let c = Cluster::open(cfg, Arc::new(MemoryStore::new())).await.unwrap();
-        assert_eq!(call(&c, "PUT", "/_cluster/settings", &accounts(hook, smtp.port)).await.0, 200);
-        let (_, ran) = call(&c, "POST", "/_watcher/watch/_execute", &format!(r#"{{"watch":{WATCH}}}"#)).await;
+        let c = cluster(hook, &smtp, false).await;
+        let w = json(WATCHES).get("sent").cloned().unwrap();
+        let (_, ran) = call(&c, "POST", "/_watcher/watch/_execute", &format!(r#"{{"watch":{}}}"#, w.to_json())).await;
         let actions = json(&ran).pointer(&["watch_record", "result", "actions"]).and_then(Value::as_array).cloned().unwrap();
         for a in &actions {
             assert_eq!(a.get("status").and_then(Value::as_str), Some("failure"), "{}", a.to_json());
@@ -719,5 +850,36 @@ mod tests {
         let (s, body) = call(&k, "PUT", "/_cluster/settings", &accounts(hook, smtp.port)).await;
         assert_eq!(s, 400, "{body}");
         assert!(body.contains("ROLL_SECRET_KEY"), "{body}");
+    }
+
+    /// A server that answers a byte at a time never trips a read timeout: the request's whole
+    /// exchange is cut at its connect and read timeouts together.
+    #[tokio::test]
+    async fn a_dripping_server_is_cut_at_the_requests_deadline() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let _ = sock.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n").await;
+                    for _ in 0..100 {
+                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                        if sock.write_all(b"x").await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let mut cfg = ClusterConfig::new("d");
+        cfg.unsealed_secrets = true;
+        cfg.node_settings.push((super::http::ALLOW_PRIVATE.into(), "true".into()));
+        let c = Cluster::open(cfg, Arc::new(MemoryStore::new())).await.unwrap();
+        let hook = format!(r#"{{"watch":{{"trigger":{{"schedule":{{"interval":"1h"}}}},"input":{{"simple":{{}}}},"actions":{{"h":{{"webhook":{{"method":"post","url":"http://127.0.0.1:{port}/x","connection_timeout":"1s","read_timeout":"1s","body":"b"}}}}}}}}}}"#);
+        let started = std::time::Instant::now();
+        let (_, ran) = call(&c, "POST", "/_watcher/watch/_execute", &hook).await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "took {:?}", started.elapsed());
+        assert!(ran.contains("socket_timeout_exception"), "{ran}");
     }
 }

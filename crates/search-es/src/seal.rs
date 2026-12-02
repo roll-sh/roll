@@ -346,7 +346,13 @@ fn plan(cluster: &Cluster, st: &crate::meta::ClusterState, sealer: &Sealer, bran
         use crate::notify::secure;
         for (id, rec) in st.metadata.xpack.iter(secure::FAMILY) {
             let Some(stored) = rec.as_str() else { continue };
-            let settled = settle(sealer, branch, copied, secure::KIND, &secure::kind(cluster, id), stored);
+            // An SMTP credential is bound to its server too, which only the update that set it
+            // knew: it's taken out on a branch, otherwise left as it is.
+            let settled = if secure::server_bound(id) {
+                if branch && stored != INHERITED && copied(stored) { INHERITED.to_string() } else { stored.to_string() }
+            } else {
+                settle(sealer, branch, copied, secure::KIND, &secure::kind(cluster, id, None), stored)
+            };
             if settled != stored {
                 changes.push((secure::FAMILY, id.clone(), rec.clone(), Some(Value::from(settled.clone())), settled == INHERITED));
             }

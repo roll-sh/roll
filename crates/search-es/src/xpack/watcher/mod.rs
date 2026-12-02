@@ -759,7 +759,10 @@ pub fn next_due(st: &crate::meta::ClusterState) -> Option<i64> {
     st.metadata.xpack.iter(WATCHES).filter_map(|(_, w)| due_at(w)).min()
 }
 
-/// Triggers every watch that is due (the job scheduler's turn). Returns how many ran.
+/// Triggers every watch that is due (the job scheduler's turn), each on a task of its own (at
+/// most four at once, as monitors run): its next fire time is set first, so a run waiting on a
+/// slow server neither holds the scheduler (ISM, ILM, other watches) nor makes the watch due
+/// again. Returns how many started.
 pub async fn run_due(cluster: &Cluster, now: i64) -> usize {
     let st = cluster.state();
     if state(&st).get("stopped").and_then(Value::as_bool) == Some(true) {
@@ -778,10 +781,62 @@ pub async fn run_due(cluster: &Cluster, now: i64) -> usize {
     for id in &new {
         schedule(cluster, id, now).await;
     }
-    for (id, scheduled) in &due {
-        trigger(cluster, id, *scheduled).await;
+    let runs = &cluster.xpack.watcher_runs;
+    let mut started = 0;
+    for (id, scheduled) in due {
+        if !runs.begin(&id) {
+            continue;
+        }
+        if !advance(cluster, &id, scheduled, now).await {
+            runs.end(&id);
+            continue;
+        }
+        started += 1;
+        match cluster.handle() {
+            Some(c) => {
+                tokio::spawn(async move {
+                    struct Slot(std::sync::Arc<Cluster>, String);
+                    impl Drop for Slot {
+                        fn drop(&mut self) {
+                            self.0.xpack.watcher_runs.end(&self.1);
+                        }
+                    }
+                    let slot = Slot(c.clone(), id.clone());
+                    let _ = tokio::spawn(async move { trigger(&c, &id, scheduled).await }).await;
+                    drop(slot);
+                });
+            }
+            // A cluster not shared behind a handle (tests): run here.
+            None => {
+                trigger(cluster, &id, scheduled).await;
+                runs.end(&id);
+            }
+        }
     }
-    due.len()
+    started
+}
+
+/// Moves a due watch's next fire time on (unless an update moved it meanwhile): `false` when it
+/// isn't due at `scheduled` any more, or the store refused (it stays due, for the next pass).
+async fn advance(cluster: &Cluster, id: &str, scheduled: i64, now: i64) -> bool {
+    let id = id.to_string();
+    cluster
+        .update(move |st| {
+            let Some(Value::Obj(mut w)) = st.metadata.xpack.get(WATCHES, &id).cloned() else { return Ok(false) };
+            let mut roll = w.get("_roll").and_then(Value::as_object).cloned().unwrap_or_default();
+            if roll.get("next_run").and_then(Value::as_i64) != Some(scheduled) {
+                return Ok(false);
+            }
+            let activated = roll.get("activated").and_then(Value::as_i64).unwrap_or(scheduled);
+            roll.shift_remove("next_run");
+            if let Some(n) = next_run(w.get("watch").unwrap_or(&Value::Null), activated, now.max(scheduled)) {
+                roll.insert("next_run".into(), n.into());
+            }
+            w.insert("_roll".into(), Value::Obj(roll));
+            store::put(st, WATCHES, &id, Value::Obj(w), now).map(|_| true)
+        })
+        .await
+        .unwrap_or(false)
 }
 
 /// One scheduled execution of a watch: its status and next time stored, its record written.
@@ -820,11 +875,8 @@ async fn trigger(cluster: &Cluster, id: &str, scheduled_ms: i64) {
         started,
         debug: false,
     });
-    let activated = w.pointer(&["_roll", "activated"]).and_then(Value::as_i64).unwrap_or(scheduled_ms);
-    let next = next_run(&watch, activated, now.max(scheduled_ms));
-    // A store refusing the write (a cluster unloading) leaves the watch due: the scheduler
-    // runs it again.
-    if save_status(cluster, id, version, out.status.clone(), Some((scheduled_ms, next)), now).await.is_ok() {
+    // Its next fire time was set before it ran ([`advance`]).
+    if save_status(cluster, id, version, out.status.clone(), None, now).await.is_ok() {
         write_history(cluster, &record_id, now, &rec).await;
     }
 }

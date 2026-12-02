@@ -244,6 +244,14 @@ fn normalize_action_body(ty: &str, body: &Value, previous: Option<&Value>, watch
             http::normalize(body, previous).map(Value::Obj).map_err(wrap)
         }
         "email" => {
+            // Elasticsearch keeps an action's own SMTP password (encrypted, printed redacted);
+            // roll sends only with the account's, sealed as a secure setting, so it never stores
+            // one in a watch.
+            if b.contains_key("password") {
+                return Err(parse_err(format!(
+                    "could not parse [email] action [{watch_id}/{action_id}]. an action's own [password] isn't taken: set the account's [xpack.notification.email.account.<name>.smtp.secure_password]"
+                )));
+            }
             for (aid, a) in b.get("attachments").and_then(Value::as_object).into_iter().flatten() {
                 if let Some(req) = a.pointer(&["http", "request"]) {
                     http::normalize(req, None).map_err(|e| parse_err(format!("could not parse email attachment [{aid}]")).caused_by(e))?;
@@ -363,6 +371,12 @@ fn map_requests(w: &Value, f: &dyn Fn(&Value) -> Value) -> Value {
                 let Value::Obj(am) = a else { continue };
                 if let Some(wh) = am.get("webhook").map(f) {
                     am.insert("webhook".into(), wh);
+                }
+                // A watch stored before an action's own password was refused never prints it.
+                if let Some(Value::Obj(e)) = am.get_mut("email")
+                    && e.contains_key("password")
+                {
+                    e.insert("password".into(), http::REDACTED.into());
                 }
                 let attachments = am.get_mut("email").and_then(Value::as_object_mut).and_then(|e| e.get_mut("attachments")).and_then(Value::as_object_mut);
                 for att in attachments.into_iter().flat_map(|m| m.values_mut()) {

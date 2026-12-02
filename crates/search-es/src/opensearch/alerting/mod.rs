@@ -760,12 +760,12 @@ impl Runs {
         !self.running.lock().is_empty()
     }
 
-    fn begin(&self, id: &str) -> bool {
+    pub(crate) fn begin(&self, id: &str) -> bool {
         let mut r = self.running.lock();
         r.len() < MAX_RUNNING && r.insert(id.to_string())
     }
 
-    fn end(&self, id: &str) {
+    pub(crate) fn end(&self, id: &str) {
         self.running.lock().remove(id);
         self.finished.notify_waiters();
     }
