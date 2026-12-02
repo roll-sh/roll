@@ -612,9 +612,22 @@ impl Apps {
                 return steps;
             }
         }
-        // 5. The follow ends: from here the target is the database.
+        // 5. The follow ends: from here the target is the database. Only while it's still this
+        //    cutover's: one that lost it (another process took the follow over) ends nothing.
         let i = f.id.clone();
-        let _ = self.db(move |s| s.move_copy_follow(&i, &[FollowState::CuttingOver], FollowState::Ending)).await;
+        match self.db(move |s| s.move_copy_follow(&i, &[FollowState::CuttingOver], FollowState::Ending)).await {
+            Ok(true) => {}
+            lost => {
+                said(&mut steps, "ended", false, match lost {
+                    Err(e) => format!("the follow couldn't be marked as ending ({e}): nothing was dropped"),
+                    _ => "the copy left this cutover meanwhile (another process took it over): nothing was dropped".to_string(),
+                });
+                // Not back to following: the follow isn't this cutover's to move any more.
+                self.start_again(service, env, stopped).await;
+                said(&mut steps, "put_back", true, "put back as it was".into());
+                return steps;
+            }
+        }
         let ended = self.end_follow(&f.id).await;
         match (&ended.subscription, &ended.source) {
             (Ok(()), Ok(())) => said(&mut steps, "ended", true, format!("the subscription dropped; the source's slot{} dropped", if f.made_publication { " and publication" } else { "" })),
