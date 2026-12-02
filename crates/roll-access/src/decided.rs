@@ -1,6 +1,7 @@
 //! Which rule decided a request (docs/permissions.md, "Which rule decided"): what an audit row and
 //! `POST /v1/access/check` name for an allow or an ask, as the evaluator found it while deciding
-//! (`Scope::decide`), never by deciding again. A denial names none: no rule refuses.
+//! (`Scope::decide`), never by deciding again. A denial names none (no rule refuses), but a
+//! guardrail's refusal names its entry.
 
 use roll_auth::scope::{Rule, Scope};
 use serde::{Deserialize, Serialize};
@@ -23,6 +24,14 @@ pub enum Decided {
     Session { text: Rule },
     /// No rule: the grant asks a person for anything its rules don't allow.
     AskOtherwise,
+    /// Refused by a guardrail (the policy's `never`, docs/permissions.md "Guardrails"): its index
+    /// there and the entry, and what of the grant's had allowed or asked, when anything had.
+    Never {
+        index: usize,
+        text: crate::guardrails::Never,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allowed_by: Option<Box<Decided>>,
+    },
 }
 
 /// A short hash of a grant's rules (the first 12 hex digits of the SHA-256 of their JSON, as

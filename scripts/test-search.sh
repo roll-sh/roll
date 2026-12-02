@@ -11,6 +11,8 @@
 #   - the differential suite against a real Elasticsearch, when present
 #     (crates/search-server/tests/differential.rs);
 #   - the client matrix of unmodified official clients, when present (tests/search/clients/run.sh).
+#   - the tools matrix: Kibana, OpenSearch Dashboards, Grafana and the log shippers, pinned and
+#     unmodified, when present (tests/search/tools/run.sh).
 #
 # Only runs when something search-related changed since the last green run. `--force` runs
 # regardless; `--unit` skips the Docker checks. Set ROLL_E2E_S3_BUCKET (+ ROLL_E2E_S3_ENDPOINT,
@@ -145,6 +147,9 @@ if [[ $unit_only == 0 ]]; then
   fi
   if [[ -x tests/search/clients/run.sh ]]; then
     tests/search/clients/run.sh
+  fi
+  if [[ -x tests/search/tools/run.sh ]]; then
+    tests/search/tools/run.sh
   fi
 fi
 

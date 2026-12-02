@@ -515,6 +515,7 @@ async fn run_with(mut args: Args) -> anyhow::Result<()> {
                 // apps' search links read and issue as roll secrets' do (`SearchGuard`).
                 search.as_ref().map(|s| std::sync::Arc::new(secrets::SearchGuard { workspace: workspace.clone(), search: s.control.clone() })),
                 !auth.enforcing(),
+                &listeners,
             )
             .await?,
         ),
