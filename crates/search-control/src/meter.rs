@@ -408,6 +408,10 @@ mod tests {
                     protected: false,
                     project_id: None,
                     parent_now: false,
+                    history_s: None,
+                    expires_at: None,
+                    kept_bytes: 0,
+                    history_from: None,
                 },
                 crate::store::Caps::NONE,
             )

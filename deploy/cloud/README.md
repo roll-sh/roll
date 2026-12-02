@@ -32,6 +32,10 @@
   settle and failed (a30b64c89, 16:37): the preflight now also waits 5 minutes after the fleet last
   changed (#1444), and up to 60 minutes in all. The roll's spare instances can still trip ECS's own
   alarm check until the stack update.
+  16405f0c9 (2026-12-02, #1624) slipped past the settle step: the canary's new instance is
+  `initial` to the load balancer, not unhealthy, and CloudWatch evaluated its resets only at
+  02:08, 3.5 minutes into the bake. The settle step now lasts at least 8 minutes after the canary
+  rolls out (`SETTLE_FLOOR`, #1626), so those minutes are evaluated before the bake starts.
 - **Open tabs survive deploys** (#1385): each image carries the last 10 builds' dashboard assets,
   a miss under `/assets/` is a 404 nothing caches (`no-store`, Cloudflare `BYPASS`), and a tab
   whose chunk still fails to load reloads once. During a roll a node of the older build doesn't
@@ -57,6 +61,11 @@
   is now time-boxed at 75 minutes, so a stuck or swapping build fails and opens the issue instead
   of holding the queue (#1599). A merge that waits long is usually queued behind another
   deploy's alarm waits, not building.
+  Twice a build was reported stuck that wasn't (72eec6ae8 on 2026-12-01, 3d4b7dcb1 on
+  2026-12-02: 40 minutes, done 10:30 UTC, no swap): the step's start is UTC in the job's API, and
+  reading it against a UTC+1 clock adds an hour. Check the age with
+  `gh api repos/roll-sh/roll/actions/jobs/<job> -q '.steps[]|select(.name=="Build and push").started_at'`
+  against `date -u` before cancelling one.
 - **Still failing some deploys (2026-12-01):** after f6f73a274's roll an instance stayed without a
   node behind the load balancer for over an hour (ECS's zone rebalancing left us-east-1b empty), so
   the old tcp-resets alarm stayed in ALARM and 7f218311c gave up after its 60-minute wait. Waiting

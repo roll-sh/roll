@@ -646,7 +646,7 @@ async fn one(api: axum::Router, access: Arc<roll_access::Access>, c: roll_access
     let mut req = axum::http::Request::builder().method("GET").uri(format!("{}{after}", opened.after)).body(axum::body::Body::empty()).expect("a feed route is a URI");
     req.extensions_mut().insert(roll_auth::ActAs(sub.grant_id.as_str().into()));
     let label: Arc<str> = format!("events/deliver:{}", f.name).into();
-    req.extensions_mut().insert(roll_access::evaluate::McpCall { tool: label, args: Arc::new(json!({ "name": f.name, "arguments": sub.arguments })), ip: None, elicits: false, client: None, connection: None, quiet: true, unattended: true });
+    req.extensions_mut().insert(roll_access::evaluate::McpCall { tool: label, args: Arc::new(json!({ "name": f.name, "arguments": sub.arguments })), ip: None, elicits: false, client: None, connection: None, quiet: true, unattended: true, egress: false });
     let resp = match tower::ServiceExt::oneshot(api, req).await {
         Ok(r) => r,
         Err(e) => match e {},
