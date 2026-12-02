@@ -38,7 +38,8 @@ idle instances. Only Neon branches cheaply, and only Postgres. roll previews:
   after 5 minutes idle. A sleeping preview pays only for bytes. The first request to any of its
   URLs wakes it and waits for it.
 - **Use real data, safely.** Branches come from the resources in the project (production or
-  staging), as `branch` (everything), `schema` (structure, no rows) or `skip`. Production secrets
+  staging), as `branch` (everything), `schema` (structure, no rows), `subset` (Postgres: some
+  rows, every foreign key holding) or `skip`. Production secrets
   are never inherited unless the project allows it. Fork pull requests need `approve-run`.
 - **Keep one record for every surface.** The same preview drives the roll code change, the
   GitHub PR (a comment that updates in place, a commit status and a deployment), the
@@ -1249,6 +1250,78 @@ thirty-fourth review found them in the clear.
   receiver or history ever sees the rows, and a reset does the same before its swap.
   With `data: "schema"` those kinds are left out unless a rule says `branch`, so a project that
   asked for no rows never gets a full copy by default.
+- **A subset holds every foreign key.** `subset` (Postgres only, per resource: `resources:
+  {"postgres:<ref>": "subset"}`; never `data`'s default) is a structure-only branch, then the
+  rows `subset["postgres:<ref>"]` chooses, copied in from the parent (Tonic's and Neosync's
+  subsetting). Rules:
+
+  ```json
+  "subset": { "postgres:prj_1": {
+    "percent": 10,                                   // a table without a rule: this share, at random (10)
+    "tables": { "public.countries": "all",           // every row
+                "public.audit_log": "none",          // only rows other kept rows need
+                "public.users": "2.5%",              // a share
+                "public.orders": "where placed > now() - interval '30 days'" },
+    "children": { "public.order_items": ["public.orders"] } } }  // an order's items come with it (and, without a rule, have no share of their own)
+  ```
+
+  - Each table's own rows are its rule's (a table in `children` without one has none). Then, until nothing new comes in, every row a kept row
+    references is kept (up every foreign key, to the roots, self-references too), and for each
+    table in `children` its rows that reference a row of a table named there kept for its own
+    sake (its table's rule, or a child of one) are kept for their own sake too. Only the
+    foreign keys named are followed down, and only from such rows: items come with their
+    orders, not with every product kept, and a row kept only because something references it
+    brings nothing down. A child naming a table it has no foreign key to fails the branch.
+  - The rows are chosen on the parent (the branch the structure came from, never another) in one
+    `REPEATABLE READ READ ONLY` transaction, so a row and what it references are read as of one
+    moment, by a login role made for this subset alone that holds only `pg_read_all_data` and
+    `BYPASSRLS` (row security would hide rows a kept row references), valid for an hour and
+    dropped after. A `where` (the project's rules: the operator's or a maintainer's, never the
+    change's) runs as that role: a function of the app's it calls, `RESET ROLE` or not, has
+    that role's rights and writes nothing. Names other than the table's columns go in full
+    (`public.f(id)`): only the catalog's resolve. The transaction holds the parent's oldest
+    snapshot while it runs, as `pg_dump` does.
+  - The rows go to the branch with binary `COPY`, table by table, streamed through rolld:
+    nothing else of the parent is read or copied. The branch is written as its superuser under
+    the rules for roll's own SQL: pg-control's take-back first, only the catalog's names,
+    `session_replication_role = replica` (no ordinary trigger, no foreign key check: the rows
+    are whole), `ENABLE ALWAYS` and `ENABLE REPLICA` triggers of the written tables switched off
+    and put back as they were. A table whose rows would make Postgres run a function no
+    superuser owns (a CHECK, an index's expression or predicate, a generated column, a domain,
+    a partition key) is refused before anything is written, naming the object and the function,
+    as masking refuses one. It's one transaction: a subset that fails leaves structure only,
+    and the converge makes it again.
+  - Sequences are set past both the parent's values and the copied rows' highest (lowest for a
+    descending one) ids. Materialized views populated on the parent are refreshed, as their
+    owner.
+  - Partitioned tables are one table to the rules (a partition's name is refused: name its
+    table). Extensions' tables are copied whole unless a rule says otherwise. Refused, saying
+    so: a database that holds large objects (nothing says which rows point at one) and a
+    partitioned table with a foreign table among its partitions. A rule naming a table the
+    parent doesn't have fails the branch, naming it.
+  - Masking then runs on the subset exactly as on a full copy, before anything serves it. A
+    subset is never reset in place: a reset or new rules make it again (`rules_digest`). Its rules are part of what a restore point was masked by. A fork's
+    preview gets `schema`, as with `branch` (`data_forks`). `data_at`, masked bases and release
+    rehearsals are for `branch` resources only.
+  - On ext4 the structure-only branch still copies the data directory before emptying it
+    (pg-control's `schema_only`): a subset saves the stored bytes, the masking's time and the
+    rows, not that copy's time. Measured (`data.rs::subset_on_real_postgres_holds_every_foreign_key`
+    with `RPV_SUBSET_SCALE=15`, Postgres 18 in Docker on ai-server, debug build, load 30–70 from
+    other sessions; the branch there is `CREATE DATABASE … STRATEGY FILE_COPY` then emptied, as
+    pg-control's directory copy and emptying are): eight tables, 1,417,600 rows, 142 MB.
+
+    | | Subset (10%, orders by a `WHERE`, their items as children) | Full copy |
+    | --- | --- | --- |
+    | Rows | 155,726 (11%) | 1,417,600 |
+    | Size | 24 MB | 142 MB |
+    | Made in | 10.0–26.6 s: choosing 7.0–7.3 s, copying 9.2–16.4 s, the copy and emptying under 1 s | 0.2–0.25 s |
+    | Masking two columns (30,000 and 300,000 rows on the full copy) | 1.4–3.2 s | 3.9–4.3 s |
+
+    So on this machine, a subset of a database this size is a sixth of the bytes, and slower to
+    make than a copy of its files from the page cache: it pays off in what a preview stores and
+    masks (and evicts to object storage when idle), and in time only once the database is
+    larger than what a file copy does in those seconds, or once pg-control's `schema_only`
+    stops copying the whole directory.
 - **Nothing serves data that isn't ready.** A reset first stops the preview's services. A
   service doesn't start while any of its preview's data is being branched, reset, masked or
   seeded. A mask that fails is retried before its branch counts as ready.
@@ -1825,6 +1898,66 @@ thirty-fourth review found them in the clear.
               #   headers: { ...r.request().headers(), 'x-roll-preview-bypass': process.env.ROLL_PREVIEW_BYPASS } }))
               ROLL_PREVIEW_BYPASS: ${{ secrets.ROLL_PREVIEW_BYPASS }}
     ```
+
+    **By CI's own OIDC token instead** (Vercel's Trusted Sources): a project's rules can trust
+    issuers (`bypass_issuers`), so a job opens its private previews with the short-lived token
+    its CI signs for it, and nothing long-lived is kept in CI (nor in Terraform's state, where
+    `roll_preview_bypass` keeps the secret). A request with a token in the `x-roll-preview-oidc`
+    header gets in as one with the secret does: no cookie or redirect, the service never sees
+    the header, and the team's snapshots take it too. Its own header, not `Authorization`: that
+    one is the app's (a test signs in to it with its own), and the gate takes previews' headers
+    off every request before the app sees it. Each rule is an `issuer` (the token's `iss`, an
+    `https://` URL), an `audience` (its `aud`; `roll-previews` by default), a `subject` (its
+    `sub`, or a pattern of it with `*`) and optional `claims` (roll secrets' workload identities'
+    claim rules); at most 5. The token is checked by `roll-oidc`, the one verifier roll secrets'
+    workload identities and roll-access's trusted machine clients use, with its rules: the
+    signature against the issuer's published keys (fetched only from an issuer a rule names,
+    through rolld's guarded client, and cached as roll-oidc caches them), `iss` exactly, `aud`,
+    `exp` and `nbf` with 60 s of leeway, a lifetime of a day at most. The token itself is checked
+    at every request and its verdict never kept, so one expires on time. A shared issuer's
+    subject names one tenant (roll-oidc's rule, asked when the rules are written and again at
+    every use): `repo:*` for GitHub's is a 400, since every repo's Actions sign with GitHub's
+    keys. With GitHub's issuer (`https://token.actions.githubusercontent.com`) the subject can be
+    left out: it's then the preview's own repo on GitHub (`repo:<its mirror>:*`), so each
+    preview opens only to its own repo's jobs, and a repo that doesn't mirror GitHub opens to
+    none. A fork's preview never opens to a token, as it never does to the secret.
+
+    ```json
+    { "bypass_issuers": [{ "issuer": "https://token.actions.githubusercontent.com" }] }
+    ```
+
+    ```yaml
+    on: deployment_status
+    permissions:
+      id-token: write                 # the job may ask GitHub for its OIDC token
+    jobs:
+      e2e:
+        if: github.event.deployment_status.state == 'success' && startsWith(github.event.deployment.environment, 'preview/')
+        runs-on: ubuntu-latest
+        steps:
+          - uses: actions/checkout@v4
+          - run: |
+              ROLL_PREVIEW_OIDC=$(curl -sfH "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+                "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=roll-previews" | jq -r .value)
+              echo "::add-mask::$ROLL_PREVIEW_OIDC"
+              ROLL_PREVIEW_OIDC=$ROLL_PREVIEW_OIDC npx playwright test
+            env:
+              BASE_URL: ${{ github.event.deployment_status.environment_url }}
+              # in a fixture: page.route(new URL(baseURL).origin + '/**', r => r.continue({
+              #   headers: { ...r.request().headers(), 'x-roll-preview-oidc': process.env.ROLL_PREVIEW_OIDC } }))
+    ```
+
+    GitHub's tokens are short-lived: a suite that runs longer than one lasts asks for another.
+    **This retires the shared secret without removing it**: the secret keeps working beside the
+    rule (a request with either gets in), so a project moves CI to its token, then deletes the
+    secret (`DELETE …/bypass`, `roll preview bypass <project> --off`, or Terraform's
+    `roll_preview_bypass` removed). CI that can't get a token (another CI with no OIDC, a
+    laptop) keeps the secret. Unlike the secret, the rule isn't anyone's to outlive: it's the
+    project's, written by whoever may change its rules (as `access` is), and what a token opens
+    is decided by the issuer's subject, never by who wrote it. Services on roll apps don't take
+    a token yet: roll apps' gate on their `pv-` environment checks the secret's hash itself, and
+    needs the rule and roll-oidc's verifier of its own first
+    (`visit.rs::ci_opens_a_private_preview_with_its_oidc_token`).
 
   - **Webhooks** (Vercel's bypass in a query parameter, for what takes a URL and no header:
     Stripe's, GitHub's, Slack's): `POST …/webhooks {path, label}` (`roll preview webhook <id>
@@ -2436,9 +2569,18 @@ service's: "Notes on every preview", below).
     too. They go with the preview when it's deleted, with their crops, replays and requests.
   - **What needs a change.** A work item (`…/work`, a 409), and with it the tracker sync and the
     resolve when the item closes; the pull request's comment and Slack threads (both a
-    change's). Mail: a reply or a resolve tells the note's author as on a change; a new note
-    tells nobody (there's no change author to tell).
-  `a_branch_previews_notes_are_its_own`.
+    change's).
+  - **Who hears of it.** Every note and reply is a `note` event on previews' feed, in the write
+    that keeps it ("HTTP contract", `GET /v1/previews/events`), so roll MCP's events and its
+    webhooks follow them. Mail: a new note tells the branch's last pusher, as roll code's `push`
+    events said (a person's push, never an agent machine's; kept 90 days a branch), or else the
+    person who made the preview (main's and discovered ones have none, nor a Git URL service's: a
+    new note there tells nobody yet); a reply or a resolve tells the note's author, as on a
+    change. A guest is never mailed (a share link asks no address). roll code's automations
+    (`slack.note`) and repo webhooks hear a change's notes only, as `review` events: a branch's
+    preview's note isn't a repo's event yet (a `preview_note` event of roll code's, its thread's
+    to add).
+  `a_branch_previews_notes_are_its_own`, `a_note_on_a_branch_preview_reaches_someone`.
 - A note is kept until roll has it. The page used to put the whole note in the address of
   roll's window and clear its form at once. A note of 4,000 characters with what happened on
   the page is about 13 KB there in an accented script and past 16 KB in Chinese or Japanese
@@ -3002,7 +3144,7 @@ every route rolld serves under `/v1/previews` with one.
 | --- | --- | --- |
 | `GET /v1/previews?project=&state=&notes=` | | `Preview[]`, newest first, light (`Preview::light`): each with `notes: {open, unanswered}` when it has open notes (counted for all rows in one read; `notes=open`: only those with any, `notes=unanswered`: only those with one nobody answered; 400 for another word), and every count and state a row reads, without each page's accessibility issues, links and comparison, the first page's issues' markup and axe-core's words, or the words against main (by the bounds, about 130 KB a preview whose pages have the most violations, down to a few KB); `GET …/{id}` has all of it |
 | `POST /v1/previews` | `{project, repo, branch? , change?}` | 201 `Preview` (or 200 with the project's existing one). 404 unless the repo is on the project's canvas and the project stands for it (`Workspace::trusts`, as for the previews it makes itself: a preview builds and runs the repo). 409 when the change's preview is another project's (a change has one; it's never handed to another project); 400 when `X-Roll-Project` (the project roll-access decided the create on) names another project than the body |
-| `GET /v1/previews/events?after=&limit=&latest=&wait=` | | `{events: Event[], next}`: what happened to previews after the seq `after` (0 by default), oldest first, at most `limit` (1–500, 100 by default); `wait` (1–25 seconds, not with `latest`): with none the caller sees yet, the answer waits that long for one (a long poll: woken by an event this node records, another node's read within 5 s), then answers empty. Only an event of a project the caller sees ends the wait: another project's is read past while it waits, so a follower isn't told when others' previews change and doesn't ask again at once on a busy node; `next` is where to ask from again (the newest seq read, past events the caller doesn't see too: a signed-in person sees their projects'). `latest=1`: `{events: [], next}` with the newest seq, to follow from now on (400 with `after`). `type Event = {seq, at, kind: "created" \| "ready" \| "failed" \| "visual_change" \| "browser_checks_passed" \| "browser_checks_failed" \| "deleted", project, preview, change: string \| null, data: {head}}`: `ready` is up after a push or the first deploy (asleep once up counts), never a sleeping preview waking; `visual_change` is a visual change waiting for review, once a head; `browser_checks_passed` and `browser_checks_failed` say production's browser checks have all run on the head, once a head. Each event's `seq` is taken in the write that made it so, so commit order is seq order and a follower past one never misses an earlier one; kept 7 days. roll MCP's event feeds follow it |
+| `GET /v1/previews/events?after=&limit=&latest=&wait=` | | `{events: Event[], next}`: what happened to previews after the seq `after` (0 by default), oldest first, at most `limit` (1–500, 100 by default); `wait` (1–25 seconds, not with `latest`): with none the caller sees yet, the answer waits that long for one (a long poll: woken by an event this node records, another node's read within 5 s), then answers empty. Only an event of a project the caller sees ends the wait: another project's is read past while it waits, so a follower isn't told when others' previews change and doesn't ask again at once on a busy node; `next` is where to ask from again (the newest seq read, past events the caller doesn't see too: a signed-in person sees their projects'). `latest=1`: `{events: [], next}` with the newest seq, to follow from now on (400 with `after`). `type Event = {seq, at, kind: "created" \| "ready" \| "failed" \| "visual_change" \| "browser_checks_passed" \| "browser_checks_failed" \| "note" \| "deleted", project, preview, change: string \| null, data: {head}}`: `ready` is up after a push or the first deploy (asleep once up counts), never a sleeping preview waking; `visual_change` is a visual change waiting for review, once a head; `browser_checks_passed` and `browser_checks_failed` say production's browser checks have all run on the head, once a head; `note` is a note or a reply said on the preview's pages (a branch's, main's or a Git URL service's own, in the write that keeps it; a change's, as roll code takes its review, once a review), `data: {head, id, reply_to: string \| null, path: string \| null, branch: string \| null, by, outside, note}`: `id` the note's or reply's (a change's: its review's), `reply_to` the note a reply answers, `path` its page, `note` its words on one line, cut to 280 characters (`…` where cut); `outside` a share link's guest's, a reader's who can't push, or any on a fork's preview, which roll MCP's lockdown withholds (`note`, `path`, a guest's name). Each event's `seq` is taken in the write that made it so, so commit order is seq order and a follower past one never misses an earlier one; kept 7 days. roll MCP's event feeds follow it |
 | `GET /v1/previews/{id}` | | `Preview` |
 | `DELETE /v1/previews/{id}` | | 202 `Preview` (`desired: "deleted"`) |
 | `POST /v1/previews/{id}/refresh` | | `Preview`: redeploy now |
@@ -3150,7 +3292,7 @@ type Preview = {
 };
 type Service = { name: string; repo: string; url: string; share_url: string | null; revision: string | null; deployed: string | null;
                  state: "pending" | "deploying" | "running" | "sleeping" | "failed"; error: string | null };
-type Resource = { kind: Kind; parent: string; ref: string | null; mode: "branch" | "schema";
+type Resource = { kind: Kind; parent: string; ref: string | null; mode: "branch" | "schema" | "subset";
                   state: "pending" | "ready" | "resetting" | "failed" | "deleting"; error: string | null; bytes: number };
 type Kind = "postgres" | "redis" | "bucket" | "nosql" | "stream" | "queue" | "tasks" | "search";
 type Activity = { at: number; message: string };
@@ -3163,7 +3305,7 @@ type Settings = {
   paths: string[];                    // what a change must touch (gitignore-style); [] is anything
   ignore_paths: string[];             // touching only these doesn't count ([])
   skip_authors: string[];             // globs on who opened it (a pull request's GitHub login: "*[bot]"): no preview unless asked ([])
-  resources: Record<string, "branch" | "schema" | "skip">;   // "<kind>:<ref>" → mode; unlisted: `data`
+  resources: Record<string, "branch" | "schema" | "subset" | "skip">;   // "<kind>:<ref>" → mode (subset: Postgres only); unlisted: `data`
   data: "branch" | "schema";          // the default mode ("branch")
   reset_every_hours: number;          // 0: never
   sleep_after_s: number;              // 600
@@ -3180,6 +3322,7 @@ type Settings = {
   note_mail: boolean;                 // mail about notes: a new one to the change's author, a reply or resolve to the note's (true)
   flags?: {name: string; options: string[]}[]; // feature flags a reviewer sets for their own view from that button's toolbar (x-roll-flags)
   oidc_audiences?: string[];          // clouds a trusted preview's own services may have roll's OIDC token for (ROLL_OIDC_URL), at most 5
+  bypass_issuers?: { issuer: string; audience?: string /* "roll-previews" */; subject?: string; claims?: Record<string, string> }[]; // CI's OIDC tokens (x-roll-preview-oidc) that open the project's private previews, as the bypass secret does, verified by roll-oidc; at most 5; subject: the token's sub or a pattern of it, naming one tenant of a shared issuer, left out only for GitHub's (https://token.actions.githubusercontent.com): the preview's own repo's mirror; never a fork's preview
   egress: "open" | "roll";            // what its services' code may reach: anything ("open"), or only roll's products on a network with no route out (see "Egress")
   egress_hosts?: string[];            // with "roll" (or egress_forks "roll", for forks): hosts outside roll still reachable through its egress proxy (api.stripe.com, *.sentry.io; at most 20)
   egress_forks: "roll" | "open";      // what a fork's preview reaches when egress is "open" (default "roll")
@@ -3199,6 +3342,7 @@ type Settings = {
   rehearse_when_queued?: boolean;      // when a change is queued to land, its release rehearsed on today's data by roll (false)
   release_checks?: "off" | "check" | "required"; // check: its release rehearsed on today's data at every head; required: also keeps it from landing until, at its head, that passed and main's code didn't break on its migrated data (needs release; "off")
   teardown: Job | null;               // once when the preview goes, before its services and branches
+  subset: Record<string, { percent?: number; tables?: Record<string, string>; children?: Record<string, string[]> }>; // "postgres:<ref>" → which rows a subset keeps: percent (10) for a table without a rule; tables "schema.table" → "all" | "none" | "<n>%" | "where <condition>"; children "schema.table" → the tables whose kept rows bring its rows that reference them ("A subset holds every foreign key")
   masking: Record<string, Record<string, string>>; // "postgres:<ref>" → {"schema.table.column": "null" | "redact" | "hash" | "email" | "fixed:<value>" | "name" | "first_name" | "last_name" | "phone" | "address" | "street" | "city" | "postcode" | "format" | "keep", "schema.table.column.profile.email": a rule for that path inside a json or jsonb column (keys only, 8 deep at most; arrays on the way are walked)}, "nosql:<ref>" → {"ks.table.column": "mask_default()"}, "search:<ref>" → {"index.field": "redact" | "remove" | "email"} (redact and email only on a text-like field of the parent's: a number, a date or a vector is refused when set, use remove; an index whose name has dots, `logs.2024.user.email`, is split off at the longest name the cluster has)
 };
 ```
@@ -4338,34 +4482,22 @@ state as written, never roll's `***`).
 Ranked again on 2026-12-01, evening, after a nineteenth product review. Five of its twelve are
 security bugs, two of them siblings of #1562 reproduced on Postgres 17 and 18.
 
-1. **Masking refusing views, partition keys and cascades** (security), in review in its own pull
-   request: a view put in a masked table's place, an owner's function in a partition key, and a
-   cascading foreign key's table triggers still ran the owner's code during the rewrite (one kept
-   the salt).
-2. **Masking that runs as the superuser it is** (security), with 1: the database's owner can
-   `ALTER DATABASE … SET role`, so roll's superuser session ran as it and its row security hid rows
-   from the rewrite. pg-control's other sessions are roll MCP's to guard (told).
-3. **Write answers redacting credentials as reads do** (security), in review in its own pull
-   request: `share_url` and settings' `env` reached tokens without `reveal` through write and admin
-   routes; a note's resolve asks for repo write as `…/work` does.
-4. **The hand-off taking navigations only, cookies `__Host-`** (security), with 3: another
-   tenant's page planted a preview's gate cookies through `/__roll/pass` and `/__roll/visit`.
-5. **Uploads from the page counted** (security), with 3: recordings and screens per visit or link,
-   waiting slots per visitor.
-6. **A note on a branch's or main's preview reaching someone**: a `note` event on the feed (for
-   automations, webhooks and roll MCP), and mail to the branch's last pusher or the preview's maker.
-7. **Open notes holding a change**: a `notes: check | required` rule shaped like `visual_review`
+Landed from it: masking that refuses views, owner functions in partition keys and cascading
+foreign keys, and runs as the superuser it is (`SET ROLE NONE`, `row_security = off`, pg-control's
+`NO_TRIGGERS` guard from roll MCP's #1605) (#1609); write and admin answers redacting credentials as
+reads do, the hand-off and URL grants taken on a top-level navigation only, `__Host-` cookies, and
+page uploads counted per visit (#1616, roll apps' gate the same in #1608); a note on any preview
+reaching someone through a `note` event and mail (#1612); subsetting (#1623); and a branch that moved
+with no change waking its preview at the next pass (#1600).
+
+1. **Open notes holding a change**, in review in its own pull request: a `notes: check | required` rule shaped like `visual_review`
    (Vercel's check for unresolved comments).
-8. **CI into a private preview by its OIDC token** (`bypass_issuers` through `roll-oidc`), retiring
+2. **CI into a private preview by its OIDC token**, in review in its own pull request (`bypass_issuers` through `roll-oidc`), retiring
    the shared bypass secret (Vercel's Trusted Sources).
-9. **@mentions on notes and mail to the whole thread** (Vercel's comments).
-10. **A masked key carried to its foreign keys** (Neon's anonymized branches, Tonic's seeded
-    consistency).
-11. **Subsetting**, in review in its own pull request: a referentially intact percentage or `WHERE` per table (Tonic, Neosync), so a
-   large database is previewable on ext4 and masks proportionally faster.
-12. **A mirrored branch that moved with no change on it** waking its preview, not the sweep, in review in its own pull request: roll
-   code publishes no event for it (a `push` event from the mirror is a change to its contract).
-13. **`roll preview notes` posting and replying** (`POST …/notes` has no CLI yet).
+3. **@mentions on notes and mail to the whole thread** (Vercel's comments).
+4. **A masked key carried to its foreign keys**, in review in its own pull request (Neon's anonymized branches, Tonic's seeded
+   consistency).
+5. **`roll preview notes` posting and replying**, in review in its own pull request (`POST …/notes` has no CLI yet).
 
 Blocked on other threads or unowned:
 
