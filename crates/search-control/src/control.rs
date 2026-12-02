@@ -1148,6 +1148,7 @@ impl Control {
             hooks.clone(),
         );
         let alerts = crate::alerts::Alerts::new(cfg.alerts_allow_private);
+        let history_windows = (cfg.history_retention.as_secs() as i64, cfg.history_max.max(cfg.history_retention).as_secs() as i64);
         let control = Arc::new(Self {
             cfg,
             store,
@@ -1164,7 +1165,7 @@ impl Control {
             me: OnceLock::new(),
             alerts,
             refreshed: Mutex::new(HashMap::new()),
-            history_windows: Mutex::new((cfg.history_retention.as_secs() as i64, cfg.history_max.max(cfg.history_retention).as_secs() as i64)),
+            history_windows: Mutex::new(history_windows),
             leases: OnceLock::new(),
             secret_refs,
             on_branch: OnceLock::new(),
