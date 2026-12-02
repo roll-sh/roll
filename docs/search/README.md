@@ -1650,7 +1650,10 @@ on the watchdog's machine, are folded in). Work in review or fixing first:
 - **the tools teams already have** (gap 4; #1576, round 2: a view list authorized name by name,
   so `,*` and `,_all` reach only what the role covers). The matrix itself runs Kibana 9.5.5,
   OpenSearch Dashboards 3.9, Grafana, Filebeat, Logstash, Fluent Bit and Vector against roll.
-- **email, Slack and PagerDuty actions** (gap 7, `feature/search-alert-actions`, compatibility.md
+- **email, Slack and PagerDuty actions** (gap 7, #1619, round 1: the recipient allow list read
+  from its own key, an action's own password refused, every send under a total deadline and
+  scheduled watches off the job loop, SMTP credentials bound to their server, `roll://` refused;
+  compatibility.md
   "Watcher's `slack`, `pagerduty` and `email` actions"): Watcher's three actions send through the
   cluster's accounts as Elasticsearch 9.5.5 sends them (checked byte for byte against what 9.5.5
   sent to the same fake receivers), and OpenSearch's `email` channels through their
