@@ -258,8 +258,8 @@ impl Engine {
     /// so a session that ends before its command does ends it this way. Its process group on
     /// this host when rolld may signal it here (the same pid namespace, allowed to: Docker starts
     /// an exec as a session and group of its own, so the group is the command and what it
-    /// started); else, through a second exec in the container as root, every process there
-    /// carrying the exec's [`SESSION_VAR`]. Nothing once it has exited.
+    /// started); else every process in the container carrying the exec's [`SESSION_VAR`]
+    /// ([`Engine::sweep`]). Nothing once it has exited.
     pub async fn exec_signal(&self, exec: &str, signal: super::ExecSignal) -> anyhow::Result<()> {
         #[derive(Deserialize)]
         struct State {
@@ -279,20 +279,35 @@ impl Engine {
         if signal_host_group(s.pid, &s.container, signal) {
             return Ok(());
         }
-        anyhow::ensure!(!marker.is_empty() && marker.bytes().all(|b| b.is_ascii_hexdigit()), "exec {id} has no session marker to find its processes by");
-        // `/proc/*/environ` read as bytes: grep finds the marker between its NULs. Not this
-        // shell's own (it doesn't carry the marker), and a process gone meanwhile is skipped.
-        let script = format!("for d in /proc/[0-9]*; do grep -qF {SESSION_VAR}={marker} \"$d/environ\" 2>/dev/null && kill -s {} \"${{d#/proc/}}\" 2>/dev/null; done; exit 0", signal.name());
-        let config = serde_json::json!({ "AttachStdin": false, "AttachStdout": false, "AttachStderr": false, "Tty": false, "User": "0", "Cmd": ["sh", "-c", script] });
-        #[derive(Deserialize)]
-        struct Created {
-            #[serde(rename = "Id")]
-            id: String,
+        let matched = self.sweep(&s.container, marker, signal).await?;
+        if matched == 0 && signal == super::ExecSignal::Kill {
+            tracing::warn!(container = %s.container, "apps: an exec outlived its session and its KILL sweep matched no process (they dropped ROLL_EXEC_SESSION, or run as another user than the container's)");
         }
-        let (_, body) = self.call_within(Method::POST, &Self::container(&s.container, "exec"), Some(Bytes::from(serde_json::to_vec(&config)?)), Some(QUICK)).await?;
-        let kill = serde_json::from_slice::<Created>(&body)?.id;
-        self.call_within(Method::POST, &format!("/exec/{}/start", utf8_percent_encode(&kill, NAME)), Some(Bytes::from_static(br#"{"Detach":true,"Tty":false}"#)), Some(QUICK)).await?;
         Ok(())
+    }
+
+    /// `signal` to every process in `container` carrying an exec's `marker`, through a second
+    /// exec there: how many it matched. It runs as the container's own user, never root: root
+    /// without `CAP_SYS_PTRACE` (dropped) can't read another user's `/proc/<pid>/environ`, and the
+    /// container's user can read its own processes'.
+    async fn sweep(&self, container: &str, marker: &str, signal: super::ExecSignal) -> anyhow::Result<usize> {
+        anyhow::ensure!(!marker.is_empty() && marker.bytes().all(|b| b.is_ascii_hexdigit()), "this exec has no session marker to find its processes by");
+        // `/proc/*/environ` read as bytes: grep finds the marker between its NULs. Not this
+        // shell's own (it carries a marker of its own), and a process gone meanwhile is skipped.
+        let script = format!("n=0; for d in /proc/[0-9]*; do if grep -qF {SESSION_VAR}={marker} \"$d/environ\" 2>/dev/null; then n=$((n+1)); kill -s {} \"${{d#/proc/}}\" 2>/dev/null; fi; done; echo $n", signal.name());
+        let mut sweep = self.exec_piped(container, &["sh", "-c", &script]).await?;
+        drop(sweep.stdin);
+        let mut said = Vec::new();
+        tokio::time::timeout(QUICK, async {
+            while let Some((stream, b)) = sweep.output.recv().await {
+                if stream == 1 && said.len() < 64 {
+                    said.extend_from_slice(&b);
+                }
+            }
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("the signal's sweep didn't end within {} s", QUICK.as_secs()))?;
+        String::from_utf8_lossy(&said).trim().parse().map_err(|_| anyhow::anyhow!("the signal's sweep didn't run (the image needs sh and grep): {:?}", String::from_utf8_lossy(&said)))
     }
 
     /// Pull `image` with a registry login (`X-Registry-Auth`), its progress to `log`.

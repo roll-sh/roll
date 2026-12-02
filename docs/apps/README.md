@@ -5378,9 +5378,12 @@ scp -P 2222 dump.sql shop-prod@roll.example.com:/tmp/  # sftp's protocol (OpenSS
   went or was killed, 10 idle minutes, 8 hours, the key removed), the command and what it
   started get SIGHUP, then SIGKILL 5 s later: Docker doesn't end an exec when its connection
   closes. rolld signals the exec's process group on the host when it may (same pid namespace,
-  allowed to); otherwise a second exec in the container, as root, signals every process carrying
-  the session's `ROLL_EXEC_SESSION` (set on each shell and command; a process that drops it, or
-  an image without `sh` and `grep`, isn't found that way). The Shell tab's and `roll apps ssh`'s
+  allowed to); otherwise a second exec in the container, as the container's own user, signals
+  every process carrying the session's `ROLL_EXEC_SESSION` (set on each shell and command), and
+  rolld warns when a KILL finds none while the exec still runs. Not root: without
+  `CAP_SYS_PTRACE` root can't read another user's `/proc/<pid>/environ`, so in an image with a
+  `USER` it would find nothing. A process that drops the variable, runs as another user than the
+  container's, or an image without `sh` and `grep`, isn't found that way. The Shell tab's and `roll apps ssh`'s
   shells end the same way.
 - **Refused:** RSA signatures with SHA-1 (`ssh-rsa`; `rsa-sha2-256`/`512` are fine, as every
   OpenSSH since 7.2 sends), port forwarding both ways (`ssh -L`/`-R`/`-D`, streamlocal), agent forwarding,
