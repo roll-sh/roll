@@ -12,8 +12,30 @@
 //! metrics. A counter or histogram isn't a level, so it's said and not followed.
 
 use crate::Apps;
+use crate::live::EnvLive;
 use crate::model::RunType;
 use std::sync::Arc;
+
+/// Failed reads in a row (a minute of passes) before a worker stops following its last reading.
+const FAILED_READS: u32 = 6;
+
+/// A read of what `l` follows failed (`why`). For [`FAILED_READS`] in a row it keeps what it
+/// last read (a blip); then, or at once when what it follows is gone (a 404), it runs one
+/// instance until a read works again: never stuck at its last scale.
+fn unread(l: &EnvLive, why: String, gone: bool) {
+    l.forget_backlog();
+    if l.read_failed() >= FAILED_READS || gone {
+        l.set_wanted(1, None);
+        l.note_scale(&format!("{why}; one instance runs until it reads again"));
+    } else {
+        l.note_scale(&why);
+    }
+}
+
+/// Whether a read failed because what it reads is gone: rolld's API answered 404.
+fn gone(e: &anyhow::Error) -> bool {
+    format!("{e:#}").contains("answered 404")
+}
 
 impl Apps {
     /// One pass over the scaling workers this node owns.
@@ -56,10 +78,7 @@ impl Apps {
                         l.note_scale("");
                         l.set_wanted(sc.instances(depth, run.min_instances, run.max_instances), Some(depth));
                     }
-                    Err(e) => {
-                        l.forget_backlog();
-                        l.note_scale(&format!("scale: reading {}'s depth: {e:#}", sc.queue));
-                    }
+                    Err(e) => unread(&l, format!("scale: reading {}'s depth: {e:#}", sc.queue), gone(&e)),
                 }
                 continue;
             }
@@ -75,10 +94,7 @@ impl Apps {
                     l.note_scale("");
                     l.set_wanted(sc.instances(lag, run.min_instances, run.max_instances), Some(lag));
                 }
-                Err(e) => {
-                    l.forget_backlog();
-                    l.note_scale(&format!("scale: reading {}'s lag: {e:#}", sc.group));
-                }
+                Err(e) => unread(&l, format!("scale: reading {}'s lag: {e:#}", sc.group), gone(&e)),
             }
         }
     }

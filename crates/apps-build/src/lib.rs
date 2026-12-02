@@ -20,6 +20,7 @@ mod docker;
 mod dotnet;
 pub mod edge;
 mod elixir;
+mod fetches;
 pub mod expects;
 pub mod functions;
 mod generators;
@@ -52,6 +53,7 @@ mod version;
 use serde::{Deserialize, Serialize};
 
 pub use caches::{LAYERS_ARG, isolate_caches};
+pub use fetches::check_fetches;
 pub use tree::{DirTree, MapTree, SubTree, Tree};
 pub use node::{WorkspaceApp, workspace_app, workspace_deps};
 pub use uses::{Datastore, uses};
@@ -252,25 +254,15 @@ pub fn build_images(dockerfile: &str) -> Vec<String> {
             out.push(i.to_string());
         }
     };
-    // Parser directives: comments before the first instruction.
-    let (mut escape, mut directives) = ('\\', 0);
-    for line in dockerfile.lines().map(str::trim) {
-        let Some(d) = line.strip_prefix('#') else { break };
-        directives += 1;
-        if let Some((k, v)) = d.split_once('=') {
-            match k.trim().to_ascii_lowercase().as_str() {
-                "syntax" => push(v.trim()),
-                "escape" if v.trim() == "`" => escape = '`',
-                _ => {}
-            }
-        }
+    // Parser directives (as BuildKit reads them: at the top only), then its instructions one a
+    // line.
+    let (syntax, escape, n) = fetches::directives(dockerfile);
+    if let Some(s) = syntax {
+        push(s);
     }
-    // Lines continued with its escape character, as one (after the directives: `# escape=` ends
-    // with it).
-    let body = dockerfile.lines().skip(directives).collect::<Vec<_>>().join("\n");
-    let joined = body.replace(&format!("{escape}\n"), " ");
+    let body = dockerfile.lines().skip(n).collect::<Vec<_>>().join("\n");
     let mut stages = Vec::<String>::new();
-    for line in joined.lines() {
+    for line in fetches::instructions(&body, escape) {
         let mut w = line.split_whitespace();
         let Some(word) = w.next() else { continue };
         if word.eq_ignore_ascii_case("FROM") {

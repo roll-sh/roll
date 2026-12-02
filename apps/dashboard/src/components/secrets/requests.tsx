@@ -1,10 +1,12 @@
-import { Check, Eye, EyeOff, GitPullRequestArrow, Lock, X } from "lucide-react";
+import { Check, GitPullRequestArrow, Lock, ShieldAlert, X } from "lucide-react";
 import { useState } from "react";
 import type { Batch, ChangeRequest, Environment, Item, RequestState, RequestValue } from "@/lib/secrets-api";
+import { type Member, workspaceApi } from "@/lib/workspace-api";
+import { Dialog } from "../agents/ui/dialog";
 import { Segmented } from "../agents/ui/toggle-group";
 import { useSecrets } from "./secrets-page";
-import { ActorMark, ago, button, card, dangerButton, ErrorNote, errorText, field, ghost, primary, Teach, useLoad, useMaskAgain } from "./ui";
-import { ValueCompare, type Shown } from "./value-compare";
+import { ActorMark, ago, button, card, dangerButton, ErrorNote, errorText, field, ghost, primary, Teach, useLoad } from "./ui";
+import { MaskedCompare, type Revealed, type Shown } from "./value-compare";
 
 /** A write a protected environment refused, kept so it can become a change request. */
 export type Pending = { batch: Batch; why: string; label: string };
@@ -68,6 +70,9 @@ export function RequestsPanel({ env, onChanged }: { env: Environment; onChanged:
   const [state, setState] = useState<"open" | "all">("open");
   const list = useLoad(() => api.requests(env.slug, state === "open" ? "open" : undefined), [api, env.slug, state]);
   const rows = list.data ?? [];
+  // The project's people by id, to name an author or a reviewer (only ids without it).
+  const members = useLoad(() => workspaceApi.members(project.id).catch((): Member[] => []), [project.id]);
+  const name = (who: string) => members.data?.find((m) => m.user === who)?.handle ?? who;
   return (
     <div className="space-y-3 px-3 pt-3 pb-8">
       <div className="flex items-center gap-2">
@@ -94,6 +99,7 @@ export function RequestsPanel({ env, onChanged }: { env: Environment; onChanged:
           key={r.id}
           env={env}
           request={r}
+          name={name}
           onChanged={(next) => {
             list.set(rows.map((x) => (x.id === next.id ? next : x)));
             onChanged();
@@ -125,16 +131,74 @@ export function ItemWhat({ item }: { item: Item }) {
 }
 
 /** A request item's values now and after it applies, for `ValueCompare`. */
-function sides(i: Item, v: RequestValue): [Shown, Shown] {
+function sides(i: Item, v: RequestValue): Revealed {
   const now: Shown = { value: v.now, link: v.now_link, empty: i.what.includes("added") ? "not set" : "no stored value" };
   const after: Shown = v.delete ? { value: null, link: null, empty: "deleted" } : v.proposed !== null || v.proposed_link ? { value: v.proposed, link: v.proposed_link, empty: "" } : { ...now, empty: "unchanged" };
-  return [now, after];
+  return { before: now, after, note: v.proposed_weak ? `The proposed value is easy to guess: ${v.proposed_weak}.` : undefined };
 }
 
-function RequestCard({ env, request: r, onChanged }: { env: Environment; request: ChangeRequest; onChanged: (r: ChangeRequest) => void }) {
+/** Someone as the request names them: their handle in the project, with the id on hover. */
+function Who({ who, name, you }: { who: string; name: (who: string) => string; you?: boolean }) {
+  return (
+    <span title={who} className="inline-flex min-w-0 items-center gap-1">
+      <ActorMark who={name(who)} />
+      {you && <span className="text-subtle">(you)</span>}
+    </span>
+  );
+}
+
+/**
+ * Applying past an environment's approvals: a deliberate step, with a reason that goes in the audit
+ * log beside the admin's name (`reason` on the API, required).
+ */
+export function BypassDialog({ open, onClose, title, what, onConfirm }: { open: boolean; onClose: () => void; title: string; what: string; onConfirm: (reason: string) => Promise<void> }) {
+  const [reason, setReason] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const go = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await onConfirm(reason.trim());
+      setReason("");
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Dialog
+      open={open}
+      onClose={onClose}
+      busy={busy}
+      title={title}
+      lead={`${what} without the approvals it needs. Admins can; the reason goes in the audit log with your name.`}
+      footer={
+        <>
+          <button className={ghost} onClick={onClose}>
+            Cancel
+          </button>
+          <button className={dangerButton} disabled={busy || !reason.trim()} onClick={go}>
+            <ShieldAlert className="size-3.5" /> {busy ? "Applying…" : "Apply without approval"}
+          </button>
+        </>
+      }
+    >
+      <label className="block text-[12px]">
+        <span className="mb-1 block font-medium text-soft">Why can't this wait for an approval?</span>
+        <textarea value={reason} onChange={(e) => setReason(e.target.value)} rows={3} maxLength={500} className={`${field} h-auto w-full py-1.5`} placeholder="An outage: the old key was revoked upstream and nobody else is on call" autoFocus />
+      </label>
+      <ErrorNote error={error} className="mt-2" />
+    </Dialog>
+  );
+}
+
+function RequestCard({ env, request: r, name, onChanged }: { env: Environment; request: ChangeRequest; name: (who: string) => string; onChanged: (r: ChangeRequest) => void }) {
   const { api } = useSecrets();
   const [comment, setComment] = useState("");
   const [busy, setBusy] = useState(false);
+  const [bypassing, setBypassing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const act = async (run: () => Promise<ChangeRequest>) => {
     setBusy(true);
@@ -149,17 +213,12 @@ function RequestCard({ env, request: r, onChanged }: { env: Environment; request
     }
   };
   const live = r.state === "open" || r.state === "approved";
-  // What it changes, for an approver who may reveal it: masked again like Reveal.
-  const [values, setValues] = useState<RequestValue[] | null>(null);
-  useMaskAgain(values, () => setValues(null));
-  const reveal = async () => {
-    if (values) return setValues(null);
-    setError(null);
-    try {
-      setValues(await api.requestValues(env.slug, r.id));
-    } catch (e) {
-      setError(errorText(e));
-    }
+  // One item's values, now and after, for a reviewer who may reveal it (it has fingerprints):
+  // revealed and audited alone, masked again like Reveal.
+  const reveal = (i: Item) => async () => {
+    const v = (await api.requestValues(env.slug, r.id, { key: i.key, path: i.path })).find((x) => x.key === i.key && x.path === i.path && x.type === i.type);
+    if (!v) throw new Error(`${i.key}'s values aren't yours to see`);
+    return sides(i, v);
   };
   return (
     <article className={`${card} p-3`}>
@@ -172,7 +231,7 @@ function RequestCard({ env, request: r, onChanged }: { env: Environment; request
         </span>
       </header>
       <p className="mt-0.5 flex items-center gap-1.5 text-[11px] text-subtle">
-        <ActorMark who={r.by} /> · {ago(r.at)}
+        <Who who={r.by} name={name} you={r.yours} /> · {ago(r.at)}
         {r.path !== "/" && <span className="font-mono">· {r.path}</span>}
         {r.applied_seq !== null && <span>· applied as change #{r.applied_seq}</span>}
         {r.outcome && <span>· {r.outcome}</span>}
@@ -187,32 +246,19 @@ function RequestCard({ env, request: r, onChanged }: { env: Environment; request
         </p>
       ) : null}
       <ul className="mt-2 divide-y divide-line rounded-lg border border-line-2 bg-panel-2/60 px-2.5">
-        {r.items.map((i) => {
-          const v = values?.find((x) => x.key === i.key && x.path === i.path && x.type === i.type);
-          return (
-            <li key={`${i.path}:${i.key}:${i.type}`} className="py-1.5">
-              <ItemWhat item={i} />
-              {v && <ValueCompare before={sides(i, v)[0]} after={sides(i, v)[1]} labels={["now", "after"]} />}
-              {v?.proposed_weak && (
-                <p className="mt-1 text-[11px] text-danger" role="note">
-                  The proposed value is easy to guess: {v.proposed_weak}.
-                </p>
-              )}
-            </li>
-          );
-        })}
+        {r.items.map((i) => (
+          <li key={`${i.path}:${i.key}:${i.type}`} className="py-1.5">
+            <ItemWhat item={i} />
+            {live && (i.from_fp || i.to_fp) && <MaskedCompare key={`${r.id}:${i.path}:${i.key}`} load={reveal(i)} labels={["now", "after"]} />}
+          </li>
+        ))}
       </ul>
-      {live && (
-        <button className={`${ghost} mt-1.5`} onClick={reveal} aria-expanded={!!values} title={values ? "Hide the values" : "Show the values it changes, now and after (audited)"}>
-          {values ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />} {values ? "Hide values" : "Show values"}
-        </button>
-      )}
       {r.reviews.length > 0 && (
         <ul className="mt-2 space-y-1 text-[11.5px]">
           {r.reviews.map((v) => (
             <li key={`${v.by}:${v.at}`} className="flex items-center gap-1.5 text-muted">
               {v.verdict === "approve" ? <Check className="size-3.5 text-ok" /> : <X className="size-3.5 text-danger" />}
-              <ActorMark who={v.by} />
+              <Who who={v.by} name={name} />
               {v.comment && <span className="truncate text-soft">“{v.comment}”</span>}
               <span className="ml-auto text-subtle">{ago(v.at)}</span>
             </li>
@@ -222,9 +268,10 @@ function RequestCard({ env, request: r, onChanged }: { env: Environment; request
       {r.state === "stale" && <p className="mt-2 text-[11.5px] text-danger">A key it touches changed since it was opened. Close it and open a fresh one.</p>}
       {live && (
         <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-          {r.state === "open" && (
+          {r.state === "open" && r.yours && <span className="text-[11.5px] text-muted">You opened this: waiting for another person to approve it.</span>}
+          {r.state === "open" && !r.yours && (
             <>
-              <input value={comment} onChange={(e) => setComment(e.target.value)} placeholder="Comment (optional)" className={`${field} h-7 max-w-xs flex-1`} />
+              <input value={comment} onChange={(e) => setComment(e.target.value)} placeholder="Comment (optional)" className={`${field} h-7 w-full min-w-40 flex-1 sm:max-w-xs`} />
               <button disabled={busy} className={button} onClick={() => act(() => api.review(env.slug, r.id, "approve", comment || undefined))}>
                 <Check className="size-3.5" /> Approve
               </button>
@@ -239,8 +286,8 @@ function RequestCard({ env, request: r, onChanged }: { env: Environment; request
               Apply
             </button>
           ) : (
-            <button disabled={busy} className={ghost} onClick={() => act(() => api.apply(env.slug, r.id, true))} title="Apply without approvals (admin; recorded in the audit log)">
-              Apply without approval
+            <button disabled={busy} className={button} onClick={() => setBypassing(true)} title="Admins only: asks why, and records it in the audit log">
+              <ShieldAlert className="size-3.5" /> Apply without approval…
             </button>
           )}
           <button disabled={busy} className={ghost} onClick={() => act(() => api.close(env.slug, r.id))}>
@@ -249,6 +296,16 @@ function RequestCard({ env, request: r, onChanged }: { env: Environment; request
         </div>
       )}
       <ErrorNote error={error} className="mt-2" />
+      <BypassDialog
+        open={bypassing}
+        onClose={() => setBypassing(false)}
+        title={`Apply ${r.id} to ${env.name} without approval?`}
+        what={`This applies ${r.items.length === 1 ? r.items[0].key : `${r.items.length} keys`} to ${env.name}`}
+        onConfirm={async (reason) => {
+          onChanged(await api.apply(env.slug, r.id, reason));
+          setBypassing(false);
+        }}
+      />
     </article>
   );
 }
