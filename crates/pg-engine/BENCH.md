@@ -3045,6 +3045,63 @@ reordered heap through a sequential scan.
 
 `tools/crash-binary.py` on n3 (seed 1, 7 rounds): ok.
 
+## Analytic CPU, round 23, fourth part: a correlated SubPlan's later runs through the lookup (2026-12-02, agent 360)
+
+HANDOFF "Analytic CPU, round 23, fourth part" has what it means. Plain dist builds: **b3** = origin's `02ea0b529c`,
+**n4** = this change on it (`ade85b6f73`, the candidate's code; its golden came after). The first form, on cand/a360-2's
+code with item 3 and q11's projection under run-time switches (one binary, one run each, lane C at 4.7 foreign
+cores): q20 0.593 G with everything on, 0.754 without `WholeScan`; q02 1.652 G, 1.742 without the one-row-at-a-time
+lookups; q11 0.635 either way with or without the projection's narrowed rows (dropped).
+
+### TPC-H SF1, the 22 (lane C at 5-7 foreign cores, two passes each, b3 / n4 / n4 / b3; hashes equal in every pass)
+
+| | plain b3 -> n4 |
+|---|---|
+| q01 | 7.3953 -> 7.3953 (+0.00%) |
+| q02 | 1.8161 -> 1.7299 (-4.75%) |
+| q03 | 3.4633 -> 3.4640 (+0.02%) |
+| q04 | 0.9589 -> 0.9589 (+0.00%) |
+| q05 | 1.8937 -> 1.8936 (-0.01%) |
+| q06 | 2.9035 -> 2.9034 (-0.00%) |
+| q07 | 2.3637 -> 2.3629 (-0.03%) |
+| q08 | 1.1859 -> 1.1855 (-0.03%) |
+| q09 | 7.2064 -> 7.2047 (-0.02%) |
+| q10 | 4.5727 -> 4.5754 (+0.06%) |
+| q11 | 0.6328 -> 0.6337 (+0.14%) |
+| q12 | 5.9286 -> 5.9266 (-0.03%) |
+| q13 | 3.8509 -> 3.8665 (+0.40%) |
+| q14 | 1.3403 -> 1.3429 (+0.20%) |
+| q15 | 1.1220 -> 1.1221 (+0.01%) |
+| q16 | 2.1719 -> 2.1691 (-0.13%) |
+| q17 | 1.3690 -> 1.3693 (+0.02%) |
+| q18 | 14.9799 -> 14.9797 (-0.00%) |
+| q19 | 0.4592 -> 0.4591 (-0.01%) |
+| q20 | 0.8269 -> 0.6689 (-19.10%) |
+| q21 | 4.8417 -> 4.8405 (-0.02%) |
+| q22 | 0.5852 -> 0.5850 (-0.03%) |
+| the 22 | 71.868 -> 71.637 (-0.32%) |
+
+### Scan counts and EXPLAIN ANALYZE (`st.sh`, b3 against n4)
+
+q02, q11, q14, q16, q17, q19 and q20 at the default work_mem, 256 kB and 64 kB: the results, every pg_stat row and the
+EXPLAIN ANALYZE output the same line for line; q17's parallel `lineitem` heap-block count in pg_statio differs by one
+block, as between two runs of b3.
+
+### Point select and range reads (`oltp.sh`, user instructions a read; lanes A and B at 5-7 foreign cores)
+
+| | b3 | n4 |
+|---|---|---|
+| point select, b3 then n4 | 39,329 | 38,564 |
+| point select, n4 then b3 | 44,318 | 43,907 |
+| 100 rows, b3 then n4 | 294,607 | 309,119 |
+| 100 rows, n4 then b3 | 299,946 | 301,730 |
+| 1,000 rows, b3 then n4 | 1,952,409 | 2,000,450 |
+| 1,000 rows, n4 then b3 | 2,032,995 | 2,010,449 |
+
+Level within the lanes' load (each cell's pairs cross or sit within the 5% the cells move by).
+
+`tools/crash-binary.py` on n4 (seed 1, 7 rounds): ok.
+
 ## Analytic CPU, round 23, second part: a hash join's batch files and tuple lengths over a run's shared leading values (2026-12-02, agent 360)
 
 HANDOFF "Analytic CPU, round 23, second part" has what it means. Plain dist builds: **c1** = cand/a360's code on

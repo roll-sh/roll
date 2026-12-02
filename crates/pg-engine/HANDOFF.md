@@ -25608,6 +25608,54 @@ into further: on cand/a360 the nested loop under q11's aggregate is read through
 the outer row and the batch's values, which may be where the saving went. Dropped, not handed in (`wip/a360-work`, commit "a projection's input
 rows of the columns it reads").
 
+## Analytic CPU, round 23, fourth part: a correlated SubPlan's later runs through the lookup (agent 360)
+
+BENCH "Analytic CPU, round 23, fourth part" has the tables. The brief's item 4: q20's SubPlan (8,332 runs of a sum over
+lineitem by `l_partkey` and `l_suppkey`, 56 k instructions a run, 16.6 k of them for the index entries before any row
+is fetched) and q02's (1,309 runs of a min over partsupp joined to supplier and nation by their keys). Measured on origin's
+`02ea0b529c`; handed in as `cand/a360-5`, rebased onto `994a7bb2b5` (agent 351's round 32 and agent 356's keyed scans between), apart from item 3 (`cand/a360-4`).
+
+**What changed** (`exec/nodes.rs`, `exec/agg.rs`, `exec/mod.rs`).
+
+- **`WholeScan`** (`nodes::whole_scan`, from `AggNode::run` when no parallel scan aggregates in parts, once a node).
+  An aggregate's input that is an index scan under an enclosing row (a correlated SubPlan's tree, kept and
+  rescanned run after run: `ExecCtx::subplan_rows`) is read, from its second run on, as a nested loop's lookup reads
+  an outer row's inner rows (`Lookup::batch` of one outer row, the enclosing row's values as its columns: the scan's
+  `Outer(1, k)` become `Col(k)`): the entries where the last level holds them, the rows by one sorted multi-get, the
+  filter over the stored values, only the aggregate's columns decoded. The scan node rescanning bound its ranges,
+  opened its iterators and fetched again each run. The first run is the scan node's own (it counts its scan as it
+  opens); so is a run the lookup leaves (a value a kernel leaves to `eval`, more than 4,096 entries: the run's counts
+  dropped, `Lookup::drop_counts`), and after eight such runs in a row every run. A scan `Lookup::new` doesn't take
+  (anything but a plain btree index scan by equality, a modelled table without a unique key, a transaction that has
+  written, predicate locks, EXPLAIN ANALYZE) is never wrapped. The aggregate reads every row of a run, so the rows,
+  their order and the counts (one index scan a run, none for a NULL key) are the scan node's.
+- **One outer row at a time through a small table's kept rows** (`Ahead::rowwise`). A nested loop read whole
+  (round 23's `Ahead`) whose inner side is a unique key of a modelled table, which `Lookup::batches` leaves out (its
+  rows are kept by key in the lookup's scratch: a batch's sorts would cost more), now reads it through `Lookup::rows`
+  an outer row at a time, where it rescanned the scan node: q02's SubPlan's supplier and nation lookups.
+- **Collected inner sides are read whole** (`Node::read_whole` from `NestLoopNode::collect_right`, `collect_held` and
+  `exec::collect_need`): an unparameterized inner side collected into memory, and a SubPlan's kept tree run per
+  outer row, read their nested loops through `Ahead`.
+
+**Tests.** `tests/sql/a360_subplan_lookups.sql` (golden, recorded from PostgreSQL 18.6; a 425,000-row table, past the
+heap model, and two small tables with primary keys): q20's shape (a sum by the outer row's key, a filter of a date
+against a timestamp), a SubPlan in a filter with `count(*)` and a condition on the outer row, `min` and `max` over
+text, a NULL key, a key with 5,003 rows (past a batch: the scan node's run), an overflow at the 27th run, q02's shape
+(a min over a nested loop of the big table and two primary-key lookups, the plan forced as PostgreSQL's), the index
+counts after each group and EXPLAIN ANALYZE of one (the instrumented path, unchanged).
+
+**Measured** (BENCH has the tables; plain dist b3 = origin's `02ea0b529c` against n4). The 22, two passes each: q20
+0.8269 -> 0.6689 G (-19.10%), q02 1.8161 -> 1.7299 G (-4.75%), the rest within +0.40 / -0.13% (q13 +0.40%: its
+passes' spread; it has no SubPlan), the 22 71.868 -> 71.637 G (-0.32%), hashes equal. pg_stat rows and EXPLAIN
+ANALYZE of q02, q11, q14, q16, q17, q19 and q20 as the base's at the default work_mem, 256 kB and 64 kB. Point select
+and range reads level. `crash-binary.py` ok. `quick-check.sh` with `QC_CHECKED=1` on the code on `02ea0b529c`, on
+`ca9bbcb9b9` and on `994a7bb2b5` (`cf5de40270`): all ok each time, 424 tests in 10 binaries in both builds, regress
+51,148 / 51,150 with none newly differing, isolation 1,647 / 1,648, pg_dump 14,609.
+
+**Left.** q20's first run and q02's partsupp scan per run are the scan node's. The lookups' rows are made as rows
+(`Lookup::decode_into`) and the aggregate's states fed from them; an aggregate over a lookup could take its
+arguments from the stored values. The merged-profile pair.
+
 ## Analytic CPU, round 23, second part: a hash join's batch files and tuple lengths over a run's shared leading values (agent 360)
 
 BENCH "Analytic CPU, round 23, second part" has the tables. The brief's item 2 for q02: the hash build's rows carry
