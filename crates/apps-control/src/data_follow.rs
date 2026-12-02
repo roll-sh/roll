@@ -421,15 +421,26 @@ impl Apps {
     /// `DELETE …/data/copy/{id}`: a followed copy canceled. A copy still copying is canceled as
     /// its job is, and its end drops what it made; otherwise the subscription and the source's
     /// slot (and the publication the copy made) are dropped now, each side's outcome answered.
-    pub async fn cancel_data_copy(self: &Arc<Self>, service: &str, env: &str, id: &str) -> Result<Value> {
+    /// `forget`: a follow that's ending with only the source's slot left (the source gone for
+    /// good) is forgotten without reaching the source, so its environment can be deleted; the
+    /// answer names what to drop there if it ever comes back.
+    pub async fn cancel_data_copy(self: &Arc<Self>, service: &str, env: &str, id: &str, forget: bool) -> Result<Value> {
         let f = self.follow_of(service, env, id).await?;
+        if forget {
+            return self.forget_follow(&f).await;
+        }
         match f.state {
             FollowState::CuttingOver => return Err(Error::Conflict(format!("copy {id} is being cut over"))),
             FollowState::Copying if self.copies.lock().contains(id) => {
                 if let Some(c) = self.cancels.lock().get(id) {
                     c.cancel();
                 }
-                return Ok(json!({ "id": id, "ended": false, "said": "the copy is canceled: what it made on the source and the target is dropped as it ends" }));
+                // A copy that started following just before the cancel took (its subscription
+                // made, past its last look at the cancel) is ended here instead.
+                let i = id.to_string();
+                if !matches!(self.db(move |s| s.copy_follow(&i)).await?, Some(now) if now.state == FollowState::Following) {
+                    return Ok(json!({ "id": id, "ended": false, "said": "the copy is canceled: what it made on the source and the target is dropped as it ends" }));
+                }
             }
             _ => {}
         }
@@ -589,18 +600,27 @@ impl Apps {
                 return steps;
             }
         }
-        // 4. Nothing reached the source since it caught up: its position is where the drain left
-        //    it (a writer this cutover didn't stop would lose what it writes from here).
-        let now = match self.source_step(f, "lsn", vec![], Duration::from_secs(60)).await {
-            Ok(lines) => lines.iter().find_map(|l| l.strip_prefix("lsn ")?.split_whitespace().next().map(str::to_string)).unwrap_or_default(),
+        // 4. Nothing reached the source since it caught up (a writer this cutover didn't stop
+        //    would lose what it writes from here): no transaction started there since, or, when
+        //    one was running as the drain began, its position is where the drain left it. The
+        //    server's own WAL (a checkpoint, the background writer's standby snapshot) takes no
+        //    transaction id, so it doesn't count.
+        let (now, xid_now) = match self.source_step(f, "lsn", vec![], Duration::from_secs(60)).await {
+            Ok(lines) => {
+                let mut w = lines.iter().find_map(|l| l.strip_prefix("lsn ")).unwrap_or_default().split_whitespace();
+                (w.next().unwrap_or_default().to_string(), w.next().unwrap_or_default().to_string())
+            }
             Err(why) => {
                 said(&mut steps, "source_quiet", false, why);
                 put_back(&mut steps).await;
                 return steps;
             }
         };
+        let xid_at = lines.iter().find_map(|l| l.strip_prefix("xid ")).unwrap_or_default().trim();
+        let no_new_transaction = !xid_at.is_empty() && xid_at != "busy" && xid_at.parse::<u64>().is_ok() && xid_at == xid_now;
         match (lsn(&at), lsn(&now)) {
             (Some(a), Some(n)) if n <= a => said(&mut steps, "source_quiet", true, format!("the source is still at {now}")),
+            (Some(_), Some(_)) if no_new_transaction => said(&mut steps, "source_quiet", true, format!("no transaction started on the source since it caught up (its WAL moved from {at} to {now} with the server's own records)")),
             (Some(_), Some(_)) => {
                 said(&mut steps, "source_quiet", false, format!("the source moved from {at} to {now} after it caught up: something still writes to it (another app, a worker, a cron, a job of the old platform's). Stop it and cut over again"));
                 put_back(&mut steps).await;
@@ -778,11 +798,36 @@ impl Apps {
         let Some(f) = rows.into_iter().find(|f| f.service == service && env.is_none_or(|e| f.env == e)) else { return Ok(()) };
         Err(Error::Conflict(match f.state {
             FollowState::Ending => format!(
-                "copy {} in {} hasn't dropped the source's slot yet (roll tries every 10 minutes): once the source is reachable, cancel it again (roll apps data copy --cancel {}), or drop it on the source yourself (SELECT pg_drop_replication_slot('{}');), then delete",
-                f.id, f.env, f.id, f.name
+                "copy {} in {} hasn't dropped the source's slot yet (roll tries every 10 minutes): once the source is reachable, cancel it again (roll apps data copy --cancel {}); if the source is gone for good, forget it (--cancel {} --forget), then delete",
+                f.id, f.env, f.id, f.id
             ),
             _ => format!("copy {} follows its source into postgres {} in {}: cut it over or cancel it first (roll apps data copy --cutover {}, --cancel {})", f.id, f.target_ref, f.env, f.id, f.id),
         }))
+    }
+
+    /// A follow that's ending with only the source's slot left, forgotten (`?forget=true`): its
+    /// source can't be reached to drop it (gone for good), and the record would keep its service
+    /// and environment from being deleted. Anything else is 409: what roll can still drop, it
+    /// drops (cancel), and a subscription left on the target is roll's own to retry.
+    async fn forget_follow(self: &Arc<Self>, f: &CopyFollow) -> Result<Value> {
+        if f.state != FollowState::Ending || f.subscribed {
+            return Err(Error::Conflict(format!("copy {} isn't left with only the source's slot to drop: cancel it (without forget) first", f.id)));
+        }
+        if !self.follows_busy.lock().insert(f.id.clone()) {
+            return Err(Error::Conflict(format!("copy {} is ending already", f.id)));
+        }
+        let i = f.id.clone();
+        let forgotten = self.db(move |s| s.forget_copy_follow(&i)).await;
+        self.follows_busy.lock().remove(&f.id);
+        forgotten?;
+        self.follow_retry_at.lock().retain(|k, _| !k.ends_with(&f.id));
+        let by_hand = if f.slot {
+            format!(" If the source comes back, drop what the copy left there: SELECT pg_drop_replication_slot('{}');{}", f.name, if f.made_publication { format!(" DROP PUBLICATION {};", f.publication) } else { String::new() })
+        } else {
+            String::new()
+        };
+        self.logs.sink(format!("env:{}/{}", f.service, f.env), Stream::System).line(format!("data copy {}: forgotten without reaching its source", f.id));
+        Ok(json!({ "id": f.id, "ended": false, "forgotten": true, "said": format!("roll no longer tries to drop the source's slot.{by_hand}") }))
     }
 
     /// The minute's pass over follows of the services this node has (or of one that's gone): a
@@ -877,6 +922,11 @@ impl Apps {
         }
         let i = id.to_string();
         self.db(move |s| s.copy_follow_following(&i)).await.map_err(|e| e.to_string())?;
+        // A cancel that took meanwhile: the cancel either sees it following and ends it, or this
+        // does (the copy's end, from following too).
+        if stop.is_cancelled() {
+            return Err("canceled".into());
+        }
         Ok(format!(
             "following: postgres {target_ref} takes the source's changes as they happen (subscription {}, publication {}). See how far behind it is with roll apps data copy --status {id}; cut over with --cutover {id}, or stop with --cancel {id}",
             plan.name, plan.publication
@@ -921,7 +971,7 @@ impl Apps {
         let (this, id) = (self.clone(), id.to_string());
         tokio::spawn(async move {
             let i = id.clone();
-            let _ = this.db(move |s| s.move_copy_follow(&i, &[FollowState::Copying], FollowState::Ending)).await;
+            let _ = this.db(move |s| s.move_copy_follow(&i, &[FollowState::Copying, FollowState::Following], FollowState::Ending)).await;
             if this.follows_busy.lock().insert(id.clone()) {
                 this.end_follow(&id).await;
                 this.follows_busy.lock().remove(&id);

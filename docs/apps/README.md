@@ -3612,7 +3612,10 @@ copy as above, then the target keeps taking the source's changes until a cutover
   environment's log a day before, then it's ended. A slot that still can't be dropped after
   three tries (about 20 minutes) is a `data.copy_slot_left` event (notified by default) with the
   SQL to run on the source. The service, or the environment, isn't deleted while a follow in it
-  isn't ended (409 naming it): only its environment reaches the source to drop the slot.
+  isn't ended (409 naming it): only its environment reaches the source to drop the slot. One
+  whose source is gone for good, left with only its slot to drop, is forgotten with
+  `roll apps data copy --cancel <copy> --forget` (`?forget=1`), which answers the SQL to run there
+  should it come back.
 - **The cutover** (`POST …/data/copy/{copy}/cutover`, `roll apps data copy --cutover <copy>
   [--timeout SECONDS]`) answers each step's outcome, in order, and stops at the first that fails:
   1. `maintenance`: nothing of the environment's writes to the source any more. A web service's
@@ -3625,11 +3628,14 @@ copy as above, then the target keeps taking the source's changes until a cutover
      stopped taking writes.
   3. `sequences`: each sequence the source used set to its `last_value` in the target (logical
      replication carries rows, not sequences).
-  4. `source_quiet`: the source's position read again. If it moved since `caught_up`, something
-     still writes to it, and what it writes from here would be lost: the cutover stops and puts
-     the environment back.
+  4. `source_quiet`: the source's next transaction id and position read again. If a transaction
+     started there since `caught_up` (or, when one was running as `caught_up` began, the
+     position moved), something still writes to it, and what it writes from here would be lost:
+     the cutover stops and puts the environment back. The server's own WAL (a checkpoint, the
+     standby snapshot the background writer logs about 10 s after the last write) takes no
+     transaction id, so it doesn't stop a cutover.
   5. `ended`: the subscription, slot and publication dropped, as above.
-  5. `redeployed`: the environment's own variable named as the link's URL (`DATABASE_URL`, or
+  6. `redeployed`: the environment's own variable named as the link's URL (`DATABASE_URL`, or
      with the link's prefix), which pointed at the old database, removed (unless it's this
      database already), then redeployed and followed until it's live. The paused environment
      gets a template made again first, so it resumes on the new URL.
