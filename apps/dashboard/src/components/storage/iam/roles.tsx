@@ -3,8 +3,8 @@ import { useState } from "react";
 import { durationLabel, MAX_SESSION_OPTIONS } from "@/lib/storage-api";
 import { iamApi, iamNameError, num, policyDocumentError, prettyPolicy, starterTrustPolicy, type IamRole } from "@/lib/storage-iam";
 import { iconBtn } from "../../tasks/ui";
-import { btn, ErrorNote, input, Panel, primary } from "../../ui";
-import { Field, SaveBar, useAction } from "../shared";
+import { btn, ErrorNote, input, Panel, primary, SaveBar } from "../../ui";
+import { Field, useAction } from "../shared";
 import {
   AttachedPolicies,
   DetailHeader,

@@ -62,7 +62,6 @@ export function StorageIam() {
         </div>
         <div className="flex flex-col items-start gap-1 sm:items-end">
           <StorageIdentity />
-          {accountId && <p className="font-mono text-[11px] text-subtle">account {accountId}</p>}
         </div>
       </div>
 

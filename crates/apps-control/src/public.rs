@@ -310,13 +310,8 @@ async fn runtime_config(apps: Arc<Apps>, req: Request) -> Response {
     let has = req.headers().get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()).map(|v| v.trim_start_matches("W/").trim_matches('"').to_string());
     let wait = req.uri().query().and_then(|q| url::form_urlencoded::parse(q.as_bytes()).find(|(k, _)| k == "wait")).and_then(|(_, v)| v.parse::<u64>().ok()).unwrap_or(0).min(25);
     // At most CONFIG_WAITERS long polls an environment on a node; past that, an answer at once.
-    let key = crate::env_key(id, env);
-    let waiting = wait > 0 && {
-        let mut w = apps.config_waiters.lock();
-        let n = w.entry(key.clone()).or_default();
-        (*n < CONFIG_WAITERS).then(|| *n += 1).is_some()
-    };
-    let _left = Waiting(waiting.then(|| (apps.clone(), key)));
+    let place = if wait > 0 { Place::take(&apps, |a| &a.config_waiters, crate::env_key(id, env), CONFIG_WAITERS) } else { None };
+    let waiting = place.is_some();
     let until = Instant::now() + std::time::Duration::from_secs(if waiting { wait } else { 0 });
     loop {
         let (sid, e) = (id.clone(), env.clone());
@@ -337,33 +332,56 @@ async fn runtime_config(apps: Arc<Apps>, req: Request) -> Response {
 /// Long polls of one environment's runtime config a node holds at once.
 const CONFIG_WAITERS: usize = 64;
 
-/// A long poll's place, given back when it answers.
-struct Waiting(Option<(Arc<Apps>, String)>);
+/// Where a node counts each environment's places of one kind.
+type Counts = fn(&Apps) -> &parking_lot::Mutex<std::collections::HashMap<String, usize>>;
 
-impl Drop for Waiting {
+/// One of an environment's places in a count a node keeps per environment (a long poll's, an
+/// OTLP export's), given back when dropped.
+struct Place {
+    apps: Arc<Apps>,
+    counts: Counts,
+    key: String,
+}
+
+impl Place {
+    /// A place in `counts` for `key`, unless it holds `cap` already.
+    fn take(apps: &Arc<Apps>, counts: Counts, key: String, cap: usize) -> Option<Place> {
+        let mut c = counts(apps).lock();
+        let n = c.entry(key.clone()).or_default();
+        (*n < cap).then(|| *n += 1)?;
+        drop(c);
+        Some(Place { apps: apps.clone(), counts, key })
+    }
+}
+
+impl Drop for Place {
     fn drop(&mut self) {
-        if let Some((apps, key)) = self.0.take() {
-            let mut w = apps.config_waiters.lock();
-            if let Some(n) = w.get_mut(&key) {
-                *n = n.saturating_sub(1);
-                if *n == 0 {
-                    w.remove(&key);
-                }
+        let mut c = (self.counts)(&self.apps).lock();
+        if let Some(n) = c.get_mut(&self.key) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                c.remove(&self.key);
             }
         }
     }
 }
 
-/// OTLP exports a node unpacks and reads at once: twice its CPUs, at most 16. Each holds up to
-/// 8 MiB as sent, 8 MiB unpacked and what's kept of it.
+/// OTLP exports one environment unpacks and reads at once on a node, of [`otlp_reads`].
+const OTLP_ENV_READS: usize = 2;
+
+/// OTLP exports a node reads at once: one a CPU, at most 16. Each holds up to 8 MiB as sent,
+/// 8 MiB unpacked and what's kept of it.
 pub(crate) fn otlp_reads() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_mul(2).min(16)
+    std::thread::available_parallelism().map_or(4, |n| n.get()).min(16)
 }
+
+/// The most an OTLP export sends.
+const OTLP_MAX: usize = 8 << 20;
 
 /// OTLP/HTTP from an environment's instances, on the service's owner: the token in the path is
 /// the credential (anything else is the same 404). Answered as OTLP expects: an empty export
-/// response; 503 with `Retry-After` while the node reads as many as it reads at once (an SDK
-/// sends it again).
+/// response; 503 with `Retry-After` while the node, or the environment on it, reads as many as
+/// it reads at once (an SDK sends it again).
 async fn otlp(apps: Arc<Apps>, req: Request) -> Response {
     let parts: Vec<String> = req.uri().path()[OTLP.len()..].split('/').map(|s| percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned()).collect();
     let [id, env, token, v1, signal] = parts.as_slice() else { return (StatusCode::NOT_FOUND, "").into_response() };
@@ -381,16 +399,21 @@ async fn otlp(apps: Arc<Apps>, req: Request) -> Response {
         .dispatch(&key, req, |req, _guard| async move {
             let json = req.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|c| c.starts_with("application/json"));
             let gzip = req.headers().get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok()).is_some_and(|c| c.eq_ignore_ascii_case("gzip"));
-            let body = match axum::body::to_bytes(req.into_body(), 8 << 20).await {
-                Ok(b) => b,
-                Err(_) => return (StatusCode::PAYLOAD_TOO_LARGE, "an export is at most 8 MiB").into_response(),
+            let too_large = || (StatusCode::PAYLOAD_TOO_LARGE, "an export is at most 8 MiB").into_response();
+            if req.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok()).is_some_and(|n| n > OTLP_MAX as u64) {
+                return too_large();
+            }
+            // Places before the body is read: nothing is held in memory past them. A sender gets
+            // half a minute to send its export.
+            let busy = || (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "1")], "too many exports at once; send it again").into_response();
+            let Some(_its) = Place::take(&apps, |a| &a.otlp_env_reads, crate::env_key(&id, &env), OTLP_ENV_READS) else { return busy() };
+            let Ok(_reading) = apps.otlp_reads.try_acquire() else { return busy() };
+            let body = match tokio::time::timeout(std::time::Duration::from_secs(30), axum::body::to_bytes(req.into_body(), OTLP_MAX)).await {
+                Ok(Ok(b)) => b,
+                Ok(Err(_)) => return too_large(),
+                Err(_) => return (StatusCode::REQUEST_TIMEOUT, "the export took too long to send").into_response(),
             };
-            // Taken once the body is here: unpacking and reading it is what costs (a slow sender
-            // holds no place).
-            let Ok(_reading) = apps.otlp_reads.try_acquire() else {
-                return (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "1")], "too many exports at once; send it again").into_response();
-            };
-            match apps.ingest_otlp(&id, &env, &token, signal, json, gzip, &body).await {
+            match apps.ingest_otlp(&id, &env, &token, signal, json, gzip, body).await {
                 Ok(_) if json => (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], "{}").into_response(),
                 Ok(_) => (StatusCode::OK, [(header::CONTENT_TYPE, "application/x-protobuf")], bytes::Bytes::new()).into_response(),
                 Err(e) => e.into_response(),
@@ -438,6 +461,31 @@ fn strip_ours(req: &mut Request) {
     for h in [VIA_SITE, VIA_EDGE, MIRROR, TARGET, ORIGINAL] {
         req.headers_mut().remove(h);
     }
+}
+
+/// A private environment's request as its firewall's rules see it: none of what lets a visitor
+/// in (the link's, a share link's, a ticket's and a webhook's query parameters, roll's cookies,
+/// `x-roll-*` such as the preview's key), so no rule can match on a grant.
+fn without_grants(headers: &axum::http::HeaderMap, query: Option<&str>) -> (axum::http::HeaderMap, Option<String>) {
+    const GRANTS: [&str; 4] = ["roll_access", "roll_share", "ticket", "roll_hook"];
+    let query = query.map(|q| q.split('&').filter(|kv| !kv.is_empty() && !GRANTS.contains(&kv.split('=').next().unwrap_or(""))).collect::<Vec<_>>().join("&"));
+    let mut h = axum::http::HeaderMap::new();
+    for (k, v) in headers {
+        if k.as_str().starts_with("x-roll-") {
+            continue;
+        }
+        if k == header::COOKIE {
+            let kept: Vec<&str> = v.to_str().unwrap_or("").split(';').map(str::trim).filter(|c| !c.is_empty() && !c.trim_start_matches("__Host-").starts_with("roll_")).collect();
+            if let Ok(v) = HeaderValue::from_str(&kept.join("; "))
+                && !kept.is_empty()
+            {
+                h.append(header::COOKIE, v);
+            }
+            continue;
+        }
+        h.append(k.clone(), v.clone());
+    }
+    (h, query.filter(|q| !q.is_empty()))
 }
 
 /// Run the request where the service lives (`deployment`: one deployment's own URL). A forward
@@ -995,6 +1043,40 @@ async fn gate_access(apps: &Arc<Apps>, service: &str, env: &str, req: &mut Reque
     if preview && req.uri().path() == crate::preview_gate::PASS_PATH {
         return Some(crate::preview_gate::pass(apps, service, env, &access, req.uri(), req.headers()).await);
     }
+    // A person's own session first: who they are wins over a share link's or the link's cookie
+    // the same browser holds (one another page may have planted, [`not_navigated`]), so what they
+    // do here goes out as them. Never on the ticket's way back or signing out.
+    let signs_in = access.signed_in || access.sso.is_some();
+    let visit_cookie = host_only(apps, crate::visit::cookie(env));
+    if signs_in
+        && req.uri().path() != crate::visit::PATH
+        && req.uri().path() != crate::visit::LOGOUT
+        && let Some(t) = take_cookie(req, &visit_cookie)
+        && let Some((user, who)) = apps.visitor(service, env, &t).await
+    {
+        // In: the environment's shared token (a link they also came in by) and a share link's stay
+        // roll's. The app is told who (`x-roll-visitor`, set after every client's `x-roll-*` is gone).
+        take_cookie(req, &host_only(apps, format!("roll_access_{env}")));
+        take_cookie(req, &host_only(apps, format!("roll_share_{env}")));
+        if preview && let Some(r) = crate::preview_gate::admitted(apps, service, env, req, Some(crate::preview_gate::Came::Session(t.clone()))).await {
+            return Some(r);
+        }
+        // And a token it can check (`visitor_token`), for the name the visitor asked (no port,
+        // no trailing dot).
+        let raw = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
+        let host = match raw.rsplit_once(':') {
+            Some((h, p)) if p.bytes().all(|b| b.is_ascii_digit()) => h,
+            _ => raw,
+        }
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+        let jwt = apps.visitor_jwt(service, env, &format!("{}://{host}", apps.cfg.scheme), &user, &who).await;
+        if user.starts_with("usr_") {
+            req.extensions_mut().insert(RollPerson);
+        }
+        req.extensions_mut().insert(VisitorIs(who, jwt));
+        return None;
+    }
     // A roll previews share link (someone outside the team, until it ends) on a preview's
     // environment: asked of previews at every request, so a revoked one stops at once. Its cookie
     // never reaches the app, and its guest is no visitor session (`…/visitors` is people's).
@@ -1013,7 +1095,10 @@ async fn gate_access(apps: &Arc<Apps>, service: &str, env: &str, req: &mut Reque
             return None;
         }
         if let Some(t) = query_value(req, "roll_share")
-            && let Some(s) = shares.live(service, env, &t, true).await
+            && let Some(s) = match not_navigated(apps, req.headers()) {
+                Some(r) => return Some(r),
+                None => shares.live(service, env, &t, true).await,
+            }
         {
             let left = ((s.ends_ms - code_sql::now_ms()) / 1000).max(1);
             return Some(match enter(apps, req, "roll_share", &name, &t, Some(left)) {
@@ -1022,14 +1107,18 @@ async fn gate_access(apps: &Arc<Apps>, service: &str, env: &str, req: &mut Reque
             });
         }
     }
-    if access.signed_in || access.sso.is_some() {
-        // A ticket from roll's dashboard (or a provider's sign-in), coming back: the session it opens.
+    if signs_in {
+        // A ticket from roll's dashboard (or a provider's sign-in), coming back: the session it
+        // opens, on a navigation only (the ticket stays unused for it otherwise).
         if req.uri().path() == crate::visit::PATH {
+            if let Some(r) = not_navigated(apps, req.headers()) {
+                return Some(r);
+            }
             let query = req.uri().query().unwrap_or("").to_string();
             let state = take_cookie(req, &host_only(apps, crate::visit::state_cookie(env)));
             return Some(land_visit(apps, service, env, &query, state).await);
         }
-        let name = host_only(apps, crate::visit::cookie(env));
+        let name = visit_cookie;
         // Signing out: the session ends, its cookie goes, and they're told (not sent to sign in
         // again at once).
         if req.uri().path() == crate::visit::LOGOUT {
@@ -1042,31 +1131,6 @@ async fn gate_access(apps: &Arc<Apps>, service: &str, env: &str, req: &mut Reque
                 r.headers_mut().append(header::SET_COOKIE, c);
             }
             return Some(r);
-        }
-        if let Some(t) = take_cookie(req, &name)
-            && let Some((user, who)) = apps.visitor(service, env, &t).await
-        {
-            // In: the environment's shared token (a link they also came in by) stays roll's. The
-            // app is told who (`x-roll-visitor`, set after every client's `x-roll-*` is gone).
-            take_cookie(req, &host_only(apps, format!("roll_access_{env}")));
-            if preview && let Some(r) = crate::preview_gate::admitted(apps, service, env, req, Some(crate::preview_gate::Came::Session(t.clone()))).await {
-                return Some(r);
-            }
-            // And a token it can check (`visitor_token`), for the name the visitor asked (no port,
-            // no trailing dot).
-            let raw = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).unwrap_or("");
-            let host = match raw.rsplit_once(':') {
-                Some((h, p)) if p.bytes().all(|b| b.is_ascii_digit()) => h,
-                _ => raw,
-            }
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
-            let jwt = apps.visitor_jwt(service, env, &format!("{}://{host}", apps.cfg.scheme), &user, &who).await;
-            if user.starts_with("usr_") {
-                req.extensions_mut().insert(RollPerson);
-            }
-            req.extensions_mut().insert(VisitorIs(who, jwt));
-            return None;
         }
         // No other way in: signing in. With a password too, its page and session come first.
         if access.token_hash.is_none() && access.password_hash.is_none() {
@@ -1111,6 +1175,9 @@ async fn gate_access(apps: &Arc<Apps>, service: &str, env: &str, req: &mut Reque
     };
     let name = host_only(apps, format!("roll_access_{env}"));
     if let Some(t) = query_value(req, "roll_access") {
+        if let Some(r) = not_navigated(apps, req.headers()) {
+            return Some(r);
+        }
         if !same(&token_hash(&t), &hash) {
             return Some(denied(apps, service, env).await);
         }
@@ -1254,6 +1321,29 @@ fn drop_query_param(req: &mut Request, param: &str) {
 fn query_value(req: &Request, param: &str) -> Option<String> {
     let prefix = format!("{param}=");
     req.uri().query()?.split('&').rev().find_map(|p| p.strip_prefix(prefix.as_str())).map(|v| percent_encoding::percent_decode_str(v).decode_utf8_lossy().into_owned())
+}
+
+/// A request that would turn a grant in its URL (the link's token, a share link's, a ticket) into
+/// a cookie, unless it's a top-level navigation as the browser says (`Sec-Fetch-Mode: navigate`,
+/// `Sec-Fetch-Dest: document`): every preview is the same site, so any page (another tenant's)
+/// can put such a URL in an `<img>`, a `fetch` or a frame, and the cookie it planted would sign
+/// the browser's person in as the URL's owner (an attacker's own share link). Those get a 403
+/// that sets nothing (a ticket stays unused for the real navigation), that nothing keeps, and
+/// that tells nobody its URL. A browser sends Fetch Metadata over HTTPS (and to localhost), and
+/// a page can neither set nor take it off; on plain HTTP (local development) a request without
+/// any is taken as a navigation. The same rule as roll previews' gate (`Runtime::top_navigation`).
+pub(crate) fn not_navigated(apps: &Apps, headers: &axum::http::HeaderMap) -> Option<Response> {
+    let said = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(str::to_ascii_lowercase);
+    let navigation = match (said("sec-fetch-mode"), said("sec-fetch-dest")) {
+        (None, None) => apps.cfg.scheme != "https",
+        (mode, dest) => mode.as_deref() == Some("navigate") && dest.as_deref() == Some("document"),
+    };
+    if navigation {
+        return None;
+    }
+    let mut r = (StatusCode::FORBIDDEN, [(header::CONTENT_TYPE, "text/plain; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], "roll lets a browser in from a link only when it opens the link as a page").into_response();
+    r.headers_mut().insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    Some(r)
 }
 
 /// The way in through a link (`?<param>=<token>`): its cookie set (host-only; for `max_age`
@@ -1822,7 +1912,12 @@ fn strip_roll_headers(h: &mut axum::http::HeaderMap) {
 pub(crate) async fn proxy(apps: Arc<Apps>, service: &str, env: &str, deployment: Option<&str>, req: Request) -> Response {
     let (began, seen) = (Instant::now(), Seen::of(&req));
     let path = crate::model::normal_path(&seen.path);
-    let r = proxy_inner(apps.clone(), service, env, deployment, req).await;
+    let mut passed = false;
+    let r = proxy_inner(apps.clone(), service, env, deployment, req, &mut passed).await;
+    // roll's own answer: anything before the gate let the request in (an allow list's, the
+    // firewall's, the gate's 401s and redirects), on `/__roll/`, or a page of roll's.
+    let rolls = !passed || seen.path.starts_with("/__roll/") || r.extensions().get::<By>().is_some() || r.extensions().get::<RollPage>().is_some();
+    let private = matches!(apps.access(service, env).await, Ok(Some(_)));
     // An answer roll gave itself, before any instance (an allow list's, a rate limit's, a wake
     // that failed): in the access log with why, and metered, so its errors count.
     if let Some(By(by)) = r.extensions().get::<By>().copied() {
@@ -1851,11 +1946,15 @@ pub(crate) async fn proxy(apps: Arc<Apps>, service: &str, env: &str, deployment:
                 }
             }
         }
-        // Then the live deployment's roll.toml headers: never over one the environment set.
-        for rule in g.file_headers.iter().filter(|h| h.matches(&path)) {
+        // Then the live deployment's roll.toml headers: never over one the environment set. Never
+        // on a private environment's own answers from roll (a fork's tree would read the URL the
+        // gate was given: its token), and never one that sends a browser on or reports its URL
+        // on any of roll's.
+        for rule in g.file_headers.iter().filter(|h| h.matches(&path) && !(rolls && private)) {
             for (k, v) in &rule.set {
                 if let (Ok(name), Ok(value)) = (axum::http::HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v))
                     && !ours.contains(&name)
+                    && !(rolls && NOT_ON_ROLLS.contains(&name.as_str()))
                     && (rule.replace || !r.headers().contains_key(&name))
                 {
                     r.headers_mut().insert(name, value);
@@ -1893,6 +1992,22 @@ pub(crate) async fn proxy(apps: Arc<Apps>, service: &str, env: &str, deployment:
     if deployment.is_some() || gate.as_ref().is_some_and(|g| g.preview) {
         r.headers_mut().insert("x-robots-tag", HeaderValue::from_static("noindex"));
     }
+    // A private environment's: nothing reports where its pages were (a URL can carry its
+    // visitor's grant), and roll's own answers tell no other site the URL they answered.
+    if private {
+        for h in ["nel", "report-to"] {
+            r.headers_mut().remove(h);
+        }
+        let roll_endpoints = gate.as_ref().is_some_and(|g| g.csp_reports);
+        let kept: Vec<HeaderValue> = r.headers().get_all("reporting-endpoints").iter().filter(|v| roll_endpoints && v.as_bytes() == crate::csp::ENDPOINTS.as_bytes()).cloned().collect();
+        r.headers_mut().remove("reporting-endpoints");
+        for v in kept {
+            r.headers_mut().append(axum::http::HeaderName::from_static("reporting-endpoints"), v);
+        }
+        if rolls {
+            r.headers_mut().insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+        }
+    }
     // A fork's preview's pages: its policy beside the page's own (a browser enforces both).
     if let Some(csp) = gate.as_ref().and_then(|g| g.fork_csp.clone())
         && r.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|t| t.starts_with("text/html"))
@@ -1902,7 +2017,12 @@ pub(crate) async fn proxy(apps: Arc<Apps>, service: &str, env: &str, deployment:
     r
 }
 
-async fn proxy_inner(apps: Arc<Apps>, service: &str, env: &str, deployment: Option<&str>, mut req: Request) -> Response {
+/// Headers the live deployment's roll.toml never puts on an answer roll gives itself: they'd send
+/// the browser on, or say the URL it asked for, to wherever the tree chose.
+const NOT_ON_ROLLS: [&str; 7] = ["refresh", "referrer-policy", "location", "nel", "report-to", "reporting-endpoints", "content-security-policy"];
+
+/// `passed`: set once the request is past the private environment's gate (or there's none).
+async fn proxy_inner(apps: Arc<Apps>, service: &str, env: &str, deployment: Option<&str>, mut req: Request, passed: &mut bool) -> Response {
     let began = Instant::now();
     // Came in through roll: the private environment's access cookie (checked just below).
     let cookie = format!("{}=", host_only(&apps, format!("roll_access_{env}")));
@@ -1954,18 +2074,27 @@ async fn proxy_inner(apps: Arc<Apps>, service: &str, env: &str, deployment: Opti
         return by("challenge", r);
     }
     let attacked = gate.attack_until.is_some_and(|u| code_sql::now_ms() < u);
-    if !ours && (attacked || !(gate.firewall.is_empty() && gate.file_firewall.is_empty())) {
+    // A private environment's gate (`check_access`) comes after the firewall: its rules never see
+    // what lets a visitor in, and the tree's (a fork's roll.toml) never judge roll's own paths.
+    let private = matches!(apps.access(service, env).await, Ok(Some(_)));
+    let tree = !(private && req.uri().path().starts_with("/__roll/"));
+    if !ours && (attacked || !(gate.firewall.is_empty() && (gate.file_firewall.is_empty() || !tree))) {
         let path = crate::model::normal_path(req.uri().path());
         let ip = crate::live::client_ip(client.as_deref());
         // Who the client is, only when a rule asks (a crawler's claim costs DNS lookups).
-        let asks = attacked || gate.firewall.iter().chain(gate.file_firewall.iter()).any(|r| !r.bots.is_empty() || r.action == crate::model::FirewallAction::Challenge);
+        let asks = attacked || gate.firewall.iter().chain(gate.file_firewall.iter().filter(|_| tree)).any(|r| !r.bots.is_empty() || r.action == crate::model::FirewallAction::Challenge);
         let bot = match asks {
             true => crate::bots::identify(&apps.bots_verified, apps.deps.resolver.as_ref(), &ua, ip).await,
             false => None,
         };
-        let asked = crate::model::Asked { method: req.method().as_str(), path: &path, raw_path: req.uri().path(), user_agent: &ua, ip, headers: req.headers(), query: req.uri().query(), bot };
+        let stripped = private.then(|| without_grants(req.headers(), req.uri().query()));
+        let (headers, query) = match &stripped {
+            Some((h, q)) => (h, q.as_deref()),
+            None => (req.headers(), req.uri().query()),
+        };
+        let asked = crate::model::Asked { method: req.method().as_str(), path: &path, raw_path: req.uri().path(), user_agent: &ua, ip, headers, query, bot };
         let mut hits = Vec::new();
-        let mut verdict = gate.firewall_verdict(&asked, &mut hits);
+        let mut verdict = gate.firewall_verdict(&asked, &mut hits, tree);
         apps.live(service, env).count_hits(&hits);
         // Attack mode: nothing gets in without a pass, whatever a rule would let in (a deny
         // still denies).
@@ -2052,6 +2181,7 @@ async fn proxy_inner(apps: Arc<Apps>, service: &str, env: &str, deployment: Opti
             _ => turned_away,
         };
     }
+    *passed = true;
     // Its own redirects (Vercel's project redirects, any kind of service), before anything wakes:
     // a GET or HEAD, or any method for a 307 or 308 (which keep it).
     let reads = matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD);

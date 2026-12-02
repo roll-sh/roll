@@ -1,0 +1,28 @@
+{
+  "plugins_security.dashboardsinfo": {
+    "documentation": {
+      "url": "https://docs.opensearch.org/latest/security/access-control/api/",
+      "description": "What OpenSearch Dashboards' security plugin reads at start and on each login: the server user, its index and the tenancy settings."
+    },
+    "stability": "stable",
+    "url": {
+      "paths": [
+        {
+          "path": "/_plugins/_security/dashboardsinfo",
+          "methods": [
+            "GET",
+            "POST"
+          ]
+        },
+        {
+          "path": "/_opendistro/_security/kibanainfo",
+          "methods": [
+            "GET",
+            "POST"
+          ]
+        }
+      ]
+    },
+    "params": {}
+  }
+}

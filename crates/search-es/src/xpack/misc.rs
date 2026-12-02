@@ -1,4 +1,5 @@
-//! The small x-pack APIs: `GET _xpack` (info), `_xpack/usage`, `_license`, `_ssl/certificates`.
+//! The small x-pack APIs: `GET _xpack` (info), `_xpack/usage`, `_license`, `_ssl/certificates`,
+//! `_monitoring/bulk`.
 //!
 //! roll provides every x-pack feature it implements on every cluster, so `_xpack` reports them
 //! all available and enabled, and `_license` an active, non-expiring `enterprise` license issued
@@ -79,6 +80,28 @@ pub fn xpack_info(ctx: &Ctx) -> EsResult<Reply> {
         out.insert("tagline".into(), "You know, for X".into());
     }
     Reply::ok(Value::Obj(out))
+}
+
+/// `POST _monitoring/bulk`: Kibana, Logstash and Beats send their own stats here. roll doesn't
+/// collect them, as Elasticsearch doesn't with `xpack.monitoring.collection.enabled` off (its
+/// default): the request is checked as Elasticsearch checks it, then answered `ignored`.
+pub fn monitoring_bulk(ctx: &Ctx) -> EsResult<Reply> {
+    use crate::error::EsError;
+    let present = |name: &str| ctx.param(name).filter(|v| !v.is_empty());
+    let need = |name: &str| present(name).map(str::to_string).ok_or_else(|| EsError::illegal_argument(format!("no [{name}] for monitoring bulk request")));
+    let (system, version, interval) = (need("system_id")?, need("system_api_version")?, need("interval")?);
+    if ctx.body.is_empty() {
+        return Err(EsError::new(400, "parse_exception", "no body content for monitoring bulk request"));
+    }
+    // `MonitoredSystem`'s systems that may send, and the API versions they may send in.
+    if !(["kibana", "logstash", "beats"].iter().any(|s| s.eq_ignore_ascii_case(&system)) && ["6", "7"].contains(&version.as_str())) {
+        return Err(EsError::illegal_argument(format!("system_api_version [{version}] is not supported by system_id [{system}]")));
+    }
+    crate::units::TimeValue::parse(&interval, "interval")?;
+    if !ctx.body.ends_with(b"\n") {
+        return Err(EsError::illegal_argument("The bulk request must be terminated by a newline [\\n]"));
+    }
+    Reply::ok(obj! { "took" => 0, "ignored" => true, "errors" => false })
 }
 
 pub fn license(ctx: &Ctx) -> EsResult<Reply> {
