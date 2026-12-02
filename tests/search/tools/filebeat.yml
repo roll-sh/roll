@@ -1,0 +1,11 @@
+# Filebeat's defaults otherwise: it checks the cluster (product, version, license), loads its
+# index template and ILM policy, and writes to the data stream filebeat-<version>.
+filebeat.inputs:
+  - type: filestream
+    id: roll-tools
+    paths: [/data/app.log]
+    prospector.scanner.check_interval: 1s
+output.elasticsearch:
+  hosts: ["${ES_URL}"]
+  username: "${ES_USER}"
+  password: "${ES_PASSWORD}"

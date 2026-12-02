@@ -32,13 +32,16 @@ pub const RUN_IMAGE: &str = "heroku/heroku:24@sha256:991546264150af5cdd8fe5ea051
 const PLATFORM_API: &str = "0.12";
 
 /// An image reference a setting names, as it goes in a `FROM` line: `name[:tag][@digest]`,
-/// nothing else.
+/// nothing else, from a public registry and never one of roll apps' own ([`crate::check_base`]).
 pub fn check_image(what: &str, image: &str) -> Result<(), String> {
     let ok = !image.is_empty()
         && image.len() <= 255
         && !image.starts_with(['-', '.', '/', ':', '@'])
         && image.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-/:@".contains(&b));
-    if ok { Ok(()) } else { Err(format!("{what} is an image reference (name[:tag][@sha256:…]: letters, digits and . _ - / : @; at most 255)")) }
+    if !ok {
+        return Err(format!("{what} is an image reference (name[:tag][@sha256:…]: letters, digits and . _ - / : @; at most 255)"));
+    }
+    crate::check_base(what, image)
 }
 
 pub(crate) fn plan(tree: &dyn Tree, o: &Overrides, procfile: &BTreeMap<String, String>) -> Result<Plan, Error> {

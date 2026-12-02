@@ -95,6 +95,18 @@ CREATE TABLE IF NOT EXISTS mcp_upstream_tools (
     action TEXT NOT NULL,
     PRIMARY KEY (upstream_id, name)
 ) WITHOUT ROWID;
+-- An upstream's prompts and resources (and resource templates) as the operator reviewed them
+-- ([`PinnedItem`]): `kind` is `prompt` or `resource`, and a name is unique within its kind.
+CREATE TABLE IF NOT EXISTS mcp_upstream_items (
+    upstream_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    definition TEXT NOT NULL,
+    hash TEXT NOT NULL,
+    alias TEXT,
+    hidden INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (upstream_id, kind, name)
+) WITHOUT ROWID;
 ";
 
 /// The resource kind of an upstream in the catalogue: named by its id (`mcpu_…`) or its name.
@@ -521,6 +533,179 @@ pub struct Curate {
 
 const PIN: &str = "name, definition, hash, action, alias, description, hidden, curated_action, resource_arg";
 
+/// What else of an upstream's is pinned beside its tools: a prompt (`prompts/list`), or a
+/// resource, which is one URI (`resources/list`) or a template of them (`resources/templates/list`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ItemKind {
+    Prompt,
+    Resource,
+}
+
+impl ItemKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ItemKind::Prompt => "prompt",
+            ItemKind::Resource => "resource",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<ItemKind> {
+        match s {
+            "prompt" => Some(ItemKind::Prompt),
+            "resource" => Some(ItemKind::Resource),
+            _ => None,
+        }
+    }
+
+    /// Its key in what an upstream lists now, by hash (`prompt:<name>`): a tool's name holds no
+    /// `:`, so tools and these never meet.
+    pub fn key(self, name: &str) -> String {
+        format!("{}:{name}", self.as_str())
+    }
+
+    /// What of its definition is pinned: everything a model or a client is shown or acts on. A
+    /// resource's `size` and `annotations` (`lastModified`) move with its content, so they aren't.
+    fn hashed(self) -> &'static [&'static str] {
+        match self {
+            ItemKind::Prompt => &["name", "title", "description", "arguments"],
+            ItemKind::Resource => &["name", "title", "description", "uri", "uriTemplate", "mimeType"],
+        }
+    }
+}
+
+/// One prompt or resource as the operator reviewed it: offered while what the upstream lists for
+/// it hashes the same ([`item_hash`]), like a tool.
+#[derive(Clone, Debug, Serialize)]
+pub struct PinnedItem {
+    pub kind: ItemKind,
+    pub name: String,
+    pub definition: Value,
+    pub hash: String,
+    pub curation: ItemCuration,
+}
+
+impl PinnedItem {
+    /// Its name in what `/v1/mcp` lists (after `<upstream>__`): its alias, else its own.
+    pub fn listed(&self) -> &str {
+        self.curation.alias.as_deref().unwrap_or(&self.name)
+    }
+
+    /// A resource template's (`uriTemplate`), else `None`: a resource of one URI, or a prompt.
+    pub fn template(&self) -> Option<&str> {
+        self.definition["uriTemplate"].as_str().filter(|_| self.kind == ItemKind::Resource)
+    }
+}
+
+/// How the operator curated a pinned prompt or resource: listed under another name, or hidden.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ItemCuration {
+    pub alias: Option<String>,
+    pub hidden: bool,
+}
+
+/// The hash of a prompt's or a resource's definition, as [`definition_hash`] is a tool's.
+pub fn item_hash(kind: ItemKind, definition: &Value) -> String {
+    use sha2::Digest;
+    let mut text = format!("{}\0", kind.as_str());
+    for k in kind.hashed() {
+        text.push_str(k);
+        text.push('\0');
+        canonical(definition.get(*k).unwrap_or(&Value::Null), &mut text);
+        text.push('\0');
+    }
+    hex::encode(sha2::Sha256::digest(text.as_bytes()))
+}
+
+/// Why a prompt or a resource an upstream lists can't be pinned, if it can't: its name is what a
+/// rule names (as a tool's), and a resource has one `uri` or one `uriTemplate`, an absolute URI of
+/// at most 2 KiB with no control or invisible characters.
+pub fn item_problem(kind: ItemKind, definition: &Value) -> Option<&'static str> {
+    if !tool_name_ok(definition["name"].as_str().unwrap_or_default()) {
+        return Some("its name can't be listed (letters, digits, _ - . only, up to 94)");
+    }
+    if serde_json::to_string(definition).map_or(true, |s| s.len() > DEFINITION_MAX) {
+        return Some("its definition is over 64 KiB");
+    }
+    if kind == ItemKind::Resource {
+        let uri = match (definition["uri"].as_str(), definition["uriTemplate"].as_str()) {
+            (Some(u), None) | (None, Some(u)) => u,
+            _ => return Some("a resource has one uri or one uriTemplate"),
+        };
+        let scheme = uri.split_once(':').map(|(s, _)| s).unwrap_or_default();
+        let shaped = !scheme.is_empty() && scheme.starts_with(|c: char| c.is_ascii_alphabetic()) && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+        if !shaped || uri.len() > URI_MAX || uri.chars().any(|c| c.is_control() || c.is_whitespace() || roll_auth::lockdown::invisible(c)) {
+            return Some("its URI isn't an absolute URI of at most 2 KiB");
+        }
+    }
+    None
+}
+
+/// A resource's URI, or one read from a template, at most.
+pub const URI_MAX: usize = 2048;
+
+/// Whether `uri` is one `template` (RFC 6570) stands for: its literal text exactly, and each
+/// expression a run of characters, without `/`, `?` or `#` unless it's reserved (`{+path}`,
+/// `{#frag}`). Never more than the template reaches: a read of a template's resource is about a
+/// URI it names.
+pub fn template_matches(template: &str, uri: &str) -> bool {
+    // The template as literal parts and the expressions between them.
+    enum Part<'a> {
+        Text(&'a str),
+        Expr(bool),
+    }
+    let mut parts = Vec::new();
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        let Some(close) = rest[open..].find('}') else { return false };
+        parts.push(Part::Text(&rest[..open]));
+        let expr = &rest[open + 1..open + close];
+        parts.push(Part::Expr(expr.starts_with('+') || expr.starts_with('#')));
+        rest = &rest[open + close + 1..];
+    }
+    parts.push(Part::Text(rest));
+    fn walk(parts: &[Part<'_>], uri: &str) -> bool {
+        match parts.split_first() {
+            None => uri.is_empty(),
+            Some((Part::Text(t), more)) => uri.strip_prefix(t).is_some_and(|u| walk(more, u)),
+            Some((Part::Expr(reserved), more)) => {
+                // Each length the expression could take, shortest first (templates are short).
+                for (end, c) in uri.char_indices().chain(std::iter::once((uri.len(), '\0'))) {
+                    if walk(more, &uri[end..]) {
+                        return true;
+                    }
+                    if end == uri.len() || (!reserved && matches!(c, '/' | '?' | '#')) {
+                        return false;
+                    }
+                }
+                false
+            }
+        }
+    }
+    walk(&parts, uri)
+}
+
+/// A change to a pinned prompt's or resource's curation: `None` leaves a field as it is.
+#[derive(Clone, Debug, Default)]
+pub struct CurateItem {
+    pub alias: Option<Option<String>>,
+    pub hidden: Option<bool>,
+}
+
+const ITEM: &str = "kind, name, definition, hash, alias, hidden";
+
+fn item_row(r: &code_sql::Row<'_>) -> code_sql::Result<PinnedItem> {
+    let (kind, definition): (String, String) = (r.get(0)?, r.get(2)?);
+    Ok(PinnedItem {
+        // A row whose kind doesn't read is offered as neither (a prompt nobody can find).
+        kind: ItemKind::parse(&kind).unwrap_or(ItemKind::Prompt),
+        name: r.get(1)?,
+        definition: serde_json::from_str(&definition).unwrap_or(Value::Null),
+        hash: r.get(3)?,
+        curation: ItemCuration { alias: r.get(4)?, hidden: r.get::<_, i64>(5)? != 0 },
+    })
+}
+
 /// A pin's curation from its five columns (alias, description, hidden, curated_action,
 /// resource_arg), the first at `from`.
 fn curation_at(r: &code_sql::Row<'_>, from: usize) -> code_sql::Result<Curation> {
@@ -808,6 +993,7 @@ impl Access {
             c.execute("DELETE FROM mcp_upstream_connections WHERE upstream_id = ?", [id])?;
             c.execute("DELETE FROM mcp_upstream_connects WHERE upstream_id = ?", [id])?;
             c.execute("DELETE FROM mcp_upstream_tools WHERE upstream_id = ?", [id])?;
+            c.execute("DELETE FROM mcp_upstream_items WHERE upstream_id = ?", [id])?;
             Ok::<_, Error>((c.execute("DELETE FROM mcp_upstreams WHERE id = ?", [id])?, dropped))
         })?;
         if n == 0 {
@@ -1073,6 +1259,42 @@ impl Access {
         Ok(self.store.db.read(|c| c.query_row(&format!("SELECT {PIN} FROM mcp_upstream_tools WHERE upstream_id = ? AND name = ?"), params![id, tool], pinned_row).optional())?)
     }
 
+    /// The prompts and resources pinned for an upstream, by id.
+    pub fn pinned_items(&self, id: &str) -> Result<Vec<PinnedItem>> {
+        Ok(self.store.db.read(|c| c.query(&format!("SELECT {ITEM} FROM mcp_upstream_items WHERE upstream_id = ? ORDER BY kind, name"), [id], item_row))?)
+    }
+
+    /// Curate one pinned prompt or resource of an upstream (by id): its alias (a name like a
+    /// tool's, never another of its kind's own name or alias) and whether it's hidden. The pin
+    /// itself is never touched.
+    pub fn curate_item(&self, id: &str, kind: ItemKind, name: &str, change: &CurateItem) -> Result<PinnedItem> {
+        if let Some(Some(alias)) = &change.alias
+            && !tool_name_ok(alias)
+        {
+            return Err(Error::BadRequest("an alias is a name like a tool's: letters, digits, _ - . only, up to 94".into()));
+        }
+        self.store.db.write(|c| {
+            let found = c.query_row(&format!("SELECT {ITEM} FROM mcp_upstream_items WHERE upstream_id = ? AND kind = ? AND name = ?"), params![id, kind.as_str(), name], item_row).optional()?;
+            let Some(mut item) = found else {
+                return Err(Error::NotFound(format!("no such {} is pinned for this upstream: only a pinned one is curated", kind.as_str())));
+            };
+            if let Some(alias) = &change.alias {
+                item.curation.alias = alias.clone().filter(|a| *a != item.name);
+            }
+            if let Some(hidden) = change.hidden {
+                item.curation.hidden = hidden;
+            }
+            if let Some(alias) = &item.curation.alias {
+                let taken = c.query_row("SELECT 1 FROM mcp_upstream_items WHERE upstream_id = ? AND kind = ? AND name != ? AND (name = ? OR alias = ?)", params![id, kind.as_str(), name, alias, alias], |_| Ok(())).optional()?;
+                if taken.is_some() {
+                    return Err(Error::Conflict(format!("another {} of this upstream is listed as {alias}: an alias names one", kind.as_str())));
+                }
+            }
+            c.execute("UPDATE mcp_upstream_items SET alias = ?, hidden = ? WHERE upstream_id = ? AND kind = ? AND name = ?", params![item.curation.alias, i64::from(item.curation.hidden), id, kind.as_str(), name])?;
+            Ok(item)
+        })
+    }
+
     /// A review: the upstream's pins replaced whole by `definitions` (each hashed and classed
     /// here), in one write. Every tool listed before and not now is no longer pinned. A tool
     /// pinned before and now keeps its curation (the operator's, whatever the upstream changed;
@@ -1081,9 +1303,21 @@ impl Access {
     /// refuses the review: two tools are never listed under one name. So does a resource
     /// argument the tool no longer takes as a string: rules that name its values would decide
     /// calls by an argument the tool doesn't act on.
-    pub fn pin(&self, id: &str, protocol: &str, definitions: &[Value], reviewed_by: &str) -> Result<Vec<Pinned>> {
+    ///
+    /// Its prompts and resources (`items`) are replaced whole in the same write, each keeping its
+    /// curation as a tool does.
+    pub fn pin(&self, id: &str, protocol: &str, definitions: &[Value], items: &[(ItemKind, Value)], reviewed_by: &str) -> Result<Vec<Pinned>> {
         if definitions.len() > TOOLS_MAX {
             return Err(Error::BadRequest(format!("an upstream pins at most {TOOLS_MAX} tools")));
+        }
+        let mut new_items: Vec<(PinnedItem, String)> = Vec::new();
+        for (kind, d) in items {
+            let name = d["name"].as_str().unwrap_or_default();
+            let text = serde_json::to_string(d).map_err(|e| Error::Internal(e.to_string()))?;
+            if item_problem(*kind, d).is_some() || new_items.iter().any(|(p, _)| p.kind == *kind && p.name == name) || new_items.iter().filter(|(p, _)| p.kind == *kind).count() >= TOOLS_MAX {
+                return Err(Error::BadRequest(format!("{} {name:?} can't be pinned (its name, its size, its URI, or listed twice)", kind.as_str())));
+            }
+            new_items.push((PinnedItem { kind: *kind, name: name.to_string(), definition: d.clone(), hash: item_hash(*kind, d), curation: ItemCuration::default() }, text));
         }
         let mut pins = Vec::new();
         for d in definitions {
@@ -1118,6 +1352,18 @@ impl Access {
                     )));
                 }
                 out.push(Pinned { curation, ..p.clone() });
+            }
+            let kept: Vec<(String, String, ItemCuration)> = c.query("SELECT kind, name, alias, hidden FROM mcp_upstream_items WHERE upstream_id = ?", [id], |r| Ok((r.get(0)?, r.get(1)?, ItemCuration { alias: r.get(2)?, hidden: r.get::<_, i64>(3)? != 0 })))?;
+            c.execute("DELETE FROM mcp_upstream_items WHERE upstream_id = ?", [id])?;
+            for (p, text) in &new_items {
+                let curation = kept.iter().find(|(k, n, _)| k == p.kind.as_str() && *n == p.name).map(|(_, _, c)| c.clone()).unwrap_or_default();
+                // An alias that is now another of its kind's own name is dropped: two are never
+                // listed under one name, and an alias is only how it's listed.
+                let alias = curation.alias.filter(|a| !new_items.iter().any(|(o, _)| o.kind == p.kind && o.name == *a));
+                c.execute(
+                    "INSERT INTO mcp_upstream_items (upstream_id, kind, name, definition, hash, alias, hidden) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    params![id, p.kind.as_str(), p.name, text, p.hash, alias, i64::from(curation.hidden)],
+                )?;
             }
             c.execute("DELETE FROM mcp_upstream_tools WHERE upstream_id = ?", [id])?;
             for (p, (_, text)) in out.iter().zip(&pins) {
@@ -1234,6 +1480,9 @@ mod tests {
         assert_eq!((held(Action::Write, Some(Action::Delete)), held(Action::Delete, Some(Action::Write)), held(Action::Read, None)), (Action::Delete, Action::Delete, Action::Read));
         assert!(name_problem("github").is_none() && name_problem("postgres").is_some() && name_problem("git_hub").is_some() && name_problem("Git").is_some());
         assert!(tool_name_ok("create_issue") && !tool_name_ok("a/b") && !tool_name_ok(""));
+        // A template's read names a URI it stands for, and nothing past it.
+        assert!(template_matches("gh://{owner}/{repo}", "gh://acme/site") && template_matches("file:///{+path}", "file:///a/b.md"));
+        assert!(!template_matches("gh://{owner}/{repo}", "gh://acme/site/x") && !template_matches("gh://{owner}", "https://acme") && !template_matches("gh://{owner", "gh://a"));
     }
 }
 

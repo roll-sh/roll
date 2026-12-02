@@ -389,9 +389,11 @@ impl Apps {
                 // Who the app signs in to this database as (a role roll secrets manages, in a
                 // variable of its own): the copy's end lets them change what it made. A variable
                 // points at this database when it names the place the link's own URL does, both
-                // read as the container reaches them.
-                let at = |u: &str| url::Url::parse(&self.deps.runtime.reach(u.trim())).ok().and_then(|u| Conn::parse(&u, "a variable").ok());
-                let link = self.link_values(&svc, LinkKind::Postgres, &target_ref, env, minted.clone()).await.ok().and_then(|v| v.into_iter().find(|(k, _)| k == "DATABASE_URL")).and_then(|(_, u)| at(&u));
+                // read as the container reaches them. The variables already are (roll's own were
+                // rewritten when they were resolved); only the link's URL is reached here. Never
+                // a variable's: reaching serves the loopback port it names.
+                let at = |u: &str| url::Url::parse(u.trim()).ok().and_then(|u| Conn::parse(&u, "a variable").ok());
+                let link = self.link_values(&svc, LinkKind::Postgres, &target_ref, env, minted.clone()).await.ok().and_then(|v| v.into_iter().find(|(k, _)| k == "DATABASE_URL")).and_then(|(_, u)| at(&self.deps.runtime.reach(&u)));
                 let mut app_roles: Vec<String> = Vec::new();
                 for c in vars.iter().flatten().filter_map(|(_, v)| at(v)) {
                     if link.as_ref().is_some_and(|l| (&l.host, l.port, &l.database, &l.options) == (&c.host, c.port, &c.database, &c.options)) && !app_roles.contains(&c.user) {

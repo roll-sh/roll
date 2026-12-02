@@ -291,6 +291,7 @@ function CreateNosql({
         });
       }}
     >
+      <p className="text-[13px] font-medium text-fg">New database</p>
       <div className="flex flex-wrap items-center gap-2">
         <input
           autoFocus
