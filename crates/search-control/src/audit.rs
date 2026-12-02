@@ -88,6 +88,13 @@ impl Via {
         let grant = roll_auth::Grant::on(ext);
         // rolld's own call in process, here or on the node that forwarded it.
         let own = ext.get::<InProcess>().is_some() || ext.get::<roll_cluster::Forwarded>().is_some_and(|f| f.client.as_deref() == Some(crate::cluster::INTERNAL_CLIENT));
+        // A second way in, for now: the operator's own token from this machine (no grant, no
+        // person, a loopback peer) is rolld calling itself over HTTP, as roll previews do, and no
+        // list filters it either. It goes once previews call in process with `InProcess`: a
+        // same-host proxy would make every caller look local (the residual risk; the operator's
+        // token can rewrite the list anyway).
+        let loopback_own = roll_auth::Operator::on(ext) && grant.is_none() && ext.get::<roll_auth::SignedIn>().is_none() && address.is_some_and(|a| a.is_loopback());
+        let address = address.filter(|_| !loopback_own);
         let (actor, actor_name, token) = match (ext.get::<roll_auth::SignedIn>(), grant) {
             (Some(s), g) => (s.user.clone(), Some(s.handle.clone()), g.filter(|g| g.kind != roll_auth::GrantKind::Session).map(|g| g.id.to_string())),
             (None, Some(g)) => (g.id.to_string(), Some(g.name.to_string()), None),

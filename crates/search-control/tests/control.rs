@@ -101,6 +101,10 @@ async fn as_person(mut req: axum::extract::Request, next: axum::middleware::Next
             req.extensions_mut().insert(roll_auth::IndexScope(reach));
         }
     }
+    // `x-test-operator`: the operator's own token (what rolld's gate marks it with).
+    if req.headers().contains_key("x-test-operator") {
+        req.extensions_mut().insert(roll_auth::Operator);
+    }
     // `x-test-roll`: a call rolld makes in process for roll's own work (`rolld::secrets::Api`).
     if req.headers().contains_key("x-test-roll") {
         req.extensions_mut().insert(roll_auth::Operator);
@@ -1013,9 +1017,11 @@ async fn a_reset_from_a_copy_is_decided_by_the_copys_allowlist() {
     // The operator, from inside: done.
     let (s, v) = reset(OFFICE, None).await;
     assert_eq!(s, 200, "{v}");
-    // rolld's own call in process is roll's, which no list filters; the operator's token from the
-    // node's own address isn't (a same-host proxy would make every caller look local).
+    // rolld's own call in process is roll's, which no list filters; so, for now, is the operator's
+    // token over loopback (roll previews' restore points), but nobody else's from there.
     let r = e.http.post(format!("{}/v1/search/clusters/{id}/reset", e.api)).header("x-test-roll", "1").json(&json!({"from": copy_id})).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200, "{}", r.text().await.unwrap());
+    let r = e.http.post(format!("{}/v1/search/clusters/{id}/reset", e.api)).header("x-test-from", "127.0.0.1").header("x-test-operator", "1").json(&json!({"from": copy_id})).send().await.unwrap();
     assert_eq!(r.status().as_u16(), 200, "{}", r.text().await.unwrap());
     assert_eq!(reset("127.0.0.1", None).await.0, 403);
 }

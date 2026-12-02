@@ -1213,12 +1213,11 @@ the earliest one, never a reset to nothing. What it decides:
 - *IP allowlists*: the cluster's list decides the request (a reset isn't management: it moves
   data), and a reset `from` a copy also needs the copy's list to admit the caller (403, a refused
   read in the copy's log) and, when the copy's list differs from the cluster's, admin on the copy,
-  as giving a branch its own list does (#1539). rolld's own calls in process
-  (`search_control::audit::InProcess`, carried across a forward as `INTERNAL_CLIENT`) are roll's,
-  which no list filters; the operator's token is filtered like any caller, from wherever it comes
-  (a same-host proxy would make every caller look local). roll previews still call the search
-  API over loopback HTTP, so a restore point of a branch whose list leaves out `127.0.0.1` is
-  refused as #1539 refuses previews' other calls there, until previews call in process.
+  as giving a branch its own list does (#1539). rolld's own calls are roll's, which no list
+  filters: in process (`search_control::audit::InProcess`, carried across a forward as
+  `INTERNAL_CLIENT`), and for now the operator's token from a loopback peer, which is how roll
+  previews call (over HTTP: their restore points). The operator's token from anywhere else is
+  filtered like any caller.
 - *Crashes*: the reset is marked on the cluster's row before it makes anything (when, in ms, and
   the undo copy's name). What a crash midway leaves (the point-in-time copy, stored as
   `reset_<id>_<ms>`, which no cluster can be named; an undo copy's storage made before its row) is
@@ -1811,8 +1810,12 @@ Then:
   status page (12); a version policy, with Elasticsearch 9.6 out (13); a cluster's metrics, slow
   logs and audit to the outside (14); the cluster page's sixteen tabs (15);
 - the review LOWs left open: #1299's L-3 and L-8, #1354's H2, a pattern in
-  `ignore_index_settings` dropping the shard count on a snapshot Elasticsearch wrote, and #1551's
-  LOW-5 (a drop recorded in the index's metadata).
+  `ignore_index_settings` dropping the shard count on a snapshot Elasticsearch wrote, #1551's
+  LOW-5 (a drop recorded in the index's metadata), and #1642's L5: the operator's token from a
+  loopback peer counts as rolld's own call (no IP allowlist filters it) because roll previews call
+  over loopback HTTP; the rule goes once previews call in process with
+  `search_control::audit::InProcess` (until then a same-host proxy makes every caller look
+  local, though the operator's token can rewrite the list anyway).
 
 Landed 2026-12-01 and 02: an undo in place and backups by default (#1559, gap 3: `reset --at`
 inside the history actually kept, the pre-reset state kept as an undo copy, history per cluster,
