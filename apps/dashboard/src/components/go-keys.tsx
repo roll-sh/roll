@@ -12,7 +12,7 @@ import { DialogSheet } from "./agents/ui/dialog";
  */
 const PLACES: { key: string; label: string; href: (project: string | null) => string | null }[] = [
   { key: "h", label: "Home", href: () => "/dashboard" },
-  { key: "c", label: "Code", href: () => "/dashboard/code" },
+  { key: "c", label: "Repositories", href: () => "/dashboard/code" },
   { key: "a", label: "MCP and access", href: () => "/dashboard/access" },
   { key: "p", label: "The project's canvas", href: (p) => p && `/dashboard/projects/${p}` },
   { key: "s", label: "The project's secrets", href: (p) => p && `/dashboard/projects/${p}/secrets` },
