@@ -91,7 +91,7 @@ describe("the MCP servers panel", () => {
     // Not the operator: only the project they're an admin of is offered, and it's where it goes.
     await userEvent.click(await screen.findByRole("button", { name: "Add a server" }));
     expect(screen.getByText("Project").parentElement).toHaveTextContent("shop");
-    expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
+    expect(screen.queryByRole("combobox", { name: /^Project/ })).not.toBeInTheDocument();
     await userEvent.type(screen.getByLabelText(/^Name/), "docs");
     await userEvent.type(screen.getByLabelText(/^URL/), "https://mcp.docs.example/mcp");
     await userEvent.type(screen.getByLabelText(/^Value/), "key-1");
@@ -104,6 +104,35 @@ describe("the MCP servers panel", () => {
     expect(await screen.findByRole("checkbox", { name: "Offer docs__search" })).not.toBeChecked();
     expect(fake.upstream).toHaveBeenCalledWith("mcpu_docs");
     expect(screen.getByRole("link", { name: "shop" })).toHaveAttribute("href", "/dashboard/projects/prj_shop");
+  });
+
+  it("fills the register form from a known server, every field still editable, and sends nothing until Add", async () => {
+    fake.upstreams.mockResolvedValue([]);
+    fake.register.mockImplementation(async () => ({ ...upstream("gh", null), reviewed_at: null, reviewed_by: null, tools: [] }));
+    fake.upstream.mockResolvedValue({ ...upstream("gh", null), reachable: false, error: "not connected", tools: [], unpinned: [] });
+    window.history.replaceState(null, "", "/dashboard/access");
+    render(<McpServers admin />);
+
+    await userEvent.click(await screen.findByRole("button", { name: "Add a server" }));
+    await userEvent.selectOptions(screen.getByRole("combobox", { name: /^Start from/ }), "github");
+    expect(screen.getByLabelText(/^Name/)).toHaveValue("github");
+    expect(screen.getByLabelText(/^URL/)).toHaveValue("https://api.githubcopilot.com/mcp/");
+    expect(screen.getByRole("radio", { name: /Each person's own sign-in/ })).toBeChecked();
+    // GitHub takes no self-registration: the operator's own client's fields are open.
+    expect(screen.getByLabelText(/^Client ID/)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "GitHub's MCP docs" })).toHaveAttribute("href", "https://github.com/github/github-mcp-server");
+    expect(fake.register).not.toHaveBeenCalled();
+
+    const name = screen.getByLabelText(/^Name/);
+    await userEvent.clear(name);
+    await userEvent.type(name, "gh");
+    await userEvent.type(screen.getByLabelText(/^Client ID/), "Iv1.abc");
+    await userEvent.type(screen.getByLabelText(/^Client secret/), "s3cret");
+    await userEvent.click(screen.getByRole("button", { name: "Add server" }));
+    await waitFor(() =>
+      expect(fake.register).toHaveBeenCalledWith({ name: "gh", url: "https://api.githubcopilot.com/mcp/", auth: "oauth", oauth: { client_id: "Iv1.abc", client_secret: "s3cret" } }),
+    );
+    expect(fake.register).toHaveBeenCalledTimes(1);
   });
 
   it("pins the tools, prompts and resources an admin ticked with the hashes they were read with, limits the server's calls, and reads again when one moved", async () => {
