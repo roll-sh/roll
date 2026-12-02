@@ -187,11 +187,12 @@ pub(crate) fn secret_path(p: &str) -> Option<String> {
     roll_secrets_ref::folder(p)
 }
 
-/// A worker's `run.scale.stream` or `run.scale.vhost`: apps reads that stream group's lag, or
-/// that vhost's queue's depth, for it (read on the stream or queue).
+/// A worker's `run.scale.stream`, `run.scale.vhost` or `run.scale.redis`: apps reads that stream
+/// group's lag, that vhost's queue's depth, or a queue's length in that Redis, for it (read on the
+/// stream, queue or Redis).
 fn apps_scale(b: &Value) -> Vec<Lent> {
     let lent = |kind: &str, field: &str| b.pointer(&format!("/run/scale/{field}")).and_then(Value::as_str).map(|s| Lent { kind: kind.into(), r#ref: s.into(), action: Action::Read, folder: None, key: None });
-    lent("stream", "stream").into_iter().chain(lent("queue", "vhost")).collect()
+    lent("stream", "stream").into_iter().chain(lent("queue", "vhost")).chain(lent("redis", "redis")).collect()
 }
 
 /// A web service's `run.push`: apps reads each stream for it as a consumer group (read on it), and
@@ -1608,9 +1609,10 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/search/clusters/{id}/password", "search", ADMIN, one(PG, "cluster")).capable(&[Action::Reveal]).lends(Lend::Each(search_secret_write)),
     // A deleted cluster back (its id still resolves while it is kept): a write, like a create.
     row("POST", "/v1/search/clusters/{id}/restore", "search", W, one(PG, "cluster")),
-    // A branch's indices back to a copy of it (roll previews' restore points): it discards what
+    // A cluster's indices back in place, to a moment inside its history (`at`, keeping an undo
+    // copy) or to a copy of it (`from`: previews' restore points, an undo copy): it discards what
     // was written since, so a delete, as every reset is; the copy named in the body is one the
-    // caller may write (search checks it).
+    // caller may write, and whose IP allowlist admits it (search checks both).
     row("POST", "/v1/search/clusters/{id}/reset", "search", D, one(PG, "cluster")),
     // Any request as the cluster's owner. One that answers or sets a credential (decided by
     // search on the API the cluster routes it to) needs reveal too: the gate says whether the
@@ -2081,7 +2083,7 @@ static ROWS: &[Row] = &[
     // admin on the service (its credentials), and reveal on the resource, as linking it.
     row("POST", "/v1/apps/services/{id}/links/{kind}/{ref}/rotate", "apps", ADMIN, one(PG, "service")).lends(Lend::Path("kind", "ref")).needs_too(apps_rotate_also),
     row("*", "/v1/apps/services/{id}", "apps", M, one(PG, "service")),
-    // A worker scaled on a stream group's lag or a queue's depth has apps read it for it, and a web service's
+    // A worker scaled on a stream group's lag or a queue's depth (a roll queue's, a Redis list's) has apps read it for it, and a web service's
     // pushes consume one (and dead-letter into it): read there too, write with a dead letter.
     row("PATCH", "/v1/apps/services/{id}", "apps", Act::Body(apps_patch_action), one(PG, "service")).lends(Lend::Each(apps_patch_lends)),
     row("*", "/v1/apps/services/{id}/", "apps", M, one(PG, "service")),

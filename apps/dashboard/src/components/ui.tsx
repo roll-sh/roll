@@ -288,6 +288,32 @@ export function SaveBar({ dirty, busy, onReset, invalid = false, label = "Save" 
   );
 }
 
+/**
+ * The dashboard's one on/off switch: the accent when on (an active state, AGENTS.md), the knob
+ * sliding 150 ms, a focus ring for the keyboard. Put it inside a `<label>` with its text, or give it
+ * an `aria-label`.
+ */
+export function Switch({ checked, onChange, disabled, "aria-label": ariaLabel }: { checked: boolean; onChange: (v: boolean) => void; disabled?: boolean; "aria-label"?: string }) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={ariaLabel}
+      disabled={disabled}
+      onClick={() => onChange(!checked)}
+      className={`relative mt-0.5 inline-flex h-4 w-7 shrink-0 rounded-full border transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent motion-reduce:transition-none ${
+        checked ? "border-accent bg-accent" : "border-line-2 bg-panel-2"
+      }`}
+    >
+      <span
+        aria-hidden
+        className={`absolute top-1/2 size-2.5 -translate-y-1/2 rounded-full transition-[left] duration-150 ease-out motion-reduce:transition-none ${checked ? "left-[14px] bg-white" : "left-[2px] bg-subtle"}`}
+      />
+    </button>
+  );
+}
+
 /** A thin fill meter (memory used vs limit, …). */
 export function Meter({ value, max, title }: { value: number; max: number; title?: string }) {
   const pct = max > 0 ? Math.min(100, (value / max) * 100) : 0;

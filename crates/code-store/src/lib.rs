@@ -30,7 +30,7 @@ pub use blame::{Blame, BlameRange, MAX_BLAME_BYTES};
 pub use git::{Kind, TreeEntry};
 pub use ids::{ChangesetId, Oid};
 pub use import::ImportReport;
-pub use lander::{CommitFault, Conflict, ConflictKind, ConflictPath, Expect, LAND_LOG_RETENTION_MS, LandError, Landed};
+pub use lander::{CommitFault, Conflict, ConflictKind, ConflictPath, Expect, LAND_LOG_RETENTION_MS, LandError, Landed, RefMoved};
 pub use model::{Changeset, FileChange, Mode, Signature};
 pub use path::RepoPath;
 pub use read::{ChangesetInfo, DirEntry, EntryKind, FileContent, FileDiff, FileStatus, LogQuery, RefInfo, RepoStats};
@@ -137,6 +137,8 @@ pub struct Store {
     events: Mutex<HashMap<String, broadcast::Sender<Landed>>>,
     /// Every repo's landings, for services that watch all of them (post-merge checks, mirrors).
     all_events: broadcast::Sender<Landed>,
+    /// Every repo's branches set outside a landing.
+    ref_events: broadcast::Sender<RefMoved>,
     /// Test-only: make the lander's next batch commit report `CommitUnknown`.
     pub(crate) commit_fault: Mutex<Option<CommitFault>>,
 }
@@ -174,6 +176,7 @@ impl Store {
             landers: Mutex::new(HashMap::new()),
             events: Mutex::new(HashMap::new()),
             all_events: broadcast::channel(4096).0,
+            ref_events: broadcast::channel(1024).0,
             commit_fault: Mutex::new(None),
         }))
     }
@@ -687,12 +690,22 @@ impl Store {
         self.all_events.subscribe()
     }
 
+    /// Branches set or deleted outside a landing, in every repo, on this node (a landing is a
+    /// [`Landed`] instead). Best effort: it drops under lag.
+    pub fn subscribe_refs(&self) -> broadcast::Receiver<RefMoved> {
+        self.ref_events.subscribe()
+    }
+
     /// A wake-up for landings on any node sharing this database: on Postgres a `NOTIFY` sent in
     /// each landing's transaction (delivered at its commit), on SQLite a wake-up after each
     /// commit for every store on this database handle in this process. Wake-ups are hints: read
     /// the land log after them, and poll too.
     pub fn listen_landings(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
         self.db.listen(&self.land_channel)
+    }
+
+    pub(crate) fn publish_ref(&self, ev: RefMoved) {
+        let _ = self.ref_events.send(ev);
     }
 
     pub(crate) fn publish(&self, ev: Landed) {

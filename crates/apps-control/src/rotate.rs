@@ -68,12 +68,40 @@ enum Credential {
     Held(crate::integrations::Rotated),
 }
 
-/// Whether roll apps runs on some node of `cluster`'s fleet (its notifier's singleton lease has a
-/// record), for a node that doesn't run it and so can't ask [`Apps::services_linking`]. Blocks on
-/// the cluster's backend.
+/// Whether roll apps runs on some node of `cluster`'s fleet (its notifier's singleton lease is
+/// held: not expired or released, by a live member), for a node that doesn't run it and so can't
+/// ask [`Apps::services_linking`]. A lease's record outlives it, so a fleet that dropped roll apps
+/// reads `false` once the lease expires. Blocks on the cluster's backend.
 pub fn runs_on(cluster: &roll_cluster::Cluster) -> Result<bool> {
+    use roll_cluster::backend::Holder;
     let key = format!("singleton:{}", crate::notify::SINGLETON);
-    cluster.lease_record(&key).map(|r| r.is_some()).map_err(|e| Error::Internal(format!("reading the fleet's lease {key}: {e}")))
+    let holder = cluster.lease_holder(&key).map_err(|e| Error::Internal(format!("reading the fleet's lease {key}: {e}")))?;
+    Ok(match holder {
+        Holder::Free => false,
+        Holder::Me { .. } => true,
+        Holder::Other { url, live, .. } => live && url.is_some(),
+    })
+}
+
+/// The 409 for rotating Postgres `ref`'s role (a branch's, `branch` its name) when roll apps'
+/// environments `held` (service, environment) have that branch as their own data: shared by every
+/// layer that refuses it (roll secrets' rotation, rolld's guard on `app-role`), so they say the same.
+pub fn held_by_environments_refusal(r#ref: &str, branch: &str, held: &[(String, String)]) -> String {
+    let envs: Vec<String> = held.iter().map(|(service, env)| format!("{service}'s {env}")).collect();
+    format!(
+        "postgres {ref}'s branch {branch} is the data of roll apps' environments {}, whose deployments log in with its role: a new password would cut their new connections, and roll apps rotates a service's link to the database, never an environment's own branch",
+        envs.join(", "),
+        ref = r#ref
+    )
+}
+
+/// The 409 for rotating Postgres `ref`'s role on a node without roll apps while [`runs_on`] says
+/// the fleet runs it: shared as [`held_by_environments_refusal`] is.
+pub fn runs_elsewhere_refusal(r#ref: &str) -> String {
+    format!(
+        "roll apps appears to run on other nodes of this deployment (its notifier holds a lease), and not on this one, so which of its deployments log in with postgres {ref}'s credential can't be asked here: rotate it through a node that runs roll apps (ROLL_PRODUCTS with apps); if roll apps was just turned off everywhere, this clears once that lease expires",
+        ref = r#ref
+    )
 }
 
 impl Apps {
@@ -437,5 +465,25 @@ impl Apps {
             }
         }
         Ok(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use roll_cluster::{Cluster, ClusterConfig, Memory, MemoryStore};
+
+    /// roll apps counts as running on the fleet only while a live node holds its notifier's lease:
+    /// never on a lone node that has no record, and not once the holder let it go.
+    #[test]
+    fn runs_on_counts_only_a_held_notifier_lease() {
+        let lone = Cluster::join(Box::new(Memory::solo()), ClusterConfig::for_tests("n0", "http://127.0.0.1:1", b"0123456789abcdef".to_vec())).unwrap();
+        assert!(!super::runs_on(&lone).unwrap(), "a single node with no record");
+        let store = MemoryStore::new();
+        let join = |id: &str| Cluster::join(Box::new(Memory::new(store.clone())), ClusterConfig::for_tests(id, format!("http://{id}.test"), b"0123456789abcdef".to_vec())).unwrap();
+        let (apps, other) = (join("n1"), join("n2"));
+        assert!(apps.acquire(&format!("singleton:{}", crate::notify::SINGLETON)).unwrap().is_some());
+        assert!(super::runs_on(&other).unwrap(), "held by a live node");
+        apps.leave();
+        assert!(!super::runs_on(&other).unwrap(), "released: its record stays, and doesn't count");
     }
 }
