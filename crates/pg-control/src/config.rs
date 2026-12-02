@@ -30,9 +30,11 @@ pub struct Config {
     /// Behind roll cloud's edge: connection strings name `<endpoint>.<domain>` over TLS (the
     /// server name picks the endpoint) instead of `public_host` and `options=endpoint=`.
     pub public_domain: Option<String>,
-    /// How computes reach this daemon's internal API (WAL for restores and replicas).
+    /// Where computes' fronts reach this daemon's WAL route (restores and replicas): empty for a
+    /// unix socket under `home` (no address of the host's involved), or `http://host:port` over
+    /// TCP where a socket can't be mounted into a container (Docker Desktop).
     pub internal_url: String,
-    /// Shared secret for the internal API.
+    /// Key for the WAL route's per-branch tokens.
     pub internal_token: String,
     /// Memory per compute unit. Neon/AWS sizing is 1 CU = 1 vCPU + 4 GiB; laptops get less.
     pub mem_mb_per_cu: u64,
@@ -87,7 +89,7 @@ impl Config {
             public_host: "127.0.0.1".into(),
             public_domain: None,
             public_port: 55432,
-            internal_url: "http://host.docker.internal:7070".into(),
+            internal_url: String::new(),
             internal_token: String::new(),
             mem_mb_per_cu: 1024,
             evict_after_s: 24 * 3600,

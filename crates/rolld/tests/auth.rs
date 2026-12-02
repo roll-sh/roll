@@ -999,6 +999,135 @@ async fn a_narrowed_token_pages_past_services_it_cant_read() {
     assert_eq!(page(TOKEN, None).await, (200, vec![theirs.clone()], Some(theirs.clone())));
 }
 
+/// No answer of roll previews' shows a grant that can't reveal the credentials in it: a preview's
+/// link (`share_url`, its access token in the query) or its project's variables (`env`), whatever
+/// route answers them. Every route rolld serves under `/v1/previews` is called by a token with
+/// every action on previews but reveal (writes and admin's too: a keep, a reset, a visual accept,
+/// the create of one that's there, the rules put), the preview's delete last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_previews_answer_shows_a_credential_to_a_grant_that_cant_reveal() {
+    let home = tempfile::tempdir().unwrap();
+    // The deployment key: a project's pasted variables are kept sealed with it.
+    let env = vec![
+        ("ROLL_ADMIN_TOKEN", TOKEN.to_string()),
+        ("ROLL_PRODUCTS", "code".to_string()),
+        ("ROLL_SECRET_KEY", "fake-deployment-key-for-the-previews-answers-test".to_string()),
+        ("RUST_LOG", "warn,rolld::auth=debug".to_string()),
+    ];
+    let mut cmd = rolld(home.path(), &[], &env);
+    let started = common::on_any_port(&mut cmd, common::LISTENERS, home.path());
+    let mut child = cmd.stdout(Stdio::piped()).spawn().expect("rolld starts");
+    // The methods each route serves, as rolld lists them at startup (`methods=GET,POST`).
+    let served = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let out = child.stdout.take().unwrap();
+    std::thread::spawn({
+        let served = served.clone();
+        move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                if let Some((_, rest)) = line.split_once(" host=api route=")
+                    && let Some((route, rest)) = rest.split_once(' ')
+                    && let Some((_, methods)) = rest.split_once(" methods=")
+                {
+                    served.lock().unwrap().push((route.to_string(), methods.trim().to_string()));
+                }
+            }
+        }
+    });
+    let api = started.addrs(&mut child).await.url("api");
+    let _d = Rolld(child);
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap();
+    let began = std::time::Instant::now();
+    while !http.get(format!("{api}/v1/info")).bearer_auth(TOKEN).send().await.is_ok_and(|r| r.status().is_success()) {
+        assert!(began.elapsed() < Duration::from_secs(60), "rolld didn't answer:\n{}", started.tail());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let call = |bearer: &str, method: &str, path: String, body: Option<serde_json::Value>| {
+        let mut req = http.request(method.parse().unwrap(), format!("{api}{path}")).bearer_auth(bearer);
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        async move {
+            let r = req.send().await.unwrap_or_else(|e| panic!("{path}: {e}"));
+            let status = r.status().as_u16();
+            // An event stream never ends: its status is enough.
+            let stream = r.headers().get("content-type").is_some_and(|v| v.as_bytes().starts_with(b"text/event-stream"));
+            (status, if stream { String::new() } else { r.text().await.unwrap_or_default() })
+        }
+    };
+    let ok = |(status, body): (u16, String)| {
+        assert!(status < 300, "{status} {body}");
+        serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default()
+    };
+    // A repo with a commit on main (its `roll.toml` names the service `web`, on an image nobody
+    // can pull, so converging keeps that service and its deploy fails), on a project's canvas; the
+    // project's previews on, with a variable; a preview of main.
+    ok(call(TOKEN, "POST", "/v1/code/owners".into(), Some(serde_json::json!({ "name": "pv" }))).await);
+    ok(call(TOKEN, "POST", "/v1/code/repos".into(), Some(serde_json::json!({ "owner": "pv", "name": "app" }))).await);
+    ok(call(TOKEN, "POST", "/v1/code/repos/pv/app/land".into(), Some(serde_json::json!({ "message": "first", "files": { "README.md": { "content": "app\n" }, "roll.toml": { "content": "[preview]\nname = \"web\"\nimage = \"roll-test.invalid/none:0\"\nport = 80\n" } } }))).await);
+    let project = ok(call(TOKEN, "POST", "/v1/workspace/projects".into(), Some(serde_json::json!({ "name": "shop" }))).await)["id"].as_str().unwrap().to_string();
+    ok(call(TOKEN, "PUT", format!("/v1/workspace/projects/{project}/resources/repo/pv%2Fapp"), Some(serde_json::json!({ "x": 0, "y": 0 }))).await);
+    const VALUE: &str = "sk-preview-variable-0123456789";
+    ok(call(TOKEN, "PUT", format!("/v1/previews/projects/{project}/settings"), Some(serde_json::json!({ "enabled": true, "env": { "API_KEY": VALUE } }))).await);
+    let create = serde_json::json!({ "project": project, "repo": "pv/app", "branch": "main" });
+    let id = ok(call(TOKEN, "POST", "/v1/previews".into(), Some(create.clone())).await)["id"].as_str().unwrap().to_string();
+    // Its service, as converging makes it (here before the engine gets to it): its link carries the
+    // preview's access token.
+    let db = rusqlite::Connection::open(home.path().join("previews.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(10)).unwrap();
+    db.execute(
+        "INSERT OR IGNORE INTO services (preview_id, name, repo, host, url, revision, deployed, state, error, memory_mb, active_ms, updated_at) VALUES (?1, 'web', 'pv/app', 'web-pv', 'http://web-pv.preview.localhost', NULL, NULL, 'pending', NULL, 512, 0, 0)",
+        [&id],
+    )
+    .unwrap();
+    let shown = ok(call(TOKEN, "GET", format!("/v1/previews/{id}"), None).await);
+    let link = shown["share_url"].as_str().unwrap_or_else(|| panic!("{shown}")).to_string();
+    let token = link.split("roll_access=").nth(1).unwrap_or_else(|| panic!("{link}")).to_string();
+    assert!(token.len() >= 20, "{link}");
+    let made = ok(call(
+        TOKEN,
+        "POST",
+        "/v1/access/tokens".into(),
+        Some(serde_json::json!({ "name": "no-reveal", "rules": [{ "product": "previews", "resources": "*", "actions": { "read": "allow", "write": "allow", "delete": "allow", "deploy": "allow", "admin": "allow" } }] })),
+    )
+    .await);
+    let bearer = made["token"].as_str().unwrap().to_string();
+    // Every method of every route, a path parameter that names nothing yet `x`; deletes last, the
+    // preview's own at the very end.
+    let mut calls: Vec<(String, String)> = Vec::new();
+    for (route, methods) in served.lock().unwrap().iter().filter(|(r, _)| r.starts_with("/v1/previews")) {
+        for m in methods.split(',').filter(|m| ["GET", "POST", "PUT", "PATCH", "DELETE"].contains(m)) {
+            calls.push((m.to_string(), route.clone()));
+        }
+    }
+    calls.sort_by_key(|(m, r)| (m == "DELETE", r == "/v1/previews/{id}", r.clone()));
+    assert!(calls.len() > 50 && calls.iter().any(|(m, r)| m == "POST" && r == "/v1/previews/{id}/keep"), "rolld lists previews' routes: {calls:?}");
+    let (mut hidden, mut statuses) = (Vec::new(), Vec::new());
+    for (m, route) in &calls {
+        let path = route.split('/').map(|seg| match seg {
+            "{id}" => id.as_str(),
+            "{project}" => project.as_str(),
+            s if s.starts_with('{') => "x",
+            s => s,
+        }).collect::<Vec<_>>().join("/");
+        let body = match (m.as_str(), route.as_str()) {
+            ("POST", "/v1/previews") => Some(create.clone()),
+            ("POST", "/v1/previews/{id}/keep") => Some(serde_json::json!({ "hours": 1 })),
+            ("GET" | "DELETE", _) => None,
+            _ => Some(serde_json::json!({})),
+        };
+        let (status, answer) = call(&bearer, m, path, body).await;
+        statuses.push(format!("{status} {m} {route}"));
+        assert!(!answer.contains(&token) && !answer.contains(VALUE), "{m} {route} ({status}) answers a credential to a grant that can't reveal: {answer}");
+        if status < 300 && (answer.contains("\"share_url\":\"[redacted]\"") || answer.contains("\"env\":\"[redacted]\"")) {
+            hidden.push(format!("{m} {route}"));
+        }
+    }
+    // Answered, with what was hidden in them: the reads, the writes and admin's.
+    for answered in ["GET /v1/previews/{id}", "POST /v1/previews", "POST /v1/previews/{id}/keep", "POST /v1/previews/{id}/refresh", "PUT /v1/previews/projects/{project}/settings", "DELETE /v1/previews/{id}"] {
+        assert!(hidden.iter().any(|h| h == answered), "{answered} answered nothing hidden: {hidden:?}, every call: {statuses:#?}");
+    }
+}
+
 /// A search cluster homed in a project its owner doesn't manage, with no hand-over ever decided for
 /// it (as a person's token could make one before members: a create in someone else's project), is
 /// never handed to that project: at start its home is dropped and the cluster stays its owner's;

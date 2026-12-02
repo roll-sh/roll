@@ -243,7 +243,7 @@ export function SearchClusterPage({ id }: { id: string }) {
 
       {/* overflow-x-auto turns overflow-y to auto too: a tab overlapping the hairline (-mb-px)
           would make the bar scroll by a pixel and show a scrollbar on classic-scrollbar systems. */}
-      <nav className="mt-6 flex gap-1 overflow-x-auto overflow-y-hidden border-b border-line" aria-label="Cluster sections">
+      <nav className="mt-6 flex gap-1 overflow-x-auto scroll-fade-x overflow-y-hidden border-b border-line" aria-label="Cluster sections">
         {TABS.filter((t) => t !== "alerts" || cluster.flavor !== "opensearch").map((t) => (
           <button
             key={t}
@@ -585,7 +585,7 @@ function Quickstart({ cluster }: { cluster: SearchCluster }) {
   const text = snippet(client, cluster);
   return (
     <Panel title="Quickstart" className="lg:col-span-3" aside={<CopyButton id="snippet" text={text} copied={copied} onCopy={copy} />}>
-      <div className="flex gap-1 overflow-x-auto border-b border-line px-4 py-2">
+      <div className="flex gap-1 overflow-x-auto scroll-fade-x border-b border-line px-4 py-2">
         {CLIENTS.map((c) => (
           <button
             key={c}

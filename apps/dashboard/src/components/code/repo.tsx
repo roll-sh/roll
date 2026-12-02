@@ -113,7 +113,7 @@ export function CodeRepo({ fullName }: { fullName: string }) {
               </div>
             </div>
 
-            <nav className="mt-6 flex gap-1 overflow-x-auto border-b border-line" aria-label="Repository sections">
+            <nav className="mt-6 flex gap-1 overflow-x-auto scroll-fade-x border-b border-line" aria-label="Repository sections">
               {TABS.map((t) => (
                 <button
                   key={t}

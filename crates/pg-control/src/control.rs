@@ -114,7 +114,7 @@ impl Control {
             };
         }
         let store = Store::open(&config.home.join("state.db"))?;
-        let driver = DockerDriver::new(&config.home).await?;
+        let driver = DockerDriver::new(&config.home, crate::compute::WalRoute::new(&config.home, &config.internal_url)?).await?;
         let objects = Objects::new(&config.storage)?;
         let control = Arc::new(Self {
             config,
@@ -131,6 +131,9 @@ impl Control {
             learning: Mutex::default(),
             holder: new_id("node"),
         });
+        if let Some(socket) = control.driver.wal.socket() {
+            crate::api::serve_wal(control.clone(), &socket)?;
+        }
         // No decoy's login should wait for its image's answers: learn them now, in the background.
         if control.config.learn_answers_at_start {
             for v in SUPPORTED_VERSIONS {
@@ -315,8 +318,7 @@ impl Control {
         {
             let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
             // Cheap liveness probe; a compute that died underneath us gets restarted below.
-            let probe = tokio::time::timeout(Duration::from_millis(500), tokio::net::TcpStream::connect(addr));
-            if matches!(probe.await, Ok(Ok(_))) {
+            if crate::compute::answers(port).await {
                 self.store.touch_endpoint(endpoint_id)?;
                 return Ok(addr);
             }
@@ -361,6 +363,7 @@ impl Control {
             let cu = ep.cu.clamp(ep.min_cu, ep.max_cu);
             let spec = RunSpec {
                 endpoint_id,
+                project_id: &project.id,
                 image: self.config.image(project.pg_version),
                 pg_version: project.pg_version,
                 data_dir: &data_dir,
@@ -636,7 +639,7 @@ impl Control {
                 tracing::warn!(error = %e, endpoint = parent_ep, "file-system branch copy failed; using pg_basebackup");
                 let _ = std::fs::remove_dir_all(dest);
                 let image = self.config.image(project.pg_version);
-                self.driver.basebackup(parent_ep, &image, project.pg_version, &project.password, dest).await.map_err(Into::into)
+                self.driver.basebackup(&project.id, parent_ep, &image, project.pg_version, &project.password, dest).await.map_err(Into::into)
             }
         }
     }
@@ -644,6 +647,7 @@ impl Control {
     /// Remove an endpoint's compute and local data.
     async fn teardown_endpoint(&self, ep: &Endpoint) -> Result<()> {
         self.driver.remove(&ep.id).await?;
+        self.driver.drop_network(&ep.project_id).await;
         self.store.close_segment(&ep.id)?;
         if !ep.is_primary() {
             let _ = std::fs::remove_dir_all(self.replica_path(ep));
@@ -678,6 +682,7 @@ impl Control {
             self.purge_branch(&b).await?;
         }
         self.store.delete_project(project_id)?;
+        self.driver.drop_network(project_id).await;
         Ok(())
     }
 
@@ -1014,7 +1019,8 @@ impl Control {
         let id = new_id("learn");
         let dir = self.config.home.join("learn").join(&id);
         let password = new_password();
-        let spec = RunSpec { endpoint_id: &id, image: image.into(), pg_version, data_dir: &dir, password: &password, cpus: 0.5, mem_mb: 256, shared_buffers_mb: 32, cache_mb: 64 };
+        // A network of its own, gone with it.
+        let spec = RunSpec { endpoint_id: &id, project_id: &id, image: image.into(), pg_version, data_dir: &dir, password: &password, cpus: 0.5, mem_mb: 256, shared_buffers_mb: 32, cache_mb: 64 };
         let learned = async {
             let port = self.driver.run(&spec, READY_TIMEOUT).await?;
             let image_id = self.driver.image_id(&container_name(&id)).await?;
@@ -1022,6 +1028,7 @@ impl Control {
         }
         .await;
         let _ = self.driver.remove(&id).await;
+        self.driver.drop_network(&id).await;
         let _ = std::fs::remove_dir_all(&dir);
         learned
     }

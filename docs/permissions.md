@@ -471,7 +471,19 @@ first, so they can't hide what runs, and anything that makes or changes credenti
   above either way. rolld decides it with `ROLL_POSTGRES_TENANT_SUPERUSER`: off by default behind
   the edge (`ROLL_EDGE=1`, roll's hosted fleet), on everywhere else; a self-hosted operator keeps
   the superuser. `crates/pg-control/tests/e2e.rs` (`tenants_hold_the_superuser_only_where_they_may`)
-  checks both. Dropping objects (tables, indexes, columns, schemas, functions)
+  checks both.
+
+  Decided 2026-12-02 with roll apps, and why. A self-hosted operator's SQL editor still fires the
+  triggers of the app's own tables, because the operator and the app's owner are the same party
+  there. Event triggers can't be planted: making one needs a superuser, and `roles::TAKE_BACK`
+  disables any whose function isn't a superuser's before the editor's SQL runs. On the hosted
+  fleet nothing a tenant plants runs as the superuser. Nothing grants a role handed to code
+  `pg_create_subscription`: a superuser's subscription writes whatever its source publishes,
+  `pg_catalog.pg_authid` included. A subscription roll makes for a tenant is made disabled, on
+  18 or later, only when every published table is the app's own and none is a system table, and
+  it dials its source only through a relay pinned to one checked public address.
+
+  Dropping objects (tables, indexes, columns, schemas, functions)
   needs `delete` on the endpoint: without it the writer is a member of `roll_no_drop`, and an event
   trigger the superuser owns refuses its drops. Deleting rows is a write. The trigger asks who the
   session's role is, so the superuser itself always drops (`pg_has_role` alone says a superuser

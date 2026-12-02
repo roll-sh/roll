@@ -353,6 +353,63 @@ the host (`ROLL_CODE_RUNNER=docker`, the default), exactly as before.
     every deploy: the bundle format (`roll-bundle-1`) must stay readable by the previous
     `roll-fetch`.
 
+## Postgres computes' networks
+
+Postgres computes run on the node's Docker (`crates/pg-control/src/compute.rs`), and a project's
+superuser has a shell in its compute (`COPY … TO PROGRAM`, or an extension), so computes are cut
+off from each other and from the host. Until 2026-12-02 every compute sat on one shared network,
+`roll`, with `--add-host host.docker.internal:host-gateway`: a shell in one reached every other
+project's compute on 5432, and anything the host listens on.
+
+What a compute talks to (found 2026-12-02):
+
+| Who | Reaches | How |
+| --- | --- | --- |
+| The proxy, and roll's own sessions (its SQL, the end of a restore, the safekeeper's replication, the decoy learner, the liveness probe) | the compute | `127.0.0.1:<port>` on the host, published by the compute's front |
+| Readiness, the online branch copy, base images | the compute | `docker exec`: no network |
+| Emptying a branch, snapshots, unpacking a restore | a data directory | `--network none` |
+| A replica | its primary | `primary_conninfo` by container name, on the project's network |
+| A branch copy's `pg_basebackup` (when the file-system copy fails) | its parent | on the project's network |
+| A restoring compute or a replica (`restore_command`) | the daemon's WAL route | `roll-wal:8080`: the project's fronts, forwarded to the daemon's WAL socket |
+| WAL archiving, object storage | nothing | the safekeeper pulls WAL over replication; only the daemon talks to object storage, helpers stream through stdin and stdout |
+
+So a compute needs its project's other computes and the WAL route, and nothing else:
+
+- **A network per project**, `roll-p-<project id>`: `--internal`, with an isolated gateway (Docker
+  28 or later), so the host has no address on it and nothing routes out. A project's branches and
+  replicas share it (they already share data); nothing else is on it. It's made at a compute's first
+  start, labelled `roll.home` and `roll.project`, and removed when its last compute is (a deleted
+  endpoint, branch or project), once no container, stopped ones included, is on it. A daemon only
+  ever removes networks labelled with its own home. On Docker before 28 the network is `--internal`
+  only and the host's gateway address stays on it (a warning says so).
+- **No way out.** Computes reach no address outside their project: no host, no other project, no
+  internet. `postgres_fdw`, `dblink` and logical replication subscriptions to servers outside roll
+  don't connect (a change from before).
+- **A front per compute**, `roll-front-<endpoint>` (`socat`, pinned; roll's own code, never a
+  tenant's): it runs as the home's owner, read-only, with every capability dropped. It's on the
+  project's network, under the name `roll-wal` too, and on `roll-edge`, where Docker publishes its
+  5432 on the host's loopback (`roll-edge` has inter-container traffic off, is shared by the host's
+  daemons, and is never removed). It forwards 5432 to its compute and 8080 to the WAL route, and
+  stays up while its compute sleeps, so a wake starts one container, as before. The liveness probe
+  asks Postgres for SSL through it, since the front accepts whether or not its compute runs.
+- **The WAL route** is `<home>/run/wal.sock` (0600), mounted read-only into each front: no address
+  of the host's is involved, so no firewall sees it. It serves only `/internal/wal/{branch}/{file}`,
+  and a branch's `restore_command` carries a token for that branch alone (an HMAC of the internal
+  token), so a superuser who reads `postgresql.auto.conf` fetches its own branch's WAL and no other's.
+  `ROLL_INTERNAL_URL=http://host:port` sends it over TCP instead, from the front only (the default
+  on macOS, where Docker Desktop can't hand a host's socket to a container).
+- **Upgrading**: a compute still running on `roll` at a daemon's start has no front, so it's
+  stopped cleanly and starts isolated on its next connection. A replica made before keeps an old
+  `restore_command` that no longer resolves, and catches up by streaming from its primary. The
+  `roll` network itself stays: other daemons on the host may use it.
+- **On the fleet** Postgres is off (`ROLL_PRODUCTS`, "Open items") until the in-process engine
+  replaces computes, so nothing of this runs there. Computes as ECS tasks would get the same shape
+  from `awsvpc`: a security group per project admitting only the fleet nodes and the project's own
+  group, no route out of the subnet, and the WAL route on the nodes' private address. Not built.
+- **Tests**: `computes_reach_only_their_own_project` in `crates/pg-control/tests/e2e.rs` (another
+  project's compute and front, the host at every gateway, the project's own branch, the network's
+  removal); restores and replicas go through the WAL route in the same file.
+
 ## GitHub resilience
 
 - **GitHub down**: roll lands, queues and reviews without it. The mirror catches up with one push.
@@ -419,6 +476,8 @@ the host (`ROLL_CODE_RUNNER=docker`, the default), exactly as before.
   the origin with authenticated origin pulls.
 - Customer code (checks, previews, sandboxes) runs in Fargate tasks with no AWS permissions, in
   subnets and a security group that can't reach the nodes ("Isolated work").
+- Postgres computes reach only their own project's computes and the WAL route: a network per
+  project with no route out, and a front per compute ("Postgres computes' networks").
 
 ## Cost (us-east-1, testing size)
 
