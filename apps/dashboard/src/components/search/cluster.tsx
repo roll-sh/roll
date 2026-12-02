@@ -749,7 +749,7 @@ function BranchesTab({
   const valid = NAME_RE.test(name);
 
   return (
-    <div className="grid gap-4 lg:grid-cols-5">
+    <div className="grid items-start gap-4 lg:grid-cols-5">
       <Panel title="Branches" aside={<span className="font-mono text-[12px] text-subtle">{cluster.branches.length}</span>} className="lg:col-span-3">
         {cluster.branches.length === 0 ? (
           <p className="px-5 py-6 text-[13px] text-muted">

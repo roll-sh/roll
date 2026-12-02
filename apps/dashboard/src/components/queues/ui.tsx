@@ -38,7 +38,7 @@ export function Panel({
       {(title || actions || meta) && (
         <div className="flex min-h-[3.25rem] flex-wrap items-center gap-x-3 gap-y-2 border-b border-line px-5 py-3">
           {title && <h2 className="text-[15px] font-medium">{title}</h2>}
-          {meta && <span className="text-[12px] text-subtle">{meta}</span>}
+          {meta != null && meta !== false && <span className="text-[12px] text-subtle">{meta}</span>}
           {actions && <div className="ml-auto flex flex-wrap items-center gap-1.5">{actions}</div>}
         </div>
       )}

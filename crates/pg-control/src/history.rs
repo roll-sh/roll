@@ -351,6 +351,7 @@ impl Control {
         let (client, connection) =
             tokio_postgres::connect(&conn_str, tokio_postgres::NoTls).await.map_err(|e| ControlError::Internal(e.into()))?;
         let handle = tokio::spawn(connection);
+        client.batch_execute(crate::roles::NO_TRIGGERS).await.map_err(|e| ControlError::Internal(e.into()))?;
         for setting in [
             "restore_command",
             "recovery_target_lsn",

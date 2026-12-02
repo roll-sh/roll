@@ -241,7 +241,7 @@ pub async fn token(api: &str) -> Option<String> {
 }
 
 /// An `application/x-www-form-urlencoded` body (OAuth's token and revocation endpoints).
-fn form(req: reqwest::RequestBuilder, pairs: &[(&str, &str)]) -> reqwest::RequestBuilder {
+pub(crate) fn form(req: reqwest::RequestBuilder, pairs: &[(&str, &str)]) -> reqwest::RequestBuilder {
     let body = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(pairs).finish();
     req.header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded").body(body)
 }

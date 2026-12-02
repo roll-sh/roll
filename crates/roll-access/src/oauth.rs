@@ -75,7 +75,7 @@ async fn server_metadata(State(a): S) -> Json<Value> {
         "device_authorization_endpoint": format!("{api}/v1/access/oauth/device_authorization"),
         "response_types_supported": ["code"],
         "response_modes_supported": ["query"],
-        "grant_types_supported": ["authorization_code", "refresh_token", DEVICE_GRANT, crate::client_credentials::GRANT, crate::client_credentials::JWT_GRANT],
+        "grant_types_supported": ["authorization_code", "refresh_token", DEVICE_GRANT, crate::client_credentials::GRANT, crate::client_credentials::JWT_GRANT, crate::exchange::GRANT],
         "code_challenge_methods_supported": ["S256"],
         // Public clients (none); machine clients by secret or by a key they sign with.
         "token_endpoint_auth_methods_supported": ["none", "client_secret_basic", "client_secret_post", "private_key_jwt"],
@@ -612,6 +612,24 @@ async fn token(State(a): S, req: axum::extract::Request) -> Response {
             Err(e) => e.into_response(),
         };
     }
+    // RFC 8693: a token's holder narrows it for a sub-agent. No client: the subject token is the
+    // credential. No refresh token: the child ends within the hour.
+    if grant.as_deref() == Some(crate::exchange::GRANT) {
+        return match crate::exchange::exchange(a, &headers, &f, ip).await {
+            Ok((child, token)) => (
+                [(header::CACHE_CONTROL, "no-store"), (header::PRAGMA, "no-cache")],
+                Json(json!({
+                    "access_token": token,
+                    "issued_token_type": crate::exchange::ACCESS_TOKEN_TYPE,
+                    "token_type": "Bearer",
+                    "expires_in": child.expires_at.map_or(0, |e| (e - code_sql::now_ms()).max(0) / 1000),
+                    "grant_id": child.id,
+                })),
+            )
+                .into_response(),
+            Err(e) => e.into_response(),
+        };
+    }
     let Some(client_id) = get("client_id") else { return Error::OAuth("invalid_client", "client_id is required".into()).into_response() };
     // roll's policy may list the clients that connect: checked before a code or refresh token is
     // spent (the store holds the grant to this client id), from what roll keeps (no fetch).
@@ -647,7 +665,7 @@ async fn token(State(a): S, req: axum::extract::Request) -> Response {
             let interval = a.config.device_interval.as_millis() as i64;
             tokio::task::spawn_blocking(move || a.store.poll_device(&device_code, &client_id, interval)).await
         }
-        _ => return Error::OAuth("unsupported_grant_type", "grant_type is authorization_code, refresh_token or urn:ietf:params:oauth:grant-type:device_code".into()).into_response(),
+        _ => return Error::OAuth("unsupported_grant_type", "grant_type is authorization_code, refresh_token, client_credentials, urn:ietf:params:oauth:grant-type:device_code, :jwt-bearer or :token-exchange".into()).into_response(),
     };
     match r {
         Ok(Ok((grant, access, refresh))) => token_answer(&grant, access, refresh),
