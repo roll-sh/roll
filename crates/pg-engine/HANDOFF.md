@@ -25118,6 +25118,34 @@ entries: their values are made from the key, so `run_rows` reads and copies each
 any of this round's code sees them. A fill that hands the probe the entry's key columns in
 place (`run_ios_ahead` reads nothing else) would leave the 85% it turns away uncopied.
 
+## l0probe.sh in the repo: its "none newer" state is the manifest's (agent 352)
+
+`tools/bench/l0probe.sh` (README "Range reads over newer versions") is agent 327's range-read harness, run from
+`~/.cache/a352/bench` for rounds 20-22 and "Range reads through a unique index compare less". In the repo now, with
+its load ending in a known state: the server is closed after `pgbench -i` and CHECKPOINT and the bench store's
+manifest read; while L0 holds a file, a restart with a small write and a close merge it (`lsm-states.sh`'s way), at
+most 6 times, else the run fails. Each phase checks the manifest before its reads (L0 empty for `none`, not empty for
+`l0_30`) and fails the run otherwise, and every read's line carries the manifest as the read ended (as `lsm-states.sh`
+lines do). Each read now has a 1-second warm-up first. `L0P_PROF` keeps a per-read profile by symbol and offset.
+
+**Earlier "none newer" cells.** The copy reloaded until the server's log showed the bench store's 3 flushes and 2
+compactions (the load's last flush merged), at most 5 times, and failed otherwise (`LOAD STATE`: twice, 2026-12-02,
+both arms of one binary, which had passed the hour before: the load's timing under 7.5 foreign cores, not a commit).
+So every published l0probe pair cell was read after the load's L0 files were merged, as far as a count of log lines
+shows; a flush in the 8 seconds between that check and the reads would not have shown, and no line recorded the
+manifest. The cells of one build repeat across runs (the plain bases' 1,000-row read with nothing newer 2,071,491 to
+2,072,686 in every pair since round 20), which a state that changed from run to run would not. The profiling copies (`l0prof.sh` and the ones made
+from it) waited 90 seconds and read anyway: three of their runs read over the load's last L0 file (round 21's PGO
+investigation, pB3 / pN3, and two annotates of `fill_batch_rows`, 2026-12-02). The shares in "Range reads through a
+unique index compare less" are from runs with the load merged.
+
+**A change that one of those annotates led to, dropped.** The annotate read over that L0 file put 57% of
+`Scan::fill_batch_rows` in a loop with two copies of lengths known only then (`RowBatch::push_shared`), read as
+`run_rows_to`'s path for keys longer than `sst::KEY` (32: an index entry's 34 bytes). `KEY` 48 (index entries of one
+or two integer columns on the short path) measured in `lsm-states.sh` state a and b (plain dist, b21 = `47dd6c1bc`):
+range1k 1,837.8 k -> 1,840.5 k (+0.15%), range100 +0.14%, point selects level. Not handed in: the loop was the merge
+with the L0 file (`Block::read` a row, `push_copy` / `push_in`), not the entries' key length.
+
 ## Range reads through a unique index compare less (agent 352)
 
 BENCH "Range reads through a unique index compare less" has the tables. The coordinator's "behind" row (range reads,
