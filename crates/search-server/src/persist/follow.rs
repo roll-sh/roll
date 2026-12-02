@@ -234,6 +234,11 @@ pub(super) struct FollowIndex {
     /// When its leader last said it shipped something this index reads
     /// ([`ClusterData::follow_notified`]).
     notified: Mutex<Option<Instant>>,
+    /// When it last looked: a notification makes it due no sooner than a poll after that.
+    looked: Mutex<Option<Instant>>,
+    /// Its last settle stopped with more to read (it used every pass): it looks again a poll
+    /// later, whatever notifications say.
+    backlog: std::sync::atomic::AtomicBool,
     /// The leader's newest state whose mapping of the leader index the follower copied: a
     /// drain's search for a later mapping stops there.
     mapped: Mutex<Option<Version>>,
@@ -435,6 +440,8 @@ impl ClusterData {
         let r = Box::pin(self.settle_index(cluster, uuid)).await;
         let cfg = self.follow_config();
         let fi = self.follow_index(uuid);
+        *fi.looked.lock() = Some(Instant::now());
+        let backlog = fi.backlog.load(Ordering::Relaxed);
         let mut pace = fi.pace.lock();
         // A leader that tells this index when it ships something for it says when to look
         // (a notification wakes the task); looking again a poll later is then the fallback, and
@@ -442,7 +449,7 @@ impl ClusterData {
         // something looks again a poll later.
         let told = fi.notified.lock().is_some_and(|t| t.elapsed() < cfg.idle_poll.max(cfg.poll) * 4);
         let wait = match r {
-            Ok(true) if !told => cfg.poll,
+            Ok(true) if !told || backlog => cfg.poll,
             _ => (pace.1.max(cfg.poll) * 2).min(cfg.idle_poll.max(cfg.poll)),
         };
         *pace = (Some(Instant::now() + wait), wait);
@@ -453,7 +460,10 @@ impl ClusterData {
     async fn settle_index(&self, cluster: &Cluster, uuid: &str) -> EsResult<bool> {
         let fi = self.follow_index(uuid);
         let _g = fi.lock.lock().await;
+        // This instance's follow task began here (a load, a follow): what stats count from.
+        fi.since.lock().get_or_insert_with(Instant::now);
         let mut moved = false;
+        fi.backlog.store(false, Ordering::Relaxed);
         // Several passes: a rebase is followed by its tail, a stop by its flush.
         for _ in 0..8 {
             // The record as it is now (a pass may have changed it, and so may a request).
@@ -484,7 +494,15 @@ impl ClusterData {
                         *fi.stuck.lock() = Some(why.clone());
                         return Err(ccr::stuck_error(&why));
                     }
-                    return Err(self.classify(e).to_es(&self.cluster));
+                    return Err(match self.classify(e) {
+                        // Nothing was being made durable: a look failed. The node's log has
+                        // the store's words (keys, nodes); the answer says what happened.
+                        PersistError::Failed(e) => {
+                            tracing::warn!(cluster = self.cluster, follower = %idx.name, error = %format!("{e:#}"), "a look at the leader failed; the follow task tries again");
+                            EsError::new(503, "status_exception", format!("follower index [{}] can't read its leader now; it tries again", idx.name))
+                        }
+                        pe => pe.to_es(&self.cluster),
+                    });
                 }
             };
             match pass {
@@ -504,6 +522,8 @@ impl ClusterData {
                 Pass::Denied(why) => ccr::stop(cluster, uuid, FollowStatus::Paused, &why).await?,
             }
         }
+        // Every pass moved something: more may be waiting (a backlog past the read budget).
+        fi.backlog.store(true, Ordering::Relaxed);
         Ok(moved)
     }
 
@@ -592,6 +612,9 @@ impl ClusterData {
         // The tails of the shards that stay on their base (read before the look is confirmed).
         let cfg = self.follow_config();
         let mut tails: Vec<(u32, Arc<ShardState>, FollowBatch)> = Vec::new();
+        // The highest `seq_no` each tail read: the leader's checkpoint in stats, once the look
+        // stands.
+        let mut tops: Vec<(u32, i64)> = Vec::new();
         if rebase.is_empty() && !deleted && leader_idx.is_some() {
             for n in 0..shards {
                 let Some(st) = self.shard_state(&idx.uuid, n) else { continue };
@@ -609,18 +632,17 @@ impl ClusterData {
                         tally.reads_ok += 1;
                         tally.ops_read += count;
                         tally.bytes_read += bytes;
-                        tally.leader_checkpoint = Some(tally.leader_checkpoint.unwrap_or(top).max(top));
+                        tops.push((n, top));
                         tally.last_read = Some(Instant::now());
                         tally.read_error = None;
                     }
                     Err(e) => {
                         tally.reads_failed += 1;
-                        let (ty, reason) = match e.downcast_ref::<EsError>() {
-                            Some(es) => (es.kind.to_string(), es.reason().to_string()),
-                            None => ("exception".to_string(), format!("{e:#}")),
-                        };
+                        // The store's own words name object keys, nodes and buckets that hold
+                        // every tenant's records: the node's log has them, the tenant a summary.
+                        tracing::warn!(cluster = self.cluster, follower = %idx.name, shard = n, error = %format!("{e:#}"), "reading a leader's write-ahead log failed; the next look tries again");
                         let retries = tally.read_error.as_ref().map_or(0, |r| r.0) + 1;
-                        tally.read_error = Some((retries, ty, reason));
+                        tally.read_error = Some((retries, "illegal_state_exception".to_string(), format!("reading shard [{n}] of leader index [{}] from object storage failed; retrying", rec.leader_index)));
                     }
                 }
                 drop(tallies);
@@ -646,6 +668,13 @@ impl ClusterData {
         // newest marker is still the one the look began with (a listing that starts now).
         if !store.confirm_leader(&view).await? {
             return Ok(Pass::Done);
+        }
+        {
+            let mut tallies = fi.tallies.lock();
+            for (n, top) in tops {
+                let t = tallies.entry(n).or_default();
+                t.leader_checkpoint = Some(t.leader_checkpoint.unwrap_or(top).max(top));
+            }
         }
         *fi.leader.lock() = Some(LeaderSeen { version: sv, history: history.clone(), index: leader_idx.clone() });
         let Some(leader_idx) = leader_idx else {
@@ -857,6 +886,11 @@ impl ClusterData {
         }
         cluster.engine.install(ie);
         fi.rebased.lock().clear();
+        // The leader's checkpoint starts again from the new base's (a reset or a restore takes
+        // it down).
+        for t in fi.tallies.lock().values_mut() {
+            t.leader_checkpoint = None;
+        }
         Ok(())
     }
 
@@ -1235,10 +1269,19 @@ impl ClusterData {
     pub fn follow_notified(&self, cluster: &Cluster, leader_index_uuid: &str) {
         let st = cluster.state();
         let mut any = false;
+        let poll = self.follow_config().poll;
         for (idx, _) in ccr::followers(&st).into_iter().filter(|(_, r)| r.leader_index_uuid == leader_index_uuid && r.status == FollowStatus::Following) {
             let fi = self.follow_index(&idx.uuid);
-            *fi.notified.lock() = Some(Instant::now());
-            fi.pace.lock().0 = None;
+            let now = Instant::now();
+            *fi.notified.lock() = Some(now);
+            // Due now, or a poll after its last look: however fast a leader writes, an index
+            // looks at most once a poll, as without notifications.
+            let next = fi.looked.lock().map(|t| t + poll).filter(|d| *d > now);
+            let mut pace = fi.pace.lock();
+            pace.0 = match (pace.0, next) {
+                (Some(due), Some(next)) => Some(due.min(next)),
+                (_, next) => next,
+            };
             any = true;
         }
         if any {
@@ -1295,6 +1338,11 @@ impl ClusterData {
                         grants.notify(&g.follower, &leader, &g.index_uuid).await;
                     }
                 }
+                // At most one round of messages per ship interval: where acknowledgements wait
+                // for object storage, `shipped` has resolved before this asks, and a leader
+                // writing back to back would otherwise send as fast as it writes. What's
+                // written meanwhile is told in the next round.
+                tokio::time::sleep(me.store.wal().config().ship_interval).await;
             }
         });
     }
@@ -1441,6 +1489,12 @@ impl FollowStorage for ClusterData {
 
     fn max_followers(&self) -> usize {
         self.follow_config().max_indices
+    }
+
+    fn restarted(&self, index_uuid: &str) {
+        let fi = self.follow_index(index_uuid);
+        fi.tallies.lock().clear();
+        *fi.since.lock() = Some(Instant::now());
     }
 
     fn shard_stats(&self, cluster: &Cluster, index_uuid: &str, shards: u32) -> Vec<ccr::FollowShardStats> {

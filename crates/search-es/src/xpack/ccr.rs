@@ -308,8 +308,12 @@ pub trait FollowStorage: Send + Sync {
     /// partway included: what it dropped stays dropped).
     fn take_dropped(&self, index_uuid: &str) -> Dropping;
 
+    /// Follower index `index_uuid` follows again (a follow or a resume): its stats start at 0,
+    /// as a new Elasticsearch follow task's do.
+    fn restarted(&self, _index_uuid: &str) {}
+
     /// What `_ccr/stats` shows of each shard of follower index `index_uuid` (`shards` of them),
-    /// since this instance of it was loaded.
+    /// since it last began following.
     fn shard_stats(&self, cluster: &Cluster, index_uuid: &str, shards: u32) -> Vec<FollowShardStats>;
 
     /// The most follower indices the cluster may have (each one costs object-store requests
@@ -885,6 +889,7 @@ pub async fn follow(ctx: &Ctx<'_>) -> EsResult<Reply> {
     // With `wait_for_active_shards` the answer waits for the follower's first read of its
     // leader; without, the index follows all the same (the storage's own schedule), and the
     // answer says so as Elasticsearch's does.
+    storage.restarted(&uuid);
     let wait = ctx.query("wait_for_active_shards").is_some_and(|w| w != "0");
     if wait {
         storage.settle(ctx.cluster, Some(&uuid)).await?;
@@ -1067,28 +1072,36 @@ pub async fn resume_follow(ctx: &Ctx<'_>) -> EsResult<Reply> {
         return Err(task(0).with_suppressed((1..idx.number_of_shards()).map(task).collect()));
     }
     let storage = ctx.cluster.engine.follow_storage().ok_or_else(no_storage)?;
-    // The leader index must be there, and be the one followed (a name created again is
-    // another index).
-    let leader = match ctx.cluster.config.links.as_ref() {
-        Some(l) => l.follow_check(links::local_ref(ctx.cluster), &rec.remote_cluster, &rec.leader_cluster, &rec.leader_index_uuid).await,
-        None => links::FollowCheck::Denied("this node reaches no linked clusters".into()),
+    // The leader decides again, as at the follow: the link's key and this caller's
+    // `remote_indices` must still carry replication of the index, and a yes records the grant
+    // again (a follower paused because its grant went resumes once access is back).
+    let remote = crate::remote::remotes_in(ctx.cluster.dialect, &st)
+        .into_iter()
+        .find(|r| r.alias == rec.remote_cluster)
+        .ok_or_else(|| EsError::new(404, "no_such_remote_cluster_exception", format!("no such remote cluster: [{}]", rec.remote_cluster)))?;
+    let links = ctx.cluster.config.links.clone();
+    let target = links.as_deref().and_then(|l| remote.link(l));
+    let (Some(links), Some(target)) = (links, target) else {
+        return Err(EsError::illegal_argument(format!(
+            "remote cluster [{}] is not a linked roll search cluster: cross-cluster replication follows links only",
+            rec.remote_cluster
+        )));
     };
-    let leader = match leader {
-        links::FollowCheck::Granted { leader } => leader,
-        links::FollowCheck::Gone => return Err(EsError::index_not_found_bare(&rec.leader_index)),
-        links::FollowCheck::Denied(why) => return Err(EsError::security(403, format!("following [{}] is no longer allowed: {why}", rec.leader_index))),
-        links::FollowCheck::Unknown(why) => return Err(EsError::new(503, "status_exception", format!("whether [{}] may be followed can't be told now: {why}", rec.leader_index))),
+    let answer = ask_leader(ctx, &links, &remote.alias, &target, &rec.leader_index).await?;
+    let text = |k: &str| answer.get(k).and_then(Value::as_str).map(str::to_string);
+    let (Some(leader_id), Some(leader_uuid)) = (text("cluster_id"), text("index_uuid")) else {
+        return Err(EsError::illegal_state(format!("remote cluster [{}] didn't answer the resume request", remote.alias)));
     };
-    let state = storage.leader_state(&leader, &rec.leader_index_uuid).await?;
-    if index_in_state(&state.json, &rec.leader_index_uuid, ctx.cluster.dialect)?.is_none() {
-        let v = crate::json::parse(&state.json).ok().flatten().unwrap_or(Value::Null);
-        return Err(match v.get("indices").and_then(|i| i.get(&rec.leader_index)).and_then(|i| i.get("uuid")).and_then(Value::as_str) {
-            Some(other) => EsError::illegal_argument(format!(
-                "follow index [{name}] should reference [{other}] as leader index but instead reference [{}] as leader index",
-                rec.leader_index_uuid
-            )),
-            None => EsError::index_not_found_bare(&rec.leader_index),
-        });
+    if leader_id != rec.leader_cluster || leader_uuid != rec.leader_index_uuid {
+        // Another cluster behind the alias, or the index created again under its name: not the
+        // leader followed. The grant just made for it goes back.
+        if !follows_leader_index(&ctx.state(), &leader_uuid) {
+            release_grant(ctx.cluster, links, &remote.alias, &target, &leader_uuid);
+        }
+        return Err(EsError::illegal_argument(format!(
+            "follow index [{name}] should reference [{leader_uuid}] as leader index but instead reference [{}] as leader index",
+            rec.leader_index_uuid
+        )));
     }
     let uuid = idx.uuid.clone();
     ctx.cluster
@@ -1099,10 +1112,12 @@ pub async fn resume_follow(ctx: &Ctx<'_>) -> EsResult<Reply> {
             })
         })
         .await?;
-    match storage.settle(ctx.cluster, Some(&idx.uuid)).await {
-        // Following again, and held by what it read: `_ccr/info` and the stats say so.
-        Err(e) if is_stuck(&e) => {}
-        r => r?,
+    // A new follow task, as Elasticsearch's resume starts one: its counters begin at 0.
+    storage.restarted(&idx.uuid);
+    // Following from here: the first look's failure (a read, a stuck operation) is the stats'
+    // and `_ccr/info`'s to show, and a retry of the resume would only meet "already following".
+    if let Err(e) = storage.settle(ctx.cluster, Some(&idx.uuid)).await {
+        tracing::debug!(index = %idx.name, error = %e.reason(), "a resumed follower's first look failed; the follow task tries again");
     }
     Reply::ok(obj! { "acknowledged" => true })
 }
@@ -1284,18 +1299,21 @@ pub async fn unfollow(ctx: &Ctx<'_>) -> EsResult<Reply> {
 // ------------------------------------------------------------------ for the storage
 
 /// The leader index settings a follower copies as they change (Elasticsearch's flavor: the ones
-/// read when a document is parsed and mapped, as observed: the `index.mapping.*` limits,
-/// `index.max_ngram_diff` and `index.max_shingle_diff`). The rest are the follower's own.
+/// read when a document is parsed and mapped: every `index.mapping.*` setting (the limits,
+/// `ignore_malformed`, `coerce`, `ignore_above`, the `ignore_dynamic_beyond_limit`s; observed on
+/// 9.5.5, `search-server/tests/fixtures/ccr-settings-9.5.5.json`), `index.max_ngram_diff` and
+/// `index.max_shingle_diff`. A follower can't set its own value of any of them
+/// ([`overrides_leader`]). The rest are the follower's own.
 pub fn replicated_setting(key: &str) -> bool {
-    (key.starts_with("index.mapping.") && (key.ends_with(".limit") || key == "index.mapping.total_fields.ignore_dynamic_beyond_limit"))
-        || matches!(key, "index.max_ngram_diff" | "index.max_shingle_diff")
+    key.starts_with("index.mapping.") || matches!(key, "index.max_ngram_diff" | "index.max_shingle_diff")
 }
 
 /// The follower's metadata follows its leader's: `leader` is the leader index as its trusted
 /// state has it. Copied when the leader's version moved past what the record says was copied:
 /// - the mapping, whole;
 /// - the aliases, each as `is_write_index: false` (a follower takes no writes), filters and
-///   routing kept; an alias whose name is an index of the follower cluster is left out;
+///   routing kept; an alias whose name is an index or a data stream of the follower cluster,
+///   or that its own indices use with another `is_hidden`, is left out;
 /// - the replicated settings ([`replicated_setting`]): set to the leader's, or removed.
 ///
 /// The follower's own versions move only for what changed. Returns whether anything did.
@@ -1312,7 +1330,18 @@ pub async fn sync_metadata(cluster: &Cluster, index_uuid: &str, leader: &IndexMe
     cluster
         .update(move |st| {
             let Some(name) = st.metadata.indices.values().find(|i| i.uuid == uuid).map(|i| i.name.clone()) else { return Ok(false) };
-            let taken: std::collections::HashSet<String> = st.metadata.indices.keys().cloned().collect();
+            // Names the follower cluster uses otherwise: its indices and data streams, and its own
+            // indices' aliases with their hidden flag (an alias is hidden on all its indices or
+            // none).
+            let mut taken: std::collections::HashSet<String> = st.metadata.indices.keys().cloned().collect();
+            taken.extend(st.metadata.data_streams.keys().cloned());
+            let others: std::collections::HashMap<String, bool> = st
+                .metadata
+                .indices
+                .values()
+                .filter(|i| i.uuid != uuid)
+                .flat_map(|i| i.aliases.iter().map(|(a, m)| (a.clone(), m.is_hidden.unwrap_or(false))))
+                .collect();
             if let Some(i) = st.metadata.indices.get_mut(&name) {
                 let i = Arc::make_mut(i);
                 let mut changed = false;
@@ -1342,7 +1371,7 @@ pub async fn sync_metadata(cluster: &Cluster, index_uuid: &str, leader: &IndexMe
                     let next: std::collections::BTreeMap<String, crate::meta::AliasMeta> = leader
                         .aliases
                         .iter()
-                        .filter(|(a, _)| !taken.contains(*a))
+                        .filter(|(a, m)| !taken.contains(*a) && others.get(*a).is_none_or(|h| *h == m.is_hidden.unwrap_or(false)))
                         .map(|(a, m)| (a.clone(), crate::meta::AliasMeta { is_write_index: Some(false), ..m.clone() }))
                         .collect();
                     if next != i.aliases {
@@ -1386,7 +1415,18 @@ pub async fn stop(cluster: &Cluster, index_uuid: &str, status: FollowStatus, rea
 /// The follower moved to another history of its leader (a restore, a reset).
 pub async fn set_history(cluster: &Cluster, index_uuid: &str, history: Option<String>) -> EsResult<()> {
     let uuid = index_uuid.to_string();
-    cluster.update(move |st| set_record(st, &uuid, |r| r.leader_history = history)).await
+    cluster
+        .update(move |st| {
+            set_record(st, &uuid, |r| {
+                // Another history's versions start again lower: what was copied says nothing
+                // about it, and the next sync copies its mapping, settings and aliases whole.
+                if r.leader_history != history {
+                    (r.leader_mapping_version, r.leader_settings_version, r.leader_aliases_version) = (0, 0, 0);
+                }
+                r.leader_history = history;
+            })
+        })
+        .await
 }
 
 /// A branch inherits its parent's follow records with the cluster state. It doesn't follow:

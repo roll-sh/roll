@@ -842,6 +842,59 @@ async fn a_stuck_follower_is_paused_and_unfollowed_by_dropping_what_holds_it() {
     n.shutdown(Duration::from_secs(30)).await.unwrap();
 }
 
+/// Resume asks the leader again, as a follow does: a user who may manage follower indices but
+/// whose `remote_indices` don't carry replication of the leader index can't undo a pause (403),
+/// and a follower paused because its grant went resumes once the leader says yes again (the
+/// grant is recorded anew), then catches up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paused_follower_resumes_only_as_its_leader_allows() {
+    let objects = search_store::test_objects("server-follow-resume-auth");
+    let world = Arc::new(World::default());
+    let ((n, _store), _) = following(&objects, &world, false, 2).await;
+    ok(&n, "foll", "POST", "/logs-copy/_ccr/pause_follow", Value::Null).await;
+    ok(&n, "foll", "PUT", "/_security/role/pauser", json!({ "cluster": ["manage_ccr"], "indices": [{ "names": ["logs-copy"], "privileges": ["manage_follow_index", "read"] }] })).await;
+    ok(&n, "foll", "PUT", "/_security/user/carol", json!({ "password": "carolpw123", "roles": ["pauser"] })).await;
+    let (status, v) = call_as(&n, "carol@foll", "carolpw123", "POST", "/logs-copy/_ccr/resume_follow", Value::Null).await;
+    assert_eq!((status, v["error"]["type"].as_str()), (403, Some("security_exception")), "the leader decides a resume as it decides a follow: {v}");
+    assert_eq!(ok(&n, "foll", "GET", "/logs-copy/_ccr/info", Value::Null).await["follower_indices"][0]["status"], "paused");
+    // The grant goes (as a revoked key's does): the follower, resumed, pauses itself.
+    ok(&n, "foll", "POST", "/logs-copy/_ccr/resume_follow", Value::Null).await;
+    world.grants.lock().unwrap().clear();
+    index(&n, "d2", json!({ "n": 2 })).await;
+    let l = n.get_loaded("foll").unwrap();
+    let _ = l.data.as_ref().unwrap().follow_settle(&l.cluster, None).await;
+    assert_eq!(ok(&n, "foll", "GET", "/logs-copy/_ccr/info", Value::Null).await["follower_indices"][0]["status"], "paused");
+    // Access is the leader's to give back: its yes to the resume records the grant again.
+    assert_eq!(ok(&n, "foll", "POST", "/logs-copy/_ccr/resume_follow", Value::Null).await, json!({ "acknowledged": true }));
+    assert_eq!(world.grants.lock().unwrap().values().map(Vec::len).sum::<usize>(), 1);
+    settle(&n).await;
+    assert_eq!(docs(&n, "foll", "logs-copy").await, docs(&n, "lead", "logs").await);
+    n.shutdown(Duration::from_secs(30)).await.unwrap();
+}
+
+/// The leader index's settings that reach its follower are those Elasticsearch 9.5.5 copies,
+/// replayed from a capture of it (`fixtures/ccr-settings-9.5.5.json`): dynamic ones, and static
+/// ones changed while the leader index was closed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_leaders_settings_reach_its_follower_as_on_elasticsearch() {
+    let fixture: Value = serde_json::from_str(include_str!("fixtures/ccr-settings-9.5.5.json")).unwrap();
+    let objects = search_store::test_objects("server-follow-settings-fixture");
+    let world = Arc::new(World::default());
+    let ((n, _store), _) = following(&objects, &world, false, 1).await;
+    let mut changed = std::collections::BTreeSet::new();
+    for step in fixture["steps"].as_array().unwrap() {
+        let (method, uri) = step["req"].as_str().unwrap().split_once(' ').unwrap();
+        let (status, v) = call(&n, "lead", method, uri, step["body"].clone()).await;
+        assert_eq!(status, step["status"].as_u64().unwrap() as u16, "{method} {uri}: {v}");
+        changed.extend(step["body"].as_object().into_iter().flat_map(|b| b.keys().cloned()));
+    }
+    settle(&n).await;
+    let settings = ok(&n, "foll", "GET", "/logs-copy/_settings?flat_settings=true", Value::Null).await;
+    let got: serde_json::Map<String, Value> = settings["logs-copy"]["settings"].as_object().unwrap().iter().filter(|(k, _)| changed.contains(*k)).map(|(k, v)| (k.clone(), v.clone())).collect();
+    assert_eq!(Value::Object(got), fixture["follower_settings"]);
+    n.shutdown(Duration::from_secs(30)).await.unwrap();
+}
+
 /// Notification: the leader's owner tells the follower when it ships what the follower reads,
 /// so a follower whose poll is an hour away has the leader's new documents at once. With
 /// notifications lost, the same follower reads nothing until its poll (or a look) comes.
@@ -867,7 +920,7 @@ async fn a_follower_reads_what_its_leader_ships_when_told() {
 
 /// Not a test (`--ignored`): how many looks a follower index takes at its leader, with the
 /// leader's notifications (slice 1b) and without them (slice 1a's polling), while the leader is
-/// idle and while it takes a write a second. Scaled by ten: a poll of 100 ms and an idle poll of
+/// idle, while it takes a write a second, and while it takes writes back to back. Scaled by ten: a poll of 100 ms and an idle poll of
 /// 3 s stand for rolld's 1 s and 30 s, and each 30 s window for five minutes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore]
@@ -887,20 +940,23 @@ async fn probe_follow_looks() {
     let mut next = 1;
     for (mode, silent) in [("polling (1a)", true), ("notified (1b)", false)] {
         world.notifying.store(!silent, Ordering::Relaxed);
-        for writes in [false, true] {
+        for writes in [0u32, 1, 2] {
             // Settle into the mode first: an idle poll's worth of quiet.
             tokio::time::sleep(Duration::from_secs(4)).await;
             let before = data.follow_looks.load(Ordering::Relaxed);
             let start = std::time::Instant::now();
             while start.elapsed() < window {
-                if writes {
+                if writes > 0 {
                     index(&n, &format!("w{next}"), json!({ "n": next })).await;
                     next += 1;
                 }
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                if writes < 2 {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
             }
             let looks = data.follow_looks.load(Ordering::Relaxed) - before;
-            eprintln!("PROBE looks {mode}, {}: {looks} in {window:?} (scaled: {looks} looks per 5 min)", if writes { "a write a second" } else { "idle leader" });
+            let what = ["idle leader", "a write a second", "writes back to back"][writes as usize];
+            eprintln!("PROBE looks {mode}, {what}: {looks} in {window:?} (scaled: {looks} looks per 5 min)");
         }
     }
     assert_eq!(docs(&n, "foll", "logs-copy").await, docs(&n, "lead", "logs").await);
