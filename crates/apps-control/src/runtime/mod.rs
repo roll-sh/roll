@@ -467,6 +467,52 @@ pub trait Runtime: Send + Sync {
     async fn exec_exit(&self, _id: &str) -> Option<i32> {
         None
     }
+    /// Send `signal` to what a [`Runtime::shell`] or an [`Runtime::exec`] runs (its `id`): the
+    /// command and what it started. Closing its streams doesn't end it.
+    async fn exec_signal(&self, _id: &str, _signal: ExecSignal) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// A signal for an exec's processes ([`Runtime::exec_signal`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecSignal {
+    Hup,
+    Int,
+    Term,
+    Kill,
+}
+
+impl ExecSignal {
+    /// One a client may send (SSH's `signal` request, `…/exec`'s `{"signal"}`): `HUP`, `INT` or
+    /// `TERM`, without the `SIG`.
+    pub fn from_client(name: &str) -> Option<Self> {
+        match name {
+            "HUP" => Some(Self::Hup),
+            "INT" => Some(Self::Int),
+            "TERM" => Some(Self::Term),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Hup => "HUP",
+            Self::Int => "INT",
+            Self::Term => "TERM",
+            Self::Kill => "KILL",
+        }
+    }
+
+    /// Its number on Linux (and in POSIX for these four).
+    pub fn number(self) -> i32 {
+        match self {
+            Self::Hup => 1,
+            Self::Int => 2,
+            Self::Term => 15,
+            Self::Kill => 9,
+        }
+    }
 }
 
 /// A command running in an instance without a terminal ([`Runtime::exec`]).

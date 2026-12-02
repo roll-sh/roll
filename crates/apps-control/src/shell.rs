@@ -192,9 +192,39 @@ impl Apps {
             _ = idle => {}
             _ = gone.cancelled() => {}
         }
+        self.hang_up(shell.id.clone());
         drop((target, slot));
     }
+
+    /// The end of a shell's or an exec's session (`id`) before its command's: SIGHUP to what it
+    /// runs, then SIGKILL after [`HANG_UP_GRACE`] if it's still going. Docker doesn't end an exec
+    /// when its attach closes, so without this a command would outlive its session, its shell
+    /// place and its limits.
+    pub(crate) fn hang_up(&self, id: String) {
+        let runtime = self.deps.runtime.clone();
+        tokio::spawn(async move {
+            if runtime.exec_exit(&id).await.is_some() {
+                return;
+            }
+            if let Err(e) = runtime.exec_signal(&id, crate::runtime::ExecSignal::Hup).await {
+                tracing::debug!(error = %e, "apps: hanging up an exec");
+            }
+            let until = tokio::time::Instant::now() + HANG_UP_GRACE;
+            while tokio::time::Instant::now() < until {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                if runtime.exec_exit(&id).await.is_some() {
+                    return;
+                }
+            }
+            if let Err(e) = runtime.exec_signal(&id, crate::runtime::ExecSignal::Kill).await {
+                tracing::warn!(error = %e, "apps: an exec outlived its session and couldn't be killed");
+            }
+        });
+    }
 }
+
+/// How long a session's command has between SIGHUP and SIGKILL once the session ended.
+const HANG_UP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 // ── a command streamed (`GET …/exec`, a WebSocket: what roll apps' SSH listener runs) ──
 
@@ -215,6 +245,8 @@ struct ExecControl {
     resize: Option<(u16, u16)>,
     #[serde(default)]
     eof: bool,
+    /// `HUP`, `INT` or `TERM` to the command (SSH's `signal` request).
+    signal: Option<String>,
 }
 
 /// The longest an exec runs, however busy it is.
@@ -235,11 +267,12 @@ pub struct ExecEnd {
 impl Apps {
     /// An exec over a WebSocket (`GET …/exec`): its first text message says what runs
     /// ([`ExecStart`]); then binary messages are its stdin and `{"eof":true}` ends it,
-    /// `{"resize":[cols,rows]}` resizes a terminal. What it writes comes as binary messages whose
+    /// `{"resize":[cols,rows]}` resizes a terminal, `{"signal":"INT"}` (`HUP`, `TERM`) signals the
+    /// command. What it writes comes as binary messages whose
     /// first byte is the stream (1 stdout, 2 stderr; a terminal's is all 1), and it ends with
     /// `{"exit":<code or null>}` (or `{"error":…}` when it didn't start). It ends when the client
     /// goes, after [`IDLE`] without a byte either way, after [`EXEC_MAX`], or when the service goes
-    /// to another owner (`gone`).
+    /// to another owner (`gone`); a command still running then is hung up ([`Apps::hang_up`]).
     pub async fn bridge_exec(self: Arc<Self>, socket: WebSocket, target: Target, gone: tokio_util::sync::CancellationToken) -> ExecEnd {
         let (mut ws_tx, mut ws_rx) = socket.split();
         let mut end = ExecEnd::default();
@@ -320,6 +353,13 @@ impl Apps {
                         Ok(ExecControl { resize: Some((c, r)), .. }) if start.tty => {
                             let _ = runtime.resize_shell(&resize_id, c.clamp(10, 1000), r.clamp(2, 500)).await;
                         }
+                        Ok(ExecControl { signal: Some(name), .. }) => {
+                            if let Some(sig) = crate::runtime::ExecSignal::from_client(&name)
+                                && let Err(e) = runtime.exec_signal(&resize_id, sig).await
+                            {
+                                tracing::debug!(error = %e, "apps: a client's signal");
+                            }
+                        }
                         _ => {}
                     },
                     Message::Close(_) => break,
@@ -356,6 +396,9 @@ impl Apps {
             }
             let _ = ws_tx.send(Message::Text(serde_json::json!({ "exit": end.exit }).to_string().into())).await;
             let _ = ws_tx.send(Message::Close(None)).await;
+        }
+        if end.exit.is_none() {
+            self.hang_up(id);
         }
         drop(target);
         end
@@ -472,6 +515,7 @@ impl Apps {
                 }
             }
             sess.closed.cancel();
+            this.hang_up(sess.exec.clone());
             this.sessions.lock().remove(&sid);
         });
         Ok(id)

@@ -5371,7 +5371,16 @@ scp -P 2222 dump.sql shop-prod@roll.example.com:/tmp/  # sftp's protocol (OpenSS
   the image has `rsync` or `scp`. The `sftp` subsystem (and OpenSSH 9's `scp`, which speaks it)
   runs the image's own `sftp-server` from wherever its distribution keeps it
   (`openssh-sftp-server` on Debian and Alpine), else stderr says to install it and exits 127.
-  The client's environment (`SendEnv`) isn't passed.
+  The client's environment (`SendEnv`) isn't passed. `signal` requests (`HUP`, `INT`, `TERM`)
+  go to the command.
+- **A session's end is its command's.** When a session ends before its command does (the client
+  went or was killed, 10 idle minutes, 8 hours, the key removed), the command and what it
+  started get SIGHUP, then SIGKILL 5 s later: Docker doesn't end an exec when its connection
+  closes. rolld signals the exec's process group on the host when it may (same pid namespace,
+  allowed to); otherwise a second exec in the container, as root, signals every process carrying
+  the session's `ROLL_EXEC_SESSION` (set on each shell and command; a process that drops it, or
+  an image without `sh` and `grep`, isn't found that way). The Shell tab's and `roll apps ssh`'s
+  shells end the same way.
 - **Refused:** RSA signatures with SHA-1 (`ssh-rsa`; `rsa-sha2-256`/`512` are fine, as every
   OpenSSH since 7.2 sends), port forwarding both ways (`ssh -L`/`-R`/`-D`, streamlocal), agent forwarding,
   X11, other subsystems, and every auth method but public keys.
@@ -5388,7 +5397,8 @@ scp -P 2222 dump.sql shop-prod@roll.example.com:/tmp/  # sftp's protocol (OpenSS
   nobody's or a username that can't be one counts once in roll accounts' durable throttle (30 per
   address in 10 minutes, on every node), past which every key is refused there. A client that
   offers its agent's keys in turn until one signs in counts nothing. Keepalives every 30 s (four unanswered end it); a session ends after 10
-  minutes with no byte either way and after 8 hours whatever it does, a connection after 8 hours.
+  minutes with no byte either way and after 8 hours whatever it does (its command with it, as
+  above), a connection after 8 hours.
   What a client sends waits in bounded buffers: 32 KiB packets, 100 of them a channel, then up
   to 1 MiB a session on its way to the exec (1 MiB WebSocket messages), past which the connection
   stops reading. While the session's output waits to go out, its input takes up to 32 MiB (512

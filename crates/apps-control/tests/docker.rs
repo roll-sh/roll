@@ -2296,7 +2296,8 @@ async fn a_closed_environments_build_has_no_way_out_but_the_proxy() {
 
 /// Plain SSH on real Docker, with this host's own OpenSSH and rsync: `ssh` runs a command,
 /// `rsync -e ssh` copies a tree in (its `rsync --server` in the image), `scp` (SFTP since OpenSSH
-/// 9) and `sftp` go through the image's `sftp-server`. Skipped without `ssh`, `rsync`, `scp` and
+/// 9) and `sftp` go through the image's `sftp-server`, and a command whose client is killed
+/// doesn't keep running. Skipped without `ssh`, `rsync`, `scp` and
 /// `sftp` here.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn plain_ssh_rsync_and_scp_reach_a_real_instance() {
@@ -2408,6 +2409,30 @@ async fn plain_ssh_rsync_and_scp_reach_a_real_instance() {
     let fetched = sh(format!("cd {} && sftp {} -b batch {user}@127.0.0.1", dir.path().display(), ssh_opts.replace("-p ", "-P ")));
     assert_eq!(fetched.0, Some(0), "{fetched:?}");
     assert_eq!(std::fs::read_to_string(dir.path().join("fetched.txt")).unwrap(), "deep");
+
+    // A command outlives nothing: its client killed, Docker would keep the exec running; the
+    // session's end hangs it up. (An argument "300" is the sleep's; the pattern isn't one.)
+    let sleeps = || ssh(r#"cat /proc/[0-9]*/cmdline | tr "\000" "\n" | grep -cx "30[0]""#).1.trim().to_string();
+    let mut client = std::process::Command::new("sh").arg("-c").arg(format!("exec ssh {ssh_opts} {user}@127.0.0.1 'sleep 300'")).spawn().unwrap();
+    let mut seen = String::new();
+    for _ in 0..100 {
+        seen = sleeps();
+        if seen == "1" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(seen, "1", "the sleep started");
+    client.kill().unwrap();
+    client.wait().unwrap();
+    for _ in 0..60 {
+        seen = sleeps();
+        if seen == "0" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    assert_eq!(seen, "0", "the sleep went with its session");
 
     delete_for_good(&w.api, &id).await;
 }

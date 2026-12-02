@@ -23,7 +23,9 @@
 //!   own words on stderr.
 //! - **What.** A shell (with a terminal when asked: `ssh` alone), a command (`ssh host cmd`, and
 //!   so `scp -O`'s `scp -t` and `rsync --server`, which the image must have), and the `sftp`
-//!   subsystem (the image's own `sftp-server`, which OpenSSH 9's `scp` uses too). Never port
+//!   subsystem (the image's own `sftp-server`, which OpenSSH 9's `scp` uses too); `HUP`, `INT`
+//!   and `TERM` signal requests go to the command, and a session that ends before its command
+//!   hangs it up ([`Apps::hang_up`]). Never port
 //!   forwarding, agent forwarding, X11 or the client's environment.
 //! - **Behind a load balancer.** Connections from its addresses (`ROLL_APPS_SSH_PROXY_FROM`)
 //!   must start with a PROXY protocol v2 header, whose client address is the one every limit, the
@@ -676,6 +678,9 @@ async fn bridge(apps: Arc<Apps>, person: String, ip: IpAddr, dest: Dest, w: Wait
                 Some(ChannelMsg::Data { data }) => Up::Data(data),
                 Some(ChannelMsg::Eof) => Up::Eof,
                 Some(ChannelMsg::WindowChange { col_width, row_height, .. }) => Up::Resize(col_width.clamp(10, 1000), row_height.clamp(2, 500)),
+                Some(ChannelMsg::Signal { signal: russh::Sig::HUP }) => Up::Signal("HUP"),
+                Some(ChannelMsg::Signal { signal: russh::Sig::INT }) => Up::Signal("INT"),
+                Some(ChannelMsg::Signal { signal: russh::Sig::TERM }) => Up::Signal("TERM"),
                 Some(ChannelMsg::Close) | None => Up::Closed,
                 Some(_) => continue,
             };
@@ -698,6 +703,7 @@ async fn bridge(apps: Arc<Apps>, person: String, ip: IpAddr, dest: Dest, w: Wait
                 Some(Up::Data(data)) => ws_tx.send(Message::Binary(data)).await,
                 Some(Up::Eof) => ws_tx.send(Message::Text(r#"{"eof":true}"#.into())).await,
                 Some(Up::Resize(c, r)) => ws_tx.send(Message::Text(serde_json::json!({ "resize": [c, r] }).to_string().into())).await,
+                Some(Up::Signal(name)) => ws_tx.send(Message::Text(serde_json::json!({ "signal": name }).to_string().into())).await,
                 Some(Up::Closed) => break,
             };
             if sent.is_err() {
@@ -762,6 +768,8 @@ enum Up {
     Data(bytes::Bytes),
     Eof,
     Resize(u32, u32),
+    /// `HUP`, `INT` or `TERM` for the command.
+    Signal(&'static str),
     Closed,
 }
 

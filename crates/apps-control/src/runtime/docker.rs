@@ -1666,6 +1666,13 @@ impl Runtime for Docker {
     async fn exec_exit(&self, id: &str) -> Option<i32> {
         self.engine.as_ref()?.exec_exit(id).await
     }
+
+    async fn exec_signal(&self, id: &str, signal: super::ExecSignal) -> anyhow::Result<()> {
+        match &self.engine {
+            Some(e) => e.exec_signal(id, signal).await,
+            None => Ok(()),
+        }
+    }
 }
 
 /// A start's CPU: 4× the limit, at least 1 and at most 4 cores (Cloud Run's startup CPU boost):
