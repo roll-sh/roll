@@ -911,6 +911,64 @@
       }
     },
     {
+      "req": "POST /_query?filter_path=columns,values,error,is_partial",
+      "body": {
+        "query": "ROW j = \"[1,2]\" | EVAL x = JSON_EXTRACT(j, \"[١]\")"
+      },
+      "status": 200,
+      "response": {
+        "is_partial": false,
+        "columns": [
+          {
+            "name": "j",
+            "type": "keyword"
+          },
+          {
+            "name": "x",
+            "type": "keyword"
+          }
+        ],
+        "values": [
+          [
+            "[1,2]",
+            "2"
+          ]
+        ]
+      },
+      "response_headers": {
+        "content-type": "application/json",
+        "warning": [
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"No limit defined, adding default limit of [1000]\""
+        ]
+      }
+    },
+    {
+      "req": "POST /_query?filter_path=columns,values,error,is_partial",
+      "body": {
+        "query": "FROM esm-jx | EVAL x = JSON_EXTRACT(j, \"[𝟏]\") | KEEP x"
+      },
+      "status": 400,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "illegal_argument_exception",
+              "reason": "Invalid JSON path [[𝟏]]: expected integer array index, got [𝟏] at position 0"
+            }
+          ],
+          "type": "illegal_argument_exception",
+          "reason": "Invalid JSON path [[𝟏]]: expected integer array index, got [𝟏] at position 0"
+        },
+        "status": 400
+      },
+      "response_headers": {
+        "content-type": "application/json",
+        "warning": [
+          "299 Elasticsearch-9.5.5-48acba663b09e70b115dd879329141506c377890 \"No limit defined, adding default limit of [1000]\""
+        ]
+      }
+    },
+    {
       "req": "PUT /esm-jx2?filter_path=acknowledged",
       "body": {
         "mappings": {

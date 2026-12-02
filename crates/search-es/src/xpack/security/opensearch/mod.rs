@@ -416,7 +416,7 @@ pub fn expand(st: &ClusterState, names: &[String]) -> Vec<String> {
 
 /// The user variables of index patterns and DLS queries (`${user.name}`, `${user_name}`,
 /// `${user.roles}`: backend roles, `${user.securityRoles}`, `${attr.internal.<name>}`).
-fn substitute(s: &str, p: &Principal, id: &Identity) -> String {
+pub(crate) fn substitute(s: &str, p: &Principal, id: &Identity) -> String {
     substitute_with(s, p, id, |v| v.to_string())
 }
 

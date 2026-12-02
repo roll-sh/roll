@@ -4,12 +4,14 @@
 //!
 //! Dashboards sends its saved-object requests to its index (`.kibana`) as the signed-in user,
 //! with the tenant chosen in a `securitytenant` header (`security_tenant` also counts): none or
-//! empty for the global tenant, `__user__` for the user's private tenant, else a tenant's name.
-//! A request whose only target is that index (a bulk's or multi-get's every item; each search
-//! of a multi-search on its own) is then the tenant's, unless the dashboards server user sent it:
+//! empty for the global tenant, `__user__` (or the user's own name) for the user's private
+//! tenant, else a tenant's name. A request whose only target is that index (a bulk's or
+//! multi-get's every item; each search of a multi-search on its own; a name written with a JSON
+//! escape or as date math too) is then the tenant's, unless the dashboards server user sent it:
 //!
-//! - the user's roles must grant the tenant (`tenant_permissions`: read, or write for anything
-//!   but [`READ_ONLY`]), and a tenant other than the private one must exist;
+//! - the user's roles must grant the tenant (`tenant_permissions`, their patterns with the user's
+//!   variables substituted: read, or write for anything but [`READ_ONLY`]), and a tenant other
+//!   than the private one must exist;
 //! - the global tenant goes on to the usual index privileges on `.kibana`;
 //! - any other tenant's request is rewritten to the tenant's index, `.kibana_<hash>_<name>`
 //!   (Java's `String.hashCode` of the tenant, its name lowercased with all but `[a-z0-9]`
@@ -17,10 +19,19 @@
 //!   index doesn't exist yet creates `<index>_1` with the alias `<index>` first.
 //!
 //! Tenant names never reach other indices: a name only ever becomes the one sanitized index
-//! name of a tenant the roles grant. One rule is roll's own: a private tenant whose index would
-//! be another user's or a shared tenant's (the same name, or a Java hash collision with the
-//! same sanitized name) is refused, as is a shared tenant whose index would be a user's private
-//! one, so a private tenant stays its user's alone.
+//! name of a tenant the roles grant. Two rules are roll's own, so a private tenant stays its
+//! user's alone:
+//!
+//! - index privileges never reach another user's private tenant index or its versions
+//!   ([`others_private`]): the plugin lets `kibana_user`'s `.kibana_*` read, write and create
+//!   every user's, so a user could read another's saved objects, or make a victim's private index
+//!   before its first use and read what lands in it. Only the dashboards server user and the
+//!   security admin are exempt;
+//! - a private tenant whose index would be another user's or a shared tenant's (the same name, or
+//!   a Java hash collision with the same sanitized name) is refused, as is a shared tenant whose
+//!   index would be a user's private one; the plugin hands both the same index.
+//!
+//! Interception is linear in the request: one pass over a body's lines, whatever their number.
 
 use super::{Identity, Kind, entries, entry, expand, flag, strs, wildcard};
 use crate::error::EsResult;
@@ -88,10 +99,12 @@ fn configured(st: &crate::meta::ClusterState) -> Vec<String> {
 
 /// What `p`'s roles give on tenant `t`: `None` nothing, `Some(true)` write, `Some(false)` read.
 pub fn access(st: &crate::meta::ClusterState, p: &Principal, t: &str) -> Option<bool> {
+    let id = p.os().cloned().unwrap_or_default();
     let mut out: Option<bool> = None;
     for r in p.roles.iter().filter_map(|r| entry(st, Kind::Roles, r)) {
         for tp in r.get("tenant_permissions").and_then(Value::as_array).into_iter().flatten() {
-            if !strs(tp.get("tenant_patterns")).iter().any(|pat| wildcard(pat, t)) {
+            // `${user_name}` and the user's other variables, as in index patterns.
+            if !strs(tp.get("tenant_patterns")).iter().any(|pat| wildcard(&super::substitute(pat, p, &id), t)) {
                 continue;
             }
             let write = expand(st, &strs(tp.get("allowed_actions"))).iter().any(|a| a.ends_with("/write") || a == "*:*");
@@ -129,6 +142,28 @@ fn hashmap_order<'a>(keys: impl Iterator<Item = &'a str>) -> Vec<usize> {
     order
 }
 
+/// The private tenant indices (aliases) of every user but `p`, which `p`'s index privileges
+/// never reach, whatever a role's patterns say (`kibana_user`'s `.kibana_*` would reach them all):
+/// `None` for the dashboards server user and the security admin (the owner, `all_access`,
+/// `security_rest_api_access`), who manage tenants. A user's private tenant is reached only
+/// through its tenant header, by its user. roll's rule: the plugin lets index privileges reach
+/// them.
+pub fn others_private(st: &crate::meta::ClusterState, p: &Principal, id: &Identity) -> Option<std::collections::HashSet<String>> {
+    let cfg = Config::get();
+    if !cfg.enabled || id.owner || id.link.is_some() || p.username == cfg.server || p.roles.iter().any(|r| r == "all_access" || r == "security_rest_api_access") {
+        return None;
+    }
+    let users = entries(st, Kind::Users).into_iter().map(|(n, _)| n).chain(std::iter::once(super::OWNER.to_string()));
+    Some(users.filter(|u| *u != p.username).map(|u| index_name(&cfg.index, &u)).collect())
+}
+
+/// Whether `index` is one of `private`'s tenant indices: an alias in the set, or a version of
+/// one (`<alias>_<n>`, as tenant migrations name them).
+pub fn is_private_of(private: &std::collections::HashSet<String>, index: &str) -> bool {
+    let index = index.strip_suffix("::failures").or_else(|| index.strip_suffix("::data")).unwrap_or(index);
+    private.contains(index) || index.rsplit_once('_').is_some_and(|(base, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && private.contains(base))
+}
+
 /// `GET _plugins/_security/tenantinfo`'s map: every index or alias named like a tenant's index,
 /// with its tenant (`__private__` for a user's), by name.
 pub fn info(st: &crate::meta::ClusterState) -> Value {
@@ -150,19 +185,13 @@ pub fn info(st: &crate::meta::ClusterState) -> Value {
         if base != cfg.index {
             continue;
         }
-        let Some(hash) = parse_java_int(hash) else { continue };
+        let Some(hash) = crate::xpack::esql::json_extract::parse_int(hash) else { continue };
         let tenant = tenants.iter().find(|t| java_hash(t) == hash && index_name(&cfg.index, t).ends_with(&format!("_{clean}")));
         out.insert(n.to_string(), Value::from(tenant.map_or(PRIVATE_INFO, String::as_str)));
     }
     Value::Obj(out)
 }
 
-/// `Integer.parseInt`.
-fn parse_java_int(s: &str) -> Option<i32> {
-    let digits = s.strip_prefix(['-', '+']).unwrap_or(s);
-    if digits.is_empty() || !digits.chars().all(|c| search_painless::java_digit(c as i32, 10) >= 0) {
-        return None;
-    }
     let ascii: String = digits.chars().map(|c| char::from(b'0' + search_painless::java_digit(c as i32, 10) as u8)).collect();
     format!("{}{ascii}", if s.starts_with('-') { "-" } else { "" }).parse().ok()
 }
@@ -171,44 +200,75 @@ fn parse_java_int(s: &str) -> Option<i32> {
 enum Plan {
     /// The path's `index`.
     Path,
-    /// A bulk's items (and its path's `index`, when given).
-    Bulk,
-    /// A multi-get's documents (and its path's `index`).
-    Mget,
-    /// The searches of a multi-search that read the dashboards index (header lines by number).
+    /// A bulk's items (and its path's `index`, when given): the action lines naming an index;
+    /// `true` when every item is the dashboards index's.
+    Bulk(Vec<usize>, bool),
+    /// A multi-get's documents (and its path's `index`); `true` when every one is the
+    /// dashboards index's.
+    Mget(bool),
+    /// The header lines of a multi-search's searches that read the dashboards index (each
+    /// search is decided on its own).
     Msearch(Vec<usize>),
 }
 
+impl Plan {
+    /// Whether the request as a whole is the dashboards index's (else only some items are,
+    /// and each of them is decided on its own, as the plugin decides each item's shard request).
+    fn whole(&self) -> bool {
+        match self {
+            Plan::Path => true,
+            Plan::Bulk(_, pure) | Plan::Mget(pure) => *pure,
+            Plan::Msearch(_) => false,
+        }
+    }
+}
+
+/// `name` as the request means it: date math resolved (`<.kibana>` is `.kibana`).
+fn named(name: &str, now_ms: i64) -> Option<String> {
+    if name.starts_with('<') { crate::meta::resolve::resolve_date_math(name, now_ms).ok() } else { Some(name.to_string()) }
+}
+
 /// How the request targets the dashboards index `index` (`None`: it doesn't, or not alone).
-fn plan(ctx: &Ctx, index: &str) -> Option<Plan> {
+/// `asked`: the request names a tenant, so its items are read whatever their spelling (a JSON
+/// escape, date math); without one only a literal `".kibana"` makes a body worth reading.
+fn plan(ctx: &Ctx, index: &str, asked: bool) -> Option<Plan> {
+    let is = |n: Option<&str>| n.and_then(|n| named(n, ctx.now_ms)).as_deref() == Some(index);
     let path = ctx.path_param("index");
+    let path_is = is(path);
     let json_body = matches!(ctx.body_type, None | Some(crate::xcontent::XContentType::Json));
     let composite = matches!(ctx.api.name(), "bulk" | "mget" | "msearch");
     // Most requests name no dashboards index at all: they're not read further.
-    if path != Some(index) && !(composite && json_body && ctx.body.windows(index.len() + 2).any(|w| w[0] == b'"' && w[w.len() - 1] == b'"' && &w[1..w.len() - 1] == index.as_bytes())) {
+    let literal = || ctx.body.windows(index.len() + 2).any(|w| w[0] == b'"' && w[w.len() - 1] == b'"' && &w[1..w.len() - 1] == index.as_bytes());
+    if !path_is && !(composite && json_body && (asked || literal())) {
         return None;
     }
     match ctx.api.name() {
         "bulk" => {
             let items = json_body.then(|| bulk_items(&ctx.body))??;
-            let all = !items.is_empty() && items.iter().all(|(_, i)| i.as_deref().or(path) == Some(index));
-            all.then_some(Plan::Bulk)
+            let ours = |i: &Option<String>| if i.is_some() { is(i.as_deref()) } else { path_is };
+            let any = items.iter().any(|(_, i)| ours(i));
+            let all = items.iter().all(|(_, i)| ours(i));
+            any.then(|| Plan::Bulk(items.into_iter().filter(|(_, i)| i.is_some()).map(|(n, _)| n).collect(), all))
         }
         "mget" => {
             let body = crate::json::parse(&ctx.body).ok().flatten().filter(|_| json_body)?;
             let docs = body.get("docs").and_then(Value::as_array);
-            let ok = match docs {
-                Some(d) => !d.is_empty() && d.iter().all(|x| x.get("_index").and_then(Value::as_str).or(path) == Some(index)),
-                None => path == Some(index),
+            let ours = |x: &Value| match x.get("_index").and_then(Value::as_str) {
+                Some(i) => is(Some(i)),
+                None => path_is,
             };
-            ok.then_some(Plan::Mget)
+            match docs {
+                Some(d) if d.iter().any(ours) => Some(Plan::Mget(d.iter().all(ours))),
+                Some(_) => None,
+                None => path_is.then_some(Plan::Mget(true)),
+            }
         }
         "msearch" => {
             let lines = json_body.then(|| msearch_headers(&ctx.body))??;
-            let hits: Vec<usize> = lines.iter().enumerate().filter(|(_, (_, idx))| idx.as_deref().or(path) == Some(index)).map(|(n, _)| n).collect();
+            let hits: Vec<usize> = lines.into_iter().filter(|(_, idx)| if idx.is_some() { is(idx.as_deref()) } else { path_is }).map(|(n, _)| n).collect();
             (!hits.is_empty()).then_some(Plan::Msearch(hits))
         }
-        _ => (path == Some(index)).then_some(Plan::Path),
+        _ => path_is.then_some(Plan::Path),
     }
 }
 
@@ -253,14 +313,20 @@ fn msearch_headers(body: &[u8]) -> Option<Vec<(usize, Option<String>)>> {
     Some(out)
 }
 
-/// Rewrites `lines` of an NDJSON body, each through `f` (a JSON object line).
+/// Rewrites `lines` (ascending line numbers) of an NDJSON body, each through `f` (a JSON
+/// object line). One pass: the body's size bounds the work.
 fn rewrite_lines(body: &[u8], lines: &[usize], f: impl Fn(&mut Map)) -> bytes::Bytes {
     let mut out = Vec::with_capacity(body.len() + 64 * lines.len());
+    let mut next = lines.iter().copied().peekable();
     for (n, line) in body.split(|b| *b == b'\n').enumerate() {
         if n > 0 {
             out.push(b'\n');
         }
-        match lines.contains(&n).then(|| crate::json::parse(line).ok().flatten()).flatten() {
+        let hit = next.peek() == Some(&n);
+        if hit {
+            next.next();
+        }
+        match hit.then(|| crate::json::parse(line).ok().flatten()).flatten() {
             Some(Value::Obj(mut m)) => {
                 f(&mut m);
                 out.extend_from_slice(Value::Obj(m).to_json().as_bytes());
@@ -281,7 +347,7 @@ pub async fn intercept(ctx: &mut Ctx<'_>) -> EsResult<()> {
         id.requested_tenant = requested.clone();
     }
     let cfg = Config::get();
-    let Some(plan) = plan(ctx, &cfg.index).filter(|_| cfg.enabled) else { return Ok(()) };
+    let Some(plan) = plan(ctx, &cfg.index, requested.as_deref().is_some_and(|t| !t.is_empty())).filter(|_| cfg.enabled) else { return Ok(()) };
     let mut p = super::principal(ctx);
     if let crate::xpack::security::AuthKind::OpenSearch(id) = &mut p.kind {
         id.requested_tenant = requested.clone();
@@ -293,24 +359,33 @@ pub async fn intercept(ctx: &mut Ctx<'_>) -> EsResult<()> {
     let (_, action) = privileges::action_of(ctx.api.name());
     let denied = || super::denied(&p, &id, &action);
     let st = ctx.state();
+    // The user's own name is its private tenant too (the plugin's tenant map holds it).
+    let private = requested.as_deref().is_some_and(|t| t == PRIVATE || t == p.username);
     let tenant = match requested.as_deref() {
         None | Some("") => None,
-        Some(PRIVATE) if !cfg.private => return Err(denied()),
-        Some(PRIVATE) => Some(p.username.clone()),
+        Some(_) if private && !cfg.private => return Err(denied()),
+        Some(_) if private => Some(p.username.clone()),
         Some(t) => Some(t.to_string()),
     };
-    let private = requested.as_deref() == Some(PRIVATE);
-    // The global tenant is `global_tenant`'s grant, then the usual privileges on the index.
+    // The global tenant is `global_tenant`'s grant (for a request that is the dashboards index's
+    // as a whole), then the usual privileges on the index.
     let Some(tenant) = tenant else {
-        return if allows(access(&st, &p, "global_tenant"), &action) { Ok(()) } else { Err(denied()) };
+        return if !plan.whole() || allows(access(&st, &p, "global_tenant"), &action) { Ok(()) } else { Err(denied()) };
     };
     let grant = if private { Some(true) } else { configured(&st).contains(&tenant).then(|| access(&st, &p, &tenant)).flatten() };
-    if !allows(grant, &action) {
+    let allowed = allows(grant, &action);
+    if !allowed && plan.whole() {
         return Err(denied());
     }
     let alias = index_name(&cfg.index, &tenant);
     if collides(&st, &cfg.index, &alias, private.then_some(p.username.as_str())) {
         return Err(denied());
+    }
+    // Items of a tenant the user may not use move all the same, and get only what the user's
+    // own index privileges give on the tenant's index (the plugin refuses each such item).
+    if !allowed {
+        rewrite(ctx, &plan, &cfg.index, &alias, &alias);
+        return Ok(());
     }
     let api = ctx.api.name();
     let exists = st.metadata.indices.contains_key(&alias) || st.metadata.indices.values().any(|i| i.aliases.contains_key(&alias));
@@ -365,7 +440,9 @@ fn collides(st: &crate::meta::ClusterState, index: &str, alias: &str, own: Optio
 /// Puts the dashboards index `index`'s places in the request on `target` (the path) and
 /// `alias` (items).
 fn rewrite(ctx: &mut Ctx, plan: &Plan, index: &str, target: &str, alias: &str) {
-    if ctx.path_param("index") == Some(index) {
+    let now = ctx.now_ms;
+    let is = |n: &str| named(n, now).as_deref() == Some(index);
+    if ctx.path_param("index").is_some_and(is) {
         for (n, v) in ctx.route.params.iter_mut() {
             if *n == "index" {
                 *v = target.to_string();
@@ -373,7 +450,7 @@ fn rewrite(ctx: &mut Ctx, plan: &Plan, index: &str, target: &str, alias: &str) {
         }
     }
     let set = |m: &mut Map, key: &str| {
-        if m.get(key).and_then(Value::as_str) == Some(index) {
+        if m.get(key).and_then(Value::as_str).is_some_and(is) {
             m.insert(key.into(), alias.into());
         }
     };
@@ -389,9 +466,8 @@ fn rewrite(ctx: &mut Ctx, plan: &Plan, index: &str, target: &str, alias: &str) {
                 ctx.body_type = Some(crate::xcontent::XContentType::Json);
             }
         }
-        Plan::Bulk => {
-            let lines: Vec<usize> = bulk_items(&ctx.body).unwrap_or_default().into_iter().filter(|(_, i)| i.is_some()).map(|(n, _)| n).collect();
-            ctx.body = rewrite_lines(&ctx.body, &lines, |m| {
+        Plan::Bulk(lines, _) => {
+            ctx.body = rewrite_lines(&ctx.body, lines, |m| {
                 for v in m.values_mut() {
                     if let Value::Obj(meta) = v {
                         set(meta, "_index");
@@ -399,7 +475,7 @@ fn rewrite(ctx: &mut Ctx, plan: &Plan, index: &str, target: &str, alias: &str) {
                 }
             });
         }
-        Plan::Mget => {
+        Plan::Mget(_) => {
             if let Some(Value::Obj(mut body)) = crate::json::parse(&ctx.body).ok().flatten() {
                 if let Some(Value::Arr(docs)) = body.get_mut("docs") {
                     for d in docs.iter_mut() {
@@ -411,10 +487,9 @@ fn rewrite(ctx: &mut Ctx, plan: &Plan, index: &str, target: &str, alias: &str) {
                 ctx.body = Value::Obj(body).to_json().into();
             }
         }
-        Plan::Msearch(hits) => {
-            let lines: Vec<usize> = msearch_headers(&ctx.body).unwrap_or_default().into_iter().map(|(n, _)| n).enumerate().filter(|(i, _)| hits.contains(i)).map(|(_, n)| n).collect();
-            ctx.body = rewrite_lines(&ctx.body, &lines, |m| match m.get("index") {
-                Some(Value::Arr(a)) if a.len() == 1 && a[0].as_str() == Some(index) => {
+        Plan::Msearch(lines) => {
+            ctx.body = rewrite_lines(&ctx.body, lines, |m| match m.get("index") {
+                Some(Value::Arr(a)) if a.len() == 1 && a[0].as_str().is_some_and(is) => {
                     m.insert("index".into(), Value::Arr(vec![alias.into()]));
                 }
                 _ => set(m, "index"),
@@ -454,5 +529,33 @@ mod tests {
         shuffled.reverse();
         let order: Vec<&str> = hashmap_order(shuffled.iter().copied()).into_iter().map(|i| shuffled[i]).collect();
         assert_eq!(order, keys);
+    }
+
+    /// A bulk's or multi-search's rewrite is one pass over the body: ten times the items take
+    /// about ten times as long, never a hundred (it runs before authorization, for any user).
+    #[test]
+    fn rewriting_is_linear_in_the_items() {
+        let count = |b: &[u8], pat: &[u8]| b.windows(pat.len()).filter(|w| *w == pat).count();
+        let run = |n: usize| {
+            let bulk: String = (0..n).map(|i| format!("{{\"delete\":{{\"_index\":\".kibana\",\"_id\":\"q{i}\"}}}}\n")).collect();
+            let msearch: String = (0..n).map(|_| "{\"index\":\".kibana\"}\n{\"size\":0}\n").collect();
+            let start = std::time::Instant::now();
+            let lines: Vec<usize> = bulk_items(bulk.as_bytes()).unwrap().into_iter().map(|(l, _)| l).collect();
+            let out = rewrite_lines(bulk.as_bytes(), &lines, |m| {
+                if let Some(Value::Obj(meta)) = m.get_mut("delete") {
+                    meta.insert("_index".into(), "t".into());
+                }
+            });
+            assert_eq!(count(&out, br#""_index":"t""#), n);
+            let heads: Vec<usize> = msearch_headers(msearch.as_bytes()).unwrap().into_iter().map(|(l, _)| l).collect();
+            let out = rewrite_lines(msearch.as_bytes(), &heads, |m| {
+                m.insert("index".into(), "t".into());
+            });
+            assert_eq!(count(&out, br#""index":"t""#), n);
+            start.elapsed()
+        };
+        let small = run(40_000);
+        let large = run(400_000);
+        assert!(large < small * 40, "40k items: {small:?}, 400k: {large:?}");
     }
 }

@@ -1,0 +1,812 @@
+{
+  "dialect": "opensearch",
+  "description": "OpenSearch Security: Dashboards tenants, more (OpenSearch 3.9.0): tenant patterns with the user's name, the user's own name as its private tenant, .kibana written with a JSON escape or as date math, multi-item requests mixing the tenant with other indices, and a tenant's scroll continued",
+  "steps": [
+    {
+      "req": "PUT /_plugins/_security/api/tenants/esm-t1",
+      "body": {
+        "description": "a tenant"
+      },
+      "status": 201,
+      "response": {
+        "status": "CREATED",
+        "message": "'esm-t1' created."
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req": "PUT /_plugins/_security/api/tenants/esm-u4-t",
+      "body": {
+        "description": "a tenant"
+      },
+      "status": 201,
+      "response": {
+        "status": "CREATED",
+        "message": "'esm-u4-t' created."
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req": "PUT /_plugins/_security/api/tenants/esm-u4-u",
+      "body": {
+        "description": "a tenant"
+      },
+      "status": 201,
+      "response": {
+        "status": "CREATED",
+        "message": "'esm-u4-u' created."
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req": "PUT /_plugins/_security/api/roles/esm-rw",
+      "body": {
+        "cluster_permissions": [
+          "cluster_composite_ops"
+        ],
+        "tenant_permissions": [
+          {
+            "tenant_patterns": [
+              "esm-t1",
+              "${user_name}-t"
+            ],
+            "allowed_actions": [
+              "kibana_all_write"
+            ]
+          },
+          {
+            "tenant_patterns": [
+              "${user.name}-u"
+            ],
+            "allowed_actions": [
+              "kibana_all_read"
+            ]
+          }
+        ]
+      },
+      "status": 201,
+      "response": {
+        "status": "CREATED",
+        "message": "'esm-rw' created."
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req": "PUT /_plugins/_security/api/roles/esm-kib",
+      "body": {
+        "cluster_permissions": [
+          "cluster_composite_ops"
+        ],
+        "index_permissions": [
+          {
+            "index_patterns": [
+              ".kibana",
+              "esm-*"
+            ],
+            "allowed_actions": [
+              "read",
+              "index"
+            ]
+          }
+        ]
+      },
+      "status": 201,
+      "response": {
+        "status": "CREATED",
+        "message": "'esm-kib' created."
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req": "PUT /_plugins/_security/api/internalusers/esm-u1",
+      "body": {
+        "password": "Esm-pass-1234!",
+        "opendistro_security_roles": [
+          "esm-rw"
+        ]
+      },
+      "status": 201,
+      "response": {
+        "status": "CREATED",
+        "message": "'esm-u1' created."
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req": "PUT /_plugins/_security/api/internalusers/esm-u2",
+      "body": {
+        "password": "Esm-pass-1234!",
+        "opendistro_security_roles": [
+          "esm-kib"
+        ]
+      },
+      "status": 201,
+      "response": {
+        "status": "CREATED",
+        "message": "'esm-u2' created."
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req": "PUT /_plugins/_security/api/internalusers/esm-u4",
+      "body": {
+        "password": "Esm-pass-1234!",
+        "opendistro_security_roles": [
+          "esm-rw"
+        ]
+      },
+      "status": 201,
+      "response": {
+        "status": "CREATED",
+        "message": "'esm-u4' created."
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req": "PUT /.kibana?filter_path=acknowledged",
+      "body": {},
+      "status": 200,
+      "response": {
+        "acknowledged": true
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req": "PUT /esm-x/_doc/1?refresh=true&filter_path=result",
+      "body": {
+        "a": 1
+      },
+      "status": 201,
+      "response": {
+        "result": "created"
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req": "PUT /.kibana/_doc/config:u4?refresh=true&filter_path=_index,result,error",
+      "body": {
+        "type": "config"
+      },
+      "headers": {
+        "Authorization": "Basic ZXNtLXU0OkVzbS1wYXNzLTEyMzQh",
+        "securitytenant": "esm-u4-t"
+      },
+      "status": 201,
+      "response": {
+        "_index": ".kibana_2079565844_esmu4t_1",
+        "result": "created"
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req": "PUT /.kibana/_doc/config:u4?refresh=true&filter_path=_index,result,error",
+      "body": {
+        "type": "config"
+      },
+      "headers": {
+        "Authorization": "Basic ZXNtLXU0OkVzbS1wYXNzLTEyMzQh",
+        "securitytenant": "esm-u4-u"
+      },
+      "status": 403,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "security_exception",
+              "reason": "no permissions for [indices:data/write/index] and User [name=esm-u4, backend_roles=[], requestedTenant=esm-u4-u]"
+            }
+          ],
+          "type": "security_exception",
+          "reason": "no permissions for [indices:data/write/index] and User [name=esm-u4, backend_roles=[], requestedTenant=esm-u4-u]"
+        },
+        "status": 403
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req": "GET /.kibana/_doc/config:u4?filter_path=_index,found,error.type",
+      "headers": {
+        "Authorization": "Basic ZXNtLXU0OkVzbS1wYXNzLTEyMzQh",
+        "securitytenant": "esm-u4-u"
+      },
+      "status": 404,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "index_not_found_exception",
+              "reason": "no such index [.kibana_2079565845_esmu4u]",
+              "index": ".kibana_2079565845_esmu4u",
+              "resource.id": ".kibana_2079565845_esmu4u",
+              "resource.type": "index_expression",
+              "index_uuid": "_na_"
+            }
+          ],
+          "type": "index_not_found_exception",
+          "reason": "no such index [.kibana_2079565845_esmu4u]",
+          "index": ".kibana_2079565845_esmu4u",
+          "resource.id": ".kibana_2079565845_esmu4u",
+          "resource.type": "index_expression",
+          "index_uuid": "_na_"
+        },
+        "status": 404
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req": "PUT /.kibana/_doc/config:u1?refresh=true&filter_path=_index,result,error",
+      "body": {
+        "type": "config"
+      },
+      "headers": {
+        "Authorization": "Basic ZXNtLXUxOkVzbS1wYXNzLTEyMzQh",
+        "securitytenant": "esm-u4-t"
+      },
+      "status": 403,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "security_exception",
+              "reason": "no permissions for [indices:data/write/index] and User [name=esm-u1, backend_roles=[], requestedTenant=esm-u4-t]"
+            }
+          ],
+          "type": "security_exception",
+          "reason": "no permissions for [indices:data/write/index] and User [name=esm-u1, backend_roles=[], requestedTenant=esm-u4-t]"
+        },
+        "status": 403
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req": "GET /_plugins/_security/api/account",
+      "headers": {
+        "Authorization": "Basic ZXNtLXU0OkVzbS1wYXNzLTEyMzQh"
+      },
+      "status": 200,
+      "response": {
+        "user_name": "esm-u4",
+        "is_reserved": false,
+        "is_hidden": false,
+        "is_internal_user": true,
+        "user_requested_tenant": null,
+        "backend_roles": [],
+        "custom_attribute_names": [],
+        "tenants": {
+          "esm-u4-u": false,
+          "esm-u4-t": true,
+          "esm-t1": true,
+          "esm-u4": true
+        },
+        "roles": [
+          "esm-rw"
+        ]
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req": "PUT /.kibana/_doc/config:own?refresh=true&filter_path=_index,result,error",
+      "body": {
+        "type": "config"
+      },
+      "headers": {
+        "Authorization": "Basic ZXNtLXUxOkVzbS1wYXNzLTEyMzQh",
+        "securitytenant": "esm-u1"
+      },
+      "status": 201,
+      "response": {
+        "_index": ".kibana_-1293923990_esmu1_1",
+        "result": "created"
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req": "GET /.kibana/_doc/config:own?filter_path=_index,found",
+      "headers": {
+        "Authorization": "Basic ZXNtLXUxOkVzbS1wYXNzLTEyMzQh",
+        "securitytenant": "__user__"
+      },
+      "status": 200,
+      "response": {
+        "_index": ".kibana_-1293923990_esmu1_1",
+        "found": true
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req": "POST /_bulk?refresh=true&filter_path=errors,items.*._index,items.*.status",
+      "raw": "{\"index\":{\"_index\":\"\\u002ekibana\",\"_id\":\"esc\"}}\n{\"type\":\"b\"}\n",
+      "headers": {
+        "Authorization": "Basic ZXNtLXUxOkVzbS1wYXNzLTEyMzQh",
+        "securitytenant": "esm-t1",
+        "Content-Type": "application/x-ndjson"
+      },
+      "status": 200,
+      "response": {
+        "errors": false,
+        "items": [
+          {
+            "index": {
+              "_index": ".kibana_-1293924021_esmt1_1",
+              "status": 201
+            }
+          }
+        ]
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req": "POST /_mget?filter_path=docs._index,docs._id,docs.found",
+      "body": {
+        "docs": [
+          {
+            "_index": ".kibana",
+            "_id": "esc"
+          }
+        ]
+      },
+      "headers": {
+        "Authorization": "Basic ZXNtLXUxOkVzbS1wYXNzLTEyMzQh",
+        "securitytenant": "esm-t1"
+      },
+      "status": 200,
+      "response": {
+        "docs": [
+          {
+            "_index": ".kibana_-1293924021_esmt1_1",
+            "_id": "esc",
+            "found": true
+          }
+        ]
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req": "PUT /%3C.kibana%3E/_doc/math?refresh=true&filter_path=_index,result,error",
+      "body": {
+        "type": "b"
+      },
+      "headers": {
+        "Authorization": "Basic ZXNtLXUxOkVzbS1wYXNzLTEyMzQh",
+        "securitytenant": "esm-t1"
+      },
+      "status": 201,
+      "response": {
+        "_index": ".kibana_-1293924021_esmt1_1",
+        "result": "created"
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req": "POST /_msearch?filter_path=responses.hits.total,responses.error.type",
+      "raw": "{\"index\":\"\\u002ekibana\"}\n{}\n",
+      "headers": {
+        "Authorization": "Basic ZXNtLXUxOkVzbS1wYXNzLTEyMzQh",
+        "securitytenant": "esm-t1",
+        "Content-Type": "application/x-ndjson"
+      },
+      "status": 200,
+      "response": {
+        "responses": [
+          {
+            "hits": {
+              "total": {
+                "value": 2,
+                "relation": "eq"
+              }
+            }
+          }
+        ]
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req": "POST /.kibana/_search?scroll=1m&size=1&filter_path=_scroll_id,hits.total,hits.hits._index",
+      "body": {
+        "sort": [
+          "_doc"
+        ]
+      },
+      "headers": {
+        "Authorization": "Basic ZXNtLXUxOkVzbS1wYXNzLTEyMzQh",
+        "securitytenant": "esm-t1"
+      },
+      "stash": {
+        "sid": "_scroll_id"
+      },
+      "mask": [
+        "_scroll_id"
+      ],
+      "status": 200,
+      "response": {
+        "_scroll_id": "FGluY2x1ZGVfY29udGV4dF91dWlkDXF1ZXJ5QW5kRmV0Y2gBFnBBbTJ1alUxU2tXWThSVDVMNWhZeFEAAAAAAAAAEhZYQXJrRmpVeFRTcXI0d29jaEpwdENBAQEZLmtpYmFuYV8tMTI5MzkyNDAyMV9lc210MQ==",
+        "hits": {
+          "total": {
+            "value": 2,
+            "relation": "eq"
+          },
+          "hits": [
+            {
+              "_index": ".kibana_-1293924021_esmt1_1"
+            }
+          ]
+        }
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req": "POST /_search/scroll?filter_path=hits.hits._index,error.type",
+      "body": {
+        "scroll": "1m",
+        "scroll_id": "${sid}"
+      },
+      "headers": {
+        "Authorization": "Basic ZXNtLXUxOkVzbS1wYXNzLTEyMzQh",
+        "securitytenant": "esm-t1"
+      },
+      "status": 200,
+      "response": {},
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req": "POST /_search/scroll?filter_path=hits.hits._index,error.type",
+      "body": {
+        "scroll": "1m",
+        "scroll_id": "${sid}"
+      },
+      "headers": {
+        "Authorization": "Basic ZXNtLXUxOkVzbS1wYXNzLTEyMzQh"
+      },
+      "status": 200,
+      "response": {},
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req": "DELETE /_search/scroll?filter_path=succeeded",
+      "body": {
+        "scroll_id": "${sid}"
+      },
+      "headers": {
+        "Authorization": "Basic ZXNtLXUxOkVzbS1wYXNzLTEyMzQh"
+      },
+      "status": 403,
+      "response": {
+        "error": {
+          "root_cause": [
+            {
+              "type": "security_exception",
+              "reason": "no permissions for [indices:data/read/scroll/clear] and User [name=esm-u1, backend_roles=[], requestedTenant=null]"
+            }
+          ],
+          "type": "security_exception",
+          "reason": "no permissions for [indices:data/read/scroll/clear] and User [name=esm-u1, backend_roles=[], requestedTenant=null]"
+        },
+        "status": 403
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req": "POST /_msearch?filter_path=responses.hits.total,responses.error.type",
+      "raw": "{\"index\":\".kibana\"}\n{}\n{\"index\":\"esm-x\"}\n{}\n",
+      "headers": {
+        "Authorization": "Basic ZXNtLXUxOkVzbS1wYXNzLTEyMzQh",
+        "securitytenant": "esm-t1",
+        "Content-Type": "application/x-ndjson"
+      },
+      "status": 200,
+      "response": {
+        "responses": [
+          {
+            "hits": {
+              "total": {
+                "value": 2,
+                "relation": "eq"
+              }
+            }
+          },
+          {
+            "error": {
+              "type": "security_exception"
+            }
+          }
+        ]
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req": "POST /_msearch?filter_path=responses.hits.total,responses.error.type",
+      "raw": "{\"index\":\".kibana\"}\n{}\n{\"index\":\"esm-x\"}\n{}\n",
+      "headers": {
+        "Authorization": "Basic ZXNtLXUyOkVzbS1wYXNzLTEyMzQh",
+        "securitytenant": "esm-t1",
+        "Content-Type": "application/x-ndjson"
+      },
+      "status": 200,
+      "response": {
+        "responses": [
+          {
+            "error": {
+              "type": "security_exception"
+            }
+          },
+          {
+            "hits": {
+              "total": {
+                "value": 1,
+                "relation": "eq"
+              }
+            }
+          }
+        ]
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req": "POST /_bulk?filter_path=errors,items.*._index,items.*.status,items.*.error.type",
+      "raw": "{\"index\":{\"_index\":\".kibana\",\"_id\":\"m1\"}}\n{\"type\":\"b\"}\n{\"index\":{\"_index\":\"esm-x\",\"_id\":\"m2\"}}\n{\"type\":\"b\"}\n",
+      "headers": {
+        "Authorization": "Basic ZXNtLXUxOkVzbS1wYXNzLTEyMzQh",
+        "securitytenant": "esm-t1",
+        "Content-Type": "application/x-ndjson"
+      },
+      "skip": "OpenSearch writes the tenant user's .kibana item into the global tenant's .kibana (its shard request is intercepted but not moved); roll moves it to the tenant",
+      "status": 200,
+      "response": {
+        "errors": true,
+        "items": [
+          {
+            "index": {
+              "_index": ".kibana",
+              "status": 201
+            }
+          },
+          {
+            "index": {
+              "_index": "esm-x",
+              "status": 403,
+              "error": {
+                "type": "security_exception"
+              }
+            }
+          }
+        ]
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req": "POST /_mget?filter_path=docs._index,docs._id,docs.found,docs.error.type",
+      "body": {
+        "docs": [
+          {
+            "_index": ".kibana",
+            "_id": "esc"
+          },
+          {
+            "_index": "esm-x",
+            "_id": "1"
+          }
+        ]
+      },
+      "headers": {
+        "Authorization": "Basic ZXNtLXUxOkVzbS1wYXNzLTEyMzQh",
+        "securitytenant": "esm-t1"
+      },
+      "skip": "OpenSearch moves the item to the tenant's alias but reads it as a missing index; roll reads the tenant's document",
+      "status": 200,
+      "response": {
+        "docs": [
+          {
+            "_index": ".kibana_-1293924021_esmt1",
+            "_id": "esc",
+            "error": {
+              "type": "index_not_found_exception"
+            }
+          },
+          {
+            "_index": "esm-x",
+            "_id": "1",
+            "error": {
+              "type": "security_exception"
+            }
+          }
+        ]
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req": "POST /_mget?filter_path=docs._index,docs._id,docs.found,docs.error.type",
+      "body": {
+        "docs": [
+          {
+            "_index": ".kibana",
+            "_id": "esc"
+          },
+          {
+            "_index": "esm-x",
+            "_id": "1"
+          }
+        ]
+      },
+      "headers": {
+        "Authorization": "Basic ZXNtLXUyOkVzbS1wYXNzLTEyMzQh",
+        "securitytenant": "esm-t1"
+      },
+      "status": 200,
+      "response": {
+        "docs": [
+          {
+            "_index": ".kibana",
+            "_id": "esc",
+            "error": {
+              "type": "security_exception"
+            }
+          },
+          {
+            "_index": "esm-x",
+            "_id": "1",
+            "found": true
+          }
+        ]
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req": "DELETE /.kibana,esm-x,.kibana_-1293924021_esmt1_1,.kibana_-1293923990_esmu1_1,.kibana_2079565844_esmu4t_1?filter_path=acknowledged",
+      "status": 200,
+      "response": {
+        "acknowledged": true
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req": "DELETE /_plugins/_security/api/internalusers/esm-u1",
+      "status": 200,
+      "response": {
+        "status": "OK",
+        "message": "'esm-u1' deleted."
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req": "DELETE /_plugins/_security/api/internalusers/esm-u2",
+      "status": 200,
+      "response": {
+        "status": "OK",
+        "message": "'esm-u2' deleted."
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req": "DELETE /_plugins/_security/api/internalusers/esm-u4",
+      "status": 200,
+      "response": {
+        "status": "OK",
+        "message": "'esm-u4' deleted."
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req": "DELETE /_plugins/_security/api/roles/esm-rw",
+      "status": 200,
+      "response": {
+        "status": "OK",
+        "message": "'esm-rw' deleted."
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req": "DELETE /_plugins/_security/api/roles/esm-kib",
+      "status": 200,
+      "response": {
+        "status": "OK",
+        "message": "'esm-kib' deleted."
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req": "DELETE /_plugins/_security/api/tenants/esm-t1",
+      "status": 200,
+      "response": {
+        "status": "OK",
+        "message": "'esm-t1' deleted."
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req": "DELETE /_plugins/_security/api/tenants/esm-u4-t",
+      "status": 200,
+      "response": {
+        "status": "OK",
+        "message": "'esm-u4-t' deleted."
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
+    },
+    {
+      "req": "DELETE /_plugins/_security/api/tenants/esm-u4-u",
+      "status": 200,
+      "response": {
+        "status": "OK",
+        "message": "'esm-u4-u' deleted."
+      },
+      "response_headers": {
+        "content-type": "application/json; charset=UTF-8"
+      }
+    }
+  ]
+}

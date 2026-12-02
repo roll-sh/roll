@@ -520,6 +520,9 @@ pub struct Effective {
     /// A linked OpenSearch cluster's user: the names it never reaches, whatever a role's or the
     /// ceiling's patterns say ([`off_limits_to_links`]). `None` for everyone else.
     pub off_limits: Option<std::collections::HashSet<String>>,
+    /// An OpenSearch user's view of the other users' private Dashboards tenants: their indices,
+    /// which its index privileges never reach ([`opensearch::tenants::others_private`]).
+    pub others_private: Option<std::collections::HashSet<String>>,
 }
 
 /// What a linked cluster's user never reaches here: dot-prefixed, hidden and restricted indices,
@@ -593,6 +596,9 @@ impl Effective {
     /// Whether `index` is off limits to the principal ([`Effective::off_limits`]): a name in the
     /// set, or a dot-prefixed name that isn't a reachable data stream's backing index.
     fn off_limits(&self, index: &str) -> bool {
+        if self.others_private.as_ref().is_some_and(|o| opensearch::tenants::is_private_of(o, index)) {
+            return true;
+        }
         let Some(off) = &self.off_limits else { return false };
         // A data stream's `::failures` or `::data` selector is the data stream's.
         let index = index.strip_suffix("::failures").or_else(|| index.strip_suffix("::data")).unwrap_or(index);
@@ -797,7 +803,11 @@ pub fn effective(file: &FileRoles, st: &crate::meta::ClusterState, p: &Principal
     }
     let off_limits = matches!(&p.kind, AuthKind::OpenSearch(id) if id.link.is_some()).then(|| off_limits_to_links(st));
     let failure_parents = st.metadata.data_streams.values().flat_map(|d| d.failure_indices.iter().map(|i| (i.clone(), d.name.clone()))).collect();
-    Effective { own, limited_by, also, parents, history_aliases, failure_parents, dialect: st.metadata.dialect, off_limits }
+    let others_private = match &p.kind {
+        AuthKind::OpenSearch(id) => opensearch::tenants::others_private(st, p, id),
+        _ => None,
+    };
+    Effective { own, limited_by, also, parents, history_aliases, failure_parents, dialect: st.metadata.dialect, off_limits, others_private }
 }
 
 /// Read APIs whose wildcard index expressions Elasticsearch expands to the indices the user

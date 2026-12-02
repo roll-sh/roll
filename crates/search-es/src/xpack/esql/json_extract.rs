@@ -153,8 +153,8 @@ fn bracket(chars: &[char], b: usize, err: &dyn Fn(String, usize) -> String) -> R
     Ok((Seg::Index(n as u32), close + 1))
 }
 
-/// `Integer.parseInt(s)`: an optional sign, then decimal digits of any script.
-fn parse_int(s: &str) -> Option<i32> {
+/// `Integer.parseInt(s)`: an optional sign, then decimal digits of any script in the basic plane.
+pub(crate) fn parse_int(s: &str) -> Option<i32> {
     let (neg, digits) = match s.as_bytes().first()? {
         b'-' => (true, &s[1..]),
         b'+' => (false, &s[1..]),
@@ -164,8 +164,9 @@ fn parse_int(s: &str) -> Option<i32> {
         return None;
     }
     let mut n: i64 = 0;
-    for c in digits.chars() {
-        let d = search_painless::java_digit(c as i32, 10);
+    // Java reads UTF-16 units: a digit outside the basic plane is two units, neither a digit.
+    for u in digits.encode_utf16() {
+        let d = search_painless::java_digit(u as i32, 10);
         if d < 0 {
             return None;
         }
