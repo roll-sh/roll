@@ -4495,7 +4495,8 @@ with no change waking its preview at the next pass (#1600).
 
 Landed from it: CI into a private preview by its own OIDC token, `bypass_issuers` verified by
 `roll-oidc` with the shared-issuer rule, never on a fork's preview (#1652; roll apps' `pv-` gate
-takes `access.bypass_issuers` once their side lands, and previews sends it only then).
+takes `access.bypass_issuers` once their side lands, and previews sends it only then); and
+`roll preview notes --post` and `--reply` (#1665).
 
 Ranked again on 2026-12-02, evening, after a twentieth review (ten findings; read on `main` and
 #1652). Of them:
@@ -4530,8 +4531,7 @@ Ranked again on 2026-12-02, evening, after a twentieth review (ten findings; rea
    and `repository_owner_id` claims stored on the mirror's link, and only a connected link
    counts.
 6. **@mentions on notes and mail to the whole thread** (Vercel's comments).
-7. **A masked key carried to its foreign keys** (#1678) and **`roll preview notes` posting and
-   replying** (#1665), landing.
+7. **A masked key carried to its foreign keys** (#1678), landing.
 
 Blocked on other threads or unowned:
 
