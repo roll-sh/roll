@@ -1,6 +1,7 @@
 mod access;
 mod token_test;
 mod mcp_install;
+mod mcp_catalogue;
 mod mcp_upstream;
 mod agent;
 mod automation;
