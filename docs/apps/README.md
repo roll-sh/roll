@@ -3640,7 +3640,7 @@ copy as above, then the target keeps taking the source's changes until a cutover
   cutover only stops what this environment writes: another app writing to the source (the old
   platform's, a worker elsewhere) must be stopped first, or `caught_up` waits on it and
   `source_quiet` refuses. It's
-  `deploy` (it redeploys production), the cancel `write`, the status `read`; both are audited
+  `deploy` (it redeploys production), the cancel `deploy` on production and `write` elsewhere (as starting a copy is), the status `read`; both are audited
   (`audit.data.copy_cutover` with each step's outcome, `audit.data.copy_canceled`). There's no
   MCP tool: when to move production onto another database is a person's call.
 - **Canceling** (`DELETE …/data/copy/{copy}`, `--cancel <copy>`) ends the follow as above and

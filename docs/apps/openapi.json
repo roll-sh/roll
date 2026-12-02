@@ -2459,7 +2459,7 @@
         "tags": [
           "services"
         ],
-        "x-roll-action": "write"
+        "x-roll-action": "deploy*"
       },
       "get": {
         "description": "Answers `CopyFollow`: a copy that follows its source (`{copy}` is its job), and how far behind it the target is now, as the target's subscription reads it (`lag`, null while it copies or ends). 404 for a copy that doesn't follow, or once it's cut over or canceled.",
