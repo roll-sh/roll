@@ -1211,8 +1211,12 @@ impl Secrets {
     pub(crate) fn requeue_lapsed_leaks(&self) -> Result<usize> {
         let now = self.db.now_ms()?;
         let lapsed = now - crate::sweep::LIVE_ROTATION_HELD_MS;
-        let (n, spent): (usize, Vec<(String, Option<String>, Option<String>, Option<String>)>) = self.db.write(|c| {
-            let rows: Vec<(String, String, i64, i64, String, Option<String>, Option<String>, Option<String>)> = c.query(
+        // Where a failed one is kept: project, environment's slug, folder, key.
+        type Place = (String, Option<String>, Option<String>, Option<String>);
+        // A lapsed claim: environment id, credential, claimed at, attempts, then its place.
+        type Lapsed = (String, String, i64, i64, String, Option<String>, Option<String>, Option<String>);
+        let (n, spent): (usize, Vec<Place>) = self.db.write(|c| {
+            let rows: Vec<Lapsed> = c.query(
                 "SELECT l.env_id, l.credential, l.at, COALESCE(l.attempts, 0), l.project_id, e.slug, l.path, l.key FROM leak_rotations l LEFT JOIN environments e ON e.id = l.env_id AND e.forgotten_at IS NULL
                  WHERE l.state = 'claimed' AND l.credential LIKE 'live:%' AND l.at <= ? LIMIT 100",
                 [lapsed],
