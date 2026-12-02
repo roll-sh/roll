@@ -5408,10 +5408,14 @@ scp -P 2222 dump.sql shop-prod@roll.example.com:/tmp/  # sftp's protocol (OpenSS
   can't keep everyone out, 10 signed-in connections per person and 10 sessions per
   connection (OpenSSH's MaxSessions); 10 s to send the banner and 20 s to sign in, 6 tries a connection
   (refused keys offered without a signature count too: the seventh ends the connection),
-  rejections taking 500 ms; a connection that ends without signing in after a key that's
-  nobody's or a username that can't be one counts once in roll accounts' durable throttle (30 per
+  rejections taking 500 ms; a connection that ends without signing in after offering a key
+  (anybody's or nobody's) or a username that can't be one counts once in roll accounts' durable throttle (30 per
   address in 10 minutes, on every node), past which every key is refused there. A client that
-  offers its agent's keys in turn until one signs in counts nothing. Keepalives every 30 s (four unanswered end it); a session ends after 10
+  offers its agent's keys in turn until one signs in counts nothing there, but the other keys a
+  person's connections offer count against them: past 30 distinct ones in 10 minutes on a node
+  (an agent offers the same few every time), their sign-ins are refused until the window ends,
+  so a signed-in person can't ask whether every key is registered. A connection that has offered
+  more than 7 keys, accepted or not, ends. Keepalives every 30 s (four unanswered end it); a session ends after 10
   minutes with no byte either way and after 8 hours whatever it does (its command with it, as
   above), a connection after 8 hours.
   What a client sends waits in bounded buffers: 32 KiB packets, 100 of them a channel, then up

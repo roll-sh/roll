@@ -70,6 +70,11 @@ const PER_CONNECTION: usize = 10;
 /// Keys a connection may offer that are refused (OpenSSH's MaxAuthTries): russh doesn't count
 /// offers without a signature toward its own `max_auth_attempts`.
 const REFUSALS: u32 = 6;
+/// Other keys than the one that signed in that one person's connections may offer on a node in
+/// [`PROBE_WINDOW`] (each answer says whether a key is registered; a client's agent offers the same
+/// few every time): past it their sign-ins are refused until the window ends.
+const PROBES: usize = 30;
+const PROBE_WINDOW: Duration = Duration::from_secs(600);
 /// How often a signed-in connection's key is looked up again.
 const RECHECK: Duration = Duration::from_secs(60);
 /// How long a connection has to send its banner…
@@ -227,7 +232,7 @@ impl Apps {
                 let Some((place, pre_auth)) = limits.connect(ip, roll()) else { return };
                 let signed = Arc::new(Mutex::new(None));
                 let keys = apps.ssh_keys();
-                let conn = Conn { apps, limits, ip, signed: signed.clone(), person: None, dest: None, waiting: HashMap::new(), sessions: 0, refused: 0, pre_auth: Some(pre_auth), _place: place };
+                let conn = Conn { apps, limits, ip, signed: signed.clone(), person: None, dest: None, waiting: HashMap::new(), sessions: 0, refused: 0, offered: Vec::new(), pre_auth: Some(pre_auth), _place: place };
                 let running = match tokio::time::timeout(BANNER, russh::server::run_stream(config, socket, conn)).await {
                     Ok(Ok(r)) => r,
                     _ => return,
@@ -364,6 +369,8 @@ struct Limits {
     pre_auth: Mutex<PreAuth>,
     /// What each signed-in person's sessions hold past [`INBOX`] ([`PERSON_SPILL`]).
     spill_by_person: Mutex<HashMap<String, Arc<AtomicUsize>>>,
+    /// The other keys each person's connections offered ([`PROBES`]), since when.
+    probes_by_person: Mutex<HashMap<String, (std::time::Instant, std::collections::HashSet<String>)>>,
 }
 
 impl Limits {
@@ -392,6 +399,26 @@ impl Limits {
     /// What `person`'s sessions hold past [`INBOX`] on this node, shared by their connections.
     fn spill_of(&self, person: &str) -> Arc<AtomicUsize> {
         self.spill_by_person.lock().entry(person.to_string()).or_default().clone()
+    }
+
+    /// `others` (fingerprints a connection offered besides the one that signs `person` in)
+    /// counted against their [`PROBES`]: whether they're still within it.
+    fn probed<'a>(&self, person: &str, others: impl Iterator<Item = &'a String>) -> bool {
+        let mut m = self.probes_by_person.lock();
+        let now = std::time::Instant::now();
+        m.retain(|_, (since, _)| now.duration_since(*since) < PROBE_WINDOW);
+        let mut others = others.peekable();
+        if others.peek().is_none() {
+            return m.get(person).is_none_or(|(_, seen)| seen.len() <= PROBES);
+        }
+        let (_, seen) = m.entry(person.to_string()).or_insert_with(|| (now, Default::default()));
+        for k in others {
+            if seen.len() > PROBES {
+                break;
+            }
+            seen.insert(k.clone());
+        }
+        seen.len() <= PROBES
     }
 
     fn sign_in(self: &Arc<Self>, person: &str) -> Option<Place> {
@@ -495,8 +522,11 @@ struct Conn {
     /// Keys or usernames refused so far (past [`REFUSALS`] it ends). A connection that refused any and
     /// then ends without signing in counts once against the address (on drop), so a client
     /// offering every key in its agent counts as one try, and one whose second key signs in counts
-    /// as none.
+    /// against the person's [`PROBES`] only.
     refused: u32,
+    /// The keys offered or tried so far, each once (past [`REFUSALS`] + 1 it ends: accepted
+    /// offers say a key is someone's as surely as refused ones say it isn't).
+    offered: Vec<String>,
     /// Its place among connections not signed in yet ([`PRE_AUTH`], [`PRE_AUTH_PER_SOURCE`]),
     /// until it signs in.
     pre_auth: Option<Place>,
@@ -505,7 +535,8 @@ struct Conn {
 
 impl Drop for Conn {
     fn drop(&mut self) {
-        if self.refused > 0 && self.person.is_none()
+        // Keys offered and accepted count too: each said a key is someone's.
+        if (self.refused > 0 || !self.offered.is_empty()) && self.person.is_none()
             && let Some(keys) = self.apps.ssh_keys()
         {
             let ip = self.ip;
@@ -524,6 +555,9 @@ impl Conn {
             return Ok(None);
         }
         let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
+        if !self.offered.contains(&fingerprint) {
+            self.offered.push(fingerprint.clone());
+        }
         let found = match Dest::parse(user) {
             Some(d) => match keys.person(&fingerprint, used).await {
                 Ok(p) => p.map(|p| (p, d)),
@@ -541,11 +575,10 @@ impl Conn {
     /// Accept, or refuse; past [`REFUSALS`] the connection ends (probing keys one by one costs a
     /// connection each six).
     fn refuse_or(&self, accept: bool) -> std::result::Result<Auth, russh::Error> {
-        match (accept, self.refused > REFUSALS) {
-            (true, _) => Ok(Auth::Accept),
-            (false, true) => Err(russh::Error::Disconnect),
-            (false, false) => Ok(Auth::reject()),
+        if self.refused > REFUSALS || self.offered.len() > REFUSALS as usize + 1 {
+            return Err(russh::Error::Disconnect);
         }
+        Ok(if accept { Auth::Accept } else { Auth::reject() })
     }
 
     /// Start a session channel: `command` (none: a login shell) through the gated exec route,
@@ -590,9 +623,16 @@ impl russh::server::Handler for Conn {
             Ok(None) => return self.refuse_or(false),
             Err(()) => return Ok(Auth::reject()),
         };
+        // The other keys this connection offered count against the person: signing in doesn't
+        // make probing others' keys free. Past their budget it's a failed sign-in.
+        let fingerprint = key.public_key.fingerprint(HashAlg::Sha256).to_string();
+        if !self.limits.probed(&person, self.offered.iter().filter(|f| **f != fingerprint)) {
+            self.refused += 1;
+            return self.refuse_or(false);
+        }
         // Their other connections count here only: it isn't a failed sign-in.
         let Some(place) = self.limits.sign_in(&person) else { return Ok(Auth::reject()) };
-        *self.signed.lock() = Some(Signed { fingerprint: key.public_key.fingerprint(HashAlg::Sha256).to_string(), person: person.clone() });
+        *self.signed.lock() = Some(Signed { fingerprint, person: person.clone() });
         self.person = Some((person, place));
         self.dest = Some(dest);
         self.pre_auth = None;
