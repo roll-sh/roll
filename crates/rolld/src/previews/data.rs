@@ -2253,7 +2253,7 @@ mod tests {
             "SELECT string_agg(o.id || ':' || u.id, ',' ORDER BY o.id) FROM fk.orders o JOIN fk.users u ON u.email = o.customer_email",
             "SELECT string_agg(v.id || ':' || u.id, ',' ORDER BY v.id) FROM fk.visits v JOIN fk.users u ON u.email = v.email",
             "SELECT string_agg(u.id::text, ',' ORDER BY u.id) FROM fk.profiles p JOIN fk.users u ON u.email = p.email",
-            "SELECT string_agg(f.id || ':' || a.email || '>' || b.email, ',' ORDER BY f.id) FROM fk.follows f JOIN fk.users a ON a.email = f.follower JOIN fk.users b ON b.email = f.followee",
+            "SELECT string_agg(f.id || ':' || a.id || '>' || b.id, ',' ORDER BY f.id) FROM fk.follows f JOIN fk.users a ON a.email = f.follower JOIN fk.users b ON b.email = f.followee",
             "SELECT string_agg(i.id || ':' || a.n, ',' ORDER BY i.id) FROM fk.invoices i JOIN fk.accounts a USING (region, code)",
             "SELECT string_agg(p.id || ':' || a.n, ',' ORDER BY p.id) FROM fk.payments p JOIN fk.accounts a USING (region, code)",
             "SELECT string_agg(l.id || ':' || b.n, ',' ORDER BY l.id) FROM fk.lockers l JOIN fk.badges b ON b.code = l.badge",
@@ -2268,8 +2268,9 @@ mod tests {
         drop(parent);
 
         // `email` is carried over `orders`' own `redact`, into a partition, through a key `ON
-        // UPDATE RESTRICT` (over its own `hash`) and on to the columns that reference it: a person's email address reads
-        // the same in every table, and each table's row joins the rows it joined before.
+        // UPDATE RESTRICT` (over its own `hash`) and on to the columns that reference it: a
+        // person's email address reads the same in every table, and each table's row joins the
+        // rows it joined before.
         let branch = server.branch("pv_fk", &rules, "rpv-fk-salt").await;
         for (j, before) in JOINS.iter().zip(&joins) {
             assert_eq!(&rows(&branch, j).await, before, "{j}");
