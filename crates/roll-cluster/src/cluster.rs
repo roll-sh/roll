@@ -1078,6 +1078,13 @@ impl Cluster {
         self.inner.backend()?.holder(key)
     }
 
+    /// Who holds `key` by the backend's rule: [`Holder::Free`] for no lease, a released or an
+    /// expired one; `live` when another holder heartbeated recently. Never takes it. Blocks on
+    /// the backend.
+    pub fn lease_holder(&self, key: &str) -> Result<Holder> {
+        self.inner.backend()?.lookup(key)
+    }
+
     /// Which backend this node runs on (`memory`, `postgres`, `dynamodb`).
     pub fn backend_name(&self) -> &'static str {
         self.inner.backend.name()

@@ -520,6 +520,93 @@ How it works:
 
 Chat messages that reach an agent aren't marked yet (`## Next`).
 
+### Flow guard
+
+An agent is dangerous when it has three things at once, Simon Willison's "lethal trifecta": it
+read text someone outside wrote (an issue, an upstream's answer), it read private data, and it can
+send data out. The outside text can tell it to send the private data out. Lockdown withholds the
+first; the credential guard catches only what looks like a credential. The flow guard watches the
+combination, as Snyk's toxic-flow analysis (formerly Invariant) and small MCP gateways tag tools
+as untrusted, private or egress. roll sees its own tools and the gateway's upstream tools in one
+place, which no single MCP server can.
+
+When a token has read outside text and private data within the last hour, an agent's call that
+sends data out asks a person first, whatever the token's rules allow (`roll_access::flow`). It never
+widens anything: a call the rules refuse is refused, one they ask about asks as before, and one a
+guardrail refuses (the policy's `never`, docs/permissions.md "Guardrails") is refused whatever the
+token read: the guardrail is checked first.
+
+**The marks.** Two marks per grant, never per MCP connection (a client names its own `conn_` id):
+every connection and session of one token shares them, and so does a token's exchange family
+(docs/permissions.md's token exchange): a mark is written on the root's whole tree, and a new child
+starts with its parent's, so an agent the guard asked can't send the data out through a fresh
+child, and a sub-agent's reads count for the agent it answers. Each is a pair of columns on the grant's
+row (`untrusted_at`/`untrusted_what`, `private_at`/`private_what`), so the gate reads them in the
+grant lookup it already does on every request.
+- `untrusted`, set by an answer (not a refusal) that holds text from outside roll:
+  - a record marked `"outside": true` anywhere in it (roll's lockdown list above: a stranger's
+    work item, a fork's change, preview or mail, a guest's note);
+  - a field a tool names as anyone's to write (`Tool::outside`: a site's form submissions, search
+    analytics' queries, a chat profile's answer);
+  - anything an upstream MCP server answered through the [gateway](#gateway): a tool's answer, a
+    prompt, a resource, an argument's completions.
+
+  A lockdown connection's answers don't set it: what lockdown withholds never reaches the model.
+- `private`, set by an answer that reads data that isn't public:
+  - a tool that reads a product's data (`tools::reads_data`: Postgres query results, storage
+    objects, search hits and documents, secrets' values, queue and stream messages, logs, roll
+    code's files and diffs, …);
+  - a tool whose route can `reveal`;
+  - an upstream tool pinned `read`, or a resource read, on an upstream roll signs in to (the
+    operator's credential, or each person's own sign-in): one anyone could call without a
+    credential is public.
+
+  It errs toward marking: a repo's file may be public, and still marks.
+- A mark lasts an hour from the last read that set it (`flow::WINDOW_MS`). An agent works on one
+  task for minutes, and what it read stays in its context while it does; a mark that outlived the
+  task would ask about the next one (a long-lived CI token), and a shorter one would let a slow
+  agent wait it out. A mark is written at once the first time and then at most once a minute per
+  node, so a busy agent costs a write a minute (and a mark's hour may end up to a minute early).
+- roll's MCP server sets the marks after each call's answer (`mark_flow` in roll-mcp: only it has
+  the answer parsed), through `Access::mark`. A person's session is never marked (a person, not an
+  agent), and the operator's own connection holds no grant.
+
+**Egress.** A call that can send data where people or systems outside the grant read it. Bodies
+are never parsed for it.
+- A roll tool that reaches outside roll and isn't read-only (`Tool::egress`: `openWorldHint` and
+  not `readOnlyHint`): a webhook or a topic's endpoints, a log drain, a notification and its test,
+  a task's URL, an alert's test delivery, a domain check (its DNS lookup names what it's given),
+  a Git URL, a model provider's call. A fronted set's tool (roll code's) by the same annotations.
+  `McpCall::egress` carries it to the gate.
+- An upstream MCP server's tool that isn't pinned `read`: whatever it's sent leaves roll.
+- A write (`write`, `deploy`) to a public roll code repo: its comments, work items and changes are
+  anyone's to read. The gate asks rolld's `public-repo` resolver, only once a grant has both marks.
+- Not covered: a git push isn't an MCP call (the agent's git does it with the token), so it's the
+  API's and isn't guarded.
+
+**The guard.** In the evaluator, after the rules and the policy's `agents_ask`: when an agent's
+call (`McpCall`, not a quiet probe) that its rules allow is egress, and its grant has both marks,
+the outcome becomes `ask`. The approval says why ("flow guard: …" in its summary, and in its
+`flow`: "this token read outside text (`public__search`, an upstream MCP server's answer) and
+private data (`tracker__search`) in the last hour; this call sends data out (…)"), and so does the
+tool's `approval_pending` answer (`flow`). The audit row's decision is `ask (flow guard)`.
+- Approving runs the call once and lets the same destination (the tool and the resource it's
+  about) through for that grant for the guard's hour (`flow_passes`, written in the same write
+  that uses the approval). The call's row then names the approval, as a remembered rule's does.
+  `remember` is refused on such an approval: the rules allow the call already, so a rule would add
+  nothing.
+- A hop to an owner carries the first node's decision: the owner doesn't ask again.
+- roll's own quiet work for a grant (an MCP Events delivery, a completion) is refused rather than
+  asked, as every ask of it is.
+
+**The policy** (`PUT /v1/access/policy`, the access page's policy, Terraform's
+`roll_access_policy`): `flow_guard` is `ask` (the default), `refuse` (the call is refused, `403
+{"code": "flow_guard", "flow": …}`) or `off`. Calls of the API itself are never guarded: a
+script's flow is the code a person wrote, and CI doesn't read strangers' text to decide what to
+send. An MCP client is a model that does. The default asks for MCP calls because a person can say
+yes in seconds, and refusing would break the common case (reading an issue, then commenting) for
+everyone; an operator who'd rather an agent never sends data out after reading both sets `refuse`.
+
 ### With OAuth (Claude Code, Claude.ai, Cursor, VS Code, …)
 
 Add the server by its URL. The client finds roll's authorization server, registers itself, and
@@ -2473,7 +2560,7 @@ agent connects to, and the others get none of roll's tokens, approvals, lockdown
 
 From a 2026-12-01 comparison of access control (AWS IAM and Access Analyzer, GCP IAM, Policy
 Troubleshooter and PAM, OpenFGA, Teleport, Entra PIM, Snyk's toxic-flow analysis, small
-open-source MCP gateways): items 2 to 8. Which rule allowed or asked a request is done (its audit
+open-source MCP gateways); decided 2026-12-02 where a choice was open (items 2 to 10, each with its reason). Which rule allowed or asked a request is done (its audit
 row and `/check` name it: docs/permissions.md, "Which rule decided").
 
 **Maintenance (not ranked):** every sibling PR's catalogue rows and tools are reviewed as they
@@ -2503,23 +2590,41 @@ code's tools through `/v1/mcp?toolsets=code`, where their session decides throug
 2. **Flow guard for the lethal trifecta** (Snyk's toxic-flow analysis, small open-source
    gateways): a grant that has read outside or private data asks before it sends data out through
    an egress tool or upstream; on by default for MCP calls, ask not refuse (decided 2026-12-01,
-   reversible). In progress on feat/access-flow-guard.
-3. **Agents narrowing their own token for a sub-agent** (RFC 8693 token exchange, AWS session
-   policies, GCP downscoped tokens). In progress on feat/access-token-exchange.
-4. **Who can do X on this resource** (GCP Policy Analyzer, AWS Access Analyzer, OpenFGA
-   ListUsers): `GET /v1/access/reach?product=&resource=&action=` through the evaluator's own
-   matching, plus an `access_who_can` tool.
- 5. **Time-of-day conditions on rules** (GCP IAM conditions on `request.time`): an `hours` window
-   and timezone on a rule or an `agents_ask` entry.
- 6. **A tamper-evident access audit** (CloudTrail log validation): reuse roll-secrets-chain for
-   roll-access's rows, with signed digests and `roll mcp audit verify`. Whether it's worth it is a
-   compliance call.
- 7. **Time-boxed elevation for people and self-deciding approvals** (GCP PAM, Teleport, Entra PIM):
-   designed in docs/members-v1-1.md (D13 to D17), owned by the members/secrets work. Auto-approval
-   is a business call.
- 8. **The user's decisions on Postgres superusers** (found 2026-11-30 with roll secrets): (a) whether a tenant on the hosted fleet ever holds a project's superuser (the dashboard's SQL console, `admin` grants' SQL; Neon never gives it out), since `COPY … TO PROGRAM` is a shell in the compute container; (b) network isolation between computes (today one shared Docker network `roll`, with the host reachable through `host-gateway`; IMDS is blocked by hop limit 1). Meanwhile secrets, apps and previews hand code the branch's owner role (`app_connection_uri`), not the superuser.
- 9. **The user's decisions:** quotas per grant beyond requests a minute (counts or money; ask or refuse past them), and a catalogue of known upstreams in the dashboard (which vendors roll names).
-10. **stdio upstreams in containers** (Docker's MCP Gateway): only through the apps or previews runtime, never on a fleet node; larger, and the user's call before it starts.
+   reversible). PR #1589, being merged with main.
+3. **Time-of-day conditions on rules** (GCP IAM conditions on `request.time`): an `hours` window
+   and timezone on a rule or an `agents_ask` entry, and `at` on check and reach. In progress on
+   feat/access-rule-hours.
+4. **Tenants on the hosted fleet never hold a project's superuser.** Decided 2026-12-02 (safest;
+   reversible): on the hosted fleet the dashboard's SQL console and `admin` grants' SQL run as the
+   database's owner role (the branch's app role), never the superuser, as Neon never hands out its
+   own. Why: `COPY … TO PROGRAM` and the server's files make the superuser a shell in the compute
+   container, and #1605's and #1549's take-backs only guard roll's own sessions. A self-hosted
+   operator keeps the superuser (`SqlAs::Owner` as today). What needs a superuser (extensions
+   outside the trusted list, `pg_stat_statements`' reset) goes through roll's own routes.
+5. **Computes isolated from each other.** Decided 2026-12-02 (safest): one Docker network per
+   project, and no `host-gateway` route unless a compute needs one (first find what a compute
+   reaches through `host.docker.internal` today, and give that a narrower path). Why: today one shared network `roll` lets a shell in one compute
+   reach every other project's compute and whatever the host listens on.
+6. **A tamper-evident access audit** (CloudTrail log validation). Decided 2026-12-02: build it.
+   roll-access's audit rows join a hash chain with signed digests, reusing
+   `crates/roll-secrets-chain` (no I/O, already verified offline by `roll secrets audit verify`),
+   with `roll mcp audit verify` and the digests on sinks. Why: SOC 2 and ISO reviewers ask that an
+   access log can't be edited unseen; the crate exists.
+7. **Quotas per grant beyond requests a minute.** Decided 2026-12-02: counts, not money (billing
+   isn't roll's yet), as an optional count per rule and action a day (`"quota": {"write": 50}`),
+   counted in the gate's own write; past it the request asks a person instead of being refused, so
+   an agent can't run away but a person can let it go on. Money caps wait for billing.
+8. **A catalogue of known upstreams in the dashboard.** Decided 2026-12-02: a static list of
+   vendors that publish an official remote MCP server with OAuth (GitHub, Linear, Sentry,
+   Atlassian, Notion, Stripe, Cloudflare, Supabase), which only pre-fills `POST /v1/mcp/upstreams`
+   (name, URL, auth); every upstream is still reviewed and pinned. Why: naming them commits roll
+   to nothing, and a typed URL is where mistakes happen.
+9. **stdio upstreams in containers** (Docker's MCP Gateway). Decided 2026-12-02: yes, only
+   through roll apps' runtime (customer code never runs on a fleet node), each server in its own
+   container whose only network is the gateway, its tools pinned and held as a remote upstream's
+   are. Larger than the items above.
+10. **Time-boxed elevation for people and self-deciding approvals** (GCP PAM, Teleport, Entra
+    PIM): designed in docs/members-v1-1.md (D13 to D17), owned by the members/secrets work.
 11. **Watched:** SEP-1913 (`sensitiveHint`, `privateHint` and `maliciousActivityHint` annotations, close to lockdown's marks).
 
 12. **Paging is the products'.** No list route takes a cursor (approvals take `limit` only). History

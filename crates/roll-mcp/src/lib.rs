@@ -1253,7 +1253,7 @@ async fn complete(ctx: &Arc<Ctx>, params: &Value) -> Result<Value, String> {
             if let Some(o) = ctx.upstream_items(ItemKind::Prompt).find(|o| o.name == prompt) {
                 let path = format!("/v1/mcp/upstreams/{}/prompts/{}/complete", segment(&o.upstream), segment(&o.item));
                 let body = json!({ "argument": { "name": arg, "value": typed }, "context": { "arguments": params["context"]["arguments"] } });
-                let Ok(envelope) = upstream_read(ctx, &format!("completion/complete:{}", o.name), ("POST /v1/mcp/upstreams/{id}/prompts/{prompt}/complete", path), body, true).await else { return empty };
+                let Ok(envelope) = upstream_read(ctx, &format!("completion/complete:{}", o.name), ("POST /v1/mcp/upstreams/{id}/prompts/{prompt}/complete", path), body, true, false).await else { return empty };
                 let (values, more) = gateway::completion_values(&envelope, ctx.lockdown);
                 return Ok(json!({ "completion": { "values": values, "hasMore": more } }));
             }
@@ -1688,7 +1688,7 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>) -
     };
     // A lookup's answer still reaches the person or the model: the policy's `agents_ask` holds it
     // as it holds the agent's own calls, and refuses rather than asks (`unattended`).
-    on_connection(ctx, &mut ext, McpCall { tool, args: Arc::new(redacted), ip: ctx.ip, elicits: ctx.url_elicitation, client: ctx.client.clone(), connection: None, quiet, unattended: quiet });
+    on_connection(ctx, &mut ext, McpCall { tool, args: Arc::new(redacted), ip: ctx.ip, elicits: ctx.url_elicitation, client: ctx.client.clone(), connection: None, quiet, unattended: quiet, egress: egress(ctx, name) });
     let started = std::time::Instant::now();
     // A credential headed where people and other agents read it is refused before it's sent
     // (guard.rs): a data-loss check, not a permission (the gate decides those).
@@ -1717,11 +1717,15 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>) -
         return Some(refused);
     }
     let mut narrowing = None;
+    // What the answer marks the grant with for the flow guard (`mark_flow`), from where it came.
+    let mut from = AnswerFrom::Fronted;
     let (mut result, route) = if let Some(t) = tools::all().iter().find(|t| t.name == name) {
         outside = t.outside;
         narrowing = t.narrowing();
+        from = AnswerFrom::Roll(t);
         (run(ctx, t, &args, ext).await, format!("{} {}", t.method, t.path))
     } else if let Some(o) = ctx.upstream.iter().find(|o| o.name == name) {
+        from = AnswerFrom::Upstream(o);
         (run_upstream(ctx, o, &args, ext).await, "POST /v1/mcp/upstreams/{id}/tools/{tool}/call".to_string())
     } else {
         let set = ctx.m.sets.iter().find(|s| s.tools().iter().any(|t| t["name"] == name))?;
@@ -1751,6 +1755,8 @@ async fn call_as(ctx: &Arc<Ctx>, name: &str, args: Value, quiet: Option<&str>) -
         s["withheld"] = json!(notice);
         result["content"] = json!([{ "type": "text", "text": notice }]);
     }
+    // Before lockdown takes outside text out: what reaches the model is what marks the grant.
+    mark_flow(ctx, name, &result, outside, from).await;
     if ctx.lockdown && lockdown::withhold(&mut result["structuredContent"]) + lockdown::withhold_fields(&mut result["structuredContent"], outside) > 0 {
         let text = text::fit(text::render(&result["structuredContent"]), narrowing.as_deref());
         if let Some(content) = result["content"].as_array_mut() {
@@ -1807,6 +1813,76 @@ async fn operator_audit(ctx: &Arc<Ctx>, name: &str, route: &str, status: u16, ar
         if let Some(e) = access.store.queue_audit(e) {
             let _ = tokio::task::spawn_blocking(move || access.store.audit(&e)).await;
         }
+    }
+}
+
+/// Where a tool comes from, for the flow guard's marks.
+#[derive(Clone, Copy)]
+enum AnswerFrom<'a> {
+    Roll(&'a tools::Tool),
+    Upstream(&'a gateway::Offered),
+    /// A fronted set's (roll code's): its definition says what it reads.
+    Fronted,
+}
+
+/// Whether a call of `name` sends data out (the flow guard's `egress`, roll_access::flow): a roll
+/// tool's flag, or a fronted set's open-world tool that isn't read-only. An upstream's tool is the
+/// gate's to weigh (what it was pinned as).
+fn egress(ctx: &Ctx, name: &str) -> bool {
+    match tools::all().iter().find(|t| t.name == name) {
+        Some(t) => t.egress(),
+        None => ctx.m.sets.iter().flat_map(|s| s.tools()).find(|t| t["name"] == name).is_some_and(|d| d["annotations"]["openWorldHint"] == true && d["annotations"]["readOnlyHint"] != true),
+    }
+}
+
+/// The flow guard's marks a call's answer sets on its grant (docs/mcp.md, "Flow guard"): text
+/// from outside roll (an outside record, a field anyone can write, anything an upstream answered,
+/// unless lockdown keeps it from the model) and data that isn't public (a product's data, a
+/// revealed value, a read of an upstream that roll signs in to). A person's session is a person,
+/// and the operator holds no grant: neither is marked. Refusals mark nothing.
+async fn mark_flow(ctx: &Ctx, name: &str, result: &Value, outside: &[&str], from: AnswerFrom<'_>) {
+    let (Principal::Grant(g), Some(access)) = (&ctx.principal, &ctx.m.config.access) else { return };
+    if g.kind == roll_auth::GrantKind::Session || result["isError"] == true || result["structuredContent"]["status"] == "approval_pending" {
+        return;
+    }
+    let s = &result["structuredContent"];
+    let untrusted = !ctx.lockdown
+        && match from {
+            AnswerFrom::Upstream(_) => true,
+            _ => outside_record(s) || (!outside.is_empty() && has_field(s, outside)),
+        };
+    let private = match from {
+        AnswerFrom::Roll(t) => t.private(),
+        AnswerFrom::Upstream(o) => o.private && o.action == roll_auth::scope::Action::Read,
+        AnswerFrom::Fronted => tools::reads_data(name),
+    };
+    if untrusted {
+        let what = match from {
+            AnswerFrom::Upstream(_) => format!("{name}, an upstream MCP server's answer"),
+            _ => format!("{name}, text by someone outside"),
+        };
+        access.mark(&g.id, roll_access::flow::Mark::Untrusted, &what).await;
+    }
+    if private {
+        access.mark(&g.id, roll_access::flow::Mark::Private, name).await;
+    }
+}
+
+/// Whether an answer holds an outside record (`"outside": true` anywhere in it).
+fn outside_record(v: &Value) -> bool {
+    match v {
+        Value::Object(o) => o.get("outside") == Some(&Value::Bool(true)) || o.values().any(outside_record),
+        Value::Array(a) => a.iter().any(outside_record),
+        _ => false,
+    }
+}
+
+/// Whether an answer has one of `fields` (a tool's `outside` ones) with something in it.
+fn has_field(v: &Value, fields: &[&str]) -> bool {
+    match v {
+        Value::Object(o) => fields.iter().any(|f| o.get(*f).is_some_and(|x| !x.is_null())) || o.values().any(|x| has_field(x, fields)),
+        Value::Array(a) => a.iter().any(|x| has_field(x, fields)),
+        _ => false,
     }
 }
 
@@ -1902,7 +1978,7 @@ async fn guard_route(ctx: &Arc<Ctx>, method: &str, route: &str, body: Option<Val
     let mut req = req.body(body.map_or(Body::empty(), |b| Body::from(b.to_string()))).map_err(|e| e.to_string())?;
     // rolld keeps `X-Roll-Guard` on roll secrets' routes only for an in-process call carrying this
     // extension with tool "guard" (secrets' #169): keep both if this ever changes.
-    on_connection(ctx, req.extensions_mut(), McpCall { tool: "guard".into(), args: Arc::new(json!({ "route": route })), ip: ctx.ip, elicits: false, client: ctx.client.clone(), connection: None, quiet: true, unattended: false });
+    on_connection(ctx, req.extensions_mut(), McpCall { tool: "guard".into(), args: Arc::new(json!({ "route": route })), ip: ctx.ip, elicits: false, client: ctx.client.clone(), connection: None, quiet: true, unattended: false, egress: false });
     let resp = match ctx.m.api.clone().oneshot(req).await {
         Ok(r) => r,
         Err(e) => match e {},
@@ -1972,7 +2048,7 @@ async fn read_route_as(ctx: &Arc<Ctx>, route: &str, what: &str, args: Value, una
         req = req.header(k, v);
     }
     let mut req = req.body(Body::empty()).map_err(|e| fail(e.to_string()))?;
-    on_connection(ctx, req.extensions_mut(), McpCall { tool: what.into(), args: Arc::new(args), ip: ctx.ip, elicits: false, client: ctx.client.clone(), connection: None, quiet: false, unattended });
+    on_connection(ctx, req.extensions_mut(), McpCall { tool: what.into(), args: Arc::new(args), ip: ctx.ip, elicits: false, client: ctx.client.clone(), connection: None, quiet: false, unattended, egress: false });
     let resp = match ctx.m.api.clone().oneshot(req).await {
         Ok(r) => r,
         Err(e) => match e {},
@@ -2138,7 +2214,7 @@ async fn get_upstream_prompt(ctx: &Arc<Ctx>, o: &gateway::OfferedItem, args: &Va
         return Err(json!({ "code": -32602, "message": format!("not sent: {} holds what looks like {}. A credential sent to another server leaks: keep it in roll secrets.", found.at, found.kind) }));
     }
     let path = format!("/v1/mcp/upstreams/{}/prompts/{}/get", segment(&o.upstream), segment(&o.item));
-    let envelope = upstream_read(ctx, &o.name, ("POST /v1/mcp/upstreams/{id}/prompts/{prompt}/get", path), json!({ "arguments": args }), false).await?;
+    let envelope = upstream_read(ctx, &o.name, ("POST /v1/mcp/upstreams/{id}/prompts/{prompt}/get", path), json!({ "arguments": args }), false, false).await?;
     Ok(gateway::prompt_result(envelope, &o.server, ctx.lockdown))
 }
 
@@ -2150,7 +2226,7 @@ async fn read_upstream_resource(ctx: &Arc<Ctx>, uri: &str) -> Result<Value, Valu
     let (server, item, own) = gateway::upstream_uri(uri).ok_or_else(not_found)?;
     let o = ctx.upstream_items(ItemKind::Resource).find(|o| o.server == server && o.item == item).cloned().ok_or_else(not_found)?;
     let path = format!("/v1/mcp/upstreams/{}/resources/{}/read", segment(&o.upstream), segment(&o.item));
-    let envelope = upstream_read(ctx, &o.name, ("POST /v1/mcp/upstreams/{id}/resources/{resource}/read", path), json!({ "uri": own }), false).await?;
+    let envelope = upstream_read(ctx, &o.name, ("POST /v1/mcp/upstreams/{id}/resources/{resource}/read", path), json!({ "uri": own }), false, o.private).await?;
     Ok(gateway::resource_result(envelope, uri, ctx.lockdown))
 }
 
@@ -2158,7 +2234,9 @@ async fn read_upstream_resource(ctx: &Arc<Ctx>, uri: &str) -> Result<Value, Valu
 /// through the gated router as the caller (the gate decides it and writes its audit row, as for a
 /// call; the operator's is written here), audited as `label`. The route's envelope, or the
 /// JSON-RPC error that says why not (what the upstream said in it withheld under lockdown).
-async fn upstream_read(ctx: &Arc<Ctx>, label: &str, (route, path): (&str, String), body: Value, quiet: bool) -> Result<Value, Value> {
+/// What it answers marks the grant for the flow guard (`mark_upstream_read`); `private`: roll signs
+/// in to the upstream, and what's read is a resource.
+async fn upstream_read(ctx: &Arc<Ctx>, label: &str, (route, path): (&str, String), body: Value, quiet: bool, private: bool) -> Result<Value, Value> {
     let started = std::time::Instant::now();
     let fail = |e: String| json!({ "code": -32603, "message": e });
     let mut req = Request::builder().method("POST").uri(&path).header(header::CONTENT_TYPE, "application/json");
@@ -2167,7 +2245,7 @@ async fn upstream_read(ctx: &Arc<Ctx>, label: &str, (route, path): (&str, String
     }
     let mut req = req.body(Body::from(body.to_string())).map_err(|e| fail(e.to_string()))?;
     let redacted = roll_access::redact::value(&body, "mcp");
-    on_connection(ctx, req.extensions_mut(), McpCall { tool: label.into(), args: Arc::new(redacted.clone()), ip: ctx.ip, elicits: false, client: ctx.client.clone(), connection: None, quiet, unattended: quiet });
+    on_connection(ctx, req.extensions_mut(), McpCall { tool: label.into(), args: Arc::new(redacted.clone()), ip: ctx.ip, elicits: false, client: ctx.client.clone(), connection: None, quiet, unattended: quiet, egress: false });
     let resp = match ctx.m.api.clone().oneshot(req).await {
         Ok(r) => r,
         Err(e) => match e {},
@@ -2185,7 +2263,25 @@ async fn upstream_read(ctx: &Arc<Ctx>, label: &str, (route, path): (&str, String
         return Err(json!({ "code": code, "message": message, "data": data }));
     }
     let bytes = axum::body::to_bytes(resp.into_body(), MAX_ANSWER).await.map_err(|e| fail(e.to_string()))?;
-    serde_json::from_slice::<Value>(&bytes).ok().filter(|e| e["outside"] == true).ok_or_else(|| fail("the gateway's route answered something else".into()))
+    let envelope = serde_json::from_slice::<Value>(&bytes).ok().filter(|e| e["outside"] == true).ok_or_else(|| fail("the gateway's route answered something else".into()))?;
+    mark_upstream_read(ctx, label, private).await;
+    Ok(envelope)
+}
+
+/// The flow guard's marks an upstream's prompt, resource or completion sets (docs/mcp.md, "Flow
+/// guard"): its words are from outside roll (unless lockdown withholds them), and a resource read
+/// from an upstream roll signs in to isn't public.
+async fn mark_upstream_read(ctx: &Ctx, label: &str, private: bool) {
+    let (Principal::Grant(g), Some(access)) = (&ctx.principal, &ctx.m.config.access) else { return };
+    if g.kind == roll_auth::GrantKind::Session {
+        return;
+    }
+    if !ctx.lockdown {
+        access.mark(&g.id, roll_access::flow::Mark::Untrusted, &format!("{label}, an upstream MCP server's answer")).await;
+    }
+    if private {
+        access.mark(&g.id, roll_access::flow::Mark::Private, label).await;
+    }
 }
 
 /// The approval a call waits on, when roll's gate answered it so ([`outcome`]: a refusal with
@@ -2221,8 +2317,10 @@ async fn outcome(tool: &str, narrowing: Option<&[&str]>, resp: Response) -> Valu
         // Waiting on a person is an outcome the agent acts on, not a failure.
         if code == "approval_pending" {
             data["status"] = json!("approval_pending");
+            // The flow guard asked (docs/mcp.md, "Flow guard"): the agent says why to its person.
+            let why = body["flow"].as_str().map(|w| format!(" roll's flow guard asks because {w}.")).unwrap_or_default();
             let text = format!(
-                "This needs the user's approval ({}). Tell them, then call {tool} again with the same arguments and \"approval\": \"{}\" to wait for the decision (without it, the same call still finds its approval and runs once approved).",
+                "This needs the user's approval ({}).{why} Tell them, then call {tool} again with the same arguments and \"approval\": \"{}\" to wait for the decision (without it, the same call still finds its approval and runs once approved).",
                 body["url"].as_str().unwrap_or("the roll dashboard"),
                 body["approval"].as_str().unwrap_or("")
             );

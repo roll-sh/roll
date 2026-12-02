@@ -3,7 +3,7 @@ import { useEffect, useState } from "react";
 import { Link } from "@/components/link";
 import { codeApi, shortId, type Repo, type ReviewRules, type ReviewSettings } from "@/lib/code-api";
 import { clampApprovals, parseGlobs, rulesPatch, tightened } from "@/lib/review";
-import { btn, Connecting, input, Panel, primary } from "../ui";
+import { btn, Connecting, input, Panel, primary, Switch } from "../ui";
 import type { Run } from "./shared";
 
 const TOGGLES: { key: keyof ReviewRules; label: string; hint: string }[] = [
@@ -19,22 +19,7 @@ const TOGGLES: { key: keyof ReviewRules; label: string; hint: string }[] = [
 export function Toggle({ on, onChange, disabled, label, hint }: { on: boolean; onChange: (v: boolean) => void; disabled: boolean; label: string; hint: string }) {
   return (
     <label className={`flex items-start gap-3 ${disabled ? "opacity-60" : "cursor-pointer"}`}>
-      <button
-        type="button"
-        role="switch"
-        aria-checked={on}
-        disabled={disabled}
-        onClick={() => onChange(!on)}
-        className={`relative mt-0.5 inline-flex h-4 w-7 shrink-0 rounded-full border transition-colors duration-200 motion-reduce:transition-none ${
-          on ? "border-accent bg-accent" : "border-line-2 bg-panel-2"
-        }`}
-      >
-        <span
-          className={`absolute top-1/2 size-2.5 -translate-y-1/2 rounded-full bg-fg transition-[left] duration-200 motion-reduce:transition-none ${
-            on ? "left-[14px] bg-white" : "left-[2px]"
-          }`}
-        />
-      </button>
+      <Switch checked={on} onChange={onChange} disabled={disabled} />
       <span className="min-w-0">
         <span className="block text-[13px]">{label}</span>
         <span className="block text-[11px] text-subtle">{hint}</span>

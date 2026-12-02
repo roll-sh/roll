@@ -190,6 +190,19 @@ impl Tool {
         PREPARED.get(self.name).map_or_else(|| self.find_within(self.route().as_ref()), |p| p.within)
     }
 
+    /// It sends data where people or systems outside the caller's grant read it (docs/mcp.md,
+    /// "Flow guard"): it reaches outside roll (`openWorldHint`) and isn't read-only.
+    pub fn egress(&self) -> bool {
+        let a = &self.definition_ref()["annotations"];
+        a["openWorldHint"] == true && a["readOnlyHint"] != true
+    }
+
+    /// What it answers is data that isn't public (the flow guard's private mark): a product's data
+    /// ([`reads_data`]) or a revealed value.
+    pub fn private(&self) -> bool {
+        reads_data(self.name) || self.actions().contains(&Action::Reveal)
+    }
+
     /// Its MCP definition, as `tools/list` shows it.
     pub fn definition(&self) -> Value {
         self.definition_ref().clone()
@@ -1578,7 +1591,7 @@ static TOOLS: &[Tool] = &[
         b("name", Ty::Str, "New name"),
         b("source", Ty::Obj, "Where it's built from (repo or image), as apps_get_service shows it"),
         b("build", Ty::Obj, "Build settings to change"),
-        b("run", Ty::Obj, "Run settings to change (instances, memory, start command, h2c, alerts {memory_pct, error_pct, p95_ms}; schedules [{name, schedule (cron or @daily), command, timezone?, timeout_s?}] runs commands as jobs of the live deployment, replacing the list; health checks health_path, health_every_s, health_failures, or a worker's health_command; rollout {steps, step_s, error_pct, manual?} for gradual rollouts (manual waits for apps_rollout); rebuild_on_base rebuilds the same revision when a base image moves; only size, scale, health checks, timers, alerts, rollout and restarts are write; any other run setting needs deploy, as source and build do; a worker's scale {stream, group, per_instance} needs read on that stream, {vhost, queue, per_instance} (a queue's depth) read on that queue)"),
+        b("run", Ty::Obj, "Run settings to change (instances, memory, start command, h2c, alerts {memory_pct, error_pct, p95_ms}; schedules [{name, schedule (cron or @daily), command, timezone?, timeout_s?}] runs commands as jobs of the live deployment, replacing the list; health checks health_path, health_every_s, health_failures, or a worker's health_command; rollout {steps, step_s, error_pct, manual?} for gradual rollouts (manual waits for apps_rollout); rebuild_on_base rebuilds the same revision when a base image moves; only size, scale, health checks, timers, alerts, rollout and restarts are write; any other run setting needs deploy, as source and build do; a worker's scale {stream, group, per_instance} needs read on that stream, {vhost, queue, per_instance} (a queue's depth) read on that queue, {redis, list|sidekiq|bullmq|celery, due?, per_instance} (a Redis queue's length) read on that Redis)"),
     ]),
     t(
         "apps_deploy",
