@@ -142,6 +142,7 @@ async fn audit_changes(State(a): S, req: axum::extract::Request, next: axum::mid
             status,
             user: Some(by.clone()).filter(|b| b.starts_with("usr_")),
             connection: None,
+            rule: None,
             args: Some(json!({ "by": by })),
             ip,
             duration_ms: 0,
@@ -330,7 +331,10 @@ async fn check(State(a): S, ext: Extensions, Json(c): Json<Check>) -> crate::Res
     if c.rules.is_none() && c.ask_otherwise {
         return Err(Error::BadRequest("ask_otherwise goes with rules: a token's own is the token's".into()));
     }
-    let (scope, ask_otherwise, user) = match (&who, &c.token, c.rules.clone()) {
+    // `named`: the grant the rules are (or would be) and its temporary rules' approvals, to name the
+    // rule that decides ([`crate::store::Grant::decided`]).
+    let now = code_sql::now_ms();
+    let (scope, ask_otherwise, user, named) = match (&who, &c.token, c.rules.clone()) {
         (_, Some(_), Some(_)) => return Err(Error::BadRequest("token or rules, not both: rules are checked as a token nobody made yet".into())),
         (_, None, Some(rules)) => {
             crate::store::check_rules(&rules)?;
@@ -352,13 +356,31 @@ async fn check(State(a): S, ext: Extensions, Json(c): Json<Check>) -> crate::Res
                     g.user.as_deref().map(str::to_string)
                 }
             };
-            (rules, c.ask_otherwise, user)
+            let named = crate::store::Grant { rules: rules.clone(), kind: "token", ..Default::default() };
+            (rules, c.ask_otherwise, user, Some((named, Vec::new())))
         }
-        (Who::Grant(g), None, None) => (g.scope.as_ref().clone(), g.ask_otherwise, g.user.as_deref().map(str::to_string)),
+        (Who::Grant(g), None, None) => {
+            // Decided by the rules the gate decided this request by; named by the stored grant
+            // they're made of (narrowed to reading, when its secret is read-only).
+            let id = g.id.to_string();
+            let stored = blocking(a.clone(), move |a| a.store.get(&id)).await.ok();
+            let named = stored.and_then(|mut s| {
+                let policy = a.policy_now();
+                let (eff, temps) = s.effective(now, |r| policy.asks_again(r));
+                if eff == *g.scope {
+                    return Some((s, temps));
+                }
+                s.read_only();
+                let (eff, temps) = s.effective(now, |r| policy.asks_again(r));
+                (eff == *g.scope).then_some((s, temps))
+            });
+            (g.scope.as_ref().clone(), g.ask_otherwise, g.user.as_deref().map(str::to_string), named)
+        }
         (Who::Grant(_), Some(_), None) => return Err(Error::Forbidden("a token checks only itself".into())),
         (Who::Operator | Who::User(_), Some(id), None) => {
             let g = visible_grant(&a, &who, id).await?;
-            (g.effective_rules(code_sql::now_ms(), |r| a.policy_now().asks_again(r)), g.ask_otherwise, g.user.clone())
+            let (scope, temps) = g.effective(now, |r| a.policy_now().asks_again(r));
+            (scope, g.ask_otherwise, g.user.clone(), Some((g, temps)))
         }
         (Who::Operator, None, None) => return Ok(Json(json!({ "decision": "allow", "why": "the operator may do everything" }))),
         (Who::User(_), None, None) => return Err(Error::BadRequest("name the token to check (token), or the rules one would have (rules)".into())),
@@ -424,24 +446,25 @@ async fn check(State(a): S, ext: Extensions, Json(c): Json<Check>) -> crate::Res
         }
     }
     let asked = action;
-    let mut outcome = if matches!(row.target, catalog::Tgt::AnyGrant) { Outcome::Allow } else { scope.outcome(&target, action) };
+    // `rule`: the one that decided (its index in `scope`).
+    let (mut outcome, mut rule) = if matches!(row.target, catalog::Tgt::AnyGrant) { (Outcome::Allow, None) } else { scope.decide(&target, action) };
     // What else its body needs, as the gate asks it: the weakest decides.
     for more in row.needs_too.zip(c.body.as_ref()).map(|(f, b)| f(b)).unwrap_or_default() {
-        let o = scope.outcome(&target, more);
+        let (o, r) = scope.decide(&target, more);
         if crate::evaluate::rank(o) < crate::evaluate::rank(outcome) {
-            (outcome, action) = (o, more);
+            (outcome, action, rule) = (o, more, r);
         }
     }
-    if let Some((copied, _, _)) = crate::evaluate::copy_outcome(&a, row, &params, &target, (c.body.as_ref(), uri.query()), &scope).await
+    if let Some((copied, _, _, r)) = crate::evaluate::copy_outcome(&a, row, &params, &target, (c.body.as_ref(), uri.query()), &scope).await
         && crate::evaluate::rank(copied) < crate::evaluate::rank(outcome)
     {
-        (outcome, action) = (copied, Action::Reveal);
+        (outcome, action, rule) = (copied, Action::Reveal, r);
     }
     let mut about: (&str, Option<String>) = (row.product, None);
     if let Some(l) = crate::evaluate::lend_outcome(&a, row, &params, c.body.as_ref(), &target, &scope, person).await
         && (crate::evaluate::rank(l.outcome) < crate::evaluate::rank(outcome) || (!l.grants.is_empty() && l.outcome == outcome))
     {
-        (outcome, action) = (l.outcome, l.action);
+        (outcome, action, rule) = (l.outcome, l.action, l.rule);
         about = (l.product, Some(l.id));
     }
     // A person's token on a member product reaches only what their session does too (their
@@ -465,8 +488,10 @@ async fn check(State(a): S, ext: Extensions, Json(c): Json<Check>) -> crate::Res
             return Ok(Json(json!({ "decision": "deny", "why": "the token's person can't do this themselves: a person's token reaches only what their projects and their own resources let them do", "product": row.product, "action": asked, "route": format!("{} {}", row.method, row.route) })));
         }
     }
+    let mut decided = rule.filter(|_| outcome != Outcome::Deny).and_then(|i| named.as_ref().and_then(|(g, temps)| g.decided(&scope, temps, i)));
     if outcome == Outcome::Deny && ask_otherwise && catalog::placement(row, &params).is_none() {
         outcome = Outcome::Ask;
+        decided = Some(crate::decided::Decided::AskOtherwise);
     }
     // What a path resolves to (an endpoint's project, a replica's database) only for what the
     // token reaches.
@@ -478,6 +503,9 @@ async fn check(State(a): S, ext: Extensions, Json(c): Json<Check>) -> crate::Res
         "action": action,
         "resource": resource,
         "route": format!("{} {}", row.method, row.route),
+        // The rule that allowed or asked (docs/permissions.md, "Which rule decided"): none for a
+        // denial.
+        "rule": decided,
     })))
 }
 
@@ -977,6 +1005,7 @@ impl Access {
                 client: None,
                 user: None,
                 connection: None,
+                rule: None,
             });
         }
         Ok(revoked)
@@ -1748,8 +1777,8 @@ async fn people_named(a: &Arc<Access>, events: &[crate::store::AuditEvent]) -> s
 ///
 /// The last columns name the people a row is about by handle (`names`: who acted, and the
 /// resource when it's a person), then the person who did it by id (`user`), then the MCP
-/// connection that made it (`connection`), each after every older column so a spreadsheet's
-/// positions hold.
+/// connection that made it (`connection`), then the rule that allowed or asked (`rule`, as
+/// JSON), each after every older column so a spreadsheet's positions hold.
 pub fn audit_csv(events: &[crate::store::AuditEvent], names: &std::collections::HashMap<String, String>) -> String {
     // Every cell quoted; a formula character is defused at the start and after anything a
     // spreadsheet may split a cell on (`;` in many locales, a tab, `|`), past any spaces.
@@ -1769,7 +1798,7 @@ pub fn audit_csv(events: &[crate::store::AuditEvent], names: &std::collections::
         }
         format!("\"{}\"", out.replace('"', "\"\""))
     }
-    let mut out = String::from("at,token,token_name,source,tool,method,route,product,action,resource,decision,approval,status,ip,duration_ms,client,actor_handle,resource_handle,user,connection\n");
+    let mut out = String::from("at,token,token_name,source,tool,method,route,product,action,resource,decision,approval,status,ip,duration_ms,client,actor_handle,resource_handle,user,connection,rule\n");
     let name = |id: Option<&str>| id.and_then(|id| names.get(id)).cloned().unwrap_or_default();
     for e in events {
         let at = chrono::DateTime::from_timestamp_millis(e.at).map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)).unwrap_or_default();
@@ -1794,6 +1823,7 @@ pub fn audit_csv(events: &[crate::store::AuditEvent], names: &std::collections::
             name(e.resource.as_deref()),
             e.user.clone().unwrap_or_default(),
             e.connection.clone().unwrap_or_default(),
+            e.rule.as_ref().and_then(|r| serde_json::to_string(r).ok()).unwrap_or_default(),
         ];
         out.push_str(&row.iter().map(|c| cell(c)).collect::<Vec<_>>().join(","));
         out.push('\n');
@@ -1861,11 +1891,12 @@ mod csv_tests {
             client: Some("@evil".into()),
             user: None,
             connection: None,
+            rule: None,
         };
         let csv = super::audit_csv(std::slice::from_ref(&e), &Default::default());
         let row = csv.lines().nth(1).unwrap();
         assert!(row.starts_with("\"1970-01-01T00:00:00Z\",\"tok_1\",\"'=HYPERLINK(\"\"https://x.example\"\",\"\"click\"\")\""), "{row}");
-        assert!(row.contains(",\"a,b\",") && row.ends_with(",\"'@evil\",\"\",\"\",\"\",\"\""), "{row}");
+        assert!(row.contains(",\"a,b\",") && row.ends_with(",\"'@evil\",\"\",\"\",\"\",\"\",\"\""), "{row}");
         // A separator inside a cell starts another cell in some spreadsheets: defused there too.
         let e2 = crate::store::AuditEvent { grant_name: Some("x; =HYPERLINK(1)|@a".into()), ..e };
         let row2 = super::audit_csv(&[e2], &Default::default());

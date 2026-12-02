@@ -38,6 +38,16 @@
 //! - **Untrusted answers.** What an upstream answers is text from outside roll: it comes back in
 //!   an envelope marked `outside`, so lockdown withholds it ([`result`]), and never as roll's own
 //!   answer (an upstream can't pose as an approval or a refusal of roll's).
+//! - **Prompts and resources.** A review pins an upstream's prompts and resources (and resource
+//!   templates) as it pins tools, each by a hash of what a client is shown. Each pinned one is
+//!   listed on `/v1/mcp` (`<upstream>__<name>`; a resource at a roll URI, [`URI_PREFIX`]) and read
+//!   through a route of its own (`…/prompts/{prompt}/get`, `…/resources/{resource}/read`), which
+//!   the gate decides as a read of the upstream with the item's name as the `index`, so a rule
+//!   that names some tools names these the same way. What they answer is outside text too.
+//! - **URL elicitation.** The gateway tells an upstream it takes URL elicitation (never forms,
+//!   never sampling). An upstream that answers a tool call by asking the person to open a page
+//!   (an https URL) gets the page passed on to a client that declared URL elicitation; to any
+//!   other client the call fails, saying so ([`elicitations`]).
 
 mod connect;
 mod health;
@@ -51,7 +61,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use health::Outcome;
 use axum::{Json, Router};
-use roll_access::upstreams::{self, Auth, CredentialView, Kept, Pinned, Upstream};
+use roll_access::upstreams::{self, Auth, CredentialView, ItemKind, Kept, Pinned, PinnedItem, Upstream};
 use roll_access::{Access, Error};
 use roll_auth::lockdown;
 use roll_auth::mcp::{CAPABILITIES, CLIENT_INFO, MODERN, VERSION};
@@ -76,8 +86,19 @@ const PAGE_MAX: usize = 2 << 20;
 const CALL_MAX: usize = 8 << 20;
 /// Pages of `tools/list` followed.
 const PAGES_MAX: usize = 8;
-/// Content blocks of a result passed on.
+/// Content blocks of a result passed on (and a prompt's messages, a resource's contents).
 const BLOCKS_MAX: usize = 64;
+/// A resource's bytes passed on (base64), at most.
+const BLOB_MAX: usize = 4 << 20;
+/// Pages followed of `prompts/list`, `resources/list` and `resources/templates/list`, each.
+const ITEM_PAGES_MAX: usize = 4;
+/// Where a pinned resource is listed: `roll://upstream/<upstream>/<resource>/<its own URI>` (a
+/// template's, with its own template after the prefix, so what a client expands names both).
+pub const URI_PREFIX: &str = "roll://upstream/";
+/// JSON-RPC's code for "open a URL first" (2025-11-25's URLElicitationRequiredError).
+pub const URL_ELICITATION_REQUIRED: i64 = -32042;
+/// Pages an upstream may ask a person to open at once.
+const ELICITATIONS_MAX: usize = 4;
 const CREDENTIAL_MAX: usize = 4 << 10;
 
 /// How much of an answer is read, and how long it's waited for.
@@ -192,6 +213,8 @@ struct Live {
 struct Session {
     protocol: String,
     id: Option<String>,
+    /// What the upstream said it offers (`prompts`, `resources`, `completions`): what's listed.
+    caps: Value,
 }
 
 /// Why an upstream didn't answer a request.
@@ -207,8 +230,37 @@ enum Failure {
     Person { code: &'static str, message: String },
     /// It answered 429, or roll is leaving it alone since it did: for how long, when that's known.
     Busy(Option<Duration>),
+    /// It asks the person to open a page before the request can go on (URL elicitation): each
+    /// page as [`elicitations`] read it.
+    Elicit(Vec<Value>),
+    /// It asked for something roll never passes on (a form, or a page that isn't https): roll's words.
+    Asks(String),
     /// Its `roll://` credential doesn't read as whoever chose it: roll's words, and nothing was sent.
     Credential(String),
+}
+
+/// The pages an upstream's elicitation requests ask the person to open (`params` of each
+/// `elicitation/create`), or why roll passes none of them on. Each is `{url, elicitation_id,
+/// upstream_text, outside}`: an https URL with no credentials in it, the upstream's id for it, and
+/// its own words about it (text from outside roll, marked so: lockdown withholds them).
+fn elicitations<'a>(asked: impl Iterator<Item = &'a Value>) -> Result<Vec<Value>, String> {
+    let mut out = Vec::new();
+    for p in asked.take(ELICITATIONS_MAX + 1) {
+        if p["mode"] != "url" {
+            return Err("it asked for something other than a page for the person to open (a form, say), which roll never passes on: only URL elicitation".into());
+        }
+        let url = p["url"].as_str().unwrap_or_default();
+        let parsed = url::Url::parse(url).ok().filter(|u| u.scheme() == "https" && u.host_str().is_some_and(|h| !h.is_empty()) && u.username().is_empty() && u.password().is_none());
+        if parsed.is_none() || url.len() > URL_MAX || url.chars().any(|c| c.is_control() || c.is_whitespace() || lockdown::invisible(c)) {
+            return Err("it asked the person to open a page that isn't an https URL roll passes on".into());
+        }
+        let id: String = p["elicitationId"].as_str().unwrap_or_default().chars().filter(|c| c.is_ascii_graphic()).take(128).collect();
+        out.push(json!({ "url": url, "elicitation_id": id, "upstream_text": clip(p["message"].as_str().unwrap_or_default(), 1000), "outside": true }));
+    }
+    if out.is_empty() || out.len() > ELICITATIONS_MAX {
+        return Err(format!("it asked the person to open no page, or more than {ELICITATIONS_MAX}"));
+    }
+    Ok(out)
 }
 
 impl Failure {
@@ -220,6 +272,8 @@ impl Failure {
             Failure::Person { message, .. } | Failure::Credential(message) => message.clone(),
             Failure::Busy(Some(wait)) => format!("it asked roll to wait (HTTP 429): nothing more is sent to it for {} s", seconds(*wait)),
             Failure::Busy(None) => "it asked roll to wait (HTTP 429), without saying how long".to_string(),
+            Failure::Elicit(_) => "it asks the person to open a page first (URL elicitation), which roll passes on only to a tool call's client that declared it".to_string(),
+            Failure::Asks(why) => why.clone(),
         }
     }
 
@@ -263,11 +317,66 @@ pub struct Offered {
     pub deployment_wide: bool,
 }
 
+/// One of an upstream's prompts or resources (or resource templates) as `/v1/mcp` offers it:
+/// pinned, not hidden, and listed the same by the upstream now.
+#[derive(Clone)]
+pub struct OfferedItem {
+    pub kind: ItemKind,
+    /// `<upstream's name>__<its alias, else its own name>`.
+    pub name: String,
+    /// The upstream's id (what rules name) and its own name at the upstream (what rules and its
+    /// route name, whatever it's listed as).
+    pub upstream: String,
+    pub item: String,
+    /// The upstream's name: what its resources' roll URIs name.
+    pub server: String,
+    /// What's listed: a prompt as `prompts/list` has it, or a resource (or template) at its roll
+    /// URI ([`URI_PREFIX`]).
+    pub definition: Value,
+    pub oauth: bool,
+    /// roll signs in to its upstream: a resource read there isn't public (the flow guard's
+    /// private mark), as [`Offered::private`].
+    pub private: bool,
+    pub project: Option<String>,
+    pub deployment_wide: bool,
+}
+
+impl OfferedItem {
+    pub fn template(&self) -> bool {
+        self.definition.get("uriTemplate").is_some()
+    }
+}
+
+/// What `/v1/mcp` offers of the upstreams now ([`Gateway::offered`]).
+#[derive(Default)]
+pub struct Offer {
+    pub tools: Vec<Offered>,
+    pub items: Vec<OfferedItem>,
+}
+
+/// A roll URI of an upstream's resource ([`URI_PREFIX`]): the upstream's name, the resource's (or
+/// template's) own name there, and the URI it reads at the upstream.
+pub fn upstream_uri(uri: &str) -> Option<(&str, &str, &str)> {
+    let (upstream, rest) = uri.strip_prefix(URI_PREFIX)?.split_once('/')?;
+    let (item, own) = rest.split_once('/')?;
+    Some((upstream, item, own))
+}
+
 /// What an upstream lists now.
 struct Listed {
     tools: Vec<Value>,
     /// Tools that can't be pinned, and why.
     skipped: Vec<(String, &'static str)>,
+    /// Its prompts and resources (and resource templates), each as it lists it.
+    items: Vec<(ItemKind, Value)>,
+    /// Prompts and resources that can't be pinned, and why.
+    skipped_items: Vec<(ItemKind, String, &'static str)>,
+}
+
+impl Listed {
+    fn item(&self, kind: ItemKind, name: &str) -> Option<&Value> {
+        self.items.iter().find(|(k, d)| *k == kind && d["name"] == name).map(|(_, d)| d)
+    }
 }
 
 struct Posted {
@@ -378,6 +487,11 @@ pub fn routes(gateway: Arc<Gateway>) -> Router {
         .route("/v1/mcp/upstreams/{id}/review", post(review))
         .route("/v1/mcp/upstreams/{id}/tools/{tool}/call", post(call))
         .route("/v1/mcp/upstreams/{id}/tools/{tool}/curation", put(curate))
+        .route("/v1/mcp/upstreams/{id}/prompts/{prompt}/get", post(get_prompt))
+        .route("/v1/mcp/upstreams/{id}/prompts/{prompt}/complete", post(complete_prompt))
+        .route("/v1/mcp/upstreams/{id}/resources/{resource}/read", post(read_resource))
+        .route("/v1/mcp/upstreams/{id}/prompts/{prompt}/curation", put(curate_prompt))
+        .route("/v1/mcp/upstreams/{id}/resources/{resource}/curation", put(curate_resource))
         .merge(connect::routes())
         .with_state(gateway)
 }
@@ -429,6 +543,13 @@ async fn list(State(g): G, ext: Extensions, Query(q): Query<HashMap<String, Stri
                     t
                 })
                 .collect();
+            // Its prompts and resources the same way, each a read of it by its own name.
+            let items = a.pinned_items(&up.id)?;
+            let reaches_item = |g: &roll_auth::Grant, i: &PinnedItem| reaches_tool(g, &up.id, up.project.as_deref(), &i.name, Action::Read, false);
+            for (kind, field) in [(ItemKind::Prompt, "prompts"), (ItemKind::Resource, "resources")] {
+                let reached = items.iter().filter(|i| i.kind == kind && !i.curation.hidden && grant.as_ref().is_none_or(|g| reaches_item(g, i)) && session.as_ref().is_none_or(|s| reaches_item(s, i)));
+                v[field] = reached.map(|i| json!({ "name": i.name, "listed_as": item_listed_as(&up, i) })).collect();
+            }
             out.push(v);
         }
         Ok(out)
@@ -549,6 +670,7 @@ fn host(url: &str) -> String {
 /// calls went on this node lately ([`health`]).
 async fn one(State(g): G, Path(id): Path<String>, ext: Extensions) -> Result<Json<Value>, Error> {
     let (up, pins) = g.read(&id).await?;
+    let (_, items) = g.read_items(&up.id).await?;
     // The deployment's upstreams' pinned definitions are the operator's to read (a person calls
     // an `oauth` one's tools, and reads the list); a project's are its members'.
     if !g.operator(&ext) && up.project.is_none() {
@@ -559,7 +681,7 @@ async fn one(State(g): G, Path(id): Path<String>, ext: Extensions) -> Result<Jso
         Ok(lane) => g.list_live(&up, &lane).await,
         Err(f) => Err(f),
     };
-    let mut v = g.view(&up, &pins, listed);
+    let mut v = g.view(&up, &pins, &items, listed);
     // A failure's reason can be about anyone's call: the operator's to read, and a token's only
     // with `admin` on this upstream (the rule that reviews it), never one that just reads it.
     if g.manages(&ext, &up) {
@@ -635,9 +757,10 @@ async fn remove(State(g): G, Path(id): Path<String>, ext: Extensions) -> Result<
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `POST /v1/mcp/upstreams/{id}/review`: read what the upstream lists and pin it. With
-/// `{"tools": {"<name>": "<hash>"}}`, exactly those, each only if it still hashes so (what a
-/// `GET` showed): a tool that moved in between is a 409, and nothing is pinned.
+/// `POST /v1/mcp/upstreams/{id}/review`: read what the upstream lists and pin it: its tools, and
+/// its prompts and resources. With `{"tools": {"<name>": "<hash>"}, "prompts": {…}, "resources":
+/// {…}}`, exactly those (a kind left out: none of it), each only if it still hashes so (what a
+/// `GET` showed): one that moved in between is a 409, and nothing is pinned.
 async fn review(State(g): G, Path(id): Path<String>, ext: Extensions, body: axum::body::Bytes) -> Result<Response, Error> {
     let wanted: Option<Value> = if body.iter().all(u8::is_ascii_whitespace) { None } else { Some(serde_json::from_slice(&body).map_err(|e| Error::BadRequest(format!("invalid body: {e}")))?) };
     let up = g.must_manage(&id, &ext).await?;
@@ -654,31 +777,52 @@ async fn review(State(g): G, Path(id): Path<String>, ext: Extensions, body: axum
         Ok(l) => l,
         Err(f) => return Ok(f.refusal().unwrap_or_else(|| refuse(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{} couldn't be reviewed: {}", up.name, f.words())))),
     };
-    let chosen: Vec<Value> = match wanted.as_ref().map(|w| &w["tools"]) {
-        None => listed.tools.clone(),
-        Some(Value::Object(tools)) => {
-            let mut out = Vec::new();
-            let mut moved = Vec::new();
-            for (name, hash) in tools {
-                match listed.tools.iter().find(|t| t["name"] == name.as_str()) {
-                    Some(t) if hash.as_str() == Some(upstreams::definition_hash(t).as_str()) => out.push(t.clone()),
-                    _ => moved.push(clip(name, 128)),
+    if let Some(k) = wanted.as_ref().and_then(Value::as_object).and_then(|w| w.keys().find(|k| !matches!(k.as_str(), "tools" | "prompts" | "resources"))) {
+        return Err(Error::BadRequest(format!("unknown field {k:?}: a review names tools, prompts and resources, each by name and the hash it was read with")));
+    }
+    // Each kind named with the hashes a read showed: what still hashes so, and what moved.
+    let pick = |w: &Value, field: &str, now: &dyn Fn(&str) -> Option<(Value, String)>| -> Result<(Vec<Value>, Vec<String>), Error> {
+        match &w[field] {
+            Value::Null => Ok((Vec::new(), Vec::new())),
+            Value::Object(named) => {
+                let (mut out, mut moved) = (Vec::new(), Vec::new());
+                for (name, hash) in named {
+                    match now(name) {
+                        Some((d, h)) if hash.as_str() == Some(h.as_str()) => out.push(d),
+                        _ => moved.push(clip(name, 128)),
+                    }
                 }
+                Ok((out, moved))
             }
-            if !moved.is_empty() {
-                return Ok((StatusCode::CONFLICT, Json(json!({ "error": "the upstream no longer lists these as they were read: read it again", "code": "moved", "tools": moved }))).into_response());
-            }
-            out
+            _ => Err(Error::BadRequest(format!("{field} is an object of each one's name and the hash it was read with"))),
         }
-        Some(_) => return Err(Error::BadRequest("tools is an object of each tool's name and the hash it was read with".into())),
+    };
+    let (chosen, items): (Vec<Value>, Vec<(ItemKind, Value)>) = match &wanted {
+        None => (listed.tools.clone(), listed.items.clone()),
+        Some(w) if !w.is_object() => return Err(Error::BadRequest("the body is {tools?, prompts?, resources?}".into())),
+        Some(w) => {
+            let listed = &listed;
+            let tool = |name: &str| listed.tools.iter().find(|t| t["name"] == name).map(|t| (t.clone(), upstreams::definition_hash(t)));
+            let item = |kind: ItemKind| move |name: &str| listed.item(kind, name).map(|d| (d.clone(), upstreams::item_hash(kind, d)));
+            let (tools, moved) = pick(w, "tools", &tool)?;
+            let (prompts, moved_prompts) = pick(w, "prompts", &item(ItemKind::Prompt))?;
+            let (resources, moved_resources) = pick(w, "resources", &item(ItemKind::Resource))?;
+            if !(moved.is_empty() && moved_prompts.is_empty() && moved_resources.is_empty()) {
+                let body = json!({ "error": "the upstream no longer lists these as they were read: read it again", "code": "moved", "tools": moved, "prompts": moved_prompts, "resources": moved_resources });
+                return Ok((StatusCode::CONFLICT, Json(body)).into_response());
+            }
+            let items = prompts.into_iter().map(|d| (ItemKind::Prompt, d)).chain(resources.into_iter().map(|d| (ItemKind::Resource, d))).collect();
+            (tools, items)
+        }
     };
     let protocol = g.session(&lane.key).map_or_else(|| LEGACY[0].to_string(), |s| s.protocol);
     let (a, uid, who) = (g.access.clone(), up.id.clone(), by(&ext));
-    let pins = blocking(move || a.pin(&uid, &protocol, &chosen, &who)).await?;
+    blocking(move || a.pin(&uid, &protocol, &chosen, &items, &who)).await?;
     g.live.lock().unwrap_or_else(|e| e.into_inner()).remove(&lane.key);
-    tracing::info!(upstream = %up.id, name = %up.name, tools = pins.len(), "an upstream MCP server's tools were reviewed");
     let (up, pins) = g.read(&up.id).await?;
-    Ok(Json(g.view(&up, &pins, Ok(listed))).into_response())
+    let (_, items) = g.read_items(&up.id).await?;
+    tracing::info!(upstream = %up.id, name = %up.name, tools = pins.len(), prompts_and_resources = items.len(), "an upstream MCP server's tools were reviewed");
+    Ok(Json(g.view(&up, &pins, &items, Ok(listed))).into_response())
 }
 
 /// `POST /v1/mcp/upstreams/{id}/tools/{tool}/call {arguments}`: one call of a pinned tool. The
@@ -767,6 +911,12 @@ async fn call(State(g): G, Path((id, tool)): Path<(String, String)>, ext: Extens
         }
         // Its own error is its answer (its words, marked as any of its text is).
         Err(f @ Failure::Rpc { .. }) => (true, vec![json!({ "type": "text", "upstream_text": f.words(), "outside": true })], Value::Null),
+        // A page for the person to open first: answered as that, for `/v1/mcp` to pass on to a
+        // client that declared URL elicitation (and to fail the call for any other).
+        Err(Failure::Elicit(pages)) => {
+            g.health.record(&up.id, Outcome::Answered(sent.elapsed()));
+            return Ok(Json(json!({ "upstream": up.id, "server": up.name, "tool": pin.name, "outside": true, "is_error": true, "blocks": [], "upstream_structured": Value::Null, "elicitations": pages })).into_response());
+        }
         // Its 429 is roll's to pass on as one: the caller waits as roll now does.
         Err(Failure::Busy(wait)) => {
             let when = match wait {
@@ -782,6 +932,10 @@ async fn call(State(g): G, Path((id, tool)): Path<(String, String)>, ext: Extens
                 return Ok(r);
             }
             let why = f.words();
+            if let Failure::Asks(_) = f {
+                g.health.record(&up.id, Outcome::Answered(sent.elapsed()));
+                return Ok(refuse(StatusCode::BAD_GATEWAY, "upstream_asks", format!("{} didn't answer the call: {why}", up.name)));
+            }
             tracing::warn!(upstream = %up.id, host = %host(&up.url), "an upstream MCP call failed: {why}");
             g.health.record(&up.id, Outcome::Unreachable(&why));
             return Ok(refuse(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{} didn't answer the call: {why}", up.name)));
@@ -852,6 +1006,183 @@ async fn curate(State(g): G, Path((id, tool)): Path<(String, String)>, ext: Exte
     Ok(Json(json!({ "name": pin.name, "listed_as": listed_as(&up, &pin), "action": pin.action(), "pinned_action": pin.pinned_action, "hash": pin.hash, "curation": pin.curation })))
 }
 
+/// A body's JSON object (an empty body is `{}`), or a 400.
+fn object_body(body: &[u8]) -> Result<serde_json::Map<String, Value>, Error> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(serde_json::Map::new());
+    }
+    match serde_json::from_slice::<Value>(body) {
+        Ok(Value::Object(o)) => Ok(o),
+        Ok(_) => Err(Error::BadRequest("the body is a JSON object".into())),
+        Err(e) => Err(Error::BadRequest(format!("invalid body: {e}"))),
+    }
+}
+
+/// A prompt's arguments as a body gives them: MCP's object of strings, at most 64, each at most
+/// 8 KiB.
+fn prompt_arguments(v: Option<&Value>) -> Result<Value, Error> {
+    match v {
+        None | Some(Value::Null) => Ok(json!({})),
+        Some(Value::Object(o)) if o.len() <= 64 && o.iter().all(|(k, v)| k.len() <= 128 && v.as_str().is_some_and(|s| s.len() <= 8 << 10)) => Ok(Value::Object(o.clone())),
+        Some(_) => Err(Error::BadRequest("arguments is an object of strings (at most 64, each at most 8 KiB)".into())),
+    }
+}
+
+/// One pinned prompt or resource of an upstream, for a read of it: the upstream, the pin and the
+/// lane it's read in, or roll's refusal (not pinned, hidden, nobody's to read as).
+async fn item_for(g: &Gateway, id: &str, kind: ItemKind, name: &str, ext: &Extensions) -> Result<Result<(Upstream, PinnedItem, Lane), Response>, Error> {
+    let (up, items) = g.read_items(id).await?;
+    let what = kind.as_str();
+    let Some(item) = items.into_iter().find(|i| i.kind == kind && i.name == name) else {
+        return Ok(Err(refuse(StatusCode::NOT_FOUND, "not_pinned", format!("{} has no pinned {what} of that name: an operator reviews it first", up.name))));
+    };
+    if item.curation.hidden {
+        return Ok(Err(refuse(StatusCode::NOT_FOUND, "hidden", format!("an operator hid {}'s {what} {}: it's pinned, and neither listed nor read until they show it again", up.name, item.name))));
+    }
+    match g.lane(&up, ext).await {
+        Ok(lane) => Ok(Ok((up, item, lane))),
+        Err(f) => Ok(Err(f.refusal().unwrap_or_else(|| refuse(StatusCode::BAD_GATEWAY, "upstream_unreachable", f.words())))),
+    }
+}
+
+/// `POST /v1/mcp/upstreams/{id}/prompts/{prompt}/get {arguments?}`: one pinned prompt, filled in
+/// by the upstream with `arguments` (strings), in an envelope marked `outside`: `{upstream,
+/// prompt, outside, upstream_description, messages: [{role, block}]}`. Read as a call is: the
+/// gate decided it (a read, `{prompt}` the resource's `index`), and the operator's limits, the
+/// pin's check against what the upstream lists now and the counts apply.
+async fn get_prompt(State(g): G, Path((id, prompt)): Path<(String, String)>, ext: Extensions, body: axum::body::Bytes) -> Result<Response, Error> {
+    let fields = object_body(&body)?;
+    let arguments = prompt_arguments(fields.get("arguments"))?;
+    let (up, item, lane) = match item_for(&g, &id, ItemKind::Prompt, &prompt, &ext).await? {
+        Ok(found) => found,
+        Err(r) => return Ok(r),
+    };
+    let r = match g.read_item(&up, &lane, &item, &ext, "prompts/get", json!({ "name": item.name, "arguments": arguments })).await {
+        Ok(r) => r,
+        Err(r) => return Ok(*r),
+    };
+    let messages: Vec<Value> = r["messages"].as_array().into_iter().flatten().take(BLOCKS_MAX).map(|m| json!({ "role": if m["role"] == "assistant" { "assistant" } else { "user" }, "block": block(&m["content"]) })).collect();
+    Ok(Json(json!({ "upstream": up.id, "prompt": item.name, "outside": true, "upstream_description": r["description"].as_str(), "messages": messages })).into_response())
+}
+
+/// `POST /v1/mcp/upstreams/{id}/prompts/{prompt}/complete {argument: {name, value}, context?:
+/// {arguments}}`: what the upstream suggests for one argument of a pinned prompt
+/// (`completion/complete`), each value marked as its text: `{upstream, prompt, outside, values:
+/// [{upstream_text, outside}], has_more}`. An upstream that offers no completions suggests none.
+async fn complete_prompt(State(g): G, Path((id, prompt)): Path<(String, String)>, ext: Extensions, body: axum::body::Bytes) -> Result<Response, Error> {
+    let fields = object_body(&body)?;
+    let arg = &fields.get("argument").cloned().unwrap_or(Value::Null);
+    let (Some(name), Some(value)) = (arg["name"].as_str().filter(|n| !n.is_empty() && n.len() <= 128), arg["value"].as_str().filter(|v| v.len() <= 1024)) else {
+        return Err(Error::BadRequest("argument is {name, value}: the argument's name and what's typed so far (at most 1 KiB)".into()));
+    };
+    let context = prompt_arguments(fields.get("context").and_then(|c| c.get("arguments")))?;
+    let (up, item, lane) = match item_for(&g, &id, ItemKind::Prompt, &prompt, &ext).await? {
+        Ok(found) => found,
+        Err(r) => return Ok(r),
+    };
+    let none = || Ok(Json(json!({ "upstream": up.id, "prompt": item.name, "outside": true, "values": [], "has_more": false })).into_response());
+    if g.session(&lane.key).is_some_and(|s| !s.offers("completions")) {
+        return none();
+    }
+    let params = json!({ "ref": { "type": "ref/prompt", "name": item.name }, "argument": { "name": name, "value": value }, "context": { "arguments": context } });
+    let r = match g.read_item(&up, &lane, &item, &ext, "completion/complete", params).await {
+        Ok(r) => r,
+        Err(r) => return Ok(*r),
+    };
+    let values: Vec<Value> = r["completion"]["values"].as_array().into_iter().flatten().filter_map(Value::as_str).take(100).map(|v| json!({ "upstream_text": clip(v, 512), "outside": true })).collect();
+    Ok(Json(json!({ "upstream": up.id, "prompt": item.name, "outside": true, "values": values, "has_more": r["completion"]["hasMore"] == true })).into_response())
+}
+
+/// `POST /v1/mcp/upstreams/{id}/resources/{resource}/read {uri}`: one pinned resource, read at its
+/// own URI, or at one its pinned template stands for ([`upstreams::template_matches`]): `{upstream,
+/// resource, uri, outside, contents: [{mime, upstream_text | upstream_blob, outside}]}`. Any other
+/// URI is a 400: the gate decided a read of this resource, not of whatever the upstream serves.
+async fn read_resource(State(g): G, Path((id, resource)): Path<(String, String)>, ext: Extensions, body: axum::body::Bytes) -> Result<Response, Error> {
+    let fields = object_body(&body)?;
+    let uri = fields.get("uri").and_then(Value::as_str).unwrap_or_default().to_string();
+    let (up, item, lane) = match item_for(&g, &id, ItemKind::Resource, &resource, &ext).await? {
+        Ok(found) => found,
+        Err(r) => return Ok(r),
+    };
+    let fits = match item.template() {
+        Some(t) => upstreams::template_matches(t, &uri),
+        None => item.definition["uri"].as_str() == Some(uri.as_str()),
+    };
+    if !fits || uri.len() > upstreams::URI_MAX || uri.chars().any(|c| c.is_control() || c.is_whitespace() || lockdown::invisible(c)) {
+        return Ok(refuse(StatusCode::BAD_REQUEST, "uri", format!("uri isn't {}'s resource {}'s URI, nor one its pinned template stands for", up.name, item.name)));
+    }
+    let r = match g.read_item(&up, &lane, &item, &ext, "resources/read", json!({ "uri": uri })).await {
+        Ok(r) => r,
+        Err(r) => return Ok(*r),
+    };
+    let contents: Vec<Value> = r["contents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(BLOCKS_MAX)
+        .map(|c| {
+            let mime: String = c["mimeType"].as_str().unwrap_or_default().chars().filter(|c| c.is_ascii_alphanumeric() || "/+-.;= ".contains(*c)).take(128).collect();
+            match (c["text"].as_str(), c["blob"].as_str()) {
+                (Some(text), _) => json!({ "mime": mime, "upstream_text": text, "outside": true }),
+                (None, Some(blob)) if blob.len() <= BLOB_MAX => json!({ "mime": mime, "upstream_blob": blob, "outside": true }),
+                _ => json!({ "mime": mime, "skipped": "neither text nor bytes of at most 4 MiB", "outside": true }),
+            }
+        })
+        .collect();
+    Ok(Json(json!({ "upstream": up.id, "resource": item.name, "uri": uri, "outside": true, "contents": contents })).into_response())
+}
+
+/// `PUT /v1/mcp/upstreams/{id}/prompts/{prompt}/curation {alias?, hidden?}`: how one pinned prompt
+/// is offered (as a tool's curation, without a description, an action or a resource argument).
+async fn curate_prompt(State(g): G, Path((id, name)): Path<(String, String)>, ext: Extensions, body: axum::body::Bytes) -> Result<Json<Value>, Error> {
+    curate_item(&g, &id, ItemKind::Prompt, name, &ext, &body).await
+}
+
+/// `PUT /v1/mcp/upstreams/{id}/resources/{resource}/curation {alias?, hidden?}`: how one pinned
+/// resource or template is offered.
+async fn curate_resource(State(g): G, Path((id, name)): Path<(String, String)>, ext: Extensions, body: axum::body::Bytes) -> Result<Json<Value>, Error> {
+    curate_item(&g, &id, ItemKind::Resource, name, &ext, &body).await
+}
+
+async fn curate_item(g: &Gateway, id: &str, kind: ItemKind, name: String, ext: &Extensions, body: &[u8]) -> Result<Json<Value>, Error> {
+    g.must_manage(id, ext).await?;
+    let fields = object_body(body)?;
+    if fields.is_empty() {
+        return Err(Error::BadRequest("the body is a JSON object with what to change: alias or hidden".into()));
+    }
+    if let Some(k) = fields.keys().find(|k| !matches!(k.as_str(), "alias" | "hidden")) {
+        return Err(Error::BadRequest(format!("unknown field {k:?}: a {}'s curation is alias and hidden", kind.as_str())));
+    }
+    let change = upstreams::CurateItem {
+        alias: match fields.get("alias") {
+            None => None,
+            Some(Value::Null) => Some(None),
+            Some(Value::String(a)) => Some(Some(a.clone())),
+            Some(_) => return Err(Error::BadRequest("alias is a string, or null to clear it".into())),
+        },
+        hidden: match fields.get("hidden") {
+            None => None,
+            Some(Value::Null) => Some(false),
+            Some(Value::Bool(b)) => Some(*b),
+            Some(_) => return Err(Error::BadRequest("hidden is true or false".into())),
+        },
+    };
+    let (a, id) = (g.access.clone(), id.to_string());
+    let (up, item) = blocking(move || {
+        let up = a.upstream(&id)?.ok_or_else(|| Error::NotFound(format!("no upstream {id}")))?;
+        let item = a.curate_item(&up.id, kind, &name, &change)?;
+        Ok((up, item))
+    })
+    .await?;
+    tracing::info!(upstream = %up.id, name = %up.name, kind = kind.as_str(), item = %item.name, alias = ?item.curation.alias, hidden = item.curation.hidden, by = %by(ext), "an upstream MCP server's pinned prompt or resource was curated");
+    Ok(Json(json!({ "name": item.name, "kind": kind, "listed_as": item_listed_as(&up, &item), "hash": item.hash, "curation": item.curation })))
+}
+
+/// A pinned prompt's or resource's name in what `/v1/mcp` lists, as a tool's is.
+fn item_listed_as(up: &Upstream, i: &PinnedItem) -> String {
+    format!("{}{}{}", up.name, upstreams::SEPARATOR, i.listed())
+}
+
 /// One content block of an upstream's result, as the envelope carries it: marked `outside`, its
 /// text under `upstream_text` (what lockdown withholds). Only text and images are passed on.
 fn block(b: &Value) -> Value {
@@ -901,6 +1232,92 @@ pub(crate) fn result(mut envelope: Value, locked: bool) -> Value {
         structured["result"] = envelope["upstream_structured"].take();
     }
     json!({ "content": content, "structuredContent": structured, "isError": envelope["is_error"] == true })
+}
+
+/// Text cut to what's `left` of an answer's budget (what lockdown's `cut` allows the whole of it).
+fn fit(text: &str, left: &mut usize) -> String {
+    let text: String = if text.len() > *left { text.chars().scan(0, |n, c| { *n += c.len_utf8(); (*n <= *left).then_some(c) }).collect() } else { text.to_string() };
+    *left = left.saturating_sub(text.len());
+    lockdown::cut(text, false)
+}
+
+/// A prompt's MCP result (`prompts/get`) from its route's envelope ([`get_prompt`]). Under
+/// lockdown everything the upstream wrote is withheld, its description and each message's text
+/// and pictures; the messages keep their roles. Text is cut at lockdown's limit, all told.
+pub(crate) fn prompt_result(mut envelope: Value, server: &str, locked: bool) -> Value {
+    if locked {
+        lockdown::withhold(&mut envelope);
+    }
+    let mut left = lockdown::MAX_TEXT;
+    let messages: Vec<Value> = envelope["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|m| {
+            let b = &m["block"];
+            let content = match b["type"].as_str() {
+                Some("image") if !locked => json!({ "type": "image", "data": b["upstream_data"], "mimeType": b["mime"] }),
+                Some("image") => json!({ "type": "text", "text": lockdown::WITHHELD_UPSTREAM }),
+                Some("text") => json!({ "type": "text", "text": fit(b["upstream_text"].as_str().unwrap_or_default(), &mut left) }),
+                _ => json!({ "type": "text", "text": format!("[a {} block from the upstream isn't passed on by roll]", b["kind"].as_str().unwrap_or("unknown")) }),
+            };
+            json!({ "role": m["role"], "content": content })
+        })
+        .collect();
+    let said = envelope["upstream_description"].as_str().unwrap_or_default();
+    json!({ "description": lockdown::visible(&format!("{server} (an MCP server roll fronts): {said}")), "messages": messages })
+}
+
+/// A resource's MCP result (`resources/read`) from its route's envelope ([`read_resource`]), at
+/// the roll URI it was asked for. Under lockdown its text and its bytes are withheld.
+pub(crate) fn resource_result(mut envelope: Value, uri: &str, locked: bool) -> Value {
+    if locked {
+        lockdown::withhold(&mut envelope);
+    }
+    let mut left = lockdown::MAX_TEXT;
+    let contents: Vec<Value> = envelope["contents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| {
+            let mime = c["mime"].as_str().filter(|m| !m.is_empty());
+            match (c["upstream_text"].as_str(), c["upstream_blob"].as_str()) {
+                (_, Some(blob)) if !locked => json!({ "uri": uri, "mimeType": mime.unwrap_or("application/octet-stream"), "blob": blob }),
+                (Some(text), _) => json!({ "uri": uri, "mimeType": mime.unwrap_or("text/plain"), "text": fit(text, &mut left) }),
+                (None, Some(_)) => json!({ "uri": uri, "mimeType": "text/plain", "text": lockdown::WITHHELD_UPSTREAM }),
+                (None, None) => json!({ "uri": uri, "mimeType": "text/plain", "text": format!("[not passed on by roll: {}]", c["skipped"].as_str().unwrap_or("nothing readable")) }),
+            }
+        })
+        .collect();
+    json!({ "contents": contents })
+}
+
+/// The values an upstream suggests for a prompt's argument (`completion/complete`) from its
+/// route's envelope: none under lockdown (each is its text).
+pub(crate) fn completion_values(envelope: &Value, locked: bool) -> (Vec<String>, bool) {
+    if locked {
+        return (Vec::new(), false);
+    }
+    let values = envelope["values"].as_array().into_iter().flatten().filter_map(|v| v["upstream_text"].as_str().map(str::to_string)).collect();
+    (values, envelope["has_more"] == true)
+}
+
+/// The pages an upstream asks the person to open, from a call's envelope ([`call`]), when it
+/// asked for one instead of answering: each `{url, elicitationId, message}`, the message in roll's
+/// words around the upstream's (withheld under lockdown; the URL stays: it's for the person, who
+/// sees where it goes before opening it).
+pub(crate) fn elicitation_pages(envelope: &Value, locked: bool) -> Option<Vec<Value>> {
+    let asked = envelope["elicitations"].as_array().filter(|a| !a.is_empty())?;
+    let server = envelope["server"].as_str().unwrap_or("an upstream MCP server");
+    Some(
+        asked
+            .iter()
+            .map(|e| {
+                let said = if locked { lockdown::WITHHELD_UPSTREAM } else { e["upstream_text"].as_str().unwrap_or_default() };
+                json!({ "mode": "url", "url": e["url"], "elicitationId": e["elicitation_id"], "message": lockdown::visible(&format!("{server} (an MCP server roll fronts) asks you to open this page before its tool can go on, then to run the call again: {said}")) })
+            })
+            .collect(),
+    )
 }
 
 /// A 2026-07-28 upstream's routable arguments (`x-mcp-header` in its input schema, SEP-2243),
@@ -1160,6 +1577,84 @@ impl Gateway {
         Ok(NewCredential { view: CredentialView { header, scheme, reference }, value: secret })
     }
 
+    /// An upstream by id or name, and its pinned prompts and resources.
+    async fn read_items(&self, id: &str) -> Result<(Upstream, Vec<PinnedItem>), Error> {
+        let (a, id) = (self.access.clone(), id.to_string());
+        blocking(move || {
+            let up = a.upstream(&id)?.ok_or_else(|| Error::NotFound(format!("no upstream {id}")))?;
+            let items = a.pinned_items(&up.id)?;
+            Ok((up, items))
+        })
+        .await
+    }
+
+    /// One read of a pinned prompt or resource, limited, checked and counted as a call is: the
+    /// operator's limits and an upstream's hold first, then the pin against what the upstream
+    /// lists now, then the request. Its result, or roll's answer instead.
+    async fn read_item(&self, up: &Upstream, lane: &Lane, item: &PinnedItem, ext: &Extensions, method: &str, params: Value) -> Result<Value, Box<Response>> {
+        if let Some(r) = self.too_many(up, lane, ext) {
+            return Err(Box::new(r));
+        }
+        let what = item.kind.as_str();
+        match self.hashes(up, lane).await {
+            Err(why) => {
+                if let Some(r) = self.lane(up, ext).await.err().and_then(|f| f.refusal()) {
+                    return Err(Box::new(r));
+                }
+                if lane.person.is_none()
+                    && let Err(f) = self.credential(up, lane, false).await
+                    && let Some(r) = f.refusal()
+                {
+                    return Err(Box::new(r));
+                }
+                if let Some(r) = self.busy(up, lane) {
+                    return Err(Box::new(r));
+                }
+                self.health.record(&up.id, Outcome::Unreachable(&why));
+                return Err(Box::new(refuse(StatusCode::BAD_GATEWAY, "upstream_unreachable", format!("{} can't be checked against its review: {why}", up.name))));
+            }
+            Ok(now) => match now.get(&item.kind.key(&item.name)) {
+                Some(h) if *h == item.hash => {}
+                Some(_) => return Err(Box::new(refuse(StatusCode::CONFLICT, "held", format!("{}'s {what} {} changed since it was reviewed: it's held until an operator reviews it again", up.name, item.name)))),
+                None => return Err(Box::new(refuse(StatusCode::CONFLICT, "held", format!("{} no longer lists the {what} {}: it's held until an operator reviews it again", up.name, item.name)))),
+            },
+        }
+        let sent = Instant::now();
+        match self.request(up, lane, method, params, Vec::new(), CALL).await {
+            Ok(r) => {
+                self.health.record(&up.id, Outcome::Answered(sent.elapsed()));
+                Ok(r)
+            }
+            // Its own error, in its words, marked as its answers are.
+            Err(f @ Failure::Rpc { .. }) => {
+                let said = f.words();
+                self.health.record(&up.id, Outcome::ToolError(sent.elapsed(), &said));
+                Err(Box::new((StatusCode::BAD_GATEWAY, Json(json!({ "error": format!("{} answered an error to this {what}", up.name), "code": "upstream_error", "outside": true, "upstream_text": said }))).into_response()))
+            }
+            Err(Failure::Busy(wait)) => {
+                let when = wait.map_or_else(|| "it didn't say for how long: try again later".to_string(), |w| format!("nothing more is sent to it for now: try again in {} s", seconds(w)));
+                let why = format!("{} asked roll to wait (it answered HTTP 429), {when}", up.name);
+                self.health.record(&up.id, Outcome::Limited(&why));
+                Err(Box::new(too_many("upstream_busy", why, wait, None)))
+            }
+            Err(f) => {
+                if let Some(r) = f.refusal() {
+                    return Err(Box::new(r));
+                }
+                let why = f.words();
+                // A page to open is passed on for a tool's call alone; asking is an answer.
+                let code = if matches!(f, Failure::Elicit(_) | Failure::Asks(_)) {
+                    self.health.record(&up.id, Outcome::Answered(sent.elapsed()));
+                    "upstream_asks"
+                } else {
+                    self.health.record(&up.id, Outcome::Unreachable(&why));
+                    "upstream_unreachable"
+                };
+                Err(Box::new(refuse(StatusCode::BAD_GATEWAY, code, format!("{} didn't answer the {what}: {why}", up.name))))
+            }
+        }
+    }
+
     /// An upstream by id or name, and its pins.
     async fn read(&self, id: &str) -> Result<(Upstream, Vec<Pinned>), Error> {
         let (a, id) = (self.access.clone(), id.to_string());
@@ -1171,8 +1666,9 @@ impl Gateway {
         .await
     }
 
-    /// An upstream with its pinned tools, each offered or held, and what it lists that isn't pinned.
-    fn view(&self, up: &Upstream, pins: &[Pinned], listed: Result<Listed, Failure>) -> Value {
+    /// An upstream with its pinned tools, prompts and resources, each offered or held, and what it
+    /// lists that isn't pinned.
+    fn view(&self, up: &Upstream, pins: &[Pinned], items: &[PinnedItem], listed: Result<Listed, Failure>) -> Value {
         let mut v = json!(up);
         let (reachable, error) = match &listed {
             Ok(_) => (true, Value::Null),
@@ -1213,6 +1709,43 @@ impl Gateway {
                 new.chain(l.skipped.iter().map(|(n, why)| json!({ "name": n, "reason": why }))).collect()
             })
             .unwrap_or_default();
+        // Prompts and resources the same way, by kind: `prompts` and `resources` are what was
+        // pinned, `unpinned_prompts` and `unpinned_resources` what it lists besides.
+        for (kind, field) in [(ItemKind::Prompt, "prompts"), (ItemKind::Resource, "resources")] {
+            let now = |name: &str| listed.as_ref().ok().and_then(|l| l.item(kind, name));
+            let pinned: Vec<Value> = items
+                .iter()
+                .filter(|i| i.kind == kind)
+                .map(|i| {
+                    let held = match (&listed, now(&i.name)) {
+                        (Err(_), _) => Some("unreachable"),
+                        (Ok(_), None) => Some("gone"),
+                        (Ok(_), Some(d)) if upstreams::item_hash(kind, d) != i.hash => Some("changed"),
+                        _ => None,
+                    };
+                    let mut t = json!({ "name": i.name, "listed_as": item_listed_as(up, i), "hash": i.hash, "state": if held.is_some() { "held" } else { "offered" }, "pinned": i.definition, "curation": i.curation });
+                    if let Some(why) = held {
+                        t["held"] = json!(why);
+                    }
+                    if held == Some("changed")
+                        && let Some(d) = now(&i.name)
+                    {
+                        t["now"] = d.clone();
+                        t["now_hash"] = json!(upstreams::item_hash(kind, d));
+                    }
+                    t
+                })
+                .collect();
+            let unpinned: Vec<Value> = listed
+                .as_ref()
+                .map(|l| {
+                    let new = l.items.iter().filter(|(k, d)| *k == kind && !items.iter().any(|i| i.kind == kind && d["name"] == i.name.as_str())).map(|(_, d)| json!({ "name": d["name"], "reason": "new", "now": d, "now_hash": upstreams::item_hash(kind, d) }));
+                    new.chain(l.skipped_items.iter().filter(|(k, ..)| *k == kind).map(|(_, n, why)| json!({ "name": n, "reason": why }))).collect()
+                })
+                .unwrap_or_default();
+            v[field] = json!(pinned);
+            v[format!("unpinned_{field}")] = json!(unpinned);
+        }
         v["reachable"] = json!(reachable);
         v["error"] = error;
         v["tools"] = json!(tools);
@@ -1345,7 +1878,7 @@ impl Gateway {
     async fn establish(&self, up: &Upstream, credential: &Option<(String, reqwest::header::HeaderValue)>) -> Result<Session, Failure> {
         let client = json!({ "name": "roll-gateway", "title": "roll", "version": env!("CARGO_PKG_VERSION") });
         if up.protocol.as_deref() != Some(MODERN) {
-            let init = json!({ "jsonrpc": "2.0", "id": self.next_id(), "method": "initialize", "params": { "protocolVersion": LEGACY[0], "capabilities": {}, "clientInfo": client } });
+            let init = json!({ "jsonrpc": "2.0", "id": self.next_id(), "method": "initialize", "params": { "protocolVersion": LEGACY[0], "capabilities": client_capabilities(), "clientInfo": client } });
             let p = self.post(&up.url, credential, Vec::new(), &init, HANDSHAKE_MAX, HANDSHAKE_TIMEOUT).await?;
             if p.status == 429 {
                 return Err(Failure::Busy(p.retry_after));
@@ -1362,13 +1895,14 @@ impl Gateway {
                 if !LEGACY.contains(&v) {
                     return Err(Failure::Unreachable("it speaks a revision of MCP roll's gateway doesn't".into()));
                 }
-                let s = Session { protocol: v.to_string(), id: p.session };
+                let caps = p.answer.as_ref().map_or(Value::Null, |a| a["result"]["capabilities"].clone());
+                let s = Session { protocol: v.to_string(), id: p.session, caps };
                 let note = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
                 self.post(&up.url, credential, s.headers("notifications/initialized", &Value::Null), &note, 0, HANDSHAKE_TIMEOUT).await?;
                 return Ok(s);
             }
         }
-        let s = Session { protocol: MODERN.to_string(), id: None };
+        let mut s = Session { protocol: MODERN.to_string(), id: None, caps: Value::Null };
         let discover = s.message(self.next_id(), "server/discover", json!({}));
         let p = self.post(&up.url, credential, s.headers("server/discover", &Value::Null), &discover, HANDSHAKE_MAX, HANDSHAKE_TIMEOUT).await?;
         if p.status == 429 {
@@ -1382,6 +1916,7 @@ impl Gateway {
         }
         let speaks = (200..300).contains(&p.status) && p.answer.as_ref().and_then(|a| a["result"]["supportedVersions"].as_array()).is_some_and(|v| v.iter().any(|x| x == MODERN));
         if speaks {
+            s.caps = p.answer.as_ref().map_or(Value::Null, |a| a["result"]["capabilities"].clone());
             Ok(s)
         } else if up.protocol.as_deref() == Some(MODERN) {
             Err(Failure::Unreachable(format!("it no longer answers {MODERN}'s server/discover: review it again")))
@@ -1451,6 +1986,15 @@ impl Gateway {
             return match p.answer.as_mut() {
                 // Its 429 is about roll's requests, whatever body came with it.
                 _ if p.status == 429 => Err(Failure::Busy(p.retry_after)),
+                // A page to open first: asked in the stream, as 2025-11-25's error, or as
+                // 2026-07-28's input request.
+                Some(a) if a["method"] == "elicitation/create" => Err(elicitations(std::iter::once(&a["params"])).map_or_else(Failure::Asks, Failure::Elicit)),
+                Some(a) if a["error"]["code"] == URL_ELICITATION_REQUIRED => Err(elicitations(a["error"]["data"]["elicitations"].as_array().into_iter().flatten()).map_or_else(Failure::Asks, Failure::Elicit)),
+                Some(a) if (200..300).contains(&p.status) && a["result"]["resultType"] == "input_required" => {
+                    let asked = a["result"]["inputRequests"].as_object().into_iter().flatten().map(|(_, r)| r);
+                    let pages: Vec<&Value> = asked.map(|r| if r["method"] == "elicitation/create" { &r["params"] } else { &Value::Null }).collect();
+                    Err(elicitations(pages.into_iter()).map_or_else(Failure::Asks, Failure::Elicit))
+                }
                 Some(a) if (200..300).contains(&p.status) && a["result"].is_object() => Ok(a["result"].take()),
                 Some(a) if a["error"].is_object() => Err(Failure::Rpc { code: a["error"]["code"].as_i64().unwrap_or(0), message: clip(a["error"]["message"].as_str().unwrap_or(""), 2000) }),
                 _ if p.status == 401 => Err(Failure::Refused),
@@ -1461,9 +2005,10 @@ impl Gateway {
         Err(Failure::Unreachable("its session couldn't be opened again".into()))
     }
 
-    /// What the upstream lists now in a lane, read from it: the tools that can be pinned, and the rest.
+    /// What the upstream lists now in a lane, read from it: the tools that can be pinned, and the
+    /// rest; and its prompts and resources, when it says it has them.
     async fn list_live(&self, up: &Upstream, lane: &Lane) -> Result<Listed, Failure> {
-        let mut listed = Listed { tools: Vec::new(), skipped: Vec::new() };
+        let mut listed = Listed { tools: Vec::new(), skipped: Vec::new(), items: Vec::new(), skipped_items: Vec::new() };
         let mut cursor: Option<String> = None;
         for _ in 0..PAGES_MAX {
             let params = cursor.as_ref().map_or_else(|| json!({}), |c| json!({ "cursor": c }));
@@ -1493,9 +2038,55 @@ impl Gateway {
                 break;
             }
         }
-        let hashes: HashMap<String, String> = listed.tools.iter().map(|t| (t["name"].as_str().unwrap_or_default().to_string(), upstreams::definition_hash(t))).collect();
+        // The session the tools were read in says what else it offers.
+        let session = self.session(&lane.key);
+        for (kind, method, field) in [(ItemKind::Prompt, "prompts/list", "prompts"), (ItemKind::Resource, "resources/list", "resources"), (ItemKind::Resource, "resources/templates/list", "resourceTemplates")] {
+            if session.as_ref().is_some_and(|s| s.offers(if kind == ItemKind::Prompt { "prompts" } else { "resources" })) {
+                self.list_items(up, lane, (kind, method, field), &mut listed).await?;
+            }
+        }
+        let mut hashes: HashMap<String, String> = listed.tools.iter().map(|t| (t["name"].as_str().unwrap_or_default().to_string(), upstreams::definition_hash(t))).collect();
+        hashes.extend(listed.items.iter().map(|(k, d)| (k.key(d["name"].as_str().unwrap_or_default()), upstreams::item_hash(*k, d))));
         self.believe(lane, Live { at: Instant::now(), stamp: (up.url.clone(), up.reviewed_at), hashes: Ok(Arc::new(hashes)) });
         Ok(listed)
+    }
+
+    /// One kind of what an upstream lists beside its tools, every page of it (at most
+    /// [`ITEM_PAGES_MAX`]), into `listed`. An upstream that says it has none of them (it doesn't
+    /// know the method) has none.
+    async fn list_items(&self, up: &Upstream, lane: &Lane, (kind, method, field): (ItemKind, &str, &str), listed: &mut Listed) -> Result<(), Failure> {
+        let mut cursor: Option<String> = None;
+        for _ in 0..ITEM_PAGES_MAX {
+            let params = cursor.as_ref().map_or_else(|| json!({}), |c| json!({ "cursor": c }));
+            let mut page = match self.request(up, lane, method, params, Vec::new(), LIST).await {
+                Ok(p) => p,
+                Err(Failure::Rpc { code: -32601, .. }) => return Ok(()),
+                Err(f) => return Err(f),
+            };
+            let Some(found) = page[field].as_array_mut() else { return Err(Failure::Unreachable(format!("its {method} answered no {field}"))) };
+            for d in found.drain(..) {
+                let name = d["name"].as_str().unwrap_or_default().to_string();
+                let why = if let Some(why) = upstreams::item_problem(kind, &d) {
+                    Some(why)
+                } else if listed.item(kind, &name).is_some() {
+                    Some("listed twice")
+                } else if listed.items.iter().filter(|(k, _)| *k == kind).count() >= upstreams::TOOLS_MAX {
+                    Some("past the 256 of a kind an upstream pins")
+                } else {
+                    None
+                };
+                match why {
+                    None => listed.items.push((kind, d)),
+                    Some(why) if listed.skipped_items.len() < upstreams::TOOLS_MAX => listed.skipped_items.push((kind, clip(&name, 128), why)),
+                    Some(_) => {}
+                }
+            }
+            cursor = page["nextCursor"].as_str().filter(|c| !c.is_empty() && c.len() <= 1024).map(str::to_string);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Keep what a lane's upstream lists, for a while: what's gone stale goes first when there
@@ -1547,11 +2138,12 @@ impl Gateway {
         blocking(move || Ok(a.upstreams()?.iter().any(|u| u.reviewed_at.is_some()))).await.unwrap_or(false)
     }
 
-    /// Every upstream's tools that are offered now to whoever a request acts for (`person`):
-    /// pinned, not hidden, and listed by the upstream as they were reviewed. An upstream that can't be read
-    /// offers none (nothing unverified is listed), and one that takes people's own sign-in offers
-    /// its tools only to a person who is connected, read as that person.
-    pub async fn offered(self: &Arc<Self>, person: Option<&str>) -> Vec<Offered> {
+    /// Every upstream's tools, prompts and resources that are offered now to whoever a request
+    /// acts for (`person`): pinned, not hidden, and listed by the upstream as they were reviewed.
+    /// An upstream that can't be read offers none (nothing unverified is listed), and one that
+    /// takes people's own sign-in offers them only to a person who is connected, read as that
+    /// person.
+    pub async fn offered(self: &Arc<Self>, person: Option<&str>) -> Offer {
         let (a, who) = (self.access.clone(), person.map(str::to_string));
         let read = blocking(move || {
             let mine = match &who {
@@ -1566,8 +2158,9 @@ impl Gateway {
                     (Auth::Oauth, _) => continue,
                 };
                 let pins = a.pinned(&up.id)?;
-                if !pins.is_empty() {
-                    out.push((up, pins, lane));
+                let items = a.pinned_items(&up.id)?;
+                if !pins.is_empty() || !items.is_empty() {
+                    out.push((up, pins, items, lane));
                 }
             }
             Ok(out)
@@ -1577,16 +2170,30 @@ impl Gateway {
             Ok(all) => all,
             Err(e) => {
                 tracing::warn!(error = %e, "reading the MCP gateway's upstreams");
-                return Vec::new();
+                return Offer::default();
             }
         };
-        let live = futures::future::join_all(all.iter().map(|(up, _, lane)| self.hashes(up, lane))).await;
-        let mut out = Vec::new();
-        for ((up, pins, _), now) in all.iter().zip(live) {
+        let live = futures::future::join_all(all.iter().map(|(up, _, _, lane)| self.hashes(up, lane))).await;
+        let mut out = Offer::default();
+        for ((up, pins, items, _), now) in all.iter().zip(live) {
             let Ok(now) = now else { continue };
+            for i in items.iter().filter(|i| !i.curation.hidden && now.get(&i.kind.key(&i.name)) == Some(&i.hash)) {
+                out.items.push(OfferedItem {
+                    kind: i.kind,
+                    name: item_listed_as(up, i),
+                    upstream: up.id.clone(),
+                    item: i.name.clone(),
+                    server: up.name.clone(),
+                    definition: item_definition(up, i),
+                    oauth: up.auth == Auth::Oauth,
+                    private: up.auth == Auth::Oauth || up.credential.is_some(),
+                    project: up.project.clone(),
+                    deployment_wide: up.deployment_wide(),
+                });
+            }
             for p in pins.iter().filter(|p| !p.curation.hidden && now.get(&p.name) == Some(&p.hash)) {
                 let (definition, roll_approval) = definition(up, p);
-                out.push(Offered {
+                out.tools.push(Offered {
                     name: listed_as(up, p),
                     upstream: up.id.clone(),
                     tool: p.name.clone(),
@@ -1603,6 +2210,55 @@ impl Gateway {
         }
         out
     }
+}
+
+/// A pinned prompt or resource as `/v1/mcp` lists it: the reviewed definition under the gateway's
+/// name, described as the upstream's, and a resource at its roll URI ([`URI_PREFIX`]: the
+/// upstream's name, the resource's own, then its own URI or template, so what a client expands
+/// names all three).
+fn item_definition(up: &Upstream, i: &PinnedItem) -> Value {
+    let d = &i.definition;
+    let said = d["description"].as_str().unwrap_or_default();
+    let mut def = json!({
+        "name": item_listed_as(up, i),
+        "description": lockdown::visible(&format!("{} (an MCP server roll fronts): {said}", up.name)),
+        "_meta": { "roll/product": "mcp", "roll/upstream": up.id, "roll/fronts": format!("{}'s {}", up.name, i.name) },
+    });
+    if let Some(t) = d["title"].as_str() {
+        def["title"] = json!(lockdown::visible(t));
+    }
+    match i.kind {
+        ItemKind::Prompt => {
+            let args: Vec<Value> = d["arguments"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .take(64)
+                .filter_map(|a| {
+                    let mut out = json!({ "name": a["name"].as_str()? });
+                    if let Some(said) = a["description"].as_str() {
+                        out["description"] = json!(lockdown::visible(said));
+                    }
+                    if a["required"] == true {
+                        out["required"] = json!(true);
+                    }
+                    Some(out)
+                })
+                .collect();
+            def["arguments"] = json!(args);
+        }
+        ItemKind::Resource => {
+            let (field, own) = match i.template() {
+                Some(t) => ("uriTemplate", t),
+                None => ("uri", d["uri"].as_str().unwrap_or_default()),
+            };
+            def[field] = json!(format!("{URI_PREFIX}{}/{}/{own}", up.name, i.name));
+            if let Some(m) = d["mimeType"].as_str() {
+                def["mimeType"] = json!(clip(m, 128));
+            }
+        }
+    }
+    def
 }
 
 /// A pinned tool as `/v1/mcp` lists it: the reviewed description and schema under the gateway's
@@ -1640,15 +2296,26 @@ fn definition(up: &Upstream, p: &Pinned) -> (Value, bool) {
     (def, roll_approval)
 }
 
+/// What the gateway tells an upstream it can, as a client: URL elicitation alone (a page passed on
+/// to the person's client, when that client declared it), never forms, sampling, roots or tasks.
+fn client_capabilities() -> Value {
+    json!({ "elicitation": { "url": {} } })
+}
+
 impl Session {
+    /// Whether the upstream said it offers `what` (`prompts`, `resources`, `completions`).
+    fn offers(&self, what: &str) -> bool {
+        self.caps.get(what).is_some_and(|c| !c.is_null())
+    }
+
     /// A request in this session's revision: 2026-07-28 carries its version and what the client
-    /// can in `_meta` (nothing: the gateway takes no elicitation, sampling or tasks).
+    /// can in `_meta` ([`client_capabilities`]).
     fn message(&self, id: u64, method: &str, mut params: Value) -> Value {
         if self.protocol == MODERN {
             if !params.is_object() {
                 params = json!({});
             }
-            params["_meta"] = json!({ VERSION: MODERN, CAPABILITIES: {}, CLIENT_INFO: { "name": "roll-gateway", "version": env!("CARGO_PKG_VERSION") } });
+            params["_meta"] = json!({ VERSION: MODERN, CAPABILITIES: client_capabilities(), CLIENT_INFO: { "name": "roll-gateway", "version": env!("CARGO_PKG_VERSION") } });
         }
         json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
     }
@@ -1660,8 +2327,12 @@ impl Session {
         }
         if self.protocol == MODERN {
             h.push(("mcp-method".to_string(), method.to_string()));
-            if let Some(name) = params["name"].as_str().filter(|_| method == "tools/call") {
+            if let Some(name) = params["name"].as_str().filter(|_| method == "tools/call" || method == "prompts/get") {
                 h.push(("mcp-name".to_string(), name.to_string()));
+            }
+            // A header's value is visible ASCII: a URI past that is named by its body alone.
+            if let Some(uri) = params["uri"].as_str().filter(|u| method == "resources/read" && u.bytes().all(|b| b.is_ascii_graphic())) {
+                h.push(("mcp-name".to_string(), uri.to_string()));
             }
         }
         h
@@ -1669,7 +2340,9 @@ impl Session {
 }
 
 /// The JSON-RPC answer to `id` among the events of a stream read so far (`from`: where the last
-/// look stopped). `end`: the stream is over, so what's left is the last event.
+/// look stopped), or the upstream asking for elicitation instead (it waits for an answer roll
+/// never sends: the person's client is asked, and the call is sent again). `end`: the stream is
+/// over, so what's left is the last event.
 fn sse_answer(buf: &[u8], from: &mut usize, id: &Value, end: bool) -> Option<Value> {
     loop {
         let rest = &buf[*from..];
@@ -1686,8 +2359,7 @@ fn sse_answer(buf: &[u8], from: &mut usize, id: &Value, end: bool) -> Option<Val
         *from += len + skip;
         let data: Vec<&str> = event.lines().filter_map(|l| l.strip_prefix("data:")).map(|d| d.strip_prefix(' ').unwrap_or(d)).collect();
         if let Ok(v) = serde_json::from_str::<Value>(&data.join("\n"))
-            && v.get("id") == Some(id)
-            && (v.get("result").is_some() || v.get("error").is_some())
+            && ((v.get("id") == Some(id) && (v.get("result").is_some() || v.get("error").is_some())) || (v["method"] == "elicitation/create" && v.get("id").is_some()))
         {
             return Some(v);
         }

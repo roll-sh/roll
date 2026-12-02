@@ -796,7 +796,7 @@ static TOOLS: &[Tool] = &[
     t(
         "access_check",
         "Check before acting",
-        "Whether this connection may make a request (allow, ask or deny), and as which action on what, without making it.",
+        "Whether this connection may make a request (allow, ask or deny), and as which action on what, without making it. An allow or ask names the rule that decides it (rule).",
         "access",
         "POST",
         "/v1/access/check",
@@ -823,7 +823,7 @@ static TOOLS: &[Tool] = &[
     t(
         "access_audit_log",
         "Audit log",
-        "Every request made with a token, every MCP tool call and every change a person made signed in, newest first. Each MCP call's row names its connection (conn_…): pass it as connection for one agent session's actions end to end.",
+        "Every request made with a token, every MCP tool call and every change a person made signed in, newest first. Each MCP call's row names its connection (conn_…): pass it as connection for one agent session's actions end to end. An allowed or asked request's row names the rule that decided it (rule: the token's rule by index, an approval's temporary rule, or ask_otherwise).",
         "access",
         "GET",
         "/v1/access/audit",

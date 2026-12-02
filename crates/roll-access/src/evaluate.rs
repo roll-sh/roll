@@ -358,6 +358,12 @@ struct Ctx {
 
 impl Ctx {
     fn audit(&self, row: Option<&Row>, action: Option<Action>, resource: Option<String>, decision: &str, approval: Option<&str>, status: StatusCode) {
+        self.audit_decided(row, action, resource, decision, approval, status, None);
+    }
+
+    /// [`Ctx::audit`] for an allow or an ask, naming the rule that decided it.
+    #[allow(clippy::too_many_arguments)]
+    fn audit_decided(&self, row: Option<&Row>, action: Option<Action>, resource: Option<String>, decision: &str, approval: Option<&str>, status: StatusCode, rule: Option<crate::decided::Decided>) {
         if self.session {
             // A person's request that changes something is a row; their reads aren't.
             let Some(by) = &self.by else { return };
@@ -375,7 +381,7 @@ impl Ctx {
                 started: self.started,
                 client: self.client.as_deref(),
             };
-            crate::audit::write(&self.access, e.event());
+            crate::audit::write(&self.access, AuditEvent { rule, ..e.event() });
             return;
         }
         let e = AuditEvent {
@@ -400,6 +406,7 @@ impl Ctx {
             // A person's own token: theirs, for `?user=`.
             user: self.grant.user.clone(),
             connection: self.mcp.as_ref().and_then(|m| m.connection.as_deref()).map(str::to_string),
+            rule,
         };
         if let Some(e) = self.access.store.queue_audit(e) {
             let access = self.access.clone();
@@ -428,7 +435,7 @@ async fn decide(access: Arc<Access>, req: Request, next: Next) -> Response {
         blocking(move || match id {
             // Narrowed to reading, as a read-only secret's grant is: roll's work for a grant only
             // reads, and never sees a credential its token could reveal.
-            Some(id) => Ok(a.store.get(&id).ok().filter(|g| g.usable(code_sql::now_ms())).map(|mut g| {
+            Some(id) => Ok(a.store.get(&id).ok().filter(|g| g.usable(code_sql::now_ms()) && a.store.lineage_holds(g, code_sql::now_ms()).unwrap_or(false)).map(|mut g| {
                 g.read_only();
                 g
             })),
@@ -733,7 +740,8 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         }
     }
     let policy = access.policy_now();
-    let scope = Arc::new(ctx.grant.effective_rules(code_sql::now_ms(), |r| policy.asks_again(r)));
+    let (scope, temporary) = ctx.grant.effective(code_sql::now_ms(), |r| policy.asks_again(r));
+    let scope = Arc::new(scope);
     let (mut parts, body) = req.into_parts();
     let params: Vec<(String, String)> = match found.params {
         Some(p) => p,
@@ -870,7 +878,8 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
             body = Some(Body::from_stream(futures::stream::once(async move { Ok::<_, axum::Error>(head) }).chain(rest)));
         }
     }
-    let (mut outcome, mut action) = if matches!(row.target, Tgt::AnyGrant) { (Outcome::Allow, needs[0]) } else { weakest(&needs, |a| scope.outcome(&target, a)) };
+    // Which rule decided the request's own action (its index in `scope`): its audit row names it.
+    let (mut outcome, mut action, own_rule) = if matches!(row.target, Tgt::AnyGrant) { (Outcome::Allow, needs[0], None) } else { weakest(&needs, &scope, &target) };
     if unpinned && outcome != Outcome::Deny {
         ctx.audit(Some(row), Some(action), describe(&target), "deny", None, StatusCode::NOT_FOUND);
         return deny(StatusCode::NOT_FOUND, "not_pinned", "no such tool is pinned for this upstream: an operator reviews its tools first (POST /v1/mcp/upstreams/{id}/review)".into(), json!({}));
@@ -927,13 +936,16 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     // What the request's own action decided, before a copy or a lend may decide instead: a lent
     // secret's approval names it too when it asked as well (one approval covers both).
     let own_outcome = outcome;
-    let mut seconds: Vec<(&'static str, Action, Option<String>)> = Vec::new();
+    // The rule behind `outcome` as a copy or a lend decides instead (an approval names it).
+    let mut rule = own_rule;
+    // Each with the rule that decided it (its index in `scope`).
+    let mut seconds: Vec<(&'static str, Action, Option<String>, Option<usize>)> = Vec::new();
     let mut asked_env: Option<String> = None;
     let mut asked_path: Option<String> = None;
-    if let Some((copied, from, from_path)) = copy_outcome(&access, row, &params, &target, (json_body.as_ref(), original.query()), &scope).await {
-        seconds.push((row.product, Action::Reveal, own.1.clone()));
+    if let Some((copied, from, from_path, copy_rule)) = copy_outcome(&access, row, &params, &target, (json_body.as_ref(), original.query()), &scope).await {
+        seconds.push((row.product, Action::Reveal, own.1.clone(), copy_rule));
         if rank(copied) < rank(outcome) {
-            (outcome, action) = (copied, Action::Reveal);
+            (outcome, action, rule) = (copied, Action::Reveal, copy_rule);
             (asked_env, asked_path) = (Some(from), from_path);
         }
     }
@@ -950,12 +962,12 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     let mut lent_also_rule: Option<roll_auth::scope::Rule> = None;
     let mut lent_rules: Vec<roll_auth::scope::Rule> = Vec::new();
     if let Some(l) = lend_outcome(&access, row, &params, json_body.as_ref(), &target, &scope, as_user).await {
-        seconds.extend(l.all.into_iter().map(|(p, a, r)| (p, a, Some(r))));
+        seconds.extend(l.all.into_iter().map(|(p, a, r, rule)| (p, a, Some(r), rule)));
         // A lend with secrets to hand over decides a tie too: an approval then names the secret,
         // never only the route's own resource while handing the secret over. Its rules go to the
         // product only when it decided (what was asked about is what's allowed).
         if rank(l.outcome) < rank(outcome) || (!l.grants.is_empty() && rank(l.outcome) == rank(outcome)) {
-            (outcome, action) = (l.outcome, l.action);
+            (outcome, action, rule) = (l.outcome, l.action, l.rule);
             (asked_env, asked_path) = (None, None);
             lent = Some((l.product, l.id));
             lent_folder = l.folder;
@@ -992,7 +1004,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
         && !matches!(row.target, Tgt::AnyGrant | Tgt::List { .. } | Tgt::Product)
         && !own_create
     {
-        let (o, a) = weakest(&needs, |a| w.scope.outcome(&target, a));
+        let (o, a, _) = weakest(&needs, &w.scope, &target);
         if o != Outcome::Allow {
             ctx.audit(Some(row), Some(a), describe(&target), "deny", None, StatusCode::FORBIDDEN);
             return refuse_session(&w.scope, &target, a, row.product, named.as_deref());
@@ -1010,7 +1022,8 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
     }
     // "Ask for anything else": what the rules refuse asks a person instead. Operator-only routes
     // were refused before any rule; a move between projects stays refused.
-    if outcome == Outcome::Deny && ctx.grant.ask_otherwise && catalog::placement(row, &params).is_none() {
+    let asks_otherwise = outcome == Outcome::Deny && ctx.grant.ask_otherwise && catalog::placement(row, &params).is_none();
+    if asks_otherwise {
         outcome = Outcome::Ask;
     }
     // A session never asks (its roles only allow); a list it can't see whole is filtered to what it
@@ -1047,6 +1060,11 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
             outcome = Outcome::Ask;
         }
     }
+    // Which rule allowed or asked: one no rule allowed got this far only by "ask for anything else".
+    let decided = |rule: Option<usize>| match rule {
+        Some(i) => ctx.grant.decided(&scope, &temporary, i),
+        None => asks_otherwise.then_some(crate::decided::Decided::AskOtherwise),
+    };
     // The flow guard (docs/mcp.md, "Flow guard"): an agent whose token read outside text and
     // private data in the last hour asks before a call that sends data out. It only ever turns an
     // allow into an ask or a refusal; a hop's owner was decided for already.
@@ -1071,7 +1089,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                 passed = Some(roll_auth::Approved { id: apr.into(), by, until: Some(until) });
             }
             Ok(None) if policy.flow_guard == crate::flow::FlowGuard::Refuse => {
-                ctx.audit(Some(row), Some(action), resource.clone(), "deny", None, StatusCode::FORBIDDEN);
+                ctx.audit_decided(Some(row), Some(action), resource.clone(), "deny", None, StatusCode::FORBIDDEN, decided(rule));
                 return deny(StatusCode::FORBIDDEN, crate::flow::REFUSED, format!("refused by roll's flow guard: {why}. roll's policy refuses such calls (flow_guard: refuse)"), json!({ "flow": why }));
             }
             Ok(None) => {
@@ -1152,7 +1170,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                 };
                 let mut wider = (*scope).clone();
                 wider.0.push(rule.clone());
-                if weakest(&needs, |a| wider.outcome(&target, a)).0 == Outcome::Allow {
+                if weakest(&needs, &wider, &target).0 == Outcome::Allow {
                     let (a2, gid) = (access.clone(), ctx.grant.id.to_string());
                     tokio::task::spawn_blocking(move || a2.store.create_step_up(&gid, &rule)).await.ok().and_then(Result::ok)
                 } else {
@@ -1216,7 +1234,7 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
                 let via = ctx.mcp.as_ref().map(|m| format!(", tool {}", m.tool)).unwrap_or_default();
                 format!("{action} {p} {id}{at}{also} ({} {}{via})", ctx.method, row.route)
             });
-            let asked = Asked { headers: &parts.headers, path: original.path(), body: &bytes, request_hash, args: ctx.args.clone(), environment, scope_path, scope_index, scope_key: lent_key.clone().filter(|_| lent.is_some()), product: about, summary, also: lent_also_rule.clone(), flow: flow.clone() };
+            let asked = Asked { headers: &parts.headers, path: original.path(), body: &bytes, request_hash, args: ctx.args.clone(), environment, scope_path, scope_index, scope_key: lent_key.clone().filter(|_| lent.is_some()), product: about, summary, also: lent_also_rule.clone(), rule: decided(rule), flow: flow.clone() };
             match ask(&ctx, row, action, resource.clone(), asked).await {
                 Ok(a) => approved = Some(roll_auth::Approved { by: approvers(&a), id: a.id.into(), until: None }),
                 Err(resp) => return *resp,
@@ -1395,13 +1413,14 @@ async fn judge(mut ctx: Ctx, req: Request, next: Next, j: Judge) -> Response {
             false => "allow",
         };
         let approval_used = approved.as_ref().map(|a| a.id.to_string());
+        // Each row names the rule that allowed or asked its own check.
         ctx.about = None;
-        ctx.audit(Some(row), Some(own.0), own.1, decision, approval_used.as_deref(), resp.status());
+        ctx.audit_decided(Some(row), Some(own.0), own.1, decision, approval_used.as_deref(), resp.status(), decided(own_rule));
         // A token's second checks are each a row (what it used, to tighten it to); a person's
         // request is one row.
-        for (product, a, r) in seconds.into_iter().filter(|_| !session) {
+        for (product, a, r, rule) in seconds.into_iter().filter(|_| !session) {
             ctx.about = Some(product);
-            ctx.audit(Some(row), Some(a), r, decision, approval_used.as_deref(), resp.status());
+            ctx.audit_decided(Some(row), Some(a), r, decision, approval_used.as_deref(), resp.status(), decided(rule));
         }
     }
     resp
@@ -1442,7 +1461,7 @@ pub(crate) async fn copy_outcome(
     target: &Target,
     (body, query): (Option<&Value>, Option<&str>),
     scope: &Scope,
-) -> Option<(Outcome, String, Option<String>)> {
+) -> Option<(Outcome, String, Option<String>, Option<usize>)> {
     let (Some(from), Target::One(r), Tgt::Param(names, _)) = (row.copies_from, target, row.target) else { return None };
     let sources: catalog::Sources = match from {
         catalog::CopyFrom::Body(field) => vec![(body?.get(field)?.as_str()?.to_string(), None)],
@@ -1451,12 +1470,12 @@ pub(crate) async fn copy_outcome(
     };
     let id = names.iter().filter_map(|n| params.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone())).collect::<Vec<_>>().join("/");
     // The weakest of the sources decides, and the approval is about that one.
-    let mut weakest: Option<(Outcome, String, Option<String>)> = None;
+    let mut weakest: Option<(Outcome, String, Option<String>, Option<usize>)> = None;
     for (src, path) in sources {
         let (a, product, id, s2) = (access.clone(), row.product, id.clone(), src.clone());
         // A lookup that fails decides nothing in the request's favour.
         let Ok(env) = tokio::task::spawn_blocking(move || a.resolvers.environment(product, &id, &s2)).await else {
-            return Some((Outcome::Deny, src, path));
+            return Some((Outcome::Deny, src, path, None));
         };
         let mut from = r.clone();
         from.environment = Some(env.clone());
@@ -1465,12 +1484,12 @@ pub(crate) async fn copy_outcome(
         if let Some(p) = path {
             match catalog::secret_path(&p) {
                 Some(folder) => from.path = Some(folder),
-                None => return Some((Outcome::Deny, env, Some(p))),
+                None => return Some((Outcome::Deny, env, Some(p), None)),
             }
         }
-        let outcome = scope.outcome(&Target::One(from.clone()), Action::Reveal);
-        if weakest.as_ref().is_none_or(|(w, _, _)| rank(outcome) < rank(*w)) {
-            weakest = Some((outcome, env, from.path));
+        let (outcome, rule) = scope.decide(&Target::One(from.clone()), Action::Reveal);
+        if weakest.as_ref().is_none_or(|(w, ..)| rank(outcome) < rank(*w)) {
+            weakest = Some((outcome, env, from.path, rule));
         }
     }
     weakest
@@ -1485,7 +1504,7 @@ pub(crate) async fn lend_outcome(access: &Arc<Access>, row: &'static Row, params
         // A route that names them otherwise than its row is refused, never let through.
         catalog::Lend::Path(k, r) => match (param(k), param(r)) {
             (Some(kind), Some(r#ref)) => vec![catalog::Lent { kind, r#ref, action: Action::Reveal, folder: None, key: None }],
-            _ => return Some(Lending { outcome: Outcome::Deny, product: row.product, action: Action::Reveal, id: "a link this route doesn't name".into(), all: Vec::new(), folder: None, key: None, grants: Vec::new(), reads: Vec::new() }),
+            _ => return Some(Lending { outcome: Outcome::Deny, product: row.product, action: Action::Reveal, id: "a link this route doesn't name".into(), all: Vec::new(), folder: None, key: None, grants: Vec::new(), reads: Vec::new(), rule: None }),
         },
         catalog::Lend::Each(f) => f(body?),
     };
@@ -1495,9 +1514,10 @@ pub(crate) async fn lend_outcome(access: &Arc<Access>, row: &'static Row, params
     let mut weakest: Option<(Outcome, &'static str, Action, String)> = None;
     // Every one not allowed outright is named (approving once hands over all of them).
     let mut short: Vec<String> = Vec::new();
-    let mut all: Vec<(&'static str, Action, String)> = Vec::new();
+    let mut all: Vec<(&'static str, Action, String, Option<usize>)> = Vec::new();
     let mut weakest_folder: Option<(String, String)> = None;
     let mut weakest_key: Option<String> = None;
+    let mut weakest_rule: Option<usize> = None;
     let mut grants: Vec<roll_auth::scope::Rule> = Vec::new();
     let mut reads: Vec<roll_auth::scope::Rule> = Vec::new();
     for l in lent {
@@ -1520,11 +1540,11 @@ pub(crate) async fn lend_outcome(access: &Arc<Access>, row: &'static Row, params
             })
             .await;
             // A lookup that fails decides nothing in the request's favour.
-            let Ok(res) = resolved else { return Some(Lending { outcome: Outcome::Deny, product: "secrets", action: l.action, id: l.r#ref, all, folder: Some((env, path)), key: l.key.clone(), grants: Vec::new(), reads: Vec::new() }) };
+            let Ok(res) = resolved else { return Some(Lending { outcome: Outcome::Deny, product: "secrets", action: l.action, id: l.r#ref, all, folder: Some((env, path)), key: l.key.clone(), grants: Vec::new(), reads: Vec::new(), rule: None }) };
             // The lent action on its one key, when the request names it: a rule for that key (`keys`)
             // reaches it, and the rule handed over is for that key only.
             let keyed = roll_auth::scope::Resource { key: l.key.clone(), ..res.clone() };
-            let outcome = scope.outcome(&Target::One(keyed), l.action);
+            let (outcome, rule) = scope.decide(&Target::One(keyed), l.action);
             let id = res.id.clone().unwrap_or_default();
             let named = format!("{id}:{env}:{path}");
             if outcome != Outcome::Allow {
@@ -1555,46 +1575,52 @@ pub(crate) async fn lend_outcome(access: &Arc<Access>, row: &'static Row, params
                     actions: [(Action::Read, roll_auth::scope::Effect::Allow)].into_iter().collect(),
                 });
             }
-            all.push(("secrets", l.action, named));
+            all.push(("secrets", l.action, named, rule));
             if weakest.as_ref().is_none_or(|(w, ..)| rank(outcome) < rank(*w)) {
                 weakest = Some((outcome, "secrets", l.action, id));
                 weakest_folder = res.environment.clone().zip(res.path.clone());
                 weakest_key = l.key.clone();
+                weakest_rule = rule;
             }
             continue;
         }
-        let found = match catalog::link_target(&l.kind) {
-            None => (Outcome::Deny, row.product, l.action, format!("{}/{}", l.kind, l.r#ref)),
+        let (found, rule) = match catalog::link_target(&l.kind) {
+            None => ((Outcome::Deny, row.product, l.action, format!("{}/{}", l.kind, l.r#ref)), None),
             Some((product, rkind)) => {
                 let (a, r2) = (access.clone(), l.r#ref.clone());
                 match tokio::task::spawn_blocking(move || a.resource_as(person, product, rkind, &r2)).await {
                     // Named as rules name it (a database by name is its id).
-                    Ok(res) => (scope.outcome(&Target::One(res.clone()), l.action), product, l.action, res.id.unwrap_or(l.r#ref)),
-                    Err(_) => (Outcome::Deny, product, l.action, l.r#ref),
+                    Ok(res) => {
+                        let (o, rule) = scope.decide(&Target::One(res.clone()), l.action);
+                        ((o, product, l.action, res.id.unwrap_or(l.r#ref)), rule)
+                    }
+                    Err(_) => ((Outcome::Deny, product, l.action, l.r#ref), None),
                 }
             }
         };
         if found.0 != Outcome::Allow {
             short.push(found.3.clone());
         }
-        all.push((found.1, found.2, found.3.clone()));
+        all.push((found.1, found.2, found.3.clone(), rule));
         if weakest.as_ref().is_none_or(|(w, ..)| rank(found.0) < rank(*w)) {
             weakest = Some(found);
             weakest_folder = None;
             weakest_key = None;
+            weakest_rule = rule;
         }
     }
-    weakest.map(|(outcome, product, action, id)| Lending { outcome, product, action, id: if short.len() > 1 { short.join(", ") } else { id }, all, folder: weakest_folder, key: weakest_key, grants, reads })
+    weakest.map(|(outcome, product, action, id)| Lending { outcome, product, action, id: if short.len() > 1 { short.join(", ") } else { id }, all, folder: weakest_folder, key: weakest_key, grants, reads, rule: weakest_rule })
 }
 
 /// What handing other resources to this one decides ([`lend_outcome`]): the weakest outcome, the
-/// product, action and resource it's about, and every resource it named (each an audit row).
+/// product, action and resource it's about, and every resource it named (each an audit row, with
+/// the rule that decided it: its index in the scope).
 pub(crate) struct Lending {
     pub outcome: Outcome,
     pub product: &'static str,
     pub action: Action,
     pub id: String,
-    pub all: Vec<(&'static str, Action, String)>,
+    pub all: Vec<(&'static str, Action, String, Option<usize>)>,
     /// A lent secret's folder (environment, path), when one decides: its approval keeps to it.
     pub folder: Option<(String, String)>,
     /// That secret's key, when the request names one: its approval card says it.
@@ -1605,6 +1631,8 @@ pub(crate) struct Lending {
     /// Reading each lent secret's folder where the scope doesn't, which the product does to find
     /// it: handed over with `grants`, or alone when the lend is allowed outright.
     pub reads: Vec<roll_auth::scope::Rule>,
+    /// The rule that decided the weakest (its index in the scope).
+    pub rule: Option<usize>,
 }
 
 /// Outcomes from weakest to strongest.
@@ -1625,7 +1653,7 @@ fn keys_only(scope: &Scope, target: &Target, needs: &[Action], own: Outcome, oth
         return None;
     }
     let by_key = Target::One(roll_auth::scope::Resource { filters_keys: true, ..r.clone() });
-    if weakest(needs, |a| scope.outcome(&by_key, a)).0 == Outcome::Deny {
+    if weakest(needs, scope, &by_key).0 == Outcome::Deny {
         return None;
     }
     let place = match (r.environment.as_deref(), r.path.as_deref()) {
@@ -1646,18 +1674,20 @@ fn keys_only(scope: &Scope, target: &Target, needs: &[Action], own: Outcome, oth
     Some(roll_auth::scope::keys_only(&place, what))
 }
 
-fn weakest(needs: &[Action], outcome: impl Fn(Action) -> Outcome) -> (Outcome, Action) {
+/// The weakest outcome of `scope` over the actions a request needs, the action it's for, and the
+/// rule that gave it ([`Scope::decide`]). Among equals, the strongest action.
+fn weakest(needs: &[Action], scope: &Scope, target: &Target) -> (Outcome, Action, Option<usize>) {
     let mut sorted = needs.to_vec();
     sorted.sort_by(|a, b| b.cmp(a));
     sorted.dedup();
-    let mut out = (Outcome::Allow, sorted[0]);
+    let mut out: Option<(Outcome, Action, Option<usize>)> = None;
     for a in sorted {
-        let o = outcome(a);
-        if rank(o) < rank(out.0) {
-            out = (o, a);
+        let (o, rule) = scope.decide(target, a);
+        if out.is_none_or(|(w, _, _)| rank(o) < rank(w)) {
+            out = Some((o, a, rule));
         }
     }
-    out
+    out.unwrap_or((Outcome::Deny, Action::Read, None))
 }
 
 /// The name a grant reviews and comments as in roll code: `token:<its name>` (roll code's agent
@@ -1715,6 +1745,8 @@ struct Asked<'a> {
     /// The flow guard asks (crate::flow): why, and the destination its approval lets through for
     /// the guard's hour.
     flow: Option<(String, String)>,
+    /// The rule that asked (a pending approval's audit row names it).
+    rule: Option<crate::decided::Decided>,
 }
 
 /// A secrets folder in the query that roll secrets would refuse (`//`, `/a//b`, `..`, too deep):
@@ -1732,7 +1764,7 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
     if ctx.mcp.as_ref().is_some_and(|m| m.quiet || m.unattended) {
         return Err(Box::new(deny(StatusCode::FORBIDDEN, "would_ask", "this would ask a person, and roll's own work for a connection never does".into(), json!({}))));
     }
-    let Asked { headers, path, body, request_hash, args, environment, scope_path, scope_index, scope_key, product: about, summary: lent_summary, also, flow } = req;
+    let Asked { headers, path, body, request_hash, args, environment, scope_path, scope_index, scope_key, product: about, summary: lent_summary, also, rule: req_rule, flow } = req;
     let access = &ctx.access;
     let mut existing = headers.get(APPROVAL_HEADER).and_then(|v| v.to_str().ok()).map(|v| v.trim().to_string());
     // The same request again (a client retrying after the person opened the approval, an agent
@@ -1817,7 +1849,7 @@ async fn ask(ctx: &Ctx, row: &Row, action: Action, resource: Option<String>, req
         }
         "pending" => {
             let decision = if flow.is_some() { crate::flow::ASKED } else { "ask" };
-            ctx.audit(Some(row), Some(action), resource, decision, Some(&decided.id), StatusCode::FORBIDDEN);
+            ctx.audit_decided(Some(row), Some(action), resource, decision, Some(&decided.id), StatusCode::FORBIDDEN, req_rule);
             let guard = flow.as_ref().map(|(why, _)| format!("roll's flow guard asks: {why}. ")).unwrap_or_default();
             let mut extra = json!({ "approval": decided.id, "url": url });
             if let Some((why, _)) = &flow {

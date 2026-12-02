@@ -1309,6 +1309,15 @@ static ROWS: &[Row] = &[
     // Curating a pinned tool (its listed name, its description, hidden, a stricter action) is a
     // review decision: `admin` on the whole upstream, never a rule for one tool of it.
     row("PUT", "/v1/mcp/upstreams/{id}/tools/{tool}/curation", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
+    // A pinned prompt or resource (or resource template) is read: `read` on the upstream, its own
+    // name the resource's `index` as a tool's is, so a rule that names some tools names these the
+    // same way (`{"id": "mcpu_1", "index": "triage,docs"}`). A completion of a prompt's argument
+    // is a read of that prompt. Curating one is a review decision, as a tool's is.
+    row("POST", "/v1/mcp/upstreams/{id}/prompts/{prompt}/get", "mcp", R, one(&["id"], crate::upstreams::KIND)).index("prompt"),
+    row("POST", "/v1/mcp/upstreams/{id}/prompts/{prompt}/complete", "mcp", R, one(&["id"], crate::upstreams::KIND)).index("prompt"),
+    row("POST", "/v1/mcp/upstreams/{id}/resources/{resource}/read", "mcp", R, one(&["id"], crate::upstreams::KIND)).index("resource"),
+    row("PUT", "/v1/mcp/upstreams/{id}/prompts/{prompt}/curation", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
+    row("PUT", "/v1/mcp/upstreams/{id}/resources/{resource}/curation", "mcp", ADMIN, one(&["id"], crate::upstreams::KIND)),
     // rolld's own.
     row("GET", "/v1/info", "access", R, Tgt::AnyGrant),
     // ── workspace projects ──

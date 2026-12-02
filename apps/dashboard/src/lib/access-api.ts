@@ -427,9 +427,36 @@ export interface AuditEvent {
   user?: string;
   /** The MCP connection that made it (`conn_…`): one agent session's rows share it. What the client sends back, so a label, never a proof. */
   connection?: string;
+  /** The rule that allowed or asked a request (none for a denial or any other kind of row). */
+  rule?: DecidedBy;
   /** The handle of the person who acted / the person it's about, when they're people (`usr_` ids). */
   actor_handle?: string;
   resource_handle?: string;
+}
+
+/**
+ * The rule that allowed or asked a request (docs/permissions.md, "Which rule decided"): one of the
+ * token's rules (its index, and a hash of all its rules then), a rule an approval allowed for a
+ * while, a person's session's rule, or none: the token asks for anything else.
+ */
+export type DecidedBy =
+  | { kind: "rule"; index: number; hash: string; text: Rule }
+  | { kind: "temporary"; approval?: string; text: Rule }
+  | { kind: "session"; text: Rule }
+  | { kind: "ask_otherwise" };
+
+/** "The token's rule 2: Postgres · delete · pa", for an audit row. */
+export function decidedByText(d: DecidedBy): string {
+  switch (d.kind) {
+    case "rule":
+      return `The token's rule ${d.index + 1}: ${describeRule(d.text)}`;
+    case "temporary":
+      return `A rule ${d.approval ? `approval ${d.approval}` : "an approval"} allowed for a while: ${describeRule(d.text)}`;
+    case "session":
+      return `Their role: ${describeRule(d.text)}`;
+    case "ask_otherwise":
+      return "No rule: the token asks for anything else";
+  }
 }
 
 export interface Preset {
@@ -916,7 +943,7 @@ export const accessApi = {
   denyToken: (id: string) => call<Grant>("POST", `${token(id)}/deny`),
   /** What the evaluator would decide for a request, without running it (`token`: the operator asks for one). */
   check: (method: string, path: string, opts: { body?: unknown; token?: string } = {}) =>
-    call<{ decision: "allow" | "ask" | "deny"; product?: string; action?: Action; resource?: string | null; route?: string; why?: string }>(
+    call<{ decision: "allow" | "ask" | "deny"; product?: string; action?: Action; resource?: string | null; route?: string; why?: string; rule?: DecidedBy | null }>(
       "POST",
       "/v1/access/check",
       { method, path, ...opts },

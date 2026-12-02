@@ -3178,10 +3178,20 @@ to the repository is not necessarily someone who manages the environment.
   environment's allow, and a limit in the file never lets in what the environment denies.
 - Headers are added after the environment's and never over a header the environment set.
 - The rate limit is the lower of the two, and so is the burst.
+- On a private environment (a fork's preview) the file never reaches its grants. Its firewall
+  rules never judge `/__roll/…` and never see the link's, a share link's, a ticket's or a
+  webhook's query parameter, roll's cookies or `x-roll-*`. Its headers never go on an answer
+  roll gives itself (the gate's redirects, 401s and pages, `/__roll/…`), which carry
+  `Referrer-Policy: no-referrer`. No answer of a private environment's carries `NEL`,
+  `Report-To` or a `Reporting-Endpoints` other than roll's. On any environment, roll's own
+  answers never take the file's `Refresh`, `Referrer-Policy`, `Location`, reporting headers or
+  `Content-Security-Policy`.
 
 The environment's settings stay its own (Settings, `roll apps env`, the API).
 `api.rs::a_trees_edge_settings_only_tighten_its_environment` covers a deny past an allow, the
-environment's header winning, the lower limit holding, and an `allow` refused.
+environment's header winning, the lower limit holding, and an `allow` refused;
+`api.rs::a_forks_tree_cant_read_a_private_previews_grants` covers a fork's file on a private
+preview.
 
 ## Comparing two environments
 

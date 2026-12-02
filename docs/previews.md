@@ -3886,6 +3886,14 @@ type Settings = {
   the preview is ready and prints its URL (`--service` for another), exiting 1 if it fails, is
   deleted or isn't ready within `--timeout` (600 s): the next step tests that URL with the
   bypass secret.
+- **Terraform** (`sdk/terraform-provider-roll`, its README): the rules as code, so masks, access
+  and egress change through review. `roll_preview_settings` (one a project) has the stable rules
+  as attributes and the rest as `settings = jsonencode({...})`; an attribute left out keeps
+  roll's. `env`, `env_for`, `github_login` and `replay_login` are sensitive: the state keeps what
+  was written, never the `***` roll answers for a sealed value, and a change made elsewhere shows
+  where roll's masked answer can tell. `roll_preview_bypass` holds the CI secret from the one
+  answer that has it (a new `rotation` replaces it; destroy revokes it), and
+  `roll_preview_deploy_hook` a hook's URL. `TestPreviewsAsCode` drives them against a fake.
 
 Every one of them plays the mark states: `deploying` while creating or updating, `success` when
 ready, `error` on failure, and `sleep` for a sleeping preview.
@@ -4258,16 +4266,43 @@ fewer rows than the table holds failed (#1562); one end-to-end test that plants 
 bodies parsed at once on a node (#1546) by roll apps' parser that builds no tree (#1557); and a
 private preview's services reaching each other on roll apps too (#1540, on roll apps' #1547).
 
-1. **Notes, drafts and replays on every preview**, not a change's only (in review in its own pull
-   request): a Git URL service's branch
-   previews, main's and hand-made ones show no toolbar button (Vercel's comments work on branch
-   deploys).
-2. **Previews' settings as code**: the Terraform provider manages none of a project's preview
-   rules (masks, access, egress, TTL, budget), its bypass secret or its deploy hooks.
-3. **Subsetting**: a referentially intact percentage or `WHERE` per table (Tonic, Neosync), so a
+Landed from it as well: notes, drafts, replays and the toolbar on every private preview, a branch's,
+main's and a Git URL service's too, kept by the preview where there's no change (#1568); and
+previews' settings as code, `roll_preview_settings`, `roll_preview_bypass` and
+`roll_preview_deploy_hook` in the Terraform provider (#1583: sealed rules sensitive, kept in the
+state as written, never roll's `***`).
+
+Ranked again on 2026-12-01, evening, after a nineteenth product review. Five of its twelve are
+security bugs, two of them siblings of #1562 reproduced on Postgres 17 and 18.
+
+1. **Masking refusing views, partition keys and cascades** (security), in review in its own pull
+   request: a view put in a masked table's place, an owner's function in a partition key, and a
+   cascading foreign key's table triggers still ran the owner's code during the rewrite (one kept
+   the salt).
+2. **Masking that runs as the superuser it is** (security), with 1: the database's owner can
+   `ALTER DATABASE … SET role`, so roll's superuser session ran as it and its row security hid rows
+   from the rewrite. pg-control's other sessions are roll MCP's to guard (told).
+3. **Write answers redacting credentials as reads do** (security), in review in its own pull
+   request: `share_url` and settings' `env` reached tokens without `reveal` through write and admin
+   routes; a note's resolve asks for repo write as `…/work` does.
+4. **The hand-off taking navigations only, cookies `__Host-`** (security), with 3: another
+   tenant's page planted a preview's gate cookies through `/__roll/pass` and `/__roll/visit`.
+5. **Uploads from the page counted** (security), with 3: recordings and screens per visit or link,
+   waiting slots per visitor.
+6. **A note on a branch's or main's preview reaching someone**: a `note` event on the feed (for
+   automations, webhooks and roll MCP), and mail to the branch's last pusher or the preview's maker.
+7. **Open notes holding a change**: a `notes: check | required` rule shaped like `visual_review`
+   (Vercel's check for unresolved comments).
+8. **CI into a private preview by its OIDC token** (`bypass_issuers` through `roll-oidc`), retiring
+   the shared bypass secret (Vercel's Trusted Sources).
+9. **@mentions on notes and mail to the whole thread** (Vercel's comments).
+10. **A masked key carried to its foreign keys** (Neon's anonymized branches, Tonic's seeded
+    consistency).
+11. **Subsetting**, in review in its own pull request: a referentially intact percentage or `WHERE` per table (Tonic, Neosync), so a
    large database is previewable on ext4 and masks proportionally faster.
-4. **A mirrored branch that moved with no change on it** waking its preview, not the sweep: roll
+12. **A mirrored branch that moved with no change on it** waking its preview, not the sweep, in review in its own pull request: roll
    code publishes no event for it (a `push` event from the mirror is a change to its contract).
+13. **`roll preview notes` posting and replying** (`POST …/notes` has no CLI yet).
 
 Blocked on other threads or unowned:
 

@@ -1643,6 +1643,7 @@ async fn the_audit_log_keeps_changes_for_its_days_and_streams_them() {
             client: None,
             user: None,
             connection: None,
+            rule: None,
         };
         // One more than a prune's batch (store.rs `PRUNE_BATCH`), so it takes two.
         for n in 0..5_001 {
@@ -1700,6 +1701,7 @@ async fn the_audit_log_keeps_changes_for_its_days_and_streams_them() {
             client: None,
             user: None,
             connection: None,
+            rule: None,
         };
         for n in 0..3 {
             d.access.store.audit(&row(n));
@@ -2255,6 +2257,42 @@ async fn a_leaked_token_is_revoked() {
     }
 }
 
+/// Which rule decided (docs/permissions.md, "Which rule decided"): each request a token's rules
+/// allowed names the rule that did, in its audit row and in `/check`'s answer (its index, the
+/// rules' hash, the rule itself), whoever checks; a denial names none.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_rule_that_decided_is_named() {
+    let d = Daemon::new(50);
+    let rules = json!([
+        { "product": "postgres", "resources": "*", "actions": { "read": "allow" } },
+        { "product": "postgres", "resources": [{ "id": "pa" }], "actions": { "delete": "allow" } }
+    ]);
+    let (token, grant) = d.token(rules, json!({})).await;
+    let (_, stored) = d.call(OPERATOR, Method::GET, &format!("/v1/access/tokens/{grant}"), None).await;
+    assert_eq!(d.call(&token, Method::GET, "/v1/projects", None).await.0, StatusCode::OK);
+    assert_eq!(d.call(&token, Method::DELETE, "/v1/projects/pa", None).await.0, StatusCode::OK);
+    assert_eq!(d.call(&token, Method::DELETE, "/v1/projects/pb", None).await.0, StatusCode::FORBIDDEN);
+    let log = d.audit_until(&format!("/v1/access/audit?grant={grant}"), |l| l.as_array().is_some_and(|l| l.len() >= 3)).await;
+    let row = |action: &str, decision: &str| log.as_array().unwrap().iter().find(|e| e["action"] == action && e["decision"] == decision).map(|e| e["rule"].clone()).unwrap_or_else(|| panic!("{log}"));
+    let (read, delete) = (row("read", "allow"), row("delete", "allow"));
+    assert_eq!((&read["kind"], &read["index"], &read["text"]), (&json!("rule"), &json!(0), &stored["rules"][0]), "{log}");
+    assert_eq!((&delete["index"], &delete["text"]), (&json!(1), &stored["rules"][1]), "{log}");
+    assert!(read["hash"].as_str().is_some_and(|h| h.len() == 12) && read["hash"] == delete["hash"], "{log}");
+    assert!(row("delete", "deny").is_null(), "{log}");
+    // `/check` names the same, the token checking itself and the operator checking it; a denial none.
+    for (who, extra) in [(token.as_str(), json!({})), (OPERATOR, json!({ "token": grant }))] {
+        let check = |path: &str| {
+            let mut body = json!({ "method": "DELETE", "path": path });
+            body.as_object_mut().unwrap().extend(extra.as_object().cloned().unwrap_or_default());
+            d.call(who, Method::POST, "/v1/access/check", Some(body))
+        };
+        let (_, c) = check("/v1/projects/pa").await;
+        assert_eq!((&c["decision"], &c["rule"]), (&json!("allow"), &delete), "{c}");
+        let (_, c) = check("/v1/projects/pb").await;
+        assert_eq!((&c["decision"], &c["rule"]), (&json!("deny"), &Value::Null), "{c}");
+    }
+}
+
 /// Approving can also allow what's asked again (docs/permissions.md, "Remembered approvals"): the
 /// same action on the same resource for a while or for good. Another resource still asks, and a
 /// while never becomes for good through a token the token makes.
@@ -2289,6 +2327,14 @@ async fn approvals_can_be_remembered() {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
     assert_eq!((s, ran["approved"]["id"].as_str()), (StatusCode::OK, Some(hour.as_str())), "{ran}");
     assert!(until > now + 29 * 24 * 3_600_000 && until <= now + 30 * 24 * 3_600_000, "until in 30 days: {ran}");
+    // Its audit row names the rule that approval lent, not one of the token's: the token's own
+    // `ask` rule decided the approved run before it.
+    let log = d.audit_until(&format!("/v1/access/audit?grant={id}&action=delete"), |l| l.as_array().is_some_and(|l| l.iter().any(|e| e["decision"] == "allow"))).await;
+    let rule_of = |decision: &str| log.as_array().unwrap().iter().find(|e| e["decision"] == decision && e["approval"].is_string()).map(|e| e["rule"].clone());
+    let lent = rule_of("allow").unwrap_or_else(|| panic!("{log}"));
+    assert_eq!((&lent["kind"], &lent["approval"], &lent["text"]["actions"]), (&json!("temporary"), &json!(hour), &json!({ "delete": "allow" })), "{log}");
+    let asked = rule_of("ask").unwrap_or_else(|| panic!("{log}"));
+    assert_eq!((&asked["kind"], &asked["index"]), (&json!("rule"), &json!(0)), "{log}");
     let (_, pending) = ask("pb").await;
     assert_eq!(pending["code"], "approval_pending");
     // Approved once: that request alone (no until).
@@ -2520,6 +2566,72 @@ async fn a_machine_client_trades_its_credential_for_a_token_its_rules_bound() {
 /// publishing): a token from its repository and branch signs in for an hour's token within its
 /// rules; anyone else's, another audience, an expired one or one another key signed doesn't, and a
 /// shared issuer's identity must name one repository.
+/// An agent narrows its own token for a sub-agent (RFC 8693 token exchange): the child does only
+/// what it asked for, never more than its parent, never past its parent's end, at most two
+/// exchanges deep, and its parent's revoke stops it (and its own child) at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_narrows_itself_for_a_sub_agent() {
+    let d = Daemon::new(50);
+    let ends = chrono::Utc::now().timestamp_millis() + 30 * 60_000;
+    let both = json!([{ "product": "workspace", "resources": "*", "actions": { "read": "allow", "write": "allow" } }]);
+    let (parent, parent_id) = d.token(both.clone(), json!({ "expires_at": ends })).await;
+    // The flow guard's marks are the family's (docs/mcp.md, "Flow guard"): a child starts with its
+    // parent's, so a fresh child never sends out what its parent read.
+    d.access.mark(&parent_id, roll_access::flow::Mark::Untrusted, "an issue").await;
+    let reads = json!([{ "product": "workspace", "resources": "*", "actions": { "read": "allow" } }]);
+    let exchange = |subject: String, rules: Value| {
+        let d = &d;
+        async move {
+            let rules = rules.to_string();
+            d.form("/v1/access/oauth/token", &[("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"), ("subject_token", &subject), ("subject_token_type", "urn:ietf:params:oauth:token-type:access_token"), ("rules", &rules)]).await
+        }
+    };
+    let (s, got) = exchange(parent.clone(), reads.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{got}");
+    assert_eq!((got["issued_token_type"].as_str(), got["token_type"].as_str()), (Some("urn:ietf:params:oauth:token-type:access_token"), Some("Bearer")), "{got}");
+    assert!(got.get("refresh_token").is_none(), "{got}");
+    // An hour asked (the default), its parent's end given: never past it.
+    let left = got["expires_in"].as_i64().unwrap();
+    assert!((1700..=1800).contains(&left), "{got}");
+    let (child, child_id) = (got["access_token"].as_str().unwrap().to_string(), got["grant_id"].as_str().unwrap().to_string());
+    let (_, row) = d.call(OPERATOR, Method::GET, &format!("/v1/access/tokens/{child_id}"), None).await;
+    assert_eq!((row["created_by"].as_str(), row["expires_at"].as_i64()), (Some(format!("exchange:{parent_id}").as_str()), Some(ends)), "{row}");
+
+    // Within its rules it works; outside them it's refused.
+    assert_eq!(d.call(&child, Method::GET, "/v1/workspace/projects", None).await.0, StatusCode::OK);
+    assert_eq!(d.call(&child, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "nope" }))).await.0, StatusCode::FORBIDDEN);
+    // Wider than its parent, or than itself, is invalid_scope.
+    let search = json!([{ "product": "search", "resources": "*", "actions": { "read": "allow" } }]);
+    assert_eq!(exchange(parent.clone(), search).await.1["error"], "invalid_scope");
+    assert_eq!(exchange(child.clone(), both).await.1["error"], "invalid_scope");
+
+    // A child of a child, and no deeper.
+    let (s, got) = exchange(child.clone(), reads.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{got}");
+    let grandchild = got["access_token"].as_str().unwrap().to_string();
+    assert_eq!(d.call(&grandchild, Method::GET, "/v1/workspace/projects", None).await.0, StatusCode::OK);
+    assert_eq!(exchange(grandchild.clone(), reads).await.1["error"], "invalid_grant", "two deep at most");
+    // A grandchild's read marks the whole family: its answers reach its parents' agents.
+    let grandchild_id = got["grant_id"].as_str().unwrap().to_string();
+    d.access.mark(&grandchild_id, roll_access::flow::Mark::Private, "a query").await;
+    let now = chrono::Utc::now().timestamp_millis();
+    for id in [&parent_id, &child_id, &grandchild_id] {
+        assert_eq!(d.access.store.get(id).unwrap().taint.both(now), Some(("an issue", "a query")), "{id}");
+    }
+
+    // The exchange is on the parent's audit log, naming the child.
+    let log = d.audit_until(&format!("/v1/access/audit?grant={parent_id}"), |l| l.as_array().is_some_and(|r| r.iter().any(|e| e["decision"] == "exchange"))).await;
+    assert!(log.as_array().unwrap().iter().any(|e| e["decision"] == "exchange" && e["args"]["child"] == child_id.as_str()), "{log}");
+    assert!(!log.to_string().contains(&child), "no token in the log");
+
+    // Revoking the parent revokes its children, theirs too, in the same write.
+    assert_eq!(d.call(OPERATOR, Method::DELETE, &format!("/v1/access/tokens/{parent_id}"), None).await.0, StatusCode::OK);
+    assert_eq!(d.call(&child, Method::GET, "/v1/workspace/projects", None).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(d.call(&grandchild, Method::GET, "/v1/workspace/projects", None).await.0, StatusCode::UNAUTHORIZED);
+    let (_, row) = d.call(OPERATOR, Method::GET, &format!("/v1/access/tokens/{child_id}"), None).await;
+    assert!(row["revoked_at"].is_i64(), "{row}");
+}
+
 #[tokio::test]
 async fn a_ci_job_signs_in_with_its_own_oidc_token() {
     use base64::Engine;
@@ -3583,6 +3695,9 @@ async fn a_persons_changes_are_audit_rows_and_a_products_event_is_the_requesters
         ]),
         "{log}"
     );
+    // What allowed it: the rule of what he owns, his session's.
+    let own = log.as_array().unwrap().iter().find(|e| e["decision"] == "allow" && e["user"] == "usr_bob").unwrap();
+    assert_eq!(own["rule"]["kind"], "session", "{own}");
     // Not a token's row (no grant), named by the person; and nothing of the body or the query.
     let first = log.as_array().unwrap().iter().find(|e| e["route"] == "/v1/search/clusters/{id}/keys").unwrap();
     assert_eq!((first["grant_id"].as_str(), first["grant_name"].as_str()), (None, Some("bob")), "{first}");
@@ -3695,6 +3810,7 @@ async fn an_agents_activity_and_feedback_reach_the_operator() {
                 client: None,
                 user: None,
                 connection: None,
+                rule: None,
             });
         }
         let jumps = d.access.store.failure_jumps(now, &|_| false).unwrap();
