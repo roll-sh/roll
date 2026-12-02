@@ -952,6 +952,139 @@ async fn a_triggers_function_on_a_superusers_table_is_taken_back_from_the_roles_
     }
 }
 
+/// A database's settings never make roll's own SQL as the superuser someone else's. The
+/// database's owner (a branch's app role, or a write-only grant through `roll_owner`) can
+/// `ALTER DATABASE main SET role = <itself>`, and every new session of the superuser's would then
+/// start as that role (`RESET ROLE` going back to it), under the row-level security it forced
+/// on its own table: masking would skip the rows it hides, and roll's DDL would fail. roll's
+/// sessions start as the superuser, checked, whatever the database says (roll secrets' link SQL,
+/// prefixed with `NO_TRIGGERS`, through the operator's route too), and the next one resets the
+/// setting and says so in the query's `notices`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_databases_role_setting_never_makes_rolls_superuser_sql_the_owners() {
+    let h = harness!();
+    for v in [16, 18] {
+        let db = h.project(Some(v)).await;
+        let main = h.control.ensure_app_role(&db.project.id, &db.branch.id).await.unwrap();
+        let app = h.connect_as(&main.id, main.app_password.as_deref().unwrap(), &db.ep.id).await.unwrap();
+        // The app's own table hides a row from everyone but the superuser, its owner included; a
+        // table the superuser made since (the SQL editor) is no role's but the superuser's.
+        app.batch_execute(
+            "CREATE TABLE public.people (id int, email text); INSERT INTO public.people VALUES (1, 'shown@example.com'), (2, 'real@person.example');
+             ALTER TABLE public.people ENABLE ROW LEVEL SECURITY; ALTER TABLE public.people FORCE ROW LEVEL SECURITY;
+             CREATE POLICY hide ON public.people USING (id = 1)",
+        )
+        .await
+        .unwrap();
+        let c = h.connect(&db, &db.ep.id).await;
+        c.batch_execute("CREATE TABLE public.audit (id int); INSERT INTO public.audit VALUES (1)").await.unwrap();
+        // Opened before any setting: settings apply when a session starts.
+        let look = h.connect(&db, &db.ep.id).await;
+        look.batch_execute("SET ROLE NONE; SET search_path = pg_catalog, pg_temp").await.unwrap();
+        async fn settings(look: &Client) -> Vec<String> {
+            let rows = look
+                .query(
+                    "SELECT coalesce(o.rolname, '*') || ':' || c FROM pg_db_role_setting s LEFT JOIN pg_roles o ON o.oid = s.setrole, unnest(s.setconfig) c
+                     WHERE s.setdatabase = (SELECT oid FROM pg_database WHERE datname = 'main') ORDER BY 1",
+                    &[],
+                )
+                .await
+                .unwrap();
+            rows.iter().map(|r| r.get(0)).collect()
+        }
+        let plant = format!("ALTER DATABASE main SET role = '{}'", main.id);
+        let planted = format!("*:role={}", main.id);
+        let reset = format!("the setting role = '{}' on database main is reset", main.id);
+        let one = |r: &[pg_control::control::QueryResult]| r.last().and_then(|r| r.rows.first().cloned()).unwrap_or_default();
+
+        // The setting is live: a plain session of the superuser's runs as the app role, and the
+        // policy hides the row from it. `NO_TRIGGERS` makes it the superuser again (alone: nothing
+        // of roll's ran yet to reset the setting), seeing every row.
+        app.batch_execute(&plant).await.unwrap();
+        let plain = h.connect(&db, &db.ep.id).await;
+        let who = "SELECT current_user::text, (SELECT count(*) FROM public.people)";
+        let row = plain.query_one(who, &[]).await.unwrap();
+        assert_eq!((row.get::<_, String>(0), row.get::<_, i64>(1)), (main.id.clone(), 1), "{v}: the setting didn't take, so nothing below is tested");
+        plain.batch_execute(pg_control::roles::NO_TRIGGERS).await.unwrap_or_else(|e| panic!("{v}: NO_TRIGGERS: {e:?}"));
+        let row = plain.query_one(who, &[]).await.unwrap();
+        assert_eq!((row.get::<_, String>(0), row.get::<_, i64>(1)), ("roll".to_string(), 2), "{v}: NO_TRIGGERS left the session the app role's");
+        drop(plain);
+
+        // A structure-only branch: its copy carries the setting, and the throwaway server that
+        // empties it truncates the superuser's table too.
+        app.batch_execute(&plant).await.unwrap();
+        let empty = h.control.create_branch_with(&db.project.id, "empty", Some(&db.branch.id), None, true).await.unwrap_or_else(|e| panic!("{v}: emptying a copy: {e}"));
+        let e = h.connect(&db, &h.primary(&empty).id).await;
+        e.batch_execute("SET ROLE NONE; SET search_path = pg_catalog, pg_temp").await.unwrap();
+        assert!(settings(&e).await.contains(&planted), "{v}: the copy didn't carry the setting, so emptying it wasn't tested");
+        assert_eq!(count(&e, "SELECT count(*) FROM public.people").await + count(&e, "SELECT count(*) FROM public.audit").await, 0, "{v}: rows stayed in the copy");
+        drop(e);
+
+        // roll's own SQL (`SqlAs::Internal`, as roll apps' and roll secrets' run in process) runs
+        // as the superuser and sees the hidden row. Its take-back resets the role and the path,
+        // and leaves the database's other settings and the app role's own.
+        app.batch_execute(&format!(
+            "ALTER DATABASE main SET role = '{}'; ALTER DATABASE main SET search_path = public, pg_catalog; ALTER DATABASE main SET work_mem = '8MB';
+             ALTER ROLE \"{}\" IN DATABASE main SET search_path = public, pg_catalog",
+            main.id, main.id
+        ))
+        .await
+        .unwrap();
+        let out = h.control.query_tagged(&db.ep.id, who, SqlAs::Internal, "roll-apps").await.unwrap_or_else(|e| panic!("{v}: roll's own SQL: {e}"));
+        assert_eq!(one(&out.results), [Some("roll".to_string()), Some("2".to_string())], "{v}: roll's own SQL ran as the app role");
+        let said = &out.notices;
+        assert!(
+            said.len() == 2
+                && said[0].starts_with(&reset)
+                && said[0].contains("ALTER ROLE <role> IN DATABASE main SET role")
+                && said[1].starts_with("the setting search_path = 'public, pg_catalog' on database main is reset"),
+            "{v}: {said:?}"
+        );
+        assert_eq!(settings(&look).await, ["*:work_mem=8MB".to_string(), format!("{}:search_path=public, pg_catalog", main.id)], "{v}");
+
+        // The app role's own SQL at a deploy (`ROLE_SQL`) runs as the superuser.
+        app.batch_execute(&plant).await.unwrap();
+        h.control.ensure_app_role(&db.project.id, &db.branch.id).await.unwrap_or_else(|e| panic!("{v}: the app role's own SQL: {e}"));
+        assert!(!settings(&look).await.contains(&planted), "{v}: a deploy left the setting");
+
+        // roll secrets' link SQL: `NO_TRIGGERS` first, through the operator's route. Making a role
+        // needs the superuser (the app role can't).
+        app.batch_execute(&plant).await.unwrap();
+        let link = format!("{}CREATE ROLE roll_link_probe LOGIN; DROP ROLE roll_link_probe; SELECT current_user::text", pg_control::roles::NO_TRIGGERS);
+        let out = h.control.query_tagged(&db.ep.id, &link, SqlAs::Owner, "roll-secrets").await.unwrap_or_else(|e| panic!("{v}: roll secrets' link SQL: {e}"));
+        assert_eq!(one(&out.results), [Some("roll".to_string())], "{v}");
+        assert!(out.notices.len() == 1 && out.notices[0].starts_with(&reset), "{v}: {:?}", out.notices);
+        assert!(!settings(&look).await.contains(&planted), "{v}");
+
+        // A write-only grant, a member of `roll_owner` (and of the app role, which owns the
+        // database), sets `role = roll_owner` and forces a policy on a table of its own (which
+        // stays `roll_owner`'s). roll's own SQL, then a write-only query's `OWNER_SQL`, run as the
+        // superuser.
+        let writer = SqlAs::Writer { may_drop: false };
+        h.control
+            .query(
+                &db.ep.id,
+                "ALTER DATABASE main SET role = roll_owner;
+                 CREATE TABLE public.ledger (id int); INSERT INTO public.ledger VALUES (1), (2);
+                 ALTER TABLE public.ledger ENABLE ROW LEVEL SECURITY; ALTER TABLE public.ledger FORCE ROW LEVEL SECURITY;
+                 CREATE POLICY hide ON public.ledger USING (id = 1)",
+                writer,
+            )
+            .await
+            .unwrap();
+        assert!(settings(&look).await.contains(&"*:role=roll_owner".to_string()), "{v}: the writer's setting didn't take, so nothing below is tested");
+        let out = h.control.query_tagged(&db.ep.id, "SELECT current_user::text, (SELECT count(*) FROM public.ledger)", SqlAs::Internal, "roll-apps").await.unwrap();
+        assert_eq!(one(&out.results), [Some("roll".to_string()), Some("2".to_string())], "{v}: roll's own SQL ran as roll_owner");
+        assert!(out.notices.len() == 1 && out.notices[0].starts_with("the setting role = 'roll_owner' on database main is reset"), "{v}: {:?}", out.notices);
+        h.control.query(&db.ep.id, "ALTER DATABASE main SET role = roll_owner", writer).await.unwrap();
+        let out = h.control.query_tagged(&db.ep.id, "SELECT 1", writer, "roll tok").await.unwrap_or_else(|e| panic!("{v}: a write-only query: {e}"));
+        assert!(out.notices.len() == 1 && out.notices[0].starts_with("the setting role = 'roll_owner' on database main is reset"), "{v}: {:?}", out.notices);
+        assert_eq!(settings(&look).await, ["*:work_mem=8MB".to_string(), format!("{}:search_path=public, pg_catalog", main.id)], "{v}");
+        drop((app, c, look));
+        h.control.delete_project(&db.project.id).await.unwrap();
+    }
+}
+
 /// The root branch's owner role, what roll apps' link hands a service as `DATABASE_URL`: it
 /// migrates what an app made as the superuser before the link handed out this role, and what
 /// is made as the superuser later once it's asked for again, but it is no superuser: no program

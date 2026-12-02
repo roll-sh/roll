@@ -425,9 +425,36 @@ export interface AuditEvent {
   user?: string;
   /** The MCP connection that made it (`conn_…`): one agent session's rows share it. What the client sends back, so a label, never a proof. */
   connection?: string;
+  /** The rule that allowed or asked a request (none for a denial or any other kind of row). */
+  rule?: DecidedBy;
   /** The handle of the person who acted / the person it's about, when they're people (`usr_` ids). */
   actor_handle?: string;
   resource_handle?: string;
+}
+
+/**
+ * The rule that allowed or asked a request (docs/permissions.md, "Which rule decided"): one of the
+ * token's rules (its index, and a hash of all its rules then), a rule an approval allowed for a
+ * while, a person's session's rule, or none: the token asks for anything else.
+ */
+export type DecidedBy =
+  | { kind: "rule"; index: number; hash: string; text: Rule }
+  | { kind: "temporary"; approval?: string; text: Rule }
+  | { kind: "session"; text: Rule }
+  | { kind: "ask_otherwise" };
+
+/** "The token's rule 2: Postgres · delete · pa", for an audit row. */
+export function decidedByText(d: DecidedBy): string {
+  switch (d.kind) {
+    case "rule":
+      return `The token's rule ${d.index + 1}: ${describeRule(d.text)}`;
+    case "temporary":
+      return `A rule ${d.approval ? `approval ${d.approval}` : "an approval"} allowed for a while: ${describeRule(d.text)}`;
+    case "session":
+      return `Their role: ${describeRule(d.text)}`;
+    case "ask_otherwise":
+      return "No rule: the token asks for anything else";
+  }
 }
 
 export interface Preset {
@@ -608,6 +635,45 @@ function query(q: object): string {
   for (const [k, v] of Object.entries(q)) if (v !== undefined && v !== "") p.set(k, String(v));
   const s = p.toString();
   return s ? `?${s}` : "";
+}
+
+/** One principal that can do it (`GET /v1/access/reach`; docs/permissions.md, "Who can do X"). */
+export interface ReachLine {
+  kind: "operator" | "admin" | "person" | "everyone" | "token" | "oauth" | "machine_client" | "enterprise_app" | "workload";
+  id: string;
+  name: string;
+  user?: string;
+  handle?: string;
+  /** `ask`: a person approves each request. */
+  outcome: "allow" | "ask";
+  /** The first of its rules with that effect. */
+  rule?: Rule;
+  /** A person's: the project and role that give it, or their own resource. */
+  role?: { project: string; role: string } | { own: true };
+  ask_otherwise?: boolean;
+  expires_at?: number;
+  last_used_at?: number;
+}
+
+export interface Reach {
+  product: string;
+  resource: string | null;
+  action: Action;
+  lines: ReachLine[];
+  total: number;
+  /** The id to ask `after` for the next page. */
+  next: string | null;
+  /** Set when the product decides people's own reach itself: they aren't listed. */
+  people?: string;
+}
+
+/** What gives a principal its reach, in words. */
+export function reachWhy(l: ReachLine): string {
+  if (l.role && "role" in l.role) return `${l.role.role} in ${l.role.project}`;
+  if (l.role) return "their own";
+  if (l.rule) return describeRule(l.rule);
+  if (l.ask_otherwise) return "asks for anything else";
+  return "everything";
 }
 
 /** Where the audit log streams to (a SIEM): signed batches of new rows, in order. */
@@ -886,6 +952,9 @@ export const accessApi = {
   revoke: (id: string) => call<Grant>("DELETE", token(id)),
   /** The live tokens that need attention, each with its findings and their fixes. */
   checkup: () => call<Checkup[]>("GET", "/v1/access/checkup"),
+  /** Who can do one action on one resource, a page by id (an admin's; a person gets their own lines). */
+  whoCan: (q: { product: string; resource?: string; action: Action; environment?: string; index?: string; limit?: number; after?: string }) =>
+    call<Reach>("GET", `/v1/access/reach${query(q)}`),
   activity: (days = 7) => call<Activity>("GET", `/v1/access/activity?days=${days}`),
   /** The caller's newest `n` alerts, newest first (`?last=`: a person's are their own). */
   latestAlerts: async (n = 20) => (await call<{ events: Alert[] }>("GET", `/v1/access/alerts?last=${n}`)).events.slice().reverse(),
@@ -907,7 +976,7 @@ export const accessApi = {
   denyToken: (id: string) => call<Grant>("POST", `${token(id)}/deny`),
   /** What the evaluator would decide for a request, without running it (`token`: the operator asks for one). */
   check: (method: string, path: string, opts: { body?: unknown; token?: string } = {}) =>
-    call<{ decision: "allow" | "ask" | "deny"; product?: string; action?: Action; resource?: string | null; route?: string; why?: string }>(
+    call<{ decision: "allow" | "ask" | "deny"; product?: string; action?: Action; resource?: string | null; route?: string; why?: string; rule?: DecidedBy | null }>(
       "POST",
       "/v1/access/check",
       { method, path, ...opts },

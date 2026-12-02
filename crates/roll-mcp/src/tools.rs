@@ -783,7 +783,7 @@ static TOOLS: &[Tool] = &[
     t(
         "access_check",
         "Check before acting",
-        "Whether this connection may make a request (allow, ask or deny), and as which action on what, without making it.",
+        "Whether this connection may make a request (allow, ask or deny), and as which action on what, without making it. An allow or ask names the rule that decides it (rule).",
         "access",
         "POST",
         "/v1/access/check",
@@ -810,7 +810,7 @@ static TOOLS: &[Tool] = &[
     t(
         "access_audit_log",
         "Audit log",
-        "Every request made with a token, every MCP tool call and every change a person made signed in, newest first. Each MCP call's row names its connection (conn_…): pass it as connection for one agent session's actions end to end.",
+        "Every request made with a token, every MCP tool call and every change a person made signed in, newest first. Each MCP call's row names its connection (conn_…): pass it as connection for one agent session's actions end to end. An allowed or asked request's row names the rule that decided it (rule: the token's rule by index, an approval's temporary rule, or ask_otherwise).",
         "access",
         "GET",
         "/v1/access/audit",
@@ -835,6 +835,23 @@ static TOOLS: &[Tool] = &[
         &[breq("task", Ty::Str, "What you were trying to do"), breq("actual", Ty::Str, "What happened"), b("expected", Ty::Str, "What you expected instead"), b("tool", Ty::Str, "The tool it was about, if one")],
     ),
     t("access_checkup", "Checkup: which tokens need attention", "The live tokens that need attention, most serious first, each with its findings and fix: everything (delete, reveal or admin on every resource without asking: tighten), never_expires (give it an expiry), unused (nothing in 30 days: revoke), narrower (its requests needed less than its rules: tighten), roams (five or more networks and no address limit). A person's checkup is of their own tokens; fixing one is theirs or the operator's, on the token's page or with roll token.", "access", "GET", "/v1/access/checkup", &[]),
+    t(
+        "access_who_can",
+        "Who can do X on a resource",
+        "Every principal that can do one action on one resource, as roll's evaluator decides it: tokens, OAuth connections, machine clients, enterprise apps, workloads, people (through their project roles), admins and the operator, each with allow or ask, the rule or role that gives it, its expiry and last use. Paged by id (next). Names only; an admin's (a person sees only their own).",
+        "access",
+        "GET",
+        "/v1/access/reach",
+        &[
+            qreq("product", "The product (postgres, secrets, search, …)"),
+            q("resource", Ty::Str, "The product's own id (owner/repo for code, queue:emails for tasks); left out, the product as a whole"),
+            P { name: "action", ty: Ty::Choice(&["read", "write", "delete", "reveal", "deploy", "admin", "scan"]), at: At::Query, required: true, desc: "The action" },
+            q("index", Ty::Str, "Part of it: a search index, a secrets encryption key, an MCP upstream's tool"),
+            q("environment", Ty::Str, "The environment (secrets', apps')"),
+            q("limit", Ty::Int, "At most this many (default 100, up to 500)"),
+            q("after", Ty::Str, "The id next named: the page after it"),
+        ],
+    ),
     t("access_list_tokens", "List tokens", "Scoped tokens and OAuth connections you may see: name, rules, expiry, address limits, who made it and when it was last used (never a secret). A person sees their own.", "access", "GET", "/v1/access/tokens", &[q("product", Ty::Str, "Only tokens made for this product"), q("resource", Ty::Str, "Only tokens made for this resource (with product)"), q("kind", Ty::Str, "workload: CI and cluster logins (the latest 500) instead")]),
     t("access_get_token", "Get a token", "One token's rules, expiry, address limits, approvals for a while and last use (never its secret).", "access", "GET", "/v1/access/tokens/{id}", &[req("id", "Token id (tok_…)")]),
     t("access_tighten_token", "Propose narrower rules for a token", "A token's rules narrowed to what its requests used in the last days (never wider): the proposal, what it went by and the rules it's from. Proposing changes nothing; applying it is the operator's (the token's page, or roll token tighten --apply).", "access", "GET", "/v1/access/tokens/{id}/tighten", &[req("id", "Token id (tok_…)"), q("days", Ty::Int, "Days of activity to go by (1-90; default 30)")]),
@@ -2146,7 +2163,8 @@ mod tests {
                 ("workspace_invite_member", "role", roles.clone()),
                 ("workspace_set_member_role", "role", roles.clone()),
                 ("workspace_set_group_role", "role", roles.into_iter().filter(|r| r != "owner").collect()),
-                ("access_request_access", "action", actions),
+                ("access_request_access", "action", actions.clone()),
+                ("access_who_can", "action", actions),
             ];
             // The rest: each from the one place its product decides it (a match, an enum, a list).
             let between = |src: &'static str, from: &str, to: &str| -> &'static str { src.split(from).nth(1).and_then(|r| r.split(to).next()).unwrap_or_else(|| panic!("{from} moved")) };
