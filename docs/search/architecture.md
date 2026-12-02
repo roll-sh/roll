@@ -112,6 +112,25 @@ server.
 6. **Merges** (tiered policy, Lucene's defaults) run in the background only while a shard is
    being written. Merged segments are reordered (bipartite graph partitioning) when
    `index.sort` is not set, which shrinks postings and speeds up queries.
+   - **Threads.** A persistent shard with merges to do always runs one at a time on a thread of
+     its own. Merges beside that one (up to `clamp(cores / 2, 1, 4)` at once per shard,
+     Elasticsearch's `max_thread_count` default) each borrow an extra thread from the node's
+     pool of `cores / 2` (`search_index::merge::budget`; `--merge-threads` on search-dev) and
+     give it back when they end. Workers start only when merges queue up, so a shard indexed
+     slowly still merges on one thread.
+   - **Fairness.** The pool is split evenly, rounding up, at each level of owner → cluster →
+     shard among those with a merge running: with two owners merging, neither holds more than
+     half the extra threads, however many clusters it has. A share is checked when a merge
+     starts and never taken away mid-merge: when a second owner starts merging, the first's extra
+     threads stop after their current merge. A cluster without an owner (the operator's, a
+     project's) is an owner of its own.
+   - **Memory** stays bounded per merge (64 MiB in memory, the rest spilled to the shard's
+     directory), so the node's merge memory is bounded by one merge per merging shard plus the
+     pool.
+   - **Durability** is unchanged: a merge installs its segment under the shard's writer lock, and
+     only a flush's commit (segments, live docs and the checkpoint captured in one critical
+     section) makes it durable in the manifest. `_forcemerge` runs its merges on the request's
+     thread, outside the pool.
 
 ## Read path
 

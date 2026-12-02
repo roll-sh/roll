@@ -152,6 +152,10 @@ pub struct NodeConfig {
     /// (`search_index::buffer::AnalysisBudget`); past it a document is refused with a 429
     /// `circuit_breaking_exception`. `None`: a quarter of `memory_budget`, or 1 GiB without one.
     pub max_analysis_bytes: Option<usize>,
+    /// Extra merge threads the node lends its persistent shards beyond each merging shard's own,
+    /// shared fairly by owner, cluster and shard (`search_index::merge::budget`). `None`: half
+    /// the processors; 0: every shard merges on one thread.
+    pub merge_threads: Option<usize>,
     /// Let idle and memory-budget unloads drop clusters whose documents live only in memory
     /// (a [`StoreProvider`] without [`StoreProvider::data`]): they lose every document and keep
     /// only their metadata. For tests and throwaway nodes. Off: such a cluster stays loaded
@@ -230,6 +234,7 @@ impl Default for NodeConfig {
             memory_budget: None,
             cache_memory: None,
             max_analysis_bytes: None,
+            merge_threads: None,
             unload_memory_only: false,
             snapshot_leftover_grace: search_es::api::snapshots::LEFTOVER_GRACE,
             sealer: None,
@@ -1227,7 +1232,10 @@ impl Node {
             cache_memory,
             body_bytes: ByteBudget::new(cfg.max_in_flight_bytes.unwrap_or(usize::MAX)),
             analysis: search_index::buffer::AnalysisBudget::new(cfg.analysis_limit()),
-            merges: search_index::merge::budget::MergeBudget::for_node(),
+            merges: match cfg.merge_threads {
+                Some(n) => search_index::merge::budget::MergeBudget::new(n, search_index::merge::budget::MergeBudget::for_node().per_shard()),
+                None => search_index::merge::budget::MergeBudget::for_node(),
+            },
             reindex,
             catalog,
             stores,

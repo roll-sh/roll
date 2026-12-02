@@ -518,7 +518,7 @@ fn shards_share_the_nodes_merge_budget() {
     assert_eq!((budget.lent(), budget.merging()), (0, 0), "every thread given back");
     for s in &shards {
         s.refresh().unwrap();
-        assert_eq!(s.searcher().num_docs(), per);
+        assert_eq!(s.searcher().num_docs() as usize, per);
         // 100 refreshed segments each, merged down by the tiered policy.
         assert!(s.stats().segments <= 20, "{} segments", s.stats().segments);
         assert!(s.stats().merges_total > 0);

@@ -95,6 +95,10 @@ struct Args {
     /// CPUs the embedding workers are pinned to (`0-5,18-23`).
     #[arg(long, default_value = "")]
     embed_cpus: String,
+    /// Extra merge threads lent to shards beyond each merging shard's own (default: half the
+    /// processors; 0: one merge thread per shard).
+    #[arg(long)]
+    merge_threads: Option<usize>,
     /// PEM certificate chain for HTTPS.
     #[arg(long, requires = "tls_key")]
     tls_cert: Option<std::path::PathBuf>,
@@ -187,6 +191,7 @@ async fn run() -> anyhow::Result<()> {
         },
         // The dev server (and the YAML suites run against it) keeps secrets as given without a key.
         unsealed_secrets: true,
+        merge_threads: args.merge_threads,
         ..NodeConfig::default()
     };
     let stores: Arc<dyn search_server::StoreProvider> = match &args.data_dir {
