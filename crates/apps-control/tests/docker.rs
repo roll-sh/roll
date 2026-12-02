@@ -3,7 +3,8 @@
 //! docs/apps/README.md, "Measured".
 //!
 //! Everything it makes is named `roll-apps-…` and removed at the end (the service's delete
-//! removes its containers and images; the network is removed by its exact name).
+//! removes its containers and images; the networks by their exact names, and every other network
+//! labelled with the test's home).
 
 use apps_control::integrations::{NoSecrets, StaticDns};
 use apps_control::runtime::docker::{Docker, DockerBuilder};
@@ -190,6 +191,13 @@ impl Drop for Cleanup {
         docker(&["buildx", "rm", "-f", &apps_control::runtime::docker::open_builder_name(&self.project)]);
         drop_build_relay(&self.scratch);
         for net in docker(&["network", "ls", "--filter", &format!("name={p}"), "--format", "{{.Name}}"]).lines().filter(|n| n.starts_with("roll-apps-") && n.contains(p)) {
+            rm(docker(&["ps", "-aq", "--filter", &format!("network={net}")]));
+            docker(&["network", "rm", net]);
+        }
+        // And every other network its runtime made (sandboxes' own, peers' ways out, probes'),
+        // by its home's label; never the node's build network, which every rolld shares.
+        let home = format!("label={}={}", apps_control::runtime::docker::HOME_LABEL, self.scratch.parent().unwrap_or(&self.scratch).display());
+        for net in docker(&["network", "ls", "--filter", &home, "--format", "{{.Name}}"]).lines().filter(|n| n.starts_with("roll-apps-") && *n != apps_control::runtime::docker::OPEN_BUILD_NETWORK) {
             rm(docker(&["ps", "-aq", "--filter", &format!("network={net}")]));
             docker(&["network", "rm", net]);
         }
@@ -399,9 +407,12 @@ async fn a_static_site_builds_and_its_cold_starts_are_measured() {
         median(thaw).as_millis(),
         median(warm).as_millis(),
     );
+    // Its environment's network is a /24 of roll apps' own range, never one of Docker's pools.
+    let net = apps_control::network_name(&project, "production");
+    let subnet = apps_control::runtime::docker::docker(&["network", "inspect", "-f", "{{range .IPAM.Config}}{{.Subnet}}{{end}}", &net]).await.unwrap();
+    assert!(subnet.ends_with("/24") && apps_control::runtime::subnets::default_pool().holds(&subnet), "{net}: {subnet}");
     let (st, _) = delete_for_good(&api, &id).await;
     assert_eq!(st, StatusCode::NO_CONTENT);
-    let net = apps_control::network_name(&project, "production");
     let _ = apps_control::runtime::docker::docker(&["network", "rm", &net]).await;
     assert!(apps_control::runtime::docker::docker(&["ps", "-aq", "--filter", &format!("label=sh.roll.apps={id}")]).await.unwrap().is_empty(), "nothing left");
     apps.shutdown().await;
