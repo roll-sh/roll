@@ -75,7 +75,8 @@ project (and puts a loose one in a project); a repository's own pages lead back 
 their crumb. A repository's first page (`components/code/repo-overview.tsx`) is what's in it: the
 files at the default branch's head and the README, with what it is and its latest landings beside
 them; an empty one says how to push the first commit. Cloning and connecting an agent are buttons
-in its header.
+in its header. roll code's pages take the content panel's whole width (`AppShell`'s `full`), so a file
+list, a README or a diff has the room; past 2000 px the README sits beside the files.
 
 ## Tables
 

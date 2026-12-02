@@ -44,14 +44,15 @@ export function RepoOverview({
 }) {
   const head = useHead(repo);
   return (
-    <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_19rem]">
+    <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_19rem] 2xl:grid-cols-[minmax(0,1fr)_22rem]">
       <div className="min-w-0 space-y-4">
         {repo.import && repo.import.state !== "done" && <Importing repo={repo} />}
         {repo.head ? (
-          <>
+          // On a very wide panel the README sits beside the files, so its lines stay a readable length.
+          <div className={`grid items-start gap-4 ${head.readme ? "min-[2000px]:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]" : ""}`}>
             <Files repo={repo} tree={head.tree} last={head.log?.[0] ?? null} onOpen={links.onOpen} />
             {head.readme && <ReadmeSheet doc={head.readme} />}
-          </>
+          </div>
         ) : (
           repo.import?.state !== "importing" && <GetStarted repo={repo} onAgent={links.onAgent} />
         )}

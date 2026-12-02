@@ -155,7 +155,7 @@ export function CodeRepos() {
           </div>
         </section>
       ) : (
-        <ul className="arrive mt-6 grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+        <ul className="arrive mt-6 grid grid-cols-[repeat(auto-fill,minmax(min(100%,20rem),1fr))] gap-3">
           {repos.map((r) => (
             <RepoCard key={r.id} repo={r} project={home.get(r.full_name)} projects={ws.projects} onAdd={add} />
           ))}
