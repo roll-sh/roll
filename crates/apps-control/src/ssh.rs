@@ -51,8 +51,16 @@ use tokio_tungstenite::tungstenite::Message;
 /// as its /64 ([`subnet`]).
 const PER_ADDRESS: usize = 16;
 /// Connections that haven't signed in yet, at once, on one node (OpenSSH's MaxStartups): past it
-/// new ones are refused, and people already in keep their places.
+/// new ones are refused, and people already in keep their places…
 const PRE_AUTH: usize = 64;
+/// …from this many on, a new one is dropped at random, [`PRE_AUTH_EARLY_RATE`] of them at first
+/// and more as it fills, all at [`PRE_AUTH`] (OpenSSH's `MaxStartups 10:30:64`)…
+const PRE_AUTH_EARLY: usize = 10;
+const PRE_AUTH_EARLY_RATE: f64 = 0.3;
+/// …and one source holds at most this many of them: an IPv4 address or an IPv6 /64…
+const PRE_AUTH_PER_SOURCE: usize = 4;
+/// …and an IPv6 /48 (a site's /64s together), so a few addresses can't hold every place.
+const PRE_AUTH_PER_SITE: usize = 16;
 /// Signed-in connections of one person at once, on one node.
 const PER_PERSON: usize = 10;
 /// Connections at once, on one node.
@@ -216,7 +224,7 @@ impl Apps {
                         _ => return,
                     }
                 };
-                let Some((place, pre_auth)) = limits.connect(ip) else { return };
+                let Some((place, pre_auth)) = limits.connect(ip, roll()) else { return };
                 let signed = Arc::new(Mutex::new(None));
                 let keys = apps.ssh_keys();
                 let conn = Conn { apps, limits, ip, signed: signed.clone(), person: None, dest: None, waiting: HashMap::new(), sessions: 0, refused: 0, pre_auth: Some(pre_auth), _place: place };
@@ -308,31 +316,69 @@ pub(crate) fn subnet(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// An IPv6 address's /48 (one site's); none for IPv4, whose address is its source.
+fn site(ip: IpAddr) -> Option<IpAddr> {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => Some(IpAddr::V6(std::net::Ipv6Addr::from(u128::from(v6) & !((1u128 << 80) - 1)))),
+        IpAddr::V4(_) => None,
+    }
+}
+
+/// A number in [0, 1), for [`PRE_AUTH_EARLY`]'s drops.
+fn roll() -> f64 {
+    let mut b = [0u8; 4];
+    getrandom::fill(&mut b).map_or(0.0, |()| f64::from(u32::from_le_bytes(b)) / 4_294_967_296.0)
+}
+
+/// Whether a new connection is dropped with `held` not signed in yet and `roll` drawn
+/// ([`PRE_AUTH_EARLY`]).
+fn dropped_early(held: usize, roll: f64) -> bool {
+    match held {
+        h if h >= PRE_AUTH => true,
+        h if h < PRE_AUTH_EARLY => false,
+        h => roll < PRE_AUTH_EARLY_RATE + (1.0 - PRE_AUTH_EARLY_RATE) * (h - PRE_AUTH_EARLY) as f64 / (PRE_AUTH - PRE_AUTH_EARLY) as f64,
+    }
+}
+
+/// Connections not signed in yet: all of them, by source ([`subnet`]) and by IPv6 site ([`site`]).
+#[derive(Default)]
+struct PreAuth {
+    held: usize,
+    by_source: HashMap<IpAddr, usize>,
+    by_site: HashMap<IpAddr, usize>,
+}
+
 /// Connections counted by address, by person and before signing in, on this node.
 #[derive(Default)]
 struct Limits {
     by_address: Mutex<HashMap<IpAddr, usize>>,
     by_person: Mutex<HashMap<String, usize>>,
-    pre_auth: Mutex<usize>,
+    pre_auth: Mutex<PreAuth>,
     /// What each signed-in person's sessions hold past [`INBOX`] ([`PERSON_SPILL`]).
     spill_by_person: Mutex<HashMap<String, Arc<AtomicUsize>>>,
 }
 
 impl Limits {
     /// A connection's place by its address ([`subnet`]), and its place among those not signed in
-    /// yet (given back when it signs in).
-    fn connect(self: &Arc<Self>, ip: IpAddr) -> Option<(Place, Place)> {
-        let ip = subnet(ip);
+    /// yet (given back when it signs in); `roll` decides an early drop ([`roll`]).
+    fn connect(self: &Arc<Self>, ip: IpAddr, roll: f64) -> Option<(Place, Place)> {
+        let (source, site) = (subnet(ip), site(ip));
         let mut m = self.by_address.lock();
         let mut pre = self.pre_auth.lock();
         let total: usize = m.values().sum();
-        let n = m.entry(ip).or_default();
-        if *n >= PER_ADDRESS || total >= PER_NODE || *pre >= PRE_AUTH {
+        let n = m.get(&source).copied().unwrap_or(0);
+        let from_source = pre.by_source.get(&source).copied().unwrap_or(0);
+        let from_site = site.and_then(|s| pre.by_site.get(&s).copied()).unwrap_or(0);
+        if n >= PER_ADDRESS || total >= PER_NODE || from_source >= PRE_AUTH_PER_SOURCE || from_site >= PRE_AUTH_PER_SITE || dropped_early(pre.held, roll) {
             return None;
         }
-        *n += 1;
-        *pre += 1;
-        Some((Place { limits: self.clone(), key: Counted::Address(ip) }, Place { limits: self.clone(), key: Counted::PreAuth }))
+        *m.entry(source).or_default() += 1;
+        pre.held += 1;
+        *pre.by_source.entry(source).or_default() += 1;
+        if let Some(s) = site {
+            *pre.by_site.entry(s).or_default() += 1;
+        }
+        Some((Place { limits: self.clone(), key: Counted::Address(source) }, Place { limits: self.clone(), key: Counted::PreAuth(source, site) }))
     }
 
     /// What `person`'s sessions hold past [`INBOX`] on this node, shared by their connections.
@@ -354,7 +400,8 @@ impl Limits {
 enum Counted {
     Address(IpAddr),
     Person(String),
-    PreAuth,
+    /// Its source and site ([`PreAuth`]).
+    PreAuth(IpAddr, Option<IpAddr>),
 }
 
 /// One connection's place in its [`Limits`], given back when dropped.
@@ -384,7 +431,14 @@ impl Drop for Place {
                     self.limits.spill_by_person.lock().remove(p);
                 }
             }
-            Counted::PreAuth => *self.limits.pre_auth.lock() -= 1,
+            Counted::PreAuth(source, site) => {
+                let mut pre = self.limits.pre_auth.lock();
+                pre.held -= 1;
+                give_back(&mut pre.by_source, source);
+                if let Some(s) = site {
+                    give_back(&mut pre.by_site, s);
+                }
+            }
         }
     }
 }
@@ -432,7 +486,8 @@ struct Conn {
     /// offering every key in its agent counts as one try, and one whose second key signs in counts
     /// as none.
     refused: u32,
-    /// Its place among connections not signed in yet ([`PRE_AUTH`]), until it signs in.
+    /// Its place among connections not signed in yet ([`PRE_AUTH`], [`PRE_AUTH_PER_SOURCE`]),
+    /// until it signs in.
     pre_auth: Option<Place>,
     _place: Place,
 }
@@ -895,6 +950,45 @@ impl Drop for Inbox {
 #[cfg(test)]
 mod tests {
     use super::Dest;
+    use std::net::IpAddr;
+    use std::sync::Arc;
+
+    #[test]
+    fn a_source_holds_a_share_of_the_places_before_sign_in() {
+        let limits = Arc::new(super::Limits::default());
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        // A roll that drops nothing early, until every place is taken.
+        let keep = 1.0;
+        let mut held = Vec::new();
+        for _ in 0..4 {
+            held.push(limits.connect(ip("198.51.100.1"), keep).expect("one address's first four"));
+        }
+        assert!(limits.connect(ip("198.51.100.1"), keep).is_none(), "a fifth from one address");
+        // An IPv6 /64 is one source; a /48's /64s hold 16 together.
+        for net in 0..4 {
+            for host in 1..=4 {
+                held.push(limits.connect(ip(&format!("2001:db8:7:{net}::{host}")), keep).expect("a site's first sixteen"));
+            }
+            assert!(limits.connect(ip(&format!("2001:db8:7:{net}::99")), keep).is_none(), "a fifth from one /64");
+        }
+        assert!(limits.connect(ip("2001:db8:7:4::1"), keep).is_none(), "a seventeenth from one /48");
+        assert!(limits.connect(ip("2001:db8:8::1"), keep).is_some(), "another site has its own");
+        // Given back when it goes (or signs in).
+        held.truncate(3);
+        assert!(limits.connect(ip("198.51.100.1"), keep).is_some(), "a place came back");
+        // Past ten waiting, a new one is dropped at random: 30% at first, all at 64.
+        let mut held = Vec::new();
+        let limits = Arc::new(super::Limits::default());
+        for i in 0..10 {
+            held.push(limits.connect(ip(&format!("203.0.113.{i}")), 0.0).expect("under ten, nothing is dropped"));
+        }
+        assert!(limits.connect(ip("203.0.113.10"), 0.29).is_none());
+        held.push(limits.connect(ip("203.0.113.10"), 0.31).expect("past the rate at ten"));
+        for i in 11..64 {
+            held.push(limits.connect(ip(&format!("203.0.113.{i}")), keep).unwrap());
+        }
+        assert!(limits.connect(ip("203.0.113.64"), keep).is_none(), "all past 64");
+    }
 
     #[test]
     fn proxy_v2_headers_name_the_client() {
