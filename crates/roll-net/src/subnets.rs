@@ -1,5 +1,6 @@
 //! Addresses for the Docker networks roll makes per resource (a Postgres project's computes, a
-//! roll apps environment, a preview's services): a /26 each from a range of the product's own
+//! roll apps environment, a preview's services): a /26 each ([`Pool::free`] for other sizes) from a
+//! range of the product's own
 //! (Postgres `10.251.0.0/16`, apps `10.252.0.0/16`, previews `10.253.0.0/16`). Docker's default
 //! pools are shared by every network on the host and hold about 30, each a /16 or /20, so
 //! networks taken from them ran out for everyone (2026-12-02). No I/O: each product lists the
