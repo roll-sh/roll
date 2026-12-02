@@ -14,11 +14,14 @@ export function ConnectAgent({
   info,
   manage,
   onTokensChanged,
+  bare = false,
 }: {
   owner: string;
   info: CodeInfo | null;
   manage: boolean;
   onTokensChanged?: () => void;
+  /** Without its panel: for a dialog that has the title. */
+  bare?: boolean;
 }) {
   const { copied, copy } = useCopy();
   const [format, setFormat] = useState<"claude" | "json">("claude");
@@ -51,9 +54,9 @@ export function ConnectAgent({
     }
   };
 
-  return (
-    <Panel title="Connect an agent" aside={<Segmented value={format} options={[{ label: "Claude Code", value: "claude" }, { label: "JSON", value: "json" }]} onChange={setFormat} />}>
-      <div className="space-y-3 px-5 py-4">
+  const formats = <Segmented value={format} options={[{ label: "Claude Code", value: "claude" }, { label: "JSON", value: "json" }]} onChange={setFormat} />;
+  const body = (
+    <>
         <p className="text-[12px] text-subtle">
           roll code is an MCP server: agents search and read code, claim work, open changes, review and land, without a checkout.
         </p>
@@ -99,7 +102,18 @@ export function ConnectAgent({
             Agents authenticate with an owner token: <span className="font-mono">roll code token create {owner} agent</span>.
           </p>
         )}
+    </>
+  );
+  if (bare)
+    return (
+      <div className="space-y-3">
+        <div className="flex">{formats}</div>
+        {body}
       </div>
+    );
+  return (
+    <Panel title="Connect an agent" aside={formats}>
+      <div className="space-y-3 px-5 py-4">{body}</div>
     </Panel>
   );
 }

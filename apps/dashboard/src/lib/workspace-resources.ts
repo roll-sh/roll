@@ -218,20 +218,28 @@ function search(c: SearchCluster): ResourceView {
   };
 }
 
-function repo(r: Repo): ResourceView {
+export function repo(r: Repo): ResourceView {
+  const importing = r.import?.state === "importing";
+  const changes = `${r.stats.open_changes} open ${r.stats.open_changes === 1 ? "change" : "changes"}`;
   return {
     kind: "repo",
     ref: r.full_name,
     name: r.name,
     sub: r.full_name,
-    state: "online",
-    stateLabel: r.default_branch,
+    state: importing ? "starting" : "online",
+    stateLabel: importing ? "Importing" : r.default_branch,
     meta: r.source === "github" ? "GitHub" : r.visibility,
-    href: `/${r.owner}/${r.name}`,
+    // The tab under the card says what's in flight: an import's progress, or changes waiting.
+    attached: importing ? `${formatCount(r.import!.commits)}${r.import!.total ? ` of ${formatCount(r.import!.total)}` : ""} commits` : r.stats.open_changes ? changes : undefined,
+    connect: r.clone_url,
+    copy: `git clone ${r.clone_url}`,
+    href: `/dashboard/code/${r.full_name}`,
     facts: [
       ["default branch", r.default_branch],
-      ["source", r.source === "github" ? "GitHub mirror" : "roll"],
+      ["source", r.source === "github" ? "GitHub, mirrored" : "roll"],
       ["visibility", r.visibility],
+      ["changes", changes],
+      ["work items", `${r.stats.open_work} open`],
     ],
   };
 }
@@ -390,7 +398,7 @@ export function resourcesByProduct(inv: Inventory): Record<string, { id: string;
   return out;
 }
 
-/** What can be made from the canvas (repos are connected, not made, here; a service has its own flow). */
+/** What can be made from the canvas (a repository and a service have their own sheets). */
 export const CREATABLE: ResourceKind[] = ["service", "postgres", "redis", "nosql", "search", "stream", "bucket"];
 
 export const KIND_BLURB: Record<ResourceKind, string> = {
@@ -402,7 +410,7 @@ export const KIND_BLURB: Record<ResourceKind, string> = {
   bucket: "S3-compatible storage",
   queue: "RabbitMQ-compatible vhost",
   tasks: "Messages, schedules, workflows",
-  repo: "Source for this project",
+  repo: "From GitHub, or new on roll",
   service: "Your code, scales to zero",
   mcp_upstream: "An MCP server roll fronts",
 };
@@ -438,7 +446,7 @@ export async function createResource(kind: ResourceKind, name: string, projectId
       await call("POST", "/_roll/tenants", { id: name });
       return name;
     case "repo":
-      throw new Error("Repositories are connected, not created, from a project.");
+      throw new Error("A repository is added with its own sheet: Add, then Repository.");
     case "service":
       throw new Error("A service needs a source: make it with New service.");
     case "mcp_upstream":

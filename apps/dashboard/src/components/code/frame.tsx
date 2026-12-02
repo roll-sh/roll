@@ -3,6 +3,8 @@ import { ArrowLeft } from "lucide-react";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { Link } from "@/components/link";
 import { codeApi, type CodeInfo, type Repo } from "@/lib/code-api";
+import { useWorkspace } from "@/lib/workspace-store";
+import { ProjectIcon } from "../workspace/project-icon";
 import { CodeShell } from "./shell";
 import { useShownOwner } from "../agents/use-connection";
 import { btn, Connecting, EmptyPanel, Offline } from "../ui";
@@ -51,7 +53,7 @@ export function useRepo(fullName: string) {
 /** Placeholder while the route's params resolve. */
 export function CodeLoading() {
   return (
-    <CodeShell crumb="Code">
+    <CodeShell crumb="Repositories">
       <Connecting />
     </CodeShell>
   );
@@ -105,15 +107,37 @@ export function RepoGate({
   return <>{children()}</>;
 }
 
-/** `code / owner / repo [/ rest]`, each part linked; the owner only when the shell's crumb doesn't start with it. */
+/**
+ * Where a repository's page is: under its project (`project / repo [/ rest]`, the way back to the
+ * canvas it's on), or, in no project, under the list of them (`Repositories / owner / repo`).
+ * Each part is linked; the owner only when the shell's crumb doesn't start with it.
+ */
 export function repoCrumb(fullName: string, rest?: ReactNode) {
+  return <RepoCrumb fullName={fullName} rest={rest} />;
+}
+
+function RepoCrumb({ fullName, rest }: { fullName: string; rest?: ReactNode }) {
   const [owner, name] = fullName.split("/");
+  const ws = useWorkspace();
+  const project = ws.projects.find((p) => p.resources.some((r) => r.kind === "repo" && r.ref === fullName));
   return (
     <>
-      <Link href="/dashboard/code" className="text-muted hover:text-fg">
-        Code
-      </Link>{" "}
-      <span className="text-subtle">/</span> <OwnerCrumb owner={owner} />
+      {project ? (
+        <>
+          <Link href={`/dashboard/projects/${project.id}`} className="inline-flex items-center gap-1.5 align-bottom text-muted hover:text-fg">
+            <ProjectIcon project={project} className="size-4" />
+            {project.name}
+          </Link>{" "}
+          <span className="text-subtle">/</span>{" "}
+        </>
+      ) : (
+        <>
+          <Link href="/dashboard/code" className="text-muted hover:text-fg">
+            Repositories
+          </Link>{" "}
+          <span className="text-subtle">/</span> <OwnerCrumb owner={owner} />
+        </>
+      )}
       {rest ? (
         <>
           <Link href={`/dashboard/code/${fullName}`} className="text-muted hover:text-fg">
