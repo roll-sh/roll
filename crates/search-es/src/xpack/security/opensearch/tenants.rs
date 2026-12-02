@@ -192,10 +192,6 @@ pub fn info(st: &crate::meta::ClusterState) -> Value {
     Value::Obj(out)
 }
 
-    let ascii: String = digits.chars().map(|c| char::from(b'0' + search_painless::java_digit(c as i32, 10) as u8)).collect();
-    format!("{}{ascii}", if s.starts_with('-') { "-" } else { "" }).parse().ok()
-}
-
 /// Where the request goes: the dashboards index's places in it.
 enum Plan {
     /// The path's `index`.
