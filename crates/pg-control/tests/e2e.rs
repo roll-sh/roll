@@ -665,7 +665,11 @@ async fn tenants_hold_the_superuser_only_where_they_may() {
     let (status, q) = h.post(&format!("/v1/endpoints/{ep}/query"), json!({ "sql": "SELECT count(*) > 0 FROM pg_stat_statements", "read_only": true })).await;
     assert_eq!(status, 200, "{q}");
 
-    // The superuser doesn't sign in through the proxy; the branch's own role does.
+    // The superuser doesn't sign in through the proxy, and its password isn't handed out; the
+    // branch's own role does.
+    let (_, p) = h.get(&format!("/v1/projects/{}", db.project.id)).await;
+    assert_eq!(p["tenant_superuser"], json!(false), "{p}");
+    assert!(!p.to_string().contains(&db.project.password), "{p}");
     let Err(e) = h.try_connect(&db.project.password, Some(&ep)).await else { panic!("the superuser signed in") };
     let e = e.as_db_error().expect("a refusal");
     assert_eq!((e.code(), e.message().contains("doesn't sign in from outside")), (&SqlState::INVALID_AUTHORIZATION_SPECIFICATION, true), "{e:?}");

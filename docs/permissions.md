@@ -462,7 +462,12 @@ first, so they can't hide what runs, and anything that makes or changes credenti
     the server's files, `ALTER SYSTEM` and `pg_stat_statements_reset` are refused.
 
   The proxy refuses the superuser's own login there too (`28000`, naming the branch's role to use
-  instead), so a revealed `connection_uri` signs nobody in. Write-only and read-only grants run as
+  instead; every `user` in the startup packet is checked), and the API never hands its password
+  out: a project's answers say `"tenant_superuser": false`, `POST /v1/projects` returns no
+  `password`, and `connection_uri` (a branch's, an endpoint's) names only where the endpoint is,
+  with no role or password. Code connects with the branch's `app_connection_uri`
+  (`POST /v1/projects/{id}/branches/{branch}/app-role` makes it; `roll db create`, `roll db url`,
+  `roll db branch`, `roll db replica` and the dashboard make it and show it). Write-only and read-only grants run as
   above either way. rolld decides it with `ROLL_POSTGRES_TENANT_SUPERUSER`: off by default behind
   the edge (`ROLL_EDGE=1`, roll's hosted fleet), on everywhere else; a self-hosted operator keeps
   the superuser. `crates/pg-control/tests/e2e.rs` (`tenants_hold_the_superuser_only_where_they_may`)

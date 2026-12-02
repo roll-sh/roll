@@ -148,13 +148,15 @@ impl Control {
         self.connections.lock().unwrap().get(endpoint_id).copied().unwrap_or(0)
     }
 
+    /// The endpoint's connection string as the project's superuser; where tenants never hold it
+    /// ([`crate::Config::tenant_superuser`] off), only where the endpoint is (no role, no
+    /// password), since the proxy refuses the superuser's logins: a branch's own role signs in
+    /// with its `app_connection_uri`.
     pub fn connection_uri(&self, project: &Project, endpoint_id: &str) -> String {
+        let login = if self.config.tenant_superuser { format!("{SUPERUSER}:{}@", project.password) } else { String::new() };
         match &self.config.public_domain {
-            Some(domain) => format!("postgres://roll:{}@{endpoint_id}.{domain}:{}/main?sslmode=require", project.password, self.config.public_port),
-            None => format!(
-                "postgres://roll:{}@{}:{}/main?options=endpoint%3D{endpoint_id}&sslmode=disable",
-                project.password, self.config.public_host, self.config.public_port
-            ),
+            Some(domain) => format!("postgres://{login}{endpoint_id}.{domain}:{}/main?sslmode=require", self.config.public_port),
+            None => format!("postgres://{login}{}:{}/main?options=endpoint%3D{endpoint_id}&sslmode=disable", self.config.public_host, self.config.public_port),
         }
     }
 

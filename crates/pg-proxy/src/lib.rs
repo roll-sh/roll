@@ -157,9 +157,8 @@ impl<R: Router> Proxy<R> {
             return Ok(());
         };
 
-        if let Some(user) = params.iter().find(|(k, _)| k == "user").map(|(_, v)| v.as_str())
-            && let Some(why) = self.router.refuse(&endpoint, user)
-        {
+        // Every `user` the packet names: Postgres signs in as the last, this reads the first.
+        if let Some(why) = params.iter().filter(|(k, _)| k == "user").find_map(|(_, v)| self.router.refuse(&endpoint, v)) {
             write_all(&mut client, &error_response("28000", &why)).await?;
             return Ok(());
         }

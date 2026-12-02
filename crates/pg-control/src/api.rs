@@ -104,6 +104,10 @@ struct ProjectView {
     #[serde(flatten)]
     project: Project,
     branches: Vec<BranchView>,
+    /// Whether the project's superuser signs in from outside (`Config::tenant_superuser`); `false`
+    /// on roll's hosted fleet, where `connection_uri` names no role or password and code
+    /// connects with a branch's `app_connection_uri`.
+    tenant_superuser: bool,
 }
 
 fn endpoint_view(c: &Control, project: &Project, e: Endpoint) -> EndpointView {
@@ -135,7 +139,7 @@ fn project_view(c: &Control, project: Project) -> Result<ProjectView, ControlErr
             }
         })
         .collect();
-    Ok(ProjectView { project, branches })
+    Ok(ProjectView { project, branches, tenant_superuser: c.config.tenant_superuser })
 }
 
 fn latest_storage(c: &Control, project_id: &str) -> Result<HashMap<(String, String), i64>, ControlError> {
@@ -161,8 +165,11 @@ async fn create_project(State(c): State<AppState>, Json(body): Json<CreateProjec
     let project = c.create_project(&body.name, body.pg_version).await?;
     let password = project.password.clone();
     let mut view = serde_json::to_value(project_view(&c, project)?).map_err(anyhow::Error::from)?;
-    // Shown once on creation, like a managed database would.
-    view["password"] = json!(password);
+    // Shown once on creation, like a managed database would; never where tenants don't hold the
+    // superuser.
+    if c.config.tenant_superuser {
+        view["password"] = json!(password);
+    }
     Ok((StatusCode::CREATED, Json(view)).into_response())
 }
 

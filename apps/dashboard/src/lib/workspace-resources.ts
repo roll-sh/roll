@@ -81,6 +81,8 @@ const maskRedis = (url: string) => url.replace(/(rediss?:\/\/[^:]*:)[^@]+@/, "$1
 function pg(p: PgProject): ResourceView {
   const main = p.branches.find((b) => b.parent_id === null) ?? p.branches[0];
   const ep = main?.endpoint;
+  // Where the superuser doesn't sign in from outside, the branch's own role's (once it has one).
+  const uri = p.tenant_superuser === false ? main?.app_connection_uri : main?.connection_uri;
   const state: ResourceState = !ep ? "idle" : ep.state === "running" ? "online" : ep.state === "starting" ? "starting" : "idle";
   return {
     kind: "postgres",
@@ -91,8 +93,8 @@ function pg(p: PgProject): ResourceView {
     stateLabel: state === "online" ? "Running" : state === "starting" ? "Starting" : "Scaled to zero",
     meta: ep ? `${ep.min_cu}–${ep.max_cu} CU` : "",
     attached: main ? `${main.name} · ${formatBytes(main.storage_bytes)}` : undefined,
-    connect: main?.connection_uri ? maskUri(main.connection_uri) : undefined,
-    copy: main?.connection_uri ?? undefined,
+    connect: uri ? maskUri(uri) : undefined,
+    copy: uri ?? undefined,
     href: "/dashboard/databases",
     facts: [
       ["region", p.region],
