@@ -177,6 +177,9 @@ pub struct SearchConfig {
     /// How long and how much each cluster's security audit log keeps (rolld:
     /// `--search-audit-retention-days`, `--search-audit-max-mb`).
     pub audit: search_server::audit::AuditConfig,
+    /// How long refused reads from one caller are coalesced into one audit entry
+    /// ([`crate::audit::REFUSED_WINDOW`]; shorter in tests).
+    pub refused_window: Duration,
     /// The node's embedding pool (`multilingual-e5-small` for the E5 inference endpoints;
     /// rolld: `--search-embed-*`), its CPU metered to each cluster as inference. `None`: E5
     /// endpoints answer as on a cluster without ML nodes.
@@ -241,6 +244,7 @@ impl SearchConfig {
             default_repository: Some("found-snapshots".into()),
             person_caps: Caps { clusters: 50, always_on: 2 },
             audit: search_server::audit::AuditConfig::default(),
+            refused_window: crate::audit::REFUSED_WINDOW,
             embed: None,
         }
     }
@@ -1032,6 +1036,9 @@ pub struct Control {
     refreshed: Mutex<HashMap<String, i64>>,
     /// Refused reads being coalesced into one audit entry a minute ([`crate::audit::record`]).
     pub(crate) refusals: crate::audit::Refusals,
+    /// Request bodies the fleet front keeps to send again, in bytes
+    /// ([`crate::cluster::REPLAY_BUDGET`]).
+    pub(crate) front_bodies: Arc<tokio::sync::Semaphore>,
     /// The roll-cluster fleet this node serves clusters in ([`Control::join`]).
     leases: OnceLock<Arc<crate::cluster::ClusterLeases>>,
     /// Resolves snapshot repositories' credential references ([`Control::set_secrets`]).
@@ -1164,6 +1171,7 @@ impl Control {
             alerts,
             refreshed: Mutex::new(HashMap::new()),
             refusals: Default::default(),
+            front_bodies: Arc::new(tokio::sync::Semaphore::new(crate::cluster::REPLAY_BUDGET)),
             leases: OnceLock::new(),
             secret_refs,
             on_branch: OnceLock::new(),
@@ -1361,6 +1369,8 @@ impl Control {
     }
 
     pub async fn shutdown_within(&self, timeout: Duration) -> anyhow::Result<()> {
+        // Refused reads still being counted go with the node's last audit flush.
+        crate::audit::flush_refusals(self).await;
         let r = self.node.shutdown(timeout).await;
         if let Err(e) = self.sample().await {
             tracing::warn!(error = %e, "search metering failed");

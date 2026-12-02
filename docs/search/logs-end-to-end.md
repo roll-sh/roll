@@ -106,12 +106,15 @@ rather than `prost`, one record at a time, off the reactor.
     HTTP/1.1 connection has, since answering pings costs a client nothing. Every connection
     sends its first request head within 30 s of being accepted, whichever protocol it speaks,
     and a graceful stop closes one that hasn't yet. A fleet node's front serves its port
-    through the same listener (`search_server::http::serve_with`), so all of this holds there
-    too.
+    through the same listener (`search_server::http::serve_with`), so these limits hold there
+    too (what it reads before the owner authenticates is below).
   - **Auth** is the HTTP intake's `Authorization` header (`ApiKey …`, `Bearer …`, Basic), which
     gRPC sends as metadata, checked by the same `Node::enter` before any of the message is
-    read on a node alone. On a fleet the owner checks it, after the front has read the message
-    (at most 4 MiB, within the body's idle and total timeouts, as a node alone reads a body).
+    read on a node alone. On a fleet the owner checks it. The front first keeps a message of up
+    to 4 MiB, to send again while the cluster moves, read within the body's idle and total
+    timeouts, as a node alone reads a body. Those kept bodies are at most 16 MiB on the node at
+    once, all connections together (`cluster::REPLAY_BUDGET`); past that, a message is streamed
+    to the owner once, and the owner reads it only after checking the key.
     The key names its cluster (`<key id>@<cluster>`), so the call's `:authority` needn't.
   - **On a fleet** the front turns the call into the HTTP request before it routes it
     (`search_control::cluster::rest`), so it's forwarded to the cluster's owner, signed, with

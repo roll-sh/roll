@@ -1337,11 +1337,14 @@ through roll.
     operator's token (`tok_…`), `operator` (the admin token, an open daemon) or `roll` (roll's
     own work: a link's key, a job, any call in process that came with nobody's address, and
     rolld's own calls in process, which carry the operator for the products but are marked
-    `audit::InProcess`: previews' branches, passwords and deletes, secrets' link providers and
-    syncs; a forward carries the mark signed). A call rolld makes in process for a person (an
-    inference endpoint keyed by a roll secret, `POST …/inference/secrets`) carries that person
-    and their address instead: it's theirs, and the cluster's IP allowlist decides it. The
-    realm is `roll`. Every such entry also has `actor` beside `event`, which `?actor=` filters by.
+    `audit::InProcess`: secrets' link providers and syncs (`rolld::secrets::Api`); a forward
+    carries the mark signed). roll previews' search calls carry it once they go in process
+    (#1668), and roll apps' preview branches once apps sends them with `.in_process(…)`; until
+    then they come over loopback HTTP with the operator's token, as `operator` from a loopback
+    address. A call rolld makes in process for somebody (an inference endpoint keyed by a roll
+    secret, `POST …/inference/secrets`) goes through rolld's gate as them (a person as their
+    session is now, a token as its grant, across a fleet hop too) with their address: it's
+    theirs, with its token, and the cluster's IP allowlist decides it. The realm is `roll`. Every such entry also has `actor` beside `event`, which `?actor=` filters by.
   - *From where:* `origin.address` (`audit_request_remote_address`) is the address rolld's gate
     decided (`roll_auth::ClientIp`: the peer, or a trusted proxy's header), carried signed to the
     cluster's owner on a fleet.
@@ -1368,15 +1371,19 @@ through roll.
     `.from_clicks`, `cluster.suggestions.rebuild`, `cluster.saved_search.create`/`.update`/
     `.delete`, and `cluster.read` for a refused request that only reads. `audit.rs` `ROUTES` is
     the table; a test fails on a route under a cluster that isn't in it.
-  - *Refused reads are coalesced* per cluster, caller and address: the first is an entry at
-    once, and the others in the minute after it are one entry when the minute ends, with their
-    count in `roll.detail` (`{"repeated": 12}`), in every log below. A dashboard tab or a
-    script polling from outside the list costs an entry a minute, not one a poll.
+  - *Refused reads are coalesced* per cluster, caller, token, address and route: the first is
+    an entry at once, and the others in the minute after it are one entry when the minute ends
+    (or when the node stops), with their count in `roll.detail` (`{"repeated": 12}`), in every
+    log below. A dashboard tab or a script polling from outside the list costs an entry a
+    minute, not one a poll.
   - *When it's written:* with the node's next audit batch (every 5 s), whether the cluster is
     loaded on the node or not, so refusals on a sleeping cluster cost one object a batch, not one
     each. A delete's entry is written at once, before a purge can take the storage it goes to.
-  - *A forward that failed* (the owner couldn't be reached, roll-cluster's 502) is recorded on
-    the node that tried, as it ended: it may never have run on the owner.
+  - *A call the owner never got* is recorded on the node that tried to forward it, as it ended:
+    roll-cluster's own answers (the owner couldn't be reached or another node holds the cluster,
+    503 with `x-roll-code-unavailable`; the link broke mid-way, 502 `x-roll-forward-failed`; the
+    hops ran out, 508). A link that broke after the owner ran the call can leave both nodes an
+    entry.
   - *A delete's entry* is written to the deleted cluster's kept storage: there for the deletion
     window, back with a restore, gone with its purge (and never written when the node keeps no
     deleted clusters). Every entry is also a line of rolld's own log (`search audit`: cluster id
@@ -2786,5 +2793,6 @@ deterministic (#396).
    outside search's router) writes no entry of its own, only those of the search routes it
    calls; and a migration's copies run later as roll's own work (its start is the person's
    entry). #1539's review's L2, L3 and L5 are done (refused reads coalesced, rolld's own calls
-   named `roll` and a person's through the inference glue theirs, a failed forward recorded:
-   "Audit log").
+   named `roll` and the inference glue's made as its caller, a forward the owner never got
+   recorded: "Audit log"); roll previews' and apps' preview calls are `roll` once they go in
+   process (#1668, apps' `.in_process(…)`).

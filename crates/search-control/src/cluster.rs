@@ -185,6 +185,14 @@ pub(crate) async fn release_idle(control: Weak<crate::Control>) {
     }
 }
 
+/// Whether a forward's answer is roll-cluster's own rather than the owner's: the owner couldn't
+/// be reached or broke off mid-way (`FORWARD_FAILED`), said it isn't the owner
+/// (`x-roll-code-unavailable`), or the hops ran out (508). The owner's handler then never ran
+/// the request, or not to its end, so the node that tried records it.
+pub(crate) fn unreached(r: &axum::response::Response) -> bool {
+    r.headers().contains_key(roll_cluster::FORWARD_FAILED) || r.headers().contains_key("x-roll-code-unavailable") || r.status() == axum::http::StatusCode::LOOP_DETECTED
+}
+
 /// Runs a `/v1/search/clusters/{id}/…` call about cluster `name` on its owner (a cluster's
 /// settings, credentials, indices and console reach it where it's loaded); here off a fleet. The
 /// API resolves the cluster and checks the caller first (`crate::api`).
@@ -296,20 +304,28 @@ async fn rest_http(c: Arc<crate::Control>, req: axum::extract::Request) -> axum:
     let key = key(&name);
     // While a cluster moves (a drain, a takeover) nodes can briefly disagree on its owner: a
     // request whose body is small enough to keep is sent again for up to a lease, as a client
-    // would; a larger one goes once.
+    // would; a larger one goes once. Kept bodies are read before the owner has checked any
+    // credential, so they come out of the node's [`REPLAY_BUDGET`]: past it, a body goes once
+    // too, streamed, and the owner reads it only after it has checked the request.
     let (parts, body) = req.into_parts();
-    let small = match parts.headers.get(axum::http::header::CONTENT_LENGTH) {
-        Some(v) => v.to_str().ok().and_then(|v| v.parse::<usize>().ok()).is_some_and(|n| n <= REPLAY_BYTES),
+    let declared = match parts.headers.get(axum::http::header::CONTENT_LENGTH) {
+        Some(v) => v.to_str().ok().and_then(|v| v.parse::<usize>().ok()).filter(|n| *n <= REPLAY_BYTES),
         // No length and not chunked: no body.
-        None => !parts.headers.contains_key(axum::http::header::TRANSFER_ENCODING),
+        None => (!parts.headers.contains_key(axum::http::header::TRANSFER_ENCODING)).then_some(0),
     };
-    let body = match small {
+    let kept = declared.and_then(|n| c.front_bodies.clone().try_acquire_many_owned(n as u32).ok());
+    let (body, _kept) = match kept {
         // Read as a node alone reads a body, within its timeouts.
-        true => match search_server::http::read_whole(body, REPLAY_BYTES).await {
-            Ok(b) => Some(b),
+        Some(permit) => match search_server::http::read_whole(body, REPLAY_BYTES).await {
+            Ok(b) => (b, permit),
             Err(status) => return status.into_response(),
         },
-        false => {
+        None => {
+            // A stream of no known size, so roll-cluster doesn't keep it either.
+            let body = match declared {
+                Some(_) => axum::body::Body::from_stream(body.into_data_stream()),
+                None => body,
+            };
             let req = axum::http::Request::from_parts(parts, body);
             return send(&cluster, &key, req, forwarded, original, node).await;
         }
@@ -317,7 +333,7 @@ async fn rest_http(c: Arc<crate::Control>, req: axum::extract::Request) -> axum:
     let deadline = tokio::time::Instant::now() + ride_out(&cluster);
     let mut wait = Duration::from_millis(20);
     loop {
-        let req = axum::http::Request::from_parts(parts.clone(), axum::body::Body::from(body.clone().unwrap_or_default()));
+        let req = axum::http::Request::from_parts(parts.clone(), axum::body::Body::from(body.clone()));
         let r = send(&cluster, &key, req, forwarded.clone(), original.clone(), node.clone()).await;
         let moving = r.status() == axum::http::StatusCode::LOOP_DETECTED || r.headers().contains_key("x-roll-code-unavailable");
         if !moving || tokio::time::Instant::now() + wait >= deadline {
@@ -330,6 +346,10 @@ async fn rest_http(c: Arc<crate::Control>, req: axum::extract::Request) -> axum:
 
 /// Bodies up to this size are kept so a request can be sent again while its cluster moves.
 const REPLAY_BYTES: usize = 4 << 20;
+
+/// The most a node's front keeps of request bodies at once ([`REPLAY_BYTES`] each), all its
+/// connections together: they are read before the owner checks any credential.
+pub const REPLAY_BUDGET: usize = 16 << 20;
 
 /// The most of an owner's answer [`to_owner`] reads (Elasticsearch's `http.max_content_length`).
 const ANSWER_BYTES: usize = 100 << 20;

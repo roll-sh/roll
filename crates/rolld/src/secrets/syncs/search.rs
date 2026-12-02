@@ -18,7 +18,7 @@
 //! name the endpoint and Elasticsearch's error type, never its reason (a provider's message can
 //! quote part of a key).
 
-use super::super::Api;
+use super::super::{Acting, Api};
 use axum::Json as Answer;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
@@ -61,24 +61,26 @@ impl Target {
 
 /// An Elasticsearch request on cluster `cluster` (its id: a restore under another name keeps it,
 /// and no name can be one), through `/v1/search/clusters/{id}/request` (on a fleet that route
-/// runs it on the cluster's owner): its status and JSON body. As roll's own work (a push), or
-/// with `person` as that person's, from their address ([`as_person`]): in the cluster's audit
-/// log as theirs, and decided by the cluster's IP allowlist as their request to the endpoint
-/// would be. A deleted cluster, kept for restoring or not, is no cluster: the push fails and the
-/// sync shows it until a restore.
-fn es(api: &Api, cluster: &str, method: &str, path: &str, body: Option<Json>, person: Option<&Parts>) -> Result<(u16, Json)> {
+/// runs it on the cluster's owner): its status and JSON body. As roll's own work (a push), or as
+/// the caller of a request that came in ([`as_caller`]): in the cluster's audit log as theirs, and
+/// decided by the cluster's IP allowlist as their request to the endpoint would be. A deleted
+/// cluster, kept for restoring or not, is no cluster: the push fails and the sync shows it until
+/// a restore.
+fn es(api: &Api, cluster: &str, method: &str, path: &str, body: Option<Json>, caller: Option<(&Acting, &Parts)>) -> Result<(u16, Json)> {
     let mut req = json!({ "method": method, "path": path });
     if let Some(b) = body {
         req["body"] = b;
     }
     let route = format!("/v1/search/clusters/{}/request", seg(cluster));
-    let answer = match person {
-        Some(parts) => api.call_status_as(Method::POST, &route, Some(req), as_person(parts))?,
+    let answer = match caller {
+        Some((who, parts)) => as_caller(api, &route, req, who, parts)?,
         None => api.call_status(Method::POST, &route, Some(req))?,
     };
     let v = match answer {
         (s, v) if s.is_success() => v,
         (StatusCode::NOT_FOUND, _) => return Err(Error::Link(format!("search {cluster}: no such cluster: deleted (the key is pushed once it's restored) or gone (delete this sync)"))),
+        // The cluster's IP allowlist, or the caller's rights on it.
+        (StatusCode::FORBIDDEN, v) => return Err(Error::Forbidden(format!("search {cluster}: {}", v.get("error").and_then(Json::as_str).unwrap_or("forbidden")))),
         (s, v) => return Err(Error::Link(format!("search {cluster}: {} {}", s.as_u16(), v.get("error").and_then(Json::as_str).unwrap_or(s.as_str())))),
     };
     let status = v["status"].as_u64().unwrap_or(0) as u16;
@@ -86,28 +88,38 @@ fn es(api: &Api, cluster: &str, method: &str, path: &str, body: Option<Json>, pe
     Ok((status, body))
 }
 
-/// What a person's request (`parts`) puts on a call rolld makes in process for them: who they are
-/// as rolld's gate decided it (the operator, a signed-in person and their reach), their address
-/// and roll's own audit log. Not their grant: this route's own row decided it, and the secret's
-/// `reveal` was asked of them here.
-fn as_person(parts: &Parts) -> impl FnOnce(&mut axum::http::Extensions) + '_ {
-    move |e| {
-        let from = &parts.extensions;
-        if let Some(o) = from.get::<roll_auth::Operator>() {
-            e.insert(*o);
-        }
-        if let Some(s) = from.get::<roll_auth::SignedIn>() {
-            e.insert(s.clone());
-        }
-        if let Some(r) = from.get::<roll_auth::Reach>() {
-            e.insert(r.clone());
-        }
-        if let Some(ip) = from.get::<roll_auth::ClientIp>() {
-            e.insert(*ip);
-        }
-        if let Some(a) = from.get::<roll_auth::AuditTo>() {
-            e.insert(a.clone());
-        }
+/// `POST route` in process as the caller of the request that came in (`parts`), from the address
+/// rolld's gate read for it. A person or a token goes through rolld's gate as they are now
+/// ([`Api::call_acting`]: their rights on the cluster, their name and token in its log, and
+/// across a fleet hop to the cluster's owner); the operator's token goes as the operator. Either
+/// way roll's own audit log has it.
+fn as_caller(api: &Api, route: &str, body: Json, who: &Acting, parts: &Parts) -> Result<(StatusCode, Json)> {
+    let ip = parts.extensions.get::<roll_auth::ClientIp>().copied();
+    let audit = parts.extensions.get::<roll_auth::AuditTo>().cloned();
+    match who {
+        Acting::Operator => api.call_status_as(Method::POST, route, Some(body), move |e| {
+            e.insert(roll_auth::Operator);
+            if let Some(ip) = ip {
+                e.insert(ip);
+            }
+            if let Some(a) = audit {
+                e.insert(a);
+            }
+        }),
+        Acting::Person(user) => api.call_on(&api.1, Method::POST, route, Some(body), move |e| {
+            let person = roll_auth::ActAsPerson(user.as_str().into());
+            e.insert(roll_cluster::Acting(person.hop()));
+            e.insert(person);
+            if let Some(ip) = ip {
+                e.insert(ip);
+            }
+        }),
+        Acting::Grant(id) => api.call_on(&api.1, Method::POST, route, Some(body), move |e| {
+            e.insert(roll_auth::ActAs(id.as_str().into()));
+            if let Some(ip) = ip {
+                e.insert(ip);
+            }
+        }),
     }
 }
 
@@ -368,6 +380,8 @@ async fn create(State(x): State<Ctx>, Path(id): Path<String>, parts: Parts, body
     let n: NewEndpoint = serde_json::from_slice(&body).map_err(|e| bad(format!("invalid body: {e}")))?;
     blocking(move || {
         let caller = x.secrets.caller(&parts)?;
+        // The endpoint is made on the cluster as the caller, through rolld's gate.
+        let who = Acting::of(&caller).ok_or_else(|| Error::Forbidden(format!("an inference endpoint is made on the cluster as whoever asks, and {} isn't someone roll can ask as: a person or their token is", caller.did())))?;
         let cluster = x.cluster(&id, &parts)?;
         let projects = x.projects(&cluster, &caller)?;
         let s = &n.secret;
@@ -414,7 +428,7 @@ async fn create(State(x): State<Ctx>, Path(id): Path<String>, parts: Parts, body
             Some(t) => format!("/_inference/{}/{}", seg(t), seg(&n.inference_id)),
             None => format!("/_inference/{}", seg(&n.inference_id)),
         };
-        let (status, mut made) = es(&x.api, &cluster, "PUT", &es_path, Some(Json::Object(config)), Some(&parts))?;
+        let (status, mut made) = es(&x.api, &cluster, "PUT", &es_path, Some(Json::Object(config)), Some((&who, &parts)))?;
         // Never the key in the answer, whatever the cluster or the provider quotes back: so the
         // route answers no credential (an agent's tool may call it) and the value stays in roll
         // secrets.
@@ -435,7 +449,7 @@ async fn create(State(x): State<Ctx>, Path(id): Path<String>, parts: Parts, body
             Ok(m) => m,
             Err(e) => {
                 // No endpoint whose key nothing follows.
-                if let Err(d) = es(&x.api, &cluster, "DELETE", &format!("/_inference/{}", seg(&n.inference_id)), None, Some(&parts)) {
+                if let Err(d) = es(&x.api, &cluster, "DELETE", &format!("/_inference/{}", seg(&n.inference_id)), None, Some((&who, &parts))) {
                     tracing::warn!(%cluster, endpoint = %n.inference_id, "deleting an inference endpoint whose sync wasn't made failed: {d}");
                 }
                 return Err(e);

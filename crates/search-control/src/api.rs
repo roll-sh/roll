@@ -282,7 +282,27 @@ async fn per_cluster(State(c): State<AppState>, req: Request, next: Next) -> Res
         }
         Err(e) => return e.into_response(),
     };
-    crate::cluster::on_owner(&c, &d.name, req, |req| audited(&c, &d, req, next)).await
+    // A call the owner never got (it couldn't be reached, said it isn't the owner, or the hops
+    // ran out) is recorded here, as it ended: the owner has no entry of it.
+    let route = req.extensions().get::<MatchedPath>().map(|m| m.as_str().to_string());
+    let (method, path) = (req.method().clone(), req.uri().path().to_string());
+    let via = route.as_deref().map(|r| crate::audit::Via::of(req.extensions(), crate::audit::relayed(r)));
+    let here = std::sync::atomic::AtomicBool::new(false);
+    let resp = crate::cluster::on_owner(&c, &d.name, req, |req| {
+        here.store(true, std::sync::atomic::Ordering::Relaxed);
+        audited(&c, &d, req, next)
+    })
+    .await;
+    if let (Some(route), Some(via)) = (route, via)
+        && !here.load(std::sync::atomic::Ordering::Relaxed)
+        && crate::cluster::unreached(&resp)
+        && let Some(crate::audit::Does::Action(action)) = crate::audit::does(&method, &route)
+    {
+        use search_es::xpack::security::audit::Outcome;
+        let finished = crate::audit::Finished { method: method.as_str(), route: &route, path: &path, action: Some(action), outcome: Outcome::Failure, status: resp.status().as_u16() };
+        crate::audit::record(&c, &via, crate::audit::Kept::Live(&d), finished).await;
+    }
+    resp
 }
 
 /// Runs a call about cluster `d` (as the catalog had it before the call) where it lands, the
@@ -463,9 +483,9 @@ async fn forward(c: &Control, name: &str, method: Method, path: &str, headers: &
         req.extensions_mut().insert(roll_cluster::ClientAddr(crate::cluster::INTERNAL_CLIENT.into()));
     }
     let r = cluster.forward(&node, req, 0).await;
-    // The owner ran it and recorded it; a forward that failed may never have reached it, so it's
-    // recorded here, as it ended.
-    if !r.headers().contains_key(roll_cluster::FORWARD_FAILED) {
+    // The owner ran it and recorded it; a forward that never reached its handler is recorded
+    // here, as it ended.
+    if !crate::cluster::unreached(&r) {
         crate::audit::ran_elsewhere();
     }
     Some(r)
@@ -688,7 +708,14 @@ async fn create(State(c): State<AppState>, caller: Caller, method: Method, heade
             headers.remove(axum::http::header::CONTENT_LENGTH);
             // The parent's owner hears who asks from where, as a call about one cluster does.
             let via = Arc::new(crate::audit::Via::of(&ext, false));
-            if let Some(resp) = crate::audit::scope(via, forward(&c, &parent.name, method, "/v1/search/clusters", &headers, forwarded)).await {
+            if let Some(resp) = crate::audit::scope(via.clone(), forward(&c, &parent.name, method, "/v1/search/clusters", &headers, forwarded)).await {
+                // The owner never got it: the parent's log has the attempt, as it ended.
+                if crate::cluster::unreached(&resp) {
+                    use search_es::xpack::security::audit::Outcome;
+                    let route = "/v1/search/clusters";
+                    let finished = crate::audit::Finished { method: "POST", route, path: route, action: Some(BRANCHED), outcome: Outcome::Failure, status: resp.status().as_u16() };
+                    crate::audit::record(&c, &via, crate::audit::Kept::Live(&parent), finished).await;
+                }
                 return Ok(resp);
             }
             let d = c.branch(&parent, &r.name, r.at, r.opts, caller.user(), caller.caps(&c)).await?;

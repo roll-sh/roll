@@ -995,3 +995,44 @@ async fn the_front_cuts_off_http2_floods() {
     let r = reqwest::get(format!("{}/", a.rest)).await.unwrap();
     assert_eq!(r.status().as_u16(), 401);
 }
+
+/// A call whose cluster's owner can't be reached never runs there, so the node that tried to
+/// forward it records it, as it ended (#1539 L5): here a branch of a cluster held by a node
+/// whose address answers nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forward_that_cant_reach_the_owner_is_recorded_where_it_was_tried() {
+    let leases = MemoryStore::new();
+    let objects = search_store::test_objects("fleet-unreached");
+    let catalog = Arc::new(search_control::store::Store::memory().unwrap());
+    let a = node("a", &leases, &objects, &catalog).await;
+    let http = reqwest::Client::new();
+    let (s, c) = call(&http, reqwest::Method::POST, format!("{}/v1/search/clusters", a.api), None, Some(json!({"name": "far"}))).await;
+    assert_eq!(s, 200, "{c}");
+    let key = search_control::cluster::key("far");
+    if a.cluster.owns(&key) {
+        assert!(a.cluster.retire(&key));
+    }
+    // A node that holds the cluster's lease at an address nothing listens on.
+    let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+    let backend: Box<dyn roll_cluster::Backend> = Box::new(Memory::new(leases.clone()));
+    let mut cc = ClusterConfig::for_tests("ghost", format!("http://{dead}"), SECRET.as_bytes());
+    // It keeps what it takes (no rebalancing hands it to `a`).
+    cc.rebalance_every = Duration::from_secs(3600);
+    let ghost = tokio::task::spawn_blocking(move || Cluster::join(backend, cc)).await.unwrap().unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let (g, k) = (ghost.clone(), key.clone());
+        if !a.cluster.owns(&key) && tokio::task::spawn_blocking(move || g.acquire(&k)).await.unwrap().unwrap().is_some() && a.cluster.nodes().len() == 2 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "the ghost never took the cluster");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    a.events.0.lock().clear();
+    let r = http.post(format!("{}/v1/search/clusters/far/branches", a.api)).header("x-test-from", "203.0.113.5").header("x-test-as", "ana").json(&json!({"name": "far-dev"})).send().await.unwrap();
+    let status = r.status().as_u16();
+    assert!(status == 502 || status == 503, "{status}");
+    let rows: Vec<_> = a.events.0.lock().iter().map(|(by, e)| (by.user.clone(), by.ip.map(|i| i.to_string()), e.action.clone(), e.resource.clone(), e.outcome)).collect();
+    assert_eq!(rows, [(Some("usr_ana".to_string()), Some("203.0.113.5".to_string()), "cluster.branch.create".to_string(), Some(c["id"].as_str().unwrap().to_string()), roll_auth::EventOutcome::Failed)]);
+    drop(ghost);
+}

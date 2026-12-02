@@ -61,7 +61,11 @@
 //!   within 20 s; and closed once idle as above.
 //!
 //! A fleet node's front (`search_control::cluster::serve_front`) serves its connections through
-//! [`serve_with`], so it has the same limits.
+//! [`serve_with`], so it has the same limits on connections, streams, headers and windows. It
+//! also keeps request bodies of up to 4 MiB to send again while a cluster moves, read before the
+//! cluster's owner checks any credential: at most `search_control::cluster::REPLAY_BUDGET`
+//! (16 MiB) of them at once on the node, all connections together; past it, a body is streamed
+//! to the owner once, which reads it only after checking the request.
 
 use crate::allow::{ClientAddresses, Origin};
 use crate::net::read_proxy_header;

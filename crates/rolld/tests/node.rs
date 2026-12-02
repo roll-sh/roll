@@ -214,7 +214,7 @@ async fn an_inference_endpoint_keyed_by_a_secret_follows_its_rotation() {
     let bedrock = json!({ "inference_id": "br", "task_type": "text_embedding", "config": { "service": "amazonbedrock", "service_settings": { "region": "us-east-1", "model": "m", "provider": "amazontitan" } }, "secret": { "environment": "production", "key": "OPENAI_API_KEY" } });
     let (s, b) = send(Method::POST, &format!("/v1/search/clusters/{cluster}/inference/secrets"), bedrock).await;
     assert!(s == 400 && b.to_string().contains("takes no api_key"), "{s} {b}");
-    let (s, b) = send(Method::POST, &format!("/v1/search/clusters/{cluster}/inference/secrets"), made).await;
+    let (s, b) = send(Method::POST, &format!("/v1/search/clusters/{cluster}/inference/secrets"), made.clone()).await;
     assert_eq!(s, 201, "{b}");
     let sync = b["binding"]["sync"].as_str().unwrap().to_string();
     assert!(!b.to_string().contains("sk-first"), "{b}");
@@ -309,5 +309,13 @@ async fn an_inference_endpoint_keyed_by_a_secret_follows_its_rotation() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     assert!(!seen.lock().unwrap().iter().any(|a| a.contains("sk-third")), "the rotated key reached a recreated endpoint");
+    // The endpoint is made on the cluster as its caller: from an address the cluster's IP
+    // allowlist leaves out, it's refused as their own request to the cluster would be.
+    let (s, b) = send(Method::PATCH, &format!("/v1/search/clusters/{cluster}"), json!({ "ip_allowlist": ["203.0.113.0/24"] })).await;
+    assert!(s < 300, "{b}");
+    let mut outside = made.clone();
+    outside["inference_id"] = json!("emb-outside");
+    let (s, b) = send(Method::POST, &format!("/v1/search/clusters/{cluster}/inference/secrets"), outside).await;
+    assert!(s == 403 && b.to_string().contains("traffic filtering"), "{s} {b}");
     assert!(!rolld.stdout.lock().unwrap().iter().any(|l| ["sk-first", "sk-second", "sk-while-deleted", "sk-third"].iter().any(|v| l.contains(v))), "a value in rolld's log");
 }
