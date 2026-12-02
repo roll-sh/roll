@@ -715,8 +715,25 @@ async fn version_value(State(s): S, Who(c): Who, Path((project, env, key, versio
     Ok(secret_response(ok(json!({ "value": v }))))
 }
 
+/// How long `…/rotate` waits for a rotation before it answers that it's still going (a 202): well
+/// inside the edge's 100 s, as roll apps' redeploys for a Postgres link can take 15 minutes.
+const ROTATE_WAIT: std::time::Duration = std::time::Duration::from_secs(50);
+
+/// A rotation, answered within [`ROTATE_WAIT`]. One still going finishes on its own thread (a
+/// blocking task isn't cancelled), which records it; a 202 says it's pending, as does asking
+/// again meanwhile, which starts no second one.
 async fn rotate(State(s): S, Who(c): Who, Path((project, env, key)): Path<(String, String, String)>, Query(q): Q) -> crate::Result<Response> {
-    Ok(ok(blocking(s, move |s| s.rotate(&project, &env, &path_of(&q), &key, &c)).await?))
+    let path = path_of(&q);
+    let running = {
+        let (s, project, env, path, key, c) = (s.clone(), project.clone(), env.clone(), path.clone(), key.clone(), c.clone());
+        tokio::task::spawn_blocking(move || s.rotate(&project, &env, &path, &key, &c))
+    };
+    let applied = match tokio::time::timeout(ROTATE_WAIT, running).await {
+        Ok(done) => done.map_err(|e| Error::Internal(e.to_string()))??,
+        Err(_) => blocking(s, move |s| s.rotation_pending(&project, &env, &path, &key, &c)).await?,
+    };
+    let status = if applied.pending.is_some() { StatusCode::ACCEPTED } else { StatusCode::OK };
+    Ok((status, Json(applied)).into_response())
 }
 
 /// The entity tag a conditional read sent (`If-None-Match: "<digest>"`, weak or strong).
@@ -967,6 +984,12 @@ struct ResolveBody {
     consumer: String,
     #[serde(default)]
     seal_to: Option<String>,
+    /// The context the values are sealed for (docs/secrets.md, "Sealed resolves"): 1 (the default,
+    /// for clients from before 2) `roll-secrets:<project>:<env>:<consumer>`, 2
+    /// `roll-secrets:v2:<project>:<env>:<folder>:<consumer>`, which a box for another folder of
+    /// the environment doesn't open as. No v1 context starts `roll-secrets:v2:`: projects are `prj_…`.
+    #[serde(default)]
+    seal_version: Option<u8>,
     /// The consumer runs code nobody vetted (a preview or a check of a change): nothing from a
     /// protected environment resolves, asked for or reached through a reference, an import or
     /// an ephemeral environment's base.
@@ -1004,7 +1027,14 @@ async fn resolve(State(s): S, Who(c): Who, Path((project, env)): Path<(String, S
     if !ok_consumer {
         return Err(Error::BadRequest("consumer is kind:name (app:web, preview:acme/site#12)".into()));
     }
-    let path = r.path.unwrap_or_else(|| "/".into());
+    let path = crate::names::path(r.path.as_deref().unwrap_or("/"))?;
+    let seal = match (r.seal_to, r.seal_version.unwrap_or(1)) {
+        (None, _) if r.seal_version.is_some() => return Err(Error::BadRequest("seal_version goes with seal_to".into())),
+        (None, _) => None,
+        (Some(to), 1) => Some((to, format!("roll-secrets:{project}:{env}:{consumer}"))),
+        (Some(to), 2) => Some((to, format!("roll-secrets:v2:{project}:{env}:{path}:{consumer}"))),
+        _ => return Err(Error::BadRequest("seal_version is 1 or 2".into())),
+    };
     let (p, e, cons) = (project.clone(), env.clone(), consumer.clone());
     let (untrusted, dynamic, codes, placeholders, minutes, maker) = (r.untrusted, r.dynamic, r.codes, r.placeholders, r.placeholder_minutes, r.maker);
     if (minutes.is_some() || maker.is_some()) && !placeholders {
@@ -1019,11 +1049,10 @@ async fn resolve(State(s): S, Who(c): Who, Path((project, env)): Path<(String, S
         Ok::<_, Error>(v)
     })
     .await?;
-    let out = match r.seal_to {
+    let out = match seal {
         None => ok(&v),
-        Some(to) => {
+        Some((to, context)) => {
             let plain = zeroize::Zeroizing::new(serde_json::to_vec(&v.values).expect("JSON"));
-            let context = format!("roll-secrets:{project}:{env}:{consumer}");
             let sealed = crate::crypto::seal_to(&to, &context, &plain).map_err(|e| Error::BadRequest(e.to_string()))?;
             ok(json!({ "sealed": sealed, "context": context, "problems": v.problems, "leases": v.leases, "dynamic": v.dynamic, "linked": v.linked, "followed": v.followed, "placeholders": v.placeholders }))
         }
@@ -1054,6 +1083,9 @@ async fn rollback(State(s): S, Who(c): Who, Path((project, env)): Path<(String, 
 async fn promote(State(s): S, Who(c): Who, Path((project, env)): Path<(String, String)>, Query(q): Q, b: Bytes) -> crate::Result<Response> {
     let from = q.get("from").cloned().ok_or_else(|| Error::BadRequest("promote takes ?from=<environment>".into()))?;
     let p: Promote = if b.is_empty() { Promote::default() } else { body(&b)? };
+    if p.dry_run {
+        return Ok(ok(blocking(s, move |s| s.promote_plan(&project, &env, &from, &p, &c)).await?));
+    }
     Ok(created(blocking(s, move |s| s.promote(&project, &env, &from, p, &c)).await?))
 }
 
@@ -1182,8 +1214,13 @@ async fn request(State(s): S, Who(c): Who, Path((project, env, id)): Path<(Strin
     Ok(ok(blocking(s, move |s| s.request(&project, &env, &id, &c)).await?))
 }
 
-async fn request_values(State(s): S, Who(c): Who, Path((project, env, id)): Path<(String, String, String)>) -> crate::Result<Response> {
-    Ok(secret_response(ok(blocking(s, move |s| s.request_values(&project, &env, &id, &c)).await?)))
+async fn request_values(State(s): S, Who(c): Who, Path((project, env, id)): Path<(String, String, String)>, Query(q): Q) -> crate::Result<Response> {
+    // `?key=` (and `path=`, default `/`): one item's values, revealed and audited alone.
+    let only = match q.get("key") {
+        Some(k) => Some((crate::names::path(&path_of(&q))?, k.clone())),
+        None => None,
+    };
+    Ok(secret_response(ok(blocking(s, move |s| s.request_values(&project, &env, &id, only.as_ref().map(|(p, k)| (p.as_str(), k.as_str())), &c)).await?)))
 }
 
 async fn review(State(s): S, Who(c): Who, Path((project, env, id)): Path<(String, String, String)>, b: Bytes) -> crate::Result<Response> {
@@ -1196,11 +1233,19 @@ async fn review(State(s): S, Who(c): Who, Path((project, env, id)): Path<(String
 struct ApplyBody {
     #[serde(default)]
     bypass: bool,
+    /// Why, with `bypass`: required, and audited.
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 async fn apply_request(State(s): S, Who(c): Who, Path((project, env, id)): Path<(String, String, String)>, b: Bytes) -> crate::Result<Response> {
     let a: ApplyBody = if b.is_empty() { ApplyBody::default() } else { body(&b)? };
-    Ok(ok(blocking(s, move |s| s.apply_request(&project, &env, &id, a.bypass, &c)).await?))
+    let bypass = match (a.bypass, a.reason) {
+        (true, reason) => Some(reason.unwrap_or_default()),
+        (false, Some(_)) => return Err(Error::BadRequest("reason goes with bypass".into())),
+        (false, None) => None,
+    };
+    Ok(ok(blocking(s, move |s| s.apply_request(&project, &env, &id, bypass.as_deref(), &c)).await?))
 }
 
 async fn close_request(State(s): S, Who(c): Who, Path((project, env, id)): Path<(String, String, String)>) -> crate::Result<Response> {

@@ -20,9 +20,9 @@ import {
 import { errorMessage, isOperatorOnly, StorageError } from "@/lib/storage-session";
 import { AppShell } from "../app-shell";
 import { iconBtn } from "../tasks/ui";
-import { btn, Confirm, Connecting, CopyButton, ErrorNote, input, Offline, Panel, SecretField, useCopy } from "../ui";
+import { btn, Confirm, Connecting, CopyButton, ErrorNote, input, Offline, Panel, SaveBar, SecretField, useCopy } from "../ui";
 import { OperatorOnlyNote, StorageIdentity, useConsoleSession, useScope } from "./console";
-import { Field, InlineConfirm, SaveBar, useAction } from "./shared";
+import { Field, InlineConfirm, useAction } from "./shared";
 
 const noop = async () => {};
 const MAX_OIDC = 10;
@@ -72,7 +72,6 @@ export function StorageDevApi() {
         </div>
         <div className="flex flex-col items-start gap-1 sm:items-end">
           <StorageIdentity />
-          {view && <p className="font-mono text-[11px] text-subtle">account {view.account_id}</p>}
         </div>
       </div>
 
@@ -88,7 +87,7 @@ export function StorageDevApi() {
         <Connecting />
       ) : (
         <div className="mt-6 space-y-4" key={scope}>
-          <div className="grid gap-4 lg:grid-cols-5">
+          <div className="grid items-start gap-4 lg:grid-cols-5">
             <EndpointPanel view={view} className="lg:col-span-2" />
             <QuickstartPanel view={view} className="lg:col-span-3" />
           </div>
@@ -178,7 +177,7 @@ function QuickstartPanel({ view, className }: { view: StorageApiView; className?
               <CopyButton id="snippet" text={code} copied={copied} onCopy={copy} />
             </span>
           </div>
-          <pre className="overflow-x-auto px-4 py-3 font-mono text-[12px] leading-relaxed text-muted">{code}</pre>
+          <pre className="whitespace-pre-wrap px-4 py-3 font-mono text-[12px] leading-relaxed text-muted [overflow-wrap:anywhere]">{code}</pre>
         </div>
       </div>
       <p className="mt-auto border-t border-line px-5 py-3 text-[12px] text-subtle">

@@ -947,6 +947,9 @@ pub struct Applied {
     /// The change request opened instead, on a protected environment (promote).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request: Option<crate::requests::Request>,
+    /// A live link's rotation still running, answered instead of a second one (a 202).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending: Option<crate::sweep::Pending>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -957,6 +960,8 @@ pub struct Rollback {
     pub message: Option<String>,
     #[serde(default)]
     pub bypass: bool,
+    /// Why, with `bypass`: required, and audited.
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -965,6 +970,61 @@ pub struct Promote {
     pub path: Option<String>,
     pub keys: Option<Vec<String>>,
     pub message: Option<String>,
+    /// Say what it would do ([`PromotePlan`]) and write nothing.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// What a promote would do (`dry_run`), by fingerprint: no value.
+#[derive(Debug, Serialize)]
+pub struct PromotePlan {
+    pub from: String,
+    pub to: String,
+    pub path: String,
+    /// The target takes changes only through approvals (protected, or a folder's change policy):
+    /// promoting opens a change request.
+    pub request: bool,
+    /// Each key it would add or change. A promote never removes a key: one only in the target stays.
+    pub rows: Vec<PromoteRow>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct PromoteRow {
+    /// `what` is `added`, or what changes (`changed` for the value, `comment`, `tags`, `link`,
+    /// `expiry`); the fingerprints are the target's now and the one it would get, where the caller
+    /// may reveal the key there.
+    #[serde(flatten)]
+    pub item: ItemDiff,
+    /// Why the key is probably meant to differ between the two environments, so a client leaves it
+    /// out unless asked: the target's own credential (linked there), a link to a resource of the
+    /// source's, or a name that says it's a credential or an address.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub per_environment: Option<String>,
+}
+
+/// Name endings that say a value is where something is: each environment points at its own.
+const ADDRESS: &[&str] = &["_URL", "_URI", "_DSN", "_HOST", "_HOSTNAME", "_ENDPOINT", "_DOMAIN", "_ORIGIN"];
+
+/// Why `key` is probably meant to differ between `from` and `to` (a [`PromoteRow`]'s
+/// `per_environment`). A key the target lacks is what promoting is for: only a link to the
+/// source's resource (live or dynamic: a managed one gets a credential of the target's own) says so.
+fn per_environment(key: &str, added: bool, from_link: Option<&Link>, to_link: Option<&Link>, from: &str, to: &str) -> Option<String> {
+    if to_link.is_some() {
+        return Some(format!("{to}'s own credential (linked there)"));
+    }
+    match from_link {
+        Some(l) if l.mode != Mode::Managed => return Some(format!("linked to a resource of {from}'s")),
+        Some(_) if !added => return Some(format!("linked in {from}: {to} would get a credential of its own")),
+        _ => {}
+    }
+    if added {
+        return None;
+    }
+    let k = key.to_ascii_uppercase();
+    if ADDRESS.iter().any(|e| k.ends_with(e)) {
+        return Some("an address, by its name: each environment points at its own".into());
+    }
+    crate::strength::names_credential(&k).then(|| "a credential, by its name: each environment has its own".into())
 }
 
 impl Secrets {
@@ -1231,7 +1291,7 @@ impl Secrets {
                 let all = items.len() as i64;
                 let items: Vec<ItemDiff> = items.into_iter().filter(|d| d.owner.is_empty() || Some(d.owner.as_str()) == caller.owner()).map(|d| d.seen_by(caller, project, env_slug, false)).collect();
                 let change = if all == 0 { None } else { without_theirs(change, all - items.len() as i64) };
-                Ok(Applied { change, items, warnings, request: None })
+                Ok(Applied { change, items, warnings, request: None, pending: None })
             }
             Err(e) => {
                 self.discard(&prepared);
@@ -1428,9 +1488,14 @@ impl Secrets {
     pub fn rollback(&self, project: &str, slug: &str, r: Rollback, caller: &Caller) -> Result<Applied> {
         caller.need(Action::Write, &Scope::env(project, slug))?;
         caller.need(Action::Reveal, &Scope::env(project, slug))?;
-        if r.bypass {
-            caller.need(Action::Admin, &Scope::env(project, slug))?;
-        }
+        let reason = match (r.bypass, &r.reason) {
+            (true, why) => {
+                caller.need(Action::Admin, &Scope::env(project, slug))?;
+                Some(names::bypass_reason(why.as_deref())?)
+            }
+            (false, Some(_)) => return Err(Error::BadRequest("reason goes with bypass".into())),
+            (false, None) => None,
+        };
         let dek = self.project(project)?;
         let mut purged: Vec<String> = vec![];
         let (target, items) = self.db.read(|c| {
@@ -1493,8 +1558,8 @@ impl Secrets {
         names::message(&message)?;
         let mut res = self.commit(project, slug, items, Via::Rollback, &message, None, r.bypass, caller)?;
         res.warnings.extend(purged.iter().map(|k| format!("{k}'s value at #{target} was purged: it stays as it is now")));
-        if r.bypass {
-            self.audit_now(project, caller, "approval.bypass", Some(slug), None, &[], &format!("rolled back to #{target} without approval"));
+        if let Some(why) = reason {
+            self.audit_now(project, caller, "approval.bypass", Some(slug), None, &[], &format!("rolled back to #{target} without approval: {why}"));
         }
         Ok(res)
     }
@@ -1521,12 +1586,45 @@ impl Secrets {
         })?;
         if guarded {
             if items.is_empty() {
-                return Ok(Applied { change: None, items: vec![], warnings: vec![], request: None });
+                return Ok(Applied { change: None, items: vec![], warnings: vec![], request: None, pending: None });
             }
             let request = self.open_request_items(project, to, &path, message, items, &[], caller)?;
-            return Ok(Applied { change: None, items: vec![], warnings: vec![], request: Some(request) });
+            return Ok(Applied { change: None, items: vec![], warnings: vec![], request: Some(request), pending: None });
         }
         self.commit(project, to, items, Via::Promote, &message, None, false, caller)
+    }
+
+    /// What [`Self::promote`] would do, checked as it is, writing nothing: each key it would add or
+    /// change with its fingerprints, and why a key is probably meant to differ.
+    pub fn promote_plan(&self, project: &str, to: &str, from: &str, p: &Promote, caller: &Caller) -> Result<PromotePlan> {
+        let path = names::path(p.path.as_deref().unwrap_or("/"))?;
+        caller.need(Action::Reveal, &Scope::at(project, from, &path))?;
+        caller.need(Action::Write, &Scope::at(project, to, &path))?;
+        if from == to {
+            return Err(Error::BadRequest("promote copies between two environments".into()));
+        }
+        let items = self.promotion(project, from, to, &path, p.keys.as_deref(), caller)?;
+        let dek = self.project(project)?;
+        let target = self.view(project, to, &path, caller, true, Action::Read)?;
+        let to_link = |key: &str| target.iter().find(|t| t.row.owner.is_empty() && t.row.key == key).and_then(|t| t.row.link.clone());
+        let (diff, request) = self.db.read(|c| {
+            let env = envs::by_slug(c, project, to)?;
+            let paths: Vec<&str> = items.iter().map(|i| i.path.as_str()).collect();
+            let request = env.needs_request() || !crate::folder_policy::covering(c, &env.id, &paths)?.is_empty();
+            Ok::<_, Error>((crate::requests::plan(c, &dek, &env, &items)?, request))
+        })?;
+        let rows = diff
+            .into_iter()
+            .map(|d| {
+                let from_link = items.iter().find(|i| i.key == d.key).and_then(|i| match &i.action {
+                    ItemAction::Set { link: Some(l), .. } => l.clone(),
+                    _ => None,
+                });
+                let per_environment = per_environment(&d.key, d.what.iter().any(|w| w == "added"), from_link.as_ref(), to_link(&d.key).as_ref(), from, to);
+                PromoteRow { item: d.seen_by(caller, project, to, false), per_environment }
+            })
+            .collect();
+        Ok(PromotePlan { from: from.into(), to: to.into(), path, request, rows })
     }
 
     /// The items that make `to` match `from` for `keys` (default: every key that differs).
