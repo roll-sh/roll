@@ -5361,7 +5361,8 @@ scp -P 2222 dump.sql shop-prod@roll.example.com:/tmp/  # sftp's protocol (OpenSS
   too), never cached. On a fleet the route runs on the service's owner (`Cluster::dispatch`
   forwards the upgrade there), whichever node took the SSH connection. The route checks roll
   secrets' reveal rule (a shell reads every variable), takes one of the environment's 8 shell
-  places (shared with `roll apps ssh` and the Shell tab), and runs the command through the
+  places (shared with `roll apps ssh` and the Shell tab; at most 4 of them a person's sessions
+  through `…/exec`, so one person's scripts can't take them all), and runs the command through the
   runtime's exec in the instance: Docker's Engine API, the command in the exec's config, never a
   shell on the host. A refusal is the gate's words on stderr (`roll: your role in project … can't
   admin apps there…`) and exit status 1.
@@ -5402,9 +5403,12 @@ scp -P 2222 dump.sql shop-prod@roll.example.com:/tmp/  # sftp's protocol (OpenSS
   above), a connection after 8 hours.
   What a client sends waits in bounded buffers: 32 KiB packets, 100 of them a channel, then up
   to 1 MiB a session on its way to the exec (1 MiB WebSocket messages), past which the connection
-  stops reading. While the session's output waits to go out, its input takes up to 32 MiB (512
-  MiB a node), so a command that writes before it reads more (`ssh host cat < big > copy`) never
-  waits on itself: the SSH library opens a channel's window as data arrives, not as it's taken.
+  stops reading. While the session's output waits to go out, its input takes up to 32 MiB (64
+  MiB for all of one person's sessions on a node, 512 MiB for everyone's), so a command that
+  writes before it reads more (`ssh host cat < big > copy`) doesn't wait on itself: the SSH
+  library opens a channel's window as data arrives, not as it's taken. Past those caps such a
+  transfer doesn't pause until there's room: the connection stops reading, keepalives go
+  unanswered and it ends (two minutes), or the session ends after 10 idle minutes.
 - `api.rs::plain_ssh_runs_commands_in_an_instance_as_the_person` (a real SSH client, the gate,
   the fake runtime), `docker.rs::plain_ssh_rsync_and_scp_reach_a_real_instance` (this host's
   OpenSSH and rsync against an Alpine worker).

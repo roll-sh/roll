@@ -687,6 +687,9 @@ pub struct Apps {
     sessions: Mutex<HashMap<String, Arc<shell::Session>>>,
     /// WebSocket shells open per environment (`env_key`), counted with the HTTP sessions.
     ws_shells: Mutex<HashMap<String, Arc<std::sync::atomic::AtomicUsize>>>,
+    /// Each person's execs open in an environment (`shell::PER_PERSON_EXECS`), by environment and
+    /// person.
+    exec_people: Mutex<HashMap<(String, String), Arc<std::sync::atomic::AtomicUsize>>>,
     /// Open tunnels per environment ([`tunnel::MAX_TUNNELS`]).
     tunnels: Mutex<HashMap<String, Arc<std::sync::atomic::AtomicUsize>>>,
     /// What ends a service's open streams (log follows, its change events, shells, tunnels) when
@@ -1030,6 +1033,7 @@ impl Apps {
             service_names: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
             ws_shells: Mutex::new(HashMap::new()),
+            exec_people: Mutex::new(HashMap::new()),
             tunnels: Mutex::new(HashMap::new()),
             streams: Mutex::new(HashMap::new()),
             transfer_locks: Mutex::new(HashMap::new()),

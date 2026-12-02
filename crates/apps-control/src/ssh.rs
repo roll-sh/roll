@@ -78,8 +78,10 @@ const INBOX: usize = 1 << 20;
 /// channel's own buffer is full: output can't go out then either, so a command that has to write
 /// before it reads more (`ssh host cat < big`) would wait on itself.
 const INBOX_SPILL: usize = 32 << 20;
-/// What every session on this node holds past [`INBOX`] at once; past it they wait as above.
+/// What every session on this node holds past [`INBOX`] at once; past it they wait as above…
 const NODE_SPILL: usize = 512 << 20;
+/// …and what one person's sessions on this node hold past it, so one person can't take it all.
+const PERSON_SPILL: usize = 64 << 20;
 static SPILLED: AtomicUsize = AtomicUsize::new(0);
 
 /// The signature algorithms taken (and advertised in `server-sig-algs`): never `ssh-rsa`'s SHA-1.
@@ -312,6 +314,8 @@ struct Limits {
     by_address: Mutex<HashMap<IpAddr, usize>>,
     by_person: Mutex<HashMap<String, usize>>,
     pre_auth: Mutex<usize>,
+    /// What each signed-in person's sessions hold past [`INBOX`] ([`PERSON_SPILL`]).
+    spill_by_person: Mutex<HashMap<String, Arc<AtomicUsize>>>,
 }
 
 impl Limits {
@@ -329,6 +333,11 @@ impl Limits {
         *n += 1;
         *pre += 1;
         Some((Place { limits: self.clone(), key: Counted::Address(ip) }, Place { limits: self.clone(), key: Counted::PreAuth }))
+    }
+
+    /// What `person`'s sessions hold past [`INBOX`] on this node, shared by their connections.
+    fn spill_of(&self, person: &str) -> Arc<AtomicUsize> {
+        self.spill_by_person.lock().entry(person.to_string()).or_default().clone()
     }
 
     fn sign_in(self: &Arc<Self>, person: &str) -> Option<Place> {
@@ -366,7 +375,15 @@ impl Drop for Place {
         }
         match &self.key {
             Counted::Address(ip) => give_back(&mut self.limits.by_address.lock(), ip),
-            Counted::Person(p) => give_back(&mut self.limits.by_person.lock(), p),
+            Counted::Person(p) => {
+                let mut m = self.limits.by_person.lock();
+                give_back(&mut m, p);
+                // Their last connection here: their spill counter goes (sessions still ending keep
+                // their own reference to it).
+                if !m.contains_key(p) {
+                    self.limits.spill_by_person.lock().remove(p);
+                }
+            }
             Counted::PreAuth => *self.limits.pre_auth.lock() -= 1,
         }
     }
@@ -472,8 +489,8 @@ impl Conn {
             return session.channel_failure(id);
         };
         session.channel_success(id)?;
-        let (apps, person, ip) = (self.apps.clone(), person.clone(), self.ip);
-        tokio::spawn(async move { bridge(apps, person, ip, dest, w, command).await });
+        let (apps, spill, person, ip) = (self.apps.clone(), self.limits.spill_of(person), person.clone(), self.ip);
+        tokio::spawn(async move { bridge(apps, person, spill, ip, dest, w, command).await });
         Ok(())
     }
 }
@@ -660,7 +677,7 @@ async fn open_exec(apps: &Arc<Apps>, person: &str, ip: IpAddr, path: &str) -> st
 
 /// One session channel, to its end: the exec route's socket and the channel copied both ways,
 /// then the command's exit status.
-async fn bridge(apps: Arc<Apps>, person: String, ip: IpAddr, dest: Dest, w: Waiting, command: Option<String>) {
+async fn bridge(apps: Arc<Apps>, person: String, spill: Arc<AtomicUsize>, ip: IpAddr, dest: Dest, w: Waiting, command: Option<String>) {
     let Waiting { channel, pty } = w;
     let user = match &dest {
         Dest::Slug(s, i) => [Some(s.as_str()), i.as_deref()].into_iter().flatten().collect::<Vec<_>>().join("."),
@@ -690,7 +707,7 @@ async fn bridge(apps: Arc<Apps>, person: String, ip: IpAddr, dest: Dest, w: Wait
         return refuse("the exec closed before it started".into()).await;
     }
     let (mut from_client, to_client) = channel.split();
-    let inbox = Inbox::default();
+    let inbox = Inbox::new(spill);
     // The client's side: its bytes, its end of input, its terminal's size, read into the inbox
     // while it has room ([`INBOX`]: the connection waits on this channel past it, as russh's
     // backpressure is)…
@@ -803,8 +820,9 @@ enum Up {
 }
 
 /// A session's input on its way to the exec ([`INBOX`], [`INBOX_SPILL`]).
-#[derive(Default)]
 struct Inbox {
+    /// Its person's spill on this node ([`PERSON_SPILL`]).
+    person: Arc<AtomicUsize>,
     /// What waits, and its size (data's bytes, and 64 for anything else).
     queue: Mutex<(VecDeque<Up>, usize)>,
     /// Whether the session's output is waiting to go out to the client.
@@ -814,6 +832,10 @@ struct Inbox {
 }
 
 impl Inbox {
+    fn new(person: Arc<AtomicUsize>) -> Inbox {
+        Inbox { person, queue: Mutex::default(), out_waiting: AtomicBool::new(false), changed: tokio::sync::Notify::new() }
+    }
+
     fn size(m: &Up) -> usize {
         match m {
             Up::Data(d) => d.len().max(64),
@@ -828,7 +850,7 @@ impl Inbox {
 
     fn room(&self) -> bool {
         let held = self.queue.lock().1;
-        held < INBOX || (self.out_waiting.load(Ordering::SeqCst) && held < INBOX_SPILL && SPILLED.load(Ordering::SeqCst) < NODE_SPILL)
+        held < INBOX || (self.out_waiting.load(Ordering::SeqCst) && held < INBOX_SPILL && SPILLED.load(Ordering::SeqCst) < NODE_SPILL && self.person.load(Ordering::SeqCst) < PERSON_SPILL)
     }
 
     fn push(&self, m: Up) {
@@ -837,6 +859,7 @@ impl Inbox {
         q.1 += Self::size(&m);
         q.0.push_back(m);
         SPILLED.fetch_add(Self::spilled(q.1) - before, Ordering::SeqCst);
+        self.person.fetch_add(Self::spilled(q.1) - before, Ordering::SeqCst);
         drop(q);
         self.changed.notify_waiters();
     }
@@ -847,6 +870,7 @@ impl Inbox {
         let before = Self::spilled(q.1);
         q.1 -= Self::size(&m);
         SPILLED.fetch_sub(before - Self::spilled(q.1), Ordering::SeqCst);
+        self.person.fetch_sub(before - Self::spilled(q.1), Ordering::SeqCst);
         drop(q);
         self.changed.notify_waiters();
         Some(m)
@@ -862,7 +886,9 @@ impl Inbox {
 
 impl Drop for Inbox {
     fn drop(&mut self) {
-        SPILLED.fetch_sub(Self::spilled(self.queue.get_mut().1), Ordering::SeqCst);
+        let held = Self::spilled(self.queue.get_mut().1);
+        SPILLED.fetch_sub(held, Ordering::SeqCst);
+        self.person.fetch_sub(held, Ordering::SeqCst);
     }
 }
 

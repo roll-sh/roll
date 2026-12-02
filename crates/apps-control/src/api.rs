@@ -2041,6 +2041,8 @@ async fn exec(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q):
     let gone = apps.open_stream(&id).await?;
     apps.check_secret_reveal(&id, &env, asker(&ext)).await?;
     let slot = apps.shell_slot(&id, &env)?;
+    // A person's own share of them: one person's SSH sessions can't take every place.
+    let mine = ext.get::<roll_auth::SignedIn>().map(|u| apps.person_exec_slot(&id, &env, &u.user)).transpose()?;
     let target = apps.shell_target(&id, &env, q.instance.as_deref()).await?;
     let (who, ip, started) = (actor(&ext), ext.get::<roll_auth::ClientIp>().map(|c| c.0.to_string()), code_sql::now_ms());
     // Its stdin comes in pieces: nothing near axum's 64 MiB default is held for a peer.
@@ -2051,7 +2053,7 @@ async fn exec(State(apps): S, Path((id, env)): Path<(String, String)>, Query(q):
             // Opened now, ended below: a session cut short (the node going) still left a trail.
             apps.audit("exec.opened", &id, &env, who.clone(), json!({ "instance": instance, "ip": ip, "started_at": started })).await;
             let end = apps.clone().bridge_exec(socket, target, gone).await;
-            drop(slot);
+            drop((slot, mine));
             let detail = json!({ "instance": instance, "tty": end.tty, "command": end.command, "ip": ip, "started_at": started, "ended_at": code_sql::now_ms(), "bytes_in": end.bytes_in, "bytes_out": end.bytes_out, "exit": end.exit });
             apps.audit("exec.session", &id, &env, who, detail).await;
         })

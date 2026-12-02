@@ -125,6 +125,19 @@ impl Apps {
         Ok(slot)
     }
 
+    /// A place for one more of `person`'s execs in an environment (`…/exec`, what SSH runs): at
+    /// most [`PER_PERSON_EXECS`] of its [`MAX_SESSIONS`] shell places, so one person can't take
+    /// them all. Held until the exec ends, with its [`Apps::shell_slot`].
+    pub fn person_exec_slot(&self, service: &str, env: &str, person: &str) -> Result<Slot> {
+        let count = self.exec_people.lock().entry((crate::env_key(service, env), person.to_string())).or_default().clone();
+        let n = count.fetch_add(1, Ordering::SeqCst) + 1;
+        let slot = Slot(count);
+        if n > PER_PERSON_EXECS {
+            return Err(Error::Refused(Code::LimitReached, format!("you have {PER_PERSON_EXECS} sessions open in {env} (of its {MAX_SESSIONS} shell places): close one first")));
+        }
+        Ok(slot)
+    }
+
     /// Copy between the WebSocket and the shell until either closes, nothing crosses it for
     /// [`IDLE`], or the service goes to another owner (`gone`: its [`Apps::open_stream`]).
     pub async fn bridge_shell(self: Arc<Self>, socket: WebSocket, target: Target, slot: Slot, (cols, rows): (u16, u16), gone: tokio_util::sync::CancellationToken) {
@@ -411,6 +424,8 @@ impl Apps {
 const SCROLLBACK: usize = 256 << 10;
 /// Shells open at once per environment.
 const MAX_SESSIONS: usize = 8;
+/// Of those, one person's execs (`…/exec`, SSH's sessions) at once.
+const PER_PERSON_EXECS: usize = 4;
 /// A session nobody reads and nobody types in for this long is closed.
 const IDLE: std::time::Duration = std::time::Duration::from_secs(600);
 
