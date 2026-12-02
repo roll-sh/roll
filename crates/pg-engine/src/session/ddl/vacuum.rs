@@ -2417,6 +2417,11 @@ impl BtreeMeasure {
     /// index tuple `size` bytes.
     pub(super) fn group(&mut self, key: u128, size: u32, count: usize) {
         let base = size as usize;
+        // (One key, a unique index's every group: `posting_split`'s one plain tuple.)
+        if count == 1 {
+            self.b.push(base, base, key, 1, true, base);
+            return;
+        }
         let mut first = true;
         let b = &mut self.b;
         relsize::posting_split(base, count, |size, pivot, tids| {
