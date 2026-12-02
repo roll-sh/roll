@@ -22,7 +22,7 @@ jobs:
   # minute. Only main saves the cache; pull requests restore it.
   rust:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 2
     strategy:
       matrix:
         include:
@@ -61,19 +61,15 @@ jobs:
       # them in the background while the checkout and the cache restore run.
       - run: (cd ~/.rustup/toolchains/stable-* && cat bin/cargo bin/rustc lib/*.so* lib/rustlib/x86_64-unknown-linux-gnu/{lib/*,bin/rust-lld}) > /dev/null 2>&1 < /dev/null &
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          show-progress: false
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.cache || matrix.name }}
+          key: ${{ matrix.name }}
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' || (github.head_ref == 'secrets-ci-time' && matrix.name == 'secrets') }}
-      # Offline first: no index update (about 1.3 s) when the cache holds every crate. Missing one
-      # (a new dependency, or a cache saved from a run that failed mid-download), cargo stops before
-      # building anything and the step goes online.
-      - run: |
-          set -o pipefail
-          cargo test --locked --offline ${{ matrix.packages }} --lib 2>&1 | tee /tmp/cargo.log && exit 0
-          grep -q -- '--offline' /tmp/cargo.log || exit 1
-          cargo test --locked ${{ matrix.packages }} --lib
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test --locked ${{ matrix.packages }} --lib
 
   # Every package's types (TypeScript 7, scripts/typecheck.mjs), the dashboard's node tests, the
   # desktop app's tests and the VS Code extension's.
