@@ -24,6 +24,7 @@ impl IntoResponse for ControlError {
             ControlError::NotFound(_) => StatusCode::NOT_FOUND,
             ControlError::Invalid(_) => StatusCode::BAD_REQUEST,
             ControlError::Conflict(_) => StatusCode::CONFLICT,
+            ControlError::Forbidden(_) => StatusCode::FORBIDDEN,
             ControlError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         (status, Json(json!({ "error": self.to_string() }))).into_response()
@@ -332,7 +333,20 @@ struct AppRoleBody {
 
 /// Give a branch a role of its own (idempotent), or `{"rotate": true}` a new password for it: its
 /// `app_connection_uri`.
-async fn app_role(State(c): State<AppState>, Path((id, branch)): Path<(String, String)>, body: Option<Json<AppRoleBody>>) -> ApiResult<Value> {
+/// The answer is the role's password: `reveal` on the project, which the gate asks itself unless the
+/// body rotates it (`admin`, it cuts the apps that hold it), and then says through `Capable`
+/// whether the grant may reveal it too. Checked before anything changes; the operator carries no
+/// grant.
+async fn app_role(
+    State(c): State<AppState>,
+    Path((id, branch)): Path<(String, String)>,
+    grant: Option<axum::Extension<roll_auth::Grant>>,
+    capable: Option<axum::Extension<roll_auth::Capable>>,
+    body: Option<Json<AppRoleBody>>,
+) -> ApiResult<Value> {
+    if grant.is_some() && !capable.is_some_and(|axum::Extension(c)| c.has(roll_auth::scope::Action::Reveal)) {
+        return Err(ControlError::Forbidden(format!("a new password for {branch}'s app role is a credential: it needs reveal allowed on the project as well as admin")));
+    }
     let branch = c.branch_in(&id, &branch)?;
     let branch = match body.map(|Json(b)| b).unwrap_or_default().rotate {
         true => c.rotate_app_role(&id, &branch.id).await?.0,

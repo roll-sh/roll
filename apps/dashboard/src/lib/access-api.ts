@@ -47,12 +47,19 @@ export interface Rule {
   resources: "*" | Selector[];
   environments?: string[];
   paths?: string[];
+  /** Only environments the product says aren't protected, never `production` (a developer's default). */
+  unprotected?: boolean;
   /** Secrets only: only these keys of its folders (`STRIPE_KEY`), never the folder as a whole. */
   keys?: string[];
   /** Only during this window: outside it the rule doesn't match and the token's other rules decide. */
   hours?: Hours;
+  /** At most this many requests a day of each action (UTC days); past it the rule asks a person. Only on actions it allows. */
+  quota?: Quota;
   actions: Partial<Record<Action, Effect>>;
 }
+
+/** A rule's daily quota (docs/permissions.md, "Quotas"): requests a day per action it allows. */
+export type Quota = Partial<Record<Action, number>>;
 
 /** A rule's time window (docs/permissions.md, "Time windows"): `from` until `to` (HH:MM, `to` not included) on `days` (every day when left out), in the IANA zone `tz`. `from` after `to` crosses midnight. */
 export interface Hours {
@@ -120,6 +127,8 @@ export interface OAuthClient {
   last_used_at: number | null;
   /** Why roll's policy (`oauth_clients`) won't let it connect; absent when it may. */
   not_allowed?: string;
+  /** roll's own CLI (`roll login`): the only client offered `cli_only` presets. */
+  first_party?: boolean;
 }
 
 /** A token's MCP offer: its tools, its prompts and what the list costs an agent's context. */
@@ -463,7 +472,8 @@ export type DecidedBy =
   | { kind: "temporary"; approval?: string; text: Rule }
   | { kind: "session"; text: Rule }
   | { kind: "ask_otherwise" }
-  | { kind: "never"; index: number; text: Never; allowed_by?: DecidedBy };
+  | { kind: "never"; index: number; text: Never; allowed_by?: DecidedBy }
+  | { kind: "over_quota"; action: Action; quota: number; used: number; grant?: string; rule: DecidedBy };
 
 /** "The token's rule 2: Postgres · delete · pa", for an audit row. */
 export function decidedByText(d: DecidedBy): string {
@@ -478,6 +488,8 @@ export function decidedByText(d: DecidedBy): string {
       return "No rule: the token asks for anything else";
     case "never":
       return `Refused by guardrail ${d.index + 1}: ${describeNever(d.text)}${d.allowed_by ? `. ${decidedByText(d.allowed_by)} had allowed it` : ""}`;
+    case "over_quota":
+      return `Over its quota of ${d.quota} ${d.action} a day (${d.used} used${d.grant ? `, on ${d.grant}` : ""}), so it asked. ${decidedByText(d.rule)}`;
   }
 }
 
@@ -487,6 +499,8 @@ export interface Preset {
   description: string;
   /** `resources: "project"` stands for the project the user picks. */
   rules: (Omit<Rule, "resources"> & { resources: Rule["resources"] | "project" })[];
+  /** roll's CLI's own (`developer`): offered only on its consent, and refused for any other client. */
+  cli_only?: boolean;
 }
 
 export interface Catalog {
@@ -520,9 +534,11 @@ export function waitsForAdmin(me: Me | null, rules: Rule[], askOtherwise: boolea
 }
 
 /** The catalogue as `me` may use it: a user's tokens reach only what their account does. */
-export function catalogFor(c: Catalog, me: Me | null): Catalog {
-  if (me?.kind !== "user") return c;
-  return { ...c, products: c.products.filter((p) => me.reach.includes(p)) };
+export function catalogFor(c: Catalog, me: Me | null, cli = false): Catalog {
+  // roll's CLI's own presets appear only when it's the CLI asking (`OAuthClient.first_party`).
+  const presets = cli ? c.presets : c.presets.filter((p) => !p.cli_only);
+  if (me?.kind !== "user") return { ...c, presets };
+  return { ...c, presets, products: c.products.filter((p) => me.reach.includes(p)) };
 }
 
 /** How long a rotated token's old secret may keep working, in seconds (0: it stops at once). */
@@ -660,7 +676,7 @@ export interface Consent extends Allowed {
 /** A device signing in (RFC 8628), as the person who entered its code sees it. */
 export interface DeviceRequest {
   user_code: string;
-  client: { id: string; name: string; uri?: string | null };
+  client: { id: string; name: string; uri?: string | null; first_party?: boolean };
   scope?: string | null;
   /** The network it asked from (`203.0.113.0/24`), to tell it isn't yours. */
   network?: string | null;
@@ -1180,9 +1196,11 @@ export function describeRule(r: Rule, projectName: (id: string) => string = (id)
           .join(", ");
   const parts = [productName(r.product), actions.join(", ") || "nothing", where];
   if (r.environments?.length) parts.push(r.environments.join(", "));
+  if (r.unprotected) parts.push("environments that aren't protected");
   if (r.paths?.length) parts.push(r.paths.join(", "));
   if (r.keys?.length) parts.push(`keys ${r.keys.join(", ")}`);
   if (r.hours) parts.push(`only ${describeHours(r.hours)}`);
+  if (r.quota) parts.push(`at most ${Object.entries(r.quota).map(([a, n]) => `${n} ${a}`).join(", ")} a day`);
   return parts.join(" · ");
 }
 
@@ -1489,6 +1507,8 @@ export interface Draft {
   keys?: string[];
   /** Every rule only during this window. */
   hours?: Hours;
+  /** Each rule's daily quota, on the actions it allows. */
+  quota?: Quota;
 }
 
 export const emptyDraft = (): Draft => ({ matrix: {}, project: null, environments: [], ids: {} });
@@ -1504,12 +1524,20 @@ const onlyIds = (r: Rule): string[] | null =>
 export function draftOf(rules: Rule[]): Draft | null {
   const d = emptyDraft();
   if (rules.length === 0) return d;
-  // Every rule shares the environments and has no paths; a product's rule may name its own
-  // resources (ids); the others share one place (everything, or one project).
+  // Every rule shares the environments (and hours) and has no paths or `unprotected`; a product's
+  // rule may name its own resources (ids); the others share one place (everything, or one project).
   const envs = (r: Rule) => JSON.stringify([r.environments ?? [], r.hours ?? null]);
-  if (new Set(rules.map(envs)).size !== 1 || rules.some((r) => r.paths?.length)) return null;
+  if (new Set(rules.map(envs)).size !== 1 || rules.some((r) => r.paths?.length || r.unprotected)) return null;
   d.environments = rules[0].environments ?? [];
   if (rules[0].hours) d.hours = rules[0].hours;
+  // One count per action, the same on every rule that allows it.
+  for (const r of rules) {
+    for (const [a, n] of Object.entries(r.quota ?? {}) as [Action, number][]) {
+      if (d.quota?.[a] !== undefined && d.quota[a] !== n) return null;
+      d.quota = { ...d.quota, [a]: n };
+    }
+  }
+  if (d.quota && rules.some((r) => JSON.stringify(r.quota ?? {}) !== JSON.stringify(quotaOn(d.quota, r.actions) ?? {}))) return null;
   const placed = rules.filter((r) => onlyIds(r) === null);
   if (new Set(placed.map((r) => JSON.stringify(r.resources))).size > 1) return null;
   const res = placed[0]?.resources;
@@ -1543,8 +1571,16 @@ export function rulesOf(d: Draft): Rule[] {
       if (d.environments.length) r.environments = d.environments;
       if (product === "secrets" && d.keys?.length) r.keys = d.keys;
       if (d.hours) r.hours = d.hours;
+      const quota = quotaOn(d.quota, r.actions);
+      if (quota) r.quota = quota;
       return r;
     });
+}
+
+/** A draft's quota on the actions a rule allows (in their order), or nothing. */
+function quotaOn(quota: Quota | undefined, actions: Rule["actions"]): Quota | undefined {
+  const on = ACTIONS.filter((a) => actions[a] === "allow" && quota?.[a] !== undefined).map((a) => [a, quota?.[a]]);
+  return on.length ? Object.fromEntries(on) : undefined;
 }
 
 /** A matrix cell's next state: off → allow → ask → off. */

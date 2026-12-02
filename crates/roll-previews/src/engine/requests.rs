@@ -1100,11 +1100,13 @@ impl Engine {
 
     /// One upload from a page of preview `id`, before it's read: counted against a share link's
     /// guests all together (`guest`), or the team visit that sent it (`visitor`: its hashed id),
-    /// [`crate::notes::UPLOADS_PER_HOUR`] an hour each. A [`Error::Conflict`] past that.
+    /// [`crate::notes::UPLOADS_PER_HOUR`] an hour each, and the preview's pages all together
+    /// [`crate::notes::PREVIEW_UPLOADS_PER_HOUR`]. A [`Error::Conflict`] past either.
     fn take_upload(&self, id: &str, guest: Option<&crate::store::LiveShare>, visitor: &str) -> Result<()> {
+        use crate::notes::{PREVIEW_UPLOADS_PER_HOUR, UPLOADS_PER_HOUR};
         let counted = guest.map_or_else(|| format!("visit:{visitor}"), |s| format!("share:{}", s.id));
-        if !self.store.take_upload(id, &counted, crate::notes::UPLOADS_PER_HOUR)? {
-            return Err(Error::Conflict(format!("{} uploads an hour from a preview's pages: try again later", crate::notes::UPLOADS_PER_HOUR)));
+        if !self.store.take_upload(id, &counted, UPLOADS_PER_HOUR, PREVIEW_UPLOADS_PER_HOUR)? {
+            return Err(Error::Conflict(format!("{UPLOADS_PER_HOUR} uploads an hour from a visit's pages, {PREVIEW_UPLOADS_PER_HOUR} from all of a preview's: try again later")));
         }
         Ok(())
     }
@@ -1335,6 +1337,11 @@ impl Engine {
             };
             let _ = self.store.tell_done(&t.id, retry);
         }
+    }
+
+    /// The GitHub repository a preview's repo mirrors (`owner/name`), if it does.
+    pub async fn github_repo(&self, repo: &str) -> Option<String> {
+        self.source.github_repo(repo).await.ok().flatten()
     }
 
     /// The notes on `path` a guest of share link `share` sees: only those left through it.

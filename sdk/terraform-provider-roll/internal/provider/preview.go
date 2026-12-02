@@ -117,7 +117,7 @@ func (r *previewSettingsResource) Schema(_ context.Context, _ resource.SchemaReq
 		"env_for": schema.MapAttribute{Optional: true, Sensitive: true, ElementType: mapOfMaps,
 			Description: "Branch glob → variables, over env and under a preview's own. Replaced whole; left out, roll's are kept."},
 		"settings": schema.StringAttribute{Optional: true, PlanModifiers: []planmodifier.String{sameJSONText{}},
-			Description: "Any other rule the API's Settings has, as jsonencode({...}): github, secrets, seed, release, teardown, flags, data_at… Objects merge into roll's (github = { comment = false } leaves its other keys); only the keys named here are Terraform's. github.login and replay_login have attributes of their own."},
+			Description: "Any other rule the API's Settings has, as jsonencode({...}): github, secrets, seed, release, teardown, flags, data_at, bypass_issuers… Objects merge into roll's (github = { comment = false } leaves its other keys); only the keys named here are Terraform's. github.login and replay_login have attributes of their own."},
 		"github_login": schema.StringAttribute{Optional: true, Sensitive: true, PlanModifiers: []planmodifier.String{sameJSONText{}},
 			Description: "The app's sign-in before a screenshot run, jsonencode({ page, steps }) (github.login). A type step's text that isn't a $NAME is sealed by roll and answered as ***: the state keeps what was written, and a change made elsewhere shows where roll can tell. jsonencode(null): no sign-in."},
 		"replay_login": schema.StringAttribute{Optional: true, Sensitive: true, PlanModifiers: []planmodifier.String{sameJSONText{}},
