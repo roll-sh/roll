@@ -1772,10 +1772,10 @@ and in the table below.
 | Kind | Live fields | Issued (managed or dynamic) | Rotate the resource |
 | --- | --- | --- | --- |
 | `postgres` | `url`, `host`, `port`, `user`, `password`, `database` (option `branch`, default `main`): the branch's own role, never the project's superuser (below) | a role of its own, credential `role`: `role_url`, `role_user`, `role_password` (`CREATE ROLE … VALID UNTIL` through the console's query route; option `permission` `read` or `write`) | no |
-| `redis` | `url`, `host`, `port`, `password`, `rest_url`, `rest_token` | no (ACL users don't survive an unload) | yes: a new password |
+| `redis` | `url`, `host`, `port`, `password`, `rest_url`, `rest_token` | no (ACL users don't survive an unload) | yes: a new password (`admin` and `reveal` on the database: it cuts every client using the old one) |
 | `stream` | `bootstrap`, `security_protocol` | an API key, credential `key`: `username`, `password`, `properties` | no |
 | `bucket` | `bucket`, `endpoint`, `region` | an access key limited to the bucket, credential `key`: `access_key_id`, `secret_access_key` (option `permission` `read`, `write` or `admin`) | no |
-| `nosql` | `cql`, `username`, `password`, `http_token`, `alternator` | no | yes: a new password |
+| `nosql` | `cql`, `username`, `password`, `http_token`, `alternator` | no | yes: a new password (`admin` and `reveal` on the database, as Redis) |
 | `queue` (a roll queues vhost, by name) | `host`, `port`, `vhost` | a user of its own on that vhost only, credential `user`: `url` (the AMQP URL with it), `username`, `password` (`PUT /v1/queues/users/{name}` with no tags, so no management sign-in, then `PUT /v1/queues/permissions/{vhost}/{name}`; option `permission` `read` (consume), `write` (publish and consume) or `configure`, the default: also declare and delete queues, exchanges and bindings). Rotating makes a new user and deletes the old one after the grace; revoking deletes it, which closes its connections. roll queues enforces no expiry of its own: a dynamic user lives until its lease is revoked | no (the vhost's own user is never readable: `…/credentials` shows a password once) |
 
 Secrets of one environment linked to the same resource and credential share one issue: linking
