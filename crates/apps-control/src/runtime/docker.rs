@@ -1604,16 +1604,24 @@ impl Runtime for Docker {
 
     async fn sweep_build_networks(&self, projects: &std::collections::HashSet<String>) {
         // The projects' builders on the node's build network (buildx's container for a builder
-        // is `buildx_buildkit_<builder>0`), with their caches.
+        // is `buildx_buildkit_<builder>0`), with their caches. Never one whose proxy is another
+        // running rolld's on this host: its projects aren't in this one's store.
         let builders: std::collections::HashSet<String> = projects.iter().map(|p| open_builder_name(p)).collect();
         let theirs = open_builder_name("");
-        if let Ok(listed) = docker(&["ps", "-a", "--filter", &format!("name=buildx_buildkit_{theirs}"), "--format", "{{.Names}}\t{{.CreatedAt}}"]).await {
+        if let Some(others) = other_build_proxies(&open_build_key(&self.scratch)).await
+            && let Ok(listed) = docker(&["ps", "-a", "--filter", &format!("name=buildx_buildkit_{theirs}"), "--format", "{{.Names}}\t{{.CreatedAt}}"]).await
+        {
             for line in listed.lines() {
                 let Some((name, created)) = line.split_once('\t') else { continue };
                 let Some(builder) = name.strip_prefix("buildx_buildkit_").and_then(|n| n.strip_suffix('0')) else { continue };
-                if builder.starts_with(&theirs) && !builders.contains(builder) && made_before(created, 10) {
-                    let _ = docker(&["buildx", "rm", "-f", builder]).await;
+                if !builder.starts_with(&theirs) || builders.contains(builder) || !made_before(created, 10) {
+                    continue;
                 }
+                let Ok(env) = docker(&["inspect", "-f", "{{range .Config.Env}}{{println .}}{{end}}", name]).await else { continue };
+                if env.lines().filter_map(|l| l.strip_prefix("HTTPS_PROXY=")).any(|p| others.contains(p.trim())) {
+                    continue;
+                }
+                let _ = docker(&["buildx", "rm", "-f", builder]).await;
             }
         }
         let ours: std::collections::HashSet<String> = projects.iter().map(|p| build_network_name(p)).collect();
@@ -1990,6 +1998,16 @@ async fn drop_dead_relays(key: &str) {
             let _ = docker(&["rm", "-f", relay]).await;
         }
     }
+}
+
+/// The proxy addresses (`http://<ip>:3128`, as a builder's `HTTPS_PROXY` has them) of the relays
+/// running on [`OPEN_BUILD_NETWORK`] that aren't `key`'s: other rollds' on this host. None when
+/// the network can't be read.
+async fn other_build_proxies(key: &str) -> Option<std::collections::HashSet<String>> {
+    let ours = super::egress::relay_name(key, "");
+    let on = docker(&["network", "inspect", "-f", "{{range .Containers}}{{.Name}}\t{{.IPv4Address}}{{println}}{{end}}", OPEN_BUILD_NETWORK]).await.ok()?;
+    let others = on.lines().filter_map(|l| l.split_once('\t')).filter(|(name, _)| name.starts_with(super::egress::NAME_PREFIX) && !name.starts_with(&ours));
+    Some(others.filter_map(|(_, ip)| ip.split('/').next().filter(|ip| !ip.is_empty())).map(|ip| format!("http://{ip}:{}", super::egress::PORT)).collect())
 }
 
 /// Whether Docker's `CreatedAt` (`2026-11-20 22:53:33.596282026 +0100 CET`, a container's
