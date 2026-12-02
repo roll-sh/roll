@@ -143,7 +143,7 @@ export function BillingUsage({ owner, busy, run }: { owner: string; busy: string
             </div>
 
             {usage.recent.length > 0 && (
-              <div className="overflow-x-auto">
+              <div className="scroll-fade-x overflow-x-auto">
                 <table className="w-full text-[12px]">
                   <thead className="text-left text-[11px] text-subtle">
                     <tr className="border-b border-line">
@@ -357,7 +357,7 @@ export function PricingPanel() {
   if (!pricing) return null;
   return (
     <Panel title="Pricing" aside={<span className="text-[11px] text-subtle">{pricing.currency}</span>}>
-      <div className="space-y-5 overflow-x-auto px-5 py-4 text-[12px]">
+      <div className="space-y-5 scroll-fade-x overflow-x-auto px-5 py-4 text-[12px]">
         <table className="w-full">
           <thead className="text-left text-[11px] text-subtle">
             <tr className="border-b border-line">
