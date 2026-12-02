@@ -5374,8 +5374,11 @@ scp -P 2222 dump.sql shop-prod@roll.example.com:/tmp/  # sftp's protocol (OpenSS
   roll accounts' durable throttle (30 per address in 10 minutes, on every node), past which every
   key is refused there. Keepalives every 30 s (four unanswered end it); a session ends after 10
   minutes with no byte either way and after 8 hours whatever it does, a connection after 8 hours.
-  SSH's own windows (2 MiB a channel, 32 KiB packets) and a 1 MiB WebSocket message bound what
-  waits in memory.
+  What a client sends waits in bounded buffers: 32 KiB packets, 100 of them a channel, then up
+  to 1 MiB a session on its way to the exec (1 MiB WebSocket messages), past which the connection
+  stops reading. While the session's output waits to go out, its input takes up to 32 MiB (512
+  MiB a node), so a command that writes before it reads more (`ssh host cat < big > copy`) never
+  waits on itself: the SSH library opens a channel's window as data arrives, not as it's taken.
 - `api.rs::plain_ssh_runs_commands_in_an_instance_as_the_person` (a real SSH client, the gate,
   the fake runtime), `docker.rs::plain_ssh_rsync_and_scp_reach_a_real_instance` (this host's
   OpenSSH and rsync against an Alpine worker).

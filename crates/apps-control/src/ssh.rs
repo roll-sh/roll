@@ -31,10 +31,10 @@ use parking_lot::Mutex;
 use russh::keys::{HashAlg, PrivateKey};
 use russh::server::{Auth, Msg, Session};
 use russh::{Channel, ChannelId, ChannelMsg, ChannelOpenFailure};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -50,6 +50,17 @@ const PER_CONNECTION: usize = 10;
 const SIGN_IN: Duration = Duration::from_secs(30);
 /// The longest a connection stays, however busy.
 const CONNECTION_MAX: Duration = crate::shell::EXEC_MAX;
+
+/// What a session's client sent that its command hasn't taken yet: this much waits at most…
+const INBOX: usize = 1 << 20;
+/// …and up to this much while the session's output waits to go out. russh opens a channel's
+/// window as its data arrives, not as it's taken, and stops reading the whole connection while a
+/// channel's own buffer is full: output can't go out then either, so a command that has to write
+/// before it reads more (`ssh host cat < big`) would wait on itself.
+const INBOX_SPILL: usize = 32 << 20;
+/// What every session on this node holds past [`INBOX`] at once; past it they wait as above.
+const NODE_SPILL: usize = 512 << 20;
+static SPILLED: AtomicUsize = AtomicUsize::new(0);
 
 /// What the `sftp` subsystem runs: the image's own `sftp-server`, wherever its distribution puts
 /// it, or a clear refusal.
@@ -467,15 +478,46 @@ async fn bridge(apps: Arc<Apps>, person: String, ip: IpAddr, dest: Dest, w: Wait
         return refuse("the exec closed before it started".into()).await;
     }
     let (mut from_client, to_client) = channel.split();
-    // The client's side: its bytes, its end of input, its terminal's size. Ends when it closes.
-    let up = async {
-        while let Some(m) = from_client.wait().await {
-            let sent = match m {
-                ChannelMsg::Data { data } => ws_tx.send(Message::Binary(data)).await,
-                ChannelMsg::Eof => ws_tx.send(Message::Text(r#"{"eof":true}"#.into())).await,
-                ChannelMsg::WindowChange { col_width, row_height, .. } => ws_tx.send(Message::Text(serde_json::json!({ "resize": [col_width.clamp(10, 1000), row_height.clamp(2, 500)] }).to_string().into())).await,
-                ChannelMsg::Close => break,
-                _ => Ok(()),
+    let inbox = Inbox::default();
+    // The client's side: its bytes, its end of input, its terminal's size, read into the inbox
+    // while it has room ([`INBOX`]: the connection waits on this channel past it, as russh's
+    // backpressure is)…
+    let read = async {
+        loop {
+            loop {
+                let changed = inbox.changed.notified();
+                if inbox.room() {
+                    break;
+                }
+                changed.await;
+            }
+            let m = match from_client.wait().await {
+                Some(ChannelMsg::Data { data }) => Up::Data(data),
+                Some(ChannelMsg::Eof) => Up::Eof,
+                Some(ChannelMsg::WindowChange { col_width, row_height, .. }) => Up::Resize(col_width.clamp(10, 1000), row_height.clamp(2, 500)),
+                Some(ChannelMsg::Close) | None => Up::Closed,
+                Some(_) => continue,
+            };
+            let closed = matches!(m, Up::Closed);
+            inbox.push(m);
+            if closed {
+                return;
+            }
+        }
+    };
+    // …and on to the exec. Ends when the client closes.
+    let write = async {
+        loop {
+            let changed = inbox.changed.notified();
+            let sent = match inbox.pop() {
+                None => {
+                    changed.await;
+                    continue;
+                }
+                Some(Up::Data(data)) => ws_tx.send(Message::Binary(data)).await,
+                Some(Up::Eof) => ws_tx.send(Message::Text(r#"{"eof":true}"#.into())).await,
+                Some(Up::Resize(c, r)) => ws_tx.send(Message::Text(serde_json::json!({ "resize": [c, r] }).to_string().into())).await,
+                Some(Up::Closed) => break,
             };
             if sent.is_err() {
                 break;
@@ -483,16 +525,25 @@ async fn bridge(apps: Arc<Apps>, person: String, ip: IpAddr, dest: Dest, w: Wait
         }
         let _ = ws_tx.send(Message::Close(None)).await;
     };
+    let up = async {
+        tokio::select! {
+            _ = write => {}
+            _ = async { read.await; std::future::pending::<()>().await } => {}
+        }
+    };
     // The instance's side: what the command writes, then how it ended.
     let down = async {
         let mut exit = None;
         while let Some(Ok(m)) = ws_rx.next().await {
             match m {
                 Message::Binary(b) if !b.is_empty() => {
+                    // While this waits, the inbox takes more (see [`INBOX_SPILL`]).
+                    inbox.out_waiting(true);
                     let sent = match b[0] {
                         2 => to_client.extended_data_bytes(1, b.slice(1..)).await,
                         _ => to_client.data_bytes(b.slice(1..)).await,
                     };
+                    inbox.out_waiting(false);
                     if sent.is_err() {
                         return None;
                     }
@@ -523,6 +574,78 @@ async fn bridge(apps: Arc<Apps>, person: String, ip: IpAddr, dest: Dest, w: Wait
         let _ = to_client.eof().await;
     }
     let _ = to_client.close().await;
+}
+
+/// One thing a session's client sent, in order.
+enum Up {
+    Data(bytes::Bytes),
+    Eof,
+    Resize(u32, u32),
+    Closed,
+}
+
+/// A session's input on its way to the exec ([`INBOX`], [`INBOX_SPILL`]).
+#[derive(Default)]
+struct Inbox {
+    /// What waits, and its size (data's bytes, and 64 for anything else).
+    queue: Mutex<(VecDeque<Up>, usize)>,
+    /// Whether the session's output is waiting to go out to the client.
+    out_waiting: AtomicBool,
+    /// Something was taken or added, or the output started waiting.
+    changed: tokio::sync::Notify,
+}
+
+impl Inbox {
+    fn size(m: &Up) -> usize {
+        match m {
+            Up::Data(d) => d.len().max(64),
+            _ => 64,
+        }
+    }
+
+    /// What `held` bytes count against [`NODE_SPILL`].
+    fn spilled(held: usize) -> usize {
+        held.saturating_sub(INBOX)
+    }
+
+    fn room(&self) -> bool {
+        let held = self.queue.lock().1;
+        held < INBOX || (self.out_waiting.load(Ordering::SeqCst) && held < INBOX_SPILL && SPILLED.load(Ordering::SeqCst) < NODE_SPILL)
+    }
+
+    fn push(&self, m: Up) {
+        let mut q = self.queue.lock();
+        let before = Self::spilled(q.1);
+        q.1 += Self::size(&m);
+        q.0.push_back(m);
+        SPILLED.fetch_add(Self::spilled(q.1) - before, Ordering::SeqCst);
+        drop(q);
+        self.changed.notify_waiters();
+    }
+
+    fn pop(&self) -> Option<Up> {
+        let mut q = self.queue.lock();
+        let m = q.0.pop_front()?;
+        let before = Self::spilled(q.1);
+        q.1 -= Self::size(&m);
+        SPILLED.fetch_sub(before - Self::spilled(q.1), Ordering::SeqCst);
+        drop(q);
+        self.changed.notify_waiters();
+        Some(m)
+    }
+
+    fn out_waiting(&self, waiting: bool) {
+        self.out_waiting.store(waiting, Ordering::SeqCst);
+        if waiting {
+            self.changed.notify_waiters();
+        }
+    }
+}
+
+impl Drop for Inbox {
+    fn drop(&mut self) {
+        SPILLED.fetch_sub(Self::spilled(self.queue.get_mut().1), Ordering::SeqCst);
+    }
 }
 
 #[cfg(test)]
