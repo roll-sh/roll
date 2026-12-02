@@ -2181,6 +2181,47 @@ impl Block {
         }
     }
 
+    /// `push_col` of a column block's rows `rows` (ascending, none before `pos`'s), for a scan
+    /// passing rows by their keys (`Scan::pass_keys`): each row's user key made from the key
+    /// column (`ColDir::user_key_into`), its stored length read from its entry's header alone
+    /// (no entry's key made), on from the row before where it is in the same restart interval,
+    /// else from the restart before it. False, nothing done: no key column of that form.
+    #[inline(never)]
+    pub fn push_cols(&self, rows: &[u32], pos: &BlockPos, buf: u32, batch: &mut super::batch::RowBatch, lazy: &mut super::batch::LazyRows, key: &mut Vec<u8>) -> bool {
+        let Some(c) = self.cols.as_deref() else { return false };
+        let d = &self.data[..];
+        if rows.first().is_some_and(|&r| !c.dir.user_key_into(d, r as usize, key)) {
+            return false;
+        }
+        // (The next entry whose header is read, and where it starts.)
+        let (mut wi, mut wp) = (pos.i + 1, pos.next as usize);
+        for &r in rows {
+            let r = r as usize;
+            debug_assert!(r >= pos.i && r < self.len, "a wanted row before the scan's or past the block");
+            let len = match r == pos.i {
+                true => pos.val_len,
+                false => {
+                    if r < wi || r >> self.rlog != wi >> self.rlog {
+                        wi = (r >> self.rlog) << self.rlog;
+                        wp = self.restart(r >> self.rlog) as u32 as usize;
+                    }
+                    loop {
+                        let (_, us, vf) = head(d, &mut wp);
+                        wp += us >> 2;
+                        wi += 1;
+                        if wi > r {
+                            debug_assert!(vf > 0 && us & F_DERIVED == 0, "a column block's row");
+                            break (vf - 1) as u32;
+                        }
+                    }
+                }
+            };
+            c.dir.user_key_into(d, r, key);
+            lazy.push(batch, key, buf, len as usize, r as u32);
+        }
+        true
+    }
+
     /// `push_value` of a column block's row, not made (`buf`: the batch's buffer of the
     /// block, `LazyRows::buf_of`).
     pub fn push_col(&self, pos: &BlockPos, key: &[u8], buf: u32, batch: &mut super::batch::RowBatch, lazy: &mut super::batch::LazyRows) {
@@ -2487,6 +2528,212 @@ impl Block {
         Some(out)
     }
 
+    /// `run_wanted` for a reader that counts every row of the range (`WantKeys::counts`: a
+    /// sequential scan's statistics), apart so that `run_wanted`'s loop carries nothing of it:
+    /// every entry is walked (no restart gone to), each row passed (a key not wanted whose
+    /// newest version the snapshot sees and is no deletion) told to `want` before the row it
+    /// lies before (`WantKeys::passed`), and a key not wanted whose newest version the snapshot
+    /// doesn't see left to the merge, which may find an older one. Past every wanted key it
+    /// walks on, counting, to the scan's end. Walked to the block's end, its last key is
+    /// decided, as `position` leaves a key: its older versions at the next block's start are
+    /// passed there, not counted again.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_counted(
+        &self,
+        pos: &mut BlockPos,
+        ts: u64,
+        max: usize,
+        want: &mut dyn super::batch::WantKeys,
+        wanted: &mut Vec<u8>,
+        batch: &mut super::batch::RowBatch,
+        decided: &mut Vec<u8>,
+        decided_ts: &mut u64,
+    ) -> Option<Wanted> {
+        debug_assert!(!self.is_cols());
+        let hk = pos.key.as_slice();
+        if pos.i >= self.len || hk.len() < 8 || hk.len() - 8 > KEY || wanted.len() > KEY {
+            return None;
+        }
+        let b = &self.data[..];
+        let (mut p, mut v, mut i) = (pos.next as usize, pos.vnext as usize, pos.i + 1);
+        // (The entry before's user key, and its version: the key the next entry's shared
+        // bytes are of.)
+        let mut klen = hk.len() - 8;
+        let mut kb = [0u8; ZK];
+        kb[..klen].copy_from_slice(&hk[..klen]);
+        let mut ver: [u8; 8] = hk[klen..].try_into().unwrap();
+        let mut wb = [0u8; ZK];
+        let mut wl = wanted.len();
+        wb[..wl].copy_from_slice(wanted);
+        let own = self.version() <= ts;
+        // (The entry before's key is wanted and every version of it so far is past the
+        // snapshot.)
+        let mut pend = false;
+        let mut buf = u32::MAX;
+        // (Stopped on entry `i` with its key made in `kb`: `pos` is put there afresh.)
+        let mut reseat = false;
+        let mut out = Wanted { rows: 0, done: false };
+        // (The last key met's newest version, and whether the snapshot sees it.)
+        let (mut kts0, mut kvis) = (0u64, false);
+        // (The reader counts the rows passed: none passed unread, `WantKeys::counts`.)
+        debug_assert!(want.counts());
+        let mut passed = 0u64;
+        while i < self.len {
+            let at = p;
+            let (shared, us, vf) = head(b, &mut p);
+            let unshared = us >> 2;
+            if us & F_DERIVED != 0 {
+                p = at;
+                break;
+            }
+            let fts = us & F_TS != 0;
+            let vlen = vf.saturating_sub(1);
+            if shared >= klen {
+                // (The entry before's user key again: an older version, passed.)
+                if pend {
+                    p = at;
+                    break;
+                }
+                if fts {
+                    ver = self.ts;
+                } else {
+                    // (Its version: the bytes it shares of the one before's, then its own.)
+                    let k = shared - klen;
+                    if k > 8 || unshared != 8 - k {
+                        p = at;
+                        break;
+                    }
+                    ver[k..].copy_from_slice(&b[p..p + unshared]);
+                }
+                p += unshared;
+                v += vlen;
+                i += 1;
+                continue;
+            }
+            let ukn = match fts {
+                true => unshared,
+                false if unshared >= 8 => unshared - 8,
+                false => {
+                    p = at;
+                    break;
+                }
+            };
+            let nk = shared + ukn;
+            if nk > KEY {
+                p = at;
+                break;
+            }
+            let ever: [u8; 8] = if fts { self.ts } else { b[p + ukn..p + unshared].try_into().unwrap() };
+            // (At a restart the key is stored whole: the entry before's again is an older version.)
+            if shared == 0 && ukn == klen && kb[..klen] == b[p..p + ukn] {
+                if pend {
+                    p = at;
+                    break;
+                }
+                ver = ever;
+                p += unshared;
+                v += vlen;
+                i += 1;
+                continue;
+            }
+            match b.get(p..p + 16) {
+                Some(w) if ukn <= 16 => kb[shared..shared + 16].copy_from_slice(w),
+                _ => kb[shared..nk].copy_from_slice(&b[p..p + ukn]),
+            }
+            pend = false;
+            kts0 = !u64::from_be_bytes(ever);
+            kvis = if fts { own } else { kts0 <= ts };
+            let mut o = cmp_keys(&kb, nk, &wb, wl);
+            if o.is_gt() {
+                // (Past the wanted key: the next one, at or past this entry's.)
+                let mut more = want.next(&kb[..nk], wanted);
+                if more == Some(false) {
+                    // (No key from here on is wanted, but every row is counted: past every key.)
+                    wanted.clear();
+                    wanted.extend_from_slice(&[0xFF; 9]);
+                    more = Some(true);
+                }
+                wl = wanted.len();
+                if more != Some(true) || wl > KEY {
+                    out.done = more == Some(false);
+                    reseat = true;
+                    break;
+                }
+                wb[..wl].copy_from_slice(wanted);
+                o = cmp_keys(&kb, nk, &wb, wl);
+                if o.is_gt() {
+                    reseat = true;
+                    break;
+                }
+            }
+            if o.is_ne() {
+                // (A key not wanted, counted as a row when the snapshot sees its newest version
+                // and it is no deletion; one it doesn't see is the merge's, which may find an
+                // older version that is a row.)
+                if !kvis {
+                    reseat = true;
+                    break;
+                }
+                passed += (vf != 0) as u64;
+            }
+            if o.is_eq() {
+                let kts = !u64::from_be_bytes(ever);
+                let vis = if fts { own } else { kts <= ts };
+                if vis {
+                    if vf != 0 {
+                        // (No room: the walk ends on this entry, a key not taken yet.)
+                        if out.rows >= max {
+                            reseat = true;
+                            break;
+                        }
+                        if buf == u32::MAX {
+                            buf = batch.buf_index(&self.data);
+                        }
+                        if passed > 0 {
+                            want.passed(std::mem::take(&mut passed), batch.len());
+                        }
+                        batch.push_key::<KEY>(kb[..KEY].try_into().unwrap(), nk, buf, v, vlen);
+                        out.rows += 1;
+                    }
+                    decided.clear();
+                    decided.extend_from_slice(&kb[..nk]);
+                    *decided_ts = kts;
+                } else {
+                    pend = true;
+                }
+            }
+            klen = nk;
+            ver = ever;
+            p += unshared;
+            v += vlen;
+            i += 1;
+        }
+        if passed > 0 {
+            want.passed(passed, batch.len());
+        }
+        // (Walked to the block's end: its last key is decided, as `position` leaves a key, so
+        // its older versions at the next block's start are passed there, not counted again as a
+        // row: a key not wanted, or deleted, too. Without counting such a version handed out is
+        // a key not wanted, passed.)
+        if !reseat && klen != usize::MAX && i >= self.len && kvis && !pend && decided.as_slice() != &kb[..klen] {
+            decided.clear();
+            decided.extend_from_slice(&kb[..klen]);
+            *decided_ts = kts0;
+        }
+        if reseat {
+            self.at(i, pos);
+        } else {
+            // (On the entry stopped at: its key from the last one passed, as `run_rows_to`.)
+            pos.key.clear();
+            pos.key.extend_from_slice(&kb[..klen]);
+            pos.key.extend_from_slice(&ver);
+            (pos.i, pos.next, pos.vnext) = (i - 1, p as u32, v as u32);
+            self.step(pos);
+        }
+        Some(out)
+    }
+
     /// `pos` past the block's last entry, none of the entries between read.
     pub(crate) fn skip_rest(&self, pos: &mut BlockPos) {
         pos.i = self.len;
@@ -2704,6 +2951,34 @@ fn stop_at(s: &[u8], kb: &[u8; ZK], klen: Option<usize>) -> ([u8; ZK], usize, us
 fn stop_in(w: &[u8; ZK], sl: usize, kb: &[u8; ZK], klen: Option<usize>) -> ([u8; ZK], usize, usize) {
     let d = klen.and_then(|k| below_at(kb, w, k.min(sl)));
     (*w, sl, d.unwrap_or(usize::MAX))
+}
+
+/// The place of user key `u` among `batch`'s rows from `lo` on (they are in key order, the ones
+/// before `lo` below it), and whether a row of it is there (`Sides::apply_keyed`; `apply` has
+/// its own copy, its loop as it was). First where it is when the rows'
+/// keys are numbers one after another, as a table's row ids mostly are: as far past row `lo` as
+/// its key's last 8 bytes are past that row's. Else looked for.
+#[inline(always)]
+fn place(batch: &super::batch::RowBatch, lo: usize, u: &[u8]) -> (usize, bool) {
+    let ul = u.len();
+    let at = if lo < batch.len() { batch.key(lo) } else { &[] };
+    if ul >= 8 && at.len() == ul {
+        let tail = |x: &[u8]| u64::from_be_bytes(x[ul - 8..ul].try_into().unwrap());
+        let g = lo.saturating_add(tail(u).wrapping_sub(tail(at)) as usize);
+        if g < batch.len() && short_eq(batch.key(g), u) {
+            return (g, true);
+        }
+    }
+    let (mut j, mut hi) = (lo, batch.len());
+    while j < hi {
+        let mid = (j + hi) / 2;
+        if short_cmp(batch.key(mid), u).is_lt() {
+            j = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    (j, j < batch.len() && short_eq(batch.key(j), u))
 }
 
 /// What `Block::run_wanted` did: the rows it pushed, and whether no key from where it stopped on
@@ -3072,7 +3347,7 @@ impl<'a> Sides<'a> {
 impl Sides<'_> {
     /// The limit, when it falls in `blk` (at or before its last key): the block's run stops there.
     #[inline(always)]
-    fn limit_in(&self, blk: &Block) -> Option<&[u8]> {
+    pub(crate) fn limit_in(&self, blk: &Block) -> Option<&[u8]> {
         let l = &self.limit[..self.limit_len];
         (self.limited && blk.last_key().is_some_and(|k| short_cmp(l, k).is_le())).then_some(l)
     }
@@ -3155,6 +3430,73 @@ impl Sides<'_> {
                 self.last = ver;
             }
             lo = j + 1;
+            (self.done, self.done_len) = (k, ul);
+            if self.advance() {
+                return self.undo_past(blk, pos, batch, lo, &k[..ul], false);
+            }
+        }
+    }
+
+    /// `apply` for a reader that wants the rows of some keys alone (`Scan::fill_keyed_sides`): the
+    /// rows from `r0` on are the wanted keys' of a block walked (`Block::run_wanted`), and the
+    /// other sources' entries put in among them are those of the block's keys walked: up to
+    /// `upto`'s user key (with it when `upto.1`: the block walked to its end), each source left
+    /// past them. An entry of a key `want` doesn't want is passed; of a wanted key, as `apply`
+    /// puts one in, a deletion of a row there or an entry it can't put in ending it (`undo`).
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_keyed(
+        &mut self,
+        blk: &Block,
+        pos: &mut BlockPos,
+        batch: &mut super::batch::RowBatch,
+        r0: usize,
+        cap: usize,
+        upto: (&[u8], bool),
+        want: &mut dyn super::batch::WantKeys,
+        wanted: &mut Vec<u8>,
+    ) {
+        let mut lo = r0;
+        loop {
+            let Some(x) = self.s.get(self.cur) else { return };
+            let (k, kl) = x.key();
+            let (k, ul) = (*k, kl - 8);
+            // (Past the keys walked: for the block's rows after them.)
+            match short_cmp(&k[..ul], upto.0) {
+                std::cmp::Ordering::Greater => return,
+                std::cmp::Ordering::Equal if !upto.1 => return,
+                _ => {}
+            }
+            let ver = !u64::from_be_bytes(k[ul..kl].try_into().unwrap());
+            let done = self.done_len == ul && cmp_words(&k, &self.done, ul).is_eq();
+            // (A version the snapshot doesn't see, an older one of the key taken last, or a
+            // key not wanted: passed.)
+            let pass = ver > self.ts || done || want.next(&k[..ul], wanted) != Some(true) || wanted.as_slice() != &k[..ul];
+            if pass {
+                if self.advance() {
+                    return self.undo_past(blk, pos, batch, lo, &k[..ul], !done);
+                }
+                continue;
+            }
+            let val = match &x.src {
+                SideSrc::File(z) => (z.vlen != TOMBSTONE && z.vlen != DERIVED && !(self.resolve && super::toast::has_external(&z.blk.data[z.vat..z.vat + z.vlen as usize]))).then_some((z.buf, z.vat, z.vlen as usize)),
+                SideSrc::Mem(m) => match &m.ents[m.at].value {
+                    Some(v) if !(self.resolve && super::toast::has_external(v)) => Some((batch.buf_index(v), 0, v.len())),
+                    _ => None,
+                },
+            };
+            let u = &k[..ul];
+            let (j, found) = place(batch, lo, u);
+            match (val, found) {
+                (Some((buf, off, len)), true) if ver > self.base_max => batch.set_value(j, buf, off, len),
+                // (A row of a key the walk found none of, when past every version the table's
+                // file holds: one it holds may be a newer deletion.)
+                (Some((buf, off, len)), false) if batch.len() < cap && ver > self.base_max => batch.insert_at(j, u, buf, off, len),
+                // (The deletion of a key the walk found no row of: nothing to take out.)
+                (None, false) if matches!(&x.src, SideSrc::File(z) if z.vlen == TOMBSTONE) || matches!(&x.src, SideSrc::Mem(m) if m.ents[m.at].value.is_none()) => {}
+                _ => return self.undo(blk, pos, batch, j, u),
+            }
+            lo = j;
             (self.done, self.done_len) = (k, ul);
             if self.advance() {
                 return self.undo_past(blk, pos, batch, lo, &k[..ul], false);

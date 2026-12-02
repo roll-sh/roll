@@ -272,7 +272,9 @@ impl BtEst {
         if keys <= 0.0 {
             return 0.0;
         }
-        let per_key = (tids / keys).max(1.0);
+        // (A key holds at most the leaf's TIDs: a summary made before splits kept a key a
+        // page, `split`, may hold a leaf of a fraction of one.)
+        let per_key = (tids / keys.max(1.0)).max(1.0);
         let base = self.base.round() as usize;
         let per = relsize::posting_per(base).max(1);
         // (A key's TIDs in full posting lists, then the rest in one: a key of `k` TIDs.)
@@ -406,6 +408,12 @@ impl BtEst {
             self.note_blocks();
             return;
         }
+        // (Each page keeps a key of its entries at least: one whose entries the split falls
+        // among is on both pages, as nbtree leaves it. A leaf of one key taken apart by its
+        // bytes kept a fraction of a key on each side, smaller with every split, until a
+        // key's TIDs, `merged`, were past usize.)
+        l.keys = l.keys.max(l.tids.min(1.0));
+        right.keys = right.keys.max(right.tids.min(1.0));
         if right_at.0 > lo {
             l.max = right_at.0 - 1;
         }
@@ -825,6 +833,29 @@ mod tests {
         e.encode(&mut a, true);
         kept.encode(&mut b, true);
         assert!(a.0 == b.0);
+    }
+
+    /// A deduplicated index of 100 keys of 1,000 rows each, then a load past its end: 30,000
+    /// rows of one key, then 30 keys of 1,000 (crash_bulk's batches). Each split of a leaf of
+    /// one key leaves that key on both pages; taking the leaf's keys apart by its bytes
+    /// instead left a tenth of a key, then a hundredth, ... on the right page, until its
+    /// TIDs a key (`merged`) were past usize. PostgreSQL 18.6: 91 pages built, 115 after the
+    /// first load, 145 after the second.
+    #[test]
+    fn a_load_of_one_key_past_the_end_keeps_a_key_a_leaf() {
+        let (pages, mut e) = built(100_000, true, 1000);
+        assert!((85..=97).contains(&pages), "{pages}");
+        for _ in 0..30_000 {
+            e.insert(101u128 << 88, 16, false);
+        }
+        let one = e.blocks() as i64;
+        for k in 0..30_000u64 {
+            e.insert((102 + k as u128 / 1000) << 88, 16, false);
+        }
+        let all = e.blocks() as i64;
+        assert!(e.slots.iter().all(|&s| e.store[s as usize].keys >= e.store[s as usize].tids.min(1.0)));
+        assert!((one - pages as i64 - 24).abs() <= 5, "{pages} -> {one}");
+        assert!((all - one - 30).abs() <= 6, "{one} -> {all}");
     }
 
     /// Keys past the last one fill new leaves to 90%: 200,000 of them add about 548 pages

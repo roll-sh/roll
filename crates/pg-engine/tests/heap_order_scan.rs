@@ -60,6 +60,33 @@ fn same_as_ctid_order_of(s: &mut Session, t: &str, what: &str) {
     }
 }
 
+/// An index scan's rows of equal keys come in heap order, as runs found entry by entry; on a
+/// unique index's entries none is looked for (`distinct_entries`). Its range read over several
+/// batches of entries returns every row, as the sequential scan does, and with a deferrable key
+/// (runs looked for) the same.
+#[test]
+fn unique_index_range_reads_every_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(dir.path());
+    let mut s = engine.connect(1, "postgres", "postgres", "u").unwrap();
+    s.query("SET max_parallel_workers_per_gather = 0").unwrap();
+    s.query("CREATE TABLE u (id int PRIMARY KEY, v int NOT NULL); INSERT INTO u SELECT g, g % 97 FROM generate_series(1, 5000) g").unwrap();
+    s.query("CREATE TABLE d (id int NOT NULL, v int NOT NULL); INSERT INTO d SELECT * FROM u; ALTER TABLE d ADD PRIMARY KEY (id) DEFERRABLE").unwrap();
+    s.query("ANALYZE u; ANALYZE d").unwrap();
+    let q = |t: &str| format!("SELECT count(v), sum(v), min(id), max(id) FROM (SELECT id, v FROM {t} WHERE id BETWEEN 100 AND 3099) x");
+    s.query("SET enable_seqscan = off; SET enable_bitmapscan = off; SET enable_indexonlyscan = off").unwrap();
+    for t in ["u", "d"] {
+        let plan = out(&mut s, &format!("EXPLAIN (COSTS OFF) SELECT id, v FROM {t} WHERE id BETWEEN 100 AND 3099")).join(" ");
+        assert!(plan.contains("Index Scan using"), "{t}: {plan}");
+        let by_index = out(&mut s, &q(t));
+        s.query("SET enable_seqscan = on; SET enable_indexscan = off").unwrap();
+        let by_seq = out(&mut s, &q(t));
+        s.query("SET enable_seqscan = off; SET enable_indexscan = on").unwrap();
+        assert_eq!(by_index, by_seq, "{t}");
+        assert!(by_index[0].starts_with("[Int8(3000)"), "{t}: {by_index:?}");
+    }
+}
+
 #[test]
 fn heap_order_scans_stream_displaced_rows() {
     std::thread::Builder::new()

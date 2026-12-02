@@ -446,6 +446,17 @@ pub fn prefix_end(prefix: &[u8]) -> Vec<u8> {
 /// The value `encode_index_value` encoded at `*pos` for a column of type `ty`, moving `pos`
 /// past it, for the types whose encoding gives the stored value back exactly (an
 /// index-only scan reads them from the entry); None for any other type (or bad bytes).
+/// A key of one integer column after its 8-byte prefix, ascending (as `decode_index_value`
+/// reads an `Int8` from byte 8 to the end): the value's 8 stored bytes as a number, which
+/// orders as the keys do among keys of one prefix. None: a key of another shape.
+#[inline(always)]
+pub fn int_key_tail(k: &[u8]) -> Option<u64> {
+    match k {
+        [_, _, _, _, _, _, _, _, INT, t @ ..] => Some(u64::from_be_bytes(<[u8; 8]>::try_from(t).ok()?)),
+        _ => None,
+    }
+}
+
 pub fn decode_index_value(
     b: &[u8],
     pos: &mut usize,
