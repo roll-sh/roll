@@ -958,8 +958,6 @@ fn wait_ms(base: Duration, tries: i64) -> i64 {
     w
 }
 
-/// The first second of `now_s`'s UTC month.
-
 /// What a delivery carries. `seq` is the rule's state version (its changes count up): a
 /// receiver that got deliveries out of order keeps the newest.
 fn payload(c: &SearchCluster, r: &Rule, event: &str, value: Option<f64>, at: i64, seq: i64) -> String {

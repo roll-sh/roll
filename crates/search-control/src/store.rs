@@ -2285,8 +2285,13 @@ pub(crate) mod tests {
         assert_eq!((t.loaded_seconds, t.requests, t.peak_loaded_bytes, t.inference_cpu_seconds), (90, 15, 2 << 30, 1.5));
         assert!((t.loaded_gib_hours - (60.0 + 60.0) / 3600.0).abs() < 1e-12);
         assert_eq!(s.usage_since("srch_u", 150, 200).await.unwrap().requests, 5);
+        // The month's rollup holds the same.
+        let m = s.month_totals("srch_u", month_start(100), 200).await.unwrap();
+        assert_eq!((m.loaded_seconds, m.requests, m.peak_loaded_bytes, m.inference_cpu_seconds), (90, 15, 2 << 30, 1.5));
+        // Deleting keeps what it cost, and who it was for.
         s.delete("srch_u").await.unwrap();
-        assert_eq!(s.usage_since("srch_u", 0, 200).await.unwrap().requests, 0);
+        assert_eq!(s.usage_since("srch_u", 0, 200).await.unwrap().requests, 15);
+        assert!(s.purged(None).await.unwrap().iter().any(|p| p.id == "srch_u"));
     }
 
     async fn storage_is_a_step_function(s: &Store) {
