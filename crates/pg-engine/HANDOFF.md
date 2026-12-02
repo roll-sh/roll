@@ -26765,10 +26765,105 @@ moved since the last table (q05 2.141 -> 1.894 G, q04 1.109 -> 0.958 G, q06 3.30
 plain dist, with 352's `Block::run_wanted` and 358's files passed by their relations; both are
 format 4's alone), format 5 not.
 
+**`cand/a356-4`** (plain dist, **r22** on `e99c3ae8a2`, one binary, format 4 against format 5;
+BENCH "Storage format 5, cand/a356-4" has the table): the 22 **-10.2%** (72.11 -> 64.73 G), VmHWM
+-13.7%, range reads -11.8 / -14.3%, point selects -4.2%; q10 -15.9%, q15 -7.2% and q06 -11.2% now
+format 5's. **Still worse with format 5: q14 +7.5%, q20 +2.0%, q05 +1.0%, q03 +0.7%, q04 +0.4%;
+DELETE +12.5%, ANALYZE +7.7%, VACUUM +4.2%, the `count(*)` steps +0.8 / +0.9%, INSERT ... SELECT
++0.3%;** the load, OLTP and TPC-B-like as above (not touched by this candidate; the shipped build
+not measured again). The default stays off: nothing measured may be worse with format 5.
+
 `cand/a356-3` (below) moves these rows of format 5 (plain dist, `r15` against `h4`, both pairs):
 DELETE -8.9%, VACUUM -2.5%, ANALYZE -2.0%, the `count(*)` steps -5.2%, `count_after` -3.1%, the
 other reads after the DELETE -3.4%; the load -0.8%. What is left, by cause, is in its section
 ("Left").
+
+## Storage format 5: keyed scans pass rows by the key column where they lie, a block's wanted rows pushed from it; index fetches leave rows unmade (`cand/a356-4`, agent 356)
+
+Measured on origin's `e99c3ae8a2` (cand/a352-7 and cand/a360 in); handed in rebased onto
+`ca9bbcb9b9` (cand/a360-2's hash join files and agent 351's integer comparisons from the stored row
+between: no file in common). Builds, plain dist: **h8** that head,
+**r22** this candidate on it; earlier forms on earlier heads (r16-r21) for the steps' history.
+BENCH "Storage format 5, cand/a356-4" has every cell. Format 5's paths only: format 4's code keeps
+its text (switch off below), cand/a352-6's `KeyWant` log taking format 5's rows passed as well.
+
+**Where format 5 lost on q05, q10, q04 and q14** (call-graph profiles, `--call-graph lbr`, of r16):
+- q05: 8.5% of the query was `Block::read` under `Block::at_col` in `Scan::pass_keys`: each wanted
+  row of a block passed by the keys was positioned by decoding every entry from the restart before
+  it, keys and all, for the key and the stored length `LazyRows::push` takes.
+- q10: lineitem's scan is a probe's keyed scan read a row at a time (`Reader::next_row_with`),
+  where format 5's key pass ran for aggregating scans alone (`fill_wants`): every row of the table
+  was pushed (`Cursor::run_into_cols` 11%), then made (`make_marked`) and decoded.
+- q14: an index's fetch by key (`IndexChunk::fetch_in`, keys not dense) made each row of a column
+  block whole (`make_col_rows`), then the reader decoded it again.
+- q04: as q05, a lesser share.
+
+**What changed** (format 5 only):
+- `Block::push_cols`: a block's wanted rows pushed with their user keys made from the key column
+  (`ColDir::user_key_into`: its shared bytes, then the row's word) and their stored lengths read
+  from the entries' headers alone (no key made), on from the row before where it is in the same
+  restart interval. q05 -11.4%, q04 -5.5%.
+- A keyed scan read a row at a time passes rows by the key column too: its fill notes each run of
+  rows passed before the wanted row after it (`LazyRows::want_placed`, `gap`), the reader puts them
+  in its `KeyWant` log (cand/a352-6's, `log_gaps`) and counts them as it reaches the row after
+  them, as format 4's keyed fill's: a LIMIT counts the rows before what it took, no more
+  (`parallel_scan::probe_keys_read_from_an_index`: serial and parallel `seq_tup_read` the same,
+  after VACUUM writes column blocks). A worker chunk's reader only (an inline slice's reader is
+  dropped with its batch's rows left; an index-only scan's reader counts no row dropped).
+  q10 -25.0%, q15 -10.3%, q06 -8.2%, q18 -3.2%, q03 -1.6%, q21 -0.9%, q22 -0.6%.
+- A bitmap heap scan's keyed fill (`KeyedFill`, whose rows passed nobody counts:
+  `LazyRows::want_skipping`) seeks past blocks without a wanted key by the file's index, as format
+  4's `fill_keyed_in` does (`Scan::wanted_past`); a scan that counts its rows passed doesn't.
+- `LazyRows::make_cols_with` makes the kept rows of a block's consecutive runs together, and
+  `cols::gather_runs` gathers a block's spans together (`gather` takes spans; a dictionary's spans
+  looked up once, into a buffer kept): a pass leaves a block's wanted rows as runs of a few rows.
+- An index's fetch by key leaves rows of column blocks unmade (`PointReader::get_sorted_found`),
+  the reader decoding their columns from the blocks: q14 -1.7%.
+
+**Dropped on the way**: an earlier form counted the rows passed in `Reader::next_row_with` itself,
+a test a row on format 4's row path too: ANALYZE (switch off) +0.34% in every pair, where it reads
+row at a time. The rows passed now go into cand/a352-6's `KeyWant` log, which format 4's keyed
+fill already credits on that path; format 4's row path is origin's text. A `SmallVec` collect of a
+dictionary's spans cost format 5's q01 +0.4% and q19 +1.7%: a buffer kept now.
+
+**Measured** (r22 against h8, two alternating pairs each; BENCH has every cell):
+- Format 5: the 22 -3.74 / -3.80% (67.26 -> 64.75 G); q10 -25.0%, q05 -11.3%, q15 -10.3%, q06
+  -8.2%, q04 -5.5%, q18 -3.1%, q03 -1.6%, q14 -1.5%, q21 -0.9%, q22 -0.7%; every other query within
+  its spread (q13 +0.80 / -0.16%, q11 +0.01 / +0.44%, q17 +0.17 / +0.00%); the bulk steps within
+  +-0.35% (vacuum -0.34 / -0.24%), ANALYZE +0.32% (below).
+- Switch off: the 22 and the reads within their spread (q11 +0.23 / +0.42%, q13 +0.09 / +0.45%,
+  q02 -0.32 / -0.01%); the bulk steps within +-0.13% but ANALYZE +0.35 / +0.35%.
+- ANALYZE (+0.35% switch off, +0.32% with it on, in every pair since the positional pass came in,
+  r18): placement, not code. `analyze_columns` (`session/ddl/analyze.rs`, untouched) grew 64 bytes:
+  `LazyRows`' one more field set where it is made, and `tools/dist-flags.sh`'s jump padding (the
+  JCC erratum's) falling elsewhere in its row loop: 20 ANALYZEs profiled (`instructions:upp`) put
+  +883 of the +1,424 samples there, about one instruction a row. Without the padding (`NOJCC=1`,
+  **h8n** / **r22n**, two bulk pairs) ANALYZE is 0.4061 G either way (+0.00 / +0.00%), every other
+  step within +-0.28%.
+
+**Checks** on `32898704eb` (this code on `e99c3ae8a2`): quick-check (`QC_CHECKED=1`) switch off: 429
+tests in 21 binaries, verify-checked, regress, isolation, pg_dump, crash seeds 1-3 x 2; switch on
+(`ROLL_COLBLOCKS=1 ROLL_MEMTABLE_BYTES=1048576`, the diagnostic commit: 2,671 of 7,922 blocks
+written as column blocks in regress): the same. `disk_full`, the full-disk power cut with column
+blocks and the L0 merge's, switch on: pass. `tools/crash-binary.py` seeds 1-5 and `--power drop`
+seeds 1-5 on r22 with `ROLL_COLBLOCKS=1`: all pass. The storage unit tests (with the pass test's
+skipping reader: `column_blocks_pass_rows_by_wanted_keys`) and `parallel_scan` with the switch off
+and on: pass. After the rebase onto `02ea0b529c` (cand/a360-2's `exec/hashjoin.rs`,
+`exec/workmem.rs`, `exec/nodes.rs`, no file in common): the all-targets check and `parallel_scan`
+both ways again; onto `ca9bbcb9b9` (agent 351's `exec/scan.rs` / `exec/kernel.rs` / `engine.rs`): the
+all-targets check and `parallel_scan` both ways once more.
+
+**Left**, by cause (every row below is a flip blocker: nothing measured may be worse with format 5):
+- *q14 +7.5%*: one of its scans has no batch kernel (`Pre` none), so `Reader::next_row_with`
+  makes every row whole from its column blocks (`LazyRows::make_cols`: `ColDir::rows_into` 4.5% of
+  the query) and the row path decodes it again (`Decode::row`); a decode from the columns straight
+  into the row is the next piece.
+- *q20 +2.0%, q05 +1.0%, q03 +0.7%, q04 +0.4%*: lookups into column blocks
+  (`PointReader::get_sorted_keyed`, `ColDir::key_seek` and `value`) against format 4's
+  `Lookup::multi_get` walking entries; not profiled further yet.
+- *DELETE +12.5%, ANALYZE +7.7%, VACUUM +4.2%, the count steps +0.8 / +0.9%, INSERT ... SELECT
+  +0.3%*: as `cand/a356-3` left them (this candidate doesn't touch those paths).
+- The load (+7.8% on the shipped build) and OLTP / TPC-B-like as the flip table has them.
 
 ## Storage format 5: a bulk DELETE's rewrite with column blocks; compactions copy column blocks' clean blocks; the encoder's numeric check (`cand/a356-3`, agent 356)
 

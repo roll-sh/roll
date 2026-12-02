@@ -3727,6 +3727,188 @@ not run again. With two PGO builds' ~0.9% spread, p1's total is 75.1-76.5 G: 0.8
 | q22 | 0.54 | **0.54** | 0.62 | 0.59 | 1.13 | 0.92x |
 | the 22 | 86.17 | **75.83** | 83.25 | 86.56 | 160.37 | 0.88x pgrust |
 
+## Storage format 5, cand/a356-4: keyed scans pass rows where they lie; wanted rows pushed from the key column (2026-12-02, agent 356)
+
+HANDOFF "Storage format 5: keyed scans pass rows by the key column where they lie ...". Plain dist
+builds (`tools/dist.sh`) on origin's `e99c3ae8a2`: **h8** that head, **r22** the candidate on it
+(`32898704eb`; handed in rebased onto `02ea0b529c`, cand/a360-2's hash join files between). TPC-H
+SF1 as loaded by 311's `r5` in each form; lane A's CPUs for TPC-H (3 runs a query in one perf window
+after a warm-up of the 22), C for the bulk steps, B for the reads (`pgbench -M prepared`, 8 clients,
+30 s warm-up, 15 s counted); user instructions of the engine's cgroup. Foreign load on the lanes
+2-7 cores; instructions decide. Every result hash equal across builds and forms.
+
+**Switch off, r22 against h8** (two alternating pairs):
+
+```
+bulk (G instructions; pair 1, pair 2)   foreign max per round: {'1': 3.95, '2': 3.98}
+  copy_in                6.3234/6.3230 -0.01%   6.3234/6.3233 -0.00%
+  create_index           3.5798/3.5800 +0.01%   3.5814/3.5808 -0.01%
+  create_unique_index    2.5277/2.5267 -0.04%   2.5275/2.5262 -0.05%
+  copy_out               2.2632/2.2632 -0.00%   2.2632/2.2632 -0.00%
+  insert_select          4.4113/4.4115 +0.00%   4.4114/4.4114 +0.00%
+  update_half            12.3415/12.3499 +0.07%   12.3392/12.3474 +0.07%
+  delete_quarter         6.0684/6.0704 +0.03%   6.0687/6.0706 +0.03%
+  vacuum                 1.6578/1.6570 -0.04%   1.6592/1.6571 -0.13%
+  analyze                0.4170/0.4185 +0.35%   0.4170/0.4185 +0.35%
+  count_after            0.3551/0.3551 +0.00%   0.3551/0.3551 -0.00%
+  seq_count              0.1659/0.1659 -0.02%   0.1659/0.1658 -0.06%
+  seq_sum                0.3179/0.3178 -0.03%   0.3178/0.3180 +0.05%
+  count_star             0.1657/0.1657 +0.04%   0.1657/0.1657 -0.02%
+  sum_a                  0.3176/0.3177 +0.01%   0.3176/0.3177 +0.01%
+tpch (G instructions per query)
+  q01 7.3949/7.3956 +0.01%   7.3957/7.3956 -0.00%
+  q02 1.9487/1.9425 -0.32%   1.9420/1.9418 -0.01%
+  q03 3.4619/3.4629 +0.03%   3.4629/3.4621 -0.02%
+  q04 0.9583/0.9583 +0.00%   0.9584/0.9584 -0.00%
+  q05 1.8941/1.8950 +0.05%   1.8950/1.8942 -0.04%
+  q06 2.9058/2.9057 -0.00%   2.9057/2.9057 -0.00%
+  q07 2.3909/2.3910 +0.00%   2.3906/2.3910 +0.02%
+  q08 1.2299/1.2293 -0.04%   1.2298/1.2305 +0.05%
+  q09 7.2571/7.2570 -0.00%   7.2579/7.2574 -0.01%
+  q10 4.5788/4.5790 +0.00%   4.5787/4.5783 -0.01%
+  q11 0.6344/0.6359 +0.23%   0.6365/0.6392 +0.42%
+  q12 5.9259/5.9303 +0.07%   5.9261/5.9257 -0.01%
+  q13 3.8572/3.8606 +0.09%   3.8464/3.8636 +0.45%
+  q14 1.3356/1.3355 -0.01%   1.3348/1.3350 +0.02%
+  q15 1.1138/1.1138 +0.00%   1.1140/1.1139 -0.01%
+  q16 2.1701/2.1699 -0.01%   2.1702/2.1701 -0.00%
+  q17 1.3689/1.3691 +0.01%   1.3689/1.3688 -0.01%
+  q18 14.9697/14.9705 +0.01%   14.9730/14.9686 -0.03%
+  q19 0.4594/0.4596 +0.05%   0.4593/0.4593 +0.00%
+  q20 0.8243/0.8244 +0.02%   0.8244/0.8244 -0.00%
+  q21 4.8344/4.8349 +0.01%   4.8375/4.8337 -0.08%
+  q22 0.5847/0.5847 -0.00%   0.5846/0.5846 +0.01%
+rg 498198/516890 +3.75% (foreign 2.77/3.05) 517110/516575 -0.10% (foreign 2.4/1.9)
+rk 4038615/4039625 +0.03% (foreign 2.71/2.23) 4052934/4038564 -0.35% (foreign 0.92/1.89)
+pt 43499/42897 -1.38% (foreign 3.02/1.86) 43449/42876 -1.32% (foreign 2.99/1.86)
+```
+
+**Format 5, r22 against h8** (two alternating pairs):
+
+```
+tpch format 5 h8 r22
+  q01 5.2180/5.2169 -0.02%   5.2185/5.2171 -0.03%
+  q02 1.8055/1.8048 -0.04%   1.8095/1.8051 -0.24%
+  q03 3.5434/3.4852 -1.64%   3.5421/3.4857 -1.59%
+  q04 1.0164/0.9611 -5.44%   1.0170/0.9611 -5.49%
+  q05 2.1580/1.9134 -11.33%   2.1580/1.9140 -11.31%
+  q06 2.8075/2.5784 -8.16%   2.8075/2.5789 -8.14%
+  q07 2.2212/2.2205 -0.03%   2.2209/2.2206 -0.01%
+  q08 1.1730/1.1713 -0.14%   1.1721/1.1702 -0.16%
+  q09 6.9098/6.9073 -0.04%   6.9059/6.9059 -0.00%
+  q10 5.1340/3.8516 -24.98%   5.1407/3.8495 -25.12%
+  q11 0.5866/0.5867 +0.01%   0.5867/0.5892 +0.44%
+  q12 3.7707/3.7661 -0.12%   3.7727/3.7722 -0.01%
+  q13 3.7735/3.8036 +0.80%   3.7847/3.7784 -0.16%
+  q14 1.4577/1.4373 -1.40%   1.4602/1.4370 -1.59%
+  q15 1.1520/1.0331 -10.32%   1.1514/1.0331 -10.27%
+  q16 2.1696/2.1682 -0.06%   2.1702/2.1692 -0.05%
+  q17 0.5974/0.5985 +0.17%   0.5983/0.5983 +0.00%
+  q18 15.3800/14.8997 -3.12%   15.3805/14.9002 -3.12%
+  q19 0.4046/0.4048 +0.06%   0.4052/0.4047 -0.11%
+  q20 0.8425/0.8408 -0.20%   0.8426/0.8404 -0.27%
+  q21 4.5757/4.5342 -0.91%   4.5738/4.5349 -0.85%
+  q22 0.5673/0.5641 -0.57%   0.5685/0.5640 -0.80%
+  the 22 67.264/64.748 -3.74%   67.287/64.730 -3.80%
+bulk format 5
+  copy_in              6.3234/6.3233 -0.00%   6.3235/6.3233 -0.00%
+  create_index         3.5821/3.5806 -0.04%   3.5797/3.5801 +0.01%
+  create_unique_index  2.5272/2.5241 -0.12%   2.5245/2.5239 -0.02%
+  copy_out             2.2632/2.2632 +0.00%   2.2632/2.2632 -0.00%
+  insert_select        4.4267/4.4267 -0.00%   4.4269/4.4267 -0.00%
+  update_half          12.3357/12.3430 +0.06%   12.3344/12.3423 +0.06%
+  delete_quarter       6.8251/6.8263 +0.02%   6.8248/6.8265 +0.03%
+  vacuum               1.7326/1.7267 -0.34%   1.7310/1.7268 -0.24%
+  analyze              0.4491/0.4505 +0.32%   0.4491/0.4505 +0.32%
+  count_after          0.2861/0.2858 -0.08%   0.2861/0.2858 -0.10%
+  seq_count            0.1672/0.1673 +0.02%   0.1672/0.1673 +0.04%
+  seq_sum              0.2652/0.2651 -0.05%   0.2651/0.2650 -0.07%
+  count_star           0.1671/0.1671 -0.04%   0.1670/0.1672 +0.08%
+  sum_a                0.2650/0.2648 -0.09%   0.2650/0.2648 -0.09%
+```
+
+**The steps** (format 5, TPC-H, each form against the build before, two alternating pairs; G
+instructions): on `4af7ff363e`, r15 (cand/a356-3's code) -> r16 (the seek past blocks for
+`KeyedFill`, `make_cols_with` by block): q04 -0.5%, q10 -0.3%, q14 -0.3%, q05 +0.07%; -> r17
+(`Block::push_cols`, `gather` by spans): q05 2.156 -> 1.910 (-11.4%), q04 1.017 -> 0.960 (-5.6%),
+q10 -1.5%, q14 0.0%; -> r18 (the placed pass): q10 5.133 -> 3.845 (-25.1%). r18 against h5 (the
+22): q19 +1.8%, q12 +0.5%, q01 +0.4% from a `SmallVec` collect of a dictionary's spans in `gather`
+(a profile of q01: the collect's own symbol, +381 samples): a buffer kept since (r19: q01 -0.02%,
+q19 +0.15 / +0.12%). On `cf831a2d92`, r19 -> r20 (index fetches left unmade): q14 1.4615 -> 1.4380
+(-1.6%), q19 / q12 / q01 / q06 / q15 within +-0.2%.
+
+**ANALYZE with the switch off** (+0.34 / +0.35% in every pair from r18 on): the bulk pairs of r16
+and r17 against h5 (0.41701-0.41704 G each, h5 0.41703) put it in r18. 20 ANALYZEs in one engine
+under `perf record -e instructions:upp -c 20011`, h8 against r22: 416,772 -> 418,196 samples
+(+0.34%), `analyze_columns` +883, `decode_row` +269, `Block::run_rows_to` -361, sorts -264.
+`analyze_columns` 0xc92e -> 0xc96e bytes: `LazyRows`' new field set where it is made, the rest
+padding (`nopl` against `data16 ... nopw`). Unpadded control (`NOJCC=1`: dist without
+`tools/dist-flags.sh`'s jump padding), **h8n** against **r22n**, two pairs:
+
+```
+bulk (G instructions; pair 1, pair 2)   foreign max per round: {'1': 3.98, '2': 3.94}
+  copy_in                6.2094/6.2093 -0.00%   6.2092/6.2092 -0.00%
+  create_index           3.5163/3.5156 -0.02%   3.5147/3.5150 +0.01%
+  create_unique_index    2.4779/2.4817 +0.15%   2.4827/2.4825 -0.01%
+  copy_out               2.2142/2.2142 +0.00%   2.2142/2.2142 +0.00%
+  insert_select          4.3431/4.3429 -0.00%   4.3429/4.3430 +0.00%
+  update_half            12.1841/12.1505 -0.28%   12.1431/12.1552 +0.10%
+  delete_quarter         5.9619/5.9631 +0.02%   5.9614/5.9614 -0.00%
+  vacuum                 1.6381/1.6373 -0.05%   1.6372/1.6357 -0.09%
+  analyze                0.4061/0.4061 +0.00%   0.4061/0.4061 +0.00%
+  count_after            0.3386/0.3386 +0.00%   0.3386/0.3386 -0.00%
+  seq_count              0.1609/0.1608 -0.03%   0.1608/0.1608 -0.01%
+  seq_sum                0.3067/0.3068 +0.03%   0.3068/0.3067 -0.03%
+  count_star             0.1606/0.1606 +0.01%   0.1606/0.1607 +0.06%
+  sum_a                  0.3065/0.3065 +0.00%   0.3066/0.3066 -0.00%
+```
+
+**Format 4 against format 5 on r22** (one binary, the two data sets; one run of each, two pairs for the reads):
+
+| | format 4 | format 5 | |
+|---|---|---|---|
+| TPC-H q01 (G) | 7.395 | 5.217 | -29.5% |
+| TPC-H q02 (G) | 1.943 | 1.804 | -7.1% |
+| TPC-H q03 (G) | 3.462 | 3.486 | +0.7% |
+| TPC-H q04 (G) | 0.958 | 0.962 | +0.4% |
+| TPC-H q05 (G) | 1.895 | 1.914 | +1.0% |
+| TPC-H q06 (G) | 2.906 | 2.579 | -11.2% |
+| TPC-H q07 (G) | 2.391 | 2.221 | -7.1% |
+| TPC-H q08 (G) | 1.230 | 1.171 | -4.8% |
+| TPC-H q09 (G) | 7.258 | 6.905 | -4.9% |
+| TPC-H q10 (G) | 4.576 | 3.851 | -15.9% |
+| TPC-H q11 (G) | 0.639 | 0.587 | -8.2% |
+| TPC-H q12 (G) | 5.930 | 3.768 | -36.5% |
+| TPC-H q13 (G) | 3.860 | 3.785 | -1.9% |
+| TPC-H q14 (G) | 1.336 | 1.437 | +7.5% |
+| TPC-H q15 (G) | 1.114 | 1.034 | -7.2% |
+| TPC-H q16 (G) | 2.170 | 2.169 | -0.1% |
+| TPC-H q17 (G) | 1.369 | 0.599 | -56.3% |
+| TPC-H q18 (G) | 14.973 | 14.902 | -0.5% |
+| TPC-H q19 (G) | 0.459 | 0.405 | -11.7% |
+| TPC-H q20 (G) | 0.824 | 0.841 | +2.0% |
+| TPC-H q21 (G) | 4.833 | 4.533 | -6.2% |
+| TPC-H q22 (G) | 0.585 | 0.564 | -3.5% |
+| TPC-H, the 22 (G) | 72.11 | 64.73 | -10.2% |
+| VmHWM over the 22 (MB) | 1,645 | 1,420 | -13.7% |
+| bulk copy_in (G) | 6.323 | 6.323 | +0.0% |
+| bulk create_index (G) | 3.580 | 3.580 | -0.0% |
+| bulk create_unique_index (G) | 2.526 | 2.524 | -0.1% |
+| bulk copy_out (G) | 2.263 | 2.263 | +0.0% |
+| bulk insert_select (G) | 4.411 | 4.427 | +0.3% |
+| bulk update_half (G) | 12.349 | 12.343 | -0.0% |
+| bulk delete_quarter (G) | 6.070 | 6.826 | +12.5% |
+| bulk vacuum (G) | 1.657 | 1.727 | +4.2% |
+| bulk analyze (G) | 0.418 | 0.451 | +7.7% |
+| bulk count_after (G) | 0.355 | 0.286 | -19.5% |
+| bulk seq_count (G) | 0.166 | 0.167 | +0.8% |
+| bulk seq_sum (G) | 0.318 | 0.265 | -16.6% |
+| bulk count_star (G) | 0.166 | 0.167 | +0.9% |
+| bulk sum_a (G) | 0.318 | 0.265 | -16.6% |
+| range read, 100 rows (instructions / read, 8 clients; 2 pairs) | 516,599 | 455,684 | -11.8% |
+| range read, 1,000 rows (instructions / read, 8 clients; 2 pairs) | 4,040,442 | 3,462,006 | -14.3% |
+| point select (instructions / read, 8 clients; 2 pairs) | 43,680 | 41,854 | -4.2% |
+
 ## Storage format 5, cand/a356-3: the bulk DELETE rewrite with column blocks; the flip table on the shipped build (2026-12-01, agent 356)
 
 HANDOFF "Storage format 5: a bulk DELETE's rewrite with column blocks ..." and "... where the
