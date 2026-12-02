@@ -1660,7 +1660,16 @@ In progress:
 
 Then:
 - **single sign-on on the data plane** (gap 6: SAML, OIDC and JWT realms);
-- **the size ceiling, measured** (gap 5's measuring half, above item 6), with short runs;
+- the size ceiling's follow-ups (gap 5; measured in docs/benchmarks/search.md, "Size ceiling":
+  one shard to 65.9M documents / 9.7 GiB on 4 cores, nothing broke; segments pile up past ~20,000
+  docs/s a shard):
+  - persistent shards merging on more than one thread, with a fleet fairness rule
+    (`persist/mod.rs` `merge_threads: 1`; 4 threads held 21–172 segments where 1 reached 2,100
+    at 4 GiB);
+  - searches ahead of bulk work on a busy node (a top-10 match: 91 ms at 20,000 docs/s, 2.4 ms
+    idle);
+  - `search-dev`'s node budget from the cgroup's `memory.max`;
+  - then the same runs on S3 and with several shards and tenants;
 - ES|QL's `JSON_EXTRACT` (Kibana's alerting v2 preview needs it, #1576) and OpenSearch Dashboards'
   multitenancy;
 - the fleet front's HTTP/2 limits (#1514's LOW-1: on a fleet the REST port is axum's server);
@@ -2124,7 +2133,9 @@ deterministic (#396).
    doesn't keep the win: at load 120, first query 425 → 439 ms and first write 505 → 797 ms
    (opening segments got faster, WAL replay waited behind the held downloads). Left: the
    lazy-sections build rerun under the same load as its base, then the same on S3 and for 10 and 50 GB indices, p99, Graviton, and the
-   first query's own ranges after a short wake.
+   first query's own ranges after a short wake. At 1–10 GiB (docs/benchmarks/search.md, "Size
+   ceiling"; the object store a local directory), a wake with an empty local cache answered its
+   first query in 0.8 s at 1 GiB, 2–5 s at 4 GiB and 24 s at 9.7 GiB with 4,406 segments.
 17. **Private networking and customer keys** (design in
    [private-networking.md](private-networking.md); Elastic Cloud PrivateLink traffic filters and BYOK,
    AWS OpenSearch VPC domains and KMS): the data plane is public with IP allowlists; roll apps and
