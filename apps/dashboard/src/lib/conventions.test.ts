@@ -52,6 +52,16 @@ it("hovers and selections use the foreground colour, which shows in light mode t
   expect(found, "`bg-white/[…]` is white on white in light mode: use `bg-fg/[…]` (the same alpha reads the same in dark).").toEqual([]);
 });
 
+/** Scrollers that stay plain: a sticky first column (the fade would dim it) and code, whose lines run off on purpose. */
+const UNFADED = new Set(["secrets/grid.tsx", "code/diff.tsx", "code/markdown.tsx", "repo/code-lines.tsx"]);
+
+it("a strip or table that scrolls sideways fades where it runs off", () => {
+  const found = files.flatMap((f) =>
+    UNFADED.has(f.rel) ? [] : f.src.split("\n").flatMap((l, i) => (/<div\b[^>]*\boverflow-x-auto\b/.test(l) && !l.includes("scroll-fade-x") ? [`${f.rel}:${i + 1}`] : [])),
+  );
+  expect(found, "Add `scroll-fade-x` beside `overflow-x-auto` (globals.css). A bordered scroller keeps its border on a wrapper: `<div className=\"overflow-hidden rounded-lg border\"><div className=\"scroll-fade-x overflow-x-auto\">`.").toEqual([]);
+});
+
 // The first test to parse every component (about 2 s alone) passed 5 s when the whole suite ran.
 it("lucide icons are 14-16 px, never 12", () => {
   const found: string[] = [];

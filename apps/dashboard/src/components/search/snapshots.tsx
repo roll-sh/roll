@@ -189,7 +189,7 @@ function Repositories({
         {names.length === 0 ? (
           <p className="px-5 py-4 text-[13px] text-muted">No repositories. Register one to keep snapshots in a bucket or file system of your own.</p>
         ) : (
-          <div className="overflow-x-auto">
+          <div className="scroll-fade-x overflow-x-auto">
             <table className="w-full text-[13px]">
               <thead>
                 <tr className="border-b border-line text-left text-[11px] text-subtle">
@@ -385,7 +385,7 @@ function Snapshots({ cluster, repos, snapshots, reload, onOpenConsole }: { clust
             {Object.keys(repos).length === 0 ? "Register a repository first: snapshots live in one." : "No snapshots yet. Take one, or add a policy that takes them on a schedule."}
           </p>
         ) : (
-          <div className="overflow-x-auto">
+          <div className="scroll-fade-x overflow-x-auto">
             <table className="w-full text-[13px]">
               <thead>
                 <tr className="border-b border-line text-left text-[11px] text-subtle">

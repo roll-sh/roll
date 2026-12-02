@@ -43,7 +43,7 @@ export function ProjectApps({ project, projectName }: { project: string; project
         }
       >
         <p className="px-5 py-4 text-[13px] text-muted">
-          {projectName}'s services, their settings and the databases they link, as the roll.toml `roll up --all` reads: keep it with the code. Variables go by name only, never a value.
+          {projectName}'s services, their settings and the databases they link, as the roll.toml <code className="font-mono text-fg">roll up --all</code> reads: keep it with the code. Variables go by name only, never a value.
         </p>
       </Panel>
       <PromotePanel project={project} projectName={projectName} runner={runner} />
