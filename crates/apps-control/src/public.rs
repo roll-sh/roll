@@ -1368,14 +1368,18 @@ fn query_value(req: &Request, param: &str) -> Option<String> {
 /// any is taken as a navigation. The same rule as roll previews' gate (`Runtime::top_navigation`).
 pub(crate) fn not_navigated(apps: &Apps, headers: &axum::http::HeaderMap) -> Option<Response> {
     let said = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(str::to_ascii_lowercase);
-    let navigation = match (said("sec-fetch-mode"), said("sec-fetch-dest")) {
-        (None, None) => apps.cfg.scheme != "https",
-        (mode, dest) => mode.as_deref() == Some("navigate") && dest.as_deref() == Some("document"),
-    };
+    let (mode, dest) = (said("sec-fetch-mode"), said("sec-fetch-dest"));
+    let unsaid = mode.is_none() && dest.is_none();
+    let navigation = if unsaid { apps.cfg.scheme != "https" } else { mode.as_deref() == Some("navigate") && dest.as_deref() == Some("document") };
     if navigation {
         return None;
     }
-    let mut r = (StatusCode::FORBIDDEN, [(header::CONTENT_TYPE, "text/plain; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], "roll lets a browser in from a link only when it opens the link as a page").into_response();
+    let why = if unsaid {
+        "roll lets a browser in from a link only when it opens the link as a page, which a browser says in its Fetch Metadata headers (Sec-Fetch-Mode, Sec-Fetch-Dest) and this request didn't send: open the link in an up-to-date browser, or, for automation, send the project's bypass secret as X-Roll-Preview-Bypass instead of a link"
+    } else {
+        "roll lets a browser in from a link only when it opens the link as a page"
+    };
+    let mut r = (StatusCode::FORBIDDEN, [(header::CONTENT_TYPE, "text/plain; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], why).into_response();
     r.headers_mut().insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     Some(r)
 }
