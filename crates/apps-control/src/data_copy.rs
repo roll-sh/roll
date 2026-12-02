@@ -684,18 +684,22 @@ impl Apps {
         let what = if follow.is_some() { format!("{what}, following") } else { what };
         let (sid, e, dep) = (service.to_string(), env.to_string(), deployment.to_string());
         let job = self.db(move |s| s.add_job(&sid, &e, &dep, &what, 1, 0, 1)).await?;
-        // What a follow makes is recorded before any of it is made.
-        if let Some(plan) = &follow
-            && let Err(e) = self.follow_record(&job.id, service, env, target_ref, plan).await
-        {
-            let id = job.id.clone();
-            let _ = self.db(move |s| s.finish_job(&id, RunStatus::Failed, None)).await;
-            return Err(e);
-        }
+        // Running here before a follow's record is: the minute's pass ends a copying follow
+        // whose copy runs nowhere.
         {
             let mut running = self.running_jobs.lock();
             running.insert(job.id.clone(), crate::env_key(service, env));
             self.copies.lock().insert(job.id.clone());
+        }
+        // What a follow makes is recorded before any of it is made.
+        if let Some(plan) = &follow
+            && let Err(e) = self.follow_record(&job.id, service, env, target_ref, plan).await
+        {
+            self.running_jobs.lock().remove(&job.id);
+            self.copies.lock().remove(&job.id);
+            let id = job.id.clone();
+            let _ = self.db(move |s| s.finish_job(&id, RunStatus::Failed, None)).await;
+            return Err(e);
         }
         // The job holds the environment's one copy now.
         drop(slot);
