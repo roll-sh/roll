@@ -3897,7 +3897,7 @@ numbers, tokens, notes) in its own database without holding a key.
 ### `roll secrets` and `roll run`
 
 ```
-roll secrets ls      [-p project] [-e env] [--path /]          # keys, masked
+roll secrets ls      [-p project] [-e env] [--path /]          # subfolders, then keys (masked), comments, tags, your overrides
 roll secrets get     KEY [--raw]
 roll secrets totp    KEY [--wait]                               # a TOTP key's current code and the seconds left
 roll secrets set     KEY=VALUE… | KEY (value from stdin) [--comment] [--tag]
@@ -3921,7 +3921,7 @@ roll secrets export  [--format dotenv|json|shell|yaml|docker|kubernetes] [--name
 roll secrets mount   .env [--format dotenv|json] [--allow NAME] # a named pipe each read of which gets the current values ("A local .env")
 roll secrets envs    ls | add NAME [--base ENV --ephemeral] | rename OLD NEW | rm NAME [--yes] | recover NAME | order A B C
 roll secrets history [KEY]   roll secrets rollback --to SEQ | --at TIME
-roll secrets diff    --from development --to staging | --file .env   # two environments, or a local copy
+roll secrets diff    --from development --to staging [--all] | --file .env   # two environments (--all: matching keys too; a sensitive key is "(sensitive)", never compared), or a local copy
 roll secrets promote --from development --to staging [KEY… | --all] [--dry-run | --yes]   # lists what it adds and overwrites, then asks
 roll secrets audit   [--key KEY] [--format csv|jsonl] | verify [--since TIME] [--file F --jwks F]
 roll secrets events  [--kinds K,…] [--env ENV] [--after SEQ] [--follow]   # the events feed ("Events")
