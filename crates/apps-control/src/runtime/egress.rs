@@ -384,14 +384,14 @@ enum Refusal {
     Unreachable(&'static str),
 }
 
-/// `host:port`, if the list lets it through, connected at one of its public addresses (any,
-/// with `allow_private`): a listed name that resolves privately is refused like an unlisted one.
 /// Whether `ip` is one of this machine's own addresses (a socket binds to it): its public
 /// address reaches the host's own listeners from here, past whatever firewall faces outward.
 fn own_address(ip: std::net::IpAddr) -> bool {
     std::net::UdpSocket::bind(SocketAddr::new(ip, 0)).is_ok()
 }
 
+/// `host:port`, if the list lets it through, connected at one of its public addresses (any,
+/// with `allow_private`): a listed name that resolves privately is refused like an unlisted one.
 async fn connect_to(hosts: &[String], ports: &[u16], host: &str, port: u16, allow_private: bool) -> Result<tokio::net::TcpStream, Refusal> {
     if !allowed(hosts, ports, host, port) {
         return Err(Refusal::Policy("this host isn't in the environment's egress hosts", false));

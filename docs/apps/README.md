@@ -126,6 +126,10 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
   egress rules, and `COPY` a file of the tree. `ADD` of the tree's files and archives and of a
   heredoc stays. A custom frontend (`# syntax=` other than `docker/dockerfile`) can fetch anything
   the same way, so it's refused too. `api.rs::a_buildpacks_service_builds_with_the_lifecycle`.
+  This check reads only the Dockerfile roll builds. A public base image's own `ONBUILD ADD <url>`
+  isn't in it, so on Docker every build's BuildKit fetches through the build's proxy, which dials
+  public addresses only ("A build's network"), and on CodeBuild the buildspec locks the VM's
+  bridges first ("A CodeBuild build").
 - **Buildpacks** (`builder = "buildpacks"`, as Heroku, Fly and Cloud Run offer;
   `apps-build/src/buildpacks.rs`): the builder image's Cloud Native Buildpacks detect and build
   the tree instead of roll's providers. Set it in Settings → Build, with `roll apps set --builder
