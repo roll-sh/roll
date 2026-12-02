@@ -49,7 +49,26 @@ export interface Rule {
   paths?: string[];
   /** Secrets only: only these keys of its folders (`STRIPE_KEY`), never the folder as a whole. */
   keys?: string[];
+  /** Only during this window: outside it the rule doesn't match and the token's other rules decide. */
+  hours?: Hours;
   actions: Partial<Record<Action, Effect>>;
+}
+
+/** A rule's time window (docs/permissions.md, "Time windows"): `from` until `to` (HH:MM, `to` not included) on `days` (every day when left out), in the IANA zone `tz`. `from` after `to` crosses midnight. */
+export interface Hours {
+  days?: Day[];
+  from: string;
+  to: string;
+  tz: string;
+}
+
+export const DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"] as const;
+export type Day = (typeof DAYS)[number];
+
+/** A window in words: "mon–fri 09:00–18:00 Europe/Berlin". */
+export function describeHours(h: Hours): string {
+  const days = h.days?.length ? `${h.days.join(", ")} ` : "";
+  return `${days}${h.from}–${h.to} ${h.tz}`;
 }
 
 /**
@@ -580,12 +599,15 @@ export interface AskRule {
   product: string;
   actions?: Action[];
   environments?: string[];
+  /** Only during this window (all the time when left out). */
+  hours?: Hours;
 }
 
 /** An agents_ask rule in words: "postgres delete in prod*". */
 export function describeAskRule(r: AskRule): string {
   const what = `${r.product === "*" ? "anything" : r.product} ${r.actions?.length ? r.actions.join(", ") : "any action"}`;
-  return r.environments?.length ? `${what} in ${r.environments.join(", ")}` : what;
+  const where = r.environments?.length ? `${what} in ${r.environments.join(", ")}` : what;
+  return r.hours ? `${where}, ${describeHours(r.hours)}` : where;
 }
 
 /** A rule of the policy: requests it covers need `approvals` approvals from `approvers` (anyone who may decide when left out), never from the token's own person. */
@@ -1160,6 +1182,7 @@ export function describeRule(r: Rule, projectName: (id: string) => string = (id)
   if (r.environments?.length) parts.push(r.environments.join(", "));
   if (r.paths?.length) parts.push(r.paths.join(", "));
   if (r.keys?.length) parts.push(`keys ${r.keys.join(", ")}`);
+  if (r.hours) parts.push(`only ${describeHours(r.hours)}`);
   return parts.join(" · ");
 }
 
@@ -1464,6 +1487,8 @@ export interface Draft {
   ids: Record<string, string[]>;
   /** The secrets rule's keys: only these, never a folder as a whole. */
   keys?: string[];
+  /** Every rule only during this window. */
+  hours?: Hours;
 }
 
 export const emptyDraft = (): Draft => ({ matrix: {}, project: null, environments: [], ids: {} });
@@ -1481,9 +1506,10 @@ export function draftOf(rules: Rule[]): Draft | null {
   if (rules.length === 0) return d;
   // Every rule shares the environments and has no paths; a product's rule may name its own
   // resources (ids); the others share one place (everything, or one project).
-  const envs = (r: Rule) => JSON.stringify(r.environments ?? []);
+  const envs = (r: Rule) => JSON.stringify([r.environments ?? [], r.hours ?? null]);
   if (new Set(rules.map(envs)).size !== 1 || rules.some((r) => r.paths?.length)) return null;
   d.environments = rules[0].environments ?? [];
+  if (rules[0].hours) d.hours = rules[0].hours;
   const placed = rules.filter((r) => onlyIds(r) === null);
   if (new Set(placed.map((r) => JSON.stringify(r.resources))).size > 1) return null;
   const res = placed[0]?.resources;
@@ -1516,6 +1542,7 @@ export function rulesOf(d: Draft): Rule[] {
       const r: Rule = { product, resources, actions: Object.fromEntries(Object.entries(actions).filter(([, e]) => e)) };
       if (d.environments.length) r.environments = d.environments;
       if (product === "secrets" && d.keys?.length) r.keys = d.keys;
+      if (d.hours) r.hours = d.hours;
       return r;
     });
 }

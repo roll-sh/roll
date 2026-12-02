@@ -96,3 +96,60 @@ it("rows and cells that open something on a click take the keyboard too", () => 
   }
   expect(found, "Spread `{...pressable(() => open())}` from components/ui.tsx in place of `onClick`: it takes Tab, Enter and Space.").toEqual([]);
 }, 20_000);
+
+/** What a route's `loader`, `beforeLoad`, `head` or `pendingComponent` may import: those parts
+ *  aren't code-split, so whatever they import goes in the entry every page downloads first. */
+const ENTRY_ALLOWED = new Set([
+  "@/lib/head",
+  "@/lib/prefetch",
+  "@/lib/public-pages",
+  "@/lib/roll-api",
+  "@/lib/search",
+  // Public pages' lookups: server functions, a stub on the client.
+  "@/lib/code-api",
+  "@/lib/code-meta",
+  "@/lib/code-server",
+  "@/lib/secrets-server",
+  // Skeletons small enough to show before the page's chunk.
+  "@/components/repo/table-skeleton",
+  "@/components/repo/public-header",
+  "@roll/brand",
+]);
+const OUTSIDE_COMPONENT = new Set(["loader", "beforeLoad", "head", "pendingComponent", "validateSearch", "context", "loaderDeps"]);
+
+it("a route's loader, head and skeleton import nothing a single page needs", () => {
+  const routes = fileURLToPath(new URL("../routes", import.meta.url));
+  const found: string[] = [];
+  for (const p of (function* all(dir: string): Generator<string> {
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      const q = join(dir, e.name);
+      if (e.isDirectory()) yield* all(q);
+      else if (/\.tsx?$/.test(e.name) && !e.name.includes(".test.")) yield q;
+    }
+  })(routes)) {
+    const rel = relative(routes, p);
+    const s = ts.createSourceFile(rel, readFileSync(p, "utf8"), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    const from = new Map<string, string>();
+    for (const st of s.statements) {
+      if (!ts.isImportDeclaration(st) || !st.importClause || st.importClause.isTypeOnly) continue;
+      const mod = (st.moduleSpecifier as ts.StringLiteral).text;
+      if (st.importClause.name) from.set(st.importClause.name.text, mod);
+      const b = st.importClause.namedBindings;
+      if (b && ts.isNamedImports(b)) for (const e of b.elements) if (!e.isTypeOnly) from.set(e.name.text, mod);
+    }
+    walk(s, (n) => {
+      if (!ts.isPropertyAssignment(n) || !ts.isIdentifier(n.name) || !OUTSIDE_COMPONENT.has(n.name.text)) return;
+      if (!ts.isObjectLiteralExpression(n.parent) || !ts.isCallExpression(n.parent.parent)) return;
+      const part = n.name.text;
+      walk(n.initializer, (m) => {
+        if (!ts.isIdentifier(m) || (ts.isPropertyAccessExpression(m.parent) && m.parent.name === m)) return;
+        const mod = from.get(m.text);
+        if (mod && mod.startsWith("@/") && !ENTRY_ALLOWED.has(mod)) found.push(`${rel}:${line(s, m)} ${part} → ${mod}`);
+      });
+    });
+  }
+  expect(
+    [...new Set(found)],
+    "Only a route's component is code-split: import a page's client with `prefetchVia(() => import(…), …)` or `await import()`, and give a skeleton a small module (apps/dashboard/AGENTS.md).",
+  ).toEqual([]);
+});

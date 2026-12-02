@@ -2560,7 +2560,7 @@ agent connects to, and the others get none of roll's tokens, approvals, lockdown
 
 From a 2026-12-01 comparison of access control (AWS IAM and Access Analyzer, GCP IAM, Policy
 Troubleshooter and PAM, OpenFGA, Teleport, Entra PIM, Snyk's toxic-flow analysis, small
-open-source MCP gateways); decided 2026-12-02 where a choice was open (items 2 to 9, each with its reason). Which rule allowed or asked a request is done (its audit
+open-source MCP gateways); decided 2026-12-02 where a choice was open (items 2 to 7, each with its reason). Which rule allowed or asked a request is done (its audit
 row and `/check` name it: docs/permissions.md, "Which rule decided").
 
 **Maintenance (not ranked):** every sibling PR's catalogue rows and tools are reviewed as they
@@ -2587,41 +2587,39 @@ code's tools through `/v1/mcp?toolsets=code`, where their session decides throug
    then, and why is written there). A project upstream's shared credential can be a roll
    secret ([The credential](#the-credential)). Also: upstreams per group (a group's role on a
    project already reaches them).
-2. **Flow guard for the lethal trifecta** (Snyk's toxic-flow analysis, small open-source
-   gateways): a grant that has read outside or private data asks before it sends data out through
-   an egress tool or upstream; on by default for MCP calls, ask not refuse (decided 2026-12-01,
-   reversible). PR #1589, being merged with main.
-3. **Time-of-day conditions on rules** (GCP IAM conditions on `request.time`): an `hours` window
-   and timezone on a rule or an `agents_ask` entry, and `at` on check and reach. In progress on
-   feat/access-rule-hours.
-4. **Tenants on the hosted fleet never hold a project's superuser.** Decided 2026-12-02 (safest;
+2. **Tenants on the hosted fleet never hold a project's superuser.** Decided 2026-12-02 (safest;
    reversible): on the hosted fleet the dashboard's SQL console and `admin` grants' SQL run as the
    database's owner role (the branch's app role), never the superuser, as Neon never hands out its
    own. Why: `COPY … TO PROGRAM` and the server's files make the superuser a shell in the compute
    container, and #1605's and #1549's take-backs only guard roll's own sessions. A self-hosted
    operator keeps the superuser (`SqlAs::Owner` as today). What needs a superuser (extensions
    outside the trusted list, `pg_stat_statements`' reset) goes through roll's own routes.
-5. **A tamper-evident access audit** (CloudTrail log validation). Decided 2026-12-02: build it.
+3. **A tamper-evident access audit** (CloudTrail log validation). Decided 2026-12-02: build it.
    roll-access's audit rows join a hash chain with signed digests, reusing
    `crates/roll-secrets-chain` (no I/O, already verified offline by `roll secrets audit verify`),
    with `roll mcp audit verify` and the digests on sinks. Why: SOC 2 and ISO reviewers ask that an
    access log can't be edited unseen; the crate exists.
-6. **Quotas per grant beyond requests a minute.** Decided 2026-12-02: counts, not money (billing
+4. **Quotas per grant beyond requests a minute.** Decided 2026-12-02: counts, not money (billing
    isn't roll's yet), as an optional count per rule and action a day (`"quota": {"write": 50}`),
    counted in the gate's own write; past it the request asks a person instead of being refused, so
    an agent can't run away but a person can let it go on. Money caps wait for billing.
-7. **A catalogue of known upstreams in the dashboard.** Decided 2026-12-02: a static list of
+5. **A catalogue of known upstreams in the dashboard.** Decided 2026-12-02: a static list of
    vendors that publish an official remote MCP server with OAuth (GitHub, Linear, Sentry,
    Atlassian, Notion, Stripe, Cloudflare, Supabase), which only pre-fills `POST /v1/mcp/upstreams`
    (name, URL, auth); every upstream is still reviewed and pinned. Why: naming them commits roll
    to nothing, and a typed URL is where mistakes happen.
-8. **stdio upstreams in containers** (Docker's MCP Gateway). Decided 2026-12-02: yes, only
+6. **stdio upstreams in containers** (Docker's MCP Gateway). Decided 2026-12-02: yes, only
    through roll apps' runtime (customer code never runs on a fleet node), each server in its own
    container whose only network is the gateway, its tools pinned and held as a remote upstream's
    are. Larger than the items above.
-9. **Time-boxed elevation for people and self-deciding approvals** (GCP PAM, Teleport, Entra
+7. **Egress for Postgres computes.** Decided 2026-12-02 (safest; with #1635): none. A compute
+   reaches only its own project, so `postgres_fdw`, `dblink` and subscriptions to servers outside
+   roll don't connect. Why: a way out is how a shell in a compute reaches the host and private
+   networks. If tenants ask, the way out is an egress relay that refuses private addresses (as
+   `roll_net::PublicOnly` does for URLs), per project and off by default.
+8. **Time-boxed elevation for people and self-deciding approvals** (GCP PAM, Teleport, Entra
     PIM): designed in docs/members-v1-1.md (D13 to D17), owned by the members/secrets work.
-10. **Watched:** SEP-1913 (`sensitiveHint`, `privateHint` and `maliciousActivityHint` annotations, close to lockdown's marks).
+9. **Watched:** SEP-1913 (`sensitiveHint`, `privateHint` and `maliciousActivityHint` annotations, close to lockdown's marks).
 
 11. **Paging is the products'.** No list route takes a cursor (approvals take `limit` only). History
    and logs are all capped (a `LIMIT`, the latest N, or a retention window), so nothing grows

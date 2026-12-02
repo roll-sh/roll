@@ -1405,7 +1405,8 @@ fn is_true(b: &bool) -> bool {
 
 /// What a worker scales on: `group`'s lag on `stream` (a roll stream in the service's project),
 /// `queue`'s depth in `vhost` (a roll queues vhost in the service's project: its ready and
-/// unacknowledged messages), or `metric`, a gauge of its own (its Prometheus endpoint's or its OpenTelemetry SDK's: a
+/// unacknowledged messages), a queue in `redis` (a roll Redis in the service's project: a list's
+/// length, as Sidekiq, BullMQ and Celery keep their queues), or `metric`, a gauge of its own (its Prometheus endpoint's or its OpenTelemetry SDK's: a
 /// queue's depth, jobs in flight; the largest any series of it says, or their `sum`): one
 /// instance per `per_instance` of it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1420,6 +1421,25 @@ pub struct Scale {
     pub vhost: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub queue: String,
+    /// A roll Redis: the ref of a `redis` resource on the project's canvas, with one of `list`,
+    /// `sidekiq`, `bullmq` and `celery` saying which of its keys is the queue.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub redis: String,
+    /// A list's key: its length.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub list: String,
+    /// A Sidekiq queue's name: `queue:<name>`'s length.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sidekiq: String,
+    /// A BullMQ queue's name: `bull:<name>:wait`'s length.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bullmq: String,
+    /// A Celery queue's name (the key of its list): its length.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub celery: String,
+    /// With `sidekiq`: Sidekiq's `schedule` and `retry` jobs whose time has come count too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub due: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub metric: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1437,6 +1457,43 @@ impl Scale {
     pub fn instances(&self, lag: u64, min: u32, max: u32) -> u32 {
         (lag.div_ceil(self.per_instance.max(1)).min(u32::MAX as u64) as u32).clamp(min, max.max(min))
     }
+
+    /// Whether it follows a queue in a roll Redis (any of its fields set).
+    pub fn follows_redis(&self) -> bool {
+        !self.redis.is_empty() || !self.list.is_empty() || !self.sidekiq.is_empty() || !self.bullmq.is_empty() || !self.celery.is_empty() || self.due
+    }
+
+    /// What a worker following a Redis queue reads there, summed: the queue's list, and with
+    /// `due` Sidekiq's scheduled and retried jobs whose time has come.
+    pub fn redis_reads(&self) -> Vec<RedisLength> {
+        let mut v = Vec::new();
+        if !self.list.is_empty() {
+            v.push(RedisLength::List(self.list.clone()));
+        }
+        if !self.sidekiq.is_empty() {
+            v.push(RedisLength::List(format!("queue:{}", self.sidekiq)));
+            if self.due {
+                v.extend(["schedule", "retry"].map(|k| RedisLength::Due(k.to_string())));
+            }
+        }
+        if !self.bullmq.is_empty() {
+            v.push(RedisLength::List(format!("bull:{}:wait", self.bullmq)));
+        }
+        if !self.celery.is_empty() {
+            v.push(RedisLength::List(self.celery.clone()));
+        }
+        v
+    }
+}
+
+/// One count a worker following a Redis queue reads ([`Scale::redis_reads`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RedisLength {
+    /// A list's length (`LLEN`): 0 for a key that isn't there.
+    List(String),
+    /// A sorted set's members scored at the time now or before, in seconds (`ZCOUNT key -inf
+    /// <now>`): Sidekiq's jobs due to run.
+    Due(String),
 }
 
 /// The run settings an environment may set for itself (Railway's per-environment settings):
@@ -1914,7 +1971,7 @@ impl Run {
             // The app's own gauge, by its name (Prometheus' rules); read from running instances,
             // so at least one runs.
             let name_ok = sc.metric.len() <= 200 && sc.metric.bytes().enumerate().all(|(i, b)| b.is_ascii_alphabetic() || b == b'_' || b == b':' || (i > 0 && (b.is_ascii_digit() || b == b'.')));
-            if !name_ok || !sc.stream.is_empty() || !sc.group.is_empty() || !sc.vhost.is_empty() || !sc.queue.is_empty() || !(1..=1_000_000_000).contains(&sc.per_instance) {
+            if !name_ok || !sc.stream.is_empty() || !sc.group.is_empty() || !sc.vhost.is_empty() || !sc.queue.is_empty() || sc.follows_redis() || !(1..=1_000_000_000).contains(&sc.per_instance) {
                 return bad("scale is { metric: a gauge's name, sum?: bool, per_instance: 1–1e9 }, or a stream's group, or a queue");
             }
             if self.min_instances == 0 {
@@ -1923,8 +1980,15 @@ impl Run {
         } else if let Some(sc) = self.scale.as_ref().filter(|s| !s.vhost.is_empty() || !s.queue.is_empty()) {
             // A queue by its vhost (the canvas' ref) and its name, as AMQP names one.
             let named = |s: &str, max: usize| !s.is_empty() && s.len() <= max && !s.chars().any(char::is_control);
-            if !named(&sc.vhost, 255) || !named(&sc.queue, 255) || !sc.stream.is_empty() || !sc.group.is_empty() || sc.sum || !(1..=1_000_000_000).contains(&sc.per_instance) {
+            if !named(&sc.vhost, 255) || !named(&sc.queue, 255) || !sc.stream.is_empty() || !sc.group.is_empty() || sc.sum || sc.follows_redis() || !(1..=1_000_000_000).contains(&sc.per_instance) {
                 return bad("scale is { vhost: a roll queues vhost, queue: its queue's name, per_instance: 1–1e9 }");
+            }
+        } else if let Some(sc) = self.scale.as_ref().filter(|s| s.follows_redis()) {
+            // A roll Redis by the canvas' ref, and one queue in it: a key as a client names one.
+            let named = |s: &str, max: usize| !s.is_empty() && s.len() <= max && !s.chars().any(char::is_control);
+            let keys = [&sc.list, &sc.sidekiq, &sc.bullmq, &sc.celery].into_iter().filter(|k| !k.is_empty()).collect::<Vec<_>>();
+            if !named(&sc.redis, 255) || keys.len() != 1 || !named(keys[0], 1024) || (sc.due && sc.sidekiq.is_empty()) || !sc.stream.is_empty() || !sc.group.is_empty() || sc.sum || !(1..=1_000_000_000).contains(&sc.per_instance) {
+                return bad("scale is { redis: a roll Redis, one of list (a key), sidekiq, bullmq or celery (a queue's name), due?: bool (sidekiq only), per_instance: 1–1e9 }");
             }
         } else if let Some(sc) = &self.scale {
             // A stream by its id (`st_…`), never a name; a group as Kafka names one.

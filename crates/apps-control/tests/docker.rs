@@ -55,6 +55,8 @@ static LOOPBACK_DB: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(Non
 /// its container (the product's own way in: roles and extensions are made as its superuser).
 static COPIED_DB: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 static COPIED_SERVER: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// `redis/copied`'s `REDIS_URL`, for the Redis copy's test: a real Redis on this host's loopback.
+static COPIED_REDIS: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 /// The copy's own role there, and the role what it made is left to.
 const COPY_ROLE: &str = "roll_copytest";
 const COPY_OWNER: &str = "copied_owner";
@@ -73,6 +75,7 @@ impl apps_control::integrations::Resources for LoopbackDb {
         match (kind.as_str(), r#ref, LOOPBACK_DB.lock().unwrap().clone()) {
             ("postgres", "main", Some(url)) => Ok(vec![("DATABASE_URL".into(), url)]),
             ("postgres", "copied", _) => COPIED_DB.lock().unwrap().clone().map(|url| vec![("DATABASE_URL".into(), url)]).ok_or_else(|| anyhow::anyhow!("no postgres copied")),
+            ("redis", "copied", _) => COPIED_REDIS.lock().unwrap().clone().map(|url| vec![("REDIS_URL".into(), url)]).ok_or_else(|| anyhow::anyhow!("no redis copied")),
             _ => anyhow::bail!("no {} {ref}", kind.as_str()),
         }
     }
@@ -160,6 +163,8 @@ impl World {
 struct Cleanup {
     db: code_sql::Db,
     project: String,
+    /// Its runtime's scratch directory, which names its build proxy's relay.
+    scratch: std::path::PathBuf,
 }
 
 impl Drop for Cleanup {
@@ -179,12 +184,26 @@ impl Drop for Cleanup {
             rm(docker(&["ps", "-aq", "--filter", &format!("label=sh.roll.apps={svc}")]));
         }
         let p = self.project.strip_prefix("prj_").unwrap_or(&self.project);
-        // Its closed builds' builder, then each network with what's still on it (its relays).
+        // Its builders (closed builds' and the others'), then each network with what's still on
+        // it (its relays).
         docker(&["buildx", "rm", "-f", &apps_control::runtime::docker::build_network_name(&self.project)]);
+        docker(&["buildx", "rm", "-f", &apps_control::runtime::docker::open_builder_name(&self.project)]);
+        drop_build_relay(&self.scratch);
         for net in docker(&["network", "ls", "--filter", &format!("name={p}"), "--format", "{{.Name}}"]).lines().filter(|n| n.starts_with("roll-apps-") && n.contains(p)) {
             rm(docker(&["ps", "-aq", "--filter", &format!("network={net}")]));
             docker(&["network", "rm", net]);
         }
+    }
+}
+
+/// The build proxy's relay of the runtime on `scratch`, on the node's build network (which stays:
+/// every rolld on the host shares it).
+fn drop_build_relay(scratch: &std::path::Path) {
+    let docker = |args: &[&str]| std::process::Command::new("docker").args(args).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+    let ours = apps_control::runtime::docker::open_build_relay_prefix(scratch);
+    let net = format!("network={}", apps_control::runtime::docker::OPEN_BUILD_NETWORK);
+    for relay in docker(&["ps", "-a", "--filter", &net, "--format", "{{.Names}}"]).lines().map(str::trim).filter(|n| n.starts_with(&ours)) {
+        docker(&["rm", "-f", relay]);
     }
 }
 
@@ -245,7 +264,7 @@ async fn docker_world_on(docker: impl FnOnce(std::path::PathBuf) -> Docker, setu
     apps.start();
     let api = apps_control::api::router(apps.clone());
     let public = apps_control::public::router(apps.clone());
-    let _cleanup = Cleanup { db: db.clone(), project: project.clone() };
+    let _cleanup = Cleanup { db: db.clone(), project: project.clone(), scratch: dir.path().join("scratch") };
     Some(World { _dir: dir, apps, api, public, project, db, ws, _cleanup })
 }
 
@@ -1112,6 +1131,95 @@ async fn a_data_copy_moves_rows_between_two_postgres_servers_on_docker() {
     assert_eq!(copied_sql(&format!("select count(*) from pg_roles where rolname = '{COPY_ROLE}'")).unwrap(), "0", "a refused copy's role is gone too");
     *COPIED_DB.lock().unwrap() = None;
     *COPIED_SERVER.lock().unwrap() = None;
+    delete_for_good(&w.api, &id).await;
+}
+
+/// A Redis copy on real Docker: two `redis:7` servers on this host's loopback (as roll Redis is),
+/// every key of the old one (with its time to live, a large value, a name that isn't text)
+/// restored into the linked one by the copy's tool in the pinned image, on the service's network.
+/// Again it finds keys there and changes nothing; with into_existing it keeps the target's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_data_copy_moves_keys_between_two_redis_servers_on_docker() {
+    let Some(w) = docker_world_with(None, |c| c.allow_private = true).await else { return };
+    let docker = |args: &[&str]| {
+        let o = std::process::Command::new("docker").args(args).output().unwrap();
+        (o.status.success(), String::from_utf8_lossy(&o.stdout).trim().to_string())
+    };
+    // Removed by their exact names, a failing run's too.
+    struct Gone([String; 2]);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            for name in &self.0 {
+                let _ = std::process::Command::new("docker").args(["rm", "-f", "-v", name]).output();
+            }
+        }
+    }
+    let tag = w.project.trim_start_matches("prj_").to_lowercase();
+    let servers = Gone([format!("roll-apps-test-rcopy-src-{tag}"), format!("roll-apps-test-rcopy-dst-{tag}")]);
+    let mut urls = Vec::new();
+    for name in &servers.0 {
+        assert!(docker(&["run", "-d", "--name", name, "--memory", "256m", "-p", "127.0.0.1::6379", "redis:7-alpine", "redis-server", "--requirepass", "copy-pw", "--save", ""]).0, "{name} didn't start");
+        let port = docker(&["port", name, "6379/tcp"]).1.rsplit(':').next().unwrap().to_string();
+        urls.push(format!("redis://default:copy-pw@127.0.0.1:{port}"));
+    }
+    let cli = |server: &str, args: &[&str]| docker(&[&["exec", "-e", "REDISCLI_AUTH=copy-pw", server, "redis-cli", "--no-raw"][..], args].concat());
+    for name in &servers.0 {
+        let began = Instant::now();
+        while cli(name, &["PING"]).1 != "PONG" {
+            assert!(began.elapsed() < Duration::from_secs(60), "{name} never came up");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+    let src = &servers.0[0];
+    let seed = "for i = 1, 1500 do redis.call('SET', 'k:' .. i, string.rep('x', 100)) end \
+                redis.call('SET', 'ttl', 'soon', 'PX', 600000) redis.call('HSET', 'h', 'a', '1', 'b', '2') \
+                redis.call('RPUSH', 'queue:default', 'j1', 'j2', 'j3') redis.call('ZADD', 'retry', 1, 'x') \
+                redis.call('SET', 'big', string.rep('y', 2097152)) redis.call('SET', 'line\\nbreak', '\\0\\1\\2') return 1";
+    assert_eq!(cli(src, &["EVAL", seed, "0"]), (true, "(integer) 1".to_string()));
+    *COPIED_REDIS.lock().unwrap() = Some(urls[1].clone());
+
+    let (id, _) = deploy_container(&w, "rcopy").await;
+    let env = format!("/v1/apps/services/{id}/environments/production");
+    assert_eq!(call(&w.api, "PUT", &format!("/v1/apps/services/{id}/links/redis/copied"), Some(json!({})), "application/json", None).await.0, StatusCode::OK);
+    assert_eq!(call(&w.api, "PATCH", &format!("{env}/variables"), Some(json!({"set": {"OLD_REDIS_URL": urls[0]}, "seal": ["OLD_REDIS_URL"]})), "application/json", None).await.0, StatusCode::OK);
+    let (w, env) = (&w, &env);
+    let copy = |into_existing: bool| async move {
+        let (st, job) = call(&w.api, "POST", &format!("{env}/data/copy"), Some(json!({"from_var": "OLD_REDIS_URL", "into_existing": into_existing})), "application/json", None).await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{job}");
+        let job = job["id"].as_str().unwrap().to_string();
+        let began = Instant::now();
+        loop {
+            let (_, j) = call(&w.api, "GET", &format!("{env}/jobs/{job}"), None, "application/json", None).await;
+            if j["status"] != "running" {
+                let (_, log) = call(&w.api, "GET", &format!("{env}/jobs/{job}/logs"), None, "application/json", None).await;
+                return (j, log.as_array().unwrap().iter().map(|l| l["text"].as_str().unwrap_or_default().to_string()).collect::<Vec<_>>().join("\n"));
+            }
+            assert!(began.elapsed() < Duration::from_secs(240), "the copy never ended");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    let (job, log) = copy(false).await;
+    assert_eq!((job["status"].as_str(), job["exit_code"].as_i64()), (Some("succeeded"), Some(0)), "{job}\n{log}");
+    assert!(log.contains("the source has 1506 keys") && log.contains("1506 of 1506 keys") && log.contains("copied 1506 keys"), "{log}");
+    assert!(!log.contains("copy-pw"), "no password in the log: {log}");
+    let dst = &servers.0[1];
+    assert_eq!(cli(dst, &["DBSIZE"]).1, "(integer) 1506");
+    let ttl: i64 = cli(dst, &["PTTL", "ttl"]).1.trim_start_matches("(integer) ").parse().unwrap();
+    assert!((1..=600_000).contains(&ttl), "its time to live came with it: {ttl}");
+    assert_eq!((cli(dst, &["PTTL", "k:7"]).1, cli(dst, &["HGET", "h", "b"]).1, cli(dst, &["LLEN", "queue:default"]).1, cli(dst, &["STRLEN", "big"]).1), ("(integer) -1".into(), "\"2\"".into(), "(integer) 3".into(), "(integer) 2097152".into()));
+    assert_eq!(cli(dst, &["EVAL", "return redis.call('GET', 'line\\nbreak')", "0"]).1, "\"\\x00\\x01\\x02\"", "a name and a value that aren't text");
+    // Again: it has keys now.
+    let (job, log) = copy(false).await;
+    assert_eq!((job["status"].as_str(), job["exit_code"].as_i64()), (Some("failed"), Some(64)), "{job}\n{log}");
+    assert!(log.contains("refused: redis copied isn't empty (it has 1506 keys)"), "{log}");
+    // Into it anyway: what it has is kept as it is.
+    cli(dst, &["SET", "k:7", "changed"]);
+    cli(dst, &["DEL", "k:8"]);
+    let (job, log) = copy(true).await;
+    assert_eq!(job["status"], "succeeded", "{job}\n{log}");
+    assert!(log.contains("copied 1 keys") && log.contains("kept 1505 keys redis copied already had"), "{log}");
+    assert_eq!((cli(dst, &["GET", "k:7"]).1, cli(dst, &["DBSIZE"]).1), ("\"changed\"".into(), "(integer) 1506".into()));
+    *COPIED_REDIS.lock().unwrap() = None;
     delete_for_good(&w.api, &id).await;
 }
 
@@ -2042,6 +2150,102 @@ async fn a_closed_environment_reaches_nothing_but_its_listed_hosts() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(docker(&["network", "inspect", &closed]).await.is_err(), "the closed network and its proxy's relay went with the service");
+}
+
+/// Every build on real Docker runs on its project's builder, on the node's build network, which
+/// has no route out and no address of the host's: a step reaches neither the metadata endpoint, nor the host through
+/// Docker's bridge (a listener on every interface), nor a container on that bridge (which the
+/// daemon's own builds reached), directly or through the proxy, and BuildKit's own fetch
+/// (`ADD <url>`, as a base image's `ONBUILD` runs it) is refused too; a public URL still loads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_build_reaches_public_hosts_and_nothing_of_the_hosts_or_a_private_networks() {
+    if std::env::var("ROLL_APPS_DOCKER").ok().as_deref() != Some("1") || !apps_control::runtime::docker::available().await {
+        eprintln!("skipped: set ROLL_APPS_DOCKER=1 with Docker running");
+        return;
+    }
+    use apps_control::runtime::docker::docker;
+    use apps_control::runtime::{BuildJob, Builder, Runtime};
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Docker::new(dir.path().join("scratch"));
+    let id = apps_control::model::random(10).to_lowercase();
+    let project = format!("prj_{id}");
+    let (target, tag) = (format!("roll-apps-probe-{id}"), format!("roll-apps-probe-{id}:1"));
+    struct Gone(String, String, String, std::path::PathBuf);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let docker = |args: &[&str]| drop(std::process::Command::new("docker").args(args).output());
+            docker(&["rm", "-f", &self.0]);
+            docker(&["image", "rm", &self.1]);
+            docker(&["buildx", "rm", "-f", &apps_control::runtime::docker::open_builder_name(&self.2)]);
+            drop_build_relay(&self.3);
+        }
+    }
+    let _gone = Gone(target.clone(), tag.clone(), project.clone(), dir.path().join("scratch"));
+    // A listener on the host's every interface, counting who reached it.
+    let host = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let port = host.local_addr().unwrap().port();
+    let reached = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let r = reached.clone();
+    tokio::spawn(async move {
+        while host.accept().await.is_ok() {
+            r.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let gateway = docker(&["network", "inspect", "bridge", "-f", "{{range .IPAM.Config}}{{.Gateway}}{{end}}"]).await.unwrap();
+    // Labelled as its service's (not `probe`: the metadata probe's test counts those).
+    docker(&["run", "-d", "--rm", "--name", &target, "--label", &format!("sh.roll.apps=svc_{id}"), "busybox:1.37", "httpd", "-f", "-p", "8080", "-h", "/etc"]).await.unwrap();
+    let neighbour = docker(&["inspect", "-f", "{{.NetworkSettings.Networks.bridge.IPAddress}}", &target]).await.unwrap();
+    let egress = runtime.open_build_egress(&project).await.unwrap().expect("egress proxies with this Docker");
+    assert_eq!(egress.network, apps_control::runtime::docker::OPEN_BUILD_NETWORK);
+    assert_eq!(docker(&["network", "inspect", "-f", "{{.Internal}}", &egress.network]).await.unwrap(), "true");
+    let tree = tempfile::tempdir().unwrap();
+    let build = |dockerfile: String| {
+        std::fs::write(tree.path().join("Dockerfile"), dockerfile).unwrap();
+        BuildJob {
+            service: format!("svc_{id}"),
+            deployment: "dep_1".into(),
+            context: tree.path().to_path_buf(),
+            dockerfile: "Dockerfile".into(),
+            tag: tag.clone(),
+            cpu: 1.0,
+            memory_mb: 512,
+            timeout: Duration::from_secs(300),
+            env: Vec::new(),
+            env_hash: String::new(),
+            own_dockerfile: true,
+            no_cache: true,
+            target: None,
+            layers: None,
+            egress: Some(egress.clone()),
+            priority: true,
+        }
+    };
+    // Each private address straight out (`-Y off`) and through the proxy, then a public one.
+    let urls = format!("http://169.254.169.254/ http://{gateway}:{port}/ http://{neighbour}:8080/passwd");
+    let probe = format!("FROM busybox:1.37\nRUN for u in {urls}; do wget -Y off -q -T 2 -O /dev/null $u && echo \"direct:open $u\" || echo direct:closed; wget -q -T 2 -O /dev/null $u && echo \"proxied:open $u\" || echo proxied:closed; done; wget -q -T 10 -O /dev/null http://example.com/ && echo public:open || echo public:closed\n");
+    let hub = apps_control::logs::LogHub::new(None);
+    let builder = DockerBuilder::new(1);
+    let began = Instant::now();
+    let built = builder.build(&build(probe.clone()), &hub.sink("b1", apps_control::logs::Stream::Build), Default::default()).await;
+    let first = began.elapsed();
+    let log: String = hub.tail("b1", 500, None).await.into_iter().map(|l| l.text + "\n").collect();
+    assert_eq!(built.ok().as_deref(), Some(tag.as_str()), "{log}");
+    let said = |w: &str| log.lines().filter(|l| l.ends_with(w)).count();
+    assert_eq!((said("direct:closed"), said("proxied:closed"), said("public:open")), (3, 3, 1), "{log}");
+    // (The step's own command is in the log too, with `$u` where its output has a URL.)
+    assert!(!log.contains("direct:open http") && !log.contains("proxied:open http"), "{log}");
+    assert_eq!(reached.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing reached the host's listener");
+    // The same build again on the builder now running (the base image in its cache).
+    let began = Instant::now();
+    builder.build(&build(probe), &hub.sink("b2", apps_control::logs::Stream::Build), Default::default()).await.unwrap();
+    eprintln!("MEASURED a build on its project's builder: {:.1} s with the builder made, {:.1} s once it runs", first.as_secs_f64(), began.elapsed().as_secs_f64());
+    // BuildKit's own fetch goes through the proxy too, which refuses a private address.
+    let fetch = format!("FROM busybox:1.37\nADD http://{neighbour}:8080/passwd /fetched\n");
+    let fetched = builder.build(&build(fetch), &hub.sink("b3", apps_control::logs::Stream::Build), Default::default()).await;
+    let log: String = hub.tail("b3", 500, None).await.into_iter().map(|l| l.text + "\n").collect();
+    assert!(fetched.is_err() && log.contains("403"), "{log}");
+    runtime.remove_build_egress(&project).await;
+    assert!(docker(&["buildx", "inspect", &egress.builder]).await.is_err(), "the project's builder goes with it; the node's network stays");
 }
 
 /// A closed environment's build on real Docker runs on its project's builder, on a network with

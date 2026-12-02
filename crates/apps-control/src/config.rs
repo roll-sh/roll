@@ -127,7 +127,7 @@ mod tests {
             alerts: Alerts::default(),
             rollout: Rollout::default(),
             h2c: true,
-            scale: Some(Scale { stream: "s".into(), group: "g".into(), vhost: String::new(), queue: String::new(), metric: String::new(), sum: false, per_instance: 1 }),
+            scale: Some(Scale { stream: "s".into(), group: "g".into(), vhost: String::new(), queue: String::new(), redis: String::new(), list: String::new(), sidekiq: String::new(), bullmq: String::new(), celery: String::new(), due: false, metric: String::new(), sum: false, per_instance: 1 }),
             public: false,
             drain_s: Some(1),
             cpu_target: Some(1),
