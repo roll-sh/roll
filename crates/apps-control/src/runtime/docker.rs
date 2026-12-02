@@ -150,7 +150,7 @@ pub const HOME_LABEL: &str = "sh.roll.apps.home";
 /// options) before its name. "already exists" is the caller's to judge.
 async fn create_network(pool: &super::subnets::NetworkPool, home_label: &str, name: &str, size: u8, args: &[&str]) -> anyhow::Result<()> {
     pool.create(size, None, super::subnets::used, |subnet| async move {
-        let base = ["network", "create", "--subnet", &subnet, "--label", home_label];
+        let base = ["network", "create", "--subnet", subnet.as_str(), "--label", home_label];
         docker(&[&base[..], args, &[name]].concat()).await.map(drop)
     })
     .await
