@@ -835,6 +835,23 @@ static TOOLS: &[Tool] = &[
         &[breq("task", Ty::Str, "What you were trying to do"), breq("actual", Ty::Str, "What happened"), b("expected", Ty::Str, "What you expected instead"), b("tool", Ty::Str, "The tool it was about, if one")],
     ),
     t("access_checkup", "Checkup: which tokens need attention", "The live tokens that need attention, most serious first, each with its findings and fix: everything (delete, reveal or admin on every resource without asking: tighten), never_expires (give it an expiry), unused (nothing in 30 days: revoke), narrower (its requests needed less than its rules: tighten), roams (five or more networks and no address limit). A person's checkup is of their own tokens; fixing one is theirs or the operator's, on the token's page or with roll token.", "access", "GET", "/v1/access/checkup", &[]),
+    t(
+        "access_who_can",
+        "Who can do X on a resource",
+        "Every principal that can do one action on one resource, as roll's evaluator decides it: tokens, OAuth connections, machine clients, enterprise apps, workloads, people (through their project roles), admins and the operator, each with allow or ask, the rule or role that gives it, its expiry and last use. Paged by id (next). Names only; an admin's (a person sees only their own).",
+        "access",
+        "GET",
+        "/v1/access/reach",
+        &[
+            qreq("product", "The product (postgres, secrets, search, …)"),
+            q("resource", Ty::Str, "The product's own id (owner/repo for code, queue:emails for tasks); left out, the product as a whole"),
+            P { name: "action", ty: Ty::Choice(&["read", "write", "delete", "reveal", "deploy", "admin", "scan"]), at: At::Query, required: true, desc: "The action" },
+            q("index", Ty::Str, "Part of it: a search index, a secrets encryption key, an MCP upstream's tool"),
+            q("environment", Ty::Str, "The environment (secrets', apps')"),
+            q("limit", Ty::Int, "At most this many (default 100, up to 500)"),
+            q("after", Ty::Str, "The id next named: the page after it"),
+        ],
+    ),
     t("access_list_tokens", "List tokens", "Scoped tokens and OAuth connections you may see: name, rules, expiry, address limits, who made it and when it was last used (never a secret). A person sees their own.", "access", "GET", "/v1/access/tokens", &[q("product", Ty::Str, "Only tokens made for this product"), q("resource", Ty::Str, "Only tokens made for this resource (with product)"), q("kind", Ty::Str, "workload: CI and cluster logins (the latest 500) instead")]),
     t("access_get_token", "Get a token", "One token's rules, expiry, address limits, approvals for a while and last use (never its secret).", "access", "GET", "/v1/access/tokens/{id}", &[req("id", "Token id (tok_…)")]),
     t("access_tighten_token", "Propose narrower rules for a token", "A token's rules narrowed to what its requests used in the last days (never wider): the proposal, what it went by and the rules it's from. Proposing changes nothing; applying it is the operator's (the token's page, or roll token tighten --apply).", "access", "GET", "/v1/access/tokens/{id}/tighten", &[req("id", "Token id (tok_…)"), q("days", Ty::Int, "Days of activity to go by (1-90; default 30)")]),
@@ -1435,7 +1452,7 @@ static TOOLS: &[Tool] = &[
     t("secrets_versions", "A secret's versions", "A secret's history, newest first (fingerprints, who and when; never values).", "secrets", "GET", "/v1/secrets/projects/{project}/environments/{env}/secrets/{name}/versions", &[SECRET_PROJECT, ENV, req("name", "Secret name"), q("path", Ty::Str, "Folder"), q("type", Ty::Choice(&["shared", "personal"]), "personal: your own override instead of the shared value")]),
     t("secrets_compare", "Compare environments", "Which keys differ between two environments (missing, or a different value by fingerprint; never values).", "secrets", "GET", "/v1/secrets/projects/{project}/compare", &[SECRET_PROJECT, qreq("from", "Environment"), qreq("to", "Environment"), q("path", Ty::Str, "Folder")]),
     t("secrets_rotate", "Rotate a secret", "Make a new value for a secret and switch to it: a generated one, or a managed link's (a database user's password, a cloud key) made where it lives.", "secrets", "POST", "/v1/secrets/projects/{project}/environments/{env}/secrets/{name}/rotate", &[SECRET_PROJECT, ENV, req("name", "Secret name"), q("path", Ty::Str, "Folder")]).open_world().destructive(),
-    t("secrets_promote", "Promote secrets", "Copy an environment's secrets into this one (all, or some keys). Into a protected environment it opens a change request instead, for another person than the one who connected this agent to approve.", "secrets", "POST", "/v1/secrets/projects/{project}/environments/{env}/promote", &[SECRET_PROJECT, ENV, qreq("from", "The environment to copy from"), b("keys", Ty::Arr, "Only these keys"), b("path", Ty::Str, "Folder"), b("message", Ty::Str, "Why")]),
+    t("secrets_promote", "Promote secrets", "Copy an environment's secrets into this one (all, or some keys; dry_run first to see what it adds and overwrites). Into a protected environment it opens a change request instead, for another person than the one who connected this agent to approve.", "secrets", "POST", "/v1/secrets/projects/{project}/environments/{env}/promote", &[SECRET_PROJECT, ENV, qreq("from", "The environment to copy from"), b("keys", Ty::Arr, "Only these keys"), b("path", Ty::Str, "Folder"), b("message", Ty::Str, "Why"), b("dry_run", Ty::Bool, "Only say what it would add and change (fingerprints, and why a key probably differs by design), writing nothing")]),
     t("secrets_list_requests", "Change requests", "An environment's change requests (proposed changes waiting on review), newest first. With limit or before, the answer is {requests, next}: pass next as before for the page after.", "secrets", "GET", "/v1/secrets/projects/{project}/environments/{env}/requests", &[SECRET_PROJECT, ENV, q("state", Ty::Choice(&["open", "approved", "rejected", "applied", "closed", "stale"]), "Only requests in this state"), q("limit", Ty::Int, "At most this many (1-200)"), q("before", Ty::Str, "The page after: the last page's next")]),
     t("secrets_get_request", "Get a change request", "One change request on a protected environment: what it changes (keys, fingerprints, never values), who asked, its reviews and whether its approvals are met.", "secrets", "GET", "/v1/secrets/projects/{project}/environments/{env}/requests/{id}", &[SECRET_PROJECT, ENV, req("id", "Request id")]),
     t("secrets_apply_request", "Apply an approved change request", "Apply a change request whose approvals are met, as one change. Applying one that isn't approved (bypass) is a person's: not here.", "secrets", "POST", "/v1/secrets/projects/{project}/environments/{env}/requests/{id}/apply", &[SECRET_PROJECT, ENV, req("id", "Request id")]),
@@ -2146,7 +2163,8 @@ mod tests {
                 ("workspace_invite_member", "role", roles.clone()),
                 ("workspace_set_member_role", "role", roles.clone()),
                 ("workspace_set_group_role", "role", roles.into_iter().filter(|r| r != "owner").collect()),
-                ("access_request_access", "action", actions),
+                ("access_request_access", "action", actions.clone()),
+                ("access_who_can", "action", actions),
             ];
             // The rest: each from the one place its product decides it (a match, an enum, a list).
             let between = |src: &'static str, from: &str, to: &str| -> &'static str { src.split(from).nth(1).and_then(|r| r.split(to).next()).unwrap_or_else(|| panic!("{from} moved")) };
