@@ -2566,6 +2566,62 @@ async fn a_machine_client_trades_its_credential_for_a_token_its_rules_bound() {
 /// publishing): a token from its repository and branch signs in for an hour's token within its
 /// rules; anyone else's, another audience, an expired one or one another key signed doesn't, and a
 /// shared issuer's identity must name one repository.
+/// An agent narrows its own token for a sub-agent (RFC 8693 token exchange): the child does only
+/// what it asked for, never more than its parent, never past its parent's end, at most two
+/// exchanges deep, and its parent's revoke stops it (and its own child) at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_narrows_itself_for_a_sub_agent() {
+    let d = Daemon::new(50);
+    let ends = chrono::Utc::now().timestamp_millis() + 30 * 60_000;
+    let both = json!([{ "product": "workspace", "resources": "*", "actions": { "read": "allow", "write": "allow" } }]);
+    let (parent, parent_id) = d.token(both.clone(), json!({ "expires_at": ends })).await;
+    let reads = json!([{ "product": "workspace", "resources": "*", "actions": { "read": "allow" } }]);
+    let exchange = |subject: String, rules: Value| {
+        let d = &d;
+        async move {
+            let rules = rules.to_string();
+            d.form("/v1/access/oauth/token", &[("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"), ("subject_token", &subject), ("subject_token_type", "urn:ietf:params:oauth:token-type:access_token"), ("rules", &rules)]).await
+        }
+    };
+    let (s, got) = exchange(parent.clone(), reads.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{got}");
+    assert_eq!((got["issued_token_type"].as_str(), got["token_type"].as_str()), (Some("urn:ietf:params:oauth:token-type:access_token"), Some("Bearer")), "{got}");
+    assert!(got.get("refresh_token").is_none(), "{got}");
+    // An hour asked (the default), its parent's end given: never past it.
+    let left = got["expires_in"].as_i64().unwrap();
+    assert!((1700..=1800).contains(&left), "{got}");
+    let (child, child_id) = (got["access_token"].as_str().unwrap().to_string(), got["grant_id"].as_str().unwrap().to_string());
+    let (_, row) = d.call(OPERATOR, Method::GET, &format!("/v1/access/tokens/{child_id}"), None).await;
+    assert_eq!((row["created_by"].as_str(), row["expires_at"].as_i64()), (Some(format!("exchange:{parent_id}").as_str()), Some(ends)), "{row}");
+
+    // Within its rules it works; outside them it's refused.
+    assert_eq!(d.call(&child, Method::GET, "/v1/workspace/projects", None).await.0, StatusCode::OK);
+    assert_eq!(d.call(&child, Method::POST, "/v1/workspace/projects", Some(json!({ "name": "nope" }))).await.0, StatusCode::FORBIDDEN);
+    // Wider than its parent, or than itself, is invalid_scope.
+    let search = json!([{ "product": "search", "resources": "*", "actions": { "read": "allow" } }]);
+    assert_eq!(exchange(parent.clone(), search).await.1["error"], "invalid_scope");
+    assert_eq!(exchange(child.clone(), both).await.1["error"], "invalid_scope");
+
+    // A child of a child, and no deeper.
+    let (s, got) = exchange(child.clone(), reads.clone()).await;
+    assert_eq!(s, StatusCode::OK, "{got}");
+    let grandchild = got["access_token"].as_str().unwrap().to_string();
+    assert_eq!(d.call(&grandchild, Method::GET, "/v1/workspace/projects", None).await.0, StatusCode::OK);
+    assert_eq!(exchange(grandchild.clone(), reads).await.1["error"], "invalid_grant", "two deep at most");
+
+    // The exchange is on the parent's audit log, naming the child.
+    let log = d.audit_until(&format!("/v1/access/audit?grant={parent_id}"), |l| l.as_array().is_some_and(|r| r.iter().any(|e| e["decision"] == "exchange"))).await;
+    assert!(log.as_array().unwrap().iter().any(|e| e["decision"] == "exchange" && e["args"]["child"] == child_id.as_str()), "{log}");
+    assert!(!log.to_string().contains(&child), "no token in the log");
+
+    // Revoking the parent revokes its children, theirs too, in the same write.
+    assert_eq!(d.call(OPERATOR, Method::DELETE, &format!("/v1/access/tokens/{parent_id}"), None).await.0, StatusCode::OK);
+    assert_eq!(d.call(&child, Method::GET, "/v1/workspace/projects", None).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(d.call(&grandchild, Method::GET, "/v1/workspace/projects", None).await.0, StatusCode::UNAUTHORIZED);
+    let (_, row) = d.call(OPERATOR, Method::GET, &format!("/v1/access/tokens/{child_id}"), None).await;
+    assert!(row["revoked_at"].is_i64(), "{row}");
+}
+
 #[tokio::test]
 async fn a_ci_job_signs_in_with_its_own_oidc_token() {
     use base64::Engine;
@@ -4162,4 +4218,65 @@ async fn a_second_index_is_reached_only_where_the_rules_allow_it() {
     assert!(!bobs(on_bobs("logs-*")).await);
     assert!(bobs(on_bobs("logs-*,roll-judgments-*")).await);
     assert!(bobs(json!([{ "product": "search", "resources": "*", "actions": { "read": "allow" } }])).await);
+}
+
+/// Who can do X on a resource (docs/permissions.md, "Who can do X"): every principal the evaluator
+/// lets do it, with its outcome and the rule or role that gives it. A `*` token, one naming the
+/// resource and one that only asks are there; one naming another resource and an expired one aren't.
+/// A developer of the project holding it is there by their role, someone in another project isn't,
+/// and a person who isn't an admin sees only themselves.
+#[tokio::test]
+async fn who_can_do_x_on_a_resource() {
+    use roll_access::store::GrantChange;
+    let d = Daemon::new(0);
+    for (u, h) in [("usr_ada", "ada"), ("usr_cy", "cy"), ("usr_eve", "eve")] {
+        d.people.add(u, h);
+    }
+    let (_, p) = d.as_user("usr_ada", Method::POST, "/v1/workspace/projects", Some(json!({ "name": "web" }))).await;
+    let id = p["id"].as_str().unwrap().to_string();
+    let (s, inv) = d.as_user("usr_ada", Method::POST, &format!("/v1/workspace/projects/{id}/invites"), Some(json!({ "email": "cy@acme.test", "role": "developer" }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{inv}");
+    let invite = inv["url"].as_str().unwrap().split("token=").nth(1).unwrap().to_string();
+    assert_eq!(d.as_user("usr_cy", Method::POST, &format!("/v1/workspace/invites/{invite}/accept"), None).await.0, StatusCode::OK);
+    assert_eq!(d.as_user("usr_eve", Method::POST, "/v1/workspace/projects", Some(json!({ "name": "other" }))).await.0, StatusCode::CREATED);
+
+    let pv = format!("pv_in_{id}");
+    let rule = |resources: Value, effect: &str| json!([{ "product": "previews", "resources": resources, "actions": { "write": effect } }]);
+    let (_, every) = d.token(json!([{ "product": "*", "resources": "*", "actions": { "write": "allow" } }]), json!({ "name": "everything" })).await;
+    let (_, named) = d.token(rule(json!([{ "id": pv }]), "allow"), json!({ "name": "named" })).await;
+    d.token(rule(json!([{ "id": "pv_in_elsewhere" }]), "allow"), json!({ "name": "another" })).await;
+    let (_, asks) = d.token(rule(json!("*"), "ask"), json!({ "name": "asks" })).await;
+    let (_, expired) = d.token(rule(json!("*"), "allow"), json!({ "name": "expired" })).await;
+    d.access.store.update(&expired, &GrantChange { expires_at: Some(Some(code_sql::now_ms() - 1000)), ..Default::default() }).unwrap();
+
+    let path = format!("/v1/access/reach?product=previews&resource={pv}&action=write");
+    let (s, reach) = d.call(OPERATOR, Method::GET, &path, None).await;
+    assert_eq!(s, StatusCode::OK, "{reach}");
+    let lines = |v: &Value| v["lines"].as_array().unwrap().iter().map(|l| (l["id"].as_str().unwrap().to_string(), format!("{} {}", l["kind"].as_str().unwrap(), l["outcome"].as_str().unwrap()))).collect::<Vec<_>>();
+    let mut want = vec![
+        ("operator".to_string(), "operator allow".to_string()),
+        (every.clone(), "token allow".into()),
+        (named.clone(), "token allow".into()),
+        (asks.clone(), "token ask".into()),
+        ("usr_ada".into(), "person allow".into()),
+        ("usr_cy".into(), "person allow".into()),
+        // The fake accounts' one admin.
+        ("usr_root".into(), "admin allow".into()),
+    ];
+    want.sort();
+    assert_eq!(lines(&reach), want, "{reach}");
+    let line = |who: &str| reach["lines"].as_array().unwrap().iter().find(|l| l["id"] == who).unwrap().clone();
+    assert_eq!(line("usr_cy")["role"], json!({ "project": id, "role": "developer" }));
+    assert_eq!(line(&named)["rule"]["resources"], json!([{ "id": pv }]));
+    // Paged by id.
+    let (_, first) = d.call(OPERATOR, Method::GET, &format!("{path}&limit=4"), None).await;
+    let (_, rest) = d.call(OPERATOR, Method::GET, &format!("{path}&limit=4&after={}", first["next"].as_str().unwrap()), None).await;
+    assert_eq!([lines(&first), lines(&rest)].concat(), want);
+    assert!(rest["next"].is_null());
+
+    // A person who isn't an admin sees only themselves: a stranger to it, nothing.
+    let (s, mine) = d.as_user("usr_cy", Method::GET, &path, None).await;
+    assert_eq!(s, StatusCode::OK, "{mine}");
+    assert_eq!(lines(&mine), vec![("usr_cy".to_string(), "person allow".to_string())]);
+    assert_eq!(lines(&d.as_user("usr_eve", Method::GET, &path, None).await.1), vec![]);
 }
