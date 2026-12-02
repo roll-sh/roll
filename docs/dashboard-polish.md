@@ -504,16 +504,16 @@ Looked at and fixed on 2026-12-02:
   MCP gateway's "Start from" catalogue. Previews' Subset field (#1623) dropped a line it couldn't
   read when the field lost focus ("public.users all" vanished, "* = ten" was taken in as NaN%). It
   keeps the text and says which lines aren't rules until every line reads (#1667).
-- Secrets after its UX batch, every view at 390 px. The link suggestions squeezed "on the canvas,
-  not linked in Development, Staging, Production yet" to one word a line beside the buttons; it's
-  a line of its own on a phone. A protected environment's empty state said "Writes here apply at
-  once" under "Protected: writes open a change request", and "(1 approvals)" read for an
-  environment saved with 0 (#1672).
 - Secrets' Kubernetes clusters (#1654) take an allowlist of namespaces; one the pattern refuses
   (`Team-A`, `team_b`) left Add and Save greyed out with nothing to say why. The field names the
   ones it can't take and what a namespace is. The consent page's "can read values without asking
   you" caution (#1637) was in the accent, which reads as a status here; it's red, like the page's
   other "only if you meant to" line.
+- Secrets after its UX batch, every view at 390 px. The link suggestions squeezed "on the canvas,
+  not linked in Development, Staging, Production yet" to one word a line beside the buttons; it's
+  a line of its own on a phone. A protected environment's empty state said "Writes here apply at
+  once" under "Protected: writes open a change request", and "(1 approvals)" read for an
+  environment saved with 0 (#1672).
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):
