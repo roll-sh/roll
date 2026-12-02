@@ -425,6 +425,10 @@ pub struct JoinMeta {
     /// And the inner side's estimated rows and width it sized the table from (the
     /// executor's ExecChooseHashTableSize: its batches and memory, `exec::hashjoin`).
     pub hash_inner: Option<(f64, u32)>,
+    /// A hash join costed with a hash clause's bucket statistics as an earlier hash path
+    /// over the clause left them (RestrictInfo's cache, `joinpath::Search::buckets`): the
+    /// bucket size fraction and MCV frequency it used, which EXPLAIN costs it with.
+    pub hash_bucket: Option<(f64, f64)>,
     /// A hash join reads its outer side's first row before it builds the hash table
     /// (ExecHashJoin: the outer path's startup cost is below the Hash's total, its inner
     /// path's): over an empty outer side the inner side never runs.
@@ -489,6 +493,10 @@ pub struct JoinMeta {
     /// deconstruct_recurse folds its sides into one join problem only within
     /// join_collapse_limit.
     pub explicit: bool,
+    /// The top join of a FROM subquery's join tree pulled up into the query's (`lift`): its
+    /// relations are one FROM list of their own (the subquery's FromExpr), which
+    /// deconstruct_recurse folds into the list above only within from_collapse_limit.
+    pub from_top: bool,
     /// A FROM subquery's planned join tree: the `ExecCtx::bound_trees` entry with the tree
     /// its level had before planning (0: none).
     pub bound: u64,

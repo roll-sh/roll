@@ -65,6 +65,9 @@ pub(super) struct Group {
     /// A LATERAL subquery pulled up into the tree (`JoinMeta::lateral_flat`): its
     /// relations are items of the group.
     pub flat: bool,
+    /// The tree's joinlist (deconstruct_jointree's): JOIN syntax of more items than
+    /// join_collapse_limit keeps its sides as sub-lists.
+    pub joinlist: Vec<JItem>,
 }
 
 /// `e` (inside a LATERAL subquery pulled up, `frame` its join's values over the group's
@@ -146,6 +149,10 @@ fn walk(
     phvs: &mut Vec<(usize, Expr, u32, u32)>,
     frame: &[Expr],
     flat: &mut bool,
+    // join_collapse_limit and from_collapse_limit, and the subtree's joinlist
+    // (deconstruct_recurse's), appended.
+    limit: Limits,
+    jl: &mut Vec<JItem>,
 ) -> (u32, u32) {
     // A pulled-up subquery's join computing PlaceHolderVars: its items are the group's,
     // its PlaceHolderVars columns of the group's row.
@@ -153,7 +160,7 @@ fn walk(
         && leaves.len() < 32
     {
         let j0 = joins.len();
-        let (m, inner) = walk(input, off, virt, leaves, joins, laterals, phvs, frame, flat);
+        let (m, inner) = walk(input, off, virt, leaves, joins, laterals, phvs, frame, flat, limit, jl);
         for (i, e) in exprs.iter().enumerate() {
             let e = subst_frame(e.clone().shift_cols(off as isize), frame);
             // (A column an outer join below nulls is read above that join: the
@@ -192,7 +199,13 @@ fn walk(
         && meta.from_call.is_none()
     {
         let nl = *nleft;
-        let (l, li) = walk(left, off, virt, leaves, joins, laterals, phvs, frame, flat);
+        let (mut ljl, mut rjl) = (Vec::new(), Vec::new());
+        // (JOIN syntax, every outer, semi and anti join too: one list with its sides'
+        // items within join_collapse_limit. A FROM list's comma: its items', a subquery's
+        // FROM list or JOIN syntax among them within from_collapse_limit.)
+        let jx = *kind != JoinKind::Inner || super::join_expr(meta);
+        let llim = if jx { limit.item() } else { limit.left_of_comma(left) };
+        let (l, li) = walk(left, off, virt, leaves, joins, laterals, phvs, frame, flat, llim, &mut ljl);
         let roff = if matches!(kind, JoinKind::Semi | JoinKind::Anti) {
             let ro = *virt;
             *virt += crate::sql::binder::plan_width(right);
@@ -202,22 +215,28 @@ fn walk(
         };
         let map = |c: usize| if c < nl { off + c } else { roff + (c - nl) };
         let (r, ri) = if params.is_empty() {
-            walk(right, roff, virt, leaves, joins, laterals, phvs, frame, flat)
+            walk(right, roff, virt, leaves, joins, laterals, phvs, frame, flat, limit.item(), &mut rjl)
         } else if meta.lateral_flat {
             // A LATERAL subquery pulled up: its relations are the group's, its lateral
             // references the left side's values (create_lateral_join_info gives the items
             // reading them their lateral_relids).
             *flat = true;
             let inner_frame: Vec<Expr> = params.iter().map(|e| subst_frame(e.clone().remap_cols(&map), frame)).collect();
-            walk(right, roff, virt, leaves, joins, laterals, phvs, &inner_frame, flat)
+            walk(right, roff, virt, leaves, joins, laterals, phvs, &inner_frame, flat, limit.item(), &mut rjl)
         } else {
             // A LATERAL item: its values from the left side, which it must be joined to
             // the inside of a nested loop of.
             let i = leaves.len();
+            rjl.push(JItem::Leaf(i));
             leaves.push(((**right).clone(), roff));
             laterals.push((i, params.iter().map(|e| subst_frame(e.clone().remap_cols(&map), frame)).collect()));
             (1u32 << i.min(31), 0)
         };
+        if jx {
+            jl.extend(super::join_expr_list(ljl, rjl, limit.join));
+        } else {
+            jl.extend(super::comma_list(left, ljl, rjl, limit));
+        }
         let mut conds = Vec::new();
         if let Some(c) = cond {
             let mut parts = Vec::new();
@@ -282,7 +301,7 @@ fn walk(
             || crate::sql::plan::phv_projection(input).is_some())
         && absorbable(pred)
     {
-        let (m, inner) = walk(input, off, virt, leaves, joins, laterals, phvs, frame, flat);
+        let (m, inner) = walk(input, off, virt, leaves, joins, laterals, phvs, frame, flat, limit, jl);
         // (A pulled-up subquery's WHERE over outer joins of its own: its items are one
         // unit to an outer join above, which can't be commuted past the clauses.)
         let has_outer = joins.iter().any(|j| j.kind != JoinKind::Inner && j.r & m != 0);
@@ -304,6 +323,7 @@ fn walk(
         return (m, inner);
     }
     let i = leaves.len();
+    jl.push(JItem::Leaf(i));
     leaves.push((p.clone(), off));
     // (Inside a LATERAL subquery pulled up, an item still reading its lateral references
     // (its scans' clauses over them are the tree's, `lift`): a LATERAL item of the group,
@@ -413,7 +433,7 @@ fn delay(mut req: u32, sjs: &[Sj]) -> (u32, u32) {
 
 /// The join tree at `p` as one group (None: not a tree of outer joins worth it, or too
 /// many items).
-pub(super) fn gather_group(p: &Plan, extra: &[Expr]) -> Option<Group> {
+pub(super) fn gather_group(p: &Plan, extra: &[Expr], limit: Limits) -> Option<Group> {
     let width = crate::sql::binder::plan_width(p);
     let mut virt = width;
     let mut leaves = Vec::new();
@@ -422,8 +442,9 @@ pub(super) fn gather_group(p: &Plan, extra: &[Expr]) -> Option<Group> {
     let mut phvs = Vec::new();
     super::GATHER_FAILED.with(|f| f.set(false));
     let mut flat = false;
-    walk(p, 0, &mut virt, &mut leaves, &mut joins, &mut laterals, &mut phvs, &[], &mut flat);
-    if leaves.len() < 2 || leaves.len() > COLLAPSE_LIMIT || super::GATHER_FAILED.with(|f| f.replace(false)) {
+    let mut joinlist = Vec::new();
+    walk(p, 0, &mut virt, &mut leaves, &mut joins, &mut laterals, &mut phvs, &[], &mut flat, limit, &mut joinlist);
+    if leaves.len() < 2 || leaves.len() > MAX_ITEMS || super::GATHER_FAILED.with(|f| f.replace(false)) {
         return None;
     }
     let gw = leaves
@@ -580,6 +601,7 @@ pub(super) fn gather_group(p: &Plan, extra: &[Expr]) -> Option<Group> {
         phvs,
         kept: joins.iter().filter(|j| !j.kept.is_empty()).map(|j| j.kept.clone()).collect(),
         flat,
+        joinlist,
     })
 }
 

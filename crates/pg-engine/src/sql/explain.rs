@@ -16986,6 +16986,12 @@ impl Builder<'_, '_> {
                         bucket.0 = bucket.0.min(bs);
                         bucket.1 = bucket.1.min(mcv);
                     }
+                    // (The planned orientation's, as the join search costed it.)
+                    if let Some(b) = meta.hash_bucket
+                        && sw == right_variant
+                    {
+                        bucket = b;
+                    }
                     let info = joins::HashInfo {
                         nclauses: pairs.len(),
                         hash_quals: QualCost {

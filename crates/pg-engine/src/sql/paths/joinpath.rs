@@ -41,8 +41,132 @@ pub(super) use outerjoins::absorbable;
 pub(crate) use lift::lateral_pullable;
 pub(super) use partitionwise::{PwJoin, whole_rows};
 
-/// At most this many FROM items are reordered (join_collapse_limit).
-const COLLAPSE_LIMIT: usize = 8;
+/// At most this many FROM items in a group: the relation sets are bits of a `u32`.
+const MAX_ITEMS: usize = 31;
+
+/// An item of a join problem's list (deconstruct_jointree's joinlist): a FROM item of the
+/// group (its leaf), or a sub-list whose items are joined into one relation first
+/// (make_rel_from_joinlist), where join_collapse_limit kept JOIN syntax from folding into
+/// the list above. The sub-list's relations are relations of the same problem all the
+/// same: the equivalence classes, the clauses and every path of its join relation are
+/// the group's.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum JItem {
+    Leaf(usize),
+    List(Vec<JItem>),
+}
+
+/// deconstruct_recurse's joinlist of a JoinExpr from its sides' lists: one list when it
+/// has at most join_collapse_limit items, else its two parts, a side of several items a
+/// sub-list.
+pub(super) fn join_expr_list(mut l: Vec<JItem>, mut r: Vec<JItem>, limit: usize) -> Vec<JItem> {
+    if l.len() + r.len() <= limit {
+        l.append(&mut r);
+        return l;
+    }
+    let part = |mut x: Vec<JItem>| if x.len() == 1 { x.pop().unwrap() } else { JItem::List(x) };
+    vec![part(l), part(r)]
+}
+
+/// A joinlist without the leaf self-join elimination removed (remove_rel_from_joinlist),
+/// the leaves after it renumbered.
+fn joinlist_without(list: Vec<JItem>, r: usize) -> Vec<JItem> {
+    list.into_iter()
+        .filter_map(|it| match it {
+            JItem::Leaf(l) if l == r => None,
+            JItem::Leaf(l) => Some(JItem::Leaf(if l > r { l - 1 } else { l })),
+            JItem::List(sub) => Some(JItem::List(joinlist_without(sub, r))),
+        })
+        .collect()
+}
+
+/// The most items a list of the joinlist (itself or a sub-list) has: the size of the
+/// largest join problem.
+fn joinlist_widest(list: &[JItem]) -> usize {
+    list.iter().fold(list.len(), |m, it| match it {
+        JItem::List(sub) => m.max(joinlist_widest(sub)),
+        JItem::Leaf(_) => m,
+    })
+}
+
+/// Whether a joinlist has a sub-list (else: one problem of all its leaves).
+fn joinlist_nested(list: &[JItem]) -> bool {
+    list.iter().any(|it| matches!(it, JItem::List(_)))
+}
+
+/// geqo and geqo_threshold.
+fn geqo_settings(ctx: &ExecCtx) -> (bool, usize) {
+    let s = ctx.sess.settings.borrow();
+    (
+        s.get_raw("geqo").is_none_or(|v| v != "off" && v != "false"),
+        s.get_raw("geqo_threshold").and_then(|v| v.parse::<usize>().ok()).unwrap_or(12),
+    )
+}
+
+/// deconstruct_recurse's joinlist of a FromExpr so far with its next item's: folded in when
+/// that is one member, or the list stays within from_collapse_limit counting the items
+/// still to come (`remaining`); else the item's list is a sub-list.
+pub(super) fn from_item_list(mut list: Vec<JItem>, mut sub: Vec<JItem>, remaining: usize, limit: usize) -> Vec<JItem> {
+    if sub.len() <= 1 || list.len() + sub.len() + remaining <= limit {
+        list.append(&mut sub);
+    } else {
+        list.push(JItem::List(sub));
+    }
+    list
+}
+
+/// A join that continues the FROM list of the join above it (a comma of the same
+/// FromExpr): an inner join that isn't JOIN syntax nor the top of a pulled-up subquery's
+/// own FROM list.
+pub(super) fn from_chain(p: &Plan) -> bool {
+    matches!(p, Plan::Join { kind: JoinKind::Inner, meta, .. }
+        if meta.from_call.is_none() && !join_expr(meta) && !meta.from_top)
+}
+
+/// What limits how a join tree folds into one join problem: join_collapse_limit,
+/// from_collapse_limit, and for a subtree that continues a FROM list the items of that
+/// list still to come after it.
+#[derive(Clone, Copy)]
+pub(super) struct Limits {
+    pub join: usize,
+    pub from: usize,
+    pub remaining: usize,
+}
+
+impl Limits {
+    /// join_collapse_limit and from_collapse_limit (each at least 1).
+    pub(super) fn read(ctx: &ExecCtx) -> Limits {
+        let s = ctx.sess.settings.borrow();
+        let get = |name: &str| s.get_raw(name).and_then(|v| v.parse::<usize>().ok()).map_or(8, |l| l.max(1));
+        Limits {
+            join: get("join_collapse_limit"),
+            from: get("from_collapse_limit"),
+            remaining: 0,
+        }
+    }
+
+    /// For an item of its own (a side of JOIN syntax, a FROM item).
+    pub(super) fn item(self) -> Limits {
+        Limits { remaining: 0, ..self }
+    }
+
+    /// For a side of a FROM list's comma: its left side continues the list when it is
+    /// another comma of it (`from_chain`), with this join's right side still to come.
+    pub(super) fn left_of_comma(self, left: &Plan) -> Limits {
+        Limits {
+            remaining: if from_chain(left) { self.remaining + 1 } else { 0 },
+            ..self
+        }
+    }
+}
+
+/// A FROM list's comma's joinlist from its sides' (deconstruct_recurse's FromExpr loop):
+/// the left side's list is the list so far when it continues the FROM list, else the
+/// list's first item.
+pub(super) fn comma_list(left: &Plan, ll: Vec<JItem>, rl: Vec<JItem>, lim: Limits) -> Vec<JItem> {
+    let list = if from_chain(left) { ll } else { from_item_list(Vec::new(), ll, lim.remaining + 1, lim.from) };
+    from_item_list(list, rl, lim.remaining, lim.from)
+}
 
 /// A FROM item of the group: a slice of the group's row.
 struct Leaf {
@@ -300,6 +424,9 @@ enum JNode {
         scansel: Option<(f64, f64, f64, f64)>,
         rows: f64,
         batches: u32,
+        /// A hash join costed with a clause's bucket statistics as an earlier hash path
+        /// left them (`Search::buckets`): the bucket size fraction and MCV frequency used.
+        bucket: Option<(f64, f64)>,
     },
 }
 
@@ -594,6 +721,15 @@ struct Search<'s, 'c, 'a> {
     /// `scansel`'s answers by (clause, outer side): every merge path over a clause asks
     /// (RestrictInfo's scansel_cache).
     scansels: std::cell::RefCell<std::collections::HashMap<(usize, bool), (f64, f64, f64, f64)>>,
+    /// A hash clause's inner side's (MCV frequency, bucket size fraction) by (clause, outer
+    /// side), as the first hash path costed over it found them for its table's buckets
+    /// (RestrictInfo's left_/right_bucketsize and mcvfreq, which final_cost_hashjoin
+    /// fills once and every later hash path over the clause reads, whatever its own
+    /// table's size: a clause first costed hashing a big table keeps that table's
+    /// answer for a small join hashed later).
+    buckets: std::cell::RefCell<std::collections::HashMap<(usize, bool), (f64, f64)>>,
+    /// The group's joinlist when it has sub-lists (`JItem`; None: one list of every leaf).
+    joinlist: Option<Vec<JItem>>,
     /// Per equivalence class with a constant that the restrictions of several items
     /// equate with it (`a.x = 0 AND b.y = 0`: one class, no join clause; or `t1.a = t4.a`
     /// with `t4.a = 1`, the join clause replaced by both restrictions), those items
@@ -5771,6 +5907,7 @@ impl Search<'_, '_, '_> {
                     scansel: None,
                     rows,
                     batches: 1,
+                    bucket: None,
                 },
                 rows,
                 startup: c.startup,
@@ -5801,6 +5938,7 @@ impl Search<'_, '_, '_> {
                 scansel: None,
                 rows: ex.rows,
                 batches: 1,
+                bucket: None,
             },
             rows: ex.rows,
             startup: c.startup,
@@ -5899,9 +6037,24 @@ impl Search<'_, '_, '_> {
         } else {
             others = hash.to_vec();
         }
+        // final_cost_hashjoin runs for a path add_path_precheck lets through
+        // (try_hashjoin_path, try_partial_hashjoin_path): only such a path leaves its
+        // clauses' bucket statistics behind. (A unique-ified inner side reads none.)
+        let unique_inner = matches!(ip.node, JNode::Unique { .. });
+        let fills = !unique_inner && {
+            let c0 = joins::hashjoin_initial(&op.input(), &ip.input(), keys.len(), shared, &self.g);
+            match part {
+                Some(_) => self.partial_precheck(ri, &c0),
+                None => self.precheck(ri, &c0, req),
+            }
+        };
+        let mut carried = false;
+        if unique_inner {
+            others.clear();
+        }
         for &(c, outer_is_a) in &others {
             let jv = inner_var(c, outer_is_a);
-            let (mcv, bs) = if let (Some(_), Some(d)) = (&jv.var, jv.distinct.filter(|d| *d >= 1.0)) {
+            let fresh = if let (Some(_), Some(d)) = (&jv.var, jv.distinct.filter(|d| *d >= 1.0)) {
                 // (A unique column (a single grouping key): as many values as rows.)
                 (0.0, if d > vb { 1.0 / vb } else { 1.0 / d })
             } else if jv.var.is_none() {
@@ -5914,6 +6067,14 @@ impl Search<'_, '_, '_> {
             } else {
                 joins::bucket_stats(&self.pl.cat, jv.var.as_ref(), jv.rel_rows, vb)
             };
+            let kept = self.buckets.borrow().get(&(c, outer_is_a)).copied();
+            let (mcv, bs) = kept.unwrap_or_else(|| {
+                if fills {
+                    self.buckets.borrow_mut().insert((c, outer_is_a), fresh);
+                }
+                fresh
+            });
+            carried |= (mcv, bs) != fresh;
             bucket.0 = bucket.0.min(bs);
             bucket.1 = bucket.1.min(mcv);
         }
@@ -5929,7 +6090,7 @@ impl Search<'_, '_, '_> {
                     + if ex.set == (1u32 << self.leaves.len()) - 1 { self.post } else { 0.0 },
             },
             // (A unique-ified inner side: one row per bucket.)
-            bucket: (!matches!(ip.node, JNode::Unique { .. })).then_some(bucket),
+            bucket: (!unique_inner).then_some(bucket),
             hash_tuples: costs::clamp_rows(inner_sel * op.rows * ip.rows),
             parallel: shared,
         };
@@ -5959,6 +6120,7 @@ impl Search<'_, '_, '_> {
                 scansel: None,
                 rows: prows,
                 batches,
+                bucket: carried.then_some(bucket),
             },
             rows: prows,
             startup: c.startup,
@@ -6026,6 +6188,35 @@ impl Search<'_, '_, '_> {
 
     /// add_path: a parameterized path into the join relation's list of them (compared
     /// with those of its parameterization only), else into its paths.
+    /// add_path_precheck of a join path without pathkeys, from its initial cost (a lower
+    /// bound): false when a kept path of the same parameterization is already fuzzily
+    /// cheaper in total (or has fewer disabled nodes) and, where startup cost counts
+    /// (consider_startup: an unparameterized path under a tuple fraction), in startup too.
+    fn precheck(&self, ri: usize, c: &joins::Cost, req: u32) -> bool {
+        let consider_startup = req == 0 && self.startup;
+        let list = if req != 0 { &self.rels[ri].param } else { &self.rels[ri].paths };
+        !list.iter().any(|old| {
+            old.req == req
+                && if old.disabled != c.disabled { c.disabled > old.disabled } else { c.total > old.total * FUZZ }
+                && (!consider_startup || c.startup > old.startup * FUZZ)
+        })
+    }
+
+    /// add_partial_path_precheck of a partial join path without pathkeys, from its initial
+    /// cost: against the relation's partial paths by total cost, then as add_path_precheck
+    /// with its total cost for the startup cost.
+    fn partial_precheck(&self, ri: usize, c: &joins::Cost) -> bool {
+        for (old, _) in &self.rels[ri].partial {
+            if c.total > old.total * FUZZ {
+                return false;
+            }
+            if old.total > c.total * FUZZ && old.keys.is_empty() {
+                return true;
+            }
+        }
+        self.precheck(ri, &joins::Cost { startup: c.total, ..*c }, 0)
+    }
+
     fn add_join_path(&mut self, ri: usize, jp: JP) {
         let startup = self.startup;
         if jp.req != 0 {
@@ -6207,6 +6398,7 @@ impl Search<'_, '_, '_> {
                 scansel: Some(scansel),
                 rows: prows,
                 batches: 1,
+                bucket: None,
             },
             rows: prows,
             startup: c.startup,
@@ -6242,9 +6434,36 @@ impl Search<'_, '_, '_> {
             self.par = None;
         }
         self.const_ecs = self.find_const_ecs();
+        let list = self.joinlist.take().unwrap_or_else(|| (0..n).map(JItem::Leaf).collect());
+        let top = self.join_list(&list, true)?;
+        self.partial_pass(top);
+        self.final_path(top)
+    }
+
+    /// make_rel_from_joinlist: the join relation of a joinlist's items, a sub-list's
+    /// relation made first and then one of the list's initial relations.
+    fn join_list(&mut self, list: &[JItem], top: bool) -> Option<usize> {
+        let mut initial = Vec::with_capacity(list.len());
+        for it in list {
+            initial.push(match it {
+                JItem::Leaf(l) => self.rel_index(1u32 << l)?,
+                JItem::List(sub) => self.join_list(sub, false)?,
+            });
+        }
+        if initial.len() == 1 {
+            return initial.pop();
+        }
+        self.join_search(initial, top)
+    }
+
+    /// standard_join_search over a list's initial relations (base relations, or join
+    /// relations of its sub-lists): the join relation of them all.
+    fn join_search(&mut self, initial: Vec<usize>, top: bool) -> Option<usize> {
+        let n = initial.len();
+        let full = initial.iter().fold(0u32, |m, &r| m | self.rels[r].set);
         // Rels of each level, in creation order.
         let mut levels: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
-        levels[1] = (0..n).collect();
+        levels[1] = initial;
         let has_clause = |s: &Search, a: u32, b: u32| {
             if s.general {
                 s.relevant_clause(a, b) || s.order_restriction(a, b)
@@ -6333,17 +6552,14 @@ impl Search<'_, '_, '_> {
             }
             levels[level] = (before..self.rels.len()).collect();
             // (generate_partitionwise_join_paths for each of the level's join relations,
-            // after their other paths.)
-            if level < n {
+            // after their other paths; the topmost one's when the group is planned.)
+            if level < n || !top {
                 for ri in before..self.rels.len() {
                     self.pw_rel_path(ri);
                 }
             }
         }
-        let full = (1u32 << n) - 1;
-        let top = self.rel_index(full)?;
-        self.partial_pass(top);
-        self.final_path(top)
+        self.rel_index(full)
     }
 
     /// The items whose restrictions equate one of their columns with the same
@@ -7030,6 +7246,7 @@ impl Search<'_, '_, '_> {
                 indexed,
                 scansel,
                 rows,
+                bucket,
                 ..
             } => {
                 // A right semi / anti join: the plan's left input (whose rows come out) is
@@ -7511,6 +7728,7 @@ impl Search<'_, '_, '_> {
                         hash_buckets: (*method == JoinMethod::Hash)
                             .then(|| joins::hash_table_size(inner.rows, inner.width, &self.g).0),
                         hash_inner: (*method == JoinMethod::Hash).then_some((inner.rows, inner.width)),
+                        hash_bucket: *bucket,
                         outer_first: *method == JoinMethod::Hash && outer.startup < inner.total,
                         memoize: match &inner.node {
                             JNode::Memoize {
@@ -7561,6 +7779,7 @@ impl Search<'_, '_, '_> {
                         alias_cols: 0,
                         tlist: self.tlist_order(p.set, &both),
                         explicit: false,
+                        from_top: false,
                         bound: 0,
                         bound_pushed: Vec::new(),
                         phv_outer_width: (!phv_params.is_empty()).then_some(outer.width),
@@ -7667,7 +7886,11 @@ fn gather(
     clauses: &mut Vec<(Expr, bool)>,
     top: bool,
     phvs: &mut Vec<(usize, Expr, u32, u32)>,
-    limit: usize,
+    lim: Limits,
+    // The subtree's joinlist (deconstruct_recurse's), appended; None: a side of JOIN
+    // syntax kept apart by join_collapse_limit is one leaf, planned as a group of its
+    // own (a tree of more items than a group holds).
+    mut jl: Option<&mut Vec<JItem>>,
 ) {
     // A pulled-up subquery's inner join computing PlaceHolderVars (an outer join above
     // nulled it as written): its relations are the group's.
@@ -7683,7 +7906,7 @@ fn gather(
         let first = leaves.len();
         match &**input {
             Plan::Filter { input: j, pred } if matches!(&**j, Plan::Join { kind: JoinKind::Inner, params, .. } if params.is_empty()) => {
-                gather(j, off, leaves, clauses, false, phvs, limit);
+                gather(j, off, leaves, clauses, false, phvs, lim, jl.as_deref_mut());
                 let mut parts = Vec::new();
                 conjuncts(pred.clone(), &mut parts);
                 for e in parts {
@@ -7691,10 +7914,13 @@ fn gather(
                 }
             }
             Plan::Filter { .. } => {
+                if let Some(jl) = jl {
+                    jl.push(JItem::Leaf(leaves.len()));
+                }
                 leaves.push((p.clone(), off));
                 return;
             }
-            j => gather(j, off, leaves, clauses, false, phvs, limit),
+            j => gather(j, off, leaves, clauses, false, phvs, lim, jl.as_deref_mut()),
         }
         let scope = (first..leaves.len()).fold(0u32, |m, i| m | (1u32 << i));
         for (i, e) in exprs.iter().enumerate() {
@@ -7722,21 +7948,41 @@ fn gather(
         // deconstruct_recurse: JOIN syntax whose sides together are more items than
         // join_collapse_limit isn't folded into one join problem; a side of several items
         // is a problem of its own (a leaf planned as its group).
-        let sizes = (inner_only && meta.explicit && limit != usize::MAX)
-            .then(|| (joinlist_len(left, limit), joinlist_len(right, limit)))
-            .filter(|(l, r)| l + r > limit);
+        let sizes = (inner_only && jl.is_none() && join_expr(meta))
+            .then(|| (joinlist_len(left, lim.join), joinlist_len(right, lim.join)))
+            .filter(|(l, r)| l + r > lim.join);
         if let Some((nl, nr)) = sizes {
             for (side, o, n) in [(left, off, nl), (right, off + nleft, nr)] {
                 if n > 1 {
                     leaves.push(((**side).clone(), o));
                 } else {
-                    gather(side, o, leaves, clauses, false, phvs, limit);
+                    gather(side, o, leaves, clauses, false, phvs, lim, None);
                 }
             }
         } else if inner_only {
-            gather(left, off, leaves, clauses, false, phvs, limit);
-            gather(right, off + nleft, leaves, clauses, false, phvs, limit);
+            match jl.as_deref_mut() {
+                Some(jl) => {
+                    let (mut ll, mut rl) = (Vec::new(), Vec::new());
+                    let jx = join_expr(meta);
+                    let llim = if jx { lim.item() } else { lim.left_of_comma(left) };
+                    gather(left, off, leaves, clauses, false, phvs, llim, Some(&mut ll));
+                    gather(right, off + nleft, leaves, clauses, false, phvs, lim.item(), Some(&mut rl));
+                    if jx {
+                        jl.extend(join_expr_list(ll, rl, lim.join));
+                    } else {
+                        jl.extend(comma_list(left, ll, rl, lim));
+                    }
+                }
+                None => {
+                    gather(left, off, leaves, clauses, false, phvs, lim, None);
+                    gather(right, off + nleft, leaves, clauses, false, phvs, lim, None);
+                }
+            }
         } else {
+            if let Some(jl) = jl.as_deref_mut() {
+                jl.push(JItem::Leaf(leaves.len()));
+                jl.push(JItem::Leaf(leaves.len() + 1));
+            }
             leaves.push(((**left).clone(), off));
             leaves.push(((**right).clone(), off + nleft));
         }
@@ -7807,7 +8053,7 @@ fn gather(
             || crate::sql::plan::phv_projection(input).is_some())
         && outerjoins::absorbable(pred)
     {
-        gather(input, off, leaves, clauses, false, phvs, limit);
+        gather(input, off, leaves, clauses, false, phvs, lim, jl);
         let mut parts = Vec::new();
         conjuncts(pred.clone(), &mut parts);
         for e in parts {
@@ -7815,7 +8061,16 @@ fn gather(
         }
         return;
     }
+    if let Some(jl) = jl {
+        jl.push(JItem::Leaf(leaves.len()));
+    }
     leaves.push((p.clone(), off));
+}
+
+/// An inner join that is JOIN syntax (a JoinExpr, which join_collapse_limit asks about):
+/// written so, or an outer join reduce_outer_joins made an inner one.
+pub(super) fn join_expr(meta: &JoinMeta) -> bool {
+    meta.explicit || meta.written_kind.is_some_and(|k| k != JoinKind::Inner)
 }
 
 /// The equalities as written its joins distribute (`JoinMeta::ec_written`), over the
@@ -7891,7 +8146,7 @@ fn joinlist_len(p: &Plan, limit: usize) -> usize {
             ..
         } if params.is_empty() && meta.from_call.is_none() => {
             let n = joinlist_len(left, limit) + joinlist_len(right, limit);
-            if meta.explicit && n > limit { 2 } else { n }
+            if join_expr(meta) && n > limit { 2 } else { n }
         }
         Plan::Filter { input, pred }
             if matches!(&**input, Plan::Join { kind: JoinKind::Inner, params, meta, .. } if params.is_empty() && meta.from_call.is_none())
@@ -8010,7 +8265,7 @@ impl Planner<'_, '_> {
             return false;
         }
         remember_equalities(input, self.ctx);
-        let Some(g) = outerjoins::gather_group(input, &[]) else {
+        let Some(g) = outerjoins::gather_group(input, &[], Limits::read(self.ctx)) else {
             return false;
         };
         if g.sjs.is_empty() {
@@ -8767,7 +9022,11 @@ impl Planner<'_, '_> {
         let mut laterals: Vec<(usize, Vec<Expr>)> = Vec::new();
         let mut group_phvs: Vec<(usize, Expr, u32, u32)> = Vec::new();
         let mut group_kept: Vec<Vec<usize>> = Vec::new();
-        let (mut sjs, mut clause_meta, general) = match outerjoins::gather_group(p, &extra) {
+        // (join_collapse_limit, from_collapse_limit: JOIN syntax or a subquery's FROM list
+        // that would make a longer list keeps its tree.)
+        let limit = Limits::read(self.ctx);
+        let mut joinlist: Vec<JItem> = Vec::new();
+        let (mut sjs, mut clause_meta, general) = match outerjoins::gather_group(p, &extra, limit) {
             // (Or LATERAL items among more than two inner-joined ones: the join order
             // the references allow.)
             // (Or PlaceHolderVars to evaluate at its joins.)
@@ -8780,6 +9039,7 @@ impl Planner<'_, '_> {
             {
                 raw_leaves = g.leaves;
                 raw_clauses = g.clauses;
+                joinlist = g.joinlist;
                 laterals = g.laterals;
                 group_phvs = g.phvs;
                 group_kept = g.kept;
@@ -8798,21 +9058,19 @@ impl Planner<'_, '_> {
                     return None;
                 }
                 GATHER_FAILED.with(|f| f.set(false));
-                // (join_collapse_limit below the reorder limit: JOIN syntax keeps its tree.)
-                let limit = self
-                    .ctx
-                    .sess
-                    .settings
-                    .borrow()
-                    .get_raw("join_collapse_limit")
-                    .and_then(|v| v.parse::<usize>().ok())
-                    .filter(|&l| l < COLLAPSE_LIMIT)
-                    .map_or(usize::MAX, |l| l.max(1));
                 if let Some(g) = flat {
                     raw_leaves = g.leaves.clone();
                     raw_clauses = g.clauses.clone();
+                    joinlist = g.joinlist.clone();
                 } else {
-                    gather(p, 0, &mut raw_leaves, &mut raw_clauses, true, &mut group_phvs, limit);
+                    gather(p, 0, &mut raw_leaves, &mut raw_clauses, true, &mut group_phvs, limit, Some(&mut joinlist));
+                    // (More items than a group holds: JOIN syntax's sides join_collapse_limit
+                    // keeps apart are leaves, each planned as its own group.)
+                    if raw_leaves.len() > MAX_ITEMS {
+                        (raw_leaves, raw_clauses, group_phvs) = Default::default();
+                        gather(p, 0, &mut raw_leaves, &mut raw_clauses, true, &mut group_phvs, limit, None);
+                        joinlist = (0..raw_leaves.len()).map(JItem::Leaf).collect();
+                    }
                 }
                 if GATHER_FAILED.with(|f| f.replace(false)) {
                     return None;
@@ -8847,6 +9105,7 @@ impl Planner<'_, '_> {
                     && ts.table.oid == t
                 {
                     raw_leaves.swap(0, 1);
+                    joinlist = vec![JItem::Leaf(0), JItem::Leaf(1)];
                     if kind == JoinKind::Right {
                         kind = JoinKind::Left;
                     }
@@ -8875,7 +9134,7 @@ impl Planner<'_, '_> {
                 (Vec::new(), Vec::new(), false)
             }
         };
-        if raw_leaves.len() < 2 || raw_leaves.len() > COLLAPSE_LIMIT {
+        if raw_leaves.len() < 2 || raw_leaves.len() > MAX_ITEMS {
             return None;
         }
         // distribute_qual_to_rels: a clause of an inner join over one item's columns (a
@@ -9010,6 +9269,9 @@ impl Planner<'_, '_> {
                         .expect("remapping a LATERAL reference");
                 }
             }
+            for &(r, _) in &merges {
+                joinlist = joinlist_without(std::mem::take(&mut joinlist), r);
+            }
             for &(r, k) in &merges {
                 let remap = |m: u32| {
                     let m = if m >> r & 1 == 1 { (m | 1 << k) & !(1 << r) } else { m };
@@ -9084,6 +9346,16 @@ impl Planner<'_, '_> {
         }
         if raw_leaves.len() == 1 {
             return self.single_leaf(p, raw_leaves, raw_clauses, &needed, &alias, width);
+        }
+        // (A join problem of geqo_threshold items or more is the genetic optimizer's with
+        // geqo on, not this search's: left as written, as every group of more than eight
+        // items was.)
+        {
+            let widest = joinlist_widest(&joinlist);
+            let (geqo, threshold) = geqo_settings(self.ctx);
+            if geqo && widest >= threshold && widest > 8 {
+                return None;
+            }
         }
         let needed = &needed[..];
         let mut leaf_of = vec![0usize; gw];
@@ -9172,6 +9444,8 @@ impl Planner<'_, '_> {
             derives: Default::default(),
             ppi: Default::default(),
             scansels: Default::default(),
+            buckets: Default::default(),
+            joinlist: joinlist_nested(&joinlist).then_some(joinlist),
             const_ecs: Vec::new(),
             xm: Vec::new(),
             kept_at: group_kept,
