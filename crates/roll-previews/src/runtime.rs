@@ -3599,6 +3599,23 @@ fn network_name(preview: &str) -> String {
     format!("roll-previews-net-{}", preview.trim_start_matches("pv_"))
 }
 
+/// Every IPv4 subnet a Docker network on this host holds. A network removed since the listing
+/// (another preview's, another product's) is "not found" and holds none: docker still prints the
+/// others' and exits 1, and they count.
+async fn used_subnets() -> anyhow::Result<Vec<(u32, u8)>> {
+    let ids = code_preview::docker::docker(&["network", "ls", "-q"]).await?;
+    let ids: Vec<&str> = ids.split_whitespace().collect();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let out = tokio::process::Command::new("docker").args(["network", "inspect", "-f", "{{range .IPAM.Config}}{{.Subnet}} {{end}}"]).args(&ids).stdin(std::process::Stdio::null()).output().await?;
+    let errors = String::from_utf8_lossy(&out.stderr);
+    if !out.status.success() && errors.lines().any(|l| !l.trim().is_empty() && !l.contains("not found")) {
+        anyhow::bail!("docker network inspect: {}", errors.trim());
+    }
+    Ok(roll_net::subnets::parse(&String::from_utf8_lossy(&out.stdout)))
+}
+
 /// The preview's own network, made `--internal` (no route out) on a /26 of `pool` if it isn't
 /// there yet, with its gateway (where its containers reach roll's products).
 async fn preview_network(preview: &str, pool: roll_net::subnets::Pool) -> anyhow::Result<code_preview::isolation::Network> {
@@ -3612,9 +3629,7 @@ async fn preview_network(preview: &str, pool: roll_net::subnets::Pool) -> anyhow
     // and the create: the next free one then. Two starts at once may both make this one: the
     // second's "already exists" is fine.
     for _ in 0..3 {
-        let ids = docker(&["network", "ls", "-q"]).await?;
-        let ids: Vec<&str> = ids.split_whitespace().collect();
-        let used = if ids.is_empty() { Vec::new() } else { roll_net::subnets::parse(&docker(&[&["network", "inspect", "-f", "{{range .IPAM.Config}}{{.Subnet}} {{end}}"][..], &ids[..]].concat()).await?) };
+        let used = used_subnets().await?;
         let subnet = pool.free_for(preview, &used).ok_or_else(|| anyhow::anyhow!("no /{} left in previews' range {pool} (ROLL_PREVIEWS_NETWORKS)", roll_net::subnets::PREFIX))?;
         let mut args: Vec<String> = vec!["network".into(), "create".into(), "--internal".into(), "--subnet".into(), subnet.clone(), "--label".into(), format!("{}=preview", code_preview::docker::LABEL)];
         if let Some(l) = code_preview::docker::home_label() {
