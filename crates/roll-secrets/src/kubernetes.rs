@@ -5,6 +5,12 @@
 //! (`role_rules`: a ServiceAccount, a Role or ClusterRole with those rules and its binding, all
 //! named `roll-<lease>` and labelled with the lease, deleted when it ends).
 //!
+//! A cluster's registration says where its links may reach, as Vault's roles'
+//! `allowed_kubernetes_namespaces` do: the namespaces a link may name and whether a generated role
+//! may be cluster-wide, set by a project admin. A folder admin linking a key to it chooses only
+//! inside them. A cluster registered before allowlists reaches any namespace, cluster-wide too,
+//! until a project admin sets them (health's `kubernetes_unscoped`).
+//!
 //! The cluster's API server is a URL the tenant chose: every call is rolld's
 //! ([`Deliver::request_trusting`]): HTTPS to a public address, no redirects, a timeout, a bounded
 //! answer, and the registration's own CA trusted for that cluster's calls only. The admin token
@@ -20,7 +26,7 @@ use crate::access::{Action, Caller, Scope};
 use crate::crypto::Keyring;
 use crate::links::{Field, Issued, Link, LinkProvider, Mode};
 use crate::sinks::Deliver;
-use crate::{Error, Result, Secrets, Value, audit, names};
+use crate::{Error, Result, Secrets, Value, audit, from_json, names};
 use code_sql::{Db, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
@@ -37,9 +43,15 @@ CREATE TABLE IF NOT EXISTS kubernetes_clusters (
     ca BLOB,
     created_at INTEGER NOT NULL,
     created_by TEXT NOT NULL,
+    namespaces TEXT,
+    cluster_wide INTEGER NOT NULL DEFAULT 1,
     UNIQUE (project_id, name)
 ) WITHOUT ROWID;
 ";
+
+/// Columns added after the table: a row from before them reaches any namespace, cluster-wide too
+/// (`namespaces` NULL, `cluster_wide` 1), as it did, until a project admin sets them.
+pub(crate) const COLUMNS: &[(&str, &str)] = &[("namespaces", "TEXT"), ("cluster_wide", "INTEGER NOT NULL DEFAULT 1")];
 
 pub(crate) const KIND: &str = "kubernetes";
 /// The most of an API server's answer read: a TokenRequest's is a token (a few KiB) and its spec.
@@ -57,8 +69,30 @@ pub struct KubernetesCluster {
     pub api_url: String,
     /// Whether calls trust the cluster's own CA (sealed, never shown) rather than public roots.
     pub has_ca: bool,
+    /// The namespaces its links may name: a name, a prefix and `*` (`team-*`), or `*`. `None`:
+    /// registered before allowlists, so any, until a project admin sets them.
+    pub namespaces: Option<Vec<String>>,
+    /// Whether a link's generated role may be a ClusterRole (`cluster_wide`).
+    pub cluster_wide: bool,
     pub created_at: i64,
     pub created_by: String,
+}
+
+impl KubernetesCluster {
+    const COLUMNS: &str = "id, name, api_url, ca IS NOT NULL, namespaces, cluster_wide, created_at, created_by";
+
+    fn row(r: &code_sql::Row<'_>) -> code_sql::Result<KubernetesCluster> {
+        Ok(KubernetesCluster {
+            id: r.get(0)?,
+            name: r.get(1)?,
+            api_url: r.get(2)?,
+            has_ca: r.get::<_, i64>(3)? != 0,
+            namespaces: r.get::<_, Option<String>>(4)?.map(|n| from_json(&n)),
+            cluster_wide: r.get::<_, i64>(5)? != 0,
+            created_at: r.get(6)?,
+            created_by: r.get(7)?,
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -73,6 +107,71 @@ pub struct NewKubernetesCluster {
     /// A service account token roll manages the cluster with: it may `create` `serviceaccounts/token`
     /// (and, for `role_rules` links, create and delete ServiceAccounts, Roles and RoleBindings).
     pub token: Value,
+    /// The namespaces links may name ([`KubernetesCluster::namespaces`]): required.
+    #[serde(default)]
+    pub namespaces: Option<Vec<String>>,
+    /// Whether links' generated roles may be cluster-wide (default not).
+    #[serde(default)]
+    pub cluster_wide: bool,
+}
+
+/// `PATCH …/kubernetes/{id}`: what the cluster's links may reach. A cluster registered before
+/// allowlists takes `namespaces` first, and its `cluster_wide` is then `false` unless it says so.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KubernetesClusterChange {
+    #[serde(default)]
+    pub namespaces: Option<Vec<String>>,
+    #[serde(default)]
+    pub cluster_wide: Option<bool>,
+}
+
+/// The most entries in a cluster's `namespaces`.
+const NAMESPACES_MAX: usize = 64;
+
+/// A cluster's `namespaces`, checked and sorted: each a namespace's name, a prefix of one and `*`
+/// (`team-*`), or `*` (any).
+fn namespaces(list: Option<Vec<String>>) -> Result<Vec<String>> {
+    // A prefix is what starts a name: one more letter makes it one.
+    let ok = |p: &String| match p.strip_suffix('*') {
+        Some(prefix) => prefix.is_empty() || label(&format!("{prefix}a")),
+        None => label(p),
+    };
+    match list {
+        Some(mut l) if (1..=NAMESPACES_MAX).contains(&l.len()) && l.iter().all(ok) => {
+            l.sort();
+            l.dedup();
+            Ok(l)
+        }
+        _ => Err(Error::BadRequest(format!("namespaces is a list of 1 to {NAMESPACES_MAX} namespaces the cluster's links may name: a name (ci), a prefix and * (team-*), or * for any"))),
+    }
+}
+
+/// Where a cluster's links may reach, as a project admin set it.
+struct Allowed {
+    /// `None`: registered before allowlists (any namespace).
+    namespaces: Option<Vec<String>>,
+    cluster_wide: bool,
+}
+
+impl Allowed {
+    fn new(namespaces: Option<String>, cluster_wide: i64) -> Allowed {
+        Allowed { namespaces: namespaces.map(|n| from_json(&n)), cluster_wide: cluster_wide != 0 }
+    }
+
+    /// Why cluster `name` refuses what `w` asks for, if it does.
+    fn refuses(&self, name: &str, w: &Want) -> Option<String> {
+        let names = |p: &String| p.strip_suffix('*').map_or(*p == w.namespace, |prefix| w.namespace.starts_with(prefix));
+        if let Some(list) = &self.namespaces
+            && !list.iter().any(names)
+        {
+            return Some(format!("Kubernetes cluster {name} doesn't allow namespace {}: its links may name {} (a project admin sets that on the cluster)", w.namespace, list.join(", ")));
+        }
+        if matches!(w.account, Account::Generated { cluster_wide: true, .. }) && !self.cluster_wide {
+            return Some(format!("Kubernetes cluster {name} doesn't allow cluster-wide roles: role_rules make a Role in the namespace (a project admin allows cluster_wide on the cluster)"));
+        }
+        None
+    }
 }
 
 fn aad(project: &str, id: &str, what: &str) -> String {
@@ -290,6 +389,7 @@ struct Opened {
     api_url: String,
     token: Value,
     ca: Option<Value>,
+    allowed: Allowed,
 }
 
 impl Opened {
@@ -341,20 +441,22 @@ pub(crate) struct Provider {
 
 impl Provider {
     fn open(&self, id: &str) -> Result<Opened> {
-        type Row = (String, String, String, Vec<u8>, Option<Vec<u8>>, String);
+        type Row = (String, String, String, Vec<u8>, Option<Vec<u8>>, String, Allowed);
         let row: Option<Row> = self.db.read(|c| {
             Ok::<_, Error>(
-                c.query_row("SELECT k.project_id, k.name, k.api_url, k.token, k.ca, p.dek FROM kubernetes_clusters k JOIN projects p ON p.project_id = k.project_id WHERE k.id = ?", [id], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
-                })
+                c.query_row(
+                    "SELECT k.project_id, k.name, k.api_url, k.token, k.ca, p.dek, k.namespaces, k.cluster_wide FROM kubernetes_clusters k JOIN projects p ON p.project_id = k.project_id WHERE k.id = ?",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, Allowed::new(r.get(6)?, r.get(7)?))),
+                )
                 .optional()?,
             )
         })?;
-        let (project, name, api_url, token, ca, dek) = row.ok_or_else(|| Error::Link(format!("Kubernetes cluster {id} doesn't exist any more")))?;
+        let (project, name, api_url, token, ca, dek, allowed) = row.ok_or_else(|| Error::Link(format!("Kubernetes cluster {id} doesn't exist any more")))?;
         let inner = self.unwrap.inner(&project, &dek)?;
         let (dek, _) = self.keys.open_dek(&project, &inner)?;
         let ca = ca.map(|ca| dek.open(&aad(&project, id, "ca"), &ca)).transpose()?;
-        Ok(Opened { name, api_url, token: dek.open(&aad(&project, id, "token"), &token)?, ca })
+        Ok(Opened { name, api_url, token: dek.open(&aad(&project, id, "token"), &token)?, ca, allowed })
     }
 
     /// A TokenRequest for `sa` in the link's namespace, expiring with the lease: the token and its
@@ -458,6 +560,10 @@ impl LinkProvider for Provider {
         let w = want(link)?;
         let ttl = ttl_minutes.min(TTL_MAX);
         let o = self.open(r#ref)?;
+        // Checked again at each issue: a project admin may have narrowed the cluster since.
+        if let Some(why) = o.allowed.refuses(&o.name, &w) {
+            return Err(Error::Link(why));
+        }
         let (sa, made) = match &w.account {
             Account::Existing(sa) => (sa.clone(), None),
             Account::Generated { rules, cluster_wide } => {
@@ -504,6 +610,14 @@ impl LinkProvider for Provider {
 
     fn check(&self, link: &Link) -> Result<()> {
         let w = want(link)?;
+        let cluster = self.db.read(|c| {
+            Ok::<_, Error>(c.query_row("SELECT name, namespaces, cluster_wide FROM kubernetes_clusters WHERE id = ?", [&link.r#ref], |r| Ok((r.get::<_, String>(0)?, Allowed::new(r.get(1)?, r.get(2)?)))).optional()?)
+        })?;
+        if let Some((name, allowed)) = cluster
+            && let Some(why) = allowed.refuses(&name, &w)
+        {
+            return Err(Error::BadRequest(why));
+        }
         if link.option_u64("ttl_minutes").is_some_and(|t| t > TTL_MAX) {
             let why = match w.account {
                 Account::Existing(_) => "an existing service account's token can't be revoked before it expires",
@@ -519,11 +633,7 @@ impl Secrets {
     pub fn kubernetes_clusters(&self, project: &str, caller: &Caller) -> Result<Vec<KubernetesCluster>> {
         caller.need(Action::Read, &Scope::project(project))?;
         self.project(project)?;
-        self.db.read(|c| {
-            Ok(c.query("SELECT id, name, api_url, ca IS NOT NULL, created_at, created_by FROM kubernetes_clusters WHERE project_id = ? ORDER BY name", [project], |r| {
-                Ok(KubernetesCluster { id: r.get(0)?, name: r.get(1)?, api_url: r.get(2)?, has_ca: r.get::<_, i64>(3)? != 0, created_at: r.get(4)?, created_by: r.get(5)? })
-            })?)
-        })
+        self.db.read(|c| Ok(c.query(&format!("SELECT {} FROM kubernetes_clusters WHERE project_id = ? ORDER BY name", KubernetesCluster::COLUMNS), [project], KubernetesCluster::row)?))
     }
 
     /// Register a cluster, after its API server took the admin token.
@@ -544,12 +654,13 @@ impl Secrets {
         if ca.as_ref().is_some_and(|c| c.len() > 64 * 1024 || !c.contains("-----BEGIN CERTIFICATE-----")) {
             return Err(Error::BadRequest("ca_pem is the cluster's CA certificates, PEM (64 KiB at most)".into()));
         }
+        let allowed = namespaces(n.namespaces)?;
         let token = n.token.expose().trim();
         if token.is_empty() || token.len() > 16 * 1024 || token.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err(Error::BadRequest("token is a service account token (16 KiB at most)".into()));
         }
         let token = Value::new(token);
-        let probe = Opened { name: n.name.clone(), api_url: api_url.clone(), token: token.clone(), ca: ca.clone().map(Value::new) };
+        let probe = Opened { name: n.name.clone(), api_url: api_url.clone(), token: token.clone(), ca: ca.clone().map(Value::new), allowed: Allowed { namespaces: None, cluster_wide: false } };
         // Discovery answers any valid token: the address, the TLS trust and the token, proven.
         let (status, _) = probe.call(deliver.as_ref(), "GET", "/api", None).map_err(|e| Error::BadRequest(format!("roll couldn't reach {}: {e}", probe.name)))?;
         if status != 200 {
@@ -565,18 +676,46 @@ impl Secrets {
         let sealed_token = dek.seal(&aad(project, &id, "token"), &token);
         let sealed_ca = ca.map(|c| dek.seal(&aad(project, &id, "ca"), &Value::new(c)));
         let now = self.db.now_ms()?;
-        let k = KubernetesCluster { id: id.clone(), name: n.name, api_url, has_ca: sealed_ca.is_some(), created_at: now, created_by: caller.made_by().to_string() };
+        let k = KubernetesCluster { id: id.clone(), name: n.name, api_url, has_ca: sealed_ca.is_some(), namespaces: Some(allowed), cluster_wide: n.cluster_wide, created_at: now, created_by: caller.made_by().to_string() };
         self.db.write(|c| {
             if c.query_row("SELECT 1 FROM kubernetes_clusters WHERE project_id = ? AND name = ?", [project, &k.name], |_| Ok(())).optional()?.is_some() {
                 return Err(Error::Conflict("exists", format!("a Kubernetes cluster named {} exists", k.name)));
             }
             c.execute(
-                "INSERT INTO kubernetes_clusters (id, project_id, name, api_url, token, ca, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                params![id, project, k.name, k.api_url, sealed_token, sealed_ca, now, k.created_by],
+                "INSERT INTO kubernetes_clusters (id, project_id, name, api_url, token, ca, namespaces, cluster_wide, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![id, project, k.name, k.api_url, sealed_token, sealed_ca, k.namespaces.as_ref().map(|n| json!(n).to_string()), i64::from(k.cluster_wide), now, k.created_by],
             )?;
-            audit::record(c, self.keys()?, project, caller, "kubernetes.add", None, None, &[], &format!("added Kubernetes cluster {} ({host})", k.name), now)
+            audit::record(c, self.keys()?, project, caller, "kubernetes.add", None, None, &[], &format!("added Kubernetes cluster {} ({host}){}", k.name, reach(&k)), now)
         })?;
         Ok(k)
+    }
+
+    /// Change where a cluster's links may reach (`PATCH …/kubernetes/{id}`, project `admin`, as
+    /// registering it is). Links already set outside it are refused at their next issue.
+    pub fn update_kubernetes_cluster(&self, project: &str, id: &str, ch: KubernetesClusterChange, caller: &Caller) -> Result<KubernetesCluster> {
+        caller.need(Action::Admin, &Scope::project(project))?;
+        self.project(project)?;
+        let allowed = ch.namespaces.map(|n| namespaces(Some(n))).transpose()?.map(|n| json!(n).to_string());
+        if allowed.is_none() && ch.cluster_wide.is_none() {
+            return Err(Error::BadRequest("change namespaces, cluster_wide or both".into()));
+        }
+        let now = self.db.now_ms()?;
+        self.db.write(|c| {
+            let had: Option<String> = c
+                .query_row("SELECT namespaces FROM kubernetes_clusters WHERE id = ? AND project_id = ?", [id, project], |r| r.get(0))
+                .optional()?
+                .ok_or_else(|| Error::NotFound(format!("no Kubernetes cluster {id}")))?;
+            // One from before allowlists takes them whole: cluster-wide roles only when asked for.
+            let cluster_wide = match (&had, &allowed) {
+                (None, None) => return Err(Error::BadRequest("this cluster was registered before namespace allowlists: set its namespaces".into())),
+                (None, Some(_)) => Some(ch.cluster_wide.unwrap_or(false)),
+                _ => ch.cluster_wide,
+            };
+            c.execute("UPDATE kubernetes_clusters SET namespaces = COALESCE(?, namespaces), cluster_wide = COALESCE(?, cluster_wide) WHERE id = ?", params![allowed, cluster_wide.map(i64::from), id])?;
+            let k = c.query_row(&format!("SELECT {} FROM kubernetes_clusters WHERE id = ?", KubernetesCluster::COLUMNS), [id], KubernetesCluster::row)?;
+            audit::record(c, self.keys()?, project, caller, "kubernetes.update", None, None, &[], &format!("set Kubernetes cluster {}'s reach{}", k.name, reach(&k)), now)?;
+            Ok(k)
+        })
     }
 
     /// Delete a cluster no key links to and no live lease came from.
@@ -601,9 +740,21 @@ impl Secrets {
         })
     }
 
+    /// The project's clusters registered before namespace allowlists, by name: any folder admin's
+    /// link reaches any namespace there, cluster-wide too (health's `kubernetes_unscoped`).
+    pub(crate) fn kubernetes_unscoped(&self, project: &str) -> Result<Vec<String>> {
+        self.db.read(|c| Ok(c.query("SELECT name FROM kubernetes_clusters WHERE project_id = ? AND namespaces IS NULL ORDER BY name", [project], |r| r.get(0))?))
+    }
+
     /// The project's clusters, as link targets' (kind, ref).
     pub(crate) fn kubernetes_refs(&self, project: &str) -> Result<Vec<(String, String)>> {
         self.db.read(|c| Ok(c.query("SELECT id, name FROM kubernetes_clusters WHERE project_id = ? ORDER BY name", [project], |r| Ok((r.get(0)?, r.get(1)?)))?))
     }
 }
 
+
+/// What an audit row says a cluster's links may reach.
+fn reach(k: &KubernetesCluster) -> String {
+    let roles = if k.cluster_wide { ", cluster-wide roles allowed" } else { "" };
+    k.namespaces.as_ref().map(|n| format!(": namespaces {}{roles}", n.join(", "))).unwrap_or_default()
+}

@@ -1460,7 +1460,9 @@ whoever reads the whole project; under a policy that keeps `leaks.rotate` manage
 `credential_expires_at`, listed by its name with `environment` empty, never with the credential),
 `certificate_expiring` (a certificate a project CA signed for a CSR that ends
 within two weeks: links' certificates are replaced by roll, a CSR's only by whoever asked; `key` is
-its names, `path` its CA), `operator_made` (a sync, a workload identity, a folder shared with
+its names, `path` its CA), `kubernetes_unscoped` (a Kubernetes cluster registered before namespace
+allowlists, `key` its name: a link to it may name any namespace and make cluster-wide roles until a
+project admin sets its namespaces; ["Kubernetes service-account tokens"](#kubernetes-service-account-tokens)), `operator_made` (a sync, a workload identity, a folder shared with
 another project (`key` the project), an open secret request or share link, a gateway, a live ACME
 binding, or a live placeholder, made as the operator account: "made by the
 operator account: re-save to bind it to a person"; or a personal value the operator account was
@@ -3111,9 +3113,9 @@ sweeper:
 A short-lived token of a Kubernetes service account for each lease, as Vault's Kubernetes secrets
 engine gives, so a pod, a CI job or a person gets cluster access for minutes rather than a token
 that never expires.
-- **Register a cluster** (`POST …/kubernetes {name, api_url, ca_pem?, token}`, `admin`; `roll
-  secrets kubernetes-clusters add NAME API_URL [--ca FILE]` with the token on stdin, or the
-  dashboard's Credentials tab). `token` is a service account token roll manages the cluster with: for
+- **Register a cluster** (`POST …/kubernetes {name, api_url, ca_pem?, token, namespaces,
+  cluster_wide?}`, `admin`; `roll secrets kubernetes-clusters add NAME API_URL --namespace NS…
+  [--cluster-wide] [--ca FILE]` with the token on stdin, or the dashboard's Credentials tab). `token` is a service account token roll manages the cluster with: for
   links to existing service accounts it needs `create` on `serviceaccounts/token` in the namespaces
   links name, and nothing more (a ClusterRole with that one rule, bound per namespace); links with
   `role_rules` need more (["Generated roles"](#generated-roles), below). `api_url` is the API server's `https://`
@@ -3125,10 +3127,28 @@ that never expires.
   URL and whether there's a CA, never either. Registering calls `GET /api` with the token first:
   the address, the TLS trust and the token must all work. A cluster a key links to, or with a
   lease still live, can't be deleted (409).
+- **Where its links may reach** is the registration's, as Vault's roles carry
+  `allowed_kubernetes_namespaces` (https://developer.hashicorp.com/vault/api-docs/secret/kubernetes):
+  linking a key to the cluster takes `admin` on that key's folder only, so a folder admin chooses
+  only inside what the project admin allowed.
+  - `namespaces` (required, 1 to 64): the namespaces links may name, each a name (`ci`), a prefix
+    and `*` (`team-*`: `team-a`, `team-b`…), or `*` for any.
+  - `cluster_wide` (default `false`): whether links' `role_rules` may make cluster-wide roles.
+    A namespace allowed lets links use any existing service account in it, with the roles it has
+    in the cluster: allow only namespaces whose accounts any of the project's folder admins may use.
+  - A link outside them is refused when it's written (400 naming the cluster), and again at each
+    issue (a problem on the resolve), so narrowing the cluster stops links already set.
+  - `PATCH …/kubernetes/{id} {namespaces?, cluster_wide?}` (`admin` on the project, as registering
+    is; `roll secrets kubernetes-clusters set ID [--namespace NS…] [--cluster-wide true|false]`)
+    changes them; `namespaces` replaces the whole list.
+  - A cluster registered before allowlists (`namespaces: null`) still reaches any namespace,
+    cluster-wide too, so the deploys that use it keep working; health flags it
+    (`kubernetes_unscoped`) until a project admin sets its namespaces, which also sets
+    `cluster_wide` to `false` unless that edit says otherwise.
 - **Link a key** to the cluster in `dynamic` mode (the only mode), naming in the options either an
   existing service account or the rules of a role made per lease: `{kind: "kubernetes", ref:
   "kube_…", field: "token", mode: "dynamic", options}`, where `options` are:
-  - `namespace`: the service account's namespace (a Kubernetes name).
+  - `namespace`: the service account's namespace (a Kubernetes name), one the cluster allows.
   - `service_account`: an existing service account there; or
   - `role_rules`: Kubernetes PolicyRules (`[{apiGroups, resources, verbs, resourceNames?}]`, 1 to
     32 rules, at most 32 entries per list, Kubernetes' name rules; `""` is the core group and `*`
@@ -3136,7 +3156,7 @@ that never expires.
     service account made per lease ([below](#generated-roles)). `service_account` and
     `role_rules` are exclusive: a link with both, or neither, is refused when it's written (400).
   - `cluster_wide`: with `role_rules`, a ClusterRole and ClusterRoleBinding rather than a Role and
-    RoleBinding (default `false`).
+    RoleBinding (default `false`; only on a cluster that allows `cluster_wide`).
   - `audiences`: up to 10 audiences for the token (the API server's own when unset).
   - `ttl_minutes`: the lease's TTL (15 to 1440).
 
@@ -3966,7 +3986,7 @@ roll secrets aws-users ls | add NAME USER --role ROLE | rm ID
 roll secrets clouds  ls | add-gcp NAME --audience A --service-account SA | add-azure NAME --tenant T --client-id C [--scope S] | rm ID
 roll secrets issuer rotate [--now --retire KID]   # the operator's: the next key now; --now --retire pulls a leaked one
 roll secrets policy get | set [--production-approvals N] [--leaks-managed] [--sync-kinds K,…] [--no-stored-cloud-keys] [--max-token-days D]   # the operator's ("Guardrails"); get lists every exception too, set replaces it
-roll secrets kubernetes-clusters ls | add NAME API_URL [--ca FILE] (admin token on stdin) | rm ID
+roll secrets kubernetes-clusters ls | add NAME API_URL --namespace NS… [--cluster-wide] [--ca FILE] (admin token on stdin) | set ID [--namespace NS…] [--cluster-wide true|false] | rm ID
 roll secrets cas     ls | add NAME --domain D… [--allow-ip] [--max-days N] | cert ID | sign ID [CSR|-] [--days N] [--chain]
                      | certs ID | revoke ID SERIAL | rm ID
                      | acme eab add ID [--name D…] [--days N] [--label L] | acme eab ls ID | acme eab rm ID EAB
@@ -5144,15 +5164,18 @@ the binding, issues placeholders, decides each swap and audits it, and ships the
 - **The response scrub (`roll_secrets::proxy::Scrub`).** No I/O. A bound host that echoes what it's
   sent (a request id, a debug endpoint) would hand the value back to the code that never held it.
   - It holds the forms of each value swapped into the request: as is, base64 (standard and URL-safe,
-    padded or not) and percent-encoded (upper and lower case hex). A value under 8 bytes isn't
-    looked for: it would match ordinary bytes, and every match ends the placeholder.
+    padded or not), percent-encoded (upper and lower case hex), and inside a JSON string: serde's
+    escapes (`"`, `\`, control characters), that with `/` as `\/` (PHP's `json_encode` default), and
+    that with `<`, `>`, `&`, U+2028 and U+2029 as `\u003c`… (Go's `encoding/json`), each only where it
+    differs from the others. A value under 8 bytes isn't looked for: it would match ordinary bytes,
+    and every match ends the placeholder.
   - `headers(&HeaderMap)` looks at each response header's name and value; `chunk(&[u8])` at the body
     as it arrives, carrying the last (longest form − 1) bytes over, so a value split between two
     reads is still found. Each answers `Err(Echoed { key, host, placeholder })`, the key, the host
     and the placeholder's record, never the value or the placeholder, and keeps answering it.
   - The forms live in memory only: `Debug` shows none, and they're wiped on drop. It's bounded by the
-    filter's limits (16 placeholders, 16 KiB per value), and a response costs one pass per form
-    over its bytes.
+    filter's limits (16 placeholders, 16 KiB per value; ten forms per value at most, none over six
+    times its length), and a response costs one pass per form over its bytes.
   - `Secrets::echoed(placeholder, host)` (in process only; no HTTP route) ends the placeholder (a
     host that echoes once will again) and records a `secrets.alert` row ("api.example.com echoed
     STRIPE_KEY back…") with a notice to the environment's notify URL (`placeholder_echo`). As any
@@ -7974,7 +7997,8 @@ isn't in the workspace is 404.
 | `POST /cloud-accounts` | `{name, cloud: "gcp", audience, service_account}` or `{name, cloud: "azure", tenant, client_id, scope?}` | 201 `CloudAccount` (`admin`; 400 when a made-up project's token is taken, or this project's isn't) |
 | `DELETE /cloud-accounts/{id}` | | 204; 409 while a key links to it (`admin`) |
 | `GET /kubernetes` | | `KubernetesCluster[]` (`read` on the project; never the token or the CA) |
-| `POST /kubernetes` | `{name, api_url, ca_pem?, token}` | 201 `KubernetesCluster` (`admin`; calls `GET /api` with the token first: 400 with the host and status) |
+| `POST /kubernetes` | `{name, api_url, ca_pem?, token, namespaces, cluster_wide?}` | 201 `KubernetesCluster` (`admin`; calls `GET /api` with the token first: 400 with the host and status) |
+| `PATCH /kubernetes/{id}` | `{namespaces?, cluster_wide?}` | `KubernetesCluster` (`admin`; one registered before allowlists needs `namespaces`, and its `cluster_wide` is then `false` unless given) |
 | `DELETE /kubernetes/{id}` | | 204; 409 while a key links to it or a lease is live (`admin`) |
 | `GET /github-apps` | | `GitHubApp[]` (`read` on the project; never the key) |
 | `POST /github-apps` | `{name, app_id, installation_id, private_key, repositories, permissions, api_base?}` | 201 `GitHubApp` (`admin`; gets and revokes a token first: 400 with GitHub's reason) |
@@ -8109,7 +8133,7 @@ type Insights = { path: string; max_age_days: number | null; reads_since: number
 type Required = { key: string; path: string; comment: string; type?: "url" | "int" | "port" | "bool" | "json" | "email"; pattern?: string; owner?: string /* who supplies it */; password?: { length: number; classes?: ("lower" | "upper" | "digit" | "symbol")[]; symbols?: string } };
 type Sink = { id: string; url: string; status: "new" | "ok" | "error"; error: string | null; cursor: number; delivered_at: number | null; created_at: number; created_by: string };
 type ProjectFindings = { project: string; project_name: string; findings: Finding[] };
-type Finding = { issue: "decoy_used" | "production_unprotected" | "expired" | "rotation_failing" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "unplaced" | "operator_made" | "stored_cloud_key" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy }; // decoy: on decoy_used only (an admin's session's or the operator's), the key's Decoy
+type Finding = { issue: "decoy_used" | "production_unprotected" | "expired" | "rotation_failing" | "revoke_failing" | "missing" | "exposed" | "public" | "weak" | "unplaced" | "kubernetes_unscoped" | "operator_made" | "stored_cloud_key" | "expiring" | "certificate_expiring" | "stale" | "unread" | "unreferenced"; environment: string; path: string; key: string; detail: string; owner?: string; decoy?: Decoy }; // decoy: on decoy_used only (an admin's session's or the operator's), the key's Decoy
 type Rotation = { environment: string; path: string; keys: string[]; kind: string; ref: string; name: string; rotate_days: number | null; rotate_window: string | null; grace_minutes: number; issued_at: number | null; next_due: number | null; last_error: string | null; failed_at: number | null };
 type Rotator = { id: string; name: string; host: string; created_at: number; created_by: string };
 type SaasRotator = { id: string; name: string; vendor: "sendgrid" | "twilio" | "okta" | "entra" | "auth0" | "gitlab" | "openai" | "datadog" | "cloudflare" | "databricks" | "confluent" | "sonarqube" | "jenkins" | "salesforce" | "prismacloud" | "paddle" | "cognito"; target: Record<string, unknown>; credential_expires_at?: number; created_at: number; created_by: string };
@@ -8121,7 +8145,7 @@ type RevokeReason = "unspecified" | "keyCompromise" | "affiliationChanged" | "su
 type NewPublicCert = { name: string; directory_url: string; domains: string[]; dns_provider: "cloudflare" | "route53" | "rfc2136"; dns_credential?: string /* Route 53: ACCESS_KEY_ID:SECRET_ACCESS_KEY; RFC 2136: the TSIG secret, base64 */; aws_role?: string /* Route 53 instead of a key */; rfc2136?: Rfc2136Target /* RFC 2136 only */; eab_kid?: string; eab_hmac_key?: string /* base64url */; rotate_days?: number };
 type PublicCertChange = { name?: string; domains?: string[]; dns_credential?: string; aws_role?: string; rfc2136?: Rfc2136Target; rotate_days?: number | null /* null: the default */ };
 type Rfc2136Target = { server: string /* host:port, port 53 unless given */; zone: string; key_name: string; algorithm?: "hmac-sha256" | "hmac-sha512" /* default hmac-sha256 */ };
-type KubernetesCluster = { id: string; name: string; api_url: string; has_ca: boolean; created_at: number; created_by: string };
+type KubernetesCluster = { id: string; name: string; api_url: string; has_ca: boolean; namespaces: string[] | null; cluster_wide: boolean; created_at: number; created_by: string }; // namespaces null: registered before allowlists (any namespace, cluster-wide too)
 type Share = { id: string; note: string; views_left: number; created_by: string; created_at: number; expires_at: number; opened_at: number | null; open: boolean };
 type NewValueRequest = { keys: string[]; note?: string; ttl_minutes?: number /* 5–43200, default 10080 */; answers?: number /* 1–10, default 1 */ };
 type ValueRequest = { id: string; environment: string; path: string; keys: string[]; note: string; answers_left: number; created_by: string; created_at: number; expires_at: number; answered_at: number | null; cancelled_at: number | null; open: boolean; outcome: { change: number } | { request: string } | null; link?: string };

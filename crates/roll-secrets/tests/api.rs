@@ -5032,9 +5032,9 @@ async fn a_database_outside_roll_hands_out_logins_in_turn_and_per_lease() {
 #[tokio::test]
 async fn a_kubernetes_cluster_issues_short_lived_service_account_tokens() {
     let api = Api::new().await;
-    let (s, _) = api.call(Method::POST, "/kubernetes", Some(json!({ "name": "prod", "api_url": KUBE, "token": "not-the-admin-token" }))).await;
+    let (s, _) = api.call(Method::POST, "/kubernetes", Some(json!({ "name": "prod", "api_url": KUBE, "token": "not-the-admin-token", "namespaces": ["ci"] }))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "the API server must take the admin token");
-    let k = api.ok(Method::POST, "/kubernetes", Some(json!({ "name": "prod", "api_url": format!("{KUBE}/"), "ca_pem": KUBE_CA, "token": "fake-admin-token" }))).await;
+    let k = api.ok(Method::POST, "/kubernetes", Some(json!({ "name": "prod", "api_url": format!("{KUBE}/"), "ca_pem": KUBE_CA, "token": "fake-admin-token", "namespaces": ["ci"] }))).await;
     assert_eq!((k["api_url"].as_str(), k["has_ca"].as_bool()), (Some(KUBE), Some(true)), "{k}");
 
     // Dynamic only, naming the service account; a token that can't be revoked has a short lease.
@@ -5074,7 +5074,7 @@ async fn a_kubernetes_cluster_issues_short_lived_service_account_tokens() {
 #[tokio::test]
 async fn a_kubernetes_link_with_role_rules_makes_a_service_account_per_lease_and_deletes_it() {
     let api = Api::new().await;
-    let k = api.ok(Method::POST, "/kubernetes", Some(json!({ "name": "prod", "api_url": KUBE, "token": "fake-admin-token" }))).await;
+    let k = api.ok(Method::POST, "/kubernetes", Some(json!({ "name": "prod", "api_url": KUBE, "token": "fake-admin-token", "namespaces": ["ci", "flaky"], "cluster_wide": true }))).await;
     let rules = json!([{ "apiGroups": [""], "resources": ["pods", "pods/log"], "verbs": ["get", "list"] }, { "apiGroups": ["apps"], "resources": ["deployments"], "verbs": ["patch"], "resourceNames": ["web"] }]);
     let link = |options: Value| json!({ "link": { "kind": "kubernetes", "ref": k["id"], "field": "token", "mode": "dynamic", "options": options } });
 
@@ -5085,6 +5085,7 @@ async fn a_kubernetes_link_with_role_rules_makes_a_service_account_per_lease_and
         (json!({ "namespace": "ci", "role_rules": [{ "apiGroups": [""], "resources": ["pods"], "verbs": ["GET"] }] }), "verbs are lowercase"),
         (json!({ "namespace": "ci", "role_rules": [{ "apiGroups": [""], "resources": ["pods"], "verbs": ["get"], "nonResourceURLs": ["/healthz"] }] }), "only the four fields"),
         (json!({ "namespace": "ci", "role_rules": [] }), "at least one rule"),
+        (json!({ "namespace": "prod", "role_rules": rules }), "a namespace the cluster doesn't allow"),
     ] {
         let (s, e) = api.call(Method::PUT, "/environments/staging/secrets/KUBE_TOKEN", Some(link(options))).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{why}: {e}");
@@ -5130,10 +5131,21 @@ async fn a_kubernetes_link_with_role_rules_makes_a_service_account_per_lease_and
     assert!(r["values"].get("KUBE_TOKEN").is_none_or(|v| v == "") && r["leases"] == json!([]), "{r}");
     let problem = r["problems"][0]["problem"].as_str().unwrap();
     assert!(problem.contains("403 to creating the RoleBinding") && problem.contains("create on rolebindings") && !problem.contains("couldn't delete"), "{problem}");
-    let kept = api.sent.0.lock().unwrap();
-    assert!(kube_objects(&kept).is_empty(), "the account and the role are deleted again");
-    assert_eq!(kept.iter().filter(|b| b["kube_obj"]["delete"].as_str().is_some_and(|p| p.contains("/namespaces/flaky/"))).count(), 2);
-    assert_eq!(kept.iter().filter(|b| b.get("kube").is_some()).count(), tokens_before, "no token asked for");
+    {
+        let kept = api.sent.0.lock().unwrap();
+        assert!(kube_objects(&kept).is_empty(), "the account and the role are deleted again");
+        assert_eq!(kept.iter().filter(|b| b["kube_obj"]["delete"].as_str().is_some_and(|p| p.contains("/namespaces/flaky/"))).count(), 2);
+        assert_eq!(kept.iter().filter(|b| b.get("kube").is_some()).count(), tokens_before, "no token asked for");
+    }
+
+    // A project admin narrows the cluster: a link outside it is refused at its next issue.
+    api.ok(Method::PATCH, &format!("/kubernetes/{}", k["id"].as_str().unwrap()), Some(json!({ "namespaces": ["ci"] }))).await;
+    let r = api.ok(Method::POST, "/environments/staging/resolve", Some(json!({ "consumer": "job:deploy" }))).await;
+    assert!(r["problems"][0]["problem"].as_str().unwrap().contains("doesn't allow namespace flaky"), "{r}");
+    // One registered before allowlists reaches anywhere: health says so.
+    api.db.write(|c| c.execute("UPDATE kubernetes_clusters SET namespaces = NULL", ())).unwrap();
+    let health = api.ok(Method::GET, "/health", None).await;
+    assert!(health.as_array().unwrap().iter().any(|f| f["issue"] == "kubernetes_unscoped" && f["key"] == "prod"), "{health}");
 }
 
 #[tokio::test]
@@ -8601,7 +8613,7 @@ async fn a_placeholder_is_swapped_for_a_bound_host_and_refused_with_an_alert_for
 }
 
 /// A response that echoes a swapped value back (in a header, split across two reads of the body,
-/// base64-encoded) is caught by the request's scrub, and reporting it ends the placeholder with an
+/// base64-encoded, in JSON with `/` escaped) is caught by the request's scrub, and reporting it ends the placeholder with an
 /// alert: the consumer never sees the value.
 #[tokio::test]
 async fn an_echoed_value_is_caught_and_ends_the_placeholder() {
@@ -8609,7 +8621,7 @@ async fn an_echoed_value_is_caught_and_ends_the_placeholder() {
     use roll_secrets::proxy::{self, Outgoing, Place, Position, Refusal};
     let api = Api::new().await;
     api.ok(Method::PUT, "/environments/staging/policy", Some(json!({ "protected": false, "notify_url": "https://hooks.example/T0/B0/x" }))).await;
-    let value = "sk_test_fake_echo_value_1";
+    let value = "sk_test_fake/echo_value_1";
     api.set("staging", "STRIPE_KEY", value).await;
     api.ok(Method::PUT, "/environments/staging/secrets/STRIPE_KEY/hosts", Some(json!({ "hosts": ["api.stripe.com"], "header": "Authorization: Bearer {}" }))).await;
     let r = api.ok(Method::POST, "/environments/staging/resolve", Some(json!({ "consumer": "sandbox:sbx_e", "untrusted": true, "placeholders": true }))).await;
@@ -8633,11 +8645,13 @@ async fn an_echoed_value_is_caught_and_ends_the_placeholder() {
     assert_eq!(Some(echoed.placeholder.as_str()), r["placeholders"][0]["id"].as_str());
     // Split across two reads of the body.
     let mut split = scrub();
-    assert!(split.chunk(br#"{"auth":"Bearer sk_test_fake_ec"#).is_ok());
+    assert!(split.chunk(br#"{"auth":"Bearer sk_test_fake/ec"#).is_ok());
     assert_eq!(split.chunk(br#"ho_value_1"}"#).unwrap_err(), echoed);
     // Base64-encoded.
     let b64 = base64::engine::general_purpose::STANDARD.encode(value);
     assert_eq!(scrub().chunk(format!("debug={b64}").as_bytes()).unwrap_err(), echoed);
+    // In JSON that escapes `/` (PHP's default).
+    assert_eq!(scrub().chunk(br#"{"auth":"Bearer sk_test_fake\/echo_value_1"}"#).unwrap_err(), echoed);
     assert!(!format!("{echoed} {echoed:?} {split:?}").contains("sk_test_fake"));
 
     let ca = api.secrets.intercept_ca("sandbox:sbx_e", None).unwrap();
