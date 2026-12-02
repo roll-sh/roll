@@ -52,6 +52,29 @@ export interface Advice {
   saving_usd_month?: number;
 }
 
+/**
+ * roll apps' SSH listener (`GET /v1/apps/ssh`; docs/apps/README.md, "Plain SSH, scp and rsync"):
+ * where people's own `ssh`, `scp`, `sftp` and `rsync` reach it (`host`, `port`, `known_hosts`: null
+ * when it's off), and its host key to pin, the same on every node.
+ */
+export interface SshInfo {
+  listening: boolean;
+  host: string | null;
+  port: number | null;
+  /** The host key as an `authorized_keys`-style line: `ssh-ed25519 AAAA…`. */
+  host_key: string;
+  /** `SHA256:…`, as `ssh` prints it on first connecting. */
+  fingerprint: string;
+  known_hosts: string | null;
+}
+
+/** The plain `ssh` command for an environment (its service's id and the environment: a username that never changes). */
+export function sshCommand(info: Pick<SshInfo, "host" | "port">, service: string, env: string, instance?: string): string | null {
+  if (!info.host) return null;
+  const user = [service, env, instance].filter(Boolean).join(".");
+  return `ssh ${info.port && info.port !== 22 ? `-p ${info.port} ` : ""}${user}@${info.host}`;
+}
+
 /** What a service would cost at most (`POST /v1/apps/quote`), in US dollars at roll's prices. */
 export interface Quote {
   instance_hour: number;
@@ -1924,6 +1947,8 @@ export const appsApi = {
   overview: () => call<Overview>("GET", "/v1/apps"),
   plan: (req: PlanRequest) => call<Plan>("POST", "/v1/apps/plan", req),
   quote: (run: Partial<Run>) => call<Quote>("POST", "/v1/apps/quote", { run }),
+  /** The SSH listener's address and host key. */
+  sshInfo: () => call<SshInfo>("GET", "/v1/apps/ssh"),
   /** The folders of a repo's or a Git URL's tree that build on their own (a monorepo's apps). */
   roots: (req: { repo: string } | { git: string; branch?: string; git_login?: { username: string; password: string } }) => call<{ roots: RootCandidate[] }>("POST", "/v1/apps/plan", { ...req, roots: true }),
   /** The project as roll.toml: `databases` names what its services link (`{"postgres:<id>": "db"}`). */

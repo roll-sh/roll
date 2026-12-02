@@ -165,6 +165,7 @@ export function activityText(e: Activity, me: string): string {
   if (e.action.includes("/me/totp")) return verb === "DELETE" ? was("Your authenticator app was turned off", "Turning off your authenticator app") : was("Your authenticator app was set up", "Setting up an authenticator app");
   if (e.action.includes("/me/recovery-codes")) return was("New recovery codes were made", "Making new recovery codes");
   if (e.action.includes("/me/passkeys")) return verb === "DELETE" ? was("A passkey was removed", "Removing a passkey") : verb === "PATCH" ? was("A passkey was renamed", "Renaming a passkey") : was("A passkey was added", "Adding a passkey");
+  if (e.action.includes("/me/ssh-keys")) return verb === "DELETE" ? was("An SSH key was removed", "Removing an SSH key") : was("An SSH key was added", "Adding an SSH key");
   if (e.action.includes("/me/identities")) return was("A sign-in method was unlinked", "Unlinking a sign-in method");
   if (e.action.includes("/me/sessions") || e.action.endsWith("/sessions")) return was(`Sessions were ended by ${by}`, "Ending sessions");
   if (e.action.endsWith("/me/email/confirm")) return was("Your account moved to another address", "Moving your account to another address");
@@ -313,6 +314,20 @@ export interface Passkey {
   model?: string;
 }
 
+/** An SSH public key of yours (docs/accounts.md, "SSH keys"): what roll apps' SSH listener signs you in with. */
+export interface SshKey {
+  id: string;
+  name: string;
+  /** `SHA256:…`, as `ssh-keygen -lf` prints it. */
+  fingerprint: string;
+  /** `ssh-ed25519`, `ssh-rsa`, … */
+  kind: string;
+  /** The `authorized_keys` line, without its comment. */
+  public_key: string;
+  created_at: number;
+  last_used_at: number | null;
+}
+
 /** Hardware keys only (docs/accounts.md, "Passkeys"): which authenticator models count. */
 export interface PasskeyPolicy {
   require: boolean;
@@ -402,6 +417,10 @@ export const accountsApi = {
   passkeyPolicy: () => call<PasskeyPolicy>("GET", "/passkey-policy"),
   setPasskeyPolicy: (p: PasskeyPolicy) => call<PasskeyPolicy>("PUT", "/passkey-policy", p),
   removePasskey: (id: string) => call<null>("DELETE", `/me/passkeys/${encodeURIComponent(id)}`),
+  sshKeys: () => call<{ ssh_keys: SshKey[] }>("GET", "/me/ssh-keys").then((r) => r.ssh_keys),
+  /** Add the line of an `id_….pub` file (sudo mode); `name` defaults to its comment. */
+  addSshKey: (public_key: string, name?: string) => call<SshKey>("POST", "/me/ssh-keys", { public_key, ...(name ? { name } : {}) }),
+  removeSshKey: (id: string) => call<null>("DELETE", `/me/ssh-keys/${encodeURIComponent(id)}`),
   /** Your data as one JSON document (sudo mode): a file to save. */
   exportData: () => call<Record<string, unknown>>("POST", "/me/export"),
   accountPolicy: () => call<AccountPolicy>("GET", "/policy"),

@@ -1601,6 +1601,62 @@ async fn a_person_exports_their_own_data() {
     assert_eq!(env.call(&mut b, Method::POST, "/v1/accounts/me/export", None).await.json["code"], "reauth_required");
 }
 
+/// SSH keys (docs/accounts.md, "SSH keys"): a person adds the line of their `.pub` file (sudo
+/// mode), roll apps' SSH listener finds them by its fingerprint, a key is on one account only, a
+/// private key is refused, and a removed key signs nobody in. Refused SSH connections count per
+/// address in the durable throttle.
+#[tokio::test]
+async fn ssh_keys_sign_one_person_in_to_the_ssh_listener() {
+    let env = Env::new().await;
+    let line = |n: u8| {
+        let mut blob = Vec::new();
+        for part in [&b"ssh-ed25519"[..], &[n; 32][..]] {
+            blob.extend_from_slice(&(part.len() as u32).to_be_bytes());
+            blob.extend_from_slice(part);
+        }
+        let fingerprint = format!("SHA256:{}", base64::engine::general_purpose::STANDARD_NO_PAD.encode(Sha256::digest(&blob)));
+        (format!("ssh-ed25519 {} ada@laptop", base64::engine::general_purpose::STANDARD.encode(&blob)), fingerprint)
+    };
+    let (ada_key, ada_fp) = line(1);
+    let mut ada = Browser::default();
+    let invite = env.invite("ada@example.com").await;
+    env.email_sign_in(&mut ada, "ada@example.com", Some(&invite)).await;
+    let mut bob = Browser::default();
+    let invite = env.invite("bob@example.com").await;
+    env.email_sign_in(&mut bob, "bob@example.com", Some(&invite)).await;
+
+    let made = env.call(&mut ada, Method::POST, "/v1/accounts/me/ssh-keys", Some(json!({ "public_key": ada_key }))).await;
+    assert_eq!(made.status, StatusCode::CREATED, "{}", made.json);
+    assert_eq!((made.json["name"].as_str(), made.json["fingerprint"].as_str()), (Some("ada@laptop"), Some(ada_fp.as_str())));
+    let ada_id = env.accounts.ssh_key_person(&ada_fp, true).unwrap().expect("the listener finds her");
+    // On one account only; never a private key.
+    assert_eq!(env.call(&mut bob, Method::POST, "/v1/accounts/me/ssh-keys", Some(json!({ "public_key": ada_key }))).await.status, StatusCode::CONFLICT);
+    let private = env.call(&mut bob, Method::POST, "/v1/accounts/me/ssh-keys", Some(json!({ "public_key": "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n" }))).await;
+    assert_eq!(private.status, StatusCode::BAD_REQUEST, "{}", private.json);
+    let listed = env.call(&mut ada, Method::GET, "/v1/accounts/me/ssh-keys", None).await.json;
+    assert_eq!(listed["ssh_keys"].as_array().map(Vec::len), Some(1), "{listed}");
+    assert!(listed["ssh_keys"][0]["last_used_at"].is_i64(), "{listed}");
+    assert!(env.call(&mut bob, Method::GET, "/v1/accounts/me/ssh-keys", None).await.json["ssh_keys"].as_array().unwrap().is_empty());
+    // Bob can't remove hers; she can.
+    let id = made.json["id"].as_str().unwrap().to_string();
+    assert_eq!(env.call(&mut bob, Method::DELETE, &format!("/v1/accounts/me/ssh-keys/{id}"), None).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(env.call(&mut ada, Method::DELETE, &format!("/v1/accounts/me/ssh-keys/{id}"), None).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(env.accounts.ssh_key_person(&ada_fp, true).unwrap(), None);
+    assert!(ada_id.starts_with("usr_"));
+    // Adding one is sudo mode: an old session can't.
+    env.accounts.set_sudo_window(1);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(env.call(&mut ada, Method::POST, "/v1/accounts/me/ssh-keys", Some(json!({ "public_key": line(2).0 }))).await.json["code"], "reauth_required");
+
+    // 30 refused connections from one address, then every key is refused there (not elsewhere).
+    let (here, there) = ("203.0.113.7".parse().unwrap(), "203.0.113.8".parse().unwrap());
+    for _ in 0..30 {
+        assert!(env.accounts.ssh_failed(here).unwrap());
+    }
+    assert!(!env.accounts.ssh_failed(here).unwrap());
+    assert!(!env.accounts.ssh_allowed(here).unwrap() && env.accounts.ssh_allowed(there).unwrap());
+}
+
 /// A maker's root and an attestation certificate it signed for model `aaguid` (OU "Authenticator
 /// Attestation", FIDO's AAGUID extension), with the certificate's signing key: the root's PEM, the
 /// certificate's DER, the key.

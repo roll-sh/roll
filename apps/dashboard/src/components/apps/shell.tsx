@@ -1,6 +1,6 @@
 import { Download, SquareTerminal, Upload, X } from "lucide-react";
-import { useState } from "react";
-import { appsApi, followShell, type Instance } from "@/lib/apps-api";
+import { useEffect, useState } from "react";
+import { appsApi, followShell, sshCommand, type Instance, type SshInfo } from "@/lib/apps-api";
 import { tarOf } from "@/lib/bundle";
 import { TerminalScreen } from "../terminal-screen";
 import { btn, EmptyPanel, enterSubmits, input, Panel, primary } from "../ui";
@@ -22,6 +22,12 @@ export function ShellTab({ service, env, instances = [] }: { service: string; en
   const running = instances.filter((i) => i.state === "running");
   const [state, setState] = useState<"idle" | "opening" | "open" | "ended">("idle");
   const [error, setError] = useState<string | null>(null);
+  // roll's SSH listener, when it has one: the plain `ssh` command and the host key to pin.
+  const [ssh, setSsh] = useState<SshInfo | null>(null);
+  useEffect(() => {
+    appsApi.sshInfo().then(setSsh, () => setSsh(null));
+  }, []);
+  const plain = ssh?.listening ? sshCommand(ssh, service, env, running.some((i) => i.id === instance) ? instance : undefined) : null;
 
   const open = async () => {
     setError(null);
@@ -97,6 +103,11 @@ export function ShellTab({ service, env, instances = [] }: { service: string; en
                 ? "A fresh container of the live deployment, with the environment's variables and no traffic: what you type runs there (a login shell when no command is given), and the container goes when you close it."
                 : "bash (or sh) in a running instance, with the environment's variables. A service that's asleep is woken while it's open."}{" "}
             From a terminal: <code className="font-mono text-fg">{console_ ? `roll apps run -i -s ${service} -e ${env}${command.trim() ? ` -- ${command.trim()}` : ""}` : `roll apps ssh -s ${service} -e ${env}`}</code>.
+            {plain && !console_ && (
+              <span className="mt-2 block">
+                Or your own <code className="font-mono text-fg">ssh</code>, <code className="font-mono text-fg">scp</code>, <code className="font-mono text-fg">sftp</code> and <code className="font-mono text-fg">rsync -e ssh</code>, with an SSH key on your account page: <code className="font-mono text-fg">{plain}</code>. Its host key is <code className="font-mono text-[12px] text-fg">{ssh?.fingerprint}</code> (<code className="font-mono text-fg">roll apps ssh-keyscan &gt;&gt; ~/.ssh/known_hosts</code> pins it).
+              </span>
+            )}
           </div>
         )}
       </Panel>

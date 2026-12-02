@@ -143,7 +143,7 @@ impl Apps {
             let (apps, config, limits) = (self.clone(), config.clone(), limits.clone());
             tokio::spawn(async move {
                 let signed_in = Arc::new(AtomicBool::new(false));
-                let conn = Conn { apps, limits, ip, signed_in: signed_in.clone(), person: None, dest: None, waiting: HashMap::new(), sessions: 0, _place: place };
+                let conn = Conn { apps, limits, ip, signed_in: signed_in.clone(), person: None, dest: None, waiting: HashMap::new(), sessions: 0, counted: false, _place: place };
                 let running = match tokio::time::timeout(SIGN_IN, russh::server::run_stream(config, socket, conn)).await {
                     Ok(Ok(r)) => r,
                     _ => return,
@@ -244,6 +244,9 @@ struct Conn {
     waiting: HashMap<ChannelId, Waiting>,
     /// Session channels opened so far that haven't closed.
     sessions: usize,
+    /// Whether a refused key or username has counted against the address yet: once a connection,
+    /// so a client offering every key in its agent counts as one try, not one per key.
+    counted: bool,
     _place: Place,
 }
 
@@ -260,7 +263,8 @@ impl Conn {
             Some(d) => keys.person(&fingerprint, used).await.ok().flatten().map(|p| (p, d)),
             None => None,
         };
-        if found.is_none() {
+        if found.is_none() && !self.counted {
+            self.counted = true;
             keys.failed(self.ip).await;
         }
         found
@@ -319,6 +323,11 @@ impl russh::server::Handler for Conn {
 
     // Port forwarding (either way), sockets, X11 and the agent: never.
     async fn channel_open_direct_tcpip(&mut self, _: Channel<Msg>, _: &str, _: u32, _: &str, _: u32, reply: russh::server::ChannelOpenHandle, _: &mut Session) -> std::result::Result<(), Self::Error> {
+        reply.reject(ChannelOpenFailure::AdministrativelyProhibited).await;
+        Ok(())
+    }
+
+    async fn channel_open_forwarded_tcpip(&mut self, _: Channel<Msg>, _: &str, _: u32, _: &str, _: u32, reply: russh::server::ChannelOpenHandle, _: &mut Session) -> std::result::Result<(), Self::Error> {
         reply.reject(ChannelOpenFailure::AdministrativelyProhibited).await;
         Ok(())
     }

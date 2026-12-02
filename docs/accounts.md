@@ -79,6 +79,10 @@ passkeys(id TEXT PRIMARY KEY, user_id TEXT NOT NULL, credential_id TEXT NOT NULL
          public_key TEXT NOT NULL,                                -- COSE, base64url
          sign_count INTEGER NOT NULL, name TEXT NOT NULL,
          created_at INTEGER NOT NULL, last_used_at INTEGER, synced INTEGER)
+ssh_keys(id TEXT PRIMARY KEY, user_id TEXT NOT NULL,              -- SSH keys: roll apps' SSH
+         fingerprint TEXT NOT NULL UNIQUE,                        -- SHA256:…, one account each
+         public_key TEXT NOT NULL, name TEXT NOT NULL,            -- "<type> <base64>", no comment
+         created_at INTEGER NOT NULL, last_used_at INTEGER)
 sign_in_places(user_id TEXT, place TEXT, first_at INTEGER, last_at INTEGER,  -- new-sign-in mail
          PRIMARY KEY (user_id, place))                            -- place: sha256(browser, network)
 passkey_challenges(id TEXT PRIMARY KEY, user_id TEXT, purpose TEXT NOT NULL,  -- register | signin
@@ -238,6 +242,9 @@ parallel (to any node) can't get past a limit.
 - Wrong email codes: 5 per code (then it's dead), and 10 per user per 15 minutes across codes
   (then every code is refused until the window passes).
 - Wrong TOTP or recovery codes: 10 per user per 5 minutes.
+- SSH connections to roll apps' listener that offered no key on an account (or a username that
+  can't be one): 30 per client address per 10 minutes (`ssh:<ip>`), counted once a connection;
+  past it every key is refused from there ([SSH keys](#ssh-keys)).
 - A TOTP code is accepted once: its time step must be newer than the last one accepted.
 - Request-rate limits per client address are Cloudflare's (a rule on `/v1/accounts/*`).
 - Known limit: anyone can start challenges for an address and spend that user's 10 wrong codes
@@ -589,12 +596,33 @@ phished: a passkey works only on roll's own site.
 - A refused passkey sign-in is in the passkey owner's security log (by `anonymous` when no
   session owed a second factor); adding, renaming and removing one are there too.
 
+### SSH keys
+
+A person's SSH public keys (`src/ssh_keys.rs`) sign them in to roll apps' SSH listener
+(docs/apps/README.md, "Plain SSH, scp and rsync": their own `ssh`, `scp`, `sftp` and `rsync` to an
+instance). Only public keys come to roll.
+
+- `GET /v1/accounts/me/ssh-keys` lists them (`{ssh_keys: [{id, name, fingerprint, kind,
+  public_key, created_at, last_used_at}]}`); `POST /v1/accounts/me/ssh-keys {public_key, name?}`
+  adds the line of an `id_….pub` file (201; `name` defaults to its comment, at most 64
+  characters), in sudo mode as a passkey is; `DELETE /v1/accounts/me/ssh-keys/{id}` removes one
+  (204). The account page's "SSH keys" lists, adds and removes them when roll has the listener.
+- Ed25519, ECDSA (P-256/384/521), their `sk-` hardware forms and RSA of 2048 bits or more; not
+  DSA, not certificates, never a private key (400 says to paste the `.pub` line). At most 20 a
+  person. A key is on one account only (409 otherwise: it couldn't say who signed in).
+- The listener finds a key by its SHA-256 fingerprint (as `ssh-keygen -lf` prints it) on every
+  connection and asks for its person as they are now: a person who can't sign in any more
+  (disabled, deleted, outside the allowed domains) has no key. What they may reach is decided by
+  roll-access as their session would be, each time (docs/apps/README.md).
+- Adding and removing one are in their security log; the keys are in their data export and go
+  with a deleted account.
+
 ### Your data
 
 A person exports everything roll keeps about them, as GitHub's account data export does (and as
 the GDPR's right to portability asks): `POST /v1/accounts/me/export` answers one JSON file
 (`Content-Disposition: attachment`, "Export your data" on the account page) with their account and
-sign-in methods, sessions, passkeys (never a key), the places they signed in from (when only:
+sign-in methods, sessions, passkeys (never a key), SSH public keys, the places they signed in from (when only:
 roll keeps a hash of where), second-factor resets they asked for, their security log (the newest
 1000 lines), and their roll tokens (names, rules and dates through `Audit::tokens`; never a secret
 or its hint). It's sudo mode (a stolen cookie can't take it), and the export is in their security
@@ -714,7 +742,7 @@ session cookie alone can't add its own passkey or authenticator app, unlink the 
 or make someone an admin.
 
 - What needs it, from a person's own session: adding a passkey (`POST /me/passkeys/options` and
-  `POST /me/passkeys`), removing one, setting up an authenticator app (`POST /me/totp`), unlinking
+  `POST /me/passkeys`), removing one, adding an SSH key (`POST /me/ssh-keys`), setting up an authenticator app (`POST /me/totp`), unlinking
   a sign-in method, moving to another address, deleting the account. From an admin's session: changing a person's `admin` or `disabled`, an invite
   that makes an admin, and adding, changing or removing an SSO connection or its SCIM token. The
   operator's token has no session: it's exempt. Turning TOTP off and new recovery codes already

@@ -1,6 +1,7 @@
 import { Building2, Check, Copy, Fingerprint, KeyRound, LoaderCircle, Monitor, ShieldCheck, UserPlus } from "lucide-react";
 import { useCallback, useEffect, useState, type ReactNode } from "react";
-import { accountsApi, peopleCsv, activityText, phishingResistant, sessionMethod, refreshSession, useSession, findPeople, dormant, DORMANT_DAYS, type AccountPolicy, type Activity, type Invite, type NetworkPolicy, type Passkey, type PasskeyPolicy, type Provider, type ResetRequest, type Session, type User, type PeopleFilter } from "@/lib/accounts-api";
+import { accountsApi, peopleCsv, activityText, phishingResistant, sessionMethod, refreshSession, useSession, findPeople, dormant, DORMANT_DAYS, type AccountPolicy, type Activity, type Invite, type NetworkPolicy, type Passkey, type PasskeyPolicy, type SshKey, type Provider, type ResetRequest, type Session, type User, type PeopleFilter } from "@/lib/accounts-api";
+import { appsApi, type SshInfo } from "@/lib/apps-api";
 import { creationOptions, credentialJSON, passkeyProblem, passkeysSupported } from "@/lib/webauthn";
 import { Link } from "./link";
 import { GitHubMark, GoogleMark } from "./agents/brand-icons";
@@ -78,6 +79,7 @@ export function AccountPage() {
           <Methods user={user} />
           <TwoFactor user={user} onChange={reload} />
           <Passkeys />
+          <SshKeys />
           <Sessions />
           <RecentActivity me={user.id} />
           <YourData handle={user.handle} />
@@ -506,6 +508,86 @@ function Passkeys() {
           </button>
           <span className="text-[11.5px] text-subtle">{list?.length ? "With one, you can skip the authenticator app's code too." : "Your browser or phone keeps it, synced if you use iCloud Keychain or Google Password Manager."}</span>
         </div>
+        {error && <p className="px-4 pb-3 text-[12px] text-danger">{error}</p>}
+      </div>
+    </Section>
+  );
+}
+
+/** Your SSH public keys (docs/accounts.md, "SSH keys"): plain ssh, scp, sftp and rsync to roll apps' instances. Shown when roll has its SSH listener. */
+function SshKeys() {
+  const [info, setInfo] = useState<SshInfo | null>(null);
+  const [list, setList] = useState<SshKey[] | null>(null);
+  const [line, setLine] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const load = useCallback(() => accountsApi.sshKeys().then(setList, (e) => setError(errorText(e))), []);
+  useEffect(() => {
+    appsApi.sshInfo().then(
+      (i) => {
+        setInfo(i);
+        if (i.listening) void load();
+      },
+      () => setInfo(null),
+    );
+  }, [load]);
+  if (!info?.listening) return null;
+  const add = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await accountsApi.addSshKey(line.trim());
+      setLine("");
+      await load();
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Section title="SSH keys" lead="Your own ssh, scp, sftp and rsync reach your services' instances with these, as roll apps ssh does. Only the public half comes to roll.">
+      <div className={card}>
+        {!list ? (
+          <div className="grid h-14 place-items-center">
+            <LoaderCircle className="size-4 animate-spin text-subtle motion-reduce:animate-none" />
+          </div>
+        ) : (
+          list.map((k) => (
+            <div key={k.id} className="flex items-center gap-3 border-t border-line px-4 py-2.5 first:border-t-0">
+              <KeyRound className="size-4 text-muted" />
+              <span className="min-w-0 flex-1 leading-tight">
+                <span className="block truncate text-[12.5px]">{k.name}</span>
+                <span className="block truncate font-mono text-[11px] text-subtle">
+                  {k.kind} {k.fingerprint}
+                </span>
+                <span className="block text-[11px] text-subtle">
+                  Added {when(k.created_at)}
+                  {k.last_used_at ? ` · last used ${when(k.last_used_at)}` : " · not used yet"}
+                </span>
+              </span>
+              <button onClick={() => accountsApi.removeSshKey(k.id).then(load, (e) => setError(errorText(e)))} className={`${btn} text-danger`}>
+                Remove
+              </button>
+            </div>
+          ))
+        )}
+        <form
+          className="flex items-center gap-3 border-t border-line px-4 py-3 first:border-t-0"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void add();
+          }}
+        >
+          <input value={line} onChange={(e) => setLine(e.target.value)} placeholder="ssh-ed25519 AAAA… you@laptop" aria-label="Public key" className={`${field} min-w-0 flex-1 font-mono`} />
+          <button type="submit" disabled={busy || !line.trim()} className={primary}>
+            Add a key
+          </button>
+        </form>
+        <p className="px-4 pb-3 text-[11.5px] text-subtle">
+          Paste your <code className="font-mono">~/.ssh/id_ed25519.pub</code> (<code className="font-mono">ssh-keygen -t ed25519</code> makes one). roll's host key is{" "}
+          <code className="font-mono">{info.fingerprint}</code>: <code className="font-mono">roll apps ssh-keyscan &gt;&gt; ~/.ssh/known_hosts</code> pins it.
+        </p>
         {error && <p className="px-4 pb-3 text-[12px] text-danger">{error}</p>}
       </div>
     </Section>
