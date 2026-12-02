@@ -607,8 +607,9 @@ instance). Only public keys come to roll.
   adds the line of an `id_….pub` file (201; `name` defaults to its comment, at most 64
   characters), in sudo mode as a passkey is; `DELETE /v1/accounts/me/ssh-keys/{id}` removes one
   (204). The account page's "SSH keys" lists, adds and removes them when roll has the listener.
-- Ed25519, ECDSA (P-256/384/521), their `sk-` hardware forms and RSA of 2048 bits or more; not
-  DSA, not certificates, never a private key (400 says to paste the `.pub` line). At most 20 a
+- Ed25519, ECDSA (P-256/384/521) and RSA of 2048 bits or more; not DSA, not certificates, and
+  not the `sk-` hardware forms yet (their signatures say whether the key was touched, and
+  neither ssh-key nor russh checks that, so "touch required" wouldn't hold), never a private key (400 says to paste the `.pub` line). At most 20 a
   person. A key is on one account only (409 otherwise: it couldn't say who signed in).
 - The listener finds a key by its SHA-256 fingerprint (as `ssh-keygen -lf` prints it) on every
   connection and asks for its person as they are now: a person who can't sign in any more

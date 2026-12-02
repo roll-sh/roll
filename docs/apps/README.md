@@ -5326,8 +5326,9 @@ scp -P 2222 dump.sql shop-prod@roll.example.com:/tmp/  # sftp's protocol (OpenSS
 ```
 
 - **Keys.** A person adds public keys on their account page (`POST /v1/accounts/me/ssh-keys`,
-  from a fresh session, as a passkey; docs/accounts.md, "SSH keys"): Ed25519, ECDSA, their `sk-`
-  hardware forms and RSA of 2048 bits or more, at most 20, each on one account only (a key on two
+  from a fresh session, as a passkey; docs/accounts.md, "SSH keys"): Ed25519, ECDSA and RSA
+  of 2048 bits or more (not the `sk-` hardware forms yet: nothing here checks that one was
+  touched), at most 20, each on one account only (a key on two
   couldn't say who signed in). The listener finds the key by its SHA-256 fingerprint on every
   connection; a person who can't sign in any more (disabled, deleted, outside the allowed
   domains) has none. It's looked up again before each session a connection opens and every
