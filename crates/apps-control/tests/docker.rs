@@ -2343,7 +2343,7 @@ async fn plain_ssh_rsync_and_scp_reach_a_real_instance() {
     w.apps.set_ssh_keys(Arc::new(Keys(key.public_key().fingerprint(russh::keys::HashAlg::Sha256).to_string())));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port().to_string();
-    tokio::spawn(w.apps.clone().serve_ssh(listener));
+    tokio::spawn(w.apps.clone().serve_ssh(listener, Vec::new()));
 
     // A worker whose image has rsync and sftp-server (and no SSH server of its own).
     let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "files", "source": {"kind": "upload"}, "run": {"type": "worker", "memory_mb": 256, "cpu": 0.5} })), "application/json", None).await;

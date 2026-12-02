@@ -25,6 +25,9 @@
 //!   so `scp -O`'s `scp -t` and `rsync --server`, which the image must have), and the `sftp`
 //!   subsystem (the image's own `sftp-server`, which OpenSSH 9's `scp` uses too). Never port
 //!   forwarding, agent forwarding, X11 or the client's environment.
+//! - **Behind a load balancer.** Connections from its addresses (`ROLL_APPS_SSH_PROXY_FROM`)
+//!   must start with a PROXY protocol v2 header, whose client address is the one every limit, the
+//!   throttle and the gate's network rules see; one without it is refused.
 //! - **Limits.** Connections per address and per person, sessions per connection, a deadline to
 //!   sign in, keepalives, and SSH's own flow control: what a client sends waits in bounded
 //!   buffers. The exec ends after ten idle minutes or eight hours, as `…/exec` says.
@@ -137,8 +140,10 @@ impl Apps {
         Ok(PrivateKey::from(russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&seed)))
     }
 
-    /// Serve SSH on `listener` until it fails (`ROLL_APPS_SSH_LISTEN`).
-    pub async fn serve_ssh(self: Arc<Self>, listener: tokio::net::TcpListener) -> anyhow::Result<()> {
+    /// Serve SSH on `listener` until it fails (`ROLL_APPS_SSH_LISTEN`). Connections from
+    /// `proxy_from` (load balancers, `ROLL_APPS_SSH_PROXY_FROM`) start with a PROXY protocol v2
+    /// header naming the client, or are refused.
+    pub async fn serve_ssh(self: Arc<Self>, listener: tokio::net::TcpListener, proxy_from: Vec<ipnet::IpNet>) -> anyhow::Result<()> {
         let key = self.ssh_host_key().await.map_err(|e| anyhow::anyhow!("the SSH host key: {e}"))?;
         let config = Arc::new(russh::server::Config {
             server_id: russh::SshId::Standard("SSH-2.0-roll".into()),
@@ -164,11 +169,23 @@ impl Apps {
                     continue;
                 }
             };
-            let ip = peer.ip().to_canonical();
-            let Some((place, pre_auth)) = limits.connect(ip) else { continue };
+            let peer = peer.ip().to_canonical();
+            let proxied = proxy_from.iter().any(|n| n.contains(&peer));
             let (apps, config, limits) = (self.clone(), config.clone(), limits.clone());
             tokio::spawn(async move {
                 let opened = tokio::time::Instant::now();
+                let mut socket = socket;
+                // Behind a balancer, the client is who its header names; a balancer's own
+                // connection (`LOCAL`: a health check) is the balancer.
+                let ip = if !proxied {
+                    peer
+                } else {
+                    match tokio::time::timeout(BANNER, proxy_v2(&mut socket)).await {
+                        Ok(Ok(client)) => client.map_or(peer, |c| c.to_canonical()),
+                        _ => return,
+                    }
+                };
+                let Some((place, pre_auth)) = limits.connect(ip) else { return };
                 let signed = Arc::new(Mutex::new(None));
                 let keys = apps.ssh_keys();
                 let conn = Conn { apps, limits, ip, signed: signed.clone(), person: None, dest: None, waiting: HashMap::new(), sessions: 0, refused: 0, pre_auth: Some(pre_auth), _place: place };
@@ -208,6 +225,46 @@ impl Apps {
                 }
             });
         }
+    }
+}
+
+/// PROXY protocol v2's signature, its first 12 bytes.
+const PROXY_V2: [u8; 12] = *b"\r\n\r\n\0\r\nQUIT\n";
+
+/// A PROXY protocol v2 header read off `socket`, and nothing past it: the client's address, or
+/// none for the balancer's own connection (`LOCAL`).
+async fn proxy_v2(socket: &mut tokio::net::TcpStream) -> std::io::Result<Option<IpAddr>> {
+    use tokio::io::AsyncReadExt;
+    let bad = |why: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("PROXY v2: {why}"));
+    let mut head = [0u8; 16];
+    socket.read_exact(&mut head).await?;
+    let len = proxy_v2_len(&head).map_err(bad)?;
+    let mut rest = vec![0u8; len];
+    socket.read_exact(&mut rest).await?;
+    proxy_v2_client(&head, &rest).map_err(bad)
+}
+
+/// The length of what follows a PROXY v2 header's first 16 bytes (at most 1 KiB: addresses and
+/// a balancer's TLVs).
+fn proxy_v2_len(head: &[u8; 16]) -> std::result::Result<usize, &'static str> {
+    if head[..12] != PROXY_V2 {
+        return Err("no header (a balancer's connections need one)");
+    }
+    if head[12] >> 4 != 2 {
+        return Err("not version 2");
+    }
+    let len = usize::from(u16::from_be_bytes([head[14], head[15]]));
+    if len > 1024 { Err("too long") } else { Ok(len) }
+}
+
+/// The client's address a PROXY v2 header names (TCP over IPv4 or IPv6); none for `LOCAL`.
+fn proxy_v2_client(head: &[u8; 16], rest: &[u8]) -> std::result::Result<Option<IpAddr>, &'static str> {
+    match (head[12] & 0x0f, head[13]) {
+        (0, _) => Ok(None),
+        (1, 0x11) if rest.len() >= 12 => Ok(Some(IpAddr::from(<[u8; 4]>::try_from(&rest[..4]).unwrap_or_default()))),
+        (1, 0x21) if rest.len() >= 36 => Ok(Some(IpAddr::from(<[u8; 16]>::try_from(&rest[..16]).unwrap_or_default()))),
+        (1, _) => Err("not TCP over IPv4 or IPv6"),
+        _ => Err("an unknown command"),
     }
 }
 
@@ -755,6 +812,31 @@ impl Drop for Inbox {
 #[cfg(test)]
 mod tests {
     use super::Dest;
+
+    #[test]
+    fn proxy_v2_headers_name_the_client() {
+        let header = |cmd: u8, fam: u8, addrs: &[u8]| {
+            let mut h = [0u8; 16];
+            h[..12].copy_from_slice(&super::PROXY_V2);
+            (h[12], h[13]) = (0x20 | cmd, fam);
+            h[14..].copy_from_slice(&(addrs.len() as u16).to_be_bytes());
+            (h, addrs.to_vec())
+        };
+        let (h, rest) = header(1, 0x11, &[198, 51, 100, 9, 10, 0, 0, 1, 0xd4, 0x31, 0, 22]);
+        assert_eq!(super::proxy_v2_len(&h), Ok(12));
+        assert_eq!(super::proxy_v2_client(&h, &rest), Ok(Some("198.51.100.9".parse().unwrap())));
+        let mut v6 = vec![0u8; 36];
+        v6[..16].copy_from_slice(&"2001:db8::7".parse::<std::net::Ipv6Addr>().unwrap().octets());
+        let (h, rest) = header(1, 0x21, &v6);
+        assert_eq!(super::proxy_v2_client(&h, &rest), Ok(Some("2001:db8::7".parse().unwrap())));
+        // A health check: the balancer itself.
+        let (h, rest) = header(0, 0, &[]);
+        assert_eq!(super::proxy_v2_client(&h, &rest), Ok(None));
+        // A client's own banner isn't a header; nor is a UNIX socket's.
+        assert!(super::proxy_v2_len(b"SSH-2.0-OpenSSH_").is_err());
+        let (h, rest) = header(1, 0x31, &[0; 216]);
+        assert!(super::proxy_v2_client(&h, &rest).is_err());
+    }
 
     #[test]
     fn usernames_name_an_environment_and_maybe_an_instance() {

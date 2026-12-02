@@ -67,6 +67,12 @@ pub struct AppsArgs {
     /// listener's own port (a load balancer in front).
     #[arg(id = "apps_ssh_public", long = "apps-ssh-public", env = "ROLL_APPS_SSH_PUBLIC")]
     pub ssh_public: Option<String>,
+    /// Load balancers in front of the SSH listener, as CIDRs or addresses, comma separated: their
+    /// connections must start with a PROXY protocol v2 header, whose client address every limit,
+    /// the sign-in throttle and the gate's network rules use. Without it a balancer must keep
+    /// clients' addresses (AWS NLB's client IP preservation), or every client is the balancer.
+    #[arg(id = "apps_ssh_proxy_from", long = "apps-ssh-proxy-from", env = "ROLL_APPS_SSH_PROXY_FROM", value_delimiter = ',')]
+    pub ssh_proxy_from: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum)]
@@ -1036,6 +1042,7 @@ pub struct AppsNode {
     pub apps: Arc<Apps>,
     listen: SocketAddr,
     ssh_listen: Option<SocketAddr>,
+    ssh_proxy_from: Vec<ipnet::IpNet>,
     ports_host: std::net::IpAddr,
 }
 
@@ -1153,7 +1160,15 @@ pub async fn start(
         cfg.udp_ports = Some((lo, hi));
         cfg.tcp_host = args.public_host.clone();
     }
+    let mut ssh_proxy_from = Vec::new();
+    for entry in a.ssh_proxy_from.iter().map(|e| e.trim()).filter(|e| !e.is_empty()) {
+        let net = entry.parse::<ipnet::IpNet>().or_else(|_| entry.parse::<std::net::IpAddr>().map(ipnet::IpNet::from)).map_err(|_| anyhow::anyhow!("ROLL_APPS_SSH_PROXY_FROM: {entry:?} isn't an address or a CIDR"))?;
+        ssh_proxy_from.push(net);
+    }
     if let Some(l) = a.ssh_listen {
+        if a.ssh_public.as_deref().is_some_and(|p| !p.trim().is_empty()) && ssh_proxy_from.is_empty() {
+            warn!("apps: ROLL_APPS_SSH_PUBLIC names a load balancer but ROLL_APPS_SSH_PROXY_FROM is unset: unless the balancer keeps clients' addresses, every SSH client counts as the balancer (one address's limits and sign-in throttle for everyone); send PROXY protocol v2 and set ROLL_APPS_SSH_PROXY_FROM");
+        }
         cfg.ssh = Some(match a.ssh_public.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
             Some(p) => match p.rsplit_once(':').filter(|(h, _)| !h.contains(':') || h.ends_with(']')) {
                 Some((h, port)) => (h.trim_matches(['[', ']']).to_string(), port.parse().map_err(|_| anyhow::anyhow!("ROLL_APPS_SSH_PUBLIC: {p:?} is host or host:port"))?),
@@ -1226,7 +1241,7 @@ pub async fn start(
         warn!("apps: docker isn't reachable, so services can't build or run on this node");
     }
     info!(domain = %apps.cfg.domain, listen = %a.listen, "apps: services answer on <slug>.{}", apps.cfg.domain);
-    Ok(AppsNode { apps, listen: a.listen, ssh_listen: a.ssh_listen, ports_host: a.ports_host.unwrap_or(a.listen.ip()) })
+    Ok(AppsNode { apps, listen: a.listen, ssh_listen: a.ssh_listen, ssh_proxy_from, ports_host: a.ports_host.unwrap_or(a.listen.ip()) })
 }
 
 impl AppsNode {
@@ -1256,7 +1271,7 @@ impl AppsNode {
             match self.ssh_listen {
                 Some(addr) => {
                     info!(listen = %addr, "apps: plain SSH to instances on {addr}");
-                    self.apps.clone().serve_ssh(crate::listen::bind(addr)?).await
+                    self.apps.clone().serve_ssh(crate::listen::bind(addr)?, self.ssh_proxy_from.clone()).await
                 }
                 None => std::future::pending().await,
             }

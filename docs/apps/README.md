@@ -5339,6 +5339,13 @@ scp -P 2222 dump.sql shop-prod@roll.example.com:/tmp/  # sftp's protocol (OpenSS
   service's Shell tab shows them with the `ssh` command, and `roll apps ssh-keyscan` prints the
   line. The host is `ROLL_PUBLIC_HOST` and the listener's port, or `ROLL_APPS_SSH_PUBLIC`
   (`host:port`) behind a load balancer.
+- **Behind a load balancer** every per-address rule (the limits, the sign-in throttle, a
+  company's allowed networks) needs the client's address. Either the balancer keeps it (AWS
+  NLB's client IP preservation), or it sends a PROXY protocol v2 header (HAProxy's
+  `send-proxy-v2`, NLB's proxy protocol v2) and `ROLL_APPS_SSH_PROXY_FROM` lists its addresses
+  (CIDRs, comma separated): a connection from one of them must start with the header, or it's
+  refused, and the header's client address is the one used. rolld warns at start when
+  `ROLL_APPS_SSH_PUBLIC` is set without `ROLL_APPS_SSH_PROXY_FROM`.
 - **The username is the address.** An environment's hostname label (`shop-prod`, the
   `<slug>` of `<slug>.<ROLL_APPS_DOMAIN>`), or `svc_<id>.<environment>` (a private service has no
   hostname; `--native` prints this form, which never changes), with `.<instance>` to pick a running

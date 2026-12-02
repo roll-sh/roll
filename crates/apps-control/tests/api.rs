@@ -11473,7 +11473,7 @@ async fn plain_ssh_runs_commands_in_an_instance_as_the_person() {
     let slug = host(&svc["environments"][0]["url"]).split('.').next().unwrap().to_string();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(w.apps.clone().serve_ssh(listener));
+    tokio::spawn(w.apps.clone().serve_ssh(listener, Vec::new()));
     // The host key it serves is the one `GET /v1/apps/ssh` shows to pin.
     let (_, info) = call(&w.api, "GET", "/v1/apps/ssh", None).await;
     assert!(info["host_key"].as_str().is_some_and(|k| k.starts_with("ssh-ed25519 ")) && info["fingerprint"].as_str().is_some_and(|f| f.starts_with("SHA256:")), "{info}");
