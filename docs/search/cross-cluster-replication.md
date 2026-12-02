@@ -1054,8 +1054,8 @@ which copies every setting, comes with its own routes (slice 3).
   (`/internal/search/ccr-notify`), whose node does the same. A node that doesn't own the
   follower cluster drops the message.
 - **What the follower does.** Its follower indices of that leader index are due at once, or a
-  poll after their last look if that is later: however fast the leader writes, an index looks
-  at most once a poll, as without notifications. A look that moved something no longer looks
+  poll (at most a second) after their last look if that is later: however fast the leader
+  writes, an index looks at most once a poll, as without notifications. A look that moved something no longer looks
   again a poll later while notifications arrive (it backs off as an idle look does, and the
   next notification wakes it), unless it stopped with more to read (every pass of a settle
   moved something): then it looks again a poll later. The 1 s to 30 s backoff stays as the

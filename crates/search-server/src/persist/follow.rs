@@ -239,6 +239,9 @@ pub(super) struct FollowIndex {
     /// Its last settle stopped with more to read (it used every pass): it looks again a poll
     /// later, whatever notifications say.
     backlog: std::sync::atomic::AtomicBool,
+    /// A notification made it due (at its `pace`), not yet looked at: the follow task wakes for
+    /// it, not after a poll.
+    woken: std::sync::atomic::AtomicBool,
     /// The leader's newest state whose mapping of the leader index the follower copied: a
     /// drain's search for a later mapping stops there.
     mapped: Mutex<Option<Version>>,
@@ -408,9 +411,14 @@ impl ClusterData {
         let poll = self.follow_config().poll;
         let now = Instant::now();
         let st = cluster.state();
-        let first = ccr::followers(&st).iter().map(|(idx, _)| self.follow_index(&idx.uuid).pace.lock().0.map_or(Duration::ZERO, |due| due.saturating_duration_since(now))).min();
-        first.unwrap_or(poll).max(poll)
+        let due = |uuid: &str| self.follow_index(uuid).pace.lock().0.map_or(Duration::ZERO, |due| due.saturating_duration_since(now));
+        let first = ccr::followers(&st).iter().map(|(idx, _)| due(&idx.uuid)).min();
+        // One a notification made due is looked at when it's due, not a poll later.
+        let notified = ccr::followers(&st).iter().filter(|(idx, _)| self.follow_index(&idx.uuid).woken.load(Ordering::Relaxed)).map(|(idx, _)| due(&idx.uuid)).min();
+        let polled = first.unwrap_or(poll).max(poll);
+        notified.map_or(polled, |n| n.min(polled))
     }
+
 
     /// Settles follower indices `uuids`, [`FollowConfig::concurrency`] at once.
     async fn settle_many(&self, cluster: &Cluster, uuids: Vec<String>) -> EsResult<()> {
@@ -441,6 +449,7 @@ impl ClusterData {
         let cfg = self.follow_config();
         let fi = self.follow_index(uuid);
         *fi.looked.lock() = Some(Instant::now());
+        fi.woken.store(false, Ordering::Relaxed);
         let backlog = fi.backlog.load(Ordering::Relaxed);
         let mut pace = fi.pace.lock();
         // A leader that tells this index when it ships something for it says when to look
@@ -1269,19 +1278,21 @@ impl ClusterData {
     pub fn follow_notified(&self, cluster: &Cluster, leader_index_uuid: &str) {
         let st = cluster.state();
         let mut any = false;
-        let poll = self.follow_config().poll;
+        // However fast a leader writes, an index looks at most once a poll (or a second, when
+        // the poll is longer: a poll that long means polling is off, not that messages wait).
+        let gap = self.follow_config().poll.min(Duration::from_secs(1));
         for (idx, _) in ccr::followers(&st).into_iter().filter(|(_, r)| r.leader_index_uuid == leader_index_uuid && r.status == FollowStatus::Following) {
             let fi = self.follow_index(&idx.uuid);
             let now = Instant::now();
             *fi.notified.lock() = Some(now);
-            // Due now, or a poll after its last look: however fast a leader writes, an index
-            // looks at most once a poll, as without notifications.
-            let next = fi.looked.lock().map(|t| t + poll).filter(|d| *d > now);
+            // Due now, or that gap after its last look.
+            let next = fi.looked.lock().map(|t| t + gap).filter(|d| *d > now);
             let mut pace = fi.pace.lock();
             pace.0 = match (pace.0, next) {
                 (Some(due), Some(next)) => Some(due.min(next)),
                 (_, next) => next,
             };
+            fi.woken.store(true, Ordering::Relaxed);
             any = true;
         }
         if any {
