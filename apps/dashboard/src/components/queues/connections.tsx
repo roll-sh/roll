@@ -56,7 +56,7 @@ export function Connections() {
         {rows.length === 0 ? (
           <Empty>{conns.data?.length ? "No connections match." : "No clients connected. Connect one with the AMQP URL from the overview."}</Empty>
         ) : (
-          <div className="overflow-x-auto">
+          <div className="scroll-fade-x overflow-x-auto">
             <table className="w-full text-[13px]">
               <thead>
                 <tr>
@@ -134,7 +134,7 @@ export function Connections() {
         ) : channels.length === 0 ? (
           <Empty>No channels{focus !== null ? " on this connection" : ""}.</Empty>
         ) : (
-          <div className="overflow-x-auto">
+          <div className="scroll-fade-x overflow-x-auto">
             <table className="w-full text-[13px]">
               <thead>
                 <tr>

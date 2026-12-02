@@ -357,93 +357,95 @@ export function InferenceTab({ cluster, onOpenConsole }: { cluster: SearchCluste
           {!endpoints ? (
             <div className="text-[13px] text-subtle"><Connecting shape="lines" rows={2} label="Loading…" /></div>
           ) : (
-            <div className="overflow-x-auto rounded-lg border border-line">
-              <table className="w-full text-[13px]">
-                <thead className="text-left text-[11px] text-subtle">
-                  <tr className="border-b border-line">
-                    <th className="px-3 py-2 font-normal">Endpoint</th>
-                    <th className="px-3 py-2 font-normal">Task</th>
-                    <th className="px-3 py-2 font-normal">Service</th>
-                    <th className="px-3 py-2 font-normal">Model</th>
-                    <th className="px-3 py-2" />
-                  </tr>
-                </thead>
-                <tbody>
-                  {endpoints.map((e) => {
-                    const builtIn = e.inference_id.startsWith(".");
-                    const s = e.service_settings ?? {};
-                    const b = bindingOf(e.inference_id);
-                    return (
-                      <tr key={e.inference_id} className="border-b border-line last:border-0">
-                        <td className="max-w-64 px-3 py-2">
-                          <div title={e.inference_id} className="truncate font-mono text-[12px]">{e.inference_id}</div>
-                          {(builtIn || typeof s.url === "string") && (
-                            <div className="truncate text-[11px] text-subtle">{builtIn ? "built in · needs ML nodes" : String(s.url)}</div>
-                          )}
-                          {b && (
-                            <div className="flex items-center gap-1 truncate text-[11px] text-subtle" title="The key follows this roll secret: a new value is pushed to the endpoint">
-                              <KeyRound className="size-3.5 shrink-0" strokeWidth={1.5} />
-                              <span className="truncate font-mono">
-                                {b.environment}
-                                {b.path === "/" ? "" : b.path}/{b.key}
+            <div className="overflow-hidden rounded-lg border border-line">
+              <div className="scroll-fade-x overflow-x-auto">
+                <table className="w-full text-[13px]">
+                  <thead className="text-left text-[11px] text-subtle">
+                    <tr className="border-b border-line">
+                      <th className="px-3 py-2 font-normal">Endpoint</th>
+                      <th className="px-3 py-2 font-normal">Task</th>
+                      <th className="px-3 py-2 font-normal">Service</th>
+                      <th className="px-3 py-2 font-normal">Model</th>
+                      <th className="px-3 py-2" />
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {endpoints.map((e) => {
+                      const builtIn = e.inference_id.startsWith(".");
+                      const s = e.service_settings ?? {};
+                      const b = bindingOf(e.inference_id);
+                      return (
+                        <tr key={e.inference_id} className="border-b border-line last:border-0">
+                          <td className="max-w-64 px-3 py-2">
+                            <div title={e.inference_id} className="truncate font-mono text-[12px]">{e.inference_id}</div>
+                            {(builtIn || typeof s.url === "string") && (
+                              <div className="truncate text-[11px] text-subtle">{builtIn ? "built in · needs ML nodes" : String(s.url)}</div>
+                            )}
+                            {b && (
+                              <div className="flex items-center gap-1 truncate text-[11px] text-subtle" title="The key follows this roll secret: a new value is pushed to the endpoint">
+                                <KeyRound className="size-3.5 shrink-0" strokeWidth={1.5} />
+                                <span className="truncate font-mono">
+                                  {b.environment}
+                                  {b.path === "/" ? "" : b.path}/{b.key}
+                                </span>
+                              </div>
+                            )}
+                            {b?.status === "error" && b.error && <div className="truncate text-[11px] text-danger" title={b.error}>{b.error}</div>}
+                          </td>
+                          <td className="px-3 py-2 text-muted">{e.task_type}</td>
+                          <td className="px-3 py-2 text-muted">{e.service}</td>
+                          <td className="max-w-48 truncate px-3 py-2 font-mono text-[12px] text-muted">{String(s.model_id ?? "")}</td>
+                          <td className="whitespace-nowrap px-3 py-2 text-right">
+                            {deleting === e.inference_id ? (
+                              <span className="inline-flex items-center gap-2">
+                                <span className="text-[12px] text-muted">
+                                  Fields using it stop embedding.
+                                  {holders(b).length > 0 && ` Branches ${holders(b).join(", ")} keep their copy and its key: delete it there too, or rotate ${b?.key}.`}
+                                </span>
+                                <button disabled={busy !== null} onClick={() => remove(e)} className={`${btn} hover:border-danger/50 hover:text-danger`}>
+                                  {busy === "delete" ? <span className="shimmer">Deleting…</span> : "Delete"}
+                                </button>
+                                <button onClick={() => setDeleting(null)} className={btn}>
+                                  Cancel
+                                </button>
                               </span>
-                            </div>
-                          )}
-                          {b?.status === "error" && b.error && <div className="truncate text-[11px] text-danger" title={b.error}>{b.error}</div>}
-                        </td>
-                        <td className="px-3 py-2 text-muted">{e.task_type}</td>
-                        <td className="px-3 py-2 text-muted">{e.service}</td>
-                        <td className="max-w-48 truncate px-3 py-2 font-mono text-[12px] text-muted">{String(s.model_id ?? "")}</td>
-                        <td className="whitespace-nowrap px-3 py-2 text-right">
-                          {deleting === e.inference_id ? (
-                            <span className="inline-flex items-center gap-2">
-                              <span className="text-[12px] text-muted">
-                                Fields using it stop embedding.
-                                {holders(b).length > 0 && ` Branches ${holders(b).join(", ")} keep their copy and its key: delete it there too, or rotate ${b?.key}.`}
+                            ) : (
+                              <span className="inline-flex gap-2">
+                                {b && (
+                                  <button
+                                    disabled={busy !== null}
+                                    onClick={() => refresh(b)}
+                                    className={btn}
+                                    title={`Push ${b.key}'s current value to the endpoint now`}
+                                    aria-label={`Refresh ${e.inference_id} from ${b.key}`}
+                                  >
+                                    <RefreshCw className={`size-3.5 ${busy === `refresh:${b.endpoint}` ? "animate-spin motion-reduce:animate-none" : ""}`} />
+                                  </button>
+                                )}
+                                {!builtIn && e.task_type !== "chat_completion" && (
+                                  <button onClick={() => (setTesting(e), setAnswer(null))} className={btn}>
+                                    <Play className="size-3.5" /> Test
+                                  </button>
+                                )}
+                                {!builtIn && (e.task_type === "text_embedding" || e.task_type === "sparse_embedding") && (
+                                  <button onClick={() => onOpenConsole(quickstart(e))} className={btn} title="A semantic_text index on this endpoint, in the console">
+                                    <Sparkles className="size-3.5" /> Use
+                                  </button>
+                                )}
+                                {!builtIn && (
+                                  <button onClick={() => setDeleting(e.inference_id)} className={btn} aria-label={`Delete ${e.inference_id}`}>
+                                    <Trash2 className="size-3.5" />
+                                  </button>
+                                )}
                               </span>
-                              <button disabled={busy !== null} onClick={() => remove(e)} className={`${btn} hover:border-danger/50 hover:text-danger`}>
-                                {busy === "delete" ? <span className="shimmer">Deleting…</span> : "Delete"}
-                              </button>
-                              <button onClick={() => setDeleting(null)} className={btn}>
-                                Cancel
-                              </button>
-                            </span>
-                          ) : (
-                            <span className="inline-flex gap-2">
-                              {b && (
-                                <button
-                                  disabled={busy !== null}
-                                  onClick={() => refresh(b)}
-                                  className={btn}
-                                  title={`Push ${b.key}'s current value to the endpoint now`}
-                                  aria-label={`Refresh ${e.inference_id} from ${b.key}`}
-                                >
-                                  <RefreshCw className={`size-3.5 ${busy === `refresh:${b.endpoint}` ? "animate-spin motion-reduce:animate-none" : ""}`} />
-                                </button>
-                              )}
-                              {!builtIn && e.task_type !== "chat_completion" && (
-                                <button onClick={() => (setTesting(e), setAnswer(null))} className={btn}>
-                                  <Play className="size-3.5" /> Test
-                                </button>
-                              )}
-                              {!builtIn && (e.task_type === "text_embedding" || e.task_type === "sparse_embedding") && (
-                                <button onClick={() => onOpenConsole(quickstart(e))} className={btn} title="A semantic_text index on this endpoint, in the console">
-                                  <Sparkles className="size-3.5" /> Use
-                                </button>
-                              )}
-                              {!builtIn && (
-                                <button onClick={() => setDeleting(e.inference_id)} className={btn} aria-label={`Delete ${e.inference_id}`}>
-                                  <Trash2 className="size-3.5" />
-                                </button>
-                              )}
-                            </span>
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
             </div>
           )}
           {testing && (

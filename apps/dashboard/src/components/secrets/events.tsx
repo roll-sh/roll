@@ -145,7 +145,7 @@ export function EventsFeed({ load, envs, project, notify }: { load: EventsFetch;
           Value changes, rotations, requests, access changes and leaks show here as they happen, with who did them. Names only: an event never holds a value.
         </Teach>
       ) : (
-        <div className="mt-3 overflow-x-auto">
+        <div className="mt-3 scroll-fade-x overflow-x-auto">
           <table className="w-full min-w-[760px] text-[12px]">
             <thead>
               <tr className="text-left text-[11px] text-subtle">
