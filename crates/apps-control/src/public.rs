@@ -406,14 +406,14 @@ async fn otlp(apps: Arc<Apps>, req: Request) -> Response {
             // Places before the body is read: nothing is held in memory past them. A sender gets
             // half a minute to send its export.
             let busy = || (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "1")], "too many exports at once; send it again").into_response();
-            let Some(_its) = Place::take(&apps, |a| &a.otlp_env_reads, crate::env_key(&id, &env), OTLP_ENV_READS) else { return busy() };
-            let Ok(_reading) = apps.otlp_reads.try_acquire() else { return busy() };
+            let Some(its) = Place::take(&apps, |a| &a.otlp_env_reads, crate::env_key(&id, &env), OTLP_ENV_READS) else { return busy() };
+            let Ok(reading) = apps.otlp_reads.clone().try_acquire_owned() else { return busy() };
             let body = match tokio::time::timeout(std::time::Duration::from_secs(30), axum::body::to_bytes(req.into_body(), OTLP_MAX)).await {
                 Ok(Ok(b)) => b,
                 Ok(Err(_)) => return too_large(),
                 Err(_) => return (StatusCode::REQUEST_TIMEOUT, "the export took too long to send").into_response(),
             };
-            match apps.ingest_otlp(&id, &env, &token, signal, json, gzip, body).await {
+            match apps.ingest_otlp(&id, &env, &token, signal, json, gzip, body, (its, reading)).await {
                 Ok(_) if json => (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], "{}").into_response(),
                 Ok(_) => (StatusCode::OK, [(header::CONTENT_TYPE, "application/x-protobuf")], bytes::Bytes::new()).into_response(),
                 Err(e) => e.into_response(),

@@ -635,8 +635,9 @@ pub struct Apps {
     pub(crate) skew: Mutex<HashMap<String, skew::Earlier>>,
     /// Long polls of each environment's runtime config held on this node ([`public`]).
     pub(crate) config_waiters: Mutex<HashMap<String, usize>>,
-    /// OTLP exports this node unpacks and reads at once ([`public`]): past them, 503.
-    pub(crate) otlp_reads: tokio::sync::Semaphore,
+    /// OTLP exports this node unpacks and reads at once ([`public`]): past them, 503. A permit is
+    /// held until the read ends, even when its sender has gone.
+    pub(crate) otlp_reads: Arc<tokio::sync::Semaphore>,
     /// Of those, each environment's ([`public`]): at most two, so one can't take them all.
     pub(crate) otlp_env_reads: Mutex<HashMap<String, usize>>,
     /// Profiles each environment sent this minute ([`profiles`]): the minute and how many.
@@ -1013,7 +1014,7 @@ impl Apps {
             earlier_sites: Mutex::new(HashMap::new()),
             skew: Mutex::new(HashMap::new()),
             config_waiters: Mutex::new(HashMap::new()),
-            otlp_reads: tokio::sync::Semaphore::new(public::otlp_reads()),
+            otlp_reads: Arc::new(tokio::sync::Semaphore::new(public::otlp_reads())),
             otlp_env_reads: Mutex::new(HashMap::new()),
             profile_rate: Mutex::new(HashMap::new()),
             profile_stored: Mutex::new(HashMap::new()),
