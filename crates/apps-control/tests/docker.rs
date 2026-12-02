@@ -2393,6 +2393,13 @@ async fn plain_ssh_rsync_and_scp_reach_a_real_instance() {
     let md5 = sh(format!("md5sum {}/top.bin | cut -c1-32", local.display())).1;
     assert!(ssh("md5sum /tmp/site/top.bin").1.starts_with(md5.trim()), "rsync carried the bytes as they are");
 
+    // Lots in and out at once through a real cat: neither side waits on the other.
+    let big = dir.path().join("big.bin");
+    std::fs::write(&big, (0..24u32 << 20).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect::<Vec<u8>>()).unwrap();
+    let piped = sh(format!("ssh {ssh_opts} {user}@127.0.0.1 cat < {} | md5sum | cut -c1-32", big.display()));
+    let want = sh(format!("md5sum {} | cut -c1-32", big.display())).1;
+    assert_eq!(piped.1, want, "{piped:?}");
+
     // scp (over SFTP) and sftp, through the image's sftp-server.
     let copied = sh(format!("scp {} {}/a/b/deep.txt {user}@127.0.0.1:/tmp/scp.txt", ssh_opts.replace("-p ", "-P "), local.display()));
     assert_eq!(copied.0, Some(0), "{copied:?}");
