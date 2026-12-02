@@ -1655,6 +1655,12 @@ async fn ssh_keys_sign_one_person_in_to_the_ssh_listener() {
     }
     assert!(!env.accounts.ssh_failed(here).unwrap());
     assert!(!env.accounts.ssh_allowed(here).unwrap() && env.accounts.ssh_allowed(there).unwrap());
+    // An IPv6 client counts as its /64: another address of it is refused too, the next /64 isn't.
+    let (v6, same, next): (std::net::IpAddr, std::net::IpAddr, std::net::IpAddr) = ("2001:db8::1".parse().unwrap(), "2001:db8::ffff:2".parse().unwrap(), "2001:db8:0:1::1".parse().unwrap());
+    for _ in 0..=30 {
+        env.accounts.ssh_failed(v6).unwrap();
+    }
+    assert!(!env.accounts.ssh_allowed(same).unwrap() && env.accounts.ssh_allowed(next).unwrap());
 }
 
 /// A maker's root and an attestation certificate it signed for model `aaguid` (OU "Authenticator

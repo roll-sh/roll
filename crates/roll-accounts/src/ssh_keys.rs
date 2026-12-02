@@ -75,6 +75,15 @@ pub fn parse(line: &str) -> std::result::Result<(String, String, String), &'stat
     Ok((kind.to_string(), base64::engine::general_purpose::STANDARD.encode(&blob), fingerprint))
 }
 
+/// The throttle's key for an address: an IPv6 one counts as its /64 (one subscriber's), so a
+/// client can't get a fresh count per address.
+fn throttle_key(ip: std::net::IpAddr) -> String {
+    match ip.to_canonical() {
+        std::net::IpAddr::V6(v6) => format!("ssh:{}/64", std::net::Ipv6Addr::from(u128::from(v6) & !((1u128 << 64) - 1))),
+        v4 => format!("ssh:{v4}"),
+    }
+}
+
 fn name_ok(name: &str) -> Result<String> {
     let n: String = name.chars().filter(|c| !c.is_control()).collect::<String>().trim().to_string();
     if n.chars().count() > 64 {
@@ -152,14 +161,17 @@ impl Accounts {
     }
 
     /// One failed SSH sign-in from `ip` counted: whether it's still within [`FAILS`] a window.
+    /// Counters past their window go with it, so addresses that tried once leave nothing behind.
     pub fn ssh_failed(&self, ip: std::net::IpAddr) -> Result<bool> {
-        self.attempt(&format!("ssh:{ip}"), FAILS, WINDOW_MS)
+        let since = self.db.now_ms()? - WINDOW_MS;
+        self.db.write(|c| c.execute("DELETE FROM throttle WHERE key LIKE 'ssh:%' AND since <= ?", [since]))?;
+        self.attempt(&throttle_key(ip), FAILS, WINDOW_MS)
     }
 
     /// Whether `ip` may try now (nothing counted).
     pub fn ssh_allowed(&self, ip: std::net::IpAddr) -> Result<bool> {
         let now = self.db.now_ms()?;
-        let key = format!("ssh:{ip}");
+        let key = throttle_key(ip);
         let row = self.db.read(|c| c.query_row("SELECT n, since FROM throttle WHERE key = ?", [&key], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).optional())?;
         Ok(row.is_none_or(|(n, since)| now - since >= WINDOW_MS || n < FAILS))
     }

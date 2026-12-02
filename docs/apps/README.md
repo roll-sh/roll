@@ -5370,8 +5370,10 @@ scp -P 2222 dump.sql shop-prod@roll.example.com:/tmp/  # sftp's protocol (OpenSS
   the instance, the client's address, start and end, bytes each way, terminal or not, the exit
   code, and whether a command was given, never the command (it can hold a credential). The gate
   writes roll-access's own row for the request too.
-- **Limits.** 16 connections per address and 1024 per node, 10 signed-in connections per person
-  and 10 sessions per connection (OpenSSH's MaxSessions); 30 s to sign in, 6 tries a connection
+- **Limits.** 16 connections per address (an IPv6 address counts as its /64, here and in the
+  throttle) and 1024 per node, at most 64 not signed in yet per node (OpenSSH's MaxStartups:
+  past it new ones are refused), 10 signed-in connections per person and 10 sessions per
+  connection (OpenSSH's MaxSessions); 10 s to send the banner and 20 s to sign in, 6 tries a connection
   (refused keys offered without a signature count too: the seventh ends the connection),
   rejections taking 500 ms; a connection that ends without signing in after a key that's
   nobody's or a username that can't be one counts once in roll accounts' durable throttle (30 per

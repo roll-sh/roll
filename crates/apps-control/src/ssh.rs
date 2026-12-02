@@ -42,8 +42,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
 
-/// Connections from one address at once (signed in or not), on one node.
+/// Connections from one address at once (signed in or not), on one node; an IPv6 address counts
+/// as its /64 ([`subnet`]).
 const PER_ADDRESS: usize = 16;
+/// Connections that haven't signed in yet, at once, on one node (OpenSSH's MaxStartups): past it
+/// new ones are refused, and people already in keep their places.
+const PRE_AUTH: usize = 64;
 /// Signed-in connections of one person at once, on one node.
 const PER_PERSON: usize = 10;
 /// Connections at once, on one node.
@@ -55,8 +59,10 @@ const PER_CONNECTION: usize = 10;
 const REFUSALS: u32 = 6;
 /// How often a signed-in connection's key is looked up again.
 const RECHECK: Duration = Duration::from_secs(60);
-/// How long a connection has to sign in.
-const SIGN_IN: Duration = Duration::from_secs(30);
+/// How long a connection has to send its banner…
+const BANNER: Duration = Duration::from_secs(10);
+/// …and to sign in, from when it connected.
+const SIGN_IN: Duration = Duration::from_secs(20);
 /// The longest a connection stays, however busy.
 const CONNECTION_MAX: Duration = crate::shell::EXEC_MAX;
 
@@ -159,21 +165,22 @@ impl Apps {
                 }
             };
             let ip = peer.ip().to_canonical();
-            let Some(place) = limits.connect(ip) else { continue };
+            let Some((place, pre_auth)) = limits.connect(ip) else { continue };
             let (apps, config, limits) = (self.clone(), config.clone(), limits.clone());
             tokio::spawn(async move {
+                let opened = tokio::time::Instant::now();
                 let signed = Arc::new(Mutex::new(None));
                 let keys = apps.ssh_keys();
-                let conn = Conn { apps, limits, ip, signed: signed.clone(), person: None, dest: None, waiting: HashMap::new(), sessions: 0, refused: 0, _place: place };
-                let running = match tokio::time::timeout(SIGN_IN, russh::server::run_stream(config, socket, conn)).await {
+                let conn = Conn { apps, limits, ip, signed: signed.clone(), person: None, dest: None, waiting: HashMap::new(), sessions: 0, refused: 0, pre_auth: Some(pre_auth), _place: place };
+                let running = match tokio::time::timeout(BANNER, russh::server::run_stream(config, socket, conn)).await {
                     Ok(Ok(r)) => r,
                     _ => return,
                 };
                 let handle = running.handle();
                 let deadline = async {
-                    tokio::time::sleep(SIGN_IN).await;
+                    tokio::time::sleep_until(opened + SIGN_IN).await;
                     if signed.lock().is_some() {
-                        tokio::time::sleep(CONNECTION_MAX.saturating_sub(SIGN_IN)).await;
+                        tokio::time::sleep_until(opened + CONNECTION_MAX).await;
                     }
                 };
                 // The key that signed in, looked up again: gone, the connection goes with it.
@@ -204,23 +211,38 @@ impl Apps {
     }
 }
 
-/// Connections counted by address and by person, on this node.
+/// What counts as one client's address: an IPv4 address, or an IPv6 address's /64 (what one
+/// subscriber gets, so one client can't take a place per address).
+pub(crate) fn subnet(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6(std::net::Ipv6Addr::from(u128::from(v6) & !((1u128 << 64) - 1))),
+        v4 => v4,
+    }
+}
+
+/// Connections counted by address, by person and before signing in, on this node.
 #[derive(Default)]
 struct Limits {
     by_address: Mutex<HashMap<IpAddr, usize>>,
     by_person: Mutex<HashMap<String, usize>>,
+    pre_auth: Mutex<usize>,
 }
 
 impl Limits {
-    fn connect(self: &Arc<Self>, ip: IpAddr) -> Option<Place> {
+    /// A connection's place by its address ([`subnet`]), and its place among those not signed in
+    /// yet (given back when it signs in).
+    fn connect(self: &Arc<Self>, ip: IpAddr) -> Option<(Place, Place)> {
+        let ip = subnet(ip);
         let mut m = self.by_address.lock();
+        let mut pre = self.pre_auth.lock();
         let total: usize = m.values().sum();
         let n = m.entry(ip).or_default();
-        if *n >= PER_ADDRESS || total >= PER_NODE {
+        if *n >= PER_ADDRESS || total >= PER_NODE || *pre >= PRE_AUTH {
             return None;
         }
         *n += 1;
-        Some(Place { limits: self.clone(), key: Counted::Address(ip) })
+        *pre += 1;
+        Some((Place { limits: self.clone(), key: Counted::Address(ip) }, Place { limits: self.clone(), key: Counted::PreAuth }))
     }
 
     fn sign_in(self: &Arc<Self>, person: &str) -> Option<Place> {
@@ -237,6 +259,7 @@ impl Limits {
 enum Counted {
     Address(IpAddr),
     Person(String),
+    PreAuth,
 }
 
 /// One connection's place in its [`Limits`], given back when dropped.
@@ -258,6 +281,7 @@ impl Drop for Place {
         match &self.key {
             Counted::Address(ip) => give_back(&mut self.limits.by_address.lock(), ip),
             Counted::Person(p) => give_back(&mut self.limits.by_person.lock(), p),
+            Counted::PreAuth => *self.limits.pre_auth.lock() -= 1,
         }
     }
 }
@@ -305,6 +329,8 @@ struct Conn {
     /// offering every key in its agent counts as one try, and one whose second key signs in counts
     /// as none.
     refused: u32,
+    /// Its place among connections not signed in yet ([`PRE_AUTH`]), until it signs in.
+    pre_auth: Option<Place>,
     _place: Place,
 }
 
@@ -378,6 +404,7 @@ impl russh::server::Handler for Conn {
         *self.signed.lock() = Some(Signed { fingerprint: key.public_key.fingerprint(HashAlg::Sha256).to_string(), person: person.clone() });
         self.person = Some((person, place));
         self.dest = Some(dest);
+        self.pre_auth = None;
         Ok(Auth::Accept)
     }
 
