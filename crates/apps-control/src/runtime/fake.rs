@@ -145,11 +145,19 @@ pub struct Fake {
     /// What a scan of any image finds; None: this builder doesn't scan. Each scan is counted.
     pub scan_findings: Mutex<Option<Vec<crate::model::Vulnerability>>>,
     pub scans: std::sync::atomic::AtomicUsize,
+    /// Links reached as Docker's are ([`Fake::use_links`]); none: URLs as they are.
+    links: Mutex<Option<Arc<super::links::Links>>>,
 }
 
 impl Fake {
     pub fn new() -> Arc<Fake> {
         Arc::new(Fake::default())
+    }
+
+    /// URLs reached through `links` from now on, as the Docker runtime reaches them (sockets
+    /// served for the ports they name).
+    pub fn use_links(&self, links: super::links::Links) {
+        *self.links.lock() = Some(Arc::new(links));
     }
 
     /// `name` uses `share` of its CPU from now on (its usage's CPU time grows at that rate).
@@ -557,6 +565,26 @@ impl Runtime for Fake {
             i.exited.send_replace(Some(0));
             return Ok(None);
         }
+        // A Redis copy's tool: the target's check, a progress line and the totals, as the tool
+        // says them (`copy_target_tables` stands for the target's keys).
+        if var(&spec, "ROLL_COPY_KIND") == Some("redis") {
+            let keys = self.copy_target_tables.load(Ordering::SeqCst);
+            let code = if keys > 0 && var(&spec, "ROLL_COPY_INTO_EXISTING") != Some("1") {
+                log.line(format!("roll-copy: refused keys={keys}"));
+                64
+            } else {
+                log.line("the source has 3 keys");
+                log.line("3 of 3 keys");
+                log.line("roll-copy: ok keys=2 kept=1 gone=0 bytes=2097152");
+                0
+            };
+            self.copies.lock().push(spec.clone());
+            let mut m = self.instances.lock();
+            let i = m.get_mut(name).expect("exists");
+            i.state = FakeState::Stopped;
+            i.exited.send_replace(Some(code));
+            return Ok(None);
+        }
         // A data copy's tools: the target's check, then two tables' rows and the totals, as the
         // script says them.
         if var(&spec, "ROLL_COPY_DST_HOST").is_some() {
@@ -914,6 +942,11 @@ impl Runtime for Fake {
         Ok(Some(super::BuildEgress { network: network.clone(), proxy: "http://192.0.2.1:3128".into(), builder: network }))
     }
 
+    async fn open_build_egress(&self, project: &str) -> anyhow::Result<Option<super::BuildEgress>> {
+        let builder = format!("roll-apps-buildkit-{}", project.strip_prefix("prj_").unwrap_or(project));
+        Ok(Some(super::BuildEgress { network: "roll-apps-build".into(), proxy: "http://192.0.2.1:3128".into(), builder }))
+    }
+
     fn egress_refused(&self, _network: &str, _hosts: &[String]) -> Vec<super::egress::Refused> {
         self.refused.lock().clone()
     }
@@ -928,7 +961,11 @@ impl Runtime for Fake {
     }
 
     fn reach(&self, url: &str) -> String {
-        url.to_string()
+        let links = self.links.lock().clone();
+        match links {
+            Some(l) => l.reach(url),
+            None => url.to_string(),
+        }
     }
 
     /// A shell that says which instance it's in, then echoes what it's sent.

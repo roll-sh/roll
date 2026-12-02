@@ -434,7 +434,100 @@ pub struct Rule {
     /// a folder's values) only where the product answers key by key ([`Resource::filters_keys`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keys: Option<Vec<String>>,
+    /// Only during this window of the week ([`Hours`]): outside it the rule isn't about anything,
+    /// and the grant's other rules decide.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hours: Option<Hours>,
     pub actions: BTreeMap<Action, Effect>,
+}
+
+const DAYS: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+const DAY: u32 = 24 * 60;
+const WEEK: u32 = 7 * DAY;
+
+/// When a rule holds, as GCP IAM conditions use `request.time` (docs/permissions.md, "Time
+/// windows"): from `from` until `to` (`HH:MM`, `to` not included) on `days` (every day when left
+/// out), in the IANA zone `tz`. A window with `from` after `to` crosses midnight, and belongs to
+/// the day it starts: `fri` 22:00–06:00 holds into Saturday morning, not into Friday's.
+///
+/// Fields stay as written (problems report them, [`Scope::problems`]). A rule's window is decided
+/// once per request by [`Scope::at`]; a rule whose window wasn't decided never matches.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hours {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub days: Option<Vec<String>>,
+    pub from: String,
+    pub to: String,
+    pub tz: String,
+    /// Whether it held at the time [`Scope::at`] decided for. Never stored or sent.
+    #[serde(skip)]
+    open: Option<bool>,
+}
+
+/// The same window as written, whenever it was decided for.
+impl PartialEq for Hours {
+    fn eq(&self, o: &Hours) -> bool {
+        (&self.days, &self.from, &self.to, &self.tz) == (&o.days, &o.from, &o.to, &o.tz)
+    }
+}
+
+impl Eq for Hours {}
+
+fn minute_of_day(s: &str) -> Option<u32> {
+    let (h, m) = s.split_once(':')?;
+    let ok = |p: &str| p.len() == 2 && p.bytes().all(|b| b.is_ascii_digit());
+    let (h, m): (u32, u32) = (ok(h).then(|| h.parse().ok())??, ok(m).then(|| m.parse().ok())??);
+    (h < 24 && m < 60).then_some(h * 60 + m)
+}
+
+impl Hours {
+    pub fn new(days: Option<Vec<String>>, from: &str, to: &str, tz: &str) -> Hours {
+        Hours { days, from: from.into(), to: to.into(), tz: tz.into(), open: None }
+    }
+
+    /// What's wrong with it, if anything.
+    pub fn problem(&self) -> Option<String> {
+        let (from, to) = (minute_of_day(&self.from), minute_of_day(&self.to));
+        if from.is_none() || to.is_none() {
+            Some("hours: from and to are times of day, HH:MM (00:00 to 23:59)".into())
+        } else if from == to {
+            Some("hours: from and to are the same time (leave hours out for all day)".into())
+        } else if self.tz.parse::<chrono_tz::Tz>().is_err() {
+            Some(format!("hours: {:?} isn't an IANA time zone (Europe/Berlin, UTC)", self.tz.chars().take(64).collect::<String>()))
+        } else if let Some(days) = &self.days
+            && (days.is_empty() || days.iter().any(|d| !DAYS.contains(&d.as_str())))
+        {
+            Some(format!("hours: days are 1 to 7 of {} (leave days out for every day)", DAYS.join(", ")))
+        } else {
+            None
+        }
+    }
+
+    /// Whether the window holds at minute `m` of the week (0 is Monday 00:00), in its zone.
+    fn holds_at(&self, m: u32) -> bool {
+        let (Some(from), Some(to)) = (minute_of_day(&self.from), minute_of_day(&self.to)) else { return false };
+        let len = (to + DAY - from) % DAY;
+        let starts = |d: u32| (m + WEEK - (d * DAY + from)) % WEEK < len;
+        match &self.days {
+            None => (0..7).any(starts),
+            Some(days) => days.iter().filter_map(|d| DAYS.iter().position(|x| x == d)).any(|d| starts(d as u32)),
+        }
+    }
+
+    /// Whether it holds at `now` (milliseconds since the epoch). An unknown zone never holds.
+    pub fn holds(&self, now: i64) -> bool {
+        use chrono::{Datelike, Timelike};
+        let (Ok(tz), Some(t)) = (self.tz.parse::<chrono_tz::Tz>(), chrono::DateTime::from_timestamp_millis(now)) else { return false };
+        let local = t.with_timezone(&tz);
+        self.holds_at(local.weekday().num_days_from_monday() * DAY + local.hour() * 60 + local.minute())
+    }
+
+    /// Whether it holds whenever `other` does: in the same zone, every minute of the week `other`
+    /// holds, this does.
+    fn contains(&self, other: &Hours) -> bool {
+        self.tz == other.tz && (0..WEEK).all(|m| !other.holds_at(m) || self.holds_at(m))
+    }
 }
 
 /// The environment an `unprotected` rule never reaches, whatever the product says of it: production
@@ -585,9 +678,10 @@ impl Rule {
         }
     }
 
-    /// Whether this rule is about `target` at all (whatever its actions).
+    /// Whether this rule is about `target` at all (whatever its actions). A rule with hours is
+    /// only when [`Scope::at`] found its window open.
     pub fn matches(&self, target: &Target) -> bool {
-        if !self.product_matches(target.product()) {
+        if !self.product_matches(target.product()) || self.hours.as_ref().is_some_and(|h| h.open != Some(true)) {
             return false;
         }
         match target {
@@ -640,8 +734,14 @@ impl Rule {
             (Some(_), None) => false,
             (Some(mine), Some(theirs)) => theirs.iter().all(|t| mine.contains(t)),
         };
+        // A window narrows: one covers another it contains, in the same zone.
+        let hours = match (&self.hours, &other.hours) {
+            (None, _) => true,
+            (Some(_), None) => false,
+            (Some(mine), Some(theirs)) => mine.contains(theirs),
+        };
         let actions = other.actions.iter().all(|(a, e)| self.actions.get(a).is_some_and(|mine| mine >= e));
-        product && resources && environments && paths && unprotected && keys && actions
+        product && resources && environments && paths && unprotected && keys && hours && actions
     }
 }
 
@@ -651,6 +751,18 @@ impl Rule {
 pub struct Scope(pub Vec<Rule>);
 
 impl Scope {
+    /// These rules as they decide at `now` (milliseconds since the epoch): each window decided
+    /// open or shut, rules in the same places. What every decision about a grant starts from
+    /// (`roll_access::store::Grant::effective`); a rule with hours in a scope that didn't come from
+    /// here never matches.
+    pub fn at(&self, now: i64) -> Scope {
+        let mut s = self.clone();
+        for h in s.0.iter_mut().filter_map(|r| r.hours.as_mut()) {
+            h.open = Some(h.holds(now));
+        }
+        s
+    }
+
     /// The most permissive outcome among the rules about `target` that name `action`.
     pub fn outcome(&self, target: &Target, action: Action) -> Outcome {
         self.decide(target, action).0
@@ -826,6 +938,9 @@ impl Scope {
             {
                 out.push(format!("{at}: paths are / or /folder/…, each folder named once (no empty, . or .. folder: /api or /api/x, not // or /a//b)"));
             }
+            if let Some(why) = r.hours.as_ref().and_then(Hours::problem) {
+                out.push(format!("{at}: {why}"));
+            }
             if let Some(keys) = &r.keys {
                 if r.product != "secrets" {
                     out.push(format!("{at}: only secrets rules name keys"));
@@ -846,6 +961,44 @@ mod tests {
 
     fn rule(json: serde_json::Value) -> Rule {
         serde_json::from_value(json).unwrap()
+    }
+
+    /// A rule with hours matches only inside its window, in its zone: across midnight the window
+    /// belongs to the day it starts; a window is narrower than none, and covers only windows it
+    /// contains; a malformed one is a problem, never dropped.
+    #[test]
+    fn a_rule_holds_only_during_its_hours() {
+        let deploy = |hours: serde_json::Value| rule(serde_json::json!({ "product": "apps", "resources": "*", "hours": hours, "actions": { "deploy": "allow" } }));
+        // 2026-12-07 is a Monday; Berlin is UTC+1 in December.
+        let utc = |day: u32, hh: u32, mm: u32| chrono::NaiveDate::from_ymd_opt(2026, 12, day).unwrap().and_hms_opt(hh, mm, 0).unwrap().and_utc().timestamp_millis();
+        let at = |r: &Rule, t: i64| Scope(vec![r.clone()]).at(t).outcome(&Target::One(Resource::new("apps", "svc_1")), Action::Deploy) == Outcome::Allow;
+        let work = deploy(serde_json::json!({ "days": ["mon", "tue", "wed", "thu", "fri"], "from": "09:00", "to": "18:00", "tz": "Europe/Berlin" }));
+        assert!(at(&work, utc(7, 8, 0)) && at(&work, utc(11, 16, 59)), "Monday 09:00 and Friday 17:59 in Berlin");
+        assert!(!at(&work, utc(7, 7, 59)) && !at(&work, utc(7, 17, 0)) && !at(&work, utc(12, 10, 0)), "before, at the end, and Saturday");
+        assert!(!work.matches(&Target::One(Resource::new("apps", "svc_1"))), "a window nobody decided never matches");
+        let night = deploy(serde_json::json!({ "days": ["fri"], "from": "22:00", "to": "06:00", "tz": "UTC" }));
+        assert!(at(&night, utc(11, 23, 0)) && at(&night, utc(12, 5, 59)), "Friday night into Saturday");
+        assert!(!at(&night, utc(11, 5, 0)) && !at(&night, utc(12, 6, 0)) && !at(&night, utc(12, 23, 0)), "not Friday morning, nor Saturday's night");
+        let sunday = deploy(serde_json::json!({ "days": ["sun"], "from": "23:00", "to": "01:00", "tz": "UTC" }));
+        assert!(at(&sunday, utc(14, 0, 30)), "Sunday night runs into Monday");
+        // Covering: none covers a window, a window none; a window those it contains, in its zone.
+        let all = deploy(serde_json::Value::Null);
+        let wider = deploy(serde_json::json!({ "from": "08:00", "to": "20:00", "tz": "Europe/Berlin" }));
+        assert!(all.covers(&work) && !work.covers(&all) && wider.covers(&work) && !work.covers(&wider) && work.covers(&work));
+        assert!(!deploy(serde_json::json!({ "from": "08:00", "to": "20:00", "tz": "UTC" })).covers(&work), "another zone");
+        // What's refused: unknown fields at parse, a malformed time, an unknown zone or day.
+        assert!(serde_json::from_value::<Rule>(serde_json::json!({ "product": "apps", "resources": "*", "hours": { "from": "09:00", "to": "18:00", "tz": "UTC", "weekdays": ["mon"] }, "actions": { "deploy": "allow" } })).is_err());
+        for bad in [
+            serde_json::json!({ "from": "9:00", "to": "18:00", "tz": "UTC" }),
+            serde_json::json!({ "from": "09:00", "to": "24:00", "tz": "UTC" }),
+            serde_json::json!({ "from": "09:00", "to": "09:00", "tz": "UTC" }),
+            serde_json::json!({ "from": "09:00", "to": "18:00", "tz": "Mars/Olympus" }),
+            serde_json::json!({ "days": ["monday"], "from": "09:00", "to": "18:00", "tz": "UTC" }),
+            serde_json::json!({ "days": [], "from": "09:00", "to": "18:00", "tz": "UTC" }),
+        ] {
+            assert!(!Scope(vec![deploy(bad.clone())]).problems().is_empty(), "{bad}");
+        }
+        assert!(Scope(vec![work]).problems().is_empty());
     }
 
     /// A rule can name part of a resource: one encryption key of a secrets project, some of its

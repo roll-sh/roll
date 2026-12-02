@@ -786,6 +786,12 @@ pub trait Resources: Send + Sync {
     async fn depth(&self, _vhost: &str, _queue: &str) -> anyhow::Result<u64> {
         anyhow::bail!("roll queues isn't on this node")
     }
+    /// One count in roll Redis `redis` (a list's length, a sorted set's due members), read on
+    /// the database's owner: what a worker with `run.scale`'s `redis` follows. A key of another
+    /// type is an error, never 0.
+    async fn redis_length(&self, _redis: &str, _what: &crate::model::RedisLength) -> anyhow::Result<u64> {
+        anyhow::bail!("roll redis isn't on this node")
+    }
     /// The next records of `topic` for `group`'s `consumer` (a server-managed group, offsets
     /// committed by [`Resources::commit`] only), waiting up to `wait_ms` for one: what
     /// `run.push` delivers. Each partition's records in order.
