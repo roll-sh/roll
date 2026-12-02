@@ -19,8 +19,8 @@
 # Settings: ROLL_CLOUD_STACK (roll-cloud), AWS_REGION (us-east-1), BAKE_SECONDS (600),
 # ALARM_WAIT (3600: how long a deploy waits for alarms in ALARM, or instances without a node,
 # to clear), SETTLE_SECONDS (1200: how long the canary may take to settle before its bake on a
-# stack from before #1337), ROLL_DEPLOY_STATE (where the previous revision is kept for
-# `rollback`), CARGO_BUILD_JOBS.
+# stack from before #1337; SETTLE_FLOOR, 480, the least), ROLL_DEPLOY_STATE (where the previous
+# revision is kept for `rollback`), CARGO_BUILD_JOBS.
 set -euo pipefail
 
 STACK=${ROLL_CLOUD_STACK:-roll-cloud}
@@ -34,6 +34,7 @@ CANARY_TIMEOUT=${CANARY_TIMEOUT:-1500}
 NODE_TIMEOUT=${NODE_TIMEOUT:-900}
 ALARM_WAIT=${ALARM_WAIT:-3600}
 SETTLE_SECONDS=${SETTLE_SECONDS:-1200}
+SETTLE_FLOOR=${SETTLE_FLOOR:-480}
 
 log() { printf '%s deploy: %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
 die() { log "error: $*"; exit 1; }
@@ -309,12 +310,16 @@ cmd_deploy() {
   # balancer without a node until the canary started (and the last deploy may have left one), and
   # each health check of such an instance counts as a tcp reset there. Wait until no instance is
   # without a node and tcp-resets is quiet again, so the bake measures the canary serving. Any
-  # other alarm fails the deploy here as in the bake, and so does tcp-resets still in ALARM 5
-  # minutes after every instance is healthy (its window is 5 minutes): those resets are real. The
-  # bake that follows still watches everything for its full length.
+  # other alarm fails the deploy here as in the bake, and so does tcp-resets still in ALARM 10
+  # minutes after every instance is healthy: those resets are real. The bake that follows still
+  # watches everything for its full length.
+  # It never ends before SETTLE_FLOOR has passed since the canary rolled out: a just-registered
+  # instance is `initial` to the load balancer, not unhealthy, and CloudWatch publishes and
+  # evaluates minutes late, so the alarm can go to ALARM minutes after the instance got its node
+  # (16405f0c9, 2026-12-02: rolled out 02:04:59, ALARM at 02:08:27 on 02:01-02:03).
   local bad
   if (( hosts )); then
-    local settle_until=$(( SECONDS + SETTLE_SECONDS )) healthy_at=0 why all
+    local settle_until=$(( SECONDS + SETTLE_SECONDS )) settle_from=$(( SECONDS + SETTLE_FLOOR )) healthy_at=0 why all
     while :; do
       all=$(alarming)
       bad=$(tr '\t' '\n' <<<"$all" | grep -v -x -e "$STACK-tcp-resets" -e '' | paste -sd ' ' -) || true
@@ -323,9 +328,13 @@ cmd_deploy() {
       unhealthy=$(unhealthy_hosts)
       if [ "$unhealthy" = 0 ]; then
         (( healthy_at )) || healthy_at=$SECONDS
-        [ -n "$all" ] || break
-        (( SECONDS - healthy_at < 300 )) || die "in ALARM with every instance healthy for 5 minutes: $STACK-tcp-resets"
-        why="tcp-resets in ALARM, every instance healthy for $(( SECONDS - healthy_at ))s"
+        if [ -z "$all" ]; then
+          (( SECONDS < settle_from )) || break
+          why="waiting $(( settle_from - SECONDS ))s more for the load balancer's metrics of the canary's start"
+        else
+          (( SECONDS - healthy_at < 600 )) || die "in ALARM with every instance healthy for 10 minutes: $STACK-tcp-resets"
+          why="tcp-resets in ALARM, every instance healthy for $(( SECONDS - healthy_at ))s"
+        fi
       else
         healthy_at=0
         why="$unhealthy instance(s) without a node behind the load balancer"
