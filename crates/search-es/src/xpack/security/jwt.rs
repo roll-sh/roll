@@ -714,6 +714,8 @@ mod tests {
         for (why, extra) in [
             ("GitHub's issuer with a slash", serde_json::json!({ "allowed_issuer": "https://token.actions.githubusercontent.com/" })),
             ("Google's scheme-less issuer", serde_json::json!({ "allowed_issuer": "accounts.google.com" })),
+            ("a GitHub Enterprise issuer", serde_json::json!({ "allowed_issuer": "https://token.actions.githubusercontent.com/acme-corp" })),
+            ("a GitHub Enterprise issuer, any subject", serde_json::json!({ "allowed_issuer": "https://token.actions.githubusercontent.com/acme-corp", "allowed_subjects": ["*"] })),
             ("a padded issuer", serde_json::json!({ "allowed_issuer": " https://idp.test" })),
             ("an issuer in another case", serde_json::json!({ "allowed_issuer": "https://IdP.test" })),
             ("an issuer over http", serde_json::json!({ "allowed_issuer": "http://idp.test" })),
