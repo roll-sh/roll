@@ -19,8 +19,11 @@
 //!   its warning event). A slot left on the source keeps its WAL until its disk fills.
 //! - **The source's side runs in containers** on the environment's network, as the copy's do
 //!   (`ROLL_COPY_STEP=drain`, `drop`): rolld never dials a tenant's database itself.
-//! - **A cutover**: the environment in maintenance (a worker or a cron, which has none, paused),
-//!   the target caught up with the source, its sequences set from the source's, the subscription,
+//! - **A cutover**: nothing of the environment's writes to the source (a web service's public
+//!   names answer roll's maintenance page, its instances are scaled to zero, as a worker's or a
+//!   cron's are, and its schedules are paused: in-process jobs, callers on its private network
+//!   and scheduled runs stop too), the target caught up with the source, its sequences set from
+//!   the source's, the source's position read again (it mustn't have moved), the subscription,
 //!   slot and publication dropped, the environment redeployed with the linked database's
 //!   `DATABASE_URL` (its own variable of that name, the old database's, removed) and served
 //!   again. Each step's outcome is the answer.
@@ -222,6 +225,23 @@ impl Ended {
     fn ok(&self) -> bool {
         self.subscription.is_ok() && self.source.is_ok()
     }
+}
+
+/// What a cutover stopped of the environment's, to put back (or start again once it's done).
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Stopped {
+    /// It turned maintenance on (a web service's public names answer roll's page).
+    maintenance: bool,
+    /// It paused the environment (its instances scaled to zero).
+    paused: bool,
+    /// It paused the environment's schedules (a cron's, `run.schedules`).
+    schedules: bool,
+}
+
+/// A `pg_lsn` (`16/B374D848`) as a number.
+fn lsn(v: &str) -> Option<u64> {
+    let (hi, lo) = v.trim().split_once('/')?;
+    Some((u64::from_str_radix(hi, 16).ok()? << 32) | u64::from_str_radix(lo, 16).ok()?)
 }
 
 impl Apps {
@@ -454,62 +474,62 @@ impl Apps {
                 return steps;
             }
         };
-        // 1. Nothing writes to the source from here: the environment's own traffic stopped.
+        // 1. Nothing of the environment's writes to the source from here: its public names answer
+        //    roll's page (a web service), its instances are scaled to zero (in-process jobs,
+        //    callers on its private network, a worker's loop) and its schedules don't fire.
         let web = svc.run.kind == RunType::Web;
-        let undo = match (web, row.maintenance.is_some(), row.paused) {
-            (true, false, _) => {
+        let (sid, e) = (service.to_string(), env.to_string());
+        let scheduled = self.db(move |s| s.scheduled(&sid, &e)).await;
+        let mut stopped = Stopped::default();
+        let mut did = Vec::new();
+        let failed: Option<String> = 'stop: {
+            let scheduled = match scheduled {
+                Ok(on) => on,
+                Err(e) => break 'stop Some(format!("whether its schedules run couldn't be read: {e}")),
+            };
+            if web && row.maintenance.is_none() {
                 let (sid, e) = (service.to_string(), env.to_string());
-                match self.db(move |s| s.set_maintenance(&sid, &e, Some(MAINTENANCE))).await {
-                    Ok(()) => {
-                        self.live(service, env).forget_gate();
-                        self.changed(service);
-                        said(&mut steps, "maintenance", true, "on: its public names answer roll's 503 page".into());
-                        Some(true)
-                    }
-                    Err(e) => {
-                        said(&mut steps, "maintenance", false, format!("couldn't be turned on: {e}"));
-                        self.back_to_following(&f.id).await;
-                        return steps;
-                    }
+                if let Err(e) = self.db(move |s| s.set_maintenance(&sid, &e, Some(MAINTENANCE))).await {
+                    break 'stop Some(format!("maintenance couldn't be turned on: {e}"));
                 }
+                self.live(service, env).forget_gate();
+                self.changed(service);
+                stopped.maintenance = true;
+                did.push("maintenance on: its public names answer roll's 503 page".to_string());
+            } else if web {
+                did.push("maintenance on already: it's left on until you lift it".to_string());
             }
-            (true, true, _) => {
-                said(&mut steps, "maintenance", true, "on already: it's left on until you lift it".into());
-                None
-            }
-            (false, _, false) => match self.set_env_paused(service, env, true).await {
-                Ok(()) => {
-                    said(&mut steps, "maintenance", true, format!("a {} has no maintenance: paused (scaled to zero) instead", if svc.run.kind == RunType::Cron { "cron service" } else { "worker" }));
-                    Some(false)
+            if scheduled {
+                let (sid, e) = (service.to_string(), env.to_string());
+                if let Err(e) = self.db(move |s| s.set_scheduled(&sid, &e, false)).await {
+                    break 'stop Some(format!("its schedules couldn't be paused: {e}"));
                 }
-                Err(e) => {
-                    said(&mut steps, "maintenance", false, format!("couldn't be paused: {e}"));
-                    self.back_to_following(&f.id).await;
-                    return steps;
-                }
-            },
-            (false, _, true) => {
-                said(&mut steps, "maintenance", true, "paused already: it's left paused until you resume it".into());
-                None
+                stopped.schedules = true;
+                did.push("its schedules paused".to_string());
             }
+            if row.paused {
+                did.push("paused already: it's left paused until you resume it".to_string());
+            } else {
+                if let Err(e) = self.set_env_paused(service, env, true).await {
+                    break 'stop Some(format!("it couldn't be paused: {e}"));
+                }
+                stopped.paused = true;
+                did.push("its instances scaled to zero (paused)".to_string());
+            }
+            None
         };
+        if let Some(why) = failed {
+            said(&mut steps, "maintenance", false, why);
+            self.start_again(service, env, stopped).await;
+            self.back_to_following(&f.id).await;
+            return steps;
+        }
+        said(&mut steps, "maintenance", true, did.join("; "));
         // Put back as it was, while the follow is still on.
         let put_back = async |steps: &mut Vec<Value>| {
-            match undo {
-                Some(true) => {
-                    let (sid, e) = (service.to_string(), env.to_string());
-                    if self.db(move |s| s.set_maintenance(&sid, &e, None)).await.is_ok() {
-                        self.live(service, env).forget_gate();
-                        self.changed(service);
-                    }
-                }
-                Some(false) => {
-                    let _ = self.set_env_paused(service, env, false).await;
-                }
-                None => {}
-            }
-            if undo.is_some() {
-                said(steps, "put_back", true, "maintenance lifted: the environment serves from the source again, which it still follows".into());
+            self.start_again(service, env, stopped).await;
+            if stopped != Stopped::default() {
+                said(steps, "put_back", true, "put back as it was: the environment serves from the source again, which it still follows".into());
             }
             self.back_to_following(&f.id).await;
         };
@@ -543,7 +563,30 @@ impl Apps {
                 return steps;
             }
         }
-        // 4. The follow ends: from here the target is the database.
+        // 4. Nothing reached the source since it caught up: its position is where the drain left
+        //    it (a writer this cutover didn't stop would lose what it writes from here).
+        let now = match self.source_step(f, "lsn", vec![], Duration::from_secs(60)).await {
+            Ok(lines) => lines.iter().find_map(|l| l.strip_prefix("lsn ")?.split_whitespace().next().map(str::to_string)).unwrap_or_default(),
+            Err(why) => {
+                said(&mut steps, "source_quiet", false, why);
+                put_back(&mut steps).await;
+                return steps;
+            }
+        };
+        match (lsn(&at), lsn(&now)) {
+            (Some(a), Some(n)) if n <= a => said(&mut steps, "source_quiet", true, format!("the source is still at {now}")),
+            (Some(_), Some(_)) => {
+                said(&mut steps, "source_quiet", false, format!("the source moved from {at} to {now} after it caught up: something still writes to it (another app, a worker, a cron, a job of the old platform's). Stop it and cut over again"));
+                put_back(&mut steps).await;
+                return steps;
+            }
+            _ => {
+                said(&mut steps, "source_quiet", false, "the source's position couldn't be read".into());
+                put_back(&mut steps).await;
+                return steps;
+            }
+        }
+        // 5. The follow ends: from here the target is the database.
         let i = f.id.clone();
         let _ = self.db(move |s| s.move_copy_follow(&i, &[FollowState::CuttingOver], FollowState::Ending)).await;
         let ended = self.end_follow(&f.id).await;
@@ -552,37 +595,79 @@ impl Apps {
             (Ok(()), Err(why)) => said(&mut steps, "ended", true, format!("the subscription dropped; the source's slot wasn't ({why}): roll tries again every 10 minutes")),
             (Err(why), _) => {
                 // Still subscribed, the target would take what the source gets next.
-                said(&mut steps, "ended", false, format!("{why}: roll tries again every 10 minutes; maintenance stays on until it's gone and you redeploy"));
+                said(&mut steps, "ended", false, format!("{why}: roll tries again every 10 minutes; the environment stays stopped (maintenance, paused, its schedules off, as this step's first line says) until it's gone and you redeploy"));
                 return steps;
             }
         }
-        // 5. Redeployed on the linked database's URL: the environment's own variable of that
+        // 6. Redeployed on the linked database's URL: the environment's own variable of that
         //    name (the old database's) goes, so the link's is the one it gets.
-        let (redeployed, removed) = self.redeploy_on_target(f, &svc, undo == Some(false), actor).await;
+        let (redeployed, removed) = self.redeploy_on_target(f, &svc, stopped.paused, actor).await;
         match redeployed {
             Ok(d) => said(&mut steps, "redeployed", true, format!("{d} is live with postgres {}'s DATABASE_URL{}", f.target_ref, removed.map_or(String::new(), |n| format!(" (the environment's own {n}, the old database's, removed)")))),
             Err(why) => {
-                said(&mut steps, "redeployed", false, format!("{why}{}; maintenance stays on: lift it once it's live (roll apps env --serve)", removed.map_or(String::new(), |n| format!(" (the environment's own {n} was removed)"))));
+                said(
+                    &mut steps,
+                    "redeployed",
+                    false,
+                    format!(
+                        "{why}{}; maintenance stays on: lift it once it's live (roll apps env --serve){}",
+                        removed.map_or(String::new(), |n| format!(" (the environment's own {n} was removed)")),
+                        if stopped.schedules { ", and turn its schedules back on (scheduled: true)" } else { "" }
+                    ),
+                );
                 return steps;
             }
         }
-        // 6. Served again.
-        match undo {
-            Some(true) => {
-                let (sid, e) = (service.to_string(), env.to_string());
-                match self.db(move |s| s.set_maintenance(&sid, &e, None)).await {
-                    Ok(()) => {
-                        self.live(service, env).forget_gate();
-                        self.changed(service);
-                        said(&mut steps, "serving", true, "maintenance lifted".into());
-                    }
-                    Err(e) => said(&mut steps, "serving", false, format!("maintenance couldn't be lifted: {e}")),
+        // 7. Served again: what the cutover stopped starts (it resumed with the redeploy).
+        let mut again = Vec::new();
+        if stopped.schedules {
+            let (sid, e) = (service.to_string(), env.to_string());
+            match self.db(move |s| s.set_scheduled(&sid, &e, true)).await {
+                Ok(()) => again.push("its schedules on".to_string()),
+                Err(e) => {
+                    said(&mut steps, "serving", false, format!("its schedules couldn't be turned back on: {e}"));
+                    return steps;
                 }
             }
-            Some(false) => said(&mut steps, "serving", true, "resumed".into()),
-            None => said(&mut steps, "serving", true, "left as it was (in maintenance or paused before the cutover)".into()),
         }
+        if stopped.maintenance {
+            let (sid, e) = (service.to_string(), env.to_string());
+            match self.db(move |s| s.set_maintenance(&sid, &e, None)).await {
+                Ok(()) => {
+                    self.live(service, env).forget_gate();
+                    self.changed(service);
+                    again.push("maintenance lifted".to_string());
+                }
+                Err(e) => {
+                    said(&mut steps, "serving", false, format!("maintenance couldn't be lifted: {e}"));
+                    return steps;
+                }
+            }
+        }
+        if stopped.paused {
+            again.push("resumed".to_string());
+        }
+        let left = if row.maintenance.is_some() || row.paused { " (left in maintenance or paused, as it was before the cutover)" } else { "" };
+        said(&mut steps, "serving", true, format!("{}{left}", if again.is_empty() { "nothing to start again".to_string() } else { again.join("; ") }));
         steps
+    }
+
+    /// What a cutover stopped, started again: its schedules, maintenance lifted, resumed.
+    async fn start_again(self: &Arc<Self>, service: &str, env: &str, stopped: Stopped) {
+        if stopped.schedules {
+            let (sid, e) = (service.to_string(), env.to_string());
+            let _ = self.db(move |s| s.set_scheduled(&sid, &e, true)).await;
+        }
+        if stopped.maintenance {
+            let (sid, e) = (service.to_string(), env.to_string());
+            if self.db(move |s| s.set_maintenance(&sid, &e, None)).await.is_ok() {
+                self.live(service, env).forget_gate();
+                self.changed(service);
+            }
+        }
+        if stopped.paused {
+            let _ = self.set_env_paused(service, env, false).await;
+        }
     }
 
     async fn back_to_following(self: &Arc<Self>, id: &str) {
@@ -698,7 +783,7 @@ impl Apps {
                 FollowState::Ending => end("").await,
                 FollowState::CuttingOver => {
                     self.back_to_following(&f.id).await;
-                    log.line(format!("data copy {}: its cutover stopped with the process that ran it; it follows its source again (maintenance is as that cutover left it)", f.id));
+                    log.line(format!("data copy {}: its cutover stopped with the process that ran it; it follows its source again (maintenance, the pause and its schedules are as that cutover left it)", f.id));
                 }
                 FollowState::Following => match due(f.following_since.unwrap_or(f.started), now, self.cfg.copy_follow_max, f.warned) {
                     Due::End => end(&format!("abandoned: it followed its source for {} days without a cutover, so it's ended (its subscription and the source's slot dropped)", self.cfg.copy_follow_max.as_secs() / 86_400)).await,

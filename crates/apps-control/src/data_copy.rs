@@ -143,6 +143,8 @@ const SEQUENCES_SQL: &str = "select encode(convert_to(schemaname, 'UTF8'), 'hex'
 /// - `ROLL_COPY_STEP=drain` (a cutover's; no target) waits until the slot has confirmed the
 ///   source's position as it was when the step began (`ROLL_COPY_WAIT` seconds at most), then
 ///   says the source's sequences ([`SEQUENCES_SQL`]);
+/// - `ROLL_COPY_STEP=lsn` (a cutover's, after the drain; no target) says the source's position
+///   now, which mustn't have moved since the drain;
 /// - `ROLL_COPY_STEP=drop` (no target) drops the slot (ending its sender first) and the
 ///   publication the copy made.
 const SCRIPT: &str = r#"set -u
@@ -173,6 +175,12 @@ if [ "$ROLL_COPY_STEP" = drain ]; then
   src psql -X -At -F ' ' -v ON_ERROR_STOP=1 -c "{sequences}" > "$q" || { echo "roll-copy: failed at=source"; exit 66; }
   while read -r s n v; do echo "roll-copy: seq $ROLL_COPY_NONCE $s $n $v"; done < "$q"
   echo "roll-copy: drained $ROLL_COPY_NONCE"
+  exit 0
+fi
+if [ "$ROLL_COPY_STEP" = lsn ]; then
+  l=$(src psql -X -At -v ON_ERROR_STOP=1 -c "select pg_catalog.pg_current_wal_lsn()") || { echo "roll-copy: failed at=source"; exit 66; }
+  case "$l" in ''|*[!0-9A-F/]*) echo "roll-copy: failed at=source"; exit 66 ;; esac
+  echo "roll-copy: lsn $ROLL_COPY_NONCE $l"
   exit 0
 fi
 if [ "$ROLL_COPY_STEP" = drop ]; then

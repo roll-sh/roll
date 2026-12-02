@@ -3612,25 +3612,31 @@ copy as above, then the target keeps taking the source's changes until a cutover
   environment's log a day before, then it's ended. Deleting the service ends its follows first.
 - **The cutover** (`POST …/data/copy/{copy}/cutover`, `roll apps data copy --cutover <copy>
   [--timeout SECONDS]`) answers each step's outcome, in order, and stops at the first that fails:
-  1. `maintenance`: a web service's maintenance on (roll's 503 on its public names); a worker or
-     a cron service has none, so it's paused (scaled to zero) instead. One already in
+  1. `maintenance`: nothing of the environment's writes to the source any more. A web service's
+     maintenance goes on (roll's 503 on its public names); its instances are scaled to zero
+     (paused), as a worker's or a cron's are, so in-process jobs and callers on its private
+     network stop too; and its schedules (a cron's, `run.schedules`) are paused. One already in
      maintenance or paused stays so afterwards.
   2. `caught_up`: the source's current position read, then waited for (60 s, `timeout_s` up to
      600) until the slot has confirmed it: the target has every change made before the source
      stopped taking writes.
   3. `sequences`: each sequence the source used set to its `last_value` in the target (logical
      replication carries rows, not sequences).
-  4. `ended`: the subscription, slot and publication dropped, as above.
+  4. `source_quiet`: the source's position read again. If it moved since `caught_up`, something
+     still writes to it, and what it writes from here would be lost: the cutover stops and puts
+     the environment back.
+  5. `ended`: the subscription, slot and publication dropped, as above.
   5. `redeployed`: the environment's own variable named as the link's URL (`DATABASE_URL`, or
      with the link's prefix), which pointed at the old database, removed (unless it's this
-     database already), then redeployed and followed until it's live. A paused worker gets a
-     template made again first, so it resumes on the new URL.
-  6. `serving`: maintenance lifted, or the worker resumed.
+     database already), then redeployed and followed until it's live. The paused environment
+     gets a template made again first, so it resumes on the new URL.
+  7. `serving`: what the cutover stopped starts again (schedules on, maintenance lifted).
 
   A failure before `ended` puts the environment back (`put_back`) and the copy follows again;
   from `ended` on, maintenance stays on until it's lifted by hand (`roll apps env --serve`). The
   cutover only stops what this environment writes: another app writing to the source (the old
-  platform's, a worker elsewhere) must be stopped first, or `caught_up` waits on it. It's
+  platform's, a worker elsewhere) must be stopped first, or `caught_up` waits on it and
+  `source_quiet` refuses. It's
   `deploy` (it redeploys production), the cancel `write`, the status `read`; both are audited
   (`audit.data.copy_cutover` with each step's outcome, `audit.data.copy_canceled`). There's no
   MCP tool: when to move production onto another database is a person's call.
