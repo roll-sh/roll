@@ -22,9 +22,12 @@ pub mod members;
 pub mod event_subs;
 pub mod oauth;
 pub mod rate;
+pub mod reach;
 pub mod sinks;
 pub mod client_credentials;
 pub mod enterprise;
+pub mod exchange;
+pub mod guardrails;
 mod clients_api;
 pub mod redact;
 pub mod store;
@@ -387,6 +390,9 @@ pub struct Resolvers {
     /// Per product: the ids of the resources a person owns themselves (search: their clusters),
     /// for a product whose owner stays a source of trust beside projects (docs/members.md).
     pub owned: HashMap<&'static str, OwnedFn>,
+    /// Per product of [`Resolvers::owned`]: the person who owns resource `id` themselves (`usr_…`),
+    /// for "who can" (`crate::reach`), which lists them beside its projects' members.
+    pub owner: HashMap<&'static str, OwnerFn>,
     /// Per product whose resources have no environments (search's clusters): whether resource
     /// `id` is protected as a whole. An `unprotected` rule, a developer's default (docs/members.md,
     /// D3), reaches one only when this says `Some(false)`.
@@ -406,6 +412,9 @@ pub struct TrustMemo(HashMap<String, Option<roll_workspace::TrustBasis>>);
 
 /// The ids of `product`'s resources the person `user` (`usr_…`) owns.
 pub type OwnedFn = Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>;
+
+/// The person (`usr_…`) who owns `product`'s resource `id` (`None`: nobody, or not known).
+pub type OwnerFn = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 /// Whether environment `env` of resource `id` is protected (`None`: not known).
 pub type ProtectedFn = Arc<dyn Fn(&str, &str) -> Option<bool> + Send + Sync>;
@@ -457,6 +466,12 @@ impl Resolvers {
     /// own did before members (docs/members.md, "search").
     pub fn owned_fn(&mut self, product: &'static str, f: impl Fn(&str) -> Vec<String> + Send + Sync + 'static) {
         self.owned.insert(product, Arc::new(f));
+    }
+
+    /// Register who owns `product`'s resource `id` themselves: `f(id)`, the other way round from
+    /// [`Resolvers::owned_fn`].
+    pub fn owner_fn(&mut self, product: &'static str, f: impl Fn(&str) -> Option<String> + Send + Sync + 'static) {
+        self.owner.insert(product, Arc::new(f));
     }
 
     /// Register whether `product`'s resources, which have no environments, are protected:
@@ -802,20 +817,7 @@ impl Access {
     /// policy's `max_idle_days`, and its OAuth client still one the policy lets connect. The one
     /// test of a grant's standing: the gate's, and the one for what a grant set up that acts later.
     pub fn standing(&self, g: &store::Grant, now: i64) -> Standing {
-        if !g.usable(now) {
-            return Standing::Unusable;
-        }
-        if g.decoy {
-            return Standing::Decoy;
-        }
-        let policy = self.policy_now();
-        if policy.idle(g, now) {
-            Standing::Idle
-        } else if !policy.allows_grant(g) {
-            Standing::ClientNotAllowed
-        } else {
-            Standing::Honoured
-        }
+        standing_with(g, now, || self.policy_now())
     }
 
     /// Whether grant `grant` (an operator's scoped token: no person behind it), as it is now, may
@@ -1620,6 +1622,26 @@ impl Access {
     }
 }
 
+/// [`Access::standing`] with the policy read only if it's needed (`policy`: read once for a whole
+/// list of grants, `crate::reach`).
+pub(crate) fn standing_with<P: std::borrow::Borrow<Policy>>(g: &store::Grant, now: i64, policy: impl FnOnce() -> P) -> Standing {
+    if !g.usable(now) {
+        return Standing::Unusable;
+    }
+    if g.decoy {
+        return Standing::Decoy;
+    }
+    let policy = policy();
+    let policy = policy.borrow();
+    if policy.idle(g, now) {
+        Standing::Idle
+    } else if !policy.allows_grant(g) {
+        Standing::ClientNotAllowed
+    } else {
+        Standing::Honoured
+    }
+}
+
 /// A grant's standing now ([`Access::standing`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Standing {
@@ -1689,6 +1711,15 @@ pub struct Policy {
     /// subscription) needs longer than someone watching. An approval rule covering it can say its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_wait_minutes: Option<u32>,
+    /// Guardrails (docs/permissions.md, "Guardrails"): what nobody may do, whatever their grant or
+    /// role allows. Checked after the grant's rules on every request the gate decides, admins'
+    /// sessions and tokens included; only the operator's own token passes, as break-glass.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub never: Vec<guardrails::Never>,
+    /// Admins (their sessions and their tokens) pass `never` too, as the operator's token does.
+    /// Off: guardrails bind admins (decided 2026-12-01, reversible).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exempt_admins: bool,
 }
 
 /// The longest a request waits for its people: a day.
@@ -1922,8 +1953,8 @@ impl Policy {
         if self.approval_wait_minutes.is_some_and(|m| !(1..=MAX_WAIT_MINUTES).contains(&m)) {
             return Some(format!("approval_wait_minutes is 1 to {MAX_WAIT_MINUTES}"));
         }
-        if self.approval_rules.len() > 50 || self.agents_ask.len() > 50 || self.oauth_clients.len() > 50 {
-            return Some("at most 50 approval rules, 50 agent rules and 50 OAuth clients".into());
+        if self.approval_rules.len() > 50 || self.agents_ask.len() > 50 || self.oauth_clients.len() > 50 || self.never.len() > 50 {
+            return Some("at most 50 approval rules, 50 agent rules, 50 OAuth clients and 50 guardrails".into());
         }
         if let Some((e, why)) = self.oauth_clients.iter().find_map(|e| client_entry_problem(e).map(|w| (e, w))) {
             return Some(format!("oauth_clients: {e:?}: {why}"));
@@ -1933,6 +1964,14 @@ impl Policy {
             .enumerate()
             .find_map(|(i, r)| r.problems(&format!("approval_rules[{i}]")))
             .or_else(|| self.agents_ask.iter().enumerate().find_map(|(i, r)| r.problems(&format!("agents_ask[{i}]"))))
+            .or_else(|| self.never.iter().enumerate().find_map(|(i, n)| n.problems(&format!("never[{i}]"))))
+    }
+
+    /// Whether `self` loosens `was`'s guardrails: an entry of `was` is gone or changed, or admins
+    /// newly pass them. Only the operator's own token may (an admin, or whoever holds their session,
+    /// can add guardrails, never take one away).
+    pub fn loosens_guardrails(&self, was: &Policy) -> bool {
+        (self.exempt_admins && !was.exempt_admins) || was.never.iter().any(|n| !self.never.contains(n))
     }
 
     /// The approval rules covering a request: each is a gate its approvers must pass.

@@ -1,0 +1,16 @@
+# The elasticsearch sink's defaults otherwise: bulk mode, index vector-%Y.%m.%d, the API
+# version read from the cluster.
+sources:
+  app:
+    type: file
+    include: [/data/app.log]
+    read_from: beginning
+sinks:
+  roll:
+    type: elasticsearch
+    inputs: [app]
+    endpoints: ["${ES_URL}"]
+    auth:
+      strategy: basic
+      user: "${ES_USER}"
+      password: "${ES_PASSWORD}"

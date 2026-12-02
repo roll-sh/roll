@@ -68,7 +68,7 @@ export function BranchesTab({ db, all, busy, run }: { db: NosqlDb; all: NosqlDb[
   const parent = db.parent_id ? all.find((d) => d.id === db.parent_id) ?? null : null;
   return (
     <div className="space-y-4">
-      <div className="grid gap-4 lg:grid-cols-5">
+      <div className="grid items-start gap-4 lg:grid-cols-5">
         <BranchList db={db} all={all} />
         <NewBranch db={db} busy={busy} run={run} />
       </div>

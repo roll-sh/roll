@@ -53,17 +53,23 @@ export function Suggestions({ onLinked }: { onLinked: () => void }) {
         {rows.map((s) => {
           const id = `${s.kind}:${s.ref}`;
           return (
-            <div key={id} className="flex flex-wrap items-center gap-x-3 gap-y-1.5 px-3 py-2">
-              <LinkChip link={{ kind: s.kind, ref: s.ref, field: s.links[0]?.field ?? "", mode: s.links[0]?.mode ?? "live" }} name={s.name ?? s.ref} />
-              <span className="flex flex-wrap gap-1">
-                {s.links.map((l) => (
-                  <span key={l.key} className="rounded border border-line-2 px-1 font-mono text-[11px] text-muted" title={`${l.field}, ${l.mode}`}>
-                    {l.key}
-                  </span>
-                ))}
+            // The resource, then what it would give (its keys, and where it isn't linked yet) taking the
+            // room, then its actions: always on the row's right, however many keys there are.
+            <div key={id} className="flex flex-wrap items-center gap-x-3 gap-y-1.5 px-3 py-2 md:flex-nowrap">
+              <span className="shrink-0">
+                <LinkChip link={{ kind: s.kind, ref: s.ref, field: s.links[0]?.field ?? "", mode: s.links[0]?.mode ?? "live" }} name={s.name ?? s.ref} />
               </span>
-              <span className="text-[11.5px] text-subtle">on the canvas, not linked in {s.environments.map((e) => names.get(e) ?? e).join(", ")} yet</span>
-              <span className="ml-auto flex gap-1">
+              <span className="min-w-0 flex-1">
+                <span className="flex flex-wrap gap-1">
+                  {s.links.map((l) => (
+                    <span key={l.key} className="rounded border border-line-2 px-1 font-mono text-[11px] text-muted" title={`${l.field}, ${l.mode}`}>
+                      {l.key}
+                    </span>
+                  ))}
+                </span>
+                <span className="mt-1 block text-[11.5px] text-subtle">on the canvas, not linked in {s.environments.map((e) => names.get(e) ?? e).join(", ")} yet</span>
+              </span>
+              <span className="ml-auto flex shrink-0 gap-1">
                 <button className={button} disabled={busy !== null} onClick={() => link(s)}>
                   <Link2 className={`size-3.5 ${busy === id ? "animate-pulse text-accent" : ""}`} /> Link {s.environments.length === 1 ? "it" : `in all ${s.environments.length}`}
                 </button>

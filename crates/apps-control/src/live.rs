@@ -537,10 +537,11 @@ impl Gate {
     /// matching, it does.
     /// What its firewall says of the request: the first rule that matches decides; none lets it
     /// in.
-    /// The rules it matched go in `hits` ([`EnvLive::count_hits`]).
-    pub fn firewall_verdict(&self, asked: &crate::model::Asked<'_>, hits: &mut Vec<u64>) -> Verdict {
+    /// The rules it matched go in `hits` ([`EnvLive::count_hits`]). `tree`: the live
+    /// deployment's roll.toml rules judge it too.
+    pub fn firewall_verdict(&self, asked: &crate::model::Asked<'_>, hits: &mut Vec<u64>, tree: bool) -> Verdict {
         let own = first_match(&self.firewall, asked, 1, hits);
-        if self.file_firewall.is_empty() {
+        if !tree || self.file_firewall.is_empty() {
             return own;
         }
         // The tree's rules on their own, their limits in buckets of their own: the stricter of

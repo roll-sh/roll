@@ -131,6 +131,11 @@ pub const INDEX: &[Named] = &[
             "indices:admin/exists",
         ],
     },
+    // ES|QL views (`_query/view/{name}`), authorized on the view's name.
+    Named { name: "create_view", patterns: &["indices:admin/esql/view/put"] },
+    Named { name: "delete_view", patterns: &["indices:admin/esql/view/delete"] },
+    Named { name: "read_view_metadata", patterns: &["indices:admin/esql/view/get"] },
+    Named { name: "manage_view", patterns: &["indices:admin/esql/view/*"] },
     Named { name: "monitor", patterns: &["indices:monitor/*", "indices:admin/data_stream/get", "indices:admin/data_stream/lifecycle/explain"] },
     Named { name: "read", patterns: &["indices:data/read/*", "indices:admin/resolve/index"] },
     Named { name: "write", patterns: &["indices:data/write/*", "indices:admin/mapping/auto_put"] },
@@ -140,15 +145,11 @@ pub const INDEX: &[Named] = &[
 
 const INDEX_EXTRA: &[&str] = &[
     "create_dataset",
-    "create_view",
     "cross_cluster_replication",
     "cross_cluster_replication_internal",
     "delete_dataset",
-    "delete_view",
     "manage_dataset",
-    "manage_view",
     "read_dataset_metadata",
-    "read_view_metadata",
 ];
 
 /// `*` matches any run of characters (Elasticsearch's action automata).
@@ -348,6 +349,8 @@ pub fn action_of(api: &str) -> (Scope, String) {
         | "plugins_security.actiongroups"
         | "plugins_security.account"
         | "plugins_security.authinfo"
+        | "plugins_security.dashboardsinfo"
+        | "plugins_security.tenantinfo"
         | "plugins_security.health"
         | "plugins_security.tenants"
         | "plugins_security.permissionsinfo"

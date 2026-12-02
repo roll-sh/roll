@@ -324,8 +324,10 @@ function CreateCluster({
         if (valid) onCreate(name, settings);
       }}
     >
+      <p className="text-[13px] font-medium text-fg">New cluster</p>
       <div className="flex flex-wrap items-center gap-2">
         <input
+          aria-label="Cluster name"
           autoFocus
           value={name}
           onChange={(e) => setName(e.target.value.toLowerCase())}

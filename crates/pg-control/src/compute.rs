@@ -19,8 +19,9 @@ pub const NETWORK: &str = "roll";
 /// Same on every compute: standbys require these to be >= the primary's.
 const MAX_CONNECTIONS: u32 = 200;
 
-/// The environment of every `psql` roll runs as the superuser: only the catalog's names resolve,
-/// and from Postgres 17 no event trigger fires ([`crate::roles::catalog_only`]).
+/// The environment of every `psql` roll runs as the superuser: it runs as the superuser, only the
+/// catalog's names resolve, and from Postgres 17 no event trigger fires
+/// ([`crate::roles::catalog_only`]).
 fn pgoptions(pg_version: u32) -> String {
     format!("PGOPTIONS={}", crate::roles::catalog_only(pg_version))
 }
@@ -428,7 +429,9 @@ impl DockerDriver {
     /// the checkpoint. Nothing that serves the branch, and no history, ever sees the rows.
     ///
     /// The data is another branch's, and what its app role left there must not run as the
-    /// superuser that empties it: only the catalog's names resolve ([`pgoptions`]), and no trigger
+    /// superuser that empties it, nor turn it into the app role (a database's `role` setting):
+    /// each database's SQL starts with [`crate::roles::NO_TRIGGERS`], which runs it as the
+    /// superuser or not at all, only the catalog's names resolve ([`pgoptions`]), and no trigger
     /// of the owner's fires on a `TRUNCATE` (it could keep the rows, or take the superuser's
     /// rights). Each trigger is disabled first and gets its own setting back in the same
     /// transaction. Rules don't apply to `TRUNCATE`, and a materialized view emptied `WITH NO DATA`
@@ -437,7 +440,7 @@ impl DockerDriver {
     /// is a replica's, where only one a superuser set `ENABLE ALWAYS` does. A statement the database's
     /// settings make fail (`default_transaction_read_only`) fails the whole step.
     pub async fn empty_offline(&self, dir: &Path, pg_version: u32, image: &str) -> anyhow::Result<()> {
-        const SQL: &str = "SET session_replication_role = replica; DO $$ DECLARE r record; s text; restore text[]; BEGIN \
+        const SQL: &str = "DO $$ DECLARE r record; s text; restore text[]; BEGIN \
             restore := ARRAY(SELECT format('ALTER TABLE ONLY %I.%I %s TRIGGER %I', n.nspname, c.relname, \
                 CASE g.tgenabled WHEN 'O' THEN 'ENABLE' WHEN 'R' THEN 'ENABLE REPLICA' WHEN 'A' THEN 'ENABLE ALWAYS' ELSE 'DISABLE' END, g.tgname) \
               FROM pg_trigger g JOIN pg_class c ON c.oid = g.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
@@ -473,7 +476,7 @@ pg_archivecleanup "$PGDATA/pg_wal" "$REDO"
         let (mount, pgdata) = mount_and_pgdata(dir, pg_version);
         let volume = format!("{}:{mount}", dir.display());
         let name = format!("roll-pgempty-{}", crate::ids::new_id("x").trim_start_matches("x_"));
-        let env_sql = format!("ROLL_EMPTY_SQL={SQL}");
+        let env_sql = format!("ROLL_EMPTY_SQL={}{SQL}", crate::roles::NO_TRIGGERS);
         let env_pgdata = format!("PGDATA={pgdata}");
         let out = docker(&[
             "run", "--rm", "--name", &name, "--user", &self.user, "--network", "none", "--label", &self.home_label, "-v", &volume,

@@ -901,3 +901,54 @@ fn buildpacks_build_what_roll_cant_and_are_suggested() {
     let bad = Overrides { builder: Builder::Buildpacks, builder_image: s("x\nRUN curl evil"), ..Default::default() };
     assert!(plan(&tree(&files), &bad).is_err(), "an image reference is one FROM word");
 }
+
+/// What a build pulls, as `check_base` judges it: a public registry's image passes; one on a
+/// private address and one of roll apps' own (however a Dockerfile names it) don't.
+#[test]
+fn build_bases_are_public_images_and_never_roll_apps_own() {
+    let df = "# syntax=docker/dockerfile:1\n# escape=`\nFROM --platform=$BUILDPLATFORM node:22 AS build\nFROM build AS again\nFROM `\n  docker.io/library/roll-apps-abc:dep_1\nCOPY --from=build /a /b\nCOPY --from=169.254.169.254/x /a /b\nRUN --mount=type=bind,from=10.0.0.5:8080/y,target=/y true\nFROM $BASE\nFROM scratch\n";
+    assert_eq!(build_images(df), ["docker/dockerfile:1", "node:22", "docker.io/library/roll-apps-abc:dep_1", "169.254.169.254/x", "10.0.0.5:8080/y"]);
+    let refused: Vec<&str> = ["node:22", "ghcr.io/a/b:1", "registry.example.com:5000/x", "roll-apps-abc:dep_1", "docker.io/library/roll-apps-abc@sha256:00", "169.254.169.254/x", "10.0.0.5:8080/y", "localhost:5000/x", "[::1]:5000/x", "127.1/x"]
+        .into_iter()
+        .filter(|i| check_base("base", i).is_err())
+        .collect();
+    assert_eq!(refused, ["roll-apps-abc:dep_1", "docker.io/library/roll-apps-abc@sha256:00", "169.254.169.254/x", "10.0.0.5:8080/y", "localhost:5000/x", "[::1]:5000/x", "127.1/x"]);
+}
+
+/// What BuildKit would fetch itself, from the build server's network, is refused: an `ADD` of a
+/// URL in any form, or of a variable, and a custom frontend; an `ADD` of the tree's files, an
+/// archive or a heredoc stays.
+#[test]
+fn an_add_of_a_url_is_refused_and_a_local_one_isnt() {
+    let ok = |df: &str| check_fetches(&format!("FROM node:22\n{df}\n"));
+    for refused in [
+        "ADD http://169.254.169.254/latest/meta-data/ /m",
+        "add https://example.com/tini /tini",
+        "ADD --checksum=sha256:00 --chmod=755 https://example.com/tini /tini",
+        "ADD git://example.com/x.git /x",
+        "ADD git@github.com:x/y.git /y",
+        "ADD [\"https://example.com/a\", \"/a\"]",
+        "ADD --chown=\"a b\" [\"$U\", \"/a\"]",
+        "ADD \"http:/\\/127.0.0.1:7070/v1\" /x",
+        "ADD http:/\\\n  # between\n/127.0.0.1:7070/v1 /x",
+        "ADD $U /x",
+        "ONBUILD ADD ssh://h/x /x",
+        "# a comment ends with \\\nADD http://10.0.0.5/x /x",
+        "# syntax=evil/frontend:1",
+        "#  SYNTAX = 10.0.0.5:5000/frontend",
+    ] {
+        assert!(ok(refused).is_err(), "{refused}");
+    }
+    assert!(ok("ADD http://x /x").unwrap_err().contains("RUN curl -fsSLo"));
+    assert!(check_fetches("# x\n# escape=`\nFROM node:22\nRUN echo `\nADD http://x /x\n").is_err(), "a misplaced escape directive hides nothing");
+    for allowed in [
+        "ADD app.tar.gz /app/",
+        "ADD --chown=${UID}:app --chmod=644 ./a ./b $HOME/",
+        "ADD [\"a b\", \"/x/\"]",
+        "ADD <<EOF /etc/motd\nhello http://example.com\nEOF",
+        "# not https://a.example: a comment\nRUN curl -fsSLo /tini https://example.com/tini",
+    ] {
+        assert_eq!(ok(allowed), Ok(()), "{allowed}");
+    }
+    assert_eq!(check_fetches("# syntax=docker/dockerfile:1.7\nFROM node:22\n"), Ok(()));
+}

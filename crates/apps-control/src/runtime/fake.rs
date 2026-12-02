@@ -145,11 +145,19 @@ pub struct Fake {
     /// What a scan of any image finds; None: this builder doesn't scan. Each scan is counted.
     pub scan_findings: Mutex<Option<Vec<crate::model::Vulnerability>>>,
     pub scans: std::sync::atomic::AtomicUsize,
+    /// Links reached as Docker's are ([`Fake::use_links`]); none: URLs as they are.
+    links: Mutex<Option<Arc<super::links::Links>>>,
 }
 
 impl Fake {
     pub fn new() -> Arc<Fake> {
         Arc::new(Fake::default())
+    }
+
+    /// URLs reached through `links` from now on, as the Docker runtime reaches them (sockets
+    /// served for the ports they name).
+    pub fn use_links(&self, links: super::links::Links) {
+        *self.links.lock() = Some(Arc::new(links));
     }
 
     /// `name` uses `share` of its CPU from now on (its usage's CPU time grows at that rate).
@@ -948,7 +956,11 @@ impl Runtime for Fake {
     }
 
     fn reach(&self, url: &str) -> String {
-        url.to_string()
+        let links = self.links.lock().clone();
+        match links {
+            Some(l) => l.reach(url),
+            None => url.to_string(),
+        }
     }
 
     /// A shell that says which instance it's in, then echoes what it's sent.

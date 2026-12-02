@@ -637,6 +637,8 @@ pub struct Apps {
     pub(crate) config_waiters: Mutex<HashMap<String, usize>>,
     /// OTLP exports this node unpacks and reads at once ([`public`]): past them, 503.
     pub(crate) otlp_reads: tokio::sync::Semaphore,
+    /// Of those, each environment's ([`public`]): at most two, so one can't take them all.
+    pub(crate) otlp_env_reads: Mutex<HashMap<String, usize>>,
     /// Profiles each environment sent this minute ([`profiles`]): the minute and how many.
     pub(crate) profile_rate: Mutex<HashMap<String, (i64, u32)>>,
     /// What each environment's kept profiles take by hour, as this node counts it, against
@@ -1012,6 +1014,7 @@ impl Apps {
             skew: Mutex::new(HashMap::new()),
             config_waiters: Mutex::new(HashMap::new()),
             otlp_reads: tokio::sync::Semaphore::new(public::otlp_reads()),
+            otlp_env_reads: Mutex::new(HashMap::new()),
             profile_rate: Mutex::new(HashMap::new()),
             profile_stored: Mutex::new(HashMap::new()),
             profile_merges: tokio::sync::Semaphore::new(profiles::MERGES),

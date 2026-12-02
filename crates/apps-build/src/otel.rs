@@ -10,9 +10,10 @@
 //!   `auto_instrumentation` directory linked at [`PYTHON_PATH`], whose `sitecustomize` starts it
 //!   when that's on `PYTHONPATH` (what `opentelemetry-instrument` does).
 //!
-//! - Java, Scala and Clojure: OpenTelemetry's Java agent jar, fetched by the Dockerfile from Maven
-//!   Central and checked against its SHA-256 ([`JAVA_AGENT_SHA256`]), at [`JAVA_AGENT`], started
-//!   by `JAVA_TOOL_OPTIONS=-javaagent:…`.
+//! - Java, Scala and Clojure: OpenTelemetry's Java agent jar, fetched from Maven Central and
+//!   checked against its SHA-256 ([`JAVA_AGENT_SHA256`]) in a stage of its own (a `RUN` step: an
+//!   `ADD` of a URL is fetched from the build server's network, [`crate::check_fetches`]), copied
+//!   to [`JAVA_AGENT`], started by `JAVA_TOOL_OPTIONS=-javaagent:…`.
 //! - .NET (8 and later, on the glibc runtime images roll builds on): OpenTelemetry's .NET
 //!   automatic instrumentation, its release zip for the build's architecture checked against its
 //!   SHA-256 in a stage of its own and copied to [`DOTNET_HOME`]; started by the runtime's
@@ -57,6 +58,13 @@ pub const DOTNET_VARS: [(&str, &str); 4] = [
 /// Its startup hook, joined to the app's own `DOTNET_STARTUP_HOOKS`.
 pub const DOTNET_HOOK: &str = "/opt/roll-otel/dotnet/net/OpenTelemetry.AutoInstrumentation.StartupHook.dll";
 
+/// The stage that fetches the Java agent, checked, readable by the app's user.
+fn java_stage() -> String {
+    format!(
+        "FROM debian:bookworm-slim AS roll-otel\nRUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/* \\\n    && mkdir -p /opt/roll-otel && curl -fsSL -o {JAVA_AGENT} \"{JAVA_AGENT_URL}\" \\\n    && echo \"{JAVA_AGENT_SHA256}  {JAVA_AGENT}\" | sha256sum -c - && chmod 644 {JAVA_AGENT}"
+    )
+}
+
 /// The stage that fetches .NET's: the architecture's zip, checked, unpacked, its native part at
 /// one path whatever the architecture, debug symbols dropped.
 fn dotnet_stage() -> String {
@@ -83,24 +91,27 @@ pub fn add(dockerfile: &str, provider: Provider) -> Result<(String, &'static str
             ),
             "python",
         ),
-        // In the image that runs, checked before it's kept. 755: BuildKit gives the directory it
-        // makes the same mode, and the app's user must get through it.
-        Provider::Java | Provider::Scala | Provider::Clojure => (last_from + 1, format!("ADD --chmod=755 --checksum=sha256:{JAVA_AGENT_SHA256} {JAVA_AGENT_URL} {JAVA_AGENT}"), "java"),
-        // A stage of its own before the image that runs (which has no curl or unzip), copied in.
-        Provider::Dotnet => {
-            let image = lines[last_from].split_whitespace().nth(1).unwrap_or("");
-            let major = image.rsplit_once(':').and_then(|(_, t)| t.split('.').next()).and_then(|m| m.parse::<u32>().ok());
-            if image.contains("alpine") || !major.is_some_and(|m| m >= 8) {
-                return Err(format!("otel: OpenTelemetry's .NET instrumentation runs on .NET 8 and later on glibc, not {image}"));
-            }
+        // A stage of its own before the image that runs (which may have no curl, or unzip),
+        // copied in.
+        Provider::Java | Provider::Scala | Provider::Clojure | Provider::Dotnet => {
+            let (stage, path, kind) = if provider == Provider::Dotnet {
+                let image = lines[last_from].split_whitespace().nth(1).unwrap_or("");
+                let major = image.rsplit_once(':').and_then(|(_, t)| t.split('.').next()).and_then(|m| m.parse::<u32>().ok());
+                if image.contains("alpine") || !major.is_some_and(|m| m >= 8) {
+                    return Err(format!("otel: OpenTelemetry's .NET instrumentation runs on .NET 8 and later on glibc, not {image}"));
+                }
+                (dotnet_stage(), DOTNET_HOME, "dotnet")
+            } else {
+                (java_stage(), JAVA_AGENT, "java")
+            };
             let mut out: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
-            out.insert(last_from + 1, format!("COPY --from=roll-otel {DOTNET_HOME} {DOTNET_HOME}"));
-            out.insert(last_from, dotnet_stage());
+            out.insert(last_from + 1, format!("COPY --from=roll-otel {path} {path}"));
+            out.insert(last_from, stage);
             let mut text = out.join("\n");
             if dockerfile.ends_with('\n') {
                 text.push('\n');
             }
-            return Ok((text, "dotnet"));
+            return Ok((text, kind));
         }
         other => return Err(format!("otel: no zero-code agent for {other:?} yet (an SDK of its own still sends to roll)")),
     };
@@ -130,7 +141,8 @@ mod tests {
         let jvm = "FROM maven:3-eclipse-temurin-21 AS build\nRUN mvn package\nFROM eclipse-temurin:21-jre\nCOPY --from=build /app/target/app.jar /app/app.jar\n";
         let (df, kind) = add(jvm, Provider::Java).unwrap();
         assert_eq!(kind, "java");
-        assert!(df.contains(&format!("FROM eclipse-temurin:21-jre\nADD --chmod=755 --checksum=sha256:{JAVA_AGENT_SHA256} ")), "{df}");
+        assert!(df.contains("RUN mvn package\nFROM debian:bookworm-slim AS roll-otel\n") && df.contains(&format!("FROM eclipse-temurin:21-jre\nCOPY --from=roll-otel {JAVA_AGENT} {JAVA_AGENT}\n")), "{df}");
+        assert!(crate::check_fetches(&df).is_ok() && df.contains(JAVA_AGENT_SHA256), "{df}");
         let net = "FROM mcr.microsoft.com/dotnet/sdk:9.0 AS build\nRUN dotnet publish\nFROM mcr.microsoft.com/dotnet/aspnet:9.0\nWORKDIR /app\nCOPY --from=build /out ./\n";
         let (df, kind) = add(net, Provider::Dotnet).unwrap();
         assert_eq!(kind, "dotnet");
