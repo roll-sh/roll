@@ -2297,8 +2297,9 @@ async fn a_closed_environments_build_has_no_way_out_but_the_proxy() {
 /// Plain SSH on real Docker, with this host's own OpenSSH and rsync: `ssh` runs a command,
 /// `rsync -e ssh` copies a tree in (its `rsync --server` in the image), `scp` (SFTP since OpenSSH
 /// 9) and `sftp` go through the image's `sftp-server`, and a command whose client is killed
-/// doesn't keep running. Skipped without `ssh`, `rsync`, `scp` and
-/// `sftp` here.
+/// doesn't keep running, nor does what it started (`nohup`, `setsid`), in an image that runs as
+/// root and in one with a `USER` of its own. Skipped without `ssh`, `rsync`, `scp` and `sftp`
+/// here.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn plain_ssh_rsync_and_scp_reach_a_real_instance() {
     use async_trait::async_trait;
@@ -2346,42 +2347,78 @@ async fn plain_ssh_rsync_and_scp_reach_a_real_instance() {
     let port = listener.local_addr().unwrap().port().to_string();
     tokio::spawn(w.apps.clone().serve_ssh(listener, Vec::new()));
 
-    // A worker whose image has rsync and sftp-server (and no SSH server of its own).
-    let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "files", "source": {"kind": "upload"}, "run": {"type": "worker", "memory_mb": 256, "cpu": 0.5} })), "application/json", None).await;
-    assert_eq!(st, StatusCode::CREATED, "{svc}");
-    let id = svc["id"].as_str().unwrap().to_string();
-    let tree = tempfile::tempdir().unwrap();
-    std::fs::write(tree.path().join("Dockerfile"), "FROM alpine:3.20\nRUN apk add --no-cache rsync openssh-sftp-server\nCMD [\"sleep\", \"86400\"]\n").unwrap();
-    let mut bundle = Vec::new();
-    roll_fetch::pack(&mut bundle, &Default::default(), Some(tree.path()), roll_fetch::Limits::default()).unwrap();
-    let (st, d) = call(&w.api, "POST", &format!("/v1/apps/services/{id}/environments/production/deploys"), None, "application/gzip", Some(bundle)).await;
-    assert_eq!(st, StatusCode::ACCEPTED, "{d}");
-    let dep = d["id"].as_str().unwrap().to_string();
-    for _ in 0..3000 {
-        let (_, x) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production/deploys/{dep}"), None, "application/json", None).await;
-        if x["status"] == "active" {
-            break;
+    // A worker of `dockerfile`, deployed and live: its id.
+    let worker = async |name: &str, dockerfile: &str| {
+        let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": name, "source": {"kind": "upload"}, "run": {"type": "worker", "memory_mb": 256, "cpu": 0.5} })), "application/json", None).await;
+        assert_eq!(st, StatusCode::CREATED, "{svc}");
+        let id = svc["id"].as_str().unwrap().to_string();
+        let tree = tempfile::tempdir().unwrap();
+        std::fs::write(tree.path().join("Dockerfile"), dockerfile).unwrap();
+        let mut bundle = Vec::new();
+        roll_fetch::pack(&mut bundle, &Default::default(), Some(tree.path()), roll_fetch::Limits::default()).unwrap();
+        let (st, d) = call(&w.api, "POST", &format!("/v1/apps/services/{id}/environments/production/deploys"), None, "application/gzip", Some(bundle)).await;
+        assert_eq!(st, StatusCode::ACCEPTED, "{d}");
+        let dep = d["id"].as_str().unwrap().to_string();
+        for _ in 0..3000 {
+            let (_, x) = call(&w.api, "GET", &format!("/v1/apps/services/{id}/environments/production/deploys/{dep}"), None, "application/json", None).await;
+            if x["status"] == "active" {
+                break;
+            }
+            assert!(!["failed", "canceled"].contains(&x["status"].as_str().unwrap_or("")), "{x}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        assert!(!["failed", "canceled"].contains(&x["status"].as_str().unwrap_or("")), "{x}");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let user = format!("{id}.production");
+        id
+    };
     let ssh_opts = format!("-p {port} -i {} -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR", key_path.display());
     let sh = |line: String| {
         let out = std::process::Command::new("sh").arg("-c").arg(&line).output().unwrap();
         (out.status.code(), String::from_utf8_lossy(&out.stdout).to_string(), String::from_utf8_lossy(&out.stderr).to_string())
     };
-    let ssh = |cmd: &str| sh(format!("ssh {ssh_opts} {user}@127.0.0.1 '{cmd}'"));
+    let ssh_to = |user: &str, cmd: &str| sh(format!("ssh {ssh_opts} {user}@127.0.0.1 '{cmd}'"));
     // A worker's running instance takes a moment after its deploy goes live.
-    let mut said = (None, String::new(), String::new());
-    for _ in 0..100 {
-        said = ssh("echo hi from $(hostname); exit 3");
-        if said.0 == Some(3) {
-            break;
+    let reachable = async |user: &str| {
+        let mut said = (None, String::new(), String::new());
+        for _ in 0..100 {
+            said = ssh_to(user, "echo hi from $(hostname); exit 3");
+            if said.0 == Some(3) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    assert!(said.0 == Some(3) && said.1.starts_with("hi from "), "{said:?}");
+        assert!(said.0 == Some(3) && said.1.starts_with("hi from "), "{said:?}");
+    };
+    // How many processes in `user`'s instance run with one of `args` as an argument (each
+    // written with a bracket, `30[0]`, so the pattern isn't one).
+    let running = |user: &str, args: &str| ssh_to(user, &format!(r#"cat /proc/[0-9]*/cmdline | tr "\000" "\n" | grep -cxE "{args}""#)).1.trim().to_string();
+    // `command` over SSH with its client killed once `args` run in it: then none is left.
+    let outlives_nothing = async |user: &str, command: &str, args: &str, started: &str| {
+        let mut client = std::process::Command::new("sh").arg("-c").arg(format!("exec ssh {ssh_opts} {user}@127.0.0.1 '{command}'")).spawn().unwrap();
+        let mut seen = String::new();
+        for _ in 0..100 {
+            seen = running(user, args);
+            if seen == started {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(seen, started, "{command}: started");
+        client.kill().unwrap();
+        client.wait().unwrap();
+        for _ in 0..80 {
+            seen = running(user, args);
+            if seen == "0" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        assert_eq!(seen, "0", "{command}: nothing it started outlived its session");
+    };
+
+    // A worker whose image has rsync and sftp-server (and no SSH server of its own).
+    let id = worker("files", "FROM alpine:3.20\nRUN apk add --no-cache rsync openssh-sftp-server\nCMD [\"sleep\", \"86400\"]\n").await;
+    let user = format!("{id}.production");
+    let ssh = |cmd: &str| ssh_to(&user, cmd);
+    reachable(&user).await;
 
     // rsync in, then read back over ssh.
     let local = dir.path().join("site");
@@ -2411,28 +2448,23 @@ async fn plain_ssh_rsync_and_scp_reach_a_real_instance() {
     assert_eq!(std::fs::read_to_string(dir.path().join("fetched.txt")).unwrap(), "deep");
 
     // A command outlives nothing: its client killed, Docker would keep the exec running; the
-    // session's end hangs it up. (An argument "300" is the sleep's; the pattern isn't one.)
-    let sleeps = || ssh(r#"cat /proc/[0-9]*/cmdline | tr "\000" "\n" | grep -cx "30[0]""#).1.trim().to_string();
-    let mut client = std::process::Command::new("sh").arg("-c").arg(format!("exec ssh {ssh_opts} {user}@127.0.0.1 'sleep 300'")).spawn().unwrap();
-    let mut seen = String::new();
-    for _ in 0..100 {
-        seen = sleeps();
-        if seen == "1" {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert_eq!(seen, "1", "the sleep started");
-    client.kill().unwrap();
-    client.wait().unwrap();
-    for _ in 0..60 {
-        seen = sleeps();
-        if seen == "0" {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-    assert_eq!(seen, "0", "the sleep went with its session");
+    // session's end hangs it up. Nor does a child that ignores SIGHUP (`nohup`), or one that left
+    // the exec's process group (`setsid`).
+    outlives_nothing(&user, "sleep 300", "30[0]", "1").await;
+    outlives_nothing(&user, "nohup sleep 999 & sleep 600", "99[9]|60[0]", "2").await;
+    outlives_nothing(&user, "setsid sleep 302 & sleep 603", "30[2]|60[3]", "2").await;
+    delete_for_good(&w.api, &id).await;
 
+    // The same in an image that runs as a user of its own: the sweep that finds a session's
+    // processes runs as that user (root without CAP_SYS_PTRACE can't read their environment).
+    // Not this test's own uid, so rolld can't signal them from here and the sweep is what does.
+    assert_ne!(unsafe { libc::getuid() }, 54321);
+    let id = worker("files-app", "FROM alpine:3.20\nRUN adduser -D -u 54321 app\nUSER app\nCMD [\"sleep\", \"86400\"]\n").await;
+    let user = format!("{id}.production");
+    reachable(&user).await;
+    assert_eq!(ssh_to(&user, "id -u").1.trim(), "54321");
+    outlives_nothing(&user, "sleep 301", "30[1]", "1").await;
+    outlives_nothing(&user, "nohup sleep 998 & sleep 601", "99[8]|60[1]", "2").await;
+    outlives_nothing(&user, "setsid sleep 304 & sleep 604", "30[4]|60[4]", "2").await;
     delete_for_good(&w.api, &id).await;
 }
