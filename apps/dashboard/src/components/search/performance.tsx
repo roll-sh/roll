@@ -340,7 +340,7 @@ function SlowLog({ log, error, onOpenConsole }: { log: SearchSlowLog | null; err
           </button>
         </div>
       ) : (
-        <div className="overflow-x-auto">
+        <div className="scroll-fade-x overflow-x-auto">
           <table className="w-full text-[12px]">
             <thead className="text-left text-subtle">
               <tr>
