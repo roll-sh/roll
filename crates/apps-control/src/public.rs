@@ -366,11 +366,18 @@ impl Drop for Place {
     }
 }
 
-/// OTLP exports one environment unpacks and reads at once on a node, of [`otlp_reads`].
+/// OTLP exports one environment has on a node at once, from the first byte of its body to the
+/// end of its read.
 const OTLP_ENV_READS: usize = 2;
 
-/// OTLP exports a node reads at once: one a CPU, at most 16. Each holds up to 8 MiB as sent,
-/// 8 MiB unpacked and what's kept of it.
+/// OTLP exports whose bodies one project's environments send to a node at once.
+const OTLP_PROJECT_SENDS: usize = 4;
+
+/// The slowest an export's body may come past its first second, in bytes a second.
+const OTLP_MIN_RATE: u64 = 64 << 10;
+
+/// OTLP exports a node unpacks and reads at once, once their bodies are in: one a CPU, at most
+/// 16. Each holds up to 8 MiB as sent, 8 MiB unpacked and what's kept of it.
 pub(crate) fn otlp_reads() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get()).min(16)
 }
@@ -380,8 +387,8 @@ const OTLP_MAX: usize = 8 << 20;
 
 /// OTLP/HTTP from an environment's instances, on the service's owner: the token in the path is
 /// the credential (anything else is the same 404). Answered as OTLP expects: an empty export
-/// response; 503 with `Retry-After` while the node, or the environment on it, reads as many as
-/// it reads at once (an SDK sends it again).
+/// response; 503 with `Retry-After` while the node, the environment or its project on it has as
+/// many as it takes at once (an SDK sends it again); 408 for a body that comes too slowly.
 async fn otlp(apps: Arc<Apps>, req: Request) -> Response {
     let parts: Vec<String> = req.uri().path()[OTLP.len()..].split('/').map(|s| percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned()).collect();
     let [id, env, token, v1, signal] = parts.as_slice() else { return (StatusCode::NOT_FOUND, "").into_response() };
@@ -403,16 +410,20 @@ async fn otlp(apps: Arc<Apps>, req: Request) -> Response {
             if req.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse::<u64>().ok()).is_some_and(|n| n > OTLP_MAX as u64) {
                 return too_large();
             }
-            // Places before the body is read: nothing is held in memory past them. A sender gets
-            // half a minute to send its export.
+            // The environment's and its project's places before the body is read, so nothing is
+            // held in memory past them, and the node's once it's in: a slow sender holds only its
+            // own project's.
             let busy = || (StatusCode::SERVICE_UNAVAILABLE, [(header::RETRY_AFTER, "1")], "too many exports at once; send it again").into_response();
+            let sid = id.clone();
+            let Ok(project) = apps.db(move |s| Ok(s.service(&sid)?.project)).await else { return (StatusCode::NOT_FOUND, "").into_response() };
             let Some(its) = Place::take(&apps, |a| &a.otlp_env_reads, crate::env_key(&id, &env), OTLP_ENV_READS) else { return busy() };
-            let Ok(reading) = apps.otlp_reads.clone().try_acquire_owned() else { return busy() };
-            let body = match tokio::time::timeout(std::time::Duration::from_secs(30), axum::body::to_bytes(req.into_body(), OTLP_MAX)).await {
-                Ok(Ok(b)) => b,
-                Ok(Err(_)) => return too_large(),
-                Err(_) => return (StatusCode::REQUEST_TIMEOUT, "the export took too long to send").into_response(),
+            let Some(sending) = Place::take(&apps, |a| &a.otlp_project_sends, project, OTLP_PROJECT_SENDS) else { return busy() };
+            let body = match otlp_body(req.into_body()).await {
+                Ok(b) => b,
+                Err(e) => return e.into_response(),
             };
+            drop(sending);
+            let Ok(reading) = apps.otlp_reads.clone().try_acquire_owned() else { return busy() };
             match apps.ingest_otlp(&id, &env, &token, signal, json, gzip, body, (its, reading)).await {
                 Ok(_) if json => (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], "{}").into_response(),
                 Ok(_) => (StatusCode::OK, [(header::CONTENT_TYPE, "application/x-protobuf")], bytes::Bytes::new()).into_response(),
@@ -420,6 +431,29 @@ async fn otlp(apps: Arc<Apps>, req: Request) -> Response {
             }
         })
         .await
+}
+
+/// An OTLP export's body: at most [`OTLP_MAX`], in at most half a minute, and past its first
+/// second never slower than [`OTLP_MIN_RATE`] (a 408 the moment it falls behind).
+async fn otlp_body(body: axum::body::Body) -> Result<bytes::Bytes, (StatusCode, &'static str)> {
+    use http_body_util::BodyExt;
+    let start = tokio::time::Instant::now();
+    let mut body = http_body_util::Limited::new(body, OTLP_MAX);
+    let mut got = bytes::BytesMut::new();
+    loop {
+        let behind = std::time::Duration::from_secs(1) + std::time::Duration::from_secs_f64(got.len() as f64 / OTLP_MIN_RATE as f64);
+        let by = start + behind.min(std::time::Duration::from_secs(30));
+        match tokio::time::timeout_at(by, body.frame()).await {
+            Err(_) => return Err((StatusCode::REQUEST_TIMEOUT, "the export came too slowly: send it at 64 KiB/s or more, in under 30 s")),
+            Ok(None) => return Ok(got.freeze()),
+            Ok(Some(Err(_))) => return Err((StatusCode::PAYLOAD_TOO_LARGE, "an export is at most 8 MiB")),
+            Ok(Some(Ok(frame))) => {
+                if let Ok(data) = frame.into_data() {
+                    got.extend_from_slice(&data);
+                }
+            }
+        }
+    }
 }
 
 /// A listener that's one environment's own port (local development without wildcard DNS).
