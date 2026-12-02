@@ -591,6 +591,9 @@ async fn a_data_copy_leaves_what_it_made_to_the_owner_role_and_the_apps_role_can
 /// never write is refused, leaving nothing on either side: one it calls `pg_catalog.pg_authid`
 /// (made with `allow_system_table_mods`; 18 refuses it as the subscription is made, as 16 and 17
 /// didn't), and one the target has as the superuser's (roll's own check of the tables it took).
+/// From a Postgres 16 source with the same fake catalog, a follow into a Postgres 16 database is
+/// refused before anything is subscribed (16 and 17 would take the real `pg_authid`), and one
+/// into 18 is refused by Postgres.
 /// All the while, a `pg_read_all_stats` login watching `pg_stat_activity` never sees the source's
 /// password, and neither does the compute's log.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -751,7 +754,7 @@ async fn a_followed_copy_streams_new_rows_and_its_cutover_and_cancel_leave_no_sl
     // The cutover: every step, the sequence past the source's rows, nothing left on the source.
     let out = r.post(&format!("{env}/data/copy/{job}/cutover"), json!({ "timeout_s": 60 })).await;
     let steps: Vec<&str> = out["steps"].as_array().unwrap().iter().map(|s| s["step"].as_str().unwrap()).collect();
-    assert_eq!((out["ok"].as_bool(), steps), (Some(true), vec!["maintenance", "caught_up", "sequences", "ended", "redeployed", "serving"]), "{out}");
+    assert_eq!((out["ok"].as_bool(), steps), (Some(true), vec!["maintenance", "caught_up", "sequences", "source_quiet", "ended", "redeployed", "serving"]), "{out}");
     assert_eq!(count("SELECT nextval('orders_id_seq')").await, "6", "the sequence is set past the source's last row");
     assert_eq!(on_source("SELECT (SELECT count(*) FROM pg_replication_slots) || ' ' || (SELECT count(*) FROM pg_publication)"), "0 0", "{out}");
     assert_eq!(count("SELECT count(*) FROM pg_subscription").await, "0");
@@ -768,12 +771,16 @@ async fn a_followed_copy_streams_new_rows_and_its_cutover_and_cancel_leave_no_sl
 
     // A follow the target refuses to subscribe: the copy fails saying why, no subscription is
     // left on the target, and the source's slot goes as the copy ends.
-    let refused = |db: &'static str| {
+    let refused_from = |host: String, db: &'static str, link: Option<String>| {
         let env = env.clone();
-        let url = format!("postgres://postgres:pw%27%5Cx9@{src}:5432/{db}");
+        let url = format!("postgres://postgres:pw%27%5Cx9@{host}:5432/{db}");
         async move {
             r.call(reqwest::Method::PATCH, &format!("{env}/variables"), Some(json!({ "set": { "OLD_DATABASE_URL": url }, "seal": ["OLD_DATABASE_URL"] }))).await;
-            let job = r.post(&format!("{env}/data/copy"), json!({ "from_var": "OLD_DATABASE_URL", "follow": true, "into_existing": true })).await["id"].as_str().unwrap().to_string();
+            let mut body = json!({ "from_var": "OLD_DATABASE_URL", "follow": true, "into_existing": true });
+            if let Some(link) = link {
+                body["link"] = json!(link);
+            }
+            let job = r.post(&format!("{env}/data/copy"), body).await["id"].as_str().unwrap().to_string();
             let began = Instant::now();
             loop {
                 let j = r.get(&format!("{env}/jobs/{job}")).await;
@@ -788,6 +795,7 @@ async fn a_followed_copy_streams_new_rows_and_its_cutover_and_cancel_leave_no_sl
             }
         }
     };
+    let refused = |db: &'static str| refused_from(src.clone(), db, Some(target.clone()));
     let nothing_left = async |out: &str| {
         assert_eq!(count("SELECT count(*) FROM pg_subscription").await, "0", "{out}");
         let began = Instant::now();
@@ -814,8 +822,51 @@ async fn a_followed_copy_streams_new_rows_and_its_cutover_and_cancel_leave_no_sl
     assert!(log.contains("the source publishes public.audit (a superuser's)") && log.contains("must never write"), "{log}");
     nothing_left(&log).await;
 
-    // Four subscriptions made (two refused, one of them failing in Postgres): the password
-    // never showed.
+    // The same fake pg_authid on a Postgres 16 source. Into a Postgres 16 database (the
+    // service's second link), whose CREATE SUBSCRIPTION would take the real catalog: refused
+    // before anything is subscribed. Into 18: Postgres refuses it.
+    let old = r.post("/v1/projects", json!({ "name": "olddb", "pg_version": 16 })).await["id"].as_str().unwrap().to_string();
+    r.call(reqwest::Method::PUT, &format!("/v1/workspace/projects/{project}/resources/postgres/{old}"), Some(json!({ "x": 1, "y": 0 }))).await;
+    let old_url = r.get(&format!("/v1/projects/{old}")).await["branches"].as_array().unwrap().iter().find(|b| b["name"] == "main").unwrap()["connection_uri"].as_str().unwrap().to_string();
+    assert!(pg_connects(&old_url, Duration::from_secs(90)).await, "the 16 compute starts");
+    r.call(reqwest::Method::PUT, &format!("/v1/apps/services/{id}/links/postgres/{old}"), Some(json!({}))).await;
+    let src16 = format!("roll-copyfollow-src16-{}", std::process::id());
+    gone.0.lock().unwrap().push(src16.clone());
+    let image16 = pg_control::config::IMAGES.iter().find(|(v, _)| *v == 16).unwrap().1;
+    let (ok, _, err) = docker(&["run", "-d", "--name", &src16, "--network", pg_control::compute::NETWORK, "-e", "POSTGRES_PASSWORD=pw'\\x9", image16, "-c", "wal_level=logical"]);
+    assert!(ok, "the 16 source starts: {err}");
+    let on_src16 = |db: &str, sql: &str| {
+        let (ok, out, err) = docker(&["exec", &src16, "psql", "-U", "postgres", "-d", db, "-X", "-At", "-v", "ON_ERROR_STOP=1", "-c", sql]);
+        assert!(ok, "{sql}: {err}");
+        out
+    };
+    let began = Instant::now();
+    while !docker(&["exec", &src16, "pg_isready", "-q", "-h", "127.0.0.1", "-U", "postgres"]).0 {
+        assert!(began.elapsed() < Duration::from_secs(60), "the 16 source never started");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    let (ok, _, err) = docker(&["network", "connect", &network, &src16]);
+    assert!(ok, "{err}");
+    on_src16("postgres", "CREATE DATABASE cat");
+    on_src16("cat", "SET allow_system_table_mods = on; ALTER TABLE pg_catalog.pg_authid RENAME TO pg_authid_real; CREATE TABLE pg_catalog.pg_authid (oid oid PRIMARY KEY, rolsuper bool); INSERT INTO pg_catalog.pg_authid VALUES (10, true)");
+    let slots16_gone = async |out: &str| {
+        let began = Instant::now();
+        while on_src16("postgres", "SELECT count(*) FROM pg_replication_slots") != "0" {
+            assert!(began.elapsed() < Duration::from_secs(60), "the 16 source's slot was never dropped: {out}");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    };
+    let log = refused_from(src16.clone(), "cat", Some(old.clone())).await;
+    assert!(log.contains("runs Postgres 16") && log.contains("only into Postgres 18 or later"), "{log}");
+    assert_eq!(pg_rows(&old_url, "SELECT count(*)::text FROM pg_subscription").await.unwrap(), vec![vec!["0".to_string()]], "{log}");
+    slots16_gone(&log).await;
+    let log = refused_from(src16.clone(), "cat", Some(target.clone())).await;
+    assert!(log.contains("cannot use relation \"pg_catalog.pg_authid\" as logical replication target"), "{log}");
+    nothing_left(&log).await;
+    slots16_gone(&log).await;
+
+    // Five subscriptions made into it (three refused, two of them failing in Postgres): the
+    // password never showed.
     watching.store(false, std::sync::atomic::Ordering::SeqCst);
     let (seen, polls) = watcher.await.unwrap();
     assert!(seen.is_empty() && polls > 100, "pg_stat_activity showed the source's connection ({polls} reads): {seen:?}");
