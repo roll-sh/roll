@@ -221,6 +221,14 @@ rewrites it.
   (`queues/ui.tsx`), a repo's roll.toml and the agents' share list. Left as words, on purpose: a
   form field's "Loading owners…", a dropdown's "Loading repos…", the conversation's own placeholder.
 
+
+The same for what later passes settled (2026-12-02): `src/lib/conventions.test.ts` fails when a
+component outside the agents surface and the marketing pages brings one back, and names the fix:
+the browser's `confirm()`/`alert()`/`prompt()` (use `confirmAction`), `bg-white/[…]` (white on
+white in light mode; use `bg-fg/[…]`), a 12 px lucide icon (`size-3`; icons are 14–16 px), or a
+row a click opens that a keyboard can't reach (spread `pressable`). Five elements stay click-only
+on purpose and are listed in the test. Re-running this thread's scans over main on 2026-12-02,
+after a day of other threads' dashboard work (232 files), found none of them back.
 ### Who's asking
 
 Everything `lib/prefetch.ts` holds or remembers is dropped whenever the caller changes: sign-in,
@@ -262,6 +270,30 @@ load on the first ⌘K, but that's about 1% of first load against a wait on the 
 Re-measured on a quiet machine (load average 6 on 36 cores, 2026-11-29 22:40, five runs): 4.1 s
 to content on the 1.6 Mbit/s, 150 ms link (4111–4143 ms), with the same 392 KiB of scripts. The
 7.0 s read earlier at load 60 was the machine, not the page.
+
+Looked at again 2026-12-02, with a sourcemap of every chunk (`vite build --sourcemap`, then
+minified bytes per source). Two leaks, both fixed:
+- **The entry.** TanStack splits only a route's `component`; its `loader`, `head` and
+  `pendingComponent` go in the entry every page downloads first, with everything they import. That
+  was all of the products pages' copy (`lib/marketing.ts`, 22.5 KiB minified), the secrets, tasks,
+  storage and queues clients (their loaders' prefetches), the share page's replay stats and the
+  repo pages' sections (their skeleton). They load on demand now (`prefetchVia` in
+  `lib/prefetch.ts`, `await import()`, `components/repo/table-skeleton.tsx`): 356 → 287 KiB
+  minified, 119 → 92 KB gzipped (#1627). apps/dashboard/AGENTS.md says so for the next loader.
+- **Pages with many tabs.** A project's secrets, a search cluster and an apps service shipped every
+  tab in one chunk. Their other tabs now load on demand (`components/on-demand.ts`: `onDemand`,
+  `useWarm`), warmed a few seconds after the page has its data and the browser is idle, as the
+  agents canvas is (#1630).
+
+Scripts a first visit downloads (compressed; a production build, warm-ups off, everything fetched
+in 8 s; two runs gave the same numbers):
+
+| page | main | now |
+| --- | --- | --- |
+| Home | 435 KiB | 424 KiB |
+| a project's secrets | 592 KiB | 531 KiB |
+| a search cluster | 563 KiB | 462 KiB |
+| an apps service | 527 KiB | 467 KiB |
 
 ## On a phone
 
@@ -409,10 +441,25 @@ means a different structure, not a label.
 
 Ranked by what a person notices first. The top item is in progress.
 
-1. **The rest of the 2026-12-01 review**, from the screenshots in `~/.cache/roll-polish/review-1201/`
-   (two reviewer subagents stalled; it's done inline): disabled buttons that don't say why, the
-   "New …" flows side by side, destructive buttons and toggles across products, then NoSQL's Data
-   and Schema, Redis's Data and Branches, storage's IAM and API, and a code change's page.
+1. **Home's first load** (424 KiB of scripts): what besides React, the router and the shell it
+   carries, and whether the projects' panels need all of it before they show.
+2. **The next fresh look at other threads' pages**, against Linear and Vercel.
+
+Looked at and fixed on 2026-12-02:
+- Other threads' new pages this week (MCP gateway's project servers and prompts, access's "who
+  can", apps' email targets, previews' notes, secrets' promote review) held against the scans. The
+  "Who can…" box answered with a bare "Ask" while it waited and drew its error edge to edge; it
+  says "Asking…" and pads the error like every panel (#1620).
+- Toggles were drawn three ways (queues filled with the foreground, code review settings with the
+  accent, preview settings with a hidden checkbox). They're one `Switch` in components/ui.tsx:
+  `role="switch"`, the accent when on, a focus ring, reduced motion honoured (#1621). Destructive
+  buttons were already one style outside the agents surface (a neutral trigger, then a solid red
+  confirm).
+- The conventions ratchet (#1617) caught its first slip in the merge queue: two 12 px icons in
+  secrets' value reveal from #1618, made 14 px.
+- Scripts each page downloads: see "Weight" (#1627, #1630). `conventions.test.ts` now also fails
+  when a route's loader, head or skeleton imports a module outside a short list (it names the
+  file, the line and the module).
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):

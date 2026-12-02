@@ -2764,6 +2764,15 @@ async fn links_read_live_values_issue_managed_credentials_rotate_and_lease_dynam
     let ((first, _), (second, pending)) = tokio::join!(api.call(Method::POST, "/environments/production/secrets/BUCKET_URL/rotate", None), again);
     assert_eq!((first, second, pending["pending"]["ref"].as_str()), (StatusCode::OK, StatusCode::ACCEPTED, Some("assets")), "{pending}");
     assert_eq!(api.values("production", "/").await["values"]["BUCKET_URL"], "s3://assets?pw=3", "one rotation, not two");
+    // A rotation whose node stopped midway may have changed the password: once its claim lapses,
+    // the next one records it as a failure that may have changed it, as whoever asked it.
+    let lapsed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64 - 21 * 60_000;
+    api.db
+        .write(|c| c.execute("INSERT INTO live_rotations (kind, ref, by, started_at, project_id, env, path, key) VALUES ('bucket', 'assets', 'usr_crashed', ?, ?, 'production', '/', 'BUCKET_URL')", code_sql::params![lapsed, api.project.as_str()]))
+        .unwrap();
+    api.ok(Method::POST, "/environments/production/secrets/BUCKET_URL/rotate", None).await;
+    let audit = api.ok(Method::GET, "/audit?env=production&key=BUCKET_URL", None).await;
+    assert!(audit.as_array().unwrap().iter().any(|r| r["actor"] == "usr_crashed" && r["summary"].as_str().unwrap().contains("didn't finish (its node stopped midway)")), "{audit}");
 
     // Rotation issues a new pair as one change; the old key works until its grace ends.
     let r = api.ok(Method::POST, "/environments/production/secrets/AWS_SECRET_ACCESS_KEY/rotate", None).await;
@@ -2808,6 +2817,7 @@ async fn links_read_live_values_issue_managed_credentials_rotate_and_lease_dynam
             paths: None,
             unprotected: false,
             keys: None,
+            hours: None,
             actions: BTreeMap::from([(A::Read, Effect::Allow), (A::Reveal, Effect::Allow)]),
         };
         roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: "tok_tf".into(), name: "tf".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(Scope(vec![rule])) }
@@ -4315,7 +4325,15 @@ async fn a_leaked_live_value_is_found_and_its_resource_rotated() {
     api.ok(Method::GET, "/environments/production/digest", None).await;
     assert_eq!(leak_in_code(&api, "s3://assets?pw=0").await, [("BUCKET_URL".to_string(), true)]);
     api.ok(Method::PATCH, "", Some(json!({ "leaks": { "rotate": "managed" } }))).await;
-    assert_eq!(leak_in_code(&api, "s3://assets?pw=0").await, [("BUCKET_URL".to_string(), false)]);
+    // Its rotation is the sweeper's: what found the leak (a change's read, the merge queue, a
+    // land) answers while the product still rotates (roll apps' redeploys).
+    let (started, go) = (std::sync::mpsc::channel(), std::sync::mpsc::channel());
+    *api.fake.rotate_held.lock().unwrap() = Some((started.0, go.1));
+    let found = tokio::time::timeout(std::time::Duration::from_secs(10), leak_in_code(&api, "s3://assets?pw=0")).await.expect("the leak's check waits for no rotation");
+    assert_eq!(found, [("BUCKET_URL".to_string(), false)]);
+    go.0.send(()).unwrap();
+    api.secrets.sweep_rotations().unwrap();
+    drop(started.1);
     assert_eq!(api.values("production", "/").await["values"]["BUCKET_URL"], "s3://assets?pw=1");
     assert!(leak_in_code(&api, "s3://assets?pw=0").await.is_empty(), "the old value matches nothing");
 }
@@ -6417,6 +6435,7 @@ async fn a_rule_naming_one_encryption_key_reaches_it_alone() {
         paths: None,
         unprotected: false,
         keys: None,
+        hours: None,
         actions: BTreeMap::from([(A::Read, Effect::Allow), (A::Write, Effect::Allow)]),
     };
     let grant = roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: "tok_pay".into(), name: "pay".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(Scope(vec![rule])) };
@@ -6456,6 +6475,7 @@ async fn key_scoped_rule_reaches_only_its_keys() {
         paths: None,
         unprotected: false,
         keys: Some(vec!["STRIPE_KEY".into()]),
+        hours: None,
         actions: BTreeMap::from([(A::Read, Effect::Allow), (A::Reveal, Effect::Allow), (A::Write, Effect::Allow)]),
     };
     let grant = roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: "tok_stripe".into(), name: "stripe".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(Scope(vec![rule])) };
@@ -6501,6 +6521,7 @@ async fn a_roll_access_grant_reaches_only_what_its_rules_name() {
         paths: None,
         unprotected: false,
         keys: None,
+        hours: None,
         actions: BTreeMap::from([(A::Read, Effect::Allow), (A::Reveal, Effect::Allow)]),
     };
     let grant = roll_auth::Grant { user: None, ask_otherwise: false, consented: false, id: "tok_ci".into(), name: "ci".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(Scope(vec![rule])) };
@@ -6523,7 +6544,7 @@ async fn a_roll_access_grant_reaches_only_what_its_rules_name() {
     let audit = api.ok(Method::GET, "/audit?actor=token:tok_ci", None).await;
     assert_eq!(audit[0]["action"], "secrets.export");
     // A rule naming the project by id (as the dashboard's builder writes it) reaches it the same.
-    let by_id = Rule { resources: Resources::Some(vec![Selector::Id { id: api.project.clone(), index: None }]), environments: Some(vec!["development".into()]), paths: None, product: "secrets".into(), unprotected: false, keys: None, actions: BTreeMap::from([(A::Read, Effect::Allow), (A::Reveal, Effect::Allow)]) };
+    let by_id = Rule { resources: Resources::Some(vec![Selector::Id { id: api.project.clone(), index: None }]), environments: Some(vec!["development".into()]), paths: None, product: "secrets".into(), unprotected: false, keys: None, hours: None, actions: BTreeMap::from([(A::Read, Effect::Allow), (A::Reveal, Effect::Allow)]) };
     let grant = roll_auth::Grant { scope: Arc::new(Scope(vec![by_id])), ..grant.clone() };
     let mut req = Request::builder().uri(format!("/v1/secrets/projects/{}/environments/development/values", api.project)).body(Body::empty()).unwrap();
     req.extensions_mut().insert(roll_auth::Operator);
@@ -6570,6 +6591,7 @@ async fn a_signed_in_person_manages_only_their_own_projects_secrets() {
         paths: None,
         unprotected: false,
         keys: None,
+        hours: None,
         actions: BTreeMap::from([(roll_auth::scope::Action::Read, roll_auth::scope::Effect::Allow)]),
     };
     let grant = roll_auth::Grant { ask_otherwise: false, consented: false, user: Some("usr_ada".into()), id: "tok_ada".into(), name: "ada".into(), kind: roll_auth::GrantKind::Token, scope: Arc::new(roll_auth::scope::Scope(vec![everything])) };
@@ -7707,7 +7729,7 @@ async fn a_projects_admin_cuts_off_only_its_own_tokens_and_leaves_the_operators_
     let at = |rest: &str| format!("/v1/secrets/projects/{mine}{rest}");
     api.as_ada(Method::PUT, &at("/environments/production/secrets/STRIPE_KEY"), Some(json!({ "value": "sk_test_fake" }))).await;
     // The operator's CI token reaches every project's secrets; hers names only her project.
-    let everywhere = roll_auth::scope::Rule { product: "secrets".into(), resources: roll_auth::scope::Resources::All, environments: None, paths: None, unprotected: false, keys: None, actions: BTreeMap::from([(roll_auth::scope::Action::Read, roll_auth::scope::Effect::Allow)]) };
+    let everywhere = roll_auth::scope::Rule { product: "secrets".into(), resources: roll_auth::scope::Resources::All, environments: None, paths: None, unprotected: false, keys: None, hours: None, actions: BTreeMap::from([(roll_auth::scope::Action::Read, roll_auth::scope::Effect::Allow)]) };
     let (_, ops) = api.gate.grant("operator-ci", everywhere, None);
     let confined = |name: &str| api.gate.grant(name, roll_secrets::access::rule(&mine, None, None, &[roll_secrets::Action::Read]), None).1;
     let ci = confined("ada-ci");

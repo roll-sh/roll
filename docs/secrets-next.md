@@ -4,6 +4,33 @@ The ranked work list and the log of roll secrets' review rounds. It's internal: 
 
 ## Next
 
+**State, 2026-12-02 05:00.** Landed since 21:15, each with main's CI green:
+- #1602: an unseal never takes a key on its 48-bit id alone. That was the 55th review's item 2 (security).
+- #1610: rolld's sealed-start test, broken since #1564, which roll search found. `pnpm test:secrets` now runs rolld's `sealed` tests too.
+- #1618: the UX review's items 4 and 6.
+  - Promote has a review step and `--dry-run`, and leaves per-environment keys unticked.
+  - Change requests show their person, don't offer Approve to their author, and need a reason to apply without approval.
+- From the other threads:
+  - roll MCP's #1585: rotating an app role needs `admin`.
+  - roll MCP's #1605: `NO_TRIGGERS` now resets the session's role, turns row security off, and refuses unless it runs as the superuser.
+  - roll apps' #1601: a holders guard on pg-control's rotate route.
+
+The two items the user had to decide are decided (docs/secrets.md):
+- time-boxed elevation, option (a) of D13 to D17;
+- the root of trust beyond AWS KMS: a wrapper interface, then GCP KMS, Azure Key Vault, PKCS#11 and Vault Transit, plus a FIPS build on aws-lc-rs.
+
+In flight:
+- the 55th review's items 1, 4 and 7 (rotation), and 5 and 6 (Kubernetes, the scrub);
+- the UX review's items 1 (`roll login` → `roll run`), 2 and 3 (leaks and Health), and 5, 7, 8 and the rest;
+- `rust (secrets)` under 35 s.
+
+Ranked next:
+1. The work in flight above.
+2. Time-boxed elevation for people, as decided (members v1.1, phase 2).
+3. The root of trust beyond AWS KMS, and a FIPS build, as decided.
+4. The fifty-sixth review.
+5. roll MCP's two questions for the user: should the hosted fleet hand tenants the superuser at all, and should each project get its own network.
+
 **State, 2026-12-01 21:15.** The fifty-fifth review is done. It found two live bugs in roll secrets, and one in another thread's route that is now fixed. Landed since 15:15, each with main's CI green:
 - #1543 (b5dfa889b): rotating a Postgres link's app role, with the 54th's items 1, 2, 4 and 5.
   - It goes through roll apps' rotate when its services hold the role, and through pg-control's `app-role {"rotate": true}` when none do, always as the caller. Redis and NoSQL rotations go as the caller too.

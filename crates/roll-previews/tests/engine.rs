@@ -120,6 +120,46 @@ async fn a_roll_code_event_wakes_only_its_repos_previews() {
     assert_eq!(e.engine.store.row(&web.id).unwrap().desired, Desired::Active);
 }
 
+/// A branch that moves with no change on it (a GitHub mirror's branch, set as `github/sync.rs`
+/// sets it) wakes its branch preview on the next pass, with no event of roll code's and no sweep:
+/// real roll code in process, read through the real `CodeSource`.
+#[tokio::test]
+async fn a_branch_moved_with_no_change_wakes_its_preview_not_the_sweep() {
+    use roll_previews::ports::Source as _;
+    let dir = tempfile::tempdir().unwrap();
+    let objects = pg_storage::Objects::new(&pg_storage::StorageConfig::Local(dir.path().join("objects"))).unwrap();
+    let code = code_control::Code::open(code_control::Config::local(dir.path().to_path_buf()), objects).unwrap();
+    let admin = code_control::Caller::Admin;
+    code.create_owner(&admin, "acme", code_control::model::OwnerKind::Org, None).unwrap();
+    let repo = code.create_repo(&admin, &json!({ "owner": "acme", "name": "web" })).await.unwrap();
+    let files = |text: &str| serde_json::from_value::<code_control::WriteFiles>(json!({ "message": text, "files": { "index.html": { "content": text } } })).unwrap();
+    code.land_api(&repo, &admin, &files("one"), None, false).await.unwrap();
+    let first = code.store.get_ref(&repo.id, "main").unwrap().unwrap();
+    code.store.update_ref(&repo.id, "refs/heads/feat-x", code_store::Expect::Absent, Some(first)).await.unwrap();
+
+    let ws = Arc::new(roll_workspace::Workspace::open(&code_sql::Target::Sqlite(dir.path().join("ws.db")), Default::default()).unwrap());
+    let shop = ws.create("", "shop", "", None).unwrap();
+    ws.place(roll_workspace::Scope::All, &shop.id, roll_workspace::Kind::Repo, "acme/web", 0.0, 0.0).unwrap();
+    let store = Arc::new(roll_previews::Store::open(&code_sql::Target::Sqlite(dir.path().join("previews.db")), Default::default()).unwrap());
+    store.put_settings(&shop.id, &roll_previews::Settings::default().patched(&json!({ "enabled": true })).unwrap()).unwrap();
+    let source = roll_previews::code::CodeSource::new(code.clone());
+    let config = roll_previews::engine::Config { domain: "preview.test".into(), discover_every: std::time::Duration::from_secs(3600), ..Default::default() };
+    let engine = roll_previews::Engine::new(config, store, ws, source.clone(), Vec::new(), Arc::new(FakeApps::default()), Arc::new(roll_previews::ports::NoSecrets), Box::new(|| true));
+    let (p, _) = engine.create(&shop.id, "acme/web", Some("feat-x"), None, "ada").await.unwrap();
+    assert_eq!(p.head, first.to_string());
+    // The first pass sweeps; after it nothing is wanted.
+    engine.tick().await.unwrap();
+    engine.tick().await.unwrap();
+
+    // The mirror moves the branch: a new commit, no change, no landing, no event.
+    let mut nudged = source.nudges().unwrap();
+    let second = code.write(&repo, &admin, &serde_json::from_value(json!({ "base": first.to_string(), "message": "two", "files": { "index.html": { "content": "two" } } })).unwrap()).await.unwrap();
+    code.store.update_ref(&repo.id, "refs/heads/feat-x", code_store::Expect::Any, Some(second)).await.unwrap();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), nudged.recv()).await;
+    engine.tick().await.unwrap();
+    assert_eq!(engine.store.row(&p.id).unwrap().head, second.to_string(), "the branch's preview follows it on the next pass, not the sweep");
+}
+
 /// A preview goes when its TTL ends, on the pass at that time: its row keeps when its project is
 /// next due whatever is heard of it (its warning's start, then its end), and every pass reads the
 /// projects that are due by that. Nothing waits for the sweep.
