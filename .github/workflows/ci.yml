@@ -22,7 +22,7 @@ jobs:
   # minute. Only main saves the cache; pull requests restore it.
   rust:
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    timeout-minutes: 8
     strategy:
       matrix:
         include:
@@ -38,6 +38,9 @@ jobs:
           # Secrets: values bound to their row, references, .env, token scopes; no credential in a
           # `Debug` (roll-secrets, rolld, roll-edge, apps-control).
           - name: secrets
+            packages: -p roll-secrets -p roll-debug-scan
+          - name: secrets-prof
+            cache: secrets
             packages: -p roll-secrets -p roll-debug-scan
           # roll search's segment format (doc values, points, postings, live docs); the rest of
           # search runs in `pnpm test:search` and the on-demand `search` workflow.
@@ -63,10 +66,33 @@ jobs:
       - uses: actions/checkout@v5
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.name }}
+          key: ${{ matrix.cache || matrix.name }}
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || (github.head_ref == 'secrets-ci-time' && matrix.name == 'secrets') }}
       - run: cargo test --locked ${{ matrix.packages }} --lib
+      - if: matrix.name == 'secrets-prof'
+        run: |
+          cargo install -q --git https://github.com/rust-lang/measureme crox
+          touch crates/roll-secrets/src/lib.rs
+          mkdir -p /tmp/prof
+          RUSTC_BOOTSTRAP=1 cargo rustc --locked -p roll-secrets --lib --profile test -- -Zself-profile=/tmp/prof -Zself-profile-events=default,args > /tmp/prof.log 2>&1 || tail -20 /tmp/prof.log
+          cd /tmp/prof && crox --minimum-duration 1000 *.mm_profdata && ls -la
+          python3 - <<'PY'
+          import json, collections
+          ev = json.load(open('/tmp/prof/chrome_profiler.json'))
+          ev = ev['traceEvents'] if isinstance(ev, dict) else ev
+          by = collections.defaultdict(float); kind = collections.defaultdict(float)
+          for e in ev:
+              if e.get('ph') != 'X': continue
+              n = e.get('name', ''); a = (e.get('args') or {}).get('arg0', '')
+              if n in ('mir_borrowck', 'typeck', 'check_well_formed', 'type_check_crate', 'analysis'):
+                  kind[n] += e['dur'] / 1e6
+              if n in ('mir_borrowck', 'typeck') and a:
+                  by[(n, a)] += e['dur'] / 1e6
+          print({k: round(v, 2) for k, v in kind.items()})
+          for (n, a), d in sorted(by.items(), key=lambda x: -x[1])[:60]:
+              print(f'{d:7.3f}s {n:13} {a}')
+          PY
 
   # Every package's types (TypeScript 7, scripts/typecheck.mjs), the dashboard's node tests, the
   # desktop app's tests and the VS Code extension's.
