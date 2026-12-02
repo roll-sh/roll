@@ -99,7 +99,7 @@ impl Bridge {
         std::thread::spawn(move || {
             let mut out = BufReader::new(stdout);
             while let Some(line) = read_line(&mut out) {
-                reader.from_child(&line);
+                reader.heard(&line);
             }
             reader.pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
             let _ = child.wait();
@@ -110,7 +110,7 @@ impl Bridge {
 
     /// One line the child wrote: an answer to a request goes to whoever waits for it; a request of
     /// its own is answered here; anything else (a notification, a line that isn't JSON) is dropped.
-    fn from_child(&self, line: &[u8]) {
+    fn heard(&self, line: &[u8]) {
         let Ok(text) = std::str::from_utf8(line) else { return };
         let Some(msg) = Json::parse(text.trim()) else { return };
         let (id, method) = (msg.get("id"), msg.get("method").and_then(Json::as_str));

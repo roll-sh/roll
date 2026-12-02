@@ -25,7 +25,7 @@ pub enum Upstream {
     },
     /// Register an upstream MCP server (Streamable HTTP). None of its tools is offered until it's
     /// reviewed (`roll mcp upstream review`).
-    Add(Add),
+    Add(Box<Add>),
     /// An upstream read again now: its limits, how its calls went lately, its pinned tools
     /// (offered or held), what it lists that isn't pinned, and each definition as text.
     Show {
@@ -656,7 +656,7 @@ pub async fn upstream(api: &Api, json_out: bool, cmd: Upstream) -> anyhow::Resul
             }
         }
         Upstream::Add(a) => {
-            let body = new_upstream(a)?;
+            let body = new_upstream(*a)?;
             let up = api.post("/v1/mcp/upstreams", body).await?;
             if json_out {
                 println!("{}", json_text(&up));
