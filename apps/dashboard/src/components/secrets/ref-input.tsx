@@ -1,5 +1,5 @@
 import { CornerDownRight, Folder, KeyRound, Layers } from "lucide-react";
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type TextareaHTMLAttributes } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type RefObject, type TextareaHTMLAttributes } from "react";
 import { accept, check, suggest, typing, type Listing, type Lookup, type Suggestion } from "@/lib/secrets-refs";
 import { glass } from "../agents/ui/cn";
 import { useSecrets } from "./secrets-page";
@@ -50,8 +50,9 @@ export function useRefWarnings(value: string, self: string, source: RefSource, o
 const ICON = { key: KeyRound, env: Layers, folder: Folder } as const;
 
 /** A value's textarea where `${` opens completions: ↑/↓ to move, Enter or Tab to accept, Esc to close. */
-export function RefInput({ value, onValue, source, ...props }: { value: string; onValue: (v: string) => void; source: RefSource } & Omit<TextareaHTMLAttributes<HTMLTextAreaElement>, "value" | "onChange">) {
-  const ref = useRef<HTMLTextAreaElement>(null);
+export function RefInput({ value, onValue, source, ref: outer, ...props }: { value: string; onValue: (v: string) => void; source: RefSource; ref?: RefObject<HTMLTextAreaElement | null> } & Omit<TextareaHTMLAttributes<HTMLTextAreaElement>, "value" | "onChange">) {
+  const own = useRef<HTMLTextAreaElement>(null);
+  const ref = outer ?? own;
   const list = useId();
   const [caret, setCaret] = useState<number | null>(null);
   const [active, setActive] = useState(0);

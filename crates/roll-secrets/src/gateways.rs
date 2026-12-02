@@ -50,6 +50,7 @@ pub fn rule(gateway: &str) -> roll_auth::scope::Rule {
         unprotected: false,
         keys: None,
         hours: None,
+        quota: None,
         actions: std::collections::BTreeMap::from([(scope::Action::Write, scope::Effect::Allow)]),
     }
 }
