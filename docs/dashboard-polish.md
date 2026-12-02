@@ -509,6 +509,11 @@ Looked at and fixed on 2026-12-02:
   a line of its own on a phone. A protected environment's empty state said "Writes here apply at
   once" under "Protected: writes open a change request", and "(1 approvals)" read for an
   environment saved with 0 (#1672).
+- Secrets' Kubernetes clusters (#1654) take an allowlist of namespaces; one the pattern refuses
+  (`Team-A`, `team_b`) left Add and Save greyed out with nothing to say why. The field names the
+  ones it can't take and what a namespace is. The consent page's "can read values without asking
+  you" caution (#1637) was in the accent, which reads as a status here; it's red, like the page's
+  other "only if you meant to" line.
 
 Looked at and fixed in the 2026-12-01 review (done inline from the screenshots in
 `~/.cache/roll-polish/review-1201/`; two reviewer subagents stalled):
