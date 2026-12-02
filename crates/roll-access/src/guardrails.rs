@@ -149,8 +149,9 @@ impl Guard {
         self.entries.iter().any(|(_, _, r)| (r.product == "*" || r.product == product) && r.actions.contains_key(&action))
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+    /// Whether any entry is about `product` at all.
+    pub fn touches(&self, product: &str) -> bool {
+        self.entries.iter().any(|(_, _, r)| r.product == "*" || r.product == product)
     }
 
     /// The first entry that refused something asked of it.
@@ -206,7 +207,11 @@ pub(crate) async fn admin(access: Arc<Access>, req: Request, next: Next) -> Resp
         }
     };
     // The actions a body decides (a pinned tool's, a deploy's override) are read from it, as the
-    // gate reads them for a token: a body a guardrail could be about is read, at most 4 MiB.
+    // gate reads them for a token: a body a guardrail could be about (its product's, or one
+    // handing over another resource's credentials) is read, at most 4 MiB.
+    if !guard.touches(row.product) && row.copies_from.is_none() && row.lends.is_none() {
+        return pass(access, Request::from_parts(parts, body), next).await;
+    }
     let (body, json_body) = if row.needs_body() {
         match axum::body::to_bytes(body, 4 << 20).await {
             Ok(b) => {
@@ -234,7 +239,14 @@ pub(crate) async fn admin(access: Arc<Access>, req: Request, next: Next) -> Resp
     let _ = crate::evaluate::copy_outcome(&access, row, &params, &target, (json_body.as_ref(), original.query()), &empty, Some(&guard)).await;
     let _ = crate::evaluate::lend_outcome(&access, row, &params, json_body.as_ref(), &target, &empty, false, Some(&guard)).await;
     let req = Request::from_parts(parts, body);
-    let Some((index, n)) = guard.hit() else { return pass(access, req, next).await };
+    let Some((index, n)) = guard.hit() else {
+        // An answer holding credentials (a database's connection string) that a guardrail on
+        // `reveal` covers has them taken out, as a token's is.
+        if row.reveals.is_empty() || guard.keeps(&target, Action::Reveal) {
+            return pass(access, req, next).await;
+        }
+        return redacted(pass(access, req, next).await, row.reveals).await;
+    };
     let refused = refusal(index, n);
     let person = req.extensions().get::<roll_auth::SignedIn>().cloned();
     if let Some(p) = person {
@@ -256,6 +268,25 @@ pub(crate) async fn admin(access: Arc<Access>, req: Request, next: Next) -> Resp
         crate::audit::write(&access, crate::store::AuditEvent { rule: Some(decided(index, n, None)), ..row_.event() });
     }
     refused
+}
+
+/// `resp` with `fields` taken out: an answer that isn't JSON (or is too large to read) isn't passed
+/// on.
+async fn redacted(resp: Response, fields: &[&str]) -> Response {
+    if !resp.status().is_success() {
+        return resp;
+    }
+    let (mut parts, body) = resp.into_parts();
+    let value = match axum::body::to_bytes(body, 64 << 20).await {
+        Ok(b) => serde_json::from_slice::<Value>(&b).ok(),
+        Err(_) => None,
+    };
+    let Some(mut v) = value else {
+        return (StatusCode::FORBIDDEN, axum::Json(json!({ "error": "this answer holds credentials roll's policy keeps from everyone, and it can't be checked", "code": "unfilterable" }))).into_response();
+    };
+    crate::redact::fields(&mut v, fields);
+    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+    Response::from_parts(parts, axum::body::Body::from(serde_json::to_vec(&v).unwrap_or_default()))
 }
 
 async fn pass(access: Arc<Access>, req: Request, next: Next) -> Response {

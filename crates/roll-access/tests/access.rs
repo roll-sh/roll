@@ -2282,7 +2282,8 @@ async fn the_rule_that_decided_is_named() {
     assert_eq!(d.call(&token, Method::GET, "/v1/projects", None).await.0, StatusCode::OK);
     assert_eq!(d.call(&token, Method::DELETE, "/v1/projects/pa", None).await.0, StatusCode::OK);
     assert_eq!(d.call(&token, Method::DELETE, "/v1/projects/pb", None).await.0, StatusCode::FORBIDDEN);
-    let log = d.audit_until(&format!("/v1/access/audit?grant={grant}"), |l| l.as_array().is_some_and(|l| l.len() >= 3)).await;
+    // Its three requests and its making (`create`).
+    let log = d.audit_until(&format!("/v1/access/audit?grant={grant}"), |l| l.as_array().is_some_and(|l| l.len() >= 4)).await;
     let row = |action: &str, decision: &str| log.as_array().unwrap().iter().find(|e| e["action"] == action && e["decision"] == decision).map(|e| e["rule"].clone()).unwrap_or_else(|| panic!("{log}"));
     let (read, delete) = (row("read", "allow"), row("delete", "allow"));
     assert_eq!((&read["kind"], &read["index"], &read["text"]), (&json!("rule"), &json!(0), &stored["rules"][0]), "{log}");
@@ -4265,6 +4266,9 @@ async fn a_guardrail_refuses_everyone_but_the_operators_token() {
     // `/check` answers it, naming the entry.
     let (_, c) = d.call(OPERATOR, Method::POST, "/v1/access/check", Some(json!({ "method": "DELETE", "path": "/v1/projects/prod-db", "token": grant }))).await;
     assert_eq!((c["decision"].as_str(), c["guardrail"]["index"].as_u64()), (Some("deny"), Some(0)), "{c}");
+    // Who can: only the operator's token, and the answer names the entry.
+    let (_, r) = d.call(OPERATOR, Method::GET, "/v1/access/reach?product=postgres&resource=prod-db&action=delete", None).await;
+    assert_eq!((ids(&r["lines"]), r["never"]["index"].as_u64()), (vec!["operator"], Some(0)), "{r}");
 
     // An admin adds guardrails but never takes one away; the operator's token does.
     let both = json!([never[0], { "product": "postgres", "actions": ["read"], "agents_only": true }]);
@@ -4281,4 +4285,65 @@ async fn a_guardrail_refuses_everyone_but_the_operators_token() {
     assert_eq!(d.call(OPERATOR, Method::DELETE, "/v1/projects/prod-db", None).await.0, StatusCode::OK);
     assert_eq!(d.call(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({}))).await.0, StatusCode::OK);
     assert_eq!(d.call(&token, Method::DELETE, "/v1/projects/prod-db", None).await.0, StatusCode::OK);
+}
+
+/// Who can do X on a resource (docs/permissions.md, "Who can do X"): every principal the evaluator
+/// lets do it, with its outcome and the rule or role that gives it. A `*` token, one naming the
+/// resource and one that only asks are there; one naming another resource and an expired one aren't.
+/// A developer of the project holding it is there by their role, someone in another project isn't,
+/// and a person who isn't an admin sees only themselves.
+#[tokio::test]
+async fn who_can_do_x_on_a_resource() {
+    use roll_access::store::GrantChange;
+    let d = Daemon::new(0);
+    for (u, h) in [("usr_ada", "ada"), ("usr_cy", "cy"), ("usr_eve", "eve")] {
+        d.people.add(u, h);
+    }
+    let (_, p) = d.as_user("usr_ada", Method::POST, "/v1/workspace/projects", Some(json!({ "name": "web" }))).await;
+    let id = p["id"].as_str().unwrap().to_string();
+    let (s, inv) = d.as_user("usr_ada", Method::POST, &format!("/v1/workspace/projects/{id}/invites"), Some(json!({ "email": "cy@acme.test", "role": "developer" }))).await;
+    assert_eq!(s, StatusCode::CREATED, "{inv}");
+    let invite = inv["url"].as_str().unwrap().split("token=").nth(1).unwrap().to_string();
+    assert_eq!(d.as_user("usr_cy", Method::POST, &format!("/v1/workspace/invites/{invite}/accept"), None).await.0, StatusCode::OK);
+    assert_eq!(d.as_user("usr_eve", Method::POST, "/v1/workspace/projects", Some(json!({ "name": "other" }))).await.0, StatusCode::CREATED);
+
+    let pv = format!("pv_in_{id}");
+    let rule = |resources: Value, effect: &str| json!([{ "product": "previews", "resources": resources, "actions": { "write": effect } }]);
+    let (_, every) = d.token(json!([{ "product": "*", "resources": "*", "actions": { "write": "allow" } }]), json!({ "name": "everything" })).await;
+    let (_, named) = d.token(rule(json!([{ "id": pv }]), "allow"), json!({ "name": "named" })).await;
+    d.token(rule(json!([{ "id": "pv_in_elsewhere" }]), "allow"), json!({ "name": "another" })).await;
+    let (_, asks) = d.token(rule(json!("*"), "ask"), json!({ "name": "asks" })).await;
+    let (_, expired) = d.token(rule(json!("*"), "allow"), json!({ "name": "expired" })).await;
+    d.access.store.update(&expired, &GrantChange { expires_at: Some(Some(code_sql::now_ms() - 1000)), ..Default::default() }).unwrap();
+
+    let path = format!("/v1/access/reach?product=previews&resource={pv}&action=write");
+    let (s, reach) = d.call(OPERATOR, Method::GET, &path, None).await;
+    assert_eq!(s, StatusCode::OK, "{reach}");
+    let lines = |v: &Value| v["lines"].as_array().unwrap().iter().map(|l| (l["id"].as_str().unwrap().to_string(), format!("{} {}", l["kind"].as_str().unwrap(), l["outcome"].as_str().unwrap()))).collect::<Vec<_>>();
+    let mut want = vec![
+        ("operator".to_string(), "operator allow".to_string()),
+        (every.clone(), "token allow".into()),
+        (named.clone(), "token allow".into()),
+        (asks.clone(), "token ask".into()),
+        ("usr_ada".into(), "person allow".into()),
+        ("usr_cy".into(), "person allow".into()),
+        // The fake accounts' one admin.
+        ("usr_root".into(), "admin allow".into()),
+    ];
+    want.sort();
+    assert_eq!(lines(&reach), want, "{reach}");
+    let line = |who: &str| reach["lines"].as_array().unwrap().iter().find(|l| l["id"] == who).unwrap().clone();
+    assert_eq!(line("usr_cy")["role"], json!({ "project": id, "role": "developer" }));
+    assert_eq!(line(&named)["rule"]["resources"], json!([{ "id": pv }]));
+    // Paged by id.
+    let (_, first) = d.call(OPERATOR, Method::GET, &format!("{path}&limit=4"), None).await;
+    let (_, rest) = d.call(OPERATOR, Method::GET, &format!("{path}&limit=4&after={}", first["next"].as_str().unwrap()), None).await;
+    assert_eq!([lines(&first), lines(&rest)].concat(), want);
+    assert!(rest["next"].is_null());
+
+    // A person who isn't an admin sees only themselves: a stranger to it, nothing.
+    let (s, mine) = d.as_user("usr_cy", Method::GET, &path, None).await;
+    assert_eq!(s, StatusCode::OK, "{mine}");
+    assert_eq!(lines(&mine), vec![("usr_cy".to_string(), "person allow".to_string())]);
+    assert_eq!(lines(&d.as_user("usr_eve", Method::GET, &path, None).await.1), vec![]);
 }

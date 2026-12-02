@@ -1074,7 +1074,10 @@ was to audit every grant.
   product takes the items it names out of a list of it (a list is refused whole only by an entry
   about every resource), and an entry about `reveal` takes credentials out of answers, as a
   narrower rule would; the product's own second checks through the grant
-  (`roll_auth::OtherIndex`, `Reach`) are held too. A route that answers across environments or
+  (`roll_auth::OtherIndex`, `Reach`) are held too. An admin's session is held on the request's
+  own resource, a copy's source and a link's credentials, and a `reveal` entry takes credentials
+  out of its answers; a list an admin reads isn't filtered (only an entry about every resource
+  refuses it). A route that answers across environments or
   folders itself (secrets' health, scans and events) is refused whole by an entry limited to some
   of them: roll can't take a guardrail's findings out one by one there. Where a product decides a
   second resource through `Grant::allows` inside its handler, that resource is decided by the
@@ -1091,6 +1094,8 @@ was to audit every grant.
   account could otherwise lift the guardrail and then do what it held, so a guardrail is only as
   strong as the token that can remove it. The alternative, letting admins change them freely,
   made `never` binding on admins in name only.
+- **Who can.** `GET /v1/access/reach` leaves out the principals a guardrail refuses and names
+  the entry ("Who can do X").
 - **Everything else follows.** `POST /v1/access/check` answers `deny` with `code: policy_never`
   and the entry (an MCP call's check, or one with `agent: true`, meets the agents-only entries
   too), so `roll token test` and the token builder see it. A token whose rules lie entirely within
@@ -1734,6 +1739,57 @@ and Google mail a sign-in from somewhere new): a leaked token is used from somew
   OAuth client put in a name (Slack's `<!channel>`, Discord's `[label](url)`) is dropped, and Slack
   text is escaped.
 
+### Who can do X
+
+`GET /v1/access/reach?product=&resource=&action=` (`roll token who-can <product> <resource>
+<action>`, the MCP tool `access_who_can`, the access page's "Who can…" box) answers every
+principal that can do one action on one resource, as GCP's Policy Analyzer, AWS IAM Access
+Analyzer and OpenFGA's ListUsers do. The token list's `?product=&resource=` lists only the tokens
+whose rules name a resource; this one is what the evaluator decides.
+
+- **How it decides.** The resource is built as the gate builds it for that product's routes
+  (`Access::resource_with`: its project and the other projects it's in, its environment and
+  whether it's protected; for people and their tokens, a canvas counts only where it trusts), and
+  each principal's rules are asked `Scope::outcome` on it. Nothing matches a rule by hand.
+  `resource` is the product's own id (`owner/repo` for code, `queue:emails` for tasks); left out,
+  the question is about the product as a whole. `environment` names an environment (secrets',
+  apps'; a preview's own is always `preview`) and `index` a part (search's indices, secrets'
+  encryption keys, an upstream's tools). A secrets folder or key isn't asked about: roll secrets'
+  own reach (`secrets_reach`) answers that.
+- **Who is there.**
+  - Grants the gate honours now: scoped tokens, OAuth connections (consented or not), machine
+    clients, enterprise apps' connections and workloads. Revoked, expired, pending, not started,
+    idle past the policy, decoys and connections of a client the policy no longer lets connect are
+    left out. A token with "ask for anything else" is there as `ask` with no rule.
+  - A person's token is decided as the gate decides it: as the operator's, narrowed, for an admin;
+    for anyone else only on what a person's token can reach (`USER_REACH`), and on a member product
+    only where their session allows it too. Its person can't sign in: it's left out.
+  - People, through their sessions (their memberships and groups' roles, and what they own
+    themselves), on member products: the people with a role in the projects the resource is in,
+    and its owner. Each says the project and role that give it (`{"own": true}`: their own). Other
+    products decide a person's own reach themselves (roll code's owners), and the answer says so
+    (`people`).
+  - roll's admin accounts (they act as the operator), the operator's token as one line, and on the
+    MCP gateway `everyone` for an upstream that takes each person's own sign-in.
+  - A guardrail ([Guardrails](#guardrails)) that refuses the action there leaves out everyone it
+    binds (everyone but the operator's token, and admins under `exempt_admins`), and the answer
+    names it (`never: {index, text, entry}`): who can is who can, so a principal it refuses isn't
+    listed as one that could. An agents-only entry leaves nobody out (their API calls still can)
+    and is named as `agents_never`.
+- **Each line** has `kind` (`operator`, `admin`, `person`, `everyone`, `token`, `oauth`,
+  `machine_client`, `enterprise_app`, `workload`), `id`, `name`, `user` and `handle` where a person
+  is behind it, `outcome` (`allow`, or `ask`: a person approves each request), `rule` (the first of
+  its rules with that effect), `role` for people, `expires_at` and `last_used_at`. Lines are by
+  `id`; `limit` (100, at most 500) and `after` (the `next` the page before gave) page them.
+- **Who may ask.** It names every principal that can, so it's `admin` on the access product, as
+  roll secrets' own reach is; a person who isn't an admin (or their token) gets only their own
+  lines: their session, their tokens.
+- **What it costs.** One read of the unexpired grants and one pass over them, the policy read
+  once, and per person in the resource's projects one read of their memberships, their session
+  built once: O(grants + rules + members). With 30,000 grants (10,000 live tokens, the store's
+  cap on them, and 20,000 revoked) one answer took about 150 ms in a debug build on a loaded machine
+  (load ~30; 2026-12-01).
+
 ## Narrowing a token for a sub-agent
 
 An agent that hands work to a sub-agent gives it a **child** of its own token: rules within its
@@ -2027,6 +2083,7 @@ Under `/v1/access`. Bodies are JSON; errors are `{"error": string, "code"?: stri
 | `DELETE /v1/access/tokens/{id}/temporary/{approval}` | operator | take back what an approval allowed it for a while, and the approval if its request hasn't used it |
 | `POST /v1/access/tokens/{id}/tighten` | operator | `{from, days?}`: apply the proposal, made again now, if its rules are still `from` (else 409) → the grant |
 | `GET /v1/access/checkup` | access read | the live tokens that need attention: `[{grant, findings: [{kind, why, fix}]}]` ("Checkup") |
+| `GET /v1/access/reach` | access admin (a person: their own lines) | `?product=&resource=&action=&index=&environment=&limit=&after=` → `{product, resource, action, lines: [{kind, id, name, user?, handle?, outcome, rule?, role?, ask_otherwise?, expires_at?, last_used_at?}], total, next, people?, never?, agents_never?}`: every principal that can ("Who can do X") |
 | `GET /v1/access/tokens/{id}/networks` | access read | the networks it's been used from: `[{network, first_at, last_at}]`, newest first ("New networks") |
 | `GET /v1/access/tokens/{id}/tools` | access read | what an agent connected with it is offered over MCP: `{tools: [{name, title, product, read_only, destructive}], prompts, context_tokens}` (served by roll-mcp, which reads the token as the caller first); the token page shows it |
 | `GET /v1/access/tokens/{id}/tighten` | access read | `?days=` (1-90, 30): `{since, days, used: [{product, action, resource, count, last_at}], rules, narrower}`: its rules narrowed to what it used ("Tighten to what it used") |

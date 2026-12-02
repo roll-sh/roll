@@ -31,6 +31,7 @@ pub fn router(access: Arc<Access>) -> Router {
         .route("/v1/access/tokens/{id}/tighten", get(tighten).post(apply_tighten))
         .route("/v1/access/tokens/{id}/networks", get(networks))
         .route("/v1/access/checkup", get(checkup))
+        .route("/v1/access/reach", get(crate::reach::route))
         .route("/v1/access/tokens/{id}/temporary/{approval}", axum::routing::delete(forget))
         .route("/v1/access/requests", post(request_access))
         .route("/v1/access/approvals", get(approvals))
@@ -174,7 +175,7 @@ pub(crate) enum Who {
 impl Who {
     /// Whose tokens this caller sees and manages: a user's own (theirs, or their token's), or
     /// every token (`None`).
-    fn mine(&self) -> Option<&str> {
+    pub(crate) fn mine(&self) -> Option<&str> {
         match self {
             Who::Operator => None,
             Who::Grant(g) => g.user.as_deref(),
