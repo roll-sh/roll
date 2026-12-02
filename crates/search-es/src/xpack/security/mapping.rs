@@ -150,6 +150,7 @@ impl Matcher {
     }
 }
 
+#[cfg(test)]
 fn eval(rule: &Value, user: &User<'_>) -> bool {
     eval_with(rule, user, &Matcher::default())
 }
