@@ -290,9 +290,10 @@ pub(super) async fn preview(code: &Code, hub: &Hub, c: &Change) -> Result<()> {
     let speed = env.and_then(speed_status);
     let regressions = env.and_then(regressions_status);
     let browser = env.and_then(browser_checks_status);
+    let notes = env.and_then(|e| e.open_notes.as_ref()).map(notes_status);
     // Statuses go out when they change for this head, not on every wake and sleep.
     let state_key = format!("pv-state:{}", c.id);
-    let state_now = format!("{sha}:{status:?}:{deploy:?}:{description}:{visual:?}:{speed:?}:{regressions:?}:{browser:?}");
+    let state_now = format!("{sha}:{status:?}:{deploy:?}:{description}:{visual:?}:{speed:?}:{regressions:?}:{browser:?}:{notes:?}");
     if mark(code, &state_key)?.as_deref() == Some(state_now.as_str()) {
         return Ok(());
     }
@@ -365,6 +366,13 @@ pub(super) async fn preview(code: &Code, hub: &Hub, c: &Change) -> Result<()> {
         && let Some((state, why)) = &browser
     {
         hub.client.create_status(l.installation_id, &l.owner, &l.repo, &sha, state, "roll/browser-checks", Some(why), log_url.as_deref()).await.map_err(gh)?;
+    }
+    // Reviewers' notes on its preview (Vercel's check for unresolved comments): pending while
+    // any is open.
+    if rules.status
+        && let Some((state, why)) = &notes
+    {
+        hub.client.create_status(l.installation_id, &l.owner, &l.repo, &sha, state, "roll/notes", Some(why), log_url.as_deref()).await.map_err(gh)?;
     }
     // The deployment: one per head, its status following the preview; the last one goes
     // inactive when the preview is removed.
@@ -612,6 +620,15 @@ fn regressions_status(e: &crate::model::PreviewEnvironment) -> Option<(&'static 
         (0, e) => ("failure", format!("{} against {branch}", count(e, "new error", "new errors"))),
         (r, e) => ("failure", format!("{} slower, {} against {branch}", count(r, "route", "routes"), count(e, "new error", "new errors"))),
     })
+}
+
+/// The `roll/notes` status, with the project's `notes` rule: pending while notes on the preview
+/// are open (counts only, and whose they are: a status is public), passing once none is.
+fn notes_status(n: &crate::model::PreviewOpenNotes) -> (&'static str, String) {
+    match n.open {
+        0 => ("success", "Every note on the preview is resolved".into()),
+        _ => ("pending", format!("{} on the preview: resolve them there", n.said())),
+    }
 }
 
 /// The `roll/browser-checks` status, with the project's `browser_checks` rule (`check`,
@@ -1452,6 +1469,10 @@ mod preview_tests {
         assert_eq!(browser_checks_status(&ruled), Some(("failure", "1 of 2 production browser checks failed".to_string())));
         ruled.browser_checks[1].state = "passed".into();
         assert_eq!(browser_checks_status(&ruled).map(|x| x.0), Some("success"));
+        // Open notes keep `roll/notes` pending, saying how many came from outside the team.
+        let open = |open, outside| notes_status(&crate::model::PreviewOpenNotes { required: false, open, outside });
+        assert_eq!(open(3, 1), ("pending", "3 open notes (1 from outside the team) on the preview: resolve them there".to_string()));
+        assert_eq!(open(0, 0).0, "success");
         let v = |percent: f64| crate::model::PreviewVisualChange { since: "cs_1a2b3c4d5e6f".into(), percent, phone_percent: None };
         assert_eq!(visual_line(&v(12.34)), "The page changed 12.3% since `1a2b3c4d5e` (its share of pixels).\n\n");
         assert_eq!(visual_line(&v(0.0)), "The page looks the same as at `1a2b3c4d5e`.\n\n");

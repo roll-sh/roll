@@ -2173,7 +2173,18 @@ impl Engine {
             }
             // The open notes, newest first (a few), for the pull request's comment.
             if p.change.is_some() {
-                let mut notes = self.open_notes(&p.id).await.unwrap_or_default();
+                let mut notes = match self.open_notes(&p.id).await {
+                    Ok(n) => n,
+                    // Never "no open notes" to a rule that gates on them: the next report says.
+                    Err(e) if s.notes != crate::settings::NotesRule::Off => {
+                        tracing::warn!(preview = %p.id, error = %e, "previews: reading its open notes");
+                        return;
+                    }
+                    Err(_) => Vec::new(),
+                };
+                // A fork's preview's notes are outside text whoever left them, as a guest's are.
+                let outside = notes.iter().filter(|n| n.outside || !p.trusted).count();
+                p.open_notes = Some((notes.len() as u32, outside as u32));
                 notes.reverse();
                 notes.truncate(10);
                 p.note_links = notes.into_iter().map(|n| {
