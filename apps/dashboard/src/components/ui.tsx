@@ -266,6 +266,28 @@ export function Stats({
   );
 }
 
+/**
+ * The footer of a settings form, the same on every product: whether there are unsaved changes, then
+ * Reset and Save on the right. `invalid`: there are changes, but one of them can't be saved yet.
+ */
+export function SaveBar({ dirty, busy, onReset, invalid = false, label = "Save" }: { dirty: boolean; busy: boolean; onReset: () => void; invalid?: boolean; label?: string }) {
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
+      <span className="text-[12px] text-subtle">{dirty ? "Unsaved changes" : "Up to date"}</span>
+      <div className="flex gap-2">
+        {dirty && (
+          <button type="button" onClick={onReset} className={btn}>
+            Reset
+          </button>
+        )}
+        <button type="submit" disabled={busy || !dirty || invalid} className={primary}>
+          {busy ? <span className="shimmer">Saving…</span> : label}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 /** A thin fill meter (memory used vs limit, …). */
 export function Meter({ value, max, title }: { value: number; max: number; title?: string }) {
   const pct = max > 0 ? Math.min(100, (value / max) * 100) : 0;

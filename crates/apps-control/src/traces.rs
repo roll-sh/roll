@@ -57,20 +57,26 @@ impl Apps {
     }
 
     pub async fn ingest_traces(self: &Arc<Self>, service: &str, env: &str, token: &str, json: bool, gzip: bool, body: &[u8]) -> Result<usize> {
-        self.ingest_otlp(service, env, token, Signal::Traces, json, gzip, body).await
+        self.ingest_otlp(service, env, token, Signal::Traces, json, gzip, bytes::Bytes::copy_from_slice(body)).await
     }
 
     /// What an environment's instances sent on one of OTLP's signals: spans as its `trace:` log,
     /// log records as lines of its own log (JSON: `level`, `msg`, `trace_id`, `span_id`, its
     /// attributes; so the log's level and field filters read them), data points as its `metric:`
-    /// log. How many were kept.
+    /// log. How many were kept. Unpacked and read off the async workers.
     #[allow(clippy::too_many_arguments)]
-    pub async fn ingest_otlp(self: &Arc<Self>, service: &str, env: &str, token: &str, signal: Signal, json: bool, gzip: bool, body: &[u8]) -> Result<usize> {
+    pub async fn ingest_otlp(self: &Arc<Self>, service: &str, env: &str, token: &str, signal: Signal, json: bool, gzip: bool, body: bytes::Bytes) -> Result<usize> {
         let (sid, e) = (service.to_string(), env.to_string());
         let kept = self.db(move |s| s.trace_token(&sid, &e)).await.ok().flatten();
         if !kept.is_some_and(|k| crate::public::same(&k, token)) {
             return Err(Error::NotFound("no such trace address".into()));
         }
+        let (this, service, env) = (self.clone(), service.to_string(), env.to_string());
+        tokio::task::spawn_blocking(move || this.read_otlp(&service, &env, signal, json, gzip, &body)).await.map_err(anyhow::Error::from)?
+    }
+
+    /// [`Apps::ingest_otlp`]'s export, unpacked, read and kept.
+    fn read_otlp(&self, service: &str, env: &str, signal: Signal, json: bool, gzip: bool, body: &[u8]) -> Result<usize> {
         let mut raw = Vec::new();
         let body: &[u8] = if gzip {
             flate2::read::GzDecoder::new(body).take(MAX_BODY + 1).read_to_end(&mut raw).map_err(|e| Error::BadRequest(format!("its gzip: {e}")))?;
