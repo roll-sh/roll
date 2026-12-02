@@ -58,11 +58,15 @@ pub struct Config {
 }
 
 impl Config {
-    pub fn get() -> Config {
-        let k = super::api::dashboards_config();
-        let b = |key: &str| k.get(key).and_then(Value::as_bool).unwrap_or(true);
-        let s = |key: &str, d: &str| k.get(key).and_then(Value::as_str).unwrap_or(d).to_string();
-        Config { enabled: b("multitenancy_enabled"), private: b("private_tenant_enabled"), index: s("index", ".kibana"), server: s("server_username", "kibanaserver") }
+    /// The configuration is the plugin's defaults (changing it is refused).
+    pub fn get() -> &'static Config {
+        static C: std::sync::OnceLock<Config> = std::sync::OnceLock::new();
+        C.get_or_init(|| {
+            let k = super::api::dashboards_config();
+            let b = |key: &str| k.get(key).and_then(Value::as_bool).unwrap_or(true);
+            let s = |key: &str, d: &str| k.get(key).and_then(Value::as_str).unwrap_or(d).to_string();
+            Config { enabled: b("multitenancy_enabled"), private: b("private_tenant_enabled"), index: s("index", ".kibana"), server: s("server_username", "kibanaserver") }
+        })
     }
 }
 
@@ -179,6 +183,11 @@ enum Plan {
 fn plan(ctx: &Ctx, index: &str) -> Option<Plan> {
     let path = ctx.path_param("index");
     let json_body = matches!(ctx.body_type, None | Some(crate::xcontent::XContentType::Json));
+    let composite = matches!(ctx.api.name(), "bulk" | "mget" | "msearch");
+    // Most requests name no dashboards index at all: they're not read further.
+    if path != Some(index) && !(composite && json_body && ctx.body.windows(index.len() + 2).any(|w| w[0] == b'"' && w[w.len() - 1] == b'"' && &w[1..w.len() - 1] == index.as_bytes())) {
+        return None;
+    }
     match ctx.api.name() {
         "bulk" => {
             let items = json_body.then(|| bulk_items(&ctx.body))??;
@@ -271,13 +280,16 @@ pub async fn intercept(ctx: &mut Ctx<'_>) -> EsResult<()> {
     {
         id.requested_tenant = requested.clone();
     }
-    let p = super::principal(ctx);
-    let Some(id) = p.os().cloned() else { return Ok(()) };
     let cfg = Config::get();
-    if !cfg.enabled || id.link.is_some() || p.username == cfg.server {
+    let Some(plan) = plan(ctx, &cfg.index).filter(|_| cfg.enabled) else { return Ok(()) };
+    let mut p = super::principal(ctx);
+    if let crate::xpack::security::AuthKind::OpenSearch(id) = &mut p.kind {
+        id.requested_tenant = requested.clone();
+    }
+    let Some(id) = p.os().cloned() else { return Ok(()) };
+    if id.link.is_some() || p.username == cfg.server {
         return Ok(());
     }
-    let Some(plan) = plan(ctx, &cfg.index) else { return Ok(()) };
     let (_, action) = privileges::action_of(ctx.api.name());
     let denied = || super::denied(&p, &id, &action);
     let st = ctx.state();

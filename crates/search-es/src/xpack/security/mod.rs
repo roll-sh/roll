@@ -1068,16 +1068,16 @@ fn authorize_action(ctx: &Ctx) -> EsResult<Option<String>> {
                 return Ok(None);
             }
         }
-        // A single document write: its action on its index, and `indices:admin/create` when
-        // it creates the index.
+        // A single document write: its action on its index (the request's own, checked
+        // first), then `indices:admin/create` when it creates the index.
         if matches!(ctx.api.name(), "index" | "create" | "delete" | "update") {
             let name = crate::meta::resolve::resolve_date_math(ctx.path_param("index").unwrap_or_default(), ctx.now_ms)?;
-            let creates = ctx.api.name() != "delete" && crate::write::resolve_existing(&st, &name).is_none() && matches!(crate::write::write_index_name(&st, &name), Ok(None));
-            if creates && !eff.allows_index("indices:admin/create", &name) {
-                return Err(denied(p, "indices:admin/create", None));
-            }
             let action = if ctx.api.name() == "create" { "indices:data/write/index" } else { action.as_str() };
-            return if eff.allows_index(action, &name) { Ok(None) } else { Err(denied(p, action, None)) };
+            if !eff.allows_index(action, &name) {
+                return Err(denied(p, action, None));
+            }
+            let creates = ctx.api.name() != "delete" && crate::write::resolve_existing(&st, &name).is_none() && matches!(crate::write::write_index_name(&st, &name), Ok(None));
+            return if creates && !eff.allows_index("indices:admin/create", &name) { Err(denied(p, "indices:admin/create", None)) } else { Ok(None) };
         }
         if scope == Scope::Index && OS_WHOLE.contains(&ctx.api.name()) {
             let defaults = narrow_defaults(ctx.api.name());
