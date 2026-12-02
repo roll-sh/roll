@@ -1121,12 +1121,27 @@ fn apps_git_login_action(b: &Value) -> Action {
 /// A new apps notification: a webhook (the default) answers its signing secret once, so `reveal`;
 /// a Slack, Discord or email one (the project's owner) answers none, so `write`.
 fn apps_notification_action(b: &Value) -> Action {
+    if mails_the_project(b) {
+        return Action::Admin;
+    }
     match b["kind"].as_str() {
         // Nothing comes back from these (an on-call key was the caller's to begin with).
         // (`chat` is refused here: its own route makes one.)
         Some("slack" | "discord" | "teams" | "googlechat" | "email" | "pagerduty" | "opsgenie" | "chat") => Action::Write,
         _ => Action::Reveal,
     }
+}
+
+/// An apps notification's edit: `reveal` (it can send a webhook more), `admin` when it mails the
+/// project's admins or members.
+fn apps_notification_edit_action(b: &Value) -> Action {
+    if mails_the_project(b) { Action::Admin } else { Action::Reveal }
+}
+
+/// An email notification to the project's admins or members (`to`): it mails people, as a chat
+/// install posts as them, so it's an admin's call.
+fn mails_the_project(b: &Value) -> bool {
+    matches!(b["to"].as_str(), Some("admins" | "members"))
 }
 
 /// A new apps service: `deploy` unless its source is an upload (which deploys only with `roll up`).
@@ -2011,7 +2026,8 @@ static ROWS: &[Row] = &[
     row("POST", "/v1/apps/projects/{project}/notifications", "apps", Act::Body(apps_notification_action), one(&["project"], "project")),
     row("DELETE", "/v1/apps/projects/{project}/notifications/{nid}", "apps", W, one(&["project"], "project")),
     // An edit can send a webhook more (events, environments, services): reveal, as a drain's edit is.
-    row("PATCH", "/v1/apps/projects/{project}/notifications/{nid}", "apps", REVEAL, one(&["project"], "project")),
+    // Making one or changing it to mail the project's admins or members is admin.
+    row("PATCH", "/v1/apps/projects/{project}/notifications/{nid}", "apps", Act::Body(apps_notification_edit_action), one(&["project"], "project")),
     row("POST", "/v1/apps/projects/{project}/notifications/{nid}/test", "apps", W, one(&["project"], "project")),
     // A chat install posting the project's events with buttons people answer as themselves: admin,
     // and a person's call besides (roll apps refuses a token: who administers the install is asked).
@@ -2576,6 +2592,10 @@ mod tests {
         assert_eq!(apps_git_login_action(&serde_json::json!({ "username": "x", "secret": "GIT_TOKEN" })), Action::Deploy, "a project secret sent to the source's host");
         assert_eq!(apps_git_login_action(&serde_json::json!({ "username": "x", "password": "p" })), Action::Write);
         assert_eq!(apps_notification_action(&serde_json::json!({ "kind": "slack", "url": "https://hooks.slack.com/x" })), Action::Write);
+        // Email that mails the project's people is an admin's call, made or changed.
+        assert_eq!(apps_notification_action(&serde_json::json!({ "kind": "email", "to": "members" })), Action::Admin);
+        assert_eq!(apps_notification_action(&serde_json::json!({ "kind": "email", "to": "author" })), Action::Write);
+        assert_eq!(apps_notification_edit_action(&serde_json::json!({ "to": "admins" })), Action::Admin);
         let dep = find("POST", "/v1/apps/services/{id}/environments/{env}/deploys", "x").unwrap();
         assert_eq!(dep.row.action("POST", &[("env".into(), "production".into())], None), Action::Deploy);
         // Past a deploy freeze: a person's call (admin), never a deploy token's.

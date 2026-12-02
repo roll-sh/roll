@@ -949,6 +949,23 @@ roll secrets unseal                                   # each holder: their share
   every restart (a deploy, a crash, a rolling upgrade, one node at a time) needs a threshold of
   holders again. Where that's too much for routine restarts, KMS (`ROLL_SECRET_KEY_KMS`) is the
   unattended choice, with the shares kept for recovery.
+- **Beyond AWS KMS, and FIPS (decided 2026-12-02, not built yet).** AWS KMS is the only outside root
+  of trust today. These come next, in this order:
+  - **One wrapper interface for the deployment key.** AWS KMS becomes one implementation of it.
+    Then Google Cloud KMS and Azure Key Vault (Managed HSM where the customer has it), so a
+    deployment on any of the three clouds keeps its key in its own cloud. Then PKCS#11 (AWS
+    CloudHSM, Thales Luna, YubiHSM), for a key that never leaves FIPS 140-3 Level 3 hardware.
+    Then Vault/OpenBao Transit, for teams moving from Vault.
+  - **One wrapper at a time,** with `_PREVIOUS` for rotation, as `ROLL_SECRET_KEY_KMS` has now.
+    The key shares stay the recovery path whatever wraps the key.
+  - **A FIPS build** (`--features fips`) of `rolld` and `roll`. All their cryptography goes through
+    aws-lc-rs's FIPS 140-3 validated module (AES-256-GCM, HKDF-SHA256, SHA-2, HMAC, ECDSA P-256),
+    and TLS goes through rustls on that module. What the module can't do is refused, never done
+    another way. X25519 sealed resolves, for example, use a P-256 ECDH box in a FIPS build, and
+    the clients learn that from the answer.
+  - **Why this order:** customers ask first for their own cloud's KMS (Infisical, Doppler and 1Password
+    each offer AWS, GCP and Azure), then for HSM custody when an audit asks for it. A FIPS build is
+    a packaging choice that changes no format for anyone who doesn't use it.
 
 ## Model
 
@@ -1518,6 +1535,33 @@ project.
   source's `use-…` tags behind) and never takes `sensitive` off (`names::carried_tags`). A key
   whose only difference is the source's opt-ins is `same`. Past 16 tags, the source's last tags
   are the ones left behind, never the target's own.
+- **Review before it writes.** `{"dry_run": true}` in the same body answers 200 `PromotePlan` and
+  writes nothing: each key it would add or change (`what`: `added`, or `changed` for the value,
+  `comment`, `tags`, `link`, `expiry`) with fingerprints (the target's now → the one it would get,
+  only where the caller may reveal the key there, as a request's diff), and `request: true` when the
+  target takes changes only through approvals. A promote never removes a key: one only in the
+  target stays. A row's `per_environment` says why the key probably differs between the two by
+  design, so clients leave it unticked unless asked: the target's own credential (it's linked
+  there), a link to a resource of the source's (live or dynamic; a managed link gets a credential of
+  the target's own, so only a changed key counts), or, for a key the target already has, a name that
+  says it's an address (`*_URL`, `_URI`, `_DSN`, `_HOST`, `_HOSTNAME`, `_ENDPOINT`, `_DOMAIN`,
+  `_ORIGIN`) or a credential (a word `strength.rs` counts: `SECRET`, `PASSWORD`, `TOKEN`, `API_KEY`…).
+  A key the target lacks is what promoting is for, so its name never does. Doppler and Infisical
+  don't copy across environments blind either: Doppler's change requests show "the sets of secret
+  changes presented in a diff format" before anything merges
+  (<https://docs.doppler.com/docs/change-requests>), and Infisical's overview compares environments
+  side by side before a value moves
+  (<https://infisical.com/docs/documentation/platform/secrets-mgmt/project>).
+  - **Dashboard:** Compare ticks every key the plan would add or change except those with a
+    `per_environment` (shown beside the key), and Review lists the ticked keys as added or changed
+    with their fingerprints. A row's values are masked until its reveal, which reads both sides
+    through `…/secrets/{key}/value` (audited, so only for whoever may reveal them). Promoting
+    takes a confirm naming the target ("Promote 3 keys into Staging", or "Open a change request in
+    Production"). A folder's own Promote opens the same review with its selection ticked.
+  - **CLI:** `roll secrets promote` with no keys takes the keys without a `per_environment`
+    (`--all` takes those too; named keys are taken as named), prints them (`+` added, `~` changed,
+    fingerprints, then what it left out and why) and asks on a terminal. With no terminal it
+    refuses unless `--yes`. `--dry-run` only prints (`--json`: the plan).
 
 ## Links
 
@@ -3893,7 +3937,7 @@ roll secrets mount   .env [--format dotenv|json] [--allow NAME] # a named pipe e
 roll secrets envs    ls | add NAME [--base ENV --ephemeral] | rename OLD NEW | rm NAME [--yes] | recover NAME | order A B C
 roll secrets history [KEY]   roll secrets rollback --to SEQ | --at TIME
 roll secrets diff    --from development --to staging | --file .env   # two environments, or a local copy
-roll secrets promote --from development --to staging [KEY…]
+roll secrets promote --from development --to staging [KEY… | --all] [--dry-run | --yes]   # lists what it adds and overwrites, then asks
 roll secrets audit   [--key KEY] [--format csv|jsonl] | verify [--since TIME] [--file F --jwks F]
 roll secrets events  [--kinds K,…] [--env ENV] [--after SEQ] [--follow]   # the events feed ("Events")
 roll secrets syncs   ls | add KIND --target name=value… | run ID | rm ID
@@ -7214,8 +7258,19 @@ approval). A request:
   principal with `admin`);
 - applies as one change when approved (`…/apply`), and only if no key it touches changed since it
   was opened (otherwise it is `stale` and must be refreshed);
-- can be applied without approvals by a caller with `admin` passing `{"bypass": true}`. The bypass
-  is recorded in the audit log.
+- can be applied without approvals by a caller with `admin` passing `{"bypass": true, "reason":
+  "…"}` (`roll secrets requests apply ID --bypass --reason …`). The reason is required (a 400
+  without one; at most 500 characters) and the audit log's `approval.bypass` row carries it
+  ("applied req_… without approval: <reason>"); a rollback's `bypass` takes one the same way. The
+  dashboard asks for it in a confirm step, never on a plain click;
+- names its author as the audit log does: `by` is an admin's session as its person (`usr_…`), a
+  token as itself (a request an admin opened before this was recorded as `operator` and answers
+  its person), `author` the person it counts as on approvals (a person's own token is them), and
+  `yours` says the caller opened it, so a client offers them no Approve (the API refuses their
+  review: "the author of a request can't review it"). The dashboard shows the project member's
+  handle for a `usr_…` and "waiting for another person" to its author;
+- shows a reviewer each item's value diff inline, masked until that row's reveal:
+  `…/requests/{id}/values?key=K&path=/f` answers that one item and audits only its key.
 
 Rotation of a managed link and dynamic leases on a protected environment don't need approval: they
 don't change what the secret is, only its credential.
@@ -7340,6 +7395,21 @@ approved it (in order: two people when a policy asks for two), and until when a 
 allows it. The dashboard's audit log and an environment's
 activity show it as "approved by …". This is how roll secrets does access requests (a time-boxed
 `reveal` an approver grants, as Infisical's and 1Password's): a token that asks for `reveal`.
+
+**Time-boxed elevation for people (decided 2026-12-02, not built yet).** This is the design in
+docs/members-v1-1.md, with option (a) of each of its open decisions:
+- **D13, off by default:** a project admin enables an elevation policy per project.
+- **D14, approvals:** 1, or 2 when the elevation reaches a protected environment, as change
+  requests count them.
+- **D15, admin accounts:** they may approve, as the operator anywhere.
+- **D16, what an elevation counts for:** doing the work only, never deciding for others (reviews,
+  accepts, `approve-run`, approvers, members, tokens, decoys).
+- **D17, length:** 8 hours by default, at most a day.
+
+Why: least privilege until someone asks for more, the same approval count as change requests, and
+no way for an elevation to approve its own escalations. These are Infisical's access requests',
+Akeyless's and Vault's control groups' defaults, or stricter. Each one can be loosened later
+without a migration.
 Listing metadata isn't audited. Revealing, exporting, resolving and every write are.
 
 **An admin account's session** acts with the operator's rights but is recorded as its person:
@@ -7777,15 +7847,15 @@ isn't in the workspace is 404.
 | `POST /environments/{env}/diff` | `{dotenv} \| {json}, path?` | `{added, changed, same, missing, references, linked}`: a local copy against the folder by fingerprint, names only (`reveal`, audited) |
 | `POST /environments/{env}/import` | `{dotenv \| json, path?, overwrite?, replace?, message?, request?, if_seq?}` (`json`'s array items may say `sensitive: true`: the key gets the tag) | 201 `Applied & {skipped}` or `{request, skipped}` |
 | `GET /environments/{env}/changes/{seq}?state=` | | `ChangeDetail` (a personal value's item only for its owner; 404 for a change that only wrote another person's; fingerprints only where the caller may reveal the key: `null` in an item, `""` in `state`) |
-| `POST /environments/{env}/rollback` | `{to?: seq, at?: ms, message?, bypass?}` | 201 `Applied` (shared keys and the caller's own personal values) |
+| `POST /environments/{env}/rollback` | `{to?: seq, at?: ms, message?, bypass?, reason?}` (`reason` required with `bypass`, audited) | 201 `Applied` (shared keys and the caller's own personal values) |
 | `GET /compare?from=&to=&path=` | | `Compare` |
-| `POST /environments/{env}/promote?from=` | `{path?, keys?, message?}` | 201 `Applied` |
+| `POST /environments/{env}/promote?from=` | `{path?, keys?, message?, dry_run?}` | 201 `Applied`; with `dry_run`, 200 `PromotePlan` and nothing written |
 | `GET /environments/{env}/requests?state=&limit=&before=` | | `Request[]`, newest first (200 at most); with `limit` (1-200) or `before`: `{requests: Request[], next?}`, `next` the next page's `before` while more may follow (`state` filters in SQL, one of `Request.state`'s or a 400, folder reach after it: a page is read again, 10 times at most, until it's full) |
 | `POST /environments/{env}/requests` | `Batch` | 201 `Request` of the shared ops (the caller's `type: "personal"` ops are written with it, needing no approval; 400 when there are no others) |
 | `GET /environments/{env}/requests/{id}` | | `Request` |
-| `GET /environments/{env}/requests/{id}/values` | | `RequestValue[]` (`reveal`; audited: the value now and the one proposed) |
+| `GET /environments/{env}/requests/{id}/values?key=&path=` | | `RequestValue[]` (`reveal`; audited: the value now and the one proposed; `key`: that item alone, 404 when the request doesn't change it) |
 | `POST /environments/{env}/requests/{id}/review` | `{verdict: "approve"\|"reject", comment?}` | `Request` |
-| `POST /environments/{env}/requests/{id}/apply` | `{bypass?}` | `Request` |
+| `POST /environments/{env}/requests/{id}/apply` | `{bypass?, reason?}` (`reason` required with `bypass`, audited) | `Request` |
 | `POST /environments/{env}/requests/{id}/close` | | `Request` |
 | `GET /links` | | `LinkTarget[]` |
 | `GET /leases` | | `Lease[]` |
@@ -8044,7 +8114,8 @@ type Cell = { fp: string; version: number; updated_at: number; link: Link | null
 type Compare = { from: string; to: string; path: string; rows: { key: string; status: "same" | "different" | "only_from" | "only_to" | "hidden"; from: number | null; to: number | null }[] };
 type Request = { id: string; environment: string; path: string; message: string; by: string; at: number; state: "open" | "approved" | "rejected" | "applied" | "closed" | "stale"; items: Item[]; reviews: { by: string; verdict: "approve" | "reject"; comment: string; at: number }[]; approvals: number; approvals_needed: number; applied_seq: number | null };
 type Compare = { from: string; to: string; path: string; rows: { key: string; status: "same" | "different" | "only_from" | "only_to"; from: number | null; to: number | null }[] };
-type Request = { id: string; environment: string; path: string; message: string; by: string; at: number; state: "open" | "approved" | "rejected" | "applied" | "closed" | "stale"; items: Item[]; reviews: { by: string; verdict: "approve" | "reject"; comment: string; at: number; gates?: (string | null)[]; person?: string /* the person behind by: a session and their own tokens are one approver */ }[]; approvals: number; approvals_needed: number; gates: { path?: string; approvals: number; approvers?: string[]; approved: number }[]; applied_seq: number | null; action?: "delete_environment" | "rotate"; outcome?: string /* a leak's rotation applied after its key was rotated meanwhile: "already rotated (…)", nothing issued */ };
+type Request = { id: string; environment: string; path: string; message: string; by: string /* usr_… for an admin's session, token:… */; author: string /* the person it counts as on approvals */; yours: boolean /* the caller opened it: no Approve */; at: number; state: "open" | "approved" | "rejected" | "applied" | "closed" | "stale"; items: Item[]; reviews: { by: string; verdict: "approve" | "reject"; comment: string; at: number; gates?: (string | null)[]; person?: string /* the person behind by: a session and their own tokens are one approver */ }[]; approvals: number; approvals_needed: number; gates: { path?: string; approvals: number; approvers?: string[]; approved: number }[]; applied_seq: number | null; action?: "delete_environment" | "rotate"; outcome?: string /* a leak's rotation applied after its key was rotated meanwhile: "already rotated (…)", nothing issued */ };
+type PromotePlan = { from: string; to: string; path: string; request: boolean /* it would open a change request */; rows: (Item & { per_environment?: string /* why it probably differs by design: left unticked */ })[] }; // POST …/promote with dry_run
 type FolderPolicy = { path: string; approvals: number; approvers: string[]; created_at: number; created_by: string };
 type LinkTarget = { kind: string; ref: string; name: string; fields: { field: string; label: string; modes: Link["mode"][]; secret: boolean; suggest: string; credential?: string }[] };
 type Lease = { id: string; environment: string; path: string; key: string; kind: "dynamic" | "retired"; link: Link | null; consumer: string; issued_at: number; expires_at: number; revoked_at: number | null };

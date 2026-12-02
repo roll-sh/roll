@@ -115,6 +115,17 @@ another platform](moving-from.md) maps Heroku, Railway, Render, Fly.io and Verce
   `--pull` takes from the daemon's local tags). A setting is refused with a 400; a Dockerfile's
   fails the build before it runs. A name made of a build argument (`FROM $BASE`) is only known
   as the build runs, so it gets past this check. `api.rs::a_buildpacks_service_builds_with_the_lifecycle`.
+- **Fetched by the build** (`apps_build::check_fetches`): BuildKit fetches an `ADD <url>` itself,
+  from the build server's network rather than the build's, so it could reach the host's loopback,
+  private addresses and the cloud's metadata service, outside the environment's egress rules. Every
+  Dockerfile roll builds (the tree's own, generated ones and buildpacks', on every builder) fails
+  before it runs when an `ADD` (or `ONBUILD ADD`) has a URL source (`http://`, `https://`, `git://`,
+  `ssh://`, `git@host:repo`, anything with `://`, with `--checksum` or in the JSON form) or a source
+  made of a variable (a build argument can make it a URL). Download it in a `RUN` step instead
+  (`RUN curl -fsSLo <file> <url>`), which runs on the build's own network under the environment's
+  egress rules, and `COPY` a file of the tree. `ADD` of the tree's files and archives and of a
+  heredoc stays. A custom frontend (`# syntax=` other than `docker/dockerfile`) can fetch anything
+  the same way, so it's refused too. `api.rs::a_buildpacks_service_builds_with_the_lifecycle`.
 - **Buildpacks** (`builder = "buildpacks"`, as Heroku, Fly and Cloud Run offer;
   `apps-build/src/buildpacks.rs`): the builder image's Cloud Native Buildpacks detect and build
   the tree instead of roll's providers. Set it in Settings → Build, with `roll apps set --builder
@@ -1495,7 +1506,11 @@ service"), and a call the issuer gives no token for is `cron.failed` saying so. 
   own role (`DATABASE_URL`, read at each deploy): its password is replaced at the database
   (`Resources::rotate`; pg-control's `rotate_app_role`, the one behind `POST …/app-role
   {"rotate": true}`, set on the compute as roll's own SQL before roll keeps it), and the role can't have two, so the old one stops working for new
-  logins at once. So it rotates only when no other service links the database (400 naming
+  logins at once. That route itself, called directly, is 409 while a service links the database
+  or an environment's own data is the branch (rolld's `apps::guard_app_role_rotation`, as roll
+  secrets' rotation of the link refuses; also while roll apps runs only on other nodes), so only
+  roll apps' rotation, which redeploys them, changes it under running apps
+  (`rolld/tests/secrets.rs::links_resolve_to_working_credentials_and_follow_rotations_in_every_product`). So it rotates only when no other service links the database (400 naming
   them: their new connections would fail), and every environment that uses it is redeployed (a
   named one is 400 while others run with it). Its "revocation" ends the role's sessions that
   began before the change (`pg_terminate_backend`, on the same pass and the same rules, once
@@ -3961,8 +3976,8 @@ The plan's `otel` says which agent was added. It starts only while the environme
 on: `NODE_OPTIONS=--require …/register.js`, the agent's `sitecustomize` directory first on
 `PYTHONPATH`, or `JAVA_TOOL_OPTIONS=-javaagent:…`, each joined to the app's own value. Off, the
 image just carries the agent. Java, Scala and Clojure get OpenTelemetry's Java agent (2.33.1),
-which the Dockerfile fetches from Maven Central with `ADD --checksum=sha256:…` (checked in a real build: BuildKit refuses
-any other bytes) into the image that runs. .NET 8 and later get OpenTelemetry's .NET automatic
+which a stage of its own downloads from Maven Central with `curl` and checks against its
+SHA-256 (never `ADD <url>`: see "Fetched by the build"), and the image that runs copies it. .NET 8 and later get OpenTelemetry's .NET automatic
 instrumentation (1.19.1): a stage of its own downloads the release's glibc zip for the build's
 architecture, checks it against its SHA-256 and unpacks it, and the image that runs copies it to
 `/opt/roll-otel/dotnet` (16 MB once the debug symbols are dropped). While traces are on it
@@ -5259,6 +5274,9 @@ instance goes, and an idle worker costs nothing (only running instances are mete
 read that finds a lag (within ten seconds) starts one. A deploy still starts one, so it's seen
 to boot, and it goes once the worker is caught up. While the lag can't be read (an error, or the
 stream not followable) it keeps one, so nothing it can't see leaves its work undone. A worker
+whose stream or queue can't be read keeps its last reading for a minute (six failed reads), then
+runs one instance until a read works again (at once when the read answers 404: it's gone), so it
+never stays scaled out on a reading it can no longer check; the log says so once. A worker
 that follows its own gauge keeps at least one: stopped, it reports nothing.
 `api.rs::a_worker_follows_its_streams_backlog`.
 A deploy starts a scaled-out worker at the instances it wants, not back at its floor; a note
@@ -5284,6 +5302,9 @@ own API; on a fleet a queue another node runs is counted from its owner's stats.
 "Or follow a queue" picks the vhost from the project's own, with the queue's name (`roll apps
 set --scale-queue <vhost>:<queue>[:<per instance>]`). `api.rs::a_worker_follows_its_queues_depth`,
 rolld's `a_queues_depth_is_read_from_roll_queues`.
+A `roll.toml` never names the stream, group, vhost or queue (`scale.stream` and the rest are
+refused there, as `push` is): only the API's gate checks read on them. Its own gauge (`metric`) it
+may. `app.rs::its_shape_is_checked_and_its_build_settings_planned_with`.
 
 
 A deployment that crash-loops soon after it went live can undo itself (`run.rollback_on_crash`,

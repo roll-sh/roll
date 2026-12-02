@@ -1517,7 +1517,8 @@ async fn a_repo_service_builds_its_plan_deploys_on_push_and_rolls_back_without_a
 /// `builder = "buildpacks"`: the builder is asked for the lifecycle's build (the pinned
 /// builder's phases as a step, the app on its run image) and the image deploys as any other; an
 /// image setting that isn't one `FROM` word is refused, and so is a base on a private address or
-/// one of roll apps' own images (another service's build), in a setting or a Dockerfile (#1515).
+/// one of roll apps' own images (another service's build), in a setting or a Dockerfile (#1515),
+/// and a Dockerfile's `ADD` of a URL.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_buildpacks_service_builds_with_the_lifecycle() {
     let w = world().await;
@@ -1544,6 +1545,13 @@ async fn a_buildpacks_service_builds_with_the_lifecycle() {
     let d = settled(&w, svc["id"].as_str().unwrap(), "production", svc["environments"][0]["latest"]["id"].as_str().unwrap()).await;
     assert!(d["status"] == "failed" && d["error"].as_str().unwrap_or_default().contains("roll-apps-abc:dep_1 is one of roll apps' own images"), "{d}");
     assert!(w.fake.built.lock()[builds..].iter().all(|(_, df)| !df.contains("roll-apps-abc")), "never built");
+    // An `ADD` of a URL, which BuildKit would fetch from the build server's network: the same.
+    w.code.push("d1d1d1d1d1d1", "metadata", &[("Dockerfile", "FROM node:22\nADD http://169.254.169.254/x /x\n")]);
+    let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": w.project, "name": "df2", "source": {"kind": "repo", "repo": "acme/site"} }))).await;
+    assert_eq!(st, StatusCode::CREATED, "{svc}");
+    let d = settled(&w, svc["id"].as_str().unwrap(), "production", svc["environments"][0]["latest"]["id"].as_str().unwrap()).await;
+    assert!(d["status"] == "failed" && d["error"].as_str().unwrap_or_default().contains("RUN curl -fsSLo"), "{d}");
+    assert!(w.fake.built.lock()[builds..].iter().all(|(_, df)| !df.contains("169.254.169.254")), "never built");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2446,6 +2454,34 @@ async fn a_link_puts_its_variables_in_the_instances() {
     let ended: Vec<String> = MINTED.lock().iter().filter(|l| l.starts_with("end ")).cloned().collect();
     assert!(ended.len() == 2 && ended.contains(&"end sessions:pw".to_string()) && !ended.contains(&format!("end sessions:{now}")), "{ended:?}");
     assert!(!w.fake.instances(&rid).iter().any(|(_, d, _)| *d == was), "ended only after its old instances drained");
+    // Someone redeploys production while the rotation's own redeploys fail: theirs reads the new
+    // one, so it stays (the old one back would leave it no new connection).
+    call(&w.api, "PATCH", &format!("/v1/apps/services/{rid}"), Some(json!({"run": {"health_timeout_s": 2}}))).await;
+    for e in ["production", "staging"] {
+        call(&w.api, "PATCH", &format!("{rbase}/{e}/variables"), Some(json!({"set": {"FAKE_UNHEALTHY": "1"}}))).await;
+    }
+    let ids = |l: Value| l.as_array().unwrap().iter().filter_map(|d| d["id"].as_str().map(str::to_string)).collect::<Vec<_>>();
+    let before = ids(call(&w.api, "GET", &format!("{rbase}/production/deploys"), None).await.1);
+    let rotation = {
+        let (api, orders) = (w.api.clone(), orders.clone());
+        tokio::spawn(async move { call(&api, "POST", &format!("{orders}/rotate"), None).await })
+    };
+    for _ in 0..1000 {
+        if ids(call(&w.api, "GET", &format!("{rbase}/production/deploys"), None).await.1).iter().any(|d| !before.contains(d)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let (st, theirs) = call(&w.api, "POST", &format!("{rbase}/production/redeploy"), Some(json!({}))).await;
+    assert_eq!(st, StatusCode::ACCEPTED, "{theirs}");
+    let (st, e) = rotation.await.unwrap();
+    assert!(st == StatusCode::CONFLICT && e.to_string().contains("new credential stays, as production runs with it"), "{e}");
+    assert_ne!(orders_pw(), now, "not put back");
+    for e in ["production", "staging"] {
+        call(&w.api, "PATCH", &format!("{rbase}/{e}/variables"), Some(json!({"unset": ["FAKE_UNHEALTHY"]}))).await;
+    }
+    settled(&w, &rid, "production", theirs["id"].as_str().unwrap()).await;
+    call(&w.api, "PATCH", &format!("/v1/apps/services/{rid}"), Some(json!({"run": {"health_timeout_s": 1}}))).await;
     call(&w.api, "DELETE", &orders, None).await;
     // A service link gives another web service's URLs, named for it: private on the project
     // network, public when it's public. Only another web service of the project links, and its
@@ -9234,9 +9270,13 @@ async fn a_failed_deploy_emails_the_projects_people_as_they_are_now() {
     }
     assert!(!call(&w.api, "GET", &base, None).await.1.to_string().contains('@'), "rules, never addresses");
     assert_eq!(call(&w.api, "POST", &base, Some(json!({"kind": "email", "to": "ops@example.com"}))).await.0, StatusCode::BAD_REQUEST);
-    // An event with no deploy has no author: said in the answer (and a delivery's log), mailed to no one.
+    // A test never mails the whole project: only who asks, or the owner when no one does.
     let (_, test) = call(&w.api, "POST", &format!("{base}/{}/test", targets[2]), None).await;
-    assert!(test["ok"] == false && test["error"].as_str().is_some_and(|e| e.contains("no one to mail")), "{test}");
+    assert_eq!(test["ok"], true, "{test}");
+    let mut req = Request::builder().method("POST").uri(format!("{base}/{}/test", targets[0])).body(Body::empty()).unwrap();
+    req.extensions_mut().insert(roll_auth::SignedIn { user: "usr_cy".into(), handle: "cy".into(), admin: false, code_owner: None, session: "ses_2".into() });
+    assert_eq!(w.api.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(mail.0.lock().iter().map(|(u, ..)| u.as_str()).collect::<Vec<_>>(), ["usr_ada", "usr_cy"], "the owner, then only the caller");
     // dee leaves before anything fails; bob's own deploy fails its health check.
     w.ws.remove_member(&roll_workspace::Actor::operator(), &project, "usr_dee").unwrap();
     let (st, svc) = call(&w.api, "POST", "/v1/apps/services", Some(json!({ "project": project, "name": "web", "source": {"kind": "image", "image": "nginx:1.27"}, "run": {"port": 80, "health_path": "/healthz", "health_timeout_s": 1} }))).await;
