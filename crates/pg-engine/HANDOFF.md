@@ -10637,9 +10637,9 @@ Agent 218's short-transaction stack (ten steps, `wip/a218`) was gated this way a
 
 ## Bulk writes, round 32: a stored row's integer comparisons in an i64; the bulk DELETE's gap that is left (agent 351)
 
-`cand/a351-6`: one code commit on origin's `cf831a2d92` and this section, measured on
-`6e6562be33` (nothing between them touches the changed files); BENCH "Bulk writes, round 32" has
-the tables. The coordinator chose item 2 of the plan for the bulk DELETE's remaining gap
+`cand/a351-7` (in the place of `cand/a351-6`): one code commit on origin's `02ea0b529c` and this
+section, measured on `6e6562be33` (nothing between them touches the changed files); BENCH "Bulk
+writes, round 32" has the tables. The coordinator chose item 2 of the plan for the bulk DELETE's remaining gap
 (below) and an offline check of item 3.
 
 **Where the step goes** (plain dist, `prof4.sh`: `perf report --sort comm,sym`, G user
@@ -10652,17 +10652,33 @@ record, no index entry touched and nothing rewritten; its UPDATE wrote the new v
 (22.97 G against roll's 10.38), which is what roll pays for at the DELETE (the two sources, the
 rows' one compressed write: about 2.6 G).
 
-**Built** (`exec::kernel`): `StoredCmps` (a filter run over a stored row's bytes) chooses once a
-scan how a row is compared. When every comparison is of an integer column, or of an integer
+**Built** (`exec::kernel`): `StoredCmps` (a filter run over a stored row's bytes) knows once a
+scan whether every comparison is of the integer form (`ints`). When every comparison is of an integer column, or of an integer
 operator over one and an integer constant, with an integer constant (`id % 4 = 1`, `a + 1 > 5`,
 `x = 7`), `passes_ints` reads each stored int2 / int4 / int8 in place and applies the operator in
 an i64 (`IntCmp`) by `IntOp::apply`'s rules: a result past the operator's type or a zero divisor
 leaves the row to the kernel, which raises the error, as before. A row with another value there (a
-numeric: a column whose type changed since it was stored) goes the general way. Otherwise
-`passes_any`, the general body as it was. (A first cut checked for the integer form inside the
-general body: TPC-H q03 and q07, whose date comparisons don't take it, read +0.12-0.19% from the
-branch; chosen once a scan, no other comparison pays for it.) `ScanNode::each_keyed`, a bulk
-DELETE's scan, counts the rows it reads for the statistics a batch at a time.
+numeric: a column whose type changed since it was stored) goes the general way. `passes_with`
+tests `ints` and calls `passes_ints` out of line; otherwise the general body as it was, inlined
+in its callers as before. Two earlier forms were dropped:
+- The check for the integer form inside the general body (`cand/a351-6`'s first cut): TPC-H q03
+  and q07, whose date comparisons don't take it, read +0.12-0.19% from the branch.
+- A function pointer chosen once a scan (`cand/a351-6`): the plain pair was level, but in the
+  shipped build `ScanNode::next_raw_ref` no longer inlined the general body. Its register
+  allocation then kept `self` on the stack in the per-row path of a range read. Intel PT counted
+  next_raw_ref at 194,655 instructions a 1,000-row read against the base's 179,759, +15 a row,
+  and 0.9% on the read (`~/.cache/a351/bench/ptr.sh`, `ptcmp.py`).
+`ScanNode::each_keyed`, a bulk DELETE's scan, counts the rows it reads for the statistics a batch
+at a time.
+
+`big_tables::bulk_delete_rewrites_the_table` failed once in the batch train ("rewrite stopped after
+1716 rows kept, 512 deleted: too few rows deleted for the compaction"). The rewrite saw no values
+in L0 over the table, so the UPDATE's file had been compacted into the table before the DELETE
+(the only way to that message at that point; which files made the compaction due, the test
+didn't pin down: the load's, the index builds', the statistics' flushes). So the
+DELETE's compaction would only have marked the table, and the rewrite rightly didn't start. The
+test now compacts everything into L1 before each UPDATE (`Engine::compact_for_test`), so the
+UPDATE's file is the only one over the table when the DELETE runs.
 
 **Results** (plain dist, lane C; b9 = origin's `6e6562be33`, n25 = the candidate):
 - The bulk script: the UPDATE 12.291 -> 12.150 (-1.15%), the DELETE with its compaction 6.069 ->
@@ -10675,19 +10691,20 @@ DELETE's scan, counts the rows it reads for the statistics a batch at a time.
 - Range reads (the bench client's OLTP table, one client, 40,000 operations a run): range_scan_100
   333.8k / 333.8k instructions an operation (mean of four, both orders; 329.6k-337.4k on both);
   secondary_lookup and point_select level.
-- The shipped build, both arms from two trainings merged (my own training of the base and of the
-  candidate; staleness 0.00% on both; `tools/pgo-layout.py diff`: 5 of the 300 hottest functions
-  differ, 0.94% of the counts: `ScanNode::next_raw_ref` 72,589 -> 63,497 bytes,
-  `StoredCmps::passes_with` now inlined): the UPDATE 10.394 -> 10.335 (-0.6%), the DELETE 5.348 ->
-  5.262 (-1.6%), the count after level, two pairs in both orders. TPC-H's 22 once 11.2883 /
-  11.2878 -> 11.2956 / 11.2912 (+0.05%), hashes equal; each query alone (three windows an arm) the
-  22 34.2517 -> 34.2561 (+0.01%), q03 -0.21% and q21 -0.18% down, q17 +0.29%, q08 +0.20%, q16
-  +0.20%, q05 +0.14% up past the base's own range: the layout's moves: none of these queries' filters is of
-  the integer form, and the plain pair has every query inside the base's range.
-  range_scan_100 in seven pairs: 273.0k-282.5k (base) and 276.9k-287.0k instructions an
-  operation, means 276.4k / 280.2k (+1.4%): the first three pairs +3%, the next four (candidate
-  first) level (277.6k / 277.1k); a profile of the first difference shows block decompression
-  and memcpy, not the scan's code. secondary_lookup and point_select level.
+  (The plain pair is of the function-pointer form; the comparisons' code is the same.)
+- The shipped build of the form handed in, both arms from two trainings merged (my own training
+  of the base and of the candidate; staleness 0.00% on both; `tools/pgo-layout.py diff`: 3 of
+  the 300 hottest functions differ, 0.23% of the counts, `next_raw_ref` not among them): the
+  UPDATE 10.407 -> 10.360 (-0.45%), the DELETE 5.356 -> 5.284 (-1.34%), the count after level,
+  two pairs in both orders. TPC-H, each query alone (three windows an arm): the 22 34.2069 ->
+  34.1855 (-0.06%), q03 -0.43%, q04 -0.28%, q07 -0.20%; q21 +0.08% and q17 +0.06% past the
+  base's range; result hashes equal.
+- The standing read cells on the shipped pair, exact (Intel PT of the server process, pgbench's
+  tables at scale 10, one client, `-M prepared`; a read's count is the difference of two traces of
+  N and 2N reads; stable code: without block decompression, the allocator, the clock and one
+  connection's SCRAM in one trace): the point select 21,637 -> 21,272 (-1.7%), the 100-row read
+  212,900 -> 212,043 (-0.4%), the 1,000-row read 1,466,558 -> 1,467,713 (+0.08%);
+  `next_raw_ref` 19,480 / 19,444 a 100-row read.
 
 Verification: `tools/quick-check.sh` with `QC_CHECKED=1` and `QC_TESTS="big_tables crash_bulk
 storage_linked_gc disk_full"` on the candidate on `cf831a2d92`: 434 tests in 13 binaries
