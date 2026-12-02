@@ -1071,11 +1071,14 @@ which copies every setting, comes with its own routes (slice 3).
   |---|---|---|
   | idle | 10 | 10 |
   | a write every 10 s | 125 | 61 |
+  | writes back to back | 319 | 85 |
 
   An idle follower costs what it did: about 120 looks an hour, some 720 requests (§10), all of
   them the fallback, which stays at 30 s so a lost message costs at most that. A leader that
   writes now and then halves its follower's looks: each write is one look when it lands, and
-  the rest are the fallback. A longer fallback while notifications arrive would take the idle
+  the rest are the fallback. Under back-to-back writes a notified follower looks at most once
+  a poll (85 looks against polling's 319: the leader tells once a ship interval, and a look
+  made due by a message waits out the poll since the last). A longer fallback while notifications arrive would take the idle
   cost down with it; that is a setting (`--search-follow-idle-poll`), and the fallback's length
   is the delay a lost message costs.
 
