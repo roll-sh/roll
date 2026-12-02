@@ -2789,6 +2789,97 @@ within 0.2%.
 | `ScanNode::fetch_dense_ref` | 8.8% |
 | libc `__memmove_evex_unaligned_erms` (from the executor, a little from `fill_batch_rows`) | ~3% |
 
+## Analytic CPU, round 23: a serial nested loop's inner index scans a batch of outer rows at a time (2026-12-02, agent 360)
+
+HANDOFF "Analytic CPU, round 23" has what it means. Plain dist builds (`tools/dist.sh`): **b1** = origin's
+`cf831a2d92`, **c1** = cand/a360's code on it. **b0** = origin's `4af7ff363e` (the head before agent 352's round 22
+landed) and **n1** / **n2** = the first forms of the change on it, with the batch's size a run-time knob. Harness
+`~/.cache/a360/bench` (agent 359's, its scripts under my prefix and ports): `tpch.sh run` (one loaded data
+directory, a copy and a fresh server a pass, a warm-up pass of the 22, then each query once in its own perf stat
+window), `qp.sh` (the queries named, 3 or 5 runs in one window), `st.sh` (statistics views and EXPLAIN ANALYZE),
+`oltp.sh`. G user instructions of the server's cgroup; lane C at 4.5-7.7 foreign cores all evening (the machine at
+load 35-60), so cycles and times are read only where a pair was alternated.
+
+### TPC-H SF1, the 22 (lane C, two passes each, b1 / c1 / c1 / b1; hashes equal in every pass)
+
+| | plain b1 -> c1 |
+|---|---|
+| q01 | 7.3954 -> 7.3953 (-0.00%) |
+| q02 | 2.1659 -> 1.9481 (-10.06%) |
+| q03 | 3.4599 -> 3.4632 (+0.10%) |
+| q04 | 0.9590 -> 0.9590 (-0.00%) |
+| q05 | 1.8946 -> 1.8953 (+0.04%) |
+| q06 | 2.9035 -> 2.9037 (+0.01%) |
+| q07 | 2.3599 -> 2.3628 (+0.12%) |
+| q08 | 1.1848 -> 1.1852 (+0.04%) |
+| q09 | 7.2005 -> 7.2046 (+0.06%) |
+| q10 | 4.5735 -> 4.5717 (-0.04%) |
+| q11 | 0.7251 -> 0.6324 (-12.79%) |
+| q12 | 5.9265 -> 5.9272 (+0.01%) |
+| q13 | 3.8700 -> 3.8790 (+0.23%) |
+| q14 | 1.3354 -> 1.3380 (+0.20%) |
+| q15 | 1.1223 -> 1.1221 (-0.02%) |
+| q16 | 2.1686 -> 2.1703 (+0.08%) |
+| q17 | 1.3683 -> 1.3689 (+0.04%) |
+| q18 | 14.9807 -> 14.9785 (-0.01%) |
+| q19 | 0.4590 -> 0.4592 (+0.04%) |
+| q20 | 0.8325 -> 0.8327 (+0.02%) |
+| q21 | 4.8420 -> 4.8420 (-0.00%) |
+| q22 | 0.5849 -> 0.5850 (+0.02%) |
+| the 22 | 72.312 -> 72.024 (-0.40%) |
+
+Peak anon + shmem of a pass 1,600.6-1,602.8 MB (b1) and 1,600.4-1,601.4 MB (c1).
+
+### q02 and q11 alternated, 5 runs a window (lane C at 5.8-7.2 foreign cores; G a run)
+
+| | q02 instructions | q02 cycles | q11 instructions | q11 cycles |
+|---|---|---|---|---|
+| pair 1, b1 -> c1 | 2.1714 -> 1.9464 | 2.074 -> 1.734 | 0.7275 -> 0.6329 | 0.728 -> 0.676 |
+| pair 2 | 2.1713 -> 1.9464 | 2.110 -> 1.797 | 0.7246 -> 0.6329 | 0.821 -> 0.677 |
+| pair 3 | 2.1713 -> 1.9465 | 2.109 -> 1.880 | 0.7272 -> 0.6329 | 0.851 -> 0.724 |
+
+### The batch's size (plain dist n2 on b0, one binary, `ROLL_AHEAD_ROWS`; lane C at 7.2-7.7 foreign cores; G a run)
+
+| inner rows a batch | q02 instructions | q11 instructions |
+|---|---|---|
+| off (the join rescans its inner side) | 2.1731 | 0.7274 |
+| 128 (one outer row of q02's and q11's) | 1.9441 | 0.6320 |
+| 512 | 1.9643 | 0.6469 |
+| 2,048 | 1.9723 | 0.6508 |
+| 16,384 (n1) | 1.9897 | 0.6572 |
+| 65,536 (n1) | 1.9791 | 0.6563 |
+| every outer row in one batch (n1) | 1.9378 | 0.6559 |
+
+Cycles of q02 at 16,384 rows a batch against the same binary with the batches off, alternated three times (n1, 5
+runs a window, lane C at 7.7 foreign cores): 2.272 -> 2.357, 2.263 -> 2.363, 2.116 -> 2.348 G (+4 to +11%) while the
+instructions fell 8.5%. A cycles profile of the two (`perf record -e cycles:upp -c 4000003`, 20 runs each): 9,740
+samples off, 11,563 on; `Lookup::multi_get` 1,379 where `get_sorted_snap` had 843, libc without a caller +717,
+`Lookup::add` +447, `Block::seek_on` +289, the sort of a batch's keys +213.
+
+### Scan counts and EXPLAIN ANALYZE (`st.sh`: a fresh server, the statistics reset, the query, every pg_stat / pg_statio user table and index row; then `EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)`)
+
+q02, q11 and q20, b1 against c1, at the default work_mem and at `work_mem = '256kB'` (q02's hash in 64 batches):
+the results, every scan and tuple count, every block count of the query's tables and indexes and the whole EXPLAIN
+ANALYZE output are the same, line for line (q02: `partsupp_ps_suppkey_idx` 1,984 scans, 158,720 read and fetched;
+q11: 810 scans, 64,800). One line differs: the first query after the server starts has one heap block of
+`customer` read in c1 (`pg_statio_user_tables`, a cache miss: `storage::note_read` counts a block read from its
+file for the relation of the block's last key, and the lookup's walk reads on into the block after its range's
+last entry; the later runs of the same query don't have it, nor has b1's first).
+
+### Point select and range reads (`oltp.sh`: pgbench scale 32, 8 clients, user instructions a read; lanes A and B at 6.5-6.9 foreign cores)
+
+| | b1 | c1 |
+|---|---|---|
+| point select (S8), b1 then c1 | 38,274 | 40,860 |
+| point select (S8), c1 then b1 | 42,526 | 41,016 |
+| 100 rows (r100) | 336,797 | 333,677 |
+| 1,000 rows (r1000) | 2,273,023 | 2,187,821 |
+
+Level: the point select's two pairs cross (the cells move 5% with the load between them); the candidate's code
+is not on these paths.
+
+`tools/crash-binary.py` on c1 (seed 1, 7 rounds): ok.
+
 ## Analytic CPU, round 22: the keyed walk over newer versions in L0 or the memtable; a probe's keyed scan through the walk (2026-12-01, agent 352)
 
 HANDOFF "Analytic CPU, round 22" has what it means. Plain dist builds (`tools/dist.sh`): **b15** = origin's

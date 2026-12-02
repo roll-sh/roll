@@ -171,10 +171,9 @@ pub struct LazyRows {
     want: Option<Want>,
     passed: u64,
     /// With `Want::placed`: the rows passed over before batch row `.0` (`.0` the batch's
-    /// length: after its last row), `.1` of them, in batch order; and the first of them its
-    /// reader hasn't counted yet (`passed_through`). Cleared with the batch.
+    /// length: after its last row), `.1` of them, in batch order (`gaps`). Cleared with the
+    /// batch.
     gaps: Vec<(u32, u32)>,
-    gi: usize,
     /// `Scan::pass_keys`' rows of a block (a buffer kept).
     pub(super) found: Vec<u32>,
 }
@@ -213,7 +212,6 @@ impl LazyRows {
         self.blocks.clear();
         self.runs.clear();
         self.gaps.clear();
-        self.gi = 0;
     }
 
     /// Its reader wants only the rows of `keys` (a fill that is `FillRows::keyed`): the scan
@@ -224,8 +222,8 @@ impl LazyRows {
 
     /// `want`, of a reader that counts each row read with the rows dropped before it (a scan
     /// whose rows go on one at a time, as far as its consumer takes them: a LIMIT): the rows
-    /// passed over are noted where they lie (`gap`), each counted as its reader reaches its
-    /// place (`passed_through`); `take_passed`'s total (statistics) not told to the keys' set.
+    /// passed over are noted where they lie (`gap`, `gaps`), for its reader to count each as it
+    /// reaches its place; `take_passed`'s total (statistics) not told to the keys' set.
     pub fn want_placed(&mut self, keys: Arc<dyn KeyWords>) {
         self.want = Some(Want { keys, at: 0, skip: false, placed: true });
     }
@@ -245,24 +243,10 @@ impl LazyRows {
         }
     }
 
-    /// Whether rows passed over are left to count (`passed_through`).
-    #[inline]
-    pub fn gaps_left(&self) -> bool {
-        self.gi < self.gaps.len()
-    }
-
-    /// The rows passed over before batch rows up to `i` (inclusive) not counted yet: counted
-    /// now (`want_placed`).
-    #[inline]
-    pub fn passed_through(&mut self, i: usize) -> u32 {
-        let mut n = 0u32;
-        while let Some(&(a, m)) = self.gaps.get(self.gi)
-            && a as usize <= i
-        {
-            n = n.saturating_add(m);
-            self.gi += 1;
-        }
-        n
+    /// The rows passed over where they lie (`want_placed`): (batch row they come before, rows),
+    /// in batch order.
+    pub fn gaps(&self) -> &[(u32, u32)] {
+        &self.gaps
     }
 
     /// `want`, of a reader that doesn't count the rows its scan reads (a bitmap heap scan's,

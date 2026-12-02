@@ -714,6 +714,74 @@ fn parallel_lookups_match_serial_inner() {
     assert!(walked_ranges() > walked + 20_000, "ranges walked: {}", walked_ranges() - walked);
     assert_eq!(again, parallel[..10], "in the last level");
     lookups_below_a_hash_join(&mut s);
+    serial_batches_match_rescans(&mut s);
+}
+
+/// Serial nested loops read to their end, over big2's index by its key (the outer side a
+/// function scan: no parallel scan to run the lookups): under an aggregate; a left join with
+/// keys that find nothing and an inner filter, grouped; a join condition reading the outer
+/// row; NULL keys; a hash join's build side, aggregated and with its rows in the join's
+/// order; a key that overflows at a late outer row (the batch goes to the serial join, which
+/// raises the error); a key with more rows than a batch holds (the serial join for its batch).
+const WHOLE_QUERIES: &[(bool, &str)] = &[
+    (false, "SELECT count(*), sum(c.id), min(c.v), max(c.v) FROM generate_series(100, 3000) g JOIN big2 c ON c.k = g"),
+    (false, "SELECT g % 7, count(c.id), sum(c.id) FROM generate_series(149000, 151000) g LEFT JOIN big2 c ON c.k = g AND c.v LIKE 'a%' GROUP BY 1 ORDER BY 1"),
+    (false, "SELECT count(*), sum(c.id) FROM generate_series(100, 3000) g JOIN big2 c ON c.k = g AND c.id > g * 100"),
+    (false, "SELECT count(*), sum(c.id) FROM (SELECT CASE WHEN g % 3 = 0 THEN NULL ELSE g END AS k FROM generate_series(100, 900) g) o JOIN big2 c ON c.k = o.k"),
+    (true, "SELECT count(*), sum(x.g), sum(j.cid) FROM big x JOIN (SELECT c.id AS cid FROM generate_series(100, 600) g JOIN big2 c ON c.k = g) j ON j.cid = x.id"),
+    (true, "SELECT x.id, j.cid, j.v FROM big x JOIN (SELECT c.id AS cid, c.v FROM generate_series(100, 600) g JOIN big2 c ON c.k = g) j ON j.cid = x.id"),
+    (false, "SELECT count(c.v) FROM generate_series(214000, 215000) g JOIN big2 c ON c.k = g * 10000"),
+    // (Key 77 has 6,000 rows more: its batch's outer rows go to the serial join, the batches go on.)
+    (false, "SELECT count(*), sum(c.id) FROM generate_series(70, 200) g JOIN big2 c ON c.k = g"),
+];
+
+/// `WHOLE_QUERIES` as a serial nested loop read to its end runs them, its inner index scans a
+/// batch of outer rows at a time (`NestLoopNode::ahead`), and as the join rescanning its inner
+/// side per outer row does, which a transaction that has written runs (its reads go through
+/// its own writes: no `Txn::store_reader`): the same rows in the same order, big2's index
+/// scanned as often and as many rows fetched.
+fn serial_batches_match_rescans(s: &mut Session) {
+    use std::sync::atomic::Ordering::Relaxed;
+    s.query(
+        "RESET ALL; SET max_parallel_workers_per_gather = 0; SET enable_mergejoin = off; SET enable_material = off; \
+         SET enable_memoize = off; SET enable_bitmapscan = off; \
+         INSERT INTO big2 SELECT 500000 + i, 77, 'hot ' || i FROM generate_series(1, 6000) i; \
+         CREATE TABLE wrote (i int)",
+    )
+    .unwrap();
+    s.query("VACUUM ANALYZE big2").unwrap();
+    let n = |st: &str| -> Vec<i64> { st.split("Int8(").skip(1).map(|x| x.split(')').next().unwrap().parse().unwrap()).collect() };
+    let rescans = || pg_engine::exec::scan::INDEX_RESCANS.load(Relaxed);
+    for (i, (hash, q)) in WHOLE_QUERIES.iter().enumerate() {
+        s.query(&format!("SET enable_hashjoin = {}", if *hash { "on" } else { "off" })).unwrap();
+        let plan = out(s, &format!("EXPLAIN (COSTS OFF) {q}"));
+        let at = plan.iter().position(|l| l.contains("Nested Loop")).unwrap_or_else(|| panic!("{q}: {plan:?}"));
+        assert!(plan.iter().any(|l| l.contains("Index Scan using big2_k")), "{q}: {plan:?}");
+        // (The hash join's build side is the nested loop: the line before it is the Hash.)
+        assert!(!*hash || plan[at - 1].contains("->  Hash") && !plan[at - 1].contains("Join"), "{q}: {plan:?}");
+        let st0 = n(&index_stats(s));
+        let (started, r0) = (pg_engine::exec::lookup::serial_started(), rescans());
+        let batched = out(s, q);
+        let r1 = rescans();
+        assert!(pg_engine::exec::lookup::serial_started() > started, "{q}: inner scans in batches");
+        let st1 = n(&index_stats(s));
+        s.query("BEGIN; INSERT INTO wrote VALUES (1)").unwrap();
+        let rescanned = out(s, q);
+        s.query("ROLLBACK").unwrap();
+        let st2 = n(&index_stats(s));
+        assert!(rescans() > r1 + 10, "{q}: the reference rescans its inner side");
+        assert_eq!(batched, rescanned, "{q}");
+        let d = |a: &[i64], b: &[i64]| a.iter().zip(b).map(|(a, b)| a - b).collect::<Vec<_>>();
+        assert!(d(&st1, &st0).iter().any(|&x| x > 10), "{q}: {st0:?} {st1:?}");
+        assert_eq!(d(&st1, &st0), d(&st2, &st1), "{q}");
+        match i {
+            // (Left to the serial join from the batch with the failing key, and from the hot
+            // key's: it rescanned from there.)
+            6 => assert!(batched[0].starts_with("ERROR: integer out of range") && r1 > r0, "{batched:?}"),
+            7 => assert!(r1 > r0 + 5 && r1 < r0 + 64, "rescans: {}", r1 - r0),
+            _ => assert!(r1 == r0 && !batched[0].starts_with("ERROR"), "{q}: {batched:?}, rescans {}", r1 - r0),
+        }
+    }
 }
 
 /// Nested loops whose joined rows a hash join probes next (`Lookup::take_ahead`: a fetched row
