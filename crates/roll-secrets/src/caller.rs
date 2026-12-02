@@ -123,10 +123,19 @@ impl Secrets {
     /// session's grant, whatever its rules name (it acts as them). An admin's reaches what its rules
     /// say, as the admin's session does.
     pub(crate) fn grant_grants(&self, g: &roll_auth::Grant) -> Result<Arc<dyn crate::access::Grants>> {
+        self.grant_grants_as(g, false)
+    }
+
+    /// As [`Secrets::grant_grants`]; `standing`: a person's token within their standing rules only
+    /// (D16: a token's review counts as an admin's only while its person is one, unelevated).
+    pub(crate) fn grant_grants_as(&self, g: &roll_auth::Grant, standing: bool) -> Result<Arc<dyn crate::access::Grants>> {
         let grant = crate::access::GrantGrants(g.clone(), self.protected());
         Ok(match (&g.user, g.kind) {
             (_, roll_auth::GrantKind::Session) => Arc::new(grant),
-            (Some(user), _) if !self.person(user)?.is_some_and(|p| p.admin) => Arc::new(crate::access::Within(grant, self.session_grants_now(user)?)),
+            (Some(user), _) if !self.person(user)?.is_some_and(|p| p.admin) => {
+                let session = if standing { self.standing_grants_now(user)? } else { self.session_grants_now(user)? };
+                Arc::new(crate::access::Within(grant, session))
+            }
             _ => Arc::new(grant),
         })
     }
@@ -148,6 +157,32 @@ impl Secrets {
             None => None,
         };
         Ok(found.map_or_else(|| self.no_session(user), |g| crate::access::GrantGrants(g, self.protected())))
+    }
+
+    /// As [`Secrets::session_grants_now`], with `user`'s standing rules only: never a time-boxed
+    /// elevation (docs/members-v1-1.md, D16), for what decides for others.
+    pub(crate) fn standing_grants_now(&self, user: &str) -> Result<crate::access::GrantGrants> {
+        let found = match &self.grants {
+            Some(g) => g.try_standing(user).map_err(|e| Error::Internal(format!("looking up a person's session grant: {e}")))?,
+            None => None,
+        };
+        Ok(found.map_or_else(|| self.no_session(user), |g| crate::access::GrantGrants(g, self.protected())))
+    }
+
+    /// Whether `caller` may `action` at `at` on its person's standing rules too (D16): an
+    /// elevation does the work, and never decides for others (a bypass, a review's standing,
+    /// seeing decoys). The operator and roll's admin accounts aren't elevated; anyone else's
+    /// session, or a token of theirs, is checked against their roles alone.
+    pub(crate) fn standing_allows(&self, caller: &Caller, action: Action, at: &Scope<'_>) -> Result<bool> {
+        if !caller.allows(action, at) {
+            return Ok(false);
+        }
+        let person = if crate::access::is_person(&caller.principal) { Some(caller.principal.as_str()) } else { caller.maker.as_deref().filter(|_| caller.principal.starts_with("token:")) };
+        let Some(user) = person else { return Ok(true) };
+        if self.person(user)?.is_some_and(|p| p.admin) {
+            return Ok(true);
+        }
+        Ok(crate::access::Grants::allows(&self.standing_grants_now(user)?, action, at))
     }
 
     /// The session grant of someone who reaches nothing.

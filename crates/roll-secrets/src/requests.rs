@@ -697,6 +697,10 @@ impl Secrets {
         let reason = match bypass {
             Some(why) => {
                 caller.need(Action::Admin, &Scope::env(project, slug))?;
+                // A bypass decides for the approvers: an elevation never does (D16).
+                if !self.standing_allows(caller, Action::Admin, &Scope::env(project, slug))? {
+                    return Err(Error::Forbidden("applying without approval takes an admin's own role here: a time-boxed elevation does the work, never decides for others".into()));
+                }
                 Some(names::bypass_reason(Some(why))?)
             }
             None => None,
@@ -989,12 +993,13 @@ impl Secrets {
         if let Some(id) = by.strip_prefix("token:") {
             // Without roll-access no token reaches here but the operator's (as `Secrets::maker`).
             let Some(grants) = &self.grants else { return true };
-            return grants.grant(id).is_some_and(|g| self.grant_grants(&g).is_ok_and(|g| g.allows(Action::Admin, at)));
+            return grants.grant(id).is_some_and(|g| self.grant_grants_as(&g, true).is_ok_and(|g| g.allows(Action::Admin, at)));
         }
         if crate::access::is_person(by) {
             return match self.person(by).ok().flatten() {
                 None => false,
-                Some(p) => p.admin || crate::access::Grants::allows(&self.session_grants(by), Action::Admin, at),
+                // Their standing role: an elevation never makes them an approver (D16).
+                Some(p) => p.admin || self.standing_grants_now(by).is_ok_and(|g| crate::access::Grants::allows(&g, Action::Admin, at)),
             };
         }
         if let Some(id) = by.strip_prefix("identity:")

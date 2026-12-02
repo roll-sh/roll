@@ -16,6 +16,7 @@ mod bootstrap;
 pub mod catalog;
 pub mod checkup;
 pub mod decided;
+pub mod elevation;
 pub mod evaluate;
 pub mod leaks;
 pub mod members;
@@ -72,6 +73,10 @@ pub enum Error {
     Db(#[from] code_sql::Error),
     #[error("{0}")]
     Internal(String),
+    /// A refusal with its own status and code (an elevation's `elevation_off`, `own_request`,
+    /// `limit`…).
+    #[error("{2}")]
+    Code(u16, &'static str, String),
 }
 
 impl IntoResponse for Error {
@@ -89,6 +94,7 @@ impl IntoResponse for Error {
                 return (status, [("cache-control", "no-store")], Json(serde_json::json!({ "error": code, "error_description": desc }))).into_response();
             }
             Error::Db(_) | Error::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
+            Error::Code(status, code, _) => (StatusCode::from_u16(*status).unwrap_or(StatusCode::FORBIDDEN), *code),
         };
         (status, Json(serde_json::json!({ "error": self.to_string(), "code": code }))).into_response()
     }
@@ -1539,12 +1545,17 @@ impl Access {
     /// Whether the policy names `user` as an approver of this pending approval (they see and
     /// decide it though it isn't their token's).
     pub fn names_approver(&self, a: &store::Approval, user: &str) -> bool {
+        if a.method == store::ELEVATE {
+            return a.state == "pending" && self.may_approve_elevation(a, user);
+        }
         a.state == "pending" && self.policy_now().gates(a).iter().any(|g| g.approvers.as_ref().is_some_and(|l| l.iter().any(|x| x == user)))
     }
 
     /// A pending approval with what the policy asks of it (`gates`), for whoever reads it.
     pub fn gated(&self, mut a: store::Approval) -> store::Approval {
-        if a.state == "pending" {
+        if a.state == "pending" && a.method == store::ELEVATE {
+            a.gates = self.elevation_gated(&a);
+        } else if a.state == "pending" {
             a.gates = self
                 .policy_now()
                 .gates(&a)
@@ -1560,6 +1571,10 @@ impl Access {
     /// once every rule has its approvals. Without one, one person decides.
     pub fn decide(&self, id: &str, approve: bool, by: &str, reason: Option<&str>) -> Result<store::Approval> {
         let found = self.store.approval(id)?;
+        // An elevation is decided by its project's policy and the approval rules covering it.
+        if found.method == store::ELEVATE {
+            return self.decide_elevation(id, approve, by, reason);
+        }
         let gates = self.policy().gates(&found);
         if approve && !gates.is_empty() {
             let owner = self.store.get(&found.grant_id)?.user;
@@ -2157,6 +2172,15 @@ impl roll_auth::Grants for Access {
             return Ok(None);
         }
         self.session_grant(user, None).map(Some).map_err(|e| e.to_string())
+    }
+
+    /// [`roll_auth::Grants::try_session`] without time-boxed elevations (D16).
+    fn try_standing(&self, user: &str) -> std::result::Result<Option<roll_auth::Grant>, String> {
+        let Some(people) = self.people.get() else { return Ok(None) };
+        if people.person_now(user)?.is_none() {
+            return Ok(None);
+        }
+        self.standing_grant(user).map(Some).map_err(|e| e.to_string())
     }
 }
 

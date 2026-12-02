@@ -171,6 +171,20 @@ pub fn open(args: &crate::Args, home: &std::path::Path, auth: &crate::auth::Auth
             .await;
         }
     });
+    // Time-boxed elevations (docs/members-v1-1.md): each one's end in the audit log, and those whose
+    // person left the project ended, every minute on every node (a claim keeps each row to one).
+    // The grant reads `until` on every request, so a late sweep never extends one.
+    let a = access.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+        loop {
+            tick.tick().await;
+            let a = a.clone();
+            if let Ok(Err(e)) = tokio::task::spawn_blocking(move || a.sweep_elevations()).await {
+                tracing::warn!(error = %e, "sweeping time-boxed elevations");
+            }
+        }
+    });
     // The evaluator, and the audit log products' own events go to (`roll_auth::Audit::on(&ext).record(…)`).
     auth.set_authorizer(Arc::new(roll_access::evaluate::Evaluator(access.clone())), Arc::new(roll_access::audit::Products(access.clone())));
     // People's sessions from allowed networks only: the same client address the evaluator reads.

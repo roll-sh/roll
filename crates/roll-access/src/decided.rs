@@ -22,6 +22,13 @@ pub enum Decided {
     /// A person's session: the rule their role in a project gives them (`text` names the project),
     /// or the one for what they own.
     Session { text: Rule },
+    /// A person's time-boxed elevation (docs/members-v1-1.md): the approval that started it, and
+    /// the rule its role gives.
+    Elevation {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval: Option<String>,
+        text: Rule,
+    },
     /// No rule: the grant asks a person for anything its rules don't allow.
     AskOtherwise,
     /// Refused by a guardrail (the policy's `never`, docs/permissions.md "Guardrails"): its index
