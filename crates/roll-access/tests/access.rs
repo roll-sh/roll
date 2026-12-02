@@ -169,6 +169,8 @@ fn postgres() -> Router {
         .route("/v1/apps/services/{id}/environments/{env}/domains/{host}/configure", post(|| async { axum::Json(json!({ "status": "active" })) }))
         .route("/v1/search/clusters/{id}/indices/{index}/search", post(|| async { axum::Json(json!({ "hits": [] })) }))
         .route("/v1/search/clusters/{id}/esql", post(|ext: axum::http::Extensions| async move { axum::Json(json!({ "index_scope": roll_auth::IndexScope::on(&ext).map(|s| s.0.clone()) })) }))
+        .route("/v1/search/clusters/{id}/judgments", get(|ext: axum::http::Extensions| async move { axum::Json(json!({ "index_scope": roll_auth::IndexScope::on(&ext).map(|s| s.0.clone()) })) }))
+        .route("/v1/search/clusters/{id}/judgments/{name}", get(|| async { "{}" }).put(|| async { "{}" }))
         // Search's evaluate reads a judgment list's index beside the one it evaluates.
         .route("/v1/search/clusters/{id}/indices/{index}/evaluate", post(|ext: axum::http::Extensions| async move { axum::Json(json!({ "list": roll_auth::OtherIndex::reaches(&ext, "roll-judgments-q", roll_auth::scope::Action::Read) })) }))
         .route(
@@ -1308,6 +1310,14 @@ async fn a_rule_can_grant_part_of_a_resource() {
         assert_eq!(search(&logs, "*").await, StatusCode::FORBIDDEN);
         assert_eq!(d.call(&logs, Method::GET, "/v1/search/clusters/cl_1/indices", None).await.0, StatusCode::FORBIDDEN);
         assert_eq!(d.call(&logs, Method::POST, "/v1/search/clusters/cl_1/request", Some(json!({}))).await.0, StatusCode::FORBIDDEN);
+        // A judgment list's routes are about its index, `roll-judgments-<name>`; the list of lists
+        // answers the lists the grant reaches.
+        let (shop, _) = d.token(json!([{ "product": "search", "resources": [{ "id": "cl_1", "index": "roll-judgments-shop-*" }], "actions": { "read": "allow", "write": "allow" } }]), json!({})).await;
+        assert_eq!(d.call(&shop, Method::PUT, "/v1/search/clusters/cl_1/judgments/shop-a", Some(json!({}))).await.0, StatusCode::OK);
+        assert_eq!(d.call(&shop, Method::GET, "/v1/search/clusters/cl_1/judgments/blog", None).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(d.call(&logs, Method::GET, "/v1/search/clusters/cl_1/judgments/shop-a", None).await.0, StatusCode::FORBIDDEN);
+        let (s, v) = d.call(&shop, Method::GET, "/v1/search/clusters/cl_1/judgments", None).await;
+        assert_eq!((s, &v["index_scope"]), (StatusCode::OK, &json!(["roll-judgments-shop-*"])), "{v}");
         // Tightened to what it used: the two expressions it searched, nothing else.
         // Who touched cl_1: the cluster and what's under it; an index alone; a pattern is literal.
         let who = |q: &str| {
