@@ -101,6 +101,9 @@ struct Rewrite {
     aside: bool,
 }
 
+/// Each table's columns with rules, by (`schema`, `table`).
+type Tables = BTreeMap<(String, String), BTreeMap<String, Rewrite>>;
+
 /// What a foreign key's `ON UPDATE` does as its key changes (`pg_constraint.confupdtype`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
 pub enum OnUpdate {
@@ -143,11 +146,12 @@ pub struct ForeignKey {
 /// (`CASCADE`, `SET NULL`, `SET DEFAULT`) is Postgres's own to carry, and a rule for a path
 /// inside a key's JSON isn't carried. The foreign keys it carried rules along, by index into
 /// `keys`; or why it can't (a column that references two keys with different rules).
-fn carry(tables: &mut BTreeMap<(String, String), BTreeMap<String, Rewrite>>, keys: &[ForeignKey]) -> Result<BTreeSet<usize>, String> {
+fn carry(tables: &mut Tables, keys: &[ForeignKey]) -> Result<BTreeSet<usize>, String> {
     type Col = ((String, String), String);
     // Each referencing column's pairs: the foreign key, the tables its key is on (upward) and the
     // key's column.
-    let mut refs: BTreeMap<Col, Vec<(usize, &[(String, String)], &str)>> = BTreeMap::new();
+    type Refs<'a> = BTreeMap<Col, Vec<(usize, &'a [(String, String)], &'a str)>>;
+    let mut refs: Refs = BTreeMap::new();
     for (i, fk) in keys.iter().enumerate() {
         if matches!(fk.on_update, OnUpdate::NoAction | OnUpdate::Restrict) {
             for (column, key) in fk.columns.iter().zip(&fk.referenced) {
@@ -160,8 +164,7 @@ fn carry(tables: &mut BTreeMap<(String, String), BTreeMap<String, Rewrite>>, key
     // first, so a key carried from another key carries that rule on; in a cycle a column met
     // again stands for its own rule.
     type Resolved = Option<(String, Vec<(usize, Col)>)>;
-    fn resolve(col: &Col, refs: &BTreeMap<Col, Vec<(usize, &[(String, String)], &str)>>, tables: &BTreeMap<(String, String), BTreeMap<String, Rewrite>>,
-               done: &mut BTreeMap<Col, Resolved>, open: &mut BTreeSet<Col>) -> Result<Option<String>, String> {
+    fn resolve(col: &Col, refs: &Refs, tables: &Tables, done: &mut BTreeMap<Col, Resolved>, open: &mut BTreeSet<Col>) -> Result<Option<String>, String> {
         let own = || tables.get(&col.0).and_then(|t| t.get(&col.1)).and_then(|r| r.whole.clone());
         if let Some(r) = done.get(col) {
             return Ok(r.as_ref().map(|(rule, _)| rule.clone()).or_else(own));
@@ -169,7 +172,7 @@ fn carry(tables: &mut BTreeMap<(String, String), BTreeMap<String, Rewrite>>, key
         if !open.insert(col.clone()) {
             return Ok(own());
         }
-        let mut carried: Option<(String, Vec<(usize, Col)>)> = None;
+        let mut carried: Resolved = None;
         for &(i, references, key) in refs.get(col).into_iter().flatten() {
             let mut found = None;
             for t in references {
@@ -274,7 +277,7 @@ const DDL_BEGINS: &str = "SET LOCAL session_replication_role = replica;\n";
 const DDL_ENDS: &str = "SET LOCAL session_replication_role = origin;\n";
 
 pub fn postgres(columns: &BTreeMap<String, String>, keys: &[ForeignKey], salt: &Salt) -> Result<Plan, String> {
-    let mut tables: BTreeMap<(String, String), BTreeMap<String, Rewrite>> = BTreeMap::new();
+    let mut tables: Tables = BTreeMap::new();
     for (path, rule) in columns {
         let Some(([schema, table, column], inside)) = split_path(path) else { return Err(format!("{path:?} isn't schema.table.column")) };
         let rule = rule.trim();
@@ -1153,6 +1156,19 @@ mod tests {
         assert!(!format!("{p:?}").contains("s4lt"), "the salt is in no Debug: {p:?}");
         assert!(p.update.contains("SET LOCAL log_min_error_statement = 'panic'") && p.update.contains("\nSET log_min_duration_statement = -1"), "nor in the server's log if the rewrite fails or runs long: {}", p.update);
         assert!(super::postgres(&[("a.b.c".to_string(), "mask_default()".to_string())].into_iter().collect(), &[], &super::Salt::new("s")).is_err());
+        // A column that references two keys with different rules can't match both: refused, named.
+        let fk = |name: &str, key: &str| super::ForeignKey {
+            name: name.into(),
+            table: ("s".into(), "orders".into()),
+            columns: vec!["contact".into()],
+            references: vec![("s".into(), key.into())],
+            referenced: vec!["email".into()],
+            on_update: super::OnUpdate::NoAction,
+            enforced: true,
+        };
+        let two: BTreeMap<String, String> = [("s.users.email", "email"), ("s.staff.email", "hash")].into_iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+        let refused = super::postgres(&two, &[fk("a", "users"), fk("b", "staff")], &super::Salt::new("s")).unwrap_err();
+        assert!(refused.starts_with("s.orders.contact references keys masked by different rules"), "{refused}");
     }
 
 }

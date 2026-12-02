@@ -380,7 +380,7 @@ fn column(row: &str) -> Option<roll_previews::mask::Column> {
         "null" => Takes::Null,
         _ => Takes::Nothing,
     };
-    let carries = c["carries"].as_array().into_iter().flatten().filter_map(|p| s(p)).collect();
+    let carries = c["carries"].as_array().into_iter().flatten().filter_map(s).collect();
     Some(roll_previews::mask::Column { path: s(&c["path"])?, r#type: s(&c["type"]), not_null: c["not_null"] == true, unique: c["unique"] == true, takes, carries })
 }
 
@@ -2243,6 +2243,7 @@ mod tests {
         let rules = [
             ("fk.users.email", "email"),
             ("fk.orders.customer_email", "redact"),
+            ("fk.profiles.email", "hash"),
             ("fk.accounts.region", "format"),
             ("fk.accounts.code", "name"),
             ("fk.badges.code", "format"),
@@ -2267,7 +2268,7 @@ mod tests {
         drop(parent);
 
         // `email` is carried over `orders`' own `redact`, into a partition, through a key `ON
-        // UPDATE RESTRICT` and on to the columns that reference it: a person's email address reads
+        // UPDATE RESTRICT` (over its own `hash`) and on to the columns that reference it: a person's email address reads
         // the same in every table, and each table's row joins the rows it joined before.
         let branch = server.branch("pv_fk", &rules, "rpv-fk-salt").await;
         for (j, before) in JOINS.iter().zip(&joins) {
@@ -2314,7 +2315,7 @@ mod tests {
             .await
             .unwrap();
         drop(parent);
-        let refused = server.try_branch("pv_fk_owner", &[("fk.users.email", "email")], "rpv-fk-salt").await.err().expect("a carried table's CHECK calling owner code is refused");
+        let refused = server.try_branch("pv_fk_owner", &[("fk.users.email", "email")], "rpv-fk-salt").await.expect_err("a carried table's CHECK calling owner code is refused");
         assert!(refused.contains("constraint checked on table fk.orders calls fk.ok(text)"), "{refused}");
     }
 
