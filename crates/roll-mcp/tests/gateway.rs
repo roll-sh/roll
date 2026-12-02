@@ -1399,3 +1399,72 @@ async fn a_person_signs_in_to_an_upstream_and_its_tools_run_as_them() {
     let said = d.said.lock().unwrap().join("\n");
     assert!(said.contains("work__search") && !said.contains("tok-access-") && !said.contains("tok-refresh-") && !said.contains("-ssecca-kot"), "a person's token in an answer");
 }
+
+/// The flow guard (docs/mcp.md, "Flow guard"): a token that read an upstream's answer (text from
+/// outside roll) and private data (a read of an upstream roll signs in to) asks a person before an
+/// agent's call that sends data out (an upstream tool that isn't pinned `read`). Outside text
+/// alone doesn't; a person's yes lets that destination through for the hour; the policy refuses
+/// such calls instead, or turns the guard off.
+#[tokio::test]
+async fn the_flow_guard_asks_before_a_marked_token_sends_data_out() {
+    let fake: Fake = Default::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route("/mcp", axum::routing::post(legacy)).with_state(fake.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let d = Daemon::new(true);
+    // One upstream anyone may read (no credential), one roll signs in to.
+    for (name, credential) in [("public", Value::Null), ("tracker", json!({ "value": UPSTREAM_KEY }))] {
+        let (s, made) = d.http(OPERATOR, Method::POST, "/v1/mcp/upstreams", Some(json!({ "name": name, "url": format!("{base}/mcp"), "credential": credential }))).await;
+        assert_eq!(s, StatusCode::CREATED, "{made}");
+        assert_eq!(d.http(OPERATOR, Method::POST, &format!("/v1/mcp/upstreams/{name}/review"), None).await.0, StatusCode::OK);
+    }
+    let agent = d.token(json!([{ "product": "mcp", "resources": "*", "actions": { "read": "allow", "write": "allow" } }])).await;
+    let call = |tool: &'static str, approval: Option<&str>| {
+        let args = approval.map_or(json!({}), |a| json!({ "approval": a }));
+        d.rpc(&agent, "/v1/mcp", "tools/call", json!({ "name": tool, "arguments": args }))
+    };
+
+    // Outside text alone: a write goes through.
+    assert_eq!(call("public__search", None).await["isError"], false);
+    assert_eq!(call("public__create_issue", None).await["isError"], false, "outside text, no private data");
+    // And private data: the same write asks, saying why.
+    assert_eq!(call("tracker__search", None).await["isError"], false);
+    let asked = call("public__create_issue", None).await;
+    assert_eq!(asked["structuredContent"]["status"], "approval_pending", "{asked}");
+    let why = asked["structuredContent"]["flow"].as_str().unwrap_or_default();
+    assert!(why.contains("tracker__search") && why.contains("public__search") && why.contains("sends data out"), "{asked}");
+    let approval = asked["structuredContent"]["approval"].as_str().unwrap().to_string();
+    let (_, shown) = d.http(OPERATOR, Method::GET, &format!("/v1/access/approvals/{approval}"), None).await;
+    assert_eq!(shown["flow"].as_str(), Some(why), "{shown}");
+    // Approved, it runs, and so does the next call to that destination for the hour; another
+    // destination asks again.
+    assert_eq!(d.http(OPERATOR, Method::POST, &format!("/v1/access/approvals/{approval}/approve"), Some(json!({ "remember": "1h" }))).await.0, StatusCode::BAD_REQUEST, "nothing to remember: the rules allow it");
+    assert_eq!(d.http(OPERATOR, Method::POST, &format!("/v1/access/approvals/{approval}/approve"), None).await.0, StatusCode::OK);
+    assert_eq!(call("public__create_issue", Some(&approval)).await["isError"], false);
+    assert_eq!(call("public__create_issue", None).await["isError"], false, "the destination passes for the hour");
+    assert_eq!(call("tracker__create_issue", None).await["structuredContent"]["status"], "approval_pending");
+
+    // A guardrail's refusal wins over the guard's ask, whatever the token read.
+    let (s, _) = d.http(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "never": [{ "product": "mcp", "actions": ["write"] }] }))).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(call("tracker__create_issue", None).await["structuredContent"]["code"], "policy_never");
+    // The policy refuses such calls, or turns the guard off.
+    let policy = |guard: &str| d.http(OPERATOR, Method::PUT, "/v1/access/policy", Some(json!({ "flow_guard": guard })));
+    assert_eq!(policy("refuse").await.0, StatusCode::OK);
+    let refused = call("tracker__create_issue", None).await;
+    assert_eq!((refused["isError"].as_bool(), refused["structuredContent"]["code"].as_str()), (Some(true), Some("flow_guard")), "{refused}");
+    assert_eq!(policy("off").await.0, StatusCode::OK);
+    assert_eq!(call("tracker__create_issue", None).await["isError"], false);
+
+    // The audit log says the guard asked.
+    let mut log = Value::Null;
+    for _ in 0..50 {
+        log = d.http(OPERATOR, Method::GET, "/v1/access/audit?source=mcp", None).await.1;
+        if log.as_array().is_some_and(|l| l.iter().any(|e| e["decision"] == "ask (flow guard)" && e["status"] == 200)) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(log.as_array().unwrap().iter().any(|e| e["tool"] == "public__create_issue" && e["decision"] == "ask (flow guard)" && e["status"] == 200), "{log}");
+}

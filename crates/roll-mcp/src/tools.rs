@@ -190,6 +190,19 @@ impl Tool {
         PREPARED.get(self.name).map_or_else(|| self.find_within(self.route().as_ref()), |p| p.within)
     }
 
+    /// It sends data where people or systems outside the caller's grant read it (docs/mcp.md,
+    /// "Flow guard"): it reaches outside roll (`openWorldHint`) and isn't read-only.
+    pub fn egress(&self) -> bool {
+        let a = &self.definition_ref()["annotations"];
+        a["openWorldHint"] == true && a["readOnlyHint"] != true
+    }
+
+    /// What it answers is data that isn't public (the flow guard's private mark): a product's data
+    /// ([`reads_data`]) or a revealed value.
+    pub fn private(&self) -> bool {
+        reads_data(self.name) || self.actions().contains(&Action::Reveal)
+    }
+
     /// Its MCP definition, as `tools/list` shows it.
     pub fn definition(&self) -> Value {
         self.definition_ref().clone()
