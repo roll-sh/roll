@@ -203,7 +203,8 @@ async fn open_notes_hold_a_change_until_they_are_resolved() {
         let c = code.change_or_404(&c.id).unwrap();
         code.mergeable(&repo, &c).await.err().unwrap_or_default().into_iter().map(|b| (b.kind, b.message)).collect::<Vec<_>>()
     };
-    assert_eq!(held().await, [], "no note, nothing holds it");
+    let now = held().await;
+    assert!(now.is_empty(), "no note, nothing holds it: {now:?}");
     let note = |by: &str, outside: bool| {
         let (code, repo, c) = (code.clone(), repo.clone(), code.change_or_404(&c.id).unwrap());
         let by = by.to_string();
@@ -220,7 +221,8 @@ async fn open_notes_hold_a_change_until_they_are_resolved() {
     engine.resolve_note(&p.id, &team, "bob").await.unwrap();
     assert_eq!(held().await.len(), 1, "one still open");
     engine.resolve_note(&p.id, &guest, "bob").await.unwrap();
-    assert_eq!(held().await, [], "every note resolved frees it at once");
+    let now = held().await;
+    assert!(now.is_empty(), "every note resolved frees it at once: {now:?}");
 }
 
 /// A preview goes when its TTL ends, on the pass at that time: its row keeps when its project is

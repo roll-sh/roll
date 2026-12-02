@@ -1415,6 +1415,7 @@ mod preview_tests {
             earlier: Vec::new(),
             browser_checks: Vec::new(),
             browser_checks_rule: None,
+            open_notes: None,
             visual_change: None,
             page_speed: None,
             page_health: None,
