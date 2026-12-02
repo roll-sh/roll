@@ -1,0 +1,98 @@
+import { readdirSync, readFileSync } from "node:fs";
+import { join, relative } from "node:path";
+import { fileURLToPath } from "node:url";
+import ts from "typescript";
+import { expect, it } from "vitest";
+
+/**
+ * What the dashboard polish passes settled (docs/dashboard-polish.md), checked so a new page can't
+ * quietly bring it back. Each failure says what to use instead. The agents surface and the marketing
+ * pages have design systems of their own and aren't checked here.
+ */
+const root = fileURLToPath(new URL("../components", import.meta.url));
+const skip = (rel: string) => rel.startsWith("agents/") || rel.startsWith("marketing/");
+
+function* tsx(dir: string): Generator<string> {
+  for (const e of readdirSync(dir, { withFileTypes: true })) {
+    const p = join(dir, e.name);
+    if (e.isDirectory()) yield* tsx(p);
+    else if (e.name.endsWith(".tsx") && !e.name.includes(".test.")) yield p;
+  }
+}
+
+const files = [...tsx(root)].map((p) => ({ rel: relative(root, p), src: readFileSync(p, "utf8") })).filter((f) => !skip(f.rel));
+const parsed = new Map<string, ts.SourceFile>();
+const ast = (f: { rel: string; src: string }) => {
+  let s = parsed.get(f.rel);
+  if (!s) parsed.set(f.rel, (s = ts.createSourceFile(f.rel, f.src, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)));
+  return s;
+};
+const line = (s: ts.SourceFile, n: ts.Node) => s.getLineAndCharacterOfPosition(n.getStart()).line + 1;
+function walk(n: ts.Node, visit: (n: ts.Node) => void) {
+  visit(n);
+  ts.forEachChild(n, (c) => walk(c, visit));
+}
+
+it("asks in roll's own dialog, never the browser's confirm(), alert() or prompt()", () => {
+  const found: string[] = [];
+  for (const f of files) {
+    if (f.rel === "confirm-dialog.tsx" || !/\b(confirm|alert|prompt)\(/.test(f.src)) continue;
+    const s = ast(f);
+    walk(s, (n) => {
+      if (!ts.isCallExpression(n)) return;
+      const e = n.expression.getText();
+      if (["confirm", "alert", "prompt", "window.confirm", "window.alert", "window.prompt"].includes(e)) found.push(`${f.rel}:${line(s, n)} ${e}()`);
+    });
+  }
+  expect(found, "Ask with `await confirmAction(\"Delete …? What happens.\")` from components/confirm-dialog.tsx.").toEqual([]);
+});
+
+it("hovers and selections use the foreground colour, which shows in light mode too", () => {
+  const found = files.flatMap((f) => (f.src.match(/\bbg-white\/\[[^\]]+\]/g) ?? []).map((m) => `${f.rel}: ${m}`));
+  expect(found, "`bg-white/[…]` is white on white in light mode: use `bg-fg/[…]` (the same alpha reads the same in dark).").toEqual([]);
+});
+
+// The first test to parse every component (about 2 s alone) passed 5 s when the whole suite ran.
+it("lucide icons are 14-16 px, never 12", () => {
+  const found: string[] = [];
+  for (const f of files) {
+    if (!f.src.includes("lucide-react")) continue;
+    const s = ast(f);
+    const icons = new Set<string>();
+    for (const st of s.statements)
+      if (ts.isImportDeclaration(st) && (st.moduleSpecifier as ts.StringLiteral).text === "lucide-react" && st.importClause?.namedBindings && ts.isNamedImports(st.importClause.namedBindings))
+        for (const el of st.importClause.namedBindings.elements) icons.add(el.name.text);
+    walk(s, (n) => {
+      if (!(ts.isJsxSelfClosingElement(n) || ts.isJsxOpeningElement(n)) || !icons.has(n.tagName.getText())) return;
+      const cls = n.attributes.properties.find((a) => ts.isJsxAttribute(a) && a.name.getText() === "className");
+      const text = cls && ts.isJsxAttribute(cls) ? (cls.initializer?.getText() ?? "") : "";
+      if (/(^|[\s"`{])size-3(?=[\s"`}]|$)/.test(text)) found.push(`${f.rel}:${line(s, n)} <${n.tagName.getText()}>`);
+    });
+  }
+  expect(found, "AGENTS.md: icons are 14-16 px. Use `size-3.5` (or `size-4`).").toEqual([]);
+}, 20_000);
+
+/**
+ * Elements a click does something on but a keyboard can't reach. These are on purpose: the
+ * canvas's cards (keys of their own), the drawer's backdrop, wrappers that stop a click reaching
+ * the row they sit in, and tasks' error line, which a click dismisses.
+ */
+const CLICK_ONLY_ALLOWED = new Set(["app-shell.tsx <div>", "apps/deployments.tsx <div>", "tasks/messages.tsx <span>", "tasks/schedules.tsx <div>", "tasks/tasks.tsx <p>"]);
+
+it("rows and cells that open something on a click take the keyboard too", () => {
+  const tags = new Set(["li", "tr", "td", "div", "span", "p", "section", "article", "img", "header", "footer", "label", "h2", "h3"]);
+  const found: string[] = [];
+  for (const f of files) {
+    if (!f.src.includes("onClick")) continue;
+    const s = ast(f);
+    walk(s, (n) => {
+      if (!(ts.isJsxOpeningElement(n) || ts.isJsxSelfClosingElement(n)) || !tags.has(n.tagName.getText())) return;
+      const names = n.attributes.properties.filter(ts.isJsxAttribute).map((a) => a.name.getText());
+      if (names.includes("onClick") && !names.some((x) => ["role", "tabIndex", "onKeyDown", "onKeyUp", "aria-hidden"].includes(x))) {
+        const key = `${f.rel} <${n.tagName.getText()}>`;
+        if (!CLICK_ONLY_ALLOWED.has(key)) found.push(`${f.rel}:${line(s, n)} <${n.tagName.getText()}>`);
+      }
+    });
+  }
+  expect(found, "Spread `{...pressable(() => open())}` from components/ui.tsx in place of `onClick`: it takes Tab, Enter and Space.").toEqual([]);
+}, 20_000);
