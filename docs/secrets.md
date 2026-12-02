@@ -3925,8 +3925,11 @@ roll completions bash|zsh|fish|powershell
 - **Signing in.** `roll login <url>` opens the browser (or, over SSH, shows a code to enter in a
   browser elsewhere), and later commands go to that roll without `ROLL_API_URL`: with several
   logins, to the one signed in to last; `ROLL_API_URL` always wins. Its consent screen starts from
-  the `development` preset, where revealing a value asks first: the first `roll run` prints where to
-  approve it and waits. Installing: [Getting started](secrets/getting-started.md).
+  the `developer` preset (docs/permissions.md, "Presets"), so after one Allow `roll run -p shop`
+  reads every environment that isn't protected, as far as the person's role there reaches, without
+  asking, as `doppler login` then `doppler run` does. A protected environment (production) asks:
+  `roll run` prints where to approve it and waits, and an approval of that request lets it through
+  (once, or for a while). Installing: [Getting started](secrets/getting-started.md).
 - The project is `-p`/`ROLL_PROJECT` (a name or id), the environment `-e`/`ROLL_ENV`, the path
   `--path`/`ROLL_SECRETS_PATH`. Without them, `roll secrets setup -p shop -e staging [--path /api]`
   remembers them for the current directory and the ones under it, in the user's own
