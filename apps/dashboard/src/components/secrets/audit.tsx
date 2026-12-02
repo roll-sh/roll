@@ -157,13 +157,13 @@ export function AuditView() {
           </Teach>
         ) : (
           <div className="mt-3 overflow-x-auto">
-            <table className="w-full min-w-[720px] text-[12px]">
+            <table className="w-full text-[12px] sm:min-w-[720px]">
               <thead>
                 <tr className="text-left text-[11px] text-subtle">
                   <th className="py-1.5 pr-3 font-medium">When</th>
                   <th className="py-1.5 pr-3 font-medium">Actor</th>
-                  <th className="py-1.5 pr-3 font-medium">Action</th>
-                  <th className="py-1.5 pr-3 font-medium">Where</th>
+                  <th className="py-1.5 pr-3 font-medium max-sm:hidden">Action</th>
+                  <th className="py-1.5 pr-3 font-medium max-sm:hidden">Where</th>
                   <th className="py-1.5 font-medium">What</th>
                 </tr>
               </thead>
@@ -177,13 +177,18 @@ export function AuditView() {
                       <ActorMark who={r.actor} asOperator={r.as_operator} />
                       {r.approval && <span className="block"><ApprovalMark approval={r.approval} /></span>}
                     </td>
-                    <td className="py-1.5 pr-3 font-mono text-[11.5px] whitespace-nowrap">{r.action}</td>
-                    <td className="py-1.5 pr-3 font-mono text-[11px] whitespace-nowrap text-muted">
+                    <td className="py-1.5 pr-3 font-mono text-[11.5px] whitespace-nowrap max-sm:hidden">{r.action}</td>
+                    <td className="py-1.5 pr-3 font-mono text-[11px] whitespace-nowrap text-muted max-sm:hidden">
                       {r.environment ?? "—"}
                       {r.path && r.path !== "/" ? r.path : ""}
                     </td>
                     {/* The last column takes what's left and never widens the table: long text clamps, whole on hover. */}
                     <td className="w-full max-w-0 py-1.5">
+                      {/* A phone has no room for the action and where columns: they lead the row's text. */}
+                      <span className="block font-mono text-[11px] text-muted sm:hidden">
+                        {r.action}
+                        {r.environment ? ` · ${r.environment}${r.path && r.path !== "/" ? r.path : ""}` : ""}
+                      </span>
                       <span className="line-clamp-2 break-words text-soft" title={r.summary}>
                         {r.summary}
                       </span>

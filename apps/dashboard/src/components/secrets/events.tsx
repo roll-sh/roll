@@ -146,15 +146,15 @@ export function EventsFeed({ load, envs, project, notify }: { load: EventsFetch;
         </Teach>
       ) : (
         <div className="mt-3 overflow-x-auto">
-          <table className="w-full min-w-[760px] text-[12px]">
+          <table className="w-full text-[12px] sm:min-w-[760px]">
             <thead>
               <tr className="text-left text-[11px] text-subtle">
                 <th className="py-1.5 pr-3 font-medium">When</th>
                 <th className="py-1.5 pr-3 font-medium">Kind</th>
-                <th className="py-1.5 pr-3 font-medium">Environment</th>
+                <th className="py-1.5 pr-3 font-medium max-sm:hidden">Environment</th>
                 <th className="py-1.5 pr-3 font-medium">Keys</th>
                 <th className="py-1.5 pr-3 font-medium">Actor</th>
-                <th className="py-1.5 font-medium">How</th>
+                <th className="py-1.5 font-medium max-sm:hidden">How</th>
               </tr>
             </thead>
             <tbody>
@@ -185,10 +185,13 @@ function EventRow({ e, fresh }: { e: SecretsEvent; fresh: boolean }) {
       <td className="py-1.5 pr-3 whitespace-nowrap text-muted" title={stamp(e.at)}>
         {ago(e.at)}
       </td>
-      <td className={`py-1.5 pr-3 font-mono text-[11.5px] whitespace-nowrap ${danger ? "text-danger" : ""}`}>
+      <td className={`py-1.5 pr-3 font-mono text-[11.5px] whitespace-nowrap max-sm:whitespace-normal ${danger ? "text-danger" : ""}`}>
         {e.kind}
+        {/* A phone has no room for the environment and how columns: they go under the kind. */}
+        {e.environment && <span className="block text-[11px] text-muted sm:hidden">{e.environment}</span>}
+        {detail && <span className="block font-sans text-[11px] text-muted sm:hidden">{detail}</span>}
       </td>
-      <td className="py-1.5 pr-3 font-mono text-[11px] whitespace-nowrap text-muted">{e.environment ?? "—"}</td>
+      <td className="py-1.5 pr-3 font-mono text-[11px] whitespace-nowrap text-muted max-sm:hidden">{e.environment ?? "—"}</td>
       <td className="max-w-72 py-1.5 pr-3 font-mono text-[11px] text-soft">
         {groups.length === 0
           ? <span className="text-faint">—</span>
@@ -200,7 +203,7 @@ function EventRow({ e, fresh }: { e: SecretsEvent; fresh: boolean }) {
             ))}
       </td>
       <td className="max-w-44 py-1.5 pr-3 text-soft">{actor ? <ActorMark who={actor} /> : <span className="text-faint">—</span>}</td>
-      <td className="py-1.5 text-muted">{detail ?? <span className="text-faint">—</span>}</td>
+      <td className="py-1.5 text-muted max-sm:hidden">{detail ?? <span className="text-faint">—</span>}</td>
     </tr>
   );
 }
