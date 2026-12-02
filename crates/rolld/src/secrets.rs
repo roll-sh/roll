@@ -4151,10 +4151,12 @@ mod tests {
             .endpoint_url(&base)
             .credentials_provider(aws_sdk_kms::config::SharedCredentialsProvider::new(aws_sdk_kms::config::Credentials::new("AKIATEST", "secret", None, None, "test")))
             .build();
-        let key = super::kms_decrypt(&conf, &b64(b"sealed")).await.unwrap();
-        assert_eq!(key.expose(), "a-deployment-key-of-32-characters!!");
-        assert!(roll_secrets::Keyring::new(key.expose(), None).is_ok());
-        let wrong = super::kms_decrypt(&conf, &b64(b"other")).await.unwrap_err();
+        use roll_secrets_wrap::Wrapper as _;
+        let kms = super::AwsKms(conf);
+        let key = kms.unwrap(&b64(b"sealed"), roll_secrets_wrap::DEPLOYMENT_KEY).await.unwrap();
+        assert_eq!(key.as_str(), "a-deployment-key-of-32-characters!!");
+        assert!(roll_secrets::Keyring::new(&key, None).is_ok());
+        let wrong = kms.unwrap(&b64(b"other"), roll_secrets_wrap::DEPLOYMENT_KEY).await.unwrap_err();
         assert_eq!(wrong, "KMS couldn't decrypt the deployment key: InvalidCiphertextException");
     }
 }
