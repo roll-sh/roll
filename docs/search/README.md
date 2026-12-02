@@ -1788,7 +1788,7 @@ Then:
   `ignore_index_settings` dropping the shard count on a snapshot Elasticsearch wrote, and #1551's
   LOW-5 (a drop recorded in the index's metadata).
 
-In review (`feature/search-small-items`): the node's memory is its cgroup's `memory.max`
+In review (#1664): the node's memory is its cgroup's `memory.max`
 when that is lower than the host's (search-dev and rolld: the breakers' budget and heap follow);
 judgment-list routes authorized by the list's index (item 15); `roll search chat` on a TTY shows
 word joiners as `·` (item 11).
