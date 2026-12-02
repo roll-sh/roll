@@ -3985,11 +3985,16 @@ pub enum DataCmd {
         /// Stop a copy that follows its source: its subscription and the source's slot dropped.
         #[arg(long, value_name = "COPY", conflicts_with = "follow")]
         cancel: Option<String>,
+        /// With `--cancel`: a copy left with only the source's slot to drop, its source gone for
+        /// good, forgotten without reaching it (so its service can be deleted). Prints what to
+        /// drop there should it come back.
+        #[arg(long, requires = "cancel")]
+        forget: bool,
     },
 }
 
 async fn data(api: &Api, json_out: bool, cmd: DataCmd) -> anyhow::Result<()> {
-    let DataCmd::Copy { target, from_var, from_url, from_secret, into_existing, link, follow: keep_following, publication, status, cutover, timeout, cancel } = cmd;
+    let DataCmd::Copy { target, from_var, from_url, from_secret, into_existing, link, follow: keep_following, publication, status, cutover, timeout, cancel, forget } = cmd;
     let svc = service(api, &target).await?;
     let env = env_path(&svc, &target.env);
     // A copy that follows its source: how it is, its cutover, its cancel.
@@ -4035,9 +4040,11 @@ async fn data(api: &Api, json_out: bool, cmd: DataCmd) -> anyhow::Result<()> {
         return Ok(());
     }
     if let Some(id) = cancel {
-        let out = api.call(reqwest::Method::DELETE, &format!("{env}/data/copy/{}", enc(&id)), None).await?;
+        let out = api.call(reqwest::Method::DELETE, &format!("{env}/data/copy/{}{}", enc(&id), if forget { "?forget=1" } else { "" }), None).await?;
         if json_out {
             println!("{}", serde_json::to_string_pretty(&out)?);
+        } else if out["forgotten"] == true {
+            println!("{id} is forgotten. {}", out["said"].as_str().unwrap_or_default());
         } else if out["ended"] == true {
             println!("{id} no longer follows its source: subscription dropped, the source's {}", said(&out["source"]));
         } else {

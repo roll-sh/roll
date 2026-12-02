@@ -111,6 +111,11 @@ pub struct Fake {
     pub copy_source_wal: Mutex<String>,
     /// A followed copy's source moves on after a cutover's drain (something still writes to it).
     pub copy_source_moves: std::sync::atomic::AtomicBool,
+    /// A followed copy's source's WAL moves after a cutover's drain with nothing writing (the
+    /// server's own records: no transaction id taken).
+    pub copy_source_wal_only: std::sync::atomic::AtomicBool,
+    /// A followed copy's source can't be reached to drop its slot (it's gone).
+    pub copy_source_gone: std::sync::atomic::AtomicBool,
     /// Each closed network's interception: whether its egress proxies have one.
     pub intercepted: Mutex<std::collections::HashMap<String, bool>>,
     /// Each `dial` to another port of an instance: the instance and the port.
@@ -571,13 +576,18 @@ impl Runtime for Fake {
             let step = var(&spec, "ROLL_COPY_STEP").unwrap_or_default();
             let code = if step == "drain" {
                 log.line(format!("roll-copy: caught {nonce} 0/16B3F48 1"));
+                log.line(format!("roll-copy: xid {nonce} 734"));
                 log.line(format!("roll-copy: seq {nonce} {} {} 42", hex("public"), hex("users_id_seq")));
                 log.line(format!("roll-copy: drained {nonce}"));
                 0
             } else if step == "lsn" {
-                let moved = self.copy_source_moves.load(Ordering::SeqCst);
-                log.line(format!("roll-copy: lsn {nonce} {}", if moved { "0/16B4000" } else { "0/16B3F48" }));
+                let (moved, wal_only) = (self.copy_source_moves.load(Ordering::SeqCst), self.copy_source_wal_only.load(Ordering::SeqCst));
+                log.line(format!("roll-copy: lsn {nonce} {} {}", if moved || wal_only { "0/16B4000" } else { "0/16B3F48" }, if moved { 735 } else { 734 }));
                 0
+            } else if step == "drop" && self.copy_source_gone.load(Ordering::SeqCst) {
+                log.line("psql: error: could not translate host name \"old-db\" to address");
+                log.line("roll-copy: failed at=source");
+                66
             } else if step == "drop" {
                 log.line(format!("roll-copy: dropped {nonce} slot"));
                 if var(&spec, "ROLL_COPY_MAKE_PUBLICATION") == Some("1") {

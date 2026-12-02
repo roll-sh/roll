@@ -2279,10 +2279,18 @@ async fn data_copy_cutover(State(apps): S, Path((id, env, copy)): Path<(String, 
     ok(out)
 }
 
-/// `DELETE …/data/copy/{copy}`: a follow canceled, its subscription and the source's slot dropped.
-async fn data_copy_cancel(State(apps): S, Path((id, env, copy)): Path<(String, String, String)>, ext: Extensions) -> R {
-    let out = apps.cancel_data_copy(&id, &env, &copy).await?;
-    apps.audit("data.copy_canceled", &id, &env, actor(&ext), json!({ "job": copy, "ended": out["ended"] })).await;
+#[derive(Deserialize)]
+struct CancelCopyQuery {
+    /// A follow left with only the source's slot to drop, forgotten without reaching the source.
+    forget: Option<String>,
+}
+
+/// `DELETE …/data/copy/{copy}`: a follow canceled, its subscription and the source's slot dropped
+/// (`forget`: one whose source is gone for good, forgotten).
+async fn data_copy_cancel(State(apps): S, Path((id, env, copy)): Path<(String, String, String)>, Query(q): Query<CancelCopyQuery>, ext: Extensions) -> R {
+    let forget = truthy(&q.forget);
+    let out = apps.cancel_data_copy(&id, &env, &copy, forget).await?;
+    apps.audit("data.copy_canceled", &id, &env, actor(&ext), json!({ "job": copy, "ended": out["ended"], "forgotten": forget })).await;
     ok(out)
 }
 

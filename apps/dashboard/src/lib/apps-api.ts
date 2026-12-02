@@ -2257,7 +2257,8 @@ export const appsApi = {
   /** Move the environment onto the database the copy followed into; each step's outcome. */
   dataCopyCutover: (id: string, e: string, copy: string, body: { timeout_s?: number } = {}) => call<CopyCutover>("POST", `${env(id, e)}/data/copy/${encodeURIComponent(copy)}/cutover`, body),
   /** Stop a copy that follows its source: its subscription and the source's slot dropped. */
-  dataCopyCancel: (id: string, e: string, copy: string) => call<{ id: string; ended: boolean; subscription?: string; source?: string; said?: string }>("DELETE", `${env(id, e)}/data/copy/${encodeURIComponent(copy)}`),
+  dataCopyCancel: (id: string, e: string, copy: string, forget = false) =>
+    call<{ id: string; ended: boolean; subscription?: string; source?: string; said?: string; forgotten?: boolean }>("DELETE", `${env(id, e)}/data/copy/${encodeURIComponent(copy)}${forget ? "?forget=1" : ""}`),
   sandboxes: (id: string, e: string) => call<Sandbox[]>("GET", `${env(id, e)}/sandboxes`),
   createSandbox: (id: string, e: string, body: { image?: string; ttl_s?: number; cpu?: number; memory_mb?: number; variables?: boolean; network?: "none" | "environment" }) => call<Sandbox>("POST", `${env(id, e)}/sandboxes`, body),
   sandboxExec: (id: string, e: string, s: string, body: { command: string; timeout_s?: number }) => call<SandboxRun>("POST", `${env(id, e)}/sandboxes/${encodeURIComponent(s)}/exec`, body),

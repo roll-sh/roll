@@ -116,6 +116,17 @@ case when '$ROLL_COPY_PUBLICATION' = '' then '-' when exists (select 1 from pg_c
 
 /// The source's sequences that were ever used, with their `last_value` (names as hex), for a
 /// cutover to set in the target. One the source's role can't read has no `last_value` here.
+/// The source's next transaction id (32 bits, from `age`, which reads it without taking one), or
+/// `busy` when a transaction holds one (`txid_current_snapshot`'s in-progress list, or an id
+/// past its `xmax`), then its WAL position, read after both. Every write takes a transaction id,
+/// and the server's own WAL (a checkpoint, the standby snapshot the background writer logs about
+/// 10 s after the last write, hint bits' full pages) doesn't: a cutover's quiet check compares
+/// this, and the position only when something was busy. `txid_*` works from 10 on.
+const XID_SQL: &str = "select case when (select count(*) from pg_catalog.txid_snapshot_xip(s)) = 0 \
+and pg_catalog.txid_snapshot_xmax(s) % 4294967296 = (pg_catalog.age('3'::xid)::bigint + 4294967299) % 4294967296 \
+then ((pg_catalog.age('3'::xid)::bigint + 4294967299) % 4294967296)::text else 'busy' end, pg_catalog.pg_current_wal_lsn() \
+from (select pg_catalog.txid_current_snapshot() s) x";
+
 const SEQUENCES_SQL: &str = "select encode(convert_to(schemaname, 'UTF8'), 'hex'), encode(convert_to(sequencename, 'UTF8'), 'hex'), last_value from pg_catalog.pg_sequences where last_value is not null order by 1, 2 limit 10001";
 
 /// What the containers run (`{extensions}`: [`EXTENSIONS_SQL`]). Each side's connection is in
@@ -142,9 +153,10 @@ const SEQUENCES_SQL: &str = "select encode(convert_to(schemaname, 'UTF8'), 'hex'
 ///   and the slot every one after;
 /// - `ROLL_COPY_STEP=drain` (a cutover's; no target) waits until the slot has confirmed the
 ///   source's position as it was when the step began (`ROLL_COPY_WAIT` seconds at most), then
-///   says the source's sequences ([`SEQUENCES_SQL`]);
+///   says the source's sequences ([`SEQUENCES_SQL`]), and its next transaction id as it was
+///   then ([`XID_SQL`]);
 /// - `ROLL_COPY_STEP=lsn` (a cutover's, after the drain; no target) says the source's position
-///   now, which mustn't have moved since the drain;
+///   and next transaction id now: no transaction may have started since the drain;
 /// - `ROLL_COPY_STEP=drop` (no target) drops the slot (ending its sender first) and the
 ///   publication the copy made.
 const SCRIPT: &str = r#"set -u
@@ -159,7 +171,9 @@ src() { side SRC "$@"; }
 dst() { side DST "$@"; }
 export PGCONNECT_TIMEOUT=20 PGAPPNAME=roll-data-copy
 if [ "$ROLL_COPY_STEP" = drain ]; then
-  l=$(src psql -X -At -v ON_ERROR_STOP=1 -c "select pg_catalog.pg_current_wal_lsn()") || { echo "roll-copy: failed at=source"; exit 66; }
+  r=$(src psql -X -At -F ' ' -v ON_ERROR_STOP=1 -c "{xid}") || { echo "roll-copy: failed at=source"; exit 66; }
+  x=${r%% *}; l=${r#* }
+  case "$x" in busy) ;; ''|*[!0-9]*) echo "roll-copy: failed at=source"; exit 66 ;; esac
   case "$l" in ''|*[!0-9A-F/]*) echo "roll-copy: failed at=source"; exit 66 ;; esac
   i=0
   while :; do
@@ -171,6 +185,7 @@ if [ "$ROLL_COPY_STEP" = drain ]; then
     sleep 1
   done
   echo "roll-copy: caught $ROLL_COPY_NONCE $l $i"
+  echo "roll-copy: xid $ROLL_COPY_NONCE $x"
   q=$(mktemp)
   src psql -X -At -F ' ' -v ON_ERROR_STOP=1 -c "{sequences}" > "$q" || { echo "roll-copy: failed at=source"; exit 66; }
   while read -r s n v; do echo "roll-copy: seq $ROLL_COPY_NONCE $s $n $v"; done < "$q"
@@ -178,9 +193,11 @@ if [ "$ROLL_COPY_STEP" = drain ]; then
   exit 0
 fi
 if [ "$ROLL_COPY_STEP" = lsn ]; then
-  l=$(src psql -X -At -v ON_ERROR_STOP=1 -c "select pg_catalog.pg_current_wal_lsn()") || { echo "roll-copy: failed at=source"; exit 66; }
+  r=$(src psql -X -At -F ' ' -v ON_ERROR_STOP=1 -c "{xid}") || { echo "roll-copy: failed at=source"; exit 66; }
+  x=${r%% *}; l=${r#* }
+  case "$x" in busy) ;; ''|*[!0-9]*) echo "roll-copy: failed at=source"; exit 66 ;; esac
   case "$l" in ''|*[!0-9A-F/]*) echo "roll-copy: failed at=source"; exit 66 ;; esac
-  echo "roll-copy: lsn $ROLL_COPY_NONCE $l"
+  echo "roll-copy: lsn $ROLL_COPY_NONCE $l $x"
   exit 0
 fi
 if [ "$ROLL_COPY_STEP" = drop ]; then
@@ -288,7 +305,7 @@ impl Drop for Held {
 
 /// The containers' script, its SQL in place.
 pub(crate) fn script() -> String {
-    SCRIPT.replace("{extensions}", EXTENSIONS_SQL).replace("{follow}", FOLLOW_SQL).replace("{sequences}", SEQUENCES_SQL)
+    SCRIPT.replace("{extensions}", EXTENSIONS_SQL).replace("{follow}", FOLLOW_SQL).replace("{sequences}", SEQUENCES_SQL).replace("{xid}", XID_SQL)
 }
 
 /// One of the source's extensions, as the look said it.

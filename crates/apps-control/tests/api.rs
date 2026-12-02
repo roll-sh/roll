@@ -4844,7 +4844,8 @@ async fn a_data_copy_runs_postgres_tools_with_the_source_in_their_environment_an
 /// refused with what to change; otherwise the copy makes the publication and slot, then
 /// subscribes the target and stays following, its lag on `GET`; a cutover stops everything of
 /// the environment's that writes (maintenance, its instances scaled to zero, its schedules
-/// paused) and is put back if the source moved after it caught up; then a cutover runs its steps
+/// paused) and is put back if a transaction started on the source after it caught up (its WAL
+/// moving with the server's own records alone is quiet); then a cutover runs its steps
 /// in order (maintenance, caught up, sequences, the source still, the follow ended on both sides,
 /// redeployed on the link's URL with the environment's own old one removed, served again); the
 /// service isn't deleted while a copy follows into it; a cancel drops the subscription and the
@@ -4922,11 +4923,15 @@ async fn a_copy_that_follows_its_source_is_cut_over_step_by_step_and_a_cancel_dr
     assert_eq!(FOLLOWS.lock().len(), 2, "the subscription stays: {:?}", FOLLOWS.lock());
     FOLLOWS.lock().truncate(1);
 
-    // The cutover, step by step.
+    // The cutover, step by step. The source's WAL moves meanwhile with only the server's own
+    // records (no transaction started): that's still quiet.
+    w.fake.copy_source_wal_only.store(true, std::sync::atomic::Ordering::SeqCst);
     let (st, out) = call(&w.api, "POST", &format!("{copy}/{job_id}/cutover"), Some(json!({}))).await;
+    w.fake.copy_source_wal_only.store(false, std::sync::atomic::Ordering::SeqCst);
     assert_eq!(st, StatusCode::OK, "{out}");
     let steps: Vec<&str> = out["steps"].as_array().unwrap().iter().map(|s| s["step"].as_str().unwrap()).collect();
     assert_eq!((out["ok"].as_bool(), steps), (Some(true), vec!["maintenance", "caught_up", "sequences", "source_quiet", "ended", "redeployed", "serving"]), "{out}");
+    assert!(out["steps"][3]["said"].as_str().unwrap().contains("no transaction started on the source"), "{out}");
     assert!(out["steps"][5]["said"].as_str().unwrap().contains("the environment's own DATABASE_URL, the old database's, removed"), "{out}");
     assert_eq!(FOLLOWS.lock()[1..], ["sequences orders public.users_id_seq=42".to_string(), format!("unsubscribe orders {slot}")]);
     let steps_run: Vec<String> = w.fake.copies.lock().iter().map(|s| s.vars.iter().find(|(n, _)| n == "ROLL_COPY_STEP").map(|(_, v)| v.clone()).unwrap_or_default()).collect();
@@ -4949,6 +4954,23 @@ async fn a_copy_that_follows_its_source_is_cut_over_step_by_step_and_a_cancel_dr
     assert_eq!(FOLLOWS.lock().last().unwrap(), &format!("unsubscribe orders {slot}"));
     assert_eq!(w.fake.copies.lock().last().unwrap().vars.iter().find(|(n, _)| n == "ROLL_COPY_STEP").map(|(_, v)| v.as_str()), Some("drop"));
     assert_eq!(call(&w.api, "GET", &format!("{copy}/{job_id}"), None).await.0, StatusCode::NOT_FOUND);
+
+    // A third, canceled once its source is gone for good: only the slot is left, the service
+    // isn't deleted while it is, and forgetting it (nothing else) lets the delete through.
+    let (_, job) = call(&w.api, "POST", &copy, Some(follow.clone())).await;
+    let job_id = job["id"].as_str().unwrap().to_string();
+    assert_eq!(ended(job_id.clone()).await.0["status"], "succeeded");
+    assert_eq!(call(&w.api, "DELETE", &format!("{copy}/{job_id}?forget=1"), None).await.0, StatusCode::CONFLICT, "a follow roll can still end isn't forgotten");
+    w.fake.copy_source_gone.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (st, out) = call(&w.api, "DELETE", &format!("{copy}/{job_id}"), None).await;
+    assert_eq!((st, &out["ended"], &out["subscription"]), (StatusCode::OK, &json!(false), &json!("dropped")), "{out}");
+    let (st, e) = call(&w.api, "DELETE", &format!("/v1/apps/services/{id}"), None).await;
+    assert!(st == StatusCode::CONFLICT && e.to_string().contains("hasn't dropped the source's slot") && e.to_string().contains("--forget"), "{st} {e}");
+    let (st, out) = call(&w.api, "DELETE", &format!("{copy}/{job_id}?forget=1"), None).await;
+    assert_eq!((st, &out["forgotten"]), (StatusCode::OK, &json!(true)), "{out}");
+    assert!(out["said"].as_str().unwrap().contains("SELECT pg_drop_replication_slot('roll_copy_"), "{out}");
+    assert_eq!(call(&w.api, "GET", &format!("{copy}/{job_id}"), None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(call(&w.api, "DELETE", &format!("/v1/apps/services/{id}"), None).await.0, StatusCode::NO_CONTENT);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
