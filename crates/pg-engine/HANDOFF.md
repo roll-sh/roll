@@ -10635,6 +10635,110 @@ and confirm on PGO:
 Agent 218's short-transaction stack (ten steps, `wip/a218`) was gated this way and landed: BENCH
 "Profile-guided build", part 2.
 
+## Bulk writes, round 33: index builds' integer keys from the stored rows, the write pass by the entries' sort words; the unowned rows behind, ranked (agent 362)
+
+`cand/a362-2`: one code commit on origin's `994a7bb2b5` and this section, measured on `02ea0b529c`
+(the four commits between change the filter kernel, format 5's scans and the storage read paths;
+none touches the files changed here, and format 5's switch is off); BENCH "Bulk writes, round 33"
+has the tables. Quick-check ran in full with the checked build on `ca9bbcb9b9` and again without
+the reference suites on `994a7bb2b5`. The brief: the rows of "Standing, 2026-12-01" that are behind
+and nobody owned (q01, CREATE UNIQUE INDEX, q08, q16, q19), profiled first.
+
+**Where they go.** Ranked list (profiles of plain dist b0 = origin `02ea0b529c`, `perf record -e instructions:upp -c 4000003`
+of the server's cgroup, lane C, 2026-12-02; G user instructions a run; `~/.cache/a362/perf/*-leaf.txt`,
+`bench/selfs.py`; event counts against perf stat: q01 43.8 G / 6 runs = 7.30, q08 1.19, q16 2.17, q19 0.46,
+the unique build 19.84 G / 8 = 2.48 with its DROP INDEX):
+
+| # | row (roll PGO / best other) | where the instructions go (plain dist) | whose | estimate |
+|---|---|---|---|---|
+| 1 | q01 7.36 / pgrust 6.76 | `Pre::decode` 2.90 G (40%, format 4's column decode); `Partials::batch_run` 1.99 G (27%): the two `char(1)` group keys packed a row at a time 0.99 G (165 instructions a row), the lanes' sums by slot 0.49 G (16 a row and lane), group lookup and slots 0.3 G; `Lanes::eval` 0.93 G; `Block::run_rows` 0.76 G | batch_run: mine. decode, run_rows: 356 / 352 | -0.8 to -1.0 G in batch_run |
+| 2 | CREATE UNIQUE INDEX 2.219 / pgrust 1.912 | the write pass 1.32 G of 2.48: zstd 0.48 (level 1, no dictionary, the run's 16 kB blocks), `SstWriter::add_from` 0.31, `FreshRun::push` 0.10, their copies 0.15, the three-way merge 0.15, the duplicate check 0.15 (memcmp and two copies an entry), the btree measure 0.17; the scan 0.85 G: `Plan::run` / `row` 0.30, the key column decoded to a value and encoded 0.30, `run_rows_to` 0.14 | mine (parbuild.rs; the entry's append in storage/sst.rs is shared) | -0.45 G scan, -0.25 G write pass in parbuild.rs; -0.3 G more with an index entry's own append in sst.rs |
+| 3 | q16 1.83 / pgrust 1.79 | scan thread 72% (the index-only scan and the probe, exec/parscan.rs, exec/pipe.rs); connection thread 0.61 G: `AggNode::run` 0.33 (count(DISTINCT)'s hash set a group 0.07, `group_key` 0.04, the key's hash and lookup), the sorts 0.09 | AggNode: mine | -0.08 G |
+| 4 | q08 1.03 / PostgreSQL 0.93 | lookups (`Lookup::multi_get` 0.11, `decode_into`, `Block::seek`, `find_block`) 48%, the customer hash build, part's scan through the heap model (`displaced_inserts`, `Lps::get`); sort and aggregate under 1% | exec/lookup.rs, storage/sst.rs (352), the heap model (360) | none in my files |
+| 5 | q19 0.42 / PostgreSQL 0.40 | `VB::eval` 0.090 (the filter kernel), `Pre::decode` 0.076, `run_rows_to` 0.030, `multi_get`, `displaced_inserts` 0.020; the aggregate is one sum | 351 (kernel), 356, 360 | none in my files |
+
+Rows 1 to 3 are in files of mine and are candidates of their own (`cand/a362` q01, this one,
+`cand/a362-3` q16). q08 and q19 spend nothing over 1% in sorting, aggregation or the index build:
+they need `exec/lookup.rs`, the filter kernel and the heap model's scan, other agents' files, and are
+not touched ("Analytic CPU, round 24" has both by plan part).
+
+**The scan side: `parbuild::Plan::int_entry`.** `Plan::row` decoded each row's key columns to
+values (`row::decode_cols`), cloned them into the key's vector, encoded them (`encode_index_value`
+-> `encode_value`) and dropped them: 790 instructions a row of the 850 a row the three participants
+spend reading the table. A fused build (no INCLUDE column, every key type equal-image, ascending,
+NULLs last, no collation key) whose key columns are `int2`, `int4`, `int8` or `date` columns in the
+table's column order (`Plan::ints`, with the tuple's fixed size from `relsize::fixed_index_tuple`)
+now walks the row's stored bytes: the header's numbers stepped over unread (`row_values`, as
+`scan::row_data_fast`), the values before each key column skipped (`skip_value_fast`), the stored
+integer read by its tag and appended as `keys::put_int_key` writes it, which is `encode_value`'s
+bytes for `Value::Int2 / Int4 / Int8 / Date` ascending. The key's bytes, its `CHECKED` flag (no
+NULL) and the size after it are what `row` appended. A row that is not stored so goes `row`'s way,
+unchanged: a NULL or a value under another tag in a key column, a column added after the row was
+written (its missing value), a row whose heap tuple is sized from its decoded values
+(`stored == Some(None)`), a row without a header. The heap tuple's size is still taken from the
+stored bytes where the build sizes the heap (CREATE INDEX, the first build after a load).
+
+**The write pass (`Ddl::put_runs`, in memory).**
+- The merge compared the head of every participant for every entry (two compares and their loads an
+  entry with three participants). It now takes the source whose head is least and the least of the
+  others' heads, and writes that source's entries up to the other's: one comparison an entry.
+  Participants read the table a chunk at a time, so a key that follows the table's order comes in
+  runs of thousands from one source. Equal entries (none exist: an entry's key ends with its row's)
+  would go as before, the lower source first.
+- `Dups` (the unique check as entries go by) copied each checked entry's key values and tail into
+  two vectors and compared the values with memcmp: every entry of a unique build starts a group.
+  It now compares values of up to 16 bytes past the index's prefix in the entries' sort words
+  (`head_eq`; the words are the 16 bytes after the prefix, which `Entries::sort` already made) and
+  keeps the group's first tail as the key's last 16 bytes; longer values and tails are copied as
+  before. `merge_entries` hands the words on, so the spilled-runs path does the same.
+- `FusedMeasure` took `btest::key_prefix` of each entry's values by a variable-length copy; the
+  prefix now comes from the words (`head_prefix`; a debug build asserts it equals `key_prefix`), and
+  where the btree deduplicates (CREATE INDEX) equal values are found by `head_eq` without the copy.
+  `BtreeMeasure::group` of one key pushes `posting_split`'s one plain tuple directly.
+
+**Why it is the same build.** The entries' bytes and order, the measure's groups and the duplicate
+reported are computed from the same values: `big_tables::integer_key_builds_read_stored_rows`
+builds eight indexes (int2, int8, date and two-column keys, negative values, NULLs, a column added
+later, key columns out of the table's order) with 0 and 2 workers and with spilled runs, and
+compares the index scans' rows with the table's, `pg_class`'s numbers, and five duplicate errors
+(code, message and detail) with the serial build's; `parallel_index_builds` (existing) the same
+for its three indexes. The bulk script's two index files have the same sizes (10.1 and 7.0 MB
+written) and its sums and ctid hashes are equal.
+
+**Measured** (plain dist, lane C, user instructions of the server's cgroup; `~/.cache/a362/bench`,
+agent 359's harness copied): CREATE UNIQUE INDEX 2.521 -> 1.870 G (-25.8%), CREATE INDEX 2.868 ->
+2.439 G (-15.0%), every other step of the bulk script within 0.06%, the script -1.56%. pgrust's
+CREATE UNIQUE INDEX in the standing is 1.912 G (its shipped build); the pair on roll's shipped
+build follows the hand-in. Every lane hold of this round had 5 to 7.6 foreign cores (`lane.sh`), so
+only instruction counts of fixed work are reported; the untouched steps repeated to 0.00%.
+
+**Checks.** Duplicate keys: `bench/sql/dups.sql` over the script's 1M rows (a duplicate last in
+the table, three more across the table, a key with ten rows each, a two-column key, NULLs and
+NULLS NOT DISTINCT, a transaction's own duplicate) gives the base's output byte for byte.
+PostgreSQL 18.6 differs from both in two places, as before this change: its `CONTEXT: parallel
+worker` line, and the key it names where 100,000 keys have ten rows each (its parallel sort's
+first comparison of two equal keys, (a)=(59577) in that run; roll names the key whose second row
+comes first in the table, (a)=(7919), the serial build's). Crashes: `tools/crash-binary.py` (seed
+362, 7 rounds, CREATE INDEX among them) ok; `bench/crashix.sh`: SIGKILL at 0.15 s and 0.45 s into
+the 1M-row CREATE UNIQUE INDEX (the build past the model, two workers) leaves no index and the
+table whole after the restart, kills after the acknowledgement leave it valid and equal to the
+table, and the build then succeeds and rejects a duplicate insert.
+
+**Where the unique build goes now** (1.87 G; `perf record -c 4000003`, 8 builds): zstd about 0.5 G
+(level 1 without a dictionary on the run's 16 kB blocks: the file's bytes, not touched),
+`SstWriter::add_from` 0.23 with `FreshRun::push` 0.06 and their copies and compare 0.14
+(`derived_tail`'s memcmp, the value built to be recognised as the key's tail again), the scan 0.45
+(`Plan::run` with `int_entry` 0.20, `Block::run_rows_to` 0.14), the btree measure 0.15, the
+duplicate check 0.06, the merge 0.06.
+
+**Left.** (1) An index entry's own append in `storage/sst.rs` (the value never made, the key not
+copied into `FreshRun`'s buffer and again into `prev_key`): about 0.25 G of the 0.43, a shared file,
+not done here. (2) The run's zstd: a quarter of the build; any cheaper setting changes the index
+file's bytes on disk for good, a decision with agent 344's offline numbers, not taken. (3)
+`EstBuilder::push` a tuple (0.07 G): with fixed-size tuples the leaf's fill could be counted a leaf
+at a time. (4) Keys of other fixed-width kinds (timestamp, oid, float) and key columns out of the
+table's order still go through values.
+
 ## Bulk writes, round 32: a stored row's integer comparisons in an i64; the bulk DELETE's gap that is left (agent 351)
 
 `cand/a351-7` (in the place of `cand/a351-6`): one code commit on origin's `02ea0b529c` and this
