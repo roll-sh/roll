@@ -222,6 +222,11 @@ pub const ROLL: &str = "roll";
 /// Notes an hour one share link's guests may leave.
 pub const GUEST_PER_HOUR: usize = 10;
 
+/// What a page may send roll to keep for its notes in an hour (a picture, a session replay, its
+/// requests, a draft: each counts one), per visit of the team's and per share link for all of its
+/// guests together: a note's worth of each for each of a share link's [`GUEST_PER_HOUR`] notes.
+pub const UPLOADS_PER_HOUR: usize = 4 * GUEST_PER_HOUR;
+
 /// A note a guest sent from the page's button (`POST /__roll/notes`), as the page said it.
 #[derive(Clone, Debug, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
