@@ -12,6 +12,12 @@ const COMMON: &[&str] = &[
     "dragon", "master", "abc123", "trustno1", "example", "demo", "dev", "local", "replace_me", "changeit", "todo",
 ];
 
+/// Whether a key's name (uppercase) has a credential's word in it, its neighbours too
+/// (`AWS_ACCESS_KEY_ID`, `TOKEN_URL`): what differs between environments by design.
+pub(crate) fn names_credential(upper: &str) -> bool {
+    CREDENTIAL.iter().any(|w| upper.contains(w))
+}
+
 /// Whether a key's name says its value is a credential.
 pub(crate) fn credential_key(key: &str) -> bool {
     let k = key.to_ascii_uppercase();

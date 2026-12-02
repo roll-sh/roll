@@ -4,7 +4,8 @@
 //! changing it is refused, as `allow_securityconfig_modification` is off by default),
 //! `api/audit` (GET, PUT, PATCH: what the cluster's audit log records, [`crate::xpack::security::audit`]),
 //! `api/ssl` and `whoami` (as a node without HTTP TLS answers: no certificates for anyone without an admin certificate),
-//! `api/cache` (DELETE: forgets verified passwords), `authinfo` and `health`.
+//! `api/cache` (DELETE: forgets verified passwords), `authinfo`, `health`, and `dashboardsinfo`
+//! and `tenantinfo` (what OpenSearch Dashboards' security plugin reads).
 //!
 //! Answers are the plugin's: `{"status": "CREATED", "message": "'x' created."}`, validation
 //! errors as `{"status": "error", "reason": …}`, entries printed with their `reserved`, `static`
@@ -30,6 +31,8 @@ pub fn implemented(api: Api) -> bool {
             | Api::PluginsSecurityActiongroups
             | Api::PluginsSecurityAccount
             | Api::PluginsSecurityAuthinfo
+            | Api::PluginsSecurityDashboardsinfo
+            | Api::PluginsSecurityTenantinfo
             | Api::PluginsSecurityHealth
             | Api::PluginsSecurityTenants
             | Api::PluginsSecurityPermissionsinfo
@@ -49,6 +52,8 @@ pub async fn dispatch(ctx: &Ctx<'_>) -> EsResult<Reply> {
         Api::PluginsSecurityActiongroups => Kind::Groups,
         Api::PluginsSecurityAccount => return account(ctx).await,
         Api::PluginsSecurityAuthinfo => return Ok(authinfo(ctx)),
+        Api::PluginsSecurityDashboardsinfo => return Ok(dashboardsinfo(ctx)),
+        Api::PluginsSecurityTenantinfo => return Ok(tenantinfo(ctx)),
         Api::PluginsSecurityHealth => return Reply::ok(health()),
         Api::PluginsSecurityTenants => Kind::Tenants,
         Api::PluginsSecurityPermissionsinfo => return Ok(permissionsinfo(ctx)),
@@ -721,6 +726,54 @@ fn authinfo(ctx: &Ctx) -> Reply {
     m.insert("peer_certificates".into(), "0".into());
     m.insert("sso_logout_url".into(), Value::Null);
     Reply::Body(200, Value::Obj(m))
+}
+
+/// The `kibana` block of the security configuration (`config.dynamic.kibana`).
+fn dashboards_config() -> Value {
+    settings("securityconfig").get("config").and_then(|c| c.get("dynamic")).and_then(|d| d.get("kibana")).cloned().unwrap_or(Value::Null)
+}
+
+/// `GET _plugins/_security/dashboardsinfo`: what OpenSearch Dashboards' security plugin reads at
+/// start and on each login. Multitenancy is off: roll keeps one `.kibana` per cluster and never
+/// rewrites a request's index by its `securitytenant` header, so Dashboards shows no tenants
+/// rather than tenants that would share one index.
+fn dashboardsinfo(ctx: &Ctx) -> Reply {
+    let p = principal(ctx);
+    let k = dashboards_config();
+    let get = |key: &str, default: Value| k.get(key).cloned().unwrap_or(default);
+    let mut m = Map::new();
+    m.insert("user_name".into(), p.username.clone().into());
+    m.insert("not_fail_on_forbidden_enabled".into(), false.into());
+    m.insert("opensearch_dashboards_mt_enabled".into(), false.into());
+    m.insert("opensearch_dashboards_index".into(), get("index", ".kibana".into()));
+    m.insert("opensearch_dashboards_server_user".into(), get("server_username", "kibanaserver".into()));
+    m.insert("multitenancy_enabled".into(), false.into());
+    m.insert("preferred_tenants".into(), get("preferred_tenants", Value::Arr(Vec::new())));
+    m.insert("private_tenant_enabled".into(), false.into());
+    m.insert("default_tenant".into(), get("default_tenant", "".into()));
+    m.insert("sign_in_options".into(), Value::Arr(Vec::new()));
+    // The plugin's defaults (`plugins.security.restapi.password_validation_*`).
+    m.insert(
+        "password_validation_error_message".into(),
+        "Password should be at least 8 characters long and contain at least one uppercase letter, one lowercase letter, one digit, and one special character.".into(),
+    );
+    m.insert("password_validation_regex".into(), "(?=.*[A-Z])(?=.*[^a-zA-Z\\d])(?=.*[0-9])(?=.*[a-z]).{8,}".into());
+    m.insert("resource_sharing_enabled".into(), false.into());
+    m.insert("api_tokens_enabled".into(), false.into());
+    m.insert("max_duration_seconds".into(), 7_776_000.into());
+    Reply::Body(200, Value::Obj(m))
+}
+
+/// `GET _plugins/_security/tenantinfo`: the tenants' saved-object indices by name, for the
+/// dashboards server user only (and an admin certificate, which plain HTTP has none of); everyone
+/// else, `all_access` too, gets an empty 403, as from the plugin. With multitenancy off there are none.
+fn tenantinfo(ctx: &Ctx) -> Reply {
+    let p = principal(ctx);
+    let server = dashboards_config().get("server_username").map(Value::to_es_string).unwrap_or_else(|| "kibanaserver".into());
+    if p.username != server {
+        return Reply::Raw(403, "text/plain; charset=UTF-8".into(), bytes::Bytes::new());
+    }
+    Reply::Body(200, Value::object())
 }
 
 fn health() -> Value {
