@@ -12,19 +12,56 @@ export type { DotenvEntry };
 const VALUE_MAX = 64 * 1024;
 
 /**
- * The entries in order (a key set twice keeps its first place and its last value), or the first
- * bad line (1-based) and why, with the entries before it.
+ * The entries in order (a key set twice keeps its first place and its last value), the lines that
+ * can't be read (1-based, and why), and `dotenv`: the text to import, without those lines, so one
+ * bad line skips itself instead of blocking the rest.
  */
-export function parseDotenv(text: string): { entries: DotenvEntry[]; error: string | null } {
+export function parseDotenv(text: string): { entries: DotenvEntry[]; errors: string[]; dotenv: string } {
   const out: DotenvEntry[] = [];
+  const errors: string[] = [];
+  const drop = new Set<number>();
   for (const read of readDotenv(text)) {
-    if ("error" in read) return { entries: out, error: `line ${read.line}: ${read.error}` };
-    if (new TextEncoder().encode(read.value).length > VALUE_MAX) return { entries: out, error: `line ${read.line}: a value is at most 64 KiB` };
+    if ("error" in read) {
+      errors.push(`line ${read.line}: ${read.error}`);
+      drop.add(read.line);
+      continue;
+    }
+    if (new TextEncoder().encode(read.value).length > VALUE_MAX) {
+      errors.push(`line ${read.line}: a value is at most 64 KiB`);
+      for (let l = read.line; l <= read.endLine; l++) drop.add(l);
+      continue;
+    }
     const at = out.findIndex((e) => e.key === read.key);
     if (at >= 0) out[at] = read;
     else out.push(read);
   }
-  return { entries: out, error: null };
+  // Line breaks as written (`\r\n` stays): only the bad lines go.
+  const dotenv = drop.size ? text.split("\n").filter((_, i) => !drop.has(i + 1)).join("\n") : text;
+  return { entries: out, errors, dotenv };
+}
+
+/**
+ * A JSON export (Doppler's `secrets download`, Infisical's `export --format=json`), read as the
+ * server's `from_json` reads it: an object of `KEY: value`, or an array of `{key, value,
+ * comment?}`. Only the keys and comments matter here: the server imports the JSON itself. Null
+ * when the text isn't JSON of either shape.
+ */
+export function parseJsonExport(text: string): { entries: DotenvEntry[]; json: unknown } | null {
+  const t = text.trim();
+  if (!t.startsWith("{") && !t.startsWith("[")) return null;
+  let json: unknown;
+  try {
+    json = JSON.parse(t);
+  } catch {
+    return null;
+  }
+  const entry = (key: string, i: number, comment = ""): DotenvEntry => ({ line: i + 1, endLine: i + 1, key, value: "", comment, from: 0, to: 0 });
+  if (Array.isArray(json)) {
+    if (!json.every((x) => x && typeof x === "object" && typeof x.key === "string")) return null;
+    return { entries: json.map((x, i) => entry(x.key, i, typeof x.comment === "string" ? x.comment : "")), json };
+  }
+  if (json && typeof json === "object") return { entries: Object.keys(json).map((k, i) => entry(k, i)), json };
+  return null;
 }
 
 /**
