@@ -41,5 +41,7 @@ tracing.workspace = true
 url.workspace = true
 
 [dev-dependencies]
+code-store.workspace = true
+pg-storage.workspace = true
 tempfile.workspace = true
 tower.workspace = true

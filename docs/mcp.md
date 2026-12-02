@@ -2174,8 +2174,8 @@ previews are listed once those products are on.
 | `search_create_inference_endpoint` | An inference endpoint (embeddings, sparse, rerank, completion) whose API key a roll secret holds: read as the caller (reveal), followed on rotation, never in the call or the answer (roll search #1076). | `POST /v1/search/clusters/{cluster}/inference/secrets` |
 | `search_list_inference_secrets` | Inference endpoints keyed by a roll secret, and what each follows (never the value). | `GET /v1/search/clusters/{id}/inference/secrets` |
 | `search_branch_cluster` | A copy-on-write branch of a cluster. | `POST /v1/search/clusters/{cluster}/branches` |
-| `search_reset_branch` | A branch's indices back to a copy of it, in place (destructive; the answer's `reset` says applied, dropped or pending). | `POST /v1/search/clusters/{cluster}/reset` |
-| `search_update_cluster` | A cluster's idle timeout, request limits, flavor, IP allowlist (admin). | `PATCH /v1/search/clusters/{id}` |
+| `search_reset_branch` | A cluster's indices back, in place, to a moment inside its history window (`at`: an undo copy kept) or to a copy of it (`from`) (destructive; the answer's `reset` says applied, dropped or pending). | `POST /v1/search/clusters/{cluster}/reset` |
+| `search_update_cluster` | A cluster's idle timeout, request limits, flavor, IP allowlist (admin), history window, keeping an undo copy. | `PATCH /v1/search/clusters/{id}` |
 | `search_delete_cluster` | Delete a cluster (its branches keep working); kept for the restore window. | `DELETE /v1/search/clusters/{id}` |
 | `search_restore_cluster` | A deleted cluster back as it was, within its restore window (write). | `POST /v1/search/clusters/{id}/restore` |
 | `search_cluster_metrics` | A cluster's request rate, latency percentiles and answers by kind (`range` 1h, 24h, 14d). | `GET /v1/search/clusters/{id}/metrics` |
@@ -2560,7 +2560,7 @@ agent connects to, and the others get none of roll's tokens, approvals, lockdown
 
 From a 2026-12-01 comparison of access control (AWS IAM and Access Analyzer, GCP IAM, Policy
 Troubleshooter and PAM, OpenFGA, Teleport, Entra PIM, Snyk's toxic-flow analysis, small
-open-source MCP gateways): items 2 to 8. Which rule allowed or asked a request is done (its audit
+open-source MCP gateways); decided 2026-12-02 where a choice was open (items 2 to 10, each with its reason). Which rule allowed or asked a request is done (its audit
 row and `/check` name it: docs/permissions.md, "Which rule decided").
 
 **Maintenance (not ranked):** every sibling PR's catalogue rows and tools are reviewed as they
@@ -2590,23 +2590,41 @@ code's tools through `/v1/mcp?toolsets=code`, where their session decides throug
 2. **Flow guard for the lethal trifecta** (Snyk's toxic-flow analysis, small open-source
    gateways): a grant that has read outside or private data asks before it sends data out through
    an egress tool or upstream; on by default for MCP calls, ask not refuse (decided 2026-12-01,
-   reversible). In progress on feat/access-flow-guard.
-3. **Agents narrowing their own token for a sub-agent** (RFC 8693 token exchange, AWS session
-   policies, GCP downscoped tokens). In progress on feat/access-token-exchange.
-4. **Who can do X on this resource** (GCP Policy Analyzer, AWS Access Analyzer, OpenFGA
-   ListUsers): `GET /v1/access/reach?product=&resource=&action=` through the evaluator's own
-   matching, plus an `access_who_can` tool.
- 5. **Time-of-day conditions on rules** (GCP IAM conditions on `request.time`): an `hours` window
-   and timezone on a rule or an `agents_ask` entry.
- 6. **A tamper-evident access audit** (CloudTrail log validation): reuse roll-secrets-chain for
-   roll-access's rows, with signed digests and `roll mcp audit verify`. Whether it's worth it is a
-   compliance call.
- 7. **Time-boxed elevation for people and self-deciding approvals** (GCP PAM, Teleport, Entra PIM):
-   designed in docs/members-v1-1.md (D13 to D17), owned by the members/secrets work. Auto-approval
-   is a business call.
- 8. **The user's decisions on Postgres superusers** (found 2026-11-30 with roll secrets): (a) whether a tenant on the hosted fleet ever holds a project's superuser (the dashboard's SQL console, `admin` grants' SQL; Neon never gives it out), since `COPY … TO PROGRAM` is a shell in the compute container; (b) network isolation between computes (today one shared Docker network `roll`, with the host reachable through `host-gateway`; IMDS is blocked by hop limit 1). Meanwhile secrets, apps and previews hand code the branch's owner role (`app_connection_uri`), not the superuser.
- 9. **The user's decisions:** quotas per grant beyond requests a minute (counts or money; ask or refuse past them), and a catalogue of known upstreams in the dashboard (which vendors roll names).
-10. **stdio upstreams in containers** (Docker's MCP Gateway): only through the apps or previews runtime, never on a fleet node; larger, and the user's call before it starts.
+   reversible). PR #1589, being merged with main.
+3. **Time-of-day conditions on rules** (GCP IAM conditions on `request.time`): an `hours` window
+   and timezone on a rule or an `agents_ask` entry, and `at` on check and reach. In progress on
+   feat/access-rule-hours.
+4. **Tenants on the hosted fleet never hold a project's superuser.** Decided 2026-12-02 (safest;
+   reversible): on the hosted fleet the dashboard's SQL console and `admin` grants' SQL run as the
+   database's owner role (the branch's app role), never the superuser, as Neon never hands out its
+   own. Why: `COPY … TO PROGRAM` and the server's files make the superuser a shell in the compute
+   container, and #1605's and #1549's take-backs only guard roll's own sessions. A self-hosted
+   operator keeps the superuser (`SqlAs::Owner` as today). What needs a superuser (extensions
+   outside the trusted list, `pg_stat_statements`' reset) goes through roll's own routes.
+5. **Computes isolated from each other.** Decided 2026-12-02 (safest): one Docker network per
+   project, and no `host-gateway` route unless a compute needs one (first find what a compute
+   reaches through `host.docker.internal` today, and give that a narrower path). Why: today one shared network `roll` lets a shell in one compute
+   reach every other project's compute and whatever the host listens on.
+6. **A tamper-evident access audit** (CloudTrail log validation). Decided 2026-12-02: build it.
+   roll-access's audit rows join a hash chain with signed digests, reusing
+   `crates/roll-secrets-chain` (no I/O, already verified offline by `roll secrets audit verify`),
+   with `roll mcp audit verify` and the digests on sinks. Why: SOC 2 and ISO reviewers ask that an
+   access log can't be edited unseen; the crate exists.
+7. **Quotas per grant beyond requests a minute.** Decided 2026-12-02: counts, not money (billing
+   isn't roll's yet), as an optional count per rule and action a day (`"quota": {"write": 50}`),
+   counted in the gate's own write; past it the request asks a person instead of being refused, so
+   an agent can't run away but a person can let it go on. Money caps wait for billing.
+8. **A catalogue of known upstreams in the dashboard.** Decided 2026-12-02: a static list of
+   vendors that publish an official remote MCP server with OAuth (GitHub, Linear, Sentry,
+   Atlassian, Notion, Stripe, Cloudflare, Supabase), which only pre-fills `POST /v1/mcp/upstreams`
+   (name, URL, auth); every upstream is still reviewed and pinned. Why: naming them commits roll
+   to nothing, and a typed URL is where mistakes happen.
+9. **stdio upstreams in containers** (Docker's MCP Gateway). Decided 2026-12-02: yes, only
+   through roll apps' runtime (customer code never runs on a fleet node), each server in its own
+   container whose only network is the gateway, its tools pinned and held as a remote upstream's
+   are. Larger than the items above.
+10. **Time-boxed elevation for people and self-deciding approvals** (GCP PAM, Teleport, Entra
+    PIM): designed in docs/members-v1-1.md (D13 to D17), owned by the members/secrets work.
 11. **Watched:** SEP-1913 (`sensitiveHint`, `privateHint` and `maliciousActivityHint` annotations, close to lockdown's marks).
 
 12. **Paging is the products'.** No list route takes a cursor (approvals take `limit` only). History

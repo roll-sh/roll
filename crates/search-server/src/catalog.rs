@@ -112,6 +112,9 @@ pub struct ClusterSpec {
     /// The cluster's own `reindex.remote.whitelist` (`host:port` patterns); `None`: the node
     /// setting's ([`search_es::Cluster::reindex_whitelist`]).
     pub reindex_whitelist: Option<Vec<String>>,
+    /// Its point-in-time window (`None`: the store's, `manifest_retain_ms`): how long its replaced
+    /// commit points and states stay ([`search_store::Store::set_history_window`]).
+    pub history: Option<Duration>,
 }
 
 impl ClusterSpec {
@@ -135,6 +138,7 @@ impl ClusterSpec {
             branch_of: None,
             parent: None,
             reindex_whitelist: None,
+            history: None,
         }
     }
 

@@ -2026,13 +2026,17 @@ impl Apps {
             log.line(format!("the repo expects variables this environment doesn't set: {} (its example file names them)", unset.iter().map(|n| n.as_str()).collect::<Vec<_>>().join(", ")));
         }
         // The images it builds on, to watch for their fixes (`watch_bases`).
-        let base_text = if plan.provider == apps_build::Provider::Dockerfile { std::fs::read_to_string(context.join(&dockerfile)).unwrap_or_default() } else { plan.dockerfile.clone() };
+        // The text the builder reads (a Dockerfile that isn't UTF-8 is still read, never skipped).
+        let base_text = if plan.provider == apps_build::Provider::Dockerfile { String::from_utf8_lossy(&std::fs::read(context.join(&dockerfile))?).into_owned() } else { plan.dockerfile.clone() };
         let bases = apps_build::base_images(&base_text);
         // Every image it pulls, from a public registry and never another service's build: a
         // build without `--pull` takes a local tag first. (`FROM $ARG` is only known as it runs.)
         for image in apps_build::build_images(&base_text) {
             apps_build::check_base("the build's base image", &image).map_err(|e| anyhow::anyhow!("{e}"))?;
         }
+        // Nothing BuildKit would fetch itself, from the build server's network: an `ADD <url>`, a
+        // custom frontend. On every builder.
+        apps_build::check_fetches(&base_text).map_err(|e| anyhow::anyhow!("{e}"))?;
         if plan.provider == apps_build::Provider::Dockerfile {
             build_env.extend(commit);
         }
@@ -3217,8 +3221,8 @@ impl Apps {
     /// A Git URL push to an environment that waits for CI: it waits (its checks are read until
     /// they pass, fail or an hour goes by; GitHub's may not exist yet when the push arrives, so
     /// none is waited on for a minute too).
-    pub(crate) async fn wait_for_git_ci(self: &Arc<Self>, svc: &ServiceRow, env: &str, sha: &str, message: &str, actor: &str) -> Result<()> {
-        let w = crate::store::CiWait { service: svc.id.clone(), env: env.to_string(), landing: 0, sha: sha.to_string(), message: message.to_string(), author: Some(actor.to_string()) };
+    pub(crate) async fn wait_for_git_ci(self: &Arc<Self>, svc: &ServiceRow, env: &str, sha: &str, message: &str, actor: &str, pusher: Option<u64>) -> Result<()> {
+        let w = crate::store::CiWait { service: svc.id.clone(), env: env.to_string(), landing: 0, sha: sha.to_string(), message: message.to_string(), author: Some(actor.to_string()), pusher };
         self.db(move |s| s.wait_for_ci(&w)).await?;
         self.logs.sink(format!("env:{}/{env}", svc.id), Stream::System).line(format!("push {} waits for its checks", &sha[..sha.len().min(12)]));
         Ok(())
@@ -3271,7 +3275,16 @@ impl Apps {
                     let body = hold.body(serde_json::json!({ "revision": w.sha, "message": w.message }));
                     let by = By { trigger: Trigger::Push, actor: w.author.as_ref().map(|a| if git { a.clone() } else { format!("git:{a}") }) };
                     let key = if git { format!("git:{}:{}", w.env, w.sha) } else { format!("landing:{}", w.landing) };
-                    self.deploy(&w.service, &w.env, body, by, None, Some(&key)).await.is_ok()
+                    match self.deploy(&w.service, &w.env, body, by, None, Some(&key)).await {
+                        Ok(d) => {
+                            // Who pushed it, as a deploy made in the webhook's call notes.
+                            if let Some(id) = w.pusher {
+                                let _ = self.db(move |s| s.set_deploy_pusher(&d.id, id)).await;
+                            }
+                            true
+                        }
+                        Err(_) => false,
+                    }
                 }
             };
             if done {
@@ -3388,7 +3401,7 @@ impl Apps {
                     let sources = self.deps.sources.clone().ok_or_else(|| Error::Internal("roll code isn't on this node".into()))?;
                     match sources.ci(repo, &l.revision.sha).await {
                         Ok(crate::integrations::Ci::Pending) => {
-                            let w = crate::store::CiWait { service: svc.id.clone(), env: e.name.clone(), landing: l.seq, sha: l.revision.sha.clone(), message: l.revision.message.lines().next().unwrap_or("").to_string(), author: l.author.clone() };
+                            let w = crate::store::CiWait { service: svc.id.clone(), env: e.name.clone(), landing: l.seq, sha: l.revision.sha.clone(), message: l.revision.message.lines().next().unwrap_or("").to_string(), author: l.author.clone(), pusher: None };
                             self.db(move |s| s.wait_for_ci(&w)).await?;
                             self.logs.sink(format!("env:{}/{}", svc.id, e.name), Stream::System).line(format!("push {} waits for its checks", &l.revision.sha[..l.revision.sha.len().min(12)]));
                             continue;

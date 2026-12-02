@@ -352,25 +352,10 @@ fn filtered(via: &crate::audit::Via, d: &SearchCluster) -> ControlError {
 /// 403 the gate gives such a `PATCH`.
 async fn branch_allowlist(caller: &Caller, ext: &Extensions, parent: &SearchCluster, o: &ClusterOptions) -> Result<(), ControlError> {
     let Some(given) = o.ip_allowlist.clone() else { return Ok(()) };
-    let cidrs = |rules: &[crate::store::IpRule]| {
-        let mut v: Vec<String> = rules.iter().map(|r| r.cidr.clone()).collect();
-        v.sort_unstable();
-        v.dedup();
-        v
-    };
     if cidrs(&crate::control::ip_rules(given)?) == cidrs(&parent.ip_allowlist) {
         return Ok(());
     }
-    let admin = roll_auth::scope::Action::Admin;
-    let may = match (caller, roll_auth::Grant::on(ext)) {
-        // A person: their grant, resolved by the gate (their projects), or their own cluster.
-        (Caller::Member(..) | Caller::Person(_), _) => caller.may(parent, admin).await,
-        // The operator's scoped token: its rules, on the parent by id (a rule naming a project
-        // isn't resolved here, so it doesn't count: refused, never widened).
-        (Caller::All, Some(g)) => g.allows(&roll_auth::scope::Resource { product: "search".into(), id: Some(parent.id.clone()), ..Default::default() }, admin) == roll_auth::scope::Outcome::Allow,
-        (Caller::All, None) => true,
-    };
-    if may {
+    if may_admin(caller, ext, parent).await {
         Ok(())
     } else {
         Err(ControlError::Forbidden(format!(
@@ -378,6 +363,63 @@ async fn branch_allowlist(caller: &Caller, ext: &Extensions, parent: &SearchClus
             parent.name
         )))
     }
+}
+
+/// The sorted, distinct CIDRs of an IP allowlist.
+fn cidrs(rules: &[crate::store::IpRule]) -> Vec<String> {
+    let mut v: Vec<String> = rules.iter().map(|r| r.cidr.clone()).collect();
+    v.sort_unstable();
+    v.dedup();
+    v
+}
+
+/// Whether the caller may change cluster `c`'s settings, its IP allowlist among them (`admin`
+/// there, as `PATCH` needs).
+async fn may_admin(caller: &Caller, ext: &Extensions, c: &SearchCluster) -> bool {
+    let admin = roll_auth::scope::Action::Admin;
+    match (caller, roll_auth::Grant::on(ext)) {
+        // A person: their grant, resolved by the gate (their projects), or their own cluster.
+        (Caller::Member(..) | Caller::Person(_), _) => caller.may(c, admin).await,
+        // The operator's scoped token: its rules, on the cluster by id (a rule naming a project
+        // isn't resolved here, so it doesn't count: refused, never widened).
+        (Caller::All, Some(g)) => g.allows(&roll_auth::scope::Resource { product: "search".into(), id: Some(c.id.clone()), ..Default::default() }, admin) == roll_auth::scope::Outcome::Allow,
+        (Caller::All, None) => true,
+    }
+}
+
+/// A reset puts copy `from`'s data in cluster `b`, so `from`'s IP allowlist decides the request
+/// too, as a read of `from` from the caller's address (403, refused in `from`'s own log; `b`'s
+/// list already admitted it), and a copy whose list differs from `b`'s needs admin on it, as
+/// giving a branch a list of its own does: its data would otherwise reach `b`'s wider list.
+async fn reset_source(c: &Control, caller: &Caller, ext: &Extensions, b: &SearchCluster, from: &SearchCluster) -> Result<(), ControlError> {
+    use crate::audit::{Finished, Kept, Via};
+    use search_es::xpack::security::audit::Outcome;
+    let via = Via::of(ext, true);
+    if !via.admitted(from) {
+        let refused = filtered(&via, from);
+        let route = "/v1/search/clusters/{id}/reset";
+        crate::audit::record(c, &via, Kept::Live(from), Finished { method: "POST", route, path: route, action: None, outcome: Outcome::Refused, status: 403 }).await;
+        return Err(refused);
+    }
+    if cidrs(&from.ip_allowlist) != cidrs(&b.ip_allowlist) && !may_admin(caller, ext, from).await {
+        return Err(ControlError::Forbidden(format!(
+            "{} has an IP allowlist other than {}'s: resetting {} to it needs admin on {} (as giving a branch a list of its own does)",
+            from.name, b.name, b.name, from.name
+        )));
+    }
+    Ok(())
+}
+
+/// `POST …/reset`'s action ([`crate::audit::ROUTES`]).
+const RESET: &str = "cluster.reset";
+
+/// A reset that didn't apply says how in its entry: pending (it applies at the next load) or
+/// dropped.
+fn reset_noted(e: ControlError) -> ControlError {
+    if let ControlError::NotReset { pending, .. } = &e {
+        crate::audit::note(RESET, Some(json!({ "reset": if *pending { "pending" } else { "dropped" } })));
+    }
+    e
 }
 
 /// A new cluster's first entry in its own log (naming the `parent` it is a branch of): who
@@ -433,6 +475,8 @@ async fn info(State(c): State<AppState>, caller: Caller) -> Json<Value> {
         "tls": c.cfg.tls,
         "domain": c.cfg.domain,
         "history_retention_s": c.cfg.history_retention.as_secs(),
+        "history_max_s": c.history_max_s(),
+        "backup_days": if c.cfg.default_repository.is_some() { c.cfg.default_backup_days } else { 0 },
         "deleted_retention_s": c.cfg.deleted_retention.as_secs(),
         "defaults": c.cfg.defaults,
         "pricing": c.cfg.pricing,
@@ -469,6 +513,11 @@ struct ClusterView {
     /// Name of the parent (`parent_id` stays when the parent is deleted; this doesn't).
     parent_name: Option<String>,
     branches: Vec<BranchRef>,
+    /// Its point-in-time window in effect, seconds (`history_s`, else the node's default).
+    history_window_s: i64,
+    /// The earliest moment it can be reset or branched to now (Unix seconds; `null`: it keeps no
+    /// history).
+    restorable_from: Option<i64>,
     /// Only when created or rotated.
     #[serde(skip_serializing_if = "Option::is_none")]
     password: Option<String>,
@@ -515,6 +564,8 @@ async fn view(c: &Control, caller: &Caller, mut d: SearchCluster, with_password:
         status,
         parent_name,
         branches,
+        history_window_s: c.window_s(&d),
+        restorable_from: c.restorable_from(&d, crate::control::now()),
         password: with_password.then(|| d.password.clone()),
         cluster: d,
     })
@@ -658,7 +709,7 @@ async fn update(State(c): State<AppState>, caller: Caller, Path(id): Path<String
     // What it sets, by name, for the audit log: the allowlist is an entry of its own, with the
     // list as it is kept (networks aren't secrets, and "to what?" is the next question). Every
     // field is named here: a new setting doesn't compile until it is.
-    let ClusterOptions { flavor, idle_timeout_s, max_in_flight, max_body_mb, destructive_requires_name, ip_allowlist, cors, browser_per_minute, reindex_whitelist, protected } = &o;
+    let ClusterOptions { flavor, idle_timeout_s, max_in_flight, max_body_mb, destructive_requires_name, ip_allowlist, cors, browser_per_minute, reindex_whitelist, protected, history_s, expires_at, backups } = &o;
     let set: Vec<&str> = [
         ("flavor", flavor.is_some()),
         ("idle_timeout_s", idle_timeout_s.is_some()),
@@ -669,6 +720,10 @@ async fn update(State(c): State<AppState>, caller: Caller, Path(id): Path<String
         ("browser_per_minute", browser_per_minute.is_some()),
         ("reindex_whitelist", reindex_whitelist.is_some()),
         ("protected", protected.is_some()),
+        ("history_s", history_s.is_some()),
+        ("expires_at", expires_at.is_some()),
+        // Refused on an update (create only); named so the entry says what was asked.
+        ("backups", backups.is_some()),
     ]
     .into_iter()
     .filter_map(|(name, given)| given.then_some(name))
@@ -717,29 +772,68 @@ async fn branch(State(c): State<AppState>, caller: Caller, Path(id): Path<String
     Ok(Json(view(&c, &caller, d, true).await?).into_response())
 }
 
-/// `POST …/reset`'s body: the copy (or other branch) the branch is reset to, by id or name.
+/// `POST …/reset`'s body: what the cluster is reset to, one of a copy of it (or another
+/// branch), by id or name, and a moment (Unix seconds) inside its window.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ResetReq {
-    from: String,
+    from: Option<String>,
+    at: Option<i64>,
 }
 
-/// Resets a branch in place to a copy of it ([`Control::reset`]).
-async fn reset(State(c): State<AppState>, caller: Caller, Path(id): Path<String>, body: bytes::Bytes) -> Result<Response, ControlError> {
+/// Resets a cluster in place to a copy of it ([`Control::reset`]) or to a moment
+/// ([`Control::reset_at`]). Its entry is the route's (`audited`), with what it was reset to and the
+/// undo copy; the undo copy's own log starts with who made it.
+async fn reset(State(c): State<AppState>, caller: Caller, Path(id): Path<String>, ext: Extensions, body: bytes::Bytes) -> Result<Response, ControlError> {
     let r: ResetReq = serde_json::from_slice(&body).map_err(|e| ControlError::Invalid(format!("invalid request: {e}")))?;
     let b = c.get(&id).await?;
-    // The copy is one the caller may write, as branching it needs (the branch's check is the
-    // gate's); one it can't see is a 404.
-    let from = match c.get(&r.from).await {
-        Ok(f) if caller.may(&f, roll_auth::scope::Action::Write).await => f,
-        Ok(f) if caller.sees(&f).await => return Err(ControlError::Forbidden(format!("resetting from {} needs write on it", f.name))),
-        Ok(_) | Err(ControlError::NotFound(_)) => return Err(ControlError::NotFound(format!("no search cluster {}", r.from))),
-        Err(e) => return Err(e),
+    // On the cluster's owner already: `per_cluster` sends every per-cluster route there, and
+    // `audited` asked the cluster's IP allowlist.
+    let (d, undo) = match (r.from, r.at) {
+        (Some(from), None) => {
+            // The copy is one the caller may write, as branching it needs (the cluster's check
+            // is the gate's); one it can't see is a 404.
+            let from = match c.get(&from).await {
+                Ok(f) if caller.may(&f, roll_auth::scope::Action::Write).await => f,
+                Ok(f) if caller.sees(&f).await => return Err(ControlError::Forbidden(format!("resetting from {} needs write on it", f.name))),
+                Ok(_) | Err(ControlError::NotFound(_)) => return Err(ControlError::NotFound(format!("no search cluster {from}"))),
+                Err(e) => return Err(e),
+            };
+            reset_source(&c, &caller, &ext, &b, &from).await?;
+            crate::audit::note(RESET, Some(json!({ "from": from.id, "from_name": from.name })));
+            (c.reset(&b, &from).await.map_err(reset_noted)?, None)
+        }
+        // Its own data as it was: its own list, which already admitted the caller.
+        (None, Some(at)) => {
+            crate::audit::note(RESET, Some(json!({ "at": at })));
+            let (d, undo) = c.reset_at(&b, at, caller.user(), caller.caps(&c)).await.map_err(reset_noted)?;
+            crate::audit::note(RESET, Some(json!({ "undo": undo.id, "undo_name": undo.name })));
+            made(&c, &ext, "/v1/search/clusters/{id}/reset", &undo, Some(&b), false).await;
+            // A person's undo copy goes where any branch of theirs goes; one the hook can't place
+            // there is deleted again (restorable), and the answer says so.
+            let placed = match caller.is_all() {
+                true => true,
+                false => match c.branched(&b, &undo).await {
+                    Ok(()) => true,
+                    Err(e) => {
+                        tracing::warn!(cluster = b.name, error = %e, "a reset's undo copy couldn't be put in its cluster's project");
+                        false
+                    }
+                },
+            };
+            (d, Some((undo, placed)))
+        }
+        _ => return Err(ControlError::Invalid("give one of from (a copy of the cluster) and at (Unix seconds inside its history window)".into())),
     };
-    // On the branch's owner already: `per_cluster` sends every per-cluster route there.
-    let d = c.reset(&b, &from).await?;
     let mut v = serde_json::to_value(view(&c, &caller, d, false).await?).map_err(|e| ControlError::Internal(e.into()))?;
     v["reset"] = json!("applied");
+    if let Some((u, placed)) = undo {
+        v["undo"] = json!({ "id": u.id, "name": u.name, "expires_at": u.expires_at });
+        if !placed {
+            v["undo"]["deleted"] = json!(true);
+            v["undo"]["note"] = json!("it couldn't be put in the cluster's project, so it was deleted: restore it by its id within the deleted-cluster window");
+        }
+    }
     Ok(Json(v).into_response())
 }
 
